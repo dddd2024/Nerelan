@@ -79,6 +79,23 @@ def _upstream_namespace(binding: Mapping[str, Any] | None) -> str:
     return upstream_namespace((binding or {}).get("model_id"))
 
 
+def _parked_attempt_classification(row: Mapping[str, Any]) -> str:
+    """The failed attempt's own class behind a routing-retry-budget park (#1871).
+
+    Parking overwrites the row's ``failure_classification`` with
+    ``routing_retry_budget_exhausted``; the decision dict recorded in
+    ``failure_detail`` (and the MODEL_SELECTION_FAILED event) keeps the attempt's
+    own class, e.g. ``MODEL_UNAVAILABLE:model_not_supported``.
+    """
+    try:
+        decision = json.loads(row["failure_detail"] or "")
+    except (KeyError, TypeError, ValueError):
+        return ""
+    if not isinstance(decision, Mapping) or decision.get("reason") != "routing_retry_budget_exhausted":
+        return ""
+    return str(decision.get("attempt_classification") or "")
+
+
 class CombinedTrustedHost:
     """One-process host for Model Control + Task API + credential relay."""
 
@@ -1338,6 +1355,14 @@ class CombinedTrustedHost:
             "FROM tasks) WHERE recency <= 20 ORDER BY binding_ref, recency DESC").fetchall()
         result: dict[str, list[Any]] = {}
         for row in rows:
+            if row["status"] == "BLOCKED" and row["failure_classification"] == "routing_retry_budget_exhausted":
+                # The park overwrote the attempt's own class; restore it so routing
+                # reads the same evidence it would have from the unparked row (#1871).
+                attempt = _parked_attempt_classification(row)
+                if not attempt:
+                    continue  # a park without a recorded attempt class is no failure evidence
+                row = {key: row[key] for key in row.keys()}
+                row["failure_classification"] = attempt
             result.setdefault(row["binding_ref"], []).append(row)
         return result
 
@@ -2063,18 +2088,29 @@ class CombinedTrustedHost:
                                        timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         grouped: dict[str, list[dict[str, Any]]] = {}
         for row in conn.execute(
-                "SELECT binding_ref, status, failure_classification, failure_at, updated_at FROM tasks "
-                "WHERE updated_at >= ? AND status IN ('FAILED', 'READY_FOR_REVIEW') AND binding_ref != ''",
+                "SELECT binding_ref, status, failure_classification, failure_detail, failure_at, updated_at FROM tasks "
+                "WHERE updated_at >= ? AND status IN ('FAILED', 'READY_FOR_REVIEW', 'BLOCKED') AND binding_ref != ''",
                 (since,)).fetchall():
             upstream = upstreams.get(row["binding_ref"])
             if upstream is None:
                 continue
+            status, classification = row["status"], row["failure_classification"]
+            if status == "BLOCKED":
+                # A routing-retry-budget park hides the failed attempt it settled (#1871);
+                # read it as that attempt, so it still counts as a route fault. Other
+                # parks are policy/blockers, never attempt evidence.
+                if classification != "routing_retry_budget_exhausted":
+                    continue
+                attempt = _parked_attempt_classification(row)
+                if not attempt:
+                    continue
+                status, classification = "FAILED", attempt
             try:
                 at = datetime.fromisoformat((row["failure_at"] or row["updated_at"]).replace("Z", "+00:00")).timestamp()
             except (ValueError, TypeError, AttributeError):
                 continue
             grouped.setdefault(upstream, []).append(
-                {"status": row["status"], "failure_classification": row["failure_classification"], "at": at})
+                {"status": status, "failure_classification": classification, "at": at})
         for attempts in grouped.values():
             attempts.sort(key=lambda item: item["at"], reverse=True)
         self._liveness_attempts_cache = (key, time.monotonic(), (upstreams, grouped))

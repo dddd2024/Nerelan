@@ -1843,7 +1843,9 @@ class GoalService:
                             if (not window.continuous
                                     and _routing_retries_spent(history) >= window.max_retries):
                                 if failed.status != "BLOCKED":  # re-blocking a BLOCKED task raises
-                                    self.store.block_model_selection(failed.id, decision={"reason": "routing_retry_budget_exhausted"})
+                                    self.store.block_model_selection(failed.id, decision={
+                                        "reason": "routing_retry_budget_exhausted",
+                                        "attempt_classification": failed.failure_classification})
                                 continue
                             base = self._approved_base(producer)
                             decision = None
