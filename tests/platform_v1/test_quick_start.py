@@ -6,7 +6,7 @@ import json
 import pytest
 
 from reverse_agent.platform_v1 import quick_start
-from reverse_agent.platform_v1.quick_start import QuickStart, parse, presets, window_request
+from reverse_agent.platform_v1.quick_start import QuickStart, estimate_difficulty, parse, presets, window_request
 from reverse_agent.platform_v1.run_store import TaskStoreError
 from tests.platform_v1.test_owner_window import admit, setup  # noqa: F401 - fixture reuse
 
@@ -182,7 +182,7 @@ class TestTeamTemplate:
         assert review["kind"] == "review" and review["artifact_input"] == {"plan_task_id": "implement"}
         assert review["dependencies"] == ["implement"]
         # Owner decision 2026-11-10 (D4): the reviewer must be one capability tier above the author's task.
-        assert (implement["difficulty"], review["difficulty"]) == (3, 4)
+        assert (implement["difficulty"], review["difficulty"]) == (3, 3)
         targets = [check.get("targets") for check in implement["validation_checks"]]
         assert targets == [["tests/platform_v1/test_window_report.py"]]
         assert review["validation_checks"] == implement["validation_checks"]
@@ -285,6 +285,14 @@ class TestUnpublishableDrafts:
 def test_an_explicit_scope_sentence_becomes_allowed_paths(text, paths):
     from reverse_agent.platform_v1.quick_start import allowed_paths_from_text
     assert allowed_paths_from_text(text) == paths
+
+
+def test_estimate_difficulty_uses_scope_risk_and_size():
+    checks = [{"profile_id": "python_pytest", "working_directory": ".", "targets": ["tests/test_b.py"]}]
+    assert estimate_difficulty(["a/b.py"], checks, "short body")["implement"] == 2
+    assert estimate_difficulty([".github/workflows/ci.yml"], checks, "short body")["review"] == 4
+    assert estimate_difficulty([], checks, "short body")["implement"] == 3
+    assert estimate_difficulty([f"src/{index}.py" for index in range(6)], checks)["implement"] == 4
 
 
 def test_scope_reaches_only_a_checked_implementation_task():

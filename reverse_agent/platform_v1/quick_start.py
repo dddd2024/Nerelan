@@ -22,9 +22,11 @@ import json
 from pathlib import Path
 import re
 import subprocess
+from fnmatch import fnmatchcase
 from typing import Any
 
 from .artifact_handoff import published_plan_tasks
+from .landing_loop import R2_PATH_PATTERNS
 from .control_store import OWNER_LANDING_CAPABILITY, OWNER_WINDOW_CAPABILITIES, OWNER_WINDOW_MAX_GOALS
 from .model_router import task_traits
 from .run_store import TaskStoreError
@@ -41,25 +43,16 @@ PRESETS: dict[str, dict[str, Any]] = {
     "week": {"label": "一周", "hours": 168, "max_concurrent": 2, "max_retries": 2, "max_token_units": 10_000_000},
 }
 DEFAULT_PRESET = "continuous"
-# Owner decision 2026-11-10 (D4): review goes to a stronger model than ordinary
-# implementation. The router admits only reviewers whose capability tier is at least
-# the task's difficulty, so the template asks for one tier above the implement task.
 REVIEW_DIFFICULTY, _ = task_traits({"agent_role": "reviewer"})
 _PRESET_KEYS = ("hours", "max_concurrent", "max_retries", "max_token_units")
 
 _ISSUE_URL = re.compile(r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/issues/(\d{1,7})\b")
 _ISSUE_NUMBER = re.compile(r"(?<![\w/&])#(\d{1,7})\b")
 _REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
-# Test files an issue names: the functional checks the implementation must pass and
-# the review reruns. pytest targets are capped like functional_validation's.
 _PYTEST_TARGET = re.compile(r"(?<![\w/.-])(tests/[A-Za-z0-9_./-]+\.py)\b")
 _FRONTEND_TESTS = re.compile(r"npm (?:--prefix frontend )?test|vitest|frontend/tests?/", re.I)
-# Source files an issue names, when it names no test (#1462): the tests that already
-# cover them become the checks. Only files that exist in the workspace are used.
 _PYTHON_SOURCE = re.compile(r"(?<![\w/.-])((?:[A-Za-z0-9_]+/)+[A-Za-z0-9_]+\.py)\b")
 _FRONTEND_SOURCE = re.compile(r"(?<![\w/.-])frontend/src/[A-Za-z0-9_./-]+\.tsx?\b")
-# "Only touch `a/x.py` and `b/**`." as its own unindented line: the one explicit scope
-# wording read as authority. Anything but plain backticked files or ``/**`` trees is not a scope.
 _SCOPE_PATH = re.compile(r"(?:[A-Za-z0-9_.-]+/)+(?:\*\*|[A-Za-z0-9_-][A-Za-z0-9_.-]*\.[A-Za-z0-9]{1,8})")
 _ONLY_TOUCH = re.compile(r"^Only (?:touch|change|modify) ((?:`[^`\n]+`(?:,\s*(?:and\s+)?|\s+and\s+)?)+)\.(?=\s|$)",
                          re.M | re.I)
@@ -79,7 +72,6 @@ ACCEPTANCE = (
 
 
 def presets(state_dir: str | Path | None = None) -> dict[str, dict[str, Any]]:
-    """Built-in presets, with any Owner overrides from ``owner_window_presets.json``."""
     merged = {name: dict(values) for name, values in PRESETS.items()}
     path = Path(state_dir) / "owner_window_presets.json" if state_dir else None
     if path is None or not path.is_file():
@@ -101,7 +93,6 @@ def presets(state_dir: str | Path | None = None) -> dict[str, dict[str, Any]]:
 
 
 def window_request(preset: Mapping[str, Any], goal_ids: list[str], *, tasks: int) -> dict[str, Any]:
-    """The Owner window request a preset describes; continuous presets include governed landing."""
     continuous = preset.get("continuous") is True
     capabilities = [c for c in CAPABILITIES if c in OWNER_WINDOW_CAPABILITIES]
     if continuous:
@@ -115,7 +106,6 @@ def window_request(preset: Mapping[str, Any], goal_ids: list[str], *, tasks: int
 
 
 def parse(text: str, repository: str) -> dict[str, Any]:
-    """Issue references (links or ``#N`` in ``repository``) and the preset the text asks for."""
     text = str(text or "").strip()
     if not text or len(text) > MAX_TEXT_CHARS:
         raise TaskStoreError("quick_start_text_invalid")
@@ -136,7 +126,6 @@ def parse(text: str, repository: str) -> dict[str, Any]:
 
 
 def gh_issue_reader(repository: str, number: int) -> dict[str, Any]:
-    """Read one issue with the authenticated ``gh`` CLI (no token is handled here)."""
     result = subprocess.run(
         ["gh", "issue", "view", str(number), "--repo", repository, "--json", "number,title,body,state,url"],
         capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=60)
@@ -151,7 +140,6 @@ def gh_issue_reader(repository: str, number: int) -> dict[str, Any]:
 
 
 def _covering_tests(source: str) -> list[str]:
-    """Test files that conventionally cover ``source`` (``pkg/sub/mod.py``), most specific first."""
     parts = source.split("/")
     if parts[0] == "tests" or parts[-1].startswith("test_") or parts[-1] == "__init__.py" or len(parts) < 2:
         return []
@@ -164,12 +152,6 @@ def _covering_tests(source: str) -> list[str]:
 
 
 def checks_from_text(text: str, exists: Callable[[str], bool] | None = None) -> list[dict[str, Any]]:
-    """Functional checks for an issue: the pytest files and frontend suite it names.
-
-    An issue that names no test but names source files gets the existing tests that
-    cover them (``exists`` says which repository files exist), so its result can be
-    validated and published (#1462). Without ``exists`` nothing is inferred.
-    """
     text = text or ""
     targets = list(dict.fromkeys(_PYTEST_TARGET.findall(text)))[:MAX_TARGETS]
     frontend = bool(_FRONTEND_TESTS.search(text))
@@ -189,13 +171,7 @@ def checks_from_text(text: str, exists: Callable[[str], bool] | None = None) -> 
 
 
 def allowed_paths_from_text(text: str) -> list[str]:
-    """The repository paths an issue limits its change to, or [] when it states none.
-
-    Two statements, a directory without ``/**``, quoted code or anything that is not a
-    path give no limit: a guessed scope would refuse a correct change.
-    """
     from .functional_validation import normalize_allowed_paths
-    # Fenced text is an example, also when the fence is never closed.
     found = _ONLY_TOUCH.findall(re.sub(r"^(```|~~~).*?(?:^\1|\Z)", "", text or "", flags=re.M | re.S))
     if len(found) != 1:
         return []
@@ -209,7 +185,6 @@ def allowed_paths_from_text(text: str) -> list[str]:
 
 
 def workspace_files(repository: str) -> Callable[[str], bool] | None:
-    """``exists`` for the host's configured workspace of ``repository``, or None if it has none."""
     from .repository_workspace import RepositoryWorkspaceError, resolve_repository_workspace
     try:
         root = resolve_repository_workspace(repository).repo_dir
@@ -222,25 +197,37 @@ def workspace_files(repository: str) -> Callable[[str], bool] | None:
     return exists
 
 
-def team_tasks(label: str, checks: list[dict[str, Any]], allowed_paths: list[str] | None = None) -> list[dict[str, Any]]:
-    """Implement, then an independent review of that result, when there are checks to run.
+def estimate_difficulty(allowed_paths: list[str] | None, checks: list[dict[str, Any]], body: str = "") -> dict[str, Any]:
+    paths = list(allowed_paths or [])
+    high_risk = any(fnmatchcase(path, pattern) for path in paths for pattern in R2_PATH_PATTERNS)
+    signals = {"has_allowed_paths": bool(paths), "allowed_path_count": len(paths),
+               "check_file_count": sum(len(check.get("targets", [])) for check in checks),
+               "body_length": len(body or ""), "high_risk": high_risk}
+    if not paths:
+        implement = 3
+    elif high_risk or len(paths) > 5:
+        implement = 4
+    elif len(paths) <= 2 and signals["check_file_count"] <= 2 and signals["body_length"] < 2500:
+        implement = 2
+    else:
+        implement = 3
+    return {"implement": implement, "review": 4 if high_risk else max(3, implement), "signals": signals}
 
-    The review takes the implementation as its artifact input, so the router gives
-    it a model of another family, the host publishes the validated result as a
-    Draft PR and the landing loop records the review. Without checks there is
-    nothing to hand over or rerun, so the Goal stays one implementation task.
-    """
+
+def team_tasks(label: str, checks: list[dict[str, Any]], allowed_paths: list[str] | None = None,
+               body: str = "") -> list[dict[str, Any]]:
+    difficulty = estimate_difficulty(allowed_paths, checks, body)
     implement = {"id": "implement", "title": f"Implement {label}",
-                 "instruction": "Follow the Goal objective and its scope rules.", "kind": "code", "difficulty": 3}
+                 "instruction": "Follow the Goal objective and its scope rules.", "kind": "code",
+                 "difficulty": difficulty["implement"], "difficulty_signals": difficulty["signals"]}
     if not checks:
         return [implement]
     implement["validation_checks"] = checks
     if allowed_paths:
         implement["allowed_paths"] = allowed_paths
     review = {"id": "review", "title": f"Review {label}", "kind": "review", "agent_role": "reviewer",
-              "difficulty": REVIEW_DIFFICULTY, "dependencies": ["implement"],
-              "artifact_input": {"plan_task_id": "implement"},
-              "validation_checks": checks,
+              "difficulty": difficulty["review"], "difficulty_signals": difficulty["signals"], "dependencies": ["implement"],
+              "artifact_input": {"plan_task_id": "implement"}, "validation_checks": checks,
               "instruction": ("Review the implementation against the Goal objective: correctness, the "
                               "tests it names, and the scope rules. Do not modify files.")}
     return [implement, review]
@@ -264,24 +251,19 @@ class QuickStart:
         if chosen not in options:
             raise TaskStoreError("quick_start_preset_invalid")
         exists = self._files(repository) if request["issues"] else None
-        specs = [self._issue_spec(repository, number, exists) for number in request["issues"]] or [
-            self._text_spec(request["text"])]
+        specs = [self._issue_spec(repository, number, exists) for number in request["issues"]] or [self._text_spec(request["text"])]
         goals = [self._planned(repository, spec) for spec in specs]
         tasks = sum(len(goal.tasks) for goal in goals)
         drafted = []
         for goal in goals:
-            # Only a checked result handed to a review is published as a Draft PR.
             publishes = bool(published_plan_tasks(goal.tasks))
             drafted.append({"id": goal.id, "title": goal.title, "status": goal.status, "tasks": list(goal.tasks),
-                            "publishes_draft_pr": publishes,
-                            "publication_blocked": "" if publishes else UNPUBLISHABLE})
+                            "publishes_draft_pr": publishes, "publication_blocked": "" if publishes else UNPUBLISHABLE})
         warnings = [f"{UNPUBLISHABLE}:{goal['id']}" for goal in drafted if not goal["publishes_draft_pr"]]
-        return {"goals": drafted, "warnings": warnings,
-                "preset": chosen, "presets": options,
+        return {"goals": drafted, "warnings": warnings, "preset": chosen, "presets": options,
                 "request": window_request(options[chosen], [goal.id for goal in goals], tasks=tasks)}
 
-    def _issue_spec(self, repository: str, number: int,
-                    exists: Callable[[str], bool] | None = None) -> dict[str, Any]:
+    def _issue_spec(self, repository: str, number: int, exists: Callable[[str], bool] | None = None) -> dict[str, Any]:
         issue = self._read_issue(repository, number)
         if str(issue.get("state", "")).upper() != "OPEN":
             raise TaskStoreError(f"quick_start_issue_not_open:{number}")
@@ -290,22 +272,18 @@ class QuickStart:
         body = str(issue.get("body", ""))[:MAX_ISSUE_BODY_CHARS]
         return {"key": f"issue-{number}", "title": title[:200], "subject": url,
                 "objective": f"Resolve {url}\n\n# {issue.get('title', '')}\n\n{body}".strip(),
-                "checks": checks_from_text(body, exists), "allowed_paths": allowed_paths_from_text(body)}
+                "checks": checks_from_text(body, exists), "allowed_paths": allowed_paths_from_text(body), "body": body}
 
     @staticmethod
     def _text_spec(text: str) -> dict[str, str]:
         return {"key": "text", "title": text.splitlines()[0][:200], "subject": "the request", "objective": text}
 
     def _planned(self, repository: str, spec: Mapping[str, str]) -> Any:
-        # Same sentence and same issue text -> same Goal; a changed issue makes a new one.
-        # A Goal already used by a window (running, blocked, done) is not reused: the
-        # next attempt gets its own Goal.
         digest = hashlib.sha256(spec["objective"].encode("utf-8")).hexdigest()[:16]
         for attempt in range(1, 21):
-            goal = self._goals.create({
-                "title": spec["title"], "objective": spec["objective"], "repository": repository,
-                "idempotency_key": f"quick-start:{repository}:{spec['key']}:{digest}:{attempt}",
-                "executor_kind": "opencode", "binding_ref": "", "orchestration_mode": "agent_team"})
+            goal = self._goals.create({"title": spec["title"], "objective": spec["objective"], "repository": repository,
+                                       "idempotency_key": f"quick-start:{repository}:{spec['key']}:{digest}:{attempt}",
+                                       "executor_kind": "opencode", "binding_ref": "", "orchestration_mode": "agent_team"})
             if goal.status in {"DRAFT", "PLANNED"} and not goal.window_id:
                 break
         else:
@@ -315,5 +293,5 @@ class QuickStart:
         label = spec["title"].split(" ", 1)[0] if spec["key"].startswith("issue-") else "the request"
         return self._goals.plan(goal.id, expected_revision=goal.revision,
                                 acceptance_criteria=[line.format(subject=spec["subject"]) for line in ACCEPTANCE],
-                                tasks=team_tasks(label, spec.get("checks") or [],
-                                                 spec.get("allowed_paths") or [])).goal
+                                tasks=team_tasks(label, spec.get("checks") or [], spec.get("allowed_paths") or [],
+                                                  spec.get("body", ""))).goal

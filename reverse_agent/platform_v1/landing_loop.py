@@ -16,6 +16,10 @@ from . import artifact_handoff as artifacts, model_review
 
 
 RED_MAIN_RECHECK_MS = 5 * 60_000
+R2_PATH_PATTERNS = (
+    "AGENTS.md", "docs/agents/*", ".github/workflows/*", "reverse_agent/landing_review.py",
+    "requirements*.txt", "pyproject.toml", "frontend/package.json", "frontend/package-lock.json",
+)
 
 
 def merge_confirmed(pr):
@@ -407,9 +411,7 @@ class LandingLoopController:
             if any(any(part in {".aws", ".ssh", "secrets", "credentials"} for part in p.lower().split("/"))
                    or p.lower().endswith((".pem", ".key")) for p in paths):
                 return finish("BLOCKED", "r3_action_specific_owner_authorization_required")
-            r2 = any(any(fnmatch.fnmatchcase(p, pattern) for pattern in (
-                "AGENTS.md", "docs/agents/*", ".github/workflows/*", "reverse_agent/landing_review.py",
-                "requirements*.txt", "pyproject.toml", "frontend/package.json", "frontend/package-lock.json")) for p in paths)
+            r2 = any(any(fnmatch.fnmatchcase(p, pattern) for pattern in R2_PATH_PATTERNS) for p in paths)
             decisions = tuple(d for d in self.owner_decisions(state) if d and d in pr.get("body", ""))
             if r2 and not decisions:
                 return finish("BLOCKED", "r2_trusted_owner_decision_required")
