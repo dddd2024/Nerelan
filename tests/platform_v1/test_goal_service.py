@@ -30,7 +30,7 @@ def test_goal_with_standalone_host_check_never_materializes():
         "id": "CHECK001", "title": "Host checker", "instruction": "Check pinned source only",
         "capability": "validate_task", "validation_command_id": "git_diff_check"}])
     goals.approve(goal.id, expected_revision=1)
-    with pytest.raises(TaskStoreError, match="standalone_validation_command_unavailable"):
+    with pytest.raises(TaskStoreError, match="unsupported_standalone_validation_command"):
         goals.launch(goal.id, expected_revision=1, window_id=window.id)
     assert store._conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 0
 
@@ -43,6 +43,25 @@ def test_goal_rejects_caller_selected_non_fixed_host_command(command, capability
         goals.plan(goal.id, expected_revision=1, tasks=[{
             "id": "CHECK001", "title": "Check", "instruction": "Check", "capability": capability,
             "validation_command_id": command}])
+
+
+@pytest.mark.parametrize("mode", ["accepted_input", "host_validation"])
+def test_accepted_input_contract_keeps_its_frozen_mode(mode):
+    import json
+    from types import SimpleNamespace
+    from reverse_agent.platform_v1 import artifact_handoff
+    assert artifact_handoff._validation_mode("code", "", "validate_task") == "accepted_input"
+    contract = {"version": 2, "task_id": "task-1", "repository": "dddd2024/reverse-agent",
+                "goal_id": "goal-1", "goal_revision": 1, "goal_artifact_digest": "a" * 64,
+                "plan_task_id": "CHECK001", "base_commit": "b" * 40,
+                "artifact_input": {"plan_task_id": "T001"}, "export_required": False,
+                "capability": "validate_task", "kind": "code", "agent_role": "", "validation_mode": mode}
+    digest = artifact_handoff._digest(contract)
+    task = SimpleNamespace(id="task-1", repository="dddd2024/reverse-agent", evidence_refs=[{
+        "category": artifact_handoff.CONTRACT_CATEGORY, "label": "approved_goal_artifact",
+        "detail": json.dumps(contract), "value": digest, "raw_json_digest": digest, "status": "APPROVED"}])
+    assert artifact_handoff.validation_only_input(task) is True
+    assert artifact_handoff.model_review_input(task) is False
 
 
 def _window_payload():

@@ -61,8 +61,8 @@ def _initial_resource_wait(decision: Mapping[str, Any]) -> dict[str, Any] | None
     return {"version": 1, "kind": "resource",
             "retry_at": max(now + 1, min(due, now + INITIAL_MODEL_RECHECK_SECONDS))}
 from .artifact_handoff import (
-    ACCEPTED_CATEGORY, _load_evidence, freeze_handoff_contract, load_handoff_contract, normalize_input,
-    publication_blocker, published_plan_tasks, validate_plan_inputs,
+    ACCEPTED_CATEGORY, _load_evidence, freeze_handoff_contract, load_handoff_contract, model_review_input,
+    normalize_input, publication_blocker, published_plan_tasks, validate_plan_inputs,
 )
 from .model_review import ABANDONED_NO_REPLY
 
@@ -759,8 +759,8 @@ class GoalService:
             if item.capability not in window.capabilities:
                 raise TaskStoreError(f"goal_window_missing_{item.capability}_capability")
             if item.validation_command_id:
-                # A standalone host check needed the retired delegated policy authority (#1575).
-                raise TaskStoreError("standalone_validation_command_unavailable")
+                # A standalone check needs the retired delegated policy authority (#1575).
+                raise TaskStoreError("unsupported_standalone_validation_command")
         routes, decisions = self._route_tasks(goal, planned_tasks, window_id=window_id,
                                               probe_availability=probe_availability)
         if any(kind in {"opencode", "codex", "claude_code"} for kind, _, _ in routes):
@@ -1955,8 +1955,8 @@ class GoalService:
             # It authorizes no fixup or tree reuse: the step retries fresh from its frozen base.
             cause = _attempt_failure_cause(failed) if failed.status == "FAILED" else ""
             host_side_failure = (failed.status == "FAILED"
-                               and failed.failure_classification == "deterministic_validation_failure"
-                               and bool(cause))
+                                 and failed.failure_classification == "deterministic_validation_failure"
+                                 and bool(cause))
             if failed.status == "FAILED" and (
                     failed.failure_classification == "functional_check_not_run" or cause == "functional_check_not_run"):
                 # #1505: runner missing / failed to start with 0 tests judged; park visibly without escalating.
@@ -2069,7 +2069,7 @@ class GoalService:
                     snapshot = failed_snapshot(failed, root=root)
                 except (TaskStoreError, OSError, ValueError, RuntimeError, subprocess.SubprocessError):
                     continue
-            model_review = (load_handoff_contract(failed) or {}).get("validation_mode") == "model_review"
+            model_review = model_review_input(failed)
             # Rejections belong to the verified repair loop above, including when
             # their evidence is invalid. An attempt without a verdict retries the
             # review itself and must never authorize a producer repair.
@@ -2103,7 +2103,7 @@ class GoalService:
                                                      "and use Owner retry.",
                                          metadata={"reason": held, "cause": cause})
                 continue
-            reason =("contract_fixup" if miss else transient_reason if overloaded
+            reason = ("contract_fixup" if miss else transient_reason if overloaded
                       else f"{HOST_RETRY_REASON}:interrupted" if interrupted
                       else f"{HOST_RETRY_REASON}:{ABANDONED_NO_REPLY}" if no_reply
                       else f"failed:{failed.failure_classification or 'unknown'}")
@@ -2593,7 +2593,7 @@ class GoalService:
                         metadata={"failure_classification": OWNER_RETRY_SUPERSEDED, "reason": OWNER_RETRY_REASON})
                     failed = self.store.get_task(source.id)
                 non_review_step = (plan_task.kind != "review"
-                                   and (load_handoff_contract(failed) or {}).get("validation_mode") != "model_review")
+                                   and not model_review_input(failed))
                 retained = self._retain_recoverable_snapshot(failed) if non_review_step else None
                 if retained is not None:
                     from .functional_validation import digest

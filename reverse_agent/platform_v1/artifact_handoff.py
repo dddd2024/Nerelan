@@ -18,10 +18,10 @@ from .run_store import TaskStoreError
 CONTRACT_CATEGORY = "ArtifactContract"
 ACCEPTED_CATEGORY = "AcceptedArtifact"
 INPUT_CATEGORY = "ArtifactInput"
-# Migration note: persisted ArtifactContract v2 token for a non-review check of an
-# accepted input (Owner plans). It is not the delegated host-validation contract
-# removed in #1584; existing rows carry it, so the stored value stays.
-ACCEPTED_INPUT_VALIDATION_MODE = "host_validation"
+# The frozen mode of a non-review contract that only checks an accepted input.
+# Contracts frozen before this token was renamed keep their own value, so the
+# mode is read back as informational for a non-review contract.
+ACCEPTED_INPUT_VALIDATION_MODE = "accepted_input"
 
 
 def _digest(value: Any) -> str:
@@ -136,9 +136,16 @@ def load_handoff_contract(task: Any) -> dict[str, Any] | None:
                   "plan_task_id", "base_commit", "artifact_input", "export_required", "capability"}
         if contract.get("version") == 2:
             fields |= {"kind", "agent_role", "validation_mode"}
+            mode = contract.get("validation_mode")
+            review = _review_identity(contract.get("kind"), contract.get("agent_role"))
+            # Review identity is the mode's only meaning: a review contract must
+            # say so, and no other contract may claim it. The mode of a
+            # non-review contract is informational, so a contract frozen
+            # earlier keeps its own value.
             if (not isinstance(contract.get("kind"), str) or not isinstance(contract.get("agent_role"), str)
-                    or contract.get("validation_mode") != _validation_mode(contract["kind"], contract["agent_role"], contract.get("capability"))
-                    or (contract["validation_mode"] == "model_review" and (contract.get("artifact_input") is None or contract.get("capability") != "validate_task"))):
+                    or not isinstance(mode, str) or not mode
+                    or (mode == "model_review") != review
+                    or (review and (contract.get("artifact_input") is None or contract.get("capability") != "validate_task"))):
                 raise ValueError
         elif contract.get("capability") == "validate_task":
             raise ValueError  # Legacy contract cannot establish review identity.
@@ -158,17 +165,25 @@ def load_handoff_contract(task: Any) -> dict[str, Any] | None:
         raise TaskStoreError("artifact_contract_invalid") from exc
 
 
+def _review_identity(kind: Any, role: Any) -> bool:
+    """Review identity comes from the frozen plan traits, not from a mode string."""
+    return kind == "review" or role == "reviewer"
+
+
 def validation_only_input(task: Any) -> bool:
     """Only the frozen approved input contract selects host-only validation."""
     contract = load_handoff_contract(task)
-    return bool(contract is not None and contract["artifact_input"] is not None
-                and contract.get("validation_mode") == ACCEPTED_INPUT_VALIDATION_MODE)
+    if contract is None or contract["artifact_input"] is None:
+        return False
+    if contract["capability"] != "validate_task":
+        return False
+    return not _review_identity(contract.get("kind"), contract.get("agent_role"))
 
 
 def model_review_input(task: Any) -> bool:
     """Review identity comes only from the approved frozen contract."""
     contract = load_handoff_contract(task)
-    return bool(contract and contract.get("validation_mode") == "model_review")
+    return bool(contract and _review_identity(contract.get("kind"), contract.get("agent_role")))
 
 
 def _current_goal(store: Any, task: Any, contract: Mapping[str, Any]) -> Any:
@@ -539,12 +554,6 @@ def check_input_snapshot(task: Any, root: Path, *, head: str, tree: str,
 
 
 def _validation_mode(kind: str, role: str, capability: str) -> str:
-    if kind == "review" or role == "reviewer":
+    if _review_identity(kind, role):
         return "model_review"
     return ACCEPTED_INPUT_VALIDATION_MODE if capability == "validate_task" else "execution"
-
-
-def model_review_input(task: Any) -> bool:
-    """Select model review only from trusted frozen traits."""
-    contract = load_handoff_contract(task)
-    return bool(contract and contract.get("validation_mode") == "model_review")
