@@ -136,6 +136,15 @@ def artifact_publisher(setup):
             remote["head"] = argv[3].split(":")[0]
             remote["pushes"].append(argv[3])
             return CommandResult(0)
+        if argv[:2] == ("git", "ls-remote"):
+            if not remote["head"]:
+                return CommandResult(0)
+            return CommandResult(0, remote["head"] + "\trefs/heads/nerelan/" + goal.id)
+        if argv[:2] == ("git", "merge-base"):
+            # The fake remote only holds the head it was pushed.
+            return CommandResult(0 if argv[3] == argv[4] else 1)
+        if argv[:2] == ("git", "fetch"):
+            return CommandResult(0)
         if argv[:2] in {("git", "rev-parse"), ("git", "rev-list")}:
             artifact = next(artifact_handoff._load_evidence(store.get_task(row["task_id"]),
                 artifact_handoff.ACCEPTED_CATEGORY, store.get_task(row["task_id"]).execution_id)
@@ -153,6 +162,60 @@ def artifact_publisher(setup):
         pytest.fail(f"unexpected command {argv}")
     publication = PublicationController(store=store, control_store=control,
         autonomy=AutonomyService(control_store=control, capabilities=CapabilityRegistry()), runner=runner)
+    return publication, control, goal, remote
+
+
+LATER_STEP_HEAD = "c" * 40
+
+
+def remote_branch_publisher(setup, *, remote_head, visible_from=1, contains=True):
+    """Publisher whose fake remote branch already carries the artifact commit."""
+    store = setup[0]
+    control = PlatformControlStore(store)
+    goal = control.get_goal(control.goal_id_for_task(setup[2]))
+    store._conn.execute("UPDATE platform_autonomous_windows SET capabilities_json = ?",
+        (json.dumps(["execute_task", "validate_only", "open_draft_pr", "land_reviewed_pr"]),))
+    row = next(row for row in control.list_goal_tasks(goal.id) if row["plan_task_id"] == "A")
+    producer = store.get_task(row["task_id"])
+    artifact = artifact_handoff._load_evidence(producer, artifact_handoff.ACCEPTED_CATEGORY,
+                                               producer.execution_id)
+    branch = "nerelan/" + goal.id
+    head = artifact["commit"] if remote_head == "artifact" else remote_head
+    remote = {"pushes": [], "creates": 0, "probes": 0}
+
+    def runner(argv, cwd):
+        args = tuple(argv)
+        if args[:2] == ("git", "ls-remote"):
+            remote["probes"] += 1
+            if remote["probes"] < visible_from:
+                return CommandResult(0)
+            return CommandResult(0, head + "\trefs/heads/" + branch)
+        if args[:2] == ("git", "merge-base"):
+            return CommandResult(0 if contains else 1)
+        if args[:2] == ("git", "fetch"):
+            return CommandResult(0)
+        if args[:2] == ("git", "rev-parse"):
+            return CommandResult(0, artifact["tree"] if args[2].endswith("^{tree}")
+                                 else artifact["commit"])
+        if args[:2] == ("git", "rev-list"):
+            return CommandResult(0, artifact["commit"] + " " + artifact["source_head"])
+        if args[:2] == ("git", "push"):
+            remote["pushes"].append(args[3])
+            return CommandResult(1, stderr=(
+                'warning: "F:/workbuddy/git-credential-manager.exe" store: No such file\n'
+                " ! [rejected] " + artifact["commit"] + " -> " + branch + " (non-fast-forward)\n"
+                "error: failed to push some refs"))
+        if args[:3] == ("gh", "pr", "list"):
+            return CommandResult(0, json.dumps([{"number": 1266, "url": "https://example/pr/1266",
+                "isDraft": True, "headRefOid": head, "baseRefName": "main"}]))
+        if args[:3] == ("gh", "pr", "create"):
+            remote["creates"] += 1
+            return CommandResult(0)
+        pytest.fail(f"unexpected command {args}")
+
+    publication = PublicationController(store=store, control_store=control,
+        autonomy=AutonomyService(control_store=control, capabilities=CapabilityRegistry()),
+        runner=runner)
     return publication, control, goal, remote
 
 
@@ -266,3 +329,51 @@ def test_publication_git_error_prefers_actionable_detail(tmp_path, stderr, expec
     with pytest.raises(TaskStoreError) as failure:
         controller._git(tmp_path, "push", "origin")
     assert str(failure.value) == f"git_command_failed:push:{expected}"
+
+
+def test_pending_publication_settles_without_push_when_the_branch_holds_the_commit(review_setup):
+    """#1955: the artifact is already on the goal branch, so no push may happen."""
+    publication, control, goal, remote = remote_branch_publisher(review_setup, remote_head="artifact")
+    record = publication.publish_artifact(review_setup[2], window_id=goal.window_id, goal_id=goal.id)
+    assert record.status == "COMPLETE"
+    assert record.pr_number == 1266
+    assert remote["pushes"] == []
+    assert remote["creates"] == 0
+
+
+def test_pending_publication_settles_without_push_when_a_later_step_advanced_the_branch(review_setup):
+    """#1955: a later step moved the goal branch past this artifact: never re-push it."""
+    publication, control, goal, remote = remote_branch_publisher(
+        review_setup, remote_head=LATER_STEP_HEAD)
+    # The artifact is published, so the row settles at PUSHED. The Draft PR now
+    # carries the later step's head, which the landing gate still owns.
+    with pytest.raises(TaskStoreError, match="publication_pr_head_or_draft_mismatch"):
+        publication.publish_artifact(review_setup[2], window_id=goal.window_id, goal_id=goal.id)
+    assert remote["pushes"] == []
+    record = control.get_publication(review_setup[2])
+    assert record.status == "PUSHED"
+    assert record.commit_sha
+
+
+def test_a_rejected_push_settles_when_the_branch_already_carried_the_artifact(review_setup):
+    """#1955: the branch holds the artifact even though the push itself failed."""
+    publication, control, goal, remote = remote_branch_publisher(
+        review_setup, remote_head="artifact", visible_from=2)
+    record = publication.publish_artifact(review_setup[2], window_id=goal.window_id, goal_id=goal.id)
+    assert record.status == "COMPLETE"
+    assert len(remote["pushes"]) == 1
+    assert control.get_publication(review_setup[2]).status == "COMPLETE"
+
+
+def test_a_rejected_push_the_branch_does_not_carry_reports_the_rejection(review_setup):
+    """#1955: a real rejection keeps the actionable git line and stays retryable."""
+    publication, control, goal, remote = remote_branch_publisher(
+        review_setup, remote_head=LATER_STEP_HEAD, contains=False)
+    with pytest.raises(TaskStoreError) as failure:
+        publication.publish_artifact(review_setup[2], window_id=goal.window_id, goal_id=goal.id)
+    message = str(failure.value)
+    assert message.startswith("git_command_failed:push:")
+    assert "! [rejected]" in message
+    assert "credential-manager" not in message
+    assert len(remote["pushes"]) == 1
+    assert control.get_publication(review_setup[2]).status == "PENDING"
