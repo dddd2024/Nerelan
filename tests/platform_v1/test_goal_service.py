@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import pytest
 
@@ -67,6 +68,21 @@ def test_execution_guidance_keeps_execute_task_wording_without_paths():
         "validation_checks": [{"profile_id": "python_pytest", "working_directory": ".",
                                "targets": ["tests/test_report.py"]}],
     }, seq=0)
+    title = goals._execution_title(goal, task)
+    assert "your tests must be in exactly these files: tests/test_report.py" in title
+    assert "Do not modify any files." not in title
+    assert "approved write paths" not in title
+
+
+def test_execution_guidance_tolerates_tasks_without_capability():
+    _, _, _, goals = _services()
+    goal = goals.create({"objective": "Write the evidence report", "idempotency_key": "legacy-no-capability"})
+    task = SimpleNamespace(
+        id="T004", title="Write the report", instruction="Add the revised evidence", needs=(),
+        allowed_paths=(),
+        validation_checks=[{"profile_id": "python_pytest", "working_directory": ".",
+                            "targets": ["tests/test_report.py"]}],
+    )
     title = goals._execution_title(goal, task)
     assert "your tests must be in exactly these files: tests/test_report.py" in title
     assert "Do not modify any files." not in title

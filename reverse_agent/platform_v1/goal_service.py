@@ -3571,7 +3571,7 @@ class GoalService:
             if paths:
                 validation = (f"\n\nRun the approved validation using {targets}. "
                               "Leave validation files outside the approved write paths unchanged.")
-            elif task.capability == "validate_task":
+            elif getattr(task, "capability", "") == "validate_task":
                 validation = (f"\n\nRun the approved validation using {targets}. "
                               "Do not modify any files.")
             else:
