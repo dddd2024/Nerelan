@@ -199,19 +199,23 @@ def workspace_files(repository: str) -> Callable[[str], bool] | None:
 
 def estimate_difficulty(allowed_paths: list[str] | None, checks: list[dict[str, Any]], body: str = "") -> dict[str, Any]:
     paths = list(allowed_paths or [])
-    high_risk = any(fnmatchcase(path, pattern) for path in paths for pattern in R2_PATH_PATTERNS)
+    body_text = body or ""
+    body_paths = _SCOPE_PATH.findall(body_text)
+    high_risk_paths = list(dict.fromkeys(paths + body_paths))
+    high_risk = any(fnmatchcase(path, pattern) for path in high_risk_paths for pattern in R2_PATH_PATTERNS)
+    check_file_count = sum(len(check.get("targets", [])) for check in checks)
     signals = {"has_allowed_paths": bool(paths), "allowed_path_count": len(paths),
-               "check_file_count": sum(len(check.get("targets", [])) for check in checks),
-               "body_length": len(body or ""), "high_risk": high_risk}
+               "check_file_count": check_file_count, "body_length": len(body_text), "high_risk": high_risk}
     if not paths:
-        implement = 3
+        implement, review = 3, REVIEW_DIFFICULTY
     elif high_risk or len(paths) > 5:
-        implement = 4
-    elif len(paths) <= 2 and signals["check_file_count"] <= 2 and signals["body_length"] < 2500:
-        implement = 2
+        implement, review = 4, 4 if high_risk else max(3, 4)
+    elif len(paths) <= 2 and check_file_count <= 2 and len(body_text) < 2500:
+        implement, review = 2, 3
     else:
         implement = 3
-    return {"implement": implement, "review": 4 if high_risk else max(3, implement), "signals": signals}
+        review = max(3, implement)
+    return {"implement": implement, "review": review, "signals": signals}
 
 
 def team_tasks(label: str, checks: list[dict[str, Any]], allowed_paths: list[str] | None = None,

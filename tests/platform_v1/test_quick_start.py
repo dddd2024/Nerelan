@@ -181,8 +181,7 @@ class TestTeamTemplate:
         assert (implement["id"], review["id"]) == ("implement", "review")
         assert review["kind"] == "review" and review["artifact_input"] == {"plan_task_id": "implement"}
         assert review["dependencies"] == ["implement"]
-        # Owner decision 2026-11-10 (D4): the reviewer must be one capability tier above the author's task.
-        assert (implement["difficulty"], review["difficulty"]) == (3, 3)
+        assert (implement["difficulty"], review["difficulty"]) == (3, 4)
         targets = [check.get("targets") for check in implement["validation_checks"]]
         assert targets == [["tests/platform_v1/test_window_report.py"]]
         assert review["validation_checks"] == implement["validation_checks"]
@@ -289,9 +288,12 @@ def test_an_explicit_scope_sentence_becomes_allowed_paths(text, paths):
 
 def test_estimate_difficulty_uses_scope_risk_and_size():
     checks = [{"profile_id": "python_pytest", "working_directory": ".", "targets": ["tests/test_b.py"]}]
-    assert estimate_difficulty(["a/b.py"], checks, "short body")["implement"] == 2
-    assert estimate_difficulty([".github/workflows/ci.yml"], checks, "short body")["review"] == 4
-    assert estimate_difficulty([], checks, "short body")["implement"] == 3
+    narrow = estimate_difficulty(["a/b.py"], checks, "short body")
+    assert (narrow["implement"], narrow["review"]) == (2, 3)
+    risky = estimate_difficulty(["a/b.py"], checks, "Only touch `.github/workflows/ci.yml`.")
+    assert (risky["implement"], risky["review"]) == (4, 4)
+    no_scope = estimate_difficulty([], checks, "short body")
+    assert (no_scope["implement"], no_scope["review"]) == (3, 4)
     assert estimate_difficulty([f"src/{index}.py" for index in range(6)], checks)["implement"] == 4
 
 
