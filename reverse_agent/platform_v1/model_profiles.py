@@ -47,7 +47,13 @@ RELIABILITY_HALF_LIFE_SECONDS = 72 * 3600
 #   dispatch, an unconfirmed cleanup, a diff too large for the reviewer's packet,
 #   and a CLI event line larger than the host's frame buffer (the frame limit is a
 #   transport bound, not a judgement of the turn; runaway turns hit the event limit).
-HOST_PLUMBING_CLASSES = frozenset({
+_RECLASSIFIED_EXECUTOR_CLASSES = frozenset({
+    "codex_tool_launch_failed", "claude_code_tool_launch_failed", "auth_provider_route_failure",
+})
+_RECLASSIFIED_VALIDATION_DETAILS = frozenset({
+    "functional_dependencies_unavailable", "model_review_input_mutation",
+})
+HOST_PLUMBING_CLASSES = _RECLASSIFIED_EXECUTOR_CLASSES | frozenset({
     ORPHANED_PREPARATION, "model_review_abandoned_no_reply", "review_not_independent",
     "ambiguous_external_operation", "executor_dispatch_failed", "cleanup_unconfirmed",
     "review_diff_too_large", "codex_frame_limit_exceeded", "claude_code_frame_limit_exceeded",
@@ -73,7 +79,7 @@ _NONZERO_EXIT = re.compile(r"opencode_nonzero:exit=(\d+)")
 # Functional validation that failed before judging the model's patch: the attempt was
 # prepared on a base other than the contract's (#1526 host bug), outside the worktree
 # root, or the host could not read its own contract or observation.
-HOST_VALIDATION_DETAILS = frozenset({
+HOST_VALIDATION_DETAILS = _RECLASSIFIED_VALIDATION_DETAILS | frozenset({
     "functional_base_mismatch",
     "functional_worktree_root_required",
     "functional_check_not_run",
@@ -144,6 +150,11 @@ def _recency_weight(updated_at: Any, now_ts: float) -> float:
 
 def compute_agent_profiles(store: Any, *, limit: int = 500, now: float | None = None) -> dict[str, dict[str, Any]]:
     """Profiles for the most recent ``limit`` model-backed tasks, keyed by binding_ref."""
+    return _compute_agent_profiles(store, limit=limit, now=now, reclassify=True)
+
+
+def _compute_agent_profiles(store: Any, *, limit: int, now: float | None,
+                            reclassify: bool) -> dict[str, dict[str, Any]]:
     now_ts = time.time() if now is None else float(now)
     conn = store._conn
     tasks = conn.execute(
@@ -181,11 +192,12 @@ def compute_agent_profiles(store: Any, *, limit: int = 500, now: float | None = 
             if all(type(value) is int and value >= 0 for value in counts):
                 tokens[row["task_id"]] = sum(counts)
 
-    traits, contents = {}, {}
+    traits, contents, task_kinds = {}, {}, {}
     for row in conn.execute(f"SELECT task_id, metadata FROM task_events WHERE type = 'MODEL_SELECTED' "
                             f"AND task_id IN ({marks}) ORDER BY seq", ids):
         try:
             data = json.loads(row["metadata"] or "{}")
+            task_kinds[row["task_id"]] = data.get("kind")
             contents[row["task_id"]] = data.get("content_class", data.get("kind", "code"))
             if data.get("kind") and type(data.get("difficulty")) is int:
                 traits[row["task_id"]] = f"{data['kind']}:{data['difficulty']}"
@@ -238,7 +250,13 @@ def compute_agent_profiles(store: Any, *, limit: int = 500, now: float | None = 
             profile["billing_refused"] = profile.get("billing_refused", 0) + 1
             attribution["upstream"] += 1
             continue
+        # A valid REJECT completes the reviewer's job; implementation attribution is separate.
+        if (reclassify and status == "FAILED" and classification == "model_review_rejected"
+                and task_kinds.get(row["id"]) == "review"):
+            status = "COMPLETED"
         neutral = "" if status in OK_STATUSES else neutral_failure(classification, detail)
+        if not reclassify and neutral in (_RECLASSIFIED_EXECUTOR_CLASSES | _RECLASSIFIED_VALIDATION_DETAILS):
+            neutral = ""
         if neutral:
             # Host, quota or plumbing failure: keep the tokens it spent and the cause,
             # never an attempt or a failure of this model (nor a content/difficulty count).
@@ -331,6 +349,36 @@ def compute_agent_profiles(store: Any, *, limit: int = 500, now: float | None = 
         profile["median_ok_tokens"] = round(median(ok_tokens)) if ok_tokens else None
         profile["recommended_timeout_seconds"] = _recommend_timeout(ok_seconds, timeout_seconds)
     return grouped
+
+
+def tier_report(store: Any, kinds: tuple[str, ...] = ("code", "review")) -> dict[str, Any]:
+    """Read-only before/after evidence for the latest 500 model-backed tasks.
+
+    Each binding maps to kind:difficulty buckets (levels 1..5), with attempts,
+    ok and the tier resolved by the routing capability resolver on each side.
+    Tiers use measured evidence and the resolver's default fallback, without
+    Owner overrides or benchmark priors. No cached profiles or stored rows change.
+    """
+    from .routing_capabilities import tier_evidence
+
+    now = time.time()
+    before = _compute_agent_profiles(store, limit=500, now=now, reclassify=False)
+    after = compute_agent_profiles(store, now=now)
+    report = {}
+    for binding in sorted(before.keys() | after.keys()):
+        buckets = {}
+        for kind in kinds:
+            for difficulty in range(1, 6):
+                key = f"{kind}:{difficulty}"
+                sides = {}
+                for name, profiles in (("before", before), ("after", after)):
+                    profile = profiles.get(binding, {})
+                    bucket = profile.get("task_buckets", {}).get(key, {})
+                    sides[name] = {"attempts": bucket.get("attempts", 0), "ok": bucket.get("ok", 0),
+                                   "tier": tier_evidence(binding, profile, kind, difficulty)[0]}
+                buckets[key] = sides
+        report[binding] = buckets
+    return report
 
 
 def _recommend_timeout(ok_seconds: list[float], timeout_seconds: list[float]) -> int | None:

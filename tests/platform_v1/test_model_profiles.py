@@ -286,6 +286,11 @@ def test_billing_error_is_not_counted_as_a_model_failure(status, message):
 
 
 @pytest.mark.parametrize("classification,detail,cause", [
+    ("codex_tool_launch_failed", "", "codex_tool_launch_failed"),
+    ("claude_code_tool_launch_failed", "", "claude_code_tool_launch_failed"),
+    ("auth_provider_route_failure", "", "auth_provider_route_failure"),
+    ("deterministic_validation_failure", "functional_dependencies_unavailable\nlock timeout", "functional_dependencies_unavailable"),
+    ("deterministic_validation_failure", "model_review_input_mutation\nchanged input", "model_review_input_mutation"),
     ("executor_stalled", "opencode_stalled:900", "executor_stalled"),
     ("executor_terminated", "", None),  # already skipped before any counting
     ("host_version_changed", "", None),
@@ -358,6 +363,7 @@ def test_host_and_quota_failures_are_neither_attempts_nor_failures(classificatio
     assert profile["content_attempts"] == {"code": {"attempts": 3, "refusals": 0}}
     if cause is not None:
         assert profile["neutral_failures"] == {cause: 3}
+        assert profile["failure_attribution"]["executor" if cause not in {"quota_or_rate_limit"} else "upstream"] == 3
         assert profile["observed_tokens"] == 600  # tokens spent are still counted
     store._conn.close()
 
@@ -509,3 +515,59 @@ def test_functional_check_not_run_is_neutral_host_validation_detail():
     assert p["attempts"] == 0 and p["failed"] == 0
     assert p["failure_attribution"] == {"capability": 0, "upstream": 0, "executor": 1}
     assert p["neutral_failures"]["functional_check_not_run"] == 1
+
+
+@pytest.mark.parametrize("kind", ["review", "code", None])
+def test_rejected_verdict_is_success_only_for_review_tasks(kind):
+    store = TaskStore(":memory:")
+    try:
+        task = _task(store, "reviewer", "FAILED", "model_review_rejected", tokens=123)
+        if kind is not None:
+            store._conn.execute(
+                "INSERT INTO task_events (id, task_id, type, timestamp, title, description, raw_log, metadata) "
+                "VALUES (?, ?, 'MODEL_SELECTED', '', '', '', '', ?)",
+                (f"sel-{task.id}", task.id, '{"kind":"%s","difficulty":4}' % kind))
+            store._conn.commit()
+        profile = compute_agent_profiles(store)["reviewer"]
+        ok = int(kind == "review")
+        assert (profile["attempts"], profile["ok"], profile["failed"]) == (1, ok, 1 - ok)
+        assert profile["failure_attribution"]["capability"] == 1 - ok
+        assert profile["observed_tokens"] == 123
+        if kind:
+            bucket = profile["task_buckets"][f"{kind}:4"]
+            assert (bucket["attempts"], bucket["ok"], bucket["recent_success_rate"]) == (1, ok, ok)
+        assert store._conn.execute("SELECT status FROM tasks WHERE id=?", (task.id,)).fetchone()[0] == "FAILED"
+    finally:
+        store._conn.close()
+
+
+def test_tier_report_compares_reclassification_without_writes():
+    from reverse_agent.platform_v1.model_profiles import tier_report
+
+    store = TaskStore(":memory:")
+    try:
+        for _ in range(3):
+            _task(store, "reviewer", "FAILED", "model_review_rejected")
+            _task(store, "coder", "COMPLETED")
+            _task(store, "coder", "FAILED", "codex_tool_launch_failed")
+        store._conn.execute(
+            "INSERT INTO task_events (id, task_id, type, timestamp, title, description, raw_log, metadata) "
+            "SELECT 'sel-' || id, id, 'MODEL_SELECTED', '', '', '', '', "
+            "CASE WHEN binding_ref='reviewer' THEN '{\"kind\":\"review\",\"difficulty\":4}' "
+            "ELSE '{\"kind\":\"code\",\"difficulty\":3}' END FROM tasks")
+        store._conn.commit()
+        snapshot = list(store._conn.iterdump())
+        changes = store._conn.total_changes
+        store._conn.execute("PRAGMA query_only=ON")
+        report = tier_report(store)
+        assert report["reviewer"]["review:4"] == {
+            "before": {"attempts": 3, "ok": 0, "tier": 3},
+            "after": {"attempts": 3, "ok": 3, "tier": 4}}
+        assert report["coder"]["code:3"] == {
+            "before": {"attempts": 6, "ok": 3, "tier": 2},
+            "after": {"attempts": 3, "ok": 3, "tier": 3}}
+        assert set(tier_report(store, kinds=("review",))["coder"]) == {f"review:{i}" for i in range(1, 6)}
+        assert store._conn.total_changes == changes
+        assert list(store._conn.iterdump()) == snapshot
+    finally:
+        store._conn.close()
