@@ -89,3 +89,86 @@ def test_connection_context_manager_and_passthrough_still_work(tmp_path):
     cursor = store._conn.execute("SELECT count(*) AS n FROM probe")
     assert cursor.fetchone()["n"] == 99
     assert store._conn.execute("UPDATE probe SET body = body WHERE id = 2").rowcount == 1
+
+
+def _seed_task_lookup_data(store):
+    task = store.create_task(title="desktop goal lookups")
+    store.add_evidence(task.id, category="Validation", label="first", value="one", status="APPROVED")
+    store.add_evidence(task.id, category="Validation", label="second", value="two", status="APPROVED")
+    store.add_evidence(task.id, category="Validation", label="first", value="one", status="APPROVED")
+    store.set_changed_files(task.id, [
+        {"path": "c.py", "status": "modified", "additions": 3, "deletions": 2, "diff_digest": "c"},
+        {"path": "a.py", "status": "added", "additions": 5, "deletions": 0, "diff_digest": "a"},
+        {"path": "b.py", "status": "modified", "additions": 1, "deletions": 4, "diff_digest": "b"},
+    ])
+    return task.id
+
+
+def _child_rows(store, task_id):
+    evidence = store._conn.execute(
+        "SELECT id, category, label, value, status, detail, raw_json_digest FROM "
+        "task_evidence WHERE task_id = ? ORDER BY seq ASC",
+        (task_id,),
+    ).fetchall()
+    changed_files = store._conn.execute(
+        "SELECT path, status, additions, deletions, diff_digest FROM task_changed_files "
+        "WHERE task_id = ? ORDER BY seq ASC",
+        (task_id,),
+    ).fetchall()
+    return [dict(row) for row in evidence], [dict(row) for row in changed_files]
+
+
+def test_task_child_indexes_survive_reopening_and_preserve_reads(tmp_path):
+    db_path = str(tmp_path / "task-lookups.sqlite3")
+    store = TaskStore(db_path)
+    task_id = _seed_task_lookup_data(store)
+    expected_evidence, expected_files = _child_rows(store, task_id)
+
+    for _ in range(3):
+        store._conn._raw.close()
+        store = TaskStore(db_path)
+        assert _child_rows(store, task_id) == (expected_evidence, expected_files)
+        indexes = {
+            row["name"]
+            for row in store._conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND name IN "
+                "('idx_task_evidence_task', 'idx_task_changed_files_task')"
+            )
+        }
+        assert indexes == {"idx_task_evidence_task", "idx_task_changed_files_task"}
+
+    assert [row["label"] for row in expected_evidence] == ["first", "second", "first"]
+    assert [row["path"] for row in expected_files] == ["c.py", "a.py", "b.py"]
+    store._conn._raw.close()
+
+
+def test_task_child_queries_use_indexes_for_representative_lookups(tmp_path):
+    store = TaskStore(str(tmp_path / "task-plans.sqlite3"))
+    task_id = _seed_task_lookup_data(store)
+    queries = (
+        (
+            "SELECT id, category, label, value, status, detail, raw_json_digest FROM "
+            "task_evidence WHERE task_id = ? ORDER BY seq ASC",
+            "idx_task_evidence_task",
+            "task_evidence",
+        ),
+        (
+            "SELECT path, status, additions, deletions, diff_digest FROM task_changed_files "
+            "WHERE task_id = ? ORDER BY seq ASC",
+            "idx_task_changed_files_task",
+            "task_changed_files",
+        ),
+    )
+    for sql, index_name, table_name in queries:
+        plan = [
+            tuple(row)
+            for row in store._conn.execute("EXPLAIN QUERY PLAN " + sql, (task_id,))
+        ]
+        assert sum(
+            f"USING INDEX {index_name}" in row[3] and table_name in row[3]
+            for row in plan
+        ) == 1
+        assert not any(
+            f"SCAN {table_name}" in row[3] for row in plan
+        )
+    store._conn._raw.close()

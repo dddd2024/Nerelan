@@ -771,6 +771,10 @@ class TaskStore:
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_tasks_binding_updated ON tasks(binding_ref, updated_at)")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_updated ON tasks(updated_at)")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_task_evidence_task ON task_evidence(task_id)")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_task_changed_files_task ON task_changed_files(task_id)")
 
         # Backfill run_id + task_id for any pre-existing external ops rows.
         _ext_cols = {
