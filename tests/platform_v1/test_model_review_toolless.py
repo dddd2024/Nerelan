@@ -764,3 +764,43 @@ def test_usage_never_relaxes_the_existing_answer_checks(monkeypatch, changes, re
     monkeypatch.setattr(transport, "_post", lambda *args: gateway_reply(usage=FULL_USAGE, **changes))
     with pytest.raises(TaskStoreError, match=reason):
         transport.review("prompt", gateway(), None)
+
+
+def test_toolless_review_persists_full_usage_as_observed(toolless):
+    s = toolless
+    s["payload"]["usage"] = FULL_USAGE
+    result = run(s)
+    assert result.success, result
+    (observation,) = s["store"].list_usage_observations(s["consumer"])
+    assert observation.role == "reviewer" and observation.status == "OBSERVED"
+    assert (observation.input_units, observation.output_units, observation.reasoning_units,
+            observation.cache_read_units, observation.cache_write_units) == (123, 45, 9, 100, 7)
+    assert observation.cost_micro_units is None
+
+
+@pytest.mark.parametrize("usage,known", [
+    ({"prompt_tokens": 11}, "input_units"),
+    ({"completion_tokens": 5}, "output_units")])
+def test_toolless_review_persists_partial_usage(toolless, usage, known):
+    s = toolless
+    s["payload"]["usage"] = usage
+    result = run(s)
+    assert result.success, result
+    (observation,) = s["store"].list_usage_observations(s["consumer"])
+    assert observation.status == "PARTIAL" and getattr(observation, known) is not None
+    assert observation.cost_micro_units is None
+
+
+@pytest.mark.parametrize("usage", [None, [], "bad", -1,
+    {"prompt_tokens": -1, "completion_tokens": True}])
+def test_toolless_review_without_usable_usage_stays_unknown(toolless, usage):
+    s = toolless
+    if usage is not None:
+        s["payload"]["usage"] = usage
+    result = run(s)
+    assert result.success, result
+    (observation,) = s["store"].list_usage_observations(s["consumer"])
+    assert observation.status == "UNKNOWN"
+    assert (observation.input_units, observation.output_units, observation.reasoning_units,
+            observation.cache_read_units, observation.cache_write_units) == (None,) * 5
+    assert observation.cost_micro_units is None
