@@ -1,5 +1,6 @@
 import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -120,8 +121,10 @@ def test_publication_fails_closed_on_path_outside_allowlist(tmp_path, monkeypatc
 
 from test_goal_functional_checks import goal_checks
 from test_model_review_execution import review_setup
-from reverse_agent.platform_v1 import artifact_handoff
+from reverse_agent.platform_v1 import artifact_handoff, publication_controller
 from test_model_review_feedback import rejected, repair_and_review
+from test_supervisor_requests import state  # noqa: F401 - shared fixture (rootdir import mode)
+from test_owner_window import setup  # noqa: F401 - shared fixture (rootdir import mode)
 
 
 def artifact_publisher(setup):
@@ -377,3 +380,236 @@ def test_a_rejected_push_the_branch_does_not_carry_reports_the_rejection(review_
     assert "credential-manager" not in message
     assert len(remote["pushes"]) == 1
     assert control.get_publication(review_setup[2]).status == "PENDING"
+
+
+PUBLICATION_WINDOW_CAPABILITIES = ("execute_task", "validate_only", "open_draft_pr",
+                                   "land_reviewed_pr")
+
+
+def pending_receipt_publisher(setup, monkeypatch, tmp_path, *, remote_head="artifact",
+                               contains=True, capabilities=PUBLICATION_WINDOW_CAPABILITIES):
+    """A publisher whose fake remote goal branch may already carry the artifact.
+
+    The fake remote refuses every push and every GitHub call: the receipt
+    reconciliation must never make one.
+    """
+    store = setup[0]
+    control = PlatformControlStore(store)
+    goal = control.get_goal(control.goal_id_for_task(setup[2]))
+    store._conn.execute("UPDATE platform_autonomous_windows SET capabilities_json = ?",
+                        (json.dumps(list(capabilities)),))
+    row = next(item for item in control.list_goal_tasks(goal.id) if item["plan_task_id"] == "A")
+    producer = store.get_task(row["task_id"])
+    artifact = artifact_handoff._load_evidence(producer, artifact_handoff.ACCEPTED_CATEGORY,
+                                               producer.execution_id)
+    branch = "nerelan/" + goal.id
+    head = artifact["commit"] if remote_head == "artifact" else remote_head
+    seen = {"probes": [], "resolved": [], "on_probe": None}
+
+    def runner(argv, cwd):
+        args = tuple(argv)
+        if args[:2] == ("git", "ls-remote"):
+            seen["probes"].append(args)
+            if seen["on_probe"] is not None:
+                seen["on_probe"]()
+            return CommandResult(0, (head + "\trefs/heads/" + branch) if head else "")
+        if args[:2] == ("git", "merge-base"):
+            return CommandResult(0 if contains else 1)
+        if args[:2] == ("git", "fetch"):
+            return CommandResult(0)
+        if args[:2] == ("git", "push"):
+            pytest.fail("the reconciliation must never push")
+        if args[:1] == ("gh",):
+            pytest.fail("the reconciliation must never touch a Draft PR")
+        pytest.fail(f"unexpected command {args}")
+
+    def resolver(repository):
+        seen["resolved"].append(repository)
+        return SimpleNamespace(repository=repository, repo_dir=tmp_path)
+
+    monkeypatch.setattr(publication_controller, "resolve_repository_workspace", resolver)
+    publication = PublicationController(
+        store=store, control_store=control,
+        autonomy=AutonomyService(control_store=control, capabilities=CapabilityRegistry()),
+        runner=runner)
+    control.upsert_publication(task_id=producer.id, repository=goal.repository,
+                                base_branch="main", branch=branch, status="PENDING",
+                                request_digest="pending-receipt-digest",
+                                commit_sha=artifact["commit"])
+    return publication, control, goal, producer, artifact, seen
+
+
+def test_reconciliation_settles_a_pending_receipt_whose_artifact_already_landed(
+        review_setup, monkeypatch, tmp_path):
+    """The archived receipt says PENDING; the remote goal branch carries the artifact."""
+    publication, control, goal, producer, artifact, seen = pending_receipt_publisher(
+        review_setup, monkeypatch, tmp_path, remote_head=LATER_STEP_HEAD)
+    goal_before = control.get_goal(goal.id)
+    task_before = control.task_store.get_task(producer.id)
+    result = publication.reconcile_pending_publication(
+        producer.id, goal_id=goal.id, requested_by="owner", reason="archived row")
+    assert result["outcome"] == "reconciled"
+    assert result["status"] == "PUSHED"
+    assert result["remote_head"] == LATER_STEP_HEAD
+    record = control.get_publication(producer.id)
+    assert record.status == "PUSHED"
+    assert record.commit_sha == artifact["commit"]
+    assert (record.pr_number, record.pr_url) == (0, "")
+    assert record.request_digest == "pending-receipt-digest"
+    assert seen["resolved"] == [goal.repository]
+    assert seen["probes"] == [("git", "ls-remote", "origin", "refs/heads/nerelan/" + goal.id)]
+    # No Goal or Task outcome changed: only the receipt moved.
+    goal_after = control.get_goal(goal.id)
+    assert (goal_after.status, goal_after.revision) == (goal_before.status, goal_before.revision)
+    assert control.task_store.get_task(producer.id).status == task_before.status
+
+
+def test_reconciliation_is_idempotent(review_setup, monkeypatch, tmp_path):
+    """A settled receipt stays settled and unchanged when the Owner asks again."""
+    publication, control, goal, producer, artifact, seen = pending_receipt_publisher(
+        review_setup, monkeypatch, tmp_path, remote_head=LATER_STEP_HEAD)
+    first = publication.reconcile_pending_publication(producer.id, goal_id=goal.id)
+    settled = control.get_publication(producer.id)
+    second = publication.reconcile_pending_publication(producer.id, goal_id=goal.id)
+    assert first["outcome"] == "reconciled"
+    assert second["outcome"] == "already_settled"
+    assert control.get_publication(producer.id) == settled
+
+
+def test_reconciliation_keeps_the_receipt_when_the_remote_is_unknown(
+        review_setup, monkeypatch, tmp_path):
+    """An unobservable branch keeps the receipt and says why."""
+    publication, control, goal, producer, artifact, seen = pending_receipt_publisher(
+        review_setup, monkeypatch, tmp_path, remote_head="")
+    result = publication.reconcile_pending_publication(producer.id, goal_id=goal.id)
+    assert result["outcome"] == "retained"
+    assert result["detail"] == "remote_unknown"
+    assert control.get_publication(producer.id).status == "PENDING"
+
+
+def test_reconciliation_keeps_the_receipt_when_the_remote_diverged(
+        review_setup, monkeypatch, tmp_path):
+    """A branch that does not carry the artifact keeps the receipt and says why."""
+    publication, control, goal, producer, artifact, seen = pending_receipt_publisher(
+        review_setup, monkeypatch, tmp_path, remote_head=LATER_STEP_HEAD, contains=False)
+    result = publication.reconcile_pending_publication(producer.id, goal_id=goal.id)
+    assert result["outcome"] == "retained"
+    assert result["detail"] == "remote_divergent"
+    assert result["remote_head"] == LATER_STEP_HEAD
+    assert control.get_publication(producer.id).status == "PENDING"
+
+
+def test_reconciliation_never_overwrites_a_concurrent_publication(
+        review_setup, monkeypatch, tmp_path):
+    """A publication that moved the receipt while the branch was read wins."""
+    publication, control, goal, producer, artifact, seen = pending_receipt_publisher(
+        review_setup, monkeypatch, tmp_path, remote_head=LATER_STEP_HEAD)
+
+    def concurrent_publication():
+        control.upsert_publication(task_id=producer.id, repository=goal.repository,
+                                   base_branch="main", branch="nerelan/" + goal.id,
+                                   status="COMPLETE", request_digest="pending-receipt-digest",
+                                   commit_sha=artifact["commit"], pr_number=42,
+                                   pr_url="https://example/pr/42")
+
+    seen["on_probe"] = concurrent_publication
+    result = publication.reconcile_pending_publication(producer.id, goal_id=goal.id)
+    assert result["outcome"] == "retained"
+    assert result["detail"] == "receipt_changed"
+    record = control.get_publication(producer.id)
+    assert record.status == "COMPLETE"
+    assert record.pr_number == 42
+
+
+def test_reconciliation_refuses_without_the_publication_authority(
+        review_setup, monkeypatch, tmp_path):
+    """Without the window capability the receipt stays untouched and unobserved."""
+    publication, control, goal, producer, artifact, seen = pending_receipt_publisher(
+        review_setup, monkeypatch, tmp_path, capabilities=("execute_task", "validate_task"))
+    with pytest.raises(TaskStoreError, match="publication_reconcile_denied_by_window"):
+        publication.reconcile_pending_publication(producer.id, goal_id=goal.id)
+    assert control.get_publication(producer.id).status == "PENDING"
+    assert seen["probes"] == []
+
+
+def test_reconciliation_refuses_when_the_window_is_not_active(
+        review_setup, monkeypatch, tmp_path):
+    """A stopped window cannot settle an archived receipt."""
+    publication, control, goal, producer, artifact, seen = pending_receipt_publisher(
+        review_setup, monkeypatch, tmp_path)
+    control.stop_window(goal.window_id, reason="owner stopped the window")
+    with pytest.raises(TaskStoreError, match="publication_reconcile_no_active_window"):
+        publication.reconcile_pending_publication(producer.id, goal_id=goal.id)
+    assert control.get_publication(producer.id).status == "PENDING"
+    assert seen["probes"] == []
+
+
+def test_reconciliation_keeps_a_receipt_that_is_not_the_goal_branch(
+        review_setup, monkeypatch, tmp_path):
+    """A receipt of another branch is not this Goal's publication."""
+    publication, control, goal, producer, artifact, seen = pending_receipt_publisher(
+        review_setup, monkeypatch, tmp_path)
+    control._conn.execute("UPDATE platform_publications SET branch = ? WHERE task_id = ?",
+                          ("agent/task-legacy", producer.id))
+    result = publication.reconcile_pending_publication(producer.id, goal_id=goal.id)
+    assert result["outcome"] == "retained"
+    assert result["detail"] == "branch_mismatch"
+    assert control.get_publication(producer.id).status == "PENDING"
+    assert seen["probes"] == []
+
+
+def test_reconciliation_keeps_a_receipt_whose_artifact_does_not_match(
+        review_setup, monkeypatch, tmp_path):
+    """A receipt whose stored commit is not the retained artifact is ambiguous."""
+    publication, control, goal, producer, artifact, seen = pending_receipt_publisher(
+        review_setup, monkeypatch, tmp_path)
+    control.upsert_publication(task_id=producer.id, repository=goal.repository,
+                                base_branch="main", branch="nerelan/" + goal.id,
+                                status="PENDING", request_digest="pending-receipt-digest",
+                                commit_sha="a" * 40)
+    result = publication.reconcile_pending_publication(producer.id, goal_id=goal.id)
+    assert result["outcome"] == "retained"
+    assert result["detail"] == "artifact_mismatch"
+    assert control.get_publication(producer.id).commit_sha == "a" * 40
+    assert seen["probes"] == []
+
+
+def test_reconciliation_refuses_a_goal_that_is_not_the_task_goal(
+        review_setup, monkeypatch, tmp_path):
+    """A receipt is only settled under the Goal its task belongs to."""
+    publication, control, goal, producer, artifact, seen = pending_receipt_publisher(
+        review_setup, monkeypatch, tmp_path)
+    with pytest.raises(TaskStoreError, match="publication_reconcile_goal_mismatch"):
+        publication.reconcile_pending_publication(producer.id, goal_id="goal-other")
+    assert control.get_publication(producer.id).status == "PENDING"
+    assert seen["probes"] == []
+
+
+def test_the_supervisor_request_reaches_the_receipt_reconciliation(setup, state, monkeypatch):
+    """The Owner-supervised request reaches the reconciliation and names who asked."""
+    from reverse_agent.platform_v1.supervisor_requests import DIRECTORY, SupervisorRequests
+    calls = []
+
+    class StubPublication:
+        def reconcile_pending_publication(self, task_id, **kwargs):
+            calls.append((task_id, kwargs))
+            return {"outcome": "reconciled", "status": "PUSHED"}
+
+    monkeypatch.setattr(setup.host, "_publication_controller", StubPublication(), raising=False)
+    directory = state.parent / DIRECTORY
+    directory.mkdir(exist_ok=True)
+    (directory / "r0000001.request.json").write_text(json.dumps({
+        "action": "reconcile_publication", "task_id": "task-1", "goal_id": "goal-1",
+        "window_id": "window-1", "reason": "archived row\x07", "requested_by": "Owner"}),
+        encoding="utf-8")
+    assert SupervisorRequests(setup.host).poll_once() == 1
+    answer = json.loads((directory / "r0000001.result.json").read_text(encoding="utf-8"))
+    assert answer == {"ok": True, "action": "reconcile_publication",
+                      "result": {"outcome": "reconciled", "status": "PUSHED"}}
+    assert calls == [("task-1", {"goal_id": "goal-1", "window_id": "window-1",
+                                 "requested_by": "Owner", "reason": "archived row"})]
+    (directory / "r0000002.request.json").write_text(json.dumps({
+        "action": "reconcile_publication", "task_id": "task 1"}), encoding="utf-8")
+    assert SupervisorRequests(setup.host).poll_once() == 1
+    invalid = json.loads((directory / "r0000002.result.json").read_text(encoding="utf-8"))
+    assert invalid["error"] == "supervisor_request_invalid"

@@ -3960,6 +3960,34 @@ class PlatformControlStore:
         assert result is not None
         return result
 
+    def compare_and_set_publication(
+        self,
+        *,
+        task_id: str,
+        expected_status: str,
+        expected_commit_sha: str,
+        expected_request_digest: str,
+        status: str,
+    ) -> bool:
+        """Move one publication receipt only while it still holds the expected state.
+
+        A reader that observed a receipt a moment ago must never overwrite a
+        publication that really happened in the meantime: the row moves only
+        while it still carries the status, commit and request digest the caller
+        read.  True when this caller moved it, False when it was already
+        changed by someone else.
+        """
+        if status not in PUBLICATION_STATES:
+            raise TaskStoreError(f"invalid_publication_status:{status}")
+        with self._lock:
+            cursor = self._conn.execute(
+                "UPDATE platform_publications SET status = ?, updated_at = ? "
+                "WHERE task_id = ? AND status = ? AND commit_sha = ? AND request_digest = ?",
+                (status, _utc_now(), task_id, expected_status, expected_commit_sha,
+                 expected_request_digest),
+            )
+            return cursor.rowcount == 1
+
     def durable_workspace(self, task_id: str) -> Mapping[str, Any]:
         with self._lock:
             row = self._conn.execute(

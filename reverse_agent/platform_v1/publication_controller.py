@@ -3,6 +3,10 @@
 Publication is intentionally narrow: exact allowlisted files, a generated
 non-main branch, one normal push and Draft PR reconciliation.  It never marks
 ready, merges, force-pushes, rebases, tags or releases.
+
+The receipt reconciliation is narrower still: it reads one remote goal branch
+and moves one archived publication receipt.  It never pushes, never opens or
+alters a Draft PR and never changes a Goal or Task outcome.
 """
 
 from __future__ import annotations
@@ -17,7 +21,12 @@ from typing import Any, Callable, Mapping, Sequence
 
 from .autonomy import AutonomyService
 from .control_store import PlatformControlStore, PublicationRecord, sha256_json
-from .repository_workspace import RepositoryWorkspaceError, load_project_workspaces, normalize_repository_identity
+from .repository_workspace import (
+    RepositoryWorkspaceError,
+    load_project_workspaces,
+    normalize_repository_identity,
+    resolve_repository_workspace,
+)
 from .run_store import TaskStore, TaskStoreError
 
 
@@ -378,6 +387,130 @@ class PublicationController:
             raise TaskStoreError("publication_pr_head_or_draft_mismatch")
         return save("COMPLETE", pr)
 
+    def reconcile_pending_publication(
+        self,
+        task_id: str,
+        *,
+        goal_id: str = "",
+        window_id: str = "",
+        requested_by: str = "",
+        reason: str = "",
+    ) -> dict[str, Any]:
+        """Settle one archived PENDING receipt whose artifact already landed.
+
+        A publication receipt can stay PENDING after its push reached the
+        remote: a crash between the remote write and the local receipt leaves
+        a row that the landing scan never revisits, because the Goal behind it
+        is terminal or superseded.  This reconciliation observes the remote
+        goal branch and moves the receipt to PUSHED when the stored commit is
+        already on that branch.
+
+        Receipt-only: it never pushes, never opens or alters a Draft PR, never
+        changes a Goal or Task outcome and never rewrites recorded evidence.
+        An unknown or divergent remote, a receipt that changed under it or an
+        ambiguous artifact keeps the row exactly as it is and says why.
+        """
+        task = self.store.get_task(task_id)
+        if goal_id:
+            try:
+                linked = self.control_store.goal_id_for_task(task_id)
+            except TaskStoreError:
+                linked = ""
+            if linked and linked != goal_id:
+                raise TaskStoreError("publication_reconcile_goal_mismatch")
+        goal = self.control_store.get_goal(
+            goal_id or self.control_store.goal_id_for_task(task_id))
+        if task.repository != goal.repository:
+            raise TaskStoreError("publication_reconcile_repository_mismatch")
+        self._require_github_project(goal.repository)
+        record = self.control_store.get_publication(task_id)
+        if record is None:
+            raise TaskStoreError("publication_reconcile_receipt_missing")
+        branch = "nerelan/" + self._safe_slug(goal.id)
+        report = {
+            "task_id": task_id, "goal_id": goal.id, "repository": goal.repository,
+            "branch": record.branch, "commit_sha": record.commit_sha,
+            "status": record.status, "requested_by": requested_by, "reason": reason,
+        }
+        if record.repository != goal.repository:
+            return {**report, "outcome": "retained", "detail": "repository_mismatch"}
+        if record.branch != branch:
+            return {**report, "outcome": "retained", "detail": "branch_mismatch"}
+        if record.status != "PENDING":
+            # Only PENDING claims an unfinished push; every other state already
+            # says what happened, or that it failed.
+            if record.status in {"PUSHED", "COMPLETE"}:
+                return {**report, "outcome": "already_settled",
+                        "detail": "receipt_already_settled"}
+            return {**report, "outcome": "retained", "detail": "receipt_not_pending"}
+        artifact = self._retained_artifact(task, goal)
+        if artifact is None:
+            return {**report, "outcome": "retained", "detail": "artifact_ambiguous"}
+        if artifact.get("commit") != record.commit_sha:
+            return {**report, "outcome": "retained", "detail": "artifact_mismatch"}
+        self._require_publication_authority(goal, task_id, window_id=window_id,
+                                            requested_by=requested_by, reason=reason)
+        workspace = self._repository_workspace(goal.repository)
+        verdict, head = self._remote_branch_ancestry(workspace, branch, record.commit_sha)
+        report = {**report, "remote_head": head}
+        if verdict == "unknown":
+            return {**report, "outcome": "retained", "detail": "remote_unknown"}
+        if verdict == "no":
+            return {**report, "outcome": "retained", "detail": "remote_divergent"}
+        if not self.control_store.compare_and_set_publication(
+                task_id=task_id, expected_status="PENDING",
+                expected_commit_sha=record.commit_sha,
+                expected_request_digest=record.request_digest, status="PUSHED"):
+            # A real publication moved the receipt while this observation was
+            # made: that outcome wins, this one is stale.
+            return {**report, "outcome": "retained", "detail": "receipt_changed"}
+        return {**report, "outcome": "reconciled", "status": "PUSHED",
+                "detail": "artifact_already_on_goal_branch"}
+
+    @staticmethod
+    def _retained_artifact(task: Any, goal: Any) -> dict[str, Any] | None:
+        """The retained validated artifact of ``task``, or None when it is ambiguous."""
+        from . import artifact_handoff as artifacts
+        try:
+            artifact = artifacts._load_evidence(task, artifacts.ACCEPTED_CATEGORY,
+                                               task.execution_id)
+        except TaskStoreError:
+            return None
+        if not isinstance(artifact, dict) or artifact.get("goal_id") != goal.id:
+            return None
+        if not re.fullmatch(r"[0-9a-f]{40}", str(artifact.get("commit", ""))):
+            return None
+        return artifact
+
+    def _require_publication_authority(self, goal: Any, task_id: str, *, window_id: str,
+                                       requested_by: str, reason: str) -> None:
+        """The same window authority the receipt's own publication needed."""
+        selected = str(window_id or goal.window_id or "").strip()
+        if not selected:
+            raise TaskStoreError("publication_reconcile_window_missing")
+        try:
+            window = self.control_store.get_window(selected)
+        except TaskStoreError as exc:
+            raise TaskStoreError("publication_reconcile_window_missing") from exc
+        if window.status != "ACTIVE":
+            raise TaskStoreError("publication_reconcile_no_active_window")
+        if not self.autonomy.authorize(
+                window_id=window.id, operation="open_draft_pr", repository=goal.repository,
+                subject_id=goal.id,
+                input_payload={"task_id": task_id, "goal_id": goal.id,
+                               "reconciliation": "pending_publication_receipt",
+                               "requested_by": requested_by, "reason": reason}):
+            raise TaskStoreError("publication_reconcile_denied_by_window")
+
+    @staticmethod
+    def _repository_workspace(repository: str) -> Path:
+        """The host's checkout of ``repository``: the workspace of the remote read."""
+        try:
+            binding = resolve_repository_workspace(repository)
+        except (RepositoryWorkspaceError, OSError, RuntimeError, ValueError) as exc:
+            raise TaskStoreError("publication_reconcile_workspace_unavailable") from exc
+        return Path(binding.repo_dir)
+
     def sync_round_limit_body(self, task_id: str, *, goal_id: str) -> bool:
         """Append or refresh round-limit findings on an already-published Draft PR."""
         findings_md = _round_limit_findings_markdown(self.store, self.control_store, goal_id)
@@ -534,20 +667,30 @@ class PublicationController:
         Pushing it again is a non-fast-forward that git rejects on every
         coordinator tick.
         """
+        return self._remote_branch_ancestry(workspace, branch, commit)[0] == "yes"
+
+    def _remote_branch_ancestry(self, workspace: Path, branch: str, commit: str) -> tuple[str, str]:
+        """Whether the remote goal branch carries ``commit``: yes, no or unknown.
+
+        The same observation the publish path uses, kept three-valued so a
+        reconciliation can tell a divergent branch from an unobservable one.
+        The second value is the observed remote head ("" when it could not be
+        read at all).
+        """
         head = self._remote_branch_head(workspace, branch)
         if not head:
-            return False
+            return "unknown", ""
         if head == commit:
-            return True
+            return "yes", head
         verdict = self._ancestry_verdict(workspace, commit, head)
         if verdict != "unknown":
-            return verdict == "yes"
+            return verdict, head
         # The remote head may not exist in this clone yet.
         fetched = self.runner(("git", "fetch", "--no-tags", "origin", branch),
                               str(workspace))
         if fetched.returncode != 0:
-            return False
-        return self._ancestry_verdict(workspace, commit, head) == "yes"
+            return "unknown", head
+        return self._ancestry_verdict(workspace, commit, head), head
 
     def _gh(self, workspace: Path, *args: str) -> CommandResult:
         result = self.runner(("gh", *args), str(workspace))
