@@ -480,6 +480,38 @@ def test_server_session_and_deadline_attribution_and_recency_decay():
     assert profile["recent_success_rate"] == pytest.approx(1.0 / 1.125, abs=1e-4)
 
 
+def test_codex_frame_limit_preserves_usage_without_changing_capability_buckets():
+    store = TaskStore(":memory:")
+    try:
+        done = _task(store, "codex-main", "READY_FOR_REVIEW", tokens=100, kind="codex")
+
+        def select(task, difficulty):
+            store._conn.execute(
+                "INSERT INTO task_events (id, task_id, type, timestamp, title, description, raw_log, metadata) "
+                "VALUES (?, ?, 'MODEL_SELECTED', '', '', '', '', ?)",
+                (f"sel-{task.id}", task.id, '{"kind":"code","difficulty":%d}' % difficulty))
+            store._conn.commit()
+
+        select(done, 3)
+        before = compute_agent_profiles(store, now=0)["codex-main"]
+        for difficulty in (3, 5):
+            failed = _task(store, "codex-main", "FAILED", "codex_frame_limit_exceeded",
+                           tokens=200, kind="codex")
+            select(failed, difficulty)
+        after = compute_agent_profiles(store, now=0)["codex-main"]
+
+        assert after["neutral_failures"] == {"codex_frame_limit_exceeded": 2}
+        assert after["observed_tokens"] == before["observed_tokens"] + 400
+        for counter in ("attempts", "ok", "failed"):
+            assert after[counter] == before[counter]
+        assert after["task_buckets"] == before["task_buckets"]
+        assert after["content_attempts"] == before["content_attempts"]
+        assert after["failure_kinds"] == {}
+        assert after["failure_attribution"] == {"capability": 0, "upstream": 0, "executor": 2}
+    finally:
+        store._conn.close()
+
+
 def test_stream_limit_exceeded_is_neutral_executor_plumbing():
     from reverse_agent.platform_v1.model_profiles import HOST_PLUMBING_CLASSES, neutral_failure
     store = TaskStore(":memory:")
