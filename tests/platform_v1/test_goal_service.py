@@ -42,6 +42,37 @@ def test_execution_guidance_distinguishes_validators_from_approved_writes(paths)
         assert "approved write paths" not in title
 
 
+def test_execution_guidance_marks_validate_task_read_only():
+    _, _, _, goals = _services()
+    goal = goals.create({"objective": "Review the evidence report", "idempotency_key": "read-only-guidance"})
+    task = goals._normalize_task({
+        "id": "T002", "title": "Review the report", "instruction": "Verify the revised evidence",
+        "capability": "validate_task",
+        "validation_checks": [{"profile_id": "python_pytest", "working_directory": ".",
+                               "targets": ["tests/test_report.py"]}],
+    }, seq=0)
+    title = goals._execution_title(goal, task)
+    assert "Run the approved validation using tests/test_report.py." in title
+    assert "Do not modify any files." in title
+    assert "your tests must be in exactly these files" not in title
+    assert "approved write paths" not in title
+
+
+def test_execution_guidance_keeps_execute_task_wording_without_paths():
+    _, _, _, goals = _services()
+    goal = goals.create({"objective": "Write the evidence report", "idempotency_key": "execute-no-paths"})
+    task = goals._normalize_task({
+        "id": "T003", "title": "Write the report", "instruction": "Add the revised evidence",
+        "capability": "execute_task",
+        "validation_checks": [{"profile_id": "python_pytest", "working_directory": ".",
+                               "targets": ["tests/test_report.py"]}],
+    }, seq=0)
+    title = goals._execution_title(goal, task)
+    assert "your tests must be in exactly these files: tests/test_report.py" in title
+    assert "Do not modify any files." not in title
+    assert "approved write paths" not in title
+
+
 def test_goal_with_standalone_host_check_never_materializes():
     store, _, autonomy, goals = _services()
     window = autonomy.activate(_window_payload())
