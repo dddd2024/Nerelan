@@ -138,7 +138,7 @@ class FakeTransport:
 
 @pytest.fixture
 def setup(tmp_path, monkeypatch):
-    profile = RemoteJobProfile("lab", "wjc/jobs", tmp_path / "receipts", (tmp_path / "ws",),
+    profile = RemoteJobProfile("lab", "wjc/jobs", "wjc", tmp_path / "receipts", (tmp_path / "ws",),
                                max_wall_seconds=100, poll_seconds=1, max_upload_bytes=1024,
                                max_download_bytes=2048)
     transport = FakeTransport(tmp_path / "home", monkeypatch)
@@ -491,20 +491,84 @@ def test_download_limit_and_retry(setup):
 def test_remote_root_rule(setup, root):
     broker, _, _ = setup
     with pytest.raises(ValueError):
-        RemoteJobProfile("lab", root, broker.profile.local_root, broker.profile.scan_roots)
+        RemoteJobProfile("lab", root, "wjc", broker.profile.local_root, broker.profile.scan_roots)
 
 
 @pytest.mark.parametrize("root", ["wjc", "wjc/jobs", "wjc/experiments/jobs"])
 def test_valid_remote_roots(setup, root):
     broker, _, _ = setup
-    assert RemoteJobProfile("lab", root, broker.profile.local_root, broker.profile.scan_roots).remote_root == root
+    assert RemoteJobProfile("lab", root, "wjc", broker.profile.local_root, broker.profile.scan_roots).remote_root == root
+
+
+def test_profile_refuses_a_missing_allowed_root(setup):
+    broker, _, _ = setup
+    base = {"ssh_alias": "lab", "remote_root": "wjc/jobs",
+            "local_root": str(broker.profile.local_root),
+            "scan_roots": [str(p) for p in broker.profile.scan_roots]}
+    with pytest.raises(TypeError):
+        RemoteJobProfile(**base)
+    with pytest.raises(ValueError):
+        RemoteJobProfile(**{**base, "allowed_root": None})
+    for bad in ("", "/abs", "a/../b", "../x", "a\\b", ".", "..", "C:/x"):
+        with pytest.raises(ValueError):
+            RemoteJobProfile(**{**base, "allowed_root": bad})
+
+
+@pytest.mark.parametrize("root,allowed", [
+    ("wjc/jobs", "labs"),
+    ("labs", "labs/deep"),
+    ("labs-other", "labs"),
+])
+def test_remote_root_must_stay_beneath_allowed_root(setup, root, allowed):
+    broker, _, _ = setup
+    with pytest.raises(ValueError, match="allowed_root"):
+        RemoteJobProfile("lab", root, allowed, broker.profile.local_root, broker.profile.scan_roots)
+
+
+@pytest.mark.parametrize("root,allowed", [
+    ("labs", "labs"),
+    ("labs/jobs", "labs"),
+    ("labs/experiments/jobs", "labs"),
+])
+def test_custom_allowed_root_accepts_paths_inside_it(setup, root, allowed):
+    broker, _, _ = setup
+    profile = RemoteJobProfile("lab", root, allowed, broker.profile.local_root, broker.profile.scan_roots)
+    assert profile.remote_root == root and profile.allowed_root == allowed
+
+
+def test_remote_helper_enforces_the_profile_allowed_root(setup, monkeypatch, tmp_path):
+    """REMOTE_HELPER containment follows allowed_root, not a hardcoded wjc."""
+    broker, transport, _ = setup
+    profile = RemoteJobProfile("lab", "labs/jobs", "labs",
+                               broker.profile.local_root, broker.profile.scan_roots,
+                               max_wall_seconds=100, poll_seconds=1,
+                               max_upload_bytes=1024, max_download_bytes=2048)
+    broker = RemoteJobBroker(profile, transport, broker.clock)
+    request(broker)
+    broker.tick()
+    assert receipt(broker)["state"] == "RUNNING"
+    assert len(transport.launches) == 1
+    assert transport.launches[0][2] == transport.home / "labs/jobs" / "e001-baseline"
+    assert all(c["allowed_root"] == "labs" for c in transport.calls)
+    # The custom allowed_root, not wjc, is the containment boundary: a path
+    # that only lives under wjc/... is outside it and must be refused.
+    foreign = _remote_program({"op": "probe", "root": "wjc/foreign",
+                               "allowed_root": "labs", "job_id": "e002-foreign",
+                               "digest": "0" * 64, "now": 1000, "command": "true",
+                               "outputs": [], "wall": 10, "cap": 1024,
+                               "fallback_launched_at": 1000, "grace": 5, "devices": ""})
+    code, out, err = transport.run(
+        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20", "lab",
+         "python3", "-"], 120, stdin_text=foreign)
+    assert code == 1 and out == "" and err
 
 
 def test_config_disabled_and_invalid_profile(tmp_path, monkeypatch):
     monkeypatch.delenv("REVERSE_AGENT_REMOTE_JOB_PROFILE", raising=False)
     assert configured_broker() is None
     path = tmp_path / "profile.json"
-    path.write_text(json.dumps({"ssh_alias": "lab", "remote_root": "outside", "local_root": str(tmp_path), "scan_roots": [str(tmp_path)]}))
+    path.write_text(json.dumps({"ssh_alias": "lab", "remote_root": "outside", "allowed_root": "wjc",
+                                "local_root": str(tmp_path), "scan_roots": [str(tmp_path)]}))
     monkeypatch.setenv("REVERSE_AGENT_REMOTE_JOB_PROFILE", str(path))
     assert configured_broker() is None
     with pytest.raises(SystemExit):
@@ -512,7 +576,7 @@ def test_config_disabled_and_invalid_profile(tmp_path, monkeypatch):
 
 
 def test_profile_loading_does_not_start_transport(tmp_path, monkeypatch):
-    profile = {"ssh_alias": "lab", "remote_root": "wjc/research",
+    profile = {"ssh_alias": "lab", "remote_root": "wjc/research", "allowed_root": "wjc",
                "local_root": str(tmp_path / "receipts"), "scan_roots": [str(tmp_path / "ws")],
                "gpu_devices": ["0", "2"], "poll_seconds": 5}
     path = tmp_path / "profile.json"
@@ -930,7 +994,7 @@ def test_native_interpreter_reads_the_remote_program_from_real_stdin(tmp_path) -
     hostile_outputs = ["results/ünïcode ✓/*.json", "logs/directory with spaces/**"]
     base64_payload = base64.b64encode(json.dumps({"k": "va'lue\"with\nnewlines"}).encode()).decode()
     data = {
-        "op": "probe", "root": "wjc/.nerelan-native-stdin-fixture",
+        "op": "probe", "root": "wjc/.nerelan-native-stdin-fixture", "allowed_root": "wjc",
         "job_id": "native-probe-fixture", "digest": "0" * 64, "now": 1790000000,
         "command": hostile_command + " #" + base64_payload, "outputs": hostile_outputs,
         "wall": 60, "cap": 1024, "fallback_launched_at": 1790000000, "grace": 5,
@@ -972,7 +1036,7 @@ def test_native_ssh_argv_is_accepted_by_the_real_openssh_binary(monkeypatch) -> 
         pytest.skip("native OpenSSH client not installed")
     monkeypatch.delenv("SSH_AUTH_SOCK", raising=False)
     hostile = "it's \"quoted\" \\\\and\\\\ hosti'le\nwith newlines ünïcode ✓"
-    data = {"op": "probe", "root": "wjc/x", "job_id": "j", "digest": "0" * 64,
+    data = {"op": "probe", "root": "wjc/x", "allowed_root": "wjc", "job_id": "j", "digest": "0" * 64,
             "now": 1, "command": hostile, "outputs": [hostile], "wall": 1,
             "cap": 1, "fallback_launched_at": 1, "grace": 1, "devices": ""}
     argv = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=1",
