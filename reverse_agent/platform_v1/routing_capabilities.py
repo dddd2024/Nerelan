@@ -132,22 +132,34 @@ def tier_detail(model: str, profile: Mapping[str, Any], kind: str, difficulty: i
     prior = benchmarks.lookup(model, kind) if benchmarks is not None else None
     measured: list[tuple[int, int, float, int, float]] = []
     gaps, attempts_seen = [], 0
+    thin_sample: list[str] = []
     for level in range(1, 6):
         bucket = profile.get('task_buckets', {}).get(f'{kind}:{level}', {})
         attempts = bucket.get('attempts', 0)
         if attempts >= 3:
             rate = bucket.get('success_rate') or 0
+            ok = bucket.get('ok', round(rate * attempts))
             if prior is not None:
                 expected = expected_success(prior['tier'], level)
-                posterior = blend(expected, pseudo_count(prior['confidence']), bucket.get('ok', round(rate * attempts)), attempts)
+                posterior = blend(expected, pseudo_count(prior['confidence']), ok, attempts)
                 if attempts >= PRIOR_GAP_MIN_ATTEMPTS and abs(rate - expected) >= PRIOR_GAP:
                     gaps.append(f'{kind}:{level}')
             else:
                 posterior = rate
             good = posterior >= DEMONSTRATED and bucket.get('timeouts', 0) / attempts <= .2
-            measured.append((level, max(1, level if good else level - 1), posterior, attempts, rate))
+            bucket_tier = max(1, level if good else level - 1)
+            if attempts < PRIOR_GAP_MIN_ATTEMPTS and posterior < DEMONSTRATED and ok > 0:
+                thin_sample.append(f'{kind}:{level}')
+            if (attempts < PRIOR_GAP_MIN_ATTEMPTS and ok > 0
+                    and prior is not None and prior['confidence'] == 'high'):
+                implied_tier = max((d for d in range(1, 6)
+                                    if expected_success(prior['tier'], d) >= DEMONSTRATED), default=1)
+                bucket_tier = max(bucket_tier, implied_tier - 1)
+            measured.append((level, bucket_tier, posterior, attempts, rate))
             attempts_seen = max(attempts_seen, attempts)
     detail: dict[str, Any] = {}
+    if thin_sample:
+        detail['thin_sample'] = thin_sample
     if prior is not None:
         detail['benchmark'] = {key: prior[key] for key in ('family', 'tier', 'percentile', 'confidence', 'snapshot_id', 'sources')}
         if gaps:
@@ -179,8 +191,10 @@ def tier_detail(model: str, profile: Mapping[str, Any], kind: str, difficulty: i
             return {**detail, 'tier': prior['tier'], 'unproven': prior['confidence'] != 'high', 'source': 'benchmark'}
         source = 'measured' if prior is None or attempts_seen >= MEASURED_DOMINATES else 'measured_with_prior'
         if exact is not None:
-            return {**detail, 'tier': exact, 'unproven': False, 'source': source}
-        return {**detail, 'tier': highest_measured, 'unproven': False, 'source': source}
+            return {**detail, 'tier': exact, 'unproven': f'{kind}:{difficulty}' in thin_sample, 'source': source}
+        unproven = all(f'{kind}:{level}' in thin_sample
+                       for level, tier, _, _, _ in measured if tier == highest_measured)
+        return {**detail, 'tier': highest_measured, 'unproven': unproven, 'source': source}
     entry = (table or {}).get(model, (table or {}).get(model.rsplit('/', 1)[-1], {}))
     tier = entry.get('tiers', {}).get(kind)
     if tier is not None:

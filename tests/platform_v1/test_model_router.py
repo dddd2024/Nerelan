@@ -104,6 +104,31 @@ def test_exploration_budget_is_injected_and_bounded_to_easy_tasks():
     assert choose(pool, difficulty=5, exploration_draw=0)["reason"] != "exploration"
 
 
+@pytest.mark.parametrize('cost,expiring,eligible', [
+    ('free', False, True), ('subscription', True, True), ('subscription', False, False),
+])
+def test_thin_sample_binding_uses_existing_exploration_only(cost, expiring, eligible):
+    from tests.platform_v1.test_capability_benchmarks import priors_for, profile
+    from reverse_agent.platform_v1.routing_capabilities import CapabilityTable
+
+    now = 1_800_000_000.
+    table = CapabilityTable()
+    table.benchmarks = priors_for()
+    pool = [candidate('thin', 'm5', cost, resources=_expiring(now) if expiring else {}),
+            candidate('proven', 'm4', 'subscription')]
+    profiles = {'thin': profile(3, 2, 4), 'proven': profile(3, 5, 5)}
+    options = dict(difficulty=3, kind='code', capability_table=table, profiles=profiles,
+                   now=now, exploration_budget=.1)
+    explored = select_model(pool, exploration_draw=.05, **options)
+    assert explored['binding_ref'] == ('thin' if eligible else 'proven')
+    if eligible:
+        assert explored['reason'] == 'exploration'
+        assert next(c for c in explored['candidates'] if c['binding_id'] == 'thin')['unproven']
+    assert select_model(pool, exploration_draw=.9, **options)['binding_ref'] == 'proven'
+    options['exploration_budget'] = 0
+    assert select_model(pool, exploration_draw=0, **options)['binding_ref'] == 'proven'
+
+
 def _expiring(now, *, reset_in=3600, plan_in=2 * 86400):
     return {"allowance": {"window": "GLM-5.4", "remaining_percent": 100., "resets_at": now + reset_in, "limit": 3e6},
             "plan_expiry": {"plan": "Start", "plan_until": now + plan_in, "renew": "off"}}
