@@ -536,9 +536,8 @@ def freeze_contract(store: Any, task: Any, *, goal: Any, plan_task: Any, base_co
         if previous != contract:
             raise TaskStoreError("functional_contract_conflict")
         return previous
-    identity = digest(contract)
-    store.add_evidence(task.id, category=CONTRACT_CATEGORY, label="approved_goal_checks",
-                       value=identity, status="APPROVED", detail=canonical(contract), raw_json_digest=identity)
+    store._bind_artifact_evidence(task.id, category=CONTRACT_CATEGORY,
+                                  label="approved_goal_checks", document=contract)
     return contract
 
 

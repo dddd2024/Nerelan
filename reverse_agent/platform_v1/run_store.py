@@ -1543,20 +1543,22 @@ class TaskStore:
         if category not in {"ArtifactContract", "AcceptedArtifact", "ArtifactInput", "ModelReview", "ReviewRepair",
                             "FailedAttemptTree", "ContractFixup", "FailedTreeRestored", "AttemptDisposition",
                             "TimeoutCheckAttempt", "ConflictRepairAttempt", "ConflictRepairResolution",
-                            "ConflictMergeBinding"}:
+                            "ConflictMergeBinding", "FunctionalContract"}:
             raise TaskStoreError("artifact_evidence_category_invalid")
+        if category == "FunctionalContract" and label != "approved_goal_checks":
+            raise TaskStoreError("functional_contract_conflict")
         if category == "ModelReview" and lease is None:
             raise TaskStoreError("model_review_lease_required")
         detail = json.dumps(document, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
         identity = hashlib.sha256(detail.encode("utf-8")).hexdigest()
-        status = "APPROVED" if category == "ArtifactContract" else "BOUND"
+        status = "APPROVED" if category in {"ArtifactContract", "FunctionalContract"} else "BOUND"
         with self._lock:
             owns_transaction = not self._conn.in_transaction
             try:
                 if owns_transaction:
                     self._conn.execute("BEGIN IMMEDIATE")
                 task = self.get_task(task_id)
-                if category != "ArtifactContract" and label != task.execution_id:
+                if category not in {"ArtifactContract", "FunctionalContract"} and label != task.execution_id:
                     raise TaskStoreError("artifact_execution_mismatch")
                 if lease is not None:
                     cur = self._conn.cursor()
@@ -1584,12 +1586,21 @@ class TaskStore:
                             or goal["artifact_digest"] != document["goal_artifact_digest"]
                             or len(retained) != 1 or retained[0]["value"] != document["producer_digest"]):
                         raise TaskStoreError("artifact_producer_changed_before_bind")
-                rows = self._conn.execute(
-                    "SELECT value, status, detail, raw_json_digest FROM task_evidence "
-                    "WHERE task_id = ? AND category = ? AND label = ?", (task_id, category, label),
-                ).fetchall()
+                if category == "FunctionalContract":
+                    rows = self._conn.execute(
+                        "SELECT value, status, detail, raw_json_digest, label FROM task_evidence "
+                        "WHERE task_id = ? AND category = ?", (task_id, category),
+                    ).fetchall()
+                    if rows and (len(rows) != 1 or tuple(rows[0]) != (identity, status, detail, identity, label)):
+                        raise TaskStoreError("functional_contract_conflict")
+                else:
+                    rows = self._conn.execute(
+                        "SELECT value, status, detail, raw_json_digest FROM task_evidence "
+                        "WHERE task_id = ? AND category = ? AND label = ?", (task_id, category, label),
+                    ).fetchall()
                 if rows:
-                    if len(rows) != 1 or tuple(rows[0]) != (identity, status, detail, identity):
+                    if category != "FunctionalContract" and (
+                            len(rows) != 1 or tuple(rows[0]) != (identity, status, detail, identity)):
                         raise TaskStoreError("artifact_binding_conflict")
                 else:
                     self.add_evidence(task_id, category=category, label=label, value=identity,

@@ -1,11 +1,13 @@
 """Real repository/test-process proof for the fixed functional oracle."""
 from pathlib import Path
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
 import os
 import shutil
 import subprocess
 import sys
 import time
+from threading import Barrier
 from types import SimpleNamespace
 
 import pytest
@@ -45,6 +47,86 @@ def implementation(tmp_path):
 def validate(fixture):
     root, base, store, task_id = fixture
     return fv.validate_functional(store.get_task(task_id), worktree=root, base_commit=base, execution_id="run-exact")
+
+
+@pytest.fixture
+def contract_store(tmp_path):
+    store = TaskStore(str(tmp_path / "contracts.sqlite3"))
+    task = store.create_task(title="Freeze checks", repository="owner/sample", executor_kind="opencode")
+    goal = SimpleNamespace(id="goal-functional", revision=1, artifact_digest="a" * 64)
+    plan = SimpleNamespace(id="T001", capability="execute_task", validation_checks=(
+        {"profile_id": "python_pytest", "working_directory": "."},))
+    yield store, task, goal, plan
+    store._conn.close()
+
+
+@pytest.mark.parametrize("changed_base", [False, True])
+def test_concurrent_stale_contract_reads_bind_once(contract_store, monkeypatch, changed_base):
+    store, task, goal, plan = contract_store
+    other = TaskStore(store.db_path)
+    barrier = Barrier(2)
+    original_load = fv.load_contract
+
+    def stale_load(snapshot):
+        contract = original_load(snapshot)
+        assert contract is None
+        barrier.wait(timeout=10)
+        return contract
+
+    def freeze(target, base):
+        try:
+            return fv.freeze_contract(target, task, goal=goal, plan_task=plan, base_commit=base)
+        except TaskStoreError as exc:
+            return str(exc)
+
+    monkeypatch.setattr(fv, "load_contract", stale_load)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(freeze, store, "b" * 40)
+            second = pool.submit(freeze, other, ("c" if changed_base else "b") * 40)
+            results = [first.result(timeout=15), second.result(timeout=15)]
+        rows = [row for row in store.get_task(task.id).evidence_refs if row["category"] == fv.CONTRACT_CATEGORY]
+        assert len(rows) == 1
+        retained = original_load(store.get_task(task.id))
+        if changed_base:
+            assert results.count("functional_contract_conflict") == 1
+            assert retained in results
+        else:
+            assert results == [retained, retained]
+    finally:
+        other._conn.close()
+
+
+@pytest.mark.parametrize("corruption", ["duplicate", "label", "status"])
+def test_contract_binding_rejects_existing_conflicting_rows(contract_store, corruption):
+    store, task, goal, plan = contract_store
+    contract = fv.freeze_contract(store, task, goal=goal, plan_task=plan, base_commit="b" * 40)
+    if corruption == "duplicate":
+        store.add_evidence(task.id, category=fv.CONTRACT_CATEGORY, label="approved_goal_checks",
+                           value=fv.digest(contract), status="APPROVED", detail=fv.canonical(contract),
+                           raw_json_digest=fv.digest(contract))
+        with pytest.raises(TaskStoreError, match="functional_contract_ambiguous"):
+            fv.freeze_contract(store, task, goal=goal, plan_task=plan, base_commit="b" * 40)
+    else:
+        store._conn.execute(f"UPDATE task_evidence SET {corruption} = ? WHERE task_id = ?",
+                            ("unexpected", task.id))
+    before = store.get_task(task.id).evidence_refs
+    with pytest.raises(TaskStoreError, match="functional_contract_conflict"):
+        store._bind_artifact_evidence(task.id, category=fv.CONTRACT_CATEGORY,
+                                      label="approved_goal_checks", document=contract)
+    assert store.get_task(task.id).evidence_refs == before
+
+
+def test_contract_freeze_participates_in_outer_transaction(contract_store):
+    store, task, goal, plan = contract_store
+    store._conn.execute("BEGIN IMMEDIATE")
+    try:
+        fv.freeze_contract(store, task, goal=goal, plan_task=plan, base_commit="b" * 40)
+        assert fv.load_contract(store.get_task(task.id)) is not None
+        assert store._conn.in_transaction
+    finally:
+        store._conn.execute("ROLLBACK")
+    assert fv.load_contract(store.get_task(task.id)) is None
 
 
 def test_actual_pytest_accepts_the_changed_artifact_and_preserves_real_index(implementation):
