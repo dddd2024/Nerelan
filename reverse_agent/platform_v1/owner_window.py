@@ -203,18 +203,25 @@ class OwnerWindowAdmission:
             raise TaskStoreError("owner_window_repository_changed")
         pool, shown, skipped = self._pool()
         pinned = {goal.binding_ref for goal in goals if goal.binding_ref}
-        if not pinned <= {entry["binding_ref"] for entry in pool}:
+        if not appending and not pinned <= {entry["binding_ref"] for entry in pool}:
             raise TaskStoreError("owner_window_pinned_binding_outside_pool")
-        return {"goals": [asdict(goal) for goal in goals], "repository": repository,
-                "workspace": str(workspace.repo_dir), "base_sha": repository_base(repository),
-                "envelope": envelope, "approved_pool": pool, "pool_display": shown,
-                "pool_skipped": skipped, "paid_api": "excluded",
-                "host_instance": self._instance, "os_user": getpass.getuser()}
+        scope = {"goals": [asdict(goal) for goal in goals], "repository": repository,
+                 "workspace": str(workspace.repo_dir), "base_sha": repository_base(repository),
+                 "envelope": envelope, "approved_pool": pool, "pool_display": shown,
+                 "pool_skipped": skipped, "paid_api": "excluded",
+                 "host_instance": self._instance, "os_user": getpass.getuser()}
+        if appending:
+            scope.pop("approved_pool")
+            scope.pop("pool_display")
+            scope.pop("pool_skipped")
+        return scope
 
     @staticmethod
     def render(scope: dict[str, Any], code: str, preview: Sequence[str] = ()) -> str:
         """Everything the Owner approves, in full. Too much to show is refused, never cut."""
         env = scope["envelope"]
+        pool_display = scope.get("pool_display", [])
+        pool_skipped = scope.get("pool_skipped", [])
         lines = ["Nerelan: activate an autonomous window over exactly these Goals", "",
                  f"Repository:     {scope['repository']}",
                  f"Workspace:      {scope['workspace']}  (base {scope['base_sha'][:12]})"]
@@ -236,11 +243,14 @@ class OwnerWindowAdmission:
                       f"  {goal['title']}", "  objective:"]
             lines += ["    " + line for line in goal["objective"].splitlines() or [""]]
             lines += [f"  task {task.get('id')}: {task.get('title')}" for task in goal["tasks"]]
-        lines += ["", "Bindings a Task may run on:"]
-        lines += [f"- {row['binding']}: {row['executor']} {row['model']} ({row['cost']}"
-                  f"{', weekly paced' if row['weekly_paced'] else ''})" for row in scope["pool_display"]]
-        if scope["pool_skipped"]:
-            lines += ["Not offered: " + ", ".join(scope["pool_skipped"])]
+        if pool_display or pool_skipped:
+            lines += ["", "Bindings a Task may run on:"]
+            lines += [f"- {row['binding']}: {row['executor']} {row['model']} ({row['cost']}"
+                      f"{', weekly paced' if row['weekly_paced'] else ''})" for row in pool_display]
+            if pool_skipped:
+                lines += ["Not offered: " + ", ".join(pool_skipped)]
+        elif env.get("continuous"):
+            lines += ["", "Bindings: live pool of the active continuous window"]
         if preview:
             lines += ["", "Expected model per task (routing may still change it within the pool above):", *preview]
         lines += ["", f"Scope digest: {sha256_json(scope)}",
@@ -260,7 +270,7 @@ class OwnerWindowAdmission:
         window cannot run it.
         """
         goals = self._host._goal_service
-        pool = {entry["binding_ref"]: entry for entry in scope["approved_pool"]}
+        pool = {entry["binding_ref"]: entry for entry in scope.get("approved_pool", self._pool()[0])}
         lines, problems = [], []
         for snapshot in scope["goals"]:
             if not snapshot["binding_ref"] and (snapshot["orchestration_mode"] != "agent_team"
@@ -577,10 +587,18 @@ class OwnerWindowAdmission:
                         warnings.append({"warning": "goal_unpublishable", "goal_id": goal["id"],
                                          "detail": "no task hands a checked result to a review, so the host "
                                                    "will not open a Draft PR for this goal"})
-            add("model_pool", "" if scope["approved_pool"] else "owner_window_pool_empty",
-                f"{len(scope['approved_pool'])} bindings offered, {len(scope['pool_skipped'])} not offered")
+            if "approved_pool" in scope:
+                add("model_pool", "" if scope["approved_pool"] else "owner_window_pool_empty",
+                    f"{len(scope['approved_pool'])} bindings offered, {len(scope['pool_skipped'])} not offered")
+            else:
+                add("model_pool", "", "live pool used by the active continuous window")
             try:
-                result["preview"] = self._route_preview(scope)
+                preview_scope = scope
+                if "approved_pool" not in preview_scope:
+                    preview_scope = dict(scope)
+                    preview_scope["approved_pool"] = self._pool()[0]
+                result["preview"] = self._route_preview(preview_scope)
+
                 add("routing", "", f"{len(result['preview'])} tasks with routing plans")
                 # #1893: the one-request admission reuses this exact scope and preview,
                 # so the slow route preview is computed once per admit request.
@@ -594,7 +612,8 @@ class OwnerWindowAdmission:
                            "mode": goal["orchestration_mode"],
                            "tasks": [{"id": task.get("id"), "title": task.get("title")} for task in goal["tasks"]]}
                           for goal in scope["goals"]],
-                "pool": scope["pool_display"], "pool_skipped": scope["pool_skipped"],
+                 "pool": scope.get("pool_display", []), "pool_skipped": scope.get("pool_skipped", []),
+
                 "envelope": {key: env[key] for key in (
                     "starts_at", "expires_at", "capabilities", "max_tasks", "max_concurrent_tasks",
                     "max_retries", "max_token_units", "max_cost_micro_units")},
@@ -658,7 +677,11 @@ class OwnerWindowAdmission:
             approved = json.loads(before)
 
             def validate() -> None:
-                if canonical_json(self._scope(goal_ids, envelope)) != before:
+                current_scope = self._scope(goal_ids, envelope)
+                if "approved_pool" not in json.loads(before):
+                    for key in ("approved_pool", "pool_display", "pool_skipped"):
+                        current_scope.pop(key, None)
+                if canonical_json(current_scope) != before:
                     raise TaskStoreError("owner_window_scope_changed")
                 if time.monotonic() >= deadline:
                     raise TaskStoreError("owner_window_confirmation_expired")
@@ -674,7 +697,8 @@ class OwnerWindowAdmission:
                     raise TaskStoreError("owner_window_missing")
                 provenance_base = {"host_instance_id": self._instance, "os_user": approved["os_user"],
                                    "scope_digest": sha256_json(approved), "goals": list(goal_ids),
-                                   "envelope": envelope, "approved_pool": approved["approved_pool"],
+                                    "envelope": envelope, "approved_pool": approved.get("approved_pool", live_pool(host._store)),
+
                                    "workspace": approved["workspace"], "base_sha": approved["base_sha"],
                                    "mechanism": _MECHANISMS[surface]}
                 if surface == "supervisor":

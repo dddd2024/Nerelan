@@ -37,6 +37,18 @@ class TestContinuousRun:
         epoch, claimed = control.claim_task(window_id=window.id, task_id=last, owner="test", lease_ms=1000)
         assert epoch == 1 and claimed.tasks_started == 13 and claimed.observed_token_units == 90000000
 
+    def test_append_scope_ignores_live_pool_changes_but_keeps_goal_bindings(self, setup, monkeypatch):
+        first = setup.planned("first", "codex", "pinned")
+        window = self.start(setup, first)
+        second = setup.planned("second", "codex", "pinned")
+        admission = setup.host._owner_window_admission
+        request = dict(hours=0, max_tasks=0, max_concurrent=3, max_retries=2, capabilities=ALL, continuous=True)
+        report = admission.preflight([second.id], **request)
+        assert report["ok"]
+        monkeypatch.setattr(owner_window, "live_pool", lambda _store: [])
+        appended = admission.admit_from_card([second.id], card_digest=report["card_digest"], **request)
+        assert appended.id == window.id
+
     def test_append_goal_preserves_running_claim_and_window_counters(self, setup):
         first = setup.planned("first", "codex", "pinned")
         window = self.start(setup, first)
@@ -650,6 +662,16 @@ class TestAdmission:
                                                  "binding_ref": "pinned", "orchestration_mode": "single"})
         with pytest.raises(TaskStoreError, match="owner_window_goal_not_admissible"):
             admit(setup.host, (a.id, draft.id))
+
+    def test_new_window_scope_still_binds_the_pool(self, setup, monkeypatch):
+        goal = setup.planned("new-pool", "codex", "pinned")
+        admission = setup.host._owner_window_admission
+        request = dict(hours=24, max_tasks=10, max_concurrent=1, max_retries=2, capabilities=ALL)
+        report = admission.preflight([goal.id], **request)
+        assert report["ok"]
+        monkeypatch.setattr(owner_window.OwnerWindowAdmission, "_pool", lambda self: ([], [], []))
+        with pytest.raises(TaskStoreError, match="owner_window_pinned_binding_outside_pool"):
+            admission.admit_from_card([goal.id], card_digest=report["card_digest"], **request)
 
     def test_a_pinned_binding_must_be_in_the_pool(self, setup, monkeypatch):
         a = setup.planned("a", "codex", "pinned")
