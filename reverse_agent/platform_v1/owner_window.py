@@ -473,6 +473,29 @@ class OwnerWindowAdmission:
         request = self.supervisor_request(goal_ids, preset)
         return self.admit(list(goal_ids), **request, confirm=confirm, surface="supervisor", requested_by=label)
 
+    def admit_once_from_supervisor(self, goal_ids: Any, *, preset: Any, requested_by: Any = "") -> Any:
+        """One-request admission (#1893): scope, route preview and admit in a single call.
+
+        ``preflight`` + ``admit_from_supervisor`` computed the host's slow route
+        preview twice; this is the same admission with the digest the host itself
+        just computed, so the confirmation is the supervisor's own request and
+        there is no Owner-wait window to bound separately. The scope, digest and
+        ``validate()`` checks are exactly ``admit_from_supervisor``'s.
+        """
+        if self.confirmation_mode() != "ui" or not self.supervisor_enabled():
+            raise TaskStoreError("owner_window_supervisor_activation_disabled")
+        if not isinstance(requested_by, str):
+            raise TaskStoreError("owner_window_request_invalid")
+        label = "".join(char for char in requested_by if char.isprintable())[:200]
+        request = self.supervisor_request(goal_ids, preset)
+        report = self.preflight(goal_ids, **request)
+        if not report["ok"]:
+            problems = "; ".join(check["reason"] for check in report["checks"] if not check["ok"])
+            raise TaskStoreError("owner_window_admit_preflight_failed:" + problems[:500])
+        return self.admit(list(goal_ids), **request,
+                          confirm=self._digest_confirm(report["card_digest"]),
+                          surface="supervisor", requested_by=label, _prepared=report["_prepared"])
+
     def admit_from_card(self, goal_ids: Sequence[str], *, card_digest: str, **request: Any) -> Any:
         """Activation from the confirmation card's Start (Owner decision 2026-11-09).
 
@@ -559,6 +582,9 @@ class OwnerWindowAdmission:
             try:
                 result["preview"] = self._route_preview(scope)
                 add("routing", "", f"{len(result['preview'])} tasks with routing plans")
+                # #1893: the one-request admission reuses this exact scope and preview,
+                # so the slow route preview is computed once per admit request.
+                result["_prepared"] = (goal_ids, envelope, canonical_json(scope), result["preview"])
             except TaskStoreError as exc:
                 add("routing", str(exc))
             env = scope["envelope"]
@@ -582,7 +608,8 @@ class OwnerWindowAdmission:
     def admit(self, goal_ids: Sequence[str], *, hours: float, max_tasks: int, max_concurrent: int,
               max_retries: int, capabilities: Sequence[str], confirm: Callable[..., bool],
               max_token_units: int = 0, max_cost_micro_units: int = 0, surface: str = "terminal",
-              requested_by: str = "", continuous: bool = False, resume_parked_landing: bool = False) -> Any:
+              requested_by: str = "", continuous: bool = False, resume_parked_landing: bool = False,
+              _prepared: tuple[tuple[str, ...], dict[str, Any], str, list[str]] | None = None) -> Any:
         if surface not in _MECHANISMS:
             raise TaskStoreError("owner_window_surface_invalid")
         if resume_parked_landing and (surface != "terminal" or tuple(capabilities) != (OWNER_LANDING_CAPABILITY,)
@@ -604,7 +631,16 @@ class OwnerWindowAdmission:
                 before = canonical_json(self._scope(goal_ids, envelope))
             # Outside the locks: routing may refresh quota. A task that would launch with no
             # binding is refused at dispatch, so it is refused here, before the Owner is asked.
-            preview = self._route_preview(json.loads(before))
+            if _prepared is not None:
+                # #1893 one-request admission: the preflight just computed this exact scope
+                # and preview; reuse them so the slow route preview runs once per request.
+                # The digest confirmation and validate() below still reread persisted truth.
+                prepared_ids, prepared_envelope, before, preview = _prepared
+                if prepared_ids != goal_ids or prepared_envelope["repositories"] != envelope["repositories"]:
+                    raise TaskStoreError("owner_window_scope_changed")
+                envelope = prepared_envelope
+            else:
+                preview = self._route_preview(json.loads(before))
             # The confirmation clock starts when the scope is put to the confirmer, not before
             # the host's own route preview, which can take minutes on a large live pool (#1881).
             # Scope drift during the preview is still caught by the digest and validate().
