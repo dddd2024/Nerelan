@@ -1112,6 +1112,11 @@ class GoalService:
                     probe = {} if probe_availability else {"probe_availability": False}
                     decision = dict(self.task_resolver(item, goal=replace(goal, window_id=window_id), **args, **probe))
                     decision.pop(_INITIAL_WAIT, None)
+                    if not self._review_ancestry(item, {t.id: t for t in planned_tasks}):
+                        decision = self._prefer_review_ready_implementer(
+                            item, decision, planned_tasks, goal=replace(goal, window_id=window_id),
+                            probe_availability=probe_availability,
+                        )
                 except TaskStoreError as exc:
                     if str(exc) not in {"no_willing_model", "no_runnable_model", "pinned_model_unavailable", "review_not_independent"}:
                         raise
@@ -1136,6 +1141,67 @@ class GoalService:
             return resolved[seq]
 
         return [resolve(seq) for seq in range(len(planned_tasks))], decisions
+
+    def _prefer_review_ready_implementer(self, plan_task: PlannedTask, decision: dict[str, Any],
+                                         planned_tasks: Sequence[PlannedTask], *, goal: Any,
+                                         probe_availability: bool) -> dict[str, Any]:
+        reviews = tuple(item for item in planned_tasks
+                        if item.artifact_input and item.artifact_input.get("plan_task_id") == plan_task.id
+                        and (item.kind == "review" or item.agent_role == "reviewer"))
+        if not reviews or not decision.get("binding_ref"):
+            return decision
+        candidates = [{"binding_ref": decision.get("binding_ref"), "model_id": decision.get("model_id"),
+                       "executor_id": decision.get("executor_kind"), "tier": decision.get("tier")}]
+        candidates.extend({"binding_ref": item.get("binding_id"), "model_id": item.get("model_id"),
+                           "executor_id": item.get("executor_id"), "tier": item.get("tier")}
+                          for item in decision.get("candidates", ())
+                          if item.get("binding_id") and item.get("model_id"))
+        floor = max(plan_task.difficulty, int(decision.get("tier") or 0))
+        outlooks = []
+        best = decision
+        for candidate in candidates:
+            if type(candidate.get("tier")) is not int or candidate["tier"] < floor:
+                continue
+            candidate_outlook = []
+            for review in reviews:
+                try:
+                    review_decision = dict(self.task_resolver(
+                        review, goal=goal, author_models=(candidate["model_id"],),
+                        author_bindings=(candidate["binding_ref"],),
+                        author_executors=(candidate.get("executor_id") or "",),
+                        **({} if probe_availability else {"probe_availability": False}),
+                    ))
+                except TaskStoreError as exc:
+                    review_decision = dict(getattr(exc, "decision", {"reason": str(exc)}))
+                admission = review_decision.get("quota_admission") or {}
+                available = (review_decision.get("score_breakdown") or {}).get("availability_rank", 0)
+                liveness = (review_decision.get("liveness") or {}).get("rank", 0)
+                held_until = admission.get("until")
+                if review_decision.get("binding_ref") and not held_until and available == 0 and liveness == 0:
+                    state = "ready"
+                elif held_until is not None or any(item.get("filter") in {"quota_capacity", "quota_exhausted", "weekly_pace"}
+                                                  for item in review_decision.get("excluded_candidates", ())):
+                    state = "held"
+                    held_until = held_until or min((item.get("retry_at") for item in review_decision.get("excluded_candidates", ())
+                                                    if item.get("retry_at") is not None), default=None)
+                else:
+                    state = "none"
+                candidate_outlook.append({"state": state, **({"until": held_until} if held_until is not None else {})})
+            outlooks.append((candidate, candidate_outlook))
+            if all(item["state"] == "ready" for item in candidate_outlook):
+                best = {**decision, "binding_ref": candidate["binding_ref"], "model_id": candidate["model_id"],
+                        "executor_kind": candidate.get("executor_id") or decision.get("executor_kind"),
+                        "reason": decision.get("reason", "cheapest_qualifying"), "review_outlook": {"state": "ready"}}
+                break
+        if best is decision:
+            states = [item for _, values in outlooks for item in values]
+            if states and all(item["state"] == "held" for item in states):
+                untils = [item.get("until") for item in states if item.get("until") is not None]
+                outlook = {"state": "held", **({"until": min(untils)} if untils else {})}
+            else:
+                outlook = {"state": "none"}
+            return {**decision, "review_outlook": outlook}
+        return best
 
     @staticmethod
     def _review_ancestry(task: PlannedTask, planned: Mapping[str, PlannedTask]) -> tuple[str, ...]:
