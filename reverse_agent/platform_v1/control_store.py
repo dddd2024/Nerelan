@@ -719,12 +719,17 @@ class PlatformControlStore:
         with self._lock:
             rows = self._conn.execute(
                 "SELECT s.identity FROM platform_landing_state s JOIN platform_goals g ON g.id=s.goal_id "
-                "WHERE s.phase='BLOCKED' AND g.window_id=? AND s.parking_reason IN ("
+                 "WHERE s.phase='BLOCKED' AND g.window_id=? AND (s.parking_reason IN ("
+
                 "'conflict_repair_branch_unknown','conflict_repair_repo_unavailable',"
                 "'conflict_repair_commits_unavailable','conflict_repair_worktree_add_failed',"
-                "'conflict_repair_merge_failed_without_conflicts','conflict_repair_resolver_exception') "
-                "AND EXISTS (SELECT 1 FROM platform_conflict_repair_attempts a WHERE a.identity=s.identity "
-                "AND a.failure_reason=s.parking_reason AND a.authority<>?) "
+                "'conflict_repair_merge_failed_without_conflicts','conflict_repair_resolver_exception',"
+                "'conflict_repair_host_failure') OR s.parking_reason LIKE 'conflict_repair_host_failure:%') "
+                "AND EXISTS (SELECT 1 FROM platform_conflict_repair_attempts a "
+                "WHERE a.identity=s.identity AND "
+                "(a.failure_reason=s.parking_reason OR "
+                "(s.parking_reason LIKE 'conflict_repair_host_failure:%' AND "
+                "a.failure_reason LIKE 'conflict_repair_host_failure:%')) AND a.authority<>?) "
                 "AND NOT EXISTS (SELECT 1 FROM platform_conflict_repair_attempts a "
                 "WHERE a.identity=s.identity AND a.authority=?) ORDER BY s.rowid LIMIT 10",
                 (window_id, authority, authority)).fetchall()
@@ -737,6 +742,7 @@ class PlatformControlStore:
             "conflict_repair_branch_unknown", "conflict_repair_repo_unavailable",
             "conflict_repair_commits_unavailable", "conflict_repair_worktree_add_failed",
             "conflict_repair_merge_failed_without_conflicts", "conflict_repair_resolver_exception",
+            "conflict_repair_host_failure",
         }
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
@@ -748,6 +754,8 @@ class PlatformControlStore:
                     "AND failure_reason=? AND authority<>? ORDER BY rowid DESC LIMIT 1",
                     (identity, reason, authority)).fetchone()
                 if authority and landing["phase"] == "BLOCKED":
+                    if reason.startswith("conflict_repair_host_failure:"):
+                        host_failures.add(reason)
                     if reason == "pull_request_merge_conflict":
                         self._conn.execute(
                             "INSERT OR IGNORE INTO platform_conflict_repair_attempts(identity,authority) VALUES (?,?)",

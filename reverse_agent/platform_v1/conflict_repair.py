@@ -13,6 +13,7 @@ import re
 import shutil
 import subprocess
 import uuid
+from datetime import datetime, timezone
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
@@ -728,13 +729,20 @@ class DurableConflictResolver:
                 self.control_store, window_id=claim_window_id, task_id=task.id, owner="conflict-repair",
                 epoch=claim_epoch, lease_ms=self.claim_lease_ms, execute=execute,
             )
-            if (not getattr(outcome, "success", False)
-                    and getattr(outcome, "failure_classification", "") == "quota_paused"):
-                # A native quota pause kept a resumable checkpoint (QUOTA_WAIT): wait and
-                # resume it, never park the landing as a failed repair.
+            failure_classification = str(getattr(outcome, "failure_classification", "") or "")
+            if not getattr(outcome, "success", False) and failure_classification == "quota_paused":
                 raise ConflictRepairPending("conflict_repair_quota_wait")
-            if (not getattr(outcome, "success", False)
-                    or not self.control_store.renew_claim(
+            if not getattr(outcome, "success", False):
+                task = self.store.get_task(task.id)
+                if failure_classification:
+                    self.store._conn.execute(
+                        "UPDATE tasks SET status='FAILED', failure_classification=?, updated_at=? WHERE id=?",
+                        (f"conflict_repair_host_failure:{failure_classification}",
+                         datetime.now(timezone.utc).isoformat(), task.id),
+                    )
+                    self.store._conn.commit()
+                return False
+            if (not self.control_store.renew_claim(
                         window_id=claim_window_id, task_id=task.id, owner="conflict-repair",
                         epoch=claim_epoch, lease_ms=self.claim_lease_ms,
                     )):
