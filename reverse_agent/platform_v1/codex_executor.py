@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from .codex_protocol import CodexJsonl, CodexProtocolError, public_text
+from .eol_normalization import normalize_executor_line_endings
 from .opencode_executor import _collect_final_product_files, _emit, _persist_usage_observations
 from .repository_preparation import prepare_linked_worktree
 from .task_runtime import ExecutorResult, ExecutorRuntimeError, LocalValidationRunner
@@ -494,6 +495,15 @@ class CodexExecutor:
                 **({"rate_limits": turn.rate_limits} if turn.rate_limits else {}),
                 **({"cli_reported_cost_usd": turn.reported_cost_usd}
                    if turn.reported_cost_usd is not None else {})}})
+        normalize_executor_line_endings(
+            prepared.worktree,
+            prepared.base_sha,
+            task_id=task_id,
+            execution_id=prepared.execution_id,
+            role=role_context.role,
+            executor_kind=self.KIND,
+            event_callback=event_callback,
+        )
         exit_code, summary, digest = LocalValidationRunner().run(task_id=task_id, command_id="git_diff_check", cwd=str(prepared.worktree))
         changed_files = [f for f in _collect_final_product_files(prepared.worktree)
                          if not _is_task_temp(f["path"])]

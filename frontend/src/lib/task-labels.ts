@@ -47,6 +47,7 @@ const EVENT_LABELS: Record<ActivityEventType, string> = {
   EXECUTOR_COMPLETED: "Agent 已完成响应",
   EXECUTOR_FINISHED: "Agent 执行结束",
   LOCAL_VALIDATED: "本地校验通过",
+  LINE_ENDINGS_NORMALIZED: "行尾已恢复为 LF",
   COMMITTED: "已提交改动",
   PUSHED: "已推送分支",
   DRAFT_PR_OPEN: "草稿 PR 已创建",
