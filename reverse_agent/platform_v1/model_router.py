@@ -1089,6 +1089,14 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
         )
     else:
         chosen, reason = max(reliable_pool, key=lambda c: c["tier"]), "underpowered"
+    # Pairwise preference after hard filters; scores and admission stay unchanged.
+    if kind == "code" and not pinned and reason == "cheapest_qualifying" and chosen in reliable_qualifying:
+        for alternative in reliable_qualifying:
+            basis = _native_subscription_tie(chosen, alternative, overrides or {}, now=now)
+            if basis:
+                chosen = alternative
+                chosen["score_breakdown"]["native_subscription_tie_break"] = basis
+                break
     review_availability = (_review_availability([pinned] if pinned else reliable_pool,
         [row for row in excluded if not pin or row.get("binding_id") == pin], difficulty)
         if artifact_review else None)
@@ -1189,3 +1197,37 @@ def prior_characteristics(model: str) -> dict[str, Any]:
     from .routing_capabilities import PRIOR_MODELS
     return {"context_window": 128_000, "input_modalities": ["text"],
             **PRIOR_MODELS.get(model.lower().rsplit("/", 1)[-1], {})}
+
+
+def _native_subscription_tie(current, alternative, overrides, *, now):
+    if current["model_id"] not in {"gpt-6.2-astra", "gpt-6-astra"} or alternative["model_id"] != "gpt-6.3-astra":
+        return None
+    for row in (current, alternative):
+        evidence = row.get("native_subscription_evidence") or {}
+        if (row.get("executor_id") != "codex" or not row.get("native_account")
+                or row.get("cost_class") != "subscription" or row.get("unproven")
+                or row.get("availability_rank") != 0 or row.get("liveness_rank") != LIVENESS_CLEAN
+                or row.get("quota_penalty") or (row.get("quota_admission") or {}).get("decision") == "quota_wait"
+                or not row.get("account_ref") or not row.get("connection_id")
+                or evidence.get("account_ref") != row.get("account_ref")
+                or evidence.get("basis") != "native_subscription_included_usage"
+                or not all(type(evidence.get(k)) in (int, float) and math.isfinite(evidence[k])
+                           for k in ("observed_at", "valid_until"))
+                or not evidence["observed_at"] <= now < evidence["valid_until"]
+                or overrides.get(row["binding_id"])
+                or row["score_breakdown"].get("credit_multiplier_source") not in {"default", "unknown"}):
+            return None
+    if any(current.get(k) != alternative.get(k) for k in
+           ("account_ref", "connection_id", "score", "tier", "liveness_rank", "availability_rank", "availability")):
+        return None
+    if current["model_id"] == "gpt-6.2-astra":
+        return {"reason": "included_usage_vs_gpt_6_2_astra", "included_usage_ratio": 3,
+                "source": "https://help.openai.com/en/articles/20001354-choosing-a-model-in-chatgpt"}
+    old = current.get("tier_basis", {}).get("benchmark", {})
+    new = alternative.get("tier_basis", {}).get("benchmark", {})
+    if (old.get("confidence") == new.get("confidence") == "high"
+            and old.get("snapshot_id") and old.get("snapshot_id") == new.get("snapshot_id")
+            and all(type(b.get("percentile")) in (int, float) and 0 <= b["percentile"] <= 1 for b in (old, new))
+            and new["percentile"] > old["percentile"]):
+        return {"reason": "stronger_code_benchmark_same_snapshot", "snapshot_id": new["snapshot_id"]}
+    return None

@@ -1417,3 +1417,41 @@ def test_review_availability_handles_mixed_iso_string_and_float_until_values():
     ]
     result = choose(pool, difficulty=4, kind="review", author_models=("glm-5.3",))
     assert result["review_availability"] == {"state": "held", "until": earlier_ts}
+
+
+@pytest.mark.parametrize("old_model", ["gpt-6.2-astra", "gpt-6-astra"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_native_subscription_tie_in_router(old_model, reverse):
+    evidence = {"account_ref": "a", "observed_at": 1000, "valid_until": 1600,
+                "basis": "native_subscription_included_usage"}
+    rows = [candidate("a", old_model, "subscription", "codex", connection_id="c", account_ref="a",
+                      native_account=True, native_subscription_evidence=evidence),
+            candidate("z", "gpt-6.3-astra", "subscription", "codex", connection_id="c", account_ref="a",
+                      native_account=True, native_subscription_evidence=evidence)]
+    class Benchmarks:
+        def lookup(self, model, kind):
+            return {"family": model, "tier": 5, "percentile": .95 if model == "gpt-6.3-astra" else .9,
+                    "confidence": "high", "snapshot_id": "synthetic", "sources": []}
+    from reverse_agent.platform_v1.routing_capabilities import CapabilityTable
+    table = CapabilityTable()
+    table.benchmarks = Benchmarks()
+    profiles = {r["binding_id"]: {"task_buckets": {"code:4": {"attempts": 5, "success_rate": 1., "timeouts": 0}}} for r in rows}
+    options = dict(difficulty=4, kind="code", profiles=profiles, capability_table=table, now=1100, exploration_draw=1)
+    if reverse:
+        rows.reverse()
+    result = select_model(rows, **options)
+    assert result["binding_ref"] == "z"
+    detail = result["score_breakdown"]["native_subscription_tie_break"]
+    assert ("included_usage_ratio" in detail) == (old_model == "gpt-6.2-astra")
+    assert select_model(rows, **(options | {"pin": "a"}))["binding_ref"] == "a"
+    for change in ({"account_ref": "other"}, {"connection_id": "other"},
+                   {"native_subscription_evidence": {}}, {"native_account": False},
+                   {"credit_multiplier": 1.0}, {"quota": {"decision": "switch", "reason": "quota_exhausted"}}):
+        altered = [r | change if r["binding_id"] == "z" else r for r in rows]
+        assert select_model(altered, **options)["binding_ref"] == "a"
+    assert select_model(rows, **(options | {"now": 1600}))["binding_ref"] == "a"
+    assert select_model(rows, **(options | {"overrides": {"z": {"credit_multiplier": 1.0}}}))["binding_ref"] == "a"
+    if old_model == "gpt-6-astra":
+        original = table.benchmarks.lookup
+        table.benchmarks.lookup = lambda model, kind: original(model, kind) | {"confidence": "low"}
+        assert select_model(rows, **options)["binding_ref"] == "a"

@@ -257,3 +257,23 @@ class TestVerification:
         allowances = ra.read_allowances(snapshot(WORKBUDDY), now=T)
         host._resource_allowances = lambda refresh=True: allowances
         assert PoolVerifier(host).verify_once(now=T) == "w-allowance"
+
+
+def test_native_subscription_positive_fresh_evidence():
+    from reverse_agent.platform_v1.resource_allowances import native_subscription_evidence
+    connection = {"account_ref": "a", "auth_method": "external_cli_session", "executor_provider_id": "codex"}
+    quota = {"account_ref": "a", "state": "OBSERVED", "source": "codex_session_log",
+             "provenance": "OFFICIAL_VIA_CLI", "plan": "plus", "observed_at": "2026-12-13T00:00:00Z",
+             "windows": [{"used_percent": 20, "resets_at": "2026-12-14T00:00:00Z"}]}
+    from datetime import datetime
+    now = datetime.fromisoformat(quota["observed_at"]).timestamp() + 10
+    assert native_subscription_evidence(connection, quota, now=now)
+    for change in ({"observed_at": "bad"}, {"observed_at": "2026-12-14T00:00:00Z"},
+                   {"aged_admission": True}, {"account_ref": "other"}, {"plan": "pro"},
+                   {"source": "public_lead"}, {"windows": []},
+                   {"windows": [{"used_percent": 100, "resets_at": "2026-12-14T00:00:00Z"}]},
+                   {"windows": [{"used_percent": 20, "resets_at": "2026-12-12T00:00:00Z"}]}):
+        assert not native_subscription_evidence(connection, quota | change, now=now)
+    assert not native_subscription_evidence(connection, quota, now=now + 601)
+    assert not native_subscription_evidence(connection | {"auth_method": "api_key"}, quota, now=now)
+    assert native_subscription_evidence(connection, quota | {"plan": "pro", "quota_window_policy": "codex_pro_weekly_only"}, now=now)

@@ -471,3 +471,41 @@ def urgency(resources: Mapping[str, Any] | None, *, now: float) -> float:
         if type(free_until) in (int, float):
             bonus += PROMO_URGENCY_BONUS * _approach(free_until - now, ALLOWANCE_HORIZON_SECONDS)
     return round(min(0.95, bonus), 6)
+
+
+def native_subscription_evidence(connection: Mapping[str, Any], quota: Mapping[str, Any], *,
+                                 now: float) -> dict[str, Any]:
+    """Positive included usage evidence only; never changes quota admission or prices."""
+    from .quota_reservation import ADMISSION_FRESHNESS_SECONDS
+    from ..model_access.quota_forecast import parse_time
+
+    account = connection.get("account_ref")
+    if (not account or connection.get("auth_method") != "external_cli_session"
+            or connection.get("executor_provider_id") != "codex" or connection.get("base_url")
+            or quota.get("account_ref") != account or quota.get("state") != "OBSERVED"
+            or quota.get("aged_admission") or quota.get("reading_age_seconds") is not None):
+        return {}
+    at = parse_time(quota.get("observed_at"))
+    if at is None or not 0 <= now - at <= ADMISSION_FRESHNESS_SECONDS:
+        return {}
+    official = (quota.get("provenance") == "OFFICIAL_VIA_CLI"
+                and quota.get("source") == "codex_session_log")
+    pro = (quota.get("quota_window_policy") == "codex_pro_weekly_only"
+           and (official or quota.get("source") == "magpie" and quota.get("account_identified") is True))
+    if not (pro or official and str(quota.get("plan", "")).lower() == "plus"):
+        return {}
+    windows = quota.get("windows")
+    if not isinstance(windows, (list, tuple)) or not windows:
+        return {}
+    for window in windows:
+        if not isinstance(window, Mapping):
+            return {}
+        used = window.get("used_percent")
+        reset = parse_time(window.get("resets_at"))
+        if (type(used) not in (int, float) or not 0 <= used < 100
+                or window.get("reset_passed") or reset is None or reset <= now):
+            return {}
+    return {"account_ref": account, "observed_at": at,
+            "valid_until": min(at + ADMISSION_FRESHNESS_SECONDS,
+                               *(parse_time(w["resets_at"]) for w in windows)),
+            "basis": "native_subscription_included_usage"}
