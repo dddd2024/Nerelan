@@ -723,7 +723,7 @@ def test_durable_conflict_resolver_works_in_continuous_owner_window(tmp_path: Pa
         store=store,
         control_store=control,
         durable_service_factory=FakeDurable,
-        model_resolver=lambda probe, goal=None: {"executor_kind": "codex", "binding_ref": "b1"},
+        model_resolver=lambda probe, goal=None, **_kwargs: {"executor_kind": "codex", "binding_ref": "b1"},
         workspace_root=tmp_path / "ws_cont",
         repo_dir_resolver=lambda repo_id: repo,
     )
@@ -813,7 +813,7 @@ def test_durable_conflict_resolver_respects_quota_hold_without_dispatching(tmp_p
         store=store,
         control_store=control,
         durable_service_factory=FailIfCalledDurable,
-        model_resolver=lambda probe, goal=None: {"executor_kind": "codex", "binding_ref": "b1"},
+        model_resolver=lambda probe, goal=None, **_kwargs: {"executor_kind": "codex", "binding_ref": "b1"},
         workspace_root=tmp_path / "task_ws",
         repo_dir_resolver=lambda repo_id: repo,
         quota_preparer=lambda task: {"status": "QUOTA_WAIT", "hold": True},
@@ -849,7 +849,7 @@ def test_a_pool_hold_raised_by_the_preparer_is_a_quota_wait_not_a_failure(tmp_pa
 
     resolver = DurableConflictResolver(
         store=control.task_store, control_store=control, durable_service_factory=lambda: None,
-        model_resolver=lambda probe, goal=None: {"executor_kind": "codex", "binding_ref": "b1"},
+        model_resolver=lambda probe, goal=None, **_kwargs: {"executor_kind": "codex", "binding_ref": "b1"},
         workspace_root=tmp_path / "task_ws", repo_dir_resolver=lambda repo_id: repo, quota_preparer=held,
     )
     repairer = MergeConflictRepairer(control_store=control, worktree_root=tmp_path / "conflict_ws",
@@ -1095,3 +1095,90 @@ def test_a_resolver_edit_to_a_protected_path_is_still_refused(tmp_path: Path):
     res = repairer.repair_landing(blocked, main_sha=main_sha, pr_branch=pr_branch, push=True)
     assert (res.status, res.reason) == ("FAILED", "conflict_repair_refused_protected_path")
     assert _git(["rev-parse", f"refs/heads/{pr_branch}"], cwd=bare) == pr_head
+
+
+@pytest.mark.parametrize("started", ["", "run", "claim"])
+@pytest.mark.parametrize("raised_hold", [False, True])
+def test_quota_held_conflict_attempt_reroutes_once_only_before_start(tmp_path: Path, started, raised_hold):
+    from reverse_agent.platform_v1.conflict_repair import DurableConflictResolver
+    from reverse_agent.platform_v1.run_store import TaskStoreError
+
+    _, repo, head, main_sha, branch = _make_conflicting_repo(tmp_path)
+    control, blocked = _setup_conflict_landing(tmp_path, head)
+    store = control.task_store
+    routes = []
+    prepared = []
+
+    def route(probe, **kwargs):
+        routes.append((probe, kwargs))
+        binding = "b2" if kwargs.get("quota_held_binding") == "b1" else "b1"
+        return {"executor_kind": "codex", "binding_ref": binding, "model_id": binding, "tier": 3}
+
+    def prepare(task):
+        prepared.append(task.binding_ref)
+        if len(prepared) == 1 and started == "claim":
+            control.claim_task(window_id=control.get_goal(blocked["goal_id"]).window_id,
+                               task_id=task.id, owner="other", lease_ms=60000,
+                               expected_binding=task.binding_ref)
+        if len(prepared) == 1 and started == "run":
+            store._conn.execute(
+                "INSERT INTO durable_runs (run_id, task_id, execution_id, worktree_path, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, '2026-12-04T00:00:00Z', '2026-12-04T00:00:00Z')",
+                ("run-test", task.id, task.execution_id, str(tmp_path / "checkpoint")))
+            store._conn.commit()
+        control.note_dispatch_hold(task.id, binding_ref=task.binding_ref,
+                                   verdict={"decision": "quota_wait", "reason": "quota_capacity"})
+        if raised_hold:
+            raise TaskStoreError("QUOTA_WAIT:pool_full")
+        return {"status": "QUOTA_WAIT", "hold": True}
+
+    resolver = DurableConflictResolver(
+        store=store, control_store=control, durable_service_factory=lambda: pytest.fail("must not execute"),
+        model_resolver=route, workspace_root=tmp_path / "tasks", repo_dir_resolver=lambda _: repo,
+        quota_preparer=prepare,
+    )
+    repairer = MergeConflictRepairer(control_store=control, worktree_root=tmp_path / "repairs",
+                                     resolver=resolver, repo_dir_resolver=lambda _: repo)
+    for _ in range(2):
+        result = repairer.repair_landing(blocked, main_sha=main_sha, pr_branch=branch, push=True)
+        assert (result.status, result.reason) == ("PENDING", "conflict_repair_quota_wait")
+    task = store.find_by_idempotency_key("conflict-repair:" + blocked["identity"])
+    assert task.binding_ref == ("b1" if started else "b2")
+    assert prepared == ["b1", "b1" if started else "b2"]
+    reroutes = [e for e in store.get_events(task.id) if e.metadata.get("reroute_reason")]
+    assert len(reroutes) == (0 if started else 1)
+    if not started:
+        assert reroutes[0].type == "MODEL_SELECTED"
+        assert reroutes[0].metadata["reroute_reason"] == "quota_hold"
+        assert routes[0][0] == routes[1][0]
+        assert routes[1][1]["quota_held_binding"] == "b1"
+        assert len(routes) == 2
+    assert blocked["identity"] in {row["identity"] for row in control.list_conflict_blocked_landings()}
+
+
+@pytest.mark.parametrize("candidate,guard_skip", [
+    ({"tier": 2}, False),
+    ({"liveness": {"fallback": True}}, False),
+    ({"model_id": "a"}, False),
+    ({}, True),
+])
+def test_conflict_quota_reroute_keeps_model_floor_identity_and_account_guard(candidate, guard_skip, monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from reverse_agent.platform_v1.conflict_repair import DurableConflictResolver
+    from reverse_agent.platform_v1 import goal_service
+
+    route = dict(executor_kind="codex", binding_ref="b", model_id="b", tier=3)
+    route.update(candidate)
+    store = SimpleNamespace(get_events=lambda _: [SimpleNamespace(
+        type="MODEL_SELECTED", metadata={"binding_ref": "a", "model_id": "a", "tier": 3})])
+    monkeypatch.setattr("reverse_agent.platform_v1.model_router.store_groups", lambda _: ())
+    monkeypatch.setattr(goal_service, "_reroute_guard_skip", lambda *_: (guard_skip, "account"))
+    resolver = DurableConflictResolver(
+        store=store, control_store=SimpleNamespace(), durable_service_factory=lambda: None,
+        model_resolver=lambda *_a, **_k: route, workspace_root=tmp_path,
+        repo_dir_resolver=lambda _: None,
+    )
+    monkeypatch.setattr(resolver, "_has_durable_run", lambda _: False)
+    # Any attempt to use the absent ControlStore reroute method fails this test.
+    resolver._reroute_quota_held(SimpleNamespace(id="task", status="QUEUED", binding_ref="a"),
+                                SimpleNamespace(), 42, "a" * 40)
