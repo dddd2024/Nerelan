@@ -775,10 +775,12 @@ function RunCard({ run, defaultOpen = false }: { run: PlatformAgentRun; defaultO
                       : ""}
                 </span>
                 <span>
-                  费用 {formatCost(usage.cost_micro_units)}
-                  {usage.kind === "partial"
+                  {usage.cost_coverage === "unknown"
+                    ? "费用未知"
+                    : `费用 ${formatCost(usage.cost_micro_units)}`}
+                  {usage.cost_coverage === "partial"
                     ? "（部分）"
-                    : usage.kind === "observed-zero"
+                    : usage.cost_coverage === "observed" && usage.cost_micro_units === 0
                       ? "（已观测为 0）"
                       : ""}
                 </span>

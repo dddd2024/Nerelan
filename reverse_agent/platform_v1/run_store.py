@@ -1760,6 +1760,7 @@ class TaskStore:
         }
         roles: dict[str, dict[str, Any]] = {}
         unknown = 0
+        known_costs = 0
         for observation in observations:
             role_totals = roles.setdefault(
                 observation.role,
@@ -1778,12 +1779,28 @@ class TaskStore:
                 role_totals["unknown_observation_count"] += 1
                 if observation.status == "UNKNOWN":
                     continue
+            # Proxy zero on token traffic is not confirmed cash. Missing
+            # counters must not be promoted to measured zero either.
+            cost = observation.cost_micro_units
+            if cost is not None and (
+                cost > 0 or (
+                    cost == 0 and observation.status == "OBSERVED"
+                    and all(getattr(observation, key) == 0 for key in totals
+                            if key != "cost_micro_units")
+                )
+            ):
+                known_costs += 1
             for key in totals:
                 value = int(getattr(observation, key) or 0)
                 totals[key] += value
                 role_totals[key] += value
         return {
             "status": "USAGE_UNKNOWN" if unknown or not observations else "OBSERVED",
+            "cost_coverage": (
+                "unknown" if not known_costs else
+                "observed" if not unknown and known_costs == len(observations) else
+                "partial"
+            ),
             **totals,
             "total_token_units": sum(
                 totals[key] for key in (

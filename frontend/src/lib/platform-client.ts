@@ -315,6 +315,7 @@ export interface PlatformUsageRole {
 
 export interface PlatformUsageSummary {
   status: "OBSERVED" | "USAGE_UNKNOWN";
+  cost_coverage?: "observed" | "partial" | "unknown";
   input_units: number;
   output_units: number;
   reasoning_units: number;
@@ -910,6 +911,7 @@ const mockRuns: PlatformAgentRun[] = [
     ],
     usage: {
       status: "OBSERVED",
+      cost_coverage: "observed",
       input_units: 42000,
       output_units: 5420,
       reasoning_units: 3000,
@@ -1030,6 +1032,7 @@ const mockRuns: PlatformAgentRun[] = [
     ],
     usage: {
       status: "USAGE_UNKNOWN",
+      cost_coverage: "unknown",
       input_units: 0,
       output_units: 0,
       reasoning_units: 0,

@@ -21,6 +21,7 @@ function observedRole(overrides: Partial<PlatformUsageRole> = {}): PlatformUsage
 function summary(overrides: Partial<PlatformUsageSummary> = {}): PlatformUsageSummary {
   return {
     status: "OBSERVED",
+    cost_coverage: "observed",
     input_units: 1000,
     output_units: 200,
     reasoning_units: 0,
@@ -64,6 +65,7 @@ describe("deriveUsagePresentation", () => {
       }),
     );
     expect(result.kind).toBe("observed-zero");
+    expect(result.cost_coverage).toBe("observed");
     expect(result.show_totals).toBe(true);
     expect(result.total_token_units).toBe(0);
   });
@@ -72,6 +74,7 @@ describe("deriveUsagePresentation", () => {
     const result = deriveUsagePresentation(
       summary({
         status: "USAGE_UNKNOWN",
+        cost_coverage: "unknown",
         input_units: 0,
         output_units: 0,
         reasoning_units: 0,
@@ -92,6 +95,7 @@ describe("deriveUsagePresentation", () => {
     const result = deriveUsagePresentation(
       summary({
         status: "USAGE_UNKNOWN",
+        cost_coverage: "unknown",
         input_units: 0,
         output_units: 0,
         reasoning_units: 0,
@@ -114,6 +118,7 @@ describe("deriveUsagePresentation", () => {
     const result = deriveUsagePresentation(
       summary({
         status: "USAGE_UNKNOWN",
+        cost_coverage: "partial",
         total_token_units: 1500,
         cost_micro_units: 5000,
         observation_count: 3,
@@ -148,6 +153,7 @@ describe("deriveUsagePresentation", () => {
     const result = deriveUsagePresentation(
       summary({
         status: "USAGE_UNKNOWN",
+        cost_coverage: "partial",
         total_token_units: 1500,
         cost_micro_units: 5000,
         observation_count: 4,
@@ -220,5 +226,32 @@ describe("deriveUsagePresentation", () => {
     expect(result.per_role[0].kind).toBe("no-observations");
     expect(result.per_role[0].kind).not.toBe("observed-zero");
     expect(result.per_role[0].observation_count).toBe(0);
+  });
+});
+
+
+describe("independent cost coverage", () => {
+  it.each([
+    ["unknown", 0, "unknown"],
+    ["partial", 5000, "partial"],
+    ["observed", 5000, "observed"],
+    [undefined, 0, "unknown"],
+    [undefined, 5000, "partial"],
+  ] as const)("preserves %s coverage with %s cost", (coverage, cost, expected) => {
+    const result = deriveUsagePresentation(summary({
+      cost_coverage: coverage, cost_micro_units: cost,
+      observation_count: 6, provenance_ids: ["a", "b", "c", "d", "e", "f"],
+    }));
+    expect(result.kind).toBe("observed");
+    expect(result.total_token_units).toBe(1500);
+    expect(result.cost_micro_units).toBe(cost);
+    expect(result.cost_coverage).toBe(expected);
+  });
+
+  it("does not infer zero cost from legacy zero token totals", () => {
+    const result = deriveUsagePresentation(summary({
+      total_token_units: 0, cost_micro_units: 0, cost_coverage: undefined,
+    }));
+    expect(result.cost_coverage).toBe("unknown");
   });
 });

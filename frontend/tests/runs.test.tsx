@@ -73,6 +73,32 @@ afterEach(() => {
 
 
 describe("Agent Runs page", () => {
+  it.each([
+    ["unknown", 0, "费用未知"],
+    [undefined, 0, "费用未知"],
+    ["partial", 5000, "费用 $0.0050（部分）"],
+    [undefined, 5000, "费用 $0.0050（部分）"],
+  ] as const)("keeps cost coverage %s separate from observed tokens", async (coverage, cost, label) => {
+    vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "true");
+    const run = httpRun("cost-coverage");
+    const usage = {
+      ...run.usage, status: "OBSERVED", cost_coverage: coverage,
+      input_units: 840, total_token_units: 840, cost_micro_units: cost,
+      observation_count: 6, provenance_ids: ["a", "b", "c", "d", "e", "f"],
+    };
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) =>
+      String(input).endsWith("/api/runs")
+        ? jsonResponse({ runs: [{ ...run, usage }] })
+        : jsonResponse({ error: "not found" }, 404),
+    ));
+    renderWithProviders(<RunsPage />);
+    const card = await screen.findByTestId("run-usage-cost-coverage");
+    expect(card.textContent).toContain("用量 840 tokens");
+    expect(card.textContent).toContain("6 / 6 条已观测");
+    expect(card.textContent).toContain(label);
+    expect(card.textContent).not.toContain("tokens（部分）");
+    if (cost === 0) expect(card.textContent).not.toContain("费用 $0");
+  });
   it("explains failures and window stops while preserving their exact codes", async () => {
     vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "true");
     const run = {
@@ -522,15 +548,15 @@ describe("Agent Runs page", () => {
     vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "true");
     const zeroTotals = { input_units: 0, output_units: 0, reasoning_units: 0, cache_read_units: 0, cache_write_units: 0, cost_micro_units: 0, total_token_units: 0 };
     const observedZero = { ...httpRun("task-usage-observed-zero"),
-      usage: { status: "OBSERVED", ...zeroTotals, observation_count: 2, unknown_observation_count: 0, provenance_ids: ["a", "b"], per_role: [] } };
+      usage: { status: "OBSERVED", cost_coverage: "observed", ...zeroTotals, observation_count: 2, unknown_observation_count: 0, provenance_ids: ["a", "b"], per_role: [] } };
     const noObs = { ...httpRun("task-usage-no-obs"),
       usage: { status: "USAGE_UNKNOWN", ...zeroTotals, observation_count: 0, unknown_observation_count: 0, provenance_ids: [], per_role: [] } };
     const allUnknown = { ...httpRun("task-usage-all-unknown"),
       usage: { status: "USAGE_UNKNOWN", ...zeroTotals, observation_count: 1, unknown_observation_count: 1, provenance_ids: ["u"], per_role: [] } };
     const partial = { ...httpRun("task-usage-partial"),
-      usage: { status: "USAGE_UNKNOWN", input_units: 1000, output_units: 200, reasoning_units: 0, cache_read_units: 300, cache_write_units: 0, cost_micro_units: 5000, total_token_units: 1500, observation_count: 3, unknown_observation_count: 1, provenance_ids: ["o1", "o2", "u"], per_role: [] } };
+      usage: { status: "USAGE_UNKNOWN", cost_coverage: "partial", input_units: 1000, output_units: 200, reasoning_units: 0, cache_read_units: 300, cache_write_units: 0, cost_micro_units: 5000, total_token_units: 1500, observation_count: 3, unknown_observation_count: 1, provenance_ids: ["o1", "o2", "u"], per_role: [] } };
     const partialZero = { ...httpRun("task-usage-partial-zero"),
-      usage: { status: "USAGE_UNKNOWN", ...zeroTotals, observation_count: 2, unknown_observation_count: 1, provenance_ids: ["z", "u"], per_role: [] } };
+      usage: { status: "USAGE_UNKNOWN", cost_coverage: "partial", ...zeroTotals, observation_count: 2, unknown_observation_count: 1, provenance_ids: ["z", "u"], per_role: [] } };
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url.endsWith("/api/runs")) return jsonResponse({ runs: [observedZero, noObs, allUnknown, partial, partialZero] });

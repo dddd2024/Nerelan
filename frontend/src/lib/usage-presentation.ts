@@ -6,12 +6,12 @@ import type { PlatformUsageSummary, PlatformUsageRole } from "@/lib/platform-cli
  * The backend contract (run_store.usage_summary) is:
  *  - status is USAGE_UNKNOWN when there are no observations OR any unknown
  *    observation, otherwise OBSERVED;
- *  - numeric totals sum ONLY observed records; UNKNOWN observations carry no
- *    metrics and never contribute to totals.
+ *  - numeric totals retain measured OBSERVED and PARTIAL counters; UNKNOWN
+ *    observations carry no metrics and never contribute to totals.
  *
- * This helper derives a presentation kind from the existing count fields so the
- * UI never prints "Tokens 0 / Cost $0" beside text claiming unknown is not
- * zero. It does not infer any new backend field or alter enforcement.
+ * Token presentation follows observation counts; cost coverage is independent.
+ * Legacy positive costs remain a known subtotal, but missing coverage cannot
+ * establish a confirmed zero. This does not alter enforcement.
  */
 export type UsagePresentationKind =
   | "observed"
@@ -38,6 +38,7 @@ export interface UsageRolePresentation {
 
 export interface UsagePresentation {
   kind: UsagePresentationKind;
+  cost_coverage: "observed" | "partial" | "unknown";
   observation_count: number;
   unknown_observation_count: number;
   total_token_units: number;
@@ -81,6 +82,10 @@ export function deriveUsagePresentation(
     cost_micro_units,
     per_role,
   } = usage;
+  const cost_coverage =
+    observation_count === 0 || unknown_observation_count === observation_count
+      ? "unknown"
+      : usage.cost_coverage ?? (cost_micro_units > 0 ? "partial" : "unknown");
 
   let kind: UsagePresentationKind;
   if (observation_count === 0) {
@@ -97,6 +102,7 @@ export function deriveUsagePresentation(
 
   return {
     kind,
+    cost_coverage,
     observation_count,
     unknown_observation_count,
     total_token_units,

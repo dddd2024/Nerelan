@@ -1012,3 +1012,76 @@ def test_timeline_awaits_landing_creation_only_for_recent_eligible_publication(r
     assert model.goal_timeline({**goal, "updated_at": (now - timedelta(hours=1)).isoformat()})["awaiting_landing"] is False
     control.stop_window(window.id)
     assert model.goal_timeline(goal)["awaiting_landing"] is False
+
+
+@pytest.mark.parametrize(
+    "costs,statuses,tokens,expected",
+    [
+        ([None] * 6, ["OBSERVED"] * 6, 140, "unknown"),
+        ([0] * 6, ["OBSERVED"] * 6, 140, "unknown"),
+        ([0], ["OBSERVED"], 0, "observed"),
+        ([None], ["OBSERVED"], 0, "unknown"),
+        ([2500, None], ["OBSERVED"] * 2, 140, "partial"),
+        ([2500, 0], ["OBSERVED"] * 2, 140, "partial"),
+        ([2500, 5000], ["OBSERVED"] * 2, 140, "observed"),
+        ([0, None], ["OBSERVED", "UNKNOWN"], 0, "partial"),
+        ([None], ["UNKNOWN"], 0, "unknown"),
+        ([2500], ["PARTIAL"], 140, "partial"),
+        ([0], ["PARTIAL"], 0, "unknown"),
+        ([], [], 0, "unknown"),
+    ],
+)
+def test_cost_coverage_is_independent_of_token_totals(
+    read_model, costs, statuses, tokens, expected,
+) -> None:
+    model, store, _ = read_model
+    task = store.create_task(title="cost coverage", executor_kind="opencode")
+    for index, (cost, status) in enumerate(zip(costs, statuses)):
+        metrics = {} if status == "UNKNOWN" else {
+            "input_units": tokens, "output_units": 0, "reasoning_units": 0,
+            "cache_read_units": 0, "cache_write_units": 0, "cost_micro_units": cost,
+        }
+        store.append_usage_observation(
+            task.id, observation_id=f"cost-{index}", execution_id="exec-cost",
+            role="coder", model_id="provider/model", provider_id="provider",
+            source_kind="assistant_message", source_id=f"msg-{index}",
+            status=status, **metrics,
+        )
+    summary = store.usage_summary(task.id)
+    assert summary["cost_coverage"] == expected
+    assert model.run_detail(task.id)["usage"]["cost_coverage"] == expected
+    assert summary["observation_count"] == len(costs)
+    assert summary["unknown_observation_count"] == sum(s != "OBSERVED" for s in statuses)
+    assert summary["total_token_units"] == tokens * sum(s != "UNKNOWN" for s in statuses)
+    assert summary["cost_micro_units"] == sum(c or 0 for c in costs)
+    assert summary["status"] == (
+        "OBSERVED" if statuses and all(s == "OBSERVED" for s in statuses) else "USAGE_UNKNOWN"
+    )
+    if costs:
+        assert summary["per_role"][0]["input_units"] == summary["input_units"]
+        assert summary["per_role"][0]["cost_micro_units"] == summary["cost_micro_units"]
+    assert [o.cost_micro_units for o in store.list_usage_observations(task.id)] == costs
+
+
+@pytest.mark.parametrize("field", [
+    "input_units", "output_units", "reasoning_units", "cache_read_units", "cache_write_units",
+])
+def test_zero_cost_requires_every_counter_to_be_measured_zero(read_model, field) -> None:
+    _, store, _ = read_model
+    for value in (None, 1):
+        task = store.create_task(title="zero cost counters", executor_kind="opencode")
+        metrics = dict.fromkeys([
+            "input_units", "output_units", "reasoning_units", "cache_read_units",
+            "cache_write_units", "cost_micro_units",
+        ], 0)
+        metrics[field] = value
+        store.append_usage_observation(
+            task.id, observation_id=f"counter-{field}-{value}", execution_id="exec-cost",
+            role="coder", model_id="provider/model", provider_id="provider",
+            source_kind="assistant_message", source_id=f"msg-{field}-{value}",
+            status="PARTIAL" if value is None else "OBSERVED", **metrics,
+        )
+        summary = store.usage_summary(task.id)
+        assert summary["cost_coverage"] == "unknown"
+        assert summary["total_token_units"] == (value or 0)
+        assert getattr(store.list_usage_observations(task.id)[0], field) == value
