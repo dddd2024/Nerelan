@@ -9,12 +9,18 @@ import { ApprovalsPage } from "@/routes/approvals";
 import { HomePage } from "@/routes/home";
 import { fetchGoal, type PlatformGoal } from "@/lib/platform-client";
 
-const queries = vi.hoisted(() => ({ bindings: vi.fn(), repositories: vi.fn() }));
+const queries = vi.hoisted(() => ({ bindings: vi.fn(), repositories: vi.fn(), projects: vi.fn() }));
 vi.mock("@/hooks/use-model-access", () => ({ useBindings: queries.bindings }));
 vi.mock("@/hooks/use-repositories", () => ({ useRepositories: queries.repositories }));
+vi.mock("@/hooks/use-projects", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/hooks/use-projects")>()),
+  useRegisteredProjects: queries.projects,
+}));
 
 const binding = { bindingId: "coding-selected", name: "Selected model", modelId: "model-test", executorId: "opencode", enabled: true };
 const repository = { full_name: "owner/selected", html_url: "https://github.com/owner/selected" };
+const codexBinding = { bindingId: "codex-selected", name: "Codex model", modelId: "model-codex", executorId: "codex", enabled: true };
+const localProject = { repository: "local/econ-t1-single-r1", repoDir: "D:/work/econ-t1-single-r1", mode: "local", defaultBranch: "main" };
 const fixture: PlatformGoal = { id: "goal-editor-1", title: "Editable Goal", objective: "Original specification",
   repository: "owner/original", status: "PLANNED", revision: 1, spec_markdown: "Original specification",
   plan_markdown: "Current plan", tasks: [
@@ -26,7 +32,8 @@ const fixture: PlatformGoal = { id: "goal-editor-1", title: "Editable Goal", obj
 beforeEach(() => {
   vi.unstubAllEnvs();
   queries.bindings.mockReturnValue({ data: [binding], isPending: false, isError: false, refetch: vi.fn() });
-  queries.repositories.mockReturnValue({ data: [repository], isPending: false, isError: false, refetch: vi.fn() });
+  queries.repositories.mockReturnValue({ data: [repository], isPending: false, isError: false, isSuccess: true, refetch: vi.fn() });
+  queries.projects.mockReturnValue({ data: [], isPending: false, isError: false, refetch: vi.fn() });
 });
 
 function props(goal = structuredClone(fixture)) {
@@ -259,4 +266,57 @@ it("still requires a known binding for a single-mode goal and for a pinned team"
     expect(current.onConfigurationReady).toHaveBeenLastCalledWith(false, expect.stringMatching(/\S/));
     view.unmount();
   }
+});
+
+it("plans a registered local single Codex Goal the GitHub catalog does not list", async () => {
+  queries.projects.mockReturnValue({ data: [localProject], isPending: false, isError: false, refetch: vi.fn() });
+  queries.bindings.mockReturnValue({ data: [codexBinding], isPending: false, isError: false, refetch: vi.fn() });
+  const current = props({ ...fixture, status: "DRAFT", executor_kind: "codex", orchestration_mode: "single",
+    binding_ref: "codex-selected", repository: "local/econ-t1-single-r1" });
+  render(<GoalReviewEditor {...current} />);
+  // The approvals screen enables its Generate Plan button from this callback.
+  await waitFor(() => expect(current.onConfigurationReady).toHaveBeenLastCalledWith(true, ""));
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("button", { name: "编辑目标配置" }));
+  const select = screen.getByLabelText("目标仓库") as HTMLSelectElement;
+  expect(Array.from(select.options).filter((option) => !option.disabled).map((option) => option.value))
+    .toEqual(["", "owner/selected", "local/econ-t1-single-r1"]);
+  expect(select).toHaveValue("local/econ-t1-single-r1");
+  await user.click(screen.getByRole("button", { name: "保存目标配置" }));
+  await waitFor(() => expect(current.onSaveConfiguration).toHaveBeenCalledWith(current.goal, expect.objectContaining({
+    repository: "local/econ-t1-single-r1", executor_kind: "codex", orchestration_mode: "single", binding_ref: "codex-selected",
+  })));
+});
+
+it("refuses an unregistered local identity and offers it as no selectable repository", async () => {
+  queries.projects.mockReturnValue({ data: [localProject], isPending: false, isError: false, refetch: vi.fn() });
+  queries.bindings.mockReturnValue({ data: [codexBinding], isPending: false, isError: false, refetch: vi.fn() });
+  const current = props({ ...fixture, status: "DRAFT", executor_kind: "codex", orchestration_mode: "single",
+    binding_ref: "codex-selected", repository: "local/not-registered" });
+  render(<GoalReviewEditor {...current} />);
+  await waitFor(() => expect(current.onConfigurationReady)
+    .toHaveBeenLastCalledWith(false, expect.stringContaining("不在主机可用的仓库里")));
+  const user = userEvent.setup();
+  await user.click(screen.getByRole("button", { name: "编辑目标配置" }));
+  const select = screen.getByLabelText("目标仓库") as HTMLSelectElement;
+  expect(Array.from(select.options).filter((option) => !option.disabled).map((option) => option.value))
+    .toEqual(["", "owner/selected", "local/econ-t1-single-r1"]);
+  expect(screen.getByRole("button", { name: "保存目标配置" })).toBeDisabled();
+  expect(current.onSaveConfiguration).not.toHaveBeenCalled();
+});
+
+it("keeps a registered local project usable while the GitHub repository listing fails", async () => {
+  queries.projects.mockReturnValue({ data: [localProject], isPending: false, isError: false, refetch: vi.fn() });
+  queries.bindings.mockReturnValue({ data: [codexBinding], isPending: false, isError: false, refetch: vi.fn() });
+  queries.repositories.mockReturnValue({ data: undefined, isPending: false, isError: true, isSuccess: false,
+    error: new Error("GitHub 目录读取失败"), refetch: vi.fn() });
+  const local = props({ ...fixture, status: "DRAFT", executor_kind: "codex", orchestration_mode: "single",
+    binding_ref: "codex-selected", repository: "local/econ-t1-single-r1" });
+  render(<GoalReviewEditor {...local} />);
+  await waitFor(() => expect(local.onConfigurationReady).toHaveBeenLastCalledWith(true, ""));
+  const github = props({ ...fixture, status: "DRAFT", executor_kind: "codex", orchestration_mode: "single",
+    binding_ref: "codex-selected", repository: "owner/selected" });
+  render(<GoalReviewEditor {...github} />);
+  await waitFor(() => expect(github.onConfigurationReady)
+    .toHaveBeenLastCalledWith(false, expect.stringContaining("GitHub 目录读取失败")));
 });
