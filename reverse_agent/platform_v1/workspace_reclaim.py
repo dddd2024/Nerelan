@@ -85,8 +85,8 @@ DEFAULT_LOW_DISK_RETENTION_DAYS = 1.0
 # every linked or escalated task terminal, and nothing (the Goal, any of those tasks)
 # changed for this long. Accepted results stay under refs/nerelan/accepted-artifacts/,
 # and dirty or unpushed work is kept unless preserve first writes it to
-# refs/nerelan/reclaimed/; a retried step whose producer worktree is gone does not yet
-# restore it from those refs, which is why only idle Goals are released.
+# refs/nerelan/reclaimed/; accepted producer worktrees can be restored from their
+# accepted-artifact refs.
 DEFAULT_STALE_GOAL_DAYS = 14.0
 LOW_DISK_SWEEP_SECONDS = 3600.0
 DEFAULT_DISPATCH_MIN_FREE_GB = 2.0
@@ -360,6 +360,8 @@ def _task_holds(db, *, now: float, retention_days: float,
         if status in ("SUPERSEDED", "CANCELLED") or (status == "COMPLETED" and landed):
             continue
         if status != "COMPLETED" and not landing and idle(goal_id):
+            continue
+        if status == "COMPLETED" and not active and not landing and not landed:
             continue
         if is_esc:
             dst_status = rows.get(to_task_id, {}).get("status", "") if to_task_id else ""

@@ -383,26 +383,49 @@ def load_input_binding(task: Any, *, include_merge: bool = True) -> dict[str, An
         raise TaskStoreError("artifact_input_binding_invalid") from exc
 
 
+def _restore_reclaimed_worktree(store: Any, producer: Any, proof: Mapping[str, Any], path: Path) -> Path:
+    accepted = _load_evidence(producer, ACCEPTED_CATEGORY, producer.execution_id)
+    if not isinstance(accepted, Mapping) or accepted.get("ref") != _retention_ref(producer):
+        raise TaskStoreError("artifact_producer_worktree_reclaimed")
+    from .functional_validation import git_output
+    try:
+        commit = git_output(path.parent, "rev-parse", "--verify", accepted["ref"])
+        tree = git_output(path.parent, "rev-parse", f"{accepted['ref']}^{{tree}}")
+    except Exception as exc:
+        raise TaskStoreError("artifact_producer_worktree_reclaimed") from exc
+    if commit != accepted.get("commit") or tree != accepted.get("tree") or commit != accepted.get("commit"):
+        raise TaskStoreError("artifact_producer_worktree_reclaimed")
+    result = subprocess.run(["git", "-C", str(path.parent), "worktree", "add", "--detach", str(path), accepted["ref"]],
+                            capture_output=True, text=True, check=False)
+    if result.returncode:
+        raise TaskStoreError("artifact_producer_worktree_reclaimed")
+    return path.resolve(strict=True)
+
+
 def _producer_worktree(store: Any, producer: Any, proof: Mapping[str, Any]) -> Path:
     if proof["run_id"]:
         from .functional_validation import accepted_checkpoint_proof
         run = store._get_durable_run(proof["run_id"])
         if run.task_id != producer.id or not accepted_checkpoint_proof(producer, run)["passed"]:
             raise TaskStoreError("artifact_producer_checkpoint_changed")
-        return Path(run.worktree_path).resolve(strict=True)
-    paths = set()
-    for event in producer.events:
-        if event.get("type") != "WORKSPACE_READY":
-            continue
-        metadata = event.get("metadata", {})
-        if isinstance(metadata, str):
-            metadata = json.loads(metadata)
-        if (isinstance(metadata, Mapping) and metadata.get("execution_id") == producer.execution_id
-                and isinstance(metadata.get("workspace"), str)):
-            paths.add(Path(metadata["workspace"]).resolve(strict=True))
-    if len(paths) != 1:
-        raise TaskStoreError("artifact_producer_worktree_ambiguous")
-    return next(iter(paths))
+        path = Path(run.worktree_path).resolve()
+    else:
+        paths = set()
+        for event in producer.events:
+            if event.get("type") != "WORKSPACE_READY":
+                continue
+            metadata = event.get("metadata", {})
+            if isinstance(metadata, str):
+                metadata = json.loads(metadata)
+            if (isinstance(metadata, Mapping) and metadata.get("execution_id") == producer.execution_id
+                    and isinstance(metadata.get("workspace"), str)):
+                paths.add(Path(metadata["workspace"]).resolve())
+        if len(paths) != 1:
+            raise TaskStoreError("artifact_producer_worktree_ambiguous")
+        path = next(iter(paths))
+    if path.is_dir():
+        return path
+    return _restore_reclaimed_worktree(store, producer, proof, path)
 
 
 def bind_consumer_input(store: Any, task_id: str, *, lease: Any = None,
