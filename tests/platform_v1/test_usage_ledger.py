@@ -8,7 +8,12 @@ import time
 from reverse_agent.model_access.subscription_quota import claude_rate_limits, codex_rate_limits, read_codex_quota
 from reverse_agent.platform_v1.claude_protocol import ClaudeStreamJson
 from reverse_agent.platform_v1.run_store import TaskStore
-from reverse_agent.platform_v1.usage_ledger import binding_token_totals, latest_rate_limits, task_token_records
+from reverse_agent.platform_v1.usage_ledger import (
+    binding_token_totals,
+    cache_hit_rate,
+    latest_rate_limits,
+    task_token_records,
+)
 
 
 def _task(store, binding, kind, status="READY_FOR_REVIEW", *, completed=None, observation=None):
@@ -56,9 +61,21 @@ def test_each_executor_lands_in_the_same_counters():
     claude = totals["sonnet@claude"]
     assert (claude["input"], claude["output"], claude["tasks"], claude["tasks_with_tokens"]) == (50, 205, 2, 2)
     assert claude["cache_write_unknown_tasks"] == 1
-    assert claude["models"] == {"claude-sonnet-5-5": {"input": 40, "cache_read": 7000, "cache_write": 900,
-                                                      "output": 200, "reasoning": 0},
-                                "": {"input": 10, "cache_read": 0, "cache_write": 0, "output": 5, "reasoning": 0}}
+    assert claude["cache_read_unknown_tasks"] == 0
+    assert claude["cache_read_unknown_input"] == 0
+    assert claude["cache_hit"] == {"tasks": 2, "input": 50, "cache_read": 7000, "cache_write": 900}
+    assert cache_hit_rate(claude) == round(7000 / 7950, 6)
+    assert claude["models"] == {
+        "claude-sonnet-5-5": {"input": 40, "cache_read": 7000, "cache_write": 900,
+                              "output": 200, "reasoning": 0,
+                              "cache_read_unknown_tasks": 0, "cache_write_unknown_tasks": 0,
+                              "cache_read_unknown_input": 0,
+                              "cache_hit": {"tasks": 1, "input": 40, "cache_read": 7000, "cache_write": 900}},
+        "": {"input": 10, "cache_read": 0, "cache_write": 0, "output": 5, "reasoning": 0,
+             "cache_read_unknown_tasks": 0, "cache_write_unknown_tasks": 1,
+             "cache_read_unknown_input": 0,
+             "cache_hit": {"tasks": 1, "input": 10, "cache_read": 0, "cache_write": 0}},
+    }
     assert claude["cli_reported_cost_usd"] == 0.0123
     assert totals["glm@opencode"]["tasks"] == 1
 
@@ -68,6 +85,41 @@ def test_a_task_without_token_figures_counts_but_adds_nothing():
     _task(store, "x", "codex", completed={"usage_status": "unknown", "token_usage": None})
     entry = binding_token_totals(task_token_records(store))["x"]
     assert (entry["tasks"], entry["tasks_with_tokens"], entry["input"]) == (1, 0, 0)
+    assert cache_hit_rate(entry) is None
+
+
+def test_unreported_cache_reads_stay_unknown_beside_real_zero_and_the_hit_rate_uses_known_tasks():
+    """#1873: cache_read None (UNKNOWN) must not read as a zero-cache task."""
+    store = TaskStore(":memory:")
+    _task(store, "b-zero", "codex", observation=(500, 100, 0, 0, 0))  # CLI said: no cached tokens.
+    unknown_task = _task(store, "b-unknown", "codex")
+    store.append_usage_observation(
+        unknown_task.id, observation_id="o-unk", execution_id=unknown_task.execution_id, role="executor",
+        model_id="m", provider_id="p", source_kind="native_summary", source_id="s-unk",
+        status="PARTIAL", input_units=1000, output_units=50, reasoning_units=None,
+        cache_read_units=None, cache_write_units=None, cost_micro_units=None,
+    )
+    store._conn.commit()
+    _task(store, "b-cached", "codex", observation=(200, 30, 0, 4000, 100))
+    records = {r["binding_ref"]: r for r in task_token_records(store)}
+    assert records["b-zero"]["tokens"]["cache_read"] == 0
+    assert records["b-unknown"]["tokens"]["cache_read"] is None
+    assert records["b-cached"]["tokens"]["cache_read"] == 4000
+    totals = binding_token_totals(task_token_records(store))
+    zero, unknown, cached = totals["b-zero"], totals["b-unknown"], totals["b-cached"]
+    assert zero["cache_read_unknown_tasks"] == 0 and cache_hit_rate(zero) == 0.0
+    assert zero["cache_hit"] == {"tasks": 1, "input": 500, "cache_read": 0, "cache_write": 0}
+    assert unknown["cache_read_unknown_tasks"] == 1
+    assert unknown["cache_read_unknown_input"] == 1000
+    assert (unknown["input"], unknown["cache_read"]) == (1000, 0)
+    assert unknown["cache_write_unknown_tasks"] == 1
+    assert cache_hit_rate(unknown) is None
+    assert unknown["models"][""]["cache_read_unknown_tasks"] == 1
+    assert unknown["models"][""]["cache_read_unknown_input"] == 1000
+    assert unknown["models"][""]["cache_write_unknown_tasks"] == 1
+    assert cached["cache_read_unknown_tasks"] == 0
+    assert cached["cache_hit"] == {"tasks": 1, "input": 200, "cache_read": 4000, "cache_write": 100}
+    assert cache_hit_rate(cached) == round(4000 / 4300, 6)
 
 
 def test_claude_stream_keeps_rate_limits_cache_writes_models_and_cli_cost():
