@@ -1935,3 +1935,64 @@ def test_live_observe_pr_excludes_transient_mergeable_state_from_equality():
     assert first == second
     assert first["conflicting"] is False
     assert "mergeable_state" not in first
+
+
+def test_extract_prior_rejects_helpers():
+    from reverse_agent.platform_v1.landing_loop import _extract_prior_rejects
+    REJ_A = 'Nerelan-Review: REJECT ' + 'a' * 40
+    ACC_B = 'Nerelan-Review: ACCEPT ' + 'b' * 40
+    RES_A = 'Nerelan-Resolved: REJECT ' + 'a' * 40
+    ACC_B2 = 'Nerelan-Review: ACCEPT ' + 'b' * 40
+
+    assert _extract_prior_rejects([('', REJ_A)], 'b' * 40) == []
+    assert _extract_prior_rejects([('', REJ_A), ('', RES_A), ('', ACC_B)], 'b' * 40) == []
+    assert _extract_prior_rejects([('', REJ_A), ('', ACC_B)], 'b' * 40) == [('a' * 40, '')]
+    assert _extract_prior_rejects([('', REJ_A), ('', ACC_B), ('', RES_A)], 'b' * 40) == []
+    assert _extract_prior_rejects([('', ACC_B)], 'b' * 40) == []
+    # REJECT after the target ACCEPT must not be counted as prior.
+    assert _extract_prior_rejects([('', REJ_A), ('', ACC_B), ('', REJ_A), ('', ACC_B2)], 'b' * 40) == [('a' * 40, '')]
+
+
+def test_post_review_accept_also_resolves_prior_reject(tmp_path):
+    path = tmp_path / 'tasks.sqlite3'
+    store, window, state, fake, loop = setup_loop(path)
+    identity = state['identity']
+
+    reject_body = (
+        'Independent review: raw_verdict=REJECT, gate_decision=REJECT (1 blocking, 0 advisory findings).\n'
+        '<!-- nerelan-operation:claim-reject-1 -->\n'
+        'Nerelan-Review: REJECT ' + 'a' * 40
+    )
+    store._conn.execute(
+        'INSERT INTO platform_landing_receipts (identity,operation,claim_id,window_id,outcome,evidence_json,created_at) '
+        'VALUES (?,?,?,?,?,?,?)',
+        (identity, 'review_comment', 'claim-reject-1', window.id, 'SUCCEEDED',
+         '{"body": "' + reject_body.replace('"', '\\"') + '"}',
+         '2026-10-11T00:00:00Z'),
+    )
+    store._conn.commit()
+
+    store.ensure_landing(repository=state['repository'], goal_id=state['goal_id'],
+                         pr_number=state['pr_number'], head_sha='c' * 40, review_round=2)
+
+    fake.outcome = 'SUCCEEDED'
+    loop._emit_resolve_comment(identity, 'a' * 40, window_id=window.id)
+
+    resolve_posts = [c for c in fake.calls if c[0] == 'post_review_comment']
+    assert len(resolve_posts) >= 1
+    body = resolve_posts[-1][2]
+    assert 'Nerelan-Resolved: REJECT ' + 'a' * 40 in body
+    assert 'Nerelan-Review' not in body
+    assert '~~~' not in body and '```' not in body
+
+
+def test_emit_resolve_comment_serialises_with_pending_review_comment(tmp_path):
+    path = tmp_path / 'tasks.sqlite3'
+    store, window, state, fake, loop = setup_loop(path)
+    identity = state['identity']
+    claim = loop.claim(identity, 'review_comment', window_id=window.id)
+    assert claim is not None
+    fake.outcome = 'UNKNOWN'
+    fake.calls.clear()
+    loop._emit_resolve_comment(identity, 'a' * 40, window_id=window.id)
+    assert not any(c[0] == 'post_review_comment' and 'Resolved' in c[2] for c in fake.calls)
