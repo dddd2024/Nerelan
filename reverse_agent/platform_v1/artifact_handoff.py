@@ -389,13 +389,16 @@ def _restore_reclaimed_worktree(store: Any, producer: Any, proof: Mapping[str, A
         raise TaskStoreError("artifact_producer_worktree_reclaimed")
     from .functional_validation import git_output
     try:
-        commit = git_output(path.parent, "rev-parse", "--verify", accepted["ref"])
-        tree = git_output(path.parent, "rev-parse", f"{accepted['ref']}^{{tree}}")
+        from .repository_workspace import resolve_repository_workspace
+        source = resolve_repository_workspace(producer.repository).repo_dir
+        commit = git_output(source, "rev-parse", "--verify", accepted["ref"])
+        tree = git_output(source, "rev-parse", f"{accepted['ref']}^{{tree}}")
     except Exception as exc:
         raise TaskStoreError("artifact_producer_worktree_reclaimed") from exc
-    if commit != accepted.get("commit") or tree != accepted.get("tree") or commit != accepted.get("commit"):
+    if (commit != accepted.get("commit") or tree != accepted.get("tree")
+            or accepted.get("source_head") != proof.get("head")):
         raise TaskStoreError("artifact_producer_worktree_reclaimed")
-    result = subprocess.run(["git", "-C", str(path.parent), "worktree", "add", "--detach", str(path), accepted["ref"]],
+    result = subprocess.run(["git", "-C", str(source), "worktree", "add", "--detach", str(path), proof["head"]],
                             capture_output=True, text=True, check=False)
     if result.returncode:
         raise TaskStoreError("artifact_producer_worktree_reclaimed")
@@ -403,12 +406,17 @@ def _restore_reclaimed_worktree(store: Any, producer: Any, proof: Mapping[str, A
 
 
 def _producer_worktree(store: Any, producer: Any, proof: Mapping[str, Any]) -> Path:
+    path = None
     if proof["run_id"]:
         from .functional_validation import accepted_checkpoint_proof
         run = store._get_durable_run(proof["run_id"])
-        if run.task_id != producer.id or not accepted_checkpoint_proof(producer, run)["passed"]:
-            raise TaskStoreError("artifact_producer_checkpoint_changed")
         path = Path(run.worktree_path).resolve()
+        if run.task_id != producer.id:
+            raise TaskStoreError("artifact_producer_checkpoint_changed")
+        if not path.is_dir():
+            path = _restore_reclaimed_worktree(store, producer, proof, path)
+        if not accepted_checkpoint_proof(producer, run)["passed"]:
+            raise TaskStoreError("artifact_producer_checkpoint_changed")
     else:
         paths = set()
         for event in producer.events:
