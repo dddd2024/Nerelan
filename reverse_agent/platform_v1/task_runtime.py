@@ -157,68 +157,12 @@ class LocalValidationRunner:
         task_id: str,
         command_id: str,
         cwd: str,
-        allowed_paths: list[str] | None = None,
-        expected_head: str = "",
     ) -> tuple[int, str, str]:
         argv = _approved_argv(command_id, _APPROVED_VALIDATION_COMMANDS)
         if not cwd:
             raise ExecutorRuntimeError("validation_requires_cwd")
         if not os.path.isdir(cwd):
             raise ExecutorRuntimeError(f"workspace_not_found:{cwd}")
-        environment = None
-        if allowed_paths is not None:
-            if command_id != "git_diff_check":
-                raise ExecutorRuntimeError("host_validation_command_unapproved")
-            root = Path(cwd)
-            if root.is_symlink() or str(root.resolve(strict=True)) != str(root.absolute()):
-                raise ExecutorRuntimeError("host_validation_workspace_indirect")
-            metadata = root / ".git"
-            if metadata.is_symlink() or (hasattr(metadata, "is_junction") and metadata.is_junction()):
-                raise ExecutorRuntimeError("host_validation_metadata_indirect")
-            if not allowed_paths or len(allowed_paths) > 128:
-                raise ExecutorRuntimeError("host_validation_paths_required")
-            for relative in allowed_paths:
-                if (not isinstance(relative, str) or not relative or "\\" in relative
-                        or ":" in relative or "\x00" in relative or relative.startswith("/")
-                        or any(part in {"", ".", "..", ".git"} for part in relative.split("/"))):
-                    raise ExecutorRuntimeError("host_validation_path_invalid")
-                candidate = root
-                for part in relative.split("/"):
-                    candidate = candidate / part
-                    if candidate.is_symlink() or (hasattr(candidate, "is_junction") and candidate.is_junction()):
-                        raise ExecutorRuntimeError("host_validation_path_indirect")
-                if not candidate.resolve().is_relative_to(root):
-                    raise ExecutorRuntimeError("host_validation_path_outside_workspace")
-            environment = {key: os.environ[key] for key in
-                           ("PATH", "SystemRoot", "WINDIR", "TEMP", "TMP", "PATHEXT") if key in os.environ}
-            environment.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull,
-                               GIT_CONFIG_SYSTEM=os.devnull, GIT_TERMINAL_PROMPT="0",
-                               GIT_OPTIONAL_LOCKS="0", GIT_LITERAL_PATHSPECS="1")
-            prefix = ["git", "--no-pager", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=" + os.devnull,
-                      "-c", "core.pager=cat", "-c", "diff.external=", "-c", "core.attributesFile=" + os.devnull,
-                      "-c", "core.whitespace=cr-at-eol"]
-            if expected_head:
-                observed = subprocess.run([*prefix, "rev-parse", "--verify", "HEAD"], cwd=cwd,
-                                          env=environment, stdin=subprocess.DEVNULL, capture_output=True,
-                                          text=True, encoding="utf-8", errors="replace",
-                                          timeout=10, check=False)
-                if observed.returncode or observed.stdout.strip() != expected_head:
-                    raise ExecutorRuntimeError("host_validation_base_drift")
-            # diff HEAD cannot inspect new files: observe selected literal
-            # paths separately, including ignored files, before claiming PASS.
-            try:
-                untracked = subprocess.run(
-                    [*prefix, "ls-files", "--others", "-z", "--", *allowed_paths],
-                    cwd=cwd, env=environment, stdin=subprocess.DEVNULL,
-                    capture_output=True, timeout=10, check=False,
-                )
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                raise ValidationCommandError("host_validation_git_observation_failed") from exc
-            if untracked.returncode or (untracked.stdout and not untracked.stdout.endswith(b"\x00")):
-                raise ValidationCommandError("host_validation_git_observation_failed")
-            if untracked.stdout:
-                raise ValidationCommandError("host_validation_untracked_paths")
-            argv = [*prefix, "diff", "--check", "--no-ext-diff", "--no-textconv", "HEAD", "--", *allowed_paths]
         try:
             proc = subprocess.run(
                 argv,
@@ -229,7 +173,7 @@ class LocalValidationRunner:
                 errors="replace",
                 timeout=30,
                 check=False,
-                env=environment,
+                env=None,
                 stdin=subprocess.DEVNULL,
             )
         except (FileNotFoundError, PermissionError, subprocess.TimeoutExpired) as exc:

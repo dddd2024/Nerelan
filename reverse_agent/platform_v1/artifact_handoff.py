@@ -18,6 +18,10 @@ from .run_store import TaskStoreError
 CONTRACT_CATEGORY = "ArtifactContract"
 ACCEPTED_CATEGORY = "AcceptedArtifact"
 INPUT_CATEGORY = "ArtifactInput"
+# Migration note: persisted ArtifactContract v2 token for a non-review check of an
+# accepted input (Owner plans). It is not the delegated host-validation contract
+# removed in #1584; existing rows carry it, so the stored value stays.
+ACCEPTED_INPUT_VALIDATION_MODE = "host_validation"
 
 
 def _digest(value: Any) -> str:
@@ -158,7 +162,7 @@ def validation_only_input(task: Any) -> bool:
     """Only the frozen approved input contract selects host-only validation."""
     contract = load_handoff_contract(task)
     return bool(contract is not None and contract["artifact_input"] is not None
-                and contract.get("validation_mode") == "host_validation")
+                and contract.get("validation_mode") == ACCEPTED_INPUT_VALIDATION_MODE)
 
 
 def model_review_input(task: Any) -> bool:
@@ -537,7 +541,7 @@ def check_input_snapshot(task: Any, root: Path, *, head: str, tree: str,
 def _validation_mode(kind: str, role: str, capability: str) -> str:
     if kind == "review" or role == "reviewer":
         return "model_review"
-    return "host_validation" if capability == "validate_task" else "execution"
+    return ACCEPTED_INPUT_VALIDATION_MODE if capability == "validate_task" else "execution"
 
 
 def model_review_input(task: Any) -> bool:
