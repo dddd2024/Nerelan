@@ -420,7 +420,7 @@ def test_a_single_binding_never_accepts_a_member_style_echo(monkeypatch):
 
 
 @pytest.mark.parametrize("code, expected", [(400, "MODEL_UNAVAILABLE:review_http_400"), (404, "MODEL_UNAVAILABLE:review_http_404"),
-                                            (408, "transport_error"), (429, "transport_error"), (503, "transport_error")])
+                                            (408, "transport_error"), (429, "api_error_429"), (503, "transport_error")])
 def test_a_refused_review_call_names_the_binding_not_the_network(monkeypatch, code, expected):
     from urllib.error import HTTPError
     def refuse(*args, **kwargs):
@@ -449,6 +449,31 @@ def test_a_refused_review_settles_its_call_and_is_not_a_model_failure(toolless, 
     rows = s["store"]._conn.execute("SELECT state, result_state FROM durable_external_operations WHERE task_id = ?",
                                     (task.id,)).fetchall()
     assert [tuple(row) for row in rows] == [("RECONCILED", "failure")]
+
+
+def test_a_terminal_http_429_settles_the_call_once_and_keeps_typed_quota_evidence(toolless, monkeypatch):
+    from urllib.error import HTTPError
+    from reverse_agent.platform_v1.model_profiles import neutral_failure
+    from reverse_agent.platform_v1.quota_guard import account_refusal_hold
+    s = toolless
+    def refuse(*args, **kwargs):
+        raise HTTPError("http://127.0.0.1:1/v1/chat/completions", 429, "no", {}, None)
+    monkeypatch.setattr(transport, "chat", refuse)
+    result = s["service"].execute_durable_single(task_id=s["consumer"], workspace_root=s["root"])
+    assert not result.success
+    task = s["store"].get_task(s["consumer"])
+    assert task.status == "FAILED"
+    assert task.failure_classification == "model_review_abandoned_no_reply:api_error_429"
+    # No provider body, URL or headers reach the persisted detail.
+    assert "127.0.0.1" not in task.failure_detail and "no" != task.failure_detail
+    # The call stays neutral evidence (no reply), and the typed cause feeds quota admission.
+    assert neutral_failure(task.failure_classification, task.failure_detail) == "model_review_abandoned_no_reply"
+    assert account_refusal_hold(task.failure_classification) is not None
+    # The RPC settled as a failure exactly once; a replay is a fresh review attempt.
+    rows = s["store"]._conn.execute("SELECT state, result_state FROM durable_external_operations WHERE task_id = ?",
+                                    (task.id,)).fetchall()
+    assert [tuple(row) for row in rows] == [("RECONCILED", "failure")]
+    assert s["released"] == [True]
 
 
 @pytest.mark.parametrize("changes,detail", [

@@ -895,6 +895,13 @@ class CodexExecutor:
             code = self._stream(prepared, prompt, parser, runtime_path=runtime_path)
             turn = parser.finish()
         if code != 0 or turn.failed or turn.tool_launch_failed:
+            # A terminal rate limit the parser proved from the provider's own turn
+            # events keeps its typed classification as typed quota evidence; every
+            # other failure (process exit, protocol error, sandbox helper) keeps the
+            # generic class. No provider detail is carried: only the typed cause.
+            if (turn.failed and not turn.tool_launch_failed
+                    and turn.failure_classification == f"{self.KIND}_usage_limit"):
+                raise ExecutorRuntimeError(turn.failure_classification)
             raise ExecutorRuntimeError("model_review_process_failed")
         self._verify_workspace(prepared.worktree, prepared.base_sha)
         if not turn.thread_id:

@@ -623,3 +623,65 @@ def test_attach_failure_with_an_unconfirmed_stop_reports_cleanup_uncertainty(rep
     with pytest.raises(fv.ProcessCleanupUnconfirmed) as caught:
         executor.execute("attach-1", store, workspace_root=str(tmp_path / "workspaces"))
     assert isinstance(caught.value.__cause__, subprocess.TimeoutExpired)
+
+
+def test_codex_review_terminal_usage_limit_keeps_its_typed_classification(tmp_path, monkeypatch):
+    from reverse_agent.platform_v1.codex_executor import CodexExecutor
+    from reverse_agent.platform_v1.run_store import TaskStore
+
+    store = TaskStore(":memory:")
+    task = store.create_task(title="codex-review-limit", executor_kind="codex", binding_ref="chatgpt-gpt", repository="o/r")
+    ws = tmp_path / task.id
+    ws.mkdir()
+    resolution = SimpleNamespace(
+        binding_ref="chatgpt-gpt", connection_id="c1", executor_id="codex",
+        provider_id="codex", model_id="gpt-6.1-sol", auth_method="external_cli_session",
+        relay_required=False, external_session_status="available",
+    )
+    executor = CodexExecutor(binding_resolution=resolution, repo_dir=str(tmp_path), base_ref="a" * 40, sandbox="read-only")
+    monkeypatch.setattr(executor, "_verify_workspace", lambda *a: None)
+
+    def _stream_limited(prepared, prompt, p, *, runtime_path=None):  # noqa: ARG001
+        # Provider-free synthetic protocol: the CLI's own terminal turn.failed names the limit.
+        p.feed(
+            b'{"type":"thread.started","thread_id":"thr-limit"}\n'
+            b'{"type":"turn.started"}\n'
+            b'{"type":"turn.failed","error":{"message":"usage limit reached"}}\n'
+        )
+        return 1
+
+    monkeypatch.setattr(executor, "_stream", _stream_limited)
+    prepared = SimpleNamespace(worktree=ws, base_sha="a" * 40, execution_id=task.execution_id,
+                               executor_kind="codex", cli_path="codex.exe")
+    with pytest.raises(ExecutorRuntimeError) as error:
+        executor.execute_review_prepared(prepared, store, task_id=task.id, prompt="Review diff")
+    # Only the typed cause survives; no provider detail is carried.
+    assert str(error.value) == "codex_usage_limit"
+    store._conn.close()
+
+
+def test_codex_review_other_failures_stay_generic(tmp_path, monkeypatch):
+    from reverse_agent.platform_v1.codex_executor import CodexExecutor
+    from reverse_agent.platform_v1.codex_protocol import CodexTurn
+    from reverse_agent.platform_v1.run_store import TaskStore
+
+    store = TaskStore(":memory:")
+    task = store.create_task(title="codex-review-fail", executor_kind="codex", binding_ref="chatgpt-gpt", repository="o/r")
+    ws = tmp_path / task.id
+    ws.mkdir()
+    resolution = SimpleNamespace(
+        binding_ref="chatgpt-gpt", connection_id="c1", executor_id="codex",
+        provider_id="codex", model_id="gpt-6.1-sol", auth_method="external_cli_session",
+        relay_required=False, external_session_status="available",
+    )
+    executor = CodexExecutor(binding_resolution=resolution, repo_dir=str(tmp_path), base_ref="a" * 40, sandbox="read-only")
+    monkeypatch.setattr(executor, "_verify_workspace", lambda *a: None)
+    turn = CodexTurn(failed=True, failure_classification="codex_turn_failed",
+                     failure_detail="turn.failed naming codex_usage_limit in prose")
+    monkeypatch.setattr(executor, "_parser", lambda *a: SimpleNamespace(turn=turn, finish=lambda: turn))
+    monkeypatch.setattr(executor, "_stream", lambda *a, **k: 1)
+    prepared = SimpleNamespace(worktree=ws, base_sha="a" * 40, execution_id=task.execution_id,
+                               executor_kind="codex", cli_path="codex.exe")
+    with pytest.raises(ExecutorRuntimeError, match="model_review_process_failed"):
+        executor.execute_review_prepared(prepared, store, task_id=task.id, prompt="Review diff")
+    store._conn.close()

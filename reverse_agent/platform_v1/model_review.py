@@ -66,6 +66,11 @@ SETTLED_STATES = frozenset({"SUCCESS", "RECONCILED"})
 # reply reached the host; untyped exceptions raised by the call also qualify.
 ABANDONED_NO_REPLY = "model_review_abandoned_no_reply"
 NO_REPLY_CAUSES = frozenset({"timeout", "transport_error", "model_review_process_failed"})
+# A terminal rate limit the call itself proved (the native parser's turn events or
+# the HTTP status the tool-less transport received) before any reply reached the
+# host. It settles the RPC as a failure once and feeds the existing neutral_failure
+# and quota admission paths; it is never a review verdict.
+KNOWN_RATE_LIMIT_CAUSES = frozenset({"codex_usage_limit", "claude_code_usage_limit", "api_error_429"})
 # Untyped causes a pre-#1618 BLOCKED detail may name for a call with no reply.
 # Other names may come from host writes after a reply arrived, so stay held.
 LEGACY_NO_REPLY_CAUSES = NO_REPLY_CAUSES | frozenset({"TimeoutError", "OSError", "ConnectionError",
@@ -830,7 +835,7 @@ def execute_review(service, task_id, workspace_root, lease):
                 # can still arrive and nothing can bind (#1597, 2026-11-30).
                 native_ended = (not toolless and isinstance(exc, ExecutorRuntimeError)
                                 and native_cli_failure(cause))
-                if typed and cause not in NO_REPLY_CAUSES and not native_ended:
+                if typed and cause not in NO_REPLY_CAUSES and cause not in KNOWN_RATE_LIMIT_CAUSES and not native_ended:
                     raise CompletionUnknown(f"model_review_completion_unknown:{cause}: "
                         f"reviewer call {operation.operation_id} may have completed remotely; journal "
                         "stays PENDING, not replayed, reconcile manually") from exc
@@ -914,10 +919,17 @@ def execute_review(service, task_id, workspace_root, lease):
                               subprocess.SubprocessError)):
             reason = str(exc) if isinstance(exc, (TaskStoreError, ExecutorRuntimeError)) else "model_review_evidence_invalid"
             classification = reason.split(":", 1)[0]
+            if classification == ABANDONED_NO_REPLY:
+                parts = reason.split(":", 2)
+                if len(parts) > 1 and parts[1] in KNOWN_RATE_LIMIT_CAUSES:
+                    # A terminal rate limit keeps its typed cause so quota admission
+                    # and neutral_failure see typed evidence instead of a generic hold.
+                    classification = ABANDONED_NO_REPLY + ":" + parts[1]
         else:
             raise
         store._fenced_classify_failure(lease.run_id, task_id, classification=classification,
                                       detail=reason, owner=lease.owner, epoch=lease.epoch)
         return TaskExecutionOutcome(task_id=task_id, execution_id=task.execution_id if task else "", success=False,
             validation_command_id=functional.FUNCTIONAL_COMMAND_ID, validation_exit_code=-1,
-            failure_classification=reason.split(":", 1)[0], failure_detail=reason)
+            failure_classification=(classification if classification != "blocked" else reason.split(":", 1)[0]),
+            failure_detail=reason)

@@ -381,3 +381,37 @@ def test_claude_read_only_review_argv_and_execution(repository, tmp_path):
     assert reply["actual_models"] == ["claude-sonnet-5-5"]
     assert reply["binding_ref"] == "claude-sonnet"
     assert json.loads(reply["response"]) == {"verdict": "ACCEPT", "findings": []}
+
+
+def test_claude_review_terminal_usage_limit_keeps_its_typed_classification(tmp_path, monkeypatch):
+    from reverse_agent.platform_v1.claude_executor import ClaudeCodeExecutor
+    from reverse_agent.platform_v1.run_store import TaskStore
+
+    store = TaskStore(":memory:")
+    task = store.create_task(title="claude-review-limit", executor_kind="claude_code", binding_ref="cl-b", repository="o/r")
+    ws = tmp_path / task.id
+    ws.mkdir()
+    resolution = SimpleNamespace(
+        binding_ref="cl-b", connection_id="c2", executor_id="claude_code",
+        provider_id="claude_code", model_id="claude-opus-5-5", auth_method="external_cli_session",
+        relay_required=False, external_session_status="available",
+    )
+    executor = ClaudeCodeExecutor(binding_resolution=resolution, repo_dir=str(tmp_path), base_ref="a" * 40, sandbox="read-only")
+    monkeypatch.setattr(executor, "_verify_workspace", lambda *a: None)
+
+    def _stream_limited(prepared, prompt, p, *, runtime_path=None):  # noqa: ARG001
+        # Provider-free synthetic protocol: the CLI's own result event names the limit.
+        p.feed(
+            b'{"type":"system","subtype":"init","session_id":"s"}\n'
+            b'{"type":"result","subtype":"success","is_error":true,'
+            b'"result":"Claude AI usage limit reached"}\n'
+        )
+        return 1
+
+    monkeypatch.setattr(executor, "_stream", _stream_limited)
+    prepared = SimpleNamespace(worktree=ws, base_sha="a" * 40, execution_id=task.execution_id,
+                               executor_kind="claude_code", cli_path="claude")
+    with pytest.raises(ExecutorRuntimeError) as error:
+        executor.execute_review_prepared(prepared, store, task_id=task.id, prompt="Review diff")
+    assert str(error.value) == "claude_code_usage_limit"
+    store._conn.close()
