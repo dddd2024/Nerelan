@@ -426,6 +426,153 @@ def _evaluate_expected_red(check: Mapping[str, Any], observed: Mapping[str, Any]
             "unexpected_failures": unexpected, "expected_red_met": met}
 
 
+# Files a test runner reads configuration or setup code from (#1605). Names match
+# without regard to case: Windows opens ``Conftest.py`` when asked for ``conftest.py``.
+_RUNNER_CONFIG_NAMES = frozenset({"conftest.py", "pytest.ini", ".pytest.ini", "pyproject.toml",
+                                  "setup.cfg", "tox.ini", ".npmrc", "package.json"})
+_RUNNER_CONFIG_RE = re.compile(r"(?:vitest|vite)\.(?:config|workspace)\.[cm]?[jt]sx?|vitest\.workspace\.json"
+                               r"|\.mocharc(?:\.[a-z]+)?|\.pnp\.[a-z0-9.]+")
+_VITEST_CONFIG_RE = re.compile(r"(?:vitest|vite)\.config\.[cm]?[jt]sx?")
+_SETUP_FILES_RE = re.compile(r"\b(?:setupFiles|globalSetup)\s*:\s*(\[[^\]]*\]|\"[^\"]*\"|'[^']*'|`[^`]*`)")
+_STRING_RE = re.compile(r"\"([^\"]+)\"|'([^']+)'|`([^`]+)`")
+# pytest's default norecursedirs: a conftest.py there is never collected.
+_PYTEST_SKIPPED_DIRS = frozenset({"build", "dist", "venv", "cvs", "_darcs", "{arch}"})
+
+
+def _runner_config_name(name: str) -> bool:
+    folded = name.casefold()
+    return folded in _RUNNER_CONFIG_NAMES or bool(_RUNNER_CONFIG_RE.fullmatch(folded))
+
+
+def _pytest_skips(name: str) -> bool:
+    from .workspace_dependencies import is_node_modules
+    folded = name.casefold()
+    return (folded.startswith(".") or folded.endswith(".egg") or folded in _PYTEST_SKIPPED_DIRS
+            or is_node_modules(name))
+
+
+def _untracked_paths(root: Path) -> list[str]:
+    """Every untracked and ignored path ``git status`` reports, whatever the ignore rules.
+
+    Ignore rules (``.git/info/exclude`` and global excludes live outside the task
+    worktree) only move a path from ``??`` to ``!!``; both are listed. An ignored
+    directory is reported once, with a trailing slash. Optional locks stay off so
+    the real index is never refreshed.
+    """
+    result = subprocess.run(
+        ["git", "--no-optional-locks", "-C", str(root), "-c", "core.fsmonitor=false",
+         "-c", "core.untrackedCache=false", "status", "--porcelain=v1", "-z", "--no-renames",
+         "--ignored=matching", "--untracked-files=all"],
+        stdin=subprocess.DEVNULL, capture_output=True, timeout=120, check=False)
+    if result.returncode:
+        raise TaskStoreError("functional_git_observation_failed")
+    return [entry[3:] for entry in result.stdout.decode("utf-8", "surrogateescape").split("\0")
+            if entry[:3] in ("?? ", "!! ")]
+
+
+def _collected_conftests(directory: Path) -> list[Path]:
+    """conftest.py files pytest would collect below an ignored directory."""
+    found = []
+    stack = [directory]
+    while stack:
+        current = stack.pop()
+        if (current / "pyvenv.cfg").exists():
+            continue
+        with os.scandir(current) as entries:
+            for entry in entries:
+                if entry.is_symlink() or os.path.isjunction(entry.path):
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    if not _pytest_skips(entry.name):
+                        stack.append(Path(entry.path))
+                elif entry.name.casefold() == "conftest.py":
+                    found.append(Path(entry.path))
+    return found
+
+
+def _setup_files(config: Path, root: Path) -> list[Path]:
+    """Existing workspace files a vitest/vite config names as setupFiles or globalSetup."""
+    if config.stat().st_size > 1048576:
+        raise TaskStoreError("functional_runner_config_too_large")
+    found = []
+    for block in _SETUP_FILES_RE.findall(config.read_text(encoding="utf-8", errors="replace")):
+        for groups in _STRING_RE.findall(block):
+            value = next(part for part in groups if part).replace("\\", "/")
+            if "\x00" in value:
+                continue
+            path = config.parent.joinpath(*PurePosixPath(value).parts).resolve()
+            if path.is_relative_to(root) and path.is_file():
+                found.append(path)
+    return found
+
+
+def _require_reviewed(root: Path, tree: str, path: Path) -> None:
+    """``path`` must be a blob of the reviewed tree with exactly its on-disk content."""
+    relative = path.relative_to(root).as_posix()
+    entry = git_output(root, "ls-tree", "-z", tree, "--", relative).rstrip("\0")
+    meta, _, name = entry.partition("\t")
+    fields = meta.split(" ")
+    same_name = name == relative or (os.name == "nt" and name.casefold() == relative.casefold())
+    if (len(fields) != 3 or fields[1] != "blob" or not same_name
+            or git_output(root, "hash-object", "--", relative) != fields[2]):
+        raise TaskStoreError(f"functional_runner_config_unreviewed:{relative}")
+
+
+def _require_reviewed_runner_inputs(check: Mapping[str, Any], root: Path, tree: str) -> None:
+    """Refuse a check whose runner would load configuration the review never saw (#1605).
+
+    A runner may prefer an untracked file over a tracked one (vitest picks an
+    ignored ``vitest.config.mjs`` over the tracked ``vite.config.ts``; pytest loads
+    every ``conftest.py`` on its way to a test). Each such file on disk must be in
+    the reviewed tree with the same content. The tree decides, not ignore rules:
+    a task can hide a file through ``.git/info/exclude`` or a global excludes file.
+    """
+    cwd = _working_directory(root, check["working_directory"])
+    anchors = {cwd, *(parent for parent in cwd.parents if parent.is_relative_to(root))}
+    collected = []
+    for target in check.get("targets", ()):
+        path = cwd.joinpath(*PurePosixPath(target).parts).resolve()
+        anchors.update(parent for parent in path.parents if parent.is_relative_to(root))
+        if path.is_dir():
+            anchors.add(path)
+            collected.append(path)
+    if check["profile_id"] == "python_pytest" and not check.get("targets"):
+        collected.append(cwd)
+
+    def pytest_collects(path: Path, *, directory: bool) -> bool:
+        for top in collected:
+            if path == top or path.is_relative_to(top):
+                parts = path.relative_to(top).parts
+                if not any(_pytest_skips(part) for part in (parts if directory else parts[:-1])):
+                    return True
+        return False
+
+    candidates: set[Path] = set()
+    for directory in anchors:
+        with os.scandir(directory) as entries:
+            candidates.update(Path(entry.path) for entry in entries
+                              if _runner_config_name(entry.name) and not entry.is_dir())
+    for relative in _untracked_paths(root):
+        path = root.joinpath(*PurePosixPath(relative.rstrip("/")).parts)
+        if relative.endswith("/"):
+            if pytest_collects(path, directory=True):
+                candidates.update(_collected_conftests(path))
+            # A targeted directory inside an ignored one is still collected.
+            for top in collected:
+                if top != path and top.is_relative_to(path):
+                    candidates.update(_collected_conftests(top))
+        elif _runner_config_name(path.name) and path.parent in anchors:
+            candidates.add(path)
+        elif path.name.casefold() == "conftest.py" and pytest_collects(path, directory=False):
+            candidates.add(path)
+    for path in sorted(candidates):
+        _require_reviewed(root, tree, path)
+    for path in sorted(candidates):
+        if path.parent == cwd and _VITEST_CONFIG_RE.fullmatch(path.name.casefold()):
+            for setup in _setup_files(path, root):
+                _require_reviewed(root, tree, setup)
+
+
 def _run_check(check: Mapping[str, str], root: Path) -> dict[str, Any]:
     profile = check["profile_id"]
     missing = _missing_targets([check], root)
@@ -732,6 +879,8 @@ def validate_functional(task: Any, *, worktree: str | Path, base_commit: str, ex
             result["missing_targets"] = missing
             raise TaskStoreError("\n".join(f"functional_target_missing:{path}" for path in missing))
         for check in contract["checks"]:
+            _require_reviewed_runner_inputs(check, root, before)
+        for check in contract["checks"]:
             observed = _run_check(check, root)
             if "expected_failures" in check:
                 observed.update(_evaluate_expected_red(check, observed))
@@ -784,6 +933,8 @@ def validate_functional(task: Any, *, worktree: str | Path, base_commit: str, ex
         result["failure_kind"] = (
             "target_mismatch" if reason.startswith("functional_target_missing:") else
             "patch_hygiene" if reason == "functional_patch_hygiene_failed" else
+            # The task left runner configuration outside the reviewed diff (#1605).
+            "unreviewed_runner_config" if reason.startswith("functional_runner_config_unreviewed:") else
             "check_timeout" if reason == "check_timeout" else
             "expected_red" if reason.startswith(("expected_red_missing:", "expected_red_unexpected:")) else
             "capability_failure" if reason == "functional_check_failed" and any(
