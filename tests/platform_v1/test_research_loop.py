@@ -65,6 +65,37 @@ class Planner:
         self.goals.records[goal_id]["status"] = "PLANNED"
 
 
+class StoreBackedGoals(Goals):
+    """The fake goal service whose task truth is a real TaskStore.
+
+    Queue-only cancellation is the platform's own contract, so the regression
+    runs against that contract instead of a re-implementation of it.
+    """
+
+    def __init__(self, store):
+        super().__init__()
+        self.store = store
+
+    def detail(self, goal_id):
+        record = dict(self.records[goal_id])
+        links = []
+        for link in record.get("task_links", []):
+            item = dict(link)
+            task = self.store.get_task(item["task_id"], event_limit=0)
+            item["status"] = task.status
+            item["failure"] = self._failure_view(task)
+            links.append(item)
+        record["task_links"] = links
+        return record
+
+    @staticmethod
+    def _failure_view(task):
+        if task.status not in {"FAILED", "BLOCKED", "INTERRUPTED", "CANCELLED"}:
+            return None
+        return {"classification": task.failure_classification or "",
+                "detail": task.failure_detail or ""}
+
+
 class ResearchLoopTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -133,6 +164,30 @@ class ResearchLoopTests(unittest.TestCase):
 
     def complete(self, tasks, n=1, status="COMPLETED"):
         self.goals.records[f"campaign-round-{n}"].update(status=status, task_links=tasks)
+
+    def store_backed_goals(self):
+        """Run the campaign against a real TaskStore, so the queue contract is the platform's."""
+        from reverse_agent.platform_v1.control_store import PlatformControlStore
+        from reverse_agent.platform_v1.run_store import TaskStore
+        store = TaskStore(str(self.root / "tasks.sqlite3"))
+        self.addCleanup(store._conn.close)
+        PlatformControlStore(store)  # owns the coordinator claim table
+        self.goals = StoreBackedGoals(store)
+        self.planner = Planner(self.goals)
+        return store
+
+    def store_task(self, store, title, status="QUEUED", classification="", detail=""):
+        """Create a real task and walk it to the given status."""
+        task = store.create_task(title=title, repository="owner/research",
+                                 executor_kind="codex", binding_ref="binding")
+        if status == "READY_FOR_REVIEW":
+            for step in ("PREPARING_WORKSPACE", "RUNNING", "VALIDATING", "READY_FOR_REVIEW"):
+                store.transition_to(task.id, step)
+        elif classification:
+            store.classify_failure(task.id, classification=classification, detail=detail)
+        elif status != "QUEUED":
+            store.transition_to(task.id, status)
+        return task
 
     def request(self, job):
         return dict(job_id=job, command="true", files=[], outputs=[],
@@ -1139,6 +1194,91 @@ class ResearchLoopTests(unittest.TestCase):
         for _ in range(5):
             self.tick()
         self.assertEqual(self.round()["state"], "FAILED")
+
+    def test_terminal_failed_round_settles_its_never_started_queued_steps(self):
+        store = self.store_backed_goals()
+        job = "campaign-r1-experiment"
+        ready = self.store_task(store, "ready", "READY_FOR_REVIEW")
+        failed = self.store_task(store, "failed", classification="executor_failed",
+                                 detail="the experiment crashed")
+        held = self.store_task(store, "held", classification="blocked",
+                               detail="waiting for a dependency")
+        claimed = self.store_task(store, "claimed")
+        store._conn.execute(
+            "INSERT INTO platform_coordinator_claims "
+            "VALUES (?, 'window', 'host', 1, 0, 'ACTIVE', '', '')", (claimed.id,))
+        queued = [self.store_task(store, f"queued-{index}") for index in range(2)]
+        stale = self.store_task(store, "stale")
+        unrelated = self.store_task(store, "unrelated")
+        self.goals.records["other-goal"] = {"id": "other-goal", "status": "RUNNING",
+                                            "revision": 1,
+                                            "task_links": [{"task_id": unrelated.id}]}
+        self.launch()
+        ready_link = self.task(ready.id, {"RESEARCH_LOG.md": "Round 1: hypothesis, run, result\n",
+                                          f".nerelan-remote/outbox/{job}/job.json": "{}"})
+        self.complete([
+            {"task_id": ready.id, "publication": ready_link["publication"]},
+            {"task_id": failed.id},
+            {"task_id": held.id},
+            {"task_id": claimed.id},
+            {"task_id": queued[0].id},
+            {"task_id": queued[1].id},
+            {"task_id": stale.id, "goal_revision": 0},
+        ], status="BLOCKED")
+        self.receipt(job)
+        for _ in range(6):
+            self.tick()
+        self.assertEqual(self.round()["state"], "FAILED")
+        # The never-started steps of this round are settled, queue-only.
+        for task in queued:
+            self.assertEqual(store.get_task(task.id).status, "CANCELLED")
+            self.assertIn("QUEUE_CANCELLED", [event.type for event in store.get_events(task.id)])
+        # A held step, a step that was already claimed and another Goal's step are kept.
+        self.assertEqual(store.get_task(held.id).status, "BLOCKED")
+        self.assertEqual(store.get_task(claimed.id).status, "QUEUED")
+        self.assertEqual(store.get_task(stale.id).status, "QUEUED")
+        self.assertEqual(store.get_task(unrelated.id).status, "QUEUED")
+        self.assertEqual(self.goals.detail("other-goal")["task_links"][0]["status"], "QUEUED")
+        # The failed attempt keeps its own evidence.
+        self.assertEqual(store.get_task(failed.id).status, "FAILED")
+        self.assertEqual(store.get_task(failed.id).failure_classification, "executor_failed")
+        self.assertEqual(store.get_task(failed.id).failure_detail, "the experiment crashed")
+        self.assertNotIn("QUEUE_CANCELLED", [event.type for event in store.get_events(failed.id)])
+        settlement = self.round()["queue_settlement"]
+        self.assertEqual(settlement["goal_id"], "campaign-round-1")
+        self.assertEqual(settlement["goal_revision"], 1)
+        self.assertEqual(settlement["cancelled"], sorted(task.id for task in queued))
+        self.assertEqual(settlement["preserved"][held.id], "not_queued:BLOCKED")
+        self.assertEqual(settlement["preserved"][claimed.id], "EXECUTION_HISTORY_PRESENT")
+        self.assertEqual(settlement["preserved"][stale.id], "other_goal_revision:0")
+        # The round keeps its original task and job evidence.
+        recorded = {task["task_id"]: task for task in self.round()["tasks"]}
+        self.assertEqual(recorded[failed.id]["status"], "FAILED")
+        self.assertEqual(recorded[queued[0].id]["status"], "QUEUED")
+        self.assertEqual(recorded[ready.id]["status"], "READY_FOR_REVIEW")
+        self.assertEqual(self.round()["jobs"], [job])
+        self.assertIn(job, self.round()["imports"])
+        self.assertTrue((self.repo / f"results/{job}/outputs/value.txt").exists())
+
+    def test_restart_after_terminal_failed_round_settles_the_queue(self):
+        store = self.store_backed_goals()
+        queued = self.store_task(store, "queued")
+        self.launch()
+        self.complete([{"task_id": queued.id}], status="BLOCKED")
+        # The host recorded the terminal failure before it could settle the queue.
+        record = self.round()
+        record["state"] = "FAILED"
+        record["goal_failed"] = True
+        write_json(self.root / "state/campaign/rounds/1.json", record)
+        self.tick()
+        self.assertEqual(self.round()["state"], "FAILED")
+        self.assertEqual(store.get_task(queued.id).status, "CANCELLED")
+        self.assertEqual(self.round()["queue_settlement"]["cancelled"], [queued.id])
+        # Settling again changes nothing.
+        self.tick()
+        self.assertEqual(store.get_task(queued.id).status, "CANCELLED")
+        self.assertEqual(self.round()["queue_settlement"]["cancelled"], [queued.id])
+        self.assertEqual(self.state()["round"], 2)
 
     def test_blocked_goal_waits_for_running_siblings(self):
         self.launch()

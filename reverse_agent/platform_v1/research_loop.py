@@ -259,6 +259,8 @@ class ResearchLoop:
             record = json.loads(path.read_text(encoding="utf-8"))
         state = record["state"]
         if state in ROUND_FINAL:
+            # A restarted host settles the failed round's never-started steps.
+            self._settle_failed_round_queue(record, path)
             # Campaign update and round completion are separate atomic files.
             failed = record.get("goal_failed", False) or not any(
                 v.get("integrated") for v in record["integrations"].values())
@@ -464,6 +466,7 @@ class ResearchLoop:
             outcome = ("INTERRUPTED" if record.get("interrupted") else
                        "FAILED" if record.get("goal_failed") else "DONE")
             self._event(record, outcome, "round finished", path)
+            self._settle_failed_round_queue(record, path)
 
     def _awaiting_resume(self, record, tasks, window, path):
         """An INTERRUPTED task the coordinator can still resume keeps its round open (#1320).
@@ -519,6 +522,72 @@ class ResearchLoop:
             record["resource_waiting"] = causes
             self._event(record, "LAUNCHED", "waiting for resources: " + ", ".join(causes), path)
         return True
+
+    def _settle_failed_round_queue(self, record, path):
+        """Settle the steps a terminal failed round leaves queued, never started (#1964).
+
+        A failed round keeps its Goal, and the Goal keeps its steps: they are
+        durable history that must stay attributable to it.  A step that never
+        started would nevertheless wait in the queue forever, so it is
+        cancelled through the TaskStore queue-only contract, which leaves
+        attempts, usage, receipts and artifacts alone.  A held or unfinished
+        step is not a never-started step, and an ambiguous state is resolved
+        by preserving the task.
+        """
+        if record.get("state") != "FAILED":
+            return
+        goal_id = str(record.get("goal_id") or "")
+        # A host without a task store cannot settle a queue; the round stays as it is.
+        cancel = getattr(getattr(self.goals, "store", None), "cancel_queued_task", None)
+        if not goal_id or not callable(cancel):
+            return
+        try:
+            goal = self.goals.detail(goal_id)
+        except (TaskStoreError, LookupError):
+            # The Goal is unreadable: the steps stay exactly as they are.
+            return
+        revision = goal.get("revision")
+        links = goal.get("task_links")
+        if revision is None or not isinstance(links, (list, tuple)):
+            return
+        settlement = record.get("queue_settlement")
+        if not (isinstance(settlement, dict) and settlement.get("goal_revision") == revision):
+            settlement = {"goal_id": goal_id, "goal_revision": revision,
+                          "cancelled": [], "preserved": {}}
+        cancelled = list(settlement.get("cancelled") or [])
+        preserved = dict(settlement.get("preserved") or {})
+        handled = set(cancelled) | set(preserved)
+        for link in links:
+            if not isinstance(link, dict):
+                continue
+            task_id = str(link.get("task_id") or "")
+            if not task_id or task_id in handled:
+                continue
+            link_revision = link.get("goal_revision")
+            if link_revision is not None and link_revision != revision:
+                # A step of another Goal revision is not this round's step.
+                preserved[task_id] = "other_goal_revision:" + str(link_revision)
+                continue
+            status = str(link.get("status") or "")
+            if status != "QUEUED":
+                # A held or unfinished step is not a never-started step.
+                preserved[task_id] = "not_queued:" + (status or "unknown")
+                continue
+            try:
+                outcome = cancel(task_id)
+            except TaskStoreError as exc:
+                preserved[task_id] = "queue_cancel_failed:" + str(exc)
+                continue
+            result = str(getattr(outcome, "status", "") or "")
+            reason = str(getattr(outcome, "reason_code", "") or "")
+            if result in {"APPLIED", "ALREADY_APPLIED"}:
+                cancelled.append(task_id)
+            else:
+                preserved[task_id] = reason or result or "queue_cancel_unavailable"
+        settlement["cancelled"] = sorted(cancelled)
+        settlement["preserved"] = preserved
+        record["queue_settlement"] = settlement
+        self._save(record, path)
 
     def _orphaned_jobs(self, n, record):
         """Broker runs with this round's prefix whose request was never integrated (#1320).
