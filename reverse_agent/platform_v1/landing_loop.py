@@ -417,6 +417,13 @@ class LandingLoopController:
                 return finish("BLOCKED", "pull_request_merge_conflict")
             checks = self.github.observe_checks(state).get("checks", {})
             required = ["baseline", "state-gate"] + ([] if pr.get("draft") else ["landing-state-gate"])
+            failed = next((name for name in required
+                           if checks.get(name, {}).get("head_sha") == state["head_sha"]
+                           and checks[name].get("status") == "completed"
+                           and checks[name].get("conclusion") not in {"success", "SUCCESS"}), None)
+            if failed is not None:
+                return finish("BLOCKED", "required_check_failed:" + failed)
+
             if not all(checks.get(name, {}).get("head_sha") == state["head_sha"]
                        and checks[name].get("status") == "completed"
                        and checks[name].get("conclusion") == "success"

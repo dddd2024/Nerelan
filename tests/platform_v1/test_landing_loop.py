@@ -554,7 +554,8 @@ def test_source_closure_during_final_verdict_leaves_unsent_merge_absent(tmp_path
 def test_current_head_checks_block_writes(tmp_path, monkeypatch, bad):
     store, window, state, github, loop, now = progress_loop(tmp_path, monkeypatch)
     github.bad_check = bad
-    assert step(loop, state, window, now)["parking_reason"] == "fresh_current_head_checks_required"
+    expected = "required_check_failed:baseline" if bad == "red" else "fresh_current_head_checks_required"
+    assert step(loop, state, window, now)["parking_reason"] == expected
     assert not github.calls
 
 
