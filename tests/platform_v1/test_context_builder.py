@@ -788,3 +788,38 @@ def test_lesson_effectiveness_ignores_running_tasks_for_pruning_and_preserves_pa
         assert entry["cost_micro_units"] is None
     finally:
         store._conn.close()
+
+
+
+def test_markdown_hygiene_hint_legacy_and_new_records():
+    from reverse_agent.platform_v1.context_builder import build_feedback_section
+    for suffix in ("", " (line 12)"):
+        feedback = "Reason: functional_patch_hygiene_failed\nArtifact rule whitespace: new/notes.md" + suffix
+        fixup = {"feedback": feedback}
+        rendered, _ = build_feedback_section(None, fixup)
+        assert rendered.count("Markdown whitespace hint:") == 1
+        assert "new/notes.md" in rendered
+        assert "newly created/untracked" in rendered
+        assert "one literal backslash immediately before the newline" in rendered
+        assert fixup == {"feedback": feedback}
+        for budget in (100, 400, 600):
+            bounded, _ = build_feedback_section(None, fixup, max_chars=budget)
+            assert len(bounded.split("unaccepted):\n", 1)[1]) <= budget
+
+
+def test_markdown_hygiene_hint_ignores_unrelated_text():
+    from reverse_agent.platform_v1.context_builder import build_feedback_section
+    diagnostic = "Artifact rule whitespace: notes.md"
+    for feedback in (
+        diagnostic,
+        "Prior analysis\nReason: functional_patch_hygiene_failed\n" + diagnostic,
+        "Reason: functional_check_failed\n" + diagnostic,
+        "Reason: functional_patch_hygiene_failed\nOutput tail:\n" + diagnostic,
+        "Reason: functional_patch_hygiene_failed\nArtifact rule whitespace: code.py",
+        "Reason: functional_patch_hygiene_failed\nArtifact rule symlink: notes.md",
+        "Reason: functional_patch_hygiene_failed\n" + diagnostic + " (line bad)",
+    ):
+        rendered, _ = build_feedback_section(None, {"feedback": feedback})
+        assert "Markdown whitespace hint:" not in rendered
+    rendered, _ = build_feedback_section({"findings": [{"message": diagnostic}]}, None)
+    assert "Markdown whitespace hint:" not in rendered

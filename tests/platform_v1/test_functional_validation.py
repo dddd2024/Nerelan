@@ -1438,3 +1438,43 @@ def test_an_unlistable_dir_elsewhere_still_stops_the_search(tmp_path, monkeypatc
     _unlistable_under(monkeypatch, blocked)
     with pytest.raises(PermissionError):
         fv._node_modules_in(project.resolve())
+
+
+@pytest.mark.parametrize("line", [None, 12, True, "0", "-1", "1.2", "\uff11\uff12", "1\n", "9" * 10, {}, []])
+def test_hygiene_malformed_locations_preserve_output(line):
+    raw = {"exit_code": 1, "diagnostics": [{"path": "notes.md", "rule": "whitespace", "line": line}]}
+    assert fv.public_hygiene(raw, include_locations=True) == fv.public_hygiene(raw)
+    assert fv.functional_feedback({"hygiene_diagnostics": raw["diagnostics"]}).endswith("whitespace: notes.md")
+
+
+def test_hygiene_locations_opt_in_bounded_and_rule_specific():
+    rows = [{"path": "notes.md", "rule": "whitespace", "line": str(i), "source": "PRIVATE"}
+            for i in range(1, 25)]
+    raw = {"exit_code": 1, "diagnostics": rows}
+    legacy = fv.public_hygiene(raw)
+    public = fv.public_hygiene(raw, include_locations=True)
+    assert all(set(row) == {"path", "rule"} for row in legacy["diagnostics"])
+    assert len(public["diagnostics"]) == 20
+    assert public["diagnostics_truncated"]
+    assert public["diagnostics"][0] == {"path": "notes.md", "rule": "whitespace", "line": "1"}
+    feedback = fv.functional_feedback({"hygiene_diagnostics": public["diagnostics"]})
+    assert "Artifact rule whitespace: notes.md (line 1)" in feedback
+    assert "PRIVATE" not in feedback
+    rows[0]["rule"] = "symlink"
+    assert "line" not in fv.public_hygiene(raw, include_locations=True)["diagnostics"][0]
+
+
+
+def test_new_untracked_markdown_locations_leave_artifact_unchanged(implementation):
+    root, *_ = implementation
+    path = root / "new.md"
+    content = b"first  \nsecond  \nthird  \nfourth  \n"
+    path.write_bytes(content)
+    index_before = (root / ".git/index").read_bytes()
+    result = validate(implementation)
+    assert result["reason"] == "functional_patch_hygiene_failed"
+    assert result["checks"] == []
+    assert result["hygiene_diagnostics"] == [
+        {"path": "new.md", "rule": "whitespace", "line": str(i)} for i in range(1, 5)]
+    assert path.read_bytes() == content
+    assert (root / ".git/index").read_bytes() == index_before

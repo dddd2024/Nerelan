@@ -1468,7 +1468,7 @@ def validate_functional(task: Any, *, worktree: str | Path, base_commit: str, ex
             result["hygiene_diagnostics"] = [{"path": item["path"], "rule": item["rule"]} for item in exc.violations]
             raise TaskStoreError("functional_patch_hygiene_failed")
         result["tree_before"] = before
-        result["hygiene_diagnostics"] = public_hygiene(hygiene)["diagnostics"]
+        result["hygiene_diagnostics"] = public_hygiene(hygiene, include_locations=True)["diagnostics"]
         from .artifact_handoff import check_input_snapshot, _digest as artifact_digest
         consumed = check_input_snapshot(task, root, head=result["head_before"], tree=before)
         if consumed is not None:
@@ -1553,7 +1553,9 @@ def validate_functional(task: Any, *, worktree: str | Path, base_commit: str, ex
 def functional_feedback(result: Mapping[str, Any]) -> str:
     lines = [f"Reason: {result.get('reason') or 'functional_check_failed'}"]
     for item in result.get("hygiene_diagnostics", ())[:20]:
-        lines.append(f"Artifact rule {item['rule']}: {item['path']}")
+        location = _whitespace_line(item)
+        suffix = f" (line {location})" if location else ""
+        lines.append(f"Artifact rule {item['rule']}: {item['path']}{suffix}")
     for check in result.get("checks", ()):
         report = check.get("test_report") or {}
         targets = " ".join(check.get("targets", ())) or check.get("working_directory", ".")
@@ -1569,10 +1571,24 @@ def functional_feedback(result: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def public_hygiene(hygiene: Mapping[str, Any]) -> dict[str, Any]:
+def _whitespace_line(item: Mapping[str, Any]) -> str:
+    value = item.get("line")
+    if (item.get("rule") == "whitespace" and isinstance(value, str)
+            and re.fullmatch(r"[0-9]{1,9}", value) and value.strip("0")):
+        return value
+    return ""
+
+
+def public_hygiene(hygiene: Mapping[str, Any], *, include_locations: bool = False) -> dict[str, Any]:
+    # Retained snapshot comparisons depend on the default projection staying unchanged.
     rows = hygiene.get("diagnostics", hygiene.get("artifact_violations", ()))
     diagnostics = [{"path": re.sub(r"[^A-Za-z0-9_./? -]", "?", _feedback_text(item["path"], 180)),
                     "rule": item["rule"]} for item in rows[:20]]
+    if include_locations:
+        for source, target in zip(rows[:20], diagnostics):
+            location = _whitespace_line(source)
+            if location:
+                target["line"] = location
     if hygiene.get("exit_code") and not diagnostics:
         diagnostics = [{"path": "(patch)", "rule": "whitespace"}]
     return {"exit_code": hygiene.get("exit_code"), "diagnostics": diagnostics,

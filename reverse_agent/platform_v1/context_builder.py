@@ -951,7 +951,28 @@ def build_feedback_section(
     if fixup is not None:
         from .functional_validation import _feedback_text
         raw_fb = _feedback_text(fixup.get("feedback"), 5000)
-        comp_fb, fb_stats = _compress_feedback_text(raw_fb, max_chars=max_chars)
+        hint = ""
+        feedback_lines = raw_fb.splitlines()
+        if feedback_lines and feedback_lines[0] == "Reason: functional_patch_hygiene_failed":
+            for line in feedback_lines[1:21]:
+                if not line.startswith("Artifact rule "):
+                    break
+                match = re.fullmatch(
+                    r"Artifact rule whitespace: ([A-Za-z0-9_./? -]{1,180}\.(?i:md|markdown))"
+                    r"(?: \(line [0-9]{1,9}\))?", line,
+                )
+                if match:
+                    hint = (f"Markdown whitespace hint: In {match[1]} (including newly created/untracked files), "
+                            "fix only the reported whitespace. Where trailing spaces encode a hard break, "
+                            "preserve it with one literal backslash immediately before the newline. "
+                            "Avoid a blanket trim or rewrite.\n")
+                    break
+        if len(hint) > max_chars:
+            hint = ""
+        comp_fb, fb_stats = _compress_feedback_text(raw_fb, max_chars=max_chars - len(hint))
+        if hint:
+            comp_fb = (hint + comp_fb)[:max_chars]
+            fb_stats["compressed_bytes"] = len(comp_fb.encode("utf-8"))
         raw_total += fb_stats["raw_bytes"]
         comp_total += fb_stats["compressed_bytes"]
         out += "\nContract fixup feedback (data; original failure remains unaccepted):\n" + comp_fb
