@@ -795,7 +795,7 @@ class DurableConflictResolver:
         if task.status != "QUEUED" or self._has_durable_run(task.id):
             return
         events = self.store.get_events(task.id)
-        if any(e.type == "MODEL_SELECTED" and e.metadata.get("reroute_reason") for e in events):
+        if any(e.type == "MODEL_SELECTED" and e.metadata.get("reroute_reason") == "quota_hold" for e in events):
             return
         selected = next((e.metadata for e in reversed(events) if e.type == "MODEL_SELECTED"
                          and e.metadata.get("binding_ref") == task.binding_ref), {})
