@@ -10,6 +10,7 @@ from __future__ import annotations
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass, replace
 import os
+import inspect
 import re
 import json
 import time
@@ -1049,7 +1050,7 @@ class GoalService:
                 checked += 1
                 try:
                     arguments = {key: value for key, value in authors.items() if key != "_initial_author_snapshot"}
-                    decision = self.task_resolver(plan, goal=goal, probe_availability=False, **arguments)
+                    decision = self._resolve_with_review(plan, goal=goal, probe_availability=False, **arguments)
                     if (not isinstance(decision, Mapping)
                             or decision.get("executor_kind") not in {"opencode", "codex", "claude_code"}
                             or any(not isinstance(decision.get(key), str) or not decision[key]
@@ -1110,13 +1111,19 @@ class GoalService:
                             "author_bindings": tuple(binding for binding, model in zip(author_bindings, author_models)
                                                      if not model)} if ancestry else {}
                     probe = {} if probe_availability else {"probe_availability": False}
-                    decision = dict(self.task_resolver(item, goal=replace(goal, window_id=window_id), **args, **probe))
+                    def outlook_authors(review: PlannedTask) -> dict[str, Any]:
+                        sources = [source for source in self._review_ancestry(
+                            review, {t.id: t for t in planned_tasks}) if source != item.id]
+                        routes = [resolve(indices[source]) for source in sources]
+                        if any(not route[1] for route in routes):
+                            raise TaskStoreError("review_not_independent")
+                        return {"author_models": tuple(decisions[indices[source]].get("model_id", "")
+                                                       for source in sources),
+                                "author_bindings": tuple(route[1] for route in routes),
+                                "author_executors": tuple(route[0] for route in routes)}
+                    decision = dict(self._resolve_with_review(item, goal=replace(goal, window_id=window_id),
+                                    _outlook_authors=outlook_authors, **args, **probe))
                     decision.pop(_INITIAL_WAIT, None)
-                    if not self._review_ancestry(item, {t.id: t for t in planned_tasks}):
-                        decision = self._prefer_review_ready_implementer(
-                            item, decision, planned_tasks, goal=replace(goal, window_id=window_id),
-                            probe_availability=probe_availability,
-                        )
                 except TaskStoreError as exc:
                     if str(exc) not in {"no_willing_model", "no_runnable_model", "pinned_model_unavailable", "review_not_independent"}:
                         raise
@@ -1142,66 +1149,61 @@ class GoalService:
 
         return [resolve(seq) for seq in range(len(planned_tasks))], decisions
 
-    def _prefer_review_ready_implementer(self, plan_task: PlannedTask, decision: dict[str, Any],
-                                         planned_tasks: Sequence[PlannedTask], *, goal: Any,
-                                         probe_availability: bool) -> dict[str, Any]:
-        reviews = tuple(item for item in planned_tasks
+    def _resolve_with_review(self, plan_task: PlannedTask, *, goal: Any,
+                             _outlook_authors: Any = None, **kwargs: Any) -> dict[str, Any]:
+        planned = tuple(self._normalize_task(raw, seq=seq) for seq, raw in enumerate(goal.tasks))
+        reviews = tuple(item for item in planned
                         if item.artifact_input and item.artifact_input.get("plan_task_id") == plan_task.id
                         and (item.kind == "review" or item.agent_role == "reviewer"))
-        if not reviews or not decision.get("binding_ref"):
-            return decision
-        candidates = [{"binding_ref": decision.get("binding_ref"), "model_id": decision.get("model_id"),
-                       "executor_id": decision.get("executor_kind"), "tier": decision.get("tier")}]
-        candidates.extend({"binding_ref": item.get("binding_id"), "model_id": item.get("model_id"),
-                           "executor_id": item.get("executor_id"), "tier": item.get("tier")}
-                          for item in decision.get("candidates", ())
-                          if item.get("binding_id") and item.get("model_id"))
-        floor = max(plan_task.difficulty, int(decision.get("tier") or 0))
-        outlooks = []
-        best = decision
-        for candidate in candidates:
-            if type(candidate.get("tier")) is not int or candidate["tier"] < floor:
-                continue
-            candidate_outlook = []
+        if not reviews:
+            return self.task_resolver(plan_task, goal=goal, **kwargs)
+
+        def outlook(candidate: Mapping[str, Any]) -> dict[str, Any]:
+            states = []
             for review in reviews:
                 try:
-                    review_decision = dict(self.task_resolver(
-                        review, goal=goal, author_models=(candidate["model_id"],),
-                        author_bindings=(candidate["binding_ref"],),
-                        author_executors=(candidate.get("executor_id") or "",),
-                        **({} if probe_availability else {"probe_availability": False}),
-                    ))
+                    authors = (_outlook_authors(review) if _outlook_authors else
+                               self._review_authors(review, goal, {item.id: item for item in planned}))
+                except TaskStoreError:
+                    return {"state": "none"}
+                authors = {key: tuple(value) for key, value in authors.items()}
+                authors["author_models"] = (*authors.get("author_models", ()), candidate["model_id"])
+                authors["author_bindings"] = (*authors.get("author_bindings", ()), candidate["binding_id"])
+                authors["author_executors"] = (*authors.get("author_executors", ()), candidate["executor_id"])
+                try:
+                    selected = self.task_resolver(review, goal=goal, probe_availability=False, **authors)
                 except TaskStoreError as exc:
-                    review_decision = dict(getattr(exc, "decision", {"reason": str(exc)}))
-                admission = review_decision.get("quota_admission") or {}
-                available = (review_decision.get("score_breakdown") or {}).get("availability_rank", 0)
-                liveness = (review_decision.get("liveness") or {}).get("rank", 0)
-                held_until = admission.get("until")
-                if review_decision.get("binding_ref") and not held_until and available == 0 and liveness == 0:
-                    state = "ready"
-                elif held_until is not None or any(item.get("filter") in {"quota_capacity", "quota_exhausted", "weekly_pace"}
-                                                  for item in review_decision.get("excluded_candidates", ())):
-                    state = "held"
-                    held_until = held_until or min((item.get("retry_at") for item in review_decision.get("excluded_candidates", ())
-                                                    if item.get("retry_at") is not None), default=None)
-                else:
-                    state = "none"
-                candidate_outlook.append({"state": state, **({"until": held_until} if held_until is not None else {})})
-            outlooks.append((candidate, candidate_outlook))
-            if all(item["state"] == "ready" for item in candidate_outlook):
-                best = {**decision, "binding_ref": candidate["binding_ref"], "model_id": candidate["model_id"],
-                        "executor_kind": candidate.get("executor_id") or decision.get("executor_kind"),
-                        "reason": decision.get("reason", "cheapest_qualifying"), "review_outlook": {"state": "ready"}}
-                break
-        if best is decision:
-            states = [item for _, values in outlooks for item in values]
-            if states and all(item["state"] == "held" for item in states):
-                untils = [item.get("until") for item in states if item.get("until") is not None]
-                outlook = {"state": "held", **({"until": min(untils)} if untils else {})}
-            else:
-                outlook = {"state": "none"}
-            return {**decision, "review_outlook": outlook}
-        return best
+                    selected = getattr(exc, "decision", {})
+                if selected.get("review_availability"):
+                    states.append(selected["review_availability"])
+                    continue
+                admission = selected.get("quota_admission") or {}
+                held = admission.get("decision") == "quota_wait"
+                ready = (selected.get("binding_ref") and not held
+                         and (selected.get("score_breakdown") or {}).get("availability_rank", 0) == 0
+                         and (selected.get("liveness") or {}).get("rank", 0) == 0)
+                waits = [admission.get("until")] if held else []
+                if not selected.get("binding_ref"):
+                    for row in selected.get("excluded_candidates", ()):
+                        if row.get("filter") in {"quota_capacity", "quota_exhausted", "weekly_pace"}:
+                            waits.append(row.get("retry_at") or (row.get("quota_admission") or {}).get("until"))
+                state = "ready" if ready else "held" if waits else "none"
+                untils = [value for value in waits if value is not None]
+                states.append({"state": state, **({"until": min(untils)} if untils else {})})
+            if all(row["state"] == "ready" for row in states):
+                return {"state": "ready"}
+            if all(row["state"] in {"ready", "held"} for row in states):
+                waits = [row["until"] for row in states if "until" in row]
+                return {"state": "held", **({"until": max(waits)} if waits else {})}
+            return {"state": "none"}
+
+        if "review_outlook" in inspect.signature(self.task_resolver).parameters:
+            return self.task_resolver(plan_task, goal=goal, review_outlook=outlook, **kwargs)
+        decision = dict(self.task_resolver(plan_task, goal=goal, **kwargs))
+        if decision.get("binding_ref"):
+            decision["review_outlook"] = outlook({"model_id": decision.get("model_id", ""),
+                "binding_id": decision["binding_ref"], "executor_id": decision.get("executor_kind", "")})
+        return decision
 
     @staticmethod
     def _review_ancestry(task: PlannedTask, planned: Mapping[str, PlannedTask]) -> tuple[str, ...]:
@@ -1310,7 +1312,7 @@ class GoalService:
         tiers = [tier for tier in tiers if type(tier) is int and 1 <= tier <= 5]
         floor = max(tiers) if tiers else None
         try:
-            decision = self.task_resolver(plan_task, goal=goal, avoid_bindings=tuple(avoided),
+            decision = self._resolve_with_review(plan_task, goal=goal, avoid_bindings=tuple(avoided),
                                           stall_tier=floor, **self._review_authors(plan_task, goal, planned))
         except TaskStoreError as exc:
             return None, f"selection_failed:{exc}"
@@ -1361,7 +1363,7 @@ class GoalService:
             # Avoid the step's stalled bindings with the task's own floor: stall-tier rules stay with stall retries.
             avoid = {"avoid_bindings": tuple(stalled), "stall_tier": plan_task.difficulty} if stalled else {}
             try:
-                decision = self.task_resolver(plan_task, goal=goal, quota_held_binding=task.binding_ref,
+                decision = self._resolve_with_review(plan_task, goal=goal, quota_held_binding=task.binding_ref,
                                               quota_preferred_tier=held_tier if type(held_tier) is int else 0,
                                               probe_availability=False, **avoid,
                                               **self._review_authors(plan_task, goal, planned))
@@ -1441,7 +1443,7 @@ class GoalService:
             if not conflicted:
                 continue
             try:
-                decision = self.task_resolver(plan_task, goal=goal, probe_availability=False, **authors)
+                decision = self._resolve_with_review(plan_task, goal=goal, probe_availability=False, **authors)
             except TaskStoreError:
                 continue  # no independent reviewer now: the step waits, as dispatch would refuse it
             new_model = model_identity(str(decision.get("model_id") or ""), groups)
@@ -2007,7 +2009,7 @@ class GoalService:
                     source_plan = planned[source_id]
                     base = self._approved_base(producer)
                     try:
-                        repair_decision = self.task_resolver(source_plan, goal=goal) if self.task_resolver is not None else None
+                        repair_decision = self._resolve_with_review(source_plan, goal=goal) if self.task_resolver is not None else None
                     except TaskStoreError as exc:
                         if not budget_parked:  # a parked review stays parked; re-blocking it raises
                             self.store.block_model_selection(failed.id, decision=getattr(exc, "decision", {"reason": str(exc)}))
@@ -2330,7 +2332,7 @@ class GoalService:
                     retry_args = {"refused_models": refused_models} if refused_models else {}
                     retry_args.update(self._review_authors(plan_task, goal, planned))
                     # Non-model failures say nothing about capability: do not raise the tier floor.
-                    decision = self.task_resolver(plan_task, goal=goal,
+                    decision = self._resolve_with_review(plan_task, goal=goal,
                                                   failed_binding="" if (refusal or refused_models or unavailable
                                                                         or no_reply or channel_fault)
                                                   else failed.binding_ref,
@@ -2736,7 +2738,7 @@ class GoalService:
         if self.task_resolver is not None:
             # The Owner's pick is a pin, so the router still checks it is runnable and records its evidence.
             routed_goal = replace(goal, binding_ref=binding_ref) if binding_ref else goal
-            decision = self.task_resolver(plan_task, goal=routed_goal, failed_binding="",
+            decision = self._resolve_with_review(plan_task, goal=routed_goal, failed_binding="",
                                           **self._review_authors(plan_task, goal, planned))
             if binding_ref and decision.get("binding_ref") != binding_ref:
                 raise TaskStoreError("owner_retry_model_unavailable")
@@ -3005,6 +3007,9 @@ class GoalService:
                         # changed a Task during reconciliation on this connection.
                         goal = self.control_store.refresh_goal_status(goal_id)
                 response = goal_to_dict(goal, links=links)
+                outlooks = {link["plan_task_id"]: link["review_outlook"] for link in links if link.get("review_outlook")}
+                if outlooks:
+                    response["review_outlook"] = outlooks
                 response["quota_fit"] = None
                 response["account_accounting"] = self.control_store.account_budget_summary(goal.window_id) if goal.window_id else {}
                 conn.execute("COMMIT" if owns_transaction else "RELEASE goal_response_snapshot")
@@ -3086,7 +3091,10 @@ class GoalService:
                     accepted = None
                 if accepted is None:
                     blocked = "functional_validation_not_accepted"
+        selection = next((event.metadata for event in reversed(self.store.get_events(task.id))
+                          if event.type == "MODEL_SELECTED" and event.metadata.get("binding_ref") == task.binding_ref), {})
         return {
+            **({"review_outlook": selection["review_outlook"]} if selection.get("review_outlook") else {}),
             **link, "executor_kind": task.executor_kind, "binding_ref": task.binding_ref,
             "functional_validation": proof,
             "publication": publication_projection(publication),

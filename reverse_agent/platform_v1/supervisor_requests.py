@@ -292,9 +292,12 @@ class SupervisorRequests:
         review_outlook = None
         for row in control.list_goal_tasks(goal.id):
             events = control.task_store.get_events(row["task_id"])
-            selected = next((event.metadata for event in reversed(events) if event.type == "MODEL_SELECTED"), {})
+            selected = next((event.metadata for event in reversed(events) if event.type == "MODEL_SELECTED"
+                             and (event.metadata.get("binding_ref") or event.metadata.get("review_outlook"))), {})
             outlook = selected.get("review_outlook")
-            if outlook and review_outlook is None:
+            if outlook and (review_outlook is None or
+                    {"ready": 0, "held": 1, "none": 2}.get(outlook.get("state"), 0) >
+                    {"ready": 0, "held": 1, "none": 2}.get(review_outlook.get("state"), 0)):
                 review_outlook = outlook
             steps[str(row["plan_task_id"])] = {
                 "step": str(row["plan_task_id"]), "task_id": row["task_id"], "status": row["status"],

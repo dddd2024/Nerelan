@@ -898,7 +898,7 @@ class CombinedTrustedHost:
                             refused_models: Sequence[str] = (), forecast: bool = False, quota_evidence: Mapping[str, Any] | None = None,
                             probe_availability: bool = True, avoid_bindings: Sequence[str] = (),
                             stall_tier: int | None = None, quota_held_binding: str = "",
-                            quota_preferred_tier: int = 0) -> dict[str, Any]:
+                            quota_preferred_tier: int = 0, review_outlook: Any = None) -> dict[str, Any]:
         """Route across the entire runnable catalog, including discovered connections."""
         if (task.kind == "review" or task.agent_role == "reviewer") and task.artifact_input is None:
             raise TaskStoreError("model_review_artifact_input_required")
@@ -1137,7 +1137,7 @@ class CombinedTrustedHost:
                                 rpm_by_pool=rpm_by_pool,
                                 tpm_by_pool=tpm_by_pool, executor_timeouts=executor_timeouts,
                                 quota_held_binding=quota_held_binding,
-                                quota_preferred_tier=quota_preferred_tier)
+                                quota_preferred_tier=quota_preferred_tier, review_outlook=review_outlook)
             decision["context_packet_reservation"] = 16384 + 256
             if window_pool is not None:
                 decision["pool_source"] = window_pool["pool_source"]

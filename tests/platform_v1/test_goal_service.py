@@ -1379,3 +1379,57 @@ def test_compact_quota_fit_for_plan_omits_absent_status_in_deep_alternative():
         },
     })
     assert compact["alternative"]["alternative"] == {}
+
+
+@pytest.mark.parametrize("until", [None, 123.0])
+def test_review_outlook_records_quota_wait_even_without_reset(until):
+    from types import SimpleNamespace
+    store, control, _, service = _services()
+    tasks = [{"id": "implement", "title": "Edit", "instruction": "Edit", "kind": "code", "difficulty": 3},
+             {"id": "review", "title": "Review", "instruction": "Review", "kind": "review", "difficulty": 4,
+              "dependencies": ["implement"], "artifact_input": {"plan_task_id": "implement"}}]
+    goal = SimpleNamespace(tasks=tasks, id="not-launched", revision=1)
+    calls = []
+    def resolver(task, *, goal, review_outlook=None, **kwargs):
+        if task.kind == "review":
+            calls.append(kwargs)
+            return {"binding_ref": "reviewer", "quota_admission": {"decision": "quota_wait", "until": until}}
+        row = {"model_id": "author", "binding_id": "implementation", "executor_id": "opencode"}
+        return {"binding_ref": "implementation", "review_outlook": review_outlook(row)}
+    service.task_resolver = resolver
+    result = service._resolve_with_review(service._normalize_task(tasks[0], seq=0), goal=goal, _outlook_authors=lambda _: {})
+    assert result["binding_ref"] == "implementation"
+    assert result["review_outlook"] == {"state": "held", **({"until": until} if until is not None else {})}
+    assert calls[0]["author_models"] == ("author",)
+    assert calls[0]["probe_availability"] is False
+    store._conn.close()
+
+
+
+def test_implementation_reserves_only_ready_review_family_in_router_choice():
+    from types import SimpleNamespace
+    from test_model_router import candidate, choose
+    store, control, _, service = _services()
+    tasks = [{"id": "implement", "title": "Edit", "instruction": "Edit", "kind": "code", "difficulty": 4},
+             {"id": "review", "title": "Review", "instruction": "Review", "kind": "review", "difficulty": 4,
+              "dependencies": ["implement"], "artifact_input": {"plan_task_id": "implement"}}]
+    goal = SimpleNamespace(tasks=tasks, id="not-launched", revision=1)
+    pool = [candidate("b", "kimi-k3"), candidate("a", "deepseek-v4-pro", "subscription")]
+    table = {"kimi-k3": {"tiers": {"code": 4, "review": 4}},
+             "deepseek-v4-pro": {"tiers": {"code": 4, "review": 3}}}
+    def resolver(task, *, goal, review_outlook=None, **kwargs):
+        from reverse_agent.platform_v1.model_router import ModelSelectionError
+        try:
+            return choose(pool, difficulty=task.difficulty, kind=task.kind, capability_table=table,
+                          author_models=kwargs.get("author_models", ()), review_outlook=review_outlook,
+                          **({"profiles": {}} if task.kind == "review" else {}))
+        except ModelSelectionError as exc:
+            error = TaskStoreError(str(exc))
+            error.decision = exc.decision
+            raise error from exc
+    service.task_resolver = resolver
+    result = service._resolve_with_review(service._normalize_task(tasks[0], seq=0), goal=goal,
+                                          _outlook_authors=lambda _: {})
+    assert result["binding_ref"] == "a"
+    assert result["review_outlook"] == {"state": "ready"}
+    store._conn.close()

@@ -412,6 +412,11 @@ def test_review_resolves_author_before_selection_even_in_reordered_plan(monkeypa
     goals.launch(goal.id, expected_revision=1, window_id=autonomy.activate(_window_payload(goal.repository)).id)
     tasks = {link["plan_task_id"]: store.get_task(link["task_id"]) for link in control.list_goal_tasks(goal.id)}
     assert tasks["T001"].binding_ref == "cheap"
+    selected = next(event.metadata for event in store.get_events(tasks["T001"].id)
+                    if event.type == "MODEL_SELECTED")
+    assert selected["review_outlook"]["state"] in {"ready", "held", "none"}
+    response, _ = goals._locked_snapshot(goal.id)
+    assert response["review_outlook"]["T001"] == selected["review_outlook"]
     author_model = host._store.get_binding_public(tasks["T001"].binding_ref)["model_id"]
     reviewer_model = host._store.get_binding_public(tasks["T002"].binding_ref)["model_id"]
     assert reviewer_model != author_model
@@ -937,3 +942,70 @@ def test_clean_unproven_beats_cooling_proven_on_moderate_difficulty():
     with pytest.raises(Exception, match="review_not_independent"):
         choose([candidate("free-new", "unmeasured-free-model", cost="free")],
                difficulty=3, kind="review", author_models=("other-model",))
+
+
+@pytest.mark.parametrize("options", [{}, {"quota_held_binding": "old", "quota_preferred_tier": 4},
+                                      {"avoid_bindings": ("old",), "stall_tier": 4},
+                                      {"failed_model": "glm-5.3", "failed_tier": 3}])
+def test_review_outlook_selects_complete_qualifying_route(options):
+    pool = [candidate("b", "kimi-k3"), candidate("a", "deepseek-v4-pro", "subscription")]
+    seen = []
+    def outlook(row):
+        seen.append(row["binding_id"])
+        return {"state": "ready" if row["binding_id"] == "a" else "held", "until": 123}
+    result = choose(pool, difficulty=4, review_outlook=outlook, **options)
+    assert result["binding_ref"] == "a"
+    assert set(seen) == {"a", "b"}
+    assert result["review_outlook"]["state"] == "ready"
+    assert result["score_breakdown"] == next(row["score_breakdown"] for row in result["candidates"]
+                                              if row["binding_id"] == "a")
+    assert result["model_id"] == "deepseek-v4-pro"
+
+
+def test_review_outlook_never_weakens_implementation_and_does_not_block():
+    pool = [candidate("weak", "glm-5.3"), candidate("strong", "kimi-k3")]
+    result = choose(pool, difficulty=4, review_outlook=lambda row: {
+        "state": "ready" if row["binding_id"] == "weak" else "held", "until": 123})
+    assert result["binding_ref"] == "strong"
+    assert result["tier"] == 4
+    assert result["review_outlook"] == {"state": "held", "until": 123}
+
+
+def test_review_outlook_considers_more_than_evidence_limit():
+    pool = [candidate(str(i), "kimi-k3") for i in range(8)]
+    result = choose(pool, difficulty=4, review_outlook=lambda row: {
+        "state": "ready" if row["binding_id"] == "7" else "none"})
+    assert result["binding_ref"] == "7"
+
+
+
+def test_review_availability_earliest_wait_excludes_author_and_weak_routes():
+    from reverse_agent.platform_v1.model_router import ModelSelectionError
+    def held(ref, model, until):
+        from datetime import datetime, timezone
+        reset = datetime.fromtimestamp(until, timezone.utc).isoformat()
+        return candidate(ref, model, quota={"reason": "quota_capacity", "until": reset})
+    pool = [held("author", "opus", 1), held("weak", "glm-5.3", 2),
+            held("later", "kimi-k3", 200), held("earlier", "deepseek-v4-pro", 100)]
+    with pytest.raises(ModelSelectionError) as caught:
+        choose(pool, difficulty=4, kind="review", author_models=("opus",))
+    assert caught.value.decision["review_availability"] == {"state": "held", "until": 100}
+
+
+def test_review_availability_unknown_reset_and_multiple_admitted_holds():
+    pool = [candidate("later", "kimi-k3", quota_admission={"decision": "quota_wait", "until": 200}),
+            candidate("earlier", "deepseek-v4-pro", quota_admission={"decision": "quota_wait", "until": 100})]
+    result = choose(pool, difficulty=4, kind="review", author_models=("opus",))
+    assert result["review_availability"] == {"state": "held", "until": 100}
+    result = choose([dict(pool[0], quota_admission={"decision": "quota_wait", "until": None})],
+                    difficulty=4, kind="review", author_models=("opus",))
+    assert result["review_availability"] == {"state": "held"}
+
+
+
+def test_review_preference_uses_plan_floor_not_original_implementer_tier():
+    pool = [candidate("b", "opus"), candidate("a", "kimi-k3", "subscription")]
+    result = choose(pool, difficulty=4, review_outlook=lambda row: {
+        "state": "ready" if row["binding_id"] == "a" else "none"})
+    assert result["binding_ref"] == "a"
+    assert result["tier"] == 4
