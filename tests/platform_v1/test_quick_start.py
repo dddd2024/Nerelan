@@ -292,9 +292,25 @@ def test_estimate_difficulty_uses_scope_risk_and_size():
     assert (narrow["implement"], narrow["review"]) == (2, 3)
     risky = estimate_difficulty(["a/b.py"], checks, "Only touch `.github/workflows/ci.yml`.")
     assert (risky["implement"], risky["review"]) == (4, 4)
+    root_risky = estimate_difficulty(["a/b.py"], checks, "Only touch `pyproject.toml`.")
+    assert (root_risky["implement"], root_risky["review"]) == (4, 4)
     no_scope = estimate_difficulty([], checks, "short body")
     assert (no_scope["implement"], no_scope["review"]) == (3, 4)
     assert estimate_difficulty([f"src/{index}.py" for index in range(6)], checks)["implement"] == 4
+    assert estimate_difficulty(["src/app.py", *[f"tests/test_{index}.py" for index in range(4)]], checks)["implement"] == 3
+
+
+def test_planned_goal_tasks_carry_difficulty_signals_and_pass_validation():
+    checks = [{"profile_id": "python_pytest", "working_directory": ".", "targets": [
+        "tests/platform_v1/test_quick_start.py"]}]
+    tasks = quick_start.team_tasks("#1901", checks, ["src/app.py"], "short body")
+    implement, review = tasks
+    assert (implement["difficulty"], review["difficulty"]) == (2, 3)
+    assert implement["difficulty_signals"] == review["difficulty_signals"]
+    assert implement["difficulty_signals"]["source_path_count"] == 1
+    assert implement["difficulty_signals"]["high_risk"] is False
+    assert quick_start.task_traits(implement) == (2, "code")
+    assert quick_start.task_traits(review) == (3, "review")
 
 
 def test_scope_reaches_only_a_checked_implementation_task():

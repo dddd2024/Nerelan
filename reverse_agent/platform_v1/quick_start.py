@@ -53,7 +53,7 @@ _PYTEST_TARGET = re.compile(r"(?<![\w/.-])(tests/[A-Za-z0-9_./-]+\.py)\b")
 _FRONTEND_TESTS = re.compile(r"npm (?:--prefix frontend )?test|vitest|frontend/tests?/", re.I)
 _PYTHON_SOURCE = re.compile(r"(?<![\w/.-])((?:[A-Za-z0-9_]+/)+[A-Za-z0-9_]+\.py)\b")
 _FRONTEND_SOURCE = re.compile(r"(?<![\w/.-])frontend/src/[A-Za-z0-9_./-]+\.tsx?\b")
-_SCOPE_PATH = re.compile(r"(?:[A-Za-z0-9_.-]+/)+(?:\*\*|[A-Za-z0-9_-][A-Za-z0-9_.-]*\.[A-Za-z0-9]{1,8})")
+_SCOPE_PATH = re.compile(r"(?:[A-Za-z0-9_.-]+/)*(?:\*\*|[A-Za-z0-9_-][A-Za-z0-9_.-]*\.[A-Za-z0-9]{1,8})")
 _ONLY_TOUCH = re.compile(r"^Only (?:touch|change|modify) ((?:`[^`\n]+`(?:,\s*(?:and\s+)?|\s+and\s+)?)+)\.(?=\s|$)",
                          re.M | re.I)
 UNPUBLISHABLE = "no_functional_checks"
@@ -204,11 +204,13 @@ def estimate_difficulty(allowed_paths: list[str] | None, checks: list[dict[str, 
     high_risk_paths = list(dict.fromkeys(paths + body_paths))
     high_risk = any(fnmatchcase(path, pattern) for path in high_risk_paths for pattern in R2_PATH_PATTERNS)
     check_file_count = sum(len(check.get("targets", [])) for check in checks)
+    source_path_count = len(paths)
     signals = {"has_allowed_paths": bool(paths), "allowed_path_count": len(paths),
-               "check_file_count": check_file_count, "body_length": len(body_text), "high_risk": high_risk}
+               "source_path_count": source_path_count, "check_file_count": check_file_count,
+               "body_length": len(body_text), "high_risk": high_risk}
     if not paths:
         implement, review = 3, REVIEW_DIFFICULTY
-    elif high_risk or len(paths) > 5:
+    elif high_risk or source_path_count > 5:
         implement, review = 4, 4 if high_risk else max(3, 4)
     elif len(paths) <= 2 and check_file_count <= 2 and len(body_text) < 2500:
         implement, review = 2, 3
