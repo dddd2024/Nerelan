@@ -26,6 +26,38 @@ RELIABILITY_PRIOR_WEIGHT = 4.0
 # Highest exploration rate an expiring, unmeasured allowance can reach: half of the
 # eligible first attempts still go to the best measured route.
 EXPIRING_EXPLORATION_CAP = .5
+# Exploration of an unreliable unproven route (#1890) backs off with its consecutive
+# non-completions: one share of the exploration budget per streak length, up to
+# ``EXPLORATION_BACKOFF_MAX_SLOTS``; then it waits until it completes once.
+EXPLORATION_BACKOFF_MAX_SLOTS = 8
+
+
+def exploration_backoff(consecutive_non_completions: Any, max_slots: int = EXPLORATION_BACKOFF_MAX_SLOTS) -> float:
+    """The divisor a growing non-completion streak applies to the exploration budget.
+
+    The first exploration retry is unthrottled; each further consecutive
+    non-completion halves its draw threshold, bounded at ``max_slots``.
+    """
+    streak = int(consecutive_non_completions) if type(consecutive_non_completions) is int else 0
+    return float(2 ** min(max(streak - 1, 0), max_slots))
+
+
+def execution_reliability(profile: Mapping[str, Any], kind: str) -> Mapping[str, Any]:
+    """A binding's execution reliability for one kind (#1890), from its profile.
+
+    Capability stays neutral on no-reply/transport rows, but a binding whose
+    recent executions of this kind are mostly non-completions is not a clean
+    unproven route: it may only be explored, with a backoff growing with the
+    consecutive non-completion streak. An empty profile is a new route with no
+    evidence either way: clean, with a zero streak.
+    """
+    row = (profile.get("execution_reliability") or {}).get(kind)
+    if not isinstance(row, Mapping):
+        return {"completed": 0, "non_completions": 0, "consecutive_non_completions": 0,
+                "recent_completed": 0.0, "recent_non_completions": 0.0,
+                "recent_non_completion_ratio": None, "reliable": True}
+    reliable = row.get("reliable", True) is not False
+    return {**row, "reliable": reliable}
 
 
 def measured_reliability_penalty(bucket: Mapping[str, Any]) -> float:
@@ -485,6 +517,9 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
         from .routing_capabilities import tier_detail
         detail = tier_detail(capability_model, profile, kind, difficulty, capability_table, override)
         tier, unproven, tier_source = detail["tier"], detail["unproven"], detail["source"]
+        # A route whose recent executions of this kind mostly ended without a usable
+        # answer is not a clean unproven route (#1890); the figures go to the evidence.
+        reliability = execution_reliability(profile, kind) if unproven else None
         # The decision record cites benchmark sources and confidence (issue 1264).
         tier_basis = {key: detail[key] for key in ("benchmark", "prior_gap") if key in detail}
         reset = reset_decision(reset_signal, now=now, buffer=reset_buffer,
@@ -738,7 +773,8 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
                                           else LIVENESS_CLEAN),
                            availability_rank=int(candidate.get("availability", {}).get("state") not in {"AVAILABLE", "READY"}),
                            score=[quota_penalty, adjusted, -(success if success is not None else -1),
-                                  speed if speed is not None else float("inf")]))
+                                  speed if speed is not None else float("inf")],
+                           **({"execution_reliability": reliability} if reliability is not None else {})))
     if account_feedback is not None:
         try:
             from .multi_account.feedback_policy import apply_routing_feedback
@@ -807,7 +843,21 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
         raise ModelSelectionError("review_not_independent" if artifact_review else "pinned_model_unavailable", excluded=excluded, pin=pin)
     # Review fitness is a hard boundary before retry preferences. A weaker
     # different model must not displace the only qualifying independent model.
-    strict_floor = artifact_review or (has_held_qualifying and not pinned and not failed_model and not refused_models)
+    # When every proven qualifying candidate is degraded, we relax the tier floor
+    # so an unproven fallback can still be selected (#1890). If there are NO
+    # proven qualifying candidates at all we stay strict (no independent reviewer).
+    if artifact_review:
+        proven_floor = [c for c in ranked if not c["unproven"] and c["tier"] >= difficulty]
+        if not proven_floor:
+            strict_floor = True
+        else:
+            has_healthy_proven = any(
+                c["availability_rank"] == 0 and c["liveness_rank"] == 0 and c["quota_penalty"] == 0
+                for c in proven_floor
+            )
+            strict_floor = has_healthy_proven
+    else:
+        strict_floor = has_held_qualifying and not pinned and not failed_model and not refused_models
     pool = [c for c in ranked if c["tier"] >= difficulty] if strict_floor else ranked
     if not pool:
         raise ModelSelectionError("review_not_independent", excluded=excluded)
@@ -847,6 +897,13 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
         return float((c.get("score_breakdown") or {}).get("resource_urgency") or 0.)
     exploratory = sorted((c for c in pool if c["unproven"] and (c["cost_class"] == "free" or expiring(c) > 0)),
                          key=lambda c: -expiring(c))
+    # An unreliable unproven route (#1890) keeps only a bounded exploration path:
+    # its draw threshold shrinks as its consecutive non-completions grow, until it
+    # completes once. A completed execution clears the streak in the profile, so
+    # one success restores normal eligibility.
+    backoff_slots = {c["binding_id"]: min(max(c.get("execution_reliability", {}).get("consecutive_non_completions", 0) - 1, 0),
+                                          EXPLORATION_BACKOFF_MAX_SLOTS)
+                     for c in pool if c["unproven"]}
     if exploration_budget > 0:  # an explicit 0 still turns exploration off
         exploration_budget = max(exploration_budget,
                                  min(EXPIRING_EXPLORATION_CAP, max((expiring(c) for c in exploratory), default=0.)))
@@ -861,8 +918,9 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
     clean_unproven = [
         c for c in pool
         if c["unproven"] and c["availability_rank"] == 0 and c["liveness_rank"] == 0 and c["quota_penalty"] == 0
+           and c.get("execution_reliability", {}).get("reliable", True)
     ]
-    if proven_pool and (has_healthy_proven or not clean_unproven or artifact_review or bool(failed_model)):
+    if proven_pool and (has_healthy_proven or not clean_unproven or bool(failed_model)):
         pool = proven_pool
     qualifying = [c for c in pool if c["tier"] >= difficulty]
     has_healthy_qualifying = any(
@@ -875,15 +933,24 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
         exploratory = [c for c in exploratory if c["availability_rank"] == 0]
     if clean_unproven:
         exploratory = [c for c in exploratory if c["liveness_rank"] == 0] or exploratory
+    # The unreliable unproven route's exploration is gated by its backoff slot.
+    # Exploration never applies to an artifact review (the branch below excludes
+    # it), so such a route can never become the only reviewer of a review step.
+    if any(not c.get("execution_reliability", {}).get("reliable", True) for c in exploratory):
+        exploratory = [c for c in exploratory
+                       if c.get("execution_reliability", {}).get("reliable", True)
+                       or exploration_draw * exploration_backoff(
+                           c.get("execution_reliability", {}).get("consecutive_non_completions", 0),
+                           EXPLORATION_BACKOFF_MAX_SLOTS) < exploration_budget]
     reason = "cheapest_qualifying"
     if pinned:
         chosen, reason = pinned, "pin"
     elif (not failed_model and not artifact_review and difficulty <= 4
           and exploration_draw < exploration_budget and exploratory):
         chosen, reason = exploratory[0], "exploration"
-    elif qualifying and (has_healthy_qualifying or not clean_unproven or artifact_review or bool(failed_model) or difficulty > 4):
+    elif qualifying and (has_healthy_qualifying or not clean_unproven or bool(failed_model) or difficulty > 4):
         chosen = qualifying[0]
-    elif clean_unproven and not artifact_review and not failed_model and difficulty <= 4:
+    elif clean_unproven and not failed_model and difficulty <= 4:
         chosen, reason = clean_unproven[0], "prior_only_unproven"
     elif qualifying:
         chosen = qualifying[0]
@@ -896,7 +963,13 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
                   "escalation_higher_tier" if chosen["tier"] > failed_tier else
                   "retry_different_model" if identity(chosen["model_id"]) != identity(failed_model) else "retry_only_model")
     if artifact_review and chosen["tier"] < difficulty:
-        raise ModelSelectionError("review_not_independent", excluded=excluded)
+        proven_floor = [c for c in ranked if not c["unproven"] and c["tier"] >= difficulty]
+        has_healthy_proven = any(
+            c["availability_rank"] == 0 and c["liveness_rank"] == 0 and c["quota_penalty"] == 0
+            for c in proven_floor
+        )
+        if not proven_floor or has_healthy_proven:
+            raise ModelSelectionError("review_not_independent", excluded=excluded)
     if liveness_fallback and not pinned and not (failed_model and not refused_models):
         # A capability retry keeps its escalation reason; the liveness block records the fallback.
         reason = ("liveness_same_binding_fallback" if chosen["liveness_rank"] == LIVENESS_AVOIDED
@@ -923,6 +996,9 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
     evidence = [{key: item[key] for key in ("binding_id", "model_id", "executor_id", "availability", "tier", "tier_source", "tier_basis", "unproven",
                                             "cost_class", "cost", "quota_penalty", "success_rate", "speed", "score", "score_breakdown", "refusal_risk", "characteristics", "quota_headroom", "reset", "eta_seconds", "throughput")}
                 | ({"resources": item["resources"]} if item.get("resources") else {})
+                # Execution reliability of an unproven route decides whether it was a
+                # clean unproven pick or a bounded exploration retry (#1890); audit it.
+                | ({"execution_reliability": item["execution_reliability"]} if "execution_reliability" in item else {})
                 for item in top]
     return {"difficulty": difficulty, "kind": kind, "binding_ref": chosen["binding_id"],
             "model_id": chosen["model_id"], "executor_kind": chosen["executor_id"], "tier": chosen["tier"], "reason": reason,

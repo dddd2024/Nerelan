@@ -76,6 +76,26 @@ HOST_PLUMBING_CLASSES = _RECLASSIFIED_EXECUTOR_CLASSES | frozenset({
     "server_redirect_forbidden", "server_endpoint_not_loopback", "server_process_start_failed",
     "server_process_exited_before_health", "server_health_timeout", "server_model_provider_required"})
 _NONZERO_EXIT = re.compile(r"opencode_nonzero:exit=(\d+)")
+
+# Execution-reliability tracking (#1890), keyed by binding and task kind from the
+# same task rows capability reads. These classes never judge the model, so they
+# stay capability-neutral below, but a binding that only ever produces them never
+# returned a usable answer: routing needs to stop treating it as a clean unproven
+# route. No-reply/abandoned reviewer calls, host retry and plumbing classes,
+# entitlement answers, transport and dispatch failures are non-completions; a
+# finished attempt — success, a real model failure, a refusal, a REJECT review
+# (reclassified to COMPLETED above) — is a completed execution. Provider capacity
+# answers (quota/rate limits, overload, billing) say nothing about the route's
+# reliability and count as neither.
+RELIABILITY_WINDOW = 10
+# Over this many consecutive non-completions (recency-weighted, newest first), a
+# binding is not a clean unproven route for the kind: it may only be explored
+# under the exploration budget, with a backoff that grows with the streak.
+RELIABILITY_MAX_STREAK = 3
+RELIABILITY_MIN_SAMPLE = 3
+# Over this share of non-completions in the recent window, the binding is not
+# clean unproven for the kind even without a long consecutive streak.
+RELIABILITY_NONCOMPLETION_RATIO = .8
 # Functional validation that failed before judging the model's patch: the attempt was
 # prepared on a base other than the contract's (#1526 host bug), outside the worktree
 # root, or the host could not read its own contract or observation.
@@ -85,6 +105,22 @@ HOST_VALIDATION_DETAILS = _RECLASSIFIED_VALIDATION_DETAILS | frozenset({
     "functional_check_not_run",
 })
 HOST_VALIDATION_PREFIXES = ("functional_contract_", "functional_observation_failed:")
+
+# The stored classes an execution can end with without the route ever answering:
+# host retry/plumbing classes, entitlement answers and transport/dispatch
+# failures (#1890, see RELIABILITY_WINDOW above for how they are used).
+EXECUTION_NONCOMPLETION_CLASSES = frozenset({
+    "model_review_abandoned_no_reply", "review_not_independent", "ambiguous_external_operation",
+    "executor_dispatch_failed", "cleanup_unconfirmed", "review_diff_too_large",
+    "codex_frame_limit_exceeded", "claude_code_frame_limit_exceeded",
+    "codex_stream_limit_exceeded", "claude_code_stream_limit_exceeded",
+    "review_refused_by_upstream", "functional_check_not_run",
+    "orphaned_preparation", "executor_stalled", "server_stream_stalled",
+    "executor_terminated", "host_version_changed", UPSTREAM_CONNECTION,
+    OWNER_WINDOW_POOL_MISROUTE, BLOCKED_CLASS, PROVIDER_QUOTA_LIMIT,
+    *_RECLASSIFIED_EXECUTOR_CLASSES, *_RECLASSIFIED_VALIDATION_DETAILS,
+    *HOST_VALIDATION_DETAILS,
+})
 
 
 def neutral_failure(classification: str, detail: str) -> str:
@@ -148,6 +184,69 @@ def _recency_weight(updated_at: Any, now_ts: float) -> float:
     return 0.5 ** (max(0.0, now_ts - ts) / RELIABILITY_HALF_LIFE_SECONDS)
 
 
+def _execution_reliability(profile: dict[str, Any], kind: Any, status: str, classification: str,
+                           detail: str, weight: float, refused: bool = False) -> None:
+    """One task row's contribution to the binding's execution reliability for its kind.
+
+    Completed executions (successes, real model failures, refusals) and the
+    no-reply/transport/dispatch classes above count; provider capacity answers
+    (quota/rate limits, overload, billing) and unfinished tasks count as neither.
+    Rows arrive newest-first, so the consecutive streak resets at the first
+    completed execution met, which is the newest one.
+    """
+    if not isinstance(kind, str) or not kind:
+        return
+    if status in OK_STATUSES or refused:
+        outcome = "completed"
+    elif status != "FAILED":
+        return  # unfinished rows carry no outcome
+    elif (classification in EXECUTION_NONCOMPLETION_CLASSES
+          or classification in HOST_RETRY_CLASSES
+          or classification.startswith(("model_unavailable", "model_review_abandoned_no_reply"))
+          or upstream_connection_failure(classification, detail)):
+        outcome = "non_completion"
+    elif neutral_failure(classification, detail):
+        return  # capacity or the account's answer: no evidence about the route answering
+    else:
+        outcome = "completed"  # a judged model failure is a completed execution
+    reliability = profile["_reliability"].setdefault(
+        kind, {"completed": 0, "non_completions": 0, "_recent_completed": 0.0, "_recent_non_completions": 0.0,
+               "consecutive_non_completions": 0, "_streak_done": False})
+    reliability["completed" if outcome == "completed" else "non_completions"] += 1
+    recent_key = "_recent_completed" if outcome == "completed" else "_recent_non_completions"
+    if reliability["_recent_completed"] + reliability["_recent_non_completions"] < RELIABILITY_WINDOW:
+        reliability[recent_key] += weight
+    if outcome == "completed":
+        reliability["_streak_done"] = True  # streak counts only the newest rows
+    elif not reliability["_streak_done"]:
+        reliability["consecutive_non_completions"] += 1
+
+
+def _finalize_reliability(profile: dict[str, Any]) -> None:
+    """Publish per-kind execution reliability: totals, recency-weighted window and streak."""
+    tracked = profile.pop("_reliability")
+    if not tracked:
+        return
+    published = {}
+    for kind, row in tracked.items():
+        recent_completed = round(row["_recent_completed"], 4)
+        recent_non = round(row["_recent_non_completions"], 4)
+        sample = recent_completed + recent_non
+        published[kind] = {
+            "completed": row["completed"], "non_completions": row["non_completions"],
+            "consecutive_non_completions": row["consecutive_non_completions"],
+            "recent_completed": recent_completed, "recent_non_completions": recent_non,
+            "recent_non_completion_ratio": round(recent_non / sample, 4) if sample else None,
+            # A completed execution restores eligibility: only an unbroken streak of
+            # non-completions (by count, or by share of the recent window) keeps the
+            # route unreliable (#1890: explore with backoff until it completes once).
+            "reliable": not (
+                row["consecutive_non_completions"] > RELIABILITY_MAX_STREAK
+                or (row["consecutive_non_completions"] > 0 and sample >= RELIABILITY_MIN_SAMPLE
+                    and recent_non >= RELIABILITY_NONCOMPLETION_RATIO * sample))}
+    profile["execution_reliability"] = published
+
+
 def compute_agent_profiles(store: Any, *, limit: int = 500, now: float | None = None) -> dict[str, dict[str, Any]]:
     """Profiles for the most recent ``limit`` model-backed tasks, keyed by binding_ref."""
     return _compute_agent_profiles(store, limit=limit, now=now, reclassify=True)
@@ -206,13 +305,15 @@ def _compute_agent_profiles(store: Any, *, limit: int, now: float | None,
     refused_tasks = {row["task_id"] for row in conn.execute(
         f"SELECT DISTINCT task_id FROM task_events WHERE type='MODEL_REFUSED' AND task_id IN ({marks})", ids)}
     grouped: dict[str, dict[str, Any]] = {}
+    # Rows are newest-first (ORDER BY rowid DESC above), so the reliability
+    # counters a task updates always describe the attempts newer than it.
     for row in tasks:
         profile = grouped.setdefault(row["binding_ref"], {
             "binding_ref": row["binding_ref"], "executor_kind": row["executor_kind"], "attempts": 0,
             "ok": 0, "failed": 0, "timeouts": 0, "rate_limited": 0, "failure_kinds": {}, "observed_tokens": 0,
             "failure_attribution": {"capability": 0, "upstream": 0, "executor": 0},
             "_recent_attempts": 0.0, "_recent_ok": 0.0,
-            "_ok_seconds": [], "_timeout_seconds": [], "_ok_tokens": []})
+            "_ok_seconds": [], "_timeout_seconds": [], "_ok_tokens": [], "_reliability": {}})
         attribution = profile["failure_attribution"]
         weight = _recency_weight(row["updated_at"], now_ts)
         status = row["status"]
@@ -220,10 +321,14 @@ def _compute_agent_profiles(store: Any, *, limit: int, now: float | None,
         span = spans.get(row["id"], ["", ""])
         seconds = _seconds(span[0], span[1]) if span[0] and span[1] else None
         if classification.startswith("model_unavailable"):
+            _execution_reliability(profile, task_kinds.get(row["id"]), status, classification,
+                                   row["failure_detail"] or "", weight)
             if status == "FAILED":
                 attribution["executor"] += 1
             continue  # entitlement and transient dispatch errors are not capability evidence
         if classification in {EXECUTOR_TERMINATED, HOST_VERSION_CHANGED}:
+            _execution_reliability(profile, task_kinds.get(row["id"]), status, classification,
+                                   row["failure_detail"] or "", weight)
             if status == "FAILED":
                 attribution["executor"] += 1
             continue  # the machine stopped the agent (shutdown, closed console, redeploy): no evidence
@@ -235,6 +340,8 @@ def _compute_agent_profiles(store: Any, *, limit: int, now: float | None,
         if status == "FAILED" and classification == PROVIDER_QUOTA_LIMIT:
             # Provider-side capacity, seen before any capability was exercised:
             # keep only the tokens the attempt already spent.
+            _execution_reliability(profile, task_kinds.get(row["id"]), status, classification,
+                                   row["failure_detail"] or "", weight)
             profile["observed_tokens"] += tokens.get(row["id"], 0)
             profile["provider_quota_limited"] = profile.get("provider_quota_limited", 0) + 1
             attribution["upstream"] += 1
@@ -257,6 +364,8 @@ def _compute_agent_profiles(store: Any, *, limit: int, now: float | None,
         neutral = "" if status in OK_STATUSES else neutral_failure(classification, detail)
         if not reclassify and neutral in (_RECLASSIFIED_EXECUTOR_CLASSES | _RECLASSIFIED_VALIDATION_DETAILS):
             neutral = ""
+        _execution_reliability(profile, task_kinds.get(row["id"]), status, classification, detail, weight,
+                               refused=row["id"] in refused_tasks or classification in {"model_refused", "no_willing_model"})
         if neutral:
             # Host, quota or plumbing failure: keep the tokens it spent and the cause,
             # never an attempt or a failure of this model (nor a content/difficulty count).
@@ -348,6 +457,7 @@ def _compute_agent_profiles(store: Any, *, limit: int, now: float | None,
         profile["p90_ok_seconds"] = round(_p90(ok_seconds)) if ok_seconds else None
         profile["median_ok_tokens"] = round(median(ok_tokens)) if ok_tokens else None
         profile["recommended_timeout_seconds"] = _recommend_timeout(ok_seconds, timeout_seconds)
+        _finalize_reliability(profile)
     return grouped
 
 
