@@ -228,6 +228,13 @@ def digest(value: Any) -> str:
     return artifacts._digest(value)
 
 
+def _unwrap_answer(text: str) -> str:
+    match = re.fullmatch(r"```(?:json)?[ \t]*\r?\n(.*?)\r?\n```", text.strip(), re.DOTALL)
+    if match and not any(line.lstrip().startswith("```") for line in match[1].splitlines()):
+        return match[1]
+    return text
+
+
 def parse_response(text: str, *, normalize: bool = True) -> dict[str, Any]:
     def unique(pairs):
         result = {}
@@ -239,7 +246,7 @@ def parse_response(text: str, *, normalize: bool = True) -> dict[str, Any]:
     try:
         if not isinstance(text, str) or len(text.encode()) > 256 * 1024:
             raise ValueError()
-        result = json.loads(text, object_pairs_hook=unique,
+        result = json.loads(_unwrap_answer(text), object_pairs_hook=unique,
                             parse_constant=lambda _: (_ for _ in ()).throw(ValueError()))
         if (not isinstance(result, dict) or set(result) != {"verdict", "findings"}
                 or result["verdict"] not in {"ACCEPT", "REJECT"}
@@ -493,7 +500,7 @@ def verified_evidence(store, task, run, *, require_accept=True):
             "head", "tree", "base", "workspace_identity", "binding_ref", "selected_model", "binding_identity",
             "actual_models", "authors", "request_digest", "request_id", "response", "response_digest",
             "quota_observations", "result"}
-        if (not isinstance(evidence, dict) or set(evidence) != required or evidence["version"] != 1
+        if (not isinstance(evidence, dict) or set(evidence) not in (required, required | {"answer_unwrapped"}) or evidence["version"] != 1
                 or type(evidence["lease_epoch"]) is not int
                 or not isinstance(evidence["request_id"], str) or not evidence["request_id"].strip()
                 or not isinstance(evidence["request_digest"], str) or len(evidence["request_digest"]) != 64
@@ -504,7 +511,9 @@ def verified_evidence(store, task, run, *, require_accept=True):
                 or not evidence["binding_identity"].get("connection_id")
                 or not evidence["binding_identity"].get("provider_id")):
             raise TaskStoreError("review_not_independent")
-        if (row["value"] != digest(evidence) or row["raw_json_digest"] != digest(evidence)
+        if (evidence.get("answer_unwrapped") != (
+                    "fence" if _unwrap_answer(evidence["response"]) != evidence["response"] else None)
+                or row["value"] != digest(evidence) or row["raw_json_digest"] != digest(evidence)
                 or row["status"] != "BOUND" or evidence["evidence_kind"] != "model_review"
                 or evidence["run_id"] != run.run_id or evidence["execution_id"] != task.execution_id
                 or evidence["input_digest"] != digest(binding) or evidence["binding_ref"] != task.binding_ref
@@ -712,6 +721,8 @@ def execute_review(service, task_id, workspace_root, lease):
                     "request_digest": digest(request), "request_id": reply["request_id"],
                     "response": reply["response"], "response_digest": hashlib.sha256(reply["response"].encode()).hexdigest(),
                     "quota_observations": reply.get("quota_observations", []), "result": result}
+                if _unwrap_answer(reply["response"]) != reply["response"]:
+                    evidence["answer_unwrapped"] = "fence"
                 _check_crash_seam("MODEL_REVIEW_BEFORE_EVIDENCE")
                 store._bind_artifact_evidence(task_id, category=CATEGORY, label=task.execution_id,
                                               document=evidence, lease=lease)
