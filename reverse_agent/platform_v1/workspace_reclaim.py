@@ -78,15 +78,14 @@ LOG = logging.getLogger(__name__)
 DEFAULT_RETENTION_DAYS = 3.0
 DEFAULT_LOW_DISK_GB = 10.0
 DEFAULT_LOW_DISK_RETENTION_DAYS = 1.0
-# An unfinished Goal that is idle this long stops holding its tasks' worktrees, whatever
-# its window: a continuous window never expires, so "window active" alone held them
-# forever (round 12, Owner decision 2026-12-05 on disk management). Idle means: not
-# COMPLETED (publication may still read a completed Goal's results), no open landing,
-# every linked or escalated task terminal, and nothing (the Goal, any of those tasks)
-# changed for this long. Accepted results stay under refs/nerelan/accepted-artifacts/,
-# and dirty or unpushed work is kept unless preserve first writes it to
-# refs/nerelan/reclaimed/; accepted producer worktrees can be restored from their
-# accepted-artifact refs.
+# A Goal that is idle this long stops holding its tasks' worktrees, whatever its window:
+# a continuous window never expires, so "window active" alone held them forever (round
+# 12, Owner decision 2026-12-05 on disk management). Idle means: no open landing, every
+# linked or escalated task terminal, and nothing (the Goal, any of those tasks) changed
+# for this long. A COMPLETED Goal awaiting publication is included (#1909): accepted
+# results stay under refs/nerelan/accepted-artifacts/, from which artifact_handoff
+# restores a reclaimed producer worktree, and dirty or unpushed work is kept unless
+# preserve first writes it to refs/nerelan/reclaimed/.
 DEFAULT_STALE_GOAL_DAYS = 14.0
 LOW_DISK_SWEEP_SECONDS = 3600.0
 DEFAULT_DISPATCH_MIN_FREE_GB = 2.0
@@ -291,9 +290,9 @@ def _task_holds(db, *, now: float, retention_days: float,
     A Goal may still read its tasks' worktrees (handoff, review repair, publication,
     landing) until it is superseded or its landing is complete: all of them while its
     window is active or a landing is open, and otherwise those of its results, blocked
-    steps and rejected reviews until it is COMPLETED. An unfinished Goal idle for
-    ``stale_goal_days`` (see ``DEFAULT_STALE_GOAL_DAYS``) holds nothing, even in an
-    active window.
+    steps and rejected reviews until it is COMPLETED. A Goal without an open landing
+    that is idle for ``stale_goal_days`` (see ``DEFAULT_STALE_GOAL_DAYS``) holds
+    nothing, even in an active window or COMPLETED and unpublished.
     """
     if db is None:
         return {}
@@ -359,9 +358,7 @@ def _task_holds(db, *, now: float, retention_days: float,
         row = rows.get(task_id, {})
         if status in ("SUPERSEDED", "CANCELLED") or (status == "COMPLETED" and landed):
             continue
-        if status != "COMPLETED" and not landing and idle(goal_id):
-            continue
-        if status == "COMPLETED" and not active and not landing and not landed:
+        if not landing and idle(goal_id):
             continue
         if is_esc:
             dst_status = rows.get(to_task_id, {}).get("status", "") if to_task_id else ""
@@ -1007,7 +1004,7 @@ def main(argv=None) -> int:
                         help="with --task-db: also reclaim terminal tasks' worktrees that hold work, "
                              "after keeping it under " + PRESERVE_PREFIX)
     parser.add_argument("--stale-goal-days", type=float, default=DEFAULT_STALE_GOAL_DAYS,
-                        help="an unfinished Goal with no open landing whose tasks are all terminal "
+                        help="a Goal with no open landing whose tasks are all terminal "
                              "and that changed nothing for this many days no longer holds its "
                              "tasks' worktrees (minimum 1)")
     parser.add_argument("--apply", action="store_true", help="delete; default is a dry run")

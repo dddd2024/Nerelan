@@ -482,3 +482,69 @@ def test_consumer_binding_is_idempotent_and_rejects_stale_or_conflicting_writes(
         store._bind_artifact_evidence(consumer, category=INPUT_CATEGORY, label=store.get_task(consumer).execution_id,
                                       document=conflicting, lease=lease)
     assert load_input_binding(store.get_task(consumer)) == bound
+
+
+def reclaim_worktree(worktree):
+    """Remove a producer worktree the way workspace reclaim does, keeping its work first."""
+    from reverse_agent.platform_v1 import workspace_reclaim
+    record = workspace_reclaim.remove({"path": str(worktree), "name": worktree.name, "kind": "worktree",
+                                       "reclaim": True, "head": git(worktree, "rev-parse", "HEAD"),
+                                       "preserve": True})
+    assert record["removed"] is True, record
+    assert record["preserved_ref"].startswith("refs/nerelan/reclaimed/")
+    assert not worktree.exists()
+
+
+@pytest.mark.parametrize("engine", ["ordinary", "durable"])
+def test_reclaimed_producer_worktree_is_restored_from_its_accepted_ref(goal_checks, tmp_path, engine):
+    from reverse_agent.platform_v1.artifact_handoff import ACCEPTED_CATEGORY, _load_evidence, load_input_binding
+    root, base, store, *_ = goal_checks
+    producer_id, consumer_id, created, _, service = dependent_execution(goal_checks, engine, "single")
+    execute = execution_method(service, engine, "single")
+    assert execute(producer_id, workspace_root=str(tmp_path / "worktrees")).success
+    producer = store.get_task(producer_id)
+    assert producer.status == "READY_FOR_REVIEW"
+    exported = _load_evidence(producer, ACCEPTED_CATEGORY, producer.execution_id)
+    worktree = created[0].prepared.worktree
+    reclaim_worktree(worktree)
+    outcome = execute(consumer_id, workspace_root=str(tmp_path / "worktrees"))
+    assert outcome.success is True, outcome
+    # Restored at the recorded path as accepted: HEAD at the proof head, output uncommitted.
+    assert worktree.is_dir()
+    assert git(worktree, "rev-parse", "HEAD") == exported["source_head"] == base
+    assert git(worktree, "diff", "--cached", "--name-only") == ""
+    assert git(worktree, "diff", "--name-only") == "app.py"
+    assert (worktree / "app.py").read_text() == "value = 2\n"
+    assert git(root, "rev-parse", exported["ref"]) == exported["commit"]
+    bound = load_input_binding(store.get_task(consumer_id))
+    assert bound["producer"] == exported
+    assert functional_evidence(store.get_task(consumer_id))["verified"] is True
+    assert created[1].calls == []
+
+
+@pytest.mark.parametrize("ref_state", ["missing", "tampered"])
+def test_reclaimed_producer_without_its_verified_ref_is_not_restored(goal_checks, tmp_path, ref_state):
+    from reverse_agent.platform_v1.artifact_handoff import (ACCEPTED_CATEGORY, INPUT_CATEGORY, _load_evidence,
+                                                            bind_consumer_input)
+    root, _, store, *_ = goal_checks
+    producer, consumer, created, router, service = dependent_execution(goal_checks, "ordinary", "single")
+    assert service.execute(producer, workspace_root=str(tmp_path / "worktrees")).success
+    task = store.get_task(producer)
+    exported = _load_evidence(task, ACCEPTED_CATEGORY, task.execution_id)
+    worktree = created[0].prepared.worktree
+    reclaim_worktree(worktree)
+    if ref_state == "missing":
+        git(root, "update-ref", "-d", exported["ref"])
+    else:
+        # Same tree and parent, different commit: it is not the accepted object.
+        forged = git(root, "-c", "user.name=forger", "-c", "user.email=forger@example.invalid",
+                     "commit-tree", exported["tree"], "-p", exported["source_head"], "-m", "forged")
+        git(root, "update-ref", exported["ref"], forged)
+    registered = git(root, "worktree", "list", "--porcelain")
+    lease = durable(store, router).acquire_lease(task_id=consumer, lease_owner="input-owner")
+    with pytest.raises(TaskStoreError, match="artifact_producer_worktree_reclaimed"):
+        bind_consumer_input(store, consumer, lease=lease)
+    assert not worktree.exists()
+    assert git(root, "worktree", "list", "--porcelain") == registered
+    consumer_task = store.get_task(consumer)
+    assert _load_evidence(consumer_task, INPUT_CATEGORY, consumer_task.execution_id) is None

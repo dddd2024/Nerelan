@@ -384,24 +384,53 @@ def load_input_binding(task: Any, *, include_merge: bool = True) -> dict[str, An
 
 
 def _restore_reclaimed_worktree(store: Any, producer: Any, proof: Mapping[str, Any], path: Path) -> Path:
-    accepted = _load_evidence(producer, ACCEPTED_CATEGORY, producer.execution_id)
-    if not isinstance(accepted, Mapping) or accepted.get("ref") != _retention_ref(producer):
-        raise TaskStoreError("artifact_producer_worktree_reclaimed")
+    """Recreate a reclaimed producer worktree from its verified accepted-artifact ref.
+
+    The ref commit holds the accepted tree on top of the proof head, so the checkout is
+    put back as it was accepted: HEAD at the proof head, the accepted output uncommitted.
+    Rebuildable caches (node_modules) are not restored; workspace preparation does that.
+    Nothing is created unless the ref matches the accepted binding and the proof; the
+    caller still runs the unchanged checkpoint-proof verification afterwards.
+    """
     from .functional_validation import git_output
+    reclaimed = TaskStoreError("artifact_producer_worktree_reclaimed")
+    accepted = _load_evidence(producer, ACCEPTED_CATEGORY, producer.execution_id)
+    if (not isinstance(accepted, Mapping) or accepted.get("ref") != _retention_ref(producer)
+            or accepted.get("source_head") != proof.get("head") or accepted.get("tree") != proof.get("tree")
+            or accepted.get("run_id") != proof.get("run_id") or os.path.lexists(path)
+            or not all(isinstance(accepted.get(key), str) and re.fullmatch(r"[0-9a-f]{40}", accepted[key])
+                       for key in ("commit", "tree", "source_head"))):
+        raise reclaimed
     try:
         from .repository_workspace import resolve_repository_workspace
         source = resolve_repository_workspace(producer.repository).repo_dir
-        commit = git_output(source, "rev-parse", "--verify", accepted["ref"])
-        tree = git_output(source, "rev-parse", f"{accepted['ref']}^{{tree}}")
+        verified = (git_output(source, "rev-parse", "--verify", accepted["ref"] + "^{commit}") == accepted["commit"]
+                    and git_output(source, "rev-parse", accepted["commit"] + "^{tree}") == accepted["tree"]
+                    and git_output(source, "rev-list", "--parents", "-n", "1", accepted["commit"]).split()
+                    == [accepted["commit"], accepted["source_head"]])
     except Exception as exc:
-        raise TaskStoreError("artifact_producer_worktree_reclaimed") from exc
-    if (commit != accepted.get("commit") or tree != accepted.get("tree")
-            or accepted.get("source_head") != proof.get("head")):
-        raise TaskStoreError("artifact_producer_worktree_reclaimed")
-    result = subprocess.run(["git", "-C", str(source), "worktree", "add", "--detach", str(path), proof["head"]],
-                            capture_output=True, text=True, check=False)
-    if result.returncode:
-        raise TaskStoreError("artifact_producer_worktree_reclaimed")
+        raise reclaimed from exc
+    if not verified:
+        raise reclaimed
+
+    def run(*args: str, cwd: Path) -> bool:
+        try:
+            return subprocess.run(["git", "-C", str(cwd), "-c", f"core.hooksPath={os.devnull}", *args],
+                                  stdin=subprocess.DEVNULL, capture_output=True, timeout=300,
+                                  check=False).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    if not run("worktree", "add", "--detach", str(path), accepted["commit"], cwd=source):
+        raise reclaimed
+    try:
+        restored = (run("reset", "-q", "--mixed", accepted["source_head"], cwd=path)
+                    and git_output(path, "rev-parse", "HEAD") == accepted["source_head"])
+    except Exception:
+        restored = False
+    if not restored:
+        run("worktree", "remove", "--force", str(path), cwd=source)
+        raise reclaimed
     return path.resolve(strict=True)
 
 
