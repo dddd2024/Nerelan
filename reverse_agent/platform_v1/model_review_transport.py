@@ -121,6 +121,38 @@ def group_member_served(selected, served, groups):
 
 _KNOWN_FINISH_REASONS = frozenset({"length", "content_filter", "tool_calls", "function_call"})
 
+
+def _usage_count(value):
+    """A token counter is a non-negative int; anything else is explicitly unknown."""
+    return value if type(value) is int and value >= 0 else None
+
+
+def _usage_detail(details, key):
+    return details.get(key) if isinstance(details, dict) else None
+
+
+def _extract_usage(payload):
+    """Normalize OpenAI-compatible ``usage``; unknown stays None, never zero.
+
+    Only a dict ``usage`` object is read. Every counter is a non-negative int or
+    None: absent, non-dict, negative, boolean or non-numeric values stay unknown,
+    so a malformed usage block can never fail the review or fabricate zero tokens.
+    """
+    usage = payload.get("usage") if isinstance(payload, dict) else None
+    if not isinstance(usage, dict):
+        return {"input_units": None, "output_units": None, "reasoning_units": None,
+                "cache_read_units": None, "cache_write_units": None}
+    prompt_details = usage.get("prompt_tokens_details")
+    completion_details = usage.get("completion_tokens_details")
+    return {
+        "input_units": _usage_count(usage.get("prompt_tokens")),
+        "output_units": _usage_count(usage.get("completion_tokens")),
+        "reasoning_units": _usage_count(_usage_detail(completion_details, "reasoning_tokens")),
+        "cache_read_units": _usage_count(_usage_detail(prompt_details, "cached_tokens")),
+        "cache_write_units": _usage_count(_usage_detail(prompt_details, "cache_write_tokens")),
+    }
+
+
 def review(prompt, resolution, lease_provider, groups=None):
     validate_connection(resolution, lease_provider)
     _review_timeout()
@@ -176,7 +208,7 @@ def review(prompt, resolution, lease_provider, groups=None):
             raise TaskStoreError("model_review_invalid_output:request_id_missing")
         # A group's member echo is recorded as itself: the evidence names what served.
         return {"response": text, "actual_models": [served], "request_id": request_id,
-                "quota_observations": []}
+                "usage": _extract_usage(payload), "quota_observations": []}
     except (TaskStoreError, ExecutorRuntimeError):
         raise
     except TimeoutError as exc:
