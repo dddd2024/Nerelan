@@ -1,0 +1,112 @@
+import { screen } from "@testing-library/react";
+import { describe, expect, it } from "vitest";
+import { ResourceDiagnostics } from "@/components/resource-diagnostics";
+import { ModelCatalog } from "@/components/model-catalog";
+import { normalizeResourceOverview } from "@/lib/resources";
+import { renderWithProviders } from "./test-utils";
+
+const RESOURCE_PAYLOAD = {
+  resources: [
+    {
+      connection_id: "litellm-proxy-localhost-4000",
+      name: "LiteLLM Proxy",
+      enabled: true,
+      credential: { kind: "api_key", configured: true },
+      executors: [{ executor_id: "opencode", ready: true }],
+      bindings: [
+        {
+          binding_id: "coding-binding",
+          model_id: "coding-default",
+          executor_id: "opencode",
+          usable: true,
+          tokens: { tasks: 4, input: 1200, output: 300 },
+          observed: {
+            attempts: 4,
+            ok: 4,
+            failed: 0,
+            timeouts: 0,
+            rate_limited: 0,
+            success_rate: 1,
+            provenance: "run-outcome",
+          },
+        },
+      ],
+      token_usage: { tasks_with_tokens: 4, input: 1200, output: 300 },
+      quota: { state: "UNKNOWN", reason: "no_official_quota_source" },
+      observed_usage: { status: "available", window_tasks: 4 },
+    },
+  ],
+  external_sources: {
+    magpie: { status: "disabled", reason: "magpie_not_enabled" },
+  },
+};
+
+describe("the usage diagnostics view", () => {
+  it("names the backend origin the reading came from", () => {
+    const overview = normalizeResourceOverview(RESOURCE_PAYLOAD);
+    renderWithProviders(<ResourceDiagnostics overview={overview} />);
+
+    expect(screen.getByTestId("resource-diagnostics")).toBeInTheDocument();
+    expect(screen.getByTestId("diagnostics-origin")).toHaveTextContent(
+      "reverse-agent-platform-v2",
+    );
+  });
+
+  it("gives every source its own state instead of one global number", () => {
+    const overview = normalizeResourceOverview(RESOURCE_PAYLOAD);
+    renderWithProviders(<ResourceDiagnostics overview={overview} />);
+
+    expect(screen.getByTestId("diagnostic-usage-total")).toHaveAttribute(
+      "data-state",
+      "OBSERVED",
+    );
+    expect(screen.getByTestId("diagnostic-quota-total")).toHaveAttribute(
+      "data-state",
+      "UNKNOWN",
+    );
+    expect(screen.getByTestId("diagnostic-external-magpie")).toHaveAttribute(
+      "data-state",
+      "DISABLED",
+    );
+  });
+
+  it("says the Magpie source is switched off, not that it has no usage", () => {
+    const overview = normalizeResourceOverview(RESOURCE_PAYLOAD);
+    renderWithProviders(<ResourceDiagnostics overview={overview} />);
+
+    const magpie = screen.getByTestId("diagnostic-external-magpie");
+    expect(magpie).toHaveTextContent("未启用");
+    expect(magpie).toHaveTextContent("不会出现在这里");
+  });
+
+  it("lists the per-connection usage state", () => {
+    const overview = normalizeResourceOverview(RESOURCE_PAYLOAD);
+    renderWithProviders(<ResourceDiagnostics overview={overview} />);
+
+    expect(screen.getByTestId("diagnostics-connections")).toBeInTheDocument();
+    expect(
+      screen.getByTestId("diagnostic-usage-litellm-proxy-localhost-4000"),
+    ).toHaveAttribute("data-state", "OBSERVED");
+  });
+});
+
+describe("the model catalog", () => {
+  it("shows what the host can dispatch and the evidence behind it", async () => {
+    renderWithProviders(<ModelCatalog />);
+
+    expect(screen.getByTestId("model-catalog")).toBeInTheDocument();
+    const row = await screen.findByTestId("catalog-binding-coding-binding");
+    expect(row).toHaveAttribute("data-evidence", "unproven");
+    expect(screen.getByTestId("catalog-evidence-coding-binding")).toHaveTextContent(
+      "未验证",
+    );
+  });
+
+  it("does not claim an ability tier before the calibrated table exists", async () => {
+    renderWithProviders(<ModelCatalog />);
+
+    await screen.findByTestId("catalog-binding-coding-binding");
+    expect(screen.getByTestId("model-catalog")).toHaveTextContent("所以这里不显示任何能力评分");
+    expect(screen.getByTestId("model-catalog")).not.toHaveTextContent("Tier");
+  });
+});

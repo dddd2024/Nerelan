@@ -5,7 +5,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { GoalComposer } from "@/components/goal-composer";
 import { NewTaskComposer } from "@/components/new-task-composer";
 import { resetDefaultModelControlClientForTests } from "@/lib/model-control-client";
-import { renderWithProviders } from "./test-utils";
+import { renderWithProviders, selectManualRouting } from "./test-utils";
 
 const FAKE_REPOS = [
   {
@@ -87,6 +87,7 @@ describe("Connection/Binding-aware task composer", () => {
       { bindingId: "other-binding", name: "Other executor", executorId: "opencode", connectionId: "other", modelId: "other", enabled: true },
     ]);
     renderWithProviders(<ComposerMount submit={submit} queryClient={queryClient} />);
+    selectManualRouting();
     await user.click(screen.getByTestId("executor-option-codex"));
     const select = await screen.findByTestId("task-opencode-binding-select");
     expect(select).not.toHaveTextContent("Other executor");
@@ -102,6 +103,8 @@ describe("Connection/Binding-aware task composer", () => {
     renderWithProviders(
       <ComposerMount submit={vi.fn()} />,
     );
+
+    selectManualRouting();
 
     const bindingSelect = await screen.findByTestId("task-opencode-binding-select");
     await waitFor(() => {
@@ -127,6 +130,8 @@ describe("Connection/Binding-aware task composer", () => {
     renderWithProviders(
       <ComposerMount submit={onSubmit} onClose={onClose} />,
     );
+
+    selectManualRouting();
 
     await screen.findByTestId("task-opencode-binding-select");
     await screen.findByTestId("task-opencode-repository-select");
@@ -156,6 +161,8 @@ describe("Connection/Binding-aware task composer", () => {
     renderWithProviders(
       <NewTaskComposer open onClose={onClose} onSubmit={onSubmit} />,
     );
+
+    selectManualRouting();
 
     await user.click(screen.getByTestId("executor-option-deterministic_fixture"));
 

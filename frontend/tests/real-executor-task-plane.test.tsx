@@ -3,7 +3,7 @@ import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { NewTaskComposer } from "@/components/new-task-composer";
 import { resetDefaultModelControlClientForTests } from "@/lib/model-control-client";
-import { renderWithProviders } from "./test-utils";
+import { renderWithProviders, selectManualRouting } from "./test-utils";
 import { useCreateTask } from "@/hooks/use-tasks";
 
 const FAKE_REPOS = [
@@ -74,6 +74,8 @@ describe("real-executor task plane with Connection/Binding architecture", () => 
   it("Test A: OpenCode submission requires an enabled OpenCode Binding and includes bindingRef and repository", async () => {
     const mockSubmit = vi.fn();
     renderWithProviders(<ComposerMount submit={mockSubmit} />);
+
+    selectManualRouting();
 
     expect(screen.getByTestId("executor-option-opencode")).toBeInTheDocument();
     const notes = screen.getAllByTestId("opencode-model-note");
@@ -247,6 +249,8 @@ describe("real-executor task plane with Connection/Binding architecture", () => 
   it("Test C: explicit fixture selection sends deterministic_fixture without ModelProfile, Binding, or Repository", async () => {
     const mockSubmit = vi.fn();
     renderWithProviders(<ComposerMount submit={mockSubmit} />);
+
+    selectManualRouting();
 
     expect(
       screen.getByTestId("executor-option-deterministic_fixture"),

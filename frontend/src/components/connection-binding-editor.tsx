@@ -16,6 +16,7 @@ import {
   type ConnectionProvider,
 } from "@/schemas/model-access";
 import type { Executor } from "@/schemas/model-access";
+import { deriveConnectionIdentity } from "@/lib/connection-identity";
 import { cn } from "@/lib/cn";
 
 type EditorView = "connection" | "binding";
@@ -102,6 +103,13 @@ export function ConnectionBindingEditor({
 
   const [connSavedDraft, setConnSavedDraft] = useState<ConnectionInput | null>(null);
   const [connSavedApiKey, setConnSavedApiKey] = useState("");
+  const [connIdTouched, setConnIdTouched] = useState(false);
+  const [connNameTouched, setConnNameTouched] = useState(false);
+
+  /* The identity the host would give this connection. It is only a
+     candidate: the Owner may type their own identifier, and an existing
+     connection keeps the one it already has (#1269). */
+  const derivedIdentity = deriveConnectionIdentity(connDraft.provider, connDraft.baseUrl);
 
   useEffect(() => {
     if (view === "connection") {
@@ -118,6 +126,8 @@ export function ConnectionBindingEditor({
       setConnDraft(draft);
       setConnApiKey("");
       setConnClearSecret(false);
+      setConnIdTouched(false);
+      setConnNameTouched(false);
       setConnSavedDraft(structuredClone(draft));
       setConnSavedApiKey("");
       setConnError(null);
@@ -197,6 +207,12 @@ export function ConnectionBindingEditor({
         : undefined;
     const parsed = ConnectionInputSchema.safeParse({
       ...connDraft,
+      ...(creating && !connDraft.connectionId && derivedIdentity
+        ? { connectionId: derivedIdentity.connectionId }
+        : {}),
+      ...(creating && !connDraft.name && derivedIdentity
+        ? { name: derivedIdentity.name }
+        : {}),
       ...(keepAnthropicEndpoint ? { anthropicBaseUrl: keepAnthropicEndpoint } : {}),
       ...(connApiKey ? { apiKey: connApiKey } : {}),
       ...(connClearSecret ? { clearSecret: true } : {}),
@@ -322,20 +338,39 @@ export function ConnectionBindingEditor({
                 aria-label="连接 ID"
                 value={connDraft.connectionId}
                 disabled={!creating}
-                onChange={(event) =>
-                  setConnDraft((d) => ({ ...d, connectionId: event.target.value }))
-                }
+                onChange={(event) => {
+                  setConnIdTouched(true);
+                  setConnDraft((d) => ({ ...d, connectionId: event.target.value }));
+                }}
+                onBlur={() => {
+                  if (creating && !connIdTouched && !connDraft.connectionId && derivedIdentity) {
+                    setConnDraft((d) => ({ ...d, connectionId: derivedIdentity.connectionId }));
+                  }
+                }}
+                placeholder={derivedIdentity?.connectionId ?? "例如 litellm-proxy-localhost-4000"}
                 className={inputClass}
                 autoComplete="off"
               />
+              {creating && !connIdTouched && derivedIdentity ? (
+                <span className="mt-1 text-xs text-ra-text-tertiary" data-testid="connection-id-suggestion">
+                  已按 Provider 和地址自动填入，可以直接修改。
+                </span>
+              ) : null}
             </Field>
             <Field label="连接名称">
               <input
                 aria-label="连接名称"
                 value={connDraft.name}
-                onChange={(event) =>
-                  setConnDraft((d) => ({ ...d, name: event.target.value }))
-                }
+                onChange={(event) => {
+                  setConnNameTouched(true);
+                  setConnDraft((d) => ({ ...d, name: event.target.value }));
+                }}
+                onBlur={() => {
+                  if (creating && !connNameTouched && !connDraft.name && derivedIdentity) {
+                    setConnDraft((d) => ({ ...d, name: derivedIdentity.name }));
+                  }
+                }}
+                placeholder={derivedIdentity?.name ?? "连接名称"}
                 className={inputClass}
                 autoComplete="off"
               />

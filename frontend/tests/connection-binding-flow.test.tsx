@@ -14,7 +14,7 @@ import {
   getDefaultModelControlClient,
   resetDefaultModelControlClientForTests,
 } from "@/lib/model-control-client";
-import { renderWithProviders } from "./test-utils";
+import { renderWithProviders, selectManualRouting } from "./test-utils";
 
 const DUMMY_SECRET = "issue181-dummy-secret-value";
 
@@ -56,7 +56,9 @@ describe("settings Connection + Binding flow", () => {
 
     renderWithProviders(<SettingsPage />);
 
-    expect(await screen.findByText("默认代码连接")).toBeInTheDocument();
+    expect(
+      await screen.findByTestId("connection-item-coding-connection"),
+    ).toBeInTheDocument();
 
     await user.click(screen.getByText("新建连接"));
     await user.type(screen.getByLabelText("连接 ID"), "raw-key-test");
@@ -209,6 +211,8 @@ describe("OpenCode Binding selection in NewTaskComposer", () => {
       <NewTaskComposerWrapper submit={mockSubmit} />,
     );
 
+    selectManualRouting();
+
     fireEvent.change(screen.getByTestId("task-title-input"), {
       target: { value: "opencode binding task" },
     });
@@ -255,6 +259,8 @@ describe("OpenCode Binding selection in NewTaskComposer", () => {
       <NewTaskComposerWrapper submit={mockSubmit} />,
     );
 
+    selectManualRouting();
+
     fireEvent.change(screen.getByTestId("task-title-input"), {
       target: { value: "no binding title" },
     });
@@ -280,6 +286,8 @@ describe("OpenCode Binding selection in NewTaskComposer", () => {
     renderWithProviders(
       <NewTaskComposerWrapper submit={mockSubmit} />,
     );
+
+    selectManualRouting();
 
     fireEvent.change(screen.getByTestId("task-title-input"), {
       target: { value: "fixture task" },

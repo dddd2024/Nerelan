@@ -124,11 +124,12 @@ export function useExecutors() {
   });
 }
 
-export function useBindings() {
+export function useBindings({ enabled = true }: { enabled?: boolean } = {}) {
   const client = getDefaultModelControlClient();
   return useQuery<Binding[]>({
     queryKey: BINDINGS_QUERY_KEY,
     queryFn: () => client.listBindings(),
+    enabled,
     staleTime: 30_000,
     retry: false,
   });

@@ -65,15 +65,19 @@ describe("modular settings navigation", () => {
     expect(screen.getByRole("link", { name: "模型与路由" })).toHaveAttribute("href", "/settings/models");
   });
 
-  it("model page owns bindings and does not infer the executed model", async () => {
+  it("model page is a read-only dispatchable catalog and does not infer the executed model", async () => {
     renderWithProviders(<SettingsPage section="models" />);
-    expect(await screen.findByTestId("binding-item-coding-binding")).toBeInTheDocument();
+    expect(await screen.findByTestId("model-catalog")).toBeInTheDocument();
+    expect(await screen.findByTestId("catalog-binding-coding-binding")).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "模型与路由", level: 1 })).toBeInTheDocument();
     expect(screen.queryByTestId("connection-item-coding-connection")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("settings-model-access-layout")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("binding-item-coding-binding")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /新建连接/ })).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /新建绑定/ })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /新建绑定/ })).not.toBeInTheDocument();
     expect(screen.queryByRole("region", { name: "Magpie" })).not.toBeInTheDocument();
     expect(screen.getByTestId("settings-section-note")).toHaveTextContent("以运行记录为准");
+    expect(screen.getByRole("link", { name: "高级：编辑绑定" })).toHaveAttribute("href", "/settings/advanced");
   });
 
   it("advanced page keeps every legacy connection and binding entry reachable", async () => {

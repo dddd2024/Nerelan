@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Gauge } from "lucide-react";
 import { useMagpieAccountLink, useResources } from "@/hooks/use-model-access";
+import { ResourceDiagnostics } from "@/components/resource-diagnostics";
 import { cn } from "@/lib/cn";
 import {
   totalTokens,
@@ -697,6 +698,7 @@ export function ResourceOverview() {
           )}
         </>
       )}
+      {overview && <ResourceDiagnostics overview={overview} />}
     </section>
   );
 }

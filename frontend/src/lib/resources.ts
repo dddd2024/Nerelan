@@ -78,6 +78,23 @@ export interface ResourceBinding {
   tasks: number;
   tokens: TokenCounters | null;
   equivalentCost: EquivalentCost | null;
+  /** The host's own outcome observation for this binding, when it has one. */
+  observed: BindingObservation | null;
+}
+
+/**
+ * The host's own outcome observation for one binding: how often it was
+ * tried and how often it completed. This is a raw outcome count, not a
+ * per-kind capability tier; the calibrated table (#1248) is still open.
+ */
+export interface BindingObservation {
+  attempts: number;
+  ok: number;
+  failed: number;
+  timeouts: number;
+  rateLimited: number;
+  successRate: number | null;
+  provenance: string | null;
 }
 
 export interface Resource {
@@ -95,6 +112,10 @@ export interface Resource {
   tasksWithTokens: number;
   equivalentCost: EquivalentCost | null;
   quota: Quota;
+  /** Whether the host's outcome observation source could be read at all. */
+  observationStatus: "available" | "unavailable";
+  /** How many recent tasks the host observes per connection. */
+  observationWindowTasks: number;
 }
 
 export interface MagpieModel {
@@ -262,6 +283,20 @@ function cost(value: unknown): EquivalentCost | null {
     unpriced: asStrings(raw.unpriced),
     notes: asStrings(raw.notes),
     cliReportedUsd: asNumber(raw.cli_reported_usd),
+  };
+}
+
+function observation(value: unknown): BindingObservation | null {
+  if (!value || typeof value !== "object") return null;
+  const raw = asRecord(value);
+  return {
+    attempts: asCount(raw.attempts),
+    ok: asCount(raw.ok),
+    failed: asCount(raw.failed),
+    timeouts: asCount(raw.timeouts),
+    rateLimited: asCount(raw.rate_limited),
+    successRate: asNumber(raw.success_rate),
+    provenance: asString(raw.provenance),
   };
 }
 
@@ -506,12 +541,18 @@ export function normalizeResourceOverview(payload: unknown): ResourceOverview {
           tasks: asCount(binding.tasks),
           tokens: row.tokens && typeof row.tokens === "object" ? tokens(row.tokens) : null,
           equivalentCost: cost(row.equivalent_cost),
+          observed: observation(row.observed),
         };
       }),
       tokens: tokens(usage),
       tasksWithTokens: asCount(usage.tasks_with_tokens),
       equivalentCost: cost(r.equivalent_cost),
       quota: quota(r.quota),
+      observationStatus:
+        asString(asRecord(r.observed_usage).status) === "unavailable"
+          ? "unavailable"
+          : "available",
+      observationWindowTasks: asCount(asRecord(r.observed_usage).window_tasks),
     };
   });
   const viewMode = asViewMode(raw.view_mode);

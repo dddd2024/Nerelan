@@ -30,6 +30,7 @@ import { AgentTeamEditor } from "@/components/agent-team-editor";
 import { ResourceOverview } from "@/components/resource-overview";
 import { SettingsMigrationStatus } from "@/components/settings-migration-status";
 import { BindingList } from "@/components/binding-list";
+import { ModelCatalog } from "@/components/model-catalog";
 
 type EditorView = "connection" | "binding";
 
@@ -49,6 +50,10 @@ const SECTION_HEADINGS: Record<SettingsSection, string> = {
 export function SettingsPage({ section = "all" }: { section?: SettingsSection }) {
   const lockedView: EditorView | null =
     section === "resources" ? "connection" : section === "models" ? "binding" : null;
+  /* The model section is a read-only catalog: the host still stores
+     Bindings, but hand-editing them is an advanced compatibility task
+     (#1269), not the normal way to add a model. */
+  const showLegacyEditor = section !== "models";
   const connectionsQuery = useConnections();
   const connectionsMutation = useUpsertConnection();
   const deleteConnMutation = useDeleteConnection();
@@ -342,14 +347,16 @@ export function SettingsPage({ section = "all" }: { section?: SettingsSection })
               </h1>
             </div>
             <p className="mt-2 max-w-2xl text-sm leading-6 text-ra-text-secondary">
-              {executors.some((executor) => executor.executorId === "codex" || executor.executorId === "claude_code")
+              {section === "models"
+                ? "主机当前可以派发的模型，以及它自己观测到的执行结果。手动编辑绑定在「高级配置」里。"
+                : executors.some((executor) => executor.executorId === "codex" || executor.executorId === "claude_code")
                 ? "管理 Model Control 连接与 OpenCode / Codex / Claude Code 绑定；ChatGPT 与 Claude 账号由各自 CLI 持久登录。"
                 : "管理 Model Control 连接与 OpenCode 绑定。"}API Key 仅通过模型控制服务传输，
               不写入浏览器存储。
             </p>
           </div>
           <div className="flex shrink-0 flex-wrap gap-2">
-            {lockedView !== "binding" ? <button
+            {showLegacyEditor && lockedView !== "binding" ? <button
               type="button"
               onClick={() => switchView("connection")}
               className={cn(
@@ -363,7 +370,7 @@ export function SettingsPage({ section = "all" }: { section?: SettingsSection })
               <Plus className="h-4 w-4" aria-hidden="true" />
               新建连接
             </button> : null}
-            {lockedView !== "connection" ? <button
+            {showLegacyEditor && lockedView !== "connection" ? <button
               type="button"
               onClick={() => switchView("binding")}
               className={cn(
@@ -426,6 +433,7 @@ export function SettingsPage({ section = "all" }: { section?: SettingsSection })
 
         {section === "all" ? <ThemeSelector /> : null}
 
+        {showLegacyEditor ? (
         <div
           data-testid="settings-model-access-layout"
           className="grid min-h-0 grid-cols-1 items-start gap-5 lg:grid-cols-[224px_minmax(0,1fr)]"
@@ -559,9 +567,11 @@ export function SettingsPage({ section = "all" }: { section?: SettingsSection })
             onAccountAuthLogout={handleAccountAuthLogout}
           />
         </div>
+        ) : null}
         {section === "resources" || section === "advanced" ? (
           <SettingsMigrationStatus connections={connections} connectionsFailed={connectionsQuery.isError} />
         ) : null}
+        {section === "models" ? <ModelCatalog /> : null}
         {section === "all" || section === "resources" ? <MagpieSettingsEditor /> : null}
         {section === "all" ? <ResourceOverview /> : null}
         {section === "all" ? <AgentTeamEditor bindings={bindings} /> : null}
@@ -585,8 +595,11 @@ function SectionNote({ section }: { section: SettingsSection }) {
   if (section === "models") {
     return (
       <p data-testid="settings-section-note" className="max-w-3xl text-sm leading-6 text-ra-text-secondary">
-        绑定把执行器映射到某个连接上的 Model ID，是派发时的配置候选；任务实际使用的模型以运行记录为准，不从这里推断。
+        这里显示主机当前可派发的模型和它自己的观测结果。绑定仍然保存在主机上，
+        但手工新建或编辑绑定是兼容性维护工作，放在
+        <Link to="/settings/advanced" className={NOTE_LINK}>高级配置</Link>里。
         连接和账号登录在<Link to="/settings/resources" className={NOTE_LINK}>AI 资源与账号</Link>中管理。
+        某一次任务实际使用的模型以运行记录为准，这里不做推断。
       </p>
     );
   }
