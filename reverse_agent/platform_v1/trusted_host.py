@@ -73,7 +73,7 @@ from .remote_jobs import configured_broker
 def _upstream_namespace(binding: Mapping[str, Any] | None) -> str:
     """The upstream a gateway binding routes to: ``trae-cn`` for ``trae-cn/glm-5.2``, else "".
 
-    A Magpie routing group is its own upstream, ``group:<id>`` (2026-11-17).
+    Group namespaces are fallback route identifiers; member accounts decide holds.
     """
     from .routing_inputs import upstream_namespace
     return upstream_namespace((binding or {}).get("model_id"))
@@ -1217,7 +1217,8 @@ class CombinedTrustedHost:
             remaining = [1 - w["used_percent"] / 100 for w in windows
                          if type(w.get("used_percent")) in (int, float) and not w.get("reset_passed")]
             # ``binding`` carries the host's ``dispatch_block`` verdict (subscription_gateway).
-            candidate = {**binding, "runnable": binding["binding_id"] in runnable, "quota": quota,
+            candidate = {**binding, "account_refs": sorted(self._binding_account_refs(binding)),
+                         "account_pools": self._binding_pool_entries(binding, {connection["connection_id"]: connection}, pool_limits), "runnable": binding["binding_id"] in runnable, "quota": quota,
                                 "native_account": native,
                                 "eta_seconds": throughput_estimate["eta_seconds"],
                                 "throughput": throughput_estimate,
@@ -1338,6 +1339,46 @@ class CombinedTrustedHost:
                 error.decision["pool_source"] = window_pool["pool_source"]
                 error.decision["pool_size"] = len(pool_refs)
             raise error from exc
+
+    def _binding_account_refs(self, binding: Mapping[str, Any]) -> frozenset[str]:
+        from .routing_inputs import binding_accounts
+        from .resource_allowances import gateway_connection
+        connection = next((c for c in self._store.list_connections_public()
+                           if c["connection_id"] == binding.get("connection_id")), {})
+        if not gateway_connection(connection):
+            ref = connection.get("account_ref")
+            return frozenset({ref}) if ref else frozenset()
+        return binding_accounts(binding.get("model_id"),
+                                getattr(self, "_magpie_provider_accounts", {}), self._routing_groups())
+
+    def _group_failure_members(self, binding, detail):
+        """Attribute only explicitly named declared members, never every group account."""
+        import re
+        from .routing_inputs import group_members, routing_group_id
+        if not routing_group_id(binding.get("model_id")):
+            return ()
+        members = group_members(binding.get("model_id"), self._routing_groups())
+        tokens = set(re.findall(r"[\w-]+(?:/[\w./-]+)?", detail or ""))
+        return tuple(m for m in members if m in tokens or m.split("/", 1)[0] in tokens
+                     or self._binding_account_refs(dict(binding, model_id=m)).intersection(tokens))
+
+    def _binding_pool_entries(self, binding, connections, pool_limits):
+        from .routing_inputs import binding_pools, effective_pool_limit_for
+        from .resource_allowances import gateway_connection
+        connection = connections.get(binding.get("connection_id"), {})
+        if not gateway_connection(connection):
+            key = self._binding_pool_key(binding, connections)
+            return [effective_pool_limit_for(key, pool_limits)] if key else []
+        entries = {}
+        for namespace in binding_pools(binding.get("model_id"), self._routing_groups()):
+            key, cfg = effective_pool_limit_for(namespace, pool_limits)
+            refs = self._binding_account_refs(dict(binding, model_id=namespace + "/_"))
+            if len(refs) == 1 and key == namespace:
+                key = "account:" + next(iter(refs))
+            previous = entries.setdefault(key, {})
+            for cap, value in cfg.items():
+                previous[cap] = min(previous.get(cap, value), value)
+        return list(entries.items())
 
     @staticmethod
     def _binding_pool_key(
@@ -1505,8 +1546,7 @@ class CombinedTrustedHost:
             binding = bindings_by_id.get(bref)
             if not binding:
                 continue
-            pool_key = self._binding_pool_key(binding, connections, pool_limits=pool_limits)
-            if pool_key:
+            for pool_key, _ in self._binding_pool_entries(binding, connections, pool_limits):
                 counts[pool_key] = counts.get(pool_key, 0) + 1
         return counts
 
@@ -2166,6 +2206,13 @@ class CombinedTrustedHost:
                         conns_by_id[cid] = self._store.get_connection_public(cid)
                     except KeyError:
                         continue
+        if hasattr(self, "_binding_pool_entries"):
+            counts = self._in_flight_by_upstream(bindings_by_id, conns_by_id,
+                exclude_task_id=task.id, fail_closed=True, pool_limits=pool_limits)
+            for key, cfg in self._binding_pool_entries(binding, conns_by_id, pool_limits):
+                cap = cfg.get("max_in_flight")
+                if type(cap) is int and cap > 0 and counts.get(key, 0) >= cap:
+                    self._pool_hold(task, binding, "pool_concurrency_limit", key, counts[key], cap)
         raw_pool_key = CombinedTrustedHost._binding_pool_key(binding, conns_by_id)
         pool_key, pool_cfg = effective_pool_limit_for(raw_pool_key, pool_limits) if raw_pool_key else ("", {})
         pool_limit = pool_cfg.get("max_in_flight")
@@ -2285,7 +2332,7 @@ class CombinedTrustedHost:
         from .quota_guard import parse_time
         from .resource_allowances import (account_windows, account_windows_gate, gateway_connection,
                                           model_entitlement, own_windows)
-        from .routing_inputs import group_members, routing_group_id
+        from .routing_inputs import binding_accounts, group_members, routing_group_id
         model_id = binding.get("model_id") if isinstance(binding.get("model_id"), str) else ""
         if "/" not in model_id or not gateway_connection(connection):
             return None
@@ -2303,8 +2350,8 @@ class CombinedTrustedHost:
         hit: list[Mapping[str, Any]] = []
         for member in members:
             provider, model = member.split("/", 1)
-            refs = accounts.get(provider.lower()) or ()
-            reading = readings.get(refs[0]) if len(refs) == 1 else None
+            refs = binding_accounts(member, accounts)
+            reading = readings.get(next(iter(refs))) if len(refs) == 1 else None
             if not isinstance(reading, Mapping) or reading.get("state") != "FRESH":
                 return None
             # A retained reading (a later Magpie fetch failed, or observation is off) is not
@@ -2462,6 +2509,9 @@ class CombinedTrustedHost:
         account = connection.get("account_ref")
         if account:
             return f"account:{account}"
+        refs = self._binding_account_refs(binding)
+        if gateway_connection(connection) and len(refs) == 1:
+            return "account:" + next(iter(refs))
         namespace = _upstream_namespace(binding)
         if namespace and gateway_connection(connection):
             return f"gateway:{binding.get('connection_id')}:{namespace}"
@@ -2480,7 +2530,8 @@ class CombinedTrustedHost:
         if cached is not None and cached[0] == key and time.monotonic() - cached[1] < 30:
             return cached[2]
         connections = {c["connection_id"]: c for c in self._store.list_connections_public()}
-        upstreams = {b["binding_id"]: self._liveness_upstream(b, connections) for b in self._store.list_bindings_public()}
+        bindings = {b["binding_id"]: b for b in self._store.list_bindings_public()}
+        upstreams = {ref: self._liveness_upstream(b, connections) for ref, b in bindings.items()}
         since = datetime.fromtimestamp(time.time() - PERSISTENT_FAULT_LOOKBACK_SECONDS,
                                        timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         grouped: dict[str, list[dict[str, Any]]] = {}
@@ -2506,8 +2557,12 @@ class CombinedTrustedHost:
                 at = datetime.fromisoformat((row["failure_at"] or row["updated_at"]).replace("Z", "+00:00")).timestamp()
             except (ValueError, TypeError, AttributeError):
                 continue
-            grouped.setdefault(upstream, []).append(
-                {"status": status, "failure_classification": classification, "at": at})
+            source = bindings.get(row["binding_ref"])
+            members = self._group_failure_members(source, row["failure_detail"]) if source and status == "FAILED" else ()
+            targets = {self._liveness_upstream(dict(source, model_id=m), connections) for m in members} or {upstream}
+            for target in targets:
+                grouped.setdefault(target, []).append(
+                    {"status": status, "failure_classification": classification, "at": at})
         for attempts in grouped.values():
             attempts.sort(key=lambda item: item["at"], reverse=True)
         self._liveness_attempts_cache = (key, time.monotonic(), (upstreams, grouped))
@@ -2516,6 +2571,15 @@ class CombinedTrustedHost:
     def _liveness_cooldown(self, binding: Mapping[str, Any]) -> dict[str, Any] | None:
         """The active liveness cool-down of the binding's upstream (#1596), or None."""
         from .quota_guard import liveness_cooldown
+        from .routing_inputs import group_members, routing_group_id
+        members = (group_members(binding.get("model_id"), self._routing_groups())
+                   if routing_group_id(binding.get("model_id")) else ())
+        if members:
+            connections = {c["connection_id"]: c for c in self._store.list_connections_public()}
+            _, grouped = self._liveness_attempts()
+            holds = [liveness_cooldown(grouped.get(self._liveness_upstream(
+                dict(binding, model_id=m), connections), ()), now=time.time()) for m in members]
+            return min(holds, key=lambda h: h["until"]) if all(holds) else None
         upstreams, grouped = self._liveness_attempts()
         upstream = upstreams.get(binding["binding_id"])
         if upstream is None:
@@ -2527,6 +2591,12 @@ class CombinedTrustedHost:
                          binding: Mapping[str, Any] | None = None) -> float | None:
         """When a run on this account last failed for quota, and the account has not reset since."""
         from .quota_guard import account_refusal_hold, limit_hit_until
+        from .routing_inputs import group_members, routing_group_id
+        group_candidates = []
+        if binding is not None and routing_group_id(binding.get("model_id")):
+            members = group_members(binding.get("model_id"), self._routing_groups())
+            holds = [self._limit_hit_until(connection, dict(binding, model_id=m)) for m in members]
+            return min(holds) if holds and all(h is not None for h in holds) else None
         # A recorded account is shared by every connection naming it; an unbound login is only itself.
         account = connection.get("account_ref")
         connections = {c["connection_id"] for c in self._store.list_connections_public()
@@ -2540,7 +2610,11 @@ class CombinedTrustedHost:
             # One upstream's refusal holds only that upstream's models, never the whole
             # gateway (2026-11-14: one 429 on workbuddy held all ~169 Magpie models for an
             # hour). Any other connection is one account, whatever its model ids look like.
-            candidates = [b for b in candidates if _upstream_namespace(b) == namespace]
+            group_candidates = [b for b in candidates if routing_group_id(b.get("model_id"))]
+            refs = self._binding_account_refs(binding)
+            candidates = [b for b in candidates if not routing_group_id(b.get("model_id")) and
+                          (_upstream_namespace(b) == namespace or
+                           (refs and self._binding_account_refs(b) == refs))]
             from .resource_allowances import account_windows_gate, model_entitlement
             from .routing_inputs import routing_group_id
             model_id = str(binding.get("model_id") or "")
@@ -2550,7 +2624,7 @@ class CombinedTrustedHost:
                 # credits: another model's credit refusal on this upstream says nothing about
                 # it (#1950). Only its own refusals hold it.
                 candidates = [b for b in candidates if b.get("model_id") == model_id]
-        bindings = [b["binding_id"] for b in candidates]
+        bindings = [b["binding_id"] for b in candidates + group_candidates]
         if not bindings:
             return None
         now = time.time()
@@ -2566,6 +2640,13 @@ class CombinedTrustedHost:
         quota = None
         holds = []
         for row in rows:
+            source = next((b for b in group_candidates if b["binding_id"] == row["binding_ref"]), None)
+            if source is not None:
+                attributed = self._group_failure_members(source, row["failure_detail"])
+                if not attributed or any(
+                        _upstream_namespace({"model_id": m}) != namespace and
+                        (not refs or self._binding_account_refs(dict(source, model_id=m)) != refs) for m in attributed):
+                    continue
             # Host refusals are not fresh account evidence.
             hold = account_refusal_hold(row["failure_classification"] or "", row["failure_detail"] or "")
             if hold is None:

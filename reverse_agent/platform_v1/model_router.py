@@ -214,10 +214,15 @@ def upstream_key(candidate: Mapping[str, Any]) -> str:
 
     ``magpie/minimax/m3`` and ``magpie/minimax/m3-fast`` on one gateway account share the
     ``minimax`` upstream; a model id without a namespace is its account alone. A Magpie
-    routing group is keyed by its own id (``group:<id>``), never by the shared ``group``.
+    routing group without account evidence falls back to its own route id.
     """
     namespace = upstream_namespace(candidate.get("model_id"))
     return f"{candidate.get('account_ref') or candidate.get('connection_id') or ''}|{namespace}"
+
+
+def upstream_keys(candidate: Mapping[str, Any]) -> frozenset[str]:
+    """All identified member accounts, or the legacy key when identity is unknown."""
+    return frozenset("account:" + ref for ref in candidate.get("account_refs", ())) or frozenset({upstream_key(candidate)})
 
 
 # Liveness preference (#1596), best first: another upstream, the same upstream, a
@@ -494,7 +499,7 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
     now = time.time() if now is None else now
     ranked, excluded, reset_observations = [], [], []
     # A binding this step stalled on also marks its upstream: siblings there likely hang too.
-    avoid_upstreams = {*avoid_upstreams, *(upstream_key(c) for c in candidates if c["binding_id"] in avoid_bindings)}
+    avoid_upstreams = {*avoid_upstreams, *(key for c in candidates if c["binding_id"] in avoid_bindings for key in upstream_keys(c))}
     def _review_error(reason: str, *, refusals: Sequence[str] = (), error_pin: str = "",
                       reliability_recheck: bool = False) -> ModelSelectionError:
         err = ModelSelectionError(reason, excluded=excluded, refusals=refusals,
@@ -705,7 +710,12 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
             in_flight = int((in_flight_by_upstream or {}).get(counter_key) or 0) if counter_key else 0
             rpm_used = int((rpm_by_pool or {}).get(counter_key) or 0) if counter_key else 0
             tpm_used = int((tpm_by_pool or {}).get(counter_key) or 0) if counter_key else 0
-            if type(cap) is int and cap > 0 and in_flight >= cap:
+            account_busy = any(type(cfg.get("max_in_flight")) is int and cfg["max_in_flight"] > 0
+                               and (in_flight_by_upstream or {}).get(key, 0) >= cfg["max_in_flight"]
+                               for key, cfg in candidate.get("account_pools", ()))
+            if account_busy:
+                reason = "pool_concurrency_limit"
+            elif type(cap) is int and cap > 0 and in_flight >= cap:
                 reason = "pool_concurrency_limit"
             elif type(rpm_cap) is int and rpm_cap > 0 and rpm_used >= rpm_cap:
                 reason = "pool_rpm_limit"
@@ -827,7 +837,7 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
                            score_breakdown=breakdown, refusal_risk=refusal_risk,
                            liveness_rank=(LIVENESS_AVOIDED if candidate["binding_id"] in avoid_bindings
                                           else LIVENESS_COOLING if quota.get("reason") == "liveness_cooldown"
-                                          else LIVENESS_SAME_UPSTREAM if upstream_key(candidate) in avoid_upstreams
+                                          else LIVENESS_SAME_UPSTREAM if upstream_keys(candidate).intersection(avoid_upstreams)
                                           else LIVENESS_CLEAN),
                            availability_rank=int(candidate.get("availability", {}).get("state") not in {"AVAILABLE", "READY"}),
                            score=[quota_penalty, adjusted, -(success if success is not None else -1),

@@ -1,0 +1,124 @@
+"""Account identity and shared routing constraints, without provider calls."""
+from datetime import datetime, timezone
+from types import SimpleNamespace
+import sqlite3
+import pytest
+
+from reverse_agent.platform_v1.routing_inputs import binding_accounts
+from reverse_agent.platform_v1.trusted_host import CombinedTrustedHost
+from test_model_router import candidate, choose
+
+
+GROUPS = {"group/shared": {"members": ["raccoon/a", "workbuddy/b"]}}
+PROVIDERS = {"raccoon": ["r1"], "workbuddy": ["w1"], "workbuddy-ai": ["w2", "w3"]}
+
+
+def test_account_resolver_variants_groups_and_unknown_relations():
+    assert binding_accounts("raccoon/a", PROVIDERS) == {"r1"}
+    assert binding_accounts("raccoon/other", PROVIDERS) == {"r1"}
+    assert binding_accounts("magpie/group/shared", PROVIDERS, GROUPS) == {"r1", "w1"}
+    assert not binding_accounts("token-sensenova/a", PROVIDERS)
+    assert not binding_accounts("workbuddy-ai/a", PROVIDERS)
+    assert not binding_accounts("group/missing", PROVIDERS, GROUPS)
+    assert not binding_accounts("group/shared", {"raccoon": ["r1"]}, GROUPS)
+
+
+def make_host():
+    h = CombinedTrustedHost.__new__(CombinedTrustedHost)
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.execute("CREATE TABLE tasks (id TEXT, binding_ref TEXT, status TEXT, failure_classification TEXT, "
+                 "failure_detail TEXT, failure_reset_at TEXT, failure_at TEXT, updated_at TEXT)")
+    bindings = [{"binding_id": key, "connection_id": "magpie", "model_id": model}
+                for key, model in (("direct", "raccoon/a"), ("variant", "raccoon/c"),
+                                   ("group", "group/shared"), ("other", "workbuddy/b"))]
+    connection = {"connection_id": "magpie", "base_url": "http://127.0.0.1:3425/v1"}
+    h._store = SimpleNamespace(list_connections_public=lambda: [connection])
+    h._task_store = SimpleNamespace(_conn=conn)
+    h._bindings_snapshot = lambda: bindings
+    h._routing_groups = lambda: GROUPS
+    h._magpie_provider_accounts = PROVIDERS
+    h._resource_allowances = lambda: {}
+    h._account_quota = lambda c: {}
+    h._quota_reset_released = lambda *args: False
+    return h, conn, bindings, connection
+
+
+def fail(conn, binding, detail=""):
+    now = datetime.now(timezone.utc).isoformat()
+    conn.execute("INSERT INTO tasks VALUES (?, ?, 'FAILED', 'rate_limit_hit', ?, '', ?, ?)",
+                 (binding, binding, detail, now, now))
+
+
+def test_direct_hold_blocks_single_account_group_but_not_healthy_failover():
+    h, db, bindings, connection = make_host()
+    fail(db, "direct")
+    assert h._limit_hit_until(connection, bindings[1]) is not None
+    assert h._limit_hit_until(connection, bindings[2]) is None
+    h._routing_groups = lambda: {"group/shared": {"members": ["raccoon/a", "raccoon/c"]}}
+    assert h._limit_hit_until(connection, bindings[2]) is not None
+
+
+@pytest.mark.parametrize("detail", ["429 upstream raccoon/a refused", "429 account r1", "429 provider raccoon"])
+def test_group_member_error_holds_only_named_account(detail):
+    h, db, bindings, connection = make_host()
+    fail(db, "group", detail)
+    assert h._limit_hit_until(connection, bindings[0]) is not None
+    assert h._limit_hit_until(connection, bindings[3]) is None
+
+
+def test_unattributed_group_error_does_not_invent_account_evidence():
+    h, db, bindings, connection = make_host()
+    fail(db, "group", "429")
+    assert h._limit_hit_until(connection, bindings[0]) is None
+
+
+def test_direct_and_group_in_flight_share_account_counters_and_router_cap():
+    h, db, bindings, connection = make_host()
+    for key in ("direct", "group"):
+        db.execute("INSERT INTO tasks (id, binding_ref, status) VALUES (?, ?, 'RUNNING')", (key, key))
+    limits = {"raccoon": {"max_in_flight": 2}, "workbuddy": {"max_in_flight": 3}}
+    counts = h._in_flight_by_upstream({b["binding_id"]: b for b in bindings}, {"magpie": connection}, pool_limits=limits)
+    assert counts == {"account:r1": 2, "account:w1": 1}
+    row = candidate("shared", "flash-lite", account_pools=h._binding_pool_entries(bindings[2], {"magpie": connection}, limits))
+    from reverse_agent.platform_v1.model_router import ModelSelectionError
+    with pytest.raises(ModelSelectionError):
+        choose([row], pool_limits=limits, in_flight_by_upstream=counts)
+    assert choose([row], pool_limits=limits, in_flight_by_upstream={"account:r1": 1})["binding_ref"] == "shared"
+
+
+def test_group_liveness_requires_every_member_account_to_be_cooling():
+    import time
+    h, db, bindings, connection = make_host()
+    h._store.list_bindings_public = lambda: bindings
+    now = datetime.now(timezone.utc).isoformat()
+    db.execute("INSERT INTO tasks VALUES ('stall', 'direct', 'FAILED', 'executor_stalled', '', '', ?, ?)", (now, now))
+    assert h._liveness_cooldown(bindings[2]) is None
+    db.execute("INSERT INTO tasks VALUES ('stall2', 'other', 'FAILED', 'executor_stalled', '', '', ?, ?)", (now, now))
+    assert h._liveness_cooldown(bindings[2])["until"] > time.time()
+
+
+def test_router_upstream_keys_share_identity_across_group_and_direct():
+    from reverse_agent.platform_v1.model_router import upstream_keys
+    assert upstream_keys({"account_refs": ["r1", "w1"]}).intersection(
+        upstream_keys({"account_refs": ["r1"]})) == {"account:r1"}
+
+
+def test_group_reserves_each_account_once_and_honors_shared_pool_override():
+    h, db, bindings, connection = make_host()
+    h._routing_groups = lambda: {"group/shared": {"members": ["raccoon/a", "raccoon/c"]}}
+    db.execute("INSERT INTO tasks (id, binding_ref, status) VALUES ('g', 'group', 'RUNNING')")
+    by_id = {b["binding_id"]: b for b in bindings}
+    limits = {"raccoon": {"max_in_flight": 1, "shared_account_pool": "owner-pool"}}
+    assert h._in_flight_by_upstream(by_id, {"magpie": connection}, pool_limits=limits) == {"owner-pool": 1}
+    assert h._in_flight_by_upstream(by_id, {"magpie": connection}, exclude_task_id="g", pool_limits=limits) == {}
+
+
+def test_attributed_group_stall_cools_only_member_account():
+    h, db, bindings, connection = make_host()
+    h._store.list_bindings_public = lambda: bindings
+    now = datetime.now(timezone.utc).isoformat()
+    db.execute("INSERT INTO tasks VALUES ('stall', 'group', 'FAILED', 'executor_stalled', 'raccoon/a', '', ?, ?)", (now, now))
+    assert h._liveness_cooldown(bindings[0]) is not None
+    assert h._liveness_cooldown(bindings[3]) is None
+    assert h._liveness_cooldown(bindings[2]) is None
