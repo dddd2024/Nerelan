@@ -203,6 +203,7 @@ class MergeConflictRepairer:
         main_sha: str,
         pr_branch: str | None = None,
         push: bool = True,
+        execution_authority_sha: str = "",
     ) -> ConflictRepairResult:
         """Attempt one bounded conflict repair for a BLOCKED/pull_request_merge_conflict landing.
 
@@ -214,6 +215,9 @@ class MergeConflictRepairer:
         pushes without force, and atomically supersedes the blocked landing row while registering
         a fresh landing row for ``new_head_sha`` (requiring fresh CI & review).
         """
+        if execution_authority_sha:
+            landing = self.control_store.prepare_conflict_repair(
+                str(landing["identity"]), execution_authority_sha)
         identity = str(landing.get("identity") or "")
         goal_id = str(landing.get("goal_id") or "")
         pr_number = int(landing.get("pr_number") or 0)
@@ -575,7 +579,24 @@ class DurableConflictResolver:
             "landing_identity": identity, "goal_id": goal.id, "window_id": window.id,
             "head_sha": head_sha, "main_sha": main_sha, "conflicted_files": list(conflicted_files),
         }
+        from .artifact_handoff import _load_evidence
         task = self.store.find_by_idempotency_key(attempt_key)
+        if task is not None and task.status in {"RUNNING", "PREPARING_WORKSPACE"}:
+            raise ConflictRepairPending("conflict_repair_attempt_in_progress")
+        if task is not None and _load_evidence(task, "ConflictRepairAttempt", task.execution_id) != attempt:
+            attempt_key += ":" + hashlib.sha256(
+                repr((head_sha, main_sha, conflicted_files)).encode()).hexdigest()
+            task = self.store.find_by_idempotency_key(attempt_key)
+        while task is not None and task.status not in {"RUNNING", "PREPARING_WORKSPACE"}:
+            retained = self.workspace_root / task.id
+            if (not retained.exists() and task.status in {"READY_FOR_REVIEW", "INTERRUPTED"}) or (retained.exists() and (
+                _run_git(["rev-parse", "HEAD"], cwd=retained).stdout.strip() != head_sha
+                or _run_git(["rev-parse", "-q", "--verify", "MERGE_HEAD"], cwd=retained).stdout.strip() != main_sha
+            )):
+                attempt_key += ":" + task.id
+                task = self.store.find_by_idempotency_key(attempt_key)
+            else:
+                break
         if task is None:
             task = self._create_attempt(
                 key=attempt_key, attempt=attempt, goal=goal, window=window,
@@ -584,7 +605,6 @@ class DurableConflictResolver:
             if task is None:
                 return False
 
-        from .artifact_handoff import _load_evidence
         if _load_evidence(task, "ConflictRepairAttempt", task.execution_id) != attempt:
             return False
         binding_ref = task.binding_ref

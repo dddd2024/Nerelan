@@ -1095,3 +1095,122 @@ def test_a_resolver_edit_to_a_protected_path_is_still_refused(tmp_path: Path):
     res = repairer.repair_landing(blocked, main_sha=main_sha, pr_branch=pr_branch, push=True)
     assert (res.status, res.reason) == ("FAILED", "conflict_repair_refused_protected_path")
     assert _git(["rev-parse", f"refs/heads/{pr_branch}"], cwd=bare) == pr_head
+
+
+@pytest.mark.parametrize("reason", [
+    "conflict_repair_resolver_returned_false", "conflict_repair_markers_remain",
+    "conflict_repair_validation_failed", "conflict_repair_refused_protected_path",
+    "conflict_repair_merge_state_mutated",
+])
+def test_model_failures_are_not_rearmed_after_authority_change(tmp_path: Path, reason: str):
+    control, blocked = _setup_conflict_landing(tmp_path, "a" * 40)
+    identity = blocked["identity"]
+    control.prepare_conflict_repair(identity, "old-host")
+    control.transition_conflict_landing(identity, phase="BLOCKED", parking_reason=reason)
+    assert control.prepare_conflict_repair(identity, "new-host")["parking_reason"] == reason
+    assert control.count_conflict_repairs(blocked["goal_id"], 42) == 0
+
+
+def test_host_failure_rearms_once_per_authority_and_preserves_evidence(tmp_path: Path):
+    control, blocked = _setup_conflict_landing(tmp_path, "a" * 40)
+    identity = blocked["identity"]
+    reason = "conflict_repair_repo_unavailable"
+    control.prepare_conflict_repair(identity, "old-host")
+    control.transition_conflict_landing(identity, phase="BLOCKED", parking_reason=reason)
+    assert control.prepare_conflict_repair(identity, "old-host")["parking_reason"] == reason
+    assert control.prepare_conflict_repair(identity, "")["parking_reason"] == reason
+    restarted = PlatformControlStore(TaskStore(tmp_path / "control.db"))
+    assert restarted.prepare_conflict_repair(identity, "new-host")["parking_reason"] == "pull_request_merge_conflict"
+    row = restarted._conn.execute(
+        "SELECT rearmed_from FROM platform_conflict_repair_attempts WHERE identity=? AND authority=?",
+        (identity, "new-host")).fetchone()
+    assert json.loads(row[0]) == {"authority": "old-host", "reason": reason}
+    restarted.transition_conflict_landing(identity, phase="BLOCKED", parking_reason=reason)
+    assert restarted.prepare_conflict_repair(identity, "new-host")["parking_reason"] == reason
+    restarted.finish_landing_tick(identity, "SUPERSEDED", reason, 0)
+    assert restarted.prepare_conflict_repair(identity, "third-host")["phase"] == "SUPERSEDED"
+
+
+def test_coordinator_repairs_host_failure_after_deploy(tmp_path: Path):
+    from reverse_agent.platform_v1.task_runtime import ExecutorRouter
+    from reverse_agent.platform_v1.unattended_coordinator import UnattendedCoordinator
+
+    bare, repo, head, main, branch = _make_conflicting_repo(tmp_path)
+    control, blocked = _setup_conflict_landing(tmp_path, head)
+    loop = _live_loop(control, bare, branch)
+
+    def resolve(wt, files, context):
+        (wt / "calc.py").write_text("def compute(x, bonus=0):\n    return x + 10 + bonus\n", encoding="utf-8")
+        return True
+
+    repairer = MergeConflictRepairer(control_store=control, repo_dir=tmp_path / "missing",
+        worktree_root=tmp_path / "wt", resolver=resolve, landing_loop=loop)
+    assert repairer.repair_landing(blocked, main_sha=main, pr_branch=branch,
+        execution_authority_sha="old-host").reason == "conflict_repair_repo_unavailable"
+    repairer.repo_dir = repo
+    coord = UnattendedCoordinator(store=control.task_store, control_store=control,
+        autonomy=loop.autonomy, router=ExecutorRouter(), workspace_root=tmp_path / "ws",
+        landing_loop=loop, conflict_repairer=repairer, execution_authority_sha="new-host")
+    coord._advance_landing(control.active_window())
+    assert control.get_landing(blocked["identity"])["phase"] == "SUPERSEDED"
+    assert control.count_conflict_repairs(blocked["goal_id"], 42) == 1
+    coord._advance_landing(control.active_window())
+    assert control.count_conflict_repairs(blocked["goal_id"], 42) == 1
+
+
+@pytest.mark.parametrize("stale", ["main", "head", "merge_head", "missing"])
+def test_stale_conflict_attempt_uses_a_new_task(tmp_path: Path, stale: str):
+    from reverse_agent.platform_v1.conflict_repair import DurableConflictResolver
+
+    bare, repo, pr_head, main_sha, pr_branch = _make_conflicting_repo(tmp_path)
+    control, blocked = _setup_conflict_landing(tmp_path, pr_head)
+    executions = []
+
+    class FakeDurable:
+        def execute_durable_single(self, task_id, *, preprepared_worktree, **_kwargs):
+            executions.append(task_id)
+            for status in ("PREPARING_WORKSPACE", "RUNNING", "VALIDATING", "READY_FOR_REVIEW"):
+                control.task_store.transition_to(task_id, status)
+            (preprepared_worktree / "calc.py").write_text(
+                "def compute(x, bonus=0):\n    return x + 10 + bonus\n", encoding="utf8",
+            )
+            return SimpleNamespace(success=True)
+
+    def build(active, route):
+        return MergeConflictRepairer(
+            control_store=active, repo_dir=repo, worktree_root=tmp_path / "merge-worktrees",
+            resolver=DurableConflictResolver(
+                store=active.task_store, control_store=active, durable_service_factory=FakeDurable,
+                model_resolver=route, workspace_root=tmp_path / "task-worktrees",
+                repo_dir_resolver=lambda _repository: repo,
+            ),
+            landing_loop=_live_loop(active, bare, pr_branch),
+        )
+
+    first = build(control, lambda *_a, **_k: {"executor_kind": "codex", "binding_ref": "native"})
+    assert first.repair_landing(blocked, main_sha=main_sha, pr_branch=pr_branch, push=False).status == "REPAIRED"
+    assert len(executions) == 1
+    restarted = PlatformControlStore(TaskStore(tmp_path / "control.db"))
+    task_ws = tmp_path / "task-worktrees" / executions[0]
+    if stale == "main":
+        (repo / "extra.txt").write_text("main advanced", encoding="utf-8")
+        _git(["add", "extra.txt"], cwd=repo)
+        _git(["commit", "-m", "advance main"], cwd=repo)
+        main_sha = _git(["rev-parse", "HEAD"], cwd=repo)
+        _git(["push", "origin", "main"], cwd=repo)
+    elif stale == "head":
+        _git(["update-ref", "HEAD", main_sha], cwd=task_ws)
+    elif stale == "missing":
+        task_ws.rename(task_ws.with_name(task_ws.name + "-preserved"))
+    else:
+        merge_head_path = Path(_git(["rev-parse", "--git-path", "MERGE_HEAD"], cwd=task_ws))
+        if not merge_head_path.is_absolute():
+            merge_head_path = task_ws / merge_head_path
+        merge_head_path.write_text(pr_head + "\n", encoding="utf-8")
+    result = build(restarted, lambda *_a, **_k: {
+        "executor_kind": "codex", "binding_ref": "native",
+    }).repair_landing(blocked, main_sha=main_sha, pr_branch=pr_branch)
+    assert len(executions) == 2
+    assert executions[0] != executions[1]
+    assert result.status == "REPAIRED"
+    assert _git(["rev-parse", f"refs/heads/{pr_branch}"], cwd=bare) == result.new_head_sha
