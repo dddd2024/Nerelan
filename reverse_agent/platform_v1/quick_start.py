@@ -19,6 +19,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -50,6 +51,10 @@ _PRESET_KEYS = ("hours", "max_concurrent", "max_retries", "max_token_units")
 _ISSUE_URL = re.compile(r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/issues/(\d{1,7})\b")
 _ISSUE_NUMBER = re.compile(r"(?<![\w/&])#(\d{1,7})\b")
 _REPOSITORY = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+# A local or directory project has no GitHub Issue to read, so its identity
+# carries the project namespace (``project_workspaces.json`` uses it today).
+_LOCAL_PROJECT_PREFIXES = ("local/", "dir/")
+_LOCAL_PROJECT_MODES = frozenset({"local", "directory"})
 _PYTEST_TARGET = re.compile(r"(?<![\w/.-])(tests/[A-Za-z0-9_./-]+\.py)\b")
 _FRONTEND_TESTS = re.compile(r"npm (?:--prefix frontend )?test|vitest|frontend/tests?/", re.I)
 _PYTHON_SOURCE = re.compile(r"(?<![\w/.-])((?:[A-Za-z0-9_]+/)+[A-Za-z0-9_]+\.py)\b")
@@ -106,17 +111,66 @@ def window_request(preset: Mapping[str, Any], goal_ids: list[str], *, tasks: int
             "max_token_units": int(preset["max_token_units"]), "max_cost_micro_units": 0}
 
 
-def parse(text: str, repository: str) -> dict[str, Any]:
+def _registry_paths(state_dir: str | Path | None = None) -> list[Path]:
+    """The project registries a host may own: the configured one, then the state dir."""
+    paths: list[Path] = []
+    configured = str(os.environ.get("REVERSE_AGENT_PROJECT_REGISTRY", "")).strip()
+    if configured:
+        paths.append(Path(configured))
+    if state_dir:
+        paths.append(Path(state_dir) / "project_workspaces.json")
+    return paths
+
+
+def registered_project_mode(repository: str, *, state_dir: str | Path | None = None) -> str:
+    """The registered mode of a project workspace, or ``""`` when it is not registered."""
+    from .repository_workspace import (
+        RepositoryWorkspaceError,
+        load_project_workspaces,
+        normalize_repository_identity,
+    )
+    try:
+        repo_id = normalize_repository_identity(repository)
+    except ValueError:
+        return ""
+    for path in _registry_paths(state_dir):
+        try:
+            entries = load_project_workspaces(path)
+        except (RepositoryWorkspaceError, OSError):
+            continue
+        entry = entries.get(repo_id)
+        if entry is not None:
+            return entry.mode
+    return ""
+
+
+def is_local_project(repository: str, *, state_dir: str | Path | None = None) -> bool:
+    """True when the target is a local or directory project, not a GitHub repository (#1936).
+
+    A registered project workspace is authoritative; an unregistered target falls back to
+    the project namespace its name carries (``local/`` or ``dir/``).
+    """
+    mode = registered_project_mode(repository, state_dir=state_dir)
+    if mode:
+        return mode in _LOCAL_PROJECT_MODES
+    return str(repository or "").lower().startswith(_LOCAL_PROJECT_PREFIXES)
+
+
+def parse(text: str, repository: str, *, local_project: bool | None = None) -> dict[str, Any]:
     text = str(text or "").strip()
     if not text or len(text) > MAX_TEXT_CHARS:
         raise TaskStoreError("quick_start_text_invalid")
     if not _REPOSITORY.fullmatch(repository or ""):
         raise TaskStoreError("quick_start_repository_invalid")
+    if local_project is None:
+        local_project = is_local_project(repository)
     issues: list[tuple[str, int]] = []
     for repo, number in _ISSUE_URL.findall(text):
         issues.append((repo, int(number)))
-    for number in _ISSUE_NUMBER.findall(_ISSUE_URL.sub(" ", text)):
-        issues.append((repository, int(number)))
+    if not local_project:
+        # A bare #N names an Issue of the target repository; a local project has none (#1936).
+        for number in _ISSUE_NUMBER.findall(_ISSUE_URL.sub(" ", text)):
+            issues.append((repository, int(number)))
     issues = list(dict.fromkeys(issues))
     if any(repo.lower() != repository.lower() for repo, _ in issues):
         raise TaskStoreError("quick_start_issue_outside_repository")
@@ -280,8 +334,12 @@ class QuickStart:
         self._state_dir = state_dir
         self._files = files
 
+    def _local_project(self, repository: str) -> bool:
+        """A local or directory project has no GitHub Issue, so #N stays plain text (#1936)."""
+        return is_local_project(repository, state_dir=self._state_dir)
+
     def draft(self, text: str, repository: str, *, preset: str = "") -> dict[str, Any]:
-        request = parse(text, repository)
+        request = parse(text, repository, local_project=self._local_project(repository))
         options = presets(self._state_dir)
         chosen = preset or request["preset"]
         if chosen not in options:
