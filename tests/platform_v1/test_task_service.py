@@ -3000,7 +3000,7 @@ def test_goal_detail_response_carries_request_correlation_headers(task_server):
     assert headers["access-control-expose-headers"] == "X-Nerelan-Request-Id, X-Nerelan-Elapsed-Ms"
 
 
-def test_slow_goal_read_reports_request_timing_while_health_stays_available(task_server, monkeypatch):
+def test_slow_goal_read_reports_request_timing_while_health_stays_available(task_server, monkeypatch, record_property):
     import time
 
     base, server = task_server
@@ -3020,7 +3020,9 @@ def test_slow_goal_read_reports_request_timing_while_health_stays_available(task
     worker.start()
     try:
         assert started.wait(2)
+        health_started = time.monotonic()
         status, _, health_headers = _req_full(base, "GET", "/api/health")
+        record_property("health_elapsed_ms", round((time.monotonic() - health_started) * 1000, 3))
         assert status == 200
         time.sleep(0.05)  # isolated service latency, not a claim about the live host
     finally:
@@ -3030,6 +3032,7 @@ def test_slow_goal_read_reports_request_timing_while_health_stays_available(task
     status, body, headers = observed[0]
     assert status == 200 and body["id"] == "slow"
     assert int(headers["x-nerelan-elapsed-ms"]) >= 50
+    record_property("goal_server_elapsed_ms", int(headers["x-nerelan-elapsed-ms"]))
     assert headers["x-nerelan-request-id"] != health_headers["x-nerelan-request-id"]
 
 
@@ -3039,6 +3042,31 @@ def test_request_id_is_unique_per_request(task_server):
     _, _, h1 = _req_full(base, "GET", "/api/health")
     _, _, h2 = _req_full(base, "GET", "/api/health")
     assert h1["x-nerelan-request-id"] != h2["x-nerelan-request-id"]
+
+
+def test_failed_goal_read_recovers_without_restarting_healthy_host(task_server, monkeypatch):
+    base, server = task_server
+    service = server.RequestHandlerClass.goal_service
+    attempts = []
+
+    def flaky_detail(goal_id):
+        attempts.append(goal_id)
+        if len(attempts) == 1:
+            raise RuntimeError("synthetic private payload must not escape")
+        return {"id": goal_id}
+
+    monkeypatch.setattr(service, "detail", flaky_detail)
+    status, failure, first = _req_full(base, "GET", "/api/goals/recover")
+    assert status == 500
+    assert failure["error_class"] == "server_error"
+    assert failure["retryable"] is True
+    assert "private payload" not in json.dumps(failure)
+    assert _req(base, "GET", "/api/health") == (200, {"ready": True})
+    status, recovered, second = _req_full(base, "GET", "/api/goals/recover")
+    assert status == 200 and recovered == {"id": "recover"}
+    assert first["x-nerelan-request-id"] != second["x-nerelan-request-id"]
+    assert int(first["x-nerelan-elapsed-ms"]) >= 0
+    assert int(second["x-nerelan-elapsed-ms"]) >= 0
 
 
 def test_public_health_remains_only_a_readiness_boolean(task_server):
@@ -3105,6 +3133,7 @@ def test_401_error_class_is_auth_and_not_retryable(task_server):
     body = json.loads(resp.read())
     conn.close()
     assert resp.status == 401
+    assert body["code"] == "local_client_session_required"
     assert body["error_class"] == "auth"
     assert body["retryable"] is False
 

@@ -99,10 +99,14 @@ const LIVE_ATTEMPT = new Set(["RUNNING", "RUNNING_FIXTURE", "VALIDATING", "PREPA
 export function useGoalTimeline(goalId: string | undefined) {
   return useQuery({
     queryKey: ["goals", goalId, "timeline"],
-    queryFn: () => fetchGoalTimeline(goalId ?? ""),
+    queryFn: ({ signal }) => fetchGoalTimeline(goalId ?? "", signal),
     enabled: Boolean(goalId),
     staleTime: 1_500,
+    retry: (failures, error) => failures < 2 && error instanceof PlatformClientError && error.retryable,
+    retryDelay: goalReadRetryDelay,
     refetchInterval: (query) => {
+      if (query.state.error instanceof PlatformClientError && !query.state.error.retryable) return false;
+      if (query.state.error) return goalReadRetryDelay(Math.max(0, query.state.fetchFailureCount - 1));
       const data = query.state.data as PlatformGoalTimeline | undefined;
       const live = data?.steps.some((step) => step.attempts.some((attempt) => LIVE_ATTEMPT.has(attempt.status)));
       if (live || data?.goal.status === "RUNNING") return 3_000;
@@ -110,6 +114,7 @@ export function useGoalTimeline(goalId: string | undefined) {
       return data?.awaiting_landing || phase === "PENDING" || phase === "WAITING" || phase === "RECONCILING"
         ? 10_000 : false;
     },
+    refetchIntervalInBackground: false,
     refetchOnWindowFocus: true,
     refetchOnReconnect: true,
   });

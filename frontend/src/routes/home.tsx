@@ -36,10 +36,11 @@ function ReadFeedback({ query, label }: {
     onRetry={() => void query.refetch()}
   >
     {query.dataUpdatedAt ? <p className="text-xs">上次成功更新：{new Date(query.dataUpdatedAt).toLocaleTimeString()}。</p> : null}
-    {failure?.retryable && <p className="text-xs">{label === "目标详情" ? "页面会在 30 秒内自动重试；当前内容会保留。" : "可稍后重试；当前内容会保留。"}</p>}
+    {failure?.retryable && <p className="text-xs">页面处于前台时会在 30 秒内自动重试；当前内容会保留。</p>}
     {failure?.diagnostics && <details className="text-xs">
       <summary>请求详情</summary>
       <p>{failure.diagnostics.method} {failure.diagnostics.route} · {failure.diagnostics.elapsedMs} 毫秒 · HTTP {failure.status || "未收到响应"}</p>
+      <p>错误分类：{failure.errorClass === "network_error" ? "UNKNOWN" : failure.errorClass || "UNKNOWN"} · {failure.code} · {failure.retryable ? "可重试" : "不自动重试"}</p>
       {failure.diagnostics.requestId && <p>请求编号：{failure.diagnostics.requestId}</p>}
       {failure.diagnostics.serverElapsedMs !== undefined && <p>服务处理：{failure.diagnostics.serverElapsedMs} 毫秒</p>}
     </details>}

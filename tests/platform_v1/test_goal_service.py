@@ -1259,6 +1259,28 @@ def test_goal_detail_preserves_existing_fields_besides_generated_at():
     assert "generated_at" in detail
 
 
+def test_failed_detail_forecast_does_not_poison_timeline_or_goal_state():
+    _, _, _, goals = _services()
+    goal = goals.create({"objective": "Forecast recovery", "idempotency_key": "forecast-recovery",
+                         "executor_kind": "deterministic_fixture", "orchestration_mode": "single"})
+    goals.plan(goal.id, expected_revision=1)
+    before = goals.timeline_snapshot(goal.id)
+
+    def unavailable_forecast(*args):
+        raise RuntimeError("synthetic forecast unavailable")
+
+    goals.quota_forecaster = unavailable_forecast
+    with pytest.raises(RuntimeError, match="synthetic forecast unavailable"):
+        goals.detail(goal.id)
+    after = goals.timeline_snapshot(goal.id)
+    assert after["id"] == before["id"]
+    assert after["status"] == before["status"]
+    assert after["revision"] == before["revision"]
+    assert after["quota_fit"] is None
+    goals.quota_forecaster = lambda *args: {"status": "UNKNOWN", "uncertain": True}
+    assert goals.detail(goal.id)["quota_fit"]["status"] == "UNKNOWN"
+
+
 def test_plan_markdown_compacts_bulky_nested_quota_fit_while_preserving_api_fit():
     import json
     _, _, _, goals = _services()
