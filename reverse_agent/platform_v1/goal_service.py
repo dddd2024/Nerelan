@@ -15,8 +15,6 @@ import json
 import time
 import math
 import subprocess
-import hashlib
-from pathlib import Path
 import shutil
 
 from .model_availability import (EXECUTOR_TERMINATED, HOST_RETRY_CLASSES, HOST_VERSION_CHANGED, UPSTREAM_CONNECTION,
@@ -66,7 +64,6 @@ from .artifact_handoff import (
     ACCEPTED_CATEGORY, _load_evidence, freeze_handoff_contract, load_handoff_contract, normalize_input,
     publication_blocker, published_plan_tasks, validate_plan_inputs,
 )
-from .task_runtime import HOST_VALIDATION_CONTRACT, ExecutorRuntimeError, load_host_validation_contract
 from .model_review import ABANDONED_NO_REPLY
 
 
@@ -761,9 +758,9 @@ class GoalService:
         for item in planned_tasks:
             if item.capability not in window.capabilities:
                 raise TaskStoreError(f"goal_window_missing_{item.capability}_capability")
-            if item.validation_command_id and (goal.orchestration_mode not in {"single", "agent_team"} or item.artifact_input
-                                               or item.validation_checks):
-                raise TaskStoreError("host_validation_requires_standalone_single_task")
+            if item.validation_command_id:
+                # A standalone host check needed the retired delegated policy authority (#1575).
+                raise TaskStoreError("standalone_validation_command_unavailable")
         routes, decisions = self._route_tasks(goal, planned_tasks, window_id=window_id,
                                               probe_availability=probe_availability)
         if any(kind in {"opencode", "codex", "claude_code"} for kind, _, _ in routes):
@@ -796,7 +793,7 @@ class GoalService:
                 binding_ref=binding_ref,
                 branch=functional_base if executor_kind in {"codex", "claude_code"} or (decision or {}).get(_INITIAL_WAIT) else "",
                 permission_profile="AUTONOMOUS_WINDOW",
-                policy_ref=window.id if plan_task.validation_command_id else window.policy_id,
+                policy_ref=window.policy_id,
                 idempotency_key=f"goal:{goal.id}:r{goal.revision}:{plan_task.id}",
                 orchestration_mode=orchestration_mode,
             )
@@ -811,8 +808,6 @@ class GoalService:
             freeze_contract(self.store, task, goal=goal, plan_task=plan_task, base_commit=functional_base)
             freeze_required_artifacts(self.store, task, goal=goal, plan_task=plan_task)
             freeze_handoff_contract(self.store, task, goal=goal, plan_task=plan_task, base_commit=functional_base)
-            if plan_task.validation_command_id:
-                self._freeze_host_validation(task, goal, plan_task, window)
             try:
                 self.control_store.link_goal_task(
                     goal.id,
@@ -955,8 +950,7 @@ class GoalService:
                     self.store._update_task_fields(task_id, {"status": "QUEUED",
                         "binding_ref": decision["binding_ref"], "executor_kind": decision["executor_kind"],
                         "failure_classification": "", "failure_detail": ""})
-                    from .task_runtime import task_operation
-                    allowed = autonomy.authorize(window_id=goal.window_id, operation=task_operation(self.store.get_task(task_id)),
+                    allowed = autonomy.authorize(window_id=goal.window_id, operation="execute_task",
                         repository=goal.repository, subject_id=task_id,
                         input_payload={"source": "initial_model_selection_recovery"})
                     if not allowed:
@@ -1820,8 +1814,7 @@ class GoalService:
                                      and failed.failure_classification == "routing_retry_budget_exhausted")
                     if ((failed.status != "FAILED" or failed.failure_classification != "model_review_rejected")
                             and not budget_parked
-                            or not artifacts.model_review_input(failed)
-                            or self.control_store.can_complete_host_claim(window_id=window.id, task_id=failed.id)):
+                            or not artifacts.model_review_input(failed)):
                         continue
                     if self._review_intent_hold(failed, review_plan):
                         continue
@@ -1961,7 +1954,7 @@ class GoalService:
             # it here parked the step forever with no event (#1525/#1551 goals, 2026-11-17/18).
             # It authorizes no fixup or tree reuse: the step retries fresh from its frozen base.
             cause = _attempt_failure_cause(failed) if failed.status == "FAILED" else ""
-            host_validation = (failed.status == "FAILED"
+            host_side_failure = (failed.status == "FAILED"
                                and failed.failure_classification == "deterministic_validation_failure"
                                and bool(cause))
             if failed.status == "FAILED" and (
@@ -1979,11 +1972,11 @@ class GoalService:
                         metadata={"reason": held, "cause": "functional_check_not_run"},
                     )
                 continue
-            if (all_results and not host_validation
+            if (all_results and not host_side_failure
                     and (not rows or structured.get("result_digest") != failed.validation_output_digest)):
                 continue
             miss = False
-            if rows and not host_validation:
+            if rows and not host_side_failure:
                 try:
                     result = json.loads(rows[-1]["detail"])
                     miss = (structured.get("result_digest") == failed.validation_output_digest
@@ -2110,9 +2103,7 @@ class GoalService:
                                                      "and use Owner retry.",
                                          metadata={"reason": held, "cause": cause})
                 continue
-            if self.control_store.can_complete_host_claim(window_id=window.id, task_id=failed.id):
-                continue  # the claim is still being recovered and its reservation settled
-            reason = ("contract_fixup" if miss else transient_reason if overloaded
+            reason =("contract_fixup" if miss else transient_reason if overloaded
                       else f"{HOST_RETRY_REASON}:interrupted" if interrupted
                       else f"{HOST_RETRY_REASON}:{ABANDONED_NO_REPLY}" if no_reply
                       else f"failed:{failed.failure_classification or 'unknown'}")
@@ -2528,8 +2519,6 @@ class GoalService:
             raise TaskStoreError("owner_retry_cleanup_unconfirmed")  # the host skips these too
         if self._review_intent_hold(failed, plan_task):
             raise TaskStoreError("owner_retry_review_unresolved")  # never authorize a second reviewer call
-        if self.control_store.can_complete_host_claim(window_id=window.id, task_id=failed.id):
-            raise TaskStoreError("owner_retry_step_recovering")
         entries = self._owner_window_pool(goal, window.id)
         pool = None if entries is None else {entry["binding_ref"] for entry in entries}
         binding_ref = str(binding_ref or "").strip()
@@ -2748,41 +2737,6 @@ class GoalService:
                 return next_role, executor_kind, binding_ref
             next_role = ESCALATION_LADDER.get(next_role)
         return None
-
-    def _freeze_host_validation(self, task: Any, goal: GoalRecord, plan_task: PlannedTask, window: Any) -> None:
-        binding = self.control_store.window_policy_binding(window.id)
-        authority = binding.get("authority", {})
-        from .autonomy import bound_goal_admission
-        admitted = bound_goal_admission(authority, goal)
-        expected_key = admitted["idempotency_key"] if admitted else authority.get("goal_idempotency_key")
-        if (not binding.get("canonical_policy") or not isinstance(authority, Mapping)
-                or authority.get("plan_task_id") != plan_task.id
-                or expected_key != goal.idempotency_key
-                or "git_diff_check" not in authority.get("validation_command_ids", ())):
-            raise TaskStoreError("host_validation_requires_bound_authority")
-        workspace = resolve_repository_workspace(goal.repository)
-        if workspace.repo_dir != Path(authority["workspace_path"]).resolve():
-            raise TaskStoreError("host_validation_workspace_mismatch")
-        contract = {"version": 1, "task_id": task.id, "repository": task.repository,
-                    "goal_id": goal.id, "goal_revision": goal.revision,
-                    "goal_artifact_digest": goal.artifact_digest, "plan_task_id": plan_task.id,
-                    "capability": "validate_task", "validation_command_id": plan_task.validation_command_id,
-                    "window_id": window.id, "policy_digest": window.policy_digest,
-                    "workspace_path": str(workspace.repo_dir), "base_sha": authority["head_sha"],
-                    "allowed_paths": list(authority["validation_paths"]),
-                    "goal_idempotency_key": goal.idempotency_key}
-        try:
-            previous = load_host_validation_contract(self.store.get_task(task.id))
-        except ExecutorRuntimeError as exc:
-            raise TaskStoreError(str(exc)) from exc
-        if previous is not None:
-            if previous != contract:
-                raise TaskStoreError("host_validation_contract_conflict")
-            return
-        detail = json.dumps(contract, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-        identity = hashlib.sha256(detail.encode("utf-8")).hexdigest()
-        self.store.add_evidence(task.id, category=HOST_VALIDATION_CONTRACT, label="approved_host_check",
-                                value=identity, status="APPROVED", detail=detail, raw_json_digest=identity)
 
     def list(self, *, limit: int = 100) -> list[dict[str, Any]]:
         goals = self.control_store.list_goals(limit=limit)

@@ -119,9 +119,9 @@ def ingest_events(
         required_workflows=tuple(required_workflows),
         changed_paths=changed_paths,
         test_results=command_results,
-        git_diff_check_passed=False,  # must be set by evidence_adapter
+        git_diff_check_passed=False,  # the event stream never proves this
         agent_completion_claim=completion_claim,
-        ci_checks=(),  # must be set by evidence_adapter
+        ci_checks=(),  # the event stream never proves this
         collected_at="",
         collection_mode="fixture",
         provenance="agent_event_stream",

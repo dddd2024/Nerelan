@@ -163,9 +163,7 @@ def cmd_evaluate_acceptance(args: Sequence[str]) -> int:
     ``collection_mode=fixture`` and ``provenance=caller_asserted`` regardless
     of caller-supplied labels. When all checks pass, the result is
     ``FIXTURE_VALIDATED`` (exit 41) — never ``ACCEPTED`` or the live-success
-    exit code.
-
-    For live acceptance, use ``evaluate-live-acceptance`` instead.
+    exit code. There is no live-acceptance command.
     """
 
     try:
