@@ -346,6 +346,7 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
                  pool_limits: Mapping[str, Mapping[str, Any]] | None = None,
                  rpm_by_pool: Mapping[str, int] | None = None,
                  tpm_by_pool: Mapping[str, int] | None = None,
+                 executor_timeouts: Mapping[str, float] | None = None,
                  quota_held_binding: str = "", quota_preferred_tier: int = 0) -> dict[str, Any]:
     """Pick from public binding metadata and precomputed quota observations.
 
@@ -391,6 +392,10 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
     held_identity = next((identity(c["model_id"]) for c in candidates
                           if c["binding_id"] == quota_held_binding), "")
     for candidate in candidates:
+        throughput = {**(candidate.get("throughput") or {}),
+                      "eta_seconds": candidate.get("eta_seconds"),
+                      "executor_timeout_seconds": (executor_timeouts or {}).get(candidate["executor_id"])}
+        eta, timeout = throughput["eta_seconds"], throughput["executor_timeout_seconds"]
         if candidate.get("dispatch_block"):
             # A paid subscription behind a gateway (#1743): above every pin and preference.
             excluded.append({"binding_id": candidate["binding_id"], "model_id": candidate.get("model_id"),
@@ -595,6 +600,11 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
         refusal_penalty = 2 * refusal_risk
         context_bonus = min(.5, window / 2_000_000) if "long_context" in needs else 0.
         latency_penalty = min(2., (override.get("median_ok_seconds", bucket.get("median_ok_seconds")) or 0) / 60) if "low_latency" in needs else 0.
+        # Historical demand is uncertain: ETA only orders eligible candidates,
+        # never excludes a route that can deliver or continue work on retry.
+        throughput_penalty = (min(2., eta / timeout)
+                              if all(type(v) in (int, float) and math.isfinite(v) and v > 0
+                                     for v in (eta, timeout)) else 0.)
         availability_penalty = candidate.get("availability", {}).get("penalty", 0.)
         # Use a time-limited allowance or expiring credits before they lapse (#1471).
         resource_urgency = urgency(candidate.get("resources"), now=now)
@@ -632,7 +642,7 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
         )
         success = bucket.get("success_rate")
         reliability_penalty = measured_reliability_penalty(bucket)
-        adjusted = (cost + tool_penalty + refusal_penalty + latency_penalty + availability_penalty
+        adjusted = (cost + tool_penalty + refusal_penalty + latency_penalty + throughput_penalty + availability_penalty
                     + pace_penalty + reliability_penalty + credit_cost_penalty + credit_cost_uncertainty_penalty
                     - context_bonus - resource_urgency - free_channel_fit_bonus)
         breakdown = {"availability_rank": avail_rank_val,
@@ -644,6 +654,7 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
                      "pace_penalty": pace_penalty, "reliability_penalty": reliability_penalty,
                      "refusal_penalty": refusal_penalty, "context_bonus": context_bonus,
                      "latency_penalty": latency_penalty, "reset_adjustment": cost - base_cost,
+                     "throughput_penalty": throughput_penalty, "throughput": throughput,
                      "quota_pressure": 1. - headroom if observed_headroom is not None else None, "quota_penalty": quota_penalty}
         if pace_penalty > 0:
             breakdown["pace_cause"] = "ahead_of_pace"
@@ -654,7 +665,7 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
         characteristics = {key: metadata.get(key) for key in
                            ("context_window", "max_output_tokens", "input_modalities", "reasoning", "tool_reliability", "chinese")}
         characteristics["context_window"] = window
-        ranked.append(dict(candidate, review_transport=review_transport, availability=dict(candidate.get("availability") or {"state": "UNKNOWN"}), context_window=window, tier=tier, tier_source=tier_source, tier_basis=tier_basis, unproven=unproven, cost_class=cost_class,
+        ranked.append(dict(candidate, throughput=throughput, eta_seconds=eta, review_transport=review_transport, availability=dict(candidate.get("availability") or {"state": "UNKNOWN"}), context_window=window, tier=tier, tier_source=tier_source, tier_basis=tier_basis, unproven=unproven, cost_class=cost_class,
                            cost=cost, quota_penalty=quota_penalty, success_rate=success, speed=speed,
                            reset=reset, characteristics=characteristics, quota_headroom=observed_headroom,
                            score_breakdown=breakdown, refusal_risk=refusal_risk,
@@ -838,7 +849,7 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
     # Stronger excluded bindings first, so the 10-row cap keeps the ones worth explaining.
     excluded = sorted(excluded, key=lambda row: -excluded_tiers.get(row.get("binding_id"), 0))
     evidence = [{key: item[key] for key in ("binding_id", "model_id", "executor_id", "availability", "tier", "tier_source", "tier_basis", "unproven",
-                                            "cost_class", "cost", "quota_penalty", "success_rate", "speed", "score", "score_breakdown", "refusal_risk", "characteristics", "quota_headroom", "reset")}
+                                            "cost_class", "cost", "quota_penalty", "success_rate", "speed", "score", "score_breakdown", "refusal_risk", "characteristics", "quota_headroom", "reset", "eta_seconds", "throughput")}
                 | ({"resources": item["resources"]} if item.get("resources") else {})
                 for item in top]
     return {"difficulty": difficulty, "kind": kind, "binding_ref": chosen["binding_id"],
@@ -852,6 +863,7 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
             "score_breakdown": chosen["score_breakdown"], "context_window": chosen["context_window"],
             "tier_source": chosen["tier_source"], "tier_basis": chosen["tier_basis"], "reset_observations": reset_observations,
             "characteristics": chosen["characteristics"],
+            "eta_seconds": chosen["eta_seconds"], "throughput": chosen["throughput"],
             **({"quota_admission": chosen["quota_admission"]} if chosen.get("quota_admission") else {}),
             **({"downgrade_fallback": True} if downgrade_fallback else {}),
             **({"liveness": {"avoided_bindings": list(avoid_bindings), "avoided_upstreams": sorted(avoid_upstreams),
