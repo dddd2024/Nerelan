@@ -277,3 +277,22 @@ def test_frozen_snapshot_keeps_discarded_attempt_evidence(review_setup):
     after = _authors(review_setup, require_frozen=True)
     assert before["author_models"] == after["author_models"] == ("local/author",)
     assert before["_initial_author_snapshot"] != after["_initial_author_snapshot"]
+
+
+def test_a_long_doubly_carried_discarded_chain_is_evaluated_once_per_attempt(review_setup, monkeypatch):
+    # Review thread on #1819: each restored successor carries both ContractFixup and
+    # FailedTreeRestored evidence, so without memoization the walk grew exponentially.
+    from reverse_agent.platform_v1.goal_service import GoalService
+    store, _, producer, *_ = review_setup
+    chain = [_earlier_attempt(store, producer, disposition="discarded", usage_model=f"local/m{i}") for i in range(12)]
+    for source, successor in zip(chain, chain[1:]):
+        _carry(store, successor, source, "ContractFixup")
+        _carry(store, successor, source, "FailedTreeRestored")
+    calls = []
+    original = GoalService._discarded_tree_uncached
+    def counted(self, attempt, **kwargs):
+        calls.append(attempt.id)
+        return original(self, attempt, **kwargs)
+    monkeypatch.setattr(GoalService, "_discarded_tree_uncached", counted)
+    assert _authors(review_setup)["author_models"] == ("local/author",)  # the chain ends discarded
+    assert len(calls) <= 2 * len(chain)  # each attempt evaluated at most once per authorship pass

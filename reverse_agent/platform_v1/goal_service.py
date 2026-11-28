@@ -1384,13 +1384,28 @@ class GoalService:
         return moved
 
     def _discarded_tree(self, attempt: Any, *, producer_id: str = "",
-                        lineage_ids: set[str] | frozenset[str] = frozenset(), seen: frozenset[str] = frozenset()) -> bool:
+                        lineage_ids: set[str] | frozenset[str] = frozenset(), seen: frozenset[str] = frozenset(),
+                        memo: dict[str, bool] | None = None) -> bool:
         """Prove this attempt's tree cannot reach the artifact, regardless of usage.
 
         Dispositions are immutable: a discarded tree can later be restored by a
         fix-up. Follow those source bindings before omitting it. Reused trees,
         missing/invalid evidence and cycles remain possible contributors.
+        ``memo`` keeps each attempt's verdict for one call: a successor reached by
+        several carry edges is evaluated once (a cycle only ever yields False,
+        the conservative answer, so caching it is safe).
         """
+        attempt_id = getattr(attempt, "id", "")
+        memo = {} if memo is None else memo
+        if attempt_id in memo:
+            return memo[attempt_id]
+        memo[attempt_id] = result = self._discarded_tree_uncached(
+            attempt, producer_id=producer_id, lineage_ids=lineage_ids, seen=seen, memo=memo)
+        return result
+
+    def _discarded_tree_uncached(self, attempt: Any, *, producer_id: str,
+                                 lineage_ids: set[str] | frozenset[str], seen: frozenset[str],
+                                 memo: dict[str, bool]) -> bool:
         execution_id = getattr(attempt, "execution_id", "")
         attempt_id = getattr(attempt, "id", "")
         status = getattr(attempt, "status", "")
@@ -1435,18 +1450,23 @@ class GoalService:
                 if carried["source_task_id"] != attempt_id:
                     continue
                 if task_id not in lineage_ids or not self._discarded_tree(
-                        successor, producer_id=producer_id, lineage_ids=lineage_ids, seen=seen | {attempt_id}):
+                        successor, producer_id=producer_id, lineage_ids=lineage_ids, seen=seen | {attempt_id},
+                        memo=memo):
                     return False
         except (TaskStoreError, ValueError, TypeError, KeyError):
             return False
         return True
 
     def _attempt_is_review_author(self, attempt: Any, observations: Sequence[Any], *,
-                                  producer_id: str, lineage_ids: set[str] | frozenset[str]) -> bool:
-        """Shared routing/dispatch rule; the producer always remains an author."""
+                                  producer_id: str, lineage_ids: set[str] | frozenset[str],
+                                  memo: dict[str, bool] | None = None) -> bool:
+        """Shared routing/dispatch rule; the producer always remains an author.
+
+        Pass one ``memo`` for all attempts of one producer's lineage, so a pass stays linear.
+        """
         if getattr(attempt, "id", "") == producer_id:
             return True
-        return not (self._discarded_tree(attempt, producer_id=producer_id, lineage_ids=lineage_ids)
+        return not (self._discarded_tree(attempt, producer_id=producer_id, lineage_ids=lineage_ids, memo=memo)
                     or self._unchanged_without_usage(attempt, observations))
 
     def _unchanged_without_usage(self, attempt: Any, observations: Sequence[Any]) -> bool:
@@ -1545,6 +1565,7 @@ class GoalService:
             ids = {links[source]["task_id"]}
             ids.update(row["from_task_id"] for row in history
                        if row["plan_task_id"] == source and int(row["goal_revision"]) == goal.revision)
+            lineage_memo: dict[str, bool] = {}
             for task_id in ids:
                 attempt = self.store.get_task(task_id)
                 observations = self.store.list_usage_observations(task_id)
@@ -1564,7 +1585,7 @@ class GoalService:
                                      tuple((ref["id"], ref["category"], ref["value"], ref["status"], ref["raw_json_digest"])
                                            for ref in attempt.evidence_refs)))
                 if not self._attempt_is_review_author(attempt, observations,
-                        producer_id=links[source]["task_id"], lineage_ids=ids):
+                        producer_id=links[source]["task_id"], lineage_ids=ids, memo=lineage_memo):
                     continue
                 executors.add(getattr(attempt, "executor_kind", "") or "")
                 recorded = {row.model_id for row in observations if row.model_id}
