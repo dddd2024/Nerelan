@@ -368,12 +368,14 @@ def review_authors(store, task, binding):
         ids = {links[source]["task_id"]}
         ids.update(row["from_task_id"] for row in history
                    if row["plan_task_id"] == source and int(row["goal_revision"]) == goal.revision)
+        lineage_memo = {}
         for author_id in ids:
             observations = store.list_usage_observations(author_id)
             observed = {model_router.model_identity(row.model_id, groups) for row in observations if row.model_id}
             author_task = store.get_task(author_id)
-            if goals._authored_nothing_without_usage(author_task, observations):
-                continue  # called no model and introduced no tree change: it authored nothing
+            if not goals._attempt_is_review_author(author_task, observations,
+                    producer_id=links[source]["task_id"], lineage_ids=ids, memo=lineage_memo):
+                continue  # its own tree never reached the reviewed artifact
             if not observed or "" in observed:
                 raise TaskStoreError("review_not_independent")
             if author_task.executor_kind in {"codex", "claude_code"}:
