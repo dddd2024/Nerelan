@@ -124,7 +124,11 @@ class ThroughputEstimates:
     @classmethod
     def from_store(cls, store: Any, *, now: float | None = None) -> ThroughputEstimates:
         now = time.time() if now is None else now
-        return cls(recent_attempts(store, now=now), now=now)
+        try:
+            attempts = recent_attempts(store, now=now)
+        except Exception:  # noqa: BLE001 - an estimate must never block routing: UNKNOWN instead
+            attempts = []
+        return cls(attempts, now=now)
 
     def estimate(self, binding: str, kind: str, difficulty: int) -> dict[str, Any]:
         kind = _kind(kind)

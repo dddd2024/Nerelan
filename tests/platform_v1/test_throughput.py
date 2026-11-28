@@ -254,3 +254,12 @@ def test_host_throughput_keeps_goal_and_roster_pins(monkeypatch, tmp_path, store
         host._store.put_agent_roster({"roles": {"coder": {"binding_id": "cheap", "pin": True}}})
     result = host._resolve_task_model(PlannedTask("T001", "task", "implement", difficulty=3), goal=goal)
     assert result["binding_ref"] == "cheap" and result["eta_seconds"] == 5621
+
+
+
+def test_an_unreadable_store_gives_unknown_estimates_never_an_error():
+    from types import SimpleNamespace
+    from reverse_agent.platform_v1.throughput import ThroughputEstimates
+    store = SimpleNamespace(_conn=SimpleNamespace(execute=lambda *a, **k: SimpleNamespace(fetchone=lambda: None)))
+    estimate = ThroughputEstimates.from_store(store, now=1_800_000_000.0).estimate("any", "code", 3)
+    assert estimate["eta_seconds"] is None and estimate["speed_samples"] == 0
