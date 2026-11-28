@@ -2264,7 +2264,9 @@ class GoalService:
             retained = (
                 self._retain_recoverable_snapshot(failed)
                 if (not miss and not overloaded and not model_review
-                    and (quota_failure or cause in _PLUMBING_RETAIN_CAUSES))
+                    # A wall-clock cut is not the model's failure: the next attempt continues
+                    # its tree instead of redoing the work (#1584: 49 calls discarded, 2026-11-28).
+                    and (quota_failure or cause in _PLUMBING_RETAIN_CAUSES or cause == "wall_timeout"))
                 else None
             )
             if not miss and not (overloaded and snapshot is not None) and retained is None:
