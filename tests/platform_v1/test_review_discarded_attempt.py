@@ -1,4 +1,4 @@
-"""A failed attempt that called no model and was discarded authored nothing (#1504).
+"""Discarded trees do not confer review authorship, even with usage (#1597).
 
 On 2026-11-14 an implement attempt exited before its first model request
 (``executor_nonzero`` after one second). The host recorded its tree as
@@ -19,8 +19,11 @@ def _earlier_attempt(store, producer, *, disposition, usage_model=None, status="
     control = PlatformControlStore(store)
     goal_id = control.goal_id_for_task(producer)
     goal = control.get_goal(goal_id)
+    step = 1 + store._conn.execute(
+        "SELECT coalesce(max(step), 0) FROM platform_task_escalations "
+        "WHERE goal_id=? AND goal_revision=? AND plan_task_id='A'", (goal_id, goal.revision)).fetchone()[0]
     attempt = store.create_task(title="earlier implement attempt", executor_kind="opencode",
-                                binding_ref="fixture-earlier", idempotency_key="earlier-" + producer)
+                                binding_ref="fixture-earlier", idempotency_key=f"earlier-{producer}-{step}")
     execution_id = "exec-" + attempt.id
     store._conn.execute("UPDATE tasks SET status = ?, execution_id = ?, failure_classification = "
                         "'executor_nonzero' WHERE id = ?", (status, execution_id, attempt.id))
@@ -32,10 +35,12 @@ def _earlier_attempt(store, producer, *, disposition, usage_model=None, status="
         store.append_usage_observation(attempt.id, observation_id="earlier-" + attempt.id,
             execution_id=execution_id, role="executor", model_id=usage_model, provider_id="local",
             source_kind="assistant_message", source_id="earlier-turn", status="UNKNOWN")
+    store._conn.execute("UPDATE platform_task_escalations SET to_task_id=? WHERE to_task_id=?",
+                        (attempt.id, producer))
     store._conn.execute(
         "INSERT INTO platform_task_escalations (goal_id, goal_revision, plan_task_id, step, from_task_id, "
-        "to_task_id, from_role, to_role, reason, created_at) VALUES (?, ?, 'A', 1, ?, ?, 'coder', 'coder', "
-        "'failed:executor_nonzero', '2026-11-14T14:32:57Z')", (goal_id, goal.revision, attempt.id, producer))
+        "to_task_id, from_role, to_role, reason, created_at) VALUES (?, ?, 'A', ?, ?, ?, 'coder', 'coder', "
+        "'failed:executor_nonzero', '2026-11-14T14:32:57Z')", (goal_id, goal.revision, step, attempt.id, producer))
     return attempt.id
 
 
@@ -54,12 +59,13 @@ def test_attempt_whose_tree_may_have_been_reused_still_needs_its_model(review_se
     assert result.failure_classification == "review_not_independent"
 
 
-def test_discarded_attempt_that_did_call_a_model_still_counts_as_author(review_setup):
-    # The reviewer fixture answers as local/test; an earlier attempt by that model keeps it out.
+def test_discarded_attempt_with_usage_does_not_exclude_its_model(review_setup):
+    # The reviewer answers as local/test; its earlier discarded tree contributed nothing.
     store, _, producer, *_ = review_setup
     _earlier_attempt(store, producer, disposition="discarded", usage_model="local/test")
+    assert _authors(review_setup)["author_models"] == ("local/author",)
     result = run_review(review_setup)
-    assert result.failure_classification == "review_not_independent"
+    assert result.success, result
 
 
 def test_discarded_attempt_later_carried_by_a_fixup_stays_an_author(review_setup):
@@ -132,3 +138,142 @@ def test_reused_attempt_with_tree_modification_still_requires_model(review_setup
                   "changed_paths": ["app.py"]})
     result = run_review(review_setup)
     assert result.failure_classification == "review_not_independent"
+
+
+def _authors(setup, **kwargs):
+    from reverse_agent.platform_v1.goal_service import GoalService
+    store, _, producer, *_ = setup
+    control = PlatformControlStore(store)
+    goal = control.get_goal(control.goal_id_for_task(producer))
+    service = GoalService(store=store, control_store=control)
+    planned = {raw["id"]: service._normalize_task(raw, seq=i) for i, raw in enumerate(goal.tasks)}
+    return service._review_authors(planned["B"], goal, planned, **kwargs)
+
+
+def _carry(store, successor, source, category="ContractFixup"):
+    task = store.get_task(successor)
+    store._bind_artifact_evidence(successor, category=category, label=task.execution_id,
+        document={"task_id": successor, "execution_id": task.execution_id, "source_task_id": source})
+
+
+@pytest.mark.parametrize("category", ["ContractFixup", "FailedTreeRestored"])
+def test_discarded_with_usage_restored_into_producer_stays_author(review_setup, category):
+    store, _, producer, *_ = review_setup
+    earlier = _earlier_attempt(store, producer, disposition="discarded", usage_model="local/test")
+    _carry(store, producer, earlier, category)
+    assert _authors(review_setup)["author_models"] == ("local/author", "local/test")
+    assert run_review(review_setup).failure_classification == "review_not_independent"
+
+
+def test_carry_chain_to_producer_keeps_every_contributor(review_setup):
+    store, _, producer, *_ = review_setup
+    first = _earlier_attempt(store, producer, disposition="discarded", usage_model="local/first")
+    second = _earlier_attempt(store, producer, disposition="discarded", usage_model="local/test")
+    _carry(store, second, first, "FailedTreeRestored")
+    _carry(store, producer, second)
+    assert _authors(review_setup)["author_models"] == ("local/author", "local/first", "local/test")
+    assert run_review(review_setup).failure_classification == "review_not_independent"
+
+
+def test_carry_chain_ending_in_discarded_tree_contributes_nothing(review_setup):
+    store, _, producer, *_ = review_setup
+    first = _earlier_attempt(store, producer, disposition="discarded", usage_model="local/first")
+    second = _earlier_attempt(store, producer, disposition="discarded", usage_model="local/test")
+    _carry(store, second, first)
+    assert _authors(review_setup)["author_models"] == ("local/author",)
+    assert run_review(review_setup).success
+
+
+@pytest.mark.parametrize("evidence", ["disposition", "carry", "identity", "cycle"])
+def test_ambiguous_lineage_keeps_attempt_as_author(review_setup, evidence):
+    store, _, producer, *_ = review_setup
+    earlier = _earlier_attempt(store, producer, disposition="discarded", usage_model="local/test")
+    if evidence == "disposition":
+        store._conn.execute("UPDATE task_evidence SET detail='unreadable' "
+                            "WHERE task_id=? AND category='AttemptDisposition'", (earlier,))
+    elif evidence == "carry":
+        _carry(store, producer, earlier)
+        store._conn.execute("UPDATE task_evidence SET detail='unreadable' "
+                            "WHERE task_id=? AND category='ContractFixup'", (producer,))
+    elif evidence == "identity":
+        task = store.get_task(earlier)
+        store._conn.execute("DELETE FROM task_evidence WHERE task_id=? AND category='AttemptDisposition'", (earlier,))
+        store._bind_artifact_evidence(earlier, category="AttemptDisposition", label=task.execution_id,
+            document={"task_id": "another-task", "execution_id": task.execution_id, "disposition": "discarded"})
+    else:
+        _carry(store, earlier, earlier)
+    assert _authors(review_setup)["author_models"] == ("local/author", "local/test")
+    assert run_review(review_setup).failure_classification == "review_not_independent"
+
+
+def test_1597_discarded_kimi_reused_trae_raccoon_producer(review_setup):
+    store, _, producer, *_ = review_setup
+    kimi, trae, raccoon = "reverse-agent-relay/kimi-k3", "openai-compatible/trae-cn/glm-5.3-max", "openai-compatible/raccoon/raccoon-090dd3"
+    store._conn.execute("UPDATE task_usage_observations SET model_id=? WHERE task_id=?", (raccoon, producer))
+    for _ in range(4):
+        _earlier_attempt(store, producer, disposition="discarded", usage_model=kimi)
+    for disposition in ("reused", "reused", "reused", "discarded"):
+        _earlier_attempt(store, producer, disposition=disposition, usage_model=trae)
+    assert set(_authors(review_setup)["author_models"]) == {trae, raccoon}
+    # Dispatch validates exactly the same authors as routing, using real observations.
+    from reverse_agent.platform_v1.model_review import review_authors
+    goal_id = PlatformControlStore(store).goal_id_for_task(producer)
+    _, _, actual = review_authors(store, store.get_task(review_setup[3]), {"goal_id": goal_id, "plan_task_id": "B"})
+    from reverse_agent.platform_v1.model_router import model_identity
+    assert set(actual) == {model_identity(trae), model_identity(raccoon)}
+
+
+def test_frozen_checks_still_cover_discarded_attempt_usage(review_setup):
+    from reverse_agent.platform_v1.run_store import TaskStoreError
+    store, _, producer, *_ = review_setup
+    earlier = _earlier_attempt(store, producer, disposition="discarded", usage_model="local/test")
+    _freeze_attempt_contracts(store, producer, earlier)
+    store._conn.execute("UPDATE task_usage_observations SET status='OBSERVED' WHERE task_id=?", (producer,))
+    assert _authors(review_setup)["author_models"] == ("local/author",)
+    with pytest.raises(TaskStoreError, match="review_not_independent"):
+        _authors(review_setup, require_frozen=True)
+
+
+def test_producer_cannot_be_omitted_by_discard_evidence(review_setup):
+    store, _, producer, *_ = review_setup
+    task = store.get_task(producer)
+    store._conn.execute("UPDATE tasks SET status='FAILED' WHERE id=?", (producer,))
+    store._bind_artifact_evidence(producer, category="AttemptDisposition", label=task.execution_id,
+        document={"task_id": producer, "execution_id": task.execution_id, "disposition": "discarded"})
+    assert _authors(review_setup)["author_models"] == ("local/author",)
+
+
+def test_reused_with_usage_excludes_its_model(review_setup):
+    store, _, producer, *_ = review_setup
+    _earlier_attempt(store, producer, disposition="reused", usage_model="local/test")
+    assert _authors(review_setup)["author_models"] == ("local/author", "local/test")
+    assert run_review(review_setup).failure_classification == "review_not_independent"
+
+
+def _freeze_attempt_contracts(store, producer, earlier):
+    from reverse_agent.platform_v1.functional_validation import freeze_contract, load_contract
+    from reverse_agent.platform_v1.artifact_handoff import freeze_handoff_contract
+    from reverse_agent.platform_v1.goal_service import GoalService
+    producer_task = store.get_task(producer)
+    store._conn.execute("UPDATE tasks SET repository=? WHERE id=?", (producer_task.repository, earlier))
+    control = PlatformControlStore(store)
+    goal = control.get_goal(control.goal_id_for_task(producer))
+    service = GoalService(store=store, control_store=control)
+    plan = service._normalize_task(goal.tasks[0], seq=0)
+    base = load_contract(producer_task)["base_commit"]
+    for freeze in (freeze_contract, freeze_handoff_contract):
+        freeze(store, store.get_task(earlier), goal=goal, plan_task=plan, base_commit=base)
+
+
+def test_frozen_snapshot_keeps_discarded_attempt_evidence(review_setup):
+    store, _, producer, *_ = review_setup
+    earlier = _earlier_attempt(store, producer, disposition="discarded", usage_model="local/test")
+    _freeze_attempt_contracts(store, producer, earlier)
+    store._conn.execute("UPDATE task_usage_observations SET status='OBSERVED'")
+    before = _authors(review_setup, require_frozen=True)
+    assert any(row[1] == earlier for row in before["_initial_author_snapshot"])
+    store.add_event(earlier, event_type="MODEL_SELECTED", title="new recorded selection",
+                    description="fixture", metadata={"model_id": "local/test"})
+    after = _authors(review_setup, require_frozen=True)
+    assert before["author_models"] == after["author_models"] == ("local/author",)
+    assert before["_initial_author_snapshot"] != after["_initial_author_snapshot"]

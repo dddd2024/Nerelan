@@ -1383,27 +1383,20 @@ class GoalService:
                           "from_binding": task.binding_ref, "to_binding": decision["binding_ref"]})
         return moved
 
-    def _discarded_without_usage(self, attempt: Any, observations: Sequence[Any]) -> bool:
-        """A failed attempt that called no model and whose tree no attempt ever used.
+    def _discarded_tree(self, attempt: Any, *, producer_id: str = "",
+                        lineage_ids: set[str] | frozenset[str] = frozenset(), seen: frozenset[str] = frozenset()) -> bool:
+        """Prove this attempt's tree cannot reach the artifact, regardless of usage.
 
-        Such an attempt authored nothing the reviewer will see: no model answered
-        it (an executor that exited before its first request) and its tree never
-        reached a later attempt. Requiring a model identity for it would make
-        every later review of the step impossible (#1504, 2026-11-14).
-
-        ``AttemptDisposition`` alone is not proof: it keeps its first value, and a
-        contract miss recorded ``discarded`` when the retry budget ran out can be
-        carried forward later when budget returns (PR #1536 review). Every carry
-        binds ``ContractFixup`` evidence naming its ``source_task_id`` on the
-        successor, so any such binding anywhere keeps this attempt an author.
-        Anything else - usage observed, a reused or unknown disposition, or a
-        non-FAILED status - stays an author and must prove its models.
+        Dispositions are immutable: a discarded tree can later be restored by a
+        fix-up. Follow those source bindings before omitting it. Reused trees,
+        missing/invalid evidence and cycles remain possible contributors.
         """
         execution_id = getattr(attempt, "execution_id", "")
         attempt_id = getattr(attempt, "id", "")
         status = getattr(attempt, "status", "")
-        if (observations or status not in {"FAILED", "BLOCKED"} or not execution_id
-                or not attempt_id or not hasattr(attempt, "evidence_refs")):
+        if (status not in {"FAILED", "BLOCKED"} or not execution_id or not attempt_id
+                or attempt_id == producer_id or attempt_id in seen
+                or not hasattr(attempt, "evidence_refs")):
             return False
         if status == "BLOCKED":
             conn = getattr(self.store, "_conn", None)
@@ -1417,28 +1410,49 @@ class GoalService:
             if ran is not None:
                 return False
         from .artifact_handoff import _load_evidence
-        from .contract_recovery import FIXUP
         try:
             record = _load_evidence(attempt, "AttemptDisposition", execution_id)
+            if (not isinstance(record, dict) or record.get("disposition") != "discarded"
+                    or record.get("task_id") != attempt_id or record.get("execution_id") != execution_id):
+                return False
+            # Inspect every carry binding in this step, even when corrupted JSON
+            # no longer names its source. Also retain legacy/out-of-chain carries
+            # naming this attempt, whose route to the producer is uncertain.
+            related = tuple(lineage_ids) or (attempt_id,)
+            for task_id, category, label in self.store._conn.execute(
+                    "SELECT task_id,category,label FROM task_evidence "
+                    "WHERE category IN ('ContractFixup','FailedTreeRestored') "
+                    "AND (instr(detail, ?) > 0 OR task_id IN (" + ",".join("?" for _ in related) + "))",
+                    (attempt_id, *related)).fetchall():
+                successor = self.store.get_task(task_id)
+                carried = _load_evidence(successor, category, label)
+                if (not isinstance(carried, dict) or carried.get("task_id") != task_id
+                        or carried.get("execution_id") != successor.execution_id
+                        or label != successor.execution_id
+                        or not isinstance(carried.get("source_task_id"), str)
+                        or not carried["source_task_id"]):
+                    return False
+                if carried["source_task_id"] != attempt_id:
+                    continue
+                if task_id not in lineage_ids or not self._discarded_tree(
+                        successor, producer_id=producer_id, lineage_ids=lineage_ids, seen=seen | {attempt_id}):
+                    return False
         except (TaskStoreError, ValueError, TypeError, KeyError):
             return False
-        if not isinstance(record, dict) or record.get("disposition") != "discarded":
-            return False
-        for (detail,) in self.store._conn.execute(
-                "SELECT detail FROM task_evidence WHERE category = ? AND instr(detail, ?) > 0",
-                (FIXUP, attempt_id)).fetchall():
-            try:
-                carried = json.loads(detail)
-            except (TypeError, ValueError):
-                return False  # unreadable carry evidence naming this attempt: stay strict
-            if not isinstance(carried, dict) or carried.get("source_task_id") == attempt_id:
-                return False
         return True
+
+    def _attempt_is_review_author(self, attempt: Any, observations: Sequence[Any], *,
+                                  producer_id: str, lineage_ids: set[str] | frozenset[str]) -> bool:
+        """Shared routing/dispatch rule; the producer always remains an author."""
+        if getattr(attempt, "id", "") == producer_id:
+            return True
+        return not (self._discarded_tree(attempt, producer_id=producer_id, lineage_ids=lineage_ids)
+                    or self._unchanged_without_usage(attempt, observations))
 
     def _unchanged_without_usage(self, attempt: Any, observations: Sequence[Any]) -> bool:
         """A failed attempt that called no model and left its input tree byte-identical.
 
-        Unlike ``_discarded_without_usage``, ``contract_recovery`` marks a
+        Unlike ``_discarded_tree``, ``contract_recovery`` marks a
         provider-interrupted attempt's ``AttemptDisposition`` as ``"reused"``
         when its tree snapshot is kept for recovery. When that attempt called no
         model (``observations == []``) and cryptographically changed nothing
@@ -1511,12 +1525,12 @@ class GoalService:
 
     def _authored_nothing_without_usage(self, attempt: Any, observations: Sequence[Any]) -> bool:
         """True when a failed attempt neither called a model nor introduced tree changes."""
-        return (self._discarded_without_usage(attempt, observations)
-                or self._unchanged_without_usage(attempt, observations))
+        return not observations and (self._discarded_tree(attempt)
+                                     or self._unchanged_without_usage(attempt, observations))
 
     def _review_authors(self, task: PlannedTask, goal: Any, planned: Mapping[str, PlannedTask], *,
                         require_frozen: bool = False) -> dict[str, Any]:
-        """Resolve authors from execution facts, retaining replaced attempts."""
+        """Resolve authors from the artifact lineage, retaining uncertain contributors."""
         ancestry = self._review_ancestry(task, planned)
         if not ancestry:
             return {}
@@ -1533,7 +1547,6 @@ class GoalService:
                        if row["plan_task_id"] == source and int(row["goal_revision"]) == goal.revision)
             for task_id in ids:
                 attempt = self.store.get_task(task_id)
-                executors.add(getattr(attempt, "executor_kind", "") or "")
                 observations = self.store.list_usage_observations(task_id)
                 if require_frozen and (any(row.status != "OBSERVED" for row in observations)
                         or self.store._conn.execute("SELECT 1 FROM durable_external_operations WHERE task_id=? "
@@ -1550,8 +1563,10 @@ class GoalService:
                                      tuple(tuple(row) for row in selected), tuple(tuple(row) for row in usage),
                                      tuple((ref["id"], ref["category"], ref["value"], ref["status"], ref["raw_json_digest"])
                                            for ref in attempt.evidence_refs)))
-                if self._authored_nothing_without_usage(attempt, observations):
+                if not self._attempt_is_review_author(attempt, observations,
+                        producer_id=links[source]["task_id"], lineage_ids=ids):
                     continue
+                executors.add(getattr(attempt, "executor_kind", "") or "")
                 recorded = {row.model_id for row in observations if row.model_id}
                 if not recorded:
                     for event in self.store.get_events(task_id):
