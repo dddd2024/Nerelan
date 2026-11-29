@@ -22,6 +22,7 @@ import sys
 from pathlib import Path
 from typing import Any, Mapping
 
+from ..model_access.credential_relay import CredentialRelayError
 from .claude_protocol import ClaudeStreamJson
 from .codex_executor import CodexExecutor, validate_codex_model
 from .task_runtime import ExecutorRuntimeError
@@ -198,9 +199,14 @@ class ClaudeCodeExecutor(CodexExecutor):
         if not self.relay_mode:
             return super().execute_role_prepared(prepared, store, role_context=role_context,
                                                  event_callback=event_callback)
-        lease = self._lease_provider(self._binding_resolution)
+        lease = None
         try:
-            lease.bind_execution_deadline(self._timeout)
+            try:
+                lease = self._lease_provider(self._binding_resolution)
+                lease.bind_execution_deadline(self._timeout)
+            except (CredentialRelayError, KeyError, RuntimeError, ValueError):
+                # The key, Binding or deadline can change after public resolution.
+                raise ExecutorRuntimeError("claude_code_relay_lease_unavailable") from None
             # The child sees only the loopback relay and a short-lived capability, never the provider key.
             self._relay_env = {"ANTHROPIC_BASE_URL": lease.relay_url, "ANTHROPIC_AUTH_TOKEN": lease.lease_id,
                                "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
@@ -210,7 +216,8 @@ class ClaudeCodeExecutor(CodexExecutor):
                                                  event_callback=event_callback)
         finally:
             self._relay_env = {}
-            lease.release()
+            if lease is not None:
+                lease.release()
 
     def enforces_read_only_review(self):
         return self.KIND == "claude_code" and self._sandbox == "read-only" and not self.relay_mode

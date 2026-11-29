@@ -192,7 +192,8 @@ class CodexPreparedContext:
     executor_kind: str = "codex"
 
 
-def codex_executor_kwargs(task, *, binding_resolver, artifact_input=None, kind="codex", use_reservation=False):
+def codex_executor_kwargs(task, *, binding_resolver, artifact_input=None, kind="codex", use_reservation=False,
+                          lease_provider=None):
     """Resolve public saved binding and trusted source; no model/profile fallback."""
     from .binding_resolver import BindingResolver
     from .repository_workspace import resolve_repository_workspace
@@ -211,7 +212,10 @@ def codex_executor_kwargs(task, *, binding_resolver, artifact_input=None, kind="
     base = artifact_input["producer"]["commit"] if artifact_input is not None else branch
     if not isinstance(base, str) or not re.fullmatch(r"[0-9a-f]{40}", base):
         raise ExecutorRuntimeError(f"{kind}_requires_exact_base_sha")
-    return {"binding_resolution": resolved, "repo_dir": str(source.repo_dir), "base_ref": base}
+    kwargs = {"binding_resolution": resolved, "repo_dir": str(source.repo_dir), "base_ref": base}
+    if resolved.relay_required and lease_provider is not None:
+        kwargs["lease_provider"] = lease_provider
+    return kwargs
 
 
 class CodexExecutor:
