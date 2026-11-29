@@ -694,16 +694,21 @@ class OpenCodeServerClient:
         """Run one exact-session role and return only sanitized control facts."""
 
         deadline = time.monotonic() + self.timeout
-        version = self.health(timeout=self._remaining(deadline))
+        # Setup (health, stream open, server.connected, session, prompt) is bounded by the
+        # idle window, never by the role budget: a continuous-window budget may be the 24 h
+        # runaway guard (#1551), and a silent setup step must still stop like silent work.
+        setup_deadline = min(deadline, time.monotonic() + self.idle_timeout)
+        version = self.health(timeout=self._remaining(setup_deadline))
         stream = _DeadlineSSEStream(self._open_sse(
-            directory=directory, timeout=min(self.idle_timeout, self._remaining(deadline))))
+            directory=directory, timeout=self._remaining(setup_deadline)))
         session_id = ""
         usage_count = 0
         try:
-            first = self._read_sse_event(stream, deadline)
+            first = self._read_sse_event(stream, setup_deadline)
             if first.get("type") != "server.connected":
                 raise OpenCodeServerTransportError("server_connected_event_missing")
-            session_id = self.create_session(directory=directory, title=title, timeout=self._remaining(deadline))
+            session_id = self.create_session(directory=directory, title=title,
+                                             timeout=self._remaining(setup_deadline))
             self.prompt_async(
                 directory=directory,
                 session_id=session_id,
@@ -711,7 +716,7 @@ class OpenCodeServerClient:
                 provider_id=provider_id,
                 model_id=model_id,
                 agent=agent,
-                timeout=self._remaining(deadline),
+                timeout=self._remaining(setup_deadline),
             )
             progress_deadline = time.monotonic() + self.idle_timeout
             progress = _ProgressFilter()
