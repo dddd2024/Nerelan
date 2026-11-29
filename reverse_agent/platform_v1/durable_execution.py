@@ -2564,7 +2564,7 @@ class DurableExecutionService:
                 # Owner decision 2026-11-15 (#1551): a long attempt that keeps producing
                 # output is not cut at a fixed total duration; the executor's stall guard
                 # stops a silent one. Only the runaway guard bounds the total, and the
-                # executor keeps the 1 h cap where a relay lease or no stall guard applies.
+                # executor keeps the 1 h cap where no stall guard applies.
                 timeout = executor_runaway_seconds()
             kwargs["timeout"] = timeout
         return kwargs
