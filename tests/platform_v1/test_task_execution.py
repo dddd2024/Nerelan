@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import os
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from reverse_agent.model_access.credential_relay import CredentialRelayError
 from reverse_agent.platform_v1.binding_resolver import (
     BindingResolutionError,
     CodexBindingResolution,
@@ -270,6 +273,49 @@ def test_claude_task_passes_lease_provider_only_for_relay_binding(tmp_path, monk
     outcome = TaskExecutionService(store=store, router=router, binding_resolver=Resolver(),
                                    lease_provider=lease_provider).execute(task.id, workspace_root=str(tmp_path / "ws"))
     assert outcome.success
+
+
+@pytest.mark.parametrize("fail_during", ["acquire", "deadline"])
+def test_claude_relay_refusal_classifies_the_task_without_launch(tmp_path, monkeypatch, fail_during) -> None:
+    from reverse_agent.platform_v1.claude_executor import ClaudeCodeExecutor
+
+    repo = _git_init_repo(tmp_path / "repo", "https://github.com/dddd2024/reverse-agent.git")
+    monkeypatch.setenv("REVERSE_AGENT_REPO_DIR", str(repo))
+    base_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    store, router, _ = _service(tmp_path)
+    task = store.create_task(title="Bound Claude execution", executor_kind="claude_code",
+                             binding_ref="binding", branch=base_sha)
+    resolution = CodexBindingResolution(
+        binding_ref="binding", connection_id="connection", executor_id="claude_code",
+        provider_id="openai-compatible", model_id="group/free-model", base_url="https://models.example.test",
+        auth_method="api_key", external_session_status="not_applicable", relay_required=True,
+    )
+    releases = []
+
+    def refuse_deadline(_seconds):
+        raise CredentialRelayError("execution_lease_unavailable")
+
+    def lease_provider(_resolution):
+        if fail_during == "acquire":
+            raise CredentialRelayError("lease_requires_resolved_secret")
+        return SimpleNamespace(bind_execution_deadline=refuse_deadline, release=lambda: releases.append(True))
+
+    def forbid_process(*args, **kwargs):
+        pytest.fail("No Claude process should be launched after a lease refusal")
+
+    def executor(**kwargs):
+        return ClaudeCodeExecutor(claude_exe=sys.executable, readiness_probe=lambda _: "managed_login_unavailable",
+                                  process_factory=forbid_process, **kwargs)
+
+    router.replace("claude_code", executor)
+    resolver = SimpleNamespace(resolve=lambda *_args, **_kwargs: resolution)
+    outcome = TaskExecutionService(store=store, router=router, binding_resolver=resolver,
+                                   lease_provider=lease_provider).execute(task.id, workspace_root=str(tmp_path / "ws"))
+
+    assert not outcome.success
+    assert outcome.failure_detail == "claude_code_relay_lease_unavailable"
+    assert store.get_task(task.id).status == "BLOCKED"
+    assert releases == ([True] if fail_during == "deadline" else [])
 
 
 def test_binding_resolution_failure_blocks_before_executor_or_workspace(tmp_path, monkeypatch) -> None:
