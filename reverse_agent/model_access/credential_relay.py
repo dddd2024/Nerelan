@@ -66,9 +66,12 @@ class CredentialRelayError(Exception):
 
 # Execution-budget deadline caps. The executor supplies its validated process
 # timeout; the relay adds a fixed setup margin and never extends it further.
-_EXECUTION_TIMEOUT_MAX_SECONDS = 3600
+# The maximum is the executor's 24 h runaway guard (#1551): a continuous-window
+# attempt is stopped by its stall guard, and the lease is released when the
+# attempt ends, so a fixed 1 h lease no longer cuts a progressing attempt.
+_EXECUTION_TIMEOUT_MAX_SECONDS = 24 * 3600
 _EXECUTION_SETUP_MARGIN_SECONDS = 30
-_EXECUTION_LEASE_MAX_SECONDS = 3630
+_EXECUTION_LEASE_MAX_SECONDS = _EXECUTION_TIMEOUT_MAX_SECONDS + _EXECUTION_SETUP_MARGIN_SECONDS
 
 def _is_finite_number(value: object) -> bool:
     """True for bool-free int/float values that survive a float conversion.

@@ -1393,13 +1393,15 @@ def build_opencode_argv(
 # Executor
 # ---------------------------------------------------------------------------
 
-# One OpenCode role invocation is bounded by this hard execution budget. The
-# relay adds a fixed setup margin on top; the combined lease lifetime is
-# capped separately, and neither value is extendable from here.
+# One OpenCode role invocation without a stall guard is bounded by this hard
+# execution budget. The relay adds a fixed setup margin on top of whatever
+# budget is bound; the combined lease lifetime is capped separately.
 _EXECUTION_TIMEOUT_HARD_CAP_SECONDS = 3600
-# An invocation with no relay lease and a working stall guard may run longer: in a
+# An invocation with a working stall guard may run longer, relay-leased or not: in a
 # continuous Owner window it is stopped by silence, not by total time (Owner decision
-# 2026-11-15, #1551), and this runaway guard is its only total bound.
+# 2026-11-15, #1551), and this runaway guard is its only total bound. Every Magpie
+# binding is relay-leased, so the guard must not depend on the lease (10 attempts
+# were cut at exactly 3600 s while still producing output, 2026-11-09..29).
 _UNLEASED_RUNAWAY_CAP_SECONDS = 24 * 3600
 
 
@@ -1707,11 +1709,8 @@ class OpenCodeExecutor:
         max_output_tokens: int | None = None,
     ) -> None:
         timeout = _validate_execution_timeout(timeout)
-        if timeout > _EXECUTION_TIMEOUT_HARD_CAP_SECONDS and (
-                (binding_resolution is not None and binding_resolution.relay_required)
-                or executor_stall_seconds() is None):
-            # A relay lease never outlives the 1 h cap, and without the stall guard
-            # nothing but total time would stop a silent attempt.
+        if timeout > _EXECUTION_TIMEOUT_HARD_CAP_SECONDS and executor_stall_seconds() is None:
+            # Without the stall guard nothing but total time would stop a silent attempt.
             timeout = _EXECUTION_TIMEOUT_HARD_CAP_SECONDS
         self._binding_resolution = binding_resolution
         self._lease_provider = lease_provider
