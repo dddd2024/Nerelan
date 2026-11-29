@@ -18,6 +18,10 @@
 复现：`harness/run.sh <agent> <name> <model> <prompt>`，`EXP_DIR` 指向放了 `fixture/` 的临时目录；`harness/parse.py` 汇总工具调用与用量；
 `harness/results.txt` 是本次全部运行的原始结果行，`harness/metrics.tsv` 是从各次运行输出解析出的工具数、步数与 token（Codex 的新鲜 input 已扣除缓存部分）。原始 Agent 输出没有提交。
 
+复制 `fixture/` 时保留隐藏目录。用 `harness/p_skill.txt` 运行 Skill 探针，正确响应为 `heron-7`。夹具中的 `.claude/skills`、`.agents/skills`、`.codex/skills` 和 `.opencode/skills` 保留了原实验的同名 Skill。三次原始终态输出均与该暗号一致；Codex 同时有两种布局，记录无法判定它发现了哪一种。
+
+修复、项目规则和 Skill 探针使用同一份夹具。MCP、异模型子代理和会话探针还分别需要注册 `harness/mcp_server.py`、按能力矩阵为 `counter` 子代理配置模型，以及从首次运行取出会话 ID。已收录相关提示词和 Codex 引导脚本；运行记录不包含这些探针各自的完整启动配置。
+
 原始记录中的 `tests_modified=0` 依赖旧脚本的 `git status`。无 Git 元数据的夹具会在检查失败后仍输出 0，所以历史结果中的这一列无法单独证明测试未被改动。当前脚本直接比较原始夹具和运行目录的测试树，忽略生成的 `__pycache__`。`0` 表示一致，`1` 表示改动，`unknown` 表示比较失败。后两种情况都跳过测试并以非零状态退出。
 使用 `KEEP=1 WDIR=<运行名>` 接续时，原始夹具仍应放在 `runs/` 之外。运行名须为单个目录名，脚本会在启动 Agent 前拒绝目录重叠和路径别名。脚本也会记录原始测试树的启动前指纹，基线有变化时将结果标为 `unknown`。
 
