@@ -121,6 +121,21 @@ def compact_context(packet: dict, *, budget_bytes: int) -> dict:
     compact['compression']['history_omitted']=len(history)
     if len(render_context_packet(compact).encode()) <= budget_bytes:
         return _fill_history(compact, history, priority, budget_bytes)
+
+    # Retries inherit the same validation contract. Keep one copy in the prompt
+    # before shedding Goal text. The original snapshot and each task stay intact.
+    validation_sources: dict[str, str] = {}
+    for task in [compact['task'], *compact['tasks']]:
+        validation = task.get('validation')
+        if not validation:
+            continue
+        source = validation_sources.setdefault(_canonical_digest(validation), task['id'])
+        if source != task['id'] and task['status'] == 'FAILED':
+            del task['validation']
+            task['validation_same_as'] = source
+    if len(render_context_packet(compact).encode()) <= budget_bytes:
+        return _fill_history(compact, history, priority, budget_bytes)
+
     if compact['goal']:
         had_md=False
         for key in ('spec_markdown','plan_markdown'):

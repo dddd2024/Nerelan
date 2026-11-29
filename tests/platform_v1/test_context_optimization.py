@@ -12,7 +12,7 @@ from _local_client_fixture import client_session, client_headers
 from reverse_agent.platform_v1.agent_planner import PlannerOutput
 from reverse_agent.platform_v1.context_builder import ContextBuilderError, build_context_packet, render_context_packet
 from reverse_agent.platform_v1.context_recovery import ContextRecoveryService
-from reverse_agent.platform_v1.context_optimization import snapshot_digest
+from reverse_agent.platform_v1.context_optimization import compact_context, snapshot_digest
 from reverse_agent.platform_v1.context_builder import _canonical_digest
 from reverse_agent.platform_v1.run_store import TaskStore
 from reverse_agent.platform_v1.task_service import _handler_factory
@@ -57,6 +57,35 @@ def test_pressure_budget_deterministic_browse_and_original_retrieval(tmp_path, r
     store.add_event(task.id, event_type='VALIDATED', title='new', description='change')
     with pytest.raises(ContextBuilderError, match='context_snapshot_stale'):
         service.retrieve(task.id, expected_snapshot=snapshot)
+
+
+def test_repeated_failed_attempt_guidance_does_not_displace_goal(tmp_path, repo):
+    service, _, task, _ = setup_service(tmp_path, repo)
+    full = service._full(task.id)
+    guidance = {'checks': ['deterministic check ' * 50]}
+    other_guidance = {'checks': ['different check']}
+    canonical = {'id': 'queued-review', 'status': 'QUEUED', 'title': 'Review', 'validation': guidance}
+    failed = [
+        {'id': f'failed-{index}', 'status': 'FAILED', 'title': 'Attempt', 'validation': guidance}
+        for index in range(18)
+    ]
+    distinct_failure = {'id': 'different-failure', 'status': 'FAILED', 'title': 'Attempt',
+                        'validation': other_guidance}
+    full['tasks'] = [canonical, *failed, distinct_failure]
+    snapshot = snapshot_digest(full)
+
+    compact = compact_context(full, budget_bytes=8192)
+
+    assert len(render_context_packet(compact).encode()) <= 8192
+    assert compact['goal'] == full['goal']
+    assert compact['retrieval']['snapshot_digest'] == snapshot
+    assert compact['tasks'][0] == canonical
+    assert compact['tasks'][-1] == distinct_failure
+    for original, summary in zip(failed, compact['tasks'][1:-1], strict=True):
+        assert summary['id'] == original['id']
+        assert summary['validation_same_as'] == canonical['id']
+        assert 'validation' not in summary
+        assert original['validation'] == guidance
 
 
 def test_summary_explicit_once_cache_and_cross_agent_restart(tmp_path, repo):
