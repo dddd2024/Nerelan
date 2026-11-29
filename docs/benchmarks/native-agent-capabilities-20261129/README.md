@@ -23,7 +23,7 @@
 | 能力 | Claude Code 2.1.300 | Codex 0.163.0 | OpenCode 1.19.0 |
 |---|---|---|---|
 | 合法模型接入（Magpie 免费来源） | ✅ `ANTHROPIC_BASE_URL`；后台小模型需另设 `ANTHROPIC_DEFAULT_HAIKU_MODEL` | ✅ 自定义 provider，`/v1/responses`；提示"模型元数据缺失，用回退值" | ✅ Magpie 已自动写入配置 |
-| 自主测试与修复（夹具） | ✅ 27 s，7 次工具调用，自己跑了测试 | ✅ 116 s，8 次 | ✅ 61 s，6 步 |
+| 自主测试与修复（夹具） | ✅ 27 s，7 次工具调用，自己跑了测试 | ✅ 116 s，7 次工具调用（另有 1 次模型元数据警告项） | ✅ 61 s，6 步 |
 | 项目规则 | ✅ 读 `CLAUDE.md`（不读 `AGENTS.md`） | ✅ `AGENTS.md` | ✅ `AGENTS.md` |
 | Skill | ✅ `.claude/skills`，`Skill` 工具 | ✅ 已发现，模型用 shell 读取 SKILL.md | ✅ `.opencode/skills`，`skill` 工具 |
 | MCP（stdio） | ✅ `--mcp-config` | ✅ 但 `approval_policy=never` 时默认拒绝 MCP 调用，需 `default_tools_approval_mode="approve"` | ✅ 项目 `opencode.json` |
@@ -69,7 +69,7 @@ token 上**不能下结论**：外壳组的新鲜 input 中位数更高（12.7k 
   其中 3 次在 #1685 之后。原因：#1685 对凭据中继租约保留 1 h 上限，而所有 Magpie 绑定都走中继。已由 #1820 修复（待合并、待部署后实测）。
 - **墙钟**：原生 Agent 完成夹具用 27–116 s；#1267 的 11-25 对照中同一真实任务原生 56.65 s、Nerelan 648.0 s（约 11.4×），另一个任务 5.5 h 仍未完成。
   差距主要来自排队、额度等待、规划/评审阶段和失败后的重试，而不是单次执行。
-- **失败尝试**：11-28 测得 `failed_fresh_token_share` 1 天 0.99、7 天 0.79；监督成本远高于被监督的执行成本（7 天约 $87 对 $2.5）。
+- **失败尝试**：11-28 测得 `failed_fresh_token_share` 1 天 0.99、7 天 0.79；按标价计，7 天监督约 $87.4、已定价的执行约 $2.50；但执行条目大多未定价，两者的严格比值为 UNKNOWN（见 #1575 11-28 第三轮交接）。
 
 ### 4.3 检查过的"限制"
 
