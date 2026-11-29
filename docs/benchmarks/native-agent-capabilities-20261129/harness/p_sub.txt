@@ -1,0 +1,1 @@
+Delegate this to a subagent using your native subagent/task delegation tool: the subagent must read textstats.py and count the top-level functions defined in it. Do not read the file yourself. Reply with the subagent's count and the subagent type you used.
