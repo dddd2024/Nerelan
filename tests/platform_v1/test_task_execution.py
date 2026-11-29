@@ -11,6 +11,7 @@ import pytest
 
 from reverse_agent.platform_v1.binding_resolver import (
     BindingResolutionError,
+    CodexBindingResolution,
     OpenCodeBindingResolution,
 )
 from reverse_agent.platform_v1.run_store import TaskStore
@@ -231,6 +232,44 @@ def test_binding_is_resolved_before_state_or_workspace_side_effects(tmp_path, mo
     assert len(captured) == 1
     assert captured[0]["binding_resolution"] == _resolved_binding()
     assert "model_id" not in captured[0]
+
+
+@pytest.mark.parametrize("relay_required", [True, False])
+def test_claude_task_passes_lease_provider_only_for_relay_binding(tmp_path, monkeypatch, relay_required) -> None:
+    repo = _git_init_repo(tmp_path / "repo", "https://github.com/dddd2024/reverse-agent.git")
+    monkeypatch.setenv("REVERSE_AGENT_REPO_DIR", str(repo))
+    base_sha = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    store, router, _ = _service(tmp_path)
+    task = store.create_task(title="Bound Claude execution", executor_kind="claude_code",
+                             binding_ref="binding", branch=base_sha)
+    resolution = CodexBindingResolution(
+        binding_ref="binding", connection_id="connection", executor_id="claude_code",
+        provider_id="openai-compatible" if relay_required else "claude-code",
+        model_id="group/free-model" if relay_required else "sonnet",
+        base_url="https://models.example.test",
+        auth_method="api_key" if relay_required else "external_cli_session",
+        external_session_status="not_applicable" if relay_required else "executor_managed",
+        relay_required=relay_required,
+    )
+
+    class Resolver:
+        def resolve(self, binding_ref: str, *, task_executor: str):
+            assert (binding_ref, task_executor) == ("binding", "claude_code")
+            return resolution
+
+    def lease_provider(_resolution):
+        pytest.fail("Only the executor should acquire a lease")
+
+    def dispatch(**kwargs):
+        assert kwargs["binding_resolution"] is resolution
+        assert kwargs.get("lease_provider") is (lease_provider if relay_required else None)
+        return ExecutorResult(success=True, validation_exit_code=0, validation_command_id="git_diff_check",
+                              validation_output_digest="digest", validation_output_summary="")
+
+    monkeypatch.setattr(router, "dispatch_execute", dispatch)
+    outcome = TaskExecutionService(store=store, router=router, binding_resolver=Resolver(),
+                                   lease_provider=lease_provider).execute(task.id, workspace_root=str(tmp_path / "ws"))
+    assert outcome.success
 
 
 def test_binding_resolution_failure_blocks_before_executor_or_workspace(tmp_path, monkeypatch) -> None:
