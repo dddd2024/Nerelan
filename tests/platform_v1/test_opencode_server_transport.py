@@ -237,6 +237,7 @@ def _timed_role(monkeypatch, chunks, *, timeout=100, idle_timeout=5, abort_resul
     def run():
         return client.run_role(directory=".", title="test", prompt="PROMPT_SENTINEL", provider_id="p",
                                model_id="m", agent="", usage_observer=usage_observer or (lambda _: False))
+    run.client = client
     return run, response, calls, clock
 
 
@@ -1185,3 +1186,41 @@ def test_varied_tool_calls_do_not_trigger_executor_tool_loop(monkeypatch):
     result = run()
     assert result.success
     assert calls == []
+
+
+def test_a_silent_server_connected_stops_at_the_idle_window_not_the_role_budget(monkeypatch):
+    # #1820 review: with a 24 h runaway budget (#1551) the first SSE read used the whole
+    # budget, so a silent connection was only noticed after hours.
+    run, stream, calls, clock = _timed_role(monkeypatch, [(7200, _event("server.connected"))],
+                                            timeout=86400, idle_timeout=900)
+    with pytest.raises(OpenCodeServerTransportError, match="server_event_timeout"):
+        run()
+    assert clock[0] <= 900
+    assert stream.timeouts and max(stream.timeouts) <= 900
+    assert calls == []  # no session existed, nothing to abort
+    assert stream.closed
+
+
+def test_setup_requests_are_bounded_by_the_idle_window_under_a_runaway_budget(monkeypatch):
+    run, stream, _, _ = _timed_role(monkeypatch, [
+        (0, _event("server.connected")),
+        (1, _event("session.idle", {"sessionID": "session-exact"})),
+    ], timeout=86400, idle_timeout=900)
+    seen = {}
+    client = run.client
+    def capture(name, value):
+        def call(**kw):
+            seen[name] = kw["timeout"]
+            return value
+        return call
+    monkeypatch.setattr(client, "health", capture("health", "test"))
+    monkeypatch.setattr(client, "create_session", capture("create_session", "session-exact"))
+    monkeypatch.setattr(client, "prompt_async", capture("prompt_async", None))
+    original_open = client._open_sse
+    def open_sse(**kw):
+        seen["open_sse"] = kw["timeout"]
+        return original_open(**kw)
+    monkeypatch.setattr(client, "_open_sse", open_sse)
+    assert run().success
+    assert set(seen) == {"health", "open_sse", "create_session", "prompt_async"}
+    assert all(0 < value <= 900 for value in seen.values()), seen
