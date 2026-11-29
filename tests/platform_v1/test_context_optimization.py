@@ -59,19 +59,23 @@ def test_pressure_budget_deterministic_browse_and_original_retrieval(tmp_path, r
         service.retrieve(task.id, expected_snapshot=snapshot)
 
 
-def test_repeated_failed_attempt_guidance_does_not_displace_goal(tmp_path, repo):
+@pytest.mark.parametrize('current_failed', [False, True])
+def test_repeated_failed_attempt_guidance_does_not_displace_goal(tmp_path, repo, current_failed):
     service, _, task, _ = setup_service(tmp_path, repo)
     full = service._full(task.id)
     guidance = {'checks': ['deterministic check ' * 50]}
     other_guidance = {'checks': ['different check']}
-    canonical = {'id': 'queued-review', 'status': 'QUEUED', 'title': 'Review', 'validation': guidance}
+    canonical = {'id': task.id if current_failed else 'queued-review',
+                 'status': 'FAILED' if current_failed else 'QUEUED',
+                 'title': 'Attempt' if current_failed else 'Review', 'validation': guidance}
     failed = [
         {'id': f'failed-{index}', 'status': 'FAILED', 'title': 'Attempt', 'validation': guidance}
         for index in range(18)
     ]
     distinct_failure = {'id': 'different-failure', 'status': 'FAILED', 'title': 'Attempt',
                         'validation': other_guidance}
-    full['tasks'] = [canonical, *failed, distinct_failure]
+    summaries = [*failed, canonical] if current_failed else [canonical, *failed]
+    full['tasks'] = [*summaries, distinct_failure]
     snapshot = snapshot_digest(full)
 
     compact = compact_context(full, budget_bytes=8192)
@@ -79,10 +83,13 @@ def test_repeated_failed_attempt_guidance_does_not_displace_goal(tmp_path, repo)
     assert len(render_context_packet(compact).encode()) <= 8192
     assert compact['goal'] == full['goal']
     assert compact['retrieval']['snapshot_digest'] == snapshot
-    assert compact['tasks'][0] == canonical
-    assert compact['tasks'][-1] == distinct_failure
-    for original, summary in zip(failed, compact['tasks'][1:-1], strict=True):
-        assert summary['id'] == original['id']
+    assert [summary['id'] for summary in compact['tasks']] == [summary['id'] for summary in full['tasks']]
+    by_id = {summary['id']: summary for summary in compact['tasks']}
+    assert by_id[canonical['id']] == canonical
+    assert by_id[distinct_failure['id']] == distinct_failure
+    for original in failed:
+        summary = by_id[original['id']]
+        assert summary['status'] == 'FAILED'
         assert summary['validation_same_as'] == canonical['id']
         assert 'validation' not in summary
         assert original['validation'] == guidance
