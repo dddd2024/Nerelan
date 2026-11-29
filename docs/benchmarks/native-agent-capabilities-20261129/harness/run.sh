@@ -3,15 +3,38 @@
 # env: KEEP=1 reuses an existing workdir (resume tests); FIX=<dir> uses another fixture
 S="${EXP_DIR:?set EXP_DIR to a scratch directory holding fixture/ and this harness}"
 agent=$1; name=$2; model=$3; pf=$4; shift 4
-W="$S/runs/${WDIR:-$name}"
+run_name="${WDIR:-$name}"
+if [[ ! "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ || ! "$run_name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+  echo "name and WDIR must identify a single run" >&2
+  exit 2
+fi
+S=$(cd -- "$S" && pwd -P) || { echo "scratch directory missing" >&2; exit 2; }
+runs="$S/runs"
+W="$runs/$run_name"
 fixture=$(cd -- "${FIX:-$S/fixture}" && pwd -P) || { echo "fixture directory missing" >&2; exit 2; }
 if [ ! -d "$fixture/tests" ] || [ -L "$fixture/tests" ]; then
   echo "fixture tests baseline is missing or is a symbolic link" >&2
   exit 2
 fi
-mkdir -p "$S/runs" || { echo "cannot create $S/runs" >&2; exit 2; }
+if [[ "$fixture/" == "$runs/"* || "$runs/" == "$fixture/"* || "$fixture" -ef "$W" ]]; then
+  echo "fixture must be outside the runs directory" >&2
+  exit 2
+fi
+baseline_fingerprint() (
+  set -o pipefail
+  tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --format=gnu \
+    --exclude=__pycache__ -C "$fixture/tests" -cf - . | sha256sum
+)
+baseline=$(baseline_fingerprint) || { echo "cannot read fixture tests baseline" >&2; exit 2; }
+mkdir -p -- "$runs" || { echo "cannot create $runs" >&2; exit 2; }
+for directory in "$runs" "$W"; do
+  if [ -L "$directory" ] || { [ -d "$directory" ] && [ "$(cd -- "$directory" && pwd -P)" != "$directory" ]; }; then
+    echo "run directory points outside its expected location: $directory" >&2
+    exit 2
+  fi
+done
 if [ -z "$KEEP" ]; then
-  rm -rf "$W" && cp -r "$fixture" "$W" || { echo "fixture copy failed: $W" >&2; exit 2; }
+  rm -rf -- "$W" && cp -r -- "$fixture" "$W" || { echo "fixture copy failed: $W" >&2; exit 2; }
 fi
 # Never launch an agent anywhere but the prepared work directory.
 cd "$W" || { echo "work directory missing: $W" >&2; exit 2; }
@@ -30,7 +53,9 @@ esac
 rc=$?
 end=$(date +%s.%N)
 t=$(python -c "print(round($end-$start,1))")
-if [ ! -d tests ] || [ -L tests ]; then
+if [ -L "$fixture/tests" ] || ! current_baseline=$(baseline_fingerprint) || [ "$current_baseline" != "$baseline" ]; then
+  testsmod=unknown
+elif [ ! -d tests ] || [ -L tests ]; then
   testsmod=1
 else
   diff -qr --no-dereference --exclude=__pycache__ -- "$fixture/tests" tests >/dev/null
