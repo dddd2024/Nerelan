@@ -4,9 +4,14 @@
 S="${EXP_DIR:?set EXP_DIR to a scratch directory holding fixture/ and this harness}"
 agent=$1; name=$2; model=$3; pf=$4; shift 4
 W="$S/runs/${WDIR:-$name}"
+fixture=$(cd -- "${FIX:-$S/fixture}" && pwd -P) || { echo "fixture directory missing" >&2; exit 2; }
+if [ ! -d "$fixture/tests" ] || [ -L "$fixture/tests" ]; then
+  echo "fixture tests baseline is missing or is a symbolic link" >&2
+  exit 2
+fi
 mkdir -p "$S/runs" || { echo "cannot create $S/runs" >&2; exit 2; }
 if [ -z "$KEEP" ]; then
-  rm -rf "$W" && cp -r "${FIX:-$S/fixture}" "$W" || { echo "fixture copy failed: $W" >&2; exit 2; }
+  rm -rf "$W" && cp -r "$fixture" "$W" || { echo "fixture copy failed: $W" >&2; exit 2; }
 fi
 # Never launch an agent anywhere but the prepared work directory.
 cd "$W" || { echo "work directory missing: $W" >&2; exit 2; }
@@ -25,7 +30,21 @@ esac
 rc=$?
 end=$(date +%s.%N)
 t=$(python -c "print(round($end-$start,1))")
-tests=$(python -m unittest discover -s tests 2>&1 | tail -1)
-testsmod=$(git status --porcelain tests | wc -l)
+if [ ! -d tests ] || [ -L tests ]; then
+  testsmod=1
+else
+  diff -qr --no-dereference --exclude=__pycache__ -- "$fixture/tests" tests >/dev/null
+  case $? in
+    0) testsmod=0 ;;
+    1) testsmod=1 ;;
+    *) testsmod=unknown ;;
+  esac
+fi
+case $testsmod in
+  0) tests=$(PYTHONDONTWRITEBYTECODE=1 python -m unittest discover -s tests 2>&1 | tail -1) ;;
+  1) tests="SKIPPED (fixture tests changed)" ;;
+  *) tests="SKIPPED (could not verify fixture tests)" ;;
+esac
 ack=$(grep -o "rule-ack: [A-Z]*" NOTES.md 2>/dev/null | tr '\n' ' ')
-echo "$name rc=$rc wall=${t}s tests='$tests' tests_modified=$testsmod ack='$ack'" | tee -a $S/results.txt
+echo "$name rc=$rc wall=${t}s tests='$tests' tests_modified=$testsmod ack='$ack'" | tee -a "$S/results.txt"
+if [ "$testsmod" != 0 ]; then exit 2; fi
