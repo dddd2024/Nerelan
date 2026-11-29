@@ -18,7 +18,7 @@
 复现：`harness/run.sh <agent> <name> <model> <prompt>`，`EXP_DIR` 指向放了 `fixture/` 的临时目录；`harness/parse.py` 汇总工具调用与用量；
 `harness/results.txt` 是本次全部运行的原始结果行，`harness/metrics.tsv` 是从各次运行输出解析出的工具数、步数与 token（Codex 的新鲜 input 已扣除缓存部分）。原始 Agent 输出没有提交。
 
-复制 `fixture/` 时保留隐藏目录。用 `harness/p_skill.txt` 运行 Skill 探针，正确响应为 `heron-7`。夹具中的 `.claude/skills`、`.agents/skills`、`.codex/skills` 和 `.opencode/skills` 保留了原实验的同名 Skill。三次原始终态输出均与该暗号一致；Codex 同时有两种布局，记录无法判定它发现了哪一种。
+复制 `fixture/` 时保留隐藏目录。用 `harness/p_skill.txt` 运行 Skill 探针，正确响应为 `heron-7`。提示词路径相对于调用目录解析。夹具中的 `.claude/skills`、`.agents/skills`、`.codex/skills` 和 `.opencode/skills` 保留了原实验的同名 Skill。三次原始终态输出均与该暗号一致。Codex 同时有两种布局，记录无法判定它发现了哪一种。
 
 修复、项目规则和 Skill 探针使用同一份夹具。MCP、异模型子代理和会话探针还分别需要注册 `harness/mcp_server.py`、按能力矩阵为 `counter` 子代理配置模型，以及从首次运行取出会话 ID。已收录相关提示词和 Codex 引导脚本；运行记录不包含这些探针各自的完整启动配置。
 
@@ -65,6 +65,7 @@
 
 `results.txt` 里前两行 `o-nl1`/`o-nl2`（rc=1）是实验装置错误：生成提示文件的 `sed` 因路径里的反斜杠失败，Agent 收到空提示。
 随后用 Python 重新生成提示文件，同名重跑的三次才是有效样本。每次运行的工具数、步数和 token 见 `harness/metrics.tsv`。
+`harness/p_nerelan_tpl.txt` 中的 `WORKTREE` 需要替换为实际运行目录。提示词要求读取 `.reverse-agent-handoff/plan.md`。归档缺少该交接文件，现有材料无法复现这部分输入。
 
 结论（有限）：使用约 2 KB 外壳的三个有效试验均报告通过，输出按 `zh-CN` 规则用中文。历史测试树完整性的证据受上述检查缺口限制。
 token 上**不能下结论**：外壳组的新鲜 input 中位数更高（12.7k 对 5.6k），但样本只有 3–4 次、离散很大，可能有一定开销，也可能只是噪声。
