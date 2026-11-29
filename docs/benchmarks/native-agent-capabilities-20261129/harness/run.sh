@@ -3,9 +3,13 @@
 # env: KEEP=1 reuses an existing workdir (resume tests); FIX=<dir> uses another fixture
 S="${EXP_DIR:?set EXP_DIR to a scratch directory holding fixture/ and this harness}"
 agent=$1; name=$2; model=$3; pf=$4; shift 4
-W=$S/runs/${WDIR:-$name}
-if [ -z "$KEEP" ]; then rm -rf $W; cp -r ${FIX:-$S/fixture} $W; fi
-cd $W
+W="$S/runs/${WDIR:-$name}"
+mkdir -p "$S/runs" || { echo "cannot create $S/runs" >&2; exit 2; }
+if [ -z "$KEEP" ]; then
+  rm -rf "$W" && cp -r "${FIX:-$S/fixture}" "$W" || { echo "fixture copy failed: $W" >&2; exit 2; }
+fi
+# Never launch an agent anywhere but the prepared work directory.
+cd "$W" || { echo "work directory missing: $W" >&2; exit 2; }
 # Scrub the supervising session's own Claude/Anthropic environment from the child.
 for v in $(env | grep -o '^[A-Z_]*=' | tr -d = | grep -E '^(CLAUDE_CODE_|CLAUDECODE|ANTHROPIC_)'); do unset $v; done
 export CLAUDE_CODE_GIT_BASH_PATH='E:\Program Files\Git\bin\bash.exe'
