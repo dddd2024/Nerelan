@@ -972,6 +972,7 @@ class CombinedTrustedHost:
                          if type(w.get("used_percent")) in (int, float) and not w.get("reset_passed")]
             # ``binding`` carries the host's ``dispatch_block`` verdict (subscription_gateway).
             candidate = {**binding, "runnable": binding["binding_id"] in runnable, "quota": quota,
+                                "native_account": native,
                                 "eta_seconds": throughput_estimate["eta_seconds"],
                                 "throughput": throughput_estimate,
                                 "quota_admission": admission,

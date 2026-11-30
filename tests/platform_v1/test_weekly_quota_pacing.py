@@ -737,3 +737,19 @@ def test_an_unreadable_policy_releases_nothing_and_does_not_raise(monkeypatch):
     monkeypatch.setattr("reverse_agent.platform_v1.usage_ledger.estimation_records", lambda store: [], raising=False)
     Host()._prepare_task_quota(task)
     assert prepared == [need]
+
+
+@pytest.mark.parametrize("executor", ["codex", "claude_code"])
+def test_a_native_cli_on_a_keyless_gateway_is_not_paced_by_the_subscription_week(executor):
+    # 2026-11-30: a Codex Binding on Magpie's group/nerelan-glm-5-3 was held by the
+    # ChatGPT week although the run spends only Magpie's free sources.
+    from reverse_agent.platform_v1.model_router import weekly_pace_decision
+    login = paced(.479, .99, need=.03, executor=executor)
+    assert weekly_pace_decision(login, now=NOW, pace=PACE)[0] is not None
+    assert weekly_pace_decision({**login, "native_account": True}, now=NOW, pace=PACE)[0] is not None
+    gateway = {**login, "native_account": False}
+    assert weekly_pace_decision(gateway, now=NOW, pace=PACE) == (None, "")
+    strict = {**PACE, "require_fresh": True}
+    assert weekly_pace_decision({**gateway, "weekly_headroom": None}, now=NOW, pace=strict) == (None, "")
+    # A gateway model naming a paced provider is still paced by that provider's account.
+    assert weekly_pace_decision({**gateway, "paced_provider": "codex"}, now=NOW, pace=PACE)[0] is not None
