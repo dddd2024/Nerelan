@@ -198,3 +198,18 @@ def test_resume_works_through_the_durable_fenced_facade(tmp_path):
     with pytest.raises(TaskStoreError, match="durable_resume_task_mismatch"):
         facade.resume_chain(old.id)  # bound to its own Task only
     store._conn.close()
+
+
+def test_native_children_leave_no_test_caches_in_the_worktree(tmp_path):
+    # #1830, 2026-11-30: a sandboxed pytest left .pytest_cache with an owner-only ACL the host
+    # could not read; patch hygiene then failed a finished attempt as access_error.
+    from reverse_agent.platform_v1.codex_executor import _task_temp_env
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    env = _task_temp_env(tmp_path, {"PATH": "/bin", "PYTEST_ADDOPTS": "--owner-value"})
+    assert env["PYTEST_ADDOPTS"] == "-p no:cacheprovider"
+    assert env["PYTHONDONTWRITEBYTECODE"] == "1"
+
+
+def test_claude_progress_notices_allow_a_long_turn():
+    from reverse_agent.platform_v1.claude_protocol import ClaudeStreamJson
+    assert ClaudeStreamJson()._progress_limit == 64 * 1024 * 1024  # an hour of GLM thinking notices passed 8 MB

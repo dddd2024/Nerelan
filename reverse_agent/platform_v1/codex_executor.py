@@ -114,6 +114,10 @@ def _task_temp_env(worktree: Path, environment: Mapping[str, str]) -> dict[str, 
         raise ExecutorRuntimeError("native_task_temp_unavailable") from exc
     result = {k: v for k, v in environment.items() if k.casefold() not in {"temp", "tmp", "tmpdir"}}
     result.update(TEMP=str(scratch), TMP=str(scratch))
+    # Test runs inside the agent leave no tool caches in the product tree. A sandboxed
+    # (restricted-token) pytest creates .pytest_cache via mkdtemp with an owner-only ACL
+    # the host cannot even read, which failed patch hygiene as access_error (#1830).
+    result.update(PYTEST_ADDOPTS="-p no:cacheprovider", PYTHONDONTWRITEBYTECODE="1")
     if os.name != "nt":
         result["TMPDIR"] = str(scratch)
     return result
