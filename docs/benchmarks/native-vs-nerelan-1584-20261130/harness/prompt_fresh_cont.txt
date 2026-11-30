@@ -1,0 +1,38 @@
+You are working in a git worktree of the Nerelan repository (Python, Windows). Implement GitHub issue #1584, quoted below, completely.
+
+Rules:
+- Do not commit, push or create branches. Leave the changes in the working tree.
+- Use `python -m pytest <files> -q -p no:cacheprovider` to run tests. Run every test file the issue names and make them pass.
+- Finish with `git grep -n "host_validation\|HostValidationContract\|can_complete_host_claim" reverse_agent` returning nothing, and `git diff --check` clean.
+- When done, reply with a short summary of what you removed and the test results.
+
+=== Issue #1584 ===
+Part of the refactor program #1575 (phase R-A2a). Follows #1580, which retired the delegated policy-authority mode.
+
+## Why this is dead code
+A `HostValidationContract` evidence row is created only by `GoalService._freeze_host_validation` (`reverse_agent/platform_v1/goal_service.py` ~L1651), which requires a non-empty `control_store.window_policy_binding(window_id)` authority. Only delegated (`DELEGATED_CONTROLLER`) windows ever had one, and #1580 removed the only code that created such windows (`activate_policy_window`). The live run database holds 19 windows, all `OWNER_WINDOW`; none has a policy binding, so no task in it carries a contract. Every branch below is therefore unreachable on main.
+
+## Remove
+- `goal_service.py`: `_freeze_host_validation` and its call site (~L434–L483, including the `host_validation_requires_standalone_single_task` guard if it only serves that path); the `can_complete_host_claim` branches at ~L1115, ~L1284, ~L1536 collapse to their non-host behaviour.
+- `control_store.py`: `can_complete_host_claim` (~L2440) and its callers' host branches (~L1084, ~L1168, ~L2189, ~L2575); `window_policy_binding` (~L1507) and its uses (~L594, ~L2957) if nothing else needs them.
+- `task_execution.py`: `execute_host_validation` and the dispatch at ~L156.
+- `task_runtime.py`: `HOST_VALIDATION_CONTRACT` / `load_host_validation_contract` once unused.
+- `artifact_handoff.py` (~L161, ~L534), `task_service.py` (`delegated_policy_authority_unavailable` branch) and `unattended_coordinator.py`: the host-validation branches.
+- Stale text from #1580: the `cmd_evaluate_acceptance` docstring in `platform_v1/cli.py`, comments at `openhands_adapter.py` ~L122/L124 that mention `evidence_adapter`.
+
+## Keep
+- Database schema and migrations unchanged: the `platform_autonomous_windows` columns `policy_authority_json`, `canonical_policy_json`, `confirmation_provenance_json`, `delegation_slot_id` stay, and reading existing rows must not fail. `control_store.py` ~L3307 may keep reading `policy_authority_json` for `instance_id` (returns "" for Owner windows).
+- Owner-window behaviour, HTTP responses, receipts, retries, recovery and publication must be identical. This is a pure deletion; no new behaviour.
+- `validate_task` as a capability name stays if Owner windows or plans use it; only the host-validation runtime goes.
+
+## Tests
+Name the checks in the system plan: tests/platform_v1/test_goal_service.py, tests/platform_v1/test_task_execution.py, tests/platform_v1/test_unattended_coordinator.py, tests/platform_v1/test_unknown_claim_isolation.py, tests/platform_v1/test_contract_miss_fixup.py, tests/platform_v1/test_agent_escalation.py, tests/platform_v1/test_routing_evidence.py and tests/platform_v1/test_provider_error_classification.py.
+Delete tests that exist only to exercise host-validation contracts (search `HostValidationContract`, `host_validation`, `can_complete_host_claim`, `execute_host_validation`, `window_policy_binding` under `tests/platform_v1/`); keep every Owner-window test unchanged and passing. `git grep -n "host_validation\|HostValidationContract\|can_complete_host_claim" reverse_agent` must return nothing afterwards (except a migration comment if one is needed).
+
+## Scope and execution
+Prefer Nerelan's own implement/review Goal execution; the supervisor verifies and lands. R1 only: no workflow, governance, dependency, deployment or provider changes. Rebase conflicts with open PRs #1566, #1557, #1523, #1520 are expected in `goal_service.py`/`task_execution.py`; resolve them at landing time, not by reverting either side.
+
+
+
+=== Note ===
+A previous attempt was stopped by a time limit. Its partial changes are already in this working tree (see git diff). Continue from them instead of starting over.
