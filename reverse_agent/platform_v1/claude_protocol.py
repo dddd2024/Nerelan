@@ -58,7 +58,9 @@ class ClaudeStreamJson:
         *,
         max_frame_bytes: int = 4 * 1024 * 1024,
         max_stream_bytes: int | None = None,
-        max_progress_bytes: int = 8 * 1024 * 1024,
+        # Progress notices are never stored; this only stops a CLI that floods them. A real
+        # one-hour GLM turn with Bash passed 8 MB (#1584, 2026-11-30), so allow the maximum.
+        max_progress_bytes: int = 64 * 1024 * 1024,
         max_events: int = 4000,
     ) -> None:
         if not 0 < max_frame_bytes <= 64 * 1024 * 1024:
