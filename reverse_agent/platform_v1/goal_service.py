@@ -2524,6 +2524,52 @@ class GoalService:
                 return True
         return False
 
+    def owner_reconcile_operation(self, operation_id: str, *, reason: str, requested_by: str = "") -> dict[str, Any]:
+        """Owner/supervisor settles one PENDING external operation that evidence cannot settle (#1597).
+
+        Same authority as ``owner_retry``: the attempt's Goal must be in an active window.
+        Only a PENDING operation of a stopped attempt (FAILED, BLOCKED or INTERRUPTED) with
+        no live durable lease or coordinator claim qualifies, so nothing can still be
+        running it. It settles as a failure, never a success: no result is invented and
+        nothing binds from it. One event records who decided and why; the step then
+        retries through the normal path (``retry_step``).
+        """
+        reason_text = " ".join(str(reason or "").split())[:300]
+        who = " ".join(str(requested_by or "").split())[:120] or "supervisor"
+        if not reason_text:
+            raise TaskStoreError("owner_reconcile_reason_required")
+        with self.store._lock:
+            row = self.store._conn.execute(
+                "SELECT * FROM durable_external_operations WHERE operation_id = ?", (operation_id,)).fetchone()
+        if row is None:
+            raise TaskStoreError("owner_reconcile_operation_not_found")
+        row = dict(row)
+        if row["state"] != "PENDING":
+            raise TaskStoreError("owner_reconcile_operation_settled")
+        task = self.store.get_task(row["task_id"])
+        if task.status not in {"FAILED", "BLOCKED", "INTERRUPTED"}:
+            raise TaskStoreError("owner_reconcile_task_not_stopped")
+        goal_id = self.control_store.goal_id_for_task(task.id)
+        goal = self.control_store.get_goal(goal_id) if goal_id else None
+        window = self.control_store.get_window(goal.window_id) if goal is not None and goal.window_id else None
+        if window is None or window.status != "ACTIVE":
+            raise TaskStoreError("owner_reconcile_no_active_window")
+        with self.store._lock:
+            refusal = _stranded_source_refusal(self.store._conn, task.id)
+        if refusal not in {"", "external_operation_unresolved"}:
+            raise TaskStoreError(f"owner_reconcile_{refusal}")  # the old run may still be executing
+        # The event comes first: a failed settle can be repeated without losing who decided it.
+        self.store.add_event(task.id, event_type="VALIDATED", title="Operation reconciled by the Owner",
+                             description=(f"{row['operation_key']} {operation_id} settled as a failure by {who}: "
+                                          f"{reason_text}"),
+                             metadata={"reason": "owner_reconciled_operation", "operation_id": operation_id,
+                                       "operation_key": row["operation_key"], "requested_by": who,
+                                       "owner_reason": reason_text, "task_status": task.status})
+        self.store._reconcile_external_operation(operation_id=operation_id, external_operation_id="",
+                                                 result_state="failure")
+        return {"operation_id": operation_id, "task_id": task.id, "goal_id": goal_id, "state": "RECONCILED",
+                "result_state": "failure", "requested_by": who}
+
     def owner_retry(self, goal_id: str, plan_task_id: str, *, expected_revision: int,
                     binding_ref: str = "", expected_source_task_id: str = "",
                     origin_event: Mapping[str, Any] | None = None) -> dict[str, Any]:

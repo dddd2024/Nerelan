@@ -432,6 +432,22 @@ class TestSupervisorControl:
         assert answer["ok"] is True and answer["result"]["id"] == a.id
         assert calls == [((a.id, "T0"), {"expected_revision": a.revision, "binding_ref": "free"})]
 
+    def test_reconcile_operation_goes_through_the_owner_rules_and_names_who_asked(self, setup, state,  # noqa: F811
+                                                                                  monkeypatch):
+        refused = self.ask(setup, state, "s0000021", {"action": "reconcile_operation", "operation_id": "op-none",
+                                                      "reason": "process gone"})
+        assert refused == {"ok": False, "action": "reconcile_operation", "error": "owner_reconcile_operation_not_found"}
+        calls = []
+        monkeypatch.setattr(setup.host._goal_service, "owner_reconcile_operation",
+                            lambda *args, **kwargs: calls.append((args, kwargs)) or {"state": "RECONCILED"})
+        answer = self.ask(setup, state, "s0000022", {"action": "reconcile_operation", "operation_id": "op-1",
+                                                     "reason": "no reply saved\x07", "requested_by": "Owner"})
+        assert answer == {"ok": True, "action": "reconcile_operation", "result": {"state": "RECONCILED"}}
+        assert calls == [(("op-1",), {"reason": "no reply saved", "requested_by": "Owner"})]
+        invalid = self.ask(setup, state, "s0000023", {"action": "reconcile_operation", "operation_id": "op 1",
+                                                      "reason": "x"})
+        assert invalid["error"] == "supervisor_request_invalid"
+
     def test_status_counts_tries_of_the_current_revision(self, setup, state, monkeypatch):  # noqa: F811
         a = setup.planned("a", "codex", "pinned")
         control = setup.host._control_store
