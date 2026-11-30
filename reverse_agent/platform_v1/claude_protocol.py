@@ -160,6 +160,10 @@ class ClaudeStreamJson:
                 if self.turn.thread_id:
                     raise ClaudeProtocolError("claude_code_duplicate_session")
                 self.turn.thread_id = public_text(identity, 200)
+                on_session = getattr(self, "on_session", None)
+                if callable(on_session):
+                    # Announced at once: an attempt that later times out still leaves a resumable id.
+                    on_session(self.turn.thread_id)
             return
         if not self.turn.thread_id:
             raise ClaudeProtocolError("claude_code_session_identity_invalid")
