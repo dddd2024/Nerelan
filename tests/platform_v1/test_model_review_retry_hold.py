@@ -343,3 +343,50 @@ def test_live_native_cli_review_failure_settles_only_for_native_causes(review_se
     else:
         assert row["state"] == "PENDING"
         assert task.status == "BLOCKED" and task.failure_detail.startswith("model_review_completion_unknown:" + cause)
+
+
+# Owner/supervisor reconcile (#1597): for what evidence cannot settle, with who and why recorded.
+
+def owner_service(store):
+    control = PlatformControlStore(store)
+    return GoalService(store=store, control_store=control, task_resolver=lambda plan, **kwargs: {})
+
+
+def test_owner_reconcile_settles_a_held_operation_and_records_who_and_why(harness, monkeypatch):
+    row = legacy_park(harness, monkeypatch, age=60, cause="response_unsaved")  # evidence cannot settle this one
+    store = harness["store"]
+    assert escalate(harness)[0] == ()  # held
+    result = owner_service(store).owner_reconcile_operation(
+        row["operation_id"], reason="host log shows the reply was never read", requested_by="Owner")
+    assert result["state"] == "RECONCILED" and result["result_state"] == "failure"
+    settled, = journal(store, harness["consumer"])
+    assert (settled["state"], settled["result_state"]) == ("RECONCILED", "failure")
+    event, = [e for e in store.get_events(harness["consumer"])
+              if e.metadata.get("reason") == "owner_reconciled_operation"]
+    assert event.metadata["requested_by"] == "Owner"
+    assert event.metadata["owner_reason"] == "host log shows the reply was never read"
+    with pytest.raises(TaskStoreError, match="owner_reconcile_operation_settled"):
+        owner_service(store).owner_reconcile_operation(row["operation_id"], reason="again")
+
+
+def test_owner_reconcile_refuses_a_live_run_an_unknown_operation_and_an_empty_reason(harness, monkeypatch):
+    row = legacy_park(harness, monkeypatch, age=60, cause="response_unsaved")
+    store = harness["store"]
+    service = owner_service(store)
+    with pytest.raises(TaskStoreError, match="owner_reconcile_reason_required"):
+        service.owner_reconcile_operation(row["operation_id"], reason="   ")
+    with pytest.raises(TaskStoreError, match="owner_reconcile_operation_not_found"):
+        service.owner_reconcile_operation("op-missing", reason="x")
+    store._conn.execute("UPDATE durable_runs SET lease_owner = 'still-running', lease_expiry_ms = ? WHERE task_id = ?",
+                        (int(time.time() * 1000) + 600000, harness["consumer"]))
+    with pytest.raises(TaskStoreError, match="owner_reconcile_lease_live"):
+        service.owner_reconcile_operation(row["operation_id"], reason="x")
+    assert [r["state"] for r in journal(store, harness["consumer"])] == ["PENDING"]
+
+
+def test_owner_reconcile_needs_an_active_window(harness, monkeypatch):
+    row = legacy_park(harness, monkeypatch, age=60, cause="response_unsaved")
+    store = harness["store"]
+    store._conn.execute("UPDATE platform_autonomous_windows SET status = 'STOPPED'")
+    with pytest.raises(TaskStoreError, match="owner_reconcile_no_active_window"):
+        owner_service(store).owner_reconcile_operation(row["operation_id"], reason="x")
