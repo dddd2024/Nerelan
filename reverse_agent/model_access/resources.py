@@ -18,7 +18,7 @@ from __future__ import annotations
 
 from typing import Any, Callable, Mapping
 
-from .contracts import NATIVE_CLI_PROVIDERS, is_anthropic_relay_connection
+from .contracts import NATIVE_CLI_PROVIDERS, is_anthropic_relay_connection, keyless_gateway_base
 from .pricing import equivalent_cost
 
 # Observed usage covers this many recent model-backed tasks (the agent-profile window).
@@ -83,9 +83,14 @@ def _executor_ready(executor: Mapping[str, Any] | None, connection: Mapping[str,
     if executor.get("operational") is True:
         return True
     # The Claude Code relay runs on the connection's key, not a claude.ai login.
-    return (executor.get("executor_id") == "claude_code"
+    if (executor.get("executor_id") == "claude_code"
             and executor.get("readiness_status") == "managed_login_unavailable"
-            and is_anthropic_relay_connection(connection))
+            and is_anthropic_relay_connection(connection)):
+        return True
+    # A keyless loopback gateway needs the CLI, never the Owner's login.
+    return (executor.get("executor_id") in {"claude_code", "codex"}
+            and executor.get("readiness_status") == "managed_login_unavailable"
+            and keyless_gateway_base(connection) is not None)
 
 
 def _session_usable(connection: Mapping[str, Any]) -> bool:
