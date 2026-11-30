@@ -31,4 +31,3 @@ Delete tests that exist only to exercise host-validation contracts (search `Host
 
 ## Scope and execution
 Prefer Nerelan's own implement/review Goal execution; the supervisor verifies and lands. R1 only: no workflow, governance, dependency, deployment or provider changes. Rebase conflicts with open PRs #1566, #1557, #1523, #1520 are expected in `goal_service.py`/`task_execution.py`; resolve them at landing time, not by reverting either side.
-
