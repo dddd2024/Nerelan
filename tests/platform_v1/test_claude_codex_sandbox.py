@@ -1,6 +1,7 @@
 """Gateway Claude Code gets its own Bash only under Codex's Windows sandbox (#299, provider-free)."""
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -62,6 +63,7 @@ def executor(tmp_path, monkeypatch, *, codex="C:/bin/codex.exe", env=None, sandb
     return run
 
 
+@pytest.mark.skipif(os.name != "nt", reason="codex sandbox is the Windows restricted-token sandbox")
 def test_a_gateway_run_launches_claude_under_the_codex_sandbox(tmp_path, monkeypatch):
     run = executor(tmp_path, monkeypatch)
     argv = run._argv(SimpleNamespace(cli_path="claude", worktree=tmp_path / "ws"))
@@ -82,6 +84,12 @@ def test_without_the_sandbox_claude_keeps_the_restricted_tool_set(tmp_path, monk
     argv = run._argv(SimpleNamespace(cli_path="claude", worktree=tmp_path / "ws"))
     assert argv[0] == "claude" and "Bash" not in tools(argv)
     assert "CODEX_HOME" not in run._child_env() or run._child_env()["CODEX_HOME"] == str(tmp_path / "owner-codex")
+
+
+def test_other_platforms_keep_the_restricted_tool_set(tmp_path, monkeypatch):
+    monkeypatch.setattr(os, "name", "posix")
+    run = executor(tmp_path, monkeypatch)
+    assert run._codex_sandbox() is None
 
 
 def test_a_login_run_never_gets_bash(tmp_path, monkeypatch):

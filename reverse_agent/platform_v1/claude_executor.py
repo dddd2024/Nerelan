@@ -318,8 +318,8 @@ class ClaudeCodeExecutor(CodexExecutor):
         Only for keyless-gateway work in a writable workspace; REVERSE_AGENT_CLAUDE_CODEX_SANDBOX=0
         turns it off. Without a usable Codex CLI the run keeps the restricted tool set.
         """
-        if self.gateway_base is None or self._sandbox != "workspace-write":
-            return None
+        if os.name != "nt" or self.gateway_base is None or self._sandbox != "workspace-write":
+            return None  # `codex sandbox` here is the Windows restricted-token sandbox
         if self._parent_env.get("REVERSE_AGENT_CLAUDE_CODEX_SANDBOX", "1") == "0":
             return None
         from .codex_executor import resolve_codex_cli
