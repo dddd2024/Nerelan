@@ -1410,6 +1410,7 @@ class CombinedTrustedHost:
                               allow_paid: bool, cost_class: str, probe_allowed: bool = True,
                               history: Sequence[Any] | None = None, runnable: bool | None = None, readonly: bool = False) -> dict[str, Any]:
         from .model_availability import (AvailabilityCache, NO_CREDITS, NO_CREDITS_TTL_SECONDS,
+                                          no_credits_ttl,
                                           REVIEW_REFUSED_RE, REVIEW_REFUSED_TTL_SECONDS,
                                           no_credits_error, observation, native_owner_account)
         cache = getattr(self, "_availability_cache", None)
@@ -1453,7 +1454,7 @@ class CombinedTrustedHost:
                     classification == "provider_no_credits" or no_credits_error(row["failure_detail"] or "")):
                 cache.remember(binding, connection, observation(
                     now=at, state="UNAVAILABLE", reason=NO_CREDITS,
-                    ttl_seconds=NO_CREDITS_TTL_SECONDS))
+                    ttl_seconds=no_credits_ttl(binding.get("model_id"))))
             elif row["status"] == "FAILED" and any(marker in classification.lower() for marker in
                     ("timeout", "network_provider", "api_error_429", "api_error_5", "rate_limit")):
                 cache.remember(binding, connection, observation(now=at, error="transient"))

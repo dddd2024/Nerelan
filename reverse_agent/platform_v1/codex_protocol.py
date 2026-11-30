@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Mapping
 
-from .model_availability import OVERLOADED, provider_overloaded
+from .model_availability import OVERLOADED, no_credits_error, provider_overloaded
 from .opencode_executor import redact_event, redact_secrets
 from .task_runtime import ExecutorRuntimeError
 
@@ -403,6 +403,9 @@ class CodexJsonl:
                 detail = terminal or (self._error_detail if self._error_fresh else "")
                 if detail and usage_limit_hit(detail):
                     self._publish_failure(self._limit_classification, detail, terminal=terminal)
+                elif detail and no_credits_error(detail):
+                    # An upstream out of credits is quota evidence, never a capability failure.
+                    self._publish_failure("quota_exhausted", detail, terminal=terminal)
                 elif detail and provider_overloaded(detail):
                     self._publish_failure(OVERLOADED, detail, terminal=terminal)
                 else:

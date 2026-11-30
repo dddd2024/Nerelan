@@ -152,6 +152,17 @@ def availability_error(value: str) -> str | None:
 # (#1525).
 NO_CREDITS = 'no_credits'
 NO_CREDITS_TTL_SECONDS = 7 * 86400
+GROUP_NO_CREDITS_TTL_SECONDS = 3600
+
+
+def no_credits_ttl(model_id: object) -> int:
+    """How long a no-credits answer rests a binding.
+
+    A single upstream stays unpaid until credits are bought (a week). A routing
+    group (``group/...``) fails over across members, so one member out of
+    credits rests the group for an hour only.
+    """
+    return GROUP_NO_CREDITS_TTL_SECONDS if str(model_id or "").startswith("group/") else NO_CREDITS_TTL_SECONDS
 # Wording that names an absent or spent credit balance and asks for a purchase.
 _NO_CREDITS_RE = re.compile(
     r"\b(?:insufficient|exhausted|depleted|spent|exceeded|empty|lacking)\s+credits?\b"
@@ -161,7 +172,11 @@ _NO_CREDITS_RE = re.compile(
     r"|\bnever\s+purchased\s+credits?\b"
     r"|\b(?:insufficient|exhausted|depleted)\s+balance\b"
     r"|\bbalance\s+(?:is\s+|has\s+been\s+)?(?:insufficient|exhausted|depleted|too\s+low)\b"
-    r"|\bpurchase\s+(?:add[-\s]?on\s+)?(?:packs?|credits?)\b",
+    r"|\bpurchase\s+(?:add[-\s]?on\s+)?(?:packs?|credits?)\b"
+    # Chinese gateways (e.g. SenseTime Raccoon via Magpie, 2026-11-30, as HTTP 400):
+    # "积分余额不足，请充值后重试" / "余额不足" / "额度不足" / "请充值".
+    r"|(?:积分|余额|额度|点数)(?:余额)?不足"
+    r"|请(?:先)?充值",
     re.IGNORECASE,
 )
 
