@@ -1212,6 +1212,9 @@ class ModelProfileStore:
         executors = [] if connection.protocol_family == "anthropic" else ["opencode"]
         if anthropic_endpoint(connection) is not None:
             executors.append("claude_code")
+        if keyless_gateway_base(connection) is not None:
+            # A keyless loopback gateway (Magpie) serves both native CLIs directly.
+            executors += [executor for executor in ("claude_code", "codex") if executor not in executors]
         return executors
 
     def _bind_models_all_executors(self, connection_id: str, model_ids: Any) -> dict[str, Any]:

@@ -176,3 +176,53 @@ def test_claude_gateway_env_pins_the_model_and_hides_the_owner_login(tmp_path, m
     assert Path(captured["CLAUDE_CONFIG_DIR"]).name == "claude-home"
     assert "ANTHROPIC_API_KEY" not in captured
     assert executor._child_env().get("ANTHROPIC_BASE_URL") is None  # cleared after the run
+
+
+def test_claude_gateway_review_path_gets_the_same_isolation(tmp_path, monkeypatch):
+    parent = {"PATH": "/bin", "LOCALAPPDATA": str(tmp_path), "XDG_DATA_HOME": str(tmp_path), "HOME": str(tmp_path),
+              "CLAUDE_CONFIG_DIR": str(tmp_path / "owner-claude")}
+    executor = ClaudeCodeExecutor(binding_resolution=_resolution("claude_code", "http://127.0.0.1:3425"),
+                                  repo_dir=str(tmp_path), base_ref="0" * 40, parent_env=parent, sandbox="read-only")
+    captured = {}
+
+    def fake_review(self, prepared, store, *, task_id, prompt):
+        captured.update(self._child_env())
+        captured["argv"] = self._argv(SimpleNamespace(cli_path="claude"))
+        return "reviewed"
+
+    monkeypatch.setattr(CodexExecutor, "execute_review_prepared", fake_review)
+    assert executor.execute_review_prepared(None, None, task_id="t", prompt="p") == "reviewed"
+    assert captured["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:3425"
+    assert Path(captured["CLAUDE_CONFIG_DIR"]).name == "claude-home"
+    assert captured["ANTHROPIC_DEFAULT_SONNET_MODEL"] == MODEL
+    assert "--restricted" in captured["argv"]
+    assert executor._child_env().get("CLAUDE_CONFIG_DIR") == str(tmp_path / "owner-claude")  # restored after
+
+
+def test_resource_view_reports_gateway_native_bindings_usable():
+    from reverse_agent.model_access.resources import build_resource_view
+    store = ModelProfileStore()
+    store.upsert_connection(_stored(MAGPIE))
+    assert store.compatible_executors("magpie") == ["opencode", "claude_code", "codex"]
+    for executor_id in ("opencode", "claude_code", "codex"):
+        # A plain id: an undeclared group/... id is held by the paid-subscription guard (#1743).
+        store.upsert_binding({"binding_id": f"{executor_id}-gw", "name": "gw", "executor_id": executor_id,
+                              "connection_id": "magpie", "model_id": "kimi-k3", "enabled": True})
+    for executor_id in ("claude_code", "codex"):
+        store.set_native_readiness(executor_id, "managed_login_unavailable")
+    view = build_resource_view(store, lambda: {})
+    rows = {}
+
+    def collect(node):
+        if isinstance(node, dict):
+            if "binding_id" in node and "usable" in node:
+                rows[node["binding_id"]] = node
+            for value in node.values():
+                collect(value)
+        elif isinstance(node, list):
+            for value in node:
+                collect(value)
+
+    collect(view)
+    assert rows["claude_code-gw"]["usable"] is True
+    assert rows["codex-gw"]["usable"] is True

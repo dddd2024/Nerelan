@@ -199,18 +199,24 @@ class ClaudeCodeExecutor(CodexExecutor):
         if self._readiness_probe(cli) not in {"managed_login_ready", "managed_login_unavailable"}:
             raise ExecutorRuntimeError("claude_code_cli_unavailable")
 
+    def _gateway_env(self) -> dict[str, str]:
+        """Child env for a keyless loopback gateway run, for every entry point (task and review).
+
+        No key exists, and a separate config directory keeps the Owner's claude.ai login out
+        of reach, so a gateway run can never use the subscription or the official endpoint.
+        """
+        from .codex_executor import native_cli_home
+        home = native_cli_home(self._parent_env, "claude-home")
+        if home is None:
+            raise ExecutorRuntimeError("claude_code_home_unavailable")
+        os.makedirs(home, exist_ok=True)
+        return {"ANTHROPIC_BASE_URL": self.gateway_base, "ANTHROPIC_AUTH_TOKEN": "nerelan-gateway",
+                "CLAUDE_CONFIG_DIR": home, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+                **{name: self._model_id for name in RELAY_MODEL_VARIABLES}}
+
     def execute_role_prepared(self, prepared, store, *, role_context, event_callback=None):
         if self.gateway_base is not None:
-            from .codex_executor import native_cli_home
-            home = native_cli_home(self._parent_env, "claude-home")
-            if home is None:
-                raise ExecutorRuntimeError("claude_code_home_unavailable")
-            os.makedirs(home, exist_ok=True)
-            # A keyless loopback gateway: no key exists, and a separate config directory keeps
-            # the Owner's claude.ai login out of reach, so this run can never use the subscription.
-            self._relay_env = {"ANTHROPIC_BASE_URL": self.gateway_base, "ANTHROPIC_AUTH_TOKEN": "nerelan-gateway",
-                               "CLAUDE_CONFIG_DIR": home, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
-                               **{name: self._model_id for name in RELAY_MODEL_VARIABLES}}
+            self._relay_env = self._gateway_env()
             try:
                 return super().execute_role_prepared(prepared, store, role_context=role_context,
                                                      event_callback=event_callback)
@@ -245,10 +251,15 @@ class ClaudeCodeExecutor(CodexExecutor):
     def execute_review_prepared(self, prepared, store, *, task_id, prompt):
         """Run toolless official CLI review inside the confined read-only session."""
         self._review_only = True
+        gateway = self.gateway_base is not None
         try:
+            if gateway:
+                self._relay_env = self._gateway_env()
             return super().execute_review_prepared(prepared, store, task_id=task_id, prompt=prompt)
         finally:
             self._review_only = False
+            if gateway:
+                self._relay_env = {}
 
     def _validate_options(self) -> None:
         build_claude_argv("claude", self._model_id, self._sandbox, relay_mode=self._namespaced_models)
