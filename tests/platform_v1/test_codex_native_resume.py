@@ -140,3 +140,34 @@ def test_a_retry_cycle_ends_the_walk(tmp_path):
     store = store_for(source_binding="other")
     store.events["old"].append(event("VALIDATED", source_task_id="new"))
     assert codex_resume_plan(store, "new", binding_ref="gw", codex_home=codex_home(tmp_path)) is None
+
+
+def test_a_session_of_another_repository_is_never_resumed(tmp_path):
+    store = store_for()
+    store.tasks["new"] = SimpleNamespace(executor_kind="codex", binding_ref="gw", repository="owner/a")
+    store.tasks["old"] = SimpleNamespace(executor_kind="codex", binding_ref="gw", repository="owner/b")
+    assert codex_resume_plan(store, "new", binding_ref="gw", codex_home=codex_home(tmp_path)) is None
+
+
+def test_only_the_canonical_rollout_file_counts(tmp_path):
+    home = tmp_path / "codex-home"
+    (home / "sessions").mkdir(parents=True)
+    (home / "sessions" / f"notes-{THREAD}.jsonl").write_text("{}")
+    (home / "sessions" / f"rollout-2026-11-30T10-00-00-{THREAD}.jsonl").mkdir()  # a directory, not a file
+    assert codex_resume_plan(store_for(), "new", binding_ref="gw", codex_home=str(home)) is None
+
+
+def test_the_decision_names_why_a_retry_starts_fresh(tmp_path):
+    from reverse_agent.platform_v1.codex_executor import codex_resume_decision
+    home = codex_home(tmp_path)
+    first = Store({"new": SimpleNamespace(executor_kind="codex", binding_ref="gw")}, {"new": []})
+    assert codex_resume_decision(first, "new", binding_ref="gw", codex_home=home) == {"reason": "first_attempt"}
+    assert codex_resume_decision(store_for(source_binding="x"), "new", binding_ref="gw",
+                                 codex_home=home) == {"reason": "no_same_binding_attempt"}
+    assert codex_resume_decision(store_for(session="none"), "new", binding_ref="gw",
+                                 codex_home=home)["reason"] == "no_session_id"
+    other = codex_home(tmp_path / "other", thread="01a22c0d-0000-7bd0-8a2e-a8063add66ba")
+    assert codex_resume_decision(store_for(), "new", binding_ref="gw",
+                                 codex_home=other)["reason"] == "session_file_missing"
+    assert codex_resume_decision(store_for(), "new", binding_ref="gw",
+                                 codex_home=None) == {"reason": "no_persistent_codex_home"}
