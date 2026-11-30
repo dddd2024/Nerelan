@@ -368,6 +368,11 @@ class CodexJsonl:
             if self.turn.thread_id:
                 raise CodexProtocolError("codex_duplicate_thread")
             self.turn.thread_id = public_text(identity, 200)
+            on_session = getattr(self, "on_session", None)
+            if callable(on_session):
+                # Announced at once, so an attempt that later times out or is killed
+                # still leaves the session id a retry can resume.
+                on_session(self.turn.thread_id)
         elif kind == "turn.started":
             if self._started or not self.turn.thread_id:
                 raise CodexProtocolError("codex_turn_identity_invalid")

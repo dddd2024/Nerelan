@@ -190,31 +190,142 @@ def probe_codex_readiness(exe: str | None = None) -> str:
         return "cli_unavailable"
 
 
-def build_codex_argv(cli: str, cwd: Path, model: str, sandbox: str, *, gateway_base: str | None = None) -> list[str]:
+_THREAD_ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+def build_codex_resume_argv(cli: str, model: str, sandbox: str, thread_id: str, *, gateway_base: str) -> list[str]:
+    """Continue a persisted gateway session in the process cwd (the new task worktree).
+
+    ``codex exec resume`` has no --cd or --sandbox: the working directory is the
+    process cwd and the sandbox comes from config, so writes stay confined to the
+    new worktree even when the transcript names an older one (verified 2026-11-30).
+    The model is passed again: resume otherwise falls back to the config default.
+    """
+    if not _THREAD_ID_RE.fullmatch(thread_id or ""):
+        raise ExecutorRuntimeError("codex_resume_session_invalid")
     if sandbox not in {"read-only", "workspace-write"}:
         raise ExecutorRuntimeError("codex_sandbox_invalid")
+    return [cli, "exec", "resume", "--ignore-user-config", "--json", "--model", validate_gateway_model(model),
+            "-c", f'sandbox_mode="{sandbox}"', *_codex_config_flags(gateway_base), thread_id, "-"]
+
+
+def _codex_config_flags(gateway_base: str | None) -> list[str]:
+    """The one set of -c overrides every Codex run uses: approval, provider and Windows sandbox."""
+    flags = ["-c", 'approval_policy="never"']
     if gateway_base is None:
-        provider = ["-c", 'model_provider="openai"']
-        model = validate_codex_model(model)
+        flags += ["-c", 'model_provider="openai"']
     else:
         from ..model_access.contracts import keyless_gateway_base
         if keyless_gateway_base({"auth_method": "none", "protocol_family": "openai",
                                  "base_url": gateway_base}) != gateway_base:
             raise ExecutorRuntimeError("codex_gateway_invalid")
-        model = validate_gateway_model(model)
         # A keyless loopback gateway (Magpie) speaks the Responses API; no key, no login.
-        provider = ["-c", f'model_provider="{GATEWAY_PROVIDER_ID}"',
-                    "-c", f'model_providers.{GATEWAY_PROVIDER_ID}.name="Nerelan gateway"',
-                    "-c", f'model_providers.{GATEWAY_PROVIDER_ID}.base_url="{gateway_base}"',
-                    "-c", f'model_providers.{GATEWAY_PROVIDER_ID}.wire_api="responses"']
-    argv = [cli, "exec", "--ignore-user-config", "--ephemeral", "--json", "--color", "never",
-            "--sandbox", sandbox, "--model", model, "--cd", str(cwd),
-            "-c", 'approval_policy="never"', *provider]
+        flags += ["-c", f'model_provider="{GATEWAY_PROVIDER_ID}"',
+                  "-c", f'model_providers.{GATEWAY_PROVIDER_ID}.name="Nerelan gateway"',
+                  "-c", f'model_providers.{GATEWAY_PROVIDER_ID}.base_url="{gateway_base}"',
+                  "-c", f'model_providers.{GATEWAY_PROVIDER_ID}.wire_api="responses"']
     if os.name == "nt":
         # Ignoring user config also removes the configured Windows sandbox.
         # Select the provisioned restricted sandbox; never fall back to full access.
-        argv.extend(["-c", 'windows.sandbox="elevated"'])
-    return [*argv, "-"]
+        flags += ["-c", 'windows.sandbox="elevated"']
+    return flags
+
+
+def build_codex_argv(cli: str, cwd: Path, model: str, sandbox: str, *, gateway_base: str | None = None,
+                     persist: bool = False) -> list[str]:
+    if sandbox not in {"read-only", "workspace-write"}:
+        raise ExecutorRuntimeError("codex_sandbox_invalid")
+    model = validate_codex_model(model) if gateway_base is None else validate_gateway_model(model)
+    # Only a Nerelan-owned CODEX_HOME (gateway runs) keeps sessions; the Owner's stays ephemeral.
+    persistence = [] if persist and gateway_base is not None else ["--ephemeral"]
+    return [cli, "exec", "--ignore-user-config", *persistence, "--json", "--color", "never",
+            "--sandbox", sandbox, "--model", model, "--cd", str(cwd), *_codex_config_flags(gateway_base), "-"]
+
+
+SESSION_STARTED_TITLE = "Native session started"
+_RESUME_CHAIN_LIMIT = 10
+
+
+def _source_attempt(store, task_id: str) -> str:
+    """The attempt this Task retries, from the retry's own VALIDATED evidence."""
+    for event in reversed(list(store.get_events(task_id))):
+        metadata = event.metadata if isinstance(event.metadata, Mapping) else {}
+        source = metadata.get("source_task_id")
+        if event.type == "VALIDATED" and isinstance(source, str) and source and source != task_id:
+            return source
+    return ""
+
+
+_ROLLOUT_NAME = "rollout-*-{thread}.jsonl"
+
+
+def codex_resume_plan(store, task_id: str, *, binding_ref: str, codex_home: str | None) -> dict[str, str] | None:
+    """A persisted gateway session this retry may continue, or None for a fresh session.
+
+    Only this step's retry chain counts (at most ten attempts back), and only an
+    attempt on the same Codex binding (so the same model and gateway). The session file must still exist in the
+    Nerelan-owned CODEX_HOME; nothing is inferred from model output.
+    """
+    plan = codex_resume_decision(store, task_id, binding_ref=binding_ref, codex_home=codex_home)
+    return plan if "thread_id" in plan else None
+
+
+def codex_resume_decision(store, task_id: str, *, binding_ref: str, codex_home: str | None) -> dict[str, str]:
+    """The resume plan, or ``{"reason": ...}`` naming why this attempt starts a fresh session."""
+    if not codex_home or not binding_ref:
+        return {"reason": "no_persistent_codex_home"}
+    try:
+        repository = getattr(store.get_task(task_id), "repository", "")
+        # Walk back through this step's retries to its latest attempt on this binding:
+        # an intervening attempt on another agent does not erase the session's context.
+        source_id, current, seen = "", task_id, {task_id}
+        for _ in range(_RESUME_CHAIN_LIMIT):
+            current = _source_attempt(store, current)
+            if not current or current in seen:
+                break
+            seen.add(current)
+            candidate = store.get_task(current)
+            if (getattr(candidate, "executor_kind", "") == "codex"
+                    and getattr(candidate, "binding_ref", "") == binding_ref
+                    and getattr(candidate, "repository", "") == repository):
+                source_id = current
+                break
+        if not source_id:
+            return {"reason": "no_same_binding_attempt" if seen - {task_id} else "first_attempt"}
+        thread_id, workspace = "", ""
+        for event in store.get_events(source_id):
+            metadata = event.metadata if isinstance(event.metadata, Mapping) else {}
+            session = metadata.get("agent_session_id")
+            if isinstance(session, str) and _THREAD_ID_RE.fullmatch(session):
+                thread_id = session
+            if event.type == "WORKSPACE_READY" and isinstance(metadata.get("workspace"), str):
+                workspace = metadata["workspace"]
+    except Exception:  # noqa: BLE001 - unreadable evidence means a fresh session, never a guess
+        return {"reason": "evidence_unreadable"}
+    if not thread_id:
+        return {"reason": "no_session_id", "source_task_id": source_id}
+    sessions = Path(codex_home) / "sessions"
+    if not sessions.is_dir() or not any(path.is_file()
+                                        for path in sessions.rglob(_ROLLOUT_NAME.format(thread=thread_id))):
+        return {"reason": "session_file_missing", "source_task_id": source_id}
+    return {"thread_id": thread_id, "source_task_id": source_id, "previous_workspace": workspace}
+
+
+def resume_note(plan: Mapping[str, str], worktree: Path) -> str:
+    """What changed since the resumed turn ended, stated as facts the model cannot see in its history."""
+    try:
+        status = subprocess.run(["git", "status", "--short"], cwd=worktree, capture_output=True, text=True,
+                                encoding="utf-8", errors="replace", timeout=10, check=False).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        status = "(unavailable)"
+    lines = status.splitlines()
+    shown = "\n".join(lines[:40]) + (f"\n... {len(lines) - 40} more" if len(lines) > 40 else "")
+    previous = plan.get("previous_workspace") or "(unknown)"
+    return ("Nerelan resumed this session after your previous turn ended (time limit, stall, restart or a "
+            "failed check). Your workspace is now " + str(worktree) + ". Work only there: the earlier path "
+            + previous + " is a stale copy; do not read or edit it. Do not assume earlier edits survived: "
+            "check the files. Current `git status --short`:\n" + (shown or "(clean: earlier edits are not "
+            "present and must be redone)") + "\n\nThe task and current context follow.\n\n")
 
 
 @dataclass(frozen=True)
@@ -278,8 +389,12 @@ class CodexExecutor:
         return resolve_codex_cli(self._codex_exe)
 
     def _argv(self, prepared) -> list[str]:
+        resume = getattr(self, "_resume_thread", "")
+        if resume:
+            return build_codex_resume_argv(prepared.cli_path, self._model_id, self._sandbox, resume,
+                                           gateway_base=self.gateway_base)
         return build_codex_argv(prepared.cli_path, prepared.worktree, self._model_id, self._sandbox,
-                                gateway_base=self.gateway_base)
+                                gateway_base=self.gateway_base, persist=self.gateway_base is not None)
 
     def _child_env(self) -> dict[str, str]:
         env = codex_child_env(self._parent_env)
@@ -426,7 +541,34 @@ class CodexExecutor:
             _emit(event_callback, task_id, {"type":"EXECUTOR_RUNNING", "title":"Durable context rebuilt",
                 "description":"Non-authoritative projection from current TaskStore and Git",
                 "metadata": durable_context_metadata(context, prepared.base_sha)})
+        self._resume_thread = ""
+        plan = None
+        if self.KIND == "codex" and self.gateway_base is not None:
+            decision = codex_resume_decision(store, task_id, binding_ref=getattr(task, "binding_ref", ""),
+                                             codex_home=self._child_env().get("CODEX_HOME"))
+            if "thread_id" in decision:
+                plan = decision
+            elif decision["reason"] != "first_attempt":
+                # A retry that could not continue its session says so: fresh starts stay measurable.
+                _emit(event_callback, task_id, {"type": "EXECUTOR_RUNNING", "title": "Native session not resumed",
+                    "description": f"Fresh {self.LABEL} session: {decision['reason']}",
+                    "metadata": {"executor_kind": self.KIND, "resume_reason": decision["reason"],
+                                 **({"source_task_id": decision["source_task_id"]}
+                                    if decision.get("source_task_id") else {})}})
+        if plan is not None:
+            self._resume_thread = plan["thread_id"]
+            prompt = resume_note(plan, prepared.worktree) + prompt
+            _emit(event_callback, task_id, {"type": "EXECUTOR_RUNNING", "title": "Native session resumed",
+                "description": "Continuing the previous attempt's agent session in this workspace",
+                "metadata": {"executor_kind": self.KIND, "agent_session_id": plan["thread_id"],
+                             "source_task_id": plan["source_task_id"], "model": self._model_id}})
         quota = store.native_quota(task_id, prepared) if hasattr(store, "native_quota") else None
+        def session_started(thread_id):
+            _emit(event_callback, task_id, {"type": "EXECUTOR_RUNNING", "title": SESSION_STARTED_TITLE,
+                "description": f"{self.LABEL} session id recorded",
+                "metadata": {"executor_kind": self.KIND, "agent_session_id": thread_id,
+                             "resumed": bool(getattr(self, "_resume_thread", "")),
+                             "persistent": self.gateway_base is not None, "model": self._model_id}})
         def progress(item):
             if quota is not None:
                 quota.observe(item)
@@ -435,6 +577,7 @@ class CodexExecutor:
                 "metadata": {"executor_kind": self.KIND, "event": item}})
         parser = self._parser(progress)
         parser.native_quota = quota
+        parser.on_session = session_started
         code = None
         def persist_unknown_usage():
             from .usage_ledger import _native
