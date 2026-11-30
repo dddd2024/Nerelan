@@ -125,6 +125,26 @@ def validate_codex_model(value: Any) -> str:
     return value
 
 
+def validate_gateway_model(value: Any) -> str:
+    """Gateway model ids carry a namespace (``group/nerelan-glm-5-3``); still a safe TOML/argv token."""
+    if (not isinstance(value, str) or ".." in value
+            or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}", value)):
+        raise ExecutorRuntimeError("codex_model_id_invalid")
+    return value
+
+
+GATEWAY_PROVIDER_ID = "nerelan_gateway"
+
+
+def native_cli_home(parent: Mapping[str, str], name: str) -> str | None:
+    """A Nerelan-owned CLI home under local application data, kept apart from the Owner's own."""
+    base = parent.get("LOCALAPPDATA") if os.name == "nt" else (parent.get("XDG_DATA_HOME") or (
+        os.path.join(parent["HOME"], ".local", "share") if parent.get("HOME") else None))
+    if not isinstance(base, str) or not base or not os.path.isabs(base) or any(ord(c) < 32 for c in base):
+        return None
+    return os.path.join(base, "Nerelan", name)
+
+
 def codex_child_env(parent: Mapping[str, str]) -> dict[str, str]:
     """CLI owns its saved login; provider keys, endpoints and relay tokens stay out."""
     allowed = {
@@ -170,12 +190,26 @@ def probe_codex_readiness(exe: str | None = None) -> str:
         return "cli_unavailable"
 
 
-def build_codex_argv(cli: str, cwd: Path, model: str, sandbox: str) -> list[str]:
+def build_codex_argv(cli: str, cwd: Path, model: str, sandbox: str, *, gateway_base: str | None = None) -> list[str]:
     if sandbox not in {"read-only", "workspace-write"}:
         raise ExecutorRuntimeError("codex_sandbox_invalid")
+    if gateway_base is None:
+        provider = ["-c", 'model_provider="openai"']
+        model = validate_codex_model(model)
+    else:
+        from ..model_access.contracts import keyless_gateway_base
+        if keyless_gateway_base({"auth_method": "none", "protocol_family": "openai",
+                                 "base_url": gateway_base}) != gateway_base:
+            raise ExecutorRuntimeError("codex_gateway_invalid")
+        model = validate_gateway_model(model)
+        # A keyless loopback gateway (Magpie) speaks the Responses API; no key, no login.
+        provider = ["-c", f'model_provider="{GATEWAY_PROVIDER_ID}"',
+                    "-c", f'model_providers.{GATEWAY_PROVIDER_ID}.name="Nerelan gateway"',
+                    "-c", f'model_providers.{GATEWAY_PROVIDER_ID}.base_url="{gateway_base}"',
+                    "-c", f'model_providers.{GATEWAY_PROVIDER_ID}.wire_api="responses"']
     argv = [cli, "exec", "--ignore-user-config", "--ephemeral", "--json", "--color", "never",
-            "--sandbox", sandbox, "--model", validate_codex_model(model), "--cd", str(cwd),
-            "-c", 'approval_policy="never"', "-c", 'model_provider="openai"']
+            "--sandbox", sandbox, "--model", model, "--cd", str(cwd),
+            "-c", 'approval_policy="never"', *provider]
     if os.name == "nt":
         # Ignoring user config also removes the configured Windows sandbox.
         # Select the provisioned restricted sandbox; never fall back to full access.
@@ -231,17 +265,33 @@ class CodexExecutor:
     def _e(self, suffix: str) -> str:
         return f"{self.KIND}_{suffix}"
 
+    @property
+    def gateway_base(self) -> str | None:
+        """The keyless loopback gateway this run calls directly, if any."""
+        resolution = self._binding_resolution
+        return resolution.base_url if resolution is not None and getattr(resolution, "gateway_mode", False) else None
+
     def _validate_options(self) -> None:
-        build_codex_argv("codex", Path("."), self._model_id, self._sandbox)
+        build_codex_argv("codex", Path("."), self._model_id, self._sandbox, gateway_base=self.gateway_base)
 
     def _resolve_cli(self) -> str:
         return resolve_codex_cli(self._codex_exe)
 
     def _argv(self, prepared) -> list[str]:
-        return build_codex_argv(prepared.cli_path, prepared.worktree, self._model_id, self._sandbox)
+        return build_codex_argv(prepared.cli_path, prepared.worktree, self._model_id, self._sandbox,
+                                gateway_base=self.gateway_base)
 
     def _child_env(self) -> dict[str, str]:
-        return codex_child_env(self._parent_env)
+        env = codex_child_env(self._parent_env)
+        if self.gateway_base is not None:
+            # No ChatGPT login is needed or visible, and task sessions stay out of the Owner's history.
+            home = native_cli_home(self._parent_env, "codex-home")
+            if home is None:
+                raise ExecutorRuntimeError("codex_home_unavailable")
+            os.makedirs(home, exist_ok=True)
+            env = {k: v for k, v in env.items() if k.casefold() != "codex_home"}
+            env["CODEX_HOME"] = home
+        return env
 
     def _parser(self, callback):
         return CodexJsonl(callback)
@@ -269,17 +319,28 @@ class CodexExecutor:
         self._validate_options()
 
     def _validate_model(self, model: str) -> str:
+        if self.gateway_base is not None:
+            return validate_gateway_model(model)
         return validate_codex_model(model)
 
     def _accept_binding(self, resolution) -> None:
         """Native CLIs run on the Owner's own managed login, never on a relayed API key."""
+        if (resolution.executor_id == self.KIND and getattr(resolution, "gateway_mode", False)
+                and resolution.auth_method == "none" and not resolution.relay_required):
+            return
         if resolution.executor_id != self.KIND or resolution.auth_method != "external_cli_session" or resolution.relay_required:
             raise ExecutorRuntimeError(self._e("requires_managed_session_binding"))
         if resolution.external_session_status not in {"available", "executor_managed"}:
             raise ExecutorRuntimeError(self._e("session_unavailable"))
 
     def _require_ready(self, cli) -> None:
-        if self._readiness_probe(cli) != "managed_login_ready":
+        status = self._readiness_probe(cli)
+        if self.gateway_base is not None:
+            # A gateway run needs a compatible CLI, not the Owner's login.
+            if status not in {"managed_login_ready", "managed_login_unavailable"}:
+                raise ExecutorRuntimeError(self._e("cli_unavailable"))
+            return
+        if status != "managed_login_ready":
             raise ExecutorRuntimeError(self._e("managed_login_unavailable"))
 
     def prepare_worktree_once(self, task_id, root_path, event_callback=None):

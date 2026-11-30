@@ -155,6 +155,33 @@ def anthropic_endpoint(connection: Mapping[str, Any] | "Connection") -> str | No
     return _read_field(connection, "anthropic_base_url") or None
 
 
+_GATEWAY_BASE_RE = re.compile(r"https?://(?:127\.0\.0\.1|localhost|\[::1\]):[0-9]{1,5}(?:/[A-Za-z0-9._~-]+)*")
+
+
+def keyless_gateway_base(connection: Mapping[str, Any] | "Connection") -> str | None:
+    """Base URL of a keyless OpenAI-protocol gateway on this machine (Magpie), else None.
+
+    Claude Code and Codex may call such a gateway directly. There is no
+    credential to keep from the child, and the child's own shell can already
+    reach a keyless loopback port, so calling it directly widens nothing.
+    """
+    if _read_field(connection, "auth_method") != "none":
+        return None
+    if _read_field(connection, "executor_provider_id") in NATIVE_CLI_PROVIDERS:
+        return None
+    if _read_field(connection, "protocol_family") != "openai":
+        return None
+    base = _read_field(connection, "base_url")
+    if not isinstance(base, str) or not _GATEWAY_BASE_RE.fullmatch(base.rstrip("/")):
+        return None
+    return base.rstrip("/")
+
+
+def gateway_anthropic_root(base_url: str) -> str:
+    """Claude Code appends ``/v1/messages`` itself; Magpie serves it next to ``/v1``."""
+    return base_url[: -len("/v1")] if base_url.endswith("/v1") else base_url
+
+
 def is_anthropic_relay_connection(connection: Mapping[str, Any] | "Connection") -> bool:
     if _read_field(connection, "auth_method") != "api_key":
         return False

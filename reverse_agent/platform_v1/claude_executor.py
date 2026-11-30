@@ -177,8 +177,12 @@ class ClaudeCodeExecutor(CodexExecutor):
         """An Anthropic-compatible API-key model run through the host's credential relay."""
         return bool(self._binding_resolution is not None and self._binding_resolution.relay_required)
 
+    @property
+    def _namespaced_models(self) -> bool:
+        return self.relay_mode or self.gateway_base is not None
+
     def _validate_model(self, model: str) -> str:
-        return validate_claude_model(model, relay_mode=self.relay_mode)
+        return validate_claude_model(model, relay_mode=self._namespaced_models)
 
     def _accept_binding(self, resolution) -> None:
         if resolution.executor_id == self.KIND and resolution.relay_required and resolution.auth_method == "api_key":
@@ -196,6 +200,22 @@ class ClaudeCodeExecutor(CodexExecutor):
             raise ExecutorRuntimeError("claude_code_cli_unavailable")
 
     def execute_role_prepared(self, prepared, store, *, role_context, event_callback=None):
+        if self.gateway_base is not None:
+            from .codex_executor import native_cli_home
+            home = native_cli_home(self._parent_env, "claude-home")
+            if home is None:
+                raise ExecutorRuntimeError("claude_code_home_unavailable")
+            os.makedirs(home, exist_ok=True)
+            # A keyless loopback gateway: no key exists, and a separate config directory keeps
+            # the Owner's claude.ai login out of reach, so this run can never use the subscription.
+            self._relay_env = {"ANTHROPIC_BASE_URL": self.gateway_base, "ANTHROPIC_AUTH_TOKEN": "nerelan-gateway",
+                               "CLAUDE_CONFIG_DIR": home, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+                               **{name: self._model_id for name in RELAY_MODEL_VARIABLES}}
+            try:
+                return super().execute_role_prepared(prepared, store, role_context=role_context,
+                                                     event_callback=event_callback)
+            finally:
+                self._relay_env = {}
         if not self.relay_mode:
             return super().execute_role_prepared(prepared, store, role_context=role_context,
                                                  event_callback=event_callback)
@@ -231,18 +251,22 @@ class ClaudeCodeExecutor(CodexExecutor):
             self._review_only = False
 
     def _validate_options(self) -> None:
-        build_claude_argv("claude", self._model_id, self._sandbox, relay_mode=self.relay_mode)
+        build_claude_argv("claude", self._model_id, self._sandbox, relay_mode=self._namespaced_models)
 
     def _resolve_cli(self) -> str:
         return resolve_claude_cli(self._codex_exe)
 
     def _argv(self, prepared) -> list[str]:
         # The workspace is the process cwd; the prompt arrives on stdin.
-        return build_claude_argv(prepared.cli_path, self._model_id, self._sandbox, relay_mode=self.relay_mode,
+        return build_claude_argv(prepared.cli_path, self._model_id, self._sandbox, relay_mode=self._namespaced_models,
                                  review_only=bool(getattr(self, "_review_only", False)))
 
     def _child_env(self) -> dict[str, str]:
-        return {**claude_child_env(self._parent_env), **getattr(self, "_relay_env", {})}
+        relay_env = getattr(self, "_relay_env", {})
+        base = claude_child_env(self._parent_env)
+        if "CLAUDE_CONFIG_DIR" in relay_env:
+            base = {k: v for k, v in base.items() if k.casefold() != "claude_config_dir"}
+        return {**base, **relay_env}
 
     def _parser(self, callback):
         return ClaudeStreamJson(callback)

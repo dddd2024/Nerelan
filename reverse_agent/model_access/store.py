@@ -23,6 +23,7 @@ from .contracts import (
     ModelProfile,
     anthropic_endpoint,
     is_anthropic_relay_connection,
+    keyless_gateway_base,
 )
 from .os_vault import (
     VaultAdapter,
@@ -1121,18 +1122,24 @@ class ModelProfileStore:
                 from ..platform_v1.codex_executor import validate_codex_model
                 from ..platform_v1.task_runtime import ExecutorRuntimeError
                 prefix = binding.executor_id
+                connection = self._connections[binding.connection_id].connection
+                # A keyless loopback gateway (Magpie) serves both native CLIs directly.
+                gateway = keyless_gateway_base(connection) is not None
                 try:
-                    connection = self._connections[binding.connection_id].connection
                     if binding.executor_id == "claude_code":
                         from ..platform_v1.claude_executor import validate_claude_model
-                        validate_claude_model(binding.model_id, relay_mode=is_anthropic_relay_connection(connection))
+                        validate_claude_model(binding.model_id,
+                                              relay_mode=gateway or is_anthropic_relay_connection(connection))
+                    elif gateway:
+                        from ..platform_v1.codex_executor import validate_gateway_model
+                        validate_gateway_model(binding.model_id)
                     else:
                         validate_codex_model(binding.model_id)
                 except ExecutorRuntimeError as exc:
                     raise ValueError(f"{prefix}_model_id_invalid") from exc
-                connection = self._connections[binding.connection_id].connection
                 upstream = NATIVE_CLI_PROVIDERS[native_provider][0]
-                relay_mode = binding.executor_id == "claude_code" and is_anthropic_relay_connection(connection)
+                relay_mode = gateway or (binding.executor_id == "claude_code"
+                                         and is_anthropic_relay_connection(connection))
                 if not relay_mode and (connection.executor_provider_id != native_provider
                         or connection.upstream_provider_id != upstream
                         or connection.auth_method != "external_cli_session"):
