@@ -291,6 +291,49 @@ _DIRECT_CHILD_ENV_ALLOWLIST = (
 )
 
 
+_OPENCODE_DATA_HOME_ENV = "REVERSE_AGENT_OPENCODE_DATA_HOME"
+
+
+def nerelan_opencode_data_home(parent_env: Mapping[str, str]) -> str | None:
+    """Return the XDG data home that Binding/relay OpenCode children use.
+
+    A Binding child takes its provider from ``OPENCODE_CONFIG_CONTENT`` and its
+    key from the relay, so it needs nothing from the Owner's personal OpenCode
+    data directory. Sharing that directory put every task session into the
+    Owner's own history and made each start open a multi-gigabyte database
+    (measured 2026-11-30: 11.4 s shared against 4.4 s isolated for the same
+    one-line run). Direct account sessions keep the personal directory because
+    their login lives there.
+
+    ``REVERSE_AGENT_OPENCODE_DATA_HOME`` overrides the location; otherwise it
+    sits under the user's local application data. ``None`` means no safe
+    absolute location could be derived, and the caller then leaves OpenCode's
+    own default in place.
+    """
+    if parent_env.get(_OPENCODE_DATA_HOME_ENV):
+        override = _safe_child_env_value(parent_env.get(_OPENCODE_DATA_HOME_ENV))
+        return override if override is not None and os.path.isabs(override) else None
+    if os.name == "nt":
+        base = _safe_child_env_value(parent_env.get("LOCALAPPDATA"))
+        if base is None or not os.path.isabs(base):
+            return None
+        return os.path.join(base, "Nerelan", "opencode-data")
+    base = _safe_child_env_value(parent_env.get("XDG_DATA_HOME"))
+    if base is None or not os.path.isabs(base):
+        home = _safe_child_env_value(parent_env.get("HOME"))
+        if home is None or not os.path.isabs(home):
+            return None
+        base = os.path.join(home, ".local", "share")
+    return os.path.join(base, "nerelan", "opencode-data")
+
+
+def _isolate_binding_data_home(child: dict[str, str], parent_env: Mapping[str, str]) -> None:
+    data_home = nerelan_opencode_data_home(parent_env)
+    if data_home is not None:
+        child["XDG_DATA_HOME"] = data_home
+        child["XDG_STATE_HOME"] = os.path.join(data_home, "state")
+
+
 def _safe_child_env_value(value: object) -> str | None:
     """Return a forwardable environment value, or None when it must be dropped.
 
@@ -611,6 +654,7 @@ def build_role_child_env(
             if value is not None:
                 child[key] = value
         _ensure_windows_pathext(child, parent_env)
+        _isolate_binding_data_home(child, parent_env)
         for key, value in _OPENCODE_DISABLE_ENV.items():
             child[key] = value
         merged = _merge_opencode_config(existing_config, build_role_permission_config(role))
@@ -668,6 +712,7 @@ def build_binding_child_env(
         if value is not None:
             child[key] = value
     _ensure_windows_pathext(child, parent_env)
+    _isolate_binding_data_home(child, parent_env)
     for key, value in _OPENCODE_DISABLE_ENV.items():
         child[key] = value
     child["OPENCODE_CONFIG_CONTENT"] = config_content
