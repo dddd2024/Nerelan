@@ -155,8 +155,11 @@ class CodexTurn:
     completed: bool = False
     failed: bool = False
     # A tool runner that never created its child process is an infrastructure
-    # failure, even when the model turn itself later reports completed.
+    # failure, even when the model turn itself later reports completed, unless a
+    # later command in the same turn launched (the runner recovered).
     tool_launch_failed: bool = False
+    # Launch failures that a later successfully launched command superseded.
+    recovered_launch_failures: int = 0
     final_text: str = ""
     failure_classification: str = ""
     # Bounded, redacted copy of the provider's error message (empty on success).
@@ -451,6 +454,13 @@ class CodexJsonl:
                 if (kind == "item.completed" and public["status"] == "failed"
                         and item.get("exit_code") == -1):
                     self.turn.tool_launch_failed = True
+                elif (kind == "item.completed" and type(exit_code) is int and exit_code >= 0
+                        and not setup_failed and self.turn.tool_launch_failed):
+                    # A later command launched: the runner recovered (the Windows sandbox
+                    # intermittently fails CreateProcessWithLogonW with 1326). The attempt's
+                    # work is judged by validation, not discarded for one transient launch.
+                    self.turn.tool_launch_failed = False
+                    self.turn.recovered_launch_failures += 1
                 if setup_failed:
                     # Inspect only the bounded command output, never model prose.
                     # Some CLI versions omit the launch exit code. Publish fixed
