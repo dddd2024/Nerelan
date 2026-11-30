@@ -286,6 +286,7 @@ class _DurableFencedExecutorStore:
     - append_usage_observation(...) : fenced sanitized usage persistence
     - active_usage_reservation(...) : fenced reservation observation
     - executor_context(...) : read-only, lease-bound context projection
+    - resume_chain(task_id) : read-only identity/session facts of the retry chain
 
     NO __getattr__ passthrough. All other TaskStore methods
     (set_state, transition_to, set_changed_files, set_validation_result,
@@ -384,6 +385,17 @@ class _DurableFencedExecutorStore:
             owner=self._owner,
             epoch=self._epoch,
         )
+
+    def resume_chain(self, task_id: str) -> list[dict[str, str]]:
+        """Read-only identity and session facts of this Task's retry chain (native resume).
+
+        Bound to this run's Task and lease; returns plain values, never a store handle.
+        """
+        from .codex_executor import resume_chain
+        if task_id != self._task_id:
+            raise TaskStoreError("durable_resume_task_mismatch")
+        self._store._validate_durable_lease(self._run_id, self._owner, self._epoch)
+        return resume_chain(self._store, task_id)
 
     def quota_resume_context(self, task_id):
         if task_id != self._task_id:

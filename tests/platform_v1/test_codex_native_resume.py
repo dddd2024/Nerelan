@@ -173,3 +173,28 @@ def test_the_decision_names_why_a_retry_starts_fresh(tmp_path):
                                  codex_home=other)["reason"] == "session_file_missing"
     assert codex_resume_decision(store_for(), "new", binding_ref="gw",
                                  codex_home=None) == {"reason": "no_persistent_codex_home"}
+
+
+def test_resume_works_through_the_durable_fenced_facade(tmp_path):
+    # Production 2026-11-30: the executor only sees _DurableFencedExecutorStore (get_task bound to its
+    # own Task, no get_events); reading the chain through it failed as evidence_unreadable.
+    from reverse_agent.platform_v1.durable_execution import _DurableFencedExecutorStore
+    from reverse_agent.platform_v1.run_store import TaskStore, TaskStoreError
+    store = TaskStore(str(tmp_path / "tasks.sqlite3"))
+    old = store.create_task(title="attempt 1", repository="owner/repo", executor_kind="codex", binding_ref="gw")
+    mid = store.create_task(title="attempt 2", repository="owner/repo", executor_kind="claude_code", binding_ref="c")
+    new = store.create_task(title="attempt 3", repository="owner/repo", executor_kind="codex", binding_ref="gw")
+    store.add_event(old.id, event_type="WORKSPACE_READY", title="ready", metadata={"workspace": "F:/ws/old"})
+    store.add_event(old.id, event_type="EXECUTOR_RUNNING", title="Native session started",
+                    metadata={"agent_session_id": THREAD})
+    store.add_event(mid.id, event_type="VALIDATED", title="retry", metadata={"source_task_id": old.id})
+    store.add_event(new.id, event_type="VALIDATED", title="retry", metadata={"source_task_id": mid.id})
+    lease = store._acquire_durable_lease(task_id=new.id, execution_id=new.execution_id, lease_owner="w")
+    facade = _DurableFencedExecutorStore(store, lease.run_id, new.id, lease.owner, lease.epoch)
+    assert not hasattr(facade, "get_events")
+    from reverse_agent.platform_v1.codex_executor import codex_resume_decision
+    plan = codex_resume_decision(facade, new.id, binding_ref="gw", codex_home=codex_home(tmp_path))
+    assert plan == {"thread_id": THREAD, "source_task_id": old.id, "previous_workspace": "F:/ws/old"}
+    with pytest.raises(TaskStoreError, match="durable_resume_task_mismatch"):
+        facade.resume_chain(old.id)  # bound to its own Task only
+    store._conn.close()

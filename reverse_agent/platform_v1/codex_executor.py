@@ -270,39 +270,55 @@ def codex_resume_plan(store, task_id: str, *, binding_ref: str, codex_home: str 
     return plan if "thread_id" in plan else None
 
 
+def resume_chain(store, task_id: str, *, limit: int = _RESUME_CHAIN_LIMIT) -> list[dict[str, str]]:
+    """This Task followed by the attempts it retries (newest first): identity and session facts only.
+
+    Read-only over a real TaskStore. Inside a durable run the executor sees only a
+    fenced facade, which exposes this through its own task-bound ``resume_chain``.
+    """
+    def facts(attempt_id: str) -> dict[str, str]:
+        task = store.get_task(attempt_id)
+        session, workspace = "", ""
+        for event in store.get_events(attempt_id):
+            metadata = event.metadata if isinstance(event.metadata, Mapping) else {}
+            value = metadata.get("agent_session_id")
+            if isinstance(value, str) and _THREAD_ID_RE.fullmatch(value):
+                session = value
+            if event.type == "WORKSPACE_READY" and isinstance(metadata.get("workspace"), str):
+                workspace = metadata["workspace"]
+        return {"task_id": attempt_id, "executor_kind": str(getattr(task, "executor_kind", "")),
+                "binding_ref": str(getattr(task, "binding_ref", "")),
+                "repository": str(getattr(task, "repository", "")),
+                "agent_session_id": session, "workspace": workspace}
+
+    chain, current, seen = [facts(task_id)], task_id, {task_id}
+    for _ in range(limit):
+        current = _source_attempt(store, current)
+        if not current or current in seen:
+            break
+        seen.add(current)
+        chain.append(facts(current))
+    return chain
+
+
 def codex_resume_decision(store, task_id: str, *, binding_ref: str, codex_home: str | None) -> dict[str, str]:
     """The resume plan, or ``{"reason": ...}`` naming why this attempt starts a fresh session."""
     if not codex_home or not binding_ref:
         return {"reason": "no_persistent_codex_home"}
     try:
-        repository = getattr(store.get_task(task_id), "repository", "")
-        # Walk back through this step's retries to its latest attempt on this binding:
-        # an intervening attempt on another agent does not erase the session's context.
-        source_id, current, seen = "", task_id, {task_id}
-        for _ in range(_RESUME_CHAIN_LIMIT):
-            current = _source_attempt(store, current)
-            if not current or current in seen:
-                break
-            seen.add(current)
-            candidate = store.get_task(current)
-            if (getattr(candidate, "executor_kind", "") == "codex"
-                    and getattr(candidate, "binding_ref", "") == binding_ref
-                    and getattr(candidate, "repository", "") == repository):
-                source_id = current
-                break
-        if not source_id:
-            return {"reason": "no_same_binding_attempt" if seen - {task_id} else "first_attempt"}
-        thread_id, workspace = "", ""
-        for event in store.get_events(source_id):
-            metadata = event.metadata if isinstance(event.metadata, Mapping) else {}
-            session = metadata.get("agent_session_id")
-            if isinstance(session, str) and _THREAD_ID_RE.fullmatch(session):
-                thread_id = session
-            if event.type == "WORKSPACE_READY" and isinstance(metadata.get("workspace"), str):
-                workspace = metadata["workspace"]
+        fenced = getattr(store, "resume_chain", None)
+        chain = fenced(task_id) if callable(fenced) else resume_chain(store, task_id)
+        repository = chain[0]["repository"]
+        # The latest attempt on this binding: an intervening attempt on another agent
+        # does not erase the session's context.
+        source = next((item for item in chain[1:] if item["executor_kind"] == "codex"
+                       and item["binding_ref"] == binding_ref and item["repository"] == repository), None)
+        if source is None:
+            return {"reason": "no_same_binding_attempt" if len(chain) > 1 else "first_attempt"}
+        source_id, thread_id, workspace = source["task_id"], source["agent_session_id"], source["workspace"]
     except Exception:  # noqa: BLE001 - unreadable evidence means a fresh session, never a guess
         return {"reason": "evidence_unreadable"}
-    if not thread_id:
+    if not thread_id or not _THREAD_ID_RE.fullmatch(thread_id):
         return {"reason": "no_session_id", "source_task_id": source_id}
     sessions = Path(codex_home) / "sessions"
     if not sessions.is_dir() or not any(path.is_file()
