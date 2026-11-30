@@ -1199,7 +1199,7 @@ class ModelProfileStore:
             created.append(binding_id)
         return {"created": created, "reused": reused}
 
-    def compatible_executors(self, connection_id: str) -> list[str]:
+    def compatible_executors(self, connection_id: str, *, include_gateway_native: bool = True) -> list[str]:
         with self._lock:
             self._ensure_connection_binding_ready()
             if connection_id not in self._connections:
@@ -1212,15 +1212,16 @@ class ModelProfileStore:
         executors = [] if connection.protocol_family == "anthropic" else ["opencode"]
         if anthropic_endpoint(connection) is not None:
             executors.append("claude_code")
-        if keyless_gateway_base(connection) is not None:
-            # A keyless loopback gateway (Magpie) serves both native CLIs directly.
+        if include_gateway_native and keyless_gateway_base(connection) is not None:
+            # A keyless loopback gateway (Magpie) serves both native CLIs directly. They are
+            # bound explicitly, never by catalog auto-binding, so routing does not change by itself.
             executors += [executor for executor in ("claude_code", "codex") if executor not in executors]
         return executors
 
     def _bind_models_all_executors(self, connection_id: str, model_ids: Any) -> dict[str, Any]:
         created: list[str] = []
         reused: list[str] = []
-        executors = self.compatible_executors(connection_id)
+        executors = self.compatible_executors(connection_id, include_gateway_native=False)
         if not executors:
             raise ValueError("bind_models_no_compatible_executor")
         for executor in executors:

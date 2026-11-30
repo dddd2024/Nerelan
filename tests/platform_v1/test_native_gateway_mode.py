@@ -226,3 +226,12 @@ def test_resource_view_reports_gateway_native_bindings_usable():
     collect(view)
     assert rows["claude_code-gw"]["usable"] is True
     assert rows["codex-gw"]["usable"] is True
+
+
+def test_catalog_auto_binding_never_creates_native_gateway_bindings():
+    # Routing auto-binds every discovered catalog model ("auto"); native gateway Bindings stay explicit.
+    store = ModelProfileStore()
+    store.upsert_connection(_stored(MAGPIE))
+    result = store.bind_connection_models("magpie", ["kimi-k3", MODEL], "auto")
+    assert result["executors"] == ["opencode"]
+    assert {b["executor_id"] for b in store.list_bindings_public()} == {"opencode"}
