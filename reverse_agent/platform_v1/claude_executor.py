@@ -39,6 +39,18 @@ RELAY_MODEL_VARIABLES = ("ANTHROPIC_MODEL", "ANTHROPIC_SMALL_FAST_MODEL", "ANTHR
 WRITE_TOOLS = ("Edit", "Write")
 
 
+def _git_bash() -> str:
+    """Claude Code's Bash tool needs Git Bash on Windows; without it the tool is unusable."""
+    git = shutil.which("git")
+    if not git:
+        return ""
+    for candidate in (Path(git).resolve().parent.parent / "bin" / "bash.exe",
+                      Path(git).resolve().parent / "bash.exe"):
+        if candidate.is_file():
+            return str(candidate)
+    return ""
+
+
 def validate_claude_model(value: Any, *, relay_mode: bool = False) -> str:
     if relay_mode and isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,199}", value) and ".." not in value:
         return value
@@ -132,7 +144,7 @@ def probe_claude_code_readiness(exe: str | None = None, *, runner=subprocess.run
 
 
 def build_claude_argv(cli: str, model: str, sandbox: str, *, relay_mode: bool = False,
-                      review_only: bool = False) -> list[str]:
+                      review_only: bool = False, shell: bool = False) -> list[str]:
     if sandbox == "read-only":
         tools, mode = (() if review_only else READ_TOOLS), "dontAsk"
     elif sandbox == "workspace-write":
@@ -140,11 +152,33 @@ def build_claude_argv(cli: str, model: str, sandbox: str, *, relay_mode: bool = 
         tools, mode = READ_TOOLS + WRITE_TOOLS, "acceptEdits"
     else:
         raise ExecutorRuntimeError("claude_code_sandbox_invalid")
+    # Bash only under an OS sandbox that confines writes (codex_sandbox_prefix): --restricted
+    # keeps removing every other code-running tool and still ignores every settings file.
+    shell = shell and sandbox == "workspace-write" and not review_only
     return [cli, "-p", "--output-format", "stream-json", "--verbose", "--no-session-persistence",
             "--model", validate_claude_model(model, relay_mode=relay_mode), "--restricted", "--strict-mcp-config",
-            "--tools", ",".join(tools), "--permission-mode", mode,
+            "--tools", ",".join(tools + (("Bash",) if shell else ())), "--permission-mode", mode,
+            *(("--allowedTools", "Bash") if shell else ()),
             # Nobody answers prompts in an unattended run: deny instead of waiting.
             "--permission-prompts", "none"]
+
+
+_SANDBOX_ROOT_RE = re.compile(r"[A-Za-z]:[\\/][^'\"\n\r\t]{1,400}")
+
+
+def codex_sandbox_prefix(codex_cli: str, worktree, writable_roots) -> list[str]:
+    """Run a command under Codex's Windows restricted-token sandbox (``codex sandbox -P :workspace``).
+
+    Measured 2026-11-30 (#299): writes inside the worktree succeed, writes to
+    C:\\Windows\\Temp or the user profile are denied, also for Claude Code's own
+    Bash. Outbound network is NOT restricted. Only the given roots are added.
+    """
+    roots = [str(root) for root in writable_roots]
+    if not all(_SANDBOX_ROOT_RE.fullmatch(root) for root in roots):
+        raise ExecutorRuntimeError("claude_code_sandbox_root_invalid")
+    listed = ",".join("'" + root.replace("\\", "/") + "'" for root in roots)
+    return [codex_cli, "sandbox", "-P", ":workspace", "-C", str(worktree),
+            "-c", 'windows.sandbox="elevated"', "-c", f"sandbox_workspace_write.writable_roots=[{listed}]", "--"]
 
 
 def claude_executor_kwargs(task, *, binding_resolver, artifact_input=None):
@@ -269,15 +303,49 @@ class ClaudeCodeExecutor(CodexExecutor):
 
     def _argv(self, prepared) -> list[str]:
         # The workspace is the process cwd; the prompt arrives on stdin.
-        return build_claude_argv(prepared.cli_path, self._model_id, self._sandbox, relay_mode=self._namespaced_models,
-                                 review_only=bool(getattr(self, "_review_only", False)))
+        review_only = bool(getattr(self, "_review_only", False))
+        sandboxed = self._codex_sandbox() if not review_only else None
+        argv = build_claude_argv(prepared.cli_path, self._model_id, self._sandbox, relay_mode=self._namespaced_models,
+                                 review_only=review_only, shell=sandboxed is not None)
+        if sandboxed is None:
+            return argv
+        home = getattr(self, "_relay_env", {}).get("CLAUDE_CONFIG_DIR")
+        return [*codex_sandbox_prefix(sandboxed, prepared.worktree, [home] if home else []), *argv]
+
+    def _codex_sandbox(self) -> str | None:
+        """The Codex CLI that confines a gateway Claude run's own Bash, or None (no Bash then).
+
+        Only for keyless-gateway work in a writable workspace; REVERSE_AGENT_CLAUDE_CODEX_SANDBOX=0
+        turns it off. Without a usable Codex CLI the run keeps the restricted tool set.
+        """
+        if self.gateway_base is None or self._sandbox != "workspace-write":
+            return None
+        if self._parent_env.get("REVERSE_AGENT_CLAUDE_CODEX_SANDBOX", "1") == "0":
+            return None
+        from .codex_executor import resolve_codex_cli
+        try:
+            return resolve_codex_cli()
+        except ExecutorRuntimeError:
+            return None
 
     def _child_env(self) -> dict[str, str]:
         relay_env = getattr(self, "_relay_env", {})
         base = claude_child_env(self._parent_env)
         if "CLAUDE_CONFIG_DIR" in relay_env:
             base = {k: v for k, v in base.items() if k.casefold() != "claude_config_dir"}
-        return {**base, **relay_env}
+        env = {**base, **relay_env}
+        if ("CLAUDE_CONFIG_DIR" in relay_env and not getattr(self, "_review_only", False)
+                and self._codex_sandbox() is not None):
+            # The sandbox launcher reads its settings from the Nerelan-owned Codex home.
+            from .codex_executor import native_cli_home
+            home = native_cli_home(self._parent_env, "codex-home")
+            if home:
+                os.makedirs(home, exist_ok=True)
+                env = {k: v for k, v in env.items() if k.casefold() != "codex_home"}
+                env["CODEX_HOME"] = home
+            env["CLAUDE_CODE_GIT_BASH_PATH"] = self._parent_env.get("CLAUDE_CODE_GIT_BASH_PATH", "") or _git_bash()
+            env = {k: v for k, v in env.items() if v}
+        return env
 
     def _parser(self, callback):
         return ClaudeStreamJson(callback)
