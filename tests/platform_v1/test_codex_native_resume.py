@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -32,7 +33,8 @@ def test_resume_argv_pins_model_sandbox_and_provider():
     assert argv[:3] == ["codex", "exec", "resume"]
     assert argv[argv.index("--model") + 1] == MODEL  # resume otherwise falls back to the default model
     assert 'sandbox_mode="workspace-write"' in argv
-    assert 'approval_policy="never"' in argv and 'windows.sandbox="elevated"' in argv
+    assert 'approval_policy="never"' in argv
+    assert ('windows.sandbox="elevated"' in argv) is (os.name == "nt")  # Windows-only override
     assert f'model_providers.nerelan_gateway.base_url="{GATEWAY}"' in argv
     assert "--ignore-user-config" in argv and "--ephemeral" not in argv
     assert argv[-2:] == [THREAD, "-"]
