@@ -1,0 +1,142 @@
+"""Codex native session persistence and resume on the keyless gateway (provider-free)."""
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from reverse_agent.platform_v1.codex_executor import (
+    build_codex_argv, build_codex_resume_argv, codex_resume_plan, resume_note,
+)
+from reverse_agent.platform_v1.codex_protocol import CodexJsonl
+from reverse_agent.platform_v1.task_runtime import ExecutorRuntimeError
+
+GATEWAY = "http://127.0.0.1:3425/v1"
+MODEL = "group/nerelan-glm-5-3"
+THREAD = "01a22c0d-761c-7bd0-8a2e-a8063add66ba"
+
+
+def test_gateway_sessions_persist_and_login_sessions_stay_ephemeral(tmp_path):
+    gateway = build_codex_argv("codex", tmp_path, MODEL, "workspace-write", gateway_base=GATEWAY, persist=True)
+    login = build_codex_argv("codex", tmp_path, "gpt-6.1-sol", "workspace-write", persist=True)
+    assert "--ephemeral" not in gateway
+    assert "--ephemeral" in login  # the Owner's own CODEX_HOME never collects task sessions
+    assert "--ephemeral" in build_codex_argv("codex", tmp_path, MODEL, "workspace-write", gateway_base=GATEWAY)
+
+
+def test_resume_argv_pins_model_sandbox_and_provider():
+    argv = build_codex_resume_argv("codex", MODEL, "workspace-write", THREAD, gateway_base=GATEWAY)
+    assert argv[:3] == ["codex", "exec", "resume"]
+    assert argv[argv.index("--model") + 1] == MODEL  # resume otherwise falls back to the default model
+    assert 'sandbox_mode="workspace-write"' in argv
+    assert 'approval_policy="never"' in argv and 'windows.sandbox="elevated"' in argv
+    assert f'model_providers.nerelan_gateway.base_url="{GATEWAY}"' in argv
+    assert "--ignore-user-config" in argv and "--ephemeral" not in argv
+    assert argv[-2:] == [THREAD, "-"]
+    assert "--cd" not in argv  # the process cwd is the new worktree
+
+
+@pytest.mark.parametrize("thread", ["", "not-a-uuid", THREAD + " --dangerously-bypass-approvals-and-sandbox"])
+def test_resume_argv_rejects_anything_but_a_session_uuid(thread):
+    with pytest.raises(ExecutorRuntimeError):
+        build_codex_resume_argv("codex", MODEL, "workspace-write", thread, gateway_base=GATEWAY)
+
+
+class Store:
+    def __init__(self, tasks, events):
+        self.tasks, self.events = tasks, events
+
+    def get_task(self, task_id):
+        return self.tasks[task_id]
+
+    def get_events(self, task_id):
+        return self.events.get(task_id, [])
+
+
+def event(kind, **metadata):
+    return SimpleNamespace(type=kind, metadata=metadata, title="", description="")
+
+
+def store_for(*, source_kind="codex", source_binding="gw", session=THREAD):
+    tasks = {"new": SimpleNamespace(executor_kind="codex", binding_ref="gw"),
+             "old": SimpleNamespace(executor_kind=source_kind, binding_ref=source_binding)}
+    events = {"new": [event("VALIDATED", source_task_id="old")],
+              "old": [event("WORKSPACE_READY", workspace="F:/ws/old"),
+                      event("EXECUTOR_RUNNING", agent_session_id=session)]}
+    return Store(tasks, events)
+
+
+def codex_home(tmp_path, thread=THREAD):
+    home = tmp_path / "codex-home"
+    (home / "sessions" / "2026" / "11" / "30").mkdir(parents=True)
+    (home / "sessions" / "2026" / "11" / "30" / f"rollout-2026-11-30T10-00-00-{thread}.jsonl").write_text("{}")
+    return str(home)
+
+
+def test_a_same_binding_retry_resumes_the_recorded_session(tmp_path):
+    plan = codex_resume_plan(store_for(), "new", binding_ref="gw", codex_home=codex_home(tmp_path))
+    assert plan == {"thread_id": THREAD, "source_task_id": "old", "previous_workspace": "F:/ws/old"}
+
+
+@pytest.mark.parametrize("store, binding", [
+    (store_for(source_binding="other"), "gw"),     # another model or gateway
+    (store_for(source_kind="opencode"), "gw"),     # another agent
+    (store_for(session="not-a-uuid"), "gw"),       # no usable session id
+    (Store({"new": SimpleNamespace(executor_kind="codex", binding_ref="gw")}, {"new": []}), "gw"),  # not a retry
+    (store_for(), ""),
+])
+def test_no_resume_without_matching_evidence(tmp_path, store, binding):
+    assert codex_resume_plan(store, "new", binding_ref=binding, codex_home=codex_home(tmp_path)) is None
+
+
+def test_no_resume_when_the_session_file_is_gone(tmp_path):
+    home = codex_home(tmp_path, thread="01a22c0d-0000-7bd0-8a2e-a8063add66ba")
+    assert codex_resume_plan(store_for(), "new", binding_ref="gw", codex_home=home) is None
+    assert codex_resume_plan(store_for(), "new", binding_ref="gw", codex_home=None) is None
+
+
+def test_unreadable_evidence_means_a_fresh_session(tmp_path):
+    class Broken(Store):
+        def get_task(self, task_id):
+            raise RuntimeError("store down")
+    broken = Broken({}, store_for().events)
+    assert codex_resume_plan(broken, "new", binding_ref="gw", codex_home=codex_home(tmp_path)) is None
+
+
+def test_resume_note_names_both_workspaces_and_the_real_tree_state(tmp_path):
+    subprocess.run(["git", "init", "-q", str(tmp_path)], check=True)
+    (tmp_path / "kept.py").write_text("x = 1\n")
+    note = resume_note({"previous_workspace": "F:/ws/old"}, tmp_path)
+    assert str(tmp_path) in note and "F:/ws/old" in note
+    assert "kept.py" in note
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    subprocess.run(["git", "init", "-q", str(empty)], check=True)
+    assert "must be redone" in resume_note({"previous_workspace": ""}, empty)
+
+
+def test_the_session_id_is_announced_before_the_turn_ends():
+    seen = []
+    parser = CodexJsonl(lambda item: None)
+    parser.on_session = seen.append
+    parser.feed((json.dumps({"type": "thread.started", "thread_id": THREAD}) + "\n").encode())
+    assert seen == [THREAD]  # a later timeout or kill still leaves a resumable id
+
+
+def test_resume_skips_an_intervening_attempt_on_another_agent(tmp_path):
+    # Production #1830: Codex, Codex, then Claude Code; a Codex retry continues the Codex session.
+    store = store_for()
+    store.tasks["mid"] = SimpleNamespace(executor_kind="claude_code", binding_ref="claude-gw")
+    store.events["new"] = [event("VALIDATED", source_task_id="mid")]
+    store.events["mid"] = [event("VALIDATED", source_task_id="old")]
+    plan = codex_resume_plan(store, "new", binding_ref="gw", codex_home=codex_home(tmp_path))
+    assert plan["source_task_id"] == "old"
+
+
+def test_a_retry_cycle_ends_the_walk(tmp_path):
+    store = store_for(source_binding="other")
+    store.events["old"].append(event("VALIDATED", source_task_id="new"))
+    assert codex_resume_plan(store, "new", binding_ref="gw", codex_home=codex_home(tmp_path)) is None
