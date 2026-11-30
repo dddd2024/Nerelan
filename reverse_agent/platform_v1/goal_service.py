@@ -1739,7 +1739,16 @@ class GoalService:
         if task.status != "BLOCKED" or not detail.startswith(prefix):
             return False
         cause = detail[len(prefix):].split(":", 1)[0]
-        if (cause not in model_review.LEGACY_NO_REPLY_CAUSES
+        # A native CLI reviewer (Codex / Claude Code) ran as a local process in the
+        # executor's own job; the executor recorded its failure only after tearing that
+        # tree down, so the call is over (#1597). HTTP reviewers keep the narrower list.
+        native_ended = (model_review.native_cli_failure(cause)
+                        and getattr(task, "executor_kind", "") in {"codex", "claude_code"}
+                        and any(event.type == "EXECUTOR_FINISHED"
+                                and (event.metadata or {}).get("failure_classification") == "blocked"
+                                and str((event.metadata or {}).get("detail", "")).startswith(prefix + cause)
+                                for event in self.store.get_events(task.id)))
+        if ((cause not in model_review.LEGACY_NO_REPLY_CAUSES and not native_ended)
                 or "may have completed remotely; journal stays PENDING" not in detail):
             return False  # response_unsaved, receipt_*, intent_* and unknown causes keep the hold
         if any(row.get("category") == model_review.CATEGORY for row in task.evidence_refs):
