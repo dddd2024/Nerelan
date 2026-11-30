@@ -327,6 +327,15 @@ def nerelan_opencode_data_home(parent_env: Mapping[str, str]) -> str | None:
     return os.path.join(base, "nerelan", "opencode-data")
 
 
+def binding_uses_isolated_data_home(resolution: Any) -> bool:
+    """Only credential-independent Bindings: a relayed API key or a keyless connection.
+
+    Account and CLI-session Bindings read their login from the personal data
+    directory (``auth.json``), so they keep it.
+    """
+    return resolution is not None and getattr(resolution, "auth_method", "") in {"api_key", "none"}
+
+
 def _isolate_binding_data_home(child: dict[str, str], parent_env: Mapping[str, str]) -> None:
     data_home = nerelan_opencode_data_home(parent_env)
     if data_home is not None:
@@ -628,6 +637,8 @@ def build_role_child_env(
     parent_env: Mapping[str, str],
     existing_config: str | None,
     role: str,
+    *,
+    isolate_data_home: bool = False,
 ) -> dict[str, str]:
     """Build the child environment for a sequential role execution.
 
@@ -654,7 +665,8 @@ def build_role_child_env(
             if value is not None:
                 child[key] = value
         _ensure_windows_pathext(child, parent_env)
-        _isolate_binding_data_home(child, parent_env)
+        if isolate_data_home:
+            _isolate_binding_data_home(child, parent_env)
         for key, value in _OPENCODE_DISABLE_ENV.items():
             child[key] = value
         merged = _merge_opencode_config(existing_config, build_role_permission_config(role))
@@ -693,6 +705,8 @@ def _extract_provider_facing_model(cli_model_id: str) -> str:
 def build_binding_child_env(
     parent_env: Mapping[str, str],
     config_content: str,
+    *,
+    isolate_data_home: bool = False,
 ) -> dict[str, str]:
     """Copy only explicit non-secret runtime/location keys for Binding launch.
 
@@ -712,7 +726,8 @@ def build_binding_child_env(
         if value is not None:
             child[key] = value
     _ensure_windows_pathext(child, parent_env)
-    _isolate_binding_data_home(child, parent_env)
+    if isolate_data_home:
+        _isolate_binding_data_home(child, parent_env)
     for key, value in _OPENCODE_DISABLE_ENV.items():
         child[key] = value
     child["OPENCODE_CONFIG_CONTENT"] = config_content
@@ -1932,6 +1947,7 @@ class OpenCodeExecutor:
                         self._parent_env,
                         config_content,
                         role,
+                        isolate_data_home=binding_uses_isolated_data_home(self._binding_resolution),
                     )
                 else:
                     child_env = build_role_child_env(
@@ -2386,6 +2402,7 @@ class OpenCodeExecutor:
                 self._parent_env,
                 config_content,
                 role,
+                isolate_data_home=binding_uses_isolated_data_home(self._binding_resolution),
             )
             provider_id, separator, provider_model_id = model_for_server.partition("/")
             if not separator or not provider_id or not provider_model_id:
