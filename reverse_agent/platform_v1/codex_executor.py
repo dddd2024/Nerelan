@@ -301,8 +301,23 @@ def resume_chain(store, task_id: str, *, limit: int = _RESUME_CHAIN_LIMIT) -> li
     return chain
 
 
-def codex_resume_decision(store, task_id: str, *, binding_ref: str, codex_home: str | None) -> dict[str, str]:
-    """The resume plan, or ``{"reason": ...}`` naming why this attempt starts a fresh session."""
+def _session_file_exists(executor_kind: str, home: str, thread_id: str) -> bool:
+    """The CLI's own saved session: Codex rollouts, or Claude Code's per-project transcripts."""
+    root = Path(home)
+    if executor_kind == "claude_code":
+        projects = root / "projects"
+        return projects.is_dir() and any(path.is_file() for path in projects.glob(f"*/{thread_id}.jsonl"))
+    sessions = root / "sessions"
+    return sessions.is_dir() and any(path.is_file() for path in sessions.rglob(_ROLLOUT_NAME.format(thread=thread_id)))
+
+
+def codex_resume_decision(store, task_id: str, *, binding_ref: str, codex_home: str | None,
+                          executor_kind: str = "codex") -> dict[str, str]:
+    """The resume plan, or ``{"reason": ...}`` naming why this attempt starts a fresh session.
+
+    ``codex_home`` is the Nerelan-owned CLI home of ``executor_kind`` (CODEX_HOME or,
+    for Claude Code, CLAUDE_CONFIG_DIR).
+    """
     if not codex_home or not binding_ref:
         return {"reason": "no_persistent_codex_home"}
     try:
@@ -311,7 +326,7 @@ def codex_resume_decision(store, task_id: str, *, binding_ref: str, codex_home: 
         repository = chain[0]["repository"]
         # The latest attempt on this binding: an intervening attempt on another agent
         # does not erase the session's context.
-        source = next((item for item in chain[1:] if item["executor_kind"] == "codex"
+        source = next((item for item in chain[1:] if item["executor_kind"] == executor_kind
                        and item["binding_ref"] == binding_ref and item["repository"] == repository), None)
         if source is None:
             return {"reason": "no_same_binding_attempt" if len(chain) > 1 else "first_attempt"}
@@ -320,9 +335,7 @@ def codex_resume_decision(store, task_id: str, *, binding_ref: str, codex_home: 
         return {"reason": "evidence_unreadable"}
     if not thread_id or not _THREAD_ID_RE.fullmatch(thread_id):
         return {"reason": "no_session_id", "source_task_id": source_id}
-    sessions = Path(codex_home) / "sessions"
-    if not sessions.is_dir() or not any(path.is_file()
-                                        for path in sessions.rglob(_ROLLOUT_NAME.format(thread=thread_id))):
+    if not _session_file_exists(executor_kind, codex_home, thread_id):
         return {"reason": "session_file_missing", "source_task_id": source_id}
     return {"thread_id": thread_id, "source_task_id": source_id, "previous_workspace": workspace}
 
@@ -559,9 +572,10 @@ class CodexExecutor:
                 "metadata": durable_context_metadata(context, prepared.base_sha)})
         self._resume_thread = ""
         plan = None
-        if self.KIND == "codex" and self.gateway_base is not None:
+        if self.gateway_base is not None and self.KIND in {"codex", "claude_code"}:
+            home = self._child_env().get("CLAUDE_CONFIG_DIR" if self.KIND == "claude_code" else "CODEX_HOME")
             decision = codex_resume_decision(store, task_id, binding_ref=getattr(task, "binding_ref", ""),
-                                             codex_home=self._child_env().get("CODEX_HOME"))
+                                             codex_home=home, executor_kind=self.KIND)
             if "thread_id" in decision:
                 plan = decision
             elif decision["reason"] != "first_attempt":

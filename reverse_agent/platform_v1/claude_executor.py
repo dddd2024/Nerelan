@@ -144,7 +144,8 @@ def probe_claude_code_readiness(exe: str | None = None, *, runner=subprocess.run
 
 
 def build_claude_argv(cli: str, model: str, sandbox: str, *, relay_mode: bool = False,
-                      review_only: bool = False, shell: bool = False) -> list[str]:
+                      review_only: bool = False, shell: bool = False, persist: bool = False,
+                      resume: str = "") -> list[str]:
     if sandbox == "read-only":
         tools, mode = (() if review_only else READ_TOOLS), "dontAsk"
     elif sandbox == "workspace-write":
@@ -155,7 +156,14 @@ def build_claude_argv(cli: str, model: str, sandbox: str, *, relay_mode: bool = 
     # Bash only under an OS sandbox that confines writes (codex_sandbox_prefix): --restricted
     # keeps removing every other code-running tool and still ignores every settings file.
     shell = shell and sandbox == "workspace-write" and not review_only
-    return [cli, "-p", "--output-format", "stream-json", "--verbose", "--no-session-persistence",
+    # Sessions persist only in a Nerelan-owned CLAUDE_CONFIG_DIR (gateway runs), never for reviews.
+    persist = persist and not review_only
+    if resume:
+        from .codex_executor import _THREAD_ID_RE
+        if not persist or not _THREAD_ID_RE.fullmatch(resume):
+            raise ExecutorRuntimeError("claude_code_resume_session_invalid")
+    session = ["--resume", resume] if resume else ([] if persist else ["--no-session-persistence"])
+    return [cli, "-p", "--output-format", "stream-json", "--verbose", *session,
             "--model", validate_claude_model(model, relay_mode=relay_mode), "--restricted", "--strict-mcp-config",
             "--tools", ",".join(tools + (("Bash",) if shell else ())), "--permission-mode", mode,
             *(("--allowedTools", "Bash") if shell else ()),
@@ -306,7 +314,9 @@ class ClaudeCodeExecutor(CodexExecutor):
         review_only = bool(getattr(self, "_review_only", False))
         sandboxed = self._codex_sandbox() if not review_only else None
         argv = build_claude_argv(prepared.cli_path, self._model_id, self._sandbox, relay_mode=self._namespaced_models,
-                                 review_only=review_only, shell=sandboxed is not None)
+                                 review_only=review_only, shell=sandboxed is not None,
+                                 persist=self.gateway_base is not None,
+                                 resume="" if review_only else getattr(self, "_resume_thread", ""))
         if sandboxed is None:
             return argv
         home = getattr(self, "_relay_env", {}).get("CLAUDE_CONFIG_DIR")

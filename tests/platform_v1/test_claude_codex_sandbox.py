@@ -96,3 +96,62 @@ def test_a_login_run_never_gets_bash(tmp_path, monkeypatch):
     monkeypatch.setattr(codex_executor, "resolve_codex_cli", lambda *a, **k: "C:/bin/codex.exe")
     run = ClaudeCodeExecutor(model_id="opus", repo_dir=str(tmp_path), base_ref="0" * 40, parent_env={"PATH": "/bin"})
     assert run._codex_sandbox() is None
+
+
+# Claude Code native resume on the gateway (#1575 phase 2): same rules as Codex.
+THREAD = "3e689436-66d3-4ace-a9c5-fb1e47c5c340"
+
+
+def test_gateway_claude_sessions_persist_and_resume_by_id():
+    fresh = build_claude_argv("claude", MODEL, "workspace-write", relay_mode=True, persist=True)
+    assert "--no-session-persistence" not in fresh and "--resume" not in fresh
+    resumed = build_claude_argv("claude", MODEL, "workspace-write", relay_mode=True, persist=True, resume=THREAD)
+    assert resumed[resumed.index("--resume") + 1] == THREAD
+    login = build_claude_argv("claude", "opus", "workspace-write")
+    assert "--no-session-persistence" in login  # the Owner's own config dir never collects task sessions
+    review = build_claude_argv("claude", MODEL, "read-only", relay_mode=True, persist=True, review_only=True)
+    assert "--no-session-persistence" in review
+
+
+@pytest.mark.parametrize("kwargs", [{"persist": False, "resume": THREAD},
+                                    {"persist": True, "resume": "not-a-uuid"},
+                                    {"persist": True, "resume": THREAD + " --dangerously-skip-permissions"}])
+def test_claude_resume_needs_a_persistent_session_uuid(kwargs):
+    with pytest.raises(ExecutorRuntimeError, match="claude_code_resume_session_invalid"):
+        build_claude_argv("claude", MODEL, "workspace-write", relay_mode=True, **kwargs)
+
+
+def test_claude_announces_its_session_at_init():
+    import json
+    from reverse_agent.platform_v1.claude_protocol import ClaudeStreamJson
+    seen = []
+    parser = ClaudeStreamJson(lambda item: None)
+    parser.on_session = seen.append
+    parser.feed((json.dumps({"type": "system", "subtype": "init", "session_id": THREAD}) + "\n").encode())
+    assert seen == [THREAD]
+
+
+def test_claude_resume_decision_uses_its_per_project_transcripts(tmp_path):
+    from reverse_agent.platform_v1.codex_executor import codex_resume_decision
+    from test_codex_native_resume import Store, event
+    home = tmp_path / "claude-home"
+    (home / "projects" / "F--ws-old").mkdir(parents=True)
+    (home / "projects" / "F--ws-old" / f"{THREAD}.jsonl").write_text("{}")
+    store = Store({"new": SimpleNamespace(executor_kind="claude_code", binding_ref="gw"),
+                   "old": SimpleNamespace(executor_kind="claude_code", binding_ref="gw")},
+                  {"new": [event("VALIDATED", source_task_id="old")],
+                   "old": [event("EXECUTOR_RUNNING", agent_session_id=THREAD)]})
+    plan = codex_resume_decision(store, "new", binding_ref="gw", codex_home=str(home), executor_kind="claude_code")
+    assert plan["thread_id"] == THREAD and plan["source_task_id"] == "old"
+    # A Codex attempt on the chain is never resumed as a Claude session, and vice versa.
+    assert codex_resume_decision(store, "new", binding_ref="gw", codex_home=str(home),
+                                 executor_kind="codex")["reason"] == "no_same_binding_attempt"
+
+
+def test_a_gateway_claude_retry_passes_resume_but_a_review_never_does(tmp_path, monkeypatch):
+    run = executor(tmp_path, monkeypatch, codex=None)
+    run._resume_thread = THREAD
+    argv = run._argv(SimpleNamespace(cli_path="claude", worktree=tmp_path / "ws"))
+    assert argv[argv.index("--resume") + 1] == THREAD
+    run._review_only = True
+    assert "--resume" not in run._argv(SimpleNamespace(cli_path="claude", worktree=tmp_path / "ws"))
