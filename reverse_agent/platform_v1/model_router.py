@@ -205,6 +205,17 @@ def weekly_pace_hold(candidate: Mapping[str, Any], *, now: float,
     return weekly_pace_decision(candidate, now=now, pace=pace)[0]
 
 
+def _executor_paced(candidate: Mapping[str, Any], pace: Mapping[str, Any]) -> bool:
+    """A paced executor spends the Owner's account only on its own login.
+
+    The same CLI on a keyless gateway (Magpie) spends the gateway's sources, which are
+    paced by their own provider namespace, never by the executor's subscription week.
+    A candidate without the flag is treated as a native login, as before.
+    """
+    return (candidate.get("executor_id") in pace.get("executors", ())
+            and candidate.get("native_account", True) is not False)
+
+
 def active_reserve(pace: Mapping[str, Any], *, resets: float, now: float) -> float:
     """The weekly share kept for the Owner now; 0 in the release hours before the reset."""
     release = float(pace.get("reserve_release_hours", 0)) * 3600
@@ -215,7 +226,7 @@ def reserve_released(candidate: Mapping[str, Any], *, now: float, pace: Mapping[
     """Whether this paced account is in its release hours, so nothing of its week is held back."""
     resets = candidate.get("weekly_resets_at")
     return bool(pace and pace.get("enabled", False) and candidate.get("cost_class") == "subscription"
-                and (candidate.get("executor_id") in pace.get("executors", ())
+                and (_executor_paced(candidate, pace)
                      or candidate.get("paced_provider") in pace.get("providers", ()))
                 and type(resets) in (int, float) and math.isfinite(resets)
                 and active_reserve({**pace, "reserve": 1}, resets=resets, now=now) == 0)
@@ -232,7 +243,7 @@ def weekly_pace_decision(candidate: Mapping[str, Any], *, now: float,
     """
     if not pace or not pace.get("enabled", False):
         return None, ""
-    paced = (candidate.get("executor_id") in pace.get("executors", ())
+    paced = (_executor_paced(candidate, pace)
              or candidate.get("paced_provider") in pace.get("providers", ()))
     if not paced or candidate.get("cost_class") != "subscription":
         return None, ""
