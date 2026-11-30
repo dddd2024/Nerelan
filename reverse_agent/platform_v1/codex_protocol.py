@@ -210,6 +210,7 @@ class CodexJsonl:
         self._discarded_bytes = 0
         self._events = 0
         self._started = False
+        self._pre_turn_diagnostics = 0
         self._error_seen = False
         self._error_detail = ""
         self._error_fresh = False
@@ -407,6 +408,13 @@ class CodexJsonl:
                 keys = ("input_tokens", "cached_input_tokens", "output_tokens")
                 if all(type(usage.get(k)) is int and usage[k] >= 0 for k in keys):
                     self.turn.usage = {k: usage[k] for k in keys}
+        elif (kind == "item.completed" and not self._started and self.turn.thread_id
+              and isinstance(event.get("item"), dict) and event["item"].get("type") == "error"
+              and self._pre_turn_diagnostics < 4):
+            # A model without built-in metadata (any gateway model) makes the CLI report
+            # "Model metadata ... not found" as an error item before the turn starts. It is a
+            # warning, not turn content: keep it out of the turn and stay strict otherwise.
+            self._pre_turn_diagnostics += 1
         elif kind in {"item.started", "item.updated", "item.completed"}:
             if not self._started:
                 raise CodexProtocolError("codex_turn_identity_invalid")
