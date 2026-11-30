@@ -8,6 +8,3 @@ wire_api = "responses"
 
 [windows]
 sandbox = "elevated"
-
-[projects.'f:\nerelan']
-trust_level = "trusted"

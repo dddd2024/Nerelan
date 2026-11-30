@@ -1,6 +1,8 @@
 #!/bin/bash
 # usage: run.sh <arm: claude|claude-sub|codex> <name> [extra]
 E=$(cd "$(dirname "$0")" && pwd); arm=$1; name=$2; shift 2
+mkdir -p "$E/runs" "$E/wt"
+CH="${CODEX_HOME:-$E/codex-home}"
 
 BASE=$(git -C "${REPO:?set REPO to a Nerelan clone}" rev-parse aa90c43e)
 W=$E/wt/${WDIR:-$name}
@@ -21,8 +23,8 @@ case $arm in
  codex)
    pf=$E/prompt_base.txt
    if [ -n "$FRESHCONT" ]; then pf=$E/prompt_fresh_cont.txt; fi
-   if [ -n "$RESUME" ]; then CODEX_HOME=$E/codex-home timeout ${TMO:-3600} codex exec resume --json -m "$M" "$RESUME" "$(cat $E/prompt_resume.txt)" > "$E/runs/$name.out" 2> "$E/runs/$name.err"
-   else CODEX_HOME=$E/codex-home timeout ${TMO:-3600} codex exec --json -s workspace-write --skip-git-repo-check -m "$M" "$@" "$(cat $pf)" > "$E/runs/$name.out" 2> "$E/runs/$name.err"; fi ;;
+   if [ -n "$RESUME" ]; then CODEX_HOME=$CH timeout ${TMO:-3600} codex exec resume --json -m "$M" "$RESUME" "$(cat $E/prompt_resume.txt)" < /dev/null > "$E/runs/$name.out" 2> "$E/runs/$name.err"
+   else CODEX_HOME=$CH timeout ${TMO:-3600} codex exec --json -s workspace-write --skip-git-repo-check -m "$M" "$@" "$(cat $pf)" < /dev/null > "$E/runs/$name.out" 2> "$E/runs/$name.err"; fi ;;
 esac
 rc=$?; wall=$(( $(date +%s) - start ))
 # acceptance

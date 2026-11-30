@@ -86,7 +86,7 @@ Codex 原生恢复从开始到验收通过合计：246 次调用，新鲜 input 
 
 ## 7. 复现
 
-`harness/run.sh <claude|claude-sub|codex> <名称>`。需要 `REPO`（Nerelan 克隆）、`GIT_BASH`，`codex-config.toml` 复制为 `CODEX_HOME/config.toml`。
+`harness/run.sh <claude|claude-sub|codex> <名称>`。需要 `REPO`（Nerelan 克隆）、`GIT_BASH`，`codex-config.toml` 复制为 `CODEX_HOME/config.toml`（默认 `harness/codex-home`，也可以通过环境变量 `CODEX_HOME` 指定）。Codex 在后台运行时必须关闭 stdin（脚本中已使用 `< /dev/null`），否则会一直停在 "Reading additional input from stdin"。
 接续：`KEEP=1 WDIR=<原工作树> RESUME=<会话ID> TMO=2400`（原生恢复），或 `KEEP=1 WDIR=<副本> FRESHCONT=1`（新会话）。
 `harness/accept.sh <名称> <标签>` 执行验收，`harness/usage.py` 汇总 stream-json 用量（Claude 网关运行的用量以 Magpie 记录为准）。
 `harness/results.txt` 是原始验收行；其中 `x1r rc=1 wall=42s` 一行是未传 `-m` 的失败恢复（见 3.3 第 1 条），之后按正确参数重跑。
