@@ -248,7 +248,9 @@ def _run_opencode_planner(*, model_id: str, repo_dir: str, prompt: str,
                 context_window=executor._context_window,
                 max_output_tokens=executor._max_output_tokens,
             )
-            child_env = oe.build_role_child_env(executor._parent_env, config_content, "planner")
+            child_env = oe.build_role_child_env(
+                executor._parent_env, config_content, "planner",
+                isolate_data_home=oe.binding_uses_isolated_data_home(executor._binding_resolution))
         else:
             child_env = oe.build_role_child_env(executor._parent_env, None, "planner")
         cli_argv, _ = oe.build_opencode_argv(
