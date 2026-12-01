@@ -39,16 +39,20 @@ ALLOWANCE_HORIZON_SECONDS = 86400
 ALLOWANCE_BASE_BONUS = .05
 ALLOWANCE_URGENCY_BONUS = .25
 CREDIT_URGENCY_BONUS = .5
+PLAN_EXPIRY_URGENCY_BONUS = .45
 DAILY_POOL_URGENCY_BONUS = .20
 PROMO_BASE_BONUS = .08
 PROMO_URGENCY_BONUS = .25
 
 _MODEL_TOKENS = re.compile(
     r"\s*(?P<model>[A-Za-z0-9][A-Za-z0-9 ._:-]{0,120}?)\s+tokens(?:\s*\((?:est\.?|estimated)\))?\s*", re.I)
+# Direct model-named quota windows (e.g. ZCode Start Plan "GLM-5.4", "GLM-5.3-Flash").
+_DIRECT_MODEL_WINDOW = re.compile(r"^[A-Za-z][A-Za-z0-9._-]{1,80}$")
 # Window titles that say "tokens" without naming a model.
 _UNNAMED = frozenset({"free model", "free models", "model", "models", "free", "total", "daily", "weekly",
                       "monthly", "input", "output", "prompt", "completion", "cached", "cache", "premium",
-                      "extra", "bonus", "remaining", "used"})
+                      "extra", "bonus", "remaining", "used", "credits", "quota", "session", "requests",
+                      "usage", "balance", "plan", "subscription", "default", "all", "standard", "pro"})
 _PROMO_KEYWORDS = ("promo", "promotion", "限时免费", "free trial", "limited free", "limited-time free", "gift", "bonus credits")
 
 EMPTY: dict[str, Any] = {"models": {}, "credits": {}, "unattributed": [], "ambiguous": []}
@@ -81,11 +85,33 @@ def read_allowances(snapshot: Mapping[str, Any] | None, *, now: float) -> dict[s
     result: dict[str, Any] = {"models": {}, "credits": {}, "unattributed": [], "ambiguous": []}
     for provider, accounts in sorted(by_provider.items()):
         if len(accounts) != 1:
-            result["ambiguous"].append(provider)
-            continue
-        account = accounts[0]
+            # Disambiguate when exactly one account is FRESH and every other account
+            # is an unusable quota_error (e.g. expired login with no windows).
+            # A second STALE or FRESH account remains ambiguous.
+            live = [
+                a for a in accounts
+                if not (a.get("state") == "UNKNOWN" and a.get("reason") == "quota_error" and not (a.get("windows") or ()))
+            ]
+            if len(live) != 1 or live[0].get("state") != "FRESH":
+                result["ambiguous"].append(provider)
+                continue
+            account = live[0]
+        else:
+            account = accounts[0]
         if account.get("state") != "FRESH":
             continue
+        plan_until = _timestamp(account.get("plan_until"))
+        if plan_until is not None and plan_until > now and str(account.get("renew") or "").lower() == "off":
+            plan_expiries = result.setdefault("plan_expiries", {})
+            prev_exp = plan_expiries.get(provider)
+            if prev_exp is None or plan_until < prev_exp["plan_until"]:
+                plan_expiries[provider] = {
+                    "provider": provider,
+                    "plan": account.get("plan") or "",
+                    "plan_until": plan_until,
+                    "renew": "off",
+                    "account_ref": account.get("account_ref"),
+                }
         for window in account.get("windows") or ():
             if not isinstance(window, Mapping) or not isinstance(window.get("name"), str):
                 continue
@@ -144,16 +170,31 @@ def read_allowances(snapshot: Mapping[str, Any] | None, *, now: float) -> dict[s
                         "promotional": True,
                     })
             match = _MODEL_TOKENS.fullmatch(window["name"])
-            if match is None or remaining is None or window.get("unlimited") is True:
-                continue
-            model = match["model"].lower()
-            entry = {"provider": provider, "window": window["name"], "remaining_percent": remaining,
-                     "resets_at": resets_at, "limit": _number(window.get("limit")),
-                     "account_ref": account.get("account_ref")}
-            if model in _UNNAMED or " " in model:  # a description, not a model id
-                result["unattributed"].append(entry)
+            if match is not None:
+                if remaining is None or window.get("unlimited") is True:
+                    continue
+                model = match["model"].lower()
+                entry = {"provider": provider, "window": window["name"], "remaining_percent": remaining,
+                         "resets_at": resets_at, "limit": _number(window.get("limit")),
+                         "account_ref": account.get("account_ref")}
+                if model in _UNNAMED or " " in model:  # a description, not a model id
+                    result["unattributed"].append(entry)
+                else:
+                    result["models"][f"{provider}/{model}"] = {**entry, "model": model}
             else:
-                result["models"][f"{provider}/{model}"] = {**entry, "model": model}
+                # Direct model-named quota window (e.g. ZCode Start Plan "GLM-5.4", "GLM-5.3-Flash").
+                win_name = window["name"].strip()
+                win_lower = win_name.lower()
+                win_limit = _number(window.get("limit"))
+                if (remaining is not None and window.get("unlimited") is not True
+                        and win_limit is not None and win_limit > 0
+                        and _DIRECT_MODEL_WINDOW.fullmatch(win_name)
+                        and win_lower not in _UNNAMED
+                        and any(ch.isdigit() for ch in win_name)):
+                    entry = {"provider": provider, "window": win_name, "remaining_percent": remaining,
+                             "resets_at": resets_at, "limit": win_limit,
+                             "account_ref": account.get("account_ref"), "model": win_lower}
+                    result["models"][f"{provider}/{win_lower}"] = entry
     return result
 
 
@@ -183,7 +224,7 @@ def effective_cost(binding: Mapping[str, Any], connection: Mapping[str, Any], ow
 
     Returns ``(cost_class, resources)``; ``resources`` is empty when nothing applies.
     """
-    from .routing_inputs import binding_cost_class, explicit_cost_class, weekly_pace_config
+    from .routing_inputs import binding_cost_class, explicit_cost_class, routing_group_id, weekly_pace_config
     cost_class = binding_cost_class(binding, connection, owner)
     # A weekly-paced account (Codex, Claude...) keeps its subscription guards: pacing,
     # quota capacity and reset buffers apply only to the subscription class.
@@ -191,19 +232,34 @@ def effective_cost(binding: Mapping[str, Any], connection: Mapping[str, Any], ow
     model_id = binding.get("model_id") if isinstance(binding.get("model_id"), str) else ""
     if "/" not in model_id or not allowances or not gateway_connection(connection, magpie_url):
         return cost_class, {}
-    provider = model_id.split("/", 1)[0].lower()
+    # For routing groups (group/<id>), evaluate allowances against the group's primary member.
+    effective_model_id = model_id
+    if routing_group_id(model_id):
+        groups = (owner or {}).get("groups") if isinstance(owner, Mapping) else None
+        group_entry = groups.get(model_id) if isinstance(groups, Mapping) else None
+        if not isinstance(group_entry, Mapping) and isinstance(groups, Mapping):
+            group_entry = next((v for k, v in groups.items() if str(k).lower() == model_id.lower() and isinstance(v, Mapping)), None)
+        members = group_entry.get("members") if isinstance(group_entry, Mapping) else None
+        if isinstance(members, (list, tuple)) and members and isinstance(members[0], str) and "/" in members[0]:
+            effective_model_id = members[0]
+            if not explicit_cost_class(binding, connection, owner):
+                cost_class = binding_cost_class({**binding, "model_id": effective_model_id}, connection, owner)
+    provider = effective_model_id.split("/", 1)[0].lower()
+    explicit = explicit_cost_class(binding, connection, owner)
     resources: dict[str, Any] = {}
-    allowance = (allowances.get("models") or {}).get(model_id.lower())
+    allowance = (allowances.get("models") or {}).get(effective_model_id.lower())
     if allowance_active(allowance, now=now):
         resources["allowance"] = {key: allowance.get(key) for key in
                                   ("window", "remaining_percent", "resets_at", "limit")}
-        if (cost_class == "subscription" and provider not in paced
-                and not explicit_cost_class(binding, connection, owner)):
+        if cost_class == "subscription" and provider not in paced and not explicit:
             resources["allowance"]["default_cost_class"] = cost_class
             cost_class = "free"
     credit = (allowances.get("credits") or {}).get(provider)
     if credit and cost_class in {"free", "subscription"}:
         resources["credit_expiry"] = {key: credit.get(key) for key in ("window", "runs_out_at", "runs_out")}
+    plan_expiry = (allowances.get("plan_expiries") or {}).get(provider)
+    if plan_expiry and cost_class in {"free", "subscription"} and plan_expiry.get("plan_until", 0) > now:
+        resources["plan_expiry"] = {key: plan_expiry.get(key) for key in ("plan", "plan_until", "renew")}
     daily = (allowances.get("daily_pools") or {}).get(provider)
     if daily and cost_class in {"free", "subscription"}:
         resources["daily_pool"] = {key: daily.get(key) for key in ("window", "remaining_percent", "resets_at", "limit")}
@@ -215,8 +271,8 @@ def effective_cost(binding: Mapping[str, Any], connection: Mapping[str, Any], ow
         and (
             "*" in promo_models
             or f"{provider}/*" in promo_models
-            or model_id.lower() in promo_models
-            or model_id.split("/", 1)[1].lower() in promo_models
+            or effective_model_id.lower() in promo_models
+            or effective_model_id.split("/", 1)[1].lower() in promo_models
         )
     )
     if promo and promo_matches:
@@ -249,6 +305,9 @@ def urgency(resources: Mapping[str, Any] | None, *, now: float) -> float:
     credit = resources.get("credit_expiry")
     if credit and type(credit.get("runs_out_at")) in (int, float):
         bonus += CREDIT_URGENCY_BONUS * _approach(credit["runs_out_at"] - now, CREDIT_HORIZON_SECONDS)
+    plan_expiry = resources.get("plan_expiry")
+    if plan_expiry and type(plan_expiry.get("plan_until")) in (int, float) and plan_expiry["plan_until"] > now:
+        bonus += PLAN_EXPIRY_URGENCY_BONUS * _approach(plan_expiry["plan_until"] - now, CREDIT_HORIZON_SECONDS)
     daily = resources.get("daily_pool")
     if daily:
         bonus += ALLOWANCE_BASE_BONUS

@@ -38,6 +38,8 @@ GATEWAY_COST_CLASSES = {
     "copilot": "subscription",
     "codex": "subscription",
     "claude": "subscription",
+    "zcode": "subscription",
+    "minimax-code": "subscription",
 }
 
 # Conservative physical-pool concurrency caps (#1533) preventing rate-limited free/credit
