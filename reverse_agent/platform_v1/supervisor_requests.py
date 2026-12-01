@@ -19,6 +19,8 @@ the client, behind the same switch:
         --window W1 --reason "why"
     python -m reverse_agent.platform_v1.supervisor_requests --state-dir DIR retry_step \
         --goal G1 --step implement --revision 3 [--binding B]
+    python -m reverse_agent.platform_v1.supervisor_requests --state-dir DIR reconcile_operation \
+        --operation op-1 --reason "process gone, no reply saved" [--requested-by NAME]
 
 ``status`` only reads (like the client, it may mark an overdue window expired). ``stop_window`` is the client's stop (it also revokes standing
 renewal). ``retry_step`` is the Owner retry of decision 2026-11-12 A, with its rules:
@@ -80,6 +82,8 @@ _FIELDS = {
     "pause_dispatch": {"action", "reason"},
     "resume_dispatch": {"action"},
     "retry_step": {"action", "goal_id", "step", "revision", "binding_ref"},
+    # #1597: settle one PENDING external operation evidence cannot settle, recording who and why.
+    "reconcile_operation": {"action", "operation_id", "reason", "requested_by"},
 }
 _REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 STATUS_GOALS = 20
@@ -242,6 +246,13 @@ class SupervisorRequests:
                     raise TaskStoreError("coordinator_unavailable")
                 coordinator.stop(timeout=0.0)
                 result = {**coordinator.status(), **({"reason": _printable(reason)[:160]} if _printable(reason) else {})}
+            elif action == "reconcile_operation":
+                operation_id, reason = payload.get("operation_id"), payload.get("reason", "")
+                requested_by = payload.get("requested_by", "")
+                if not (_ref(operation_id) and isinstance(reason, str) and isinstance(requested_by, str)):
+                    raise TaskStoreError("supervisor_request_invalid")
+                result = self._host._goal_service.owner_reconcile_operation(
+                    operation_id, reason=_printable(reason), requested_by=_printable(requested_by))
             elif action == "resume_dispatch":
                 coordinator = getattr(self._host, "_coordinator", None)
                 if coordinator is None:
@@ -397,6 +408,10 @@ def main(argv: list[str] | None = None) -> int:
     pause = actions.add_parser("pause_dispatch")
     pause.add_argument("--reason", default="")
     actions.add_parser("resume_dispatch")
+    reconcile = actions.add_parser("reconcile_operation")
+    reconcile.add_argument("--operation", required=True, dest="operation_id")
+    reconcile.add_argument("--reason", required=True)
+    reconcile.add_argument("--requested-by", default="")
     retry = actions.add_parser("retry_step")
     retry.add_argument("--goal", required=True, dest="goal_id")
     retry.add_argument("--step", required=True)

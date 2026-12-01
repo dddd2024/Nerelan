@@ -1,0 +1,10 @@
+model_provider = "magpie"
+approval_policy = "never"
+
+[model_providers.magpie]
+name = "Magpie"
+base_url = "http://127.0.0.1:3425/v1"
+wire_api = "responses"
+
+[windows]
+sandbox = "elevated"

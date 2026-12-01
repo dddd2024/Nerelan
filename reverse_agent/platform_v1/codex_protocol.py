@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Mapping
 
-from .model_availability import OVERLOADED, provider_overloaded
+from .model_availability import OVERLOADED, no_credits_error, provider_overloaded
 from .opencode_executor import redact_event, redact_secrets
 from .task_runtime import ExecutorRuntimeError
 
@@ -155,8 +155,11 @@ class CodexTurn:
     completed: bool = False
     failed: bool = False
     # A tool runner that never created its child process is an infrastructure
-    # failure, even when the model turn itself later reports completed.
+    # failure, even when the model turn itself later reports completed, unless a
+    # later command in the same turn launched (the runner recovered).
     tool_launch_failed: bool = False
+    # Launch failures that a later successfully launched command superseded.
+    recovered_launch_failures: int = 0
     final_text: str = ""
     failure_classification: str = ""
     # Bounded, redacted copy of the provider's error message (empty on success).
@@ -214,6 +217,9 @@ class CodexJsonl:
         self._error_seen = False
         self._error_detail = ""
         self._error_fresh = False
+        # Counts real forward-progress protocol events (never reconnect errors,
+        # blank lines, stderr noise, or discarded frames) for stall detection (#1551).
+        self.progress_seq = 0
 
     def _publish_failure(self, classification: str, detail: str, *, terminal: str | None = None) -> None:
         self.turn.failed = True
@@ -365,10 +371,17 @@ class CodexJsonl:
             if self.turn.thread_id:
                 raise CodexProtocolError("codex_duplicate_thread")
             self.turn.thread_id = public_text(identity, 200)
+            self.progress_seq += 1
+            on_session = getattr(self, "on_session", None)
+            if callable(on_session):
+                # Announced at once, so an attempt that later times out or is killed
+                # still leaves the session id a retry can resume.
+                on_session(self.turn.thread_id)
         elif kind == "turn.started":
             if self._started or not self.turn.thread_id:
                 raise CodexProtocolError("codex_turn_identity_invalid")
             self._started = True
+            self.progress_seq += 1
         elif kind == "token_count":
             info = event.get("info")
             usage = info.get("total_token_usage") if isinstance(info, dict) else None
@@ -395,6 +408,9 @@ class CodexJsonl:
                 detail = terminal or (self._error_detail if self._error_fresh else "")
                 if detail and usage_limit_hit(detail):
                     self._publish_failure(self._limit_classification, detail, terminal=terminal)
+                elif detail and no_credits_error(detail):
+                    # An upstream out of credits is quota evidence, never a capability failure.
+                    self._publish_failure("quota_exhausted", detail, terminal=terminal)
                 elif detail and provider_overloaded(detail):
                     self._publish_failure(OVERLOADED, detail, terminal=terminal)
                 else:
@@ -403,6 +419,7 @@ class CodexJsonl:
                 self.turn.completed = True
                 self.turn.failed = False
                 self.turn.failure_classification = ""
+                self.progress_seq += 1
             usage = event.get("usage")
             if isinstance(usage, dict):
                 keys = ("input_tokens", "cached_input_tokens", "output_tokens")
@@ -422,6 +439,7 @@ class CodexJsonl:
             if not isinstance(item, dict) or not isinstance(item.get("type"), str):
                 raise CodexProtocolError("codex_invalid_item")
             self._error_fresh = False
+            self.progress_seq += 1
             item_type = item["type"]
             # Allowlisted projection only: never relay arbitrary provider/MCP data.
             public: dict[str, Any] = {"type": kind, "item_type": public_text(item_type, 80)}
@@ -451,6 +469,13 @@ class CodexJsonl:
                 if (kind == "item.completed" and public["status"] == "failed"
                         and item.get("exit_code") == -1):
                     self.turn.tool_launch_failed = True
+                elif (kind == "item.completed" and type(exit_code) is int and exit_code >= 0
+                        and not setup_failed and self.turn.tool_launch_failed):
+                    # A later command launched: the runner recovered (the Windows sandbox
+                    # intermittently fails CreateProcessWithLogonW with 1326). The attempt's
+                    # work is judged by validation, not discarded for one transient launch.
+                    self.turn.tool_launch_failed = False
+                    self.turn.recovered_launch_failures += 1
                 if setup_failed:
                     # Inspect only the bounded command output, never model prose.
                     # Some CLI versions omit the launch exit code. Publish fixed

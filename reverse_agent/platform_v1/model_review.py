@@ -5,6 +5,8 @@ of the model's verdict. No implementation acceptance shortcut applies here.
 """
 from __future__ import annotations
 
+import re
+
 import hashlib
 import json
 import os
@@ -61,6 +63,14 @@ NO_REPLY_CAUSES = frozenset({"timeout", "transport_error", "model_review_process
 LEGACY_NO_REPLY_CAUSES = NO_REPLY_CAUSES | frozenset({"TimeoutError", "OSError", "ConnectionError",
     "ConnectionResetError", "ConnectionAbortedError", "ConnectionRefusedError", "BrokenPipeError",
     "URLError", "TimeoutExpired"})
+
+
+_NATIVE_CLI_CAUSE = re.compile(r"(?:codex|claude_code)_[a-z0-9_]{1,80}")
+
+
+def native_cli_failure(cause: str) -> bool:
+    """A typed failure code of the native Codex / Claude Code executors."""
+    return bool(_NATIVE_CLI_CAUSE.fullmatch(cause or ""))
 
 
 class CompletionUnknown(TaskStoreError):
@@ -599,7 +609,13 @@ def execute_review(service, task_id, workspace_root, lease):
                     raise CompletionUnknown(f"model_review_completion_unknown:response_unsaved: reviewer call "
                         f"{operation.operation_id} completed but its response was not saved ({cause}); "
                         "journal stays PENDING, not replayed, reconcile manually") from exc
-                if typed and cause not in NO_REPLY_CAUSES:
+                # A native CLI reviewer is a local process the executor ran in its own job:
+                # an executor error escaping execute_review_prepared means that process tree
+                # was torn down (a failed teardown surfaces as OSError instead), so no reply
+                # can still arrive and nothing can bind (#1597, 2026-11-30).
+                native_ended = (not toolless and isinstance(exc, ExecutorRuntimeError)
+                                and native_cli_failure(cause))
+                if typed and cause not in NO_REPLY_CAUSES and not native_ended:
                     raise CompletionUnknown(f"model_review_completion_unknown:{cause}: "
                         f"reviewer call {operation.operation_id} may have completed remotely; journal "
                         "stays PENDING, not replayed, reconcile manually") from exc

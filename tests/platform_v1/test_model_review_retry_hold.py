@@ -272,3 +272,121 @@ def test_legacy_no_reply_park_with_live_lease_stays_held(harness, monkeypatch):
     assert escalate(harness)[0] == ()
     assert [r["state"] for r in journal(store, harness["consumer"])] == ["PENDING"]
     assert not recoveries(store, harness["consumer"])
+
+
+NATIVE_CAUSE = "codex_turn_identity_invalid"
+
+
+def native_park(h, monkeypatch, *, kind="codex", finished=True):
+    """A Codex/Claude Code CLI review parked BLOCKED after its local process ended (#1597, 2026-11-30)."""
+    row = legacy_park(h, monkeypatch, age=GRACE + 60, cause=NATIVE_CAUSE)
+    store = h["store"]
+    store._conn.execute("UPDATE tasks SET executor_kind = ? WHERE id = ?", (kind, h["consumer"]))
+    if finished:
+        detail = store.get_task(h["consumer"]).failure_detail
+        store.add_event(h["consumer"], event_type="EXECUTOR_FINISHED", title="Executor failed",
+                        description="failure_classification=blocked",
+                        metadata={"detail": detail, "failure_classification": "blocked"})
+    return row
+
+
+@pytest.mark.parametrize("kind", ["codex", "claude_code"])
+def test_a_parked_native_cli_review_whose_process_ended_is_settled_and_retried(harness, monkeypatch, kind):
+    row = native_park(harness, monkeypatch, kind=kind)
+    store = harness["store"]
+    replacements, before, after = escalate(harness)
+    assert len(replacements) == 1 and after != before
+    settled, = journal(store, harness["consumer"])
+    assert (settled["operation_id"], settled["state"], settled["result_state"]) == (
+        row["operation_id"], "RECONCILED", "failure")
+    event, = recoveries(store, harness["consumer"])
+    assert event.metadata["cause"] == NATIVE_CAUSE
+
+
+@pytest.mark.parametrize("kind,finished", [("opencode", True), ("codex", False)])
+def test_native_cause_without_native_executor_or_teardown_evidence_stays_held(harness, monkeypatch, kind, finished):
+    native_park(harness, monkeypatch, kind=kind, finished=finished)
+    store = harness["store"]
+    assert escalate(harness)[0] == ()
+    assert [r["state"] for r in journal(store, harness["consumer"])] == ["PENDING"]
+    assert not recoveries(store, harness["consumer"])
+
+
+def test_native_cause_names_are_bounded():
+    assert model_review.native_cli_failure("codex_turn_identity_invalid")
+    assert model_review.native_cli_failure("claude_code_timeout")
+    for cause in ("timeout", "codex", "opencode_timeout", "codex_x; drop", "response_unsaved", ""):
+        assert not model_review.native_cli_failure(cause)
+
+
+@pytest.mark.parametrize("cause, settled", [
+    ("codex_turn_identity_invalid", True),   # the CLI process ended; no reply can still arrive
+    ("claude_code_timeout", True),
+    ("reviewer_side_effect_unknown", False),  # not a native CLI failure code: stays held
+])
+def test_live_native_cli_review_failure_settles_only_for_native_causes(review_setup, monkeypatch, cause, settled):
+    from test_model_review_execution import Reviewer, run_review
+    from reverse_agent.platform_v1.task_runtime import ExecutorRuntimeError
+
+    def fail(self, prepared, store, *, task_id, prompt):
+        self.calls.append("reviewer")
+        raise ExecutorRuntimeError(cause)
+
+    monkeypatch.setattr(Reviewer, "execute_review_prepared", fail)
+    store, consumer = review_setup[0], review_setup[3]
+    run_review(review_setup)
+    row, = journal(store, consumer)
+    task = store.get_task(consumer)
+    if settled:
+        assert (row["state"], row["result_state"]) == ("RECONCILED", "failure")
+        assert task.failure_detail.startswith(model_review.ABANDONED_NO_REPLY + ":" + cause)
+    else:
+        assert row["state"] == "PENDING"
+        assert task.status == "BLOCKED" and task.failure_detail.startswith("model_review_completion_unknown:" + cause)
+
+
+# Owner/supervisor reconcile (#1597): for what evidence cannot settle, with who and why recorded.
+
+def owner_service(store):
+    control = PlatformControlStore(store)
+    return GoalService(store=store, control_store=control, task_resolver=lambda plan, **kwargs: {})
+
+
+def test_owner_reconcile_settles_a_held_operation_and_records_who_and_why(harness, monkeypatch):
+    row = legacy_park(harness, monkeypatch, age=60, cause="response_unsaved")  # evidence cannot settle this one
+    store = harness["store"]
+    assert escalate(harness)[0] == ()  # held
+    result = owner_service(store).owner_reconcile_operation(
+        row["operation_id"], reason="host log shows the reply was never read", requested_by="Owner")
+    assert result["state"] == "RECONCILED" and result["result_state"] == "failure"
+    settled, = journal(store, harness["consumer"])
+    assert (settled["state"], settled["result_state"]) == ("RECONCILED", "failure")
+    event, = [e for e in store.get_events(harness["consumer"])
+              if e.metadata.get("reason") == "owner_reconciled_operation"]
+    assert event.metadata["requested_by"] == "Owner"
+    assert event.metadata["owner_reason"] == "host log shows the reply was never read"
+    with pytest.raises(TaskStoreError, match="owner_reconcile_operation_settled"):
+        owner_service(store).owner_reconcile_operation(row["operation_id"], reason="again")
+
+
+def test_owner_reconcile_refuses_a_live_run_an_unknown_operation_and_an_empty_reason(harness, monkeypatch):
+    row = legacy_park(harness, monkeypatch, age=60, cause="response_unsaved")
+    store = harness["store"]
+    service = owner_service(store)
+    with pytest.raises(TaskStoreError, match="owner_reconcile_reason_required"):
+        service.owner_reconcile_operation(row["operation_id"], reason="   ")
+    with pytest.raises(TaskStoreError, match="owner_reconcile_operation_not_found"):
+        service.owner_reconcile_operation("op-missing", reason="x")
+    store._conn.execute("UPDATE durable_runs SET lease_owner = 'still-running', lease_expiry_ms = ? WHERE task_id = ?",
+                        (int(time.time() * 1000) + 600000, harness["consumer"]))
+    with pytest.raises(TaskStoreError, match="owner_reconcile_lease_live"):
+        service.owner_reconcile_operation(row["operation_id"], reason="x")
+    assert [r["state"] for r in journal(store, harness["consumer"])] == ["PENDING"]
+
+
+def test_owner_reconcile_needs_an_active_window(harness, monkeypatch):
+    row = legacy_park(harness, monkeypatch, age=60, cause="response_unsaved")
+    store = harness["store"]
+    store._conn.execute("UPDATE platform_autonomous_windows SET status = 'STOPPED'")
+    with pytest.raises(TaskStoreError, match="owner_reconcile_no_active_window"):
+        owner_service(store).owner_reconcile_operation(row["operation_id"], reason="x")
