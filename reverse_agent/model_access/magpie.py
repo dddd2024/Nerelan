@@ -171,6 +171,12 @@ def parse_quotas(payload: Any, now: datetime, max_age_seconds: float = 900) -> l
         user = raw.get("user")
         account.update(provider=provider, kind=raw.get("kind") if raw.get("kind") in ("subscription", "plan", "balance") else None,
                        plan=_text(raw.get("plan"), secrets), reset_cards=_reset_cards(raw.get("resets")))
+        plan_until = _date(raw.get("until"))
+        if plan_until is not None:
+            account["plan_until"] = plan_until.isoformat()
+        raw_renew = raw.get("renew")
+        if isinstance(raw_renew, str) and raw_renew.strip().lower() in ("on", "off"):
+            account["renew"] = raw_renew.strip().lower()
         if provider:
             identity = json.dumps([provider, user if isinstance(user, str) else None], ensure_ascii=True)
             account["account_ref"] = hashlib.sha256(identity.encode()).hexdigest()[:12]
