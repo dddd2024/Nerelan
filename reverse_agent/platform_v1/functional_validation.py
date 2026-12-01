@@ -327,6 +327,11 @@ def _environment(root: Path, config_dir: Path | None = None) -> dict[str, str]:
         user_config, global_config = config_dir / "user.npmrc", config_dir / "global.npmrc"
         for path in (user_config, global_config):
             path.write_text("", encoding="utf-8")
+        # Keep multi-account runtime state out of the checked worktree so tests that
+        # enable REVERSE_AGENT_MULTI_ACCOUNT_ENABLED=1 do not write relative
+        # .platform_v1_runtime/ files into a frozen ModelReview workspace.
+        env["REVERSE_AGENT_MULTI_ACCOUNT_STORE"] = str(config_dir / "multi_account_break_even.json")
+        env["REVERSE_AGENT_MULTI_ACCOUNT_ALERT_LOG_PATH"] = str(config_dir / "multi_account_alerts.jsonl")
     env.update(CI="true", PYTHONPATH=str(root), PYTHONDONTWRITEBYTECODE="1",
                NPM_CONFIG_OFFLINE="true", NPM_CONFIG_AUDIT="false",
                NPM_CONFIG_FUND="false", NPM_CONFIG_UPDATE_NOTIFIER="false",
