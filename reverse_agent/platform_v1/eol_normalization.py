@@ -39,8 +39,14 @@ def normalize_executor_line_endings(
     """
     from reverse_agent.executor_neutral.core import normalize_crlf_to_lf
 
+    repo_path = Path(repo)
+    # Synthetic unit tests may pass a plain non-git tmp_path; there are no tracked
+    # git files at base_commit to inspect or restore outside a git worktree.
+    if not (repo_path / ".git").exists():
+        return ()
+
     try:
-        normalized = normalize_crlf_to_lf(Path(repo), base_commit)
+        normalized = normalize_crlf_to_lf(repo_path, base_commit)
     except (OSError, ValueError) as exc:
         raise ExecutorRuntimeError(f"line_ending_normalization_failed:{exc}") from None
     if not normalized or event_callback is None:
