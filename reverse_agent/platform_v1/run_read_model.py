@@ -278,6 +278,8 @@ def _category_for_event(event_type: str, metadata: Mapping[str, Any]) -> str:
         return "AGENT_STARTED"
     if event_type == "LOCAL_VALIDATED":
         return "TEST"
+    if event_type == "LINE_ENDINGS_NORMALIZED":
+        return "EDIT"
     if event_type == "VALIDATED":
         return "VERIFY"
     if event_type == "EXECUTOR_FINISHED":
@@ -430,7 +432,8 @@ def _event_projection(event: Mapping[str, Any], *, task: Any) -> dict[str, Any]:
                         # Live progress is already redacted by its executor; a stop event's text is
                         # the host's own explanation. Both are what the user needs to see.
                         _safe_prose(event.get("description"), limit=300)
-                        if event_type == "EXECUTOR_PROGRESS" or category == "BLOCKED" else ""),
+                        if event_type in {"EXECUTOR_PROGRESS", "LINE_ENDINGS_NORMALIZED"}
+                        or category == "BLOCKED" else ""),
         "category": category,
         # "text" marks the agent speaking (live progress), so a timeline can show it as prose.
         "progress_kind": (_safe_text(metadata.get("progress_kind"), limit=16)

@@ -712,3 +712,68 @@ def test_crlf_file_edit_passes_hygiene_but_real_trailing_space_does_not(tmp_path
     _, _, _, hygiene = core._snapshot_workspace(repo, base)
     assert hygiene["exit_code"] != 0
     assert any(d["rule"] == "whitespace" for d in hygiene["diagnostics"])
+
+
+def _eol_repo(tmp_path: Path, name: str = "eol-subject") -> tuple[Path, str]:
+    repo = tmp_path / name
+    repo.mkdir()
+    _run(repo, "git", "init", "-q")
+    _run(repo, "git", "config", "user.name", "Executor Neutral Test")
+    _run(repo, "git", "config", "user.email", "executor-neutral@example.invalid")
+    _run(repo, "git", "config", "core.autocrlf", "false")
+    files = {
+        "lf.txt": b"alpha\nbeta\n",
+        "crlf.txt": b"one\r\ntwo\r\n",
+        "binary.dat": b"\x00\x01PK\x00\r\n",
+    }
+    for relative, content in files.items():
+        (repo / relative).write_bytes(content)
+    _run(repo, "git", "add", "--", ".")
+    _run(repo, "git", "commit", "-qm", "eol base")
+    return repo, _run(repo, "git", "rev-parse", "HEAD")
+
+
+def test_lf_file_rewritten_as_crlf_is_restored_to_the_logical_diff(tmp_path):
+    repo, base = _eol_repo(tmp_path)
+    (repo / "lf.txt").write_bytes(b"alpha\r\nBETA\r\n")
+    assert core.normalize_crlf_to_lf(repo, base) == ("lf.txt",)
+    assert (repo / "lf.txt").read_bytes() == b"alpha\nBETA\n"
+    # The remaining diff is the logical change only: one line replaced.
+    numstat = _run(repo, "git", "diff", "--numstat", "--no-renames", base, "--", "lf.txt")
+    assert numstat.split("\t")[:2] == ["1", "1"]
+    diff = _run(repo, "git", "diff", "--no-renames", base, "--", "lf.txt")
+    assert "-beta" in diff and "+BETA" in diff
+    _, _, changed, hygiene = core._snapshot_workspace(repo, base)
+    assert "lf.txt" in changed
+    assert hygiene["exit_code"] == 0, hygiene
+
+
+def test_crlf_at_base_new_and_binary_files_are_left_alone(tmp_path):
+    repo, base = _eol_repo(tmp_path)
+    (repo / "crlf.txt").write_bytes(b"one\r\ntwo\r\nthree\r\n")
+    (repo / "new-untracked.txt").write_bytes(b"new\r\nfile\r\n")
+    (repo / "new-staged.txt").write_bytes(b"added\r\nfile\r\n")
+    _run(repo, "git", "add", "new-staged.txt")
+    (repo / "binary.dat").write_bytes(b"\x00\x01PK\x00\r\nmore")
+    before = {
+        name: (repo / name).read_bytes()
+        for name in ("crlf.txt", "new-untracked.txt", "new-staged.txt", "binary.dat")
+    }
+    assert core.normalize_crlf_to_lf(repo, base) == ()
+    for name, content in before.items():
+        assert (repo / name).read_bytes() == content
+
+
+def test_mixed_line_endings_in_an_lf_at_base_file_are_fully_normalized(tmp_path):
+    repo, base = _eol_repo(tmp_path)
+    (repo / "lf.txt").write_bytes(b"alpha\nBETA\r\ngamma\r\ndelta\n")
+    assert core.normalize_crlf_to_lf(repo, base) == ("lf.txt",)
+    assert (repo / "lf.txt").read_bytes() == b"alpha\nBETA\ngamma\ndelta\n"
+    assert b"\r" not in (repo / "lf.txt").read_bytes()
+
+
+def test_lf_edit_without_crlf_is_not_rewritten(tmp_path):
+    repo, base = _eol_repo(tmp_path)
+    (repo / "lf.txt").write_bytes(b"alpha\nBETA\n")
+    assert core.normalize_crlf_to_lf(repo, base) == ()
+    assert (repo / "lf.txt").read_bytes() == b"alpha\nBETA\n"

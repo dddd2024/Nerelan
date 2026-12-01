@@ -575,6 +575,85 @@ def safe_recovery_tree(repo: Path, base: str, tree: str) -> str:
         return _git(repo, "write-tree", env=env).stdout.strip()
 
 
+def _git_bytes(repo: Path, *args: str) -> subprocess.CompletedProcess[bytes]:
+    """Run Git without text decoding: blobs and names must not be re-encoded."""
+    return subprocess.run(
+        ("git", *args), cwd=repo, stdin=subprocess.DEVNULL, capture_output=True, check=False
+    )
+
+
+def normalize_crlf_to_lf(repo: Path, base_commit: str) -> tuple[str, ...]:
+    """Restore LF-only line endings in tracked files that were LF-only at ``base_commit``.
+
+    On Windows a native agent that writes a file through PowerShell text
+    cmdlets turns every ``\n`` into ``\r\n``, so an LF file shows its whole
+    content as changed.  Only files that Git reports as modified relative to
+    the base commit and whose base blob was LF-only text are rewritten;
+    files that were CRLF at base, new files, deletions and binary files are
+    left untouched.  All CRLF pairs in a selected file are converted, so a
+    file with mixed line endings becomes wholly LF.
+
+    The comparison uses blob bytes from Git, never the user's or the
+    repository's git configuration (``core.autocrlf`` and attributes are
+    irrelevant).  ``base_commit`` must be the exact 40-hex commit id; any
+    other value yields no paths because there is no trustworthy base to
+    compare against.  Returns the normalized repo-relative paths in the
+    order Git reports them, which is deterministic for a given base.
+    """
+    requested = base_commit.strip().lower() if isinstance(base_commit, str) else ""
+    if not _SHA40.fullmatch(requested):
+        # Without an exact base commit there is no rule to apply; never guess.
+        return ()
+    root = Path(repo).resolve()
+    base = _git(root, "rev-parse", f"{requested}^{{commit}}").stdout.strip().lower()
+    if not _SHA40.fullmatch(base):
+        raise ValueError("invalid_base_identity")
+    listing = _git_bytes(
+        root, "diff", "--name-only", "-z", "--no-renames", "--diff-filter=M", base, "--"
+    )
+    if listing.returncode != 0:
+        detail = listing.stderr.decode("utf-8", errors="replace").strip()
+        raise ValueError(f"crlf_scan_failed:{detail}")
+    normalized: list[str] = []
+    for raw in listing.stdout.split(b"\x00"):
+        if not raw:
+            continue
+        try:
+            path = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            # A name that is not UTF-8 cannot be matched to a worktree file
+            # reliably; leave it exactly as the agent wrote it.
+            continue
+        parts = path.split("/")
+        if path.startswith("/") or not parts or ":" in parts[0] or any(
+            part in {"", ".", ".."} for part in parts
+        ):
+            continue
+        candidate = root / path
+        try:
+            if _is_reparse_point(candidate) or not candidate.is_file():
+                continue
+            current = candidate.read_bytes()
+        except OSError as exc:
+            raise ValueError(f"crlf_scan_unreadable:{path}:{exc}") from None
+        if b"\x00" in current or b"\r\n" not in current:
+            continue
+        original = _git_bytes(root, "cat-file", "blob", f"{base}:{path}")
+        if original.returncode != 0:
+            continue
+        if b"\x00" in original.stdout or b"\r\n" in original.stdout:
+            continue
+        restored = current.replace(b"\r\n", b"\n")
+        if restored == current:
+            continue
+        try:
+            candidate.write_bytes(restored)
+        except OSError as exc:
+            raise ValueError(f"crlf_write_failed:{path}:{exc}") from None
+        normalized.append(path)
+    return tuple(normalized)
+
+
 def _snapshot_workspace(
     repo: Path,
     base_commit: str,

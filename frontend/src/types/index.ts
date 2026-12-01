@@ -33,6 +33,7 @@ export type ActivityEventType =
   | "EXECUTOR_COMPLETED"
   | "EXECUTOR_FINISHED"
   | "LOCAL_VALIDATED"
+  | "LINE_ENDINGS_NORMALIZED"
   | "COMMITTED"
   | "PUSHED"
   | "DRAFT_PR_OPEN"

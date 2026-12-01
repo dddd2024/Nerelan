@@ -42,6 +42,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from .binding_resolver import OpenCodeBindingResolution
+from .eol_normalization import normalize_executor_line_endings
 from .opencode_server_transport import (
     ManagedOpenCodeServer,
     OpenCodeServerTransportError,
@@ -1887,6 +1888,7 @@ class OpenCodeExecutor:
                 task_id=task_id,
                 store=store,
                 worktree=worktree,
+                base_sha=base_sha,
                 execution_id=execution_id,
                 cli_path=cli_path,
                 is_cmd=is_cmd,
@@ -2195,6 +2197,18 @@ class OpenCodeExecutor:
                 failure_classification="cleanup_unconfirmed",
             )
 
+        # The agent has finished and its owned tree is confirmed empty, so
+        # restoring LF cannot race a live writer. Do it for failed attempts too:
+        # their changed files are still recorded as evidence.
+        normalize_executor_line_endings(
+            worktree,
+            base_sha,
+            task_id=task_id,
+            execution_id=execution_id,
+            role=role_context.role,
+            executor_kind="opencode",
+            event_callback=event_callback,
+        )
         usage_observations = _extract_usage_observations(
             stdout,
             task_id=task_id,
@@ -2371,6 +2385,7 @@ class OpenCodeExecutor:
         task_id: str,
         store: Any,
         worktree: Path,
+        base_sha: str = "",
         execution_id: str,
         cli_path: str,
         is_cmd: bool,
@@ -2622,6 +2637,7 @@ class OpenCodeExecutor:
         return self._validate_server_success(
             task_id=task_id,
             worktree=worktree,
+            base_sha=base_sha,
             execution_id=execution_id,
             role=role_context.role,
             event_callback=event_callback,
@@ -2675,7 +2691,17 @@ class OpenCodeExecutor:
         execution_id: str,
         role: str,
         event_callback: ExecutorCallback | None,
+        base_sha: str = "",
     ) -> ExecutorResult:
+        normalize_executor_line_endings(
+            worktree,
+            base_sha,
+            task_id=task_id,
+            execution_id=execution_id,
+            role=role,
+            executor_kind="opencode",
+            event_callback=event_callback,
+        )
         changed_files = _collect_changed_files(worktree)
         val_proc = self._run_git(["git", "-c", "core.whitespace=cr-at-eol", "diff", "--check"],
                                  cwd=worktree, timeout=30)
