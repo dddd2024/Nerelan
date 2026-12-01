@@ -89,6 +89,7 @@ def test_sibling_no_credits_does_not_cross_connections_or_non_group_models():
         _state_path=None,
         list_bindings_public=lambda: [b_g1, b_g2, b_s1, b_s2],
         list_connections_public=lambda: [c1, c2],
+        get_executor_public=lambda eid: {"readiness": "managed_login_ready"},
     )
     fail_row = {
         "status": "FAILED",
@@ -108,8 +109,8 @@ def test_sibling_no_credits_does_not_cross_connections_or_non_group_models():
     svc._availability_invalidation = lambda b, c, cached_entry=None: (None, None, "v1")
     svc._probe_routing_binding = lambda *a, **kw: None
 
-    assert svc._routing_availability(b_g2, c2, allow_paid=False, cost_class="free", probe_allowed=False)["state"] != "UNAVAILABLE"
-    assert svc._routing_availability(b_s2, c1, allow_paid=False, cost_class="subscription", probe_allowed=False)["state"] != "UNAVAILABLE"
+    assert svc._routing_availability(b_g2, c2, allow_paid=False, cost_class="free", probe_allowed=False, runnable=True)["state"] != "UNAVAILABLE"
+    assert svc._routing_availability(b_s2, c1, allow_paid=False, cost_class="subscription", probe_allowed=False, runnable=True)["state"] != "UNAVAILABLE"
 
 
 def test_sibling_newer_success_supersedes_propagated_no_credits():
