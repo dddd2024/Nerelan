@@ -50,6 +50,9 @@ def test_native_executor_timeout_boundary(kind, model):
 
     executor = CodexExecutor if kind == "codex" else ClaudeCodeExecutor
     assert executor(model_id=model, timeout=3600)._timeout == 3600
-    for timeout in (3601, 0, -1, True, float("nan"), float("inf")):
+    assert executor(model_id=model, timeout=24 * 3600)._timeout == 24 * 3600
+    for timeout in (24 * 3600 + 1, 0, -1, True, float("nan"), float("inf")):
         with pytest.raises(ExecutorRuntimeError, match="timeout_invalid"):
             executor(model_id=model, timeout=timeout)
+    with pytest.raises(ExecutorRuntimeError, match="timeout_invalid"):
+        executor(model_id=model, timeout=3601, stall_seconds=None)

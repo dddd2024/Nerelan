@@ -80,6 +80,9 @@ class ClaudeStreamJson:
         self._buffer = bytearray()
         self._bytes = 0
         self._progress_bytes = 0
+        # Counts real forward-progress events (never rate_limit_event, blank lines,
+        # or stderr noise) for stall detection (#1551).
+        self.progress_seq = 0
         self._events = 0
 
     def feed(self, chunk: bytes) -> None:
@@ -140,6 +143,7 @@ class ClaudeStreamJson:
             # Reasoning models (e.g. GLM via the relay) emit one notice per few thinking tokens,
             # thousands per turn. They do not advance _events, so bound their total bytes instead.
             self._account_uncounted_bytes(len(line) + 1)
+            self.progress_seq += 1
             return
         self._events += 1
         if self._events > self._event_limit:
@@ -162,6 +166,7 @@ class ClaudeStreamJson:
                 if self.turn.thread_id:
                     raise ClaudeProtocolError("claude_code_duplicate_session")
                 self.turn.thread_id = public_text(identity, 200)
+                self.progress_seq += 1
                 on_session = getattr(self, "on_session", None)
                 if callable(on_session):
                     # Announced at once: an attempt that later times out still leaves a resumable id.
@@ -174,6 +179,7 @@ class ClaudeStreamJson:
             content = message.get("content") if isinstance(message, dict) else None
             if not isinstance(content, list):
                 raise ClaudeProtocolError("claude_code_invalid_message")
+            self.progress_seq += 1
             for block in content[:50]:
                 if not isinstance(block, dict):
                     continue
@@ -193,8 +199,10 @@ class ClaudeStreamJson:
             return
         if kind == "user":
             # Tool results can echo file contents or command output; never relay them.
+            self.progress_seq += 1
             return
         if kind == "result":
+            self.progress_seq += 1
             subtype = event.get("subtype")
             is_error = event.get("is_error") is True
             self.turn.completed = subtype == "success" and not is_error

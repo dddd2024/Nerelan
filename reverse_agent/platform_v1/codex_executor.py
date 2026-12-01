@@ -476,6 +476,21 @@ def codex_executor_kwargs(task, *, binding_resolver, artifact_input=None, kind="
     return kwargs
 
 
+_NATIVE_TIMEOUT_HARD_CAP_SECONDS = 3600
+_NATIVE_RUNAWAY_CAP_SECONDS = 24 * 3600
+
+
+def _resolve_native_stall_seconds(stall_seconds: Any) -> float | None:
+    if stall_seconds == "env":
+        from .opencode_executor import executor_stall_seconds
+        return executor_stall_seconds()
+    if stall_seconds is None or stall_seconds == 0:
+        return None
+    if isinstance(stall_seconds, bool) or not isinstance(stall_seconds, (int, float)) or not stall_seconds > 0:
+        return None
+    return float(stall_seconds)
+
+
 _SANDBOX_1326_RE = re.compile(r"CreateProcessWithLogonW[^\n]{0,120}\b1326\b", re.IGNORECASE)
 _SANDBOX_1326_MAX_RETRIES = 2
 _SANDBOX_1326_BACKOFF_SECONDS = (0.5, 1.0)
@@ -539,8 +554,13 @@ class CodexExecutor:
     def __init__(self, *, model_id: str = "", binding_resolution=None, repo_dir: str = "",
                  base_ref: str = "", codex_exe: str | None = None, timeout: float = 300,
                  sandbox: str = "workspace-write", parent_env=None, process_factory=None,
-                 readiness_probe=None, lease_provider=None):
-        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout <= 3600:
+                 readiness_probe=None, lease_provider=None, stall_seconds: Any = "env"):
+        self._stall_seconds = _resolve_native_stall_seconds(stall_seconds)
+        # With an active stall guard, long continuous-window runs may run up to the
+        # 24 h runaway guard (#1551); without a stall guard, keep the 1 h safety cap.
+        max_timeout = (_NATIVE_RUNAWAY_CAP_SECONDS if self._stall_seconds is not None
+                       else _NATIVE_TIMEOUT_HARD_CAP_SECONDS)
+        if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout <= max_timeout:
             raise ExecutorRuntimeError(self._e("timeout_invalid"))
         self._binding_resolution = binding_resolution
         self._lease_provider = lease_provider
@@ -942,17 +962,26 @@ class CodexExecutor:
         for reader in readers:
             reader.start()
         deadline = time.monotonic() + self._timeout
+        last_progress_at = time.monotonic()
+        has_progress_seq = hasattr(parser, "progress_seq")
+        last_progress_seq = getattr(parser, "progress_seq", 0) if has_progress_seq else 0
         finished = set()
         stderr_bytes = 0
         stderr_tail = bytearray()
         quota_boundary = False
         try:
             while len(finished) < 2:
-                remaining = deadline - time.monotonic()
+                now = time.monotonic()
+                remaining = deadline - now
                 if remaining <= 0:
                     raise CodexProtocolError(self._e("timeout"))
+                stall_remaining = (self._stall_seconds - (now - last_progress_at)
+                                   if self._stall_seconds is not None else None)
+                if stall_remaining is not None and stall_remaining <= 0:
+                    raise CodexProtocolError("executor_stalled")
+                wait_for = min(remaining, stall_remaining, 0.1) if stall_remaining is not None else min(remaining, 0.1)
                 try:
-                    channel, chunk = packets.get(timeout=min(remaining, 0.1))
+                    channel, chunk = packets.get(timeout=max(0.001, wait_for))
                 except queue.Empty:
                     continue
                 if channel == "reader_error":
@@ -963,6 +992,13 @@ class CodexExecutor:
                     finished.add(channel)
                 elif channel == "out":
                     parser.feed(chunk)
+                    if has_progress_seq:
+                        seq = getattr(parser, "progress_seq", 0)
+                        if seq > last_progress_seq:
+                            last_progress_seq = seq
+                            last_progress_at = time.monotonic()
+                    elif chunk.strip():
+                        last_progress_at = time.monotonic()
                 else:
                     stderr_bytes += len(chunk)
                     if stderr_bytes > 256 * 1024:
