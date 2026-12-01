@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+from reverse_agent.platform_v1.control_store import PlatformControlStore
 from reverse_agent.platform_v1.goal_service import (
     HOST_VERSION_CHANGED,
     REFUSED_SECOND_DISPATCH,
@@ -24,6 +25,7 @@ def _seed_pending(
     recovery_classification: str = "orphan_stale_lease",
     lease_expiry_ms: int = 0,
 ):
+    PlatformControlStore(store)
     task = store.create_task(
         title="t",
         repository="dddd2024/Nerelan",
