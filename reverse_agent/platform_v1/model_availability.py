@@ -155,6 +155,14 @@ NO_CREDITS_TTL_SECONDS = 7 * 86400
 GROUP_NO_CREDITS_TTL_SECONDS = 3600
 
 
+def canonical_group_model(model_id: object) -> str:
+    """Normalize a Magpie model id across executors (strip ``openai-compatible/`` prefix)."""
+    text = str(model_id or "").strip()
+    if text.startswith("openai-compatible/"):
+        text = text[len("openai-compatible/"):]
+    return text
+
+
 def no_credits_ttl(model_id: object) -> int:
     """How long a no-credits answer rests a binding.
 
@@ -162,7 +170,7 @@ def no_credits_ttl(model_id: object) -> int:
     group (``group/...``) fails over across members, so one member out of
     credits rests the group for an hour only.
     """
-    return GROUP_NO_CREDITS_TTL_SECONDS if str(model_id or "").startswith("group/") else NO_CREDITS_TTL_SECONDS
+    return GROUP_NO_CREDITS_TTL_SECONDS if canonical_group_model(model_id).startswith("group/") else NO_CREDITS_TTL_SECONDS
 # Wording that names an absent or spent credit balance and asks for a purchase.
 _NO_CREDITS_RE = re.compile(
     r"\b(?:insufficient|exhausted|depleted|spent|exceeded|empty|lacking)\s+credits?\b"
