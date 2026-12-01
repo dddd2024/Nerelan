@@ -421,7 +421,7 @@ def codex_resume_decision(store, task_id: str, *, binding_ref: str, codex_home: 
         and isinstance(item.get("native_usage"), Mapping)
     ]
     return {"thread_id": thread_id, "source_task_id": source_id, "previous_workspace": workspace,
-            "prior_native_usage": prior_native_usage}
+            **({"prior_native_usage": prior_native_usage} if prior_native_usage else {})}
 
 
 def resume_note(plan: Mapping[str, str], worktree: Path) -> str:
