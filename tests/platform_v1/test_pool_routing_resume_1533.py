@@ -74,6 +74,68 @@ def test_sibling_group_no_credits_propagates_across_executors():
     assert res_open["reason"] == NO_CREDITS
 
 
+def test_sibling_no_credits_does_not_cross_connections_or_non_group_models():
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    # Different connections on same group/ model must NOT share no_credits
+    b_g1 = {"binding_id": "g-c1", "executor_id": "claude_code", "model_id": "group/nerelan-glm-5-3", "connection_id": "c1", "enabled": True}
+    b_g2 = {"binding_id": "g-c2", "executor_id": "codex", "model_id": "group/nerelan-glm-5-3", "connection_id": "c2", "enabled": True}
+    # Non-group models on same connection must NOT share no_credits
+    b_s1 = {"binding_id": "s1", "executor_id": "claude_code", "model_id": "sonnet", "connection_id": "c1", "enabled": True}
+    b_s2 = {"binding_id": "s2", "executor_id": "claude_code", "model_id": "sonnet", "connection_id": "c1", "enabled": True}
+    c1 = {"connection_id": "c1", "base_url": "http://127.0.0.1:3425", "auth_method": "none", "enabled": True}
+    c2 = {"connection_id": "c2", "base_url": "http://127.0.0.1:3426", "auth_method": "none", "enabled": True}
+
+    fake_store = SimpleNamespace(
+        _state_path=None,
+        list_bindings_public=lambda: [b_g1, b_g2, b_s1, b_s2],
+        list_connections_public=lambda: [c1, c2],
+    )
+    fail_row = {
+        "status": "FAILED",
+        "failure_classification": "provider_no_credits",
+        "failure_detail": "Insufficient credits",
+        "updated_at": now_iso,
+    }
+    fake_history = {
+        "g-c1": [{**fail_row, "binding_ref": "g-c1"}],
+        "g-c2": [],
+        "s1": [{**fail_row, "binding_ref": "s1"}],
+        "s2": [],
+    }
+    svc = CombinedTrustedHost.__new__(CombinedTrustedHost)
+    svc._store = fake_store
+    svc._routing_availability_history = lambda: fake_history
+    svc._availability_invalidation = lambda b, c, cached_entry=None: (None, None, "v1")
+    svc._probe_routing_binding = lambda *a, **kw: None
+
+    assert svc._routing_availability(b_g2, c2, allow_paid=False, cost_class="free", probe_allowed=False)["state"] != "UNAVAILABLE"
+    assert svc._routing_availability(b_s2, c1, allow_paid=False, cost_class="subscription", probe_allowed=False)["state"] != "UNAVAILABLE"
+
+
+def test_sibling_newer_success_supersedes_propagated_no_credits():
+    t1 = "2026-12-01T08:00:00Z"
+    t2 = "2026-12-01T08:10:00Z"
+    b_claude = {"binding_id": "m-claude", "executor_id": "claude_code", "model_id": "group/nerelan-glm-5-3", "connection_id": "c1", "enabled": True}
+    b_codex = {"binding_id": "m-codex", "executor_id": "codex", "model_id": "group/nerelan-glm-5-3", "connection_id": "c1", "enabled": True}
+    conn = {"connection_id": "c1", "base_url": "http://127.0.0.1:3425", "auth_method": "none", "enabled": True}
+    fake_store = SimpleNamespace(_state_path=None, list_bindings_public=lambda: [b_claude, b_codex], list_connections_public=lambda: [conn])
+    fake_history = {
+        "m-claude": [
+            {"binding_ref": "m-claude", "status": "FAILED", "failure_classification": "provider_no_credits", "failure_detail": "Insufficient credits", "updated_at": t1},
+            {"binding_ref": "m-claude", "status": "COMPLETED", "failure_classification": "", "failure_detail": "", "updated_at": t2},
+        ],
+        "m-codex": [],
+    }
+    svc = CombinedTrustedHost.__new__(CombinedTrustedHost)
+    svc._store = fake_store
+    svc._routing_availability_history = lambda: fake_history
+    svc._availability_invalidation = lambda b, c, cached_entry=None: (None, None, "v1")
+    svc._probe_routing_binding = lambda *a, **kw: None
+
+    res = svc._routing_availability(b_codex, conn, allow_paid=False, cost_class="free", probe_allowed=False)
+    assert res["state"] == "AVAILABLE"
+
+
 def test_select_model_prefers_warm_resumable_session_and_falls_back_to_subscription_on_no_credits():
     def _cand(bid, model, *, cost_class="free", executor_id="codex", tier=4, avail="AVAILABLE", avail_reason="verified_request", resumable=False):
         return {
