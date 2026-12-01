@@ -234,6 +234,29 @@ def test_frozen_checks_still_cover_discarded_attempt_usage(review_setup):
         _authors(review_setup, require_frozen=True)
 
 
+def test_native_partial_summary_and_truncated_timeout_pass_frozen_review_authors(review_setup):
+    store, _, producer, *_ = review_setup
+    earlier = _earlier_attempt(store, producer, disposition="discarded", usage_model="group/nerelan-deepseek-v4-1-flash")
+    _freeze_attempt_contracts(store, producer, earlier)
+    # Producer is a native CLI (claude_code) with PARTIAL native_summary and concrete model_id
+    store._conn.execute(
+        "UPDATE task_usage_observations SET source_kind='native_summary', status='PARTIAL', model_id='claude-sonnet-5-5' WHERE task_id=?",
+        (producer,),
+    )
+    # Prior attempt timed out with codex_timeout and UNKNOWN usage status but concrete model_id
+    store._conn.execute(
+        "UPDATE tasks SET status='FAILED', executor_kind='codex', failure_classification='codex_timeout' WHERE id=?",
+        (earlier,),
+    )
+    store._conn.execute(
+        "UPDATE task_usage_observations SET status='UNKNOWN', model_id='group/nerelan-deepseek-v4-1-flash' WHERE task_id=?",
+        (earlier,),
+    )
+    store._conn.commit()
+    frozen = _authors(review_setup, require_frozen=True)
+    assert frozen["author_models"] == ("claude-sonnet-5-5",)
+
+
 def test_producer_cannot_be_omitted_by_discard_evidence(review_setup):
     store, _, producer, *_ = review_setup
     task = store.get_task(producer)
