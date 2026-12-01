@@ -245,7 +245,7 @@ _HOST_CAUSES = frozenset({*HOST_RETRY_CLASSES, "quota_or_rate_limit", "model_rev
                           ORPHANED_PREPARATION, *_PLUMBING_RETAIN_CAUSES})
 
 
-_WALL_TIMEOUT = re.compile(r"opencode_timeout:(\d+)")
+_WALL_TIMEOUT = re.compile(r"(?:opencode|codex|claude_code)_timeout:(\d+)")
 
 
 def _wall_timeout(classification: Any, detail: Any) -> str:
