@@ -547,12 +547,61 @@ def run_group_sync(
 def _find_magpie_binary() -> str | None:
     import shutil
 
-    from .magpie_launch import find_magpie_binary
+    from .magpie_usage_ingest import magpie_executable
 
-    found = find_magpie_binary()
+    found = magpie_executable()
     if found:
         return str(found)
     return shutil.which("magpie") or shutil.which("magpie.exe")
+
+
+DEFAULT_PERIODIC_SYNC_INTERVAL_SECONDS = 1800.0
+
+
+def periodic_sync_interval_seconds(env: Mapping[str, str] | None = None) -> float:
+    source = os.environ if env is None else env
+    raw = str(source.get("REVERSE_AGENT_GROUP_SYNC_INTERVAL_SECONDS") or "").strip()
+    try:
+        val = float(raw) if raw else DEFAULT_PERIODIC_SYNC_INTERVAL_SECONDS
+    except ValueError:
+        val = DEFAULT_PERIODIC_SYNC_INTERVAL_SECONDS
+    return max(300.0, min(val, 86400.0))
+
+
+def maybe_periodic_group_sync(
+    state_path: Path | None,
+    *,
+    cache_path: Path | None = None,
+    last_run_monotonic: float | None = None,
+    now_monotonic: float | None = None,
+    env: Mapping[str, str] | None = None,
+    magpie_runner: Any | None = None,
+    planner: Any | None = None,
+) -> tuple[bool, dict[str, Any] | None]:
+    """Bounded periodic group sync for unattended hosts (#1664).
+
+    Runs at most once per ``periodic_sync_interval_seconds`` when ``REVERSE_AGENT_MAGPIE=1``
+    and ``REVERSE_AGENT_GROUP_SYNC_AUTO != '0'``. Makes zero model/inference calls.
+    Returns ``(ran, receipt_or_None)``.
+    """
+    import time as _time
+
+    source = os.environ if env is None else env
+    if source.get("REVERSE_AGENT_MAGPIE") != "1" or source.get("REVERSE_AGENT_GROUP_SYNC_AUTO") == "0":
+        return False, None
+    if state_path is None or not Path(state_path).exists():
+        return False, None
+    now_m = _time.monotonic() if now_monotonic is None else float(now_monotonic)
+    interval = periodic_sync_interval_seconds(source)
+    if last_run_monotonic is not None and (now_m - last_run_monotonic) < interval:
+        return False, None
+    plan_fn = planner or run_group_sync
+    plan = plan_fn(state_path=Path(state_path), cache_path=cache_path)
+    diff = plan.get("diff") if isinstance(plan, Mapping) else {}
+    if not (diff.get("added") or diff.get("updated")):
+        return True, {"applied_magpie_groups": [], "magpie_errors": [], "overrides_updated": [], "bindings_created": {}}
+    receipt = apply_group_sync(plan, state_path=Path(state_path), magpie_runner=magpie_runner)
+    return True, receipt
 
 
 def _default_magpie_group_runner(args: Sequence[str], *, timeout: float = 15.0) -> tuple[int, str, str]:
