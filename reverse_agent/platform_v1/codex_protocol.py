@@ -217,6 +217,9 @@ class CodexJsonl:
         self._error_seen = False
         self._error_detail = ""
         self._error_fresh = False
+        # Counts real forward-progress protocol events (never reconnect errors,
+        # blank lines, stderr noise, or discarded frames) for stall detection (#1551).
+        self.progress_seq = 0
 
     def _publish_failure(self, classification: str, detail: str, *, terminal: str | None = None) -> None:
         self.turn.failed = True
@@ -368,6 +371,7 @@ class CodexJsonl:
             if self.turn.thread_id:
                 raise CodexProtocolError("codex_duplicate_thread")
             self.turn.thread_id = public_text(identity, 200)
+            self.progress_seq += 1
             on_session = getattr(self, "on_session", None)
             if callable(on_session):
                 # Announced at once, so an attempt that later times out or is killed
@@ -377,6 +381,7 @@ class CodexJsonl:
             if self._started or not self.turn.thread_id:
                 raise CodexProtocolError("codex_turn_identity_invalid")
             self._started = True
+            self.progress_seq += 1
         elif kind == "token_count":
             info = event.get("info")
             usage = info.get("total_token_usage") if isinstance(info, dict) else None
@@ -414,6 +419,7 @@ class CodexJsonl:
                 self.turn.completed = True
                 self.turn.failed = False
                 self.turn.failure_classification = ""
+                self.progress_seq += 1
             usage = event.get("usage")
             if isinstance(usage, dict):
                 keys = ("input_tokens", "cached_input_tokens", "output_tokens")
@@ -433,6 +439,7 @@ class CodexJsonl:
             if not isinstance(item, dict) or not isinstance(item.get("type"), str):
                 raise CodexProtocolError("codex_invalid_item")
             self._error_fresh = False
+            self.progress_seq += 1
             item_type = item["type"]
             # Allowlisted projection only: never relay arbitrary provider/MCP data.
             public: dict[str, Any] = {"type": kind, "item_type": public_text(item_type, 80)}

@@ -2531,9 +2531,15 @@ class DurableExecutionService:
             timeout = max(timeout, min(learned, MAX_EXECUTOR_TIMEOUT_SECONDS))
         if getattr(task, "executor_kind", "") in {"codex", "claude_code"}:
             from .codex_executor import codex_executor_kwargs
+            from .opencode_executor import executor_stall_seconds
             native = codex_executor_kwargs(task, binding_resolver=self.binding_resolver, artifact_input=artifact_input,
                                            kind=task.executor_kind, use_reservation=True, lease_provider=self.lease_provider)
             _require_native_owner_execution_binding(self.store, task, native["binding_resolution"])
+            if _continuous_owner_task(self.store, task.id) and executor_stall_seconds() is not None:
+                # Owner decision 2026-11-15 (#1551): productive native CLI runs in a
+                # continuous Owner window are bounded by the stall guard and the 24 h
+                # runaway guard, not a fixed 1 h ceiling.
+                timeout = executor_runaway_seconds()
             return {**native, "timeout": timeout}
         if getattr(task, "executor_kind", "") == "opencode":
             binding_ref = getattr(task, "binding_ref", "") or ""
