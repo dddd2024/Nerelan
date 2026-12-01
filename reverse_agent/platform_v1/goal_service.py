@@ -1578,7 +1578,21 @@ class GoalService:
             for task_id in ids:
                 attempt = self.store.get_task(task_id)
                 observations = self.store.list_usage_observations(task_id)
-                if require_frozen and (any(row.status != "OBSERVED" for row in observations)
+                from .model_review import _TRUNCATED_AUTHOR_FAILURES
+                def _obs_authorship_settled(row: Any) -> bool:
+                    if row.status == "OBSERVED":
+                        return True
+                    # Native CLIs (Codex / Claude Code) record concrete model_id with PARTIAL
+                    # status because CLIs do not report dollar cost.
+                    if row.status == "PARTIAL" and row.source_kind == "native_summary" and bool(row.model_id):
+                        return True
+                    # Truncated/timed-out/quota-failed prior attempts carry UNKNOWN usage
+                    # while still recording their concrete model_id.
+                    if (attempt.status == "FAILED" and row.status == "UNKNOWN" and bool(row.model_id)
+                            and attempt.failure_classification in _TRUNCATED_AUTHOR_FAILURES):
+                        return True
+                    return False
+                if require_frozen and (any(not _obs_authorship_settled(row) for row in observations)
                         or self.store._conn.execute("SELECT 1 FROM durable_external_operations WHERE task_id=? "
                             "AND state NOT IN ('SUCCESS','FAILED','RECONCILED') LIMIT 1", (task_id,)).fetchone()):
                     raise TaskStoreError("review_not_independent")
