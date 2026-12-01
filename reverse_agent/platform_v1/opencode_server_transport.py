@@ -142,6 +142,7 @@ class ServerTransportResult:
     usage_event_count: int = 0
     failure_reset_at: str = ""
     session_id: str = ""
+    resumed: bool = False
 
 
 @dataclass(frozen=True)
@@ -532,6 +533,25 @@ class OpenCodeServerClient:
             raise OpenCodeServerTransportError("session_directory_mismatch")
         return session_id
 
+    def fork_session(self, *, directory: str, session_id: str, timeout: float | None = None) -> str:
+        """Fork an existing OpenCode server session inside the exact target worktree (#1576)."""
+        valid_parent = _validate_child_id(session_id, "session_id")
+        payload = self._json_request(
+            "POST",
+            f"/session/{quote(valid_parent, safe='')}/fork",
+            query={"directory": directory},
+            body={},
+            timeout=timeout,
+        )
+        if not isinstance(payload, Mapping):
+            raise OpenCodeServerTransportError("session_fork_invalid")
+        forked_id = _validate_child_id(payload.get("id"), "session_id")
+        returned_directory = payload.get("directory")
+        if isinstance(returned_directory, str) and returned_directory.strip():
+            if Path(returned_directory).resolve() != Path(directory).resolve():
+                raise OpenCodeServerTransportError("session_directory_mismatch")
+        return forked_id
+
     def prompt_async(
         self,
         *,
@@ -690,6 +710,8 @@ class OpenCodeServerClient:
         model_id: str,
         agent: str,
         usage_observer: Callable[[Mapping[str, Any]], bool],
+        resume_session_id: str = "",
+        fork_resume: bool = True,
     ) -> ServerTransportResult:
         """Run one exact-session role and return only sanitized control facts."""
 
@@ -702,13 +724,29 @@ class OpenCodeServerClient:
         stream = _DeadlineSSEStream(self._open_sse(
             directory=directory, timeout=self._remaining(setup_deadline)))
         session_id = ""
+        resumed = False
         usage_count = 0
         try:
             first = self._read_sse_event(stream, setup_deadline)
             if first.get("type") != "server.connected":
                 raise OpenCodeServerTransportError("server_connected_event_missing")
-            session_id = self.create_session(directory=directory, title=title,
-                                             timeout=self._remaining(setup_deadline))
+            if resume_session_id and isinstance(resume_session_id, str) and resume_session_id.strip():
+                try:
+                    if fork_resume:
+                        session_id = self.fork_session(
+                            directory=directory,
+                            session_id=resume_session_id.strip(),
+                            timeout=self._remaining(setup_deadline),
+                        )
+                    else:
+                        session_id = _validate_child_id(resume_session_id.strip(), "session_id")
+                    resumed = True
+                except OpenCodeServerTransportError:
+                    session_id = ""
+                    resumed = False
+            if not session_id:
+                session_id = self.create_session(directory=directory, title=title,
+                                                 timeout=self._remaining(setup_deadline))
             self.prompt_async(
                 directory=directory,
                 session_id=session_id,
@@ -834,6 +872,7 @@ class OpenCodeServerClient:
                         session_digest=_safe_digest(session_id, "session-"),
                         usage_event_count=usage_count,
                         session_id=session_id,
+                        resumed=resumed,
                     )
                 if event_type == "session.error" and bound_session == session_id:
                     classification = (

@@ -2620,6 +2620,7 @@ class OpenCodeExecutor:
                 "session_provenance": result.session_digest,
                 "usage_event_count": result.usage_event_count,
                 "provider_hard_cutoff_claimed": False,
+                "session_resumed": bool(getattr(result, "resumed", False)),
                 **({"agent_session_id": result.session_id} if result.session_id else {}),
             },
         })
