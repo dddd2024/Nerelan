@@ -18,6 +18,12 @@
   %LOCALAPPDATA%\Nerelan\run.env.path and reused when neither -EnvFile nor discovery finds
   one; if that file is gone the start fails instead of running without its settings. Path values are normalized to forward slashes; a backslash path crashed
   host startup once. Output goes to %LOCALAPPDATA%\Nerelan\autostart.log.
+
+  When invoked from an Agent or automation shell whose runner owns a kill-on-close Windows
+  Job Object, pass -Detached. That spawns this script via Win32_Process.Create under
+  conhost.exe --headless (outside the caller's Job Object), returns immediately with exit 0,
+  and lets the caller exit without terminating the Nerelan host or holding a background
+  sleep loop open.
 #>
 param(
   [string]$RepoDir = (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)),
@@ -25,9 +31,36 @@ param(
   [int]$MagpiePort = 3425,
   [int]$MagpieWaitSeconds = 180,
   [string]$EnvFile = "",
-  [switch]$NoBrowser
+  [switch]$NoBrowser,
+  [switch]$Detached
 )
 $ErrorActionPreference = "Stop"
+
+if ($Detached) {
+  $conhost = Join-Path $env:SystemRoot "System32\conhost.exe"
+  $ps = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
+  $entry = $PSCommandPath
+  $childArgs = @(
+    "-NoProfile", "-ExecutionPolicy", "Bypass", "-WindowStyle", "Hidden",
+    "-File", "`"$entry`"",
+    "-RepoDir", "`"$RepoDir`"",
+    "-MagpiePath", "`"$MagpiePath`"",
+    "-MagpiePort", "$MagpiePort",
+    "-MagpieWaitSeconds", "$MagpieWaitSeconds"
+  )
+  if (-not [string]::IsNullOrWhiteSpace($EnvFile)) { $childArgs += @("-EnvFile", "`"$EnvFile`"") }
+  if ($NoBrowser) { $childArgs += "-NoBrowser" }
+  $cmdLine = "`"$conhost`" --headless `"$ps`" " + ($childArgs -join " ")
+  $res = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{
+    CommandLine = $cmdLine
+    CurrentDirectory = $RepoDir
+  }
+  if ($res.ReturnValue -ne 0) {
+    throw "Win32_Process.Create failed with ReturnValue=$($res.ReturnValue)"
+  }
+  Write-Output "Started detached Nerelan launcher (pid=$($res.ProcessId)); check http://127.0.0.1:8766/api/health"
+  exit 0
+}
 
 $logDir = Join-Path $env:LOCALAPPDATA "Nerelan"
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
