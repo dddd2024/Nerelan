@@ -1237,10 +1237,11 @@ def test_owner_retry_settles_a_dead_local_call_of_a_redeploy_closed_step(case):
 
 
 @pytest.mark.parametrize("variant", ["remote_id", "unknown_state", "interrupted", "not_orphaned",
-                                     "native_executor", "live_lease", "second_call"])
+                                     "non_local_executor", "live_lease", "second_call"])
 def test_host_version_changed_keeps_the_hold_unless_the_call_is_surely_dead(case, monkeypatch, variant):
     """Only a PENDING local call with no external id, on an orphaned run of a FAILED host_version_changed
-    OpenCode attempt with nothing live, is settled; every other unresolved call keeps the step parked."""
+    local CLI attempt (opencode/codex/claude_code) with nothing live, is settled; every other unresolved
+    call keeps the step parked."""
     import time as _time
     _, _, store, control, service, goal, _window, task = case
     kwargs = dict(status="FAILED", classification="host_version_changed", operation_state="PENDING",
@@ -1256,8 +1257,8 @@ def test_host_version_changed_keeps_the_hold_unless_the_call_is_surely_dead(case
     elif variant == "live_lease":
         kwargs["lease_ms"] = int(_time.time() * 1000) + 600000
     _strand(store, task, **kwargs)
-    if variant == "native_executor":
-        store._conn.execute("UPDATE tasks SET executor_kind='codex' WHERE id=?", (task.id,))
+    if variant == "non_local_executor":
+        store._conn.execute("UPDATE tasks SET executor_kind='remote_api' WHERE id=?", (task.id,))
     if variant == "second_call":
         store._conn.execute(
             "INSERT INTO durable_external_operations (operation_id, run_id, task_id, operation_key, "
