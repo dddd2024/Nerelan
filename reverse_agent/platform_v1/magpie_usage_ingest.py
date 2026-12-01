@@ -428,7 +428,9 @@ def attempts_from_store(store: Any, *, limit: int = 200,
 def _agent_sessions(store: Any, task_ids: list[str]) -> dict[str, str]:
     """The agent session id each attempt reported, when the executor exposes one.
 
-    Written by the executor into ``EXECUTOR_COMPLETED.metadata.agent_session_id``.
+    Prefers ``EXECUTOR_COMPLETED.metadata.agent_session_id`` and falls back to
+    ``EXECUTOR_RUNNING`` (e.g. ``Native session started`` / ``Native session resumed``)
+    so failed, timed-out or interrupted attempts still correlate by session id.
     Absent for executors that do not publish one; those attempts stay on the
     time-window fallback instead of being excluded.
     """
@@ -438,11 +440,15 @@ def _agent_sessions(store: Any, task_ids: list[str]) -> dict[str, str]:
     marks = ",".join("?" * len(task_ids))
     found: dict[str, str] = {}
     rows = store._conn.execute(
-        f"SELECT e.task_id, e.metadata FROM task_events e JOIN ("
-        f"  SELECT task_id, MAX(seq) AS seq FROM task_events "
-        f"  WHERE type = 'EXECUTOR_COMPLETED' AND task_id IN ({marks}) GROUP BY task_id"
-        f") latest ON latest.task_id = e.task_id AND latest.seq = e.seq", tuple(task_ids)).fetchall()
+        f"SELECT task_id, type, metadata FROM task_events "
+        f"WHERE type IN ('EXECUTOR_COMPLETED', 'EXECUTOR_RUNNING') AND task_id IN ({marks}) "
+        f"ORDER BY CASE WHEN type = 'EXECUTOR_COMPLETED' THEN 0 ELSE 1 END, seq DESC",
+        tuple(task_ids),
+    ).fetchall()
     for row in rows:
+        task_id = row["task_id"]
+        if task_id in found:
+            continue
         try:
             metadata = json.loads(row["metadata"] or "{}")
         except (TypeError, ValueError):
@@ -450,7 +456,7 @@ def _agent_sessions(store: Any, task_ids: list[str]) -> dict[str, str]:
         if isinstance(metadata, dict):
             session = metadata.get("agent_session_id")
             if isinstance(session, str) and session:
-                found[row["task_id"]] = session
+                found[task_id] = session
     return found
 
 
@@ -499,8 +505,15 @@ def correlate_usage(rows: Iterable[Mapping[str, Any]],
         session = str(row.get("session") or "").strip()
         exact = by_session.get(session, []) if session else []
         if len(exact) > 1:
+            # Native resume reuses the same agent_session_id across sequential attempts.
+            # Disambiguate by each attempt's time window before marking ambiguous.
+            timed = ([window for window in exact if at >= window["start"] and at <= window["end"]]
+                     if at is not None else [])
+            if len(timed) == 1:
+                timed[0]["rows"].append(row)
+                continue
             ambiguous.append({"request_id": row.get("request_id"),
-                              "candidates": [window["task_id"] for window in exact]})
+                              "candidates": [window["task_id"] for window in (timed or exact)]})
             continue
         if exact:
             exact[0]["rows"].append(row)

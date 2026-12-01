@@ -274,13 +274,84 @@ def codex_resume_plan(store, task_id: str, *, binding_ref: str, codex_home: str 
     return plan if "thread_id" in plan else None
 
 
-def resume_chain(store, task_id: str, *, limit: int = _RESUME_CHAIN_LIMIT) -> list[dict[str, str]]:
+def _recorded_native_usage(store, attempt_id: str) -> dict[str, int | None] | None:
+    """Sum of persisted native_summary counters for one attempt, or None when UNKNOWN/absent."""
+    conn = getattr(store, "_conn", None)
+    if conn is None:
+        return None
+    lock = getattr(store, "_lock", None)
+    try:
+        if lock is not None:
+            lock.acquire()
+        try:
+            rows = conn.execute(
+                "SELECT input_units, cache_read_units, cache_write_units, output_units, reasoning_units "
+                "FROM task_usage_observations WHERE task_id = ? AND source_kind = 'native_summary' "
+                "AND input_units IS NOT NULL AND output_units IS NOT NULL",
+                (attempt_id,),
+            ).fetchall()
+        finally:
+            if lock is not None:
+                lock.release()
+    except Exception:  # noqa: BLE001 - library/stub stores may lack the usage table
+        return None
+    if not rows:
+        return None
+    acc: dict[str, int | None] = {
+        "input": 0, "cache_read": 0, "cache_write": None, "output": 0, "reasoning": None,
+    }
+    for row in rows:
+        acc["input"] = int(acc["input"] or 0) + int(row["input_units"])
+        acc["cache_read"] = int(acc["cache_read"] or 0) + int(row["cache_read_units"] or 0)
+        if row["cache_write_units"] is not None:
+            acc["cache_write"] = int(acc["cache_write"] or 0) + int(row["cache_write_units"])
+        acc["output"] = int(acc["output"] or 0) + int(row["output_units"])
+        if row["reasoning_units"] is not None:
+            acc["reasoning"] = int(acc["reasoning"] or 0) + int(row["reasoning_units"])
+    return acc
+
+
+def _deduct_prior_session_usage(
+    counters: Mapping[str, int | None],
+    prior_usages: list[Mapping[str, int | None]],
+) -> tuple[dict[str, int | None], bool, bool]:
+    """Subtract already-recorded counters of the same resumed Codex session.
+
+    Codex reports cumulative thread usage on ``exec resume``, whereas Claude Code's
+    ``result.usage`` is per-turn incremental. Subtracting only prior recorded
+    ``native_summary`` observations for the exact resumed ``thread_id`` ensures:
+    - no double-counting across 2..N resumes,
+    - prior timed-out / UNKNOWN attempts are still accounted for in the resumed total,
+    - cross-model intervening attempts on other sessions are never subtracted.
+    """
+    if not prior_usages:
+        return dict(counters), False, False
+    adjusted = dict(counters)
+    deducted = False
+    underflow = False
+    for key in ("input", "cache_read", "cache_write", "output", "reasoning"):
+        current = adjusted.get(key)
+        if current is None:
+            continue
+        prior_vals = [int(u[key]) for u in prior_usages if isinstance(u, Mapping) and u.get(key) is not None]
+        if not prior_vals:
+            continue
+        prior_total = sum(prior_vals)
+        if prior_total > 0:
+            deducted = True
+        if current < prior_total:
+            underflow = True
+        adjusted[key] = max(0, int(current) - prior_total)
+    return adjusted, deducted, underflow
+
+
+def resume_chain(store, task_id: str, *, limit: int = _RESUME_CHAIN_LIMIT) -> list[dict[str, Any]]:
     """This Task followed by the attempts it retries (newest first): identity and session facts only.
 
     Read-only over a real TaskStore. Inside a durable run the executor sees only a
     fenced facade, which exposes this through its own task-bound ``resume_chain``.
     """
-    def facts(attempt_id: str) -> dict[str, str]:
+    def facts(attempt_id: str) -> dict[str, Any]:
         task = store.get_task(attempt_id)
         session, workspace = "", ""
         for event in store.get_events(attempt_id):
@@ -293,7 +364,8 @@ def resume_chain(store, task_id: str, *, limit: int = _RESUME_CHAIN_LIMIT) -> li
         return {"task_id": attempt_id, "executor_kind": str(getattr(task, "executor_kind", "")),
                 "binding_ref": str(getattr(task, "binding_ref", "")),
                 "repository": str(getattr(task, "repository", "")),
-                "agent_session_id": session, "workspace": workspace}
+                "agent_session_id": session, "workspace": workspace,
+                "native_usage": _recorded_native_usage(store, attempt_id)}
 
     chain, current, seen = [facts(task_id)], task_id, {task_id}
     for _ in range(limit):
@@ -341,7 +413,15 @@ def codex_resume_decision(store, task_id: str, *, binding_ref: str, codex_home: 
         return {"reason": "no_session_id", "source_task_id": source_id}
     if not _session_file_exists(executor_kind, codex_home, thread_id):
         return {"reason": "session_file_missing", "source_task_id": source_id}
-    return {"thread_id": thread_id, "source_task_id": source_id, "previous_workspace": workspace}
+    prior_native_usage = [
+        item["native_usage"]
+        for item in chain[1:]
+        if item.get("executor_kind") == executor_kind
+        and item.get("agent_session_id") == thread_id
+        and isinstance(item.get("native_usage"), Mapping)
+    ]
+    return {"thread_id": thread_id, "source_task_id": source_id, "previous_workspace": workspace,
+            **({"prior_native_usage": prior_native_usage} if prior_native_usage else {})}
 
 
 def resume_note(plan: Mapping[str, str], worktree: Path) -> str:
@@ -625,9 +705,20 @@ class CodexExecutor:
         parser.native_quota = quota
         parser.on_session = session_started
         code = None
-        def persist_unknown_usage():
+        usage_deducted = False
+        usage_underflow = False
+        def _turn_counters():
+            nonlocal usage_deducted, usage_underflow
             from .usage_ledger import _native
             counters = _native(parser.turn.usage, self.KIND) if parser.turn.usage else None
+            if (counters is not None and self.KIND == "codex" and plan is not None
+                    and plan.get("prior_native_usage")):
+                counters, usage_deducted, usage_underflow = _deduct_prior_session_usage(
+                    counters, plan["prior_native_usage"])
+            return counters
+
+        def persist_unknown_usage():
+            counters = _turn_counters()
             metrics = {} if counters is None else {
                 "input_units": counters["input"], "output_units": counters["output"],
                 "cache_read_units": counters["cache_read"], "cache_write_units": counters["cache_write"],
@@ -646,6 +737,7 @@ class CodexExecutor:
                 "status": "PARTIAL" if counters is not None and len(models) == 1 else "UNKNOWN",
                 **(metrics if len(models) == 1 else {}),
             } for model in models])
+            return counters
         try:
             code = self._stream(prepared, prompt, parser)
             if isinstance(code, dict) and "checkpoint_id" in code:
@@ -671,11 +763,24 @@ class CodexExecutor:
                 workspace=str(prepared.worktree), execution_id=prepared.execution_id,
                 process_exit_code=code, failure_classification=classification,
                 failure_reset_at=parser.turn.failure_reset_at)
-        persist_unknown_usage()
+        recorded_counters = persist_unknown_usage()
+        completed_usage = turn.usage
+        if usage_deducted and recorded_counters is not None and self.KIND == "codex":
+            # Keep EXECUTOR_COMPLETED.metadata.token_usage aligned with the deducted delta
+            # so usage_ledger fallback never double-counts resumed Codex sessions.
+            completed_usage = {
+                "input_tokens": int(recorded_counters["input"] or 0) + int(recorded_counters["cache_read"] or 0),
+                "cached_input_tokens": int(recorded_counters["cache_read"] or 0),
+                "output_tokens": int(recorded_counters["output"] or 0),
+                **({"reasoning_output_tokens": int(recorded_counters["reasoning"])}
+                   if recorded_counters.get("reasoning") is not None else {}),
+            }
         _emit(event_callback, task_id, {"type": "EXECUTOR_COMPLETED", "title": f"{self.LABEL} response",
             "description": public_text(turn.final_text), "metadata": {"executor_kind": self.KIND,
-                "final_text": turn.final_text, "usage_status": "observed_tokens" if turn.usage is not None else "unknown",
-                "token_usage": turn.usage, "cost_status": "unknown", "process_exit_code": code,
+                "final_text": turn.final_text, "usage_status": "observed_tokens" if completed_usage is not None else "unknown",
+                "token_usage": completed_usage, "cost_status": "unknown", "process_exit_code": code,
+                **({"prior_session_usage_deducted": True} if usage_deducted else {}),
+                **({"cumulative_usage_underflow": True} if usage_underflow else {}),
                 # The agent's own session id is the only key that can join this
                 # attempt to its upstream requests (Magpie reports the same id).
                 **({"agent_session_id": turn.thread_id} if turn.thread_id else {}),
