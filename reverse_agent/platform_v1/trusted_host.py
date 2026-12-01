@@ -1410,7 +1410,7 @@ class CombinedTrustedHost:
                               allow_paid: bool, cost_class: str, probe_allowed: bool = True,
                               history: Sequence[Any] | None = None, runnable: bool | None = None, readonly: bool = False) -> dict[str, Any]:
         from .model_availability import (AvailabilityCache, NO_CREDITS, NO_CREDITS_TTL_SECONDS,
-                                          no_credits_ttl,
+                                          canonical_group_model, no_credits_ttl,
                                           REVIEW_REFUSED_RE, REVIEW_REFUSED_TTL_SECONDS,
                                           no_credits_error, observation, native_owner_account)
         cache = getattr(self, "_availability_cache", None)
@@ -1428,7 +1428,30 @@ class CombinedTrustedHost:
             cache = snapshot
             probe_allowed = False
         if history is None:
-            history = self._routing_availability_history().get(binding["binding_id"], ())
+            all_history = self._routing_availability_history()
+            own_history = list(all_history.get(binding["binding_id"], ()))
+            # Pool-level credit exhaustion propagation (#1533): bindings across different
+            # executors (opencode/codex/claude_code) that target the same Magpie model/group
+            # share the same upstream credit pool. Propagate sibling no_credits failures so
+            # dispatch avoids immediately hitting an already-exhausted group on another CLI.
+            canon = canonical_group_model(binding.get("model_id"))
+            sibling_no_credits = []
+            if canon and hasattr(self._store, "list_bindings_public"):
+                try:
+                    for other in self._store.list_bindings_public():
+                        oid = other.get("binding_id")
+                        if not oid or oid == binding["binding_id"]:
+                            continue
+                        if canonical_group_model(other.get("model_id")) != canon:
+                            continue
+                        for srow in all_history.get(oid, ()):
+                            scls = srow["failure_classification"] or ""
+                            if srow["status"] == "FAILED" and (
+                                    scls == "provider_no_credits" or no_credits_error(srow["failure_detail"] or "")):
+                                sibling_no_credits.append(srow)
+                except Exception:  # noqa: BLE001 - best-effort sibling propagation
+                    sibling_no_credits = []
+            history = sorted(own_history + sibling_no_credits, key=lambda r: str(r["updated_at"] or ""))
         for row in history:
             try:
                 at = datetime.fromisoformat(row["updated_at"].replace("Z", "+00:00")).timestamp()
