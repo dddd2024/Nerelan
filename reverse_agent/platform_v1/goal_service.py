@@ -358,21 +358,30 @@ def _stranded_source_refusal(conn: Any, task_id: str) -> str:
 
 
 ABANDONED_HOST_RESTART = "abandoned_host_restart"
+_LOCAL_CLI_EXECUTORS = frozenset({"opencode", "codex", "claude_code"})
 
 
 def _abandoned_local_executions(conn: Any, task: Any) -> list[dict[str, Any]]:
-    """Local OpenCode calls of a redeploy-closed attempt that no process can still run (#1515).
+    """Local CLI calls of a restart/redeploy-stopped attempt that no process can still run (#1515, #1597, #1473).
 
-    The OpenCode CLI runs inside a kill-on-close job object owned by the host
-    process, so when that host is gone the call is over: it has no remote job to
-    finish or poll. Such a call is recognized only when every unresolved
-    operation of the attempt is its own ``single-exec-<task id>`` call, PENDING,
-    with no external id, on a run a later host reconciled after its lease expired
-    (``orphan_stale_lease``), and no lease or claim of the attempt is live. Any
-    other call (remote, review, unknown state or key) keeps the hold.
+    OpenCode, Codex and Claude Code CLIs all run inside a kill-on-close job object
+    (or process group) owned by the host process, so when that host is gone the call
+    is over: it has no remote job to finish or poll. Such a call is recognized only
+    when every unresolved operation of the attempt is its own ``single-exec-<task id>``
+    call, PENDING, with no external id, on a run a later host reconciled after its
+    lease expired (``orphan_stale_lease``), and no lease or claim of the attempt is
+    live. Any other call (remote, review, unknown state or key) keeps the hold.
     """
-    if (task.status != "FAILED" or task.failure_classification != HOST_VERSION_CHANGED
-            or task.executor_kind != "opencode"):
+    if task.executor_kind not in _LOCAL_CLI_EXECUTORS:
+        return []
+    is_redeploy = task.status == "FAILED" and task.failure_classification == HOST_VERSION_CHANGED
+    is_interrupted = task.status == "INTERRUPTED"
+    is_refused_second = (
+        task.status == "FAILED"
+        and task.failure_classification == "ambiguous_external_operation"
+        and (task.failure_detail or "") == REFUSED_SECOND_DISPATCH
+    )
+    if not (is_redeploy or is_interrupted or is_refused_second):
         return []
     if _stranded_source_refusal(conn, task.id) != "external_operation_unresolved":
         return []
@@ -1978,6 +1987,8 @@ class GoalService:
             failed = self.store.get_task(link["task_id"])
             # Interrupted by the host (sleep, restart), not by the agent: retry in a new task.
             interrupted_dispatch = _interrupted_dispatch(self.store, failed)
+            if interrupted_dispatch:
+                self._settle_abandoned_local_executions(failed)
             interrupted_preparation = _interrupted_preparation(self.store, failed)
             # A reviewer call that ended with no reply retries like a host fault (#1618).
             no_reply = ((failed.status == "FAILED" and (failed.failure_classification or "")
