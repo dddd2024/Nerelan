@@ -208,3 +208,26 @@ Owner 需要在任务数据库目录下自己创建一次 `run.env.json`，例�
 宿主注册到当前用户的启动文件夹，登录后自动启动 Magpie 与宿主。注意：如果任务数据库目录只在
 `run.env.json` 里指定，登录时脚本找不到这个文件；这种情况下请把 `REVERSE_AGENT_TASK_DB_DIR`
 设为用户环境变量，或安装时传入 `-EnvFile`。
+
+### 从监督 Agent / 终端独立重启宿主（不绑定终端生命周期）
+
+- **根因**：监督 Agent 的命令执行器通常把子进程放入 kill-on-close 的 Windows Job Object；直接运行
+  `Start-NerelanAtLogon.ps1` 或 `dev-up.ps1` 会导致命令退出时宿主被连带终止，而用 `while ($true)`
+  保活则会让 Agent 后台任务永久处于 Running、无法正常退出。
+- **正确启动方式**：部署/升级完成后，始终使用 `-Detached`（内部通过 `Win32_Process.Create` +
+  `conhost.exe --headless` 在调用方 Job Object 之外独立拉起并立即返回）：
+
+  ```powershell
+  .\scripts\windows\Start-NerelanAtLogon.ps1 -RepoDir F:\nerelan-run -NoBrowser -Detached
+  ```
+
+- **看门狗守护**：同时安装现有计划任务看门狗，避免宿主意外退出后无人拉起（主动 `dev-down.ps1`
+  不会触发误重启）：
+
+  ```powershell
+  .\scripts\windows\Install-HostWatchdog.ps1 -RepoDir F:\nerelan-run -NoBrowser
+  ```
+
+- 启动后等待 `http://127.0.0.1:8766/api/health` 返回 `{"ready":true}` 并检查
+  `trusted_host_meta.json` 的 `execution_authority_sha`，再调用 `resume_dispatch`；无需在 Agent
+  内保留任何常驻后台任务。
