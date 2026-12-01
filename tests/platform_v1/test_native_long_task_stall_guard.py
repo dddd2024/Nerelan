@@ -146,3 +146,37 @@ def test_stream_survives_past_stall_window_when_real_progress_continues(tmp_path
     rc = ex._stream(prepared, "hello", parser)
     assert rc == 0
     assert parser.finish().completed is True
+
+
+def test_build_executor_kwargs_grants_runaway_timeout_to_continuous_native_task(monkeypatch):
+    from types import SimpleNamespace
+    from reverse_agent.platform_v1 import durable_execution as de
+
+    svc = de.DurableExecutionService.__new__(de.DurableExecutionService)
+    svc.store = SimpleNamespace(get_task=lambda tid: SimpleNamespace(id=tid, branch="a" * 40))
+    svc.binding_resolver = object()
+    svc.lease_provider = None
+
+    task = SimpleNamespace(id="t-1", executor_kind="codex", binding_ref="b1", branch="a" * 40)
+    monkeypatch.setattr(de, "load_input_binding", lambda _t: None)
+    monkeypatch.setattr("reverse_agent.platform_v1.model_profiles.recommended_timeout_seconds", lambda _s, _b: None)
+    monkeypatch.setattr("reverse_agent.platform_v1.codex_executor.codex_executor_kwargs",
+                        lambda *a, **kw: {"binding_resolution": object(), "repo_dir": "F:/r", "base_ref": "a" * 40})
+    monkeypatch.setattr(de, "_require_native_owner_execution_binding", lambda *a, **kw: None)
+
+    # Continuous Owner window + active stall guard -> 24 h runaway timeout
+    monkeypatch.setattr(de, "_continuous_owner_task", lambda _s, _tid: True)
+    monkeypatch.setattr("reverse_agent.platform_v1.opencode_executor.executor_stall_seconds", lambda: 900.0)
+    kw_cont = svc._build_executor_kwargs(task)
+    assert kw_cont["timeout"] == de.executor_runaway_seconds()
+
+    # Non-continuous window -> ordinary bounded timeout (<= 3600)
+    monkeypatch.setattr(de, "_continuous_owner_task", lambda _s, _tid: False)
+    kw_ord = svc._build_executor_kwargs(task)
+    assert kw_ord["timeout"] == de.executor_timeout_seconds()
+
+    # Continuous window with stall guard disabled -> stays on ordinary bounded timeout
+    monkeypatch.setattr(de, "_continuous_owner_task", lambda _s, _tid: True)
+    monkeypatch.setattr("reverse_agent.platform_v1.opencode_executor.executor_stall_seconds", lambda: None)
+    kw_nostall = svc._build_executor_kwargs(task)
+    assert kw_nostall["timeout"] == de.executor_timeout_seconds()
