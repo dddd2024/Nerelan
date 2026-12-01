@@ -651,31 +651,17 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
                 and candidate["binding_id"] not in avoid_bindings)
             else 0.0
         )
-        # Prefer continuing a warm, verified resumable native session over switching to
-        # a cold sibling of equal tier/cost (#1533), unless the session's binding is
-        # unavailable, cooling, avoided, or failed capability.
-        has_resumable = bool(candidate.get("resumable_session"))
-        resume_session_bonus = (
-            0.35
-            if (has_resumable and not artifact_review
-                and avail_rank_val == 0 and quota_penalty == 0
-                and quota.get("reason") != "liveness_cooldown"
-                and candidate["binding_id"] not in avoid_bindings
-                and not (failed_model and identity(candidate["model_id"]) == identity(failed_model)))
-            else 0.0
-        )
         success = bucket.get("success_rate")
         reliability_penalty = measured_reliability_penalty(bucket)
         adjusted = (cost + tool_penalty + refusal_penalty + latency_penalty + throughput_penalty + availability_penalty
                     + pace_penalty + reliability_penalty + credit_cost_penalty + credit_cost_uncertainty_penalty
-                    - context_bonus - resource_urgency - free_channel_fit_bonus - resume_session_bonus)
+                    - context_bonus - resource_urgency - free_channel_fit_bonus)
         breakdown = {"availability_rank": avail_rank_val,
                      "base_cost": base_cost, "tool_penalty": tool_penalty, "availability_penalty": availability_penalty,
                      "resource_urgency": resource_urgency, "credit_cost_penalty": credit_cost_penalty,
                      "credit_cost_uncertainty_penalty": credit_cost_uncertainty_penalty,
                      "credit_multiplier_source": mult_source,
                      "free_channel_fit_bonus": free_channel_fit_bonus,
-                     "resume_session_bonus": resume_session_bonus,
                      "pace_penalty": pace_penalty, "reliability_penalty": reliability_penalty,
                      "refusal_penalty": refusal_penalty, "context_bonus": context_bonus,
                      "latency_penalty": latency_penalty, "reset_adjustment": cost - base_cost,
