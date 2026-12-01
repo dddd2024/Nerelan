@@ -445,6 +445,7 @@ def test_parallel_batch_isolates_worker_exception_and_claim_finalization(tmp_pat
 
 def test_parallel_restart_reclaims_interrupted_task_once_with_retained_budget(tmp_path, monkeypatch):
     monkeypatch.setenv("REVERSE_AGENT_MULTI_ACCOUNT_ENABLED", "1")
+    monkeypatch.setenv("REVERSE_AGENT_MULTI_ACCOUNT_STORE", str(tmp_path / "multi_account_break_even.json"))
     store = TaskStore(":memory:")
     control = PlatformControlStore(store)
     autonomy = AutonomyService(control_store=control, capabilities=CapabilityRegistry())
