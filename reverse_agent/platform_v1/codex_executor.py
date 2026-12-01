@@ -396,6 +396,18 @@ def codex_executor_kwargs(task, *, binding_resolver, artifact_input=None, kind="
     return kwargs
 
 
+_SANDBOX_1326_RE = re.compile(r"CreateProcessWithLogonW[^\n]{0,120}\b1326\b", re.IGNORECASE)
+_SANDBOX_1326_MAX_RETRIES = 2
+_SANDBOX_1326_BACKOFF_SECONDS = (0.5, 1.0)
+
+
+def _is_transient_sandbox_1326(stderr_tail: bytes) -> bool:
+    """True when Windows ``codex sandbox`` failed at process start with logon error 1326."""
+    if not stderr_tail:
+        return False
+    return bool(_SANDBOX_1326_RE.search(stderr_tail.decode("utf-8", errors="replace")))
+
+
 class CodexExecutor:
     """Native Codex CLI executor. Subclasses override only the CLI-specific hooks."""
 
@@ -751,6 +763,23 @@ class CodexExecutor:
                 "quota_observations": turn.rate_limits}
 
     def _stream(self, prepared, prompt, parser, *, runtime_path=None):
+        """Run the child CLI, retrying a transient Windows sandbox 1326 launch failure before session start."""
+        for attempt in range(_SANDBOX_1326_MAX_RETRIES + 1):
+            code, stderr_tail = self._stream_once(prepared, prompt, parser, runtime_path=runtime_path)
+            if isinstance(code, dict) or code == 0:
+                return code
+            # Only retry if the child CLI never started a session or emitted any event
+            # (zero model calls, zero workspace mutation) and stderr proves a 1326 launch error.
+            if (attempt < _SANDBOX_1326_MAX_RETRIES
+                    and not getattr(parser.turn, "thread_id", "")
+                    and getattr(parser, "_events", 0) == 0
+                    and _is_transient_sandbox_1326(stderr_tail)):
+                time.sleep(_SANDBOX_1326_BACKOFF_SECONDS[min(attempt, len(_SANDBOX_1326_BACKOFF_SECONDS) - 1)])
+                continue
+            return code
+        return code
+
+    def _stream_once(self, prepared, prompt, parser, *, runtime_path=None):
         from .functional_validation import _WindowsJob, _terminate
         from .native_quota import QuotaBoundary
         environment = _task_temp_env(runtime_path or prepared.worktree, self._child_env())
@@ -810,6 +839,7 @@ class CodexExecutor:
         deadline = time.monotonic() + self._timeout
         finished = set()
         stderr_bytes = 0
+        stderr_tail = bytearray()
         quota_boundary = False
         try:
             while len(finished) < 2:
@@ -832,13 +862,16 @@ class CodexExecutor:
                     stderr_bytes += len(chunk)
                     if stderr_bytes > 256 * 1024:
                         raise CodexProtocolError(self._e("stderr_limit_exceeded"))
+                    stderr_tail.extend(chunk)
+                    if len(stderr_tail) > 2048:
+                        del stderr_tail[:-2048]
             try:
-                return proc.wait(timeout=max(0.001, deadline - time.monotonic()))
+                return proc.wait(timeout=max(0.001, deadline - time.monotonic())), bytes(stderr_tail)
             except subprocess.TimeoutExpired as exc:
                 raise CodexProtocolError(self._e("timeout")) from exc
         except QuotaBoundary:
             quota_boundary = True
-            return parser.native_quota.finish(proc, job, parser, prompt)
+            return parser.native_quota.finish(proc, job, parser, prompt), bytes(stderr_tail)
         finally:
             stopping.set()
             # Close only this owned process tree, including surviving tool children.
