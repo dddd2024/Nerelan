@@ -78,7 +78,7 @@ HOST_VALIDATION_DETAILS = frozenset({
     "functional_worktree_root_required",
     "functional_check_not_run",
 })
-HOST_VALIDATION_PREFIXES = ("functional_contract_", "functional_observation_failed:", "host_validation_contract_")
+HOST_VALIDATION_PREFIXES = ("functional_contract_", "functional_observation_failed:")
 
 
 def neutral_failure(classification: str, detail: str) -> str:
