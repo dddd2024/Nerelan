@@ -1447,8 +1447,56 @@ def test_conflicting_dirty_pr_parks_as_blocked_instead_of_waiting_for_checks(tmp
     store, window, state, github, loop, now = progress_loop(tmp_path, monkeypatch)
     github.bad_check = "baseline"
     orig_observe = github.observe_pr
-    github.observe_pr = lambda s: dict(orig_observe(s), mergeable_state="dirty", conflicting=True)
+    github.observe_pr = lambda s: dict(orig_observe(s), conflicting=True)
     result = step(loop, state, window, now)
     assert result["phase"] == "BLOCKED"
     assert result["parking_reason"] == "pull_request_merge_conflict"
     assert not any(c[0] in {"update_branch", "mark_ready", "merge"} for c in github.calls)
+
+
+def test_live_observe_pr_excludes_transient_mergeable_state_from_equality():
+    """Transient mergeable_state transitions (unknown -> clean) must not cause
+    LandingLoopController preflight `fresh != pr` to park a healthy PR."""
+    from reverse_agent.platform_v1.live_landing import LiveLandingGitHubAdapter
+
+    states = iter([
+        {"mergeable": None, "mergeable_state": "unknown"},
+        {"mergeable": True, "mergeable_state": "clean"},
+    ])
+
+    class FakeAdapter(LiveLandingGitHubAdapter):
+        def __init__(self):
+            pass
+
+        def _pages(self, state, path):
+            return [{"filename": "a.py"}]
+
+        def _api(self, state, path):
+            if path.startswith("pulls/") and path.endswith("/files"):
+                return [{"filename": "a.py"}]
+            if path.startswith("pulls/"):
+                m = next(states)
+                return {
+                    "base": {"repo": {"full_name": "dddd2024/Nerelan"}, "ref": "main"},
+                    "head": {"sha": "a" * 40},
+                    "draft": False,
+                    "state": "open",
+                    "merged": False,
+                    "merge_commit_sha": None,
+                    "changed_files": 1,
+                    "body": "",
+                    **m,
+                }
+            if path == "git/ref/heads/main":
+                return {"object": {"sha": "b" * 40}}
+            if path.startswith("compare/"):
+                return {"behind_by": 0}
+            raise AssertionError(path)
+
+    adapter = FakeAdapter()
+    st = {"repository": "dddd2024/Nerelan", "pr_number": 1854}
+    first = adapter.observe_pr(st)
+    second = adapter.observe_pr(st)
+    assert first == second
+    assert first["conflicting"] is False
+    assert "mergeable_state" not in first

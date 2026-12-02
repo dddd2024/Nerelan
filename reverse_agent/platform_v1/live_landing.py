@@ -69,7 +69,7 @@ class LiveLandingGitHubAdapter:
                     head_sha=pr["head"]["sha"], main_sha=main, draft=pr["draft"],
                     state=pr["state"].upper(), merged=pr["merged"], merge_commit=pr["merge_commit_sha"],
                     behind=comparison["behind_by"] > 0, body=pr.get("body") or "",
-                    mergeable_state=mergeable_state, conflicting=conflicting,
+                    conflicting=conflicting,
                     changed_paths=sorted({p for f in files for p in (f["filename"], f.get("previous_filename", f["filename"]))}))
 
     def observe_checks(self, state):
