@@ -610,8 +610,22 @@ class UnattendedCoordinator:
                 landing_state = self.control_store.get_landing(crow["identity"])
                 try:
                     observed = self.landing_loop.github.observe_pr(dict(landing_state))
+                    obs_head = str(observed.get("head_sha") or "")
+                    if observed.get("state") == "OPEN" and obs_head and obs_head != landing_state["head_sha"]:
+                        # Crash-between-push-and-local-update (or external resolving push) reconciliation:
+                        # supersede the old conflict-blocked row and register a fresh PENDING landing
+                        # row for obs_head, which still requires fresh exact-head CI and review.
+                        self.control_store.complete_conflict_repair_landing(
+                            old_identity=landing_state["identity"],
+                            repository=landing_state["repository"],
+                            goal_id=landing_state["goal_id"],
+                            pr_number=int(landing_state["pr_number"]),
+                            new_head_sha=obs_head,
+                            review_round=int(landing_state.get("review_round") or 1) + 1,
+                        )
+                        break
                     if (observed.get("state") == "OPEN"
-                            and observed.get("head_sha") == landing_state["head_sha"]
+                            and obs_head == landing_state["head_sha"]
                             and observed.get("main_sha")):
                         self.conflict_repairer.repair_landing(
                             landing_state,

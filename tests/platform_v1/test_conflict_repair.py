@@ -326,3 +326,79 @@ def test_coordinator_advance_landing_triggers_conflict_repair(tmp_path: Path):
     coord._advance_landing(win)
     assert control.get_landing(blocked["identity"])["phase"] == "SUPERSEDED"
     assert _git(["rev-parse", f"refs/heads/{pr_branch}"], cwd=bare) != pr_head
+
+
+def test_conflict_repair_reconciles_after_crash_between_push_and_local_update(tmp_path: Path, monkeypatch):
+    """If git push succeeds remotely but the host crashes before updating local
+    platform_landing_state, the next coordinator tick must reconcile the moved
+    head_sha atomically without re-running the resolver or pushing again."""
+    from types import SimpleNamespace
+    from reverse_agent.platform_v1.task_runtime import ExecutorRouter
+    from reverse_agent.platform_v1.unattended_coordinator import UnattendedCoordinator
+
+    bare, repo, pr_head, main_sha, pr_branch = _make_conflicting_repo(tmp_path)
+    control, blocked = _setup_conflict_landing(tmp_path, pr_head)
+    autonomy = AutonomyService(control_store=control, capabilities=CapabilityRegistry())
+
+    resolver_calls = []
+
+    def resolver(wt: Path, conflicted: tuple[str, ...], ctx: dict) -> bool:
+        resolver_calls.append(conflicted)
+        (wt / "calc.py").write_text("def compute(x, bonus=0):\n    return x + 10 + bonus\n", encoding="utf-8")
+        return True
+
+    repairer = MergeConflictRepairer(
+        control_store=control,
+        repo_dir=repo,
+        worktree_root=tmp_path / "wt",
+        resolver=resolver,
+    )
+
+    # Simulate crash right after git push succeeds, before local DB commit
+    orig_complete = control.complete_conflict_repair_landing
+
+    def crashing_complete(**kwargs):
+        raise RuntimeError("simulated_host_crash_after_push")
+
+    monkeypatch.setattr(control, "complete_conflict_repair_landing", crashing_complete)
+    try:
+        repairer.repair_landing(blocked, main_sha=main_sha, pr_branch=pr_branch, push=True)
+    except RuntimeError as exc:
+        assert "simulated_host_crash_after_push" in str(exc)
+
+    # Remote branch HAS advanced, while local DB row is STILL BLOCKED/pull_request_merge_conflict
+    pushed_head = _git(["rev-parse", f"refs/heads/{pr_branch}"], cwd=bare)
+    assert pushed_head != pr_head
+    assert control.get_landing(blocked["identity"])["phase"] == "BLOCKED"
+    assert len(resolver_calls) == 1
+
+    # Host restarts: restore DB method and run next coordinator tick
+    monkeypatch.setattr(control, "complete_conflict_repair_landing", orig_complete)
+    fake_github = SimpleNamespace(
+        observe_pr=lambda st: {
+            "state": "OPEN",
+            "head_sha": pushed_head,
+            "main_sha": main_sha,
+            "head_branch": pr_branch,
+        }
+    )
+    fake_loop = SimpleNamespace(github=fake_github, tick=lambda *a, **k: None)
+    coord = UnattendedCoordinator(
+        store=control.task_store,
+        control_store=control,
+        autonomy=autonomy,
+        router=ExecutorRouter(),
+        workspace_root=tmp_path / "ws",
+        landing_loop=fake_loop,
+        conflict_repairer=repairer,
+    )
+    coord._advance_landing(control.active_window())
+
+    # Reconciled cleanly without re-running resolver or pushing again!
+    assert len(resolver_calls) == 1
+    assert control.get_landing(blocked["identity"])["phase"] == "SUPERSEDED"
+    new_row = control.landing_progress(blocked["goal_id"])
+    assert new_row is not None
+    assert new_row["head_sha"] == pushed_head
+    assert new_row["phase"] == "PENDING"
+    assert new_row["review_round"] == 2
