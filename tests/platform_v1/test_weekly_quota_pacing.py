@@ -377,7 +377,7 @@ class TestRenewalEndsEveryDrainEffect:
         now = datetime(2026, 12, 2, 6, 30, 0, tzinfo=timezone.utc).timestamp()
         account = candidate("sub", "gpt-6-sol", "subscription", "codex", weekly_headroom=.99,
                             task_weekly_fraction=.02, weekly_resets_at=reset1_propagated + WEEK_SECONDS)
-        signal = {"state": "PLAN_ONLY", "validated": True, "assumed": False,
+        signal = {"state": "PLAN_ONLY", "validated": True, "assumed": False, "consecutive": True,
                   "expected_reset_at": iso(expected), "announced_at": iso(announced)}
         decision = choose([account], difficulty=4, now=now, weekly_pace=PACE, reset_signal=signal)
         obs = decision["reset_observations"][0]
@@ -400,19 +400,29 @@ class TestRenewalEndsEveryDrainEffect:
         same_day_r1 = same_day_ann + 57 * 60
         acct_sd = candidate("sub", "gpt-6-sol", "subscription", "codex", weekly_headroom=.99,
                             task_weekly_fraction=.02, weekly_resets_at=same_day_r1 + WEEK_SECONDS)
-        sig_sd = {"state": "PLAN_ONLY", "validated": True, "assumed": False,
+        sig_sd = {"state": "PLAN_ONLY", "validated": True, "assumed": False, "consecutive": True,
                   "expected_reset_at": iso(same_day_eod), "announced_at": iso(same_day_ann)}
         dec_sd = choose([acct_sd], difficulty=4, now=same_day_r1 + 600, weekly_pace=PACE, reset_signal=sig_sd)
         assert dec_sd["reset_observations"][0]["drain"] is True
+
+        # Conversely, for an ordinary SINGLE reset (consecutive=False), an account whose reset
+        # lands 1 hour after announcement (11:00 vs 10:00->23:59) stops draining immediately.
+        sig_single = {"state": "PLAN_ONLY", "validated": True, "assumed": False, "consecutive": False,
+                      "expected_reset_at": iso(same_day_eod), "announced_at": iso(same_day_ann)}
+        dec_single = choose([acct_sd], difficulty=4, now=same_day_r1 + 600, weekly_pace=PACE, reset_signal=sig_single)
+        assert dec_single["reset_observations"][0]["drain"] is False
+        assert dec_single["reset_observations"][0]["drain_ended"] == "window_renewed"
 
         # Pool monitor display agrees with routing on both states.
         from reverse_agent.platform_v1.multi_account.pool_monitor import pace_state
         status_r1 = TestPoolView().status("codex", 1, (reset1_propagated + WEEK_SECONDS) - NOW)
         assert pace_state(status_r1, PACE, now, drain_since=announced,
-                          drain_expected_at=expected, drain_assumed=False)["draining"] is True
+                          drain_expected_at=expected, drain_assumed=False,
+                          drain_consecutive=True)["draining"] is True
         status_r2 = TestPoolView().status("codex", 1, (reset2_landed + WEEK_SECONDS) - NOW)
         assert pace_state(status_r2, PACE, reset2_landed + 600, drain_since=announced,
-                          drain_expected_at=expected, drain_assumed=False)["draining"] is False
+                          drain_expected_at=expected, drain_assumed=False,
+                          drain_consecutive=True)["draining"] is False
 
     def test_stated_future_reset_still_drains_week_renewed_before_announcement(self):
         from datetime import datetime, timezone

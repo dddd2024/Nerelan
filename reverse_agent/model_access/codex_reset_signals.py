@@ -108,6 +108,7 @@ class Announcement:
     announced_at: str
     expected_at: str | None  # from a time stated in the announcement or its replies
     source_url: str
+    consecutive: bool = False
 
 
 @dataclass(frozen=True)
@@ -185,6 +186,7 @@ _MIDNIGHT = re.compile(r"\b(?:by|at|before|around)\s+midnight\s+" + _ZONE + r"\b
 _CLOCK = re.compile(r"\b(?:by|at|before|around)\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s*" + _ZONE + r"\b", re.I)
 _EOD = re.compile(r"\b(?:by|before|around)\s+(?:eod|end\s+of\s+(?:the\s+)?day)(?:\s+" + _ZONE + r")?\b", re.I)
 _TOMORROW = re.compile(r"\btomorrow\b", re.I)
+_CONSECUTIVE = re.compile(r"\b(?:reset\s+again|another\s+reset)\b", re.I)
 _RELATIVE = re.compile(r"\bin\s+(?:the\s+next\s+)?(\d{1,2}|an?|one|two|three)\s+(hours?|hrs?|minutes?|mins?)\b", re.I)
 _WORDS = {"a": 1, "an": 1, "one": 1, "two": 2, "three": 3}
 MAX_STATED_AHEAD = timedelta(hours=72)
@@ -311,8 +313,14 @@ def _site_announcements(events: object, now: datetime,
         # "today is a reset" with no time: today in Pacific time, where Tibo posts from.
         stated = [_next_at(start, _PACIFIC, 0, 0)]
     expected = stated[0].isoformat().replace("+00:00", "Z") if stated else None
+    has_prior_reset = any(
+        _ANNOUNCEMENT_GROUP < newest - item[0] <= timedelta(hours=36)
+        for item in found
+    )
+    is_consecutive = has_prior_reset or any(_CONSECUTIVE.search(text) for _, text in texts)
     first = group[0]
-    return (Announcement(f"tibo-x:{first[1]}", first[0].isoformat().replace("+00:00", "Z"), expected, first[3]),)
+    return (Announcement(f"tibo-x:{first[1]}", first[0].isoformat().replace("+00:00", "Z"), expected, first[3],
+                         consecutive=is_consecutive),)
 
 
 def _parse_time(value: object) -> datetime:
@@ -529,7 +537,7 @@ def routing_signal(observation: ResetObservation, *, now: datetime,
         announced_at = _parse_time(item.announced_at)
         stated = _parse_time(item.expected_at) if item.expected_at else None
         candidates.append((announced_at, stated or announced_at + within, stated is None,
-                           item.event_id, item.source_url))
+                           item.event_id, item.source_url, item.consecutive))
     completed = [e for e in observation.events if e.action == "REFRESH_QUOTA"]
     latest_done = max(completed, key=posted, default=None)
     latest = max(candidates, key=lambda c: c[0], default=None)
@@ -545,6 +553,7 @@ def routing_signal(observation: ResetObservation, *, now: datetime,
         return {"state": "PLAN_ONLY", "validated": True, "scope": "global", "kind": "global_reset",
                 "expected_reset_at": latest[1].isoformat().replace("+00:00", "Z"),
                 "announcement_id": latest[3], "source_url": latest[4], "assumed": latest[2],
+                "consecutive": latest[5],
                 "announced_at": latest[0].isoformat().replace("+00:00", "Z")}
     return {"state": "UNKNOWN", "reason": "no_current_announcement"}
 

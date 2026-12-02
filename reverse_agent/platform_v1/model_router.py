@@ -318,6 +318,7 @@ def _window_renewed_since(
     expected_reset_at: Any = None,
     *,
     assumed: bool = True,
+    consecutive: bool = False,
 ) -> bool:
     """Whether this account's weekly window already reflects the announced reset.
 
@@ -325,10 +326,12 @@ def _window_renewed_since(
     spend the new week, so pacing applies again whatever the announcement said.
     For un-timed confirmations (``assumed=True``), "shortly before" covers
     confirmations posted after the reset landed. For an explicitly timed future
-    announcement (``assumed=False`` with ``expected_reset_at > announced_at``),
-    a prior consecutive reset finishing propagation within the initial tail
-    (``min(3h, 25% of lead time)``) does not cancel the drain, while any later
-    renewal before ``expected_reset_at`` stops the drain to preserve the new week.
+    announcement (``assumed=False`` with ``expected_reset_at > announced_at``):
+    - ordinary single reset (``consecutive=False``): any renewal after ``announced_at``
+      ends the drain immediately;
+    - identified consecutive reset (``consecutive=True``): a prior reset finishing
+      propagation within the initial tail (``min(3h, 25% of lead time)``) does not
+      cancel the drain, while any later renewal stops the drain to preserve the new week.
     """
     resets = candidate.get("weekly_resets_at")
     announced = _parse_reset_ts(announced_at)
@@ -338,8 +341,10 @@ def _window_renewed_since(
     if not assumed:
         expected = _parse_reset_ts(expected_reset_at)
         if expected is not None and expected > announced:
-            tail = min(PROPAGATION_TAIL_SECONDS, (expected - announced) * 0.25)
-            return week_start >= announced + tail
+            if consecutive:
+                tail = min(PROPAGATION_TAIL_SECONDS, (expected - announced) * 0.25)
+                return week_start >= announced + tail
+            return week_start > announced
     return week_start > announced - RENEWAL_MARGIN_SECONDS
 
 
@@ -479,6 +484,7 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
             reset.get("announced_at"),
             reset.get("expected_reset_at"),
             assumed=reset.get("assumed") is not False,
+            consecutive=bool(reset.get("consecutive", False)),
         ):
             # This account's week began after the announcement: its reset has
             # happened. Every drain effect ends here (pacing, the reserve bypass,

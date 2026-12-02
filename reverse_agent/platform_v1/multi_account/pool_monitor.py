@@ -34,7 +34,8 @@ _PACED_EXECUTOR = {"codex": "codex", "claude-code": "claude_code"}
 def pace_state(status: AccountStatus, pace: Optional[Mapping[str, Any]], now: float,
                drain_since: Optional[float] = None,
                *, drain_expected_at: Optional[float] = None,
-               drain_assumed: bool = True) -> Optional[dict[str, Any]]:
+               drain_assumed: bool = True,
+               drain_consecutive: bool = False) -> Optional[dict[str, Any]]:
     """The weekly pacing line for this account, with the router's rule.
 
     ``held_until`` is an estimate for a typical task: routing uses each task's
@@ -53,7 +54,10 @@ def pace_state(status: AccountStatus, pace: Optional[Mapping[str, Any]], now: fl
                  "weekly_headroom": 1 - weekly.used_percent / 100, "weekly_resets_at": weekly.resets_at}
     elapsed = min(1., max(0., (now - (weekly.resets_at - WEEK_SECONDS)) / WEEK_SECONDS))
     draining = (executor == "codex" and drain_since is not None
-                and not _window_renewed_since(candidate, drain_since, drain_expected_at, assumed=drain_assumed))
+                and not _window_renewed_since(
+                    candidate, drain_since, drain_expected_at,
+                    assumed=drain_assumed, consecutive=drain_consecutive,
+                ))
     hold, cause = weekly_pace_decision(candidate, now=now, pace=pace)
     soft_ahead = (not draining) and cause == "ahead_of_pace" and bool(pace.get("soft_pacing", True))
     return {"used": weekly.used_percent / 100,
@@ -69,7 +73,8 @@ def pace_state(status: AccountStatus, pace: Optional[Mapping[str, Any]], now: fl
 def account_row(status: AccountStatus, *, cooldown: Optional[Mapping[str, Any]],
                 score: Optional[Mapping[str, Any]], now: float,
                 pace: Optional[Mapping[str, Any]] = None, drain_since: Optional[float] = None,
-                drain_expected_at: Optional[float] = None, drain_assumed: bool = True) -> dict[str, Any]:
+                drain_expected_at: Optional[float] = None, drain_assumed: bool = True,
+                drain_consecutive: bool = False) -> dict[str, Any]:
     active = bool(cooldown) and float(cooldown.get("until") or 0) > now
     return {
         **status.public_view(),
@@ -80,7 +85,8 @@ def account_row(status: AccountStatus, *, cooldown: Optional[Mapping[str, Any]],
         "score": dict(score) if score else None,
         "dispatchable": status.health in USABLE and not active,
         "weekly_pace": pace_state(status, pace, now, drain_since,
-                                  drain_expected_at=drain_expected_at, drain_assumed=drain_assumed),
+                                  drain_expected_at=drain_expected_at, drain_assumed=drain_assumed,
+                                  drain_consecutive=drain_consecutive),
     }
 
 
@@ -253,15 +259,17 @@ class PoolMonitor:
         drain_since = None
         drain_expected_at = None
         drain_assumed = True
+        drain_consecutive = False
         if (codex_reset and codex_reset.get("state") == "PLAN_ONLY"
                 and (epoch_seconds(codex_reset.get("expected_reset_at")) or 0) > now):
             # Without an announcement time routing cannot tell a renewed week either.
             drain_since = epoch_seconds(codex_reset.get("announced_at")) or now
             drain_expected_at = epoch_seconds(codex_reset.get("expected_reset_at"))
             drain_assumed = codex_reset.get("assumed") is not False
+            drain_consecutive = bool(codex_reset.get("consecutive", False))
         rows = [account_row(status, cooldown=cooldowns.get(status.account_ref), pace=pace,
                             drain_since=drain_since, drain_expected_at=drain_expected_at,
-                            drain_assumed=drain_assumed,
+                            drain_assumed=drain_assumed, drain_consecutive=drain_consecutive,
                             score=scores.get(status.account_ref), now=now)
                 for status in statuses]
         rows.sort(key=lambda row: (not row["dispatchable"], -(row["headroom_pct"] or 0), row["account_ref"]))
