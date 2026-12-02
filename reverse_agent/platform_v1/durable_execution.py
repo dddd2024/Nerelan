@@ -970,6 +970,7 @@ class DurableExecutionService:
         *,
         workspace_root: str,
         lease_owner: str = "task-api",
+        preprepared_worktree: str | Path | None = None,
     ) -> Any:
         """Execute a new durable single-mode run with atomic lease acquisition.
 
@@ -1009,6 +1010,7 @@ class DurableExecutionService:
             return _hb.heartbeat_during(
                 lambda: self._execute_single_with_lease(
                     task_id, workspace_root, lease,
+                    preprepared_worktree=preprepared_worktree,
                 )
             )
         except _CrashSimulated:
@@ -1081,6 +1083,8 @@ class DurableExecutionService:
         task_id: str,
         workspace_root: str,
         lease: LeaseHandle,
+        *,
+        preprepared_worktree: str | Path | None = None,
     ) -> Any:
         """Execute a durable single-mode run: one executor dispatch,
         fenced checkpoints, validation, terminalization.
@@ -1169,6 +1173,29 @@ class DurableExecutionService:
         use_prepare = executor_kind in {"opencode", "codex", "claude_code"}
 
         if use_prepare:
+            pre_wt_path: Path | None = None
+            pre_wt_head: str = ""
+            if preprepared_worktree is not None:
+                pre_wt_path = Path(preprepared_worktree).resolve()
+                pre_wt_head = self._git_rev_parse_head(str(pre_wt_path)) if pre_wt_path.is_dir() else ""
+                if not pre_wt_head:
+                    self.store._fenced_classify_failure(
+                        lease.run_id, task_id,
+                        classification="blocked",
+                        detail=f"preprepared_worktree_invalid:{pre_wt_path}",
+                        owner=lease.owner, epoch=lease.epoch,
+                    )
+                    final = self.store.get_task(task_id)
+                    return TaskExecutionOutcome(
+                        task_id=task_id,
+                        execution_id=final.execution_id,
+                        success=False, validation_command_id="",
+                        validation_exit_code=-1,
+                        failure_classification=final.failure_classification,
+                        failure_detail=final.failure_detail,
+                    )
+                if executor_kind in {"codex", "claude_code"}:
+                    executor_kwargs["base_ref"] = pre_wt_head
             try:
                 executor = self.router.create_executor(
                     executor_kind=executor_kind, **executor_kwargs
@@ -1194,12 +1221,22 @@ class DurableExecutionService:
                     self.store, lease.run_id, task_id,
                     lease.owner, lease.epoch,
                 )
-                prepared = executor.prepare_worktree_once(
-                    task_id, Path(workspace_root),
-                    prepared_cb
-                )
-                from .contract_recovery import restore_failed_tree
-                restore_failed_tree(self.store, task_id, worktree=prepared.worktree, lease=lease)
+                if pre_wt_path is not None:
+                    reconstruct = getattr(executor, "reconstruct_prepared_context", None)
+                    if not callable(reconstruct):
+                        raise TaskExecutionError(f"executor_missing_reconstruct:{executor_kind}")
+                    prepared = reconstruct(
+                        worktree_path=pre_wt_path,
+                        base_sha=pre_wt_head,
+                        execution_id=f"exec-{task_id}",
+                    )
+                else:
+                    prepared = executor.prepare_worktree_once(
+                        task_id, Path(workspace_root),
+                        prepared_cb
+                    )
+                    from .contract_recovery import restore_failed_tree
+                    restore_failed_tree(self.store, task_id, worktree=prepared.worktree, lease=lease)
             except Exception as exc:
                 self.store._fenced_classify_failure(
                     lease.run_id, task_id,

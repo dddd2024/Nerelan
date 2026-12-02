@@ -457,6 +457,60 @@ class CombinedTrustedHost:
         from .real_settlement import reconcile_task_usage_from_magpie
         return reconcile_task_usage_from_magpie(self._task_store, task, env=os.environ)
 
+    def _build_conflict_repairer(
+        self,
+        *,
+        workspace_root: str,
+        binding_resolver: Any,
+        landing_github: Any,
+    ) -> Any:
+        """Build the production MergeConflictRepairer backed by DurableExecutionService."""
+        from .conflict_repair import DurableConflictResolver, MergeConflictRepairer
+        from .repository_workspace import RepositoryWorkspaceError, resolve_repository_workspace
+
+        def _resolve_repo(repository: str) -> Path | None:
+            try:
+                return resolve_repository_workspace(repository).repo_dir
+            except RepositoryWorkspaceError:
+                return None
+
+        def _durable_factory() -> DurableExecutionService:
+            return DurableExecutionService(
+                store=self._task_store,
+                router=self._router,
+                binding_resolver=binding_resolver,
+                lease_provider=self._lease_provider_factory(),
+                execution_authority_sha=self._execution_authority_sha,
+                planning_sha=self._planning_sha,
+            )
+
+        def _branch_lookup(landing: Mapping[str, Any]) -> str | None:
+            try:
+                obs = landing_github.observe_pr(dict(landing))
+                branch = obs.get("head_branch")
+                return str(branch) if isinstance(branch, str) and branch.strip() else None
+            except Exception:
+                return None
+
+        resolver = DurableConflictResolver(
+            store=self._task_store,
+            control_store=self._control_store,
+            durable_service_factory=_durable_factory,
+            model_resolver=self._resolve_task_model,
+            workspace_root=workspace_root,
+            repo_dir_resolver=_resolve_repo,
+            quota_preparer=self._prepare_task_quota,
+            dispatch_settler=self._settle_task_dispatch,
+            usage_reconciler=self._reconcile_task_usage,
+        )
+        return MergeConflictRepairer(
+            control_store=self._control_store,
+            worktree_root=Path(workspace_root) / "_conflict_repairs",
+            resolver=resolver,
+            repo_dir_resolver=_resolve_repo,
+            pr_branch_lookup=_branch_lookup,
+        )
+
     def _build_pool_monitor(self) -> Any:
         from .multi_account import MultiAccountConfig
         from .multi_account.dispatch import get_orchestrator
@@ -2467,6 +2521,11 @@ class CombinedTrustedHost:
                 owner_decisions=self._landing_owner_decisions,
                 source_issue_closed=self._goal_service.stop_if_source_closed)
             from .workspace_reclaim import configured_disk_guard
+            conflict_repairer = self._build_conflict_repairer(
+                workspace_root=workspace_root,
+                binding_resolver=binding_resolver,
+                landing_github=landing.github,
+            )
             self._coordinator = UnattendedCoordinator(
                 store=self._task_store,
                 control_store=self._control_store,
@@ -2492,6 +2551,7 @@ class CombinedTrustedHost:
                 # Independent of REVERSE_AGENT_WORKSPACE_RECLAIM: works when reclaim is off.
                 disk_guard=configured_disk_guard(workspace_root),
                 usage_reconciler=self._reconcile_task_usage,
+                conflict_repairer=conflict_repairer,
             )
             self._pool_monitor = self._build_pool_monitor()
             if os.environ.get("REVERSE_AGENT_MULTI_ACCOUNT_ENABLED") == "1":
