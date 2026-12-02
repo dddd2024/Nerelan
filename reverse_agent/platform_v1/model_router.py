@@ -291,25 +291,64 @@ def weekly_pace_penalty(candidate: Mapping[str, Any], *, now: float,
 # processed"), posted minutes to hours after it. A week that began this long before
 # the announcement is that reset, not an older one (#1400 review at 241f19e9).
 RENEWAL_MARGIN_SECONDS = 24 * 3600
+# For an explicitly stated future reset (assumed=False, e.g. "tomorrow by EOD"),
+# a prior consecutive reset finishing propagation shortly after the announcement
+# must not cancel the drain for the upcoming reset. Ignore renewals within the
+# initial propagation tail (up to 3h, capped at 25% of lead time), and treat any
+# renewal after that tail as the new reset having landed early.
+PROPAGATION_TAIL_SECONDS = 3 * 3600
 
 
-def _window_renewed_since(candidate: Mapping[str, Any], announced_at: Any) -> bool:
-    """Whether this account's weekly window began after, or shortly before, the announcement.
+def _parse_reset_ts(value: Any) -> float | None:
+    if type(value) in (int, float) and math.isfinite(value):
+        return float(value)
+    if not isinstance(value, str):
+        return None
+    try:
+        from datetime import datetime
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            return None
+        parsed = dt.timestamp()
+        return parsed if math.isfinite(parsed) else None
+    except (ValueError, OSError, OverflowError):
+        return None
+
+
+def _window_renewed_since(
+    candidate: Mapping[str, Any],
+    announced_at: Any,
+    expected_reset_at: Any = None,
+    *,
+    assumed: bool = True,
+    consecutive: bool = False,
+) -> bool:
+    """Whether this account's weekly window already reflects the announced reset.
 
     Then the reset has already happened for this account: draining further would
     spend the new week, so pacing applies again whatever the announcement said.
-    "Shortly before" covers confirmations posted after the reset landed. A natural
-    renewal in that margin only skips a drain on an almost untouched week.
+    For un-timed confirmations (``assumed=True``), "shortly before" covers
+    confirmations posted after the reset landed. For an explicitly timed future
+    announcement (``assumed=False`` with ``expected_reset_at > announced_at``):
+    - ordinary single reset (``consecutive=False``): any renewal after ``announced_at``
+      ends the drain immediately;
+    - identified consecutive reset (``consecutive=True``): a prior reset finishing
+      propagation within the initial tail (``min(3h, 25% of lead time)``) does not
+      cancel the drain, while any later renewal stops the drain to preserve the new week.
     """
     resets = candidate.get("weekly_resets_at")
-    if not isinstance(announced_at, str) or type(resets) not in (int, float) or not math.isfinite(resets):
+    announced = _parse_reset_ts(announced_at)
+    if announced is None or type(resets) not in (int, float) or not math.isfinite(resets):
         return False
-    try:
-        from datetime import datetime
-        announced = datetime.fromisoformat(announced_at.replace("Z", "+00:00")).timestamp()
-    except ValueError:
-        return False
-    return resets - WEEK_SECONDS > announced - RENEWAL_MARGIN_SECONDS
+    week_start = resets - WEEK_SECONDS
+    if not assumed:
+        expected = _parse_reset_ts(expected_reset_at)
+        if expected is not None and expected > announced:
+            if consecutive:
+                tail = min(PROPAGATION_TAIL_SECONDS, (expected - announced) * 0.25)
+                return week_start >= announced + tail
+            return week_start > announced
+    return week_start > announced - RENEWAL_MARGIN_SECONDS
 
 
 class ModelSelectionError(ValueError):
@@ -443,7 +482,13 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
         tier_basis = {key: detail[key] for key in ("benchmark", "prior_gap") if key in detail}
         reset = reset_decision(reset_signal, now=now, buffer=reset_buffer,
                                weekly_remaining=candidate.get("weekly_headroom"), short_resets_at=candidate.get("short_resets_at"))
-        if reset["drain"] and _window_renewed_since(candidate, reset.get("announced_at")):
+        if reset["drain"] and _window_renewed_since(
+            candidate,
+            reset.get("announced_at"),
+            reset.get("expected_reset_at"),
+            assumed=reset.get("assumed") is not False,
+            consecutive=bool(reset.get("consecutive", False)),
+        ):
             # This account's week began after the announcement: its reset has
             # happened. Every drain effect ends here (pacing, the reserve bypass,
             # the quota penalty and the cost discount), so the new week is kept.
