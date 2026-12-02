@@ -1,0 +1,217 @@
+"""Provider-free tests for multi-project workspace registry and GitHub-independent local delivery."""
+from __future__ import annotations
+
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from reverse_agent.platform_v1.local_delivery import deliver_local_workspace
+from reverse_agent.platform_v1.repository_workspace import (
+    RepositoryWorkspaceError,
+    list_project_workspaces,
+    register_project_workspace,
+    resolve_repository_workspace,
+    unregister_project_workspace,
+)
+from reverse_agent.platform_v1.run_store import TaskStore
+
+
+def _git(args: list[str], cwd: Path) -> str:
+    res = subprocess.run(
+        ["git", *args],
+        cwd=str(cwd),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return res.stdout.strip()
+
+
+def _init_repo(path: Path, *, origin_url: str | None = None) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    _git(["init", "-b", "main"], path)
+    _git(["config", "user.email", "test@nerelan.local"], path)
+    _git(["config", "user.name", "Nerelan Test"], path)
+    if origin_url:
+        _git(["remote", "add", "origin", origin_url], path)
+    (path / "app.py").write_text("def add(a, b):\n    return a + b\n", encoding="utf-8")
+    (path / "test_app.py").write_text(
+        "from app import add\ndef test_add():\n    assert add(1, 2) == 3\n",
+        encoding="utf-8",
+    )
+    _git(["add", "."], path)
+    _git(["commit", "-m", "init"], path)
+    return path
+
+
+def test_single_host_manages_multiple_independent_projects_github_and_local(tmp_path: Path):
+    reg = tmp_path / "project_workspaces.json"
+    gh_repo = _init_repo(tmp_path / "repo_gh", origin_url="https://github.com/dddd2024/Nerelan.git")
+    local_repo = _init_repo(tmp_path / "repo_local", origin_url=None)  # No GitHub remote at all!
+    other_repo = _init_repo(tmp_path / "repo_other", origin_url=None)
+
+    register_project_workspace(reg, repository="dddd2024/Nerelan", repo_dir=gh_repo, mode="github")
+    register_project_workspace(
+        reg,
+        repository="local/csvstats",
+        repo_dir=local_repo,
+        mode="local",
+        validation_commands=[[sys.executable, "-m", "pytest", "-q"]],
+    )
+
+    listed = list_project_workspaces(reg)
+    assert [e.repository for e in listed] == ["dddd2024/Nerelan", "local/csvstats"]
+
+    env = {"REVERSE_AGENT_PROJECT_REGISTRY": str(reg)}
+    b_gh = resolve_repository_workspace("dddd2024/Nerelan", environ=env)
+    b_loc = resolve_repository_workspace("local/csvstats", environ=env)
+    assert b_gh.repo_dir == gh_repo.resolve() and b_gh.mode == "github"
+    assert b_loc.repo_dir == local_repo.resolve() and b_loc.mode == "local"
+
+    # Linked worktree of local_repo is accepted via --git-common-dir proof
+    wt = tmp_path / "wt_local"
+    _git(["worktree", "add", "--detach", str(wt), "HEAD"], local_repo)
+    try:
+        b_wt = resolve_repository_workspace("local/csvstats", source_dir=wt, environ=env)
+        assert b_wt.repo_dir == wt.resolve() and b_wt.mode == "local"
+    finally:
+        _git(["worktree", "remove", "--force", str(wt)], local_repo)
+
+    # Unrelated local repo passed as source_dir is rejected (fail closed)
+    with pytest.raises(RepositoryWorkspaceError) as exc:
+        resolve_repository_workspace("local/csvstats", source_dir=other_repo, environ=env)
+    assert exc.value.code == "repository_workspace_mismatch"
+
+    # github mode refuses local repo without GitHub origin
+    with pytest.raises(RepositoryWorkspaceError):
+        register_project_workspace(reg, repository="local/no-origin", repo_dir=other_repo, mode="github")
+
+    assert unregister_project_workspace(reg, "local/csvstats") is True
+    assert [e.repository for e in list_project_workspaces(reg)] == ["dddd2024/Nerelan"]
+
+
+def test_local_delivery_validates_commits_branch_and_exports_applicable_patch(tmp_path: Path):
+    repo = _init_repo(tmp_path / "csvstats", origin_url=None)
+    store = TaskStore(tmp_path / "tasks.db")
+    task = store.create_task(
+        title="Add multiply",
+        repository="local/csvstats",
+        executor_kind="deterministic_fixture",
+    )
+    wt = tmp_path / "workspaces" / task.id
+    _git(["worktree", "add", "--detach", str(wt), "HEAD"], repo)
+    try:
+        (wt / "app.py").write_text(
+            "def add(a, b):\n    return a + b\n\ndef mul(a, b):\n    return a * b\n",
+            encoding="utf-8",
+        )
+        (wt / "test_app.py").write_text(
+            "from app import add, mul\n"
+            "def test_add():\n    assert add(1, 2) == 3\n"
+            "def test_mul():\n    assert mul(3, 4) == 12\n",
+            encoding="utf-8",
+        )
+        res = deliver_local_workspace(
+            store,
+            task_id=task.id,
+            goal_id="goal-local-1",
+            worktree_path=wt,
+            repo_dir=repo,
+            delivery_root=tmp_path / "deliveries",
+            validation_commands=[[sys.executable, "-m", "pytest", "-q"]],
+        )
+        assert res.status == "DELIVERED"
+        assert res.branch.startswith("nerelan/goal-local-1-")
+        assert res.commit_sha
+        assert set(res.changed_files) == {"app.py", "test_app.py"}
+        assert len(res.validations) == 1 and res.validations[0].returncode == 0
+
+        # Non-destructive: main in repo did NOT move, delivery branch points to commit_sha
+        assert _git(["rev-parse", "main"], repo) != res.commit_sha
+        assert _git(["rev-parse", res.branch], repo) == res.commit_sha
+
+        # Exported patch applies cleanly to main, and manifest is valid JSON
+        patch_file = Path(res.patch_path)
+        manifest_file = Path(res.manifest_path)
+        assert patch_file.exists() and manifest_file.exists()
+        manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
+        assert manifest["commit_sha"] == res.commit_sha
+        _git(["apply", "--check", str(patch_file)], repo)
+
+        # TaskStore persisted BOTH ValidationCommand and LocalDelivery evidence
+        updated = store.get_task(task.id)
+        categories = {ev["category"] for ev in updated.evidence_refs}
+        assert "ValidationCommand" in categories
+        assert "LocalDelivery" in categories
+    finally:
+        _git(["worktree", "remove", "--force", str(wt)], repo)
+
+
+def test_local_delivery_fails_closed_on_validation_failure_and_protected_branch(tmp_path: Path):
+    repo = _init_repo(tmp_path / "broken", origin_url=None)
+    store = TaskStore(tmp_path / "tasks.db")
+    task = store.create_task(
+        title="Broken change",
+        repository="local/broken",
+        executor_kind="deterministic_fixture",
+    )
+    wt = tmp_path / "workspaces" / task.id
+    _git(["worktree", "add", "--detach", str(wt), "HEAD"], repo)
+    try:
+        # Protected branch refused immediately
+        prot = deliver_local_workspace(
+            store,
+            task_id=task.id,
+            goal_id="goal-b",
+            worktree_path=wt,
+            repo_dir=repo,
+            delivery_root=tmp_path / "deliveries",
+            target_branch="main",
+        )
+        assert prot.status == "FAILED" and prot.reason == "protected_or_invalid_delivery_branch"
+
+        # Validation failure -> fail closed, no branch/patch created, failed evidence persisted
+        (wt / "app.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+        res = deliver_local_workspace(
+            store,
+            task_id=task.id,
+            goal_id="goal-b",
+            worktree_path=wt,
+            repo_dir=repo,
+            delivery_root=tmp_path / "deliveries",
+            validation_commands=[[sys.executable, "-m", "pytest", "-q"]],
+        )
+        assert res.status == "FAILED"
+        assert res.reason == "validation_command_failed"
+        assert not res.commit_sha
+        assert not (tmp_path / "deliveries" / "goal-b").exists()
+        updated = store.get_task(task.id)
+        assert any(ev["category"] == "ValidationCommand" for ev in updated.evidence_refs)
+    finally:
+        _git(["worktree", "remove", "--force", str(wt)], repo)
+
+
+def test_context_builder_accepts_registered_local_worktree_and_rejects_unrelated(tmp_path: Path, monkeypatch):
+    from reverse_agent.platform_v1.context_builder import ContextBuilderError, _check_origin
+
+    reg = tmp_path / "project_workspaces.json"
+    local_repo = _init_repo(tmp_path / "local_proj", origin_url=None)
+    other_repo = _init_repo(tmp_path / "other_proj", origin_url=None)
+    register_project_workspace(reg, repository="local/proj", repo_dir=local_repo, mode="local")
+    monkeypatch.setenv("REVERSE_AGENT_PROJECT_REGISTRY", str(reg))
+
+    wt = tmp_path / "wt_proj"
+    _git(["worktree", "add", "--detach", str(wt), "HEAD"], local_repo)
+    try:
+        # Both main repo and its linked worktree pass ContextBuilder origin check
+        _check_origin(local_repo, "local/proj")
+        _check_origin(wt, "local/proj")
+        # Unrelated local repo still fails closed with context_repository_mismatch
+        with pytest.raises(ContextBuilderError) as exc:
+            _check_origin(other_repo, "local/proj")
+        assert exc.value.code == "context_repository_mismatch"
+    finally:
+        _git(["worktree", "remove", "--force", str(wt)], local_repo)

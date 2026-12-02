@@ -11,17 +11,22 @@ is allowed to continue.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 import os
 from pathlib import Path
 import re
 import subprocess
-from typing import Mapping, Sequence
+import threading
+import uuid
+from typing import Any, Mapping, Sequence
 from urllib.parse import urlsplit
 
 
 _REPOSITORY_TOKEN = re.compile(r"^[A-Za-z0-9_.-]+$")
 _GIT_OUTPUT_LIMIT = 4096
 _GIT_TIMEOUT_SECONDS = 5.0
+_REGISTRY_LOCK = threading.RLock()
+_VALID_MODES = frozenset({"github", "local"})
 
 
 class RepositoryWorkspaceError(RuntimeError):
@@ -38,6 +43,27 @@ class RepositoryWorkspaceBinding:
 
     repository: str
     repo_dir: Path
+    mode: str = "github"
+
+
+@dataclass(frozen=True, slots=True)
+class ProjectWorkspaceEntry:
+    """One explicitly registered project workspace managed by a single Host."""
+
+    repository: str
+    repo_dir: Path
+    mode: str = "local"
+    default_branch: str = ""
+    validation_commands: tuple[tuple[str, ...], ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "repository": self.repository,
+            "repo_dir": str(self.repo_dir),
+            "mode": self.mode,
+            "default_branch": self.default_branch,
+            "validation_commands": [list(cmd) for cmd in self.validation_commands],
+        }
 
 
 def _repository_identity(owner: str, repo: str) -> str:
@@ -127,51 +153,251 @@ def _run_git(repo_dir: Path, args: Sequence[str]) -> str:
     return stdout
 
 
+def _git_common_dir(repo_dir: Path) -> Path:
+    raw = _run_git(repo_dir, ("rev-parse", "--git-common-dir"))
+    common = Path(raw)
+    if not common.is_absolute():
+        common = (repo_dir / common)
+    try:
+        return common.resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise RepositoryWorkspaceError("repository_workspace_invalid") from exc
+
+
+def _normalize_validation_commands(raw: Any) -> tuple[tuple[str, ...], ...]:
+    if not raw:
+        return ()
+    if not isinstance(raw, (list, tuple)):
+        raise RepositoryWorkspaceError("invalid_project_validation_commands")
+    out: list[tuple[str, ...]] = []
+    for item in raw:
+        if not isinstance(item, (list, tuple)) or not item or not all(
+            isinstance(tok, str) and tok.strip() for tok in item
+        ):
+            raise RepositoryWorkspaceError("invalid_project_validation_commands")
+        out.append(tuple(tok.strip() for tok in item))
+    return tuple(out)
+
+
+def load_project_workspaces(registry_path: str | Path) -> dict[str, ProjectWorkspaceEntry]:
+    """Load explicitly registered project workspaces from a host-owned JSON file."""
+    path = Path(registry_path)
+    with _REGISTRY_LOCK:
+        if not path.exists():
+            return {}
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise RepositoryWorkspaceError("project_registry_corrupt") from exc
+    if not isinstance(raw, dict):
+        raise RepositoryWorkspaceError("project_registry_corrupt")
+    projects = raw.get("projects", raw)
+    if not isinstance(projects, dict):
+        raise RepositoryWorkspaceError("project_registry_corrupt")
+    entries: dict[str, ProjectWorkspaceEntry] = {}
+    for repo_key, item in projects.items():
+        if not isinstance(item, dict):
+            continue
+        try:
+            repo_id = normalize_repository_identity(str(item.get("repository") or repo_key))
+        except ValueError:
+            continue
+        mode = str(item.get("mode") or "local").strip().lower()
+        if mode not in _VALID_MODES:
+            continue
+        raw_dir = str(item.get("repo_dir") or "").strip()
+        if not raw_dir:
+            continue
+        try:
+            val_cmds = _normalize_validation_commands(item.get("validation_commands"))
+        except RepositoryWorkspaceError:
+            val_cmds = ()
+        entries[repo_id] = ProjectWorkspaceEntry(
+            repository=repo_id,
+            repo_dir=Path(raw_dir),
+            mode=mode,
+            default_branch=str(item.get("default_branch") or "").strip(),
+            validation_commands=val_cmds,
+        )
+    return entries
+
+
+def _write_project_workspaces(registry_path: Path, entries: Mapping[str, ProjectWorkspaceEntry]) -> None:
+    registry_path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "version": 1,
+        "projects": {k: entries[k].to_dict() for k in sorted(entries)},
+    }
+    tmp = registry_path.parent / f".{registry_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+    try:
+        tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        os.replace(tmp, registry_path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+
+
+def register_project_workspace(
+    registry_path: str | Path,
+    *,
+    repository: str,
+    repo_dir: str | Path,
+    mode: str = "local",
+    default_branch: str = "",
+    validation_commands: Sequence[Sequence[str]] = (),
+) -> ProjectWorkspaceEntry:
+    """Validate and explicitly register a project workspace (github or local mode)."""
+    try:
+        repo_id = normalize_repository_identity(repository)
+    except ValueError as exc:
+        raise RepositoryWorkspaceError("repository_workspace_mismatch") from exc
+    norm_mode = str(mode or "local").strip().lower()
+    if norm_mode not in _VALID_MODES:
+        raise RepositoryWorkspaceError("invalid_project_workspace_mode")
+    try:
+        candidate = Path(str(repo_dir).strip()).expanduser().resolve(strict=True)
+    except (OSError, RuntimeError) as exc:
+        raise RepositoryWorkspaceError("repository_workspace_invalid") from exc
+    if not candidate.is_dir():
+        raise RepositoryWorkspaceError("repository_workspace_invalid")
+    top_level = _run_git(candidate, ("rev-parse", "--show-toplevel"))
+    root = Path(top_level).resolve(strict=True)
+    if norm_mode == "github":
+        origin = _run_git(root, ("config", "--get", "remote.origin.url"))
+        try:
+            discovered = normalize_github_origin(origin)
+        except ValueError as exc:
+            raise RepositoryWorkspaceError("repository_workspace_identity_unavailable") from exc
+        if discovered != repo_id:
+            raise RepositoryWorkspaceError("repository_workspace_mismatch")
+    branch = str(default_branch or "").strip()
+    if not branch:
+        try:
+            branch = _run_git(root, ("rev-parse", "--abbrev-ref", "HEAD"))
+        except RepositoryWorkspaceError:
+            branch = "main"
+    val_cmds = _normalize_validation_commands(validation_commands)
+    entry = ProjectWorkspaceEntry(
+        repository=repo_id,
+        repo_dir=root,
+        mode=norm_mode,
+        default_branch=branch,
+        validation_commands=val_cmds,
+    )
+    path = Path(registry_path)
+    with _REGISTRY_LOCK:
+        current = load_project_workspaces(path)
+        current[repo_id] = entry
+        _write_project_workspaces(path, current)
+    return entry
+
+
+def unregister_project_workspace(registry_path: str | Path, repository: str) -> bool:
+    """Remove a registered project workspace by canonical repository identity."""
+    try:
+        repo_id = normalize_repository_identity(repository)
+    except ValueError as exc:
+        raise RepositoryWorkspaceError("repository_workspace_mismatch") from exc
+    path = Path(registry_path)
+    with _REGISTRY_LOCK:
+        current = load_project_workspaces(path)
+        if repo_id not in current:
+            return False
+        del current[repo_id]
+        _write_project_workspaces(path, current)
+    return True
+
+
+def list_project_workspaces(registry_path: str | Path) -> tuple[ProjectWorkspaceEntry, ...]:
+    entries = load_project_workspaces(registry_path)
+    return tuple(entries[k] for k in sorted(entries))
+
+
+def _lookup_registered_entry(
+    expected: str,
+    environment: Mapping[str, str],
+) -> ProjectWorkspaceEntry | None:
+    reg_raw = str(environment.get("REVERSE_AGENT_PROJECT_REGISTRY", "")).strip()
+    if not reg_raw:
+        return None
+    entries = load_project_workspaces(reg_raw)
+    return entries.get(expected)
+
+
 def resolve_repository_workspace(
     expected_repository: str,
     *,
     source_dir: str | Path | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> RepositoryWorkspaceBinding:
-    """Prove the configured SourceDir is the requested repository or fail closed.
+    """Prove the configured SourceDir or registered ProjectWorkspace is the requested repository.
 
-    ``source_dir`` exists for deterministic trusted-host callers/tests.  When it
-    is absent, the only accepted source is ``REVERSE_AGENT_REPO_DIR``.  Caller
-    CWD is never used as a fallback.
+    Resolution order (fail-closed, never searches or falls back to CWD):
+    1. Explicit ``source_dir``: if ``expected_repository`` is registered as ``mode="local"``
+       in ``REVERSE_AGENT_PROJECT_REGISTRY`` and ``source_dir`` shares its exact Git common dir
+       (main repo or linked worktree), returns a ``local`` binding; otherwise verifies GitHub origin.
+    2. Registered entry in ``REVERSE_AGENT_PROJECT_REGISTRY`` for ``expected_repository``:
+       supports multiple independent projects (both ``github`` and ``local`` modes) on one Host.
+    3. Legacy single-repo ``REVERSE_AGENT_REPO_DIR`` with GitHub origin verification.
     """
-
-    if source_dir is None:
-        environment = os.environ if environ is None else environ
-        configured = str(environment.get("REVERSE_AGENT_REPO_DIR", "")).strip()
-        if not configured:
-            raise RepositoryWorkspaceError("repository_workspace_unconfigured")
-        source_dir = configured
-
-    raw_path = str(source_dir).strip()
-    if not raw_path:
-        raise RepositoryWorkspaceError("repository_workspace_unconfigured")
-    try:
-        candidate = Path(raw_path).expanduser().resolve(strict=True)
-    except (OSError, RuntimeError) as exc:
-        raise RepositoryWorkspaceError("repository_workspace_invalid") from exc
-    if not candidate.is_dir():
-        raise RepositoryWorkspaceError("repository_workspace_invalid")
-
+    environment = os.environ if environ is None else environ
     try:
         expected = normalize_repository_identity(expected_repository)
     except ValueError as exc:
         raise RepositoryWorkspaceError("repository_workspace_mismatch") from exc
 
-    try:
+    registered = _lookup_registered_entry(expected, environment)
+
+    if source_dir is not None:
+        raw_path = str(source_dir).strip()
+        if not raw_path:
+            raise RepositoryWorkspaceError("repository_workspace_unconfigured")
+        try:
+            candidate = Path(raw_path).expanduser().resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            raise RepositoryWorkspaceError("repository_workspace_invalid") from exc
+        if not candidate.is_dir():
+            raise RepositoryWorkspaceError("repository_workspace_invalid")
         top_level = _run_git(candidate, ("rev-parse", "--show-toplevel"))
         root = Path(top_level).resolve(strict=True)
-    except RepositoryWorkspaceError:
-        raise
+        if registered is not None and registered.mode == "local":
+            reg_root = registered.repo_dir.resolve(strict=True)
+            if _git_common_dir(root) == _git_common_dir(reg_root):
+                return RepositoryWorkspaceBinding(repository=expected, repo_dir=root, mode="local")
+            raise RepositoryWorkspaceError("repository_workspace_mismatch")
+        return _verify_github_binding(root, expected)
+
+    if registered is not None:
+        try:
+            candidate = registered.repo_dir.expanduser().resolve(strict=True)
+        except (OSError, RuntimeError) as exc:
+            raise RepositoryWorkspaceError("repository_workspace_invalid") from exc
+        if not candidate.is_dir():
+            raise RepositoryWorkspaceError("repository_workspace_invalid")
+        top_level = _run_git(candidate, ("rev-parse", "--show-toplevel"))
+        root = Path(top_level).resolve(strict=True)
+        if registered.mode == "local":
+            return RepositoryWorkspaceBinding(repository=expected, repo_dir=root, mode="local")
+        return _verify_github_binding(root, expected)
+
+    configured = str(environment.get("REVERSE_AGENT_REPO_DIR", "")).strip()
+    if not configured:
+        raise RepositoryWorkspaceError("repository_workspace_unconfigured")
+    try:
+        candidate = Path(configured).expanduser().resolve(strict=True)
     except (OSError, RuntimeError) as exc:
         raise RepositoryWorkspaceError("repository_workspace_invalid") from exc
-    if not root.is_dir():
+    if not candidate.is_dir():
         raise RepositoryWorkspaceError("repository_workspace_invalid")
+    top_level = _run_git(candidate, ("rev-parse", "--show-toplevel"))
+    root = Path(top_level).resolve(strict=True)
+    return _verify_github_binding(root, expected)
 
+
+def _verify_github_binding(root: Path, expected: str) -> RepositoryWorkspaceBinding:
     try:
         origin = _run_git(root, ("config", "--get", "remote.origin.url"))
         discovered = normalize_github_origin(origin)
@@ -189,4 +415,4 @@ def resolve_repository_workspace(
     if discovered != expected:
         raise RepositoryWorkspaceError("repository_workspace_mismatch")
 
-    return RepositoryWorkspaceBinding(repository=discovered, repo_dir=root)
+    return RepositoryWorkspaceBinding(repository=discovered, repo_dir=root, mode="github")

@@ -428,6 +428,17 @@ class _TaskHandler(BaseHTTPRequestHandler):
         finally:
             slot.release()
 
+    def _project_registry_path(self) -> Path:
+        from .repository_workspace import RepositoryWorkspaceError
+
+        configured = str(os.environ.get("REVERSE_AGENT_PROJECT_REGISTRY", "")).strip()
+        if configured:
+            return Path(configured).expanduser().resolve()
+        db_path = getattr(self.store, "db_path", "")
+        if not db_path or str(db_path) == ":memory:":
+            raise RepositoryWorkspaceError("project_registry_unconfigured")
+        return Path(str(db_path)).resolve().parent / "project_workspaces.json"
+
     def _do_get(self) -> None:
         if not self._check_origin():
             return
@@ -455,6 +466,23 @@ class _TaskHandler(BaseHTTPRequestHandler):
                 return
             if segments == ["api", "capabilities"]:
                 self._send_json(HTTPStatus.OK, self.capability_registry.response())
+                return
+            if segments == ["api", "projects"]:
+                from .repository_workspace import RepositoryWorkspaceError, list_project_workspaces
+
+                try:
+                    reg_path = self._project_registry_path()
+                    entries = list_project_workspaces(reg_path)
+                except RepositoryWorkspaceError as exc:
+                    self._send_json(HTTPStatus.CONFLICT, {"error": exc.code})
+                    return
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "registry_path": str(reg_path),
+                        "projects": [entry.to_dict() for entry in entries],
+                    },
+                )
                 return
             if segments == ["api", "goals"]:
                 limit, cursor = parse_history_query(urlsplit(self.path).query)
@@ -657,6 +685,98 @@ class _TaskHandler(BaseHTTPRequestHandler):
             return
         try:
             segments = self._segments()
+            if segments == ["api", "projects"]:
+                from .repository_workspace import RepositoryWorkspaceError, register_project_workspace
+
+                payload = self._read_json()
+                try:
+                    reg_path = self._project_registry_path()
+                    entry = register_project_workspace(
+                        reg_path,
+                        repository=str(payload.get("repository") or ""),
+                        repo_dir=str(payload.get("repo_dir") or ""),
+                        mode=str(payload.get("mode") or "local"),
+                        default_branch=str(payload.get("default_branch") or ""),
+                        validation_commands=payload.get("validation_commands") or (),
+                    )
+                except RepositoryWorkspaceError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": exc.code})
+                    return
+                self._send_json(HTTPStatus.OK, {"project": entry.to_dict()})
+                return
+            if segments == ["api", "projects", "unregister"]:
+                from .repository_workspace import RepositoryWorkspaceError, unregister_project_workspace
+
+                payload = self._read_json()
+                try:
+                    reg_path = self._project_registry_path()
+                    removed = unregister_project_workspace(
+                        reg_path, str(payload.get("repository") or "")
+                    )
+                except RepositoryWorkspaceError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": exc.code})
+                    return
+                self._send_json(HTTPStatus.OK, {"removed": removed})
+                return
+            if (
+                len(segments) == 4
+                and segments[:2] == ["api", "tasks"]
+                and segments[3] == "deliver-local"
+            ):
+                from .local_delivery import deliver_local_workspace
+                from .repository_workspace import (
+                    RepositoryWorkspaceError,
+                    load_project_workspaces,
+                    resolve_repository_workspace,
+                )
+
+                payload = self._read_json(optional=True)
+                task_id = segments[2]
+                task = self.store.get_task(task_id)
+                goal_id = self.control_store.goal_id_for_task(task_id) or str(payload.get("goal_id") or task_id)
+                try:
+                    reg_path = self._project_registry_path()
+                    env = {**os.environ, "REVERSE_AGENT_PROJECT_REGISTRY": str(reg_path)}
+                    binding = resolve_repository_workspace(task.repository, environ=env)
+                    reg_entry = load_project_workspaces(reg_path).get(binding.repository)
+                except RepositoryWorkspaceError as exc:
+                    self._send_json(HTTPStatus.CONFLICT, {"error": exc.code})
+                    return
+                val_cmds = payload.get("validation_commands")
+                if val_cmds is None and reg_entry is not None:
+                    val_cmds = reg_entry.validation_commands
+                wt_path = str(payload.get("worktree_path") or "").strip()
+                if not wt_path:
+                    wt_path = str(Path(self.workspace_root) / task_id)
+                delivery_root = Path(reg_path).parent / "deliveries"
+                result = deliver_local_workspace(
+                    self.store,
+                    task_id=task_id,
+                    goal_id=goal_id,
+                    worktree_path=wt_path,
+                    repo_dir=binding.repo_dir,
+                    delivery_root=delivery_root,
+                    validation_commands=val_cmds or (),
+                    target_branch=str(payload.get("target_branch") or ""),
+                )
+                status_code = HTTPStatus.OK if result.status == "DELIVERED" else HTTPStatus.CONFLICT
+                self._send_json(
+                    status_code,
+                    {
+                        "status": result.status,
+                        "reason": result.reason,
+                        "goal_id": result.goal_id,
+                        "task_id": result.task_id,
+                        "repository": result.repository,
+                        "branch": result.branch,
+                        "commit_sha": result.commit_sha,
+                        "patch_path": result.patch_path,
+                        "manifest_path": result.manifest_path,
+                        "changed_files": list(result.changed_files),
+                        "validations": [v.to_dict() for v in result.validations],
+                    },
+                )
+                return
             if len(segments) == 5 and segments[:2] == ['api', 'tasks'] and segments[3] == 'context':
                 from .context_builder import ContextBuilderError
                 if self.context_recovery is None:

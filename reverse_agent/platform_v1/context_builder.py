@@ -451,6 +451,14 @@ def _check_toplevel(root: Path) -> None:
 
 
 def _check_origin(root: Path, repository: str) -> None:
+    from .repository_workspace import RepositoryWorkspaceError, resolve_repository_workspace
+
+    try:
+        binding = resolve_repository_workspace(repository, source_dir=root)
+        if _same_repository(binding.repository, repository):
+            return
+    except RepositoryWorkspaceError:
+        pass
     try:
         origin = _git(root, ["config", "--get", "remote.origin.url"]).decode("utf-8", "replace")
     except ContextBuilderError:
