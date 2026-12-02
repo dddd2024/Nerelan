@@ -22,7 +22,7 @@ import stat
 import subprocess
 from typing import Any, Mapping, Sequence
 
-from .repository_workspace import normalize_github_origin, normalize_repository_identity
+from .repository_workspace import git_identity_environment, normalize_github_origin, normalize_repository_identity
 
 SCHEMA_VERSION = 1
 MIN_BUDGET_BYTES = 1024
@@ -36,15 +36,6 @@ _MAX_GIT_OUTPUT = 64 * 1024 * 1024
 _FILE_ATTRIBUTE_REPARSE_POINT = 0x400
 _PROGRESS_EVENTS_KEPT = 5
 _IMPORTANT_EVENT_MARKERS = ("FAIL", "BLOCK", "INTERRUPT", "CANCEL", "ERROR", "REJECT", "ESCALAT", "DECISION")
-# Environment variables that could redirect Git to another repository, index,
-# object store, external diff program or injected configuration.
-_SCRUBBED_GIT_ENV = (
-    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE",
-    "GIT_EXTERNAL_DIFF", "GIT_DIFF_OPTS", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
-    "GIT_EXEC_PATH", "GIT_PAGER", "GIT_EDITOR", "GIT_SSH", "GIT_SSH_COMMAND", "GIT_ASKPASS",
-    "GIT_TRACE", "GIT_TRACE2", "GIT_TRACE2_EVENT", "GIT_TRACE2_PERF",
-)
 # Compaction levels are cumulative and applied in this fixed order.
 _COMPACTION_LEVELS: tuple[Mapping[str, Any], ...] = (
     {},
@@ -381,17 +372,6 @@ def _evidence_source(row: Mapping[str, Any]) -> dict:
 # Git observation (read-only, no hooks, no external diff/textconv)
 # ---------------------------------------------------------------------------
 
-def _git_env() -> dict[str, str]:
-    env = {key: value for key, value in os.environ.items() if key not in _SCRUBBED_GIT_ENV}
-    env["GIT_TERMINAL_PROMPT"] = "0"
-    env["GIT_OPTIONAL_LOCKS"] = "0"
-    env["GIT_NO_REPLACE_OBJECTS"] = "1"
-    env["GIT_CONFIG_NOSYSTEM"] = "1"
-    env["GIT_CONFIG_GLOBAL"] = os.devnull
-    env["LC_ALL"] = "C"
-    return env
-
-
 def _git(root: Path, args: Sequence[str]) -> bytes:
     filter_options: list[str] = []
     if args and args[0] == "diff":
@@ -419,7 +399,7 @@ def _git(root: Path, args: Sequence[str]) -> bytes:
     try:
         completed = subprocess.run(
             command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, shell=False, env=_git_env(),
+            stderr=subprocess.DEVNULL, shell=False, env=git_identity_environment(),
             timeout=_GIT_TIMEOUT_SECONDS, check=False,
         )
     except (OSError, subprocess.SubprocessError, ValueError):

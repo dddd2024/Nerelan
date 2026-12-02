@@ -27,6 +27,15 @@ _GIT_OUTPUT_LIMIT = 4096
 _GIT_TIMEOUT_SECONDS = 5.0
 _REGISTRY_LOCK = threading.RLock()
 _VALID_MODES = frozenset({"github", "local"})
+# Environment variables that could redirect Git to another repository, index,
+# object store, external diff program or injected configuration.
+_SCRUBBED_GIT_ENV = (
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_COMMON_DIR", "GIT_NAMESPACE",
+    "GIT_EXTERNAL_DIFF", "GIT_DIFF_OPTS", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT",
+    "GIT_EXEC_PATH", "GIT_PAGER", "GIT_EDITOR", "GIT_SSH", "GIT_SSH_COMMAND", "GIT_ASKPASS",
+    "GIT_TRACE", "GIT_TRACE2", "GIT_TRACE2_EVENT", "GIT_TRACE2_PERF",
+)
 
 
 class RepositoryWorkspaceError(RuntimeError):
@@ -128,6 +137,17 @@ def normalize_github_origin(origin: str) -> str:
     return _repository_identity(parts[0], parts[1])
 
 
+def git_identity_environment() -> dict[str, str]:
+    env = {key: value for key, value in os.environ.items() if key not in _SCRUBBED_GIT_ENV}
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_CONFIG_GLOBAL"] = os.devnull
+    env["LC_ALL"] = "C"
+    return env
+
+
 def _run_git(repo_dir: Path, args: Sequence[str]) -> str:
     """Run one bounded read-only Git command and return bounded stdout."""
 
@@ -140,6 +160,7 @@ def _run_git(repo_dir: Path, args: Sequence[str]) -> str:
             text=True,
             encoding="utf-8",
             errors="replace",
+            env=git_identity_environment(),
             timeout=_GIT_TIMEOUT_SECONDS,
             check=False,
         )
@@ -414,6 +435,13 @@ def resolve_repository_workspace(
     top_level = _run_git(candidate, ("rev-parse", "--show-toplevel"))
     root = Path(top_level).resolve(strict=True)
     return _verify_github_binding(root, expected)
+
+
+def opencode_repository_directory(repository: str) -> str:
+    """Keep OpenCode's legacy source when the registry is disabled."""
+    if os.environ.get("REVERSE_AGENT_PROJECT_REGISTRY", "").strip():
+        return str(resolve_repository_workspace(repository).repo_dir)
+    return os.environ.get("REVERSE_AGENT_REPO_DIR", "")
 
 
 def _verify_github_binding(root: Path, expected: str) -> RepositoryWorkspaceBinding:

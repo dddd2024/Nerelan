@@ -104,22 +104,14 @@ def _default_delivery_branch(goal_id: str, task_id: str) -> str:
 
 
 def _status_paths(worktree: Path) -> list[str]:
-    res = _run_git(["status", "--porcelain=v1", "-z", "--untracked-files=all"], cwd=worktree)
+    res = _run_git(["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"], cwd=worktree)
     if res.returncode != 0:
         return []
     paths: list[str] = []
-    tokens = res.stdout.split("\x00")
-    i = 0
-    while i < len(tokens):
-        entry = tokens[i]
-        i += 1
+    for entry in res.stdout.split("\x00"):
         if len(entry) < 4:
             continue
-        xy = entry[:2]
         rel = entry[3:].replace("\\", "/")
-        if "R" in xy or "C" in xy:
-            # Rename/copy in -z format is followed by the source path token; skip it.
-            i += 1
         if not rel or _is_runtime_ignored_path(rel):
             continue
         paths.append(rel)
@@ -302,11 +294,9 @@ def deliver_local_workspace(
         commit_sha = head_sha
         parent_res = _run_git(["rev-parse", "HEAD~1"], cwd=wt)
         base_sha = parent_res.stdout.strip() if parent_res.returncode == 0 else ""
-        names_res = _run_git(["diff-tree", "--no-commit-id", "--name-only", "-r", commit_sha], cwd=wt)
-        changed = tuple(line.strip() for line in names_res.stdout.splitlines() if line.strip())
     else:
         base_sha = head_sha
-        add_res = _run_git(["add", "-A", "--", *changed], cwd=wt)
+        add_res = _run_git(["--literal-pathspecs", "add", "-A", "--", *changed], cwd=wt)
         if add_res.returncode != 0:
             return LocalDeliveryResult(
                 "FAILED",
@@ -318,7 +308,7 @@ def deliver_local_workspace(
                 validations=tuple(outcomes),
             )
 
-        diff_check = _run_git(["diff", "--cached", "--check"], cwd=wt)
+        diff_check = _run_git(["--literal-pathspecs", "diff", "--cached", "--check", "--", *changed], cwd=wt)
         if diff_check.returncode != 0:
             return LocalDeliveryResult(
                 "FAILED",
@@ -335,7 +325,10 @@ def deliver_local_workspace(
             commit_args += ["-c", "user.name=Nerelan"]
         if _run_git(["config", "--get", "user.email"], cwd=wt).returncode != 0:
             commit_args += ["-c", "user.email=nerelan@local"]
-        commit_res = _run_git([*commit_args, "commit", "-m", commit_msg], cwd=wt)
+        commit_res = _run_git(
+            ["--literal-pathspecs", *commit_args, "commit", "--only", "-m", commit_msg, "--", *changed],
+            cwd=wt,
+        )
         if commit_res.returncode != 0:
             return LocalDeliveryResult(
                 "FAILED",
@@ -351,6 +344,23 @@ def deliver_local_workspace(
         if new_head.returncode != 0 or not new_head.stdout.strip():
             return LocalDeliveryResult("FAILED", "commit_sha_unavailable", goal_id, task_id, task.repository)
         commit_sha = new_head.stdout.strip()
+
+    names_res = _run_git(
+        ["diff-tree", "--no-commit-id", "--name-only", "--no-renames", "-r", "-z", commit_sha], cwd=wt,
+    )
+    committed_paths = tuple(path for path in names_res.stdout.split("\x00") if path)
+    if (
+        names_res.returncode != 0
+        or not base_sha
+        or not committed_paths
+        or any(_is_runtime_ignored_path(path) for path in committed_paths)
+        or (not resuming_commit and not set(committed_paths).issubset(changed))
+    ):
+        return LocalDeliveryResult(
+            "FAILED", "invalid_delivery_commit_paths", goal_id, task_id, task.repository,
+            commit_sha=commit_sha, validations=tuple(outcomes),
+        )
+    changed = committed_paths
 
     # 3. Create non-destructive local delivery branch in repo_dir (never clobber an existing branch).
     existing_ref = _run_git(["rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"], cwd=repo)

@@ -114,6 +114,10 @@ def test_local_delivery_validates_commits_branch_and_exports_applicable_patch(tm
             "def test_mul():\n    assert mul(3, 4) == 12\n",
             encoding="utf-8",
         )
+        runtime = wt / ".platform_v1_runtime" / "scratch"
+        runtime.parent.mkdir()
+        runtime.write_text("staged runtime only\n", encoding="utf-8")
+        _git(["add", "-f", "--", str(runtime.relative_to(wt))], wt)
         res = deliver_local_workspace(
             store,
             task_id=task.id,
@@ -139,6 +143,13 @@ def test_local_delivery_validates_commits_branch_and_exports_applicable_patch(tm
         assert patch_file.exists() and manifest_file.exists()
         manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
         assert manifest["commit_sha"] == res.commit_sha
+        assert set(manifest["changed_files"]) == {"app.py", "test_app.py"}
+        assert set(_git(["diff-tree", "--no-commit-id", "--name-only", "-r", res.commit_sha], wt).splitlines()) == {
+            "app.py", "test_app.py",
+        }
+        assert ".platform_v1_runtime" not in patch_file.read_text(encoding="utf-8")
+        assert _git(["diff", "--cached", "--name-only"], wt) == ".platform_v1_runtime/scratch"
+        assert runtime.read_text(encoding="utf-8") == "staged runtime only\n"
         _git(["apply", "--check", str(patch_file)], repo)
 
         # TaskStore persisted BOTH ValidationCommand and LocalDelivery evidence
@@ -596,3 +607,25 @@ def test_adversarial_guards_shadowing_branch_clobber_subdir_and_coverage_source(
             _git(["worktree", "remove", "--force", str(wt2)], impostor)
     finally:
         _git(["worktree", "remove", "--force", str(wt1)], impostor)
+
+@pytest.mark.parametrize("legacy_source", [False, True])
+def test_registered_project_root_reaches_opencode_dispatch_and_resume(tmp_path, monkeypatch, legacy_source):
+    from reverse_agent.platform_v1 import durable_execution, task_execution
+    from reverse_agent.platform_v1.task_runtime import ExecutorRouter
+
+    project = _init_repo(tmp_path / "project")
+    registry = tmp_path / "projects.json"
+    register_project_workspace(registry, repository="local/project", repo_dir=project)
+    monkeypatch.setenv("REVERSE_AGENT_PROJECT_REGISTRY", str(registry))
+    if legacy_source:
+        other = _init_repo(tmp_path / "other", origin_url="https://github.com/example/other")
+        monkeypatch.setenv("REVERSE_AGENT_REPO_DIR", str(other))
+    else:
+        monkeypatch.delenv("REVERSE_AGENT_REPO_DIR", raising=False)
+    store = TaskStore(tmp_path / "tasks.db")
+    task = store.create_task(title="Use project", repository="local/project", executor_kind="opencode")
+    service = durable_execution.DurableExecutionService(store=store, router=ExecutorRouter())
+
+    assert Path(task_execution._build_executor_kwargs(task)["repo_dir"]) == project
+    assert Path(service._build_executor_kwargs(task)["repo_dir"]) == project
+    assert Path(durable_execution._build_resume_executor_kwargs(stored_task=task)["repo_dir"]) == project
