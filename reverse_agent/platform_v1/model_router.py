@@ -475,7 +475,7 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
             candidate,
             reset.get("announced_at"),
             reset.get("expected_reset_at"),
-            assumed=bool(reset.get("assumed", True)),
+            assumed=reset.get("assumed") is not False,
         ):
             # This account's week began after the announcement: its reset has
             # happened. Every drain effect ends here (pacing, the reserve bypass,

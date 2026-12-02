@@ -666,3 +666,7 @@ def test_same_timestamp_done_does_not_override_next_announcement():
     assert signal["state"] == "PLAN_ONLY"
     assert signal["assumed"] is False
     assert signal["expected_reset_at"] == "2026-12-03T07:59:00Z"
+    # Once the stated expected time passes on a tie, REFRESH_QUOTA must still fire (not UNKNOWN).
+    after_expected = _dt(2026, 12, 3, 8, 5, 0, tzinfo=_tz.utc)
+    signal_after = routing_signal(obs, now=after_expected)
+    assert signal_after["state"] == "REFRESH_QUOTA"

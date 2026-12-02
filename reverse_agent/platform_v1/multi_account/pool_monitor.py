@@ -258,7 +258,7 @@ class PoolMonitor:
             # Without an announcement time routing cannot tell a renewed week either.
             drain_since = epoch_seconds(codex_reset.get("announced_at")) or now
             drain_expected_at = epoch_seconds(codex_reset.get("expected_reset_at"))
-            drain_assumed = bool(codex_reset.get("assumed", True))
+            drain_assumed = codex_reset.get("assumed") is not False
         rows = [account_row(status, cooldown=cooldowns.get(status.account_ref), pace=pace,
                             drain_since=drain_since, drain_expected_at=drain_expected_at,
                             drain_assumed=drain_assumed,

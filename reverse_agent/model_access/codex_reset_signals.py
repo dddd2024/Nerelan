@@ -533,7 +533,11 @@ def routing_signal(observation: ResetObservation, *, now: datetime,
     completed = [e for e in observation.events if e.action == "REFRESH_QUOTA"]
     latest_done = max(completed, key=posted, default=None)
     latest = max(candidates, key=lambda c: c[0], default=None)
-    if latest_done is not None and (latest is None or posted(latest_done) > latest[0]):
+    if latest_done is not None and (
+        latest is None
+        or posted(latest_done) > latest[0]
+        or (posted(latest_done) == latest[0] and now >= latest[1])
+    ):
         return {"state": "REFRESH_QUOTA", "validated": True, "scope": "global", "kind": "global_reset",
                 "expected_reset_at": latest_done.published_at, "announcement_id": latest_done.event_id,
                 "source_url": latest_done.source_url}
