@@ -131,6 +131,7 @@ class UnattendedCoordinator:
         idle_wait_hint: Any | None = None,
         quota_wait_target: str | None = None,
         landing_loop=None, publication=None, goals=None,
+        conflict_repairer: Any | None = None,
         disk_guard: Any | None = None,
         usage_reconciler: Callable[[Any], Any] | None = None,
     ) -> None:
@@ -142,6 +143,7 @@ class UnattendedCoordinator:
         self.landing_loop = landing_loop
         self.publication = publication
         self.goals = goals
+        self.conflict_repairer = conflict_repairer
         self.quota_preparer = quota_preparer
         # goal_id -> moves; quota-held tasks to an equal-or-higher-tier model (#1313 D).
         self.quota_rerouter = quota_rerouter
@@ -600,6 +602,40 @@ class UnattendedCoordinator:
             goal = self.control_store.get_goal(row["goal_id"])
             if goal.window_id:
                 self.landing_loop.tick(row["identity"], window_id=goal.window_id)
+        if window is not None and self.conflict_repairer is not None and not self._refresh_disk_hold():
+            for crow in self.control_store.list_conflict_blocked_landings(limit=10):
+                cgoal = self.control_store.get_goal(crow["goal_id"])
+                if cgoal.window_id != window.id:
+                    continue
+                landing_state = self.control_store.get_landing(crow["identity"])
+                try:
+                    observed = self.landing_loop.github.observe_pr(dict(landing_state))
+                    obs_head = str(observed.get("head_sha") or "")
+                    if observed.get("state") == "OPEN" and obs_head and obs_head != landing_state["head_sha"]:
+                        # Crash-between-push-and-local-update (or external resolving push) reconciliation:
+                        # supersede the old conflict-blocked row and register a fresh PENDING landing
+                        # row for obs_head, which still requires fresh exact-head CI and review.
+                        self.control_store.complete_conflict_repair_landing(
+                            old_identity=landing_state["identity"],
+                            repository=landing_state["repository"],
+                            goal_id=landing_state["goal_id"],
+                            pr_number=int(landing_state["pr_number"]),
+                            new_head_sha=obs_head,
+                            review_round=int(landing_state.get("review_round") or 1) + 1,
+                        )
+                        break
+                    if (observed.get("state") == "OPEN"
+                            and obs_head == landing_state["head_sha"]
+                            and observed.get("main_sha")):
+                        self.conflict_repairer.repair_landing(
+                            landing_state,
+                            main_sha=str(observed["main_sha"]),
+                            pr_branch=observed.get("head_branch"),
+                        )
+                        break
+                except Exception as exc:  # noqa: BLE001 - bounded conflict repair never blocks coordinator
+                    self._last_error = f"conflict_repair_error:{type(exc).__name__}"
+                    break
 
     def _tick_impl(self, *, background: bool) -> int:
         if self._stop.is_set():
