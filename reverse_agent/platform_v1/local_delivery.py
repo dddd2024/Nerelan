@@ -149,8 +149,15 @@ def deliver_local_workspace(
     validation_commands: Sequence[Sequence[str]] = (),
     target_branch: str = "",
     validation_timeout_seconds: int = 300,
+    allow_unvalidated: bool = False,
 ) -> LocalDeliveryResult:
-    """Validate an isolated detached task worktree and deliver it locally without GitHub."""
+    """Validate an isolated detached task worktree and deliver it locally without GitHub.
+
+    Idempotent & crash-recoverable: if a prior attempt already committed this exact
+    (goal_id, task_id) delivery commit inside the detached worktree and crashed before
+    branch/patch/manifest/evidence completed, re-running resumes from that commit without
+    failing on a clean worktree or duplicating LocalDelivery evidence.
+    """
     task = store.get_task(task_id)
     wt = Path(worktree_path).resolve()
     repo = Path(repo_dir).resolve()
@@ -193,17 +200,33 @@ def deliver_local_workspace(
     if checked_out.returncode == 0 and checked_out.stdout.strip() == branch:
         return LocalDeliveryResult("FAILED", "delivery_branch_currently_checked_out", goal_id, task_id, task.repository)
 
+    normalized_cmds = [
+        tuple(str(tok) for tok in raw_cmd if str(tok).strip())
+        for raw_cmd in validation_commands
+    ]
+    normalized_cmds = [cmd for cmd in normalized_cmds if cmd]
+    if not normalized_cmds and not allow_unvalidated:
+        return LocalDeliveryResult("FAILED", "validation_commands_required", goal_id, task_id, task.repository)
+
     base_res = _run_git(["rev-parse", "HEAD"], cwd=wt)
     if base_res.returncode != 0 or not base_res.stdout.strip():
         return LocalDeliveryResult("FAILED", "worktree_head_unavailable", goal_id, task_id, task.repository)
-    base_sha = base_res.stdout.strip()
+    head_sha = base_res.stdout.strip()
+    commit_msg = f"nerelan({goal_id}): deliver task {task_id}"
+
+    # Check if we are resuming/reconciling an already-committed delivery after a crash.
+    changed = tuple(_status_paths(wt))
+    resuming_commit = False
+    if not changed:
+        subj_res = _run_git(["log", "-1", "--format=%s", "HEAD"], cwd=wt)
+        if subj_res.returncode == 0 and subj_res.stdout.strip() == commit_msg:
+            resuming_commit = True
+        else:
+            return LocalDeliveryResult("FAILED", "no_deliverable_changes", goal_id, task_id, task.repository)
 
     # 1. Run deterministic validation commands and persist ValidationCommand evidence.
     outcomes: list[ValidationCommandOutcome] = []
-    for raw_cmd in validation_commands:
-        cmd = tuple(str(tok) for tok in raw_cmd if str(tok).strip())
-        if not cmd:
-            continue
+    for cmd in normalized_cmds:
         t0 = time.monotonic()
         try:
             proc = subprocess.run(
@@ -231,14 +254,24 @@ def deliver_local_workspace(
         dur_ms = int((time.monotonic() - t0) * 1000)
         outcome = ValidationCommandOutcome(cmd, rc, dur_ms, out_ex, err_ex)
         outcomes.append(outcome)
-        store.add_evidence(
-            task_id,
-            category="ValidationCommand",
-            label=" ".join(cmd)[:120],
-            value=f"rc={rc} ({dur_ms}ms)",
-            status="PASSED" if rc == 0 else "FAILED",
-            detail=json.dumps(outcome.to_dict(), ensure_ascii=False),
-        )
+        try:
+            store.add_evidence(
+                task_id,
+                category="ValidationCommand",
+                label=" ".join(cmd)[:120],
+                value=f"rc={rc} ({dur_ms}ms)",
+                status="PASSED" if rc == 0 else "FAILED",
+                detail=json.dumps(outcome.to_dict(), ensure_ascii=False),
+            )
+        except TaskStoreError:
+            return LocalDeliveryResult(
+                "FAILED",
+                "validation_evidence_persist_failed",
+                goal_id,
+                task_id,
+                task.repository,
+                validations=tuple(outcomes),
+            )
         if rc != 0:
             return LocalDeliveryResult(
                 "FAILED",
@@ -249,64 +282,60 @@ def deliver_local_workspace(
                 validations=tuple(outcomes),
             )
 
-    # 2. Verify actual non-runtime changes exist and pass git diff --cached --check.
-    changed = tuple(_status_paths(wt))
-    if not changed:
-        return LocalDeliveryResult(
-            "FAILED",
-            "no_deliverable_changes",
-            goal_id,
-            task_id,
-            task.repository,
-            validations=tuple(outcomes),
-        )
+    # 2. Commit new changes (or reuse the already-committed delivery commit on crash recovery).
+    if resuming_commit:
+        commit_sha = head_sha
+        parent_res = _run_git(["rev-parse", "HEAD~1"], cwd=wt)
+        base_sha = parent_res.stdout.strip() if parent_res.returncode == 0 else ""
+        names_res = _run_git(["diff-tree", "--no-commit-id", "--name-only", "-r", commit_sha], cwd=wt)
+        changed = tuple(line.strip() for line in names_res.stdout.splitlines() if line.strip())
+    else:
+        base_sha = head_sha
+        add_res = _run_git(["add", "-A", "--", *changed], cwd=wt)
+        if add_res.returncode != 0:
+            return LocalDeliveryResult(
+                "FAILED",
+                "git_stage_failed",
+                goal_id,
+                task_id,
+                task.repository,
+                changed_files=changed,
+                validations=tuple(outcomes),
+            )
 
-    add_res = _run_git(["add", "-A", "--", *changed], cwd=wt)
-    if add_res.returncode != 0:
-        return LocalDeliveryResult(
-            "FAILED",
-            "git_stage_failed",
-            goal_id,
-            task_id,
-            task.repository,
-            changed_files=changed,
-            validations=tuple(outcomes),
-        )
+        diff_check = _run_git(["diff", "--cached", "--check"], cwd=wt)
+        if diff_check.returncode != 0:
+            return LocalDeliveryResult(
+                "FAILED",
+                "git_diff_check_failed",
+                goal_id,
+                task_id,
+                task.repository,
+                changed_files=changed,
+                validations=tuple(outcomes),
+            )
 
-    diff_check = _run_git(["diff", "--cached", "--check"], cwd=wt)
-    if diff_check.returncode != 0:
-        return LocalDeliveryResult(
-            "FAILED",
-            "git_diff_check_failed",
-            goal_id,
-            task_id,
-            task.repository,
-            changed_files=changed,
-            validations=tuple(outcomes),
-        )
+        commit_args: list[str] = []
+        if _run_git(["config", "--get", "user.name"], cwd=wt).returncode != 0:
+            commit_args += ["-c", "user.name=Nerelan"]
+        if _run_git(["config", "--get", "user.email"], cwd=wt).returncode != 0:
+            commit_args += ["-c", "user.email=nerelan@local"]
+        commit_res = _run_git([*commit_args, "commit", "-m", commit_msg], cwd=wt)
+        if commit_res.returncode != 0:
+            return LocalDeliveryResult(
+                "FAILED",
+                "git_commit_failed",
+                goal_id,
+                task_id,
+                task.repository,
+                changed_files=changed,
+                validations=tuple(outcomes),
+            )
 
-    commit_args: list[str] = []
-    if _run_git(["config", "--get", "user.name"], cwd=wt).returncode != 0:
-        commit_args += ["-c", "user.name=Nerelan"]
-    if _run_git(["config", "--get", "user.email"], cwd=wt).returncode != 0:
-        commit_args += ["-c", "user.email=nerelan@local"]
-    commit_msg = f"nerelan({goal_id}): deliver task {task_id}"
-    commit_res = _run_git([*commit_args, "commit", "-m", commit_msg], cwd=wt)
-    if commit_res.returncode != 0:
-        return LocalDeliveryResult(
-            "FAILED",
-            "git_commit_failed",
-            goal_id,
-            task_id,
-            task.repository,
-            changed_files=changed,
-            validations=tuple(outcomes),
-        )
-
-    head_res = _run_git(["rev-parse", "HEAD"], cwd=wt)
-    if head_res.returncode != 0 or not head_res.stdout.strip():
-        return LocalDeliveryResult("FAILED", "commit_sha_unavailable", goal_id, task_id, task.repository)
-    commit_sha = head_res.stdout.strip()
+        new_head = _run_git(["rev-parse", "HEAD"], cwd=wt)
+        if new_head.returncode != 0 or not new_head.stdout.strip():
+            return LocalDeliveryResult("FAILED", "commit_sha_unavailable", goal_id, task_id, task.repository)
+        commit_sha = new_head.stdout.strip()
 
     # 3. Create/update non-destructive local delivery branch in repo_dir.
     branch_res = _run_git(["branch", "-f", branch, commit_sha], cwd=repo)
@@ -322,7 +351,7 @@ def deliver_local_workspace(
             validations=tuple(outcomes),
         )
 
-    # 4. Export unified patch + delivery_manifest.json atomically.
+    # 4. Export unified patch + per-task manifest atomically (never overwrites sibling tasks).
     patch_res = _run_git(["format-patch", "-1", commit_sha, "--stdout"], cwd=wt)
     if patch_res.returncode != 0:
         return LocalDeliveryResult(
@@ -337,9 +366,11 @@ def deliver_local_workspace(
             validations=tuple(outcomes),
         )
 
-    delivery_dir = out_root / goal_id
+    delivery_dir = (out_root / goal_id).resolve()
+    if out_root not in delivery_dir.parents:
+        return LocalDeliveryResult("FAILED", "invalid_delivery_identifier", goal_id, task_id, task.repository)
     patch_path = delivery_dir / f"{task_id}.patch"
-    manifest_path = delivery_dir / "delivery_manifest.json"
+    manifest_path = delivery_dir / f"{task_id}.manifest.json"
     _atomic_write_text(patch_path, patch_res.stdout)
     manifest = {
         "goal_id": goal_id,
@@ -350,22 +381,41 @@ def deliver_local_workspace(
         "branch": branch,
         "changed_files": list(changed),
         "patch_path": str(patch_path),
+        "manifest_path": str(manifest_path),
         "validations": [o.to_dict() for o in outcomes],
     }
     _atomic_write_text(manifest_path, json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
 
-    # 5. Persist durable LocalDelivery evidence on TaskStore.
-    try:
-        store.add_evidence(
-            task_id,
-            category="LocalDelivery",
-            label=branch,
-            value=commit_sha,
-            status="DELIVERED",
-            detail=json.dumps(manifest, ensure_ascii=False),
-        )
-    except TaskStoreError:
-        pass
+    # 5. Persist durable LocalDelivery evidence on TaskStore (idempotent, NEVER swallowed on error).
+    refreshed = store.get_task(task_id)
+    already_recorded = any(
+        ev.get("category") == "LocalDelivery" and ev.get("value") == commit_sha
+        for ev in refreshed.evidence_refs
+    )
+    if not already_recorded:
+        try:
+            store.add_evidence(
+                task_id,
+                category="LocalDelivery",
+                label=branch,
+                value=commit_sha,
+                status="DELIVERED",
+                detail=json.dumps(manifest, ensure_ascii=False),
+            )
+        except TaskStoreError:
+            return LocalDeliveryResult(
+                "FAILED",
+                "delivery_evidence_persist_failed",
+                goal_id,
+                task_id,
+                task.repository,
+                branch=branch,
+                commit_sha=commit_sha,
+                patch_path=str(patch_path),
+                manifest_path=str(manifest_path),
+                changed_files=changed,
+                validations=tuple(outcomes),
+            )
 
     return LocalDeliveryResult(
         status="DELIVERED",

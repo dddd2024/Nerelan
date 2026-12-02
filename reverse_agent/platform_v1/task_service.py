@@ -796,6 +796,7 @@ class _TaskHandler(BaseHTTPRequestHandler):
                     delivery_root=delivery_root,
                     validation_commands=val_cmds or (),
                     target_branch=str(payload.get("target_branch") or ""),
+                    allow_unvalidated=bool(payload.get("allow_unvalidated", False)),
                 )
                 status_code = HTTPStatus.OK if result.status == "DELIVERED" else HTTPStatus.CONFLICT
                 self._send_json(

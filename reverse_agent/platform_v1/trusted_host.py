@@ -226,6 +226,7 @@ class CombinedTrustedHost:
         self._research_loop = None
         self._radar = None
         self._workspace_reclaimer = None
+        self._owned_project_registry_env: str | None = None
 
         from .native_goal_admission import NativeGoalAdmission
         self._native_goal_admission = NativeGoalAdmission(self)
@@ -2395,6 +2396,12 @@ class CombinedTrustedHost:
     ) -> None:
         if self._started_servers:
             raise RuntimeError("trusted_host_already_started")
+        if not str(os.environ.get("REVERSE_AGENT_PROJECT_REGISTRY", "")).strip():
+            db_path = getattr(self._task_store, "db_path", "")
+            if db_path and str(db_path) != ":memory:":
+                default_reg = str(Path(str(db_path)).resolve().parent / "project_workspaces.json")
+                os.environ["REVERSE_AGENT_PROJECT_REGISTRY"] = default_reg
+                self._owned_project_registry_env = default_reg
         self._magpie.start()
         self._refresh_external_session_auth(True)
 
@@ -2661,6 +2668,10 @@ class CombinedTrustedHost:
         self._task_server = None
         self._relay_server_inner = None
         self._relay_manager.release_all()
+        if self._owned_project_registry_env is not None:
+            if os.environ.get("REVERSE_AGENT_PROJECT_REGISTRY") == self._owned_project_registry_env:
+                os.environ.pop("REVERSE_AGENT_PROJECT_REGISTRY", None)
+            self._owned_project_registry_env = None
 
     def stop(self) -> None:
         self._cleanup_runtime_resources(close_account_auth=True)

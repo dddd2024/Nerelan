@@ -351,18 +351,135 @@ def test_http_projects_and_deliver_local_endpoints(tmp_path: Path, monkeypatch):
         code, body = req("POST", f"/api/tasks/{task.id}/deliver-local", {"worktree_path": str(repo)})
         assert code == 403 and body["error"] == "host_derived_delivery_inputs_required"
 
-        # 5. Mark task READY_FOR_REVIEW, edit isolated worktree, deliver via HTTP -> 200 DELIVERED
+        # 5. Mark task READY_FOR_REVIEW, edit isolated worktree
         store._conn.execute("UPDATE tasks SET status='READY_FOR_REVIEW' WHERE id=?", (task.id,))
         wt = ws_root / task.id
         _git(["worktree", "add", "--detach", str(wt), "HEAD"], repo)
         try:
             (wt / "app.py").write_text("def add(a, b):\n    return a + b + 1\n", encoding="utf-8")
+            # 5a. Without validation_commands and allow_unvalidated=False, fails closed (409)
             code, body = req("POST", f"/api/tasks/{task.id}/deliver-local", {})
+            assert code == 409 and body["reason"] == "validation_commands_required", (code, body)
+
+            # 5b. With explicit allow_unvalidated=True, delivers cleanly (200 DELIVERED)
+            code, body = req("POST", f"/api/tasks/{task.id}/deliver-local", {"allow_unvalidated": True})
             assert code == 200 and body["status"] == "DELIVERED", (code, body)
             assert body["branch"].startswith("nerelan/")
             assert Path(body["patch_path"]).exists()
+            assert Path(body["manifest_path"]).name == f"{task.id}.manifest.json"
         finally:
             _git(["worktree", "remove", "--force", str(wt)], repo)
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_local_delivery_hardening_isolation_crash_recovery_and_evidence_failure(tmp_path: Path):
+    from reverse_agent.platform_v1.run_store import TaskStoreError
+
+    repo = _init_repo(tmp_path / "hardened", origin_url=None)
+    store = TaskStore(tmp_path / "tasks.db")
+    t1 = store.create_task(title="Task one", repository="local/hardened", executor_kind="deterministic_fixture")
+    t2 = store.create_task(title="Task two", repository="local/hardened", executor_kind="deterministic_fixture")
+
+    wt1 = tmp_path / "ws" / t1.id
+    wt2 = tmp_path / "ws" / t2.id
+    _git(["worktree", "add", "--detach", str(wt1), "HEAD"], repo)
+    _git(["worktree", "add", "--detach", str(wt2), "HEAD"], repo)
+    try:
+        # 1. Fail closed when validation_commands is omitted and allow_unvalidated=False
+        (wt1 / "app.py").write_text("def add(a, b):\n    return a + b + 10\n", encoding="utf-8")
+        r_noval = deliver_local_workspace(
+            store, task_id=t1.id, goal_id="goal-shared", worktree_path=wt1,
+            repo_dir=repo, delivery_root=tmp_path / "deliveries",
+        )
+        assert r_noval.status == "FAILED" and r_noval.reason == "validation_commands_required"
+
+        # 2. Multi-task manifest isolation under the same goal_id
+        r1 = deliver_local_workspace(
+            store, task_id=t1.id, goal_id="goal-shared", worktree_path=wt1,
+            repo_dir=repo, delivery_root=tmp_path / "deliveries",
+            validation_commands=[[sys.executable, "-c", "print('ok1')"]],
+        )
+        assert r1.status == "DELIVERED"
+        (wt2 / "app.py").write_text("def add(a, b):\n    return a + b + 20\n", encoding="utf-8")
+        r2 = deliver_local_workspace(
+            store, task_id=t2.id, goal_id="goal-shared", worktree_path=wt2,
+            repo_dir=repo, delivery_root=tmp_path / "deliveries",
+            validation_commands=[[sys.executable, "-c", "print('ok2')"]],
+        )
+        assert r2.status == "DELIVERED"
+        assert Path(r1.manifest_path) != Path(r2.manifest_path)
+        assert Path(r1.manifest_path).exists() and Path(r2.manifest_path).exists()
+        assert json.loads(Path(r1.manifest_path).read_text(encoding="utf-8"))["task_id"] == t1.id
+        assert json.loads(Path(r2.manifest_path).read_text(encoding="utf-8"))["task_id"] == t2.id
+
+        # 3. Crash recovery & idempotent retry after commit: delete delivery branch and re-run
+        _git(["branch", "-D", r1.branch], repo)
+        before_ev_count = sum(1 for ev in store.get_task(t1.id).evidence_refs if ev["category"] == "LocalDelivery")
+        r1_retry = deliver_local_workspace(
+            store, task_id=t1.id, goal_id="goal-shared", worktree_path=wt1,
+            repo_dir=repo, delivery_root=tmp_path / "deliveries",
+            validation_commands=[[sys.executable, "-c", "print('ok1')"]],
+        )
+        assert r1_retry.status == "DELIVERED"
+        assert r1_retry.commit_sha == r1.commit_sha
+        assert _git(["rev-parse", r1.branch], repo) == r1.commit_sha
+        after_ev_count = sum(1 for ev in store.get_task(t1.id).evidence_refs if ev["category"] == "LocalDelivery")
+        assert after_ev_count == before_ev_count  # Idempotent: no duplicate LocalDelivery evidence
+
+        # 4. Evidence persistence failure must fail closed (never report DELIVERED)
+        t3 = store.create_task(title="Task three", repository="local/hardened", executor_kind="deterministic_fixture")
+        wt3 = tmp_path / "ws" / t3.id
+        _git(["worktree", "add", "--detach", str(wt3), "HEAD"], repo)
+        try:
+            (wt3 / "app.py").write_text("def add(a, b):\n    return a + b + 30\n", encoding="utf-8")
+            orig_add_ev = store.add_evidence
+
+            def failing_add_evidence(*args, **kwargs):
+                if kwargs.get("category") == "LocalDelivery" or (len(args) >= 2 and args[1] == "LocalDelivery"):
+                    raise TaskStoreError("simulated_db_failure")
+                return orig_add_ev(*args, **kwargs)
+
+            store.add_evidence = failing_add_evidence  # type: ignore[method-assign]
+            try:
+                r3 = deliver_local_workspace(
+                    store, task_id=t3.id, goal_id="goal-shared", worktree_path=wt3,
+                    repo_dir=repo, delivery_root=tmp_path / "deliveries",
+                    validation_commands=[[sys.executable, "-c", "print('ok3')"]],
+                )
+                assert r3.status == "FAILED" and r3.reason == "delivery_evidence_persist_failed"
+            finally:
+                store.add_evidence = orig_add_ev  # type: ignore[method-assign]
+        finally:
+            _git(["worktree", "remove", "--force", str(wt3)], repo)
+    finally:
+        _git(["worktree", "remove", "--force", str(wt1)], repo)
+        _git(["worktree", "remove", "--force", str(wt2)], repo)
+
+
+def test_trusted_host_wires_default_project_registry_env(tmp_path: Path, monkeypatch):
+    import os
+    from reverse_agent.platform_v1.trusted_host import CombinedTrustedHost
+
+    monkeypatch.delenv("REVERSE_AGENT_PROJECT_REGISTRY", raising=False)
+    repo = _init_repo(tmp_path / "host_proj", origin_url=None)
+    db_path = tmp_path / "runtime" / "tasks.db"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    expected_reg = (db_path.parent / "project_workspaces.json").resolve()
+    register_project_workspace(expected_reg, repository="local/hostproj", repo_dir=repo, mode="local")
+
+    host = CombinedTrustedHost(
+        task_db_path=str(db_path),
+        model_control_port=0,
+        task_api_port=0,
+        vault=None,
+    )
+    host.start(coordinator_paused=True)
+    try:
+        assert Path(os.environ["REVERSE_AGENT_PROJECT_REGISTRY"]).resolve() == expected_reg
+        binding = resolve_repository_workspace("local/hostproj")
+        assert binding.repo_dir == repo.resolve() and binding.mode == "local"
+    finally:
+        host.stop()
+    assert "REVERSE_AGENT_PROJECT_REGISTRY" not in os.environ

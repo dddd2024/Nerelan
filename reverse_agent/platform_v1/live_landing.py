@@ -241,7 +241,7 @@ class RoutedLandingGitHubAdapter:
             if name in _READ_ONLY_LANDING_METHODS:
                 try:
                     binding = resolve_repository_workspace(state["repository"])
-                    if binding.mode != "github":
+                    if getattr(binding, "mode", "github") != "github":
                         raise TaskStoreError("github_landing_requires_github_repository")
                     repo_dir = binding.repo_dir
                 except (RepositoryWorkspaceError, KeyError) as exc:
