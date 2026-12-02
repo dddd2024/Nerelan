@@ -710,7 +710,19 @@ class UnattendedCoordinator:
             try:
                 if task.status == "QUOTA_WAIT" and self.quota_preparer is None:
                     raise TaskStoreError("QUOTA_WAIT:fresh_evidence_unavailable")
-                feedback_identity = self.quota_preparer(task) if self.quota_preparer is not None else None
+                zero_dispatch_resume = (
+                    task.status == "INTERRUPTED"
+                    and self.control_store.is_zero_dispatch_resume(
+                        task_id,
+                        execution_authority_sha=self.execution_authority_sha,
+                        planning_sha=self.planning_sha,
+                    )
+                )
+                feedback_identity = (
+                    None
+                    if zero_dispatch_resume or self.quota_preparer is None
+                    else self.quota_preparer(task)
+                )
                 if skip_initial_auth:
                     if not self.autonomy.authorize(
                         window_id=window.id,
@@ -729,6 +741,7 @@ class UnattendedCoordinator:
                     lease_ms=self.claim_lease_ms,
                     expected_binding=task.binding_ref,
                     **({"feedback_identity": feedback_identity} if feedback_identity is not None else {}),
+                    **({"skip_quota_admission": True} if zero_dispatch_resume else {}),
                 )
             except TaskStoreError as exc:
                 self._settle_dispatch(task_id, False)
@@ -1342,6 +1355,7 @@ class UnattendedCoordinator:
                         self.reconcile()
                     except Exception as exc:  # a reconcile fault must not stop dispatch
                         self._last_error = f"reconcile_failed:{type(exc).__name__}"
+                    self._maybe_periodic_group_sync()
                 elif self._has_due_escalation_sweep():
                     try:
                         self._sweep_escalations(stop_event=self._stop)
@@ -1382,6 +1396,32 @@ class UnattendedCoordinator:
                     "coordinator_stop_requested_from_worker",
                 }:
                     self._last_error = ""
+
+    def _maybe_periodic_group_sync(self) -> None:
+        """Bounded periodic Magpie group sync when idle; never disrupts dispatch (#1664)."""
+        with self._lifecycle_lock:
+            busy = bool(self._batch_threads)
+        if busy:
+            return
+        db_dir = os.environ.get("REVERSE_AGENT_TASK_DB_DIR", "").strip()
+        state_path = Path(db_dir) / "model_setup_state.json" if db_dir else None
+        if state_path is None or not state_path.exists():
+            return
+        cache_path = Path(db_dir) / "magpie_usage_cache.jsonl"
+        now_m = time.monotonic()
+        try:
+            from .group_sync import maybe_periodic_group_sync
+            ran, _ = maybe_periodic_group_sync(
+                state_path,
+                cache_path=cache_path if cache_path.exists() else None,
+                last_run_monotonic=getattr(self, "_group_sync_at", None),
+                now_monotonic=now_m,
+            )
+            if ran:
+                self._group_sync_at = now_m
+        except Exception as exc:  # noqa: BLE001 - periodic sync fault must never stop dispatch
+            self._group_sync_at = now_m
+            self._last_error = f"group_sync_failed:{type(exc).__name__}"
 
     def _execute_task(self, task_id: str) -> Any:
         if self.task_executor is not None:

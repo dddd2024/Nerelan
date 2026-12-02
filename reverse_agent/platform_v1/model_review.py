@@ -5,6 +5,8 @@ of the model's verdict. No implementation acceptance shortcut applies here.
 """
 from __future__ import annotations
 
+import re
+
 import hashlib
 import json
 import os
@@ -34,6 +36,14 @@ _TRUNCATED_AUTHOR_FAILURES = frozenset({
     "claude_code_frame_limit_exceeded",
     "codex_frame_limit_exceeded",
     "timeout",
+    "codex_timeout",
+    "claude_code_timeout",
+    "codex_tool_launch_failed",
+    "quota_exhausted",
+    "claude_code_usage_limit",
+    "codex_usage_limit",
+    "claude_code_turn_failed:api_error_400",
+    "codex_turn_failed",
     "api_error_429",
     "executor_stalled",
     "server_stream_stalled",
@@ -61,6 +71,14 @@ NO_REPLY_CAUSES = frozenset({"timeout", "transport_error", "model_review_process
 LEGACY_NO_REPLY_CAUSES = NO_REPLY_CAUSES | frozenset({"TimeoutError", "OSError", "ConnectionError",
     "ConnectionResetError", "ConnectionAbortedError", "ConnectionRefusedError", "BrokenPipeError",
     "URLError", "TimeoutExpired"})
+
+
+_NATIVE_CLI_CAUSE = re.compile(r"(?:codex|claude_code)_[a-z0-9_]{1,80}")
+
+
+def native_cli_failure(cause: str) -> bool:
+    """A typed failure code of the native Codex / Claude Code executors."""
+    return bool(_NATIVE_CLI_CAUSE.fullmatch(cause or ""))
 
 
 class CompletionUnknown(TaskStoreError):
@@ -247,7 +265,28 @@ def parse_response(text: str, *, normalize: bool = True) -> dict[str, Any]:
             )[:MAX_REVIEW_FINDINGS]]
         return {"verdict": result["verdict"], "findings": findings}
     except (ValueError, TypeError, KeyError, RecursionError) as exc:
-        raise TaskStoreError("model_review_invalid_output") from exc
+        # The sub-reason names why, so a repeated failure is diagnosable (#1533); the
+        # classification stays model_review_invalid_output.
+        raise TaskStoreError("model_review_invalid_output:" + _invalid_reason(text, exc)) from exc
+
+
+def _invalid_reason(text: Any, exc: BaseException) -> str:
+    if not isinstance(text, str):
+        return "response_not_text"
+    try:
+        size = len(text.encode())
+    except UnicodeEncodeError:
+        return "response_not_utf8"
+    if size > 256 * 1024:
+        return "response_too_large"
+    stripped = text.strip()
+    if not stripped:
+        return "response_empty"
+    if stripped.startswith("```"):
+        return "fenced_json"
+    if isinstance(exc, json.JSONDecodeError):
+        return "not_json"
+    return "schema_mismatch"
 
 
 def workspace_identity(root: Path) -> dict[str, Any]:
@@ -347,12 +386,14 @@ def review_authors(store, task, binding):
         ids = {links[source]["task_id"]}
         ids.update(row["from_task_id"] for row in history
                    if row["plan_task_id"] == source and int(row["goal_revision"]) == goal.revision)
+        lineage_memo = {}
         for author_id in ids:
             observations = store.list_usage_observations(author_id)
             observed = {model_router.model_identity(row.model_id, groups) for row in observations if row.model_id}
             author_task = store.get_task(author_id)
-            if goals._authored_nothing_without_usage(author_task, observations):
-                continue  # called no model and introduced no tree change: it authored nothing
+            if not goals._attempt_is_review_author(author_task, observations,
+                    producer_id=links[source]["task_id"], lineage_ids=ids, memo=lineage_memo):
+                continue  # its own tree never reached the reviewed artifact
             if not observed or "" in observed:
                 raise TaskStoreError("review_not_independent")
             if author_task.executor_kind in {"codex", "claude_code"}:
@@ -576,7 +617,13 @@ def execute_review(service, task_id, workspace_root, lease):
                     raise CompletionUnknown(f"model_review_completion_unknown:response_unsaved: reviewer call "
                         f"{operation.operation_id} completed but its response was not saved ({cause}); "
                         "journal stays PENDING, not replayed, reconcile manually") from exc
-                if typed and cause not in NO_REPLY_CAUSES:
+                # A native CLI reviewer is a local process the executor ran in its own job:
+                # an executor error escaping execute_review_prepared means that process tree
+                # was torn down (a failed teardown surfaces as OSError instead), so no reply
+                # can still arrive and nothing can bind (#1597, 2026-11-30).
+                native_ended = (not toolless and isinstance(exc, ExecutorRuntimeError)
+                                and native_cli_failure(cause))
+                if typed and cause not in NO_REPLY_CAUSES and not native_ended:
                     raise CompletionUnknown(f"model_review_completion_unknown:{cause}: "
                         f"reviewer call {operation.operation_id} may have completed remotely; journal "
                         "stays PENDING, not replayed, reconcile manually") from exc

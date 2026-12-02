@@ -914,6 +914,36 @@ def test_server_session_error_is_host_cause_and_retains_tree_across_reroute(case
     assert control.get_goal(goal.id).status == "RUNNING"
 
 
+def test_a_wall_timeout_keeps_its_tree_for_the_next_attempt(case, tmp_path):
+    # #1584 live, 2026-11-28: a coding-kimi attempt hit opencode_timeout:3600 after 49 calls
+    # and its tree was discarded, so the next attempt started over from the base.
+    import subprocess
+    from reverse_agent.platform_v1.artifact_handoff import _load_evidence
+    from reverse_agent.platform_v1.contract_recovery import FIXUP
+    root, _, store, control, service, goal, window, task = case
+    store._conn.execute(
+        "UPDATE platform_autonomous_windows SET confirmation_mode='OWNER_WINDOW', expires_at='', max_retries=0 WHERE id=?",
+        (window.id,))
+    store.add_event(task.id, event_type="MODEL_SELECTED", title="Model selected", description="fixture",
+                    metadata={"binding_ref": task.binding_ref, "tier": 2, "context_window": 128000})
+    wt = tmp_path / "wt"
+    subprocess.run(["git", "-C", str(root), "worktree", "add", "--detach", str(wt), "HEAD"], check=True)
+    (wt / "notes.txt").write_text("an hour of partial work\n", encoding="utf-8")
+    store.add_event(task.id, event_type="WORKSPACE_READY", title="wt", description="wt",
+                    metadata={"execution_id": task.execution_id, "workspace": str(wt)})
+    store._conn.execute("UPDATE tasks SET status='FAILED', failure_classification='timeout', "
+                        "failure_detail='opencode_timeout:3600' WHERE id=?", (task.id,))
+    store._conn.commit()
+    service.task_resolver = _stall_resolver([], OTHER_BINDING)
+
+    [step] = service.escalate_failed_tasks(goal.id)
+    retry = store.get_task(step["to_task_id"])
+    assert retry.binding_ref == "other-upstream"
+    assert _load_evidence(retry, FIXUP, retry.execution_id) is not None  # continues the retained tree
+    disp = _load_evidence(store.get_task(task.id), "AttemptDisposition", task.execution_id)
+    assert disp is not None and disp["disposition"] == "reused"
+
+
 def test_patient_server_session_error_waits_for_backoff_after_free_cap(case, monkeypatch):
     from datetime import datetime, timezone
     from reverse_agent.platform_v1 import goal_service as gs
@@ -1113,10 +1143,11 @@ def test_owner_retry_settles_a_dead_local_call_of_a_redeploy_closed_step(case):
 
 
 @pytest.mark.parametrize("variant", ["remote_id", "unknown_state", "interrupted", "not_orphaned",
-                                     "native_executor", "live_lease", "second_call"])
+                                     "non_local_executor", "live_lease", "second_call"])
 def test_host_version_changed_keeps_the_hold_unless_the_call_is_surely_dead(case, monkeypatch, variant):
     """Only a PENDING local call with no external id, on an orphaned run of a FAILED host_version_changed
-    OpenCode attempt with nothing live, is settled; every other unresolved call keeps the step parked."""
+    local CLI attempt (opencode/codex/claude_code) with nothing live, is settled; every other unresolved
+    call keeps the step parked."""
     import time as _time
     _, _, store, control, service, goal, _window, task = case
     kwargs = dict(status="FAILED", classification="host_version_changed", operation_state="PENDING",
@@ -1132,8 +1163,8 @@ def test_host_version_changed_keeps_the_hold_unless_the_call_is_surely_dead(case
     elif variant == "live_lease":
         kwargs["lease_ms"] = int(_time.time() * 1000) + 600000
     _strand(store, task, **kwargs)
-    if variant == "native_executor":
-        store._conn.execute("UPDATE tasks SET executor_kind='codex' WHERE id=?", (task.id,))
+    if variant == "non_local_executor":
+        store._conn.execute("UPDATE tasks SET executor_kind='remote_api' WHERE id=?", (task.id,))
     if variant == "second_call":
         store._conn.execute(
             "INSERT INTO durable_external_operations (operation_id, run_id, task_id, operation_key, "

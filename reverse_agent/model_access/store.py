@@ -23,6 +23,7 @@ from .contracts import (
     ModelProfile,
     anthropic_endpoint,
     is_anthropic_relay_connection,
+    keyless_gateway_base,
 )
 from .os_vault import (
     VaultAdapter,
@@ -1121,18 +1122,24 @@ class ModelProfileStore:
                 from ..platform_v1.codex_executor import validate_codex_model
                 from ..platform_v1.task_runtime import ExecutorRuntimeError
                 prefix = binding.executor_id
+                connection = self._connections[binding.connection_id].connection
+                # A keyless loopback gateway (Magpie) serves both native CLIs directly.
+                gateway = keyless_gateway_base(connection) is not None
                 try:
-                    connection = self._connections[binding.connection_id].connection
                     if binding.executor_id == "claude_code":
                         from ..platform_v1.claude_executor import validate_claude_model
-                        validate_claude_model(binding.model_id, relay_mode=is_anthropic_relay_connection(connection))
+                        validate_claude_model(binding.model_id,
+                                              relay_mode=gateway or is_anthropic_relay_connection(connection))
+                    elif gateway:
+                        from ..platform_v1.codex_executor import validate_gateway_model
+                        validate_gateway_model(binding.model_id)
                     else:
                         validate_codex_model(binding.model_id)
                 except ExecutorRuntimeError as exc:
                     raise ValueError(f"{prefix}_model_id_invalid") from exc
-                connection = self._connections[binding.connection_id].connection
                 upstream = NATIVE_CLI_PROVIDERS[native_provider][0]
-                relay_mode = binding.executor_id == "claude_code" and is_anthropic_relay_connection(connection)
+                relay_mode = gateway or (binding.executor_id == "claude_code"
+                                         and is_anthropic_relay_connection(connection))
                 if not relay_mode and (connection.executor_provider_id != native_provider
                         or connection.upstream_provider_id != upstream
                         or connection.auth_method != "external_cli_session"):
@@ -1192,7 +1199,7 @@ class ModelProfileStore:
             created.append(binding_id)
         return {"created": created, "reused": reused}
 
-    def compatible_executors(self, connection_id: str) -> list[str]:
+    def compatible_executors(self, connection_id: str, *, include_gateway_native: bool = True) -> list[str]:
         with self._lock:
             self._ensure_connection_binding_ready()
             if connection_id not in self._connections:
@@ -1205,12 +1212,16 @@ class ModelProfileStore:
         executors = [] if connection.protocol_family == "anthropic" else ["opencode"]
         if anthropic_endpoint(connection) is not None:
             executors.append("claude_code")
+        if include_gateway_native and keyless_gateway_base(connection) is not None:
+            # A keyless loopback gateway (Magpie) serves both native CLIs directly. They are
+            # bound explicitly, never by catalog auto-binding, so routing does not change by itself.
+            executors += [executor for executor in ("claude_code", "codex") if executor not in executors]
         return executors
 
     def _bind_models_all_executors(self, connection_id: str, model_ids: Any) -> dict[str, Any]:
         created: list[str] = []
         reused: list[str] = []
-        executors = self.compatible_executors(connection_id)
+        executors = self.compatible_executors(connection_id, include_gateway_native=False)
         if not executors:
             raise ValueError("bind_models_no_compatible_executor")
         for executor in executors:

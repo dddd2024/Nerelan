@@ -146,12 +146,22 @@ def test_absolute_lease_lifetime_cap_clamps_the_max_budget(clock):
 
     clock.value += timedelta(seconds=10)
     clock.elapsed = 10.0
-    manager.bind_execution_deadline(lease.lease_id, 3600)
+    manager.bind_execution_deadline(lease.lease_id, 86400)
 
+    # The cap is the executor's 24 h runaway guard plus the setup margin (#1551).
     assert active_of(manager, lease.lease_id).expires_at == issued + timedelta(
-        seconds=3630
+        seconds=86430
     )
     assert active_of(manager, lease.lease_id).execution_deadline_bound is True
+
+
+def test_a_one_hour_budget_binds_exactly_as_before(clock):
+    manager = relay.CredentialRelayManager()
+    lease = manager.create_lease(snapshot(), relay_url="http://127.0.0.1:1")
+    manager.bind_execution_deadline(lease.lease_id, 3600)
+    assert active_of(manager, lease.lease_id).expires_at == clock.value + timedelta(
+        seconds=3630
+    )
 
 
 def test_backward_clock_at_bind_time_is_rejected(clock):
@@ -287,8 +297,8 @@ def test_released_and_expired_leases_are_never_rebound_or_revived(clock):
         float("nan"),
         float("inf"),
         -float("inf"),
-        3600.001,
-        3601,
+        86400.001,
+        86401,  # past the executor runaway guard (#1551)
         10**1000,
         -10**1000,
         "300",

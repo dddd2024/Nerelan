@@ -38,6 +38,8 @@ GATEWAY_COST_CLASSES = {
     "copilot": "subscription",
     "codex": "subscription",
     "claude": "subscription",
+    "zcode": "subscription",
+    "minimax-code": "subscription",
 }
 
 # Conservative physical-pool concurrency caps (#1533) preventing rate-limited free/credit
@@ -163,14 +165,68 @@ _READY_STATES = frozenset({"AVAILABLE", "READY"})
 
 def inherit_group_availability(candidates: list[dict[str, Any]], groups: Mapping[str, Any] | None,
                                paced: Any = ()) -> None:
-    """A declared group with no availability evidence of its own takes a member's.
+    """A declared group with no availability evidence of its own takes a member's,
+    and sibling bindings of the same ``group/`` on the same connection share ``no_credits``.
 
     Availability comes from the binding's own task history or a probe; a new group has
     neither, so it stayed UNKNOWN and ranked behind every single account it fails over
     across, and was never chosen (2026-11-18). A group is AVAILABLE when a declared
     member binding on the same connection is AVAILABLE/READY. Members on a paced
     upstream never lend availability: the group's own pacing decides those.
+
+    Conversely, when one executor binding on a shared Magpie routing group
+    (``group/...``) hits ``no_credits``, sibling bindings on the same connection and
+    canonical group inherit ``UNAVAILABLE: no_credits`` unless a sibling has a newer
+    ``AVAILABLE`` observation (#1533). Existing non-credit ``UNAVAILABLE`` states are
+    never overwritten.
     """
+    from .model_availability import NO_CREDITS, canonical_group_model
+
+    # 1) Propagate newest group-level no_credits across same-connection siblings.
+    newest_no_credits: dict[tuple[Any, str], tuple[float, str, dict[str, Any]]] = {}
+    newest_available: dict[tuple[Any, str], float] = {}
+    for c in candidates:
+        canon = canonical_group_model(c.get("model_id"))
+        conn_id = c.get("connection_id")
+        if not canon.startswith("group/") or not conn_id:
+            continue
+        key = (conn_id, canon.lower())
+        avail = c.get("availability") or {}
+        state = str(avail.get("state", "UNKNOWN")).upper()
+        obs_at = float(avail.get("observed_at") or 0.0)
+        if state == "UNAVAILABLE" and avail.get("reason") == NO_CREDITS:
+            prev = newest_no_credits.get(key)
+            if prev is None or obs_at >= prev[0]:
+                newest_no_credits[key] = (obs_at, str(c.get("binding_id") or ""), avail)
+        elif state in _READY_STATES:
+            if obs_at > newest_available.get(key, -1.0):
+                newest_available[key] = obs_at
+
+    for c in candidates:
+        canon = canonical_group_model(c.get("model_id"))
+        conn_id = c.get("connection_id")
+        if not canon.startswith("group/") or not conn_id:
+            continue
+        key = (conn_id, canon.lower())
+        nc = newest_no_credits.get(key)
+        if nc is None:
+            continue
+        nc_at, source_bid, nc_avail = nc
+        if newest_available.get(key, -1.0) > nc_at:
+            continue  # A newer sibling success supersedes the group no_credits.
+        avail = c.get("availability") or {}
+        state = str(avail.get("state", "UNKNOWN")).upper()
+        obs_at = float(avail.get("observed_at") or 0.0)
+        if state == "UNAVAILABLE" or (state in _READY_STATES and obs_at > nc_at):
+            continue
+        c["availability"] = {
+            **nc_avail,
+            "state": "UNAVAILABLE",
+            "reason": NO_CREDITS,
+            "propagated_from": source_bid,
+        }
+
+    # 2) Lend AVAILABLE from a declared member to an UNKNOWN group.
     ready = {(c.get("connection_id"), str(c.get("model_id", "")).lower()): c.get("binding_id")
              for c in candidates if not routing_group_id(c.get("model_id"))
              and str((c.get("availability") or {}).get("state", "UNKNOWN")).upper() in _READY_STATES}

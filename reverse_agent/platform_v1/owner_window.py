@@ -130,7 +130,8 @@ def resolve_pool(model_store: Any, owner: Mapping[str, Any]
         pool.append(entry)
         shown.append({"binding": entry["binding_ref"], "executor": entry["executor_id"],
                       "model": entry["model_id"], "cost": cost,
-                      "weekly_paced": bool(pace.get("enabled") and entry["executor_id"] in pace.get("executors", ()))})
+                      "weekly_paced": bool(pace.get("enabled") and entry["executor_id"] in pace.get("executors", ())
+                                           and entry["auth_method"] == "external_cli_session")})
     return pool, shown, skipped
 
 

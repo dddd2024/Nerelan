@@ -227,7 +227,8 @@ _ANNOUNCEMENT_GROUP = timedelta(hours=12)
 
 
 def _site_announcements(events: object, now: datetime,
-                        posts: Sequence[tuple[datetime, str, str, bool, frozenset[str]]] = ()
+                        posts: Sequence[tuple[datetime, str, str, bool, frozenset[str]]] = (),
+                        signal: object = None,
                         ) -> tuple[Announcement, ...]:
     """The freshest global reset announcement the feed's own events classify.
 
@@ -239,6 +240,15 @@ def _site_announcements(events: object, now: datetime,
     often stated there ("Lands by midnight PST.") rather than in the announcement.
     Each post's time is its X Snowflake creation time, never a mirror's claim.
     """
+    active_signal_id = (
+        str(signal.get("tweet_id"))
+        if isinstance(signal, dict)
+        and signal.get("active") is True
+        and signal.get("kind") == "signal"
+        and isinstance(signal.get("tweet_id"), str)
+        and _POST_ID.fullmatch(signal["tweet_id"])
+        else None
+    )
     found: list[tuple[datetime, str, str, str]] = []
     for event in events[:500] if isinstance(events, list) else ():
         if not isinstance(event, dict):
@@ -247,13 +257,22 @@ def _site_announcements(events: object, now: datetime,
         if (event.get("type") != "reset" or event.get("scope") != "global"
                 or event.get("reset_kind") == "banked" or event.get("preview") is not False
                 or event.get("confidence") not in {"medium", "high"}
-                or event.get("announcement_state") == "none"
                 or not isinstance(url, str) or not isinstance(summary, str) or len(summary) > 8000
                 or summary.rstrip().endswith("?")):
             continue
         identity = url.rsplit("/", 1)[-1]
         if not _POST_ID.fullmatch(identity) or url != f"https://x.com/thsottiaux/status/{identity}":
             continue
+        if event.get("announcement_state") == "none":
+            # A live radar signal event may carry announcement_state="none" while pending
+            # verification; accept it only when corroborated by an active live signal matching
+            # this exact tweet id (#1246).
+            if not (
+                event.get("source") == "live"
+                and event.get("reset_verification_status") == "pending"
+                and active_signal_id == identity
+            ):
+                continue
         try:
             claimed = _parse_time(event.get("announced_at"))
             posted = datetime.fromtimestamp(((int(identity) >> 22) + X_EPOCH_MS) / 1000, timezone.utc)
@@ -412,7 +431,8 @@ def parse_feed(payload: object, *, now: datetime | None = None) -> ResetObservat
     posts = [(when, identity, text, f"tibo-x:{identity}" in announcing, thread(entry))
              for identity, (entry, text, when) in valid.items()]
     return ResetObservation("FRESH", checked_at, tuple(events),
-                            announcements=_site_announcements(payload.get("events"), now, posts))
+                            announcements=_site_announcements(payload.get("events"), now, posts,
+                                                              signal=payload.get("signal")))
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):

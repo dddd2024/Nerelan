@@ -42,6 +42,7 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from .binding_resolver import OpenCodeBindingResolution
+from .eol_normalization import normalize_executor_line_endings
 from .opencode_server_transport import (
     ManagedOpenCodeServer,
     OpenCodeServerTransportError,
@@ -289,6 +290,58 @@ _DIRECT_CHILD_ENV_ALLOWLIST = (
     "XDG_DATA_HOME",
     "XDG_CONFIG_HOME",
 )
+
+
+_OPENCODE_DATA_HOME_ENV = "REVERSE_AGENT_OPENCODE_DATA_HOME"
+
+
+def nerelan_opencode_data_home(parent_env: Mapping[str, str]) -> str | None:
+    """Return the XDG data home that Binding/relay OpenCode children use.
+
+    A Binding child takes its provider from ``OPENCODE_CONFIG_CONTENT`` and its
+    key from the relay, so it needs nothing from the Owner's personal OpenCode
+    data directory. Sharing that directory put every task session into the
+    Owner's own history and made each start open a multi-gigabyte database
+    (measured 2026-11-30: 11.4 s shared against 4.4 s isolated for the same
+    one-line run). Direct account sessions keep the personal directory because
+    their login lives there.
+
+    ``REVERSE_AGENT_OPENCODE_DATA_HOME`` overrides the location; otherwise it
+    sits under the user's local application data. ``None`` means no safe
+    absolute location could be derived, and the caller then leaves OpenCode's
+    own default in place.
+    """
+    if parent_env.get(_OPENCODE_DATA_HOME_ENV):
+        override = _safe_child_env_value(parent_env.get(_OPENCODE_DATA_HOME_ENV))
+        return override if override is not None and os.path.isabs(override) else None
+    if os.name == "nt":
+        base = _safe_child_env_value(parent_env.get("LOCALAPPDATA"))
+        if base is None or not os.path.isabs(base):
+            return None
+        return os.path.join(base, "Nerelan", "opencode-data")
+    base = _safe_child_env_value(parent_env.get("XDG_DATA_HOME"))
+    if base is None or not os.path.isabs(base):
+        home = _safe_child_env_value(parent_env.get("HOME"))
+        if home is None or not os.path.isabs(home):
+            return None
+        base = os.path.join(home, ".local", "share")
+    return os.path.join(base, "nerelan", "opencode-data")
+
+
+def binding_uses_isolated_data_home(resolution: Any) -> bool:
+    """Only credential-independent Bindings: a relayed API key or a keyless connection.
+
+    Account and CLI-session Bindings read their login from the personal data
+    directory (``auth.json``), so they keep it.
+    """
+    return resolution is not None and getattr(resolution, "auth_method", "") in {"api_key", "none"}
+
+
+def _isolate_binding_data_home(child: dict[str, str], parent_env: Mapping[str, str]) -> None:
+    data_home = nerelan_opencode_data_home(parent_env)
+    if data_home is not None:
+        child["XDG_DATA_HOME"] = data_home
+        child["XDG_STATE_HOME"] = os.path.join(data_home, "state")
 
 
 def _safe_child_env_value(value: object) -> str | None:
@@ -585,6 +638,8 @@ def build_role_child_env(
     parent_env: Mapping[str, str],
     existing_config: str | None,
     role: str,
+    *,
+    isolate_data_home: bool = False,
 ) -> dict[str, str]:
     """Build the child environment for a sequential role execution.
 
@@ -611,6 +666,8 @@ def build_role_child_env(
             if value is not None:
                 child[key] = value
         _ensure_windows_pathext(child, parent_env)
+        if isolate_data_home:
+            _isolate_binding_data_home(child, parent_env)
         for key, value in _OPENCODE_DISABLE_ENV.items():
             child[key] = value
         merged = _merge_opencode_config(existing_config, build_role_permission_config(role))
@@ -649,6 +706,8 @@ def _extract_provider_facing_model(cli_model_id: str) -> str:
 def build_binding_child_env(
     parent_env: Mapping[str, str],
     config_content: str,
+    *,
+    isolate_data_home: bool = False,
 ) -> dict[str, str]:
     """Copy only explicit non-secret runtime/location keys for Binding launch.
 
@@ -668,6 +727,8 @@ def build_binding_child_env(
         if value is not None:
             child[key] = value
     _ensure_windows_pathext(child, parent_env)
+    if isolate_data_home:
+        _isolate_binding_data_home(child, parent_env)
     for key, value in _OPENCODE_DISABLE_ENV.items():
         child[key] = value
     child["OPENCODE_CONFIG_CONTENT"] = config_content
@@ -1393,13 +1454,15 @@ def build_opencode_argv(
 # Executor
 # ---------------------------------------------------------------------------
 
-# One OpenCode role invocation is bounded by this hard execution budget. The
-# relay adds a fixed setup margin on top; the combined lease lifetime is
-# capped separately, and neither value is extendable from here.
+# One OpenCode role invocation without a stall guard is bounded by this hard
+# execution budget. The relay adds a fixed setup margin on top of whatever
+# budget is bound; the combined lease lifetime is capped separately.
 _EXECUTION_TIMEOUT_HARD_CAP_SECONDS = 3600
-# An invocation with no relay lease and a working stall guard may run longer: in a
+# An invocation with a working stall guard may run longer, relay-leased or not: in a
 # continuous Owner window it is stopped by silence, not by total time (Owner decision
-# 2026-11-15, #1551), and this runaway guard is its only total bound.
+# 2026-11-15, #1551), and this runaway guard is its only total bound. Every Magpie
+# binding is relay-leased, so the guard must not depend on the lease (10 attempts
+# were cut at exactly 3600 s while still producing output, 2026-11-09..29).
 _UNLEASED_RUNAWAY_CAP_SECONDS = 24 * 3600
 
 
@@ -1707,11 +1770,8 @@ class OpenCodeExecutor:
         max_output_tokens: int | None = None,
     ) -> None:
         timeout = _validate_execution_timeout(timeout)
-        if timeout > _EXECUTION_TIMEOUT_HARD_CAP_SECONDS and (
-                (binding_resolution is not None and binding_resolution.relay_required)
-                or executor_stall_seconds() is None):
-            # A relay lease never outlives the 1 h cap, and without the stall guard
-            # nothing but total time would stop a silent attempt.
+        if timeout > _EXECUTION_TIMEOUT_HARD_CAP_SECONDS and executor_stall_seconds() is None:
+            # Without the stall guard nothing but total time would stop a silent attempt.
             timeout = _EXECUTION_TIMEOUT_HARD_CAP_SECONDS
         self._binding_resolution = binding_resolution
         self._lease_provider = lease_provider
@@ -1828,6 +1888,7 @@ class OpenCodeExecutor:
                 task_id=task_id,
                 store=store,
                 worktree=worktree,
+                base_sha=base_sha,
                 execution_id=execution_id,
                 cli_path=cli_path,
                 is_cmd=is_cmd,
@@ -1888,6 +1949,7 @@ class OpenCodeExecutor:
                         self._parent_env,
                         config_content,
                         role,
+                        isolate_data_home=binding_uses_isolated_data_home(self._binding_resolution),
                     )
                 else:
                     child_env = build_role_child_env(
@@ -2135,6 +2197,18 @@ class OpenCodeExecutor:
                 failure_classification="cleanup_unconfirmed",
             )
 
+        # The agent has finished and its owned tree is confirmed empty, so
+        # restoring LF cannot race a live writer. Do it for failed attempts too:
+        # their changed files are still recorded as evidence.
+        normalize_executor_line_endings(
+            worktree,
+            base_sha,
+            task_id=task_id,
+            execution_id=execution_id,
+            role=role_context.role,
+            executor_kind="opencode",
+            event_callback=event_callback,
+        )
         usage_observations = _extract_usage_observations(
             stdout,
             task_id=task_id,
@@ -2311,6 +2385,7 @@ class OpenCodeExecutor:
         task_id: str,
         store: Any,
         worktree: Path,
+        base_sha: str = "",
         execution_id: str,
         cli_path: str,
         is_cmd: bool,
@@ -2342,6 +2417,7 @@ class OpenCodeExecutor:
                 self._parent_env,
                 config_content,
                 role,
+                isolate_data_home=binding_uses_isolated_data_home(self._binding_resolution),
             )
             provider_id, separator, provider_model_id = model_for_server.partition("/")
             if not separator or not provider_id or not provider_model_id:
@@ -2544,6 +2620,7 @@ class OpenCodeExecutor:
                 "session_provenance": result.session_digest,
                 "usage_event_count": result.usage_event_count,
                 "provider_hard_cutoff_claimed": False,
+                "session_resumed": bool(getattr(result, "resumed", False)),
                 **({"agent_session_id": result.session_id} if result.session_id else {}),
             },
         })
@@ -2561,6 +2638,7 @@ class OpenCodeExecutor:
         return self._validate_server_success(
             task_id=task_id,
             worktree=worktree,
+            base_sha=base_sha,
             execution_id=execution_id,
             role=role_context.role,
             event_callback=event_callback,
@@ -2614,7 +2692,17 @@ class OpenCodeExecutor:
         execution_id: str,
         role: str,
         event_callback: ExecutorCallback | None,
+        base_sha: str = "",
     ) -> ExecutorResult:
+        normalize_executor_line_endings(
+            worktree,
+            base_sha,
+            task_id=task_id,
+            execution_id=execution_id,
+            role=role,
+            executor_kind="opencode",
+            event_callback=event_callback,
+        )
         changed_files = _collect_changed_files(worktree)
         val_proc = self._run_git(["git", "-c", "core.whitespace=cr-at-eol", "diff", "--check"],
                                  cwd=worktree, timeout=30)
@@ -3846,6 +3934,10 @@ def _classify_exit(
             if status == 402:
                 return "quota_exhausted"
             if status in (401, 403):
+                # One-api/new-api gateways answer an exhausted balance with 403 (#1533):
+                # a quota answer reroutes, an auth failure does not.
+                if _GATEWAY_BALANCE_EXHAUSTED_RE.search(text):
+                    return "quota_exhausted"
                 return "auth_provider_route_failure"
             if status in (503, 529):
                 return "provider_overloaded"
@@ -3873,6 +3965,12 @@ def _classify_exit(
 
     return "executor_nonzero"
 
+
+# Only the affirmative balance answers of one-api/new-api style gateways turn a 401/403
+# into a quota answer; permission wording or a negated quota phrase stays an auth failure.
+_GATEWAY_BALANCE_EXHAUSTED_RE = re.compile(
+    r"\bfailed\s+to\s+pre-?consume\s+quota\b|\binsufficient[_ ](?:user[_ ])?(?:quota|balance)\b",
+    re.IGNORECASE)
 
 _QUOTA_EXHAUSTED_RE = re.compile(
     r"\b(quota[_ -]*(?:exhausted|depleted|used[_ -]?up|fully[_ -]?consumed)|"

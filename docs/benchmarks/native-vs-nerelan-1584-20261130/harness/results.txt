@@ -1,0 +1,8 @@
+c1 at60m grep_left=9 diffcheck=ok raw=' 4 files changed, 26 insertions(+), 402 deletions(-)' logical=' 4 files changed, 26 insertions(+), 402 deletions(-)' tests='11 failed, 131 passed, 5 errors in 7.91s'
+s1 at60m grep_left=0 diffcheck=bad raw=' 14 files changed, 13149 insertions(+), 13653 deletions(-)' logical=' 14 files changed, 59 insertions(+), 563 deletions(-)' tests='10 failed, 132 passed, 5 errors in 7.92s'
+x1 at60m grep_left=0 diffcheck=ok raw=' 23 files changed, 68 insertions(+), 811 deletions(-)' logical=' 23 files changed, 68 insertions(+), 811 deletions(-)' tests='63 failed, 398 passed, 30 errors in 99.23s (0:01:39)'
+x1r arm=codex rc=1 wall=42s grep_left=0 diffcheck=ok files=' 23 files changed, 68 insertions(+), 811 deletions(-)' tests='3 failed, 109 passed in 30.71s'
+c1f arm=claude rc=124 wall=2400s grep_left=9 diffcheck=ok files=' 4 files changed, 26 insertions(+), 402 deletions(-)' tests='1 error in 4.82s'
+c1r arm=claude rc=124 wall=2400s grep_left=0 diffcheck=ok files=' 15 files changed, 69 insertions(+), 869 deletions(-)' tests='2 failed, 147 passed in 55.58s'
+x1f arm=codex rc=124 wall=2400s grep_left=0 diffcheck=bad files=' 23 files changed, 7720 insertions(+), 8469 deletions(-)' tests='2 failed, 282 passed in 115.01s (0:01:55)'
+x1r arm=codex rc=124 wall=2401s grep_left=0 diffcheck=ok files=' 24 files changed, 88 insertions(+), 853 deletions(-)' tests='489 passed in 74.65s (0:01:14)'

@@ -500,3 +500,78 @@ def test_parse_reset_time_magpie_not_asked_again_before_with_utc_offsets():
         assert parse_reset_time(msg, bad_now) is None
     for bad_offset in ('UTC+25', 'UTC-4x', 'UTC+14:30', 'UTC+05:99'):
         assert parse_reset_time(f'not asked again before 07:06 {bad_offset}', now_utc) is None
+
+
+METADATA_WARNING = {"type": "item.completed", "item": {"id": "item_0", "type": "error", "message": (
+    "Model metadata for `group/nerelan-glm-5-3` not found. Defaulting to fallback metadata; "
+    "this can degrade performance and cause issues.")}}
+
+
+def test_a_gateway_model_metadata_warning_before_the_turn_is_not_a_protocol_error():
+    # Codex 0.163 on a Magpie gateway model, 2026-11-30: the warning precedes turn.started.
+    seen = []
+    parser = CodexJsonl(seen.append)
+    parser.feed(wire(START[0], METADATA_WARNING, START[1], MESSAGE, DONE))
+    result = parser.finish()
+    assert result.completed and result.final_text == "已完成"
+    assert all(item.get("item_type") != "error" for item in result.items)
+
+
+@pytest.mark.parametrize("early", [
+    MESSAGE,                                                     # real content before the turn
+    {"type": "item.started", "item": {"type": "error", "message": "x"}},
+    {"type": "item.completed", "item": "error"},
+])
+def test_other_items_before_the_turn_stay_protocol_errors(early):
+    parser = CodexJsonl(lambda item: None)
+    with pytest.raises(CodexProtocolError, match="codex_turn_identity_invalid|codex_invalid_item"):
+        parser.feed(wire(START[0], early, START[1], DONE))
+
+
+def test_pre_turn_diagnostics_are_bounded_and_need_a_thread():
+    parser = CodexJsonl(lambda item: None)
+    with pytest.raises(CodexProtocolError, match="codex_turn_identity_invalid"):
+        parser.feed(wire(START[0], *[METADATA_WARNING] * 5, START[1], DONE))
+    with pytest.raises(CodexProtocolError, match="codex_turn_identity_invalid"):
+        CodexJsonl(lambda item: None).feed(wire(METADATA_WARNING, *START, DONE))
+
+
+def _command(status, exit_code, output="", command="python -m pytest -q"):
+    item = {"type": "command_execution", "command": command, "status": status, "aggregated_output": output}
+    if exit_code is not None:
+        item["exit_code"] = exit_code
+    return {"type": "item.completed", "item": item}
+
+
+SANDBOX_1326 = _command("failed", -1, "Failed to create unified exec process: CreateProcessWithLogonW failed: 1326")
+
+
+@pytest.mark.parametrize("later", [_command("completed", 0), _command("failed", 1)])
+def test_a_later_launched_command_supersedes_a_transient_launch_failure(later):
+    # Production #1830, 2026-11-30: one 1326 launch failure, then 20 more minutes of
+    # successful commands and a completed turn; the whole attempt was discarded.
+    parser = CodexJsonl()
+    parser.feed(wire(*START, SANDBOX_1326, later, MESSAGE, DONE))
+    turn = parser.finish()
+    assert turn.completed and not turn.tool_launch_failed
+    assert turn.recovered_launch_failures == 1
+
+
+@pytest.mark.parametrize("later", [
+    _command("failed", -1),            # still cannot launch
+    _command("failed", None),          # no proof it ran
+    {"type": "item.updated", "item": {"type": "command_execution", "status": "completed", "exit_code": 0}},
+    MESSAGE,                           # prose is not a launched command
+])
+def test_launch_failure_stands_without_a_later_launched_command(later):
+    parser = CodexJsonl()
+    parser.feed(wire(*START, SANDBOX_1326, later, MESSAGE, DONE))
+    turn = parser.finish()
+    assert turn.tool_launch_failed and turn.recovered_launch_failures == 0
+
+
+def test_a_failure_after_recovery_fails_the_turn_again():
+    parser = CodexJsonl()
+    parser.feed(wire(*START, SANDBOX_1326, _command("completed", 0), SANDBOX_1326, MESSAGE, DONE))
+    turn = parser.finish()
+    assert turn.tool_launch_failed and turn.recovered_launch_failures == 1

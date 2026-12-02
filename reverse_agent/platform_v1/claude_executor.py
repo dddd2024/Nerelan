@@ -22,6 +22,7 @@ import sys
 from pathlib import Path
 from typing import Any, Mapping
 
+from ..model_access.credential_relay import CredentialRelayError
 from .claude_protocol import ClaudeStreamJson
 from .codex_executor import CodexExecutor, validate_codex_model
 from .task_runtime import ExecutorRuntimeError
@@ -36,6 +37,18 @@ READ_TOOLS = ("Read", "Glob", "Grep")
 RELAY_MODEL_VARIABLES = ("ANTHROPIC_MODEL", "ANTHROPIC_SMALL_FAST_MODEL", "ANTHROPIC_DEFAULT_HAIKU_MODEL",
                          "ANTHROPIC_DEFAULT_SONNET_MODEL", "ANTHROPIC_DEFAULT_OPUS_MODEL")
 WRITE_TOOLS = ("Edit", "Write")
+
+
+def _git_bash() -> str:
+    """Claude Code's Bash tool needs Git Bash on Windows; without it the tool is unusable."""
+    git = shutil.which("git")
+    if not git:
+        return ""
+    for candidate in (Path(git).resolve().parent.parent / "bin" / "bash.exe",
+                      Path(git).resolve().parent / "bash.exe"):
+        if candidate.is_file():
+            return str(candidate)
+    return ""
 
 
 def validate_claude_model(value: Any, *, relay_mode: bool = False) -> str:
@@ -131,7 +144,8 @@ def probe_claude_code_readiness(exe: str | None = None, *, runner=subprocess.run
 
 
 def build_claude_argv(cli: str, model: str, sandbox: str, *, relay_mode: bool = False,
-                      review_only: bool = False) -> list[str]:
+                      review_only: bool = False, shell: bool = False, persist: bool = False,
+                      resume: str = "") -> list[str]:
     if sandbox == "read-only":
         tools, mode = (() if review_only else READ_TOOLS), "dontAsk"
     elif sandbox == "workspace-write":
@@ -139,11 +153,40 @@ def build_claude_argv(cli: str, model: str, sandbox: str, *, relay_mode: bool = 
         tools, mode = READ_TOOLS + WRITE_TOOLS, "acceptEdits"
     else:
         raise ExecutorRuntimeError("claude_code_sandbox_invalid")
-    return [cli, "-p", "--output-format", "stream-json", "--verbose", "--no-session-persistence",
+    # Bash only under an OS sandbox that confines writes (codex_sandbox_prefix): --restricted
+    # keeps removing every other code-running tool and still ignores every settings file.
+    shell = shell and sandbox == "workspace-write" and not review_only
+    # Sessions persist only in a Nerelan-owned CLAUDE_CONFIG_DIR (gateway runs), never for reviews.
+    persist = persist and not review_only
+    if resume:
+        from .codex_executor import _THREAD_ID_RE
+        if not persist or not _THREAD_ID_RE.fullmatch(resume):
+            raise ExecutorRuntimeError("claude_code_resume_session_invalid")
+    session = ["--resume", resume] if resume else ([] if persist else ["--no-session-persistence"])
+    return [cli, "-p", "--output-format", "stream-json", "--verbose", *session,
             "--model", validate_claude_model(model, relay_mode=relay_mode), "--restricted", "--strict-mcp-config",
-            "--tools", ",".join(tools), "--permission-mode", mode,
+            "--tools", ",".join(tools + (("Bash",) if shell else ())), "--permission-mode", mode,
+            *(("--allowedTools", "Bash") if shell else ()),
             # Nobody answers prompts in an unattended run: deny instead of waiting.
             "--permission-prompts", "none"]
+
+
+_SANDBOX_ROOT_RE = re.compile(r"[A-Za-z]:[\\/][^'\"\n\r\t]{1,400}")
+
+
+def codex_sandbox_prefix(codex_cli: str, worktree, writable_roots) -> list[str]:
+    """Run a command under Codex's Windows restricted-token sandbox (``codex sandbox -P :workspace``).
+
+    Measured 2026-11-30 (#299): writes inside the worktree succeed, writes to
+    C:\\Windows\\Temp or the user profile are denied, also for Claude Code's own
+    Bash. Outbound network is NOT restricted. Only the given roots are added.
+    """
+    roots = [str(root) for root in writable_roots]
+    if not all(_SANDBOX_ROOT_RE.fullmatch(root) for root in roots):
+        raise ExecutorRuntimeError("claude_code_sandbox_root_invalid")
+    listed = ",".join("'" + root.replace("\\", "/") + "'" for root in roots)
+    return [codex_cli, "sandbox", "-P", ":workspace", "-C", str(worktree),
+            "-c", 'windows.sandbox="elevated"', "-c", f"sandbox_workspace_write.writable_roots=[{listed}]", "--"]
 
 
 def claude_executor_kwargs(task, *, binding_resolver, artifact_input=None):
@@ -176,8 +219,12 @@ class ClaudeCodeExecutor(CodexExecutor):
         """An Anthropic-compatible API-key model run through the host's credential relay."""
         return bool(self._binding_resolution is not None and self._binding_resolution.relay_required)
 
+    @property
+    def _namespaced_models(self) -> bool:
+        return self.relay_mode or self.gateway_base is not None
+
     def _validate_model(self, model: str) -> str:
-        return validate_claude_model(model, relay_mode=self.relay_mode)
+        return validate_claude_model(model, relay_mode=self._namespaced_models)
 
     def _accept_binding(self, resolution) -> None:
         if resolution.executor_id == self.KIND and resolution.relay_required and resolution.auth_method == "api_key":
@@ -194,13 +241,40 @@ class ClaudeCodeExecutor(CodexExecutor):
         if self._readiness_probe(cli) not in {"managed_login_ready", "managed_login_unavailable"}:
             raise ExecutorRuntimeError("claude_code_cli_unavailable")
 
+    def _gateway_env(self) -> dict[str, str]:
+        """Child env for a keyless loopback gateway run, for every entry point (task and review).
+
+        No key exists, and a separate config directory keeps the Owner's claude.ai login out
+        of reach, so a gateway run can never use the subscription or the official endpoint.
+        """
+        from .codex_executor import native_cli_home
+        home = native_cli_home(self._parent_env, "claude-home")
+        if home is None:
+            raise ExecutorRuntimeError("claude_code_home_unavailable")
+        os.makedirs(home, exist_ok=True)
+        return {"ANTHROPIC_BASE_URL": self.gateway_base, "ANTHROPIC_AUTH_TOKEN": "nerelan-gateway",
+                "CLAUDE_CONFIG_DIR": home, "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+                **{name: self._model_id for name in RELAY_MODEL_VARIABLES}}
+
     def execute_role_prepared(self, prepared, store, *, role_context, event_callback=None):
+        if self.gateway_base is not None:
+            self._relay_env = self._gateway_env()
+            try:
+                return super().execute_role_prepared(prepared, store, role_context=role_context,
+                                                     event_callback=event_callback)
+            finally:
+                self._relay_env = {}
         if not self.relay_mode:
             return super().execute_role_prepared(prepared, store, role_context=role_context,
                                                  event_callback=event_callback)
-        lease = self._lease_provider(self._binding_resolution)
+        lease = None
         try:
-            lease.bind_execution_deadline(self._timeout)
+            try:
+                lease = self._lease_provider(self._binding_resolution)
+                lease.bind_execution_deadline(self._timeout)
+            except (CredentialRelayError, KeyError, RuntimeError, ValueError):
+                # The key, Binding or deadline can change after public resolution.
+                raise ExecutorRuntimeError("claude_code_relay_lease_unavailable") from None
             # The child sees only the loopback relay and a short-lived capability, never the provider key.
             self._relay_env = {"ANTHROPIC_BASE_URL": lease.relay_url, "ANTHROPIC_AUTH_TOKEN": lease.lease_id,
                                "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
@@ -210,7 +284,8 @@ class ClaudeCodeExecutor(CodexExecutor):
                                                  event_callback=event_callback)
         finally:
             self._relay_env = {}
-            lease.release()
+            if lease is not None:
+                lease.release()
 
     def enforces_read_only_review(self):
         return self.KIND == "claude_code" and self._sandbox == "read-only" and not self.relay_mode
@@ -218,24 +293,69 @@ class ClaudeCodeExecutor(CodexExecutor):
     def execute_review_prepared(self, prepared, store, *, task_id, prompt):
         """Run toolless official CLI review inside the confined read-only session."""
         self._review_only = True
+        gateway = self.gateway_base is not None
         try:
+            if gateway:
+                self._relay_env = self._gateway_env()
             return super().execute_review_prepared(prepared, store, task_id=task_id, prompt=prompt)
         finally:
             self._review_only = False
+            if gateway:
+                self._relay_env = {}
 
     def _validate_options(self) -> None:
-        build_claude_argv("claude", self._model_id, self._sandbox, relay_mode=self.relay_mode)
+        build_claude_argv("claude", self._model_id, self._sandbox, relay_mode=self._namespaced_models)
 
     def _resolve_cli(self) -> str:
         return resolve_claude_cli(self._codex_exe)
 
     def _argv(self, prepared) -> list[str]:
         # The workspace is the process cwd; the prompt arrives on stdin.
-        return build_claude_argv(prepared.cli_path, self._model_id, self._sandbox, relay_mode=self.relay_mode,
-                                 review_only=bool(getattr(self, "_review_only", False)))
+        review_only = bool(getattr(self, "_review_only", False))
+        sandboxed = self._codex_sandbox() if not review_only else None
+        argv = build_claude_argv(prepared.cli_path, self._model_id, self._sandbox, relay_mode=self._namespaced_models,
+                                 review_only=review_only, shell=sandboxed is not None,
+                                 persist=self.gateway_base is not None,
+                                 resume="" if review_only else getattr(self, "_resume_thread", ""))
+        if sandboxed is None:
+            return argv
+        home = getattr(self, "_relay_env", {}).get("CLAUDE_CONFIG_DIR")
+        return [*codex_sandbox_prefix(sandboxed, prepared.worktree, [home] if home else []), *argv]
+
+    def _codex_sandbox(self) -> str | None:
+        """The Codex CLI that confines a gateway Claude run's own Bash, or None (no Bash then).
+
+        Only for keyless-gateway work in a writable workspace; REVERSE_AGENT_CLAUDE_CODEX_SANDBOX=0
+        turns it off. Without a usable Codex CLI the run keeps the restricted tool set.
+        """
+        if os.name != "nt" or self.gateway_base is None or self._sandbox != "workspace-write":
+            return None  # `codex sandbox` here is the Windows restricted-token sandbox
+        if self._parent_env.get("REVERSE_AGENT_CLAUDE_CODEX_SANDBOX", "1") == "0":
+            return None
+        from .codex_executor import resolve_codex_cli
+        try:
+            return resolve_codex_cli()
+        except ExecutorRuntimeError:
+            return None
 
     def _child_env(self) -> dict[str, str]:
-        return {**claude_child_env(self._parent_env), **getattr(self, "_relay_env", {})}
+        relay_env = getattr(self, "_relay_env", {})
+        base = claude_child_env(self._parent_env)
+        if "CLAUDE_CONFIG_DIR" in relay_env:
+            base = {k: v for k, v in base.items() if k.casefold() != "claude_config_dir"}
+        env = {**base, **relay_env}
+        if ("CLAUDE_CONFIG_DIR" in relay_env and not getattr(self, "_review_only", False)
+                and self._codex_sandbox() is not None):
+            # The sandbox launcher reads its settings from the Nerelan-owned Codex home.
+            from .codex_executor import native_cli_home
+            home = native_cli_home(self._parent_env, "codex-home")
+            if home:
+                os.makedirs(home, exist_ok=True)
+                env = {k: v for k, v in env.items() if k.casefold() != "codex_home"}
+                env["CODEX_HOME"] = home
+            env["CLAUDE_CODE_GIT_BASH_PATH"] = self._parent_env.get("CLAUDE_CODE_GIT_BASH_PATH", "") or _git_bash()
+            env = {k: v for k, v in env.items() if v}
+        return env
 
     def _parser(self, callback):
         return ClaudeStreamJson(callback)

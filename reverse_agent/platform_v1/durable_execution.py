@@ -286,6 +286,7 @@ class _DurableFencedExecutorStore:
     - append_usage_observation(...) : fenced sanitized usage persistence
     - active_usage_reservation(...) : fenced reservation observation
     - executor_context(...) : read-only, lease-bound context projection
+    - resume_chain(task_id) : read-only identity/session facts of the retry chain
 
     NO __getattr__ passthrough. All other TaskStore methods
     (set_state, transition_to, set_changed_files, set_validation_result,
@@ -384,6 +385,17 @@ class _DurableFencedExecutorStore:
             owner=self._owner,
             epoch=self._epoch,
         )
+
+    def resume_chain(self, task_id: str) -> list[dict[str, str]]:
+        """Read-only identity and session facts of this Task's retry chain (native resume).
+
+        Bound to this run's Task and lease; returns plain values, never a store handle.
+        """
+        from .codex_executor import resume_chain
+        if task_id != self._task_id:
+            raise TaskStoreError("durable_resume_task_mismatch")
+        self._store._validate_durable_lease(self._run_id, self._owner, self._epoch)
+        return resume_chain(self._store, task_id)
 
     def quota_resume_context(self, task_id):
         if task_id != self._task_id:
@@ -2519,11 +2531,15 @@ class DurableExecutionService:
             timeout = max(timeout, min(learned, MAX_EXECUTOR_TIMEOUT_SECONDS))
         if getattr(task, "executor_kind", "") in {"codex", "claude_code"}:
             from .codex_executor import codex_executor_kwargs
+            from .opencode_executor import executor_stall_seconds
             native = codex_executor_kwargs(task, binding_resolver=self.binding_resolver, artifact_input=artifact_input,
-                                           kind=task.executor_kind, use_reservation=True)
+                                           kind=task.executor_kind, use_reservation=True, lease_provider=self.lease_provider)
             _require_native_owner_execution_binding(self.store, task, native["binding_resolution"])
-            if getattr(native.get("binding_resolution"), "relay_required", False) and self.lease_provider is not None:
-                native["lease_provider"] = self.lease_provider  # API-key model inside Claude Code
+            if _continuous_owner_task(self.store, task.id) and executor_stall_seconds() is not None:
+                # Owner decision 2026-11-15 (#1551): productive native CLI runs in a
+                # continuous Owner window are bounded by the stall guard and the 24 h
+                # runaway guard, not a fixed 1 h ceiling.
+                timeout = executor_runaway_seconds()
             return {**native, "timeout": timeout}
         if getattr(task, "executor_kind", "") == "opencode":
             binding_ref = getattr(task, "binding_ref", "") or ""
@@ -2564,7 +2580,7 @@ class DurableExecutionService:
                 # Owner decision 2026-11-15 (#1551): a long attempt that keeps producing
                 # output is not cut at a fixed total duration; the executor's stall guard
                 # stops a silent one. Only the runaway guard bounds the total, and the
-                # executor keeps the 1 h cap where a relay lease or no stall guard applies.
+                # executor keeps the 1 h cap where no stall guard applies.
                 timeout = executor_runaway_seconds()
             kwargs["timeout"] = timeout
         return kwargs

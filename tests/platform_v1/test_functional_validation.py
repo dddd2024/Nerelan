@@ -607,3 +607,36 @@ def test_zero_tests_collection_or_pretest_failure_stays_functional_check_failed(
     result = fv.validate_functional(store.get_task(task_id), worktree=root, base_commit=base, execution_id="run-fail")
     assert result["passed"] is False and result["verified"] is False
     assert result["reason"] == "functional_check_failed"
+
+
+def test_check_environment_redirects_multi_account_runtime_files_outside_worktree(tmp_path):
+    """2026-12-01: tests enabling REVERSE_AGENT_MULTI_ACCOUNT_ENABLED=1 inside a review
+    worktree must not create .platform_v1_runtime/multi_account_break_even.json there
+    and trip model_review_input_mutation."""
+    import subprocess
+    worktree = tmp_path / "worktree"
+    config_dir = tmp_path / "check_cfg"
+    worktree.mkdir()
+    config_dir.mkdir()
+    repo_root = Path(__file__).resolve().parents[2]
+    env = fv._environment(repo_root, config_dir)
+    assert Path(env["REVERSE_AGENT_MULTI_ACCOUNT_STORE"]).parent == config_dir
+    assert Path(env["REVERSE_AGENT_MULTI_ACCOUNT_ALERT_LOG_PATH"]).parent == config_dir
+
+    child_env = {**env, "REVERSE_AGENT_MULTI_ACCOUNT_ENABLED": "1"}
+    script = (
+        "from reverse_agent.platform_v1.multi_account import dispatch; "
+        "dispatch.reset_orchestrator(); "
+        "dispatch.get_orchestrator().record_account_outcome('acc-1', ok=True)"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=worktree,
+        env=child_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert not (worktree / ".platform_v1_runtime").exists()
+    assert (config_dir / "multi_account_break_even.json").is_file()

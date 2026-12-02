@@ -25,6 +25,14 @@ _SAFE_SLUG = re.compile(r"[^a-z0-9._-]+")
 _IGNORED_NAMESPACES = frozenset({"group", "auto"})
 _META_MODEL_LEAVES = frozenset({"auto", "default", "max-model"})
 _DEFAULT_COMPLIANCE_EXCLUDED: frozenset[str] = frozenset()
+_DIRECT_MODEL_WINDOW = re.compile(r"^[A-Za-z][A-Za-z0-9._-]{1,80}$")
+_GENERIC_WINDOW_NAMES = frozenset({
+    "credits", "extra credits", "quota", "session", "requests", "usage", "balance",
+    "plan", "subscription", "daily", "weekly", "monthly", "5h", "7d", "24h", "all",
+    "default", "standard", "pro", "free", "total", "input", "output", "tokens",
+})
+_PLAN_EXPIRY_HORIZON_SECONDS = 7 * 86400.0
+_GROUP_SYNC_EXECUTORS = ("opencode", "codex", "claude_code")
 _UNKNOWN_QUOTA_REASONS = frozenset({
     "stale_reading",
     "read_deferred",
@@ -76,6 +84,80 @@ def _paid_provider_names(paid_subscriptions: Mapping[str, Any] | None) -> set[st
                 if isinstance(name, str) and name.strip()
             )
     return names
+
+
+def _is_direct_model_window_name(name: str) -> bool:
+    clean = name.strip()
+    lower = clean.lower()
+    if not clean or lower in _GENERIC_WINDOW_NAMES:
+        return False
+    return bool(_DIRECT_MODEL_WINDOW.fullmatch(clean)) and any(ch.isdigit() for ch in clean)
+
+
+def _provider_quota_scope(
+    accounts: Sequence[Mapping[str, Any]],
+    *,
+    now: datetime,
+) -> tuple[set[str] | None, float | None]:
+    """Return ``(covered_model_identities_or_None, earliest_non_renewing_plan_expiry_seconds_left)``.
+
+    When every healthy FRESH account for a provider reports only explicit model-named
+    windows (e.g. ZCode Start Plan's ``GLM-5.4`` and ``GLM-5.3-Flash``), return the set
+    of covered base identities so uncovered models on that provider are not grouped.
+    If any healthy FRESH account has a generic/provider-wide window, return ``None``
+    (all models of that provider are covered).
+    """
+    covered: set[str] = set()
+    has_generic = False
+    earliest_expiry_left: float | None = None
+    for account in accounts:
+        state = str(account.get("state") or account.get("status") or "").upper()
+        if state != "FRESH" or account.get("error") or account.get("reason"):
+            continue
+        windows = account.get("windows") or ()
+        if not windows:
+            continue
+        account_has_usable = False
+        account_models: set[str] = set()
+        account_generic = False
+        for w in windows:
+            if not isinstance(w, Mapping) or w.get("reset_passed"):
+                continue
+            rem = w.get("remaining_percent")
+            if w.get("unlimited") is True:
+                remaining = 100.0
+            elif isinstance(rem, (int, float)) and not isinstance(rem, bool):
+                remaining = float(rem)
+            else:
+                used = w.get("used_percent")
+                if not isinstance(used, (int, float)) or isinstance(used, bool):
+                    continue
+                remaining = 100.0 - float(used)
+            if remaining <= 0.0:
+                continue
+            account_has_usable = True
+            wname = str(w.get("name") or "").strip()
+            if _is_direct_model_window_name(wname):
+                ident = _base_identity(f"x/{wname}")
+                if ident:
+                    account_models.add(ident)
+            else:
+                account_generic = True
+        if not account_has_usable:
+            continue
+        if account_generic:
+            has_generic = True
+        else:
+            covered.update(account_models)
+        if str(account.get("renew") or "").strip().lower() == "off":
+            plan_dt = _parse_utc_timestamp(account.get("plan_until") or account.get("until"))
+            if plan_dt is not None:
+                left = (plan_dt - now).total_seconds()
+                if left > 0 and (earliest_expiry_left is None or left < earliest_expiry_left):
+                    earliest_expiry_left = left
+    if has_generic or not covered:
+        return None, earliest_expiry_left
+    return covered, earliest_expiry_left
 
 
 def _is_healthy_provider_accounts(
@@ -286,8 +368,10 @@ def plan_group_sync(
         if isinstance(item, Mapping) and isinstance(item.get("provider"), str) and item["provider"].strip():
             by_provider_quotas[item["provider"].strip().lower()].append(item)
 
+    ref_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     provider_health: dict[str, tuple[bool, str, float | None, str]] = {}
-    telemetry = _telemetry_by_member(usage_rows, now=now, verification_max_age_seconds=verification_max_age_seconds)
+    provider_scope: dict[str, tuple[set[str] | None, float | None]] = {}
+    telemetry = _telemetry_by_member(usage_rows, now=ref_now, verification_max_age_seconds=verification_max_age_seconds)
     provider_tel: dict[str, dict[str, float]] = {}
     for member_id, stats in telemetry.items():
         prov = member_id.split("/", 1)[0].lower()
@@ -301,6 +385,7 @@ def plan_group_sync(
         pstats["success_rate"] = (pstats["ok"] / pstats["requests"]) if pstats["requests"] > 0 else 0.0
 
     grouped_candidates: dict[str, list[str]] = defaultdict(list)
+    catalog_providers: dict[str, set[str]] = defaultdict(set)
     excluded_paid: list[str] = []
     excluded_compliance: list[str] = []
     excluded_meta: list[str] = []
@@ -332,13 +417,17 @@ def plan_group_sync(
         if provider in compliance_providers:
             excluded_compliance.append(model_id)
             continue
+        if identity:
+            catalog_providers[identity].add(provider)
         if provider not in provider_health:
+            prov_accounts = by_provider_quotas.get(provider, ())
             provider_health[provider] = _is_healthy_provider_accounts(
-                by_provider_quotas.get(provider, ()),
+                prov_accounts,
                 provider=provider,
                 verified_providers=verified_set,
                 provider_telemetry=provider_tel.get(provider),
             )
+            provider_scope[provider] = _provider_quota_scope(prov_accounts, now=ref_now)
         healthy, health_reason, _, health_class = provider_health[provider]
         if not healthy:
             entry = {"member": model_id, "reason": health_reason}
@@ -348,6 +437,12 @@ def plan_group_sync(
             else:
                 excluded_confirmed.append(entry)
             continue
+        covered_models, _ = provider_scope.get(provider, (None, None))
+        if covered_models is not None and identity and identity not in covered_models:
+            entry = {"member": model_id, "reason": "quota_window_not_covered"}
+            excluded_unhealthy.append(entry)
+            excluded_confirmed.append(entry)
+            continue
         if identity:
             grouped_candidates[identity].append(model_id)
 
@@ -356,13 +451,15 @@ def plan_group_sync(
         distinct_providers = {m.split("/", 1)[0].lower() for m in members}
         slug = _SAFE_SLUG.sub("-", f"nerelan-{identity}").strip("-")
         group_id = f"group/{slug}"
-        if len(distinct_providers) < min_providers and group_id not in (existing_groups or {}):
+        catalog_multi = len(catalog_providers.get(identity, ())) >= min_providers
+        if len(distinct_providers) < min_providers and group_id not in (existing_groups or {}) and not catalog_multi:
             continue
 
         def sort_key(member_id: str) -> tuple[float, str]:
             t = telemetry.get(member_id.lower(), {})
             prov = member_id.split("/", 1)[0].lower()
             _, _, headroom, _ = provider_health.get(prov, (False, "", None, ""))
+            _, expiry_left = provider_scope.get(prov, (None, None))
             sr = t.get("success_rate")
             rel_penalty = (1.0 - float(sr)) * 2.5 if isinstance(sr, (int, float)) else 0.35
             cp1m = t.get("credits_per_1m")
@@ -375,7 +472,11 @@ def plan_group_sync(
             cache_rate = t.get("cache_hit_rate")
             cache_bonus = float(cache_rate) * 0.50 if isinstance(cache_rate, (int, float)) else 0.0
             headroom_bonus = (float(headroom) / 100.0) * 0.25 if isinstance(headroom, (int, float)) else 0.0
-            score = rel_penalty + cost_penalty - cache_bonus - headroom_bonus
+            expiry_bonus = 0.0
+            if isinstance(expiry_left, (int, float)) and 0 < expiry_left <= _PLAN_EXPIRY_HORIZON_SECONDS:
+                approach = max(0.0, min(1.0, 1.0 - float(expiry_left) / _PLAN_EXPIRY_HORIZON_SECONDS))
+                expiry_bonus = 0.40 * approach
+            score = rel_penalty + cost_penalty - cache_bonus - headroom_bonus - expiry_bonus
             return (round(score, 6), member_id.lower())
 
         ordered = sorted(members, key=sort_key)
@@ -443,13 +544,194 @@ def run_group_sync(
     )
 
 
+def _find_magpie_binary() -> str | None:
+    import shutil
+
+    from .magpie_usage_ingest import magpie_executable
+
+    found = magpie_executable()
+    if found:
+        return str(found)
+    return shutil.which("magpie") or shutil.which("magpie.exe")
+
+
+DEFAULT_PERIODIC_SYNC_INTERVAL_SECONDS = 1800.0
+
+
+def periodic_sync_interval_seconds(env: Mapping[str, str] | None = None) -> float:
+    source = os.environ if env is None else env
+    raw = str(source.get("REVERSE_AGENT_GROUP_SYNC_INTERVAL_SECONDS") or "").strip()
+    try:
+        val = float(raw) if raw else DEFAULT_PERIODIC_SYNC_INTERVAL_SECONDS
+    except ValueError:
+        val = DEFAULT_PERIODIC_SYNC_INTERVAL_SECONDS
+    return max(300.0, min(val, 86400.0))
+
+
+def maybe_periodic_group_sync(
+    state_path: Path | None,
+    *,
+    cache_path: Path | None = None,
+    last_run_monotonic: float | None = None,
+    now_monotonic: float | None = None,
+    env: Mapping[str, str] | None = None,
+    magpie_runner: Any | None = None,
+    planner: Any | None = None,
+) -> tuple[bool, dict[str, Any] | None]:
+    """Bounded periodic group sync for unattended hosts (#1664).
+
+    Runs at most once per ``periodic_sync_interval_seconds`` when ``REVERSE_AGENT_MAGPIE=1``
+    and ``REVERSE_AGENT_GROUP_SYNC_AUTO != '0'``. Makes zero model/inference calls.
+    Returns ``(ran, receipt_or_None)``.
+    """
+    import time as _time
+
+    source = os.environ if env is None else env
+    if source.get("REVERSE_AGENT_MAGPIE") != "1" or source.get("REVERSE_AGENT_GROUP_SYNC_AUTO") == "0":
+        return False, None
+    if state_path is None or not Path(state_path).exists():
+        return False, None
+    now_m = _time.monotonic() if now_monotonic is None else float(now_monotonic)
+    interval = periodic_sync_interval_seconds(source)
+    if last_run_monotonic is not None and (now_m - last_run_monotonic) < interval:
+        return False, None
+    plan_fn = planner or run_group_sync
+    plan = plan_fn(state_path=Path(state_path), cache_path=cache_path)
+    diff = plan.get("diff") if isinstance(plan, Mapping) else {}
+    if not (diff.get("added") or diff.get("updated")):
+        return True, {"applied_magpie_groups": [], "magpie_errors": [], "overrides_updated": [], "bindings_created": {}}
+    receipt = apply_group_sync(plan, state_path=Path(state_path), magpie_runner=magpie_runner)
+    return True, receipt
+
+
+def _default_magpie_group_runner(args: Sequence[str], *, timeout: float = 15.0) -> tuple[int, str, str]:
+    import subprocess
+
+    binary = _find_magpie_binary()
+    if not binary:
+        raise FileNotFoundError("magpie_binary_not_found")
+    proc = subprocess.run(
+        [binary, *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+    )
+    return proc.returncode, proc.stdout or "", proc.stderr or ""
+
+
+def _write_json_atomic(path: Path, payload: Mapping[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+def apply_group_sync(
+    plan: Mapping[str, Any],
+    *,
+    state_path: Path,
+    connection_id: str = "magpie",
+    executors: Sequence[str] = _GROUP_SYNC_EXECUTORS,
+    magpie_runner: Any | None = None,
+    sync_magpie: bool = True,
+    sync_bindings: bool = True,
+) -> dict[str, Any]:
+    """Apply a planned group sync to Magpie, model_routing_overrides.json, and ModelAccessStore.
+
+    Makes zero model/inference calls. Reuses Magpie's official ``magpie group add`` CLI,
+    atomic JSON writes for ``model_routing_overrides.json``, and ``ModelAccessStore.bind_connection_models``
+    for ``opencode`` / ``codex`` / ``claude_code`` bindings.
+    """
+    groups = plan.get("groups") if isinstance(plan.get("groups"), Mapping) else {}
+    diff = plan.get("diff") if isinstance(plan.get("diff"), Mapping) else {}
+    to_sync = list(diff.get("added") or ()) + list(diff.get("updated") or ())
+    runner = magpie_runner or _default_magpie_group_runner
+
+    magpie_applied: list[str] = []
+    magpie_errors: list[dict[str, str]] = []
+    if sync_magpie:
+        for group_id in to_sync:
+            entry = groups.get(group_id)
+            if not isinstance(entry, Mapping):
+                continue
+            members = [str(m).strip() for m in (entry.get("members") or ()) if isinstance(m, str) and m.strip()]
+            if not members:
+                continue
+            slug = str(group_id).split("/", 1)[-1]
+            rc, out, err = runner(
+                ["group", "add", slug, f"models={','.join(members)}", "routing=order", "stays=session"]
+            )
+            if rc == 0:
+                magpie_applied.append(group_id)
+            else:
+                magpie_errors.append({"group": group_id, "error": (err or out or f"rc={rc}").strip()[:200]})
+
+    # Update model_routing_overrides.json atomically.
+    overrides_path = Path(state_path).with_name("model_routing_overrides.json")
+    raw_overrides: dict[str, Any] = {}
+    if overrides_path.exists():
+        loaded = json.loads(overrides_path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            raw_overrides = loaded
+    raw_overrides.setdefault("version", 1)
+    ov_groups = dict(raw_overrides.get("groups") or {}) if isinstance(raw_overrides.get("groups"), Mapping) else {}
+    ov_bindings = dict(raw_overrides.get("bindings") or {}) if isinstance(raw_overrides.get("bindings"), Mapping) else {}
+    succeeded_groups = set(magpie_applied) if sync_magpie else set(to_sync)
+    overrides_updated: list[str] = []
+    for group_id in to_sync:
+        if group_id not in succeeded_groups:
+            continue
+        entry = groups.get(group_id)
+        if not isinstance(entry, Mapping):
+            continue
+        members = [str(m).strip() for m in (entry.get("members") or ()) if isinstance(m, str) and m.strip()]
+        identity = str(entry.get("identity") or "").strip()
+        if members and identity:
+            ov_groups[group_id] = {"identity": identity, "members": members}
+            overrides_updated.append(group_id)
+    raw_overrides["groups"] = ov_groups
+    raw_overrides["bindings"] = ov_bindings
+    if overrides_updated or not overrides_path.exists():
+        _write_json_atomic(overrides_path, raw_overrides)
+
+    # Ensure active group/<id> bindings exist for opencode, codex, and claude_code.
+    bindings_created: dict[str, list[str]] = {}
+    if sync_bindings and Path(state_path).exists():
+        from ..model_access.store import ModelProfileStore
+
+        active_group_ids = sorted(g for g in ov_groups if routing_group_id(g))
+        if active_group_ids:
+            store = ModelProfileStore(state_path=Path(state_path))
+            conn_ids = {c["connection_id"] for c in store.list_connections_public()}
+            if connection_id in conn_ids:
+                for executor in executors:
+                    res = store.bind_connection_models(connection_id, active_group_ids, executor)
+                    if res.get("created"):
+                        bindings_created[executor] = list(res["created"])
+
+    return {
+        "applied_magpie_groups": magpie_applied,
+        "magpie_errors": magpie_errors,
+        "overrides_updated": overrides_updated,
+        "bindings_created": bindings_created,
+    }
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Read-only Magpie group/<id> routing planner (dry-run only).")
+    parser = argparse.ArgumentParser(description="Magpie group/<id> routing planner and sync (#1664).")
     parser.add_argument(
         "--dry-run",
         action="store_true",
         default=True,
-        help="Read-only dry-run mode (only mode currently implemented; no writes performed)",
+        help="Read-only dry-run mode (default; no writes performed unless --apply is passed)",
+    )
+    parser.add_argument(
+        "--apply",
+        action="store_true",
+        default=False,
+        help="Apply planned groups to Magpie, model_routing_overrides.json, and ModelAccessStore bindings",
     )
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output")
     parser.add_argument("--magpie-url", default=None, help="Loopback Magpie URL")
@@ -457,20 +739,35 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--state-path", default=None, help="Optional model_setup_state.json path")
     args = parser.parse_args(list(argv) if argv is not None else None)
 
+    state_path = Path(args.state_path) if args.state_path else None
     plan = run_group_sync(
         magpie_url=args.magpie_url,
         cache_path=Path(args.cache_path) if args.cache_path else None,
-        state_path=Path(args.state_path) if args.state_path else None,
+        state_path=state_path,
     )
+    output: dict[str, Any] = dict(plan)
+    if args.apply:
+        if state_path is None:
+            parser.error("--apply requires --state-path")
+        output["apply"] = apply_group_sync(plan, state_path=state_path)
     if args.as_json:
-        print(json.dumps(plan, ensure_ascii=False, indent=2, sort_keys=True))
+        print(json.dumps(output, ensure_ascii=False, indent=2, sort_keys=True))
     else:
         diff = plan["diff"]
-        print(
+        line = (
             f"groups={len(plan['groups'])} added={len(diff['added'])} updated={len(diff['updated'])} "
             f"unchanged={len(diff['unchanged'])} unhealthy={len(diff['removed_unhealthy'])} "
             f"paid_excluded={len(diff['excluded_paid_subscription'])}"
         )
+        if "apply" in output:
+            ap = output["apply"]
+            line += (
+                f" applied_magpie={len(ap['applied_magpie_groups'])} "
+                f"overrides_updated={len(ap['overrides_updated'])} "
+                f"bindings_created={sum(len(v) for v in ap['bindings_created'].values())} "
+                f"errors={len(ap['magpie_errors'])}"
+            )
+        print(line)
     return 0
 
 

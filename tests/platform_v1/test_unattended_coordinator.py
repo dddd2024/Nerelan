@@ -344,6 +344,7 @@ def test_parallel_batch_isolates_worker_exception_and_claim_finalization(tmp_pat
 
 def test_parallel_restart_reclaims_interrupted_task_once_with_retained_budget(tmp_path, monkeypatch):
     monkeypatch.setenv("REVERSE_AGENT_MULTI_ACCOUNT_ENABLED", "1")
+    monkeypatch.setenv("REVERSE_AGENT_MULTI_ACCOUNT_STORE", str(tmp_path / "multi_account_break_even.json"))
     store = TaskStore(":memory:")
     control = PlatformControlStore(store)
     autonomy = AutonomyService(control_store=control, capabilities=CapabilityRegistry())
@@ -2311,4 +2312,103 @@ def test_start_defers_closed_source_reconciliation_off_startup_thread(tmp_path):
         assert all(ev is coordinator._stop for _, ev in observed_threads)
     finally:
         coordinator.stop()
+        store._conn.close()
+
+
+def test_zero_dispatch_interrupted_resume_skips_quota_gate(tmp_path):
+    """POST_REVIEWER and authority-mismatch INTERRUPTED resumes make zero model
+    calls and must not be stranded by an unavailable quota probe, while
+    PRE_PLANNER on the same authority SHA still enforces quota admission."""
+    import json
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+
+    store = TaskStore(tmp_path / "zero_dispatch.sqlite3")
+    control = PlatformControlStore(store)
+    autonomy = AutonomyService(control_store=control, capabilities=CapabilityRegistry())
+    now = datetime.now(timezone.utc)
+    window = autonomy.activate({
+        "policy_id": "zero-dispatch-policy",
+        "policy_revision": 1,
+        "owner_identity": "owner@example",
+        "starts_at": (now - timedelta(seconds=5)).isoformat(),
+        "expires_at": (now + timedelta(hours=1)).isoformat(),
+        "repositories": ["dddd2024/Nerelan"],
+        "max_tasks": 6,
+        "max_concurrent_tasks": 3,
+        "max_retries": 3,
+        "capabilities": ["execute_task", "resume_task", "validate_task"],
+        "confirmation": "ACTIVATE",
+    })
+    goal = control.create_goal(
+        title="Zero-dispatch resume", objective="Do not strand POST_REVIEWER or redeploy",
+        repository="dddd2024/Nerelan", idempotency_key="zero-dispatch-goal",
+    )
+    control._conn.execute(
+        "UPDATE platform_goals SET status='RUNNING', window_id=? WHERE id=?",
+        (window.id, goal.id),
+    )
+
+    def _add_interrupted(plan_id: str, checkpoint: str, auth_sha: str) -> str:
+        t = store.create_task(title=f"Task {plan_id}", repository="dddd2024/Nerelan")
+        control._conn.execute(
+            "UPDATE tasks SET status='INTERRUPTED', binding_ref='claude-sonnet' WHERE id=?",
+            (t.id,),
+        )
+        control._conn.execute(
+            "INSERT INTO platform_goal_task_links (goal_id, goal_revision, plan_task_id, task_id, dependencies_json, seq) "
+            "VALUES (?, 1, ?, ?, '[]', 0)",
+            (goal.id, plan_id, t.id),
+        )
+        control._conn.execute(
+            "INSERT INTO durable_runs (run_id, task_id, execution_id, execution_authority_sha, planning_sha, "
+            "repository_base_sha, worktree_path, worktree_head_sha, current_role, accepted_checkpoint, "
+            "recovery_classification, created_at, updated_at) "
+            "VALUES (?, ?, ?, ?, ?, 'base', '', '', 'verifier', ?, 'orphan_stale_lease', ?, ?)",
+            (f"run-{plan_id}", t.id, f"exec-{plan_id}", auth_sha, auth_sha, checkpoint,
+             now.isoformat(), now.isoformat()),
+        )
+        # Seed stale/UNKNOWN quota admission & observation rows that would otherwise block claim_task.
+        unknown_ev = json.dumps({
+            "account_ref": "acc-claude", "state": "UNKNOWN", "observed_at": None,
+            "windows": [], "fresh": False, "eligible": False, "uncertain": True,
+            "eligibility_reason": "refresh_required",
+        })
+        need = json.dumps({"account_ref": "acc-claude", "windows": {"five_hour": {"median": 10.0, "p80": 20.0}}})
+        control._conn.execute(
+            "INSERT OR REPLACE INTO platform_quota_observations (account_ref, observed_at, evidence_json) VALUES (?, ?, ?)",
+            ("acc-claude", now.isoformat(), unknown_ev),
+        )
+        control._conn.execute(
+            "INSERT OR REPLACE INTO platform_quota_admissions "
+            "(task_id, binding_ref, account_ref, evidence_json, need_json, small_task, safety_buffer, verdict_json) "
+            "VALUES (?, 'claude-sonnet', 'acc-claude', ?, ?, 0, 10.0, '{}')",
+            (t.id, unknown_ev, need),
+        )
+        control._conn.commit()
+        return t.id
+
+    t_post_rev = _add_interrupted("post_rev", "POST_REVIEWER", "sha-current")
+    t_redeploy = _add_interrupted("redeploy", "PRE_PLANNER", "sha-old")
+    t_needs_llm = _add_interrupted("needs_llm", "PRE_PLANNER", "sha-current")
+
+    preparer_calls: list[str] = []
+    executed: list[str] = []
+
+    def failing_preparer(task):
+        preparer_calls.append(task.id)
+        raise TaskStoreError("QUOTA_WAIT:refresh_required")
+
+    coordinator = UnattendedCoordinator(
+        store=store, control_store=control, autonomy=autonomy, router=ExecutorRouter(),
+        workspace_root=tmp_path / "ws",
+        execution_authority_sha="sha-current", planning_sha="sha-current",
+        quota_preparer=failing_preparer,
+        task_executor=lambda tid: executed.append(tid) or SimpleNamespace(failure_classification=""),
+    )
+    try:
+        assert coordinator.tick() == 2
+        assert set(executed) == {t_post_rev, t_redeploy}
+        assert preparer_calls == [t_needs_llm]
+    finally:
         store._conn.close()

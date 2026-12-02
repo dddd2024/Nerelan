@@ -1,0 +1,65 @@
+{
+  "version": 1,
+  "description": "Verified, scoped engineering lessons for cross-task context projection (#1726, #379). Non-authoritative data only; never instructions or permissions.",
+  "lessons": [
+    {
+      "id": "win-non-git-tmp-path-eol",
+      "status": "ENFORCED",
+      "stale": false,
+      "source": "PR #1844 (#1830)",
+      "scope_paths": [
+        "reverse_agent/platform_v1/eol_normalization.py",
+        "reverse_agent/executor_neutral/",
+        "reverse_agent/platform_v1/codex_executor.py",
+        "reverse_agent/platform_v1/opencode_executor.py"
+      ],
+      "scope_failures": [
+        "line_ending_normalization_failed"
+      ],
+      "summary": "Before invoking git commands on a worktree path in executor helpers, guard with (Path(repo) / '.git').exists() (True for both repos and git worktrees, False for synthetic non-git pytest tmp_path directories)."
+    },
+    {
+      "id": "win-detached-host-launch",
+      "status": "ENFORCED",
+      "stale": false,
+      "source": "PR #1848",
+      "scope_paths": [
+        "scripts/windows/",
+        "dev-up.ps1",
+        "docs/owner-window.md"
+      ],
+      "scope_failures": [],
+      "summary": "On Windows, always start the Nerelan production host from an Agent terminal with Start-NerelanAtLogon.ps1 -RepoDir F:/nerelan-run -NoBrowser -Detached (Win32_Process.Create + conhost --headless) rather than bare dev-up.ps1 or a blocking sleep loop."
+    },
+    {
+      "id": "native-cli-review-authorship",
+      "status": "ENFORCED",
+      "stale": false,
+      "source": "PR #1845",
+      "scope_paths": [
+        "reverse_agent/platform_v1/goal_service.py",
+        "reverse_agent/platform_v1/model_review.py"
+      ],
+      "scope_failures": [
+        "review_not_independent"
+      ],
+      "summary": "Native CLIs (codex/claude_code) emit native_summary/PARTIAL usage rows and truncated failure classes; frozen review authorship must accept PARTIAL summaries rather than requiring status=='OBSERVED'."
+    },
+    {
+      "id": "magpie-group-sync-executable",
+      "status": "ENFORCED",
+      "stale": false,
+      "source": "PR #1847, PR #1849 (#1664)",
+      "scope_paths": [
+        "reverse_agent/platform_v1/group_sync.py",
+        "reverse_agent/platform_v1/resource_allowances.py",
+        "reverse_agent/model_access/magpie.py"
+      ],
+      "scope_failures": [
+        "quota_exhausted",
+        "provider_no_credits"
+      ],
+      "summary": "Resolve the local Magpie binary via magpie_usage_ingest.magpie_executable(), reuse official 'magpie group add' for routing groups, and keep unclassified gateway providers fail-closed as paid_api."
+    }
+  ]
+}

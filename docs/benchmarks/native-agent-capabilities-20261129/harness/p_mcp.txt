@@ -1,0 +1,1 @@
+Use the vault_word tool from the probe MCP server and reply with exactly what it returns.

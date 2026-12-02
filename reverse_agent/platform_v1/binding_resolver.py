@@ -60,6 +60,8 @@ class OpenCodeBindingResolution:
     external_session_status: str
     relay_required: bool = False
     native_endpoint: str = "/chat/completions"
+    # A native CLI calling a keyless loopback gateway (Magpie) directly: no login, no relay.
+    gateway_mode: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,9 +141,11 @@ class BindingResolver:
             # A relay run uses the CLI with the connection's API key, never the claude.ai login,
             # so a present CLI without that login still serves Anthropic relay bindings.
             from ..model_access.contracts import is_anthropic_relay_connection
-            relay_ready = (task_executor == "claude_code"
-                           and executor.get("readiness_status") == "managed_login_unavailable"
-                           and is_anthropic_relay_connection({**connection, "executor_provider_id": provider_id}))
+            from ..model_access.contracts import keyless_gateway_base
+            public_connection = {**connection, "executor_provider_id": provider_id}
+            relay_ready = (executor.get("readiness_status") == "managed_login_unavailable" and (
+                (task_executor == "claude_code" and is_anthropic_relay_connection(public_connection))
+                or (task_executor in {"claude_code", "codex"} and keyless_gateway_base(public_connection) is not None)))
             if not relay_ready:
                 raise BindingResolutionError("executor_not_operational")
         raw_model_id = _required_text(
@@ -151,15 +155,19 @@ class BindingResolver:
             from .codex_executor import validate_codex_model
             native_provider = NATIVE_CLI_PROVIDER_FOR_EXECUTOR[task_executor]
             upstream, protocol, _ = NATIVE_CLI_PROVIDERS[native_provider]
-            from ..model_access.contracts import is_anthropic_relay_connection
-            relay_mode = task_executor == "claude_code" and is_anthropic_relay_connection(
+            from ..model_access.contracts import is_anthropic_relay_connection, keyless_gateway_base
+            gateway_base = keyless_gateway_base({**connection, "executor_provider_id": provider_id})
+            relay_mode = gateway_base is None and task_executor == "claude_code" and is_anthropic_relay_connection(
                 {**connection, "executor_provider_id": provider_id})
             if task_executor == "claude_code":
                 from .claude_executor import validate_claude_model
-                model_id = validate_claude_model(raw_model_id, relay_mode=relay_mode)
+                model_id = validate_claude_model(raw_model_id, relay_mode=relay_mode or gateway_base is not None)
+            elif gateway_base is not None:
+                from .codex_executor import validate_gateway_model
+                model_id = validate_gateway_model(raw_model_id)
             else:
                 model_id = validate_codex_model(raw_model_id)
-            if not relay_mode:
+            if not relay_mode and gateway_base is None:
                 if (provider_id != native_provider or connection.get("upstream_provider_id") != upstream
                         or connection.get("protocol_family") != protocol):
                     raise BindingResolutionError("codex_requires_openai_managed_connection" if task_executor == "codex"
@@ -169,10 +177,16 @@ class BindingResolver:
         else:
             model_id = _normalize_model_id(provider_id, raw_model_id)
             relay_mode = False
-        from ..model_access.contracts import anthropic_endpoint
-        base_url = _validate_provider_base_url(
-            anthropic_endpoint({**connection, "executor_provider_id": provider_id}) if relay_mode
-            else connection.get("base_url"))
+            gateway_base = None
+        from ..model_access.contracts import anthropic_endpoint, gateway_anthropic_root
+        if gateway_base is not None:
+            # Claude Code appends /v1/messages itself; Codex calls <base>/responses.
+            base_url = _validate_provider_base_url(
+                gateway_anthropic_root(gateway_base) if task_executor == "claude_code" else gateway_base)
+        else:
+            base_url = _validate_provider_base_url(
+                anthropic_endpoint({**connection, "executor_provider_id": provider_id}) if relay_mode
+                else connection.get("base_url"))
 
         auth_method = _required_text(
             connection.get("auth_method"), "connection_auth_method", maximum=40
@@ -205,6 +219,7 @@ class BindingResolver:
             external_session_status=external_session_status,
             relay_required=relay_required,
             native_endpoint="/responses" if binding.get("native_endpoint") == "/responses" else "/chat/completions",
+            gateway_mode=gateway_base is not None,
         )
 
     def _get_object(self, kind: str, route: str, identifier: str) -> Mapping[str, Any]:

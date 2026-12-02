@@ -47,10 +47,25 @@ def test_without_the_stall_guard_the_one_hour_cap_stays(monkeypatch):
     assert oe.OpenCodeExecutor(model_id="test/model", timeout=86400)._timeout == 3600
 
 
-def test_a_relay_leased_attempt_keeps_the_one_hour_cap(monkeypatch):
-    monkeypatch.delenv("REVERSE_AGENT_EXECUTOR_STALL_SECONDS", raising=False)
+def _relay_leased(timeout):
     resolution = SimpleNamespace(executor_id="opencode", auth_method="api_key", relay_required=True,
                                  model_id="test/model", external_session_status="")
-    executor = oe.OpenCodeExecutor(binding_resolution=resolution, timeout=86400,
-                                   lease_provider=lambda resolution: None)
-    assert executor._timeout == 3600
+    return oe.OpenCodeExecutor(binding_resolution=resolution, timeout=timeout,
+                               lease_provider=lambda resolution: None)
+
+
+def test_a_relay_leased_attempt_with_a_stall_guard_may_run_past_one_hour(monkeypatch):
+    # Every Magpie binding is relay-leased: the lease must not reintroduce the
+    # fixed 1 h cut that #1551 removed (10 progressing attempts were cut at 3600 s).
+    monkeypatch.delenv("REVERSE_AGENT_EXECUTOR_STALL_SECONDS", raising=False)
+    assert _relay_leased(86400)._timeout == 86400
+
+
+def test_a_relay_leased_attempt_without_the_stall_guard_keeps_the_one_hour_cap(monkeypatch):
+    monkeypatch.setenv("REVERSE_AGENT_EXECUTOR_STALL_SECONDS", "0")
+    assert _relay_leased(86400)._timeout == 3600
+
+
+def test_the_relay_accepts_the_runaway_budget_and_nothing_beyond():
+    from reverse_agent.model_access import credential_relay as relay
+    assert relay._EXECUTION_TIMEOUT_MAX_SECONDS == de.DEFAULT_RUNAWAY_SECONDS == oe._UNLEASED_RUNAWAY_CAP_SECONDS

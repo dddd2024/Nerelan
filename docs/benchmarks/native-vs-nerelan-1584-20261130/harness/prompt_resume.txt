@@ -1,0 +1,1 @@
+You were interrupted by a time limit. Continue the same task from where you stopped: finish the remaining removals, make the named tests pass, make the git grep return nothing and git diff --check clean. Do not commit. Reply with a short summary at the end.

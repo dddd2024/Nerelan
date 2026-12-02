@@ -78,7 +78,7 @@ def _build_executor_kwargs(
     if executor_kind in {"codex", "claude_code"}:
         from .codex_executor import codex_executor_kwargs
         return codex_executor_kwargs(task, binding_resolver=binding_resolver, artifact_input=artifact_input,
-                                     kind=executor_kind)
+                                     kind=executor_kind, lease_provider=lease_provider)
     if executor_kind == "opencode":
         binding_ref = str(_map_task_field(task, "binding_ref", ""))
         if binding_ref:

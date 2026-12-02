@@ -834,6 +834,8 @@ class CombinedTrustedHost:
         from ..model_access.contracts import NATIVE_CLI_PROVIDERS
         from . import quota_reservation
         from .model_router import capability, select_model, served_model
+        from .throughput import ThroughputEstimates
+        from .durable_execution import MAX_EXECUTOR_TIMEOUT_SECONDS
         from .usage_ledger import estimation_records
         from .routing_inputs import (
             credit_multiplier_for,
@@ -861,6 +863,10 @@ class CombinedTrustedHost:
         runnable = self._runnable_bindings()
         executors = {item["executor_id"]: item for item in self._store.list_executors_public()}
         profiles = self._usage_profiles()
+        throughput = ThroughputEstimates.from_store(getattr(self, "_task_store", None))
+        # OpenCode's bounded relay turn has a 1 h wall cap. Native CLI turn
+        # budgets can be configured/learned separately; no inferred limit there.
+        executor_timeouts = {"opencode": MAX_EXECUTOR_TIMEOUT_SECONDS}
         forecast_evidence = (self._forecast_evidence() if quota_evidence is None else quota_evidence) if forecast else {}
         role = task.agent_role or (
             "reviewer" if task.kind == "review" else "simple" if task.difficulty <= 2 else
@@ -902,6 +908,7 @@ class CombinedTrustedHost:
         account_inputs = {}
         records = None
         for binding in bindings:
+            throughput_estimate = throughput.estimate(binding["binding_id"], task.kind, task.difficulty)
             connection = connections.get(binding["connection_id"], {})
             native = connection.get("auth_method") == "external_cli_session"
             # Magpie's time-limited allowances and expiring credits (#1471) adjust the class.
@@ -965,6 +972,9 @@ class CombinedTrustedHost:
                          if type(w.get("used_percent")) in (int, float) and not w.get("reset_passed")]
             # ``binding`` carries the host's ``dispatch_block`` verdict (subscription_gateway).
             candidate = {**binding, "runnable": binding["binding_id"] in runnable, "quota": quota,
+                                "native_account": native,
+                                "eta_seconds": throughput_estimate["eta_seconds"],
+                                "throughput": throughput_estimate,
                                 "quota_admission": admission,
                                 "executor_available": executors.get(binding["executor_id"], {}).get("cli_available"),
                                "account_ref": connection.get("account_ref") or connection.get("connection_id"),
@@ -1004,7 +1014,8 @@ class CombinedTrustedHost:
                     refused_models=refused_models, author_model=by_id.get(author_binding, {}).get("model_id", ""), author_models=chain_models, author_executors=chain_executors,
                     reset_signal=signal, reset_buffer=owner.get("reset_buffer", .03),
                     weekly_pace=pace, groups=owner.get("groups", {}),
-                    window_pool=pool_refs, quota_held_binding=quota_held_binding)
+                    window_pool=pool_refs, quota_held_binding=quota_held_binding,
+                    executor_timeouts=executor_timeouts)
                 can_probe = True
             except ValueError:
                 can_probe = False
@@ -1052,7 +1063,8 @@ class CombinedTrustedHost:
                                 in_flight_by_upstream=in_flight_by_upstream,
                                 pool_limits=pool_limits,
                                 rpm_by_pool=rpm_by_pool,
-                                tpm_by_pool=tpm_by_pool, quota_held_binding=quota_held_binding,
+                                tpm_by_pool=tpm_by_pool, executor_timeouts=executor_timeouts,
+                                quota_held_binding=quota_held_binding,
                                 quota_preferred_tier=quota_preferred_tier)
             decision["context_packet_reservation"] = 16384 + 256
             if window_pool is not None:
@@ -1398,6 +1410,7 @@ class CombinedTrustedHost:
                               allow_paid: bool, cost_class: str, probe_allowed: bool = True,
                               history: Sequence[Any] | None = None, runnable: bool | None = None, readonly: bool = False) -> dict[str, Any]:
         from .model_availability import (AvailabilityCache, NO_CREDITS, NO_CREDITS_TTL_SECONDS,
+                                          no_credits_ttl,
                                           REVIEW_REFUSED_RE, REVIEW_REFUSED_TTL_SECONDS,
                                           no_credits_error, observation, native_owner_account)
         cache = getattr(self, "_availability_cache", None)
@@ -1441,7 +1454,7 @@ class CombinedTrustedHost:
                     classification == "provider_no_credits" or no_credits_error(row["failure_detail"] or "")):
                 cache.remember(binding, connection, observation(
                     now=at, state="UNAVAILABLE", reason=NO_CREDITS,
-                    ttl_seconds=NO_CREDITS_TTL_SECONDS))
+                    ttl_seconds=no_credits_ttl(binding.get("model_id"))))
             elif row["status"] == "FAILED" and any(marker in classification.lower() for marker in
                     ("timeout", "network_provider", "api_error_429", "api_error_5", "rate_limit")):
                 cache.remember(binding, connection, observation(now=at, error="transient"))

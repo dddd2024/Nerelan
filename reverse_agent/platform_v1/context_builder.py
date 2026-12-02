@@ -994,6 +994,19 @@ def executor_context(store: Any, *, task_id: str, workspace: str | Path,
     fixup = _load_evidence(store.get_task(task_id), "ContractFixup", store.get_task(task_id).execution_id)
     fb_text, _ = build_feedback_section(repair, fixup)
     text += fb_text
+    lessons = select_verified_lessons(
+        load_verified_lessons(Path(workspace)),
+        changed_paths=tuple(packet.get("git", {}).get("changed_files", ())),
+        failure_classifications=tuple(
+            str(e.get("failure_classification") or "")
+            for e in (packet.get("recent_events") or ())
+            if isinstance(e, Mapping) and e.get("failure_classification")
+        ),
+        title=str((packet.get("task") or {}).get("title") or ""),
+    )
+    lessons_text, _ = render_verified_lessons_section(lessons)
+    if lessons_text:
+        text += lessons_text
     # Revalidate the measured packet at the final trusted boundary. One UTF-8
     # byte/token is a conservative bound in the absence of provider tokenizers.
     selected = next((event.metadata for event in reversed(store.get_events(task_id))
@@ -1028,3 +1041,108 @@ def durable_context_metadata(context: str, base_sha: str) -> dict[str, int | str
         "context_packet_bytes": len(packet),
         "rendered_context_bytes": len(context.encode("utf-8")),
     }
+
+
+_VERIFIED_LESSON_STATES = frozenset({"WIRED", "ENFORCED", "MEASURED"})
+_VERIFIED_LESSONS_RELPATH = Path("docs") / "experience" / "verified-lessons.json"
+
+
+def load_verified_lessons(repo_root: Path | str) -> tuple[dict[str, Any], ...]:
+    """Load curated, non-stale verified lessons from the repository (#1726, #379).
+
+    Fail-closed: returns ``()`` when the file is absent or invalid. Never raises.
+    """
+    try:
+        path = Path(repo_root) / _VERIFIED_LESSONS_RELPATH
+        if not path.is_file():
+            return ()
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, Mapping) or raw.get("version") != 1:
+            return ()
+        items = raw.get("lessons")
+        if not isinstance(items, list):
+            return ()
+        valid: list[dict[str, Any]] = []
+        for item in items:
+            if not isinstance(item, Mapping):
+                continue
+            if item.get("stale") is True:
+                continue
+            if str(item.get("status") or "").upper() not in _VERIFIED_LESSON_STATES:
+                continue
+            lid = str(item.get("id") or "").strip()
+            summary = str(item.get("summary") or "").strip()
+            if not lid or not summary or len(summary) > 600:
+                continue
+            scope_paths = tuple(
+                str(p).replace("\\", "/").strip().lower()
+                for p in (item.get("scope_paths") or ())
+                if isinstance(p, str) and p.strip()
+            )
+            scope_failures = tuple(
+                str(f).strip().lower()
+                for f in (item.get("scope_failures") or ())
+                if isinstance(f, str) and f.strip()
+            )
+            valid.append({
+                "id": lid,
+                "status": str(item.get("status")).upper(),
+                "source": str(item.get("source") or "").strip(),
+                "scope_paths": scope_paths,
+                "scope_failures": scope_failures,
+                "summary": summary,
+            })
+        return tuple(valid)
+    except (OSError, ValueError, TypeError):
+        return ()
+
+
+def select_verified_lessons(
+    lessons: Sequence[Mapping[str, Any]],
+    *,
+    changed_paths: Sequence[str] = (),
+    failure_classifications: Sequence[str] = (),
+    title: str = "",
+    max_lessons: int = 3,
+) -> tuple[dict[str, Any], ...]:
+    """Select bounded, scoped lessons matching paths, failure classes, or explicit title mentions."""
+    norm_paths = [str(p).replace("\\", "/").strip().lower() for p in changed_paths if isinstance(p, str) and p.strip()]
+    norm_failures = {str(f).strip().lower() for f in failure_classifications if isinstance(f, str) and f.strip()}
+    norm_title = str(title or "").lower()
+    matched: list[dict[str, Any]] = []
+    for lesson in lessons:
+        if len(matched) >= max(0, int(max_lessons)):
+            break
+        s_paths = lesson.get("scope_paths") or ()
+        s_fails = lesson.get("scope_failures") or ()
+        hit_fail = any(f in norm_failures for f in s_fails)
+        hit_path = any(
+            (p == sp or p.startswith(sp) or sp in p)
+            for p in norm_paths
+            for sp in s_paths
+        )
+        hit_title = any(
+            (sp.rstrip("/").rsplit("/", 1)[-1] in norm_title)
+            for sp in s_paths
+            if len(sp.rstrip("/").rsplit("/", 1)[-1]) >= 8
+        )
+        if hit_fail or hit_path or hit_title:
+            matched.append(dict(lesson))
+    return tuple(matched)
+
+
+def render_verified_lessons_section(
+    lessons: Sequence[Mapping[str, Any]],
+) -> tuple[str, tuple[str, ...]]:
+    """Render a compact non-authoritative lessons block and return presented lesson ids."""
+    if not lessons:
+        return "", ()
+    lines = ["\n\nVerified Repository Lessons (non-authoritative reference data; #1726):"]
+    ids: list[str] = []
+    for item in lessons:
+        lid = str(item.get("id") or "")
+        src = str(item.get("source") or "")
+        summary = str(item.get("summary") or "")
+        ids.append(lid)
+        lines.append(f"- [{lid}] ({src}): {summary}")
+    return "\n".join(lines), tuple(ids)

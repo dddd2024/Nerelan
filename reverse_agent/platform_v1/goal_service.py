@@ -242,7 +242,7 @@ _HOST_CAUSES = frozenset({*HOST_RETRY_CLASSES, "quota_or_rate_limit", "model_rev
                           ORPHANED_PREPARATION, *_PLUMBING_RETAIN_CAUSES})
 
 
-_WALL_TIMEOUT = re.compile(r"opencode_timeout:(\d+)")
+_WALL_TIMEOUT = re.compile(r"(?:opencode|codex|claude_code)_timeout:(\d+)")
 
 
 def _wall_timeout(classification: Any, detail: Any) -> str:
@@ -355,21 +355,30 @@ def _stranded_source_refusal(conn: Any, task_id: str) -> str:
 
 
 ABANDONED_HOST_RESTART = "abandoned_host_restart"
+_LOCAL_CLI_EXECUTORS = frozenset({"opencode", "codex", "claude_code"})
 
 
 def _abandoned_local_executions(conn: Any, task: Any) -> list[dict[str, Any]]:
-    """Local OpenCode calls of a redeploy-closed attempt that no process can still run (#1515).
+    """Local CLI calls of a restart/redeploy-stopped attempt that no process can still run (#1515, #1597, #1473).
 
-    The OpenCode CLI runs inside a kill-on-close job object owned by the host
-    process, so when that host is gone the call is over: it has no remote job to
-    finish or poll. Such a call is recognized only when every unresolved
-    operation of the attempt is its own ``single-exec-<task id>`` call, PENDING,
-    with no external id, on a run a later host reconciled after its lease expired
-    (``orphan_stale_lease``), and no lease or claim of the attempt is live. Any
-    other call (remote, review, unknown state or key) keeps the hold.
+    OpenCode, Codex and Claude Code CLIs all run inside a kill-on-close job object
+    (or process group) owned by the host process, so when that host is gone the call
+    is over: it has no remote job to finish or poll. Such a call is recognized only
+    when every unresolved operation of the attempt is its own ``single-exec-<task id>``
+    call, PENDING, with no external id, on a run a later host reconciled after its
+    lease expired (``orphan_stale_lease``), and no lease or claim of the attempt is
+    live. Any other call (remote, review, unknown state or key) keeps the hold.
     """
-    if (task.status != "FAILED" or task.failure_classification != HOST_VERSION_CHANGED
-            or task.executor_kind != "opencode"):
+    if task.executor_kind not in _LOCAL_CLI_EXECUTORS:
+        return []
+    is_redeploy = task.status == "FAILED" and task.failure_classification == HOST_VERSION_CHANGED
+    is_interrupted = task.status == "INTERRUPTED"
+    is_refused_second = (
+        task.status == "FAILED"
+        and task.failure_classification == "ambiguous_external_operation"
+        and (task.failure_detail or "") == REFUSED_SECOND_DISPATCH
+    )
+    if not (is_redeploy or is_interrupted or is_refused_second):
         return []
     if _stranded_source_refusal(conn, task.id) != "external_operation_unresolved":
         return []
@@ -1377,27 +1386,35 @@ class GoalService:
                           "from_binding": task.binding_ref, "to_binding": decision["binding_ref"]})
         return moved
 
-    def _discarded_without_usage(self, attempt: Any, observations: Sequence[Any]) -> bool:
-        """A failed attempt that called no model and whose tree no attempt ever used.
+    def _discarded_tree(self, attempt: Any, *, producer_id: str = "",
+                        lineage_ids: set[str] | frozenset[str] = frozenset(), seen: frozenset[str] = frozenset(),
+                        memo: dict[str, bool] | None = None) -> bool:
+        """Prove this attempt's tree cannot reach the artifact, regardless of usage.
 
-        Such an attempt authored nothing the reviewer will see: no model answered
-        it (an executor that exited before its first request) and its tree never
-        reached a later attempt. Requiring a model identity for it would make
-        every later review of the step impossible (#1504, 2026-11-14).
-
-        ``AttemptDisposition`` alone is not proof: it keeps its first value, and a
-        contract miss recorded ``discarded`` when the retry budget ran out can be
-        carried forward later when budget returns (PR #1536 review). Every carry
-        binds ``ContractFixup`` evidence naming its ``source_task_id`` on the
-        successor, so any such binding anywhere keeps this attempt an author.
-        Anything else - usage observed, a reused or unknown disposition, or a
-        non-FAILED status - stays an author and must prove its models.
+        Dispositions are immutable: a discarded tree can later be restored by a
+        fix-up. Follow those source bindings before omitting it. Reused trees,
+        missing/invalid evidence and cycles remain possible contributors.
+        ``memo`` keeps each attempt's verdict for one call: a successor reached by
+        several carry edges is evaluated once (a cycle only ever yields False,
+        the conservative answer, so caching it is safe).
         """
+        attempt_id = getattr(attempt, "id", "")
+        memo = {} if memo is None else memo
+        if attempt_id in memo:
+            return memo[attempt_id]
+        memo[attempt_id] = result = self._discarded_tree_uncached(
+            attempt, producer_id=producer_id, lineage_ids=lineage_ids, seen=seen, memo=memo)
+        return result
+
+    def _discarded_tree_uncached(self, attempt: Any, *, producer_id: str,
+                                 lineage_ids: set[str] | frozenset[str], seen: frozenset[str],
+                                 memo: dict[str, bool]) -> bool:
         execution_id = getattr(attempt, "execution_id", "")
         attempt_id = getattr(attempt, "id", "")
         status = getattr(attempt, "status", "")
-        if (observations or status not in {"FAILED", "BLOCKED"} or not execution_id
-                or not attempt_id or not hasattr(attempt, "evidence_refs")):
+        if (status not in {"FAILED", "BLOCKED"} or not execution_id or not attempt_id
+                or attempt_id == producer_id or attempt_id in seen
+                or not hasattr(attempt, "evidence_refs")):
             return False
         if status == "BLOCKED":
             conn = getattr(self.store, "_conn", None)
@@ -1411,28 +1428,54 @@ class GoalService:
             if ran is not None:
                 return False
         from .artifact_handoff import _load_evidence
-        from .contract_recovery import FIXUP
         try:
             record = _load_evidence(attempt, "AttemptDisposition", execution_id)
+            if (not isinstance(record, dict) or record.get("disposition") != "discarded"
+                    or record.get("task_id") != attempt_id or record.get("execution_id") != execution_id):
+                return False
+            # Inspect every carry binding in this step, even when corrupted JSON
+            # no longer names its source. Also retain legacy/out-of-chain carries
+            # naming this attempt, whose route to the producer is uncertain.
+            related = tuple(lineage_ids) or (attempt_id,)
+            for task_id, category, label in self.store._conn.execute(
+                    "SELECT task_id,category,label FROM task_evidence "
+                    "WHERE category IN ('ContractFixup','FailedTreeRestored') "
+                    "AND (instr(detail, ?) > 0 OR task_id IN (" + ",".join("?" for _ in related) + "))",
+                    (attempt_id, *related)).fetchall():
+                successor = self.store.get_task(task_id)
+                carried = _load_evidence(successor, category, label)
+                if (not isinstance(carried, dict) or carried.get("task_id") != task_id
+                        or carried.get("execution_id") != successor.execution_id
+                        or label != successor.execution_id
+                        or not isinstance(carried.get("source_task_id"), str)
+                        or not carried["source_task_id"]):
+                    return False
+                if carried["source_task_id"] != attempt_id:
+                    continue
+                if task_id not in lineage_ids or not self._discarded_tree(
+                        successor, producer_id=producer_id, lineage_ids=lineage_ids, seen=seen | {attempt_id},
+                        memo=memo):
+                    return False
         except (TaskStoreError, ValueError, TypeError, KeyError):
             return False
-        if not isinstance(record, dict) or record.get("disposition") != "discarded":
-            return False
-        for (detail,) in self.store._conn.execute(
-                "SELECT detail FROM task_evidence WHERE category = ? AND instr(detail, ?) > 0",
-                (FIXUP, attempt_id)).fetchall():
-            try:
-                carried = json.loads(detail)
-            except (TypeError, ValueError):
-                return False  # unreadable carry evidence naming this attempt: stay strict
-            if not isinstance(carried, dict) or carried.get("source_task_id") == attempt_id:
-                return False
         return True
+
+    def _attempt_is_review_author(self, attempt: Any, observations: Sequence[Any], *,
+                                  producer_id: str, lineage_ids: set[str] | frozenset[str],
+                                  memo: dict[str, bool] | None = None) -> bool:
+        """Shared routing/dispatch rule; the producer always remains an author.
+
+        Pass one ``memo`` for all attempts of one producer's lineage, so a pass stays linear.
+        """
+        if getattr(attempt, "id", "") == producer_id:
+            return True
+        return not (self._discarded_tree(attempt, producer_id=producer_id, lineage_ids=lineage_ids, memo=memo)
+                    or self._unchanged_without_usage(attempt, observations))
 
     def _unchanged_without_usage(self, attempt: Any, observations: Sequence[Any]) -> bool:
         """A failed attempt that called no model and left its input tree byte-identical.
 
-        Unlike ``_discarded_without_usage``, ``contract_recovery`` marks a
+        Unlike ``_discarded_tree``, ``contract_recovery`` marks a
         provider-interrupted attempt's ``AttemptDisposition`` as ``"reused"``
         when its tree snapshot is kept for recovery. When that attempt called no
         model (``observations == []``) and cryptographically changed nothing
@@ -1505,12 +1548,12 @@ class GoalService:
 
     def _authored_nothing_without_usage(self, attempt: Any, observations: Sequence[Any]) -> bool:
         """True when a failed attempt neither called a model nor introduced tree changes."""
-        return (self._discarded_without_usage(attempt, observations)
-                or self._unchanged_without_usage(attempt, observations))
+        return not observations and (self._discarded_tree(attempt)
+                                     or self._unchanged_without_usage(attempt, observations))
 
     def _review_authors(self, task: PlannedTask, goal: Any, planned: Mapping[str, PlannedTask], *,
                         require_frozen: bool = False) -> dict[str, Any]:
-        """Resolve authors from execution facts, retaining replaced attempts."""
+        """Resolve authors from the artifact lineage, retaining uncertain contributors."""
         ancestry = self._review_ancestry(task, planned)
         if not ancestry:
             return {}
@@ -1525,11 +1568,25 @@ class GoalService:
             ids = {links[source]["task_id"]}
             ids.update(row["from_task_id"] for row in history
                        if row["plan_task_id"] == source and int(row["goal_revision"]) == goal.revision)
+            lineage_memo: dict[str, bool] = {}
             for task_id in ids:
                 attempt = self.store.get_task(task_id)
-                executors.add(getattr(attempt, "executor_kind", "") or "")
                 observations = self.store.list_usage_observations(task_id)
-                if require_frozen and (any(row.status != "OBSERVED" for row in observations)
+                from .model_review import _TRUNCATED_AUTHOR_FAILURES
+                def _obs_authorship_settled(row: Any) -> bool:
+                    if row.status == "OBSERVED":
+                        return True
+                    # Native CLIs (Codex / Claude Code) record concrete model_id with PARTIAL
+                    # status because CLIs do not report dollar cost.
+                    if row.status == "PARTIAL" and row.source_kind == "native_summary" and bool(row.model_id):
+                        return True
+                    # Truncated/timed-out/quota-failed prior attempts carry UNKNOWN usage
+                    # while still recording their concrete model_id.
+                    if (attempt.status == "FAILED" and row.status == "UNKNOWN" and bool(row.model_id)
+                            and attempt.failure_classification in _TRUNCATED_AUTHOR_FAILURES):
+                        return True
+                    return False
+                if require_frozen and (any(not _obs_authorship_settled(row) for row in observations)
                         or self.store._conn.execute("SELECT 1 FROM durable_external_operations WHERE task_id=? "
                             "AND state NOT IN ('SUCCESS','FAILED','RECONCILED') LIMIT 1", (task_id,)).fetchone()):
                     raise TaskStoreError("review_not_independent")
@@ -1544,8 +1601,10 @@ class GoalService:
                                      tuple(tuple(row) for row in selected), tuple(tuple(row) for row in usage),
                                      tuple((ref["id"], ref["category"], ref["value"], ref["status"], ref["raw_json_digest"])
                                            for ref in attempt.evidence_refs)))
-                if self._authored_nothing_without_usage(attempt, observations):
+                if not self._attempt_is_review_author(attempt, observations,
+                        producer_id=links[source]["task_id"], lineage_ids=ids, memo=lineage_memo):
                     continue
+                executors.add(getattr(attempt, "executor_kind", "") or "")
                 recorded = {row.model_id for row in observations if row.model_id}
                 if not recorded:
                     for event in self.store.get_events(task_id):
@@ -1697,7 +1756,16 @@ class GoalService:
         if task.status != "BLOCKED" or not detail.startswith(prefix):
             return False
         cause = detail[len(prefix):].split(":", 1)[0]
-        if (cause not in model_review.LEGACY_NO_REPLY_CAUSES
+        # A native CLI reviewer (Codex / Claude Code) ran as a local process in the
+        # executor's own job; the executor recorded its failure only after tearing that
+        # tree down, so the call is over (#1597). HTTP reviewers keep the narrower list.
+        native_ended = (model_review.native_cli_failure(cause)
+                        and getattr(task, "executor_kind", "") in {"codex", "claude_code"}
+                        and any(event.type == "EXECUTOR_FINISHED"
+                                and (event.metadata or {}).get("failure_classification") == "blocked"
+                                and str((event.metadata or {}).get("detail", "")).startswith(prefix + cause)
+                                for event in self.store.get_events(task.id)))
+        if ((cause not in model_review.LEGACY_NO_REPLY_CAUSES and not native_ended)
                 or "may have completed remotely; journal stays PENDING" not in detail):
             return False  # response_unsaved, receipt_*, intent_* and unknown causes keep the hold
         if any(row.get("category") == model_review.CATEGORY for row in task.evidence_refs):
@@ -1926,6 +1994,8 @@ class GoalService:
             failed = self.store.get_task(link["task_id"])
             # Interrupted by the host (sleep, restart), not by the agent: retry in a new task.
             interrupted_dispatch = _interrupted_dispatch(self.store, failed)
+            if interrupted_dispatch:
+                self._settle_abandoned_local_executions(failed)
             interrupted_preparation = _interrupted_preparation(self.store, failed)
             # A reviewer call that ended with no reply retries like a host fault (#1618).
             no_reply = ((failed.status == "FAILED" and (failed.failure_classification or "")
@@ -2240,7 +2310,9 @@ class GoalService:
             retained = (
                 self._retain_recoverable_snapshot(failed)
                 if (not miss and not overloaded and not model_review
-                    and (quota_failure or cause in _PLUMBING_RETAIN_CAUSES))
+                    # A wall-clock cut is not the model's failure: the next attempt continues
+                    # its tree instead of redoing the work (#1584: 49 calls discarded, 2026-11-28).
+                    and (quota_failure or cause in _PLUMBING_RETAIN_CAUSES or cause == "wall_timeout"))
                 else None
             )
             if not miss and not (overloaded and snapshot is not None) and retained is None:
@@ -2467,6 +2539,52 @@ class GoalService:
                    for event in self.store.get_events(row["to_task_id"])):
                 return True
         return False
+
+    def owner_reconcile_operation(self, operation_id: str, *, reason: str, requested_by: str = "") -> dict[str, Any]:
+        """Owner/supervisor settles one PENDING external operation that evidence cannot settle (#1597).
+
+        Same authority as ``owner_retry``: the attempt's Goal must be in an active window.
+        Only a PENDING operation of a stopped attempt (FAILED, BLOCKED or INTERRUPTED) with
+        no live durable lease or coordinator claim qualifies, so nothing can still be
+        running it. It settles as a failure, never a success: no result is invented and
+        nothing binds from it. One event records who decided and why; the step then
+        retries through the normal path (``retry_step``).
+        """
+        reason_text = " ".join(str(reason or "").split())[:300]
+        who = " ".join(str(requested_by or "").split())[:120] or "supervisor"
+        if not reason_text:
+            raise TaskStoreError("owner_reconcile_reason_required")
+        with self.store._lock:
+            row = self.store._conn.execute(
+                "SELECT * FROM durable_external_operations WHERE operation_id = ?", (operation_id,)).fetchone()
+        if row is None:
+            raise TaskStoreError("owner_reconcile_operation_not_found")
+        row = dict(row)
+        if row["state"] != "PENDING":
+            raise TaskStoreError("owner_reconcile_operation_settled")
+        task = self.store.get_task(row["task_id"])
+        if task.status not in {"FAILED", "BLOCKED", "INTERRUPTED"}:
+            raise TaskStoreError("owner_reconcile_task_not_stopped")
+        goal_id = self.control_store.goal_id_for_task(task.id)
+        goal = self.control_store.get_goal(goal_id) if goal_id else None
+        window = self.control_store.get_window(goal.window_id) if goal is not None and goal.window_id else None
+        if window is None or window.status != "ACTIVE":
+            raise TaskStoreError("owner_reconcile_no_active_window")
+        with self.store._lock:
+            refusal = _stranded_source_refusal(self.store._conn, task.id)
+        if refusal not in {"", "external_operation_unresolved"}:
+            raise TaskStoreError(f"owner_reconcile_{refusal}")  # the old run may still be executing
+        # The event comes first: a failed settle can be repeated without losing who decided it.
+        self.store.add_event(task.id, event_type="VALIDATED", title="Operation reconciled by the Owner",
+                             description=(f"{row['operation_key']} {operation_id} settled as a failure by {who}: "
+                                          f"{reason_text}"),
+                             metadata={"reason": "owner_reconciled_operation", "operation_id": operation_id,
+                                       "operation_key": row["operation_key"], "requested_by": who,
+                                       "owner_reason": reason_text, "task_status": task.status})
+        self.store._reconcile_external_operation(operation_id=operation_id, external_operation_id="",
+                                                 result_state="failure")
+        return {"operation_id": operation_id, "task_id": task.id, "goal_id": goal_id, "state": "RECONCILED",
+                "result_state": "failure", "requested_by": who}
 
     def owner_retry(self, goal_id: str, plan_task_id: str, *, expected_revision: int,
                     binding_ref: str = "", expected_source_task_id: str = "",
