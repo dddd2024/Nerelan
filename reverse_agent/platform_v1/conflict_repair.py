@@ -548,6 +548,15 @@ class DurableConflictResolver:
             model_profile_ref=model_profile_ref,
             policy_ref=policy_ref,
         )
+        if goal is not None and hasattr(self.control_store, "link_goal_task"):
+            self.control_store.link_goal_task(
+                goal.id,
+                goal_revision=goal.revision,
+                plan_task_id=f"conflict-repair-pr-{pr_number}-{task.id}",
+                task_id=task.id,
+                dependencies=(),
+                seq=9000 + pr_number,
+            )
 
         # 3. Official quota admission + real budget reservation claim under the active window.
         if self.quota_preparer is not None:
@@ -585,14 +594,23 @@ class DurableConflictResolver:
                 return False
 
             window = self.control_store.active_window() if hasattr(self.control_store, "active_window") else None
-            if window is not None and hasattr(self.control_store, "claim_task"):
-                claim_epoch, _ = self.control_store.claim_task(
-                    window_id=window.id,
-                    task_id=task.id,
-                    owner="conflict-repair",
-                    lease_ms=600_000,
-                )
-                claim_window_id = window.id
+            if hasattr(self.control_store, "claim_task"):
+                if window is None:
+                    if self.dispatch_settler is not None:
+                        self.dispatch_settler(task.id, False)
+                    return False
+                try:
+                    claim_epoch, _ = self.control_store.claim_task(
+                        window_id=window.id,
+                        task_id=task.id,
+                        owner="conflict-repair",
+                        lease_ms=600_000,
+                    )
+                    claim_window_id = window.id
+                except Exception:
+                    if self.dispatch_settler is not None:
+                        self.dispatch_settler(task.id, False)
+                    return False
             if self.dispatch_settler is not None:
                 self.dispatch_settler(task.id, True)
 

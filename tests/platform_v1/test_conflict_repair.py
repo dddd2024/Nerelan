@@ -509,6 +509,117 @@ def test_conflict_repair_marks_failed_when_resolver_raises(tmp_path: Path):
     assert control.get_landing(blocked["identity"])["parking_reason"] == "conflict_repair_resolver_exception"
 
 
+def test_durable_conflict_resolver_works_in_continuous_owner_window(tmp_path: Path):
+    from types import SimpleNamespace
+    from reverse_agent.platform_v1.conflict_repair import DurableConflictResolver
+    from reverse_agent.platform_v1.run_store import TaskStore
+    from reverse_agent.platform_v1.control_store import (
+        OWNER_WINDOW_MODE,
+        OWNER_WINDOW_RECEIPT,
+        PlatformControlStore,
+    )
+
+    bare, repo, pr_head, main_sha, pr_branch = _make_conflicting_repo(tmp_path)
+    store = TaskStore(tmp_path / "cont.db")
+    control = PlatformControlStore(store)
+    autonomy = AutonomyService(control_store=control, capabilities=CapabilityRegistry())
+    now = datetime.now(timezone.utc)
+    window = autonomy.activate({
+        "policy_id": "conflict-cont-v1",
+        "owner_identity": "dddd2024",
+        "policy_revision": 1,
+        "starts_at": (now - timedelta(minutes=1)).isoformat().replace("+00:00", "Z"),
+        "expires_at": (now + timedelta(hours=1)).isoformat().replace("+00:00", "Z"),
+        "repositories": ["dddd2024/Nerelan"],
+        "capabilities": ["execute_task", "validate_task", "land_reviewed_pr"],
+        "max_retries": 2,
+        "confirmation": "ACTIVATE",
+        "idempotency_key": "win-conflict-cont",
+    })
+    # Convert to continuous OWNER_WINDOW (expires_at="", confirmation_mode=OWNER_WINDOW) like production
+    store._conn.execute(
+        "UPDATE platform_autonomous_windows SET confirmation_mode=?, expires_at='' WHERE id=?",
+        (OWNER_WINDOW_MODE, window.id),
+    )
+    goals = GoalService(store=store, control_store=control)
+    goal = goals.create({
+        "title": "Continuous conflict goal",
+        "objective": "Resolve merge conflict in continuous OWNER_WINDOW",
+        "repository": "dddd2024/Nerelan",
+        "window_id": window.id,
+        "idempotency_key": "goal-conflict-cont",
+    })
+    store._conn.execute(
+        "UPDATE platform_goals SET status='RUNNING', window_id=? WHERE id=?",
+        (window.id, goal.id),
+    )
+    store._conn.execute(
+        "INSERT INTO platform_operation_receipts "
+        "(id, window_id, operation_type, capability, repository, subject_id, decision, reason, "
+        "input_digest, external_id, result, remaining_tasks, created_at, policy_revision, policy_digest, actor, "
+        "confirmation_mode, preconditions_digest, budget_json, evidence_json) "
+        "VALUES (?, ?, ?, 'execute_task', 'dddd2024/Nerelan', ?, 'allowed', 'owner_confirmed', "
+        "'', '', '{}', 0, ?, 1, '', 'dddd2024', ?, '', '{}', '{}')",
+        (
+            "rcpt-cont-1",
+            window.id,
+            OWNER_WINDOW_RECEIPT,
+            goal.id,
+            now.isoformat().replace("+00:00", "Z"),
+            OWNER_WINDOW_MODE,
+        ),
+    )
+    store._conn.commit()
+    landing = control.ensure_landing(
+        repository="dddd2024/Nerelan",
+        goal_id=goal.id,
+        pr_number=99,
+        head_sha=pr_head,
+        review_round=1,
+    )
+    store._conn.execute(
+        "UPDATE platform_landing_state SET phase='BLOCKED', parking_reason='pull_request_merge_conflict' WHERE identity=?",
+        (landing["identity"],),
+    )
+    store._conn.commit()
+    blocked = control.get_landing(landing["identity"])
+
+    class FakeDurable:
+        def execute_durable_single(self, task_id: str, *, workspace_root: str, lease_owner: str = "task-api", preprepared_worktree=None):
+            wt = Path(preprepared_worktree)
+            # Verify an ACTIVE reservation exists during execution!
+            active = store._conn.execute(
+                "SELECT state FROM platform_budget_reservations WHERE task_id = ? AND state = 'ACTIVE'",
+                (task_id,),
+            ).fetchall()
+            assert len(active) == 1
+            (wt / "calc.py").write_text("def compute(x, bonus=0):\n    return x + 10 + bonus\n", encoding="utf-8")
+            return SimpleNamespace(task_id=task_id, success=True)
+
+    resolver = DurableConflictResolver(
+        store=store,
+        control_store=control,
+        durable_service_factory=FakeDurable,
+        model_resolver=lambda probe, goal=None: {"executor_kind": "codex", "binding_ref": "b1"},
+        workspace_root=tmp_path / "ws_cont",
+        repo_dir_resolver=lambda repo_id: repo,
+    )
+    repairer = MergeConflictRepairer(
+        control_store=control,
+        worktree_root=tmp_path / "cws_cont",
+        resolver=resolver,
+        repo_dir_resolver=lambda repo_id: repo,
+    )
+    res = repairer.repair_landing(blocked, main_sha=main_sha, pr_branch=pr_branch, push=True)
+    assert res.status == "REPAIRED", res
+    assert _git(["rev-parse", f"refs/heads/{pr_branch}"], cwd=bare) == res.new_head_sha
+    # After completion, reservation is reconciled (no longer ACTIVE)
+    still_active = store._conn.execute(
+        "SELECT state FROM platform_budget_reservations WHERE state = 'ACTIVE'"
+    ).fetchall()
+    assert still_active == []
+
+
 def test_durable_conflict_resolver_respects_quota_hold_without_dispatching(tmp_path: Path):
     from reverse_agent.platform_v1.conflict_repair import DurableConflictResolver
 
