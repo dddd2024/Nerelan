@@ -379,11 +379,15 @@ def test_http_projects_and_deliver_local_endpoints(tmp_path: Path, monkeypatch):
             assert Path(body["patch_path"]).exists()
             assert Path(body["manifest_path"]).name == f"{task.id}.manifest.json"
 
-            # 5d. HTTP cannot unregister a mode="github" project (prevents unregister-then-downgrade attack)
+            # 5d. HTTP cannot unregister a mode="github" project or a local project with host validation_commands
             gh_repo = _init_repo(tmp_path / "http_gh", origin_url="https://github.com/dddd2024/Nerelan.git")
             register_project_workspace(reg, repository="dddd2024/Nerelan", repo_dir=gh_repo, mode="github")
             code, body = req("POST", "/api/projects/unregister", {"repository": "dddd2024/Nerelan"})
             assert code == 403 and body["error"] == "github_project_unregister_host_config_only", (code, body)
+            code, body = req("POST", "/api/projects/unregister", {"repository": "local/httpproj"})
+            assert code == 403 and body["error"] == "host_configured_project_unregister_forbidden", (code, body)
+            code, body = req("POST", "/api/projects", {"repository": "local/httpproj", "repo_dir": str(repo), "mode": "local"})
+            assert code == 409 and body["error"] == "project_already_registered", (code, body)
         finally:
             _git(["worktree", "remove", "--force", str(wt)], repo)
     finally:

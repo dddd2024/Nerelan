@@ -765,6 +765,12 @@ class _TaskHandler(BaseHTTPRequestHandler):
                             {"error": "github_project_unregister_host_config_only"},
                         )
                         return
+                    if existing is not None and existing.validation_commands:
+                        self._send_json(
+                            HTTPStatus.FORBIDDEN,
+                            {"error": "host_configured_project_unregister_forbidden"},
+                        )
+                        return
                     removed = unregister_project_workspace(reg_path, repo_id)
                 except ValueError:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "repository_workspace_mismatch"})
