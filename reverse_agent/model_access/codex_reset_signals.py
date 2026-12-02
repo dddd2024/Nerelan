@@ -183,6 +183,8 @@ _ZONES = {"pst": _PACIFIC, "pdt": _PACIFIC, "pt": _PACIFIC, "pacific": _PACIFIC,
 _ZONE = r"(pst|pdt|pt|pacific|est|edt|et|utc|gmt)"
 _MIDNIGHT = re.compile(r"\b(?:by|at|before|around)\s+midnight\s+" + _ZONE + r"\b", re.I)
 _CLOCK = re.compile(r"\b(?:by|at|before|around)\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s*" + _ZONE + r"\b", re.I)
+_EOD = re.compile(r"\b(?:by|before|around)\s+(?:eod|end\s+of\s+(?:the\s+)?day)(?:\s+" + _ZONE + r")?\b", re.I)
+_TOMORROW = re.compile(r"\btomorrow\b", re.I)
 _RELATIVE = re.compile(r"\bin\s+(?:the\s+next\s+)?(\d{1,2}|an?|one|two|three)\s+(hours?|hrs?|minutes?|mins?)\b", re.I)
 _WORDS = {"a": 1, "an": 1, "one": 1, "two": 2, "three": 3}
 MAX_STATED_AHEAD = timedelta(hours=72)
@@ -214,6 +216,14 @@ def stated_time(text: str, posted: datetime) -> datetime | None:
             hour = hour % 12 + (12 if meridian == "pm" else 0)
         if hour <= 23 and minute <= 59:
             found = _next_at(posted, _ZONES[match.group(4).lower()], hour, minute)
+    elif match := _EOD.search(text):
+        zone = _ZONES[match.group(1).lower()] if match.group(1) else _PACIFIC
+        local = posted.astimezone(zone)
+        day_offset = 1 if _TOMORROW.search(text) else 0
+        target = (local + timedelta(days=day_offset)).replace(hour=23, minute=59, second=0, microsecond=0)
+        if target <= local:
+            target = (local + timedelta(days=1)).replace(hour=23, minute=59, second=0, microsecond=0)
+        found = target.astimezone(timezone.utc)
     elif match := _RELATIVE.search(text):
         count = _WORDS.get(match.group(1).lower()) or int(match.group(1))
         unit = timedelta(hours=1) if match.group(2).lower().startswith("h") else timedelta(minutes=1)
@@ -523,7 +533,7 @@ def routing_signal(observation: ResetObservation, *, now: datetime,
     completed = [e for e in observation.events if e.action == "REFRESH_QUOTA"]
     latest_done = max(completed, key=posted, default=None)
     latest = max(candidates, key=lambda c: c[0], default=None)
-    if latest_done is not None and (latest is None or posted(latest_done) >= latest[0]):
+    if latest_done is not None and (latest is None or posted(latest_done) > latest[0]):
         return {"state": "REFRESH_QUOTA", "validated": True, "scope": "global", "kind": "global_reset",
                 "expected_reset_at": latest_done.published_at, "announcement_id": latest_done.event_id,
                 "source_url": latest_done.source_url}

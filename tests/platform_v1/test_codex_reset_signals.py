@@ -627,3 +627,42 @@ def test_midnight_pst_is_right_without_a_tz_database(monkeypatch):
     monkeypatch.setattr(module, "_PACIFIC", fallback)
     monkeypatch.setitem(module._ZONES, "pst", fallback)
     assert stated_time("Lands by midnight PST.", _ANNOUNCED) == _dt(2026, 10, 28, 7, tzinfo=_tz.utc)
+
+
+def test_eod_and_tomorrow_eod_stated_time():
+    # Real 2026-12-02 consecutive reset announcement (posted 20:44 PST on Dec 1 -> Dec 2 23:59 PST = Dec 3 07:59Z)
+    posted = _dt(2026, 12, 2, 4, 44, 12, tzinfo=_tz.utc)
+    text = "Took a while longer to propagate, but all done. Tomorrow, we reset again. Will just say that it will by by EOD."
+    assert stated_time(text, posted) == _dt(2026, 12, 3, 7, 59, tzinfo=_tz.utc)
+    # Same-day EOD defaults to Pacific
+    morning_pt = _dt(2026, 12, 2, 18, 0, tzinfo=_tz.utc)  # 10:00 PST
+    assert stated_time("Reset will land by EOD.", morning_pt) == _dt(2026, 12, 3, 7, 59, tzinfo=_tz.utc)
+    # Explicit timezone EOD
+    assert stated_time("Reset before end of day EST.", morning_pt) == _dt(2026, 12, 3, 4, 59, tzinfo=_tz.utc)
+
+
+def test_same_timestamp_done_does_not_override_next_announcement():
+    posted = _dt(2026, 12, 2, 4, 44, 12, tzinfo=_tz.utc)
+    now = posted + _td(minutes=10)
+    obs = ResetObservation(
+        status="FRESH",
+        checked_at=now.isoformat().replace("+00:00", "Z"),
+        events=(ResetEvent(
+            event_id="tibo-x:2127987172976529572",
+            kind="RESET_REPORTED_COMPLETE",
+            source_url="https://x.com/thsottiaux/status/2127987172976529572",
+            published_at=posted.isoformat().replace("+00:00", "Z"),
+            excerpt="all done",
+            action="REFRESH_QUOTA",
+        ),),
+        announcements=(Announcement(
+            event_id="tibo-x:2127987172976529572",
+            announced_at=posted.isoformat().replace("+00:00", "Z"),
+            expected_at="2026-12-03T07:59:00Z",
+            source_url="https://x.com/thsottiaux/status/2127987172976529572",
+        ),),
+    )
+    signal = routing_signal(obs, now=now)
+    assert signal["state"] == "PLAN_ONLY"
+    assert signal["assumed"] is False
+    assert signal["expected_reset_at"] == "2026-12-03T07:59:00Z"

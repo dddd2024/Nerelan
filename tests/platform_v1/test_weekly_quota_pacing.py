@@ -366,6 +366,55 @@ class TestRenewalEndsEveryDrainEffect:
         decision = choose([older], difficulty=4, now=NOW, weekly_pace=PACE, reset_signal=signal)
         assert decision["reset_observations"][0]["drain"] is True
 
+    def test_consecutive_reset_prior_propagation_does_not_cancel_next_drain(self):
+        from datetime import datetime, timezone
+        iso = lambda t: datetime.fromtimestamp(t, timezone.utc).isoformat().replace("+00:00", "Z")
+        # Real 2026-12-02 consecutive reset: Reset #2 announced at 04:44Z for tomorrow EOD (Dec 3 07:59Z),
+        # while Reset #1 finished propagating to this account 57 minutes later at 05:41Z.
+        announced = datetime(2026, 12, 2, 4, 44, 12, tzinfo=timezone.utc).timestamp()
+        expected = datetime(2026, 12, 3, 7, 59, 0, tzinfo=timezone.utc).timestamp()
+        reset1_propagated = datetime(2026, 12, 2, 5, 41, 1, tzinfo=timezone.utc).timestamp()
+        now = datetime(2026, 12, 2, 6, 30, 0, tzinfo=timezone.utc).timestamp()
+        account = candidate("sub", "gpt-6-sol", "subscription", "codex", weekly_headroom=.99,
+                            task_weekly_fraction=.02, weekly_resets_at=reset1_propagated + WEEK_SECONDS)
+        signal = {"state": "PLAN_ONLY", "validated": True, "assumed": False,
+                  "expected_reset_at": iso(expected), "announced_at": iso(announced)}
+        decision = choose([account], difficulty=4, now=now, weekly_pace=PACE, reset_signal=signal)
+        obs = decision["reset_observations"][0]
+        assert obs["drain"] is True
+        assert "drain_ended" not in obs
+
+        # Once Reset #2 actually lands during tomorrow's workday (within 18h of expected EOD),
+        # draining stops immediately so the new week is preserved.
+        reset2_landed = datetime(2026, 12, 2, 18, 0, 0, tzinfo=timezone.utc).timestamp()
+        renewed_account = candidate("sub", "gpt-6-sol", "subscription", "codex", weekly_headroom=.99,
+                                    task_weekly_fraction=.02, weekly_resets_at=reset2_landed + WEEK_SECONDS)
+        decision2 = choose([renewed_account], difficulty=4, now=reset2_landed + 600, weekly_pace=PACE, reset_signal=signal)
+        obs2 = decision2["reset_observations"][0]
+        assert obs2["drain"] is False and obs2["drain_ended"] == "window_renewed"
+
+        # Pool monitor display agrees with routing on both states.
+        from reverse_agent.platform_v1.multi_account.pool_monitor import pace_state
+        status_r1 = TestPoolView().status("codex", 1, (reset1_propagated + WEEK_SECONDS) - NOW)
+        assert pace_state(status_r1, PACE, now, drain_since=announced,
+                          drain_expected_at=expected, drain_assumed=False)["draining"] is True
+        status_r2 = TestPoolView().status("codex", 1, (reset2_landed + WEEK_SECONDS) - NOW)
+        assert pace_state(status_r2, PACE, reset2_landed + 600, drain_since=announced,
+                          drain_expected_at=expected, drain_assumed=False)["draining"] is False
+
+    def test_stated_future_reset_still_drains_week_renewed_before_announcement(self):
+        from datetime import datetime, timezone
+        iso = lambda t: datetime.fromtimestamp(t, timezone.utc).isoformat().replace("+00:00", "Z")
+        announced = NOW - 600
+        expected = announced + 10 * 3600
+        natural_renewal_before_post = announced - 5 * 3600
+        account = candidate("sub", "gpt-6-sol", "subscription", "codex", weekly_headroom=.95,
+                            task_weekly_fraction=.02, weekly_resets_at=natural_renewal_before_post + WEEK_SECONDS)
+        signal = {"state": "PLAN_ONLY", "validated": True, "assumed": False,
+                  "expected_reset_at": iso(expected), "announced_at": iso(announced)}
+        decision = choose([account], difficulty=4, now=NOW, weekly_pace=PACE, reset_signal=signal)
+        assert decision["reset_observations"][0]["drain"] is True
+
     def test_the_display_matches_routing_for_a_confirmation(self):
         from reverse_agent.platform_v1.multi_account.pool_monitor import pace_state
         just_reset = TestPoolView().status("codex", 5, WEEK_SECONDS * (1 - 2 * 3600 / WEEK_SECONDS))

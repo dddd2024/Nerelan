@@ -291,25 +291,53 @@ def weekly_pace_penalty(candidate: Mapping[str, Any], *, now: float,
 # processed"), posted minutes to hours after it. A week that began this long before
 # the announcement is that reset, not an older one (#1400 review at 241f19e9).
 RENEWAL_MARGIN_SECONDS = 24 * 3600
+# For an explicitly stated future reset (assumed=False, e.g. "tomorrow by EOD"),
+# a prior consecutive reset finishing propagation shortly after the announcement
+# must not cancel the drain for the upcoming reset. Only a renewal after the
+# announcement and within this window of expected_reset_at counts as the new reset.
+STATED_EARLY_LANDING_SECONDS = 18 * 3600
 
 
-def _window_renewed_since(candidate: Mapping[str, Any], announced_at: Any) -> bool:
-    """Whether this account's weekly window began after, or shortly before, the announcement.
+def _parse_reset_ts(value: Any) -> float | None:
+    if type(value) in (int, float) and math.isfinite(value):
+        return float(value)
+    if not isinstance(value, str):
+        return None
+    try:
+        from datetime import datetime
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+        return parsed if math.isfinite(parsed) else None
+    except ValueError:
+        return None
+
+
+def _window_renewed_since(
+    candidate: Mapping[str, Any],
+    announced_at: Any,
+    expected_reset_at: Any = None,
+    *,
+    assumed: bool = True,
+) -> bool:
+    """Whether this account's weekly window already reflects the announced reset.
 
     Then the reset has already happened for this account: draining further would
     spend the new week, so pacing applies again whatever the announcement said.
-    "Shortly before" covers confirmations posted after the reset landed. A natural
-    renewal in that margin only skips a drain on an almost untouched week.
+    For un-timed confirmations (``assumed=True``), "shortly before" covers
+    confirmations posted after the reset landed. For an explicitly timed future
+    announcement (``assumed=False`` with ``expected_reset_at > announced_at``),
+    a prior consecutive reset finishing propagation shortly after the post does
+    not cancel the drain for the upcoming reset.
     """
     resets = candidate.get("weekly_resets_at")
-    if not isinstance(announced_at, str) or type(resets) not in (int, float) or not math.isfinite(resets):
+    announced = _parse_reset_ts(announced_at)
+    if announced is None or type(resets) not in (int, float) or not math.isfinite(resets):
         return False
-    try:
-        from datetime import datetime
-        announced = datetime.fromisoformat(announced_at.replace("Z", "+00:00")).timestamp()
-    except ValueError:
-        return False
-    return resets - WEEK_SECONDS > announced - RENEWAL_MARGIN_SECONDS
+    week_start = resets - WEEK_SECONDS
+    if not assumed:
+        expected = _parse_reset_ts(expected_reset_at)
+        if expected is not None and expected > announced:
+            return week_start > announced and week_start >= expected - STATED_EARLY_LANDING_SECONDS
+    return week_start > announced - RENEWAL_MARGIN_SECONDS
 
 
 class ModelSelectionError(ValueError):
@@ -443,7 +471,12 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
         tier_basis = {key: detail[key] for key in ("benchmark", "prior_gap") if key in detail}
         reset = reset_decision(reset_signal, now=now, buffer=reset_buffer,
                                weekly_remaining=candidate.get("weekly_headroom"), short_resets_at=candidate.get("short_resets_at"))
-        if reset["drain"] and _window_renewed_since(candidate, reset.get("announced_at")):
+        if reset["drain"] and _window_renewed_since(
+            candidate,
+            reset.get("announced_at"),
+            reset.get("expected_reset_at"),
+            assumed=bool(reset.get("assumed", True)),
+        ):
             # This account's week began after the announcement: its reset has
             # happened. Every drain effect ends here (pacing, the reserve bypass,
             # the quota penalty and the cost discount), so the new week is kept.
