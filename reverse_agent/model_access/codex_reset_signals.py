@@ -108,6 +108,7 @@ class Announcement:
     announced_at: str
     expected_at: str | None  # from a time stated in the announcement or its replies
     source_url: str
+    consecutive: bool = False
 
 
 @dataclass(frozen=True)
@@ -183,6 +184,9 @@ _ZONES = {"pst": _PACIFIC, "pdt": _PACIFIC, "pt": _PACIFIC, "pacific": _PACIFIC,
 _ZONE = r"(pst|pdt|pt|pacific|est|edt|et|utc|gmt)"
 _MIDNIGHT = re.compile(r"\b(?:by|at|before|around)\s+midnight\s+" + _ZONE + r"\b", re.I)
 _CLOCK = re.compile(r"\b(?:by|at|before|around)\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s*" + _ZONE + r"\b", re.I)
+_EOD = re.compile(r"\b(?:by|before|around)\s+(?:eod|end\s+of\s+(?:the\s+)?day)(?:\s+" + _ZONE + r")?\b", re.I)
+_TOMORROW = re.compile(r"\btomorrow\b", re.I)
+_CONSECUTIVE = re.compile(r"\b(?:reset\s+again|another\s+reset)\b", re.I)
 _RELATIVE = re.compile(r"\bin\s+(?:the\s+next\s+)?(\d{1,2}|an?|one|two|three)\s+(hours?|hrs?|minutes?|mins?)\b", re.I)
 _WORDS = {"a": 1, "an": 1, "one": 1, "two": 2, "three": 3}
 MAX_STATED_AHEAD = timedelta(hours=72)
@@ -214,6 +218,14 @@ def stated_time(text: str, posted: datetime) -> datetime | None:
             hour = hour % 12 + (12 if meridian == "pm" else 0)
         if hour <= 23 and minute <= 59:
             found = _next_at(posted, _ZONES[match.group(4).lower()], hour, minute)
+    elif match := _EOD.search(text):
+        zone = _ZONES[match.group(1).lower()] if match.group(1) else _PACIFIC
+        local = posted.astimezone(zone)
+        day_offset = 1 if _TOMORROW.search(text) else 0
+        target = (local + timedelta(days=day_offset)).replace(hour=23, minute=59, second=0, microsecond=0)
+        if target <= local:
+            return None
+        found = target.astimezone(timezone.utc)
     elif match := _RELATIVE.search(text):
         count = _WORDS.get(match.group(1).lower()) or int(match.group(1))
         unit = timedelta(hours=1) if match.group(2).lower().startswith("h") else timedelta(minutes=1)
@@ -229,6 +241,7 @@ _ANNOUNCEMENT_GROUP = timedelta(hours=12)
 def _site_announcements(events: object, now: datetime,
                         posts: Sequence[tuple[datetime, str, str, bool, frozenset[str]]] = (),
                         signal: object = None,
+                        completed_times: Sequence[datetime] = (),
                         ) -> tuple[Announcement, ...]:
     """The freshest global reset announcement the feed's own events classify.
 
@@ -301,8 +314,15 @@ def _site_announcements(events: object, now: datetime,
         # "today is a reset" with no time: today in Pacific time, where Tibo posts from.
         stated = [_next_at(start, _PACIFIC, 0, 0)]
     expected = stated[0].isoformat().replace("+00:00", "Z") if stated else None
+    anchor_texts = [text for _, _, text, _ in group]
+    prior_propagating = any(
+        start - timedelta(hours=3) <= done_at <= start
+        for done_at in completed_times
+    )
+    is_consecutive = prior_propagating or any(_CONSECUTIVE.search(text) for text in anchor_texts)
     first = group[0]
-    return (Announcement(f"tibo-x:{first[1]}", first[0].isoformat().replace("+00:00", "Z"), expected, first[3]),)
+    return (Announcement(f"tibo-x:{first[1]}", first[0].isoformat().replace("+00:00", "Z"), expected, first[3],
+                         consecutive=is_consecutive),)
 
 
 def _parse_time(value: object) -> datetime:
@@ -430,9 +450,11 @@ def parse_feed(payload: object, *, now: datetime | None = None) -> ResetObservat
 
     posts = [(when, identity, text, f"tibo-x:{identity}" in announcing, thread(entry))
              for identity, (entry, text, when) in valid.items()]
+    completed_times = tuple(_parse_time(e.published_at) for e in events if e.action == "REFRESH_QUOTA")
     return ResetObservation("FRESH", checked_at, tuple(events),
                             announcements=_site_announcements(payload.get("events"), now, posts,
-                                                              signal=payload.get("signal")))
+                                                              signal=payload.get("signal"),
+                                                              completed_times=completed_times))
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -519,11 +541,26 @@ def routing_signal(observation: ResetObservation, *, now: datetime,
         announced_at = _parse_time(item.announced_at)
         stated = _parse_time(item.expected_at) if item.expected_at else None
         candidates.append((announced_at, stated or announced_at + within, stated is None,
-                           item.event_id, item.source_url))
+                           item.event_id, item.source_url, item.consecutive))
     completed = [e for e in observation.events if e.action == "REFRESH_QUOTA"]
     latest_done = max(completed, key=posted, default=None)
     latest = max(candidates, key=lambda c: c[0], default=None)
-    if latest_done is not None and (latest is None or posted(latest_done) >= latest[0]):
+    def _done_overrides_latest(done_at: datetime) -> bool:
+        if latest is None:
+            return True
+        announced_at, expected_at, assumed, _, _, consecutive = latest
+        if done_at == announced_at:
+            return assumed or now >= expected_at
+        if done_at < announced_at:
+            return False
+        # For a consecutive timed future announcement, a late completion post for the
+        # prior reset arriving during the initial propagation tail must not cancel drain.
+        if consecutive and not assumed and now < expected_at and expected_at > announced_at:
+            tail = min(timedelta(hours=3), (expected_at - announced_at) * 0.25)
+            return done_at >= announced_at + tail
+        return True
+
+    if latest_done is not None and _done_overrides_latest(posted(latest_done)):
         return {"state": "REFRESH_QUOTA", "validated": True, "scope": "global", "kind": "global_reset",
                 "expected_reset_at": latest_done.published_at, "announcement_id": latest_done.event_id,
                 "source_url": latest_done.source_url}
@@ -531,6 +568,7 @@ def routing_signal(observation: ResetObservation, *, now: datetime,
         return {"state": "PLAN_ONLY", "validated": True, "scope": "global", "kind": "global_reset",
                 "expected_reset_at": latest[1].isoformat().replace("+00:00", "Z"),
                 "announcement_id": latest[3], "source_url": latest[4], "assumed": latest[2],
+                "consecutive": latest[5],
                 "announced_at": latest[0].isoformat().replace("+00:00", "Z")}
     return {"state": "UNKNOWN", "reason": "no_current_announcement"}
 
