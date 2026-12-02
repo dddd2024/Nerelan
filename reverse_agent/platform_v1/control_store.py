@@ -610,6 +610,26 @@ class PlatformControlStore:
                 raise TaskStoreError("landing_state_changed")
             return self.get_landing(identity)
 
+    def transition_conflict_landing(
+        self,
+        identity: str,
+        *,
+        phase: str,
+        parking_reason: str,
+    ) -> dict[str, Any]:
+        """Compare-and-set transition for a BLOCKED/pull_request_merge_conflict landing row."""
+        if phase not in {"BLOCKED", "SUPERSEDED"} or not parking_reason.strip():
+            raise TaskStoreError("invalid_landing_schedule")
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE platform_landing_state SET phase=?, parking_reason=?, next_attempt_ms=0 "
+                "WHERE identity=? AND phase='BLOCKED' AND parking_reason='pull_request_merge_conflict'",
+                (phase, parking_reason.strip(), identity),
+            )
+            if cur.rowcount != 1:
+                raise TaskStoreError("landing_state_changed")
+            return self.get_landing(identity)
+
     def claim_landing_operation(self, identity: str, operation: str, *, window_id: str) -> str | None:
         """Atomic cross-connection claim. Interrupted claims are never auto-replayed."""
         if operation not in {"review_comment", "update_branch", "mark_ready", "verdict", "merge"}:

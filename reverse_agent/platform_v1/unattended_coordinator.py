@@ -131,6 +131,7 @@ class UnattendedCoordinator:
         idle_wait_hint: Any | None = None,
         quota_wait_target: str | None = None,
         landing_loop=None, publication=None, goals=None,
+        conflict_repairer: Any | None = None,
         disk_guard: Any | None = None,
         usage_reconciler: Callable[[Any], Any] | None = None,
     ) -> None:
@@ -142,6 +143,7 @@ class UnattendedCoordinator:
         self.landing_loop = landing_loop
         self.publication = publication
         self.goals = goals
+        self.conflict_repairer = conflict_repairer
         self.quota_preparer = quota_preparer
         # goal_id -> moves; quota-held tasks to an equal-or-higher-tier model (#1313 D).
         self.quota_rerouter = quota_rerouter
@@ -600,6 +602,31 @@ class UnattendedCoordinator:
             goal = self.control_store.get_goal(row["goal_id"])
             if goal.window_id:
                 self.landing_loop.tick(row["identity"], window_id=goal.window_id)
+        if window is not None and self.conflict_repairer is not None and not self._refresh_disk_hold():
+            conflict_rows = self.control_store._conn.execute(
+                "SELECT identity, goal_id FROM platform_landing_state "
+                "WHERE phase = 'BLOCKED' AND parking_reason = 'pull_request_merge_conflict' "
+                "ORDER BY updated_at ASC LIMIT 10"
+            ).fetchall()
+            for crow in conflict_rows:
+                cgoal = self.control_store.get_goal(crow["goal_id"])
+                if cgoal.window_id != window.id:
+                    continue
+                landing_state = self.control_store.get_landing(crow["identity"])
+                try:
+                    observed = self.landing_loop.github.observe_pr(dict(landing_state))
+                    if (observed.get("state") == "OPEN"
+                            and observed.get("head_sha") == landing_state["head_sha"]
+                            and observed.get("main_sha")):
+                        self.conflict_repairer.repair_landing(
+                            landing_state,
+                            main_sha=str(observed["main_sha"]),
+                            pr_branch=observed.get("head_branch"),
+                        )
+                        break
+                except Exception as exc:  # noqa: BLE001 - bounded conflict repair never blocks coordinator
+                    self._last_error = f"conflict_repair_error:{type(exc).__name__}"
+                    break
 
     def _tick_impl(self, *, background: bool) -> int:
         if self._stop.is_set():
