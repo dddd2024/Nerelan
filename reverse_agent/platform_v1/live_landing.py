@@ -62,11 +62,14 @@ class LiveLandingGitHubAdapter:
             # Another landing may already have moved main past this merge.
             proof = self._api(state, f"compare/{pr['merge_commit_sha']}...{main}")
             on_main = proof["status"] in {"ahead", "identical"}
+        mergeable_state = str(pr.get("mergeable_state") or "").lower()
+        conflicting = (pr.get("mergeable") is False) or (mergeable_state == "dirty")
         return dict(merge_on_main=on_main,
                     repository=pr["base"]["repo"]["full_name"], base_branch=pr["base"]["ref"],
                     head_sha=pr["head"]["sha"], main_sha=main, draft=pr["draft"],
                     state=pr["state"].upper(), merged=pr["merged"], merge_commit=pr["merge_commit_sha"],
                     behind=comparison["behind_by"] > 0, body=pr.get("body") or "",
+                    mergeable_state=mergeable_state, conflicting=conflicting,
                     changed_paths=sorted({p for f in files for p in (f["filename"], f.get("previous_filename", f["filename"]))}))
 
     def observe_checks(self, state):

@@ -1438,3 +1438,17 @@ def test_waiting_landing_ticks_skip_redundant_policy_receipts_and_audit_denials_
     parked = step(loop, state, window, now)
     assert parked["phase"] == "BLOCKED"
     assert policy_count("denied") >= 1
+
+
+def test_conflicting_dirty_pr_parks_as_blocked_instead_of_waiting_for_checks(tmp_path, monkeypatch):
+    """A DIRTY/conflicting PR never triggers GitHub Actions pull_request checks;
+    landing_loop must park it as BLOCKED (pull_request_merge_conflict) instead
+    of looping indefinitely on fresh_current_head_checks_required."""
+    store, window, state, github, loop, now = progress_loop(tmp_path, monkeypatch)
+    github.bad_check = "baseline"
+    orig_observe = github.observe_pr
+    github.observe_pr = lambda s: dict(orig_observe(s), mergeable_state="dirty", conflicting=True)
+    result = step(loop, state, window, now)
+    assert result["phase"] == "BLOCKED"
+    assert result["parking_reason"] == "pull_request_merge_conflict"
+    assert not any(c[0] in {"update_branch", "mark_ready", "merge"} for c in github.calls)
