@@ -759,3 +759,16 @@ def test_parse_reset_ts_rejects_naive_iso_timestamps():
 
     assert _parse_reset_ts("2026-12-02T04:44:12") is None
     assert _parse_reset_ts("2026-12-02T04:44:12Z") is not None
+
+
+def test_single_reset_own_completion_does_not_mark_consecutive():
+    announced = _ANNOUNCED
+    done_at = announced + _td(hours=1)
+    now = done_at + _td(minutes=5)
+    ann_post = _post(announced, "Reset lands in 10 hours")
+    done_post = _post(done_at, "Codex reset is all done now.")
+    events = [_mirror_event(announced, announced, summary=ann_post["text"])]
+    obs = parse_feed(_feed(now, [ann_post, done_post], events), now=now)
+    assert obs.announcements and obs.announcements[0].consecutive is False
+    sig = routing_signal(obs, now=now)
+    assert sig["state"] == "REFRESH_QUOTA"

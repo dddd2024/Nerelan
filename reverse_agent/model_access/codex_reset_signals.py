@@ -316,7 +316,7 @@ def _site_announcements(events: object, now: datetime,
     expected = stated[0].isoformat().replace("+00:00", "Z") if stated else None
     anchor_texts = [text for _, _, text, _ in group]
     prior_propagating = any(
-        start - timedelta(hours=6) <= done_at <= start + timedelta(hours=3)
+        start - timedelta(hours=3) <= done_at <= start
         for done_at in completed_times
     )
     is_consecutive = prior_propagating or any(_CONSECUTIVE.search(text) for text in anchor_texts)
