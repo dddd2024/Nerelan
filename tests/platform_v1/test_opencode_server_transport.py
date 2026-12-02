@@ -1224,3 +1224,64 @@ def test_setup_requests_are_bounded_by_the_idle_window_under_a_runaway_budget(mo
     assert run().success
     assert set(seen) == {"health", "open_sse", "create_session", "prompt_async"}
     assert all(0 < value <= 900 for value in seen.values()), seen
+
+
+def test_fork_resume_skips_replayed_historical_usage_events(monkeypatch):
+    """POST /session/{id}/fork replays parent assistant message.updated events
+    over SSE with their original completed epoch-ms; run_role must skip those
+    and only pass new post-fork turn usage to usage_observer."""
+    import io
+    import time as _time
+
+    now_ms = int(_time.time() * 1000)
+    replayed_old = {
+        "info": {
+            "id": "msg-old-parent",
+            "sessionID": "ses-forked",
+            "role": "assistant",
+            "time": {"completed": now_ms - 30_000},
+            "cost": 0.015,
+            "tokens": {"input": 12000, "output": 50, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+        }
+    }
+    fresh_new = {
+        "info": {
+            "id": "msg-new-turn",
+            "sessionID": "ses-forked",
+            "role": "assistant",
+            "time": {"completed": now_ms + 5_000},
+            "cost": 0.004,
+            "tokens": {"input": 60, "output": 40, "reasoning": 0, "cache": {"read": 12000, "write": 0}},
+        }
+    }
+    events = [
+        b'data: {"type":"server.connected","properties":{}}\n\n',
+        f'data: {json.dumps({"type": "message.updated", "properties": replayed_old})}\n\n'.encode(),
+        f'data: {json.dumps({"type": "message.updated", "properties": fresh_new})}\n\n'.encode(),
+        b'data: {"type":"session.idle","properties":{"sessionID":"ses-forked"}}\n\n',
+    ]
+    client = OpenCodeServerClient(base_url="http://127.0.0.1:4096", username="u", password="p", timeout=30.0)
+    monkeypatch.setattr(client, "health", lambda **kw: "1.19.0")
+    monkeypatch.setattr(client, "_open_sse", lambda **kw: io.BytesIO(b"".join(events)))
+    monkeypatch.setattr(client, "fork_session", lambda **kw: "ses-forked")
+    monkeypatch.setattr(client, "prompt_async", lambda **kw: None)
+
+    observed = []
+    res = client.run_role(
+        directory=".",
+        title="fork-dedup",
+        prompt="next turn",
+        provider_id="magpie",
+        model_id="group/test",
+        agent="build",
+        usage_observer=lambda ev: (observed.append(dict(ev)), False)[1],
+        resume_session_id="ses-parent",
+        fork_resume=True,
+    )
+    assert res.success is True
+    assert res.resumed is True
+    assert res.session_id == "ses-forked"
+    assert res.usage_event_count == 1
+    assert len(observed) == 1
+    assert observed[0]["id"] == "msg-new-turn"
+    assert observed[0]["tokens"]["cache"]["read"] == 12000

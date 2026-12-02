@@ -725,6 +725,7 @@ class OpenCodeServerClient:
             directory=directory, timeout=self._remaining(setup_deadline)))
         session_id = ""
         resumed = False
+        fork_started_ms = 0
         usage_count = 0
         try:
             first = self._read_sse_event(stream, setup_deadline)
@@ -733,6 +734,7 @@ class OpenCodeServerClient:
             if resume_session_id and isinstance(resume_session_id, str) and resume_session_id.strip():
                 try:
                     if fork_resume:
+                        fork_started_ms = int(time.time() * 1000)
                         session_id = self.fork_session(
                             directory=directory,
                             session_id=resume_session_id.strip(),
@@ -744,6 +746,7 @@ class OpenCodeServerClient:
                 except OpenCodeServerTransportError:
                     session_id = ""
                     resumed = False
+                    fork_started_ms = 0
             if not session_id:
                 session_id = self.create_session(directory=directory, title=title,
                                                  timeout=self._remaining(setup_deadline))
@@ -810,6 +813,20 @@ class OpenCodeServerClient:
                         continue
                     completed = info.get("time")
                     if not isinstance(completed, Mapping) or not completed.get("completed"):
+                        continue
+                    completed_ts = completed.get("completed")
+                    if (
+                        resumed
+                        and fork_resume
+                        and fork_started_ms > 0
+                        and isinstance(completed_ts, (int, float))
+                        and not isinstance(completed_ts, bool)
+                        and completed_ts >= 1_000_000_000_000
+                        and completed_ts < fork_started_ms
+                    ):
+                        # OpenCode POST /session/{id}/fork replays historical parent
+                        # assistant messages over SSE with their original completion
+                        # timestamp; skip them so resumed turns never double-count usage.
                         continue
                     update = _message_progress(info, completed)
                     if progress.remember(*update):
