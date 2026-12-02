@@ -336,6 +336,8 @@ class LandingLoopController:
             decisions = tuple(d for d in self.owner_decisions(state) if d and d in pr.get("body", ""))
             if r2 and not decisions:
                 return finish("BLOCKED", "r2_trusted_owner_decision_required")
+            if pr.get("conflicting"):
+                return finish("BLOCKED", "pull_request_merge_conflict")
             checks = self.github.observe_checks(state).get("checks", {})
             required = ["baseline", "state-gate"] + ([] if pr.get("draft") else ["landing-state-gate"])
             if not all(checks.get(name, {}).get("head_sha") == state["head_sha"]
