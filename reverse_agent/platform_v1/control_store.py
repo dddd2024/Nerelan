@@ -1221,6 +1221,67 @@ class PlatformControlStore:
             "ORDER BY created_at DESC, rowid DESC LIMIT 1", (task_id,)).fetchone()
         return run is not None and run["recovery_classification"] == "orphan_stale_lease"
 
+    def _zero_dispatch_resume_locked(
+        self,
+        *,
+        task_id: str,
+        status: str,
+        execution_authority_sha: str | None = None,
+        planning_sha: str | None = None,
+    ) -> bool:
+        """True when resuming an INTERRUPTED task cannot make any model/executor call.
+
+        - ``POST_REVIEWER`` has already completed executor/reviewer work and only
+          runs local deterministic validation.
+        - A durable run recorded under a different host authority/planning SHA will
+          be closed immediately as ``host_version_changed`` without dispatching.
+        Gating either case on fresh provider quota strands finished or redeploy-
+        obsolete work whenever a provider's quota probe is unavailable or full.
+        """
+        if status != "INTERRUPTED":
+            return False
+        run = self._conn.execute(
+            "SELECT accepted_checkpoint, execution_authority_sha, planning_sha "
+            "FROM durable_runs WHERE task_id = ? "
+            "ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            (task_id,),
+        ).fetchone()
+        if run is None:
+            return False
+        if run["accepted_checkpoint"] == "POST_REVIEWER":
+            return True
+        if (
+            execution_authority_sha
+            and run["execution_authority_sha"]
+            and run["execution_authority_sha"] != execution_authority_sha
+        ):
+            return True
+        if (
+            planning_sha
+            and run["planning_sha"]
+            and run["planning_sha"] != planning_sha
+        ):
+            return True
+        return False
+
+    def is_zero_dispatch_resume(
+        self,
+        task_id: str,
+        *,
+        execution_authority_sha: str | None = None,
+        planning_sha: str | None = None,
+    ) -> bool:
+        with self._lock:
+            row = self._conn.execute("SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            if row is None:
+                return False
+            return self._zero_dispatch_resume_locked(
+                task_id=task_id,
+                status=str(row["status"] or ""),
+                execution_authority_sha=execution_authority_sha,
+                planning_sha=planning_sha,
+            )
+
     def runnable_tasks(
         self, window_id: str, *, limit: int = 100, respect_attempt_limits: bool = False,
         respect_reservation_limits: bool = False,
@@ -2547,6 +2608,7 @@ class PlatformControlStore:
         lease_ms: int,
         feedback_identity: Mapping[str, str] | None = None,
         expected_binding: str | None = None,
+        skip_quota_admission: bool = False,
     ) -> tuple[int, AutonomousWindowRecord]:
         with self._lock:
             return self._claim_task_locked(
@@ -2556,6 +2618,7 @@ class PlatformControlStore:
                 lease_ms=lease_ms,
                 feedback_identity=feedback_identity,
                 expected_binding=expected_binding,
+                skip_quota_admission=skip_quota_admission,
             )
 
     def _claim_task_locked(
@@ -2567,6 +2630,7 @@ class PlatformControlStore:
         lease_ms: int,
         feedback_identity: Mapping[str, str] | None = None,
         expected_binding: str | None = None,
+        skip_quota_admission: bool = False,
     ) -> tuple[int, AutonomousWindowRecord]:
         now_ms = _utc_now_ms()
         cur = self._conn.cursor()
@@ -2659,7 +2723,14 @@ class PlatformControlStore:
                     raise TaskStoreError("quota_reservation_identity_changed")
                 if active_reservation is not None and (active_reservation["account_ref"] != quota_input["account_ref"] or active_reservation["binding_ref"] != quota_input["binding_ref"]):
                     raise TaskStoreError("quota_reservation_identity_changed")
-            if quota_input is not None and not completion_recovery:
+            zero_dispatch_resume = (
+                not completion_recovery
+                and (
+                    self._zero_dispatch_resume_locked(task_id=task_id, status=task["status"])
+                    or (skip_quota_admission and task["status"] == "INTERRUPTED")
+                )
+            )
+            if quota_input is not None and not completion_recovery and not zero_dispatch_resume:
                 from . import quota_reservation
                 outstanding = self.quota_reservations(quota_input["account_ref"], exclude_active_for=task_id)
                 latest = cur.execute("SELECT evidence_json FROM platform_quota_observations WHERE account_ref=?", (quota_input["account_ref"],)).fetchone()
@@ -2735,7 +2806,7 @@ class PlatformControlStore:
                         int(active_reservation["claim_epoch"]),
                     ),
                 )
-            if quota_input is not None and not completion_recovery:
+            if quota_input is not None and not completion_recovery and not zero_dispatch_resume:
                 cur.execute("UPDATE platform_budget_reservations SET account_ref=?, binding_ref=?, quota_windows_json=?, quota_state=?, estimate_json=? WHERE task_id=? AND claim_epoch=?",
                     (quota_input["account_ref"], quota_input["binding_ref"], json.dumps({name: value["p80"] for name, value in quota_need["windows"].items()}), quota_verdict["state"], json.dumps(quota_need), task_id, epoch))
             elif (feedback_identity is not None and not completion_recovery
