@@ -23,7 +23,7 @@ import hashlib
 import os
 import time
 import re
-from threading import BoundedSemaphore, Thread
+from threading import BoundedSemaphore, Lock, Thread
 from typing import Any, Mapping, Sequence
 from urllib.parse import unquote, urlsplit
 import tempfile
@@ -58,6 +58,8 @@ from .history_pagination import HistoryPaginationError, parse_history_query
 
 _MAX_BODY_BYTES = 256 * 1024
 _TASKS_LIMIT = 100
+_LOCAL_DELIVERY_GUARD = Lock()
+_LOCAL_DELIVERY_ACTIVE: set[tuple[str, str]] = set()
 _DEFAULT_TASK_DB_PATH = os.path.join("Nerelan", "platform-v1", "tasks.sqlite3")
 
 FAILURE_CLASSIFICATION_TO_TEST_STATUS: dict[str, str] = {
@@ -837,17 +839,29 @@ class _TaskHandler(BaseHTTPRequestHandler):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_task_worktree_path"})
                     return
                 delivery_root = Path(reg_path).parent / "deliveries"
-                result = deliver_local_workspace(
-                    self.store,
-                    task_id=task_id,
-                    goal_id=goal_id,
-                    worktree_path=wt_path,
-                    repo_dir=binding.repo_dir,
-                    delivery_root=delivery_root,
-                    validation_commands=val_cmds or (),
-                    target_branch=str(payload.get("target_branch") or ""),
-                    allow_unvalidated=False,
-                )
+                delivery_key = (self.store.db_path, task_id)
+                with _LOCAL_DELIVERY_GUARD:
+                    busy = delivery_key in _LOCAL_DELIVERY_ACTIVE
+                    if not busy:
+                        _LOCAL_DELIVERY_ACTIVE.add(delivery_key)
+                if busy:
+                    self._send_json(HTTPStatus.CONFLICT, {"error": "local_delivery_in_progress"})
+                    return
+                try:
+                    result = deliver_local_workspace(
+                        self.store,
+                        task_id=task_id,
+                        goal_id=goal_id,
+                        worktree_path=wt_path,
+                        repo_dir=binding.repo_dir,
+                        delivery_root=delivery_root,
+                        validation_commands=val_cmds or (),
+                        target_branch=str(payload.get("target_branch") or ""),
+                        allow_unvalidated=False,
+                    )
+                finally:
+                    with _LOCAL_DELIVERY_GUARD:
+                        _LOCAL_DELIVERY_ACTIVE.remove(delivery_key)
                 status_code = HTTPStatus.OK if result.status == "DELIVERED" else HTTPStatus.CONFLICT
                 self._send_json(
                     status_code,

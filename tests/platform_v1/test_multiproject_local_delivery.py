@@ -95,6 +95,9 @@ def test_single_host_manages_multiple_independent_projects_github_and_local(tmp_
 
 def test_local_delivery_validates_commits_branch_and_exports_applicable_patch(tmp_path: Path):
     repo = _init_repo(tmp_path / "csvstats", origin_url=None)
+    (repo / "legacy.txt").write_bytes(b"caf\xe9 avant\n")
+    _git(["add", "--", "legacy.txt"], repo)
+    _git(["commit", "-m", "add legacy encoded text"], repo)
     store = TaskStore(tmp_path / "tasks.db")
     task = store.create_task(
         title="Add multiply",
@@ -114,6 +117,7 @@ def test_local_delivery_validates_commits_branch_and_exports_applicable_patch(tm
             "def test_mul():\n    assert mul(3, 4) == 12\n",
             encoding="utf-8",
         )
+        (wt / "legacy.txt").write_bytes(b"caf\xe9 apr\xe8s\n")
         runtime = wt / ".platform_v1_runtime" / "scratch"
         runtime.parent.mkdir()
         runtime.write_text("staged runtime only\n", encoding="utf-8")
@@ -130,7 +134,7 @@ def test_local_delivery_validates_commits_branch_and_exports_applicable_patch(tm
         assert res.status == "DELIVERED"
         assert res.branch.startswith("nerelan/goal-local-1-")
         assert res.commit_sha
-        assert set(res.changed_files) == {"app.py", "test_app.py"}
+        assert set(res.changed_files) == {"app.py", "legacy.txt", "test_app.py"}
         assert len(res.validations) == 1 and res.validations[0].returncode == 0
 
         # Non-destructive: main in repo did NOT move, delivery branch points to commit_sha
@@ -143,11 +147,13 @@ def test_local_delivery_validates_commits_branch_and_exports_applicable_patch(tm
         assert patch_file.exists() and manifest_file.exists()
         manifest = json.loads(manifest_file.read_text(encoding="utf-8"))
         assert manifest["commit_sha"] == res.commit_sha
-        assert set(manifest["changed_files"]) == {"app.py", "test_app.py"}
+        assert set(manifest["changed_files"]) == {"app.py", "legacy.txt", "test_app.py"}
         assert set(_git(["diff-tree", "--no-commit-id", "--name-only", "-r", res.commit_sha], wt).splitlines()) == {
-            "app.py", "test_app.py",
+            "app.py", "legacy.txt", "test_app.py",
         }
-        assert ".platform_v1_runtime" not in patch_file.read_text(encoding="utf-8")
+        patch = patch_file.read_bytes()
+        assert b".platform_v1_runtime" not in patch
+        assert b"caf\xe9 apr\xe8s" in patch
         assert _git(["diff", "--cached", "--name-only"], wt) == ".platform_v1_runtime/scratch"
         assert runtime.read_text(encoding="utf-8") == "staged runtime only\n"
         _git(["apply", "--check", str(patch_file)], repo)
@@ -447,13 +453,22 @@ def test_local_delivery_hardening_isolation_crash_recovery_and_evidence_failure(
         assert json.loads(Path(r2.manifest_path).read_text(encoding="utf-8"))["task_id"] == t2.id
 
         # 3. Crash recovery & idempotent retry after commit: delete delivery branch and re-run
+        receipt = Path(r1.manifest_path).read_bytes()
+        other_branch = deliver_local_workspace(
+            store, task_id=t1.id, goal_id="goal-shared", worktree_path=wt1, repo_dir=repo,
+            delivery_root=tmp_path / "deliveries", target_branch="nerelan/other-target",
+            validation_commands=[[sys.executable, "-c", "raise SystemExit(1)"]],
+        )
+        assert other_branch.reason == "delivery_identity_changed"
+        assert not _git(["branch", "--list", "nerelan/other-target"], repo)
         _git(["branch", "-D", r1.branch], repo)
         before_ev_count = sum(1 for ev in store.get_task(t1.id).evidence_refs if ev["category"] == "LocalDelivery")
         r1_retry = deliver_local_workspace(
             store, task_id=t1.id, goal_id="goal-shared", worktree_path=wt1,
             repo_dir=repo, delivery_root=tmp_path / "deliveries",
-            validation_commands=[[sys.executable, "-c", "print('ok1')"]],
+            validation_commands=[[sys.executable, "-c", "raise SystemExit(1)"]],
         )
+        assert Path(r1.manifest_path).read_bytes() == receipt
         assert r1_retry.status == "DELIVERED"
         assert r1_retry.commit_sha == r1.commit_sha
         assert _git(["rev-parse", r1.branch], repo) == r1.commit_sha
@@ -629,3 +644,31 @@ def test_registered_project_root_reaches_opencode_dispatch_and_resume(tmp_path, 
     assert Path(task_execution._build_executor_kwargs(task)["repo_dir"]) == project
     assert Path(service._build_executor_kwargs(task)["repo_dir"]) == project
     assert Path(durable_execution._build_resume_executor_kwargs(stored_task=task)["repo_dir"]) == project
+
+def test_local_project_cannot_reach_github_publication(tmp_path, monkeypatch):
+    from reverse_agent.platform_v1.control_store import PlatformControlStore
+    from reverse_agent.platform_v1.goal_service import GoalService
+    from reverse_agent.platform_v1.publication_controller import PublicationController
+    from reverse_agent.platform_v1.run_store import TaskStoreError
+
+    repo = _init_repo(tmp_path / "local-project", origin_url="https://github.com/example/local-project")
+    registry = tmp_path / "projects.json"
+    register_project_workspace(registry, repository="example/local-project", repo_dir=repo, mode="local")
+    monkeypatch.setenv("REVERSE_AGENT_PROJECT_REGISTRY", str(registry))
+
+    store = TaskStore(tmp_path / "tasks.db")
+    control = PlatformControlStore(store)
+    task = store.create_task(title="Local change", repository="example/local-project")
+    goal = GoalService(store=store, control_store=control).create({
+        "title": "Local change", "objective": "Deliver locally",
+        "repository": task.repository, "idempotency_key": "local-publish",
+    })
+    controller = PublicationController(
+        store=store, control_store=control, autonomy=None,
+        runner=lambda *args: pytest.fail("local project reached an outbound command"),
+    )
+    with pytest.raises(TaskStoreError, match="github_landing_requires_github_repository"):
+        controller.publish(task.id, window_id="unused", base_branch="main", allowed_paths=["app.py"])
+    with pytest.raises(TaskStoreError, match="github_landing_requires_github_repository"):
+        controller.publish_artifact(task.id, window_id="unused", goal_id=goal.id)
+    assert control.get_publication(task.id) is None

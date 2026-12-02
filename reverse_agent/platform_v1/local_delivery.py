@@ -69,25 +69,27 @@ class LocalDeliveryResult:
     validations: tuple[ValidationCommandOutcome, ...] = ()
 
 
-def _run_git(args: Sequence[str], *, cwd: Path, timeout: int = 60) -> subprocess.CompletedProcess[str]:
+def _run_git(
+    args: Sequence[str], *, cwd: Path, timeout: int = 60, text: bool = True,
+) -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]:
     return subprocess.run(
         ["git", *args],
         cwd=str(cwd),
         stdin=subprocess.DEVNULL,
         capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
+        text=text,
+        encoding="utf-8" if text else None,
+        errors="replace" if text else None,
         timeout=timeout,
         check=False,
     )
 
 
-def _atomic_write_text(path: Path, content: str) -> None:
+def _atomic_write_bytes(path: Path, content: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.parent / f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
     try:
-        tmp.write_text(content, encoding="utf-8")
+        tmp.write_bytes(content)
         os.replace(tmp, path)
     finally:
         if tmp.exists():
@@ -169,6 +171,9 @@ def deliver_local_workspace(
     if out_root not in delivery_dir.parents:
         return LocalDeliveryResult("FAILED", "invalid_delivery_identifier", goal_id, task_id, task.repository)
 
+    patch_path = delivery_dir / f"{task_id}.patch"
+    manifest_path = delivery_dir / f"{task_id}.manifest.json"
+
     if not wt.exists() or not wt.is_dir():
         return LocalDeliveryResult("FAILED", "worktree_missing", goal_id, task_id, task.repository)
 
@@ -221,8 +226,26 @@ def deliver_local_workspace(
     head_sha = base_res.stdout.strip()
     commit_msg = f"nerelan({goal_id}): deliver task {task_id}"
 
-    # Check if we are resuming/reconciling an already-committed delivery after a crash.
-    changed = tuple(_status_paths(wt))
+    recorded = next((ev for ev in task.evidence_refs if ev.get("category") == "LocalDelivery"), None)
+    prior_manifest = None
+    outcomes: list[ValidationCommandOutcome] = []
+    if recorded is not None or manifest_path.exists():
+        try:
+            raw = recorded["detail"] if recorded is not None else manifest_path.read_text(encoding="utf-8")
+            prior_manifest = json.loads(raw)
+            if any(prior_manifest.get(key) != expected for key, expected in {
+                "task_id": task_id, "goal_id": goal_id, "repository": task.repository,
+                "commit_sha": head_sha, "branch": branch, "patch_path": str(patch_path),
+                "manifest_path": str(manifest_path),
+            }.items()):
+                return LocalDeliveryResult("FAILED", "delivery_identity_changed", goal_id, task_id, task.repository)
+            if recorded is not None:
+                outcomes = [ValidationCommandOutcome(**item) for item in prior_manifest["validations"]]
+        except (AttributeError, KeyError, OSError, TypeError, ValueError):
+            return LocalDeliveryResult("FAILED", "delivery_manifest_invalid", goal_id, task_id, task.repository)
+
+    # Recover the original commit even if branch, patch, manifest or evidence was interrupted.
+    changed = () if prior_manifest is not None else tuple(_status_paths(wt))
     resuming_commit = False
     if not changed:
         subj_res = _run_git(["log", "-1", "--format=%s", "HEAD"], cwd=wt)
@@ -232,8 +255,7 @@ def deliver_local_workspace(
             return LocalDeliveryResult("FAILED", "no_deliverable_changes", goal_id, task_id, task.repository)
 
     # 1. Run deterministic validation commands and persist ValidationCommand evidence.
-    outcomes: list[ValidationCommandOutcome] = []
-    for cmd in normalized_cmds:
+    for cmd in normalized_cmds if recorded is None else ():
         t0 = time.monotonic()
         try:
             proc = subprocess.run(
@@ -355,6 +377,10 @@ def deliver_local_workspace(
         or not committed_paths
         or any(_is_runtime_ignored_path(path) for path in committed_paths)
         or (not resuming_commit and not set(committed_paths).issubset(changed))
+        or (recorded is not None and (
+            prior_manifest.get("base_sha") != base_sha
+            or set(prior_manifest.get("changed_files", ())) != set(committed_paths)
+        ))
     ):
         return LocalDeliveryResult(
             "FAILED", "invalid_delivery_commit_paths", goal_id, task_id, task.repository,
@@ -391,7 +417,7 @@ def deliver_local_workspace(
             )
 
     # 4. Export unified patch + per-task manifest atomically (never overwrites sibling tasks).
-    patch_res = _run_git(["format-patch", "-1", commit_sha, "--stdout"], cwd=wt)
+    patch_res = _run_git(["format-patch", "-1", commit_sha, "--stdout"], cwd=wt, text=False)
     if patch_res.returncode != 0:
         return LocalDeliveryResult(
             "FAILED",
@@ -405,13 +431,8 @@ def deliver_local_workspace(
             validations=tuple(outcomes),
         )
 
-    delivery_dir = (out_root / goal_id).resolve()
-    if out_root not in delivery_dir.parents:
-        return LocalDeliveryResult("FAILED", "invalid_delivery_identifier", goal_id, task_id, task.repository)
-    patch_path = delivery_dir / f"{task_id}.patch"
-    manifest_path = delivery_dir / f"{task_id}.manifest.json"
-    _atomic_write_text(patch_path, patch_res.stdout)
-    manifest = {
+    _atomic_write_bytes(patch_path, patch_res.stdout)
+    manifest = prior_manifest if recorded is not None else {
         "goal_id": goal_id,
         "task_id": task_id,
         "repository": task.repository,
@@ -423,15 +444,11 @@ def deliver_local_workspace(
         "manifest_path": str(manifest_path),
         "validations": [o.to_dict() for o in outcomes],
     }
-    _atomic_write_text(manifest_path, json.dumps(manifest, indent=2, ensure_ascii=False) + "\n")
+    manifest_bytes = (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+    _atomic_write_bytes(manifest_path, manifest_bytes)
 
     # 5. Persist durable LocalDelivery evidence on TaskStore (idempotent, NEVER swallowed on error).
-    refreshed = store.get_task(task_id)
-    already_recorded = any(
-        ev.get("category") == "LocalDelivery" and ev.get("value") == commit_sha
-        for ev in refreshed.evidence_refs
-    )
-    if not already_recorded:
+    if recorded is None:
         try:
             store.add_evidence(
                 task_id,
