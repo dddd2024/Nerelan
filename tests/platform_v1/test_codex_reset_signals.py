@@ -766,7 +766,7 @@ def test_single_reset_own_completion_does_not_mark_consecutive():
     done_at = announced + _td(hours=1)
     now = done_at + _td(minutes=5)
     ann_post = _post(announced, "Reset lands in 10 hours")
-    done_post = _post(done_at, "Codex reset is all done now.")
+    done_post = _post(done_at, "We have reset limits for all Codex users", explicit_reset_claim=True)
     events = [_mirror_event(announced, announced, summary=ann_post["text"])]
     obs = parse_feed(_feed(now, [ann_post, done_post], events), now=now)
     assert obs.announcements and obs.announcements[0].consecutive is False
