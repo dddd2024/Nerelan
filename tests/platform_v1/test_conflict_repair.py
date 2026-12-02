@@ -618,6 +618,9 @@ def test_durable_conflict_resolver_works_in_continuous_owner_window(tmp_path: Pa
         "SELECT state FROM platform_budget_reservations WHERE state = 'ACTIVE'"
     ).fetchall()
     assert still_active == []
+    # Ephemeral goal link was removed so runnable_tasks() never sees the conflict-repair task
+    assert not control.runnable_tasks(window.id)
+    assert store._conn.execute("SELECT 1 FROM platform_goal_task_links").fetchall() == []
 
 
 def test_durable_conflict_resolver_respects_quota_hold_without_dispatching(tmp_path: Path):

@@ -548,15 +548,6 @@ class DurableConflictResolver:
             model_profile_ref=model_profile_ref,
             policy_ref=policy_ref,
         )
-        if goal is not None and hasattr(self.control_store, "link_goal_task"):
-            self.control_store.link_goal_task(
-                goal.id,
-                goal_revision=goal.revision,
-                plan_task_id=f"conflict-repair-pr-{pr_number}-{task.id}",
-                task_id=task.id,
-                dependencies=(),
-                seq=9000 + pr_number,
-            )
 
         # 3. Official quota admission + real budget reservation claim under the active window.
         if self.quota_preparer is not None:
@@ -585,6 +576,7 @@ class DurableConflictResolver:
 
         claim_window_id = ""
         claim_epoch = 0
+        linked_goal = False
         succeeded = False
         try:
             merge_res = _run_git(["merge", "--no-commit", "--no-ff", main_sha], cwd=task_wt)
@@ -599,6 +591,16 @@ class DurableConflictResolver:
                     if self.dispatch_settler is not None:
                         self.dispatch_settler(task.id, False)
                     return False
+                if goal is not None and hasattr(self.control_store, "link_goal_task"):
+                    self.control_store.link_goal_task(
+                        goal.id,
+                        goal_revision=goal.revision,
+                        plan_task_id=f"conflict-repair-pr-{pr_number}-{task.id}",
+                        task_id=task.id,
+                        dependencies=(),
+                        seq=9000 + pr_number,
+                    )
+                    linked_goal = True
                 try:
                     claim_epoch, _ = self.control_store.claim_task(
                         window_id=window.id,
@@ -652,6 +654,17 @@ class DurableConflictResolver:
                         epoch=claim_epoch,
                         result="SUCCEEDED" if succeeded else "FAILED",
                     )
+                except Exception:
+                    pass
+            if linked_goal:
+                # Always unlink the ephemeral conflict-repair task so it can never be
+                # re-scheduled by runnable_tasks() or block normal goal completion.
+                try:
+                    with self.store._lock:
+                        self.store._conn.execute(
+                            "DELETE FROM platform_goal_task_links WHERE task_id = ?",
+                            (task.id,),
+                        )
                 except Exception:
                     pass
             if self.usage_reconciler is not None:
