@@ -685,3 +685,77 @@ def test_same_timestamp_done_does_not_override_next_announcement():
         ),),
     )
     assert routing_signal(obs_assumed, now=now)["state"] == "REFRESH_QUOTA"
+
+
+def test_single_reset_after_stale_prior_announcement_is_not_consecutive_and_stops_draining():
+    from reverse_agent.platform_v1.model_router import _window_renewed_since
+
+    prior = _ANNOUNCED - _td(hours=24)
+    current = _ANNOUNCED
+    expected = current + _td(hours=10)
+    now = current + _td(hours=1, minutes=5)
+    events = [
+        _mirror_event(prior, prior, summary="Reset by midnight PST"),
+        _mirror_event(current, current, summary="Reset lands in 10 hours"),
+    ]
+    obs = parse_feed(_feed(now, [], events), now=now)
+    sig = routing_signal(obs, now=now)
+    assert sig["state"] == "PLAN_ONLY"
+    assert sig["consecutive"] is False
+    # Account's reset lands 1h after announcement -> must count as renewed immediately (no 2.5h tail)
+    week_start_1h = (current + _td(hours=1)).timestamp()
+    cand = {"weekly_resets_at": week_start_1h + 7 * 86400}
+    assert _window_renewed_since(
+        cand, sig["announced_at"], sig["expected_reset_at"],
+        assumed=sig["assumed"], consecutive=sig["consecutive"],
+    ) is True
+
+
+def test_late_completion_post_during_consecutive_propagation_tail_does_not_cancel_drain():
+    posted = _dt(2026, 12, 2, 4, 44, 12, tzinfo=_tz.utc)
+    late_done = posted + _td(minutes=20)
+    now = posted + _td(minutes=30)
+    obs = ResetObservation(
+        status="FRESH",
+        checked_at=now.isoformat().replace("+00:00", "Z"),
+        events=(ResetEvent(
+            event_id="tibo-x:2127987172976529573",
+            kind="RESET_REPORTED_COMPLETE",
+            source_url="https://x.com/thsottiaux/status/2127987172976529573",
+            published_at=late_done.isoformat().replace("+00:00", "Z"),
+            excerpt="all done",
+            action="REFRESH_QUOTA",
+        ),),
+        announcements=(Announcement(
+            event_id="tibo-x:2127987172976529572",
+            announced_at=posted.isoformat().replace("+00:00", "Z"),
+            expected_at="2026-12-03T07:59:00Z",
+            source_url="https://x.com/thsottiaux/status/2127987172976529572",
+            consecutive=True,
+        ),),
+    )
+    assert routing_signal(obs, now=now)["state"] == "PLAN_ONLY"
+
+    # Completion post arriving AFTER the 3h propagation tail DOES cancel drain (REFRESH_QUOTA)
+    real_done = posted + _td(hours=4)
+    obs_after = ResetObservation(
+        status="FRESH",
+        checked_at=(real_done + _td(minutes=5)).isoformat().replace("+00:00", "Z"),
+        events=(ResetEvent(
+            event_id="tibo-x:2127987172976529574",
+            kind="RESET_REPORTED_COMPLETE",
+            source_url="https://x.com/thsottiaux/status/2127987172976529574",
+            published_at=real_done.isoformat().replace("+00:00", "Z"),
+            excerpt="all done",
+            action="REFRESH_QUOTA",
+        ),),
+        announcements=obs.announcements,
+    )
+    assert routing_signal(obs_after, now=real_done + _td(minutes=5))["state"] == "REFRESH_QUOTA"
+
+
+def test_parse_reset_ts_rejects_naive_iso_timestamps():
+    from reverse_agent.platform_v1.model_router import _parse_reset_ts
+
+    assert _parse_reset_ts("2026-12-02T04:44:12") is None
+    assert _parse_reset_ts("2026-12-02T04:44:12Z") is not None

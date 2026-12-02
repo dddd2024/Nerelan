@@ -241,6 +241,7 @@ _ANNOUNCEMENT_GROUP = timedelta(hours=12)
 def _site_announcements(events: object, now: datetime,
                         posts: Sequence[tuple[datetime, str, str, bool, frozenset[str]]] = (),
                         signal: object = None,
+                        completed_times: Sequence[datetime] = (),
                         ) -> tuple[Announcement, ...]:
     """The freshest global reset announcement the feed's own events classify.
 
@@ -313,11 +314,12 @@ def _site_announcements(events: object, now: datetime,
         # "today is a reset" with no time: today in Pacific time, where Tibo posts from.
         stated = [_next_at(start, _PACIFIC, 0, 0)]
     expected = stated[0].isoformat().replace("+00:00", "Z") if stated else None
-    has_prior_reset = any(
-        _ANNOUNCEMENT_GROUP < newest - item[0] <= timedelta(hours=36)
-        for item in found
+    anchor_texts = [text for _, _, text, _ in group]
+    prior_propagating = any(
+        start - timedelta(hours=6) <= done_at <= start + timedelta(hours=3)
+        for done_at in completed_times
     )
-    is_consecutive = has_prior_reset or any(_CONSECUTIVE.search(text) for _, text in texts)
+    is_consecutive = prior_propagating or any(_CONSECUTIVE.search(text) for text in anchor_texts)
     first = group[0]
     return (Announcement(f"tibo-x:{first[1]}", first[0].isoformat().replace("+00:00", "Z"), expected, first[3],
                          consecutive=is_consecutive),)
@@ -448,9 +450,11 @@ def parse_feed(payload: object, *, now: datetime | None = None) -> ResetObservat
 
     posts = [(when, identity, text, f"tibo-x:{identity}" in announcing, thread(entry))
              for identity, (entry, text, when) in valid.items()]
+    completed_times = tuple(_parse_time(e.published_at) for e in events if e.action == "REFRESH_QUOTA")
     return ResetObservation("FRESH", checked_at, tuple(events),
                             announcements=_site_announcements(payload.get("events"), now, posts,
-                                                              signal=payload.get("signal")))
+                                                              signal=payload.get("signal"),
+                                                              completed_times=completed_times))
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -541,11 +545,22 @@ def routing_signal(observation: ResetObservation, *, now: datetime,
     completed = [e for e in observation.events if e.action == "REFRESH_QUOTA"]
     latest_done = max(completed, key=posted, default=None)
     latest = max(candidates, key=lambda c: c[0], default=None)
-    if latest_done is not None and (
-        latest is None
-        or posted(latest_done) > latest[0]
-        or (posted(latest_done) == latest[0] and (latest[2] or now >= latest[1]))
-    ):
+    def _done_overrides_latest(done_at: datetime) -> bool:
+        if latest is None:
+            return True
+        announced_at, expected_at, assumed, _, _, consecutive = latest
+        if done_at == announced_at:
+            return assumed or now >= expected_at
+        if done_at < announced_at:
+            return False
+        # For a consecutive timed future announcement, a late completion post for the
+        # prior reset arriving during the initial propagation tail must not cancel drain.
+        if consecutive and not assumed and now < expected_at and expected_at > announced_at:
+            tail = min(timedelta(hours=3), (expected_at - announced_at) * 0.25)
+            return done_at >= announced_at + tail
+        return True
+
+    if latest_done is not None and _done_overrides_latest(posted(latest_done)):
         return {"state": "REFRESH_QUOTA", "validated": True, "scope": "global", "kind": "global_reset",
                 "expected_reset_at": latest_done.published_at, "announcement_id": latest_done.event_id,
                 "source_url": latest_done.source_url}

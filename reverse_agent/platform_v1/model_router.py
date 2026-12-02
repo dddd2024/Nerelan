@@ -306,9 +306,12 @@ def _parse_reset_ts(value: Any) -> float | None:
         return None
     try:
         from datetime import datetime
-        parsed = datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp()
+        dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            return None
+        parsed = dt.timestamp()
         return parsed if math.isfinite(parsed) else None
-    except ValueError:
+    except (ValueError, OSError, OverflowError):
         return None
 
 
