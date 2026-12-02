@@ -215,3 +215,63 @@ def test_context_builder_accepts_registered_local_worktree_and_rejects_unrelated
         assert exc.value.code == "context_repository_mismatch"
     finally:
         _git(["worktree", "remove", "--force", str(wt)], local_repo)
+
+
+def test_security_guards_downgrade_confinement_traversal_and_missing_validator(tmp_path: Path):
+    reg = tmp_path / "project_workspaces.json"
+    gh_repo = _init_repo(tmp_path / "gh_repo", origin_url="https://github.com/dddd2024/Nerelan.git")
+    other_repo = _init_repo(tmp_path / "other_repo", origin_url=None)
+
+    # 1. Downgrading a github registration to local is refused
+    register_project_workspace(reg, repository="dddd2024/Nerelan", repo_dir=gh_repo, mode="github")
+    with pytest.raises(RepositoryWorkspaceError) as exc:
+        register_project_workspace(reg, repository="dddd2024/Nerelan", repo_dir=other_repo, mode="local")
+    assert exc.value.code == "project_workspace_mode_downgrade_refused"
+
+    store = TaskStore(tmp_path / "tasks.db")
+    task = store.create_task(title="Sec test", repository="local/other", executor_kind="deterministic_fixture")
+
+    # 2. Main checkout refused as worktree_path
+    r_main = deliver_local_workspace(
+        store, task_id=task.id, goal_id="goal-sec", worktree_path=other_repo,
+        repo_dir=other_repo, delivery_root=tmp_path / "deliveries",
+    )
+    assert r_main.status == "FAILED" and r_main.reason == "worktree_cannot_be_main_checkout"
+
+    # 3. Unrelated repo refused as worktree_path
+    r_unrel = deliver_local_workspace(
+        store, task_id=task.id, goal_id="goal-sec", worktree_path=gh_repo,
+        repo_dir=other_repo, delivery_root=tmp_path / "deliveries",
+    )
+    assert r_unrel.status == "FAILED" and r_unrel.reason == "worktree_repository_mismatch"
+
+    # 4. Path traversal goal_id refused
+    wt = tmp_path / "wt_sec"
+    _git(["worktree", "add", "--detach", str(wt), "HEAD"], other_repo)
+    try:
+        r_trav = deliver_local_workspace(
+            store, task_id=task.id, goal_id="../escape", worktree_path=wt,
+            repo_dir=other_repo, delivery_root=tmp_path / "deliveries",
+        )
+        assert r_trav.status == "FAILED" and r_trav.reason == "invalid_delivery_identifier"
+
+        # 5. Non-nerelan/ target_branch and leading-dash target_branch refused
+        for bad_branch in ("develop", "-f", "nerelan/../main"):
+            r_br = deliver_local_workspace(
+                store, task_id=task.id, goal_id="goal-sec", worktree_path=wt,
+                repo_dir=other_repo, delivery_root=tmp_path / "deliveries",
+                target_branch=bad_branch,
+            )
+            assert r_br.status == "FAILED" and r_br.reason == "protected_or_invalid_delivery_branch"
+
+        # 6. Missing executable in validation_commands fails closed cleanly (no unhandled FileNotFoundError)
+        (wt / "app.py").write_text("def add(a, b):\n    return a + b + 0\n", encoding="utf-8")
+        r_missing = deliver_local_workspace(
+            store, task_id=task.id, goal_id="goal-sec", worktree_path=wt,
+            repo_dir=other_repo, delivery_root=tmp_path / "deliveries",
+            validation_commands=[["nonexistent_binary_xyz_12345", "--version"]],
+        )
+        assert r_missing.status == "FAILED" and r_missing.reason == "validation_command_failed"
+        assert len(r_missing.validations) == 1 and r_missing.validations[0].returncode == -1
+    finally:
+        _git(["worktree", "remove", "--force", str(wt)], other_repo)

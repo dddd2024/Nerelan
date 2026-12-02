@@ -689,6 +689,13 @@ class _TaskHandler(BaseHTTPRequestHandler):
                 from .repository_workspace import RepositoryWorkspaceError, register_project_workspace
 
                 payload = self._read_json()
+                # Never accept arbitrary shell validation_commands from HTTP clients (AGENTS.md).
+                if payload.get("validation_commands"):
+                    self._send_json(
+                        HTTPStatus.FORBIDDEN,
+                        {"error": "validation_commands_host_config_only"},
+                    )
+                    return
                 try:
                     reg_path = self._project_registry_path()
                     entry = register_project_workspace(
@@ -697,7 +704,7 @@ class _TaskHandler(BaseHTTPRequestHandler):
                         repo_dir=str(payload.get("repo_dir") or ""),
                         mode=str(payload.get("mode") or "local"),
                         default_branch=str(payload.get("default_branch") or ""),
-                        validation_commands=payload.get("validation_commands") or (),
+                        validation_commands=(),
                     )
                 except RepositoryWorkspaceError as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": exc.code})
@@ -731,9 +738,16 @@ class _TaskHandler(BaseHTTPRequestHandler):
                 )
 
                 payload = self._read_json(optional=True)
+                # Never accept arbitrary worktree_path or shell validation_commands from HTTP clients.
+                if payload.get("worktree_path") or payload.get("validation_commands"):
+                    self._send_json(
+                        HTTPStatus.FORBIDDEN,
+                        {"error": "host_derived_delivery_inputs_required"},
+                    )
+                    return
                 task_id = segments[2]
                 task = self.store.get_task(task_id)
-                goal_id = self.control_store.goal_id_for_task(task_id) or str(payload.get("goal_id") or task_id)
+                goal_id = self.control_store.goal_id_for_task(task_id) or task_id
                 try:
                     reg_path = self._project_registry_path()
                     env = {**os.environ, "REVERSE_AGENT_PROJECT_REGISTRY": str(reg_path)}
@@ -742,12 +756,12 @@ class _TaskHandler(BaseHTTPRequestHandler):
                 except RepositoryWorkspaceError as exc:
                     self._send_json(HTTPStatus.CONFLICT, {"error": exc.code})
                     return
-                val_cmds = payload.get("validation_commands")
-                if val_cmds is None and reg_entry is not None:
-                    val_cmds = reg_entry.validation_commands
-                wt_path = str(payload.get("worktree_path") or "").strip()
-                if not wt_path:
-                    wt_path = str(Path(self.workspace_root) / task_id)
+                val_cmds = reg_entry.validation_commands if reg_entry is not None else ()
+                ws_base = Path(self.workspace_root).resolve()
+                wt_path = (ws_base / task_id).resolve()
+                if ws_base not in wt_path.parents:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_task_worktree_path"})
+                    return
                 delivery_root = Path(reg_path).parent / "deliveries"
                 result = deliver_local_workspace(
                     self.store,

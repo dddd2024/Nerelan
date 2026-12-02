@@ -22,7 +22,8 @@ from .run_store import TaskStore, TaskStoreError
 
 _PROTECTED_BRANCHES = frozenset({"main", "master"})
 _BRANCH_SAFE = re.compile(r"[^A-Za-z0-9._/-]+")
-_RUNTIME_IGNORE_PREFIXES = (".platform_v1_runtime/", "__pycache__/", ".pytest_cache/")
+_SAFE_SEGMENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$")
+_RUNTIME_IGNORE_PREFIXES = (".platform_v1_runtime/", "__pycache__/", ".pytest_cache/", ".coverage")
 
 
 @dataclass(frozen=True)
@@ -93,18 +94,48 @@ def _default_delivery_branch(goal_id: str, task_id: str) -> str:
 
 
 def _status_paths(worktree: Path) -> list[str]:
-    res = _run_git(["status", "--porcelain=v1", "--untracked-files=all"], cwd=worktree)
+    res = _run_git(["status", "--porcelain=v1", "-z", "--untracked-files=all"], cwd=worktree)
     if res.returncode != 0:
         return []
     paths: list[str] = []
-    for line in res.stdout.splitlines():
-        if len(line) < 4:
+    tokens = res.stdout.split("\x00")
+    i = 0
+    while i < len(tokens):
+        entry = tokens[i]
+        i += 1
+        if len(entry) < 4:
             continue
-        rel = line[3:].strip().split(" -> ")[-1].strip('"').replace("\\", "/")
-        if not rel or any(rel.startswith(prefix) or f"/{prefix}" in rel for prefix in _RUNTIME_IGNORE_PREFIXES):
+        xy = entry[:2]
+        rel = entry[3:].replace("\\", "/")
+        if "R" in xy or "C" in xy:
+            # Rename/copy in -z format is followed by the source path token; skip it.
+            i += 1
+        if not rel or any(
+            rel == prefix.rstrip("/") or rel.startswith(prefix) or f"/{prefix}" in rel
+            for prefix in _RUNTIME_IGNORE_PREFIXES
+        ):
             continue
         paths.append(rel)
     return paths
+
+
+def _git_common_dir(path: Path) -> Path | None:
+    res = _run_git(["rev-parse", "--git-common-dir"], cwd=path)
+    if res.returncode != 0 or not res.stdout.strip():
+        return None
+    common = Path(res.stdout.strip())
+    if not common.is_absolute():
+        common = path / common
+    try:
+        return common.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None
+
+
+def _decode_excerpt(value: Any, limit: int = 1000) -> str:
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="replace")[-limit:]
+    return str(value or "")[-limit:]
 
 
 def deliver_local_workspace(
@@ -119,17 +150,42 @@ def deliver_local_workspace(
     target_branch: str = "",
     validation_timeout_seconds: int = 300,
 ) -> LocalDeliveryResult:
-    """Validate an isolated task worktree and deliver it locally without GitHub."""
+    """Validate an isolated detached task worktree and deliver it locally without GitHub."""
     task = store.get_task(task_id)
     wt = Path(worktree_path).resolve()
     repo = Path(repo_dir).resolve()
     out_root = Path(delivery_root).resolve()
 
+    if not _SAFE_SEGMENT.fullmatch(goal_id) or not _SAFE_SEGMENT.fullmatch(task_id):
+        return LocalDeliveryResult("FAILED", "invalid_delivery_identifier", goal_id, task_id, task.repository)
+
     if not wt.exists() or not wt.is_dir():
         return LocalDeliveryResult("FAILED", "worktree_missing", goal_id, task_id, task.repository)
 
+    # Confine worktree_path: must be a detached linked worktree of repo_dir, never main checkout or unrelated repo.
+    if wt == repo:
+        return LocalDeliveryResult("FAILED", "worktree_cannot_be_main_checkout", goal_id, task_id, task.repository)
+    wt_common = _git_common_dir(wt)
+    repo_common = _git_common_dir(repo)
+    if wt_common is None or repo_common is None or wt_common != repo_common:
+        return LocalDeliveryResult("FAILED", "worktree_repository_mismatch", goal_id, task_id, task.repository)
+    wt_branch = _run_git(["rev-parse", "--abbrev-ref", "HEAD"], cwd=wt)
+    if wt_branch.returncode != 0 or wt_branch.stdout.strip() != "HEAD":
+        return LocalDeliveryResult("FAILED", "worktree_must_be_detached", goal_id, task_id, task.repository)
+
+    # Restrict delivery branches strictly to the nerelan/ namespace and validate ref format.
     branch = (target_branch or _default_delivery_branch(goal_id, task_id)).strip()
-    if not branch or branch in _PROTECTED_BRANCHES or branch.startswith("refs/"):
+    if (
+        not branch
+        or branch in _PROTECTED_BRANCHES
+        or branch.startswith("-")
+        or branch.startswith("refs/")
+        or not branch.startswith("nerelan/")
+        or ".." in branch
+    ):
+        return LocalDeliveryResult("FAILED", "protected_or_invalid_delivery_branch", goal_id, task_id, task.repository)
+    ref_ok = _run_git(["check-ref-format", "--branch", branch], cwd=repo)
+    if ref_ok.returncode != 0:
         return LocalDeliveryResult("FAILED", "protected_or_invalid_delivery_branch", goal_id, task_id, task.repository)
 
     # Refuse overwriting whatever branch is currently checked out in repo_dir.
@@ -162,12 +218,16 @@ def deliver_local_workspace(
                 check=False,
             )
             rc = proc.returncode
-            out_ex = (proc.stdout or "")[-1000:]
-            err_ex = (proc.stderr or "")[-1000:]
+            out_ex = _decode_excerpt(proc.stdout)
+            err_ex = _decode_excerpt(proc.stderr)
         except subprocess.TimeoutExpired as exc:
             rc = -1
-            out_ex = str(exc.stdout or "")[-500:]
+            out_ex = _decode_excerpt(exc.stdout, 500)
             err_ex = f"timeout_after_{validation_timeout_seconds}s"
+        except OSError as exc:
+            rc = -1
+            out_ex = ""
+            err_ex = f"os_error:{type(exc).__name__}"
         dur_ms = int((time.monotonic() - t0) * 1000)
         outcome = ValidationCommandOutcome(cmd, rc, dur_ms, out_ex, err_ex)
         outcomes.append(outcome)
@@ -201,7 +261,7 @@ def deliver_local_workspace(
             validations=tuple(outcomes),
         )
 
-    add_res = _run_git(["add", "--", *changed], cwd=wt)
+    add_res = _run_git(["add", "-A", "--", *changed], cwd=wt)
     if add_res.returncode != 0:
         return LocalDeliveryResult(
             "FAILED",
@@ -225,8 +285,13 @@ def deliver_local_workspace(
             validations=tuple(outcomes),
         )
 
+    commit_args: list[str] = []
+    if _run_git(["config", "--get", "user.name"], cwd=wt).returncode != 0:
+        commit_args += ["-c", "user.name=Nerelan"]
+    if _run_git(["config", "--get", "user.email"], cwd=wt).returncode != 0:
+        commit_args += ["-c", "user.email=nerelan@local"]
     commit_msg = f"nerelan({goal_id}): deliver task {task_id}"
-    commit_res = _run_git(["commit", "-m", commit_msg], cwd=wt)
+    commit_res = _run_git([*commit_args, "commit", "-m", commit_msg], cwd=wt)
     if commit_res.returncode != 0:
         return LocalDeliveryResult(
             "FAILED",

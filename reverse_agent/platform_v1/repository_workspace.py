@@ -290,6 +290,9 @@ def register_project_workspace(
     path = Path(registry_path)
     with _REGISTRY_LOCK:
         current = load_project_workspaces(path)
+        existing = current.get(repo_id)
+        if existing is not None and existing.mode == "github" and norm_mode == "local":
+            raise RepositoryWorkspaceError("project_workspace_mode_downgrade_refused")
         current[repo_id] = entry
         _write_project_workspaces(path, current)
     return entry
