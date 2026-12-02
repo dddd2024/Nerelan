@@ -66,6 +66,7 @@ class LiveLandingGitHubAdapter:
         conflicting = (pr.get("mergeable") is False) or (mergeable_state == "dirty")
         return dict(merge_on_main=on_main,
                     repository=pr["base"]["repo"]["full_name"], base_branch=pr["base"]["ref"],
+                    head_branch=str((pr.get("head") or {}).get("ref") or ""),
                     head_sha=pr["head"]["sha"], main_sha=main, draft=pr["draft"],
                     state=pr["state"].upper(), merged=pr["merged"], merge_commit=pr["merge_commit_sha"],
                     behind=comparison["behind_by"] > 0, body=pr.get("body") or "",
