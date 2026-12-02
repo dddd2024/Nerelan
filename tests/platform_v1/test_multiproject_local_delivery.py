@@ -275,3 +275,94 @@ def test_security_guards_downgrade_confinement_traversal_and_missing_validator(t
         assert len(r_missing.validations) == 1 and r_missing.validations[0].returncode == -1
     finally:
         _git(["worktree", "remove", "--force", str(wt)], other_repo)
+
+
+def test_http_projects_and_deliver_local_endpoints(tmp_path: Path, monkeypatch):
+    import threading
+    import urllib.error
+    import urllib.request
+    from http.server import ThreadingHTTPServer
+    from reverse_agent.platform_v1.task_runtime import ExecutorRouter
+    from reverse_agent.platform_v1.task_service import _handler_factory
+
+    repo = _init_repo(tmp_path / "http_proj", origin_url=None)
+    store = TaskStore(tmp_path / "http.db")
+    ws_root = tmp_path / "ws_http"
+    ws_root.mkdir()
+    reg = tmp_path / "project_workspaces.json"
+    monkeypatch.setenv("REVERSE_AGENT_PROJECT_REGISTRY", str(reg))
+
+    handler_cls = _handler_factory(
+        store=store,
+        router=ExecutorRouter(),
+        allowed_origin="http://127.0.0.1:4173",
+        local_client_session=type("S", (), {"accepts": staticmethod(lambda v: v == "test-cap")})(),
+        workspace_root=str(ws_root),
+    )
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    def req(method: str, path: str, body: dict | None = None) -> tuple[int, dict]:
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        r = urllib.request.Request(
+            f"http://127.0.0.1:{port}{path}",
+            data=data,
+            method=method,
+            headers={
+                "Origin": "http://127.0.0.1:4173",
+                "Content-Type": "application/json",
+                "X-Nerelan-Client-Capability": "test-cap",
+            },
+        )
+        try:
+            with urllib.request.urlopen(r, timeout=10) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as err:
+            return err.code, json.loads(err.read().decode("utf-8"))
+
+    try:
+        # 1. POST /api/projects rejects shell validation_commands from HTTP (403)
+        code, body = req("POST", "/api/projects", {
+            "repository": "local/httpproj",
+            "repo_dir": str(repo),
+            "mode": "local",
+            "validation_commands": [["echo", "pwn"]],
+        })
+        assert code == 403 and body["error"] == "validation_commands_host_config_only"
+
+        # 2. POST /api/projects registers local project cleanly (200) and GET lists it
+        code, body = req("POST", "/api/projects", {
+            "repository": "local/httpproj",
+            "repo_dir": str(repo),
+            "mode": "local",
+        })
+        assert code == 200 and body["project"]["repository"] == "local/httpproj"
+        code, body = req("GET", "/api/projects")
+        assert code == 200 and [p["repository"] for p in body["projects"]] == ["local/httpproj"]
+
+        # 3. Create task in QUEUED -> deliver-local returns 409 task_not_deliverable
+        task = store.create_task(title="HTTP deliver", repository="local/httpproj", executor_kind="deterministic_fixture")
+        code, body = req("POST", f"/api/tasks/{task.id}/deliver-local", {})
+        assert code == 409 and body["error"] == "task_not_deliverable"
+
+        # 4. Reject HTTP-supplied worktree_path or validation_commands (403)
+        code, body = req("POST", f"/api/tasks/{task.id}/deliver-local", {"worktree_path": str(repo)})
+        assert code == 403 and body["error"] == "host_derived_delivery_inputs_required"
+
+        # 5. Mark task READY_FOR_REVIEW, edit isolated worktree, deliver via HTTP -> 200 DELIVERED
+        store._conn.execute("UPDATE tasks SET status='READY_FOR_REVIEW' WHERE id=?", (task.id,))
+        wt = ws_root / task.id
+        _git(["worktree", "add", "--detach", str(wt), "HEAD"], repo)
+        try:
+            (wt / "app.py").write_text("def add(a, b):\n    return a + b + 1\n", encoding="utf-8")
+            code, body = req("POST", f"/api/tasks/{task.id}/deliver-local", {})
+            assert code == 200 and body["status"] == "DELIVERED", (code, body)
+            assert body["branch"].startswith("nerelan/")
+            assert Path(body["patch_path"]).exists()
+        finally:
+            _git(["worktree", "remove", "--force", str(wt)], repo)
+    finally:
+        server.shutdown()
+        server.server_close()

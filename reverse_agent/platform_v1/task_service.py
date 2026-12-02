@@ -428,7 +428,8 @@ class _TaskHandler(BaseHTTPRequestHandler):
         finally:
             slot.release()
 
-    def _project_registry_path(self) -> Path:
+    def _project_registry_path(self):
+        from pathlib import Path
         from .repository_workspace import RepositoryWorkspaceError
 
         configured = str(os.environ.get("REVERSE_AGENT_PROJECT_REGISTRY", "")).strip()
@@ -438,6 +439,19 @@ class _TaskHandler(BaseHTTPRequestHandler):
         if not db_path or str(db_path) == ":memory:":
             raise RepositoryWorkspaceError("project_registry_unconfigured")
         return Path(str(db_path)).resolve().parent / "project_workspaces.json"
+
+    def _resolve_workspace_root(self):
+        from pathlib import Path
+
+        configured = str(getattr(self, "workspace_root", "") or "").strip()
+        if not configured:
+            configured = str(os.environ.get("REVERSE_AGENT_TASK_WORKSPACE_ROOT", "")).strip()
+        if configured:
+            return Path(configured).expanduser().resolve()
+        db_path = getattr(self.store, "db_path", "")
+        if db_path and str(db_path) != ":memory:":
+            return (Path(str(db_path)).resolve().parent / "task_workspaces").resolve()
+        return Path(".platform_v1_runtime/task_workspaces").resolve()
 
     def _do_get(self) -> None:
         if not self._check_origin():
@@ -730,6 +744,7 @@ class _TaskHandler(BaseHTTPRequestHandler):
                 and segments[:2] == ["api", "tasks"]
                 and segments[3] == "deliver-local"
             ):
+                from pathlib import Path
                 from .local_delivery import deliver_local_workspace
                 from .repository_workspace import (
                     RepositoryWorkspaceError,
@@ -747,7 +762,16 @@ class _TaskHandler(BaseHTTPRequestHandler):
                     return
                 task_id = segments[2]
                 task = self.store.get_task(task_id)
-                goal_id = self.control_store.goal_id_for_task(task_id) or task_id
+                if task.status not in {"READY_FOR_REVIEW", "COMPLETED"}:
+                    self._send_json(
+                        HTTPStatus.CONFLICT,
+                        {"error": "task_not_deliverable", "status": task.status},
+                    )
+                    return
+                try:
+                    goal_id = self.control_store.goal_id_for_task(task_id) or task_id
+                except TaskStoreError:
+                    goal_id = task_id
                 try:
                     reg_path = self._project_registry_path()
                     env = {**os.environ, "REVERSE_AGENT_PROJECT_REGISTRY": str(reg_path)}
@@ -757,7 +781,7 @@ class _TaskHandler(BaseHTTPRequestHandler):
                     self._send_json(HTTPStatus.CONFLICT, {"error": exc.code})
                     return
                 val_cmds = reg_entry.validation_commands if reg_entry is not None else ()
-                ws_base = Path(self.workspace_root).resolve()
+                ws_base = self._resolve_workspace_root()
                 wt_path = (ws_base / task_id).resolve()
                 if ws_base not in wt_path.parents:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_task_worktree_path"})
@@ -1623,9 +1647,12 @@ def _handler_factory(
     magpie_status: Callable | None = None,
     pool_monitor: Any | None = None,
     goal_quota_resets: Any | None = None,
+    workspace_root: str = "",
 ) -> type[_TaskHandler]:
     class ConfiguredHandler(_TaskHandler):
         pass
+
+    ConfiguredHandler.workspace_root = workspace_root
 
     ConfiguredHandler.magpie_status = staticmethod(magpie_status) if magpie_status else None
     ConfiguredHandler.pool_monitor = pool_monitor
