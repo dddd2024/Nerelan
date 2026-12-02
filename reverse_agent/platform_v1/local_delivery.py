@@ -244,15 +244,21 @@ def deliver_local_workspace(
         except (AttributeError, KeyError, OSError, TypeError, ValueError):
             return LocalDeliveryResult("FAILED", "delivery_manifest_invalid", goal_id, task_id, task.repository)
 
-    # Recover the original commit even if branch, patch, manifest or evidence was interrupted.
-    changed = () if prior_manifest is not None else tuple(_status_paths(wt))
-    resuming_commit = False
-    if not changed:
-        subj_res = _run_git(["log", "-1", "--format=%s", "HEAD"], cwd=wt)
-        if subj_res.returncode == 0 and subj_res.stdout.strip() == commit_msg:
-            resuming_commit = True
-        else:
-            return LocalDeliveryResult("FAILED", "no_deliverable_changes", goal_id, task_id, task.repository)
+    # The commit binds the target branch before any refs or exported files are written.
+    subject = _run_git(["log", "-1", "--format=%s", "HEAD"], cwd=wt)
+    if subject.returncode != 0:
+        return LocalDeliveryResult("FAILED", "worktree_head_unavailable", goal_id, task_id, task.repository)
+    resuming_commit = subject.stdout.rstrip("\n") == commit_msg
+    if resuming_commit:
+        trailer = _run_git(["log", "-1", "--format=%(trailers:key=Nerelan-Delivery-Branch,valueonly)", "HEAD"], cwd=wt)
+        original_branch = trailer.stdout.strip()
+        if trailer.returncode != 0 or (not original_branch and prior_manifest is None):
+            return LocalDeliveryResult("FAILED", "delivery_branch_unconfirmed", goal_id, task_id, task.repository)
+        if original_branch and original_branch != branch:
+            return LocalDeliveryResult("FAILED", "delivery_identity_changed", goal_id, task_id, task.repository)
+    changed = () if resuming_commit else tuple(_status_paths(wt))
+    if not resuming_commit and not changed:
+        return LocalDeliveryResult("FAILED", "no_deliverable_changes", goal_id, task_id, task.repository)
 
     # 1. Run deterministic validation commands and persist ValidationCommand evidence.
     for cmd in normalized_cmds if recorded is None else ():
@@ -348,7 +354,8 @@ def deliver_local_workspace(
         if _run_git(["config", "--get", "user.email"], cwd=wt).returncode != 0:
             commit_args += ["-c", "user.email=nerelan@local"]
         commit_res = _run_git(
-            ["--literal-pathspecs", *commit_args, "commit", "--only", "-m", commit_msg, "--", *changed],
+            ["--literal-pathspecs", *commit_args, "commit", "--only", "-m", commit_msg,
+             "-m", f"Nerelan-Delivery-Branch: {branch}", "--", *changed],
             cwd=wt,
         )
         if commit_res.returncode != 0:
@@ -431,7 +438,6 @@ def deliver_local_workspace(
             validations=tuple(outcomes),
         )
 
-    _atomic_write_bytes(patch_path, patch_res.stdout)
     manifest = prior_manifest if recorded is not None else {
         "goal_id": goal_id,
         "task_id": task_id,
@@ -445,7 +451,14 @@ def deliver_local_workspace(
         "validations": [o.to_dict() for o in outcomes],
     }
     manifest_bytes = (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
-    _atomic_write_bytes(manifest_path, manifest_bytes)
+    try:
+        _atomic_write_bytes(patch_path, patch_res.stdout)
+        _atomic_write_bytes(manifest_path, manifest_bytes)
+    except OSError:
+        return LocalDeliveryResult(
+            "FAILED", "delivery_artifact_write_failed", goal_id, task_id, task.repository,
+            branch=branch, commit_sha=commit_sha, changed_files=changed, validations=tuple(outcomes),
+        )
 
     # 5. Persist durable LocalDelivery evidence on TaskStore (idempotent, NEVER swallowed on error).
     if recorded is None:

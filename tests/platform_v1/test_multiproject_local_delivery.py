@@ -672,3 +672,36 @@ def test_local_project_cannot_reach_github_publication(tmp_path, monkeypatch):
     with pytest.raises(TaskStoreError, match="github_landing_requires_github_repository"):
         controller.publish_artifact(task.id, window_id="unused", goal_id=goal.id)
     assert control.get_publication(task.id) is None
+
+def test_retry_recovers_target_branch_after_artifact_write_failure(tmp_path, monkeypatch):
+    from reverse_agent.platform_v1 import local_delivery
+
+    repo = _init_repo(tmp_path / "project")
+    store = TaskStore(tmp_path / "tasks.db")
+    task = store.create_task(title="Deliver", repository="local/project")
+    worktree = tmp_path / task.id
+    _git(["worktree", "add", "--detach", str(worktree), "HEAD"], repo)
+    (worktree / "app.py").write_text("def add(a, b):\n    return a + b + 1\n", encoding="utf-8")
+    args = dict(
+        task_id=task.id, goal_id="goal-test", worktree_path=worktree, repo_dir=repo,
+        delivery_root=tmp_path / "output",
+        validation_commands=[[sys.executable, "-c", "open('check-report.txt', 'w').write('ok')"]],
+    )
+
+    def failed_write(*args):
+        raise OSError("simulated artifact open failure")
+
+    with monkeypatch.context() as attempt:
+        attempt.setattr(local_delivery, "_atomic_write_bytes", failed_write)
+        first = deliver_local_workspace(store, target_branch="nerelan/first", **args)
+    assert first.reason == "delivery_artifact_write_failed"
+    assert _git(["rev-parse", "nerelan/first"], repo) == first.commit_sha
+
+    conflicting = deliver_local_workspace(store, target_branch="nerelan/second", **args)
+    assert conflicting.reason == "delivery_identity_changed"
+    assert not _git(["branch", "--list", "nerelan/second"], repo)
+    recovered = deliver_local_workspace(store, target_branch="nerelan/first", **args)
+    assert recovered.status == "DELIVERED"
+    assert recovered.commit_sha == first.commit_sha == _git(["rev-parse", "HEAD"], worktree)
+    assert recovered.changed_files == ("app.py",)
+    assert _git(["status", "--porcelain"], worktree) == "?? check-report.txt"
