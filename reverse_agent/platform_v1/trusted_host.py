@@ -492,6 +492,16 @@ class CombinedTrustedHost:
             except Exception:
                 return None
 
+        def _validation_commands_for(
+            repository: str, conflicted_files: tuple[str, ...]
+        ) -> list[list[str]]:
+            import sys
+            cmds: list[list[str]] = []
+            py_files = [p for p in conflicted_files if p.endswith(".py")]
+            if py_files:
+                cmds.append([sys.executable, "-m", "py_compile", *py_files])
+            return cmds
+
         resolver = DurableConflictResolver(
             store=self._task_store,
             control_store=self._control_store,
@@ -508,6 +518,7 @@ class CombinedTrustedHost:
             worktree_root=Path(workspace_root) / "_conflict_repairs",
             resolver=resolver,
             repo_dir_resolver=_resolve_repo,
+            validation_commands_resolver=_validation_commands_for,
             pr_branch_lookup=_branch_lookup,
         )
 

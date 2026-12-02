@@ -111,6 +111,7 @@ class MergeConflictRepairer:
         repo_dir: str | Path | None = None,
         repo_dir_resolver: Callable[[str], Path | None] | None = None,
         validation_commands: Sequence[Sequence[str]] = (),
+        validation_commands_resolver: Callable[[str, tuple[str, ...]], Sequence[Sequence[str]]] | None = None,
         push_remote: str = "origin",
         max_rounds: int = MAX_CONFLICT_REPAIR_ROUNDS,
         pr_branch_lookup: Callable[[Mapping[str, Any]], str | None] | None = None,
@@ -123,6 +124,7 @@ class MergeConflictRepairer:
         self.worktree_root = Path(worktree_root).resolve()
         self.resolver = resolver
         self.validation_commands = tuple(tuple(cmd) for cmd in validation_commands)
+        self.validation_commands_resolver = validation_commands_resolver
         self.push_remote = push_remote
         self.max_rounds = max(1, int(max_rounds))
         self.pr_branch_lookup = pr_branch_lookup
@@ -230,7 +232,16 @@ class MergeConflictRepairer:
                     "main_sha": main_sha,
                     "conflicted_files": conflicted,
                 }
-                ok = bool(self.resolver(wt_path, conflicted, context))
+                try:
+                    ok = bool(self.resolver(wt_path, conflicted, context))
+                except Exception:
+                    self._mark_failed(identity, "conflict_repair_resolver_exception")
+                    return ConflictRepairResult(
+                        "FAILED",
+                        "conflict_repair_resolver_exception",
+                        head_sha,
+                        conflicted_files=conflicted,
+                    )
                 if not ok:
                     self._mark_failed(identity, "conflict_repair_resolver_returned_false")
                     return ConflictRepairResult(
@@ -320,7 +331,20 @@ class MergeConflictRepairer:
                     "FAILED", "conflict_repair_diff_check_failed", head_sha, conflicted_files=conflicted
                 )
 
-            for cmd in self.validation_commands:
+            resolved_cmds: list[tuple[str, ...]] = list(self.validation_commands)
+            if self.validation_commands_resolver is not None:
+                try:
+                    for extra_cmd in self.validation_commands_resolver(repository, conflicted):
+                        tup = tuple(str(t) for t in extra_cmd if str(t).strip())
+                        if tup:
+                            resolved_cmds.append(tup)
+                except Exception:
+                    self._mark_failed(identity, "conflict_repair_validation_resolver_failed")
+                    return ConflictRepairResult(
+                        "FAILED", "conflict_repair_validation_resolver_failed", head_sha, conflicted_files=conflicted
+                    )
+
+            for cmd in resolved_cmds:
                 try:
                     val = subprocess.run(
                         list(cmd),
@@ -445,6 +469,17 @@ class DurableConflictResolver:
         conflicted_files: tuple[str, ...],
         context: Mapping[str, Any],
     ) -> bool:
+        try:
+            return self._resolve_impl(wt_path, conflicted_files, context)
+        except Exception:
+            return False
+
+    def _resolve_impl(
+        self,
+        wt_path: Path,
+        conflicted_files: tuple[str, ...],
+        context: Mapping[str, Any],
+    ) -> bool:
         repository = str(context.get("repository") or "")
         goal_id = str(context.get("goal_id") or "")
         pr_number = int(context.get("pr_number") or 0)
@@ -514,8 +549,7 @@ class DurableConflictResolver:
             policy_ref=policy_ref,
         )
 
-        # 3. Official quota admission.
-        claimed = False
+        # 3. Official quota admission + real budget reservation claim under the active window.
         if self.quota_preparer is not None:
             try:
                 prep = self.quota_preparer(task)
@@ -529,9 +563,6 @@ class DurableConflictResolver:
                 if self.dispatch_settler is not None:
                     self.dispatch_settler(task.id, False)
                 return False
-            claimed = True
-            if self.dispatch_settler is not None:
-                self.dispatch_settler(task.id, True)
 
         # 4. Prepare a task-named linked worktree (<workspace_root>/<task.id>) so native
         #    executors' worktree.name == task_id and HEAD == base_sha invariants stay intact.
@@ -539,15 +570,32 @@ class DurableConflictResolver:
         task_wt = (self.workspace_root / task.id).resolve()
         add_res = _run_git(["worktree", "add", "--detach", str(task_wt), head_sha], cwd=repo_dir)
         if add_res.returncode != 0:
-            if not claimed and self.dispatch_settler is not None:
+            if self.dispatch_settler is not None:
                 self.dispatch_settler(task.id, False)
             return False
 
+        claim_window_id = ""
+        claim_epoch = 0
+        succeeded = False
         try:
             merge_res = _run_git(["merge", "--no-commit", "--no-ff", main_sha], cwd=task_wt)
             if merge_res.returncode == 0 and not _unmerged_files(task_wt):
-                # Cleanly merged without conflicts in task_wt too
+                if self.dispatch_settler is not None:
+                    self.dispatch_settler(task.id, False)
                 return False
+
+            window = self.control_store.active_window() if hasattr(self.control_store, "active_window") else None
+            if window is not None and hasattr(self.control_store, "claim_task"):
+                claim_epoch, _ = self.control_store.claim_task(
+                    window_id=window.id,
+                    task_id=task.id,
+                    owner="conflict-repair",
+                    lease_ms=600_000,
+                )
+                claim_window_id = window.id
+            if self.dispatch_settler is not None:
+                self.dispatch_settler(task.id, True)
+
             dur_svc = self.durable_service_factory()
             outcome = dur_svc.execute_durable_single(
                 task.id,
@@ -572,10 +620,22 @@ class DurableConflictResolver:
                     return False
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src, dst)
+            succeeded = True
             return True
         except Exception:
             return False
         finally:
+            if claim_window_id and hasattr(self.control_store, "complete_task_claim"):
+                try:
+                    self.control_store.complete_task_claim(
+                        window_id=claim_window_id,
+                        task_id=task.id,
+                        owner="conflict-repair",
+                        epoch=claim_epoch,
+                        result="SUCCEEDED" if succeeded else "FAILED",
+                    )
+                except Exception:
+                    pass
             if self.usage_reconciler is not None:
                 try:
                     self.usage_reconciler(self.store.get_task(task.id))

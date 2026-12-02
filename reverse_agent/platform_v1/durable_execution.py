@@ -1177,7 +1177,12 @@ class DurableExecutionService:
             pre_wt_head: str = ""
             if preprepared_worktree is not None:
                 pre_wt_path = Path(preprepared_worktree).resolve()
-                pre_wt_head = self._git_rev_parse_head(str(pre_wt_path)) if pre_wt_path.is_dir() else ""
+                expected_wt = (Path(workspace_root).resolve() / task_id).resolve()
+                pre_wt_head = (
+                    self._git_rev_parse_head(str(pre_wt_path))
+                    if pre_wt_path == expected_wt and pre_wt_path.is_dir()
+                    else ""
+                )
                 if not pre_wt_head:
                     self.store._fenced_classify_failure(
                         lease.run_id, task_id,

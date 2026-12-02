@@ -423,6 +423,9 @@ def test_trusted_host_wires_durable_conflict_repairer_by_default(tmp_path: Path)
         assert isinstance(repairer, MergeConflictRepairer)
         assert isinstance(repairer.resolver, DurableConflictResolver)
         assert repairer.repo_dir_resolver is not None
+        assert repairer.validation_commands_resolver is not None
+        cmds = repairer.validation_commands_resolver("dddd2024/Nerelan", ("a.py", "b.txt"))
+        assert len(cmds) == 1 and cmds[0][1:3] == ["-m", "py_compile"] and "a.py" in cmds[0]
     finally:
         host.stop()
 
@@ -483,6 +486,27 @@ def test_durable_conflict_resolver_end_to_end_reuses_durable_execution_quota_and
     assert any(e.startswith("usage:") for e in events_seen)
     # Task worktree was cleaned up
     assert not list((tmp_path / "task_ws").glob("task-*"))
+    # Real budget reservation was created via claim_task and reconciled on completion
+    rows = store._conn.execute("SELECT state FROM platform_budget_reservations").fetchall()
+    assert rows and all(r["state"] != "ACTIVE" for r in rows)
+
+
+def test_conflict_repair_marks_failed_when_resolver_raises(tmp_path: Path):
+    bare, repo, pr_head, main_sha, pr_branch = _make_conflicting_repo(tmp_path)
+    control, blocked = _setup_conflict_landing(tmp_path, pr_head)
+
+    def exploding_resolver(wt, conflicted, ctx):
+        raise RuntimeError("boom")
+
+    repairer = MergeConflictRepairer(
+        control_store=control,
+        repo_dir=repo,
+        worktree_root=tmp_path / "wt",
+        resolver=exploding_resolver,
+    )
+    res = repairer.repair_landing(blocked, main_sha=main_sha, pr_branch=pr_branch, push=True)
+    assert res.status == "FAILED" and res.reason == "conflict_repair_resolver_exception"
+    assert control.get_landing(blocked["identity"])["parking_reason"] == "conflict_repair_resolver_exception"
 
 
 def test_durable_conflict_resolver_respects_quota_hold_without_dispatching(tmp_path: Path):
