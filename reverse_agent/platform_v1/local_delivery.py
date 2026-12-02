@@ -23,7 +23,17 @@ from .run_store import TaskStore, TaskStoreError
 _PROTECTED_BRANCHES = frozenset({"main", "master"})
 _BRANCH_SAFE = re.compile(r"[^A-Za-z0-9._/-]+")
 _SAFE_SEGMENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,119}$")
-_RUNTIME_IGNORE_PREFIXES = (".platform_v1_runtime/", "__pycache__/", ".pytest_cache/", ".coverage")
+_RUNTIME_IGNORE_DIRS = frozenset({".platform_v1_runtime", "__pycache__", ".pytest_cache"})
+
+
+def _is_runtime_ignored_path(rel: str) -> bool:
+    parts = [p for p in rel.split("/") if p]
+    if not parts:
+        return True
+    if any(p in _RUNTIME_IGNORE_DIRS for p in parts):
+        return True
+    leaf = parts[-1]
+    return leaf == ".coverage" or leaf.startswith(".coverage.")
 
 
 @dataclass(frozen=True)
@@ -110,10 +120,7 @@ def _status_paths(worktree: Path) -> list[str]:
         if "R" in xy or "C" in xy:
             # Rename/copy in -z format is followed by the source path token; skip it.
             i += 1
-        if not rel or any(
-            rel == prefix.rstrip("/") or rel.startswith(prefix) or f"/{prefix}" in rel
-            for prefix in _RUNTIME_IGNORE_PREFIXES
-        ):
+        if not rel or _is_runtime_ignored_path(rel):
             continue
         paths.append(rel)
     return paths
@@ -166,11 +173,19 @@ def deliver_local_workspace(
     if not _SAFE_SEGMENT.fullmatch(goal_id) or not _SAFE_SEGMENT.fullmatch(task_id):
         return LocalDeliveryResult("FAILED", "invalid_delivery_identifier", goal_id, task_id, task.repository)
 
+    delivery_dir = (out_root / goal_id).resolve()
+    if out_root not in delivery_dir.parents:
+        return LocalDeliveryResult("FAILED", "invalid_delivery_identifier", goal_id, task_id, task.repository)
+
     if not wt.exists() or not wt.is_dir():
         return LocalDeliveryResult("FAILED", "worktree_missing", goal_id, task_id, task.repository)
 
-    # Confine worktree_path: must be a detached linked worktree of repo_dir, never main checkout or unrelated repo.
-    if wt == repo:
+    # Confine worktree_path: must be a detached linked worktree of repo_dir, never main checkout (or subdir) or unrelated repo.
+    wt_top_res = _run_git(["rev-parse", "--show-toplevel"], cwd=wt)
+    repo_top_res = _run_git(["rev-parse", "--show-toplevel"], cwd=repo)
+    if wt_top_res.returncode != 0 or repo_top_res.returncode != 0:
+        return LocalDeliveryResult("FAILED", "worktree_repository_mismatch", goal_id, task_id, task.repository)
+    if Path(wt_top_res.stdout.strip()).resolve() == Path(repo_top_res.stdout.strip()).resolve():
         return LocalDeliveryResult("FAILED", "worktree_cannot_be_main_checkout", goal_id, task_id, task.repository)
     wt_common = _git_common_dir(wt)
     repo_common = _git_common_dir(repo)
@@ -337,19 +352,33 @@ def deliver_local_workspace(
             return LocalDeliveryResult("FAILED", "commit_sha_unavailable", goal_id, task_id, task.repository)
         commit_sha = new_head.stdout.strip()
 
-    # 3. Create/update non-destructive local delivery branch in repo_dir.
-    branch_res = _run_git(["branch", "-f", branch, commit_sha], cwd=repo)
-    if branch_res.returncode != 0:
-        return LocalDeliveryResult(
-            "FAILED",
-            "local_branch_create_failed",
-            goal_id,
-            task_id,
-            task.repository,
-            commit_sha=commit_sha,
-            changed_files=changed,
-            validations=tuple(outcomes),
-        )
+    # 3. Create non-destructive local delivery branch in repo_dir (never clobber an existing branch).
+    existing_ref = _run_git(["rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"], cwd=repo)
+    if existing_ref.returncode == 0 and existing_ref.stdout.strip():
+        if existing_ref.stdout.strip() != commit_sha:
+            return LocalDeliveryResult(
+                "FAILED",
+                "delivery_branch_already_exists",
+                goal_id,
+                task_id,
+                task.repository,
+                commit_sha=commit_sha,
+                changed_files=changed,
+                validations=tuple(outcomes),
+            )
+    else:
+        branch_res = _run_git(["branch", branch, commit_sha], cwd=repo)
+        if branch_res.returncode != 0:
+            return LocalDeliveryResult(
+                "FAILED",
+                "local_branch_create_failed",
+                goal_id,
+                task_id,
+                task.repository,
+                commit_sha=commit_sha,
+                changed_files=changed,
+                validations=tuple(outcomes),
+            )
 
     # 4. Export unified patch + per-task manifest atomically (never overwrites sibling tasks).
     patch_res = _run_git(["format-patch", "-1", commit_sha, "--stdout"], cwd=wt)

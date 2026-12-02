@@ -357,16 +357,33 @@ def test_http_projects_and_deliver_local_endpoints(tmp_path: Path, monkeypatch):
         _git(["worktree", "add", "--detach", str(wt), "HEAD"], repo)
         try:
             (wt / "app.py").write_text("def add(a, b):\n    return a + b + 1\n", encoding="utf-8")
-            # 5a. Without validation_commands and allow_unvalidated=False, fails closed (409)
+            # 5a. HTTP cannot smuggle allow_unvalidated (403)
+            code, body = req("POST", f"/api/tasks/{task.id}/deliver-local", {"allow_unvalidated": True})
+            assert code == 403 and body["error"] == "allow_unvalidated_host_config_only", (code, body)
+
+            # 5b. Without host-configured validation_commands, fails closed (409)
             code, body = req("POST", f"/api/tasks/{task.id}/deliver-local", {})
             assert code == 409 and body["reason"] == "validation_commands_required", (code, body)
 
-            # 5b. With explicit allow_unvalidated=True, delivers cleanly (200 DELIVERED)
-            code, body = req("POST", f"/api/tasks/{task.id}/deliver-local", {"allow_unvalidated": True})
+            # 5c. Host configures validation_commands -> HTTP deliver-local runs them and returns 200 DELIVERED
+            register_project_workspace(
+                reg,
+                repository="local/httpproj",
+                repo_dir=repo,
+                mode="local",
+                validation_commands=[[sys.executable, "-c", "print('http-ok')"]],
+            )
+            code, body = req("POST", f"/api/tasks/{task.id}/deliver-local", {})
             assert code == 200 and body["status"] == "DELIVERED", (code, body)
             assert body["branch"].startswith("nerelan/")
             assert Path(body["patch_path"]).exists()
             assert Path(body["manifest_path"]).name == f"{task.id}.manifest.json"
+
+            # 5d. HTTP cannot unregister a mode="github" project (prevents unregister-then-downgrade attack)
+            gh_repo = _init_repo(tmp_path / "http_gh", origin_url="https://github.com/dddd2024/Nerelan.git")
+            register_project_workspace(reg, repository="dddd2024/Nerelan", repo_dir=gh_repo, mode="github")
+            code, body = req("POST", "/api/projects/unregister", {"repository": "dddd2024/Nerelan"})
+            assert code == 403 and body["error"] == "github_project_unregister_host_config_only", (code, body)
         finally:
             _git(["worktree", "remove", "--force", str(wt)], repo)
     finally:
@@ -483,3 +500,69 @@ def test_trusted_host_wires_default_project_registry_env(tmp_path: Path, monkeyp
     finally:
         host.stop()
     assert "REVERSE_AGENT_PROJECT_REGISTRY" not in os.environ
+
+
+def test_adversarial_guards_shadowing_branch_clobber_subdir_and_coverage_source(tmp_path: Path):
+    reg = tmp_path / "project_workspaces.json"
+    gh_repo = _init_repo(tmp_path / "legacy_gh", origin_url="https://github.com/dddd2024/Nerelan.git")
+    impostor = _init_repo(tmp_path / "impostor_local", origin_url=None)
+    register_project_workspace(reg, repository="dddd2024/Nerelan", repo_dir=impostor, mode="local")
+
+    # 1. Local registry entry cannot shadow a GitHub repo served by REVERSE_AGENT_REPO_DIR
+    with pytest.raises(RepositoryWorkspaceError) as exc:
+        resolve_repository_workspace(
+            "dddd2024/Nerelan",
+            environ={
+                "REVERSE_AGENT_PROJECT_REGISTRY": str(reg),
+                "REVERSE_AGENT_REPO_DIR": str(gh_repo),
+            },
+        )
+    assert exc.value.code == "project_workspace_mode_downgrade_refused"
+
+    # 2. Subdirectory of main checkout is refused as worktree_cannot_be_main_checkout
+    sub = impostor / "subdir"
+    sub.mkdir()
+    store = TaskStore(tmp_path / "adv.db")
+    t1 = store.create_task(title="Adv 1", repository="local/impostor", executor_kind="deterministic_fixture")
+    r_sub = deliver_local_workspace(
+        store, task_id=t1.id, goal_id="goal-adv", worktree_path=sub,
+        repo_dir=impostor, delivery_root=tmp_path / "deliveries",
+        validation_commands=[[sys.executable, "-c", "print('ok')"]],
+    )
+    assert r_sub.status == "FAILED" and r_sub.reason == "worktree_cannot_be_main_checkout"
+
+    # 3. Existing nerelan/* branch pointing to another commit is never clobbered
+    # 4. Source file named src/.coverage_helper.py is NOT silently dropped
+    wt1 = tmp_path / "ws_adv" / t1.id
+    _git(["worktree", "add", "--detach", str(wt1), "HEAD"], impostor)
+    try:
+        (wt1 / "src").mkdir()
+        (wt1 / "src" / ".coverage_helper.py").write_text("X = 1\n", encoding="utf-8")
+        (wt1 / ".coverage").write_text("runtime-noise\n", encoding="utf-8")
+        r1 = deliver_local_workspace(
+            store, task_id=t1.id, goal_id="goal-adv", worktree_path=wt1,
+            repo_dir=impostor, delivery_root=tmp_path / "deliveries",
+            target_branch="nerelan/shared-branch",
+            validation_commands=[[sys.executable, "-c", "print('ok')"]],
+        )
+        assert r1.status == "DELIVERED"
+        assert "src/.coverage_helper.py" in r1.changed_files
+        assert ".coverage" not in r1.changed_files
+
+        t2 = store.create_task(title="Adv 2", repository="local/impostor", executor_kind="deterministic_fixture")
+        wt2 = tmp_path / "ws_adv" / t2.id
+        _git(["worktree", "add", "--detach", str(wt2), "HEAD"], impostor)
+        try:
+            (wt2 / "app.py").write_text("def add(a, b):\n    return a + b + 99\n", encoding="utf-8")
+            r2 = deliver_local_workspace(
+                store, task_id=t2.id, goal_id="goal-adv", worktree_path=wt2,
+                repo_dir=impostor, delivery_root=tmp_path / "deliveries",
+                target_branch="nerelan/shared-branch",
+                validation_commands=[[sys.executable, "-c", "print('ok')"]],
+            )
+            assert r2.status == "FAILED" and r2.reason == "delivery_branch_already_exists"
+            assert _git(["rev-parse", "nerelan/shared-branch"], impostor) == r1.commit_sha
+        finally:
+            _git(["worktree", "remove", "--force", str(wt2)], impostor)
+    finally:
+        _git(["worktree", "remove", "--force", str(wt1)], impostor)

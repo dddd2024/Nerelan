@@ -2402,23 +2402,30 @@ class CombinedTrustedHost:
                 default_reg = str(Path(str(db_path)).resolve().parent / "project_workspaces.json")
                 os.environ["REVERSE_AGENT_PROJECT_REGISTRY"] = default_reg
                 self._owned_project_registry_env = default_reg
-        self._magpie.start()
-        self._refresh_external_session_auth(True)
+        try:
+            self._magpie.start()
+            self._refresh_external_session_auth(True)
 
-        # Startup reconciliation: find expired durable runs, mark stale
-        # tasks INTERRUPTED with orphan_stale_lease classification.
-        # Does NOT call any model/provider; reconciliation only.
-        dur_svc = DurableExecutionService(
-            store=self._task_store,
-            router=self._router,
-        )
-        if not coordinator_paused:
-            try:
-                dur_svc.reconcile_expired_runs()
-            except Exception as exc:
-                # Do not publish a healthy host when persisted RUNNING tasks
-                # could not be reconciled. Paused/read-only startup is explicit.
-                raise RuntimeError("trusted_host_startup_reconciliation_failed") from exc
+            # Startup reconciliation: find expired durable runs, mark stale
+            # tasks INTERRUPTED with orphan_stale_lease classification.
+            # Does NOT call any model/provider; reconciliation only.
+            dur_svc = DurableExecutionService(
+                store=self._task_store,
+                router=self._router,
+            )
+            if not coordinator_paused:
+                try:
+                    dur_svc.reconcile_expired_runs()
+                except Exception as exc:
+                    # Do not publish a healthy host when persisted RUNNING tasks
+                    # could not be reconciled. Paused/read-only startup is explicit.
+                    raise RuntimeError("trusted_host_startup_reconciliation_failed") from exc
+        except Exception:
+            if self._owned_project_registry_env is not None:
+                if os.environ.get("REVERSE_AGENT_PROJECT_REGISTRY") == self._owned_project_registry_env:
+                    os.environ.pop("REVERSE_AGENT_PROJECT_REGISTRY", None)
+                self._owned_project_registry_env = None
+            raise
 
         mcp = model_control_port if model_control_port is not None else self._model_control_port
         tap = task_api_port if task_api_port is not None else self._task_api_port

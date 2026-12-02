@@ -703,6 +703,9 @@ class _TaskHandler(BaseHTTPRequestHandler):
                 from .repository_workspace import RepositoryWorkspaceError, register_project_workspace
 
                 payload = self._read_json()
+                if not isinstance(payload, dict):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_json_object"})
+                    return
                 # Never accept arbitrary shell validation_commands from HTTP clients (AGENTS.md).
                 if payload.get("validation_commands"):
                     self._send_json(
@@ -726,14 +729,31 @@ class _TaskHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, {"project": entry.to_dict()})
                 return
             if segments == ["api", "projects", "unregister"]:
-                from .repository_workspace import RepositoryWorkspaceError, unregister_project_workspace
+                from .repository_workspace import (
+                    RepositoryWorkspaceError,
+                    load_project_workspaces,
+                    normalize_repository_identity,
+                    unregister_project_workspace,
+                )
 
                 payload = self._read_json()
+                if not isinstance(payload, dict):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_json_object"})
+                    return
                 try:
                     reg_path = self._project_registry_path()
-                    removed = unregister_project_workspace(
-                        reg_path, str(payload.get("repository") or "")
-                    )
+                    repo_id = normalize_repository_identity(str(payload.get("repository") or ""))
+                    existing = load_project_workspaces(reg_path).get(repo_id)
+                    if existing is not None and existing.mode == "github":
+                        self._send_json(
+                            HTTPStatus.FORBIDDEN,
+                            {"error": "github_project_unregister_host_config_only"},
+                        )
+                        return
+                    removed = unregister_project_workspace(reg_path, repo_id)
+                except ValueError:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "repository_workspace_mismatch"})
+                    return
                 except RepositoryWorkspaceError as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": exc.code})
                     return
@@ -753,11 +773,20 @@ class _TaskHandler(BaseHTTPRequestHandler):
                 )
 
                 payload = self._read_json(optional=True)
-                # Never accept arbitrary worktree_path or shell validation_commands from HTTP clients.
+                if not isinstance(payload, dict):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_json_object"})
+                    return
+                # Never accept arbitrary worktree_path, validation_commands, or allow_unvalidated from HTTP clients.
                 if payload.get("worktree_path") or payload.get("validation_commands"):
                     self._send_json(
                         HTTPStatus.FORBIDDEN,
                         {"error": "host_derived_delivery_inputs_required"},
+                    )
+                    return
+                if "allow_unvalidated" in payload:
+                    self._send_json(
+                        HTTPStatus.FORBIDDEN,
+                        {"error": "allow_unvalidated_host_config_only"},
                     )
                     return
                 task_id = segments[2]
@@ -796,7 +825,7 @@ class _TaskHandler(BaseHTTPRequestHandler):
                     delivery_root=delivery_root,
                     validation_commands=val_cmds or (),
                     target_branch=str(payload.get("target_branch") or ""),
-                    allow_unvalidated=bool(payload.get("allow_unvalidated", False)),
+                    allow_unvalidated=False,
                 )
                 status_code = HTTPStatus.OK if result.status == "DELIVERED" else HTTPStatus.CONFLICT
                 self._send_json(

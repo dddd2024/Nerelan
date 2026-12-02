@@ -197,21 +197,21 @@ def load_project_workspaces(registry_path: str | Path) -> dict[str, ProjectWorks
     entries: dict[str, ProjectWorkspaceEntry] = {}
     for repo_key, item in projects.items():
         if not isinstance(item, dict):
-            continue
+            raise RepositoryWorkspaceError("project_registry_corrupt")
         try:
             repo_id = normalize_repository_identity(str(item.get("repository") or repo_key))
-        except ValueError:
-            continue
+        except ValueError as exc:
+            raise RepositoryWorkspaceError("project_registry_corrupt") from exc
         mode = str(item.get("mode") or "local").strip().lower()
         if mode not in _VALID_MODES:
-            continue
+            raise RepositoryWorkspaceError("project_registry_corrupt")
         raw_dir = str(item.get("repo_dir") or "").strip()
         if not raw_dir:
-            continue
+            raise RepositoryWorkspaceError("project_registry_corrupt")
         try:
             val_cmds = _normalize_validation_commands(item.get("validation_commands"))
-        except RepositoryWorkspaceError:
-            val_cmds = ()
+        except RepositoryWorkspaceError as exc:
+            raise RepositoryWorkspaceError("project_registry_corrupt") from exc
         entries[repo_id] = ProjectWorkspaceEntry(
             repository=repo_id,
             repo_dir=Path(raw_dir),
@@ -353,6 +353,19 @@ def resolve_repository_workspace(
         raise RepositoryWorkspaceError("repository_workspace_mismatch") from exc
 
     registered = _lookup_registered_entry(expected, environment)
+    if registered is not None and registered.mode == "local":
+        legacy_raw = str(environment.get("REVERSE_AGENT_REPO_DIR", "")).strip()
+        if legacy_raw:
+            try:
+                legacy_root = Path(_run_git(Path(legacy_raw).expanduser().resolve(strict=True), ("rev-parse", "--show-toplevel"))).resolve(strict=True)
+                legacy_origin = _run_git(legacy_root, ("config", "--get", "remote.origin.url"))
+                if normalize_github_origin(legacy_origin) == expected:
+                    raise RepositoryWorkspaceError("project_workspace_mode_downgrade_refused")
+            except RepositoryWorkspaceError as exc:
+                if exc.code == "project_workspace_mode_downgrade_refused":
+                    raise
+            except (OSError, RuntimeError, ValueError):
+                pass
 
     if source_dir is not None:
         raw_path = str(source_dir).strip()
