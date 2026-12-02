@@ -493,27 +493,24 @@ class DurableConflictResolver:
             return False
         repo_dir = Path(repo_dir).resolve()
 
-        goal = None
-        if goal_id:
-            try:
-                goal = self.control_store.get_goal(goal_id)
-            except Exception:
-                goal = None
+        goal = self.control_store.get_goal(goal_id)
+        window = self.control_store.get_window(goal.window_id)
+        if (
+            goal.repository != repository
+            or window.status != "ACTIVE"
+            or repository not in window.repositories
+            or not {"execute_task", "land_reviewed_pr"} <= set(window.capabilities)
+        ):
+            return False
 
-        # 1. Route via official model_router using a lightweight read-only probe.
-        from types import SimpleNamespace
-        probe = SimpleNamespace(
+        # Route with the same task shape as ordinary coding work.
+        from .goal_service import PlannedTask
+
+        probe = PlannedTask(
             id=f"conflict-probe-{pr_number}",
-            kind="implementation",
-            agent_role="coder",
-            artifact_input=None,
-            repository=repository,
             title=f"Resolve merge conflict for PR #{pr_number}",
-            description="",
-            model_binding_id="",
-            binding_ref="",
-            executor_kind="",
-            policy_ref="",
+            instruction="Resolve the merge while preserving the behavior from both sides.",
+            agent_role="coder",
         )
         try:
             route = self.model_resolver(probe, goal=goal)
@@ -528,8 +525,7 @@ class DurableConflictResolver:
             if executor_kind in {"codex", "claude_code"} or binding_ref
             else str(route.get("model_profile_ref") or route.get("model_id") or "").strip()
         )
-        policy_ref = str(route.get("policy_ref") or "").strip()
-        if not executor_kind:
+        if executor_kind not in {"opencode", "codex", "claude_code"} or not binding_ref:
             return False
 
         # 2. Persist a real TaskStore task so execution, lease, usage, and evidence are durable.
@@ -546,7 +542,13 @@ class DurableConflictResolver:
             orchestration_mode="single",
             binding_ref=binding_ref,
             model_profile_ref=model_profile_ref,
-            policy_ref=policy_ref,
+            permission_profile="AUTONOMOUS_WINDOW",
+            policy_ref=window.policy_id,
+            branch=head_sha,
+        )
+        self.store.add_event(
+            task.id, event_type="MODEL_SELECTED", title="Conflict repair model selected",
+            metadata={**route, "binding_ref": binding_ref},
         )
 
         # 3. Official quota admission + real budget reservation claim under the active window.
@@ -585,34 +587,28 @@ class DurableConflictResolver:
                     self.dispatch_settler(task.id, False)
                 return False
 
-            window = self.control_store.active_window() if hasattr(self.control_store, "active_window") else None
-            if hasattr(self.control_store, "claim_task"):
-                if window is None:
-                    if self.dispatch_settler is not None:
-                        self.dispatch_settler(task.id, False)
-                    return False
-                if goal is not None and hasattr(self.control_store, "link_goal_task"):
-                    self.control_store.link_goal_task(
-                        goal.id,
-                        goal_revision=goal.revision,
-                        plan_task_id=f"conflict-repair-pr-{pr_number}-{task.id}",
-                        task_id=task.id,
-                        dependencies=(),
-                        seq=9000 + pr_number,
-                    )
-                    linked_goal = True
-                try:
-                    claim_epoch, _ = self.control_store.claim_task(
-                        window_id=window.id,
-                        task_id=task.id,
-                        owner="conflict-repair",
-                        lease_ms=600_000,
-                    )
-                    claim_window_id = window.id
-                except Exception:
-                    if self.dispatch_settler is not None:
-                        self.dispatch_settler(task.id, False)
-                    return False
+            self.control_store.link_goal_task(
+                goal.id,
+                goal_revision=goal.revision,
+                plan_task_id=f"conflict-repair-pr-{pr_number}-{task.id}",
+                task_id=task.id,
+                dependencies=(),
+                seq=9000 + pr_number,
+            )
+            linked_goal = True
+            try:
+                claim_epoch, _ = self.control_store.claim_task(
+                    window_id=window.id,
+                    task_id=task.id,
+                    owner="conflict-repair",
+                    lease_ms=600_000,
+                    expected_binding=binding_ref,
+                )
+                claim_window_id = window.id
+            except TaskStoreError:
+                if self.dispatch_settler is not None:
+                    self.dispatch_settler(task.id, False)
+                return False
             if self.dispatch_settler is not None:
                 self.dispatch_settler(task.id, True)
 
@@ -645,7 +641,12 @@ class DurableConflictResolver:
         except Exception:
             return False
         finally:
-            if claim_window_id and hasattr(self.control_store, "complete_task_claim"):
+            if claim_window_id and self.usage_reconciler is not None:
+                try:
+                    self.usage_reconciler(self.store.get_task(task.id))
+                except Exception:
+                    pass
+            if claim_window_id:
                 try:
                     self.control_store.complete_task_claim(
                         window_id=claim_window_id,
@@ -665,11 +666,6 @@ class DurableConflictResolver:
                             "DELETE FROM platform_goal_task_links WHERE task_id = ?",
                             (task.id,),
                         )
-                except Exception:
-                    pass
-            if self.usage_reconciler is not None:
-                try:
-                    self.usage_reconciler(self.store.get_task(task.id))
                 except Exception:
                     pass
             _run_git(["worktree", "remove", "--force", str(task_wt)], cwd=repo_dir)

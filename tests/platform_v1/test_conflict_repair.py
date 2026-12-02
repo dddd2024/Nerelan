@@ -430,7 +430,7 @@ def test_trusted_host_wires_durable_conflict_repairer_by_default(tmp_path: Path)
         host.stop()
 
 
-def test_durable_conflict_resolver_end_to_end_reuses_durable_execution_quota_and_usage(tmp_path: Path):
+def test_durable_conflict_resolver_end_to_end_reuses_durable_execution_quota_and_usage(tmp_path: Path, monkeypatch):
     from types import SimpleNamespace
     from reverse_agent.platform_v1.conflict_repair import DurableConflictResolver
 
@@ -438,6 +438,14 @@ def test_durable_conflict_resolver_end_to_end_reuses_durable_execution_quota_and
     control, blocked = _setup_conflict_landing(tmp_path, pr_head)
     store = control.task_store
 
+    from tests.platform_v1.test_magpie_account_quota_wiring import _account
+    from tests.platform_v1.test_weekly_quota_pacing import TestGatewayAccounts
+
+    _, routing_host = TestGatewayAccounts.gateway_host(
+        monkeypatch, [_account("claude-acct", 10.0, weekly=10.0, provider="claude")],
+    )
+    routing_host.host._task_store = store
+    routing_host.host._control_store = control
     events_seen: list[str] = []
 
     class FakeDurableService:
@@ -447,26 +455,35 @@ def test_durable_conflict_resolver_end_to_end_reuses_durable_execution_quota_and
             wt = Path(preprepared_worktree)
             assert wt.name == task_id
             assert _git(["rev-parse", "HEAD"], cwd=wt) == pr_head
+            task = store.get_task(task_id)
+            assert task.binding_ref == "magpie-model"
+            assert task.branch == pr_head
+            assert task.policy_ref == "conflict-test-v1"
+            assert task.permission_profile == "AUTONOMOUS_WINDOW"
+            assert any(event.type == "MODEL_SELECTED" for event in store.get_events(task_id))
             events_seen.append(f"exec:{task_id}")
             # Resolve the conflict cleanly in the task-named worktree (and drop an unrelated file to prove filtering!)
             (wt / "calc.py").write_text("def compute(x, bonus=0):\n    return x + 10 + bonus\n", encoding="utf-8")
             (wt / "unrelated_junk.txt").write_text("should not be copied\n", encoding="utf-8")
             return SimpleNamespace(task_id=task_id, success=True)
 
+    def reconcile_usage(task):
+        active = store._conn.execute(
+            "SELECT state FROM platform_budget_reservations WHERE task_id=?", (task.id,),
+        ).fetchone()
+        if active is not None:
+            events_seen.append(f"usage:{task.id}:{active['state']}")
+
     resolver = DurableConflictResolver(
         store=store,
         control_store=control,
         durable_service_factory=FakeDurableService,
-        model_resolver=lambda probe, goal=None: {
-            "executor_kind": "codex",
-            "binding_ref": "bind-codex-1",
-            "model_profile_ref": "gpt-6.1-sol",
-        },
+        model_resolver=routing_host.host._resolve_task_model,
         workspace_root=tmp_path / "task_ws",
         repo_dir_resolver=lambda repo_id: repo if repo_id == "dddd2024/Nerelan" else None,
         quota_preparer=lambda task: (events_seen.append(f"quota:{task.id}"), {"status": "OK"})[1],
         dispatch_settler=lambda tid, claimed: events_seen.append(f"settle:{tid}:{claimed}"),
-        usage_reconciler=lambda task: events_seen.append(f"usage:{task.id}"),
+        usage_reconciler=reconcile_usage,
     )
     repairer = MergeConflictRepairer(
         control_store=control,
@@ -477,13 +494,13 @@ def test_durable_conflict_resolver_end_to_end_reuses_durable_execution_quota_and
     )
 
     res = repairer.repair_landing(blocked, main_sha=main_sha, pr_branch=pr_branch, push=True)
-    assert res.status == "REPAIRED", res
+    assert res.status == "REPAIRED", (res, events_seen)
     assert res.new_head_sha and res.new_head_sha != pr_head
     assert _git(["rev-parse", f"refs/heads/{pr_branch}"], cwd=bare) == res.new_head_sha
     assert any(e.startswith("quota:") for e in events_seen)
     assert any(e.startswith("settle:") and e.endswith(":True") for e in events_seen)
     assert any(e.startswith("exec:") for e in events_seen)
-    assert any(e.startswith("usage:") for e in events_seen)
+    assert any(e.startswith("usage:") and e.endswith(":ACTIVE") for e in events_seen)
     # Task worktree was cleaned up
     assert not list((tmp_path / "task_ws").glob("task-*"))
     # Real budget reservation was created via claim_task and reconciled on completion
