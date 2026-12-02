@@ -988,6 +988,11 @@ class UnattendedCoordinator:
                 if final.failure_classification not in _HOST_CLOSED_CLASSES:
                     # Pre-dispatch and host recovery failures supply no account evidence.
                     self._report_account_feedback(final, success=success)
+                try:
+                    from . import context_builder as _ctx_builder
+                    _ctx_builder.record_lesson_outcome(self.store, task_id, success=success)
+                except Exception:  # noqa: BLE001 - experience lifecycle must never break task completion
+                    _logger.warning("record_lesson_outcome failed for task=%s", task_id, exc_info=True)
                 return WorkerExecutionResult(
                     worker_id=assignment.worker_id,
                     task_id=task_id,

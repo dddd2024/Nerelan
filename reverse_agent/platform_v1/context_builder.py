@@ -995,7 +995,7 @@ def executor_context(store: Any, *, task_id: str, workspace: str | Path,
     fb_text, _ = build_feedback_section(repair, fixup)
     text += fb_text
     lessons = select_verified_lessons(
-        load_verified_lessons(Path(workspace)),
+        load_verified_lessons(Path(workspace), runtime_path=runtime_lessons_path(store)),
         changed_paths=tuple(packet.get("git", {}).get("changed_files", ())),
         failure_classifications=tuple(
             str(e.get("failure_classification") or "")
@@ -1004,9 +1004,20 @@ def executor_context(store: Any, *, task_id: str, workspace: str | Path,
         ),
         title=str((packet.get("task") or {}).get("title") or ""),
     )
-    lessons_text, _ = render_verified_lessons_section(lessons)
+    lessons_text, presented_lesson_ids = render_verified_lessons_section(lessons)
     if lessons_text:
         text += lessons_text
+        try:
+            if hasattr(store, "add_event"):
+                store.add_event(
+                    task_id,
+                    event_type="EXECUTOR_RUNNING",
+                    title="Verified lessons projected into context",
+                    description=",".join(presented_lesson_ids),
+                    metadata={"lesson_ids_presented": list(presented_lesson_ids)},
+                )
+        except Exception:  # noqa: BLE001 - telemetry must never break context building
+            pass
     # Revalidate the measured packet at the final trusted boundary. One UTF-8
     # byte/token is a conservative bound in the absence of provider tokenizers.
     selected = next((event.metadata for event in reversed(store.get_events(task_id))
@@ -1045,56 +1056,270 @@ def durable_context_metadata(context: str, base_sha: str) -> dict[str, int | str
 
 _VERIFIED_LESSON_STATES = frozenset({"WIRED", "ENFORCED", "MEASURED"})
 _VERIFIED_LESSONS_RELPATH = Path("docs") / "experience" / "verified-lessons.json"
+_RUNTIME_LESSONS_FILENAME = "verified_lessons_runtime.json"
+_MAX_RUNTIME_LESSONS = 64
+_STALE_FAILURE_THRESHOLD = 2
 
 
-def load_verified_lessons(repo_root: Path | str) -> tuple[dict[str, Any], ...]:
-    """Load curated, non-stale verified lessons from the repository (#1726, #379).
+def runtime_lessons_path(store: Any = None) -> Path | None:
+    """Resolve the runtime auto-distilled lessons JSON beside TaskStore (no second DB)."""
+    if store is not None:
+        raw_db = getattr(store, "db_path", None) or getattr(store, "_db_path", None)
+        if raw_db and str(raw_db) != ":memory:":
+            return Path(str(raw_db)).parent / _RUNTIME_LESSONS_FILENAME
+    env_dir = os.environ.get("REVERSE_AGENT_TASK_DB_DIR", "").strip()
+    if env_dir:
+        return Path(env_dir) / _RUNTIME_LESSONS_FILENAME
+    return None
 
-    Fail-closed: returns ``()`` when the file is absent or invalid. Never raises.
+
+def _parse_lessons_file(path: Path) -> tuple[list[dict[str, Any]], set[str]]:
+    """Parse one lessons JSON file into (valid_entries, stale_ids). Fail-closed."""
+    if not path.is_file():
+        return [], set()
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, Mapping) or raw.get("version") != 1:
+        return [], set()
+    items = raw.get("lessons")
+    if not isinstance(items, list):
+        return [], set()
+    valid: list[dict[str, Any]] = []
+    stale_ids: set[str] = set()
+    for item in items:
+        if not isinstance(item, Mapping):
+            continue
+        lid = str(item.get("id") or "").strip()
+        if item.get("stale") is True:
+            if lid:
+                stale_ids.add(lid)
+            continue
+        if str(item.get("status") or "").upper() not in _VERIFIED_LESSON_STATES:
+            continue
+        summary = str(item.get("summary") or "").strip()
+        if not lid or not summary or len(summary) > 600:
+            continue
+        scope_paths = tuple(
+            str(p).replace("\\", "/").strip().lower()
+            for p in (item.get("scope_paths") or ())
+            if isinstance(p, str) and p.strip()
+        )
+        scope_failures = tuple(
+            str(f).strip().lower()
+            for f in (item.get("scope_failures") or ())
+            if isinstance(f, str) and f.strip()
+        )
+        critical_commands = tuple(
+            str(c).strip()
+            for c in (item.get("critical_commands") or ())
+            if isinstance(c, str) and c.strip()
+        )
+        valid.append({
+            "id": lid,
+            "status": str(item.get("status")).upper(),
+            "source": str(item.get("source") or "").strip(),
+            "scope_paths": scope_paths,
+            "scope_failures": scope_failures,
+            "critical_commands": critical_commands,
+            "summary": summary,
+        })
+    return valid, stale_ids
+
+
+def load_verified_lessons(
+    repo_root: Path | str,
+    *,
+    runtime_path: Path | str | None = None,
+) -> tuple[dict[str, Any], ...]:
+    """Load curated and runtime-distilled non-stale verified lessons (#1726, #379).
+
+    Fail-closed: returns ``()`` when files are absent or invalid. Never raises.
+    Runtime ``stale: true`` entries retire matching lesson ids across both sources.
     """
     try:
-        path = Path(repo_root) / _VERIFIED_LESSONS_RELPATH
-        if not path.is_file():
-            return ()
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(raw, Mapping) or raw.get("version") != 1:
-            return ()
-        items = raw.get("lessons")
-        if not isinstance(items, list):
-            return ()
-        valid: list[dict[str, Any]] = []
-        for item in items:
-            if not isinstance(item, Mapping):
+        repo_items, repo_stale = _parse_lessons_file(Path(repo_root) / _VERIFIED_LESSONS_RELPATH)
+        rt_items: list[dict[str, Any]] = []
+        rt_stale: set[str] = set()
+        if runtime_path is not None:
+            rt_items, rt_stale = _parse_lessons_file(Path(runtime_path))
+        retired = repo_stale | rt_stale
+        merged: dict[str, dict[str, Any]] = {}
+        for entry in (*repo_items, *rt_items):
+            if entry["id"] in retired:
                 continue
-            if item.get("stale") is True:
-                continue
-            if str(item.get("status") or "").upper() not in _VERIFIED_LESSON_STATES:
-                continue
-            lid = str(item.get("id") or "").strip()
-            summary = str(item.get("summary") or "").strip()
-            if not lid or not summary or len(summary) > 600:
-                continue
-            scope_paths = tuple(
-                str(p).replace("\\", "/").strip().lower()
-                for p in (item.get("scope_paths") or ())
-                if isinstance(p, str) and p.strip()
-            )
-            scope_failures = tuple(
-                str(f).strip().lower()
-                for f in (item.get("scope_failures") or ())
-                if isinstance(f, str) and f.strip()
-            )
-            valid.append({
-                "id": lid,
-                "status": str(item.get("status")).upper(),
-                "source": str(item.get("source") or "").strip(),
-                "scope_paths": scope_paths,
-                "scope_failures": scope_failures,
-                "summary": summary,
-            })
-        return tuple(valid)
+            merged[entry["id"]] = entry
+        return tuple(merged.values())
     except (OSError, ValueError, TypeError):
         return ()
+
+
+def _write_runtime_lessons_atomic(path: Path, lessons: list[dict[str, Any]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "version": 1,
+        "description": "Runtime auto-distilled verified lessons (#1726, #379). Non-authoritative data only.",
+        "lessons": lessons[-_MAX_RUNTIME_LESSONS:],
+    }
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def _read_runtime_raw(path: Path) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        items = raw.get("lessons") if isinstance(raw, Mapping) else None
+        return [dict(x) for x in items if isinstance(x, Mapping)] if isinstance(items, list) else []
+    except (OSError, ValueError, TypeError):
+        return []
+
+
+def distill_and_record_verified_lesson(
+    store: Any,
+    task_id: str,
+    *,
+    runtime_path: Path | str | None = None,
+) -> dict[str, Any] | None:
+    """Autonomously distill and persist a verified lesson from a recovered production task (#1726/#379).
+
+    Fail-closed rules:
+    - Task must be deterministically validated (READY_FOR_REVIEW / READY_FOR_REVIEW_FIXTURE).
+    - Task or its goal must have recovered from at least one prior concrete failure classification
+      (prevents polluting the store with trivial 1-shot runs).
+    - Must have concrete scoped paths and at least one verified command/check id (critical-command recall).
+    - Zero LLM calls: deterministic extraction directly from verified TaskStore evidence.
+    """
+    target = Path(runtime_path) if runtime_path is not None else runtime_lessons_path(store)
+    if target is None:
+        return None
+    task = store.get_task(task_id)
+    if getattr(task, "status", "") not in {"READY_FOR_REVIEW", "READY_FOR_REVIEW_FIXTURE"}:
+        return None
+
+    # Collect prior failure classifications from this task's events or sibling failed attempts in same goal.
+    failures: list[str] = []
+    for ev in store.get_events(task_id):
+        meta = ev.metadata if isinstance(ev.metadata, Mapping) else {}
+        fc = str(meta.get("failure_classification") or "").strip().lower()
+        if fc and fc not in failures:
+            failures.append(fc)
+    conn = getattr(store, "_conn", None)
+    goal_id = ""
+    if conn is not None:
+        try:
+            row = conn.execute(
+                "SELECT goal_id FROM platform_goal_task_links WHERE task_id = ? LIMIT 1", (task_id,),
+            ).fetchone()
+            if row is not None:
+                goal_id = str(row["goal_id"] or "")
+                for sib in conn.execute(
+                    "SELECT DISTINCT t.failure_classification FROM platform_task_escalations e "
+                    "JOIN tasks t ON t.id = e.from_task_id "
+                    "WHERE e.goal_id = ? AND t.failure_classification != ''",
+                    (goal_id,),
+                ).fetchall():
+                    fc = str(sib["failure_classification"] or "").strip().lower()
+                    if fc and fc not in failures:
+                        failures.append(fc)
+        except Exception:  # noqa: BLE001 - standalone TaskStore may not have platform_goal_task_links
+            pass
+    if not failures:
+        return None
+
+    # Collect changed files (strict path scoping prevents unrelated-task pollution).
+    changed_paths: list[str] = []
+    if conn is not None:
+        for r in conn.execute("SELECT path FROM task_changed_files WHERE task_id = ?", (task_id,)).fetchall():
+            p = str(r["path"] or "").replace("\\", "/").strip().lower()
+            if p and p not in changed_paths:
+                changed_paths.append(p)
+    if not changed_paths:
+        return None
+
+    # Collect critical verified commands (solves critical-command recall gap).
+    critical_cmds: list[str] = []
+    val_cmd = str(getattr(task, "validation_command_id", "") or "").strip()
+    if val_cmd:
+        critical_cmds.append(val_cmd)
+    if conn is not None:
+        for r in conn.execute(
+            "SELECT label, detail FROM task_evidence WHERE task_id = ? AND category = 'FunctionalValidation'",
+            (task_id,),
+        ).fetchall():
+            lbl = str(r["label"] or "").strip()
+            if lbl and lbl not in critical_cmds:
+                critical_cmds.append(lbl)
+    if not critical_cmds:
+        critical_cmds.append("git_diff_check")
+
+    slug_src = (goal_id or task_id).replace("goal-", "").replace("task-", "")[:16]
+    primary_fail = re.sub(r"[^a-z0-9_-]+", "-", failures[0]).strip("-")[:32] or "recovered"
+    lesson_id = f"auto-{slug_src}-{primary_fail}"
+    paths_str = ", ".join(changed_paths[:4])
+    cmds_str = ", ".join(critical_cmds[:4])
+    fails_str = ", ".join(failures[:3])
+    summary = (
+        f"Recovered from [{fails_str}] when editing {paths_str}; "
+        f"verified cleanly via [{cmds_str}]. Keep changes scoped and re-run these checks before finishing."
+    )[:580]
+
+    entry: dict[str, Any] = {
+        "id": lesson_id,
+        "status": "ENFORCED",
+        "stale": False,
+        "source": f"auto:{task_id}",
+        "scope_paths": changed_paths[:6],
+        "scope_failures": failures[:4],
+        "critical_commands": critical_cmds[:4],
+        "consecutive_failures": 0,
+        "summary": summary,
+    }
+    existing = [x for x in _read_runtime_raw(target) if str(x.get("id") or "") != lesson_id]
+    existing.append(entry)
+    _write_runtime_lessons_atomic(target, existing)
+    return entry
+
+
+def record_lesson_outcome(
+    store: Any,
+    task_id: str,
+    *,
+    success: bool,
+    runtime_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Production lifecycle hook (#1726/#379): distill on verified recovery; retire stale lessons on repeated failure."""
+    target = Path(runtime_path) if runtime_path is not None else runtime_lessons_path(store)
+    if target is None:
+        return {"action": "skipped_no_runtime_path"}
+    if success:
+        distilled = distill_and_record_verified_lesson(store, task_id, runtime_path=target)
+        return {"action": "distilled" if distilled else "noop", "lesson_id": distilled["id"] if distilled else ""}
+
+    # Failure path: check if any auto-distilled lessons were presented to this task and increment failure counter.
+    presented: list[str] = []
+    for ev in store.get_events(task_id):
+        if isinstance(ev.metadata, Mapping) and ev.metadata.get("lesson_ids_presented"):
+            for lid in ev.metadata.get("lesson_ids_presented") or ():
+                if isinstance(lid, str) and lid.startswith("auto-") and lid not in presented:
+                    presented.append(lid)
+    if not presented:
+        return {"action": "noop_no_auto_lessons"}
+    items = _read_runtime_raw(target)
+    retired: list[str] = []
+    changed = False
+    for item in items:
+        lid = str(item.get("id") or "")
+        if lid in presented and not item.get("stale"):
+            fails = int(item.get("consecutive_failures") or 0) + 1
+            item["consecutive_failures"] = fails
+            changed = True
+            if fails >= _STALE_FAILURE_THRESHOLD:
+                item["stale"] = True
+                retired.append(lid)
+    if changed:
+        _write_runtime_lessons_atomic(target, items)
+    return {"action": "retired" if retired else "failure_recorded", "retired_ids": retired}
 
 
 def select_verified_lessons(
