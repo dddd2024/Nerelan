@@ -727,7 +727,19 @@ class UnattendedCoordinator:
             try:
                 if task.status == "QUOTA_WAIT" and self.quota_preparer is None:
                     raise TaskStoreError("QUOTA_WAIT:fresh_evidence_unavailable")
-                feedback_identity = self.quota_preparer(task) if self.quota_preparer is not None else None
+                zero_dispatch_resume = (
+                    task.status == "INTERRUPTED"
+                    and self.control_store.is_zero_dispatch_resume(
+                        task_id,
+                        execution_authority_sha=self.execution_authority_sha,
+                        planning_sha=self.planning_sha,
+                    )
+                )
+                feedback_identity = (
+                    None
+                    if zero_dispatch_resume or self.quota_preparer is None
+                    else self.quota_preparer(task)
+                )
                 if skip_initial_auth:
                     if not self.autonomy.authorize(
                         window_id=window.id,
@@ -746,6 +758,7 @@ class UnattendedCoordinator:
                     lease_ms=self.claim_lease_ms,
                     expected_binding=task.binding_ref,
                     **({"feedback_identity": feedback_identity} if feedback_identity is not None else {}),
+                    **({"skip_quota_admission": True} if zero_dispatch_resume else {}),
                 )
             except TaskStoreError as exc:
                 self._settle_dispatch(task_id, False)
