@@ -788,6 +788,8 @@ def reset_decision(signal: Mapping[str, Any] | None, *, now: float, buffer: floa
             "announcement_id": signal.get("announcement_id") if isinstance(signal.get("announcement_id"), str) else None, "drain_target": buffer if before else None,
             "remaining_buffer": min(buffer, max(0., weekly_remaining)) if weekly_remaining is not None else None,
             "weekly_remaining": weekly_remaining, "announced_at": signal.get("announced_at") if isinstance(signal.get("announced_at"), str) else None,
+            "assumed": signal.get("assumed") is not False,
+            "consecutive": bool(signal.get("consecutive", False)),
             "remaining_short_windows": windows,
             "target_per_short_window": max(0., weekly_remaining - buffer) / max(1, windows or 1)
                 if before and weekly_remaining is not None else None, "drain": bool(before and demand and weekly_remaining is not None and weekly_remaining > buffer),
