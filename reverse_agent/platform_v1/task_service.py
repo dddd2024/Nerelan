@@ -700,7 +700,12 @@ class _TaskHandler(BaseHTTPRequestHandler):
         try:
             segments = self._segments()
             if segments == ["api", "projects"]:
-                from .repository_workspace import RepositoryWorkspaceError, register_project_workspace
+                from .repository_workspace import (
+                    RepositoryWorkspaceError,
+                    load_project_workspaces,
+                    normalize_repository_identity,
+                    register_project_workspace,
+                )
 
                 payload = self._read_json()
                 if not isinstance(payload, dict):
@@ -715,14 +720,24 @@ class _TaskHandler(BaseHTTPRequestHandler):
                     return
                 try:
                     reg_path = self._project_registry_path()
+                    repo_id = normalize_repository_identity(str(payload.get("repository") or ""))
+                    if repo_id in load_project_workspaces(reg_path):
+                        self._send_json(
+                            HTTPStatus.CONFLICT,
+                            {"error": "project_already_registered"},
+                        )
+                        return
                     entry = register_project_workspace(
                         reg_path,
-                        repository=str(payload.get("repository") or ""),
+                        repository=repo_id,
                         repo_dir=str(payload.get("repo_dir") or ""),
                         mode=str(payload.get("mode") or "local"),
                         default_branch=str(payload.get("default_branch") or ""),
                         validation_commands=(),
                     )
+                except ValueError:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "repository_workspace_mismatch"})
+                    return
                 except RepositoryWorkspaceError as exc:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": exc.code})
                     return

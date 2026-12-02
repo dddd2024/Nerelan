@@ -457,8 +457,9 @@ def _check_origin(root: Path, repository: str) -> None:
         binding = resolve_repository_workspace(repository, source_dir=root)
         if _same_repository(binding.repository, repository):
             return
-    except RepositoryWorkspaceError:
-        pass
+    except RepositoryWorkspaceError as exc:
+        if exc.code == "project_workspace_mode_downgrade_refused":
+            raise ContextBuilderError("context_repository_mismatch") from None
     try:
         origin = _git(root, ["config", "--get", "remote.origin.url"]).decode("utf-8", "replace")
     except ContextBuilderError:

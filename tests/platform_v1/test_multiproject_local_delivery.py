@@ -519,6 +519,32 @@ def test_adversarial_guards_shadowing_branch_clobber_subdir_and_coverage_source(
         )
     assert exc.value.code == "project_workspace_mode_downgrade_refused"
 
+    # 1b. Empty repo_dir must fail closed (never resolve to host CWD)
+    with pytest.raises(RepositoryWorkspaceError) as exc_empty:
+        register_project_workspace(reg, repository="local/empty", repo_dir="", mode="local")
+    assert exc_empty.value.code == "repository_workspace_invalid"
+
+    # 1c. ContextBuilder._check_origin also refuses the shadowed state
+    import os
+    from reverse_agent.platform_v1.context_builder import ContextBuilderError, _check_origin
+    old_reg = os.environ.get("REVERSE_AGENT_PROJECT_REGISTRY")
+    old_repo = os.environ.get("REVERSE_AGENT_REPO_DIR")
+    os.environ["REVERSE_AGENT_PROJECT_REGISTRY"] = str(reg)
+    os.environ["REVERSE_AGENT_REPO_DIR"] = str(gh_repo)
+    try:
+        with pytest.raises(ContextBuilderError) as exc_cb:
+            _check_origin(gh_repo, "dddd2024/Nerelan")
+        assert exc_cb.value.code == "context_repository_mismatch"
+    finally:
+        if old_reg is None:
+            os.environ.pop("REVERSE_AGENT_PROJECT_REGISTRY", None)
+        else:
+            os.environ["REVERSE_AGENT_PROJECT_REGISTRY"] = old_reg
+        if old_repo is None:
+            os.environ.pop("REVERSE_AGENT_REPO_DIR", None)
+        else:
+            os.environ["REVERSE_AGENT_REPO_DIR"] = old_repo
+
     # 2. Subdirectory of main checkout is refused as worktree_cannot_be_main_checkout
     sub = impostor / "subdir"
     sub.mkdir()

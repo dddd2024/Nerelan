@@ -257,8 +257,11 @@ def register_project_workspace(
     norm_mode = str(mode or "local").strip().lower()
     if norm_mode not in _VALID_MODES:
         raise RepositoryWorkspaceError("invalid_project_workspace_mode")
+    raw_dir = str(repo_dir or "").strip()
+    if not raw_dir:
+        raise RepositoryWorkspaceError("repository_workspace_invalid")
     try:
-        candidate = Path(str(repo_dir).strip()).expanduser().resolve(strict=True)
+        candidate = Path(raw_dir).expanduser().resolve(strict=True)
     except (OSError, RuntimeError) as exc:
         raise RepositoryWorkspaceError("repository_workspace_invalid") from exc
     if not candidate.is_dir():
