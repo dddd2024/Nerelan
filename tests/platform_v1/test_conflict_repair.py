@@ -30,7 +30,7 @@ def _git(args: list[str], cwd: Path) -> str:
 def _make_conflicting_repo(tmp_path: Path, *, conflict_file: str = "calc.py") -> tuple[Path, Path, str, str, str]:
     """Create a bare origin + local clone with a real 2-way conflict between main and feat/pr."""
     bare = tmp_path / "origin.git"
-    bare.mkdir()
+    bare.mkdir(parents=True, exist_ok=True)
     _git(["init", "--bare", "-b", "main"], cwd=bare)
 
     repo = tmp_path / "repo"
@@ -245,3 +245,84 @@ def test_conflict_repair_fails_closed_if_remote_branch_moved_no_force_push(tmp_p
     res = repairer.repair_landing(blocked, main_sha=main_sha, pr_branch=pr_branch, push=True)
     assert res.status == "FAILED"
     assert res.reason == "conflict_repair_push_failed"
+
+
+def test_conflict_repair_fails_closed_on_untracked_files_and_mutated_merge_state(tmp_path: Path):
+    assert is_protected_conflict_path("pyproject.toml") is True
+    assert is_protected_conflict_path("requirements.txt") is True
+    assert is_protected_conflict_path("frontend/package-lock.json") is True
+
+    # 1. Untracked file left by resolver -> fail closed
+    bare, repo, pr_head, main_sha, pr_branch = _make_conflicting_repo(tmp_path / "case1")
+    control, blocked = _setup_conflict_landing(tmp_path / "case1", pr_head)
+
+    def untracked_resolver(wt: Path, conflicted: tuple[str, ...], ctx: dict) -> bool:
+        (wt / "calc.py").write_text("def compute(x, bonus=0):\n    return x + 10 + bonus\n", encoding="utf-8")
+        (wt / "helper_untracked.py").write_text("X = 1\n", encoding="utf-8")
+        return True
+
+    res1 = MergeConflictRepairer(
+        control_store=control, repo_dir=repo, worktree_root=tmp_path / "case1" / "wt", resolver=untracked_resolver
+    ).repair_landing(blocked, main_sha=main_sha, pr_branch=pr_branch, push=True)
+    assert res1.status == "FAILED"
+    assert res1.reason == "conflict_repair_untracked_files_not_allowed"
+
+    # 2. Resolver commits directly (mutates HEAD / clears MERGE_HEAD) -> fail closed
+    bare2, repo2, pr_head2, main_sha2, pr_branch2 = _make_conflicting_repo(tmp_path / "case2")
+    control2, blocked2 = _setup_conflict_landing(tmp_path / "case2", pr_head2)
+
+    def committing_resolver(wt: Path, conflicted: tuple[str, ...], ctx: dict) -> bool:
+        (wt / "calc.py").write_text("def compute(x, bonus=0):\n    return x + 10 + bonus\n", encoding="utf-8")
+        _git(["add", "calc.py"], cwd=wt)
+        _git(["commit", "-m", "resolver committed directly"], cwd=wt)
+        return True
+
+    res2 = MergeConflictRepairer(
+        control_store=control2, repo_dir=repo2, worktree_root=tmp_path / "case2" / "wt", resolver=committing_resolver
+    ).repair_landing(blocked2, main_sha=main_sha2, pr_branch=pr_branch2, push=True)
+    assert res2.status == "FAILED"
+    assert res2.reason == "conflict_repair_merge_state_mutated"
+    assert _git(["rev-parse", f"refs/heads/{pr_branch2}"], cwd=bare2) == pr_head2
+
+
+def test_coordinator_advance_landing_triggers_conflict_repair(tmp_path: Path):
+    from types import SimpleNamespace
+    from reverse_agent.platform_v1.task_runtime import ExecutorRouter
+    from reverse_agent.platform_v1.unattended_coordinator import UnattendedCoordinator
+
+    bare, repo, pr_head, main_sha, pr_branch = _make_conflicting_repo(tmp_path)
+    control, blocked = _setup_conflict_landing(tmp_path, pr_head)
+    autonomy = AutonomyService(control_store=control, capabilities=CapabilityRegistry())
+
+    def resolver(wt: Path, conflicted: tuple[str, ...], ctx: dict) -> bool:
+        (wt / "calc.py").write_text("def compute(x, bonus=0):\n    return x + 10 + bonus\n", encoding="utf-8")
+        return True
+
+    repairer = MergeConflictRepairer(
+        control_store=control,
+        repo_dir=repo,
+        worktree_root=tmp_path / "wt",
+        resolver=resolver,
+    )
+    fake_github = SimpleNamespace(
+        observe_pr=lambda st: {
+            "state": "OPEN",
+            "head_sha": pr_head,
+            "main_sha": main_sha,
+            "head_branch": pr_branch,
+        }
+    )
+    fake_loop = SimpleNamespace(github=fake_github, tick=lambda *a, **k: None)
+    coord = UnattendedCoordinator(
+        store=control.task_store,
+        control_store=control,
+        autonomy=autonomy,
+        router=ExecutorRouter(),
+        workspace_root=tmp_path / "ws",
+        landing_loop=fake_loop,
+        conflict_repairer=repairer,
+    )
+    win = control.active_window()
+    coord._advance_landing(win)
+    assert control.get_landing(blocked["identity"])["phase"] == "SUPERSEDED"
+    assert _git(["rev-parse", f"refs/heads/{pr_branch}"], cwd=bare) != pr_head

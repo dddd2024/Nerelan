@@ -25,6 +25,10 @@ _R2_PROTECTED_PATTERNS = (
     "docs/agents/*",
     ".github/workflows/*",
     "reverse_agent/landing_review.py",
+    "requirements*.txt",
+    "pyproject.toml",
+    "frontend/package.json",
+    "frontend/package-lock.json",
 )
 _R3_SENSITIVE_PARTS = frozenset({".aws", ".ssh", "secrets", "credentials"})
 _R3_SENSITIVE_SUFFIXES = (".pem", ".key")
@@ -119,15 +123,16 @@ class MergeConflictRepairer:
         self.max_rounds = max(1, int(max_rounds))
         self.pr_branch_lookup = pr_branch_lookup
 
-    def _prior_conflict_attempts(self, goal_id: str, pr_number: int) -> int:
-        rows = self.control_store._conn.execute(
-            "SELECT COUNT(*) AS cnt FROM platform_landing_state "
-            "WHERE goal_id = ? AND pr_number = ? AND ("
-            "parking_reason = 'pull_request_merge_conflict' "
-            "OR parking_reason LIKE 'conflict_repair_%')",
-            (goal_id, pr_number),
-        ).fetchone()
-        return int(rows["cnt"]) if rows else 0
+    def _ensure_commits_fetched(self, head_sha: str, main_sha: str, branch: str | None) -> bool:
+        for sha in (head_sha, main_sha):
+            check = _run_git(["cat-file", "-e", f"{sha}^{{commit}}"], cwd=self.repo_dir)
+            if check.returncode != 0:
+                refspecs = ["main"] + ([branch] if branch else [])
+                _run_git(["fetch", self.push_remote, *refspecs], cwd=self.repo_dir)
+                recheck = _run_git(["cat-file", "-e", f"{sha}^{{commit}}"], cwd=self.repo_dir)
+                if recheck.returncode != 0:
+                    return False
+        return True
 
     def repair_landing(
         self,
@@ -139,11 +144,13 @@ class MergeConflictRepairer:
     ) -> ConflictRepairResult:
         """Attempt one bounded conflict repair for a BLOCKED/pull_request_merge_conflict landing.
 
-        Creates an isolated detached worktree at ``head_sha``, runs ``git merge --no-commit --no-ff <main_sha>``,
-        invokes ``self.resolver`` if conflicts exist, enforces deterministic host verification
-        (zero unmerged files, zero conflict markers, ``git diff --check``, validation commands,
-        exact 2-parent merge commit), pushes without force, supersedes the blocked landing row,
-        and registers a fresh landing row for ``new_head_sha`` (requiring fresh CI & review).
+        Fetches missing commits if needed, creates an isolated detached worktree at ``head_sha``,
+        runs ``git merge --no-commit --no-ff <main_sha>``, invokes ``self.resolver`` if conflicts
+        exist, enforces deterministic host verification (HEAD unchanged, MERGE_HEAD intact, no
+        untracked files, no protected R2/R3 paths touched, zero unmerged files, zero conflict
+        markers, ``git diff --cached --check``, validation commands, exact 2-parent merge commit),
+        pushes without force, and atomically supersedes the blocked landing row while registering
+        a fresh landing row for ``new_head_sha`` (requiring fresh CI & review).
         """
         identity = str(landing.get("identity") or "")
         goal_id = str(landing.get("goal_id") or "")
@@ -155,18 +162,25 @@ class MergeConflictRepairer:
         if not head_sha or not main_sha or not identity or not goal_id or pr_number <= 0:
             return ConflictRepairResult("SKIPPED", "incomplete_landing_state", head_sha)
 
-        attempts = self._prior_conflict_attempts(goal_id, pr_number)
-        if attempts > self.max_rounds:
+        prior_repairs = self.control_store.count_conflict_repairs(goal_id, pr_number)
+        if prior_repairs >= self.max_rounds:
+            self._mark_failed(identity, "conflict_repair_round_limit")
             return ConflictRepairResult("SKIPPED", "conflict_repair_round_limit", head_sha)
 
         branch = pr_branch or (self.pr_branch_lookup(landing) if self.pr_branch_lookup else None)
         if push and not branch:
+            self._mark_failed(identity, "conflict_repair_branch_unknown")
             return ConflictRepairResult("FAILED", "conflict_repair_branch_unknown", head_sha)
+
+        if not self._ensure_commits_fetched(head_sha, main_sha, branch):
+            self._mark_failed(identity, "conflict_repair_commits_unavailable")
+            return ConflictRepairResult("FAILED", "conflict_repair_commits_unavailable", head_sha)
 
         self.worktree_root.mkdir(parents=True, exist_ok=True)
         wt_path = self.worktree_root / f"conflict-{pr_number}-{uuid.uuid4().hex[:8]}"
         add_res = _run_git(["worktree", "add", "--detach", str(wt_path), head_sha], cwd=self.repo_dir)
         if add_res.returncode != 0:
+            self._mark_failed(identity, "conflict_repair_worktree_add_failed")
             return ConflictRepairResult("FAILED", "conflict_repair_worktree_add_failed", head_sha)
 
         try:
@@ -174,6 +188,7 @@ class MergeConflictRepairer:
             conflicted = tuple(_unmerged_files(wt_path))
             auto_merged = merge_res.returncode == 0 and not conflicted
             if merge_res.returncode != 0 and not conflicted:
+                self._mark_failed(identity, "conflict_repair_merge_failed_without_conflicts")
                 return ConflictRepairResult("FAILED", "conflict_repair_merge_failed_without_conflicts", head_sha)
 
             if conflicted:
@@ -203,14 +218,34 @@ class MergeConflictRepairer:
                         head_sha,
                         conflicted_files=conflicted,
                     )
-                # Verify resolver did not touch any protected (R2/R3) path
+                # Ensure resolver did not commit or alter HEAD/MERGE_HEAD state
+                cur_head = _run_git(["rev-parse", "HEAD"], cwd=wt_path)
+                merge_head = _run_git(["rev-parse", "-q", "--verify", "MERGE_HEAD"], cwd=wt_path)
+                if (
+                    cur_head.returncode != 0
+                    or cur_head.stdout.strip() != head_sha
+                    or merge_head.returncode != 0
+                    or merge_head.stdout.strip() != main_sha
+                ):
+                    self._mark_failed(identity, "conflict_repair_merge_state_mutated")
+                    return ConflictRepairResult(
+                        "FAILED",
+                        "conflict_repair_merge_state_mutated",
+                        head_sha,
+                        conflicted_files=conflicted,
+                    )
+                # Verify resolver did not leave untracked files or touch protected R2/R3 paths
                 status_res = _run_git(["status", "--porcelain=v1"], cwd=wt_path)
                 touched_paths: list[str] = []
+                untracked_paths: list[str] = []
                 for raw_line in status_res.stdout.splitlines():
                     if len(raw_line) >= 4:
+                        code = raw_line[:2]
                         rel = raw_line[3:].strip().split(" -> ")[-1].strip('"')
                         if rel:
                             touched_paths.append(rel)
+                            if code == "??":
+                                untracked_paths.append(rel)
                 if any(is_protected_conflict_path(p) for p in touched_paths):
                     self._mark_failed(identity, "conflict_repair_refused_protected_path")
                     return ConflictRepairResult(
@@ -218,6 +253,14 @@ class MergeConflictRepairer:
                         "conflict_repair_refused_protected_path",
                         head_sha,
                         conflicted_files=conflicted,
+                    )
+                if untracked_paths:
+                    self._mark_failed(identity, "conflict_repair_untracked_files_not_allowed")
+                    return ConflictRepairResult(
+                        "FAILED",
+                        "conflict_repair_untracked_files_not_allowed",
+                        head_sha,
+                        conflicted_files=tuple(untracked_paths),
                     )
                 # Stage resolved conflicted files + any tracked test/code updates made by resolver
                 add_tracked = _run_git(["add", "-u"], cwd=wt_path)
@@ -257,17 +300,23 @@ class MergeConflictRepairer:
                 )
 
             for cmd in self.validation_commands:
-                val = subprocess.run(
-                    list(cmd),
-                    cwd=str(wt_path),
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=300,
-                    check=False,
-                )
+                try:
+                    val = subprocess.run(
+                        list(cmd),
+                        cwd=str(wt_path),
+                        stdin=subprocess.DEVNULL,
+                        capture_output=True,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=300,
+                        check=False,
+                    )
+                except subprocess.TimeoutExpired:
+                    self._mark_failed(identity, "conflict_repair_validation_timeout")
+                    return ConflictRepairResult(
+                        "FAILED", "conflict_repair_validation_timeout", head_sha, conflicted_files=conflicted
+                    )
                 if val.returncode != 0:
                     self._mark_failed(identity, "conflict_repair_validation_failed")
                     return ConflictRepairResult(
@@ -304,17 +353,13 @@ class MergeConflictRepairer:
                     )
 
             next_round = int(landing.get("review_round") or 1) + 1
-            new_state = self.control_store.ensure_landing(
+            new_state = self.control_store.complete_conflict_repair_landing(
+                old_identity=identity,
                 repository=repository,
                 goal_id=goal_id,
                 pr_number=pr_number,
-                head_sha=new_head_sha,
+                new_head_sha=new_head_sha,
                 review_round=next_round,
-            )
-            self.control_store.transition_conflict_landing(
-                identity,
-                phase="SUPERSEDED",
-                parking_reason="conflict_repair_superseded",
             )
             return ConflictRepairResult(
                 status="AUTO_MERGED" if auto_merged else "REPAIRED",

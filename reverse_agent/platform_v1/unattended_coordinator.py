@@ -603,12 +603,7 @@ class UnattendedCoordinator:
             if goal.window_id:
                 self.landing_loop.tick(row["identity"], window_id=goal.window_id)
         if window is not None and self.conflict_repairer is not None and not self._refresh_disk_hold():
-            conflict_rows = self.control_store._conn.execute(
-                "SELECT identity, goal_id FROM platform_landing_state "
-                "WHERE phase = 'BLOCKED' AND parking_reason = 'pull_request_merge_conflict' "
-                "ORDER BY updated_at ASC LIMIT 10"
-            ).fetchall()
-            for crow in conflict_rows:
+            for crow in self.control_store.list_conflict_blocked_landings(limit=10):
                 cgoal = self.control_store.get_goal(crow["goal_id"])
                 if cgoal.window_id != window.id:
                     continue

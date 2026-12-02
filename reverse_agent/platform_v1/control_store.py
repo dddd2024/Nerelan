@@ -610,6 +610,27 @@ class PlatformControlStore:
                 raise TaskStoreError("landing_state_changed")
             return self.get_landing(identity)
 
+    def list_conflict_blocked_landings(self, *, limit: int = 10) -> tuple[dict[str, Any], ...]:
+        """List BLOCKED/pull_request_merge_conflict landing rows under the store lock."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT identity, goal_id FROM platform_landing_state "
+                "WHERE phase = 'BLOCKED' AND parking_reason = 'pull_request_merge_conflict' "
+                "ORDER BY next_attempt_ms ASC, rowid ASC LIMIT ?",
+                (max(1, int(limit)),),
+            ).fetchall()
+        return tuple(dict(row) for row in rows)
+
+    def count_conflict_repairs(self, goal_id: str, pr_number: int) -> int:
+        """Count completed or failed conflict-repair transitions for (goal_id, pr_number)."""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) AS cnt FROM platform_landing_state "
+                "WHERE goal_id = ? AND pr_number = ? AND parking_reason LIKE 'conflict_repair_%'",
+                (goal_id, int(pr_number)),
+            ).fetchone()
+        return int(row["cnt"]) if row else 0
+
     def transition_conflict_landing(
         self,
         identity: str,
@@ -629,6 +650,41 @@ class PlatformControlStore:
             if cur.rowcount != 1:
                 raise TaskStoreError("landing_state_changed")
             return self.get_landing(identity)
+
+    def complete_conflict_repair_landing(
+        self,
+        *,
+        old_identity: str,
+        repository: str,
+        goal_id: str,
+        pr_number: int,
+        new_head_sha: str,
+        review_round: int,
+    ) -> dict[str, Any]:
+        """Atomically supersede the conflict-blocked landing and register the repaired head."""
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                cur = self._conn.execute(
+                    "UPDATE platform_landing_state SET phase='SUPERSEDED', "
+                    "parking_reason='conflict_repair_superseded', next_attempt_ms=0 "
+                    "WHERE identity=? AND phase='BLOCKED' AND parking_reason='pull_request_merge_conflict'",
+                    (old_identity,),
+                )
+                if cur.rowcount != 1:
+                    raise TaskStoreError("landing_state_changed")
+                new_state = self.ensure_landing(
+                    repository=repository,
+                    goal_id=goal_id,
+                    pr_number=pr_number,
+                    head_sha=new_head_sha,
+                    review_round=review_round,
+                )
+                self._conn.execute("COMMIT")
+                return new_state
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
 
     def claim_landing_operation(self, identity: str, operation: str, *, window_id: str) -> str | None:
         """Atomic cross-connection claim. Interrupted claims are never auto-replayed."""
