@@ -670,3 +670,18 @@ def test_same_timestamp_done_does_not_override_next_announcement():
     after_expected = _dt(2026, 12, 3, 8, 5, 0, tzinfo=_tz.utc)
     signal_after = routing_signal(obs, now=after_expected)
     assert signal_after["state"] == "REFRESH_QUOTA"
+
+    # Conversely, when the tied announcement has NO stated time (assumed=True),
+    # completion (REFRESH_QUOTA) must win immediately instead of draining for +24h.
+    obs_assumed = ResetObservation(
+        status="FRESH",
+        checked_at=now.isoformat().replace("+00:00", "Z"),
+        events=obs.events,
+        announcements=(Announcement(
+            event_id="tibo-x:2127987172976529572",
+            announced_at=posted.isoformat().replace("+00:00", "Z"),
+            expected_at=None,
+            source_url="https://x.com/thsottiaux/status/2127987172976529572",
+        ),),
+    )
+    assert routing_signal(obs_assumed, now=now)["state"] == "REFRESH_QUOTA"
