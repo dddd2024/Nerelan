@@ -293,9 +293,10 @@ def weekly_pace_penalty(candidate: Mapping[str, Any], *, now: float,
 RENEWAL_MARGIN_SECONDS = 24 * 3600
 # For an explicitly stated future reset (assumed=False, e.g. "tomorrow by EOD"),
 # a prior consecutive reset finishing propagation shortly after the announcement
-# must not cancel the drain for the upcoming reset. Only a renewal after the
-# announcement and within this window of expected_reset_at counts as the new reset.
-STATED_EARLY_LANDING_SECONDS = 18 * 3600
+# must not cancel the drain for the upcoming reset. Ignore renewals within the
+# initial propagation tail (up to 3h, capped at 25% of lead time), and treat any
+# renewal after that tail as the new reset having landed early.
+PROPAGATION_TAIL_SECONDS = 3 * 3600
 
 
 def _parse_reset_ts(value: Any) -> float | None:
@@ -325,8 +326,9 @@ def _window_renewed_since(
     For un-timed confirmations (``assumed=True``), "shortly before" covers
     confirmations posted after the reset landed. For an explicitly timed future
     announcement (``assumed=False`` with ``expected_reset_at > announced_at``),
-    a prior consecutive reset finishing propagation shortly after the post does
-    not cancel the drain for the upcoming reset.
+    a prior consecutive reset finishing propagation within the initial tail
+    (``min(3h, 25% of lead time)``) does not cancel the drain, while any later
+    renewal before ``expected_reset_at`` stops the drain to preserve the new week.
     """
     resets = candidate.get("weekly_resets_at")
     announced = _parse_reset_ts(announced_at)
@@ -336,7 +338,8 @@ def _window_renewed_since(
     if not assumed:
         expected = _parse_reset_ts(expected_reset_at)
         if expected is not None and expected > announced:
-            return week_start > announced and week_start >= expected - STATED_EARLY_LANDING_SECONDS
+            tail = min(PROPAGATION_TAIL_SECONDS, (expected - announced) * 0.25)
+            return week_start >= announced + tail
     return week_start > announced - RENEWAL_MARGIN_SECONDS
 
 

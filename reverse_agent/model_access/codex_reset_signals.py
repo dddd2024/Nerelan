@@ -222,7 +222,7 @@ def stated_time(text: str, posted: datetime) -> datetime | None:
         day_offset = 1 if _TOMORROW.search(text) else 0
         target = (local + timedelta(days=day_offset)).replace(hour=23, minute=59, second=0, microsecond=0)
         if target <= local:
-            target = (local + timedelta(days=1)).replace(hour=23, minute=59, second=0, microsecond=0)
+            return None
         found = target.astimezone(timezone.utc)
     elif match := _RELATIVE.search(text):
         count = _WORDS.get(match.group(1).lower()) or int(match.group(1))

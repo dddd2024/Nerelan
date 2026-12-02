@@ -384,14 +384,26 @@ class TestRenewalEndsEveryDrainEffect:
         assert obs["drain"] is True
         assert "drain_ended" not in obs
 
-        # Once Reset #2 actually lands during tomorrow's workday (within 18h of expected EOD),
+        # Once Reset #2 actually lands (even right after midnight at 00:30 PST = 08:30Z),
         # draining stops immediately so the new week is preserved.
-        reset2_landed = datetime(2026, 12, 2, 18, 0, 0, tzinfo=timezone.utc).timestamp()
+        reset2_landed = datetime(2026, 12, 2, 8, 30, 0, tzinfo=timezone.utc).timestamp()
         renewed_account = candidate("sub", "gpt-6-sol", "subscription", "codex", weekly_headroom=.99,
                                     task_weekly_fraction=.02, weekly_resets_at=reset2_landed + WEEK_SECONDS)
         decision2 = choose([renewed_account], difficulty=4, now=reset2_landed + 600, weekly_pace=PACE, reset_signal=signal)
         obs2 = decision2["reset_observations"][0]
         assert obs2["drain"] is False and obs2["drain_ended"] == "window_renewed"
+
+        # Same-day EOD consecutive reset (announced 10:00, EOD 23:59, Reset #1 propagates 10:57)
+        # must ALSO keep draining rather than cancelling on Reset #1 propagation.
+        same_day_ann = datetime(2026, 12, 2, 18, 0, 0, tzinfo=timezone.utc).timestamp()  # 10:00 PST
+        same_day_eod = datetime(2026, 12, 3, 7, 59, 0, tzinfo=timezone.utc).timestamp()  # 23:59 PST
+        same_day_r1 = same_day_ann + 57 * 60
+        acct_sd = candidate("sub", "gpt-6-sol", "subscription", "codex", weekly_headroom=.99,
+                            task_weekly_fraction=.02, weekly_resets_at=same_day_r1 + WEEK_SECONDS)
+        sig_sd = {"state": "PLAN_ONLY", "validated": True, "assumed": False,
+                  "expected_reset_at": iso(same_day_eod), "announced_at": iso(same_day_ann)}
+        dec_sd = choose([acct_sd], difficulty=4, now=same_day_r1 + 600, weekly_pace=PACE, reset_signal=sig_sd)
+        assert dec_sd["reset_observations"][0]["drain"] is True
 
         # Pool monitor display agrees with routing on both states.
         from reverse_agent.platform_v1.multi_account.pool_monitor import pace_state
