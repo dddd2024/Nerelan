@@ -118,6 +118,77 @@ def test_codex_history_prices_usage_learns_capacity_and_lists_hits(tmp_path):
     assert "do not read" not in json.dumps(quota)
 
 
+def test_codex_quota_ignores_trailing_null_window_premium_event(tmp_path):
+    from reverse_agent.model_access.subscription_quota import read_codex_quota
+
+    resets_5h = int(time.time()) + 2 * H
+    resets_wk = int(time.time()) + 5 * 24 * H
+    _write(tmp_path / "sessions" / "2026" / "12" / "03" / "rollout-b.jsonl", [
+        {"timestamp": "2026-12-03T02:40:55.163Z", "type": "event_msg", "payload": {
+            "type": "token_count",
+            "rate_limits": {
+                "limit_id": "codex",
+                "primary": {"used_percent": 99.0, "window_minutes": 300, "resets_at": resets_5h},
+                "secondary": {"used_percent": 34.0, "window_minutes": 10080, "resets_at": resets_wk},
+                "plan_type": "plus",
+            },
+        }},
+        # Trailing metadata-only premium event with null primary/secondary must NOT wipe out codex windows
+        {"timestamp": "2026-12-03T02:40:55.855Z", "type": "event_msg", "payload": {
+            "type": "token_count",
+            "rate_limits": {
+                "limit_id": "premium",
+                "primary": None,
+                "secondary": None,
+                "plan_type": "plus",
+            },
+        }},
+    ])
+    for snap in (read_codex_quota(tmp_path), codex_quota(tmp_path)):
+        assert snap["state"] == "OBSERVED"
+        assert snap["observed_at"] == "2026-12-03T02:40:55.163Z"
+        by_win = {w["window"]: w for w in snap["windows"]}
+        assert by_win["five_hour"]["used_percent"] == 99.0
+        assert by_win["weekly"]["used_percent"] == 34.0
+
+    # Cross-file case + empty-dict primary={} in a newer file must still recover older file's windows
+    newer = tmp_path / "sessions" / "2026" / "12" / "03" / "rollout-c.jsonl"
+    _write(newer, [
+        {"timestamp": "2026-12-03T02:45:00Z", "type": "event_msg", "payload": {
+            "type": "token_count",
+            "rate_limits": {"limit_id": "premium", "primary": {}, "secondary": None, "plan_type": "plus"},
+        }},
+    ])
+    os.utime(newer, (time.time() + 10, time.time() + 10))
+    for snap in (read_codex_quota(tmp_path), codex_quota(tmp_path)):
+        by_win = {w["window"]: w for w in snap["windows"]}
+        assert by_win["five_hour"]["used_percent"] == 99.0
+        assert by_win["weekly"]["used_percent"] == 34.0
+
+
+@pytest.mark.parametrize("invalid_used_percent", [True, -1, 101, float("nan"), float("inf")])
+def test_codex_quota_chooses_latest_usable_event_across_files(tmp_path, invalid_used_percent):
+    from reverse_agent.model_access.subscription_quota import read_codex_quota
+
+    now = time.time()
+    resets = int(now + 2 * H)
+    directory = tmp_path / "sessions" / "2026" / "12" / "03"
+    first = directory / "later-written-session.jsonl"
+    second = directory / "later-window.jsonl"
+    _write(first, [
+        _codex_event(_iso(now - 50), 30, resets),
+        _codex_event(_iso(now - 10), invalid_used_percent, resets),
+    ])
+    _write(second, [_codex_event(_iso(now - 20), 34, resets)])
+    os.utime(first, (now, now))
+    os.utime(second, (now - 1, now - 1))
+
+    for snapshot in (read_codex_quota(tmp_path, now=now), codex_quota(tmp_path, now=now)):
+        assert snapshot["observed_at"] == _iso(now - 20)
+        assert snapshot["windows"][0]["used_percent"] == 34
+    assert [sample.used_percent for sample in read_codex_history(tmp_path, now=now).percents] == [30, 34]
+
+
 def _claude_assistant(ts, msg_id, *, inp=0, out=0, model="claude-sonnet-5-5"):
     return {"type": "assistant", "timestamp": ts, "requestId": "r-" + msg_id,
             "message": {"id": msg_id, "model": model, "content": [{"type": "text", "text": "private reply"}],
