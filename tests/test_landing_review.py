@@ -136,7 +136,10 @@ def test_fetch_skips_dismissed_and_pending_reviews(monkeypatch: pytest.MonkeyPat
         ]
 
     monkeypatch.setattr(landing_review, "_api_get_all", fake_get_all)
-    assert landing_review.fetch_review_entries("o/r", 1, "t") == []
+    entries = landing_review.fetch_review_entries("o/r", 1, "t")
+    # Pending is skipped; a dismissed review is kept, marked, and never accepts.
+    assert [(e.author, e.dismissed) for e in entries] == [("a", True)]
+    assert not landing_review.evaluate_review_with_carry_over(HEAD, entries).accepted
 
 
 def test_invalid_head_fails_closed() -> None:
@@ -754,3 +757,50 @@ def test_resolution_must_be_trusted_later_and_separate() -> None:
     again = entry(f"Nerelan-Review: REJECT {OTHER}", at="2026-12-03T07:00:00Z")
     assert _gate(HEAD, [reject, accept, resolved]).accepted
     assert not _gate(HEAD, [reject, accept, resolved, again]).accepted
+
+
+@pytest.mark.parametrize("body", [
+    "- ```text\n  Nerelan-Resolved: REJECT {sha}\n  ```",          # fence opened on a list marker
+    "> Example syntax:\nNerelan-Resolved: REJECT {sha}",           # lazy blockquote continuation
+    "1. ~~~\nNerelan-Resolved: REJECT {sha}\n~~~",                 # tilde fence on an ordered list item
+])
+def test_examples_and_quotations_never_resolve(body: str) -> None:
+    reject = entry(f"Nerelan-Review: REJECT {OTHER}", at="2026-12-03T04:00:00Z")
+    accept = entry(body.format(sha=OTHER) + f"\nNerelan-Review: ACCEPT {HEAD}", at="2026-12-03T05:00:00Z")
+    assert not _gate(HEAD, [reject, accept]).accepted
+
+
+def test_dismissed_review_keeps_its_reject_open_and_cannot_resolve() -> None:
+    dismissed = ReviewEntry(body=f"Nerelan-Review: REJECT {OTHER}", author="rev", association="OWNER",
+                            created_at="2026-12-03T04:00:00Z", dismissed=True)
+    accept = entry(f"Nerelan-Review: ACCEPT {HEAD}", at="2026-12-03T05:00:00Z")
+    assert _gate(HEAD, [dismissed, accept]).reason == "unresolved_prior_reject"
+    dismissed_fix = ReviewEntry(body=f"Nerelan-Resolved: REJECT {OTHER}", author="rev", association="OWNER",
+                                created_at="2026-12-03T06:00:00Z", dismissed=True)
+    assert not _gate(HEAD, [dismissed, accept, dismissed_fix]).accepted
+    fix = entry(f"Nerelan-Resolved: REJECT {OTHER}", at="2026-12-03T06:00:00Z")
+    assert _gate(HEAD, [dismissed, accept, fix]).accepted
+    # A dismissed ACCEPT still never accepts the head.
+    dismissed_accept = ReviewEntry(body=f"Nerelan-Review: ACCEPT {HEAD}", author="rev", association="OWNER",
+                                   created_at="2026-12-03T05:00:00Z", dismissed=True)
+    assert not _gate(HEAD, [dismissed_accept]).accepted
+
+
+def test_resolution_in_the_same_second_does_not_clear_a_reject() -> None:
+    accept = entry(f"Nerelan-Review: ACCEPT {HEAD}", at="2026-12-03T05:00:00Z")
+    fix = entry(f"Nerelan-Resolved: REJECT {OTHER}", at="2026-12-03T06:00:00Z")
+    again = entry(f"Nerelan-Review: REJECT {OTHER}", at="2026-12-03T06:00:00Z")
+    assert not _gate(HEAD, [accept, fix, again]).accepted
+
+
+def test_fetch_keeps_dismissed_reviews_marked_and_skips_pending(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake(url, token):
+        if url.endswith("/comments"):
+            return []
+        return [{"state": "DISMISSED", "body": f"Nerelan-Review: REJECT {OTHER}", "user": {"login": "r"},
+                 "author_association": "OWNER", "submitted_at": "2026-12-03T04:00:00Z"},
+                {"state": "PENDING", "body": f"Nerelan-Review: REJECT {OTHER}", "user": {"login": "r"},
+                 "author_association": "OWNER", "submitted_at": "2026-12-03T04:00:00Z"}]
+    monkeypatch.setattr(landing_review, "_api_get_all", fake)
+    entries = landing_review.fetch_review_entries("o/r", 1, "t")
+    assert [e.dismissed for e in entries] == [True]

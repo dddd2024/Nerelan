@@ -59,7 +59,9 @@ RESOLVED_RE = re.compile(
     re.MULTILINE,
 )
 FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
-IGNORED_REVIEW_STATES = frozenset({"PENDING", "DISMISSED"})
+IGNORED_REVIEW_STATES = frozenset({"PENDING"})
+# Any quote or fence marker, also after a list marker, disqualifies a resolution entry.
+_QUOTE_OR_FENCE_RE = re.compile(r"^[ \t]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)*(?:>|`{3,}|~{3,})", re.MULTILINE)
 TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 
 # Runtime state, caches and local scratch that must never be committed.
@@ -92,6 +94,9 @@ class ReviewEntry:
     author: str
     association: str
     created_at: str
+    # A dismissed review never accepts or rejects a head, but its REJECT findings
+    # still need an explicit resolution (unresolved_rejects).
+    dismissed: bool = False
 
 
 @dataclass(frozen=True)
@@ -148,7 +153,7 @@ def evaluate_review(head_sha: str, entries: Iterable[ReviewEntry]) -> Verdict:
         return Verdict(False, "invalid_head_sha")
     latest: tuple[str, str, str] | None = None  # (created_at, decision, author)
     for entry in entries:
-        if entry.association not in TRUSTED_ASSOCIATIONS or not entry.created_at:
+        if entry.association not in TRUSTED_ASSOCIATIONS or not entry.created_at or entry.dismissed:
             continue
         decisions = _entry_decisions(entry.body or "", head)
         if not decisions:
@@ -199,18 +204,20 @@ def unresolved_rejects(entries: Iterable[ReviewEntry]) -> list[str]:
 
     A REJECT's blocking findings persist across new commits, main merges and
     later ACCEPTs (Owner instruction 2026-12-03) until a separate trusted entry
-    posted at or after it carries ``Nerelan-Resolved: REJECT <that sha>``.
-    REJECTs are read from the raw body; resolutions only outside code blocks.
+    posted strictly after it carries ``Nerelan-Resolved: REJECT <that sha>``.
+    REJECTs are read from every raw body, dismissed reviews included. A
+    resolution counts only from a non-dismissed entry with no quote or code
+    fence anywhere, so an example or a quotation can never resolve findings.
     """
     trusted = [(i, e) for i, e in enumerate(entries)
                if e.association in TRUSTED_ASSOCIATIONS and e.created_at]
-    resolutions = [(i, e.created_at, {sha.lower() for sha in RESOLVED_RE.findall(strip_code_fences(e.body or ""))})
-                   for i, e in trusted]
+    resolutions = [(i, e.created_at, {sha.lower() for sha in RESOLVED_RE.findall(e.body or "")})
+                   for i, e in trusted if not e.dismissed and not _QUOTE_OR_FENCE_RE.search(e.body or "")]
     open_shas = set()
     for i, e in trusted:
         for decision, sha in VERDICT_RE.findall(e.body or ""):
             sha = sha.lower()
-            if decision == "REJECT" and not any(j != i and at >= e.created_at and sha in shas
+            if decision == "REJECT" and not any(j != i and at > e.created_at and sha in shas
                                                 for j, at, shas in resolutions):
                 open_shas.add(sha)
     return sorted(open_shas)
@@ -219,7 +226,7 @@ def unresolved_rejects(entries: Iterable[ReviewEntry]) -> list[str]:
 def evaluate_review_with_carry_over(head_sha: str, entries: Iterable[ReviewEntry]) -> Verdict:
     """Exact-head or carried acceptance, refused while any earlier REJECT is unresolved."""
     entries = list(entries)
-    found = _evaluate_review_with_carry_over(head_sha, entries)
+    found = _evaluate_review_with_carry_over(head_sha, [e for e in entries if not e.dismissed])
     if found.accepted and unresolved_rejects(entries):
         return Verdict(False, "unresolved_prior_reject", found.reviewer)
     return found
@@ -454,7 +461,8 @@ def fetch_review_entries(repository: str, number: int, token: str | GhCli,
         if str(item.get("state", "")).upper() in IGNORED_REVIEW_STATES:
             continue
         entries.append(ReviewEntry(str(item.get("body") or ""), str((item.get("user") or {}).get("login", "")),
-                                   str(item.get("author_association", "")), str(item.get("submitted_at") or "")))
+                                   str(item.get("author_association", "")), str(item.get("submitted_at") or ""),
+                                   dismissed=str(item.get("state", "")).upper() == "DISMISSED"))
     return entries
 
 
