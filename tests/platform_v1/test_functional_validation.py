@@ -865,6 +865,7 @@ def test_removal_never_changes_metadata_of_a_hard_linked_file(tmp_path, monkeypa
     outside = tmp_path / "outside.txt"
     outside.write_text("keep", encoding="utf-8")
     os.chmod(outside, 0o400)
+    mode = os.stat(outside).st_mode  # compare bits, not effective access (root may write anyway)
     project = tmp_path / "project"
     _npm_project_needing_a_dependency(project)
     os.link(outside, project / "node_modules")  # a file named node_modules, hard-linked outside
@@ -874,7 +875,7 @@ def test_removal_never_changes_metadata_of_a_hard_linked_file(tmp_path, monkeypa
         # Unlinking may need the shared read-only flag cleared; refusing is the safe outcome.
         with contextlib.suppress(TaskStoreError):
             fv._run_check({"profile_id": "npm_test", "working_directory": "."}, project)
-        assert not os.access(outside, os.W_OK) and outside.read_text(encoding="utf-8") == "keep"
+        assert os.stat(outside).st_mode == mode and outside.read_text(encoding="utf-8") == "keep"
     finally:
         os.chmod(outside, 0o600)
         with contextlib.suppress(OSError):
