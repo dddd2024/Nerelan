@@ -804,3 +804,24 @@ def test_fetch_keeps_dismissed_reviews_marked_and_skips_pending(monkeypatch: pyt
     monkeypatch.setattr(landing_review, "_api_get_all", fake)
     entries = landing_review.fetch_review_entries("o/r", 1, "t")
     assert [e.dismissed for e in entries] == [True]
+
+
+@pytest.mark.parametrize("body", [
+    "Example:\r```text\nNerelan-Resolved: REJECT {sha}",           # lone CR before a fence
+    "Intro\r> Example syntax:\nNerelan-Resolved: REJECT {sha}",     # lone CR before a quote
+    "Example: ``\nNerelan-Resolved: REJECT {sha}\n``",             # multi-line inline code
+    "<pre>\nNerelan-Resolved: REJECT {sha}\n</pre>",                # HTML block
+])
+def test_any_markup_voids_a_resolution(body: str) -> None:
+    reject = entry(f"Nerelan-Review: REJECT {OTHER}", at="2026-12-03T04:00:00Z")
+    accept = entry(f"Nerelan-Review: ACCEPT {HEAD}", at="2026-12-03T05:00:00Z")
+    example = entry(body.format(sha=OTHER), at="2026-12-03T06:00:00Z")
+    assert _gate(HEAD, [reject, accept, example]).reason == "unresolved_prior_reject"
+
+
+def test_plain_resolution_with_crlf_and_evidence_resolves() -> None:
+    reject = entry(f"Nerelan-Review: REJECT {OTHER}", at="2026-12-03T04:00:00Z")
+    accept = entry(f"Nerelan-Review: ACCEPT {HEAD}", at="2026-12-03T05:00:00Z")
+    fix = entry(f"1. fixed in commit 1234abcd, test test_x passes\r\n2. fixed in 5678ef00\r\n\r\n"
+                f"Nerelan-Resolved: REJECT {OTHER}\r\n", at="2026-12-03T06:00:00Z")
+    assert _gate(HEAD, [reject, accept, fix]).accepted

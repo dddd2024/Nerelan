@@ -61,7 +61,20 @@ RESOLVED_RE = re.compile(
 FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 IGNORED_REVIEW_STATES = frozenset({"PENDING"})
 # Any quote or fence marker, also after a list marker, disqualifies a resolution entry.
-_QUOTE_OR_FENCE_RE = re.compile(r"^[ \t]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)*(?:>|`{3,}|~{3,})", re.MULTILINE)
+_QUOTE_LINE_RE = re.compile(r"^[ \t]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)*>", re.MULTILINE)
+
+
+def _plain_resolutions(body: str) -> set[str]:
+    """Shas a plain-text entry resolves; any code, HTML or quote markup voids the whole entry.
+
+    Markdown has many ways to render a line as an example (fences, inline code spans
+    across lines, HTML blocks, lazy quotes, lone CR line breaks), so instead of
+    parsing them a resolution is only read from an entry that has none of them.
+    """
+    text = body.replace("\r\n", "\n").replace("\r", "\n")
+    if any(mark in text for mark in ("`", "~~~", "<")) or _QUOTE_LINE_RE.search(text):
+        return set()
+    return {sha.lower() for sha in RESOLVED_RE.findall(text)}
 TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 
 # Runtime state, caches and local scratch that must never be committed.
@@ -206,13 +219,13 @@ def unresolved_rejects(entries: Iterable[ReviewEntry]) -> list[str]:
     later ACCEPTs (Owner instruction 2026-12-03) until a separate trusted entry
     posted strictly after it carries ``Nerelan-Resolved: REJECT <that sha>``.
     REJECTs are read from every raw body, dismissed reviews included. A
-    resolution counts only from a non-dismissed entry with no quote or code
-    fence anywhere, so an example or a quotation can never resolve findings.
+    resolution counts only from a non-dismissed plain-text entry (no backtick,
+    ``~~~``, ``<`` or quote line anywhere), so an example or a quotation can never resolve findings.
     """
     trusted = [(i, e) for i, e in enumerate(entries)
                if e.association in TRUSTED_ASSOCIATIONS and e.created_at]
-    resolutions = [(i, e.created_at, {sha.lower() for sha in RESOLVED_RE.findall(e.body or "")})
-                   for i, e in trusted if not e.dismissed and not _QUOTE_OR_FENCE_RE.search(e.body or "")]
+    resolutions = [(i, e.created_at, _plain_resolutions(e.body or ""))
+                   for i, e in trusted if not e.dismissed]
     open_shas = set()
     for i, e in trusted:
         for decision, sha in VERDICT_RE.findall(e.body or ""):
