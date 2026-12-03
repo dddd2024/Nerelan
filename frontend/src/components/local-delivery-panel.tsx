@@ -1,8 +1,11 @@
+import { useEffect } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { CheckCircle2, Copy, FolderGit2, Loader2, XCircle } from "lucide-react";
 import { useDeliverLocal, useRegisteredProjects } from "@/hooks/use-projects";
 import { cn } from "@/lib/cn";
 import {
   LOCAL_DELIVERY_ELIGIBLE_STATUSES,
+  LocalDeliveryRefusal,
   localProjects,
   savedLocalDelivery,
   type LocalDeliveryReceipt,
@@ -78,9 +81,9 @@ function DeliveryReceipt({ receipt }: { receipt: LocalDeliveryReceipt }) {
       </p>
       <dl className="space-y-1">
         {receipt.branch ? (
-          <div className="flex items-baseline gap-2" data-testid="local-delivery-branch">
+          <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1" data-testid="local-delivery-branch">
             <dt className="text-ra-text-tertiary">分支：</dt>
-            <dd className="font-mono text-ra-text-secondary">{receipt.branch}</dd>
+            <dd className="min-w-0 max-w-full break-all font-mono text-ra-text-secondary">{receipt.branch}</dd>
             {receipt.commitSha ? <dd className="font-mono text-ra-text-tertiary">{receipt.commitSha.slice(0, 8)}</dd> : null}
           </div>
         ) : null}
@@ -123,10 +126,27 @@ function DeliveryReceipt({ receipt }: { receipt: LocalDeliveryReceipt }) {
 }
 
 export function LocalDeliveryPanel({ task }: { task: Task }) {
+  return <TaskLocalDelivery key={task.id} task={task} />;
+}
+
+function TaskLocalDelivery({ task }: { task: Task }) {
   const projectsQuery = useRegisteredProjects();
-  const delivery = useDeliverLocal(task.id);
+  const delivery = useDeliverLocal();
+  const queryClient = useQueryClient();
   const saved = savedLocalDelivery(task);
   const receipt = saved ?? delivery.data;
+  const error = delivery.error;
+  const outcomeUnknown = Boolean(error) && !receipt && (
+    !(error instanceof LocalDeliveryRefusal)
+    || [408, 502, 503, 504].includes(error.status) || error.code === "local_delivery_in_progress"
+  );
+  useEffect(() => {
+    if (!outcomeUnknown) return;
+    const interval = window.setInterval(() => {
+      void queryClient.invalidateQueries({ queryKey: ["tasks", task.id] });
+    }, 4000);
+    return () => window.clearInterval(interval);
+  }, [outcomeUnknown, queryClient, task.id]);
   const eligible = localDeliveryEligible(task, projectsQuery.data);
   if (!eligible && !saved) return null;
   const project = localProjects(projectsQuery.data).find((entry) => entry.repository === task.repository);
@@ -137,7 +157,7 @@ export function LocalDeliveryPanel({ task }: { task: Task }) {
           type="button"
           data-testid="task-local-delivery-action"
           disabled={delivery.isPending}
-          onClick={() => delivery.mutate()}
+          onClick={() => delivery.mutate({ taskId: task.id, repository: task.repository ?? "" })}
           className={cn(
             "inline-flex items-center gap-2 rounded-md border border-ra-border px-3 py-1.5 text-sm font-medium text-ra-text",
             "hover:bg-ra-tertiary disabled:cursor-not-allowed disabled:opacity-50",
@@ -156,9 +176,14 @@ export function LocalDeliveryPanel({ task }: { task: Task }) {
       {eligible && !saved && !delivery.data ? (
         <p className="mt-1 text-xs text-ra-text-tertiary">主机校验通过后会创建本地交付分支。</p>
       ) : null}
-      {delivery.isError ? (
+      {outcomeUnknown ? (
+        <p role="status" data-testid="local-delivery-pending-receipt" className="mt-2 text-sm text-ra-status-warning">
+          主机尚未确认交付结果。此处会刷新任务收据。
+        </p>
+      ) : null}
+      {error && !outcomeUnknown && !saved ? (
         <p role="alert" data-testid="local-delivery-error" className="mt-2 text-sm text-ra-status-error">
-          {delivery.error.message}
+          {error.message}
         </p>
       ) : null}
       {receipt ? <DeliveryReceipt receipt={receipt} /> : null}

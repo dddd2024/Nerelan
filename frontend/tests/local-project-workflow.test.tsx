@@ -73,11 +73,12 @@ function taskResponse(overrides: Record<string, unknown> = {}) {
 }
 
 interface HostOptions {
-  task?: Record<string, unknown>;
-  delivery?: Response | (() => Response);
+  task?: Record<string, unknown> | (() => Record<string, unknown>);
+  delivery?: Response | (() => Response | Promise<Response>);
+  otherTask?: Record<string, unknown>;
 }
 
-function stubHost({ task = taskResponse(), delivery }: HostOptions = {}) {
+function stubHost({ task = taskResponse(), delivery, otherTask }: HostOptions = {}) {
   const deliverBodies: unknown[] = [];
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
@@ -88,7 +89,8 @@ function stubHost({ task = taskResponse(), delivery }: HostOptions = {}) {
       if (!delivery) throw new Error("unexpected delivery");
       return typeof delivery === "function" ? delivery() : delivery;
     }
-    if (url.endsWith(`/api/tasks/${TASK_ID}`) && method === "GET") return jsonResponse(task);
+    if (url.endsWith(`/api/tasks/${TASK_ID}`) && method === "GET") return jsonResponse(typeof task === "function" ? task() : task);
+    if (otherTask && url.endsWith(`/api/tasks/${otherTask.id}`) && method === "GET") return jsonResponse(otherTask);
     if (url.endsWith("/api/platform/status")) return jsonResponse({}, 503);
     throw new Error(`unexpected fetch: ${method} ${url}`);
   });
@@ -186,6 +188,59 @@ describe("Task detail local delivery", () => {
     expect(screen.queryByTestId("task-local-delivery-action")).not.toBeInTheDocument();
     expect(deliverBodies).toEqual([]);
   });
+
+  it("keeps a pending delivery and its receipt attached to the originating task", async () => {
+    const otherId = "task-local-next";
+    let finish!: (response: Response) => void;
+    const deferred = new Promise<Response>((resolve) => { finish = resolve; });
+    const otherTask = taskResponse({
+      id: otherId,
+      frontend_task: { id: otherId, title: "Next task", state: "READY_FOR_HUMAN", executor: "opencode" },
+    });
+    const { deliverBodies, fetchMock } = stubHost({ delivery: () => deferred, otherTask });
+
+    function BothTasks({ showOther }: { showOther: boolean }) {
+      const first = useTask(TASK_ID);
+      const second = useTask(otherId);
+      if (!first.data || !second.data) return null;
+      return <TaskDetail task={showOther ? second.data : first.data} isLoading={false} isError={false} error={null} />;
+    }
+
+    const { rerender } = renderWithProviders(<BothTasks showOther={false} />);
+    const user = userEvent.setup();
+    await user.click(await screen.findByTestId("task-local-delivery-action"));
+    expect(screen.getByTestId("task-local-delivery-action")).toBeDisabled();
+    rerender(<BothTasks showOther />);
+    expect(screen.getByTestId("task-local-delivery-action")).toBeEnabled();
+    finish(jsonResponse(DELIVERED));
+    await waitFor(() => expect(fetchMock.mock.calls.filter(([url, init]) =>
+      String(url).endsWith(`/api/tasks/${TASK_ID}`) && (init?.method ?? "GET") === "GET",
+    ).length).toBeGreaterThan(1));
+    expect(deliverBodies).toEqual([{}]);
+    expect(screen.queryByTestId("local-delivery-receipt")).not.toBeInTheDocument();
+    expect(screen.getByTestId("task-local-delivery-action")).toBeEnabled();
+  });
+
+  it("recovers a persisted receipt after an uncertain transport response without repeating delivery", async () => {
+    let showEvidence = false;
+    const { deliverBodies } = stubHost({
+      delivery: () => jsonResponse({ error: "client_transport_timeout" }, 502),
+      task: () => taskResponse({
+        evidence: showEvidence ? [{
+          id: "receipt", category: "LocalDelivery", label: DELIVERED.branch, value: DELIVERED.commit_sha,
+          status: "info", detail: JSON.stringify(DELIVERED),
+        }] : [],
+      }),
+    });
+    const user = userEvent.setup();
+    renderWithProviders(<Harness />);
+    await user.click(await screen.findByTestId("task-local-delivery-action"));
+    expect(await screen.findByTestId("local-delivery-pending-receipt")).toBeInTheDocument();
+    expect(screen.queryByTestId("local-delivery-error")).not.toBeInTheDocument();
+    showEvidence = true;
+    expect(await screen.findByTestId("local-delivery-manifest-path", {}, { timeout: 6_000 })).toHaveTextContent(DELIVERED.manifest_path);
+    expect(deliverBodies).toEqual([{}]);
+  }, 10_000);
 
   it("shows the action only for an eligible registered local task and renders the service receipt", async () => {
     const { deliverBodies } = stubHost({ delivery: () => jsonResponse(DELIVERED) });

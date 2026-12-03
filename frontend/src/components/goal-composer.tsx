@@ -353,7 +353,7 @@ export function GoalComposer({
               </datalist>
             ) : null}
             {selectedLocalProject ? (
-              <span data-testid="goal-composer-local-project" className="text-xs text-ra-text-tertiary" title={selectedLocalProject.repoDir}>
+              <span data-testid="goal-composer-local-project" className="min-w-0 max-w-full break-all text-xs text-ra-text-tertiary" title={selectedLocalProject.repoDir}>
                 本地项目：{selectedLocalProject.repoDir}
               </span>
             ) : null}
