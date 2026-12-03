@@ -143,7 +143,7 @@ function TaskLocalDelivery({ task }: { task: Task }) {
   useEffect(() => {
     if (!outcomeUnknown) return;
     const interval = window.setInterval(() => {
-      void queryClient.invalidateQueries({ queryKey: ["tasks", task.id] });
+      void queryClient.invalidateQueries({ queryKey: ["tasks", task.id] }, { cancelRefetch: false });
     }, 4000);
     return () => window.clearInterval(interval);
   }, [outcomeUnknown, queryClient, task.id]);
@@ -167,7 +167,7 @@ function TaskLocalDelivery({ task }: { task: Task }) {
           {delivery.isPending
             ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
             : <FolderGit2 className="h-4 w-4" aria-hidden="true" />}
-          {delivery.isPending ? "正在交付到本地…" : "交付到本地仓库"}
+          {delivery.isPending ? "正在交付到本地…" : outcomeUnknown ? "重试交付" : "交付到本地仓库"}
         </button> : null}
         <span className="min-w-0 truncate text-xs text-ra-text-tertiary" title={project?.repoDir}>
           {task.repository}{project?.repoDir ? ` · ${project.repoDir}` : ""}
