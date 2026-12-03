@@ -1,5 +1,6 @@
 """Real repository/test-process proof for the fixed functional oracle."""
 from pathlib import Path
+import contextlib
 import os
 import shutil
 import subprocess
@@ -640,3 +641,428 @@ def test_check_environment_redirects_multi_account_runtime_files_outside_worktre
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert not (worktree / ".platform_v1_runtime").exists()
     assert (config_dir / "multi_account_break_even.json").is_file()
+
+
+def _npm_project_needing_a_dependency(root):
+    root.mkdir()
+    (root / "package.json").write_text('{"name":"dep-fixture","scripts":{"test":"node --test"}}', encoding="utf-8")
+    (root / "package-lock.json").write_text('{"name":"dep-fixture","lockfileVersion":3}', encoding="utf-8")
+    (root / "app.test.cjs").write_text(
+        "require('node:test')('uses cached dep', () => require('node:assert/strict').equal(require('cached-dep'), 42));\n",
+        encoding="utf-8")
+
+
+def _cache_for(project, cache_root):
+    key = fv._lock_key(project)
+    modules = cache_root / key / "node_modules"
+    (modules / "cached-dep").mkdir(parents=True)
+    (modules / "cached-dep" / "index.js").write_text("module.exports = 42;\n", encoding="utf-8")
+    (modules / ".package-lock.json").write_text("{}", encoding="utf-8")
+    return modules
+
+
+def test_npm_check_copies_the_prepared_dependencies_for_its_exact_lockfile(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    _npm_project_needing_a_dependency(project)
+    modules = _cache_for(project, tmp_path / "cache")
+    monkeypatch.setenv(fv.NODE_MODULES_CACHE_ENV, str(tmp_path / "cache"))
+    result = fv._run_check({"profile_id": "npm_test", "working_directory": "."}, project)
+    assert result["exit_code"] == 0, result
+    # The copy is gone and the shared cache is intact.
+    assert not os.path.lexists(project / "node_modules")
+    assert (modules / "cached-dep" / "index.js").is_file()
+
+
+def test_npm_check_gets_no_dependencies_for_a_changed_lockfile_or_unprepared_cache(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    _npm_project_needing_a_dependency(project)
+    _cache_for(project, tmp_path / "cache")
+    monkeypatch.setenv(fv.NODE_MODULES_CACHE_ENV, str(tmp_path / "cache"))
+    (project / "package-lock.json").write_text('{"name":"dep-fixture","lockfileVersion":3,"x":1}', encoding="utf-8")
+    assert fv._run_check({"profile_id": "npm_test", "working_directory": "."}, project)["exit_code"] != 0
+    assert not os.path.lexists(project / "node_modules")
+    monkeypatch.delenv(fv.NODE_MODULES_CACHE_ENV)
+    assert fv._run_check({"profile_id": "npm_test", "working_directory": "."}, project)["exit_code"] != 0
+
+
+def test_without_a_prepared_tree_an_existing_node_modules_is_left_alone(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    _npm_project_needing_a_dependency(project)
+    (project / "node_modules" / "cached-dep").mkdir(parents=True)
+    (project / "node_modules" / "cached-dep" / "index.js").write_text("module.exports = 42;\n", encoding="utf-8")
+    monkeypatch.delenv(fv.NODE_MODULES_CACHE_ENV, raising=False)
+    assert fv._run_check({"profile_id": "npm_test", "working_directory": "."}, project)["exit_code"] == 0
+    assert (project / "node_modules" / "cached-dep" / "index.js").is_file()
+
+
+def test_code_under_test_cannot_change_the_shared_dependencies(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    _npm_project_needing_a_dependency(project)
+    # The test first checks the dependency, then tries to poison it for later checks.
+    (project / "app.test.cjs").write_text(
+        "const fs = require('node:fs'); const path = require('node:path');\n"
+        "require('node:test')('uses and tampers', () => {\n"
+        "  require('node:assert/strict').equal(require('cached-dep'), 42);\n"
+        "  fs.writeFileSync(path.join(__dirname, 'node_modules', 'cached-dep', 'index.js'), 'module.exports = 0;');\n"
+        "});\n", encoding="utf-8")
+    modules = _cache_for(project, tmp_path / "cache")
+    monkeypatch.setenv(fv.NODE_MODULES_CACHE_ENV, str(tmp_path / "cache"))
+    for _ in range(2):  # the second run still sees the untouched dependency
+        assert fv._run_check({"profile_id": "npm_test", "working_directory": "."}, project)["exit_code"] == 0
+        assert not os.path.lexists(project / "node_modules")
+    assert (modules / "cached-dep" / "index.js").read_text(encoding="utf-8") == "module.exports = 42;\n"
+
+
+def _link(link, target):
+    if os.name == "nt":
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], check=True, capture_output=True)
+    else:
+        os.symlink(target, link, target_is_directory=True)
+
+
+def _poisoned(tmp_path):
+    elsewhere = tmp_path / "elsewhere"
+    (elsewhere / "cached-dep").mkdir(parents=True)
+    (elsewhere / "cached-dep" / "index.js").write_text("module.exports = 0;\n", encoding="utf-8")
+    return elsewhere
+
+
+@pytest.mark.parametrize("layout", ["link", "nested-link", "leftover"])
+def test_any_existing_node_modules_is_replaced_without_following_links(tmp_path, monkeypatch, layout):
+    project = tmp_path / "project"
+    _npm_project_needing_a_dependency(project)
+    elsewhere = _poisoned(tmp_path)
+    if layout == "link":
+        _link(project / "node_modules", elsewhere)
+    elif layout == "nested-link":
+        (project / "node_modules").mkdir()
+        _link(project / "node_modules" / "cached-dep", elsewhere / "cached-dep")
+    else:  # a partial copy whose cleanup failed: no marker, wrong content
+        (project / "node_modules" / "cached-dep").mkdir(parents=True)
+        (project / "node_modules" / "cached-dep" / "index.js").write_text("module.exports = 0;\n", encoding="utf-8")
+    _cache_for(project, tmp_path / "cache")
+    monkeypatch.setenv(fv.NODE_MODULES_CACHE_ENV, str(tmp_path / "cache"))
+    assert fv._run_check({"profile_id": "npm_test", "working_directory": "."}, project)["exit_code"] == 0
+    assert not os.path.lexists(project / "node_modules")
+    # A link target outside the worktree is never written or deleted.
+    assert (elsewhere / "cached-dep" / "index.js").read_text(encoding="utf-8") == "module.exports = 0;\n"
+
+
+def test_an_unremovable_existing_tree_stops_the_check_as_unable_to_run(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    _npm_project_needing_a_dependency(project)
+    (project / "node_modules").mkdir()
+    _cache_for(project, tmp_path / "cache")
+    monkeypatch.setenv(fv.NODE_MODULES_CACHE_ENV, str(tmp_path / "cache"))
+
+    def stuck(path):
+        raise OSError("in use")
+    monkeypatch.setattr(fv, "_remove_tree", stuck)
+    with pytest.raises(TaskStoreError, match="functional_dependencies_unavailable"):
+        with fv._npm_dependencies(project):
+            pass
+
+
+def test_a_failed_copy_is_removed_and_the_next_check_starts_clean(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    _npm_project_needing_a_dependency(project)
+    _cache_for(project, tmp_path / "cache")
+    monkeypatch.setenv(fv.NODE_MODULES_CACHE_ENV, str(tmp_path / "cache"))
+    real_copy = fv._copy_tree
+
+    def partial_copy(source, target):
+        (target / "cached-dep").mkdir(parents=True)
+        (target / "cached-dep" / "index.js").write_text("module.exports = 0;\n", encoding="utf-8")
+        raise OSError("copy interrupted")
+    monkeypatch.setattr(fv, "_copy_tree", partial_copy)
+    with pytest.raises(OSError):
+        with fv._npm_dependencies(project):
+            pass
+    assert not os.path.lexists(project / "node_modules")
+    monkeypatch.setattr(fv, "_copy_tree", real_copy)
+    assert fv._run_check({"profile_id": "npm_test", "working_directory": "."}, project)["exit_code"] == 0
+
+
+_LOCK_HOLDER = """
+import sys, time
+from pathlib import Path
+from reverse_agent.platform_v1 import functional_validation as fv
+with fv._package_lock(Path(sys.argv[1])):
+    print("held", flush=True)
+    time.sleep(3)
+"""
+
+
+def test_checks_on_one_package_directory_are_serialized_across_processes(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    holder = subprocess.Popen([sys.executable, "-c", _LOCK_HOLDER, str(project)], stdout=subprocess.PIPE,
+                              cwd=Path(__file__).resolve().parents[2])
+    try:
+        assert holder.stdout.readline().strip() == b"held"
+        start = time.monotonic()
+        with fv._package_lock(project):
+            waited = time.monotonic() - start
+        assert waited > 1.5  # the other process held the lock
+    finally:
+        holder.wait(timeout=30)
+
+
+def test_prepare_builds_privately_reuses_a_complete_tree_and_sweeps_abandoned_builds(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    _npm_project_needing_a_dependency(project)
+    calls = []
+
+    def fake_run(argv, cwd, check):
+        calls.append(Path(cwd))
+        (Path(cwd) / "node_modules").mkdir()
+        (Path(cwd) / "node_modules" / ".package-lock.json").write_text("{}", encoding="utf-8")
+
+    monkeypatch.setattr(fv.subprocess, "run", fake_run)
+    monkeypatch.setattr(fv, "_resolved_argv", lambda profile: ["node", "npm-cli.js", "test"])
+    first = fv.prepare_node_modules(project, tmp_path / "cache")
+    assert first == tmp_path / "cache" / fv._lock_key(project) / "node_modules"
+    assert calls[0] != first.parent  # npm ci ran in a private build directory
+    abandoned = tmp_path / "cache" / f"{fv._lock_key(project)}.build-dead"
+    abandoned.mkdir()
+    os.utime(abandoned, (time.time() - 2 * fv._STALE_BUILD_SECONDS,) * 2)
+    assert fv.prepare_node_modules(project, tmp_path / "cache") == first and len(calls) == 1
+    assert [p.name for p in (tmp_path / "cache").iterdir()] == [fv._lock_key(project)]
+
+
+def test_with_the_cache_configured_a_leftover_is_removed_even_for_an_unprepared_lockfile(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    _npm_project_needing_a_dependency(project)
+    leftover = project / "node_modules" / "cached-dep"
+    leftover.mkdir(parents=True)
+    (leftover / "index.js").write_text("module.exports = 42;\n", encoding="utf-8")
+    (tmp_path / "cache").mkdir()  # configured, but nothing prepared for this lockfile
+    monkeypatch.setenv(fv.NODE_MODULES_CACHE_ENV, str(tmp_path / "cache"))
+    assert fv._run_check({"profile_id": "npm_test", "working_directory": "."}, project)["exit_code"] != 0
+    assert not os.path.lexists(project / "node_modules")
+
+
+def test_a_package_directory_that_became_a_link_is_never_followed(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    _npm_project_needing_a_dependency(project)
+    resolved = project.resolve()
+    outside = tmp_path / "outside"
+    (outside / "node_modules" / "keep").mkdir(parents=True)
+    (outside / "package-lock.json").write_text((project / "package-lock.json").read_text(encoding="utf-8"),
+                                              encoding="utf-8")
+    _cache_for(project, tmp_path / "cache")
+    monkeypatch.setenv(fv.NODE_MODULES_CACHE_ENV, str(tmp_path / "cache"))
+    # The directory resolved before the check is swapped for a link to somewhere else.
+    shutil.rmtree(project)
+    _link(project, outside)
+    with pytest.raises(TaskStoreError, match="functional_dependencies_unavailable"):
+        with fv._npm_dependencies(resolved):
+            pass
+    assert (outside / "node_modules" / "keep").is_dir()
+
+
+def test_removal_never_changes_metadata_of_a_hard_linked_file(tmp_path, monkeypatch):
+    outside = tmp_path / "outside.txt"
+    outside.write_text("keep", encoding="utf-8")
+    os.chmod(outside, 0o400)
+    mode = os.stat(outside).st_mode  # compare bits, not effective access (root may write anyway)
+    project = tmp_path / "project"
+    _npm_project_needing_a_dependency(project)
+    os.link(outside, project / "node_modules")  # a file named node_modules, hard-linked outside
+    _cache_for(project, tmp_path / "cache")
+    monkeypatch.setenv(fv.NODE_MODULES_CACHE_ENV, str(tmp_path / "cache"))
+    try:
+        # Unlinking may need the shared read-only flag cleared; refusing is the safe outcome.
+        with contextlib.suppress(TaskStoreError):
+            fv._run_check({"profile_id": "npm_test", "working_directory": "."}, project)
+        assert os.stat(outside).st_mode == mode and outside.read_text(encoding="utf-8") == "keep"
+    finally:
+        os.chmod(outside, 0o600)
+        with contextlib.suppress(OSError):
+            os.chmod(project / "node_modules", 0o600)
+
+
+def test_an_ancestor_node_modules_in_the_worktree_is_removed_too(tmp_path, monkeypatch):
+    root = tmp_path / "worktree"
+    child = root / "packages" / "child"
+    child.parent.mkdir(parents=True)
+    _npm_project_needing_a_dependency(child)
+    poisoned = root / "node_modules" / "cached-dep"
+    poisoned.mkdir(parents=True)
+    (poisoned / "index.js").write_text("module.exports = 0;\n", encoding="utf-8")
+    (tmp_path / "cache").mkdir()  # configured; the child's lockfile is not prepared
+    monkeypatch.setenv(fv.NODE_MODULES_CACHE_ENV, str(tmp_path / "cache"))
+    with fv._npm_dependencies(child.resolve(), root.resolve()):
+        assert not os.path.lexists(root / "node_modules")
+
+
+def test_a_descendant_leftover_is_removed_before_a_root_check(tmp_path, monkeypatch):
+    root = tmp_path / "worktree"
+    _npm_project_needing_a_dependency(root)
+    poisoned = root / "packages" / "child" / "node_modules" / "cached-dep"
+    poisoned.mkdir(parents=True)
+    (poisoned / "index.js").write_text("module.exports = 0;\n", encoding="utf-8")
+    _cache_for(root, tmp_path / "cache")
+    monkeypatch.setenv(fv.NODE_MODULES_CACHE_ENV, str(tmp_path / "cache"))
+    with fv._npm_dependencies(root.resolve(), root.resolve()):
+        assert not os.path.lexists(root / "packages" / "child" / "node_modules")
+        assert (root / "node_modules" / "cached-dep" / "index.js").is_file()
+    assert fv._node_modules_in(root) == []
+
+
+def test_parent_and_child_checks_in_one_worktree_are_serialized(tmp_path, monkeypatch):
+    import threading as _threading
+    root = tmp_path / "worktree"
+    _npm_project_needing_a_dependency(root)
+    child = root / "packages" / "child"
+    child.parent.mkdir(parents=True)
+    _npm_project_needing_a_dependency(child)
+    _cache_for(root, tmp_path / "cache")
+    monkeypatch.setenv(fv.NODE_MODULES_CACHE_ENV, str(tmp_path / "cache"))
+    inside, overlap = [], []
+
+    def check(directory):
+        with fv._npm_dependencies(directory.resolve(), root.resolve()):
+            inside.append(1)
+            overlap.append(len(inside))
+            time.sleep(.2)
+            inside.pop()
+    threads = [_threading.Thread(target=check, args=(d,)) for d in (root, child, root, child)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert overlap == [1, 1, 1, 1]
+
+
+@pytest.mark.parametrize("name", ["NODE_MODULES", "Node_Modules"])
+def test_case_variants_of_node_modules_are_removed_and_links_never_written(tmp_path, monkeypatch, name):
+    project = tmp_path / "project"
+    _npm_project_needing_a_dependency(project)
+    elsewhere = _poisoned(tmp_path)
+    _link(project / name, elsewhere)
+    nested = project / "packages" / "child" / name.upper() / "cached-dep"
+    nested.mkdir(parents=True)
+    (nested / "index.js").write_text("module.exports = 0;\n", encoding="utf-8")
+    _cache_for(project, tmp_path / "cache")
+    monkeypatch.setenv(fv.NODE_MODULES_CACHE_ENV, str(tmp_path / "cache"))
+    assert fv._run_check({"profile_id": "npm_test", "working_directory": "."}, project)["exit_code"] == 0
+    assert fv._node_modules_in(project) == []
+    assert sorted(p.name for p in elsewhere.iterdir()) == ["cached-dep"]
+    assert (elsewhere / "cached-dep" / "index.js").read_text(encoding="utf-8") == "module.exports = 0;\n"
+
+
+def test_an_unlistable_directory_stops_dependency_preparation(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    _npm_project_needing_a_dependency(project)
+    _cache_for(project, tmp_path / "cache")
+    monkeypatch.setenv(fv.NODE_MODULES_CACHE_ENV, str(tmp_path / "cache"))
+    real_walk = os.walk
+
+    def walk(top, **kwargs):
+        kwargs["onerror"](PermissionError("cannot list"))
+        yield from real_walk(top, followlinks=False)
+    monkeypatch.setattr(fv.os, "walk", walk)
+    with pytest.raises(TaskStoreError, match="functional_dependencies_unavailable"):
+        with fv._npm_dependencies(project.resolve(), project.resolve()):
+            pass
+
+
+def test_node_modules_under_a_nested_git_directory_is_removed(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    _npm_project_needing_a_dependency(project)
+    hidden = project / "fixtures" / ".git" / "node_modules" / "cached-dep"
+    hidden.mkdir(parents=True)
+    (hidden / "index.js").write_text("module.exports = 0;\n", encoding="utf-8")
+    (project / ".GIT" / "node_modules").mkdir(parents=True)  # a top-level .git is searched too
+    _cache_for(project, tmp_path / "cache")
+    monkeypatch.setenv(fv.NODE_MODULES_CACHE_ENV, str(tmp_path / "cache"))
+    assert len(fv._node_modules_in(project.resolve())) == 2
+    with fv._npm_dependencies(project.resolve(), project.resolve()):
+        assert not os.path.lexists(project / "fixtures" / ".git" / "node_modules")
+        assert not os.path.lexists(project / ".GIT" / "node_modules")
+
+
+def test_links_inside_the_cache_are_copied_as_private_content(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    _npm_project_needing_a_dependency(project)
+    modules = _cache_for(project, tmp_path / "cache")
+    shared = tmp_path / "shared" / "local"
+    shared.mkdir(parents=True)
+    (shared / "index.js").write_text("module.exports = 1;\n", encoding="utf-8")
+    _link(modules / "local", shared)  # like an npm file: dependency
+    monkeypatch.setenv(fv.NODE_MODULES_CACHE_ENV, str(tmp_path / "cache"))
+    with fv._npm_dependencies(project.resolve(), project.resolve()):
+        copied = project / "node_modules" / "local"
+        assert not fv._is_link(copied) and (copied / "index.js").is_file()
+        (copied / "index.js").write_text("module.exports = 0;\n", encoding="utf-8")
+    assert (shared / "index.js").read_text(encoding="utf-8") == "module.exports = 1;\n"
+
+
+def test_links_inside_the_copy_stay_links(tmp_path):
+    root = tmp_path / "copy"
+    (root / "vitest").mkdir(parents=True)
+    (root / "vitest" / "vitest.mjs").write_text("// entry", encoding="utf-8")
+    (root / ".bin").mkdir()
+    _link(root / ".bin" / "vitest-dir", root / "vitest")
+    fv._privatize_links(root)
+    assert fv._is_link(root / ".bin" / "vitest-dir")
+
+
+def test_a_dangling_link_in_the_cache_stops_the_copy(tmp_path):
+    root = tmp_path / "copy"
+    root.mkdir()
+    gone = tmp_path / "gone"
+    gone.mkdir()
+    _link(root / "local", gone)
+    shutil.rmtree(gone) if not fv._is_link(gone) else None
+    with pytest.raises(OSError):
+        fv._privatize_links(root)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="npm .bin entries are symlinks only on POSIX")
+def test_posix_bin_link_runs_with_its_package_relative_imports(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "package.json").write_text('{"name":"bin-fixture","scripts":{"test":"node --test"}}', encoding="utf-8")
+    (project / "package-lock.json").write_text('{"name":"bin-fixture","lockfileVersion":3}', encoding="utf-8")
+    (project / "app.test.cjs").write_text(
+        "const {execFileSync} = require('node:child_process');\n"
+        "require('node:test')('bin link runs', () => require('node:assert/strict').equal(\n"
+        "  execFileSync(process.execPath, ['node_modules/.bin/tool']).toString().trim(), 'ok'));\n",
+        encoding="utf-8")
+    modules = tmp_path / "cache" / fv._lock_key(project) / "node_modules"
+    (modules / "tool" / "dist").mkdir(parents=True)
+    # Like vitest.mjs: the entry imports a path relative to its real location.
+    (modules / "tool" / "tool.js").write_text("require('./dist/cli.js');\n", encoding="utf-8")
+    (modules / "tool" / "dist" / "cli.js").write_text("console.log('ok');\n", encoding="utf-8")
+    (modules / ".bin").mkdir()
+    os.symlink("../tool/tool.js", modules / ".bin" / "tool")
+    (modules / ".package-lock.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setenv(fv.NODE_MODULES_CACHE_ENV, str(tmp_path / "cache"))
+    with fv._npm_dependencies(project.resolve(), project.resolve()):
+        assert (project / "node_modules" / ".bin" / "tool").is_symlink()
+    assert fv._run_check({"profile_id": "npm_test", "working_directory": "."}, project)["exit_code"] == 0
+
+
+def test_a_failed_open_during_removal_keeps_its_os_error(tmp_path, monkeypatch):
+    tree = tmp_path / "node_modules"
+    (tree / "private").mkdir(parents=True)
+    real_rmtree = shutil.rmtree
+
+    def rmtree(path, onexc=None, **kwargs):
+        # What rmtree does when it cannot open an unreadable directory on POSIX.
+        onexc(os.open, str(tree / "private"), PermissionError("cannot open"))
+        return real_rmtree(path, **kwargs)
+    monkeypatch.setattr(fv.shutil, "rmtree", rmtree)
+    with pytest.raises(PermissionError):
+        fv._remove_tree(tree)
+
+
+def test_removal_retries_a_read_only_entry_it_owns(tmp_path):
+    tree = tmp_path / "node_modules"
+    (tree / "pkg").mkdir(parents=True)
+    (tree / "pkg" / "index.js").write_text("x", encoding="utf-8")
+    os.chmod(tree / "pkg" / "index.js", 0o400)
+    fv._remove_tree(tree)
+    assert not os.path.lexists(tree)
