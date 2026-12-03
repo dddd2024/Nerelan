@@ -149,6 +149,9 @@ class LandingLoopController:
         self._authorize(state, window_id, "review_comment")
         store = self.control_store.task_store
         task = store.get_task(review_task_id)
+        from .conflict_review import CATEGORY as conflict_category
+        if artifacts._load_evidence(task, conflict_category, task.execution_id) is not None:
+            raise TaskStoreError("conflict_merge_review_scheduling_required")
         binding = artifacts.bind_consumer_input(store, task.id, allow_create=False)
         if (binding["goal_id"] != state["goal_id"]
                 or binding["producer"]["commit"] != state["head_sha"]):

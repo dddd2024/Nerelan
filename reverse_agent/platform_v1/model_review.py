@@ -365,6 +365,11 @@ def exact_diff(root, base, head):
 
 
 def review_authors(store, task, binding):
+    # Staged repair provenance cannot reuse a review over the original artifact.
+    # Dispatch must wait for exact-merge workspace/check scheduling support.
+    from .conflict_review import CATEGORY as conflict_category
+    if artifacts._load_evidence(task, conflict_category, task.execution_id) is not None:
+        raise TaskStoreError("conflict_merge_review_scheduling_required")
     groups = model_router.store_groups(store)
     from .control_store import PlatformControlStore
     from .goal_service import GoalService
