@@ -43,6 +43,8 @@ _CATALOG = {
 }
 # Host-prepared dependency trees for npm checks, one per exact lockfile (#1503).
 NODE_MODULES_CACHE_ENV = "REVERSE_AGENT_NODE_MODULES_CACHE"
+# Marks a node_modules this module copied in, so it is replaced and removed, never kept.
+_COPY_MARKER = ".nerelan-check-copy"
 
 
 def _lock_key(package_dir: Path) -> str | None:
@@ -50,52 +52,64 @@ def _lock_key(package_dir: Path) -> str | None:
     return hashlib.sha256(lock.read_bytes()).hexdigest() if lock.is_file() else None
 
 
-def _link_directory(link: Path, target: Path) -> None:
+def _copy_tree(source: Path, target: Path) -> None:
     if os.name == "nt":
-        # A junction needs no privilege; removing it with rmdir never touches the target.
-        result = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)],
-                                capture_output=True, check=False)
-        if result.returncode or not link.is_dir():
-            raise OSError("node_modules link failed")
+        # robocopy copies the ~26k-file tree in seconds; exit codes below 8 mean success.
+        result = subprocess.run(["robocopy", str(source), str(target), "/E", "/MT:16", "/R:1", "/W:1",
+                                 "/NFL", "/NDL", "/NJH", "/NJS", "/NP"], capture_output=True, check=False)
+        if result.returncode >= 8:
+            raise OSError("node_modules copy failed")
     else:
-        os.symlink(target, link, target_is_directory=True)
+        shutil.copytree(source, target, symlinks=True)
 
 
-def _unlink_directory(link: Path) -> None:
-    if os.name == "nt":
-        os.rmdir(link)  # removes only the junction
-    else:
-        os.unlink(link)
+def _remove_tree(path: Path) -> None:
+    def writable(function, name, _exc):
+        os.chmod(name, 0o700)
+        function(name)
+    shutil.rmtree(path, onexc=writable)
 
 
 @contextlib.contextmanager
 def _npm_dependencies(package_dir: Path):
-    """Link the host's node_modules for this exact lockfile while one npm check runs.
+    """Give one npm check a private copy of the host's node_modules for its exact lockfile.
 
     A fresh task worktree has no ``node_modules`` (it is ignored), so its runner
     could never start. Only a tree prepared by :func:`prepare_node_modules` for a
-    byte-identical ``package-lock.json`` is linked; a changed lockfile gets none and
-    the check reports that it could not run. The link is removed afterwards.
+    byte-identical ``package-lock.json`` is copied in; a changed lockfile gets none
+    and the check reports that it could not run. The check never sees the shared
+    cache (no link, no path), so code under test cannot change what a later check
+    runs, and concurrent checks never share a tree. The copy is removed afterwards;
+    a removal failure is left to workspace reclaim and never replaces the result.
     """
-    link = package_dir / "node_modules"
+    target = package_dir / "node_modules"
     root = os.environ.get(NODE_MODULES_CACHE_ENV, "").strip()
     key = _lock_key(package_dir) if root else None
     source = Path(root) / key / "node_modules" if key else None
-    if os.path.lexists(link) or source is None or not (source / ".package-lock.json").is_file():
+    if source is None or not (source / ".package-lock.json").is_file():
         yield
         return
-    _link_directory(link, source)
+    if os.path.lexists(target):
+        if not (target / _COPY_MARKER).is_file() or target.is_symlink():
+            yield  # the worktree's own node_modules is kept as it is
+            return
+        _remove_tree(target)  # a stale copy from an interrupted check is never reused
     try:
+        _copy_tree(source, target)
+        (target / _COPY_MARKER).write_text("", encoding="utf-8")
         yield
     finally:
-        _unlink_directory(link)
+        with contextlib.suppress(OSError):
+            if target.exists() and not target.is_symlink():
+                _remove_tree(target)
 
 
 def prepare_node_modules(package_dir: str | Path, cache_root: str | Path) -> Path:
     """Install a trusted checkout's locked npm dependencies into the cache (operator step).
 
-    Runs ``npm ci --ignore-scripts`` (no lifecycle scripts) in a cache directory
-    keyed by the lockfile digest, from copies of ``package.json`` and the lockfile.
+    Runs ``npm ci --ignore-scripts`` (no lifecycle scripts) from copies of
+    ``package.json`` and the lockfile in a private build directory, then renames it
+    into place, so a concurrent or interrupted run never leaves a partial tree.
     """
     package_dir, cache_root = Path(package_dir), Path(cache_root)
     key = _lock_key(package_dir)
@@ -104,6 +118,24 @@ def prepare_node_modules(package_dir: str | Path, cache_root: str | Path) -> Pat
     target = cache_root / key
     if (target / "node_modules" / ".package-lock.json").is_file():
         return target / "node_modules"
+    cache_root.mkdir(parents=True, exist_ok=True)
+    build = Path(tempfile.mkdtemp(prefix=f"{key}.build-", dir=cache_root))
+    try:
+        for name in ("package.json", "package-lock.json"):
+            shutil.copyfile(package_dir / name, build / name)
+        node, npm = _resolved_argv("npm_test")[:2]
+        subprocess.run([node, npm, "ci", "--ignore-scripts", "--no-audit", "--no-fund"], cwd=build, check=True)
+        if not (build / "node_modules" / ".package-lock.json").is_file():
+            raise OSError("npm ci left no complete node_modules")
+        try:
+            os.rename(build, target)
+        except OSError:
+            if not (target / "node_modules" / ".package-lock.json").is_file():
+                raise  # not another run's completed tree
+    finally:
+        if build.exists():
+            _remove_tree(build)
+    return target / "node_modules"
     target.mkdir(parents=True, exist_ok=True)
     for name in ("package.json", "package-lock.json"):
         shutil.copyfile(package_dir / name, target / name)

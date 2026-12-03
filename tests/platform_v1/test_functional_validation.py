@@ -693,3 +693,54 @@ def test_npm_check_keeps_an_existing_node_modules(tmp_path, monkeypatch):
     monkeypatch.setenv(fv.NODE_MODULES_CACHE_ENV, str(tmp_path / "cache"))
     assert fv._run_check({"profile_id": "npm_test", "working_directory": "."}, project)["exit_code"] == 0
     assert (project / "node_modules" / "cached-dep" / "index.js").is_file()
+
+
+def test_code_under_test_cannot_change_the_shared_dependencies(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    _npm_project_needing_a_dependency(project)
+    # The test first checks the dependency, then tries to poison it for later checks.
+    (project / "app.test.cjs").write_text(
+        "const fs = require('node:fs'); const path = require('node:path');\n"
+        "require('node:test')('uses and tampers', () => {\n"
+        "  require('node:assert/strict').equal(require('cached-dep'), 42);\n"
+        "  fs.writeFileSync(path.join(__dirname, 'node_modules', 'cached-dep', 'index.js'), 'module.exports = 0;');\n"
+        "  require('node:assert/strict').ok(!fs.realpathSync('node_modules').includes('cache'));\n"
+        "});\n", encoding="utf-8")
+    modules = _cache_for(project, tmp_path / "cache")
+    monkeypatch.setenv(fv.NODE_MODULES_CACHE_ENV, str(tmp_path / "cache"))
+    for _ in range(2):  # the second run still sees the untouched dependency
+        assert fv._run_check({"profile_id": "npm_test", "working_directory": "."}, project)["exit_code"] == 0
+        assert not os.path.lexists(project / "node_modules")
+    assert (modules / "cached-dep" / "index.js").read_text(encoding="utf-8") == "module.exports = 42;\n"
+
+
+def test_a_stale_check_copy_is_replaced_not_reused(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    _npm_project_needing_a_dependency(project)
+    stale = project / "node_modules" / "cached-dep"
+    stale.mkdir(parents=True)
+    (stale / "index.js").write_text("module.exports = 0;\n", encoding="utf-8")
+    (project / "node_modules" / fv._COPY_MARKER).write_text("", encoding="utf-8")
+    _cache_for(project, tmp_path / "cache")
+    monkeypatch.setenv(fv.NODE_MODULES_CACHE_ENV, str(tmp_path / "cache"))
+    assert fv._run_check({"profile_id": "npm_test", "working_directory": "."}, project)["exit_code"] == 0
+    assert not os.path.lexists(project / "node_modules")
+
+
+def test_prepare_builds_privately_and_reuses_a_complete_tree(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    _npm_project_needing_a_dependency(project)
+    calls = []
+
+    def fake_run(argv, cwd, check):
+        calls.append(Path(cwd))
+        (Path(cwd) / "node_modules").mkdir()
+        (Path(cwd) / "node_modules" / ".package-lock.json").write_text("{}", encoding="utf-8")
+
+    monkeypatch.setattr(fv.subprocess, "run", fake_run)
+    monkeypatch.setattr(fv, "_resolved_argv", lambda profile: ["node", "npm-cli.js", "test"])
+    first = fv.prepare_node_modules(project, tmp_path / "cache")
+    assert first == tmp_path / "cache" / fv._lock_key(project) / "node_modules"
+    assert calls[0] != first.parent  # npm ci ran in a private build directory
+    assert fv.prepare_node_modules(project, tmp_path / "cache") == first and len(calls) == 1
+    assert [p.name for p in (tmp_path / "cache").iterdir()] == [fv._lock_key(project)]
