@@ -5,6 +5,7 @@ the existing evidence table; Git's private index supplies immutable tree identit
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import locale
@@ -40,6 +41,75 @@ _CATALOG = {
     "python_pytest": {"argv": ["@python", "-m", "pytest", "-q", "-p", "no:cacheprovider"], "timeout_seconds": 600},
     "npm_test": {"argv": ["@node", "@npm_cli", "test"], "timeout_seconds": 600},
 }
+# Host-prepared dependency trees for npm checks, one per exact lockfile (#1503).
+NODE_MODULES_CACHE_ENV = "REVERSE_AGENT_NODE_MODULES_CACHE"
+
+
+def _lock_key(package_dir: Path) -> str | None:
+    lock = package_dir / "package-lock.json"
+    return hashlib.sha256(lock.read_bytes()).hexdigest() if lock.is_file() else None
+
+
+def _link_directory(link: Path, target: Path) -> None:
+    if os.name == "nt":
+        # A junction needs no privilege; removing it with rmdir never touches the target.
+        result = subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)],
+                                capture_output=True, check=False)
+        if result.returncode or not link.is_dir():
+            raise OSError("node_modules link failed")
+    else:
+        os.symlink(target, link, target_is_directory=True)
+
+
+def _unlink_directory(link: Path) -> None:
+    if os.name == "nt":
+        os.rmdir(link)  # removes only the junction
+    else:
+        os.unlink(link)
+
+
+@contextlib.contextmanager
+def _npm_dependencies(package_dir: Path):
+    """Link the host's node_modules for this exact lockfile while one npm check runs.
+
+    A fresh task worktree has no ``node_modules`` (it is ignored), so its runner
+    could never start. Only a tree prepared by :func:`prepare_node_modules` for a
+    byte-identical ``package-lock.json`` is linked; a changed lockfile gets none and
+    the check reports that it could not run. The link is removed afterwards.
+    """
+    link = package_dir / "node_modules"
+    root = os.environ.get(NODE_MODULES_CACHE_ENV, "").strip()
+    key = _lock_key(package_dir) if root else None
+    source = Path(root) / key / "node_modules" if key else None
+    if os.path.lexists(link) or source is None or not (source / ".package-lock.json").is_file():
+        yield
+        return
+    _link_directory(link, source)
+    try:
+        yield
+    finally:
+        _unlink_directory(link)
+
+
+def prepare_node_modules(package_dir: str | Path, cache_root: str | Path) -> Path:
+    """Install a trusted checkout's locked npm dependencies into the cache (operator step).
+
+    Runs ``npm ci --ignore-scripts`` (no lifecycle scripts) in a cache directory
+    keyed by the lockfile digest, from copies of ``package.json`` and the lockfile.
+    """
+    package_dir, cache_root = Path(package_dir), Path(cache_root)
+    key = _lock_key(package_dir)
+    if key is None:
+        raise ValueError("package-lock.json required")
+    target = cache_root / key
+    if (target / "node_modules" / ".package-lock.json").is_file():
+        return target / "node_modules"
+    target.mkdir(parents=True, exist_ok=True)
+    for name in ("package.json", "package-lock.json"):
+        shutil.copyfile(package_dir / name, target / name)
+    node, npm = _resolved_argv("npm_test")[:2]
+    subprocess.run([node, npm, "ci", "--ignore-scripts", "--no-audit", "--no-fund"], cwd=target, check=True)
+    return target / "node_modules"
 
 
 def canonical(value: Any) -> str:
@@ -472,7 +542,8 @@ def _run_check(check: Mapping[str, str], root: Path) -> dict[str, Any]:
             env.update(NPM_CONFIG_USERCONFIG=str(config_root / "user.npmrc"),
                        NPM_CONFIG_GLOBALCONFIG=str(config_root / "global.npmrc"),
                        NPM_CONFIG_CACHE=str(config_root / "cache"))
-        result = _run_process(check, argv, cwd, env)
+        with _npm_dependencies(cwd) if profile == "npm_test" else contextlib.nullcontext():
+            result = _run_process(check, argv, cwd, env)
         tail = result.pop("_output_tail")
         result["test_report"] = _test_report(report_kind, report, tail)
         if result["timed_out"]:
@@ -1054,3 +1125,22 @@ def accepted_checkpoint_proof(task: Any, run: Any) -> dict[str, Any]:
     except (TaskStoreError, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         return {**proof, "passed": False, "verified": False, "status": "UNVERIFIED",
                 "reason": str(exc) if isinstance(exc, TaskStoreError) else "functional_checkpoint_observation_failed"}
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """``prepare-node-modules <package dir>``: fill the npm check cache from a trusted checkout."""
+    import argparse
+    parser = argparse.ArgumentParser(prog="python -m reverse_agent.platform_v1.functional_validation")
+    sub = parser.add_subparsers(dest="command", required=True)
+    prepare = sub.add_parser("prepare-node-modules")
+    prepare.add_argument("package_dir")
+    prepare.add_argument("--cache", default=os.environ.get(NODE_MODULES_CACHE_ENV, ""))
+    args = parser.parse_args(argv)
+    if not args.cache:
+        parser.error(f"--cache or {NODE_MODULES_CACHE_ENV} is required")
+    print(prepare_node_modules(args.package_dir, args.cache))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

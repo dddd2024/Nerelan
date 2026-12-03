@@ -640,3 +640,56 @@ def test_check_environment_redirects_multi_account_runtime_files_outside_worktre
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert not (worktree / ".platform_v1_runtime").exists()
     assert (config_dir / "multi_account_break_even.json").is_file()
+
+
+def _npm_project_needing_a_dependency(root):
+    root.mkdir()
+    (root / "package.json").write_text('{"name":"dep-fixture","scripts":{"test":"node --test"}}', encoding="utf-8")
+    (root / "package-lock.json").write_text('{"name":"dep-fixture","lockfileVersion":3}', encoding="utf-8")
+    (root / "app.test.cjs").write_text(
+        "require('node:test')('uses cached dep', () => require('node:assert/strict').equal(require('cached-dep'), 42));\n",
+        encoding="utf-8")
+
+
+def _cache_for(project, cache_root):
+    key = fv._lock_key(project)
+    modules = cache_root / key / "node_modules"
+    (modules / "cached-dep").mkdir(parents=True)
+    (modules / "cached-dep" / "index.js").write_text("module.exports = 42;\n", encoding="utf-8")
+    (modules / ".package-lock.json").write_text("{}", encoding="utf-8")
+    return modules
+
+
+def test_npm_check_links_the_prepared_dependencies_for_its_exact_lockfile(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    _npm_project_needing_a_dependency(project)
+    modules = _cache_for(project, tmp_path / "cache")
+    monkeypatch.setenv(fv.NODE_MODULES_CACHE_ENV, str(tmp_path / "cache"))
+    result = fv._run_check({"profile_id": "npm_test", "working_directory": "."}, project)
+    assert result["exit_code"] == 0, result
+    # The link is gone and the shared cache is intact.
+    assert not os.path.lexists(project / "node_modules")
+    assert (modules / "cached-dep" / "index.js").is_file()
+
+
+def test_npm_check_gets_no_dependencies_for_a_changed_lockfile_or_unprepared_cache(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    _npm_project_needing_a_dependency(project)
+    _cache_for(project, tmp_path / "cache")
+    monkeypatch.setenv(fv.NODE_MODULES_CACHE_ENV, str(tmp_path / "cache"))
+    (project / "package-lock.json").write_text('{"name":"dep-fixture","lockfileVersion":3,"x":1}', encoding="utf-8")
+    assert fv._run_check({"profile_id": "npm_test", "working_directory": "."}, project)["exit_code"] != 0
+    assert not os.path.lexists(project / "node_modules")
+    monkeypatch.delenv(fv.NODE_MODULES_CACHE_ENV)
+    assert fv._run_check({"profile_id": "npm_test", "working_directory": "."}, project)["exit_code"] != 0
+
+
+def test_npm_check_keeps_an_existing_node_modules(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    _npm_project_needing_a_dependency(project)
+    (project / "node_modules" / "cached-dep").mkdir(parents=True)
+    (project / "node_modules" / "cached-dep" / "index.js").write_text("module.exports = 42;\n", encoding="utf-8")
+    _cache_for(project, tmp_path / "cache")
+    monkeypatch.setenv(fv.NODE_MODULES_CACHE_ENV, str(tmp_path / "cache"))
+    assert fv._run_check({"profile_id": "npm_test", "working_directory": "."}, project)["exit_code"] == 0
+    assert (project / "node_modules" / "cached-dep" / "index.js").is_file()
