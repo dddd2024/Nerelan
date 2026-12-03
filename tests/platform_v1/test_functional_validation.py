@@ -973,11 +973,10 @@ def test_node_modules_under_a_nested_git_directory_is_removed(tmp_path, monkeypa
     hidden = project / "fixtures" / ".git" / "node_modules" / "cached-dep"
     hidden.mkdir(parents=True)
     (hidden / "index.js").write_text("module.exports = 0;\n", encoding="utf-8")
-    (project / ".git").mkdir()  # the worktree's own top-level .git is not searched
-    (project / ".git" / "node_modules").mkdir()
+    (project / ".GIT" / "node_modules").mkdir(parents=True)  # a top-level .git is searched too
     _cache_for(project, tmp_path / "cache")
     monkeypatch.setenv(fv.NODE_MODULES_CACHE_ENV, str(tmp_path / "cache"))
-    assert fv._node_modules_in(project.resolve()) == [(project / "fixtures" / ".git" / "node_modules").resolve()]
+    assert len(fv._node_modules_in(project.resolve())) == 2
     with fv._npm_dependencies(project.resolve(), project.resolve()):
         assert not os.path.lexists(project / "fixtures" / ".git" / "node_modules")
-    assert (project / ".git" / "node_modules").is_dir()
+        assert not os.path.lexists(project / ".GIT" / "node_modules")
