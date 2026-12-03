@@ -190,6 +190,8 @@ def _npm_dependencies(package_dir: Path, worktree: Path | None = None):
             yield  # no prepared tree for this exact lockfile: the check cannot start its runner
             return
         try:
+            if os.path.lexists(target):  # any spelling of node_modules left here stops the copy
+                raise OSError("node_modules still present")
             _copy_tree(source, _contained(package_dir, target))
             yield
         finally:
@@ -198,12 +200,18 @@ def _npm_dependencies(package_dir: Path, worktree: Path | None = None):
 
 
 def _node_modules_in(scope: Path) -> list[Path]:
-    """Every ``node_modules`` (directory, link or file) under ``scope``, without following links."""
+    """Every ``node_modules`` (directory, link or file, any letter case) under ``scope``.
+
+    Links are never followed; a directory that cannot be listed stops the search
+    with an error, so nothing a check left behind can hide in it.
+    """
+    def unreadable(error: OSError) -> None:
+        raise error
+
     found = []
-    for directory, dirs, files in os.walk(scope, followlinks=False):
-        if "node_modules" in dirs or "node_modules" in files:
-            found.append(Path(directory) / "node_modules")
-        dirs[:] = [d for d in dirs if d not in {"node_modules", ".git"}
+    for directory, dirs, files in os.walk(scope, followlinks=False, onerror=unreadable):
+        found += [Path(directory) / name for name in (*dirs, *files) if name.casefold() == "node_modules"]
+        dirs[:] = [d for d in dirs if d.casefold() not in {"node_modules", ".git"}
                    and not _is_link(Path(directory) / d)]
     return found
 

@@ -932,3 +932,36 @@ def test_parent_and_child_checks_in_one_worktree_are_serialized(tmp_path, monkey
     for t in threads:
         t.join()
     assert overlap == [1, 1, 1, 1]
+
+
+@pytest.mark.parametrize("name", ["NODE_MODULES", "Node_Modules"])
+def test_case_variants_of_node_modules_are_removed_and_links_never_written(tmp_path, monkeypatch, name):
+    project = tmp_path / "project"
+    _npm_project_needing_a_dependency(project)
+    elsewhere = _poisoned(tmp_path)
+    _link(project / name, elsewhere)
+    nested = project / "packages" / "child" / name.upper() / "cached-dep"
+    nested.mkdir(parents=True)
+    (nested / "index.js").write_text("module.exports = 0;\n", encoding="utf-8")
+    _cache_for(project, tmp_path / "cache")
+    monkeypatch.setenv(fv.NODE_MODULES_CACHE_ENV, str(tmp_path / "cache"))
+    assert fv._run_check({"profile_id": "npm_test", "working_directory": "."}, project)["exit_code"] == 0
+    assert fv._node_modules_in(project) == []
+    assert sorted(p.name for p in elsewhere.iterdir()) == ["cached-dep"]
+    assert (elsewhere / "cached-dep" / "index.js").read_text(encoding="utf-8") == "module.exports = 0;\n"
+
+
+def test_an_unlistable_directory_stops_dependency_preparation(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    _npm_project_needing_a_dependency(project)
+    _cache_for(project, tmp_path / "cache")
+    monkeypatch.setenv(fv.NODE_MODULES_CACHE_ENV, str(tmp_path / "cache"))
+    real_walk = os.walk
+
+    def walk(top, **kwargs):
+        kwargs["onerror"](PermissionError("cannot list"))
+        yield from real_walk(top, followlinks=False)
+    monkeypatch.setattr(fv.os, "walk", walk)
+    with pytest.raises(TaskStoreError, match="functional_dependencies_unavailable"):
+        with fv._npm_dependencies(project.resolve(), project.resolve()):
+            pass
