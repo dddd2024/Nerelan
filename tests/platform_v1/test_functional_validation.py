@@ -660,14 +660,14 @@ def _cache_for(project, cache_root):
     return modules
 
 
-def test_npm_check_links_the_prepared_dependencies_for_its_exact_lockfile(tmp_path, monkeypatch):
+def test_npm_check_copies_the_prepared_dependencies_for_its_exact_lockfile(tmp_path, monkeypatch):
     project = tmp_path / "project"
     _npm_project_needing_a_dependency(project)
     modules = _cache_for(project, tmp_path / "cache")
     monkeypatch.setenv(fv.NODE_MODULES_CACHE_ENV, str(tmp_path / "cache"))
     result = fv._run_check({"profile_id": "npm_test", "working_directory": "."}, project)
     assert result["exit_code"] == 0, result
-    # The link is gone and the shared cache is intact.
+    # The copy is gone and the shared cache is intact.
     assert not os.path.lexists(project / "node_modules")
     assert (modules / "cached-dep" / "index.js").is_file()
 
@@ -684,13 +684,12 @@ def test_npm_check_gets_no_dependencies_for_a_changed_lockfile_or_unprepared_cac
     assert fv._run_check({"profile_id": "npm_test", "working_directory": "."}, project)["exit_code"] != 0
 
 
-def test_npm_check_keeps_an_existing_node_modules(tmp_path, monkeypatch):
+def test_without_a_prepared_tree_an_existing_node_modules_is_left_alone(tmp_path, monkeypatch):
     project = tmp_path / "project"
     _npm_project_needing_a_dependency(project)
     (project / "node_modules" / "cached-dep").mkdir(parents=True)
     (project / "node_modules" / "cached-dep" / "index.js").write_text("module.exports = 42;\n", encoding="utf-8")
-    _cache_for(project, tmp_path / "cache")
-    monkeypatch.setenv(fv.NODE_MODULES_CACHE_ENV, str(tmp_path / "cache"))
+    monkeypatch.delenv(fv.NODE_MODULES_CACHE_ENV, raising=False)
     assert fv._run_check({"profile_id": "npm_test", "working_directory": "."}, project)["exit_code"] == 0
     assert (project / "node_modules" / "cached-dep" / "index.js").is_file()
 
@@ -704,7 +703,6 @@ def test_code_under_test_cannot_change_the_shared_dependencies(tmp_path, monkeyp
         "require('node:test')('uses and tampers', () => {\n"
         "  require('node:assert/strict').equal(require('cached-dep'), 42);\n"
         "  fs.writeFileSync(path.join(__dirname, 'node_modules', 'cached-dep', 'index.js'), 'module.exports = 0;');\n"
-        "  require('node:assert/strict').ok(!fs.realpathSync('node_modules').includes('cache'));\n"
         "});\n", encoding="utf-8")
     modules = _cache_for(project, tmp_path / "cache")
     monkeypatch.setenv(fv.NODE_MODULES_CACHE_ENV, str(tmp_path / "cache"))
@@ -714,20 +712,102 @@ def test_code_under_test_cannot_change_the_shared_dependencies(tmp_path, monkeyp
     assert (modules / "cached-dep" / "index.js").read_text(encoding="utf-8") == "module.exports = 42;\n"
 
 
-def test_a_stale_check_copy_is_replaced_not_reused(tmp_path, monkeypatch):
+def _link(link, target):
+    if os.name == "nt":
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], check=True, capture_output=True)
+    else:
+        os.symlink(target, link, target_is_directory=True)
+
+
+def _poisoned(tmp_path):
+    elsewhere = tmp_path / "elsewhere"
+    (elsewhere / "cached-dep").mkdir(parents=True)
+    (elsewhere / "cached-dep" / "index.js").write_text("module.exports = 0;\n", encoding="utf-8")
+    return elsewhere
+
+
+@pytest.mark.parametrize("layout", ["link", "nested-link", "leftover"])
+def test_any_existing_node_modules_is_replaced_without_following_links(tmp_path, monkeypatch, layout):
     project = tmp_path / "project"
     _npm_project_needing_a_dependency(project)
-    stale = project / "node_modules" / "cached-dep"
-    stale.mkdir(parents=True)
-    (stale / "index.js").write_text("module.exports = 0;\n", encoding="utf-8")
-    (project / "node_modules" / fv._COPY_MARKER).write_text("", encoding="utf-8")
+    elsewhere = _poisoned(tmp_path)
+    if layout == "link":
+        _link(project / "node_modules", elsewhere)
+    elif layout == "nested-link":
+        (project / "node_modules").mkdir()
+        _link(project / "node_modules" / "cached-dep", elsewhere / "cached-dep")
+    else:  # a partial copy whose cleanup failed: no marker, wrong content
+        (project / "node_modules" / "cached-dep").mkdir(parents=True)
+        (project / "node_modules" / "cached-dep" / "index.js").write_text("module.exports = 0;\n", encoding="utf-8")
     _cache_for(project, tmp_path / "cache")
     monkeypatch.setenv(fv.NODE_MODULES_CACHE_ENV, str(tmp_path / "cache"))
     assert fv._run_check({"profile_id": "npm_test", "working_directory": "."}, project)["exit_code"] == 0
     assert not os.path.lexists(project / "node_modules")
+    # A link target outside the worktree is never written or deleted.
+    assert (elsewhere / "cached-dep" / "index.js").read_text(encoding="utf-8") == "module.exports = 0;\n"
 
 
-def test_prepare_builds_privately_and_reuses_a_complete_tree(tmp_path, monkeypatch):
+def test_an_unremovable_existing_tree_stops_the_check_as_unable_to_run(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    _npm_project_needing_a_dependency(project)
+    (project / "node_modules").mkdir()
+    _cache_for(project, tmp_path / "cache")
+    monkeypatch.setenv(fv.NODE_MODULES_CACHE_ENV, str(tmp_path / "cache"))
+
+    def stuck(path):
+        raise OSError("in use")
+    monkeypatch.setattr(fv, "_remove_tree", stuck)
+    with pytest.raises(TaskStoreError, match="functional_dependencies_unavailable"):
+        with fv._npm_dependencies(project):
+            pass
+
+
+def test_a_failed_copy_is_removed_and_the_next_check_starts_clean(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    _npm_project_needing_a_dependency(project)
+    _cache_for(project, tmp_path / "cache")
+    monkeypatch.setenv(fv.NODE_MODULES_CACHE_ENV, str(tmp_path / "cache"))
+    real_copy = fv._copy_tree
+
+    def partial_copy(source, target):
+        (target / "cached-dep").mkdir(parents=True)
+        (target / "cached-dep" / "index.js").write_text("module.exports = 0;\n", encoding="utf-8")
+        raise OSError("copy interrupted")
+    monkeypatch.setattr(fv, "_copy_tree", partial_copy)
+    with pytest.raises(OSError):
+        with fv._npm_dependencies(project):
+            pass
+    assert not os.path.lexists(project / "node_modules")
+    monkeypatch.setattr(fv, "_copy_tree", real_copy)
+    assert fv._run_check({"profile_id": "npm_test", "working_directory": "."}, project)["exit_code"] == 0
+
+
+_LOCK_HOLDER = """
+import sys, time
+from pathlib import Path
+from reverse_agent.platform_v1 import functional_validation as fv
+with fv._package_lock(Path(sys.argv[1])):
+    print("held", flush=True)
+    time.sleep(3)
+"""
+
+
+def test_checks_on_one_package_directory_are_serialized_across_processes(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    holder = subprocess.Popen([sys.executable, "-c", _LOCK_HOLDER, str(project)], stdout=subprocess.PIPE,
+                              cwd=Path(__file__).resolve().parents[2])
+    try:
+        assert holder.stdout.readline().strip() == b"held"
+        start = time.monotonic()
+        with fv._package_lock(project):
+            waited = time.monotonic() - start
+        assert waited > 1.5  # the other process held the lock
+    finally:
+        holder.wait(timeout=30)
+
+
+def test_prepare_builds_privately_reuses_a_complete_tree_and_sweeps_abandoned_builds(tmp_path, monkeypatch):
     project = tmp_path / "project"
     _npm_project_needing_a_dependency(project)
     calls = []
@@ -742,90 +822,8 @@ def test_prepare_builds_privately_and_reuses_a_complete_tree(tmp_path, monkeypat
     first = fv.prepare_node_modules(project, tmp_path / "cache")
     assert first == tmp_path / "cache" / fv._lock_key(project) / "node_modules"
     assert calls[0] != first.parent  # npm ci ran in a private build directory
+    abandoned = tmp_path / "cache" / f"{fv._lock_key(project)}.build-dead"
+    abandoned.mkdir()
+    os.utime(abandoned, (time.time() - 2 * fv._STALE_BUILD_SECONDS,) * 2)
     assert fv.prepare_node_modules(project, tmp_path / "cache") == first and len(calls) == 1
     assert [p.name for p in (tmp_path / "cache").iterdir()] == [fv._lock_key(project)]
-
-
-def _link(link, target):
-    if os.name == "nt":
-        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], check=True, capture_output=True)
-    else:
-        os.symlink(target, link, target_is_directory=True)
-
-
-def test_a_node_modules_link_is_removed_never_followed(tmp_path, monkeypatch):
-    project = tmp_path / "project"
-    _npm_project_needing_a_dependency(project)
-    elsewhere = tmp_path / "elsewhere" / "node_modules"
-    (elsewhere / "cached-dep").mkdir(parents=True)
-    (elsewhere / "cached-dep" / "index.js").write_text("module.exports = 0;\n", encoding="utf-8")
-    (elsewhere / fv._COPY_MARKER).write_text("", encoding="utf-8")  # even a marked target
-    _link(project / "node_modules", elsewhere)
-    _cache_for(project, tmp_path / "cache")
-    monkeypatch.setenv(fv.NODE_MODULES_CACHE_ENV, str(tmp_path / "cache"))
-    assert fv._run_check({"profile_id": "npm_test", "working_directory": "."}, project)["exit_code"] == 0
-    assert not os.path.lexists(project / "node_modules")
-    # The link target is untouched: no copy written through it, nothing deleted.
-    assert (elsewhere / "cached-dep" / "index.js").read_text(encoding="utf-8") == "module.exports = 0;\n"
-    assert sorted(p.name for p in elsewhere.iterdir()) == sorted(["cached-dep", fv._COPY_MARKER])
-
-
-def test_a_partial_copy_is_marked_and_a_stale_copy_never_survives_a_lock_change(tmp_path, monkeypatch):
-    project = tmp_path / "project"
-    _npm_project_needing_a_dependency(project)
-    _cache_for(project, tmp_path / "cache")
-    monkeypatch.setenv(fv.NODE_MODULES_CACHE_ENV, str(tmp_path / "cache"))
-
-    def broken_copy(source, target):
-        assert (target / fv._COPY_MARKER).is_file()  # marked before any file arrives
-        raise OSError("copy interrupted")
-    monkeypatch.setattr(fv, "_copy_tree", broken_copy)
-    monkeypatch.setattr(fv, "_remove_tree", lambda path: None)  # cleanup "fails"
-    with pytest.raises(OSError):
-        with fv._npm_dependencies(project):
-            pass
-    assert (project / "node_modules" / fv._COPY_MARKER).is_file()
-    monkeypatch.undo()
-    # The lockfile changes to an unprepared key: the stale copy is still removed first.
-    (project / "package-lock.json").write_text('{"name":"dep-fixture","lockfileVersion":3,"y":2}', encoding="utf-8")
-    monkeypatch.setenv(fv.NODE_MODULES_CACHE_ENV, str(tmp_path / "cache"))
-    with fv._npm_dependencies(project):
-        assert not os.path.lexists(project / "node_modules")
-
-
-def test_an_unremovable_stale_copy_stops_the_check_as_unable_to_run(tmp_path, monkeypatch):
-    project = tmp_path / "project"
-    _npm_project_needing_a_dependency(project)
-    (project / "node_modules").mkdir()
-    (project / "node_modules" / fv._COPY_MARKER).write_text("", encoding="utf-8")
-
-    def stuck(path):
-        raise OSError("in use")
-    monkeypatch.setattr(fv, "_remove_tree", stuck)
-    with pytest.raises(TaskStoreError, match="functional_dependencies_unavailable"):
-        with fv._npm_dependencies(project):
-            pass
-
-
-def test_checks_on_one_package_directory_are_serialized(tmp_path, monkeypatch):
-    import threading as _threading
-    project = tmp_path / "project"
-    _npm_project_needing_a_dependency(project)
-    _cache_for(project, tmp_path / "cache")
-    monkeypatch.setenv(fv.NODE_MODULES_CACHE_ENV, str(tmp_path / "cache"))
-    inside, overlap = [], []
-
-    def check():
-        with fv._npm_dependencies(project):
-            inside.append(1)
-            overlap.append(len(inside))
-            time.sleep(.2)
-            assert (project / "node_modules" / "cached-dep" / "index.js").is_file()
-            inside.pop()
-    threads = [_threading.Thread(target=check) for _ in range(3)]
-    for t in threads:
-        t.start()
-    for t in threads:
-        t.join()
-    assert overlap == [1, 1, 1]
-    assert not os.path.lexists(project / "node_modules")
