@@ -321,7 +321,12 @@ def test_latest_verdict_at_accepted_head(repo: Path) -> None:
     reject = entry(f"Nerelan-Review: REJECT {accepted}", at="2026-10-12T00:00:00Z")
     accept = entry(f"Nerelan-Review: ACCEPT {accepted}", at="2026-10-13T00:00:00Z")
     assert not carry(merges[-1], accepted, reject).accepted
-    assert carry(merges[-1], accepted, reject, accept).accepted
+    # A bare later ACCEPT no longer clears the REJECT; an explicit resolution does.
+    assert carry(merges[-1], accepted, reject, accept).reason == "unresolved_prior_reject"
+    resolved = entry(f"Nerelan-Resolved: REJECT {accepted}\nNerelan-Review: ACCEPT {accepted}",
+                     at="2026-10-14T00:00:00Z")
+    result = carry(merges[-1], accepted, reject, accept, resolved)
+    assert result.accepted and result.reason == "accepted_carried_over"
 
 
 @pytest.mark.parametrize("decision", ["ACCEPT", "REJECT"])
@@ -699,3 +704,53 @@ def test_review_command_does_not_accept_gh_auth_source(tmp_path: Path) -> None:
         landing_review.main(["review", "--event-path", str(event), "--repository", GH_REPO,
                              "--auth-source", "gh"])
     assert info.value.code == 2
+
+
+def _gate(head: str, entries: list[ReviewEntry]):
+    return landing_review.evaluate_review_with_carry_over(head, entries)
+
+
+def test_prior_reject_blocks_a_later_accept_on_a_new_head_until_resolved() -> None:
+    reject = entry(f"Findings 1-3.\n\nNerelan-Review: REJECT {OTHER}", at="2026-12-03T04:00:00Z")
+    accept = entry(f"Nerelan-Review: ACCEPT {HEAD}", at="2026-12-03T05:00:00Z")
+    assert evaluate_review(HEAD, [reject, accept]).accepted  # exact-head logic alone
+    blocked = _gate(HEAD, [reject, accept])
+    assert not blocked.accepted and blocked.reason == "unresolved_prior_reject"
+    resolved = entry(f"1. fixed in x\n2. fixed in y\n3. fixed in z\n\nNerelan-Resolved: REJECT {OTHER}\n"
+                     f"Nerelan-Review: ACCEPT {HEAD}", at="2026-12-03T06:00:00Z")
+    assert _gate(HEAD, [reject, accept, resolved]).accepted
+
+
+def test_reject_then_accept_on_the_same_head_needs_an_explicit_resolution() -> None:
+    reject = entry(f"Nerelan-Review: REJECT {HEAD}", at="2026-12-03T04:00:00Z")
+    accept = entry(f"Nerelan-Review: ACCEPT {HEAD}", at="2026-12-03T05:00:00Z")
+    assert not _gate(HEAD, [reject, accept]).accepted
+    fix = entry(f"Nerelan-Resolved: REJECT {HEAD}\nNerelan-Review: ACCEPT {HEAD}", at="2026-12-03T06:00:00Z")
+    assert _gate(HEAD, [reject, accept, fix]).accepted
+
+
+@pytest.mark.parametrize("resolution", [
+    "> Nerelan-Resolved: REJECT {sha}",                    # quoted
+    "```\nNerelan-Resolved: REJECT {sha}\n```",            # fenced
+    "see Nerelan-Resolved: REJECT {sha}",                  # not at line start
+])
+def test_resolution_must_be_an_own_line_outside_code(resolution: str) -> None:
+    reject = entry(f"Nerelan-Review: REJECT {OTHER}", at="2026-12-03T04:00:00Z")
+    accept = entry(resolution.format(sha=OTHER) + f"\nNerelan-Review: ACCEPT {HEAD}", at="2026-12-03T05:00:00Z")
+    assert not _gate(HEAD, [reject, accept]).accepted
+
+
+def test_resolution_must_be_trusted_later_and_separate() -> None:
+    reject = entry(f"Nerelan-Review: REJECT {OTHER}", at="2026-12-03T04:00:00Z")
+    accept = entry(f"Nerelan-Review: ACCEPT {HEAD}", at="2026-12-03T05:00:00Z")
+    untrusted = entry(f"Nerelan-Resolved: REJECT {OTHER}", at="2026-12-03T06:00:00Z", association="NONE")
+    earlier = entry(f"Nerelan-Resolved: REJECT {OTHER}", at="2026-12-03T03:00:00Z")
+    same = entry(f"Nerelan-Review: REJECT {OTHER}\nNerelan-Resolved: REJECT {OTHER}", at="2026-12-03T04:00:00Z")
+    for extra in (untrusted, earlier):
+        assert not _gate(HEAD, [reject, accept, extra]).accepted
+    assert not _gate(HEAD, [same, accept]).accepted
+    # A new REJECT of the same sha after its resolution opens it again.
+    resolved = entry(f"Nerelan-Resolved: REJECT {OTHER}", at="2026-12-03T06:00:00Z")
+    again = entry(f"Nerelan-Review: REJECT {OTHER}", at="2026-12-03T07:00:00Z")
+    assert _gate(HEAD, [reject, accept, resolved]).accepted
+    assert not _gate(HEAD, [reject, accept, resolved, again]).accepted

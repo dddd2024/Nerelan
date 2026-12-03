@@ -15,7 +15,9 @@ Two deterministic commands back the repository's required status checks:
     posted as a PR comment or review by an OWNER/MEMBER/COLLABORATOR. The most
     recent verdict for that head wins, so a later ``REJECT`` withdraws an
     earlier ``ACCEPT`` the next time the gate runs. A verdict for any other
-    commit requires a separate bounded proof of pure main update merges. The gate
+    commit requires a separate bounded proof of pure main update merges. A
+    trusted REJECT on any commit keeps blocking every later ACCEPT until a later
+    trusted entry states ``Nerelan-Resolved: REJECT <that sha>``. The gate
     re-runs only on pull_request events, so whoever merges
     re-checks the verdict immediately before merging (``verdict`` command).
 
@@ -48,6 +50,12 @@ from typing import Any, Iterable, Mapping, Sequence
 # ("> ..."), and nothing but closing emphasis after the sha.
 VERDICT_RE = re.compile(
     r"^ {0,3}[*_`]*Nerelan-Review:[ \t]*(ACCEPT|REJECT)[ \t]+([0-9a-fA-F]{40})[ \t*_`]*\r?$",
+    re.MULTILINE,
+)
+# A trusted reviewer's explicit statement that every blocking finding of an
+# earlier REJECT is resolved; same line shape as a verdict.
+RESOLVED_RE = re.compile(
+    r"^ {0,3}[*_`]*Nerelan-Resolved:[ \t]*REJECT[ \t]+([0-9a-fA-F]{40})[ \t*_`]*\r?$",
     re.MULTILINE,
 )
 FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
@@ -186,13 +194,43 @@ def _carry_diff(main: str, head: str) -> tuple[bytes, frozenset[bytes]]:
     return diff, changed
 
 
+def unresolved_rejects(entries: Iterable[ReviewEntry]) -> list[str]:
+    """Shas whose trusted REJECT no later trusted entry has explicitly resolved.
+
+    A REJECT's blocking findings persist across new commits, main merges and
+    later ACCEPTs (Owner instruction 2026-12-03) until a separate trusted entry
+    posted at or after it carries ``Nerelan-Resolved: REJECT <that sha>``.
+    REJECTs are read from the raw body; resolutions only outside code blocks.
+    """
+    trusted = [(i, e) for i, e in enumerate(entries)
+               if e.association in TRUSTED_ASSOCIATIONS and e.created_at]
+    resolutions = [(i, e.created_at, {sha.lower() for sha in RESOLVED_RE.findall(strip_code_fences(e.body or ""))})
+                   for i, e in trusted]
+    open_shas = set()
+    for i, e in trusted:
+        for decision, sha in VERDICT_RE.findall(e.body or ""):
+            sha = sha.lower()
+            if decision == "REJECT" and not any(j != i and at >= e.created_at and sha in shas
+                                                for j, at, shas in resolutions):
+                open_shas.add(sha)
+    return sorted(open_shas)
+
+
 def evaluate_review_with_carry_over(head_sha: str, entries: Iterable[ReviewEntry]) -> Verdict:
+    """Exact-head or carried acceptance, refused while any earlier REJECT is unresolved."""
+    entries = list(entries)
+    found = _evaluate_review_with_carry_over(head_sha, entries)
+    if found.accepted and unresolved_rejects(entries):
+        return Verdict(False, "unresolved_prior_reject", found.reviewer)
+    return found
+
+
+def _evaluate_review_with_carry_over(head_sha: str, entries: list[ReviewEntry]) -> Verdict:
     """Keep exact-head precedence, then prove at most 20 pure main update merges.
 
     origin/main must already be fetched by the caller. No network is used here.
     Merge metadata is ordered from the accepted head toward the current head.
     """
-    entries = list(entries)
     exact = evaluate_review(head_sha, entries)
     if exact.reason != "no_review_verdict_for_exact_head":
         return exact
