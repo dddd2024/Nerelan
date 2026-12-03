@@ -211,8 +211,10 @@ def _node_modules_in(scope: Path) -> list[Path]:
     found = []
     for directory, dirs, files in os.walk(scope, followlinks=False, onerror=unreadable):
         found += [Path(directory) / name for name in (*dirs, *files) if name.casefold() == "node_modules"]
-        dirs[:] = [d for d in dirs if d.casefold() not in {"node_modules", ".git"}
-                   and not _is_link(Path(directory) / d)]
+        # Only the worktree's own top-level .git is skipped; a nested one is searched like any directory.
+        top = Path(directory) == scope
+        dirs[:] = [d for d in dirs if d.casefold() != "node_modules"
+                   and not (top and d.casefold() == ".git") and not _is_link(Path(directory) / d)]
     return found
 
 
