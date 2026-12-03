@@ -77,6 +77,7 @@ def read_codex_history(codex_home: str | os.PathLike[str] | None = None, *, now:
     home = Path(codex_home or os.environ.get("CODEX_HOME") or Path.home() / ".codex")
     history = History()
     latest_at = -1.0
+    latest_has_windows = False
     for path in _recent(home / "sessions", "*/*/*/*.jsonl", now):
         model = ""
         try:
@@ -91,8 +92,11 @@ def read_codex_history(codex_home: str | os.PathLike[str] | None = None, *, now:
                 limits = payload.get("rate_limits")
                 if at is None or not isinstance(limits, dict):
                     continue
-                if at > latest_at:
-                    latest_at, history.latest = at, (payload, entry.get("timestamp"))
+                has_windows = isinstance(limits.get("primary"), dict) or isinstance(limits.get("secondary"), dict)
+                if (has_windows and (not latest_has_windows or at > latest_at)) or (
+                    not has_windows and not latest_has_windows and at > latest_at
+                ):
+                    latest_at, latest_has_windows, history.latest = at, has_windows, (payload, entry.get("timestamp"))
                 last = (payload.get("info") or {}).get("last_token_usage") if isinstance(payload.get("info"), dict) else None
                 units = 0.0
                 if isinstance(last, dict) and model:

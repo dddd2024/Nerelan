@@ -79,12 +79,19 @@ def codex_rate_limits(event: Mapping[str, Any], observed_at: str | None, *, now:
     return result
 
 
+def _has_rate_limit_windows(limits: Any) -> bool:
+    return isinstance(limits, dict) and (
+        isinstance(limits.get("primary"), dict) or isinstance(limits.get("secondary"), dict)
+    )
+
+
 def _latest_token_count(path: Path) -> tuple[dict[str, Any], str | None] | None:
     with path.open("rb") as handle:
         handle.seek(0, os.SEEK_END)
         size = handle.tell()
         handle.seek(max(0, size - _TAIL_BYTES))
         lines = handle.read().splitlines()
+    fallback: tuple[dict[str, Any], str | None] | None = None
     for raw in reversed(lines):
         if b'"token_count"' not in raw or b'"rate_limits"' not in raw:
             continue  # never decode conversation lines
@@ -95,8 +102,12 @@ def _latest_token_count(path: Path) -> tuple[dict[str, Any], str | None] | None:
         payload = entry.get("payload") if isinstance(entry, dict) else None
         if isinstance(payload, dict) and payload.get("type") == "token_count" and payload.get("rate_limits"):
             stamp = entry.get("timestamp")
-            return payload, stamp if isinstance(stamp, str) and len(stamp) <= 40 else None
-    return None
+            candidate = (payload, stamp if isinstance(stamp, str) and len(stamp) <= 40 else None)
+            if _has_rate_limit_windows(payload.get("rate_limits")):
+                return candidate
+            if fallback is None:
+                fallback = candidate
+    return fallback
 
 
 def read_codex_quota(codex_home: str | os.PathLike[str] | None = None, *, now: float | None = None) -> dict[str, Any]:

@@ -118,6 +118,40 @@ def test_codex_history_prices_usage_learns_capacity_and_lists_hits(tmp_path):
     assert "do not read" not in json.dumps(quota)
 
 
+def test_codex_quota_ignores_trailing_null_window_premium_event(tmp_path):
+    from reverse_agent.model_access.subscription_quota import read_codex_quota
+
+    resets_5h = int(time.time()) + 2 * H
+    resets_wk = int(time.time()) + 5 * 24 * H
+    _write(tmp_path / "sessions" / "2026" / "12" / "03" / "rollout-b.jsonl", [
+        {"timestamp": "2026-12-03T02:40:55.163Z", "type": "event_msg", "payload": {
+            "type": "token_count",
+            "rate_limits": {
+                "limit_id": "codex",
+                "primary": {"used_percent": 99.0, "window_minutes": 300, "resets_at": resets_5h},
+                "secondary": {"used_percent": 34.0, "window_minutes": 10080, "resets_at": resets_wk},
+                "plan_type": "plus",
+            },
+        }},
+        # Trailing metadata-only premium event with null primary/secondary must NOT wipe out codex windows
+        {"timestamp": "2026-12-03T02:40:55.855Z", "type": "event_msg", "payload": {
+            "type": "token_count",
+            "rate_limits": {
+                "limit_id": "premium",
+                "primary": None,
+                "secondary": None,
+                "plan_type": "plus",
+            },
+        }},
+    ])
+    for snap in (read_codex_quota(tmp_path), codex_quota(tmp_path)):
+        assert snap["state"] == "OBSERVED"
+        assert snap["observed_at"] == "2026-12-03T02:40:55.163Z"
+        by_win = {w["window"]: w for w in snap["windows"]}
+        assert by_win["five_hour"]["used_percent"] == 99.0
+        assert by_win["weekly"]["used_percent"] == 34.0
+
+
 def _claude_assistant(ts, msg_id, *, inp=0, out=0, model="claude-sonnet-5-5"):
     return {"type": "assistant", "timestamp": ts, "requestId": "r-" + msg_id,
             "message": {"id": msg_id, "model": model, "content": [{"type": "text", "text": "private reply"}],
