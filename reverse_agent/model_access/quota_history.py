@@ -22,6 +22,7 @@ import time
 from typing import Any
 
 from .quota_forecast import PercentSample, UsageEvent, parse_time, usage_units
+from .subscription_quota import has_usable_rate_limit_windows, valid_used_percent
 
 MAX_AGE_SECONDS = 8 * 24 * 3600
 MAX_FILES = 40
@@ -92,10 +93,7 @@ def read_codex_history(codex_home: str | os.PathLike[str] | None = None, *, now:
                 limits = payload.get("rate_limits")
                 if at is None or not isinstance(limits, dict):
                     continue
-                has_windows = any(
-                    isinstance(limits.get(k), dict) and type(limits[k].get("used_percent")) in (int, float)
-                    for k in ("primary", "secondary")
-                )
+                has_windows = has_usable_rate_limit_windows(limits)
                 if (has_windows and (not latest_has_windows or at > latest_at)) or (
                     not has_windows and not latest_has_windows and at > latest_at
                 ):
@@ -115,7 +113,7 @@ def read_codex_history(codex_home: str | os.PathLike[str] | None = None, *, now:
                     if not isinstance(window, dict):
                         continue
                     used, resets = window.get("used_percent"), window.get("resets_at")
-                    if type(used) in (int, float) and type(resets) is int:
+                    if valid_used_percent(used) and type(resets) is int:
                         history.percents.append(PercentSample(at, _WINDOWS.get(window.get("window_minutes"), key),
                                                               resets, float(used), units))
                 reached = limits.get("rate_limit_reached_type")

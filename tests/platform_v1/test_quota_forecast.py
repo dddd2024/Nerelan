@@ -166,6 +166,29 @@ def test_codex_quota_ignores_trailing_null_window_premium_event(tmp_path):
         assert by_win["weekly"]["used_percent"] == 34.0
 
 
+@pytest.mark.parametrize("invalid_used_percent", [True, -1, 101, float("nan"), float("inf")])
+def test_codex_quota_chooses_latest_usable_event_across_files(tmp_path, invalid_used_percent):
+    from reverse_agent.model_access.subscription_quota import read_codex_quota
+
+    now = time.time()
+    resets = int(now + 2 * H)
+    directory = tmp_path / "sessions" / "2026" / "12" / "03"
+    first = directory / "later-written-session.jsonl"
+    second = directory / "later-window.jsonl"
+    _write(first, [
+        _codex_event(_iso(now - 50), 30, resets),
+        _codex_event(_iso(now - 10), invalid_used_percent, resets),
+    ])
+    _write(second, [_codex_event(_iso(now - 20), 34, resets)])
+    os.utime(first, (now, now))
+    os.utime(second, (now - 1, now - 1))
+
+    for snapshot in (read_codex_quota(tmp_path, now=now), codex_quota(tmp_path, now=now)):
+        assert snapshot["observed_at"] == _iso(now - 20)
+        assert snapshot["windows"][0]["used_percent"] == 34
+    assert [sample.used_percent for sample in read_codex_history(tmp_path, now=now).percents] == [30, 34]
+
+
 def _claude_assistant(ts, msg_id, *, inp=0, out=0, model="claude-sonnet-5-5"):
     return {"type": "assistant", "timestamp": ts, "requestId": "r-" + msg_id,
             "message": {"id": msg_id, "model": model, "content": [{"type": "text", "text": "private reply"}],
