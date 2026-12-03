@@ -127,6 +127,8 @@ export function StartCard({ goal }: { goal: PlatformGoal }) {
   });
 
   const failed = report?.checks.filter((check) => !check.ok) ?? [];
+  // A window serves one repository: another repository's window blocks this goal until it ends.
+  const repositoryBlocked = failed.some((check) => check.reason.split(":", 1)[0] === "owner_window_requires_one_repository");
   const terminal = card?.confirmation === "terminal" || report?.confirmation === "terminal";
   const stale = Boolean(report?.scope) && !scopeMatchesGoal(report, goal);
   const canStart = Boolean(card && report?.ok && report.card_digest && scopeMatchesGoal(report, goal)
@@ -146,6 +148,9 @@ export function StartCard({ goal }: { goal: PlatformGoal }) {
             : "开始后持续处理任务，直到你停止。账户额度不足时会等待或换用可用账户。")
           : "选好执行窗口后点「开始」。窗口到期、任务数或 Token 用完就会停下；只开 Draft PR，不用付费 API。"}
       </p>
+      {goal.repository ? (
+        <p data-testid="start-repository" className="mt-1 text-xs text-ra-text-tertiary">仓库：{goal.repository}</p>
+      ) : null}
 
       {cardQuery.isError ? (
         <p role="alert" className="mt-3 text-sm text-ra-status-error">{(cardQuery.error as Error).message}</p>
@@ -202,6 +207,11 @@ export function StartCard({ goal }: { goal: PlatformGoal }) {
               ))}
             </ul>
           )}
+          {repositoryBlocked ? (
+            <p role="status" data-testid="start-blocked-one-repository" className="text-xs text-ra-status-warning">
+              暂时无法开始：正在运行的执行窗口属于另一个仓库，不能加入 {goal.repository || "这个仓库"} 的目标。等那个窗口结束或先停止它，再回来开始。
+            </p>
+          ) : null}
           {report.warnings?.map((warning) => (
             <p key={`${warning.warning}-${warning.goal_id ?? ""}`} className="text-xs text-ra-status-warning">
               {warning.warning === "goal_unpublishable"

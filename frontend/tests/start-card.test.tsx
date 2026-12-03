@@ -71,6 +71,19 @@ describe("start card", () => {
     expect(screen.getByTestId("start-button")).toBeDisabled();
   });
 
+  it("treats the single-repository window preflight as a blocked state with the goal's repository", async () => {
+    vi.spyOn(client, "fetchOwnerWindowCard").mockResolvedValue(CARD);
+    vi.spyOn(client, "preflightOwnerWindow").mockResolvedValue({ ...PASS, ok: false, scope: null, checks: [
+      { check: "goals", ok: false, reason: "owner_window_requires_one_repository", detail: "" }] });
+    const activate = vi.spyOn(client, "activateOwnerWindow").mockResolvedValue({} as never);
+    renderWithProviders(<StartCard goal={{ ...GOAL, repository: "local-owner/app" } as PlatformGoal} />);
+    expect(screen.getByTestId("start-repository")).toHaveTextContent("仓库：local-owner/app");
+    expect(await screen.findByTestId("start-blocked-one-repository")).toHaveTextContent("local-owner/app");
+    expect(screen.getByTestId("start-check-goals")).toHaveTextContent("一次只能启动同一个仓库的目标");
+    expect(screen.getByTestId("start-button")).toBeDisabled();
+    expect(activate).not.toHaveBeenCalled();
+  });
+
   it("asks again when the scope changed after the Owner looked", async () => {
     vi.spyOn(client, "fetchOwnerWindowCard").mockResolvedValue(CARD);
     const preflight = vi.spyOn(client, "preflightOwnerWindow").mockResolvedValue(PASS);

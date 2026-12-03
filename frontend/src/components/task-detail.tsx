@@ -17,6 +17,7 @@ import { CustomPolicyEditor } from "@/components/custom-policy-editor";
 import { ErrorState } from "@/components/error-state";
 import { EvidencePanel } from "@/components/evidence-panel";
 import { LoadingState } from "@/components/loading-state";
+import { LocalDeliveryPanel } from "@/components/local-delivery-panel";
 import { PermissionsPanel } from "@/components/permissions-panel";
 import { useBreakpoint } from "@/hooks/use-breakpoint";
 import { usePlatformStatus } from "@/hooks/use-platform";
@@ -506,6 +507,8 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
             : "发布草稿 PR 失败"}
         </p>
       ) : null}
+
+      <LocalDeliveryPanel task={displayTask} />
 
       </header>
 
