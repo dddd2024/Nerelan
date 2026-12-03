@@ -173,13 +173,17 @@ def _npm_dependencies(package_dir: Path, worktree: Path | None = None):
         return
     target = package_dir / "node_modules"
     # Node and npm also resolve from every ancestor node_modules up to the worktree root.
-    ancestors = [d for d in package_dir.parents if worktree is not None and d.is_relative_to(worktree)]
-    with _package_lock(package_dir):
+    scope = worktree if worktree is not None and package_dir.is_relative_to(worktree) else package_dir
+
+    def clear() -> None:
+        # Node and npm resolve from ancestor and (through imported sources) descendant
+        # node_modules, so every one in the worktree goes, never following a link.
+        for path in _node_modules_in(scope):
+            _remove_tree(_contained(path.parent, path))
+
+    with _package_lock(scope):  # one lock per worktree: no check removes another's copy
         try:
-            # Any existing tree goes, prepared lockfile or not, so a leftover copy is never reused.
-            for directory in ancestors:
-                _remove_tree(_contained(directory, directory / "node_modules"))
-            _remove_tree(_contained(package_dir, target))
+            clear()  # any existing tree goes, prepared lockfile or not, so nothing is reused
         except OSError as exc:
             raise TaskStoreError("functional_dependencies_unavailable") from exc
         if source is None or not (source / ".package-lock.json").is_file():
@@ -190,7 +194,18 @@ def _npm_dependencies(package_dir: Path, worktree: Path | None = None):
             yield
         finally:
             with contextlib.suppress(OSError):
-                _remove_tree(_contained(package_dir, target))
+                clear()
+
+
+def _node_modules_in(scope: Path) -> list[Path]:
+    """Every ``node_modules`` (directory, link or file) under ``scope``, without following links."""
+    found = []
+    for directory, dirs, files in os.walk(scope, followlinks=False):
+        if "node_modules" in dirs or "node_modules" in files:
+            found.append(Path(directory) / "node_modules")
+        dirs[:] = [d for d in dirs if d not in {"node_modules", ".git"}
+                   and not _is_link(Path(directory) / d)]
+    return found
 
 
 def prepare_node_modules(package_dir: str | Path, cache_root: str | Path) -> Path:

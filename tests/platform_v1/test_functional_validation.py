@@ -893,3 +893,42 @@ def test_an_ancestor_node_modules_in_the_worktree_is_removed_too(tmp_path, monke
     monkeypatch.setenv(fv.NODE_MODULES_CACHE_ENV, str(tmp_path / "cache"))
     with fv._npm_dependencies(child.resolve(), root.resolve()):
         assert not os.path.lexists(root / "node_modules")
+
+
+def test_a_descendant_leftover_is_removed_before_a_root_check(tmp_path, monkeypatch):
+    root = tmp_path / "worktree"
+    _npm_project_needing_a_dependency(root)
+    poisoned = root / "packages" / "child" / "node_modules" / "cached-dep"
+    poisoned.mkdir(parents=True)
+    (poisoned / "index.js").write_text("module.exports = 0;\n", encoding="utf-8")
+    _cache_for(root, tmp_path / "cache")
+    monkeypatch.setenv(fv.NODE_MODULES_CACHE_ENV, str(tmp_path / "cache"))
+    with fv._npm_dependencies(root.resolve(), root.resolve()):
+        assert not os.path.lexists(root / "packages" / "child" / "node_modules")
+        assert (root / "node_modules" / "cached-dep" / "index.js").is_file()
+    assert fv._node_modules_in(root) == []
+
+
+def test_parent_and_child_checks_in_one_worktree_are_serialized(tmp_path, monkeypatch):
+    import threading as _threading
+    root = tmp_path / "worktree"
+    _npm_project_needing_a_dependency(root)
+    child = root / "packages" / "child"
+    child.parent.mkdir(parents=True)
+    _npm_project_needing_a_dependency(child)
+    _cache_for(root, tmp_path / "cache")
+    monkeypatch.setenv(fv.NODE_MODULES_CACHE_ENV, str(tmp_path / "cache"))
+    inside, overlap = [], []
+
+    def check(directory):
+        with fv._npm_dependencies(directory.resolve(), root.resolve()):
+            inside.append(1)
+            overlap.append(len(inside))
+            time.sleep(.2)
+            inside.pop()
+    threads = [_threading.Thread(target=check, args=(d,)) for d in (root, child, root, child)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert overlap == [1, 1, 1, 1]
