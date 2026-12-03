@@ -149,9 +149,6 @@ class LandingLoopController:
         self._authorize(state, window_id, "review_comment")
         store = self.control_store.task_store
         task = store.get_task(review_task_id)
-        from .conflict_review import CATEGORY as conflict_category
-        if artifacts._load_evidence(task, conflict_category, task.execution_id) is not None:
-            raise TaskStoreError("conflict_merge_review_scheduling_required")
         binding = artifacts.bind_consumer_input(store, task.id, allow_create=False)
         if (binding["goal_id"] != state["goal_id"]
                 or binding["producer"]["commit"] != state["head_sha"]):
@@ -162,6 +159,9 @@ class LandingLoopController:
             raise TaskStoreError("model_review_evidence_required")
         run = store._get_durable_run(json.loads(rows[0]["detail"])["run_id"])
         evidence = model_review.verified_evidence(store, task, run, require_accept=False)
+        if ("conflict_merge" in binding and model_review.gate_decision(evidence["result"]) == "ACCEPT"
+                and task.status != "READY_FOR_REVIEW"):
+            raise TaskStoreError("conflict_merge_review_checks_pending")
         pending = store._conn.execute("SELECT * FROM platform_coordinator_claims WHERE task_id=? AND window_id=? AND status='ACTIVE'",
             (task.id, window_id)).fetchone()
         if (pending is not None and pending["owner"] == "landing-review-" + identity

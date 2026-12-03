@@ -1824,6 +1824,7 @@ class GoalService:
         continuous run only max_review_rounds bounds them.
         """
         from . import model_review, artifact_handoff as artifacts
+        from .conflict_review import CATEGORY as conflict_category
         outcomes = []
         with self.store._lock:
             owns_transaction = not self.store._conn.in_transaction
@@ -1846,6 +1847,8 @@ class GoalService:
                 for review_id, link in links.items():
                     review_plan = planned[review_id]
                     failed = self.store.get_task(link["task_id"])
+                    if artifacts._load_evidence(failed, conflict_category, failed.execution_id) is not None:
+                        continue  # Exact merge review findings belong to this landing and head.
                     if review_plan.artifact_input and artifacts.model_review_input(failed):
                         source_id = review_plan.artifact_input["plan_task_id"]
                         producer = self.store.get_task(links[source_id]["task_id"])

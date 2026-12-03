@@ -21,13 +21,32 @@ from .run_store import TaskStoreError
 CATEGORY = "ConflictMergeBinding"
 
 
+def _stable_input_digest(binding):
+    return artifacts._digest({key: value for key, value in binding.items() if key not in {"run_id", "lease_epoch"}})
+
+
+def project_merge_input(task, original):
+    """Project the exact frozen merge without changing the original ArtifactInput row."""
+    proof = artifacts._load_evidence(task, CATEGORY, task.execution_id)
+    if proof is None:
+        return original
+    if (proof["task_id"] != task.id or proof["execution_id"] != task.execution_id
+            or proof["input_digest"] != _stable_input_digest(original)
+            or proof["producer"] != original["producer"]):
+        raise TaskStoreError("conflict_review_input_mismatch")
+    merge = proof["commit"]
+    producer = {**original["producer"], "commit": merge["sha"], "tree": merge["tree"]}
+    return {**original, "producer": producer, "producer_digest": artifacts._digest(producer),
+            "conflict_merge": artifacts._digest(proof)}
+
+
 def _candidate(store, task, *, old_identity, claim_id, resolver_task_id, live_head):
     control = PlatformControlStore(store)
     contract = artifacts.load_handoff_contract(task)
     if not artifacts.model_review_input(task) or contract["capability"] != "validate_task":
         raise TaskStoreError("conflict_review_recipient_invalid")
     # Reuse the normal checks of goal/version, accepted producer and object store.
-    binding = artifacts.bind_consumer_input(store, task.id, allow_create=False)
+    binding = artifacts.bind_consumer_input(store, task.id, include_merge=False, preview=True)
     producer = binding["producer"]
     state = control.get_landing(old_identity)
     operation = control.landing_operation(old_identity, "conflict_push")
@@ -123,7 +142,7 @@ def _candidate(store, task, *, old_identity, claim_id, resolver_task_id, live_he
     usage = [dict(row) for row in store._conn.execute(
         "SELECT * FROM task_usage_observations WHERE task_id=? ORDER BY id", (resolver.id,))]
     return {"version": 1, "task_id": task.id, "execution_id": task.execution_id,
-            "contract_digest": artifacts._digest(contract), "input_digest": artifacts._digest(binding),
+            "contract_digest": artifacts._digest(contract), "input_digest": _stable_input_digest(binding),
             "producer": producer, "old_identity": old_identity, "claim_id": claim_id,
             "push_intent_digest": artifacts._digest(intent),
             "commit": expected, "head_branch": intent["head_branch"],
@@ -179,3 +198,103 @@ def verified_merge_review(store, task_id, *, live_head):
         return document
     except (KeyError, TypeError, ValueError) as exc:
         raise TaskStoreError("conflict_review_binding_invalid") from exc
+
+
+def prior_conflict_landing(control, landing):
+    """Find the conflict operation whose durable outcome identifies this new head."""
+    with control._lock:
+        rows = control._conn.execute(
+            "SELECT l.identity, o.claim_id FROM platform_landing_state l "
+            "JOIN platform_landing_operations o ON o.identity = l.identity "
+            "JOIN platform_landing_receipts r ON r.identity = o.identity AND r.claim_id = o.claim_id "
+            "WHERE l.repository=? AND l.goal_id=? AND l.pr_number=? AND l.review_round=? "
+            "AND l.phase='SUPERSEDED' AND l.parking_reason='conflict_repair_superseded' "
+            "AND o.operation='conflict_push' AND o.status='SUCCEEDED' AND r.operation=o.operation "
+            "AND r.outcome='SUCCEEDED' AND json_extract(r.evidence_json,'$.observed_head')=?",
+            (landing["repository"], landing["goal_id"], landing["pr_number"],
+             landing["review_round"] - 1, landing["head_sha"]),
+        ).fetchall()
+    if len(rows) > 1:
+        raise TaskStoreError("conflict_review_parent_ambiguous")
+    return dict(rows[0]) if rows else None
+
+
+def schedule_merge_review(goals, landing, parent, *, window_id):
+    """Replace the Goal's planned reviewer with a fresh exact-merge attempt."""
+    from .functional_validation import freeze_contract
+
+    store, control = goals.store, goals.control_store
+    goal = control.get_goal(landing["goal_id"])
+    key = f"conflict-review:{landing['identity']}"
+    with control._lock:
+        window = control.get_window(window_id)
+        window_current = control._window_current_locked(window_id)
+    if (goal.window_id != window_id or goal.status == "SUPERSEDED"
+            or not window_current
+            or not {"land_reviewed_pr", "validate_task"} <= set(window.capabilities)):
+        raise TaskStoreError("conflict_review_window_changed")
+    control.check_owner_landing_scope(window, goal.id, identity=landing["identity"])
+    existing = store.find_by_idempotency_key(key)
+    if existing is not None:
+        verified_merge_review(store, existing.id, live_head=landing["head_sha"])
+        return existing
+    if goals.task_resolver is None:
+        raise TaskStoreError("conflict_review_router_unavailable")
+    original = control.get_landing(parent["identity"])
+    links = {row["plan_task_id"]: row for row in control.list_goal_tasks(goal.id)}
+    planned = {raw["id"]: goals._normalize_task(raw, seq=seq) for seq, raw in enumerate(goal.tasks)}
+    sources = []
+    for plan_id, link in links.items():
+        task = store.get_task(link["task_id"])
+        accepted = artifacts._load_evidence(task, artifacts.ACCEPTED_CATEGORY, task.execution_id)
+        if accepted and accepted.get("commit") == original["head_sha"]:
+            sources.append((plan_id, accepted["base_commit"]))
+    if len(sources) != 1:
+        raise TaskStoreError("conflict_review_original_producer_required")
+    source_id, base = sources[0]
+    reviews = [item for item in planned.values()
+               if item.kind == "review" and item.artifact_input == {"plan_task_id": source_id}]
+    if len(reviews) != 1 or reviews[0].id not in links:
+        raise TaskStoreError("conflict_review_requires_one_planned_reviewer")
+    plan = reviews[0]
+    previous = store.get_task(links[plan.id]["task_id"])
+    if previous.status in {"PREPARING_WORKSPACE", "RUNNING", "VALIDATING"} or goals._review_intent_hold(previous, plan):
+        raise TaskStoreError("conflict_review_previous_attempt_pending")
+    resolver = store.find_by_idempotency_key("conflict-repair:" + parent["identity"])
+    if resolver is None:
+        raise TaskStoreError("conflict_review_resolver_required")
+    models = {row.model_id for row in store.list_usage_observations(resolver.id) if row.model_id}
+    if len(models) != 1:
+        raise TaskStoreError("conflict_review_authorship_ambiguous")
+    authors = dict(goals._review_authors(plan, goal, planned))
+    authors["author_models"] = tuple(sorted({*authors.get("author_models", ()), *models}))
+    choice = goals.task_resolver(plan, goal=goal, **authors)
+
+    with store._lock:
+        conn = store._conn
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            if (control.get_landing(landing["identity"]) != landing
+                    or not control._window_current_locked(window_id)
+                    or control.get_goal(goal.id) != goal):
+                raise TaskStoreError("conflict_review_schedule_changed")
+            fresh = store.create_task(
+                title=goals._execution_title(goal, plan), repository=goal.repository,
+                executor_kind=choice["executor_kind"], binding_ref=choice["binding_ref"],
+                permission_profile=previous.permission_profile, policy_ref=previous.policy_ref,
+                branch=base, idempotency_key=key,
+            )
+            goals._record_model_selection(fresh, choice)
+            freeze_contract(store, fresh, goal=goal, plan_task=plan, base_commit=base)
+            artifacts.freeze_handoff_contract(store, fresh, goal=goal, plan_task=plan, base_commit=base)
+            control.escalate_goal_task(goal.id, goal_revision=goal.revision, plan_task_id=plan.id,
+                from_task_id=previous.id, to_task_id=fresh.id, from_role=plan.agent_role,
+                to_role=plan.agent_role, reason="conflict_merge_review:" + previous.id)
+            bind_merge_review(store, fresh.id, old_identity=parent["identity"], claim_id=parent["claim_id"],
+                              resolver_task_id=resolver.id, live_head=landing["head_sha"])
+            control.refresh_goal_status(goal.id)
+            conn.commit()
+            return store.get_task(fresh.id)
+        except BaseException:
+            conn.rollback()
+            raise

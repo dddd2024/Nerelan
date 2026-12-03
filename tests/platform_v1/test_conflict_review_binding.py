@@ -5,7 +5,7 @@ import pytest
 
 from test_artifact_handoff import git
 from test_goal_functional_checks import goal_checks
-from test_model_review_execution import review_setup
+from test_model_review_execution import evidence, review_setup, run_review
 from reverse_agent.platform_v1 import artifact_handoff as artifacts, conflict_review, model_review
 from reverse_agent.platform_v1.control_store import PlatformControlStore
 from reverse_agent.platform_v1.run_store import TaskStore, TaskStoreError
@@ -76,24 +76,131 @@ def test_immutable_merge_provenance_survives_reopen_preserving_accepted_input(re
     reopened = TaskStore(store.db_path)
     try:
         assert conflict_review.verified_merge_review(reopened, recipient, live_head=args["live_head"]) == proof
-        assert artifacts.load_input_binding(reopened.get_task(recipient)) == original
+        task = reopened.get_task(recipient)
+        assert artifacts.load_input_binding(task, include_merge=False) == original
+        effective = artifacts.bind_consumer_input(reopened, recipient, allow_create=False)
+        assert effective["producer"]["commit"] == args["live_head"]
+        assert effective["producer"]["tree"] == proof["commit"]["tree"]
+        assert effective["conflict_merge"] == artifacts._digest(proof)
         assert reopened.get_task(original["producer"]["task_id"]).evidence_refs == accepted
         assert reopened.list_usage_observations(resolver) == usage
     finally:
         reopened._conn.close()
-    with pytest.raises(TaskStoreError, match="scheduling_required"):
-        model_review.review_authors(store, store.get_task(recipient), original)
+    effective = artifacts.bind_consumer_input(store, recipient, allow_create=False)
+    _, _, authors = model_review.review_authors(store, store.get_task(recipient), effective)
+    assert "resolver" in authors
+    with pytest.raises(TaskStoreError, match="review_not_independent"):
+        model_review.require_independent(("local/resolver",), "local/resolver", authors)
     from reverse_agent.platform_v1.landing_loop import LandingLoopController
     loop = LandingLoopController.__new__(LandingLoopController)
     loop.control_store = PlatformControlStore(store)
     loop._authorize = lambda *args, **kwargs: None
-    # Even a request to publish against the original head must stop before any
-    # evidence can be posted; the staging binding is never an ACCEPT verdict.
-    with pytest.raises(TaskStoreError, match="scheduling_required"):
+    # Neither the old head nor unreviewed merge provenance can produce a verdict.
+    with pytest.raises(TaskStoreError, match="landing_review_head_mismatch"):
         loop.post_review(args["old_identity"], recipient, window_id="fixture")
     with pytest.raises(TaskStoreError, match="artifact_binding_conflict"):
         store._bind_artifact_evidence(recipient, category=conflict_review.CATEGORY,
             label=store.get_task(recipient).execution_id, document={**proof, "resolver_model": "other"})
+
+
+def test_scheduling_preview_keeps_input_unbound_until_ordinary_review_lease(repair_binding):
+    store, recipient, _, args, original = repair_binding
+    store._conn.execute("DELETE FROM task_evidence WHERE task_id=? AND category='ArtifactInput'", (recipient,))
+    proof = conflict_review.bind_merge_review(store, recipient, **args)
+    assert not any(row["category"] == "ArtifactInput" for row in store.get_task(recipient).evidence_refs)
+    assert proof["producer"] == original["producer"]
+    effective = artifacts.bind_consumer_input(store, recipient)
+    assert effective["producer"]["commit"] == args["live_head"]
+    assert artifacts.load_input_binding(store.get_task(recipient), include_merge=False) == original
+
+
+def test_schedules_one_fresh_review_for_the_committed_merge(repair_binding):
+    import json
+    from reverse_agent.platform_v1.goal_service import GoalService
+
+    store, recipient, _, args, original = repair_binding
+    control = PlatformControlStore(store)
+    goal = control.get_goal(original["goal_id"])
+    before = control.get_landing(args["old_identity"])
+    window = control.get_window(goal.window_id)
+    store._conn.execute("UPDATE platform_autonomous_windows SET capabilities_json=? WHERE id=?",
+        (json.dumps(list(window.capabilities) + ["land_reviewed_pr"]), window.id))
+    landing = control.complete_conflict_repair_landing(
+        old_identity=before["identity"], repository=before["repository"], goal_id=goal.id,
+        pr_number=before["pr_number"], new_head_sha=args["live_head"], review_round=2,
+    )
+    parent = conflict_review.prior_conflict_landing(control, landing)
+    assert parent == {"identity": before["identity"], "claim_id": args["claim_id"]}
+    routes = []
+
+    def route(_plan, **kwargs):
+        routes.append(kwargs["author_models"])
+        return {"executor_kind": "codex", "binding_ref": "independent-reviewer", "model_id": "different",
+                "reason": "test_independent"}
+
+    service = GoalService(store=store, control_store=control, task_resolver=route)
+    fresh = conflict_review.schedule_merge_review(service, landing, parent, window_id=window.id)
+    assert fresh.id != recipient
+    assert len(routes) == 1 and "local/resolver" in routes[0]
+    assert control.goal_id_for_task(fresh.id) == goal.id
+    assert fresh.id in control.runnable_tasks(window.id)
+    again = conflict_review.schedule_merge_review(service, landing, parent, window_id=window.id)
+    assert again.id == fresh.id and len(routes) == 1
+    projected = artifacts.bind_consumer_input(store, fresh.id)
+    assert projected["producer"]["commit"] == args["live_head"]
+    assert artifacts.load_input_binding(store.get_task(recipient), include_merge=False) == original
+
+
+def test_existing_model_review_executes_the_exact_merge_artifact(repair_binding, review_setup):
+    import json
+    store, recipient, _, args, original = repair_binding
+    store._conn.execute("DELETE FROM task_evidence WHERE task_id=? AND category='ArtifactInput'", (recipient,))
+    proof = conflict_review.bind_merge_review(store, recipient, **args)
+    result = run_review(review_setup)
+    assert result.success, result
+    recorded = json.loads(evidence(store, recipient)[0]["detail"])
+    assert recorded["head"] == proof["commit"]["sha"]
+    assert recorded["tree"] == proof["commit"]["tree"]
+    assert recorded["authors"] == ["author", "resolver"]
+    assert recorded["result"]["verdict"] == "ACCEPT"
+    raw = artifacts.load_input_binding(store.get_task(recipient), include_merge=False)
+    assert raw["producer"] == original["producer"]
+
+    from types import SimpleNamespace
+    from reverse_agent.platform_v1.autonomy import AutonomyService, CapabilityRegistry
+    from reverse_agent.platform_v1.landing_loop import LandingLoopController
+    control = PlatformControlStore(store)
+    old = control.get_landing(args["old_identity"])
+    window = control.get_window(control.get_goal(old["goal_id"]).window_id)
+    store._conn.execute("UPDATE platform_autonomous_windows SET capabilities_json=? WHERE id=?",
+        (json.dumps(list(window.capabilities) + ["open_draft_pr"]), window.id))
+    target = control.complete_conflict_repair_landing(
+        old_identity=old["identity"], repository=old["repository"], goal_id=old["goal_id"],
+        pr_number=old["pr_number"], new_head_sha=args["live_head"], review_round=2,
+    )
+    seen = []
+    observed = {"head_sha": old["head_sha"]}
+
+    def reconcile(state, claim):
+        return {"identity": state["identity"], "operation": "review_comment", "claim_id": claim,
+                "outcome": "SUCCEEDED" if seen else "UNKNOWN"}
+
+    controller = LandingLoopController(
+        control_store=control, autonomy=AutonomyService(control_store=control, capabilities=CapabilityRegistry()),
+        github=SimpleNamespace(
+            observe_pr=lambda _state: observed,
+            post_review_comment=lambda _state, _claim, body: seen.append(body),
+            reconcile_review_comment=reconcile,
+        ),
+    )
+    with pytest.raises(TaskStoreError, match="landing_review_stale_head"):
+        controller.post_review(target["identity"], recipient, window_id=window.id)
+    assert not seen
+    observed["head_sha"] = args["live_head"]
+    receipt = controller.post_review(target["identity"], recipient, window_id=window.id)
+    assert receipt is not None and receipt["status"] == "SUCCEEDED"
+    assert len(seen) == 1
+    assert f"Nerelan-Review: ACCEPT {args['live_head']}" in seen[0].splitlines()
 
 
 @pytest.mark.parametrize("change,reason", [

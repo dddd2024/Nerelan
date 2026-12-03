@@ -631,6 +631,9 @@ class UnattendedCoordinator:
                 continue
             goal = self.control_store.get_goal(row["goal_id"])
             if goal.window_id:
+                current = self.control_store.get_landing(row["identity"])
+                if not self._conflict_review_ready(current, goal.window_id):
+                    continue
                 self.landing_loop.tick(row["identity"], window_id=goal.window_id)
         if window is not None and self.conflict_repairer is not None and not self._refresh_disk_hold():
             for crow in self.control_store.list_conflict_blocked_landings(limit=10):
@@ -663,6 +666,36 @@ class UnattendedCoordinator:
                 except Exception as exc:  # noqa: BLE001 - bounded conflict repair never blocks coordinator
                     self._last_error = f"conflict_repair_error:{type(exc).__name__}"
                     break
+
+    def _conflict_review_ready(self, landing: dict[str, Any], window_id: str) -> bool:
+        from .conflict_review import prior_conflict_landing, schedule_merge_review
+        from .github_adapter import GitHubAdapterError
+
+        try:
+            parent = prior_conflict_landing(self.control_store, landing)
+            if parent is None:
+                return True
+            review_receipt = self.control_store.landing_operation(landing["identity"], "review_comment")
+            if review_receipt is not None and review_receipt["status"] == "SUCCEEDED":
+                return True
+            if self.goals is None or self._refresh_disk_hold():
+                return False
+            observed = self.landing_loop.github.observe_pr(landing)
+            if (observed.get("state") != "OPEN" or observed.get("repository") != landing["repository"]
+                    or observed.get("base_branch") != "main" or observed.get("head_sha") != landing["head_sha"]):
+                return False
+            if self.goals.stop_if_source_closed(landing["goal_id"], fresh=True):
+                return True  # The existing landing loop settles receipts without sending a write.
+            review = schedule_merge_review(self.goals, landing, parent, window_id=window_id)
+            ready = review.status == "READY_FOR_REVIEW"
+            rejected = review.status == "FAILED" and review.failure_classification == "model_review_rejected"
+            if not (ready or rejected):
+                return False
+            receipt = self.landing_loop.post_review(landing["identity"], review.id, window_id=window_id)
+            return bool(receipt and receipt["status"] == "SUCCEEDED")
+        except (TaskStoreError, GitHubAdapterError, OSError, ValueError, subprocess.SubprocessError) as exc:
+            self._last_error = str(exc) if isinstance(exc, TaskStoreError) else f"conflict_review_error:{type(exc).__name__}"
+            return False
 
     def _tick_impl(self, *, background: bool) -> int:
         if self._stop.is_set():
