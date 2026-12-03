@@ -151,6 +151,20 @@ def test_codex_quota_ignores_trailing_null_window_premium_event(tmp_path):
         assert by_win["five_hour"]["used_percent"] == 99.0
         assert by_win["weekly"]["used_percent"] == 34.0
 
+    # Cross-file case + empty-dict primary={} in a newer file must still recover older file's windows
+    newer = tmp_path / "sessions" / "2026" / "12" / "03" / "rollout-c.jsonl"
+    _write(newer, [
+        {"timestamp": "2026-12-03T02:45:00Z", "type": "event_msg", "payload": {
+            "type": "token_count",
+            "rate_limits": {"limit_id": "premium", "primary": {}, "secondary": None, "plan_type": "plus"},
+        }},
+    ])
+    os.utime(newer, (time.time() + 10, time.time() + 10))
+    for snap in (read_codex_quota(tmp_path), codex_quota(tmp_path)):
+        by_win = {w["window"]: w for w in snap["windows"]}
+        assert by_win["five_hour"]["used_percent"] == 99.0
+        assert by_win["weekly"]["used_percent"] == 34.0
+
 
 def _claude_assistant(ts, msg_id, *, inp=0, out=0, model="claude-sonnet-5-5"):
     return {"type": "assistant", "timestamp": ts, "requestId": "r-" + msg_id,

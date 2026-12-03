@@ -92,7 +92,10 @@ def read_codex_history(codex_home: str | os.PathLike[str] | None = None, *, now:
                 limits = payload.get("rate_limits")
                 if at is None or not isinstance(limits, dict):
                     continue
-                has_windows = isinstance(limits.get("primary"), dict) or isinstance(limits.get("secondary"), dict)
+                has_windows = any(
+                    isinstance(limits.get(k), dict) and type(limits[k].get("used_percent")) in (int, float)
+                    for k in ("primary", "secondary")
+                )
                 if (has_windows and (not latest_has_windows or at > latest_at)) or (
                     not has_windows and not latest_has_windows and at > latest_at
                 ):

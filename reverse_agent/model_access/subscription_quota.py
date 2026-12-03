@@ -79,9 +79,10 @@ def codex_rate_limits(event: Mapping[str, Any], observed_at: str | None, *, now:
     return result
 
 
-def _has_rate_limit_windows(limits: Any) -> bool:
-    return isinstance(limits, dict) and (
-        isinstance(limits.get("primary"), dict) or isinstance(limits.get("secondary"), dict)
+def has_usable_rate_limit_windows(limits: Any) -> bool:
+    return isinstance(limits, dict) and any(
+        isinstance(limits.get(k), dict) and type(limits[k].get("used_percent")) in (int, float)
+        for k in ("primary", "secondary")
     )
 
 
@@ -100,10 +101,11 @@ def _latest_token_count(path: Path) -> tuple[dict[str, Any], str | None] | None:
         except (UnicodeDecodeError, ValueError, RecursionError):
             continue
         payload = entry.get("payload") if isinstance(entry, dict) else None
-        if isinstance(payload, dict) and payload.get("type") == "token_count" and payload.get("rate_limits"):
+        limits = payload.get("rate_limits") if isinstance(payload, dict) else None
+        if isinstance(payload, dict) and payload.get("type") == "token_count" and isinstance(limits, dict) and limits:
             stamp = entry.get("timestamp")
             candidate = (payload, stamp if isinstance(stamp, str) and len(stamp) <= 40 else None)
-            if _has_rate_limit_windows(payload.get("rate_limits")):
+            if has_usable_rate_limit_windows(limits):
                 return candidate
             if fallback is None:
                 fallback = candidate
@@ -122,13 +124,19 @@ def read_codex_quota(codex_home: str | os.PathLike[str] | None = None, *, now: f
                        key=lambda p: p.stat().st_mtime, reverse=True)[:_MAX_FILES]
     except OSError:
         return unknown("codex_sessions_unreadable")
+    fallback: tuple[dict[str, Any], str | None] | None = None
     for path in files:
         try:
             found = _latest_token_count(path)
         except OSError:
             continue
         if found:
-            return codex_rate_limits(found[0], found[1], now=now)
+            if has_usable_rate_limit_windows(found[0].get("rate_limits")):
+                return codex_rate_limits(found[0], found[1], now=now)
+            if fallback is None:
+                fallback = found
+    if fallback is not None:
+        return codex_rate_limits(fallback[0], fallback[1], now=now)
     return unknown("no_recent_codex_rate_limits")
 
 
