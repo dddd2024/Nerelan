@@ -14,6 +14,7 @@ from pathlib import Path, PurePosixPath
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -74,11 +75,20 @@ def _remove_tree(path: Path) -> None:
     if _is_link(path):
         os.rmdir(path) if os.name == "nt" and not path.is_symlink() else os.unlink(path)
     elif os.path.lexists(path):
-        def writable(function, name, _exc):
-            os.chmod(name, 0o700)
-            function(name)
-        # Python 3.12+ rmtree unlinks nested symlinks and junctions instead of following them.
-        shutil.rmtree(path, onexc=writable)
+        if not path.is_dir():
+            os.unlink(path)  # a file named node_modules: unlink the name, never touch its metadata
+        else:
+            def writable(function, name, exc):
+                # Make a read-only entry removable, but never through a link or a shared
+                # (hard-linked) file: those would change metadata outside the worktree.
+                info = os.lstat(name)
+                if (stat.S_ISLNK(info.st_mode) or getattr(info, "st_reparse_tag", 0)
+                        or (not stat.S_ISDIR(info.st_mode) and info.st_nlink != 1)):
+                    raise exc
+                os.chmod(name, 0o700, follow_symlinks=False) if os.name != "nt" else os.chmod(name, 0o700)
+                function(name)
+            # Python 3.12+ rmtree unlinks nested symlinks and junctions instead of following them.
+            shutil.rmtree(path, onexc=writable)
     if os.path.lexists(path):
         raise OSError("node_modules removal failed")
 
@@ -132,7 +142,7 @@ def _package_lock(package_dir: Path):
 
 
 @contextlib.contextmanager
-def _npm_dependencies(package_dir: Path):
+def _npm_dependencies(package_dir: Path, worktree: Path | None = None):
     """Give one npm check a fresh private copy of the host's node_modules for its exact lockfile.
 
     A fresh task worktree has no ``node_modules`` (it is ignored), so its runner
@@ -148,6 +158,12 @@ def _npm_dependencies(package_dir: Path):
     one package directory are serialized across processes. The copy is removed
     afterwards; a removal failure never replaces the result, and a tree that
     cannot be removed before the copy stops the check as unable to run.
+
+    Threat model: code under test runs as the host's OS user (no sandbox, #299),
+    so it can already read or change any file that user can, including this
+    cache. These rules keep the host from handing it the shared tree or reusing a
+    tree it touched; they do not, and cannot without a sandbox, stop a concurrent
+    same-user process from racing path checks.
     """
     root = os.environ.get(NODE_MODULES_CACHE_ENV, "").strip()
     key = _lock_key(package_dir) if root else None
@@ -156,9 +172,13 @@ def _npm_dependencies(package_dir: Path):
         yield  # the host does not manage npm dependencies: nothing is touched
         return
     target = package_dir / "node_modules"
+    # Node and npm also resolve from every ancestor node_modules up to the worktree root.
+    ancestors = [d for d in package_dir.parents if worktree is not None and d.is_relative_to(worktree)]
     with _package_lock(package_dir):
         try:
             # Any existing tree goes, prepared lockfile or not, so a leftover copy is never reused.
+            for directory in ancestors:
+                _remove_tree(_contained(directory, directory / "node_modules"))
             _remove_tree(_contained(package_dir, target))
         except OSError as exc:
             raise TaskStoreError("functional_dependencies_unavailable") from exc
@@ -687,7 +707,7 @@ def _run_check(check: Mapping[str, str], root: Path) -> dict[str, Any]:
             env.update(NPM_CONFIG_USERCONFIG=str(config_root / "user.npmrc"),
                        NPM_CONFIG_GLOBALCONFIG=str(config_root / "global.npmrc"),
                        NPM_CONFIG_CACHE=str(config_root / "cache"))
-        with _npm_dependencies(cwd) if profile == "npm_test" else contextlib.nullcontext():
+        with _npm_dependencies(cwd, root) if profile == "npm_test" else contextlib.nullcontext():
             result = _run_process(check, argv, cwd, env)
         tail = result.pop("_output_tail")
         result["test_report"] = _test_report(report_kind, report, tail)
