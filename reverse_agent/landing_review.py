@@ -15,7 +15,9 @@ Two deterministic commands back the repository's required status checks:
     posted as a PR comment or review by an OWNER/MEMBER/COLLABORATOR. The most
     recent verdict for that head wins, so a later ``REJECT`` withdraws an
     earlier ``ACCEPT`` the next time the gate runs. A verdict for any other
-    commit requires a separate bounded proof of pure main update merges. The gate
+    commit requires a separate bounded proof of pure main update merges. A
+    trusted REJECT on any commit keeps blocking every later ACCEPT until a later
+    trusted entry states ``Nerelan-Resolved: REJECT <that sha>``. The gate
     re-runs only on pull_request events, so whoever merges
     re-checks the verdict immediately before merging (``verdict`` command).
 
@@ -50,8 +52,43 @@ VERDICT_RE = re.compile(
     r"^ {0,3}[*_`]*Nerelan-Review:[ \t]*(ACCEPT|REJECT)[ \t]+([0-9a-fA-F]{40})[ \t*_`]*\r?$",
     re.MULTILINE,
 )
+# A trusted reviewer's explicit statement that every blocking finding of an
+# earlier REJECT is resolved; same line shape as a verdict.
+RESOLVED_RE = re.compile(
+    r"^ {0,3}[*_`]*Nerelan-Resolved:[ \t]*REJECT[ \t]+([0-9a-fA-F]{40})[ \t*_`]*\r?$",
+    re.MULTILINE,
+)
 FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
-IGNORED_REVIEW_STATES = frozenset({"PENDING", "DISMISSED"})
+IGNORED_REVIEW_STATES = frozenset({"PENDING"})
+# Any quote or fence marker, also after a list marker, disqualifies a resolution entry.
+_QUOTE_LINE_RE = re.compile(r"^[ \t]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)*>", re.MULTILINE)
+
+
+def _plain_resolutions(body: str) -> set[str]:
+    """Shas a plain-text entry resolves; any code, HTML or quote markup voids the whole entry.
+
+    Markdown has many ways to render a line as an example (fences, inline code spans
+    across lines, HTML blocks, lazy quotes, lone CR line breaks), so instead of
+    parsing them a resolution is only read from an entry that has none of them.
+    """
+    text = _lines(body)
+    if any(mark in text for mark in ("`", "~~~", "<")) or _QUOTE_LINE_RE.search(text):
+        return set()
+    lines = text.split("\n")
+    found = set()
+    for index, line in enumerate(lines):
+        match = RESOLVED_RE.fullmatch(line)
+        # Its own paragraph: no link title, code span or other inline construct
+        # can carry it, since none of them crosses a blank line.
+        # CommonMark blank lines hold only spaces and tabs (not U+00A0 or other Unicode space).
+        if match and all(not lines[j].strip(" \t") for j in (index - 1, index + 1) if 0 <= j < len(lines)):
+            found.add(match.group(1).lower())
+    return found
+
+
+def _lines(body: str) -> str:
+    """CommonMark line endings (CRLF, lone CR, LF) as LF."""
+    return body.replace("\r\n", "\n").replace("\r", "\n")
 TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 
 # Runtime state, caches and local scratch that must never be committed.
@@ -84,6 +121,9 @@ class ReviewEntry:
     author: str
     association: str
     created_at: str
+    # A dismissed review never accepts or rejects a head, but its REJECT findings
+    # still need an explicit resolution (unresolved_rejects).
+    dismissed: bool = False
 
 
 @dataclass(frozen=True)
@@ -126,7 +166,7 @@ def strip_code_fences(body: str) -> str:
 
 def _entry_decisions(body: str, head: str) -> set[str]:
     """Verdicts an entry gives ``head``: REJECT from the raw body, ACCEPT only outside code."""
-    decisions = {"REJECT" for decision, sha in VERDICT_RE.findall(body)
+    decisions = {"REJECT" for decision, sha in VERDICT_RE.findall(_lines(body))
                  if decision == "REJECT" and sha.lower() == head}
     decisions |= {"ACCEPT" for decision, sha in VERDICT_RE.findall(strip_code_fences(body))
                   if decision == "ACCEPT" and sha.lower() == head}
@@ -140,7 +180,7 @@ def evaluate_review(head_sha: str, entries: Iterable[ReviewEntry]) -> Verdict:
         return Verdict(False, "invalid_head_sha")
     latest: tuple[str, str, str] | None = None  # (created_at, decision, author)
     for entry in entries:
-        if entry.association not in TRUSTED_ASSOCIATIONS or not entry.created_at:
+        if entry.association not in TRUSTED_ASSOCIATIONS or not entry.created_at or entry.dismissed:
             continue
         decisions = _entry_decisions(entry.body or "", head)
         if not decisions:
@@ -186,13 +226,45 @@ def _carry_diff(main: str, head: str) -> tuple[bytes, frozenset[bytes]]:
     return diff, changed
 
 
+def unresolved_rejects(entries: Iterable[ReviewEntry]) -> list[str]:
+    """Shas whose trusted REJECT no later trusted entry has explicitly resolved.
+
+    A REJECT's blocking findings persist across new commits, main merges and
+    later ACCEPTs (Owner instruction 2026-12-03) until a separate trusted entry
+    posted strictly after it carries ``Nerelan-Resolved: REJECT <that sha>``.
+    REJECTs are read from every raw body, dismissed reviews included. A
+    resolution counts only from a non-dismissed plain-text entry (no backtick,
+    ``~~~``, ``<`` or quote line anywhere), so an example or a quotation can never resolve findings.
+    """
+    trusted = [(i, e) for i, e in enumerate(entries)
+               if e.association in TRUSTED_ASSOCIATIONS and e.created_at]
+    resolutions = [(i, e.created_at, _plain_resolutions(e.body or ""))
+                   for i, e in trusted if not e.dismissed]
+    open_shas = set()
+    for i, e in trusted:
+        for decision, sha in VERDICT_RE.findall(_lines(e.body or "")):
+            sha = sha.lower()
+            if decision == "REJECT" and not any(j != i and at > e.created_at and sha in shas
+                                                for j, at, shas in resolutions):
+                open_shas.add(sha)
+    return sorted(open_shas)
+
+
 def evaluate_review_with_carry_over(head_sha: str, entries: Iterable[ReviewEntry]) -> Verdict:
+    """Exact-head or carried acceptance, refused while any earlier REJECT is unresolved."""
+    entries = list(entries)
+    found = _evaluate_review_with_carry_over(head_sha, [e for e in entries if not e.dismissed])
+    if found.accepted and unresolved_rejects(entries):
+        return Verdict(False, "unresolved_prior_reject", found.reviewer)
+    return found
+
+
+def _evaluate_review_with_carry_over(head_sha: str, entries: list[ReviewEntry]) -> Verdict:
     """Keep exact-head precedence, then prove at most 20 pure main update merges.
 
     origin/main must already be fetched by the caller. No network is used here.
     Merge metadata is ordered from the accepted head toward the current head.
     """
-    entries = list(entries)
     exact = evaluate_review(head_sha, entries)
     if exact.reason != "no_review_verdict_for_exact_head":
         return exact
@@ -416,7 +488,8 @@ def fetch_review_entries(repository: str, number: int, token: str | GhCli,
         if str(item.get("state", "")).upper() in IGNORED_REVIEW_STATES:
             continue
         entries.append(ReviewEntry(str(item.get("body") or ""), str((item.get("user") or {}).get("login", "")),
-                                   str(item.get("author_association", "")), str(item.get("submitted_at") or "")))
+                                   str(item.get("author_association", "")), str(item.get("submitted_at") or ""),
+                                   dismissed=str(item.get("state", "")).upper() == "DISMISSED"))
     return entries
 
 
