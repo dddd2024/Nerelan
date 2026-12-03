@@ -1,10 +1,14 @@
 """Provider-free end-to-end tests for bounded autonomous DIRTY-PR conflict repair."""
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 from reverse_agent.platform_v1.autonomy import AutonomyService, CapabilityRegistry
 from reverse_agent.platform_v1.conflict_repair import (
@@ -13,7 +17,8 @@ from reverse_agent.platform_v1.conflict_repair import (
 )
 from reverse_agent.platform_v1.control_store import PlatformControlStore
 from reverse_agent.platform_v1.goal_service import GoalService
-from reverse_agent.platform_v1.run_store import TaskStore
+from reverse_agent.platform_v1.landing_loop import LandingLoopController
+from reverse_agent.platform_v1.run_store import TaskStore, TaskStoreError
 
 
 def _git(args: list[str], cwd: Path) -> str:
@@ -115,6 +120,62 @@ def _setup_conflict_landing(tmp_path: Path, pr_head: str) -> tuple[PlatformContr
     return control, blocked
 
 
+def _live_loop(control, bare: Path, branch: str, *, source_closed=None, require_source_open=None):
+    def observe(state):
+        head = _git(["rev-parse", f"refs/heads/{branch}"], cwd=bare)
+        return {
+            "state": "OPEN", "repository": state["repository"], "head_repository": state["repository"],
+            "base_branch": "main", "head_branch": branch, "head_sha": head,
+            "main_sha": _git(["rev-parse", "refs/heads/main"], cwd=bare),
+            "conflicting": head == state["head_sha"],
+        }
+
+    def commit(_state, sha):
+        row = _git(["show", "-s", "--format=%H %T %P", sha], cwd=bare).split()
+        return {"sha": row[0], "tree": row[1], "parents": row[2:]}
+
+    autonomy = AutonomyService(control_store=control, capabilities=CapabilityRegistry())
+    return LandingLoopController(control_store=control, autonomy=autonomy,
+        github=SimpleNamespace(observe_pr=observe, observe_conflict_commit=commit),
+        source_issue_closed=source_closed, require_conflict_source_open=require_source_open)
+
+
+def test_conflict_push_intent_is_durable_and_bounded_to_conflict(tmp_path: Path):
+    control, blocked = _setup_conflict_landing(tmp_path, "a" * 40)
+    identity = blocked["identity"]
+    window = control.active_window()
+    assert window is not None
+    intent = {
+        "head_sha": blocked["head_sha"],
+        "main_sha": "b" * 40,
+        "new_head_sha": "c" * 40,
+        "tree_sha": "d" * 40,
+        "head_branch": "feat/pr",
+        "worktree": str(tmp_path / "retained-conflict"),
+    }
+    assert control.claim_landing_operation(identity, "merge", window_id=window.id) is None
+    with pytest.raises(TaskStoreError, match="conflict_push_state_changed"):
+        control.claim_landing_operation(
+            identity, "conflict_push", window_id=window.id, conflict_intent={**intent, "head_sha": "e" * 40},
+        )
+    claim = control.claim_landing_operation(
+        identity, "conflict_push", window_id=window.id, conflict_intent=intent,
+    )
+    assert claim is not None
+    after_restart = PlatformControlStore(TaskStore(tmp_path / "control.db"))
+    assert after_restart.conflict_push_intent(identity, claim) == intent
+    assert after_restart.pending_landing_operations(identity) == ("conflict_push",)
+    assert after_restart.claim_landing_operation(
+        identity, "conflict_push", window_id=window.id, conflict_intent=intent,
+    ) is None
+    after_restart.record_landing_outcome(
+        identity, "conflict_push", claim, outcome="UNKNOWN", evidence={"reason": "reply_missing"},
+    )
+    assert after_restart.claim_landing_operation(
+        identity, "conflict_push", window_id=window.id, conflict_intent=intent,
+    ) is None
+
+
 def test_real_git_conflict_repaired_validated_pushed_and_superseded(tmp_path: Path):
     bare, repo, pr_head, main_sha, pr_branch = _make_conflicting_repo(tmp_path)
     control, blocked = _setup_conflict_landing(tmp_path, pr_head)
@@ -134,6 +195,7 @@ def test_real_git_conflict_repaired_validated_pushed_and_superseded(tmp_path: Pa
         worktree_root=tmp_path / "wt",
         resolver=resolver,
         validation_commands=[[sys.executable, "-m", "pytest", "-q"]],
+        landing_loop=_live_loop(control, bare, pr_branch),
     )
     res = repairer.repair_landing(blocked, main_sha=main_sha, pr_branch=pr_branch, push=True)
 
@@ -154,8 +216,11 @@ def test_real_git_conflict_repaired_validated_pushed_and_superseded(tmp_path: Pa
     assert new_row["head_sha"] == res.new_head_sha
     assert new_row["review_round"] == 2
     assert new_row["phase"] == "PENDING"
-    # Temporary worktree cleaned up
-    assert list((tmp_path / "wt").iterdir()) == []
+    # The exact worktree remains available for review.
+    operation = control.landing_operation(blocked["identity"], "conflict_push")
+    assert operation["status"] == "SUCCEEDED"
+    intent = control.conflict_push_intent(blocked["identity"], operation["claim_id"])
+    assert _git(["rev-parse", "HEAD"], cwd=Path(intent["worktree"])) == remote_head
 
 
 def test_conflict_repair_fails_closed_on_leftover_markers(tmp_path: Path):
@@ -241,10 +306,49 @@ def test_conflict_repair_fails_closed_if_remote_branch_moved_no_force_push(tmp_p
         repo_dir=repo,
         worktree_root=tmp_path / "wt",
         resolver=racing_resolver,
+        landing_loop=_live_loop(control, bare, pr_branch),
     )
     res = repairer.repair_landing(blocked, main_sha=main_sha, pr_branch=pr_branch, push=True)
     assert res.status == "FAILED"
-    assert res.reason == "conflict_repair_push_failed"
+    assert res.reason == "conflict_push_scope_changed"
+
+
+@pytest.mark.parametrize("changed", ["window", "source", "source_unknown", "main"])
+def test_conflict_repair_rechecks_changed_authority_and_main(tmp_path: Path, changed: str):
+    bare, repo, pr_head, main_sha, pr_branch = _make_conflicting_repo(tmp_path)
+    control, blocked = _setup_conflict_landing(tmp_path, pr_head)
+    window = control.active_window()
+    assert window is not None
+    def require_source_open(_goal_id: str) -> None:
+        if changed == "source":
+            raise TaskStoreError("goal_source_issue_closed")
+        if changed == "source_unknown":
+            raise TaskStoreError("goal_source_issue_state_unknown")
+
+    loop = _live_loop(control, bare, pr_branch, require_source_open=require_source_open)
+
+    def resolver(wt: Path, _files: tuple[str, ...], _context: dict) -> bool:
+        (wt / "calc.py").write_text("def compute(x, bonus=0):\n    return x + 10 + bonus\n", encoding="utf8")
+        if changed == "window":
+            control.stop_window(window.id, reason="test: revoked")
+        elif changed == "main":
+            _git(["commit", "--allow-empty", "-m", "advance main"], cwd=repo)
+            _git(["push", "origin", "main"], cwd=repo)
+        return True
+
+    res = MergeConflictRepairer(
+        control_store=control, repo_dir=repo, worktree_root=tmp_path / "wt",
+        resolver=resolver, landing_loop=loop,
+    ).repair_landing(blocked, main_sha=main_sha, pr_branch=pr_branch)
+    assert res.status == "FAILED"
+    assert _git(["rev-parse", f"refs/heads/{pr_branch}"], cwd=bare) == pr_head
+    operation = control.landing_operation(blocked["identity"], "conflict_push")
+    if changed == "window":
+        assert operation is None
+    else:
+        assert operation is not None and operation["status"] == "ABSENT"
+    if changed == "source_unknown":
+        assert res.reason == "goal_source_issue_state_unknown"
 
 
 def test_conflict_repair_fails_closed_on_untracked_files_and_mutated_merge_state(tmp_path: Path):
@@ -286,13 +390,12 @@ def test_conflict_repair_fails_closed_on_untracked_files_and_mutated_merge_state
 
 
 def test_coordinator_advance_landing_triggers_conflict_repair(tmp_path: Path):
-    from types import SimpleNamespace
     from reverse_agent.platform_v1.task_runtime import ExecutorRouter
     from reverse_agent.platform_v1.unattended_coordinator import UnattendedCoordinator
 
     bare, repo, pr_head, main_sha, pr_branch = _make_conflicting_repo(tmp_path)
     control, blocked = _setup_conflict_landing(tmp_path, pr_head)
-    autonomy = AutonomyService(control_store=control, capabilities=CapabilityRegistry())
+    loop = _live_loop(control, bare, pr_branch)
 
     def resolver(wt: Path, conflicted: tuple[str, ...], ctx: dict) -> bool:
         (wt / "calc.py").write_text("def compute(x, bonus=0):\n    return x + 10 + bonus\n", encoding="utf-8")
@@ -303,23 +406,15 @@ def test_coordinator_advance_landing_triggers_conflict_repair(tmp_path: Path):
         repo_dir=repo,
         worktree_root=tmp_path / "wt",
         resolver=resolver,
+        landing_loop=loop,
     )
-    fake_github = SimpleNamespace(
-        observe_pr=lambda st: {
-            "state": "OPEN",
-            "head_sha": pr_head,
-            "main_sha": main_sha,
-            "head_branch": pr_branch,
-        }
-    )
-    fake_loop = SimpleNamespace(github=fake_github, tick=lambda *a, **k: None)
     coord = UnattendedCoordinator(
         store=control.task_store,
         control_store=control,
-        autonomy=autonomy,
+        autonomy=loop.autonomy,
         router=ExecutorRouter(),
         workspace_root=tmp_path / "ws",
-        landing_loop=fake_loop,
+        landing_loop=loop,
         conflict_repairer=repairer,
     )
     win = control.active_window()
@@ -332,13 +427,12 @@ def test_conflict_repair_reconciles_after_crash_between_push_and_local_update(tm
     """If git push succeeds remotely but the host crashes before updating local
     platform_landing_state, the next coordinator tick must reconcile the moved
     head_sha atomically without re-running the resolver or pushing again."""
-    from types import SimpleNamespace
     from reverse_agent.platform_v1.task_runtime import ExecutorRouter
     from reverse_agent.platform_v1.unattended_coordinator import UnattendedCoordinator
 
     bare, repo, pr_head, main_sha, pr_branch = _make_conflicting_repo(tmp_path)
     control, blocked = _setup_conflict_landing(tmp_path, pr_head)
-    autonomy = AutonomyService(control_store=control, capabilities=CapabilityRegistry())
+    loop = _live_loop(control, bare, pr_branch)
 
     resolver_calls = []
 
@@ -352,19 +446,17 @@ def test_conflict_repair_reconciles_after_crash_between_push_and_local_update(tm
         repo_dir=repo,
         worktree_root=tmp_path / "wt",
         resolver=resolver,
+        landing_loop=loop,
     )
 
-    # Simulate crash right after git push succeeds, before local DB commit
-    orig_complete = control.complete_conflict_repair_landing
-
-    def crashing_complete(**kwargs):
+    # The response is lost after the remote update but before the local outcome is recorded.
+    def crashing_reconcile(*args, **kwargs):
         raise RuntimeError("simulated_host_crash_after_push")
 
-    monkeypatch.setattr(control, "complete_conflict_repair_landing", crashing_complete)
-    try:
-        repairer.repair_landing(blocked, main_sha=main_sha, pr_branch=pr_branch, push=True)
-    except RuntimeError as exc:
-        assert "simulated_host_crash_after_push" in str(exc)
+    with monkeypatch.context() as seam:
+        seam.setattr(loop, "reconcile_conflict_push", crashing_reconcile)
+        with pytest.raises(RuntimeError, match="simulated_host_crash_after_push"):
+            repairer.repair_landing(blocked, main_sha=main_sha, pr_branch=pr_branch, push=True)
 
     # Remote branch HAS advanced, while local DB row is STILL BLOCKED/pull_request_merge_conflict
     pushed_head = _git(["rev-parse", f"refs/heads/{pr_branch}"], cwd=bare)
@@ -372,24 +464,16 @@ def test_conflict_repair_reconciles_after_crash_between_push_and_local_update(tm
     assert control.get_landing(blocked["identity"])["phase"] == "BLOCKED"
     assert len(resolver_calls) == 1
 
-    # Host restarts: restore DB method and run next coordinator tick
-    monkeypatch.setattr(control, "complete_conflict_repair_landing", orig_complete)
-    fake_github = SimpleNamespace(
-        observe_pr=lambda st: {
-            "state": "OPEN",
-            "head_sha": pushed_head,
-            "main_sha": main_sha,
-            "head_branch": pr_branch,
-        }
-    )
-    fake_loop = SimpleNamespace(github=fake_github, tick=lambda *a, **k: None)
+    assert control.pending_landing_operations(blocked["identity"]) == ("conflict_push",)
+    control = PlatformControlStore(TaskStore(tmp_path / "control.db"))
+    loop = _live_loop(control, bare, pr_branch)
     coord = UnattendedCoordinator(
         store=control.task_store,
         control_store=control,
-        autonomy=autonomy,
+        autonomy=loop.autonomy,
         router=ExecutorRouter(),
         workspace_root=tmp_path / "ws",
-        landing_loop=fake_loop,
+        landing_loop=loop,
         conflict_repairer=repairer,
     )
     coord._advance_landing(control.active_window())
@@ -431,7 +515,7 @@ def test_trusted_host_wires_durable_conflict_repairer_by_default(tmp_path: Path)
 
 
 def test_durable_conflict_resolver_end_to_end_reuses_durable_execution_quota_and_usage(tmp_path: Path, monkeypatch):
-    from types import SimpleNamespace
+    from threading import Event
     from reverse_agent.platform_v1.conflict_repair import DurableConflictResolver
 
     bare, repo, pr_head, main_sha, pr_branch = _make_conflicting_repo(tmp_path)
@@ -447,10 +531,21 @@ def test_durable_conflict_resolver_end_to_end_reuses_durable_execution_quota_and
     routing_host.host._task_store = store
     routing_host.host._control_store = control
     events_seen: list[str] = []
+    renewed = Event()
+    original_renewal = control.renew_claim
+
+    def record_renewal(**kwargs):
+        result = original_renewal(**kwargs)
+        if result:
+            renewed.set()
+        return result
+
+    monkeypatch.setattr(control, "renew_claim", record_renewal)
 
     class FakeDurableService:
         def execute_durable_single(self, task_id: str, *, workspace_root: str, lease_owner: str = "task-api", preprepared_worktree=None):
             assert lease_owner == "conflict-repair"
+            assert renewed.wait(5), "ordinary claim heartbeat did not renew the repair"
             assert preprepared_worktree is not None
             wt = Path(preprepared_worktree)
             assert wt.name == task_id
@@ -484,11 +579,13 @@ def test_durable_conflict_resolver_end_to_end_reuses_durable_execution_quota_and
         quota_preparer=lambda task: (events_seen.append(f"quota:{task.id}"), {"status": "OK"})[1],
         dispatch_settler=lambda tid, claimed: events_seen.append(f"settle:{tid}:{claimed}"),
         usage_reconciler=reconcile_usage,
+        claim_lease_ms=1_500,
     )
     repairer = MergeConflictRepairer(
         control_store=control,
         worktree_root=tmp_path / "conflict_ws",
         resolver=resolver,
+        landing_loop=_live_loop(control, bare, pr_branch),
         repo_dir_resolver=lambda repo_id: repo if repo_id == "dddd2024/Nerelan" else None,
         validation_commands=[[sys.executable, "-c", "import calc; assert calc.compute(2, 3) == 15"]],
     )
@@ -501,8 +598,12 @@ def test_durable_conflict_resolver_end_to_end_reuses_durable_execution_quota_and
     assert any(e.startswith("settle:") and e.endswith(":True") for e in events_seen)
     assert any(e.startswith("exec:") for e in events_seen)
     assert any(e.startswith("usage:") and e.endswith(":ACTIVE") for e in events_seen)
-    # Task worktree was cleaned up
-    assert not list((tmp_path / "task_ws").glob("task-*"))
+    # Retain the attempt and its worktree without exposing it to normal dispatch.
+    attempt = store.find_by_idempotency_key(f"conflict-repair:{blocked['identity']}")
+    assert attempt is not None and (tmp_path / "task_ws" / attempt.id).is_dir()
+    assert control.goal_id_for_task(attempt.id) == blocked["goal_id"]
+    assert control.list_goal_tasks(blocked["goal_id"]) == ()
+    assert any(item["category"] == "ConflictRepairResolution" for item in attempt.evidence_refs)
     # Real budget reservation was created via claim_task and reconciled on completion
     rows = store._conn.execute("SELECT state FROM platform_budget_reservations").fetchall()
     assert rows and all(r["state"] != "ACTIVE" for r in rows)
@@ -576,7 +677,7 @@ def test_durable_conflict_resolver_works_in_continuous_owner_window(tmp_path: Pa
         "input_digest, external_id, result, remaining_tasks, created_at, policy_revision, policy_digest, actor, "
         "confirmation_mode, preconditions_digest, budget_json, evidence_json) "
         "VALUES (?, ?, ?, 'execute_task', 'dddd2024/Nerelan', ?, 'allowed', 'owner_confirmed', "
-        "'', '', '{}', 0, ?, 1, '', 'dddd2024', ?, '', '{}', '{}')",
+        "'', '', '{}', 0, ?, 1, '', 'dddd2024', ?, '', '{}', ?)",
         (
             "rcpt-cont-1",
             window.id,
@@ -584,6 +685,11 @@ def test_durable_conflict_resolver_works_in_continuous_owner_window(tmp_path: Pa
             goal.id,
             now.isoformat().replace("+00:00", "Z"),
             OWNER_WINDOW_MODE,
+            json.dumps({
+                "goal_id": goal.id, "goal_revision": goal.revision,
+                "artifact_digest": goal.artifact_digest,
+                "envelope": {"capabilities": ["execute_task", "land_reviewed_pr"]},
+            }),
         ),
     )
     store._conn.commit()
@@ -625,6 +731,7 @@ def test_durable_conflict_resolver_works_in_continuous_owner_window(tmp_path: Pa
         control_store=control,
         worktree_root=tmp_path / "cws_cont",
         resolver=resolver,
+        landing_loop=_live_loop(control, bare, pr_branch),
         repo_dir_resolver=lambda repo_id: repo,
     )
     res = repairer.repair_landing(blocked, main_sha=main_sha, pr_branch=pr_branch, push=True)
@@ -635,9 +742,57 @@ def test_durable_conflict_resolver_works_in_continuous_owner_window(tmp_path: Pa
         "SELECT state FROM platform_budget_reservations WHERE state = 'ACTIVE'"
     ).fetchall()
     assert still_active == []
-    # Ephemeral goal link was removed so runnable_tasks() never sees the conflict-repair task
+    # The durable link stays for recovery, while normal dispatch ignores it.
     assert not control.runnable_tasks(window.id)
-    assert store._conn.execute("SELECT 1 FROM platform_goal_task_links").fetchall() == []
+    task = store.find_by_idempotency_key(f"conflict-repair:{blocked['identity']}")
+    assert task is not None and control.goal_id_for_task(task.id) == goal.id
+    assert control.list_goal_tasks(goal.id) == ()
+
+
+@pytest.mark.parametrize("tampered", [False, True])
+def test_completed_conflict_attempt_survives_restart(tmp_path: Path, tampered: bool):
+    from reverse_agent.platform_v1.conflict_repair import DurableConflictResolver
+
+    bare, repo, pr_head, main_sha, pr_branch = _make_conflicting_repo(tmp_path)
+    control, blocked = _setup_conflict_landing(tmp_path, pr_head)
+    executions = []
+
+    class FakeDurable:
+        def execute_durable_single(self, task_id, *, preprepared_worktree, **_kwargs):
+            executions.append(task_id)
+            for status in ("PREPARING_WORKSPACE", "RUNNING", "VALIDATING", "READY_FOR_REVIEW"):
+                control.task_store.transition_to(task_id, status)
+            (preprepared_worktree / "calc.py").write_text(
+                "def compute(x, bonus=0):\n    return x + 10 + bonus\n", encoding="utf8",
+            )
+            return SimpleNamespace(success=True)
+
+    def build(active, route):
+        return MergeConflictRepairer(
+            control_store=active, repo_dir=repo, worktree_root=tmp_path / "merge-worktrees",
+            resolver=DurableConflictResolver(
+                store=active.task_store, control_store=active, durable_service_factory=FakeDurable,
+                model_resolver=route, workspace_root=tmp_path / "task-worktrees",
+                repo_dir_resolver=lambda _repository: repo,
+            ),
+            landing_loop=_live_loop(active, bare, pr_branch),
+        )
+
+    first = build(control, lambda *_a, **_k: {"executor_kind": "codex", "binding_ref": "native"})
+    assert first.repair_landing(blocked, main_sha=main_sha, pr_branch=pr_branch, push=False).status == "REPAIRED"
+    assert len(executions) == 1
+    restarted = PlatformControlStore(TaskStore(tmp_path / "control.db"))
+    task_ws = tmp_path / "task-worktrees" / executions[0]
+    if tampered:
+        (task_ws / "calc.py").write_text("def compute(x, bonus=0):\n    return 0\n", encoding="utf8")
+
+    def no_route(*_args, **_kwargs):
+        pytest.fail("a restarted conflict repair routed a second model")
+
+    result = build(restarted, no_route).repair_landing(blocked, main_sha=main_sha, pr_branch=pr_branch)
+    assert len(executions) == 1
+    assert result.status == ("FAILED" if tampered else "REPAIRED")
+    assert _git(["rev-parse", f"refs/heads/{pr_branch}"], cwd=bare) == (pr_head if tampered else result.new_head_sha)
 
 
 def test_durable_conflict_resolver_respects_quota_hold_without_dispatching(tmp_path: Path):

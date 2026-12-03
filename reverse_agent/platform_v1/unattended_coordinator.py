@@ -33,6 +33,36 @@ _logger = logging.getLogger(__name__)
 
 
 TaskExecutor = Callable[[str], Any]
+DEFAULT_CLAIM_LEASE_MS = 15 * 60 * 1000
+
+
+def execute_with_claim_heartbeat(control_store: PlatformControlStore, *, window_id: str,
+                                 task_id: str, owner: str, epoch: int, lease_ms: int,
+                                 execute: Callable[[], Any]) -> Any:
+    """Renew the admitted epoch for as long as its guarded operation is live."""
+    stopped = threading.Event()
+
+    def renew() -> None:
+        while not stopped.wait(lease_ms / 3000):
+            try:
+                if control_store.renew_claim(
+                    window_id=window_id, task_id=task_id, owner=owner,
+                    epoch=epoch, lease_ms=lease_ms,
+                ):
+                    continue
+                _logger.warning("Coordinator claim renewal fenced: task=%s epoch=%s", task_id, epoch)
+            except Exception:
+                _logger.exception("Coordinator claim renewal failed: task=%s epoch=%s", task_id, epoch)
+            return
+
+    thread = threading.Thread(target=renew, name="coordinator-claim-renewal", daemon=True)
+    thread.start()
+    try:
+        return execute()
+    finally:
+        stopped.set()
+        thread.join()
+
 
 # Durable resume refusals that mean only the host's code identity changed under
 # the run (a redeploy), never that the run itself is untrustworthy (#1515).
@@ -121,7 +151,7 @@ class UnattendedCoordinator:
         task_executor: TaskExecutor | None = None,
         poll_interval: float = 1.0,
         reconcile_interval: float = 60.0,
-        claim_lease_ms: int = 15 * 60 * 1000,
+        claim_lease_ms: int = DEFAULT_CLAIM_LEASE_MS,
         owner: str | None = None,
         goal_escalator: Any | None = None,
         quota_preparer: Any | None = None,
@@ -609,21 +639,18 @@ class UnattendedCoordinator:
                     continue
                 landing_state = self.control_store.get_landing(crow["identity"])
                 try:
+                    operation = self.control_store.landing_operation(landing_state["identity"], "conflict_push")
+                    if operation is not None and operation["status"] != "ABSENT":
+                        self.landing_loop.reconcile_conflict_push(landing_state["identity"], window_id=window.id)
+                        continue
                     observed = self.landing_loop.github.observe_pr(dict(landing_state))
                     obs_head = str(observed.get("head_sha") or "")
-                    if observed.get("state") == "OPEN" and obs_head and obs_head != landing_state["head_sha"]:
-                        # Crash-between-push-and-local-update (or external resolving push) reconciliation:
-                        # supersede the old conflict-blocked row and register a fresh PENDING landing
-                        # row for obs_head, which still requires fresh exact-head CI and review.
-                        self.control_store.complete_conflict_repair_landing(
-                            old_identity=landing_state["identity"],
-                            repository=landing_state["repository"],
-                            goal_id=landing_state["goal_id"],
-                            pr_number=int(landing_state["pr_number"]),
-                            new_head_sha=obs_head,
-                            review_round=int(landing_state.get("review_round") or 1) + 1,
+                    if obs_head and obs_head != landing_state["head_sha"]:
+                        self.control_store.transition_conflict_landing(
+                            landing_state["identity"], phase="BLOCKED",
+                            parking_reason="conflict_repair_external_head_changed",
                         )
-                        break
+                        continue
                     if (observed.get("state") == "OPEN"
                             and obs_head == landing_state["head_sha"]
                             and observed.get("main_sha")):
@@ -939,30 +966,14 @@ class UnattendedCoordinator:
         }
 
     def _execute_with_claim_renewal(self, window_id: str, task_id: str, epoch: int) -> Any:
-        stopped = threading.Event()
-
-        def renew() -> None:
-            while not stopped.wait(self.claim_lease_ms / 3000):
-                try:
-                    if self.control_store.renew_claim(
-                        window_id=window_id, task_id=task_id, owner=self.owner,
-                        epoch=epoch, lease_ms=self.claim_lease_ms,
-                    ):
-                        continue
-                    _logger.warning("Coordinator claim renewal fenced: task=%s epoch=%s", task_id, epoch)
-                except Exception:
-                    _logger.exception("Coordinator claim renewal failed: task=%s epoch=%s", task_id, epoch)
-                return
-
-        thread = threading.Thread(target=renew, name="coordinator-claim-renewal", daemon=True)
-        thread.start()
         self._claim_local.claim = (window_id, task_id, epoch)
         try:
-            return self._execute_task(task_id)
+            return execute_with_claim_heartbeat(
+                self.control_store, window_id=window_id, task_id=task_id, owner=self.owner,
+                epoch=epoch, lease_ms=self.claim_lease_ms, execute=lambda: self._execute_task(task_id),
+            )
         finally:
             self._claim_local.claim = None
-            stopped.set()
-            thread.join()
 
     def _execute_claimed_batch(
         self,

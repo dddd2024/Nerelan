@@ -514,6 +514,22 @@ class GoalService:
             return self.control_store.supersede_closed_issue_goal(goal_id, revision=goal.revision)
         return False
 
+    def require_source_open_for_conflict_push(self, goal_id: str) -> None:
+        from .goal_source_issue import source_issue
+
+        goal = self.control_store.get_goal(goal_id)
+        if goal.status == "SUPERSEDED":
+            raise TaskStoreError("goal_source_issue_closed")
+        number = source_issue(goal)
+        if number is None:
+            return
+        state = self.source_issues.observe(goal, number) if self.source_issues is not None else None
+        if state == "CLOSED":
+            self.control_store.supersede_closed_issue_goal(goal_id, revision=goal.revision)
+            raise TaskStoreError("goal_source_issue_closed")
+        if state != "OPEN":
+            raise TaskStoreError("goal_source_issue_state_unknown")
+
     def _iter_goals(self, *, start_cursor: str | None = None, fallback_limit: int = 500):
         """Yield ``(goal, cursor_after_goal, page_next_cursor)`` across stored goals."""
         list_page = getattr(self.control_store, "list_goals_page", None)

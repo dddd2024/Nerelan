@@ -8,15 +8,20 @@ markers remain or deterministic checks fail.
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import re
 import shutil
 import subprocess
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 
 from .run_store import TaskStoreError
+from .unattended_coordinator import DEFAULT_CLAIM_LEASE_MS, execute_with_claim_heartbeat
+
+if TYPE_CHECKING:
+    from .landing_loop import LandingLoopController
 
 MAX_CONFLICT_REPAIR_ROUNDS = 2
 _CONFLICT_MARKER_RE = re.compile(r"^(?:<{7}\s|={7}$|>{7}\s)", re.MULTILINE)
@@ -50,7 +55,7 @@ def is_protected_conflict_path(path: str) -> bool:
 
 @dataclass(frozen=True)
 class ConflictRepairResult:
-    status: str  # "REPAIRED", "AUTO_MERGED", "SKIPPED", "FAILED"
+    status: str  # "REPAIRED", "AUTO_MERGED", "SKIPPED", "FAILED", "PENDING"
     reason: str
     old_head_sha: str
     new_head_sha: str = ""
@@ -99,6 +104,10 @@ def _has_conflict_markers(worktree: Path, paths: Sequence[str]) -> list[str]:
 ConflictResolver = Callable[[Path, tuple[str, ...], Mapping[str, Any]], bool]
 
 
+class ConflictRepairPending(TaskStoreError):
+    """An existing attempt must settle before another side effect is considered."""
+
+
 class MergeConflictRepairer:
     """Bounded conflict-resolution helper for BLOCKED/pull_request_merge_conflict landings."""
 
@@ -115,6 +124,7 @@ class MergeConflictRepairer:
         push_remote: str = "origin",
         max_rounds: int = MAX_CONFLICT_REPAIR_ROUNDS,
         pr_branch_lookup: Callable[[Mapping[str, Any]], str | None] | None = None,
+        landing_loop: LandingLoopController | None = None,
     ) -> None:
         if repo_dir is None and repo_dir_resolver is None:
             raise ValueError("repo_dir or repo_dir_resolver is required")
@@ -128,6 +138,7 @@ class MergeConflictRepairer:
         self.push_remote = push_remote
         self.max_rounds = max(1, int(max_rounds))
         self.pr_branch_lookup = pr_branch_lookup
+        self.landing_loop = landing_loop
 
     def _resolve_repo_dir(self, repository: str) -> Path | None:
         if self.repo_dir_resolver is not None and repository:
@@ -206,6 +217,7 @@ class MergeConflictRepairer:
             self._mark_failed(identity, "conflict_repair_worktree_add_failed")
             return ConflictRepairResult("FAILED", "conflict_repair_worktree_add_failed", head_sha)
 
+        retain_worktree = False
         try:
             merge_res = _run_git(["merge", "--no-commit", "--no-ff", main_sha], cwd=wt_path)
             conflicted = tuple(_unmerged_files(wt_path))
@@ -226,6 +238,7 @@ class MergeConflictRepairer:
                     )
                 context = {
                     "repository": repository,
+                    "landing_identity": identity,
                     "goal_id": goal_id,
                     "pr_number": pr_number,
                     "head_sha": head_sha,
@@ -234,6 +247,8 @@ class MergeConflictRepairer:
                 }
                 try:
                     ok = bool(self.resolver(wt_path, conflicted, context))
+                except ConflictRepairPending as exc:
+                    return ConflictRepairResult("PENDING", str(exc), head_sha, conflicted_files=conflicted)
                 except Exception:
                     self._mark_failed(identity, "conflict_repair_resolver_exception")
                     return ConflictRepairResult(
@@ -385,39 +400,50 @@ class MergeConflictRepairer:
                 )
             new_head_sha = parts[0]
 
-            if push:
-                # Non-force push: naturally fails if remote branch moved past head_sha.
-                push_res = _run_git(
-                    ["push", self.push_remote, f"HEAD:refs/heads/{branch}"],
-                    cwd=wt_path,
-                )
-                if push_res.returncode != 0:
-                    self._mark_failed(identity, "conflict_repair_push_failed")
-                    return ConflictRepairResult(
-                        "FAILED", "conflict_repair_push_failed", head_sha, conflicted_files=conflicted
-                    )
+            if not push:
+                return ConflictRepairResult("REPAIRED", "conflict_validated_locally", head_sha, new_head_sha, conflicted)
+            if self.landing_loop is None or not branch:
+                return ConflictRepairResult("FAILED", "conflict_repair_push_authority_required", head_sha,
+                                            conflicted_files=conflicted)
+            tree_res = _run_git(["rev-parse", f"{new_head_sha}^{{tree}}"], cwd=wt_path)
+            if tree_res.returncode != 0:
+                return ConflictRepairResult("FAILED", "conflict_repair_tree_unavailable", head_sha)
+            window_id = self.control_store.get_goal(goal_id).window_id
+            try:
+                self.landing_loop.claim_conflict_push(identity, window_id=window_id, intent={
+                    "head_sha": head_sha,
+                    "main_sha": main_sha,
+                    "new_head_sha": new_head_sha,
+                    "tree_sha": tree_res.stdout.strip(),
+                    "head_branch": branch,
+                    "worktree": str(wt_path),
+                })
+            except TaskStoreError as exc:
+                return ConflictRepairResult("FAILED", str(exc), head_sha, conflicted_files=conflicted)
 
-            next_round = int(landing.get("review_round") or 1) + 1
-            new_state = self.control_store.complete_conflict_repair_landing(
-                old_identity=identity,
-                repository=repository,
-                goal_id=goal_id,
-                pr_number=pr_number,
-                new_head_sha=new_head_sha,
-                review_round=next_round,
-            )
+            # Once the intent exists, keep its worktree for recovery and exact-head review.
+            retain_worktree = True
+            try:
+                _run_git(["push", self.push_remote, f"{new_head_sha}:refs/heads/{branch}"], cwd=wt_path)
+            except (OSError, subprocess.SubprocessError):
+                pass  # A lost reply does not prove whether the update happened.
+            new_state = self.landing_loop.reconcile_conflict_push(identity, window_id=window_id)
+            if new_state is None:
+                return ConflictRepairResult("PENDING", "conflict_repair_push_unconfirmed", head_sha,
+                                            new_head_sha, conflicted)
             return ConflictRepairResult(
                 status="AUTO_MERGED" if auto_merged else "REPAIRED",
                 reason="conflict_repaired",
                 old_head_sha=head_sha,
                 new_head_sha=new_head_sha,
                 conflicted_files=conflicted,
-                new_landing_identity=str(new_state.get("identity") or ""),
+                new_landing_identity=str(new_state["identity"]),
             )
         finally:
-            _run_git(["worktree", "remove", "--force", str(wt_path)], cwd=target_repo_dir)
-            if wt_path.exists():
-                shutil.rmtree(wt_path, ignore_errors=True)
+            if not retain_worktree:
+                _run_git(["worktree", "remove", "--force", str(wt_path)], cwd=target_repo_dir)
+                if wt_path.exists():
+                    shutil.rmtree(wt_path, ignore_errors=True)
 
     def _mark_failed(self, identity: str, reason: str) -> None:
         try:
@@ -452,6 +478,7 @@ class DurableConflictResolver:
         quota_preparer: Callable[[Any], Mapping[str, Any] | None] | None = None,
         dispatch_settler: Callable[[str, bool], None] | None = None,
         usage_reconciler: Callable[[Any], Any] | None = None,
+        claim_lease_ms: int = DEFAULT_CLAIM_LEASE_MS,
     ) -> None:
         self.store = store
         self.control_store = control_store
@@ -462,6 +489,7 @@ class DurableConflictResolver:
         self.quota_preparer = quota_preparer
         self.dispatch_settler = dispatch_settler
         self.usage_reconciler = usage_reconciler
+        self.claim_lease_ms = max(1, claim_lease_ms)
 
     def __call__(
         self,
@@ -471,6 +499,8 @@ class DurableConflictResolver:
     ) -> bool:
         try:
             return self._resolve_impl(wt_path, conflicted_files, context)
+        except ConflictRepairPending:
+            raise
         except Exception:
             return False
 
@@ -503,53 +533,46 @@ class DurableConflictResolver:
         ):
             return False
 
-        # Route with the same task shape as ordinary coding work.
-        from .goal_service import PlannedTask
+        identity = str(context.get("landing_identity") or "")
+        if not re.fullmatch(r"[0-9a-f]{64}", identity):
+            return False
+        attempt_key = f"conflict-repair:{identity}"
+        attempt = {
+            "landing_identity": identity, "goal_id": goal.id, "window_id": window.id,
+            "head_sha": head_sha, "main_sha": main_sha, "conflicted_files": list(conflicted_files),
+        }
+        task = self.store.find_by_idempotency_key(attempt_key)
+        if task is None:
+            task = self._create_attempt(
+                key=attempt_key, attempt=attempt, goal=goal, window=window,
+                repository=repository, pr_number=pr_number, head_sha=head_sha,
+            )
+            if task is None:
+                return False
 
-        probe = PlannedTask(
-            id=f"conflict-probe-{pr_number}",
-            title=f"Resolve merge conflict for PR #{pr_number}",
-            instruction="Resolve the merge while preserving the behavior from both sides.",
-            agent_role="coder",
-        )
-        try:
-            route = self.model_resolver(probe, goal=goal)
-        except Exception:
+        from .artifact_handoff import _load_evidence
+        if _load_evidence(task, "ConflictRepairAttempt", task.execution_id) != attempt:
             return False
-        if not isinstance(route, Mapping):
+        binding_ref = task.binding_ref
+        task_wt = (self.workspace_root / task.id).resolve()
+        if task_wt.parent != self.workspace_root:
             return False
-        executor_kind = str(route.get("executor_kind") or "").strip()
-        binding_ref = str(route.get("binding_ref") or route.get("binding_id") or "").strip()
-        model_profile_ref = (
-            ""
-            if executor_kind in {"codex", "claude_code"} or binding_ref
-            else str(route.get("model_profile_ref") or route.get("model_id") or "").strip()
-        )
-        if executor_kind not in {"opencode", "codex", "claude_code"} or not binding_ref:
+        if task.status == "READY_FOR_REVIEW":
+            sealed = _load_evidence(task, "ConflictRepairResolution", task.execution_id)
+            if sealed is None:
+                raise ConflictRepairPending("conflict_repair_resolution_proof_missing")
+            files = self._resolution_bytes(task_wt, conflicted_files)
+            if files is None or sealed != self._resolution_hashes(files):
+                return False
+            self._write_resolutions(wt_path, files)
+            return True
+        if task.status in {"RUNNING", "PREPARING_WORKSPACE"}:
+            raise ConflictRepairPending("conflict_repair_attempt_in_progress")
+        if task.status not in {"QUEUED", "INTERRUPTED", "QUOTA_WAIT"}:
             return False
-
-        # 2. Persist a real TaskStore task so execution, lease, usage, and evidence are durable.
-        file_list = ", ".join(conflicted_files)
-        title = (
-            f"Resolve merge conflict for PR #{pr_number} ({repository}) in [{file_list}]: "
-            "remove all conflict markers, preserve both sides, never git commit/push/reset, "
-            "and do not edit unrelated files."
-        )
-        task = self.store.create_task(
-            title=title[:500],
-            repository=repository,
-            executor_kind=executor_kind,
-            orchestration_mode="single",
-            binding_ref=binding_ref,
-            model_profile_ref=model_profile_ref,
-            permission_profile="AUTONOMOUS_WINDOW",
-            policy_ref=window.policy_id,
-            branch=head_sha,
-        )
-        self.store.add_event(
-            task.id, event_type="MODEL_SELECTED", title="Conflict repair model selected",
-            metadata={**route, "binding_ref": binding_ref},
-        )
+        resuming = task.status == "INTERRUPTED"
+        if resuming and "resume_task" not in window.capabilities:
+            return False
 
         # 3. Official quota admission + real budget reservation claim under the active window.
         if self.quota_preparer is not None:
@@ -566,78 +589,79 @@ class DurableConflictResolver:
                     self.dispatch_settler(task.id, False)
                 return False
 
-        # 4. Prepare a task-named linked worktree (<workspace_root>/<task.id>) so native
-        #    executors' worktree.name == task_id and HEAD == base_sha invariants stay intact.
+        # Reuse the task workspace and claim after restart. Never reinitialize an
+        # interrupted worktree or run a second model against an unresolved attempt.
         self.workspace_root.mkdir(parents=True, exist_ok=True)
-        task_wt = (self.workspace_root / task.id).resolve()
-        add_res = _run_git(["worktree", "add", "--detach", str(task_wt), head_sha], cwd=repo_dir)
-        if add_res.returncode != 0:
+        if not task_wt.exists():
+            if resuming or _run_git(["worktree", "add", "--detach", str(task_wt), head_sha], cwd=repo_dir).returncode:
+                if self.dispatch_settler is not None:
+                    self.dispatch_settler(task.id, False)
+                return False
+            merge_res = _run_git(["merge", "--no-commit", "--no-ff", main_sha], cwd=task_wt)
+            if merge_res.returncode == 0 or tuple(_unmerged_files(task_wt)) != conflicted_files:
+                if self.dispatch_settler is not None:
+                    self.dispatch_settler(task.id, False)
+                return False
+        if (_run_git(["rev-parse", "HEAD"], cwd=task_wt).stdout.strip() != head_sha
+                or _run_git(["rev-parse", "-q", "--verify", "MERGE_HEAD"], cwd=task_wt).stdout.strip() != main_sha):
             if self.dispatch_settler is not None:
                 self.dispatch_settler(task.id, False)
             return False
 
         claim_window_id = ""
         claim_epoch = 0
-        linked_goal = False
         succeeded = False
         try:
-            merge_res = _run_git(["merge", "--no-commit", "--no-ff", main_sha], cwd=task_wt)
-            if merge_res.returncode == 0 and not _unmerged_files(task_wt):
-                if self.dispatch_settler is not None:
-                    self.dispatch_settler(task.id, False)
-                return False
-
-            self.control_store.link_goal_task(
-                goal.id,
-                goal_revision=goal.revision,
-                plan_task_id=f"conflict-repair-pr-{pr_number}-{task.id}",
-                task_id=task.id,
-                dependencies=(),
-                seq=9000 + pr_number,
-            )
-            linked_goal = True
             try:
                 claim_epoch, _ = self.control_store.claim_task(
                     window_id=window.id,
                     task_id=task.id,
                     owner="conflict-repair",
-                    lease_ms=600_000,
+                    lease_ms=self.claim_lease_ms,
                     expected_binding=binding_ref,
                 )
                 claim_window_id = window.id
-            except TaskStoreError:
+            except TaskStoreError as exc:
                 if self.dispatch_settler is not None:
                     self.dispatch_settler(task.id, False)
+                if str(exc) in {"task_already_claimed", "unknown_claim_task_held", "window_wip_limit_reached"}:
+                    raise ConflictRepairPending(str(exc)) from exc
                 return False
             if self.dispatch_settler is not None:
                 self.dispatch_settler(task.id, True)
 
             dur_svc = self.durable_service_factory()
-            outcome = dur_svc.execute_durable_single(
-                task.id,
-                workspace_root=str(self.workspace_root),
-                lease_owner="conflict-repair",
-                preprepared_worktree=task_wt,
+            def execute():
+                if resuming:
+                    return dur_svc.resume_single(task_id=task.id, lease_owner="conflict-repair")
+                return dur_svc.execute_durable_single(
+                    task.id, workspace_root=str(self.workspace_root), lease_owner="conflict-repair",
+                    preprepared_worktree=task_wt,
+                )
+
+            outcome = execute_with_claim_heartbeat(
+                self.control_store, window_id=claim_window_id, task_id=task.id, owner="conflict-repair",
+                epoch=claim_epoch, lease_ms=self.claim_lease_ms, execute=execute,
             )
-            if not getattr(outcome, "success", False):
+            if (not getattr(outcome, "success", False)
+                    or not self.control_store.renew_claim(
+                        window_id=claim_window_id, task_id=task.id, owner="conflict-repair",
+                        epoch=claim_epoch, lease_ms=self.claim_lease_ms,
+                    )):
                 return False
 
-            # 5. Copy ONLY the exact conflicted_files (verified marker-free & contained) back to wt_path.
-            if _has_conflict_markers(task_wt, conflicted_files):
+            files = self._resolution_bytes(task_wt, conflicted_files)
+            if files is None:
                 return False
-            wt_resolved = wt_path.resolve()
-            task_wt_resolved = task_wt.resolve()
-            for rel in conflicted_files:
-                src = (task_wt_resolved / rel).resolve()
-                dst = (wt_resolved / rel).resolve()
-                if task_wt_resolved not in src.parents or wt_resolved not in dst.parents:
-                    return False
-                if not src.exists() or not src.is_file():
-                    return False
-                dst.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(src, dst)
+            sealed = self._resolution_hashes(files)
+            self.store._bind_artifact_evidence(
+                task.id, category="ConflictRepairResolution", label=task.execution_id, document=sealed,
+            )
+            self._write_resolutions(wt_path, files)
             succeeded = True
             return True
+        except ConflictRepairPending:
+            raise
         except Exception:
             return False
         finally:
@@ -657,17 +681,83 @@ class DurableConflictResolver:
                     )
                 except Exception:
                     pass
-            if linked_goal:
-                # Always unlink the ephemeral conflict-repair task so it can never be
-                # re-scheduled by runnable_tasks() or block normal goal completion.
-                try:
-                    with self.store._lock:
-                        self.store._conn.execute(
-                            "DELETE FROM platform_goal_task_links WHERE task_id = ?",
-                            (task.id,),
-                        )
-                except Exception:
-                    pass
-            _run_git(["worktree", "remove", "--force", str(task_wt)], cwd=repo_dir)
-            if task_wt.exists():
-                shutil.rmtree(task_wt, ignore_errors=True)
+
+    def _create_attempt(self, *, key, attempt, goal, window, repository, pr_number, head_sha):
+        from .goal_service import PlannedTask
+
+        probe = PlannedTask(
+            id=f"conflict-probe-{pr_number}",
+            title=f"Resolve merge conflict for PR #{pr_number}",
+            instruction="Resolve the merge while preserving the behavior from both sides.",
+            agent_role="coder",
+        )
+        route = self.model_resolver(probe, goal=goal)
+        if not isinstance(route, Mapping):
+            return None
+        executor_kind = str(route.get("executor_kind") or "").strip()
+        binding_ref = str(route.get("binding_ref") or route.get("binding_id") or "").strip()
+        if executor_kind not in {"opencode", "codex", "claude_code"} or not binding_ref:
+            return None
+        file_list = ", ".join(attempt["conflicted_files"])
+        title = (
+            f"Resolve merge conflict for PR #{pr_number} ({repository}) in [{file_list}]: "
+            "remove all conflict markers, preserve both sides, never git commit/push/reset, "
+            "and do not edit unrelated files."
+        )
+        with self.store._lock:
+            conn = self.store._conn
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                existing = self.store.find_by_idempotency_key(key)
+                if existing is not None:
+                    conn.commit()
+                    return existing
+                task = self.store.create_task(
+                    title=title[:500], repository=repository, executor_kind=executor_kind,
+                    orchestration_mode="single", binding_ref=binding_ref, permission_profile="AUTONOMOUS_WINDOW",
+                    policy_ref=window.policy_id, branch=head_sha, idempotency_key=key,
+                )
+                self.control_store.link_goal_task(
+                    goal.id, goal_revision=goal.revision, plan_task_id=key, task_id=task.id,
+                    dependencies=(), seq=9000 + pr_number,
+                )
+                self.store._bind_artifact_evidence(
+                    task.id, category="ConflictRepairAttempt", label=task.execution_id, document=attempt,
+                )
+                self.store.add_event(
+                    task.id, event_type="MODEL_SELECTED", title="Conflict repair model selected",
+                    metadata={**route, "binding_ref": binding_ref},
+                )
+                conn.commit()
+                return self.store.get_task(task.id)
+            except BaseException:
+                conn.rollback()
+                raise
+
+    @staticmethod
+    def _resolution_bytes(task_wt: Path, conflicted_files: tuple[str, ...]) -> dict[str, bytes] | None:
+        """Read only contained, marker-free conflict paths from the retained attempt."""
+        if not task_wt.is_dir() or _has_conflict_markers(task_wt, conflicted_files):
+            return None
+        root = task_wt.resolve()
+        files = {}
+        for rel in conflicted_files:
+            src = (root / rel).resolve()
+            if root not in src.parents or not src.is_file():
+                return None
+            files[rel] = src.read_bytes()
+        return files
+
+    @staticmethod
+    def _resolution_hashes(files: dict[str, bytes]) -> dict[str, str]:
+        return {name: hashlib.sha256(content).hexdigest() for name, content in files.items()}
+
+    @staticmethod
+    def _write_resolutions(wt_path: Path, files: dict[str, bytes]) -> None:
+        root = wt_path.resolve()
+        for rel, content in files.items():
+            dst = (root / rel).resolve()
+            if root not in dst.parents:
+                raise TaskStoreError("conflict_repair_target_outside_worktree")
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(content)

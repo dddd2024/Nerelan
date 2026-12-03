@@ -462,7 +462,7 @@ class CombinedTrustedHost:
         *,
         workspace_root: str,
         binding_resolver: Any,
-        landing_github: Any,
+        landing_loop: Any,
     ) -> Any:
         """Build the production MergeConflictRepairer backed by DurableExecutionService."""
         from .conflict_repair import DurableConflictResolver, MergeConflictRepairer
@@ -486,7 +486,7 @@ class CombinedTrustedHost:
 
         def _branch_lookup(landing: Mapping[str, Any]) -> str | None:
             try:
-                obs = landing_github.observe_pr(dict(landing))
+                obs = landing_loop.github.observe_pr(dict(landing))
                 branch = obs.get("head_branch")
                 return str(branch) if isinstance(branch, str) and branch.strip() else None
             except Exception:
@@ -520,6 +520,7 @@ class CombinedTrustedHost:
             repo_dir_resolver=_resolve_repo,
             validation_commands_resolver=_validation_commands_for,
             pr_branch_lookup=_branch_lookup,
+            landing_loop=landing_loop,
         )
 
     def _build_pool_monitor(self) -> Any:
@@ -2530,12 +2531,13 @@ class CombinedTrustedHost:
                 autonomy=self._autonomy_service,
                 github=RoutedLandingGitHubAdapter(self._control_store),
                 owner_decisions=self._landing_owner_decisions,
-                source_issue_closed=self._goal_service.stop_if_source_closed)
+                source_issue_closed=self._goal_service.stop_if_source_closed,
+                require_conflict_source_open=self._goal_service.require_source_open_for_conflict_push)
             from .workspace_reclaim import configured_disk_guard
             conflict_repairer = self._build_conflict_repairer(
                 workspace_root=workspace_root,
                 binding_resolver=binding_resolver,
-                landing_github=landing.github,
+                landing_loop=landing,
             )
             self._coordinator = UnattendedCoordinator(
                 store=self._task_store,

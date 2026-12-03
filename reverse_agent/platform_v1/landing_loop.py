@@ -27,12 +27,14 @@ def merge_confirmed(pr):
 class LandingLoopController:
     def __init__(self, *, control_store: PlatformControlStore,
                  autonomy: AutonomyService, github: LandingGitHubAdapter, owner_decisions=None,
-                 source_issue_closed: Callable[..., bool] | None = None) -> None:
+                 source_issue_closed: Callable[..., bool] | None = None,
+                 require_conflict_source_open: Callable[[str], None] | None = None) -> None:
         self.control_store = control_store
         self.autonomy = autonomy
         self.github = github
         self.owner_decisions = owner_decisions or (lambda state: ())
         self.source_issue_closed = source_issue_closed
+        self.require_conflict_source_open = require_conflict_source_open
 
     def _source_closed(self, goal_id: str, *, fresh: bool = False) -> bool:
         return (self.control_store.get_goal(goal_id).status == "SUPERSEDED"
@@ -216,6 +218,78 @@ class LandingLoopController:
         state = self.control_store.get_landing(identity)
         self._authorize(state, window_id, operation)
         return self.control_store.claim_landing_operation(identity, operation, window_id=window_id)
+
+    def claim_conflict_push(self, identity: str, *, window_id: str, intent: dict[str, str]) -> str:
+        """Persist the exact Git target, then re-read live authority at the push boundary."""
+        state = self.control_store.get_landing(identity)
+        self._authorize(state, window_id, "conflict_push")
+        claim = self.control_store.claim_landing_operation(
+            identity, "conflict_push", window_id=window_id, conflict_intent=intent,
+        )
+        if claim is None:
+            raise TaskStoreError("conflict_push_already_claimed")
+        try:
+            if self.require_conflict_source_open is not None:
+                self.require_conflict_source_open(state["goal_id"])
+            else:
+                self._require_source_before_write(state, "conflict_push", claim, fresh=True)
+            pr = self.github.observe_pr(state)
+            if (pr.get("state") != "OPEN" or pr.get("conflicting") is not True
+                    or pr.get("repository") != state["repository"]
+                    or pr.get("head_repository") != state["repository"]
+                    or pr.get("base_branch") != "main"
+                    or pr.get("head_branch") != intent["head_branch"]
+                    or pr.get("head_sha") != intent["head_sha"]
+                    or pr.get("main_sha") != intent["main_sha"]
+                    or self.control_store.get_landing(identity) != state):
+                raise TaskStoreError("conflict_push_scope_changed")
+            self._authorize(state, window_id, "conflict_push", record_receipt=False)
+        except Exception:
+            if self.control_store.landing_operation(identity, "conflict_push")["status"] == "CLAIMED":
+                self.control_store.record_landing_outcome(
+                    identity, "conflict_push", claim, outcome="ABSENT",
+                    evidence={"reason": "conflict_push_preflight_failed"},
+                )
+            raise
+        return claim
+
+    def reconcile_conflict_push(self, identity: str, *, window_id: str) -> dict[str, Any] | None:
+        """Confirm the exact intended Git object before advancing the blocked landing."""
+        store = self.control_store
+        state = store.get_landing(identity)
+        operation = store.landing_operation(identity, "conflict_push")
+        if operation is None or operation["status"] == "ABSENT":
+            return None
+        self._authorize(state, window_id, "conflict_push", record_receipt=False)
+        claim = operation["claim_id"]
+        intent = store.conflict_push_intent(identity, claim)
+        pr = self.github.observe_pr(state)
+        target = (pr.get("repository") == state["repository"]
+                  and pr.get("head_repository") == state["repository"]
+                  and pr.get("base_branch") == "main"
+                  and pr.get("head_branch") == intent["head_branch"]
+                  and pr.get("head_sha") == intent["new_head_sha"])
+        if operation["status"] in {"CLAIMED", "UNKNOWN"}:
+            proof = self.github.observe_conflict_commit(state, intent["new_head_sha"]) if target else {}
+            confirmed = (proof.get("sha") == intent["new_head_sha"]
+                         and proof.get("tree") == intent["tree_sha"]
+                         and proof.get("parents") == [intent["head_sha"], intent["main_sha"]])
+            if confirmed or operation["status"] == "CLAIMED":
+                store.record_landing_outcome(
+                    identity, "conflict_push", claim,
+                    outcome="SUCCEEDED" if confirmed else "UNKNOWN",
+                    evidence={"observed_head": pr.get("head_sha"), "commit": proof},
+                )
+            if not confirmed:
+                return None
+        elif operation["status"] != "SUCCEEDED" or not target:
+            return None
+        if pr.get("state") != "OPEN" or self._source_closed(state["goal_id"], fresh=True):
+            return None
+        return store.complete_conflict_repair_landing(
+            old_identity=identity, repository=state["repository"], goal_id=state["goal_id"],
+            pr_number=state["pr_number"], new_head_sha=intent["new_head_sha"], review_round=state["review_round"] + 1,
+        )
 
     def reconcile(self, identity: str, operation: str, *, window_id: str,
                   next_attempt_ms: int = 0) -> dict[str, Any]:

@@ -67,11 +67,17 @@ class LiveLandingGitHubAdapter:
         return dict(merge_on_main=on_main,
                     repository=pr["base"]["repo"]["full_name"], base_branch=pr["base"]["ref"],
                     head_branch=str((pr.get("head") or {}).get("ref") or ""),
+                    head_repository=str((pr["head"].get("repo") or {}).get("full_name") or ""),
                     head_sha=pr["head"]["sha"], main_sha=main, draft=pr["draft"],
                     state=pr["state"].upper(), merged=pr["merged"], merge_commit=pr["merge_commit_sha"],
                     behind=comparison["behind_by"] > 0, body=pr.get("body") or "",
                     conflicting=conflicting,
                     changed_paths=sorted({p for f in files for p in (f["filename"], f.get("previous_filename", f["filename"]))}))
+
+    def observe_conflict_commit(self, state, sha):
+        commit = self._api(state, f"git/commits/{sha}")
+        return {"sha": commit["sha"], "tree": commit["tree"]["sha"],
+                "parents": [parent["sha"] for parent in commit["parents"]]}
 
     def observe_checks(self, state):
         pages = self._run(["gh", "api", "--paginate", "--slurp",
@@ -196,6 +202,7 @@ class LiveLandingGitHubAdapter:
 
 _READ_ONLY_LANDING_METHODS = frozenset({
     "observe_pr",
+    "observe_conflict_commit",
     "observe_checks",
     "observe_main",
     "reconcile_operation",
