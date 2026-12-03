@@ -39,6 +39,7 @@ from .run_store import (
 )
 from .repository_workspace import (
     RepositoryWorkspaceError,
+    opencode_repository_directory,
     resolve_repository_workspace,
 )
 from .task_execution import TaskExecutionError, TaskExecutionService
@@ -2604,7 +2605,7 @@ class DurableExecutionService:
                 if unbound_model_cause(model_id):
                     raise BindingResolutionError(BLOCKED)
                 kwargs["model_id"] = model_id
-            kwargs["repo_dir"] = os.environ.get("REVERSE_AGENT_REPO_DIR", "")
+            kwargs["repo_dir"] = opencode_repository_directory(getattr(task, "repository", ""))
             kwargs["base_ref"] = (artifact_input["producer"]["commit"] if artifact_input is not None
                                    else getattr(task, "branch", "") or frozen_base(self.store.get_task(task.id)))
             kwargs["transport_kind"] = os.environ.get(
@@ -4687,7 +4688,7 @@ def _build_resume_executor_kwargs(
             if unbound_model_cause(model_id):
                 raise BindingResolutionError(BLOCKED)
             kwargs["model_id"] = model_id
-        kwargs["repo_dir"] = os.environ.get("REVERSE_AGENT_REPO_DIR", "")
+        kwargs["repo_dir"] = opencode_repository_directory(getattr(stored_task, "repository", ""))
         kwargs["base_ref"] = getattr(stored_task, "branch", "") or frozen_base(stored_task)
         kwargs["transport_kind"] = os.environ.get(
             "REVERSE_AGENT_OPENCODE_TRANSPORT", "cli"

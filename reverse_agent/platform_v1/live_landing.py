@@ -248,7 +248,10 @@ class RoutedLandingGitHubAdapter:
                 return getattr(LiveLandingGitHubAdapter(workspace), name)(state, *args)
             if name in _READ_ONLY_LANDING_METHODS:
                 try:
-                    repo_dir = resolve_repository_workspace(state["repository"]).repo_dir
+                    binding = resolve_repository_workspace(state["repository"])
+                    if getattr(binding, "mode", "github") != "github":
+                        raise TaskStoreError("github_landing_requires_github_repository")
+                    repo_dir = binding.repo_dir
                 except (RepositoryWorkspaceError, KeyError) as exc:
                     raise TaskStoreError("landing_retained_workspace_required") from exc
                 return getattr(LiveLandingGitHubAdapter(repo_dir), name)(state, *args)
