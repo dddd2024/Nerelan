@@ -83,6 +83,18 @@ def _remove_tree(path: Path) -> None:
         raise OSError("node_modules removal failed")
 
 
+def _contained(package_dir: Path, target: Path) -> Path:
+    """``target`` only while no component of the package directory has become a link.
+
+    The package directory was resolved inside the worktree before the check; this
+    re-check right before each copy or removal keeps them from following a link
+    that replaced the directory or an ancestor in the meantime.
+    """
+    if package_dir.resolve(strict=True) != package_dir or target.parent != package_dir:
+        raise OSError("package directory changed")
+    return target
+
+
 @contextlib.contextmanager
 def _package_lock(package_dir: Path):
     """Serialize npm checks on one package directory, across threads and processes."""
@@ -127,7 +139,9 @@ def _npm_dependencies(package_dir: Path):
     could never start. When a tree prepared by :func:`prepare_node_modules` exists
     for the byte-identical ``package-lock.json``, whatever ``node_modules`` the
     worktree holds (a directory, a link, links inside it, a leftover) is removed
-    without following any link, and a fresh copy is made; ``node_modules`` is
+    without following any link, and a fresh copy is made; with the cache
+    configured, an existing tree is removed even when this lockfile has no
+    prepared tree, so a leftover copy is never reused; ``node_modules`` is
     ignored, so it is never part of the artifact. The check never sees the shared
     cache, so code under test cannot change what a later check runs. A changed
     lockfile gets no copy and the check reports that it could not run. Checks on
@@ -138,21 +152,25 @@ def _npm_dependencies(package_dir: Path):
     root = os.environ.get(NODE_MODULES_CACHE_ENV, "").strip()
     key = _lock_key(package_dir) if root else None
     source = Path(root) / key / "node_modules" if key else None
-    if source is None or not (source / ".package-lock.json").is_file():
-        yield
+    if not root:
+        yield  # the host does not manage npm dependencies: nothing is touched
         return
     target = package_dir / "node_modules"
     with _package_lock(package_dir):
         try:
-            _remove_tree(target)
+            # Any existing tree goes, prepared lockfile or not, so a leftover copy is never reused.
+            _remove_tree(_contained(package_dir, target))
         except OSError as exc:
             raise TaskStoreError("functional_dependencies_unavailable") from exc
+        if source is None or not (source / ".package-lock.json").is_file():
+            yield  # no prepared tree for this exact lockfile: the check cannot start its runner
+            return
         try:
-            _copy_tree(source, target)
+            _copy_tree(source, _contained(package_dir, target))
             yield
         finally:
             with contextlib.suppress(OSError):
-                _remove_tree(target)
+                _remove_tree(_contained(package_dir, target))
 
 
 def prepare_node_modules(package_dir: str | Path, cache_root: str | Path) -> Path:

@@ -827,3 +827,34 @@ def test_prepare_builds_privately_reuses_a_complete_tree_and_sweeps_abandoned_bu
     os.utime(abandoned, (time.time() - 2 * fv._STALE_BUILD_SECONDS,) * 2)
     assert fv.prepare_node_modules(project, tmp_path / "cache") == first and len(calls) == 1
     assert [p.name for p in (tmp_path / "cache").iterdir()] == [fv._lock_key(project)]
+
+
+def test_with_the_cache_configured_a_leftover_is_removed_even_for_an_unprepared_lockfile(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    _npm_project_needing_a_dependency(project)
+    leftover = project / "node_modules" / "cached-dep"
+    leftover.mkdir(parents=True)
+    (leftover / "index.js").write_text("module.exports = 42;\n", encoding="utf-8")
+    (tmp_path / "cache").mkdir()  # configured, but nothing prepared for this lockfile
+    monkeypatch.setenv(fv.NODE_MODULES_CACHE_ENV, str(tmp_path / "cache"))
+    assert fv._run_check({"profile_id": "npm_test", "working_directory": "."}, project)["exit_code"] != 0
+    assert not os.path.lexists(project / "node_modules")
+
+
+def test_a_package_directory_that_became_a_link_is_never_followed(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    _npm_project_needing_a_dependency(project)
+    resolved = project.resolve()
+    outside = tmp_path / "outside"
+    (outside / "node_modules" / "keep").mkdir(parents=True)
+    (outside / "package-lock.json").write_text((project / "package-lock.json").read_text(encoding="utf-8"),
+                                              encoding="utf-8")
+    _cache_for(project, tmp_path / "cache")
+    monkeypatch.setenv(fv.NODE_MODULES_CACHE_ENV, str(tmp_path / "cache"))
+    # The directory resolved before the check is swapped for a link to somewhere else.
+    shutil.rmtree(project)
+    _link(project, outside)
+    with pytest.raises(TaskStoreError, match="functional_dependencies_unavailable"):
+        with fv._npm_dependencies(resolved):
+            pass
+    assert (outside / "node_modules" / "keep").is_dir()
