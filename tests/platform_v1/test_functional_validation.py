@@ -1042,3 +1042,26 @@ def test_posix_bin_link_runs_with_its_package_relative_imports(tmp_path, monkeyp
     with fv._npm_dependencies(project.resolve(), project.resolve()):
         assert (project / "node_modules" / ".bin" / "tool").is_symlink()
     assert fv._run_check({"profile_id": "npm_test", "working_directory": "."}, project)["exit_code"] == 0
+
+
+def test_a_failed_open_during_removal_keeps_its_os_error(tmp_path, monkeypatch):
+    tree = tmp_path / "node_modules"
+    (tree / "private").mkdir(parents=True)
+    real_rmtree = shutil.rmtree
+
+    def rmtree(path, onexc=None, **kwargs):
+        # What rmtree does when it cannot open an unreadable directory on POSIX.
+        onexc(os.open, str(tree / "private"), PermissionError("cannot open"))
+        return real_rmtree(path, **kwargs)
+    monkeypatch.setattr(fv.shutil, "rmtree", rmtree)
+    with pytest.raises(PermissionError):
+        fv._remove_tree(tree)
+
+
+def test_removal_retries_a_read_only_entry_it_owns(tmp_path):
+    tree = tmp_path / "node_modules"
+    (tree / "pkg").mkdir(parents=True)
+    (tree / "pkg" / "index.js").write_text("x", encoding="utf-8")
+    os.chmod(tree / "pkg" / "index.js", 0o400)
+    fv._remove_tree(tree)
+    assert not os.path.lexists(tree)

@@ -110,6 +110,9 @@ def _remove_tree(path: Path) -> None:
             def writable(function, name, exc):
                 # Make a read-only entry removable, but never through a link or a shared
                 # (hard-linked) file: those would change metadata outside the worktree.
+                # Only a failed removal is retried; a failed open or scan keeps its own error.
+                if function not in (os.unlink, os.remove, os.rmdir):
+                    raise exc
                 info = os.lstat(name)
                 if (stat.S_ISLNK(info.st_mode) or getattr(info, "st_reparse_tag", 0)
                         or (not stat.S_ISDIR(info.st_mode) and info.st_nlink != 1)):
