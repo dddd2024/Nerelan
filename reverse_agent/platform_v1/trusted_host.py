@@ -1913,7 +1913,8 @@ class CombinedTrustedHost:
         binding is exhausted when, for every upstream it can reach (one, or each member
         of a routing group), the provider has exactly one account, its reading is FRESH,
         and the window named after the model (else every limited window) is at 100 %
-        with a reset that has not passed. Anything less certain returns None.
+        with a reset that has not passed, and the reading was observed within
+        ``GATEWAY_PACE_MAX_AGE_SECONDS``. Anything less certain returns None.
         """
         from .quota_guard import parse_time
         from .resource_allowances import gateway_connection
@@ -1937,6 +1938,11 @@ class CombinedTrustedHost:
             refs = accounts.get(provider.lower()) or ()
             reading = readings.get(refs[0]) if len(refs) == 1 else None
             if not isinstance(reading, Mapping) or reading.get("state") != "FRESH":
+                return None
+            # A retained reading (a later Magpie fetch failed, or observation is off) is not
+            # current evidence: only one observed within the gateway age bound excludes.
+            observed = parse_time(reading.get("observed_at")) if reading.get("observed_at") else None
+            if observed is None or not 0 <= now - observed <= GATEWAY_PACE_MAX_AGE_SECONDS:
                 return None
             windows = [w for w in reading.get("windows") or () if isinstance(w, Mapping)]
             relevant = [w for w in windows if str(w.get("name", "")).casefold() == model.casefold()] or windows

@@ -18,8 +18,11 @@ def host(readings, *, groups=None, accounts=None):
                            _magpie_account_readings=readings, _magpie_provider_accounts=accounts)
 
 
-def reading(provider, *windows, state="FRESH"):
-    return {"provider": provider, "state": state, "windows": [
+NOW_ISO = datetime.now(timezone.utc).isoformat()
+
+
+def reading(provider, *windows, state="FRESH", observed_at=None):
+    return {"provider": provider, "state": state, "observed_at": observed_at or NOW_ISO, "windows": [
         {"name": name, "used_percent": used, "resets_at": resets, "unlimited": False} for name, used, resets in windows]}
 
 
@@ -88,3 +91,14 @@ def test_an_unlimited_or_promotional_window_is_never_exhaustion():
 def test_a_mixed_case_provider_key_still_matches():
     readings = {"t1": reading("Trae-CN", ("Credits", 100, None))}
     assert exhausted(host(readings, accounts={"Trae-CN": ["t1"]}), "trae-cn/glm-5.3")["provider"] == "trae-cn"
+
+
+@pytest.mark.parametrize("observed_at", [
+    (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat(),   # retained after failed fetches
+    (datetime.now(timezone.utc) + timedelta(hours=2)).isoformat(),   # clock skew into the future
+    "",                                                              # no timestamp at all
+])
+def test_a_retained_or_undated_reading_never_excludes(observed_at):
+    r = reading("trae-cn", ("Credits", 100, None))
+    r["observed_at"] = observed_at
+    assert exhausted(host({"t1": r}), "trae-cn/glm-5.3") is None
