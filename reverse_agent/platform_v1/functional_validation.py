@@ -60,8 +60,6 @@ def _is_link(path: Path) -> bool:
 
 
 def _copy_tree(source: Path, target: Path) -> None:
-    # Links inside the cache (npm file: dependencies) are copied as private content,
-    # never as links, so a check cannot reach or change anything outside its worktree.
     if os.name == "nt":
         # robocopy copies the ~26k-file tree in seconds and follows junctions (no /SL, /XJ);
         # exit codes below 8 mean success.
@@ -70,7 +68,35 @@ def _copy_tree(source: Path, target: Path) -> None:
         if result.returncode >= 8:
             raise OSError("node_modules copy failed")
     else:
-        shutil.copytree(source, target, symlinks=False)
+        # Links are kept (npm's .bin entries must stay links for their relative imports).
+        shutil.copytree(source, target, symlinks=True)
+    _privatize_links(target)
+
+
+def _privatize_links(root: Path) -> None:
+    """Keep links that stay inside ``root``; replace any that leave it with a private copy.
+
+    npm ``file:`` dependencies are links out of the cache; a check must get their
+    content, not a path to the original. Links between packages inside the copy
+    (``.bin/vitest -> ../vitest/vitest.mjs``) keep working as links.
+    """
+    inside = os.path.realpath(root)
+    for directory, dirs, files in os.walk(root, followlinks=False):
+        for name in (*dirs, *files):
+            entry = Path(directory) / name
+            if not _is_link(entry):
+                continue
+            real = os.path.realpath(entry)
+            if os.path.commonpath([os.path.normcase(real), os.path.normcase(inside)]) == os.path.normcase(inside):
+                continue
+            if not os.path.exists(real):
+                raise OSError("dangling node_modules link")
+            _remove_tree(entry)
+            if os.path.isdir(real):
+                shutil.copytree(real, entry, symlinks=False)  # outside content: no links kept
+            else:
+                shutil.copy2(real, entry)
+        dirs[:] = [d for d in dirs if not _is_link(Path(directory) / d)]
 
 
 def _remove_tree(path: Path) -> None:

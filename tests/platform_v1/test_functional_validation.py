@@ -996,3 +996,49 @@ def test_links_inside_the_cache_are_copied_as_private_content(tmp_path, monkeypa
         assert not fv._is_link(copied) and (copied / "index.js").is_file()
         (copied / "index.js").write_text("module.exports = 0;\n", encoding="utf-8")
     assert (shared / "index.js").read_text(encoding="utf-8") == "module.exports = 1;\n"
+
+
+def test_links_inside_the_copy_stay_links(tmp_path):
+    root = tmp_path / "copy"
+    (root / "vitest").mkdir(parents=True)
+    (root / "vitest" / "vitest.mjs").write_text("// entry", encoding="utf-8")
+    (root / ".bin").mkdir()
+    _link(root / ".bin" / "vitest-dir", root / "vitest")
+    fv._privatize_links(root)
+    assert fv._is_link(root / ".bin" / "vitest-dir")
+
+
+def test_a_dangling_link_in_the_cache_stops_the_copy(tmp_path):
+    root = tmp_path / "copy"
+    root.mkdir()
+    gone = tmp_path / "gone"
+    gone.mkdir()
+    _link(root / "local", gone)
+    shutil.rmtree(gone) if not fv._is_link(gone) else None
+    with pytest.raises(OSError):
+        fv._privatize_links(root)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="npm .bin entries are symlinks only on POSIX")
+def test_posix_bin_link_runs_with_its_package_relative_imports(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "package.json").write_text('{"name":"bin-fixture","scripts":{"test":"node --test"}}', encoding="utf-8")
+    (project / "package-lock.json").write_text('{"name":"bin-fixture","lockfileVersion":3}', encoding="utf-8")
+    (project / "app.test.cjs").write_text(
+        "const {execFileSync} = require('node:child_process');\n"
+        "require('node:test')('bin link runs', () => require('node:assert/strict').equal(\n"
+        "  execFileSync(process.execPath, ['node_modules/.bin/tool']).toString().trim(), 'ok'));\n",
+        encoding="utf-8")
+    modules = tmp_path / "cache" / fv._lock_key(project) / "node_modules"
+    (modules / "tool" / "dist").mkdir(parents=True)
+    # Like vitest.mjs: the entry imports a path relative to its real location.
+    (modules / "tool" / "tool.js").write_text("require('./dist/cli.js');\n", encoding="utf-8")
+    (modules / "tool" / "dist" / "cli.js").write_text("console.log('ok');\n", encoding="utf-8")
+    (modules / ".bin").mkdir()
+    os.symlink("../tool/tool.js", modules / ".bin" / "tool")
+    (modules / ".package-lock.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setenv(fv.NODE_MODULES_CACHE_ENV, str(tmp_path / "cache"))
+    with fv._npm_dependencies(project.resolve(), project.resolve()):
+        assert (project / "node_modules" / ".bin" / "tool").is_symlink()
+    assert fv._run_check({"profile_id": "npm_test", "working_directory": "."}, project)["exit_code"] == 0
