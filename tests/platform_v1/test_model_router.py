@@ -124,6 +124,18 @@ def test_expiring_unmeasured_allowance_explores_by_urgency_and_is_capped():
     assert choose(pool, now=now, exploration_draw=0, failed_model="opus", failed_tier=5)["reason"] != "exploration"
 
 
+def test_expiring_exploration_orders_by_urgency_reaches_subscriptions_and_respects_zero_budget():
+    now = 1_800_000_000.
+    later = candidate("later", "unknown-a", resources=_expiring(now, reset_in=20 * 3600, plan_in=6 * 86400))
+    sooner = candidate("sooner", "unknown-b", cost="subscription", resources=_expiring(now))
+    pool = [candidate("known", "opus"), later, sooner]
+    assert choose(pool, now=now, exploration_draw=.3)["binding_ref"] == "sooner"
+    assert choose([candidate("known", "opus"), sooner], now=now, exploration_draw=.3)["reason"] == "exploration"
+    assert choose(pool, now=now, exploration_draw=0, exploration_budget=0)["reason"] != "exploration"
+    cooling = {**sooner, "quota": {"reason": "liveness_cooldown", "until": now + 600}}
+    assert choose([candidate("known", "opus"), cooling], now=now, exploration_draw=.3)["binding_ref"] == "known"
+
+
 def test_expiring_allowance_does_not_explore_a_degraded_route():
     now = 1_800_000_000.
     cooling = candidate("expiring", "unknown-b", resources=_expiring(now),

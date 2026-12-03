@@ -847,8 +847,9 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
         return float((c.get("score_breakdown") or {}).get("resource_urgency") or 0.)
     exploratory = sorted((c for c in pool if c["unproven"] and (c["cost_class"] == "free" or expiring(c) > 0)),
                          key=lambda c: -expiring(c))
-    exploration_budget = max(exploration_budget,
-                             min(EXPIRING_EXPLORATION_CAP, max((expiring(c) for c in exploratory), default=0.)))
+    if exploration_budget > 0:  # an explicit 0 still turns exploration off
+        exploration_budget = max(exploration_budget,
+                                 min(EXPIRING_EXPLORATION_CAP, max((expiring(c) for c in exploratory), default=0.)))
     # Evidence always outranks an unmeasured fallback outside bounded exploration,
     # unless every proven qualifying candidate is degraded (cooling/shortfall/unready)
     # while a clean, ready unmeasured candidate exists.
