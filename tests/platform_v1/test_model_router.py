@@ -104,6 +104,38 @@ def test_exploration_budget_is_injected_and_bounded_to_easy_tasks():
     assert choose(pool, difficulty=5, exploration_draw=0)["reason"] != "exploration"
 
 
+def _expiring(now, *, reset_in=3600, plan_in=2 * 86400):
+    return {"allowance": {"window": "GLM-5.4", "remaining_percent": 100., "resets_at": now + reset_in, "limit": 3e6},
+            "plan_expiry": {"plan": "Start", "plan_until": now + plan_in, "renew": "off"}}
+
+
+def test_expiring_unmeasured_allowance_explores_by_urgency_and_is_capped():
+    now = 1_800_000_000.
+    pool = [candidate("known", "opus"), candidate("plain-new", "unknown-a"),
+            candidate("expiring", "unknown-b", resources=_expiring(now))]
+    urgent = choose(pool, now=now, exploration_draw=.3)
+    assert (urgent["binding_ref"], urgent["reason"]) == ("expiring", "exploration")
+    # The most urgent unmeasured route is explored first even under the default budget.
+    assert choose(pool, now=now, exploration_draw=.05)["binding_ref"] == "expiring"
+    # Half of eligible first attempts still go to the measured route.
+    assert choose(pool, now=now, exploration_draw=.5)["binding_ref"] == "known"
+    # Bounds of ordinary exploration still hold: hard tasks, retries and reviews stay on evidence.
+    assert choose(pool, now=now, difficulty=5, exploration_draw=0)["reason"] != "exploration"
+    assert choose(pool, now=now, exploration_draw=0, failed_model="opus", failed_tier=5)["reason"] != "exploration"
+
+
+def test_expiring_allowance_does_not_explore_a_degraded_route():
+    now = 1_800_000_000.
+    cooling = candidate("expiring", "unknown-b", resources=_expiring(now),
+                        quota={"decision": "switch", "reason": "estimated_shortfall"})
+    assert choose([candidate("known", "opus"), cooling], now=now, exploration_draw=.3)["binding_ref"] == "known"
+    unready = {**candidate("expiring", "unknown-b", resources=_expiring(now)), "availability": {"state": "UNKNOWN"}}
+    assert choose([candidate("known", "opus"), unready], now=now, exploration_draw=.3)["binding_ref"] == "known"
+    # No lapsing resource: the ordinary 10% budget applies.
+    plain = candidate("plain-new", "unknown-a")
+    assert choose([candidate("known", "opus"), plain], now=now, exploration_draw=.3)["binding_ref"] == "known"
+
+
 @pytest.mark.parametrize("decision", ["switch", "warn"])
 def test_unconfirmed_quota_shortfall_remains_eligible_with_penalty(decision):
     pool = [candidate("a", "flash-lite", quota={"decision": decision, "reason": "estimated_shortfall"})]

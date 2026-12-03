@@ -23,6 +23,9 @@ KINDS = frozenset({"code", "analysis", "writing", "research_design", "review"})
 LEGACY_DIFFICULTY = {"simple": 2, "coder": 3, "complex": 4, "planner": 4, "reviewer": 4}
 MIN_SAMPLES = 3
 RELIABILITY_PRIOR_WEIGHT = 4.0
+# Highest exploration rate an expiring, unmeasured allowance can reach: half of the
+# eligible first attempts still go to the best measured route.
+EXPIRING_EXPLORATION_CAP = .5
 
 
 def measured_reliability_penalty(bucket: Mapping[str, Any]) -> float:
@@ -404,6 +407,10 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
     Subscription cost ranges from 1 to 2 as headroom falls; paid API cost is 3.
     Pins override price/tier, while readiness, quota and review fitness still apply.
     The injected uniform draw gives easy tasks a default 10% exploration rate.
+    An unmeasured route whose Magpie allowance, credits or plan lapses soon
+    (``resource_urgency`` > 0) also explores, first by urgency, at a rate that grows
+    with that urgency up to ``EXPIRING_EXPLORATION_CAP``: unused, the resource is
+    lost, and a few measured attempts then decide its tier like any other route.
     Liveness (#1596) is a preference, not a filter: a binding in a stall cool-down, or
     one this step stalled on (``avoid_bindings``), is chosen only when no qualifying
     alternative exists, and then the decision says so. ``stall_tier`` is the stalled
@@ -833,7 +840,15 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
         independent_toolless = [c for c in pool if c["review_transport"] in {"toolless", "claude_code"}
                                 and c["availability_rank"] == best_availability]
         pool = independent_toolless or pool
-    exploratory = [c for c in pool if c["unproven"] and c["cost_class"] == "free"]
+    def expiring(c: Mapping[str, Any]) -> float:
+        # Only a clean, admitted route may spend an expiring allowance on exploration.
+        if c["quota_penalty"] or c["liveness_rank"] or c["availability_rank"]:
+            return 0.
+        return float((c.get("score_breakdown") or {}).get("resource_urgency") or 0.)
+    exploratory = sorted((c for c in pool if c["unproven"] and (c["cost_class"] == "free" or expiring(c) > 0)),
+                         key=lambda c: -expiring(c))
+    exploration_budget = max(exploration_budget,
+                             min(EXPIRING_EXPLORATION_CAP, max((expiring(c) for c in exploratory), default=0.)))
     # Evidence always outranks an unmeasured fallback outside bounded exploration,
     # unless every proven qualifying candidate is degraded (cooling/shortfall/unready)
     # while a clean, ready unmeasured candidate exists.
