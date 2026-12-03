@@ -744,3 +744,88 @@ def test_prepare_builds_privately_and_reuses_a_complete_tree(tmp_path, monkeypat
     assert calls[0] != first.parent  # npm ci ran in a private build directory
     assert fv.prepare_node_modules(project, tmp_path / "cache") == first and len(calls) == 1
     assert [p.name for p in (tmp_path / "cache").iterdir()] == [fv._lock_key(project)]
+
+
+def _link(link, target):
+    if os.name == "nt":
+        subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], check=True, capture_output=True)
+    else:
+        os.symlink(target, link, target_is_directory=True)
+
+
+def test_a_node_modules_link_is_removed_never_followed(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    _npm_project_needing_a_dependency(project)
+    elsewhere = tmp_path / "elsewhere" / "node_modules"
+    (elsewhere / "cached-dep").mkdir(parents=True)
+    (elsewhere / "cached-dep" / "index.js").write_text("module.exports = 0;\n", encoding="utf-8")
+    (elsewhere / fv._COPY_MARKER).write_text("", encoding="utf-8")  # even a marked target
+    _link(project / "node_modules", elsewhere)
+    _cache_for(project, tmp_path / "cache")
+    monkeypatch.setenv(fv.NODE_MODULES_CACHE_ENV, str(tmp_path / "cache"))
+    assert fv._run_check({"profile_id": "npm_test", "working_directory": "."}, project)["exit_code"] == 0
+    assert not os.path.lexists(project / "node_modules")
+    # The link target is untouched: no copy written through it, nothing deleted.
+    assert (elsewhere / "cached-dep" / "index.js").read_text(encoding="utf-8") == "module.exports = 0;\n"
+    assert sorted(p.name for p in elsewhere.iterdir()) == sorted(["cached-dep", fv._COPY_MARKER])
+
+
+def test_a_partial_copy_is_marked_and_a_stale_copy_never_survives_a_lock_change(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    _npm_project_needing_a_dependency(project)
+    _cache_for(project, tmp_path / "cache")
+    monkeypatch.setenv(fv.NODE_MODULES_CACHE_ENV, str(tmp_path / "cache"))
+
+    def broken_copy(source, target):
+        assert (target / fv._COPY_MARKER).is_file()  # marked before any file arrives
+        raise OSError("copy interrupted")
+    monkeypatch.setattr(fv, "_copy_tree", broken_copy)
+    monkeypatch.setattr(fv, "_remove_tree", lambda path: None)  # cleanup "fails"
+    with pytest.raises(OSError):
+        with fv._npm_dependencies(project):
+            pass
+    assert (project / "node_modules" / fv._COPY_MARKER).is_file()
+    monkeypatch.undo()
+    # The lockfile changes to an unprepared key: the stale copy is still removed first.
+    (project / "package-lock.json").write_text('{"name":"dep-fixture","lockfileVersion":3,"y":2}', encoding="utf-8")
+    monkeypatch.setenv(fv.NODE_MODULES_CACHE_ENV, str(tmp_path / "cache"))
+    with fv._npm_dependencies(project):
+        assert not os.path.lexists(project / "node_modules")
+
+
+def test_an_unremovable_stale_copy_stops_the_check_as_unable_to_run(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    _npm_project_needing_a_dependency(project)
+    (project / "node_modules").mkdir()
+    (project / "node_modules" / fv._COPY_MARKER).write_text("", encoding="utf-8")
+
+    def stuck(path):
+        raise OSError("in use")
+    monkeypatch.setattr(fv, "_remove_tree", stuck)
+    with pytest.raises(TaskStoreError, match="functional_dependencies_unavailable"):
+        with fv._npm_dependencies(project):
+            pass
+
+
+def test_checks_on_one_package_directory_are_serialized(tmp_path, monkeypatch):
+    import threading as _threading
+    project = tmp_path / "project"
+    _npm_project_needing_a_dependency(project)
+    _cache_for(project, tmp_path / "cache")
+    monkeypatch.setenv(fv.NODE_MODULES_CACHE_ENV, str(tmp_path / "cache"))
+    inside, overlap = [], []
+
+    def check():
+        with fv._npm_dependencies(project):
+            inside.append(1)
+            overlap.append(len(inside))
+            time.sleep(.2)
+            assert (project / "node_modules" / "cached-dep" / "index.js").is_file()
+            inside.pop()
+    threads = [_threading.Thread(target=check) for _ in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert overlap == [1, 1, 1]
+    assert not os.path.lexists(project / "node_modules")

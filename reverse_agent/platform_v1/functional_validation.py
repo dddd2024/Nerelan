@@ -45,11 +45,20 @@ _CATALOG = {
 NODE_MODULES_CACHE_ENV = "REVERSE_AGENT_NODE_MODULES_CACHE"
 # Marks a node_modules this module copied in, so it is replaced and removed, never kept.
 _COPY_MARKER = ".nerelan-check-copy"
+# Abandoned private cache builds older than this are swept by the next prepare.
+_STALE_BUILD_SECONDS = 6 * 3600
+_PACKAGE_LOCKS: dict[str, threading.Lock] = {}
+_PACKAGE_LOCKS_GUARD = threading.Lock()
 
 
 def _lock_key(package_dir: Path) -> str | None:
     lock = package_dir / "package-lock.json"
     return hashlib.sha256(lock.read_bytes()).hexdigest() if lock.is_file() else None
+
+
+def _is_link(path: Path) -> bool:
+    """A symlink or Windows junction (any reparse point that redirects the path)."""
+    return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
 
 
 def _copy_tree(source: Path, target: Path) -> None:
@@ -60,14 +69,20 @@ def _copy_tree(source: Path, target: Path) -> None:
         if result.returncode >= 8:
             raise OSError("node_modules copy failed")
     else:
-        shutil.copytree(source, target, symlinks=True)
+        shutil.copytree(source, target, symlinks=True, dirs_exist_ok=True)
 
 
 def _remove_tree(path: Path) -> None:
-    def writable(function, name, _exc):
-        os.chmod(name, 0o700)
-        function(name)
-    shutil.rmtree(path, onexc=writable)
+    """Remove a directory tree, or only the link if ``path`` is a link; verify it is gone."""
+    if _is_link(path):
+        os.rmdir(path) if os.name == "nt" and not path.is_symlink() else os.unlink(path)
+    elif os.path.lexists(path):
+        def writable(function, name, _exc):
+            os.chmod(name, 0o700)
+            function(name)
+        shutil.rmtree(path, onexc=writable)
+    if os.path.lexists(path):
+        raise OSError("node_modules removal failed")
 
 
 @contextlib.contextmanager
@@ -79,28 +94,33 @@ def _npm_dependencies(package_dir: Path):
     byte-identical ``package-lock.json`` is copied in; a changed lockfile gets none
     and the check reports that it could not run. The check never sees the shared
     cache (no link, no path), so code under test cannot change what a later check
-    runs, and concurrent checks never share a tree. The copy is removed afterwards;
-    a removal failure is left to workspace reclaim and never replaces the result.
+    runs. A ``node_modules`` link is removed, never followed; a marked (possibly
+    partial) copy from an earlier check is always removed first. Checks on one
+    package directory are serialized. A cleanup failure never replaces the result;
+    a stale copy that cannot be removed stops the check as unable to run.
     """
-    target = package_dir / "node_modules"
-    root = os.environ.get(NODE_MODULES_CACHE_ENV, "").strip()
-    key = _lock_key(package_dir) if root else None
-    source = Path(root) / key / "node_modules" if key else None
-    if source is None or not (source / ".package-lock.json").is_file():
-        yield
-        return
-    if os.path.lexists(target):
-        if not (target / _COPY_MARKER).is_file() or target.is_symlink():
-            yield  # the worktree's own node_modules is kept as it is
+    with _PACKAGE_LOCKS_GUARD:
+        guard = _PACKAGE_LOCKS.setdefault(os.path.normcase(str(package_dir.resolve())), threading.Lock())
+    with guard:
+        target = package_dir / "node_modules"
+        try:
+            if _is_link(target) or (target / _COPY_MARKER).is_file():
+                _remove_tree(target)
+        except OSError as exc:
+            raise TaskStoreError("functional_dependencies_unavailable") from exc
+        root = os.environ.get(NODE_MODULES_CACHE_ENV, "").strip()
+        key = _lock_key(package_dir) if root else None
+        source = Path(root) / key / "node_modules" if key else None
+        if source is None or os.path.lexists(target) or not (source / ".package-lock.json").is_file():
+            yield  # no prepared tree, or the worktree's own real node_modules
             return
-        _remove_tree(target)  # a stale copy from an interrupted check is never reused
-    try:
-        _copy_tree(source, target)
-        (target / _COPY_MARKER).write_text("", encoding="utf-8")
-        yield
-    finally:
-        with contextlib.suppress(OSError):
-            if target.exists() and not target.is_symlink():
+        try:
+            target.mkdir()
+            (target / _COPY_MARKER).write_text("", encoding="utf-8")  # marked before any file arrives
+            _copy_tree(source, target)
+            yield
+        finally:
+            with contextlib.suppress(OSError):
                 _remove_tree(target)
 
 
@@ -118,6 +138,28 @@ def prepare_node_modules(package_dir: str | Path, cache_root: str | Path) -> Pat
     target = cache_root / key
     if (target / "node_modules" / ".package-lock.json").is_file():
         return target / "node_modules"
+    cache_root.mkdir(parents=True, exist_ok=True)
+    for old in cache_root.glob("*.build-*"):
+        with contextlib.suppress(OSError):
+            if time.time() - old.stat().st_mtime > _STALE_BUILD_SECONDS:
+                _remove_tree(old)
+    build = Path(tempfile.mkdtemp(prefix=f"{key}.build-", dir=cache_root))
+    try:
+        for name in ("package.json", "package-lock.json"):
+            shutil.copyfile(package_dir / name, build / name)
+        node, npm = _resolved_argv("npm_test")[:2]
+        subprocess.run([node, npm, "ci", "--ignore-scripts", "--no-audit", "--no-fund"], cwd=build, check=True)
+        if not (build / "node_modules" / ".package-lock.json").is_file():
+            raise OSError("npm ci left no complete node_modules")
+        try:
+            os.rename(build, target)
+        except OSError:
+            if not (target / "node_modules" / ".package-lock.json").is_file():
+                raise  # not another run's completed tree
+    finally:
+        with contextlib.suppress(OSError):
+            _remove_tree(build)  # never replaces an earlier exception
+    return target / "node_modules"
     cache_root.mkdir(parents=True, exist_ok=True)
     build = Path(tempfile.mkdtemp(prefix=f"{key}.build-", dir=cache_root))
     try:
