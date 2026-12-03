@@ -39,9 +39,13 @@ def _window_name(minutes: Any) -> str:
     return {300: "five_hour", 10080: "weekly"}.get(minutes, f"{minutes}_minutes" if type(minutes) is int else "window")
 
 
+def valid_used_percent(value: Any) -> bool:
+    return type(value) in (int, float) and 0 <= value <= 100
+
+
 def _window(name: str, *, used_percent: Any, resets_at: Any, minutes: Any = None, status: Any = None,
             now: float) -> dict[str, Any]:
-    used = float(used_percent) if type(used_percent) in (int, float) and 0 <= used_percent <= 100 else None
+    used = float(used_percent) if valid_used_percent(used_percent) else None
     resets = resets_at if type(resets_at) is int and 0 < resets_at < 10**11 else None
     return {"window": name, "used_percent": used, "resets_at": _iso(resets),
             "window_minutes": minutes if type(minutes) is int else None,
@@ -79,12 +83,20 @@ def codex_rate_limits(event: Mapping[str, Any], observed_at: str | None, *, now:
     return result
 
 
+def has_usable_rate_limit_windows(limits: Any) -> bool:
+    return isinstance(limits, dict) and any(
+        isinstance(limits.get(k), dict) and valid_used_percent(limits[k].get("used_percent"))
+        for k in ("primary", "secondary")
+    )
+
+
 def _latest_token_count(path: Path) -> tuple[dict[str, Any], str | None] | None:
     with path.open("rb") as handle:
         handle.seek(0, os.SEEK_END)
         size = handle.tell()
         handle.seek(max(0, size - _TAIL_BYTES))
         lines = handle.read().splitlines()
+    fallback: tuple[dict[str, Any], str | None] | None = None
     for raw in reversed(lines):
         if b'"token_count"' not in raw or b'"rate_limits"' not in raw:
             continue  # never decode conversation lines
@@ -93,10 +105,15 @@ def _latest_token_count(path: Path) -> tuple[dict[str, Any], str | None] | None:
         except (UnicodeDecodeError, ValueError, RecursionError):
             continue
         payload = entry.get("payload") if isinstance(entry, dict) else None
-        if isinstance(payload, dict) and payload.get("type") == "token_count" and payload.get("rate_limits"):
+        limits = payload.get("rate_limits") if isinstance(payload, dict) else None
+        if isinstance(payload, dict) and payload.get("type") == "token_count" and isinstance(limits, dict) and limits:
             stamp = entry.get("timestamp")
-            return payload, stamp if isinstance(stamp, str) and len(stamp) <= 40 else None
-    return None
+            candidate = (payload, stamp if isinstance(stamp, str) and len(stamp) <= 40 else None)
+            if has_usable_rate_limit_windows(limits):
+                return candidate
+            if fallback is None:
+                fallback = candidate
+    return fallback
 
 
 def read_codex_quota(codex_home: str | os.PathLike[str] | None = None, *, now: float | None = None) -> dict[str, Any]:
@@ -111,13 +128,24 @@ def read_codex_quota(codex_home: str | os.PathLike[str] | None = None, *, now: f
                        key=lambda p: p.stat().st_mtime, reverse=True)[:_MAX_FILES]
     except OSError:
         return unknown("codex_sessions_unreadable")
+    from .quota_forecast import parse_time
+
+    latest: tuple[dict[str, Any], str | None] | None = None
+    latest_order = (False, float("-inf"))
     for path in files:
         try:
             found = _latest_token_count(path)
         except OSError:
             continue
-        if found:
-            return codex_rate_limits(found[0], found[1], now=now)
+        if found is None:
+            continue
+        observed = parse_time(found[1])
+        order = (has_usable_rate_limit_windows(found[0]["rate_limits"]),
+                 observed if observed is not None else float("-inf"))
+        if latest is None or order > latest_order:
+            latest, latest_order = found, order
+    if latest is not None:
+        return codex_rate_limits(latest[0], latest[1], now=now)
     return unknown("no_recent_codex_rate_limits")
 
 
