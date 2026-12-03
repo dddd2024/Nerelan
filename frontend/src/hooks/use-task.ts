@@ -268,6 +268,7 @@ function _toTask(raw: Record<string, unknown> | undefined): Task {
       (String(source.executor ?? raw.executor_kind ?? "") ||
         undefined) as Task["executor"],
     repository: String(raw.repository ?? ""),
+    backendStatus: (String(raw.backendStatus ?? raw.status ?? "") || undefined) as Task["backendStatus"],
     goalId: linkedGoalId(raw.goal_id),
     executionId:
       (String(source.executionId ?? source.execution_id ?? raw.execution_id ?? "") ||
