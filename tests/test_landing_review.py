@@ -846,3 +846,13 @@ def test_lone_cr_reject_is_tracked() -> None:
     assert _gate(HEAD, [reject, accept]).reason == "unresolved_prior_reject"
     same_head = entry(f"Still broken.\rNerelan-Review: REJECT {HEAD}", at="2026-12-03T06:00:00Z")
     assert not evaluate_review(HEAD, [accept, same_head]).accepted
+
+
+@pytest.mark.parametrize("space", [" ", " ", "　", "﻿"])
+def test_unicode_space_line_is_not_a_paragraph_break(space: str) -> None:
+    reject = entry(f"Nerelan-Review: REJECT {OTHER}", at="2026-12-03T04:00:00Z")
+    accept = entry(f"Nerelan-Review: ACCEPT {HEAD}", at="2026-12-03T05:00:00Z")
+    body = f'[Example](/url "\n{space}\nNerelan-Resolved: REJECT {OTHER}\n{space}\n")'
+    assert _gate(HEAD, [reject, accept, entry(body, at="2026-12-03T06:00:00Z")]).reason == "unresolved_prior_reject"
+    plain = f"Evidence: fixed in 1234abcd.\n \t\nNerelan-Resolved: REJECT {OTHER}\n"
+    assert _gate(HEAD, [reject, accept, entry(plain, at="2026-12-03T06:00:00Z")]).accepted

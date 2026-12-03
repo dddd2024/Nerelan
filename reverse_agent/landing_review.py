@@ -80,7 +80,8 @@ def _plain_resolutions(body: str) -> set[str]:
         match = RESOLVED_RE.fullmatch(line)
         # Its own paragraph: no link title, code span or other inline construct
         # can carry it, since none of them crosses a blank line.
-        if match and all(not lines[j].strip() for j in (index - 1, index + 1) if 0 <= j < len(lines)):
+        # CommonMark blank lines hold only spaces and tabs (not U+00A0 or other Unicode space).
+        if match and all(not lines[j].strip(" \t") for j in (index - 1, index + 1) if 0 <= j < len(lines)):
             found.add(match.group(1).lower())
     return found
 
