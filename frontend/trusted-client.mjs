@@ -26,13 +26,15 @@ export function validateConfiguration(input) {
   return Object.freeze({ frontend, api, capability: input.capability });
 }
 
-export async function forwardTaskRequest(request, config, { timeout = 10000 } = {}) {
+export async function forwardTaskRequest(request, config, { timeout } = {}) {
   let url, frame;
   try { url = new URL(request.url); frame = new URL(request.frameUrl); }
   catch { throw new Error('client_request_denied'); }
   if (url.origin !== config.api || frame.origin !== config.frontend
       || url.username || url.password || url.hash || !url.pathname.startsWith('/api/')
       || !['GET', 'POST', 'OPTIONS'].includes(request.method)) throw new Error('client_request_denied');
+  const isLocalDelivery = request.method === 'POST' && /^\/api\/tasks\/[^/]+\/deliver-local$/.test(url.pathname);
+  const timeoutMs = timeout ?? (isLocalDelivery ? 310_000 : 10_000);
   const body = request.body == null ? Buffer.alloc(0) : Buffer.from(request.body);
   if (body.length > REQUEST_LIMIT) throw new Error('client_request_too_large');
   const type = request.headers?.['content-type'] ?? request.headers?.['Content-Type'];
@@ -76,7 +78,7 @@ export async function forwardTaskRequest(request, config, { timeout = 10000 } = 
         resolve({ status: incoming.statusCode, headers: responseHeaders, body: result });
       });
     });
-    outgoing.setTimeout(timeout, () => { outgoing.destroy(); fail('client_transport_timeout'); });
+    outgoing.setTimeout(timeoutMs, () => { outgoing.destroy(); fail('client_transport_timeout'); });
     outgoing.on('error', () => fail('client_transport_failed'));
     outgoing.end(body);
   });
