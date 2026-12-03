@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 import json
+import os
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
@@ -16,6 +17,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 from .autonomy import AutonomyService
 from .control_store import PlatformControlStore, PublicationRecord, sha256_json
+from .repository_workspace import RepositoryWorkspaceError, load_project_workspaces, normalize_repository_identity
 from .run_store import TaskStore, TaskStoreError
 
 
@@ -85,6 +87,18 @@ class PublicationController:
         self.landing_decisions = landing_decisions
         self.source_issue_closed = source_issue_closed
 
+    @staticmethod
+    def _require_github_project(repository: str) -> None:
+        registry = os.environ.get("REVERSE_AGENT_PROJECT_REGISTRY", "").strip()
+        if not registry:
+            return
+        try:
+            entry = load_project_workspaces(registry).get(normalize_repository_identity(repository))
+        except (RepositoryWorkspaceError, ValueError) as exc:
+            raise TaskStoreError("publication_project_registry_invalid") from exc
+        if entry is not None and entry.mode != "github":
+            raise TaskStoreError("github_landing_requires_github_repository")
+
     def _require_open_source(self, goal_id: str, *, fresh: bool = False) -> None:
         if (self.control_store.get_goal(goal_id).status == "SUPERSEDED"
                 or (self.source_issue_closed is not None
@@ -111,6 +125,7 @@ class PublicationController:
         body: str = "",
     ) -> PublicationRecord:
         task = self.store.get_task(task_id)
+        self._require_github_project(task.repository)
         if task.status not in {"READY_FOR_REVIEW", "READY_FOR_REVIEW_FIXTURE"}:
             raise TaskStoreError(f"publication_requires_validated_task:{task.status}")
         if base_branch in {"", "HEAD"} or not re.fullmatch(r"[A-Za-z0-9._/-]{1,200}", base_branch):
@@ -266,6 +281,7 @@ class PublicationController:
         goal = self.control_store.get_goal(goal_id)
         if task.repository != goal.repository:
             raise TaskStoreError("publication_goal_repository_mismatch")
+        self._require_github_project(goal.repository)
         self._require_open_source(goal_id)
         if not self.autonomy.authorize(window_id=window_id, operation="open_draft_pr",
                 repository=goal.repository, subject_id=goal_id,
@@ -359,6 +375,7 @@ class PublicationController:
         if record is None or int(record.pr_number or 0) <= 0:
             return False
         goal = self.control_store.get_goal(goal_id)
+        self._require_github_project(goal.repository)
         try:
             workspace_meta = self.control_store.durable_workspace(task_id) or {}
         except TaskStoreError:
