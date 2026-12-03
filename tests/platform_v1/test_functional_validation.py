@@ -980,3 +980,19 @@ def test_node_modules_under_a_nested_git_directory_is_removed(tmp_path, monkeypa
     with fv._npm_dependencies(project.resolve(), project.resolve()):
         assert not os.path.lexists(project / "fixtures" / ".git" / "node_modules")
         assert not os.path.lexists(project / ".GIT" / "node_modules")
+
+
+def test_links_inside_the_cache_are_copied_as_private_content(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    _npm_project_needing_a_dependency(project)
+    modules = _cache_for(project, tmp_path / "cache")
+    shared = tmp_path / "shared" / "local"
+    shared.mkdir(parents=True)
+    (shared / "index.js").write_text("module.exports = 1;\n", encoding="utf-8")
+    _link(modules / "local", shared)  # like an npm file: dependency
+    monkeypatch.setenv(fv.NODE_MODULES_CACHE_ENV, str(tmp_path / "cache"))
+    with fv._npm_dependencies(project.resolve(), project.resolve()):
+        copied = project / "node_modules" / "local"
+        assert not fv._is_link(copied) and (copied / "index.js").is_file()
+        (copied / "index.js").write_text("module.exports = 0;\n", encoding="utf-8")
+    assert (shared / "index.js").read_text(encoding="utf-8") == "module.exports = 1;\n"

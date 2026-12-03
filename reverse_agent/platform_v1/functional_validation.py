@@ -60,14 +60,17 @@ def _is_link(path: Path) -> bool:
 
 
 def _copy_tree(source: Path, target: Path) -> None:
+    # Links inside the cache (npm file: dependencies) are copied as private content,
+    # never as links, so a check cannot reach or change anything outside its worktree.
     if os.name == "nt":
-        # robocopy copies the ~26k-file tree in seconds; exit codes below 8 mean success.
+        # robocopy copies the ~26k-file tree in seconds and follows junctions (no /SL, /XJ);
+        # exit codes below 8 mean success.
         result = subprocess.run(["robocopy", str(source), str(target), "/E", "/MT:16", "/R:1", "/W:1",
                                  "/NFL", "/NDL", "/NJH", "/NJS", "/NP"], capture_output=True, check=False)
         if result.returncode >= 8:
             raise OSError("node_modules copy failed")
     else:
-        shutil.copytree(source, target, symlinks=True)
+        shutil.copytree(source, target, symlinks=False)
 
 
 def _remove_tree(path: Path) -> None:
