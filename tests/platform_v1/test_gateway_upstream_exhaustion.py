@@ -68,3 +68,23 @@ def test_a_group_is_exhausted_only_when_every_member_is():
     assert exhausted(host(readings, groups=both), "group/nerelan-glm-5-3") is None
     assert exhausted(host(readings, groups=only), "group/nerelan-glm-5-3")["reason"] == "observed_exhausted"
     assert exhausted(host(readings, groups={}), "group/undeclared") is None
+
+
+def test_a_magpie_prefixed_group_id_resolves_its_members():
+    readings = {"t1": reading("trae-cn", ("Credits", 100, None))}
+    groups = {"group/nerelan-glm-5-3": {"members": ["trae-cn/glm-5.3"]}}
+    assert exhausted(host(readings, groups=groups), "magpie/group/nerelan-glm-5-3")["reason"] == "observed_exhausted"
+
+
+def test_an_unlimited_or_promotional_window_is_never_exhaustion():
+    unlimited = reading("trae-cn", ("Credits", 100, None))
+    unlimited["windows"].append({"name": "Extra", "used_percent": 100, "resets_at": None, "unlimited": True})
+    assert exhausted(host({"t1": unlimited}), "trae-cn/glm-5.3") is None
+    promo = reading("zcode", ("GLM-5.4", 100, None))
+    promo["windows"][0]["free_until"] = LATER
+    assert exhausted(host({"z1": promo}), "zcode/GLM-5.4") is None
+
+
+def test_a_mixed_case_provider_key_still_matches():
+    readings = {"t1": reading("Trae-CN", ("Credits", 100, None))}
+    assert exhausted(host(readings, accounts={"Trae-CN": ["t1"]}), "trae-cn/glm-5.3")["provider"] == "trae-cn"

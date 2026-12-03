@@ -1917,33 +1917,31 @@ class CombinedTrustedHost:
         """
         from .quota_guard import parse_time
         from .resource_allowances import gateway_connection
-        from .routing_inputs import routing_group_id
+        from .routing_inputs import group_members, routing_group_id
         model_id = binding.get("model_id") if isinstance(binding.get("model_id"), str) else ""
         if "/" not in model_id or not gateway_connection(connection):
             return None
-        if routing_group_id(model_id):
-            groups = self._routing_groups()
-            entry = groups.get(model_id) or next((value for key, value in groups.items()
-                                                 if str(key).lower() == model_id.lower()), None)
-            members = [m for m in (entry or {}).get("members", ()) if isinstance(m, str) and "/" in m]
+        if routing_group_id(model_id):  # also magpie/group/<id>, as the routing lookups resolve it
+            members = [m for m in group_members(model_id, self._routing_groups()) if "/" in m]
         else:
             members = [model_id]
         if not members:
             return None
         self._subscription_quotas()
         readings = getattr(self, "_magpie_account_readings", {})
-        accounts = getattr(self, "_magpie_provider_accounts", {})
+        accounts = {str(key).lower(): refs for key, refs in getattr(self, "_magpie_provider_accounts", {}).items()}
         now = time.time()
         hit: list[Mapping[str, Any]] = []
         for member in members:
             provider, model = member.split("/", 1)
-            refs = accounts.get(provider) or accounts.get(provider.lower()) or ()
+            refs = accounts.get(provider.lower()) or ()
             reading = readings.get(refs[0]) if len(refs) == 1 else None
             if not isinstance(reading, Mapping) or reading.get("state") != "FRESH":
                 return None
-            windows = [w for w in reading.get("windows") or () if isinstance(w, Mapping) and not w.get("unlimited")]
+            windows = [w for w in reading.get("windows") or () if isinstance(w, Mapping)]
             relevant = [w for w in windows if str(w.get("name", "")).casefold() == model.casefold()] or windows
-            if not relevant:
+            # An unlimited window is room, never exhaustion; a promotion's own end is not a reset.
+            if not relevant or any(w.get("unlimited") or w.get("free_until") for w in relevant):
                 return None
             for window in relevant:
                 used = window.get("used_percent")
@@ -1955,7 +1953,8 @@ class CombinedTrustedHost:
         until = (datetime.fromtimestamp(min(resets), timezone.utc).isoformat().replace("+00:00", "Z")
                  if len(resets) == len(hit) else None)
         return {"decision": "switch", "reason": "observed_exhausted", "window": hit[0].get("name"),
-                "until": until, "source": "magpie_gateway_reading"}
+                "windows": sorted({str(w.get("name")) for w in hit}), "until": until,
+                "provider": members[0].split("/", 1)[0].lower(), "source": "magpie_gateway_reading"}
 
     def _account_quota_candidates(self, connection: Mapping[str, Any], quotas: Mapping[str, Any]) -> list[Mapping[str, Any]]:
         """Observations of this connection's own account.
