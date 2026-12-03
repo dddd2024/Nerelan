@@ -23,7 +23,7 @@ import hashlib
 import os
 import time
 import re
-from threading import BoundedSemaphore, Thread
+from threading import BoundedSemaphore, Lock, Thread
 from typing import Any, Mapping, Sequence
 from urllib.parse import unquote, urlsplit
 import tempfile
@@ -58,6 +58,8 @@ from .history_pagination import HistoryPaginationError, parse_history_query
 
 _MAX_BODY_BYTES = 256 * 1024
 _TASKS_LIMIT = 100
+_LOCAL_DELIVERY_GUARD = Lock()
+_LOCAL_DELIVERY_ACTIVE: set[tuple[str, str]] = set()
 _DEFAULT_TASK_DB_PATH = os.path.join("Nerelan", "platform-v1", "tasks.sqlite3")
 
 FAILURE_CLASSIFICATION_TO_TEST_STATUS: dict[str, str] = {
@@ -428,6 +430,31 @@ class _TaskHandler(BaseHTTPRequestHandler):
         finally:
             slot.release()
 
+    def _project_registry_path(self):
+        from pathlib import Path
+        from .repository_workspace import RepositoryWorkspaceError
+
+        configured = str(os.environ.get("REVERSE_AGENT_PROJECT_REGISTRY", "")).strip()
+        if configured:
+            return Path(configured).expanduser().resolve()
+        db_path = getattr(self.store, "db_path", "")
+        if not db_path or str(db_path) == ":memory:":
+            raise RepositoryWorkspaceError("project_registry_unconfigured")
+        return Path(str(db_path)).resolve().parent / "project_workspaces.json"
+
+    def _resolve_workspace_root(self):
+        from pathlib import Path
+
+        configured = str(getattr(self, "workspace_root", "") or "").strip()
+        if not configured:
+            configured = str(os.environ.get("REVERSE_AGENT_TASK_WORKSPACE_ROOT", "")).strip()
+        if configured:
+            return Path(configured).expanduser().resolve()
+        db_path = getattr(self.store, "db_path", "")
+        if db_path and str(db_path) != ":memory:":
+            return (Path(str(db_path)).resolve().parent / "task_workspaces").resolve()
+        return Path(".platform_v1_runtime/task_workspaces").resolve()
+
     def _do_get(self) -> None:
         if not self._check_origin():
             return
@@ -455,6 +482,23 @@ class _TaskHandler(BaseHTTPRequestHandler):
                 return
             if segments == ["api", "capabilities"]:
                 self._send_json(HTTPStatus.OK, self.capability_registry.response())
+                return
+            if segments == ["api", "projects"]:
+                from .repository_workspace import RepositoryWorkspaceError, list_project_workspaces
+
+                try:
+                    reg_path = self._project_registry_path()
+                    entries = list_project_workspaces(reg_path)
+                except RepositoryWorkspaceError as exc:
+                    self._send_json(HTTPStatus.CONFLICT, {"error": exc.code})
+                    return
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "registry_path": str(reg_path),
+                        "projects": [entry.to_dict() for entry in entries],
+                    },
+                )
                 return
             if segments == ["api", "goals"]:
                 limit, cursor = parse_history_query(urlsplit(self.path).query)
@@ -657,6 +701,185 @@ class _TaskHandler(BaseHTTPRequestHandler):
             return
         try:
             segments = self._segments()
+            if segments == ["api", "projects"]:
+                from .repository_workspace import (
+                    RepositoryWorkspaceError,
+                    load_project_workspaces,
+                    normalize_repository_identity,
+                    register_project_workspace,
+                )
+
+                payload = self._read_json()
+                if not isinstance(payload, dict):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_json_object"})
+                    return
+                # Never accept arbitrary shell validation_commands from HTTP clients (AGENTS.md).
+                if payload.get("validation_commands"):
+                    self._send_json(
+                        HTTPStatus.FORBIDDEN,
+                        {"error": "validation_commands_host_config_only"},
+                    )
+                    return
+                try:
+                    reg_path = self._project_registry_path()
+                    repo_id = normalize_repository_identity(str(payload.get("repository") or ""))
+                    if repo_id in load_project_workspaces(reg_path):
+                        self._send_json(
+                            HTTPStatus.CONFLICT,
+                            {"error": "project_already_registered"},
+                        )
+                        return
+                    entry = register_project_workspace(
+                        reg_path,
+                        repository=repo_id,
+                        repo_dir=str(payload.get("repo_dir") or ""),
+                        mode=str(payload.get("mode") or "local"),
+                        default_branch=str(payload.get("default_branch") or ""),
+                        validation_commands=(),
+                    )
+                except ValueError:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "repository_workspace_mismatch"})
+                    return
+                except RepositoryWorkspaceError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": exc.code})
+                    return
+                self._send_json(HTTPStatus.OK, {"project": entry.to_dict()})
+                return
+            if segments == ["api", "projects", "unregister"]:
+                from .repository_workspace import (
+                    RepositoryWorkspaceError,
+                    load_project_workspaces,
+                    normalize_repository_identity,
+                    unregister_project_workspace,
+                )
+
+                payload = self._read_json()
+                if not isinstance(payload, dict):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_json_object"})
+                    return
+                try:
+                    reg_path = self._project_registry_path()
+                    repo_id = normalize_repository_identity(str(payload.get("repository") or ""))
+                    existing = load_project_workspaces(reg_path).get(repo_id)
+                    if existing is not None and existing.mode == "github":
+                        self._send_json(
+                            HTTPStatus.FORBIDDEN,
+                            {"error": "github_project_unregister_host_config_only"},
+                        )
+                        return
+                    if existing is not None and existing.validation_commands:
+                        self._send_json(
+                            HTTPStatus.FORBIDDEN,
+                            {"error": "host_configured_project_unregister_forbidden"},
+                        )
+                        return
+                    removed = unregister_project_workspace(reg_path, repo_id)
+                except ValueError:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "repository_workspace_mismatch"})
+                    return
+                except RepositoryWorkspaceError as exc:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": exc.code})
+                    return
+                self._send_json(HTTPStatus.OK, {"removed": removed})
+                return
+            if (
+                len(segments) == 4
+                and segments[:2] == ["api", "tasks"]
+                and segments[3] == "deliver-local"
+            ):
+                from pathlib import Path
+                from .local_delivery import deliver_local_workspace
+                from .repository_workspace import (
+                    RepositoryWorkspaceError,
+                    load_project_workspaces,
+                    resolve_repository_workspace,
+                )
+
+                payload = self._read_json(optional=True)
+                if not isinstance(payload, dict):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_json_object"})
+                    return
+                # Never accept arbitrary worktree_path, validation_commands, or allow_unvalidated from HTTP clients.
+                if payload.get("worktree_path") or payload.get("validation_commands"):
+                    self._send_json(
+                        HTTPStatus.FORBIDDEN,
+                        {"error": "host_derived_delivery_inputs_required"},
+                    )
+                    return
+                if "allow_unvalidated" in payload:
+                    self._send_json(
+                        HTTPStatus.FORBIDDEN,
+                        {"error": "allow_unvalidated_host_config_only"},
+                    )
+                    return
+                task_id = segments[2]
+                task = self.store.get_task(task_id)
+                if task.status not in {"READY_FOR_REVIEW", "COMPLETED"}:
+                    self._send_json(
+                        HTTPStatus.CONFLICT,
+                        {"error": "task_not_deliverable", "status": task.status},
+                    )
+                    return
+                try:
+                    goal_id = self.control_store.goal_id_for_task(task_id) or task_id
+                except TaskStoreError:
+                    goal_id = task_id
+                try:
+                    reg_path = self._project_registry_path()
+                    env = {**os.environ, "REVERSE_AGENT_PROJECT_REGISTRY": str(reg_path)}
+                    binding = resolve_repository_workspace(task.repository, environ=env)
+                    reg_entry = load_project_workspaces(reg_path).get(binding.repository)
+                except RepositoryWorkspaceError as exc:
+                    self._send_json(HTTPStatus.CONFLICT, {"error": exc.code})
+                    return
+                val_cmds = reg_entry.validation_commands if reg_entry is not None else ()
+                ws_base = self._resolve_workspace_root()
+                wt_path = (ws_base / task_id).resolve()
+                if ws_base not in wt_path.parents:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_task_worktree_path"})
+                    return
+                delivery_root = Path(reg_path).parent / "deliveries"
+                delivery_key = (self.store.db_path, task_id)
+                with _LOCAL_DELIVERY_GUARD:
+                    busy = delivery_key in _LOCAL_DELIVERY_ACTIVE
+                    if not busy:
+                        _LOCAL_DELIVERY_ACTIVE.add(delivery_key)
+                if busy:
+                    self._send_json(HTTPStatus.CONFLICT, {"error": "local_delivery_in_progress"})
+                    return
+                try:
+                    result = deliver_local_workspace(
+                        self.store,
+                        task_id=task_id,
+                        goal_id=goal_id,
+                        worktree_path=wt_path,
+                        repo_dir=binding.repo_dir,
+                        delivery_root=delivery_root,
+                        validation_commands=val_cmds or (),
+                        target_branch=str(payload.get("target_branch") or ""),
+                        allow_unvalidated=False,
+                    )
+                finally:
+                    with _LOCAL_DELIVERY_GUARD:
+                        _LOCAL_DELIVERY_ACTIVE.remove(delivery_key)
+                status_code = HTTPStatus.OK if result.status == "DELIVERED" else HTTPStatus.CONFLICT
+                self._send_json(
+                    status_code,
+                    {
+                        "status": result.status,
+                        "reason": result.reason,
+                        "goal_id": result.goal_id,
+                        "task_id": result.task_id,
+                        "repository": result.repository,
+                        "branch": result.branch,
+                        "commit_sha": result.commit_sha,
+                        "patch_path": result.patch_path,
+                        "manifest_path": result.manifest_path,
+                        "changed_files": list(result.changed_files),
+                        "validations": [v.to_dict() for v in result.validations],
+                    },
+                )
+                return
             if len(segments) == 5 and segments[:2] == ['api', 'tasks'] and segments[3] == 'context':
                 from .context_builder import ContextBuilderError
                 if self.context_recovery is None:
@@ -1489,9 +1712,12 @@ def _handler_factory(
     magpie_status: Callable | None = None,
     pool_monitor: Any | None = None,
     goal_quota_resets: Any | None = None,
+    workspace_root: str = "",
 ) -> type[_TaskHandler]:
     class ConfiguredHandler(_TaskHandler):
         pass
+
+    ConfiguredHandler.workspace_root = workspace_root
 
     ConfiguredHandler.magpie_status = staticmethod(magpie_status) if magpie_status else None
     ConfiguredHandler.pool_monitor = pool_monitor

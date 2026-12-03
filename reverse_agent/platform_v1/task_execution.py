@@ -29,6 +29,7 @@ from .opencode_executor import (
 )
 from .repository_workspace import (
     RepositoryWorkspaceError,
+    opencode_repository_directory,
     resolve_repository_workspace,
 )
 from .run_store import (
@@ -95,7 +96,10 @@ def _build_executor_kwargs(
             if unbound_model_cause(model_id):
                 raise BindingResolutionError(BLOCKED)
             kwargs["model_id"] = model_id
-        kwargs["repo_dir"] = os.environ.get("REVERSE_AGENT_REPO_DIR", "")
+        try:
+            kwargs["repo_dir"] = opencode_repository_directory(str(_map_task_field(task, "repository", "")))
+        except RepositoryWorkspaceError as exc:
+            raise ExecutorRuntimeError(str(exc)) from exc
         kwargs["base_ref"] = (artifact_input["producer"]["commit"] if artifact_input is not None
                               else str(_map_task_field(task, "branch", "")))
         if not kwargs["base_ref"] and store is not None:
