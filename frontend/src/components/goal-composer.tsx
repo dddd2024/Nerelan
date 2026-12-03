@@ -6,8 +6,10 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useBindings } from "@/hooks/use-model-access";
+import { useRegisteredProjects } from "@/hooks/use-projects";
 import type { StartGoalInput } from "@/lib/goal-start-operation";
 import { cn } from "@/lib/cn";
+import { localProjects } from "@/lib/project-client";
 
 interface GoalComposerProps {
   /** One-line form for the composer docked under a goal thread. */
@@ -136,6 +138,12 @@ export function GoalComposer({
   }, [focusKey]);
 
   const bindingsQuery = useBindings();
+  const projectsQuery = useRegisteredProjects();
+  // Host-registered local projects; picking one keeps its exact owner/repo identity.
+  const registeredLocalProjects = useMemo(() => localProjects(projectsQuery.data), [projectsQuery.data]);
+  const selectedLocalProject = registeredLocalProjects.find(
+    (project) => project.repository === draft.repository.trim(),
+  );
   const usableBindings = useMemo(
     () =>
       (bindingsQuery.data ?? []).filter(
@@ -320,7 +328,7 @@ export function GoalComposer({
 
       <div
         data-testid="goal-composer-options"
-        hidden={!optionsOpen}
+        hidden={!optionsOpen && !registeredLocalProjects.length}
         className="border-t border-ra-border/60 px-3 py-2.5"
       >
         <div className="flex flex-col gap-2.5 xl:flex-row xl:items-center xl:justify-between">
@@ -330,10 +338,25 @@ export function GoalComposer({
               <input
                 aria-label="仓库"
                 value={draft.repository}
+                list={registeredLocalProjects.length ? "goal-composer-projects" : undefined}
                 onChange={(event) => editDraft({ repository: event.target.value })}
                 className="w-44 bg-transparent text-ra-text focus:outline-none"
               />
             </label>
+            {registeredLocalProjects.length ? (
+              <datalist id="goal-composer-projects" data-testid="goal-composer-projects">
+                {registeredLocalProjects.map((project) => (
+                  <option key={project.repository} value={project.repository}>
+                    {`本地项目 · ${project.repoDir}`}
+                  </option>
+                ))}
+              </datalist>
+            ) : null}
+            {selectedLocalProject ? (
+              <span data-testid="goal-composer-local-project" className="min-w-0 max-w-full break-all text-xs text-ra-text-tertiary" title={selectedLocalProject.repoDir}>
+                本地项目：{selectedLocalProject.repoDir}
+              </span>
+            ) : null}
             <div id="goal-composer-advanced" hidden={!optionsOpen} className={cn("flex-wrap items-center gap-2", optionsOpen ? "flex" : "hidden")}>
               <label className="inline-flex items-center gap-2 rounded-lg border border-ra-border/70 bg-ra-base/30 px-2.5 py-1.5 text-xs text-ra-text-secondary">
                 <Bot className="h-3.5 w-3.5" aria-hidden="true" />

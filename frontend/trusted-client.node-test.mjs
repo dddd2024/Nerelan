@@ -170,6 +170,18 @@ test('response echo and cookies cannot expose native capability', async () => {
   finally { await cookies.close(); }
 });
 
+test('local delivery can finish after the ordinary request deadline', async () => {
+  const f = await fixture((_, response) => {
+    setTimeout(() => response.end('{}'), 10_100);
+  });
+  try {
+    const request = { ...req(f.api), method: 'POST', url: f.api + '/api/tasks/local-task/deliver-local' };
+    assert.equal((await forwardTaskRequest(request, f.config)).status, 200);
+  } finally {
+    await f.close();
+  }
+});
+
 test('slow backend is bounded with a fixed error', async () => {
   const f = await fixture(() => {});
   try { await assert.rejects(forwardTaskRequest(req(f.api), f.config, { timeout: 30 }), /client_transport_timeout/); }

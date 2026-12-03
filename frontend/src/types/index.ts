@@ -133,6 +133,8 @@ export interface Task {
   workflowStatus: WorkflowStatus;
   executor?: string;
   repository?: string;
+  /** Backend Task status (e.g. READY_FOR_REVIEW), distinct from the display state. */
+  backendStatus?: string;
   goalId?: string;
   executionId?: string;
   failureClassification?: string;

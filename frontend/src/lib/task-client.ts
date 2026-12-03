@@ -286,6 +286,8 @@ function _normalizeTask(raw: Record<string, unknown>) {
       (raw.executor_kind as string | undefined) ??
       "",
     repository: String(raw.repository ?? ""),
+    // The host's own status; local delivery eligibility is decided on it, not on the display state.
+    backendStatus: typeof raw.status === "string" ? raw.status : "",
     executionId: String(source.executionId ?? source.execution_id ?? raw.execution_id ?? ""),
     failureClassification:
       (raw as { failure_classification?: string }).failure_classification ??
