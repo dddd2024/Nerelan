@@ -1066,3 +1066,55 @@ def test_removal_retries_a_read_only_entry_it_owns(tmp_path):
     os.chmod(tree / "pkg" / "index.js", 0o400)
     fv._remove_tree(tree)
     assert not os.path.lexists(tree)
+
+
+def _scratch(project, name=".nt-0123456789ab"):
+    # A real worktree is a Git repository: the scratch check confirms nothing in it is tracked.
+    if not (project / ".git").exists():
+        subprocess.run(["git", "init", "-q", str(project)], check=True)
+    scratch = project / name
+    scratch.mkdir()
+    (scratch / ".gitignore").write_text("*\n", encoding="utf-8")
+    return scratch
+
+
+def _unlistable_under(monkeypatch, target):
+    real_walk = os.walk
+
+    def walk(top, **kwargs):
+        for entry in real_walk(top, followlinks=False):
+            yield entry
+            if Path(entry[0]).resolve() == target.parent.resolve():
+                kwargs["onerror"](PermissionError(13, "denied", os.path.join(entry[0], target.name)))
+    monkeypatch.setattr(fv.os, "walk", walk)
+
+
+def test_an_unlistable_dir_inside_the_native_scratch_is_tolerated_but_searched(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    _npm_project_needing_a_dependency(project)
+    scratch = _scratch(project)
+    (scratch / "pytest-of-user").mkdir()
+    (scratch / "node_modules").mkdir()  # still found and removed
+    _unlistable_under(monkeypatch, scratch / "pytest-of-user")
+    assert fv._node_modules_in(project.resolve()) == [(scratch / "node_modules").resolve()]
+
+
+@pytest.mark.parametrize("variant", ["outside", "not_ignored", "wrong_name"])
+def test_an_unlistable_dir_elsewhere_still_stops_the_search(tmp_path, monkeypatch, variant):
+    project = tmp_path / "project"
+    _npm_project_needing_a_dependency(project)
+    if variant == "outside":
+        _scratch(project)
+        blocked = project / "src" / "private"
+    elif variant == "not_ignored":
+        subprocess.run(["git", "init", "-q", str(project)], check=True)
+        scratch = project / ".nt-0123456789ab"
+        scratch.mkdir()
+        blocked = scratch / "private"
+    else:
+        scratch = _scratch(project, ".nt-not-hex")
+        blocked = scratch / "private"
+    blocked.mkdir(parents=True)
+    _unlistable_under(monkeypatch, blocked)
+    with pytest.raises(PermissionError):
+        fv._node_modules_in(project.resolve())
