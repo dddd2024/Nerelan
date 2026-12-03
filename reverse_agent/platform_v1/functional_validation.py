@@ -235,9 +235,20 @@ def _node_modules_in(scope: Path) -> list[Path]:
     """Every ``node_modules`` (directory, link or file, any letter case) under ``scope``.
 
     Links are never followed; a directory that cannot be listed stops the search
-    with an error, so nothing a check left behind can hide in it.
+    with an error, so nothing a check left behind can hide in it. The one
+    exception is inside the executor's own top-level native TMP scratch (a plain
+    ``.nt-<hex>`` directory whose ignore file hides all of it, #1468): tests leave
+    owner-only temp directories there that the host cannot list. That scratch is
+    still searched, and every node_modules visible in it is returned.
     """
+    from reverse_agent.executor_neutral.core import _ignored_native_scratch
+    scratches = [entry for entry in (scope.iterdir() if scope.is_dir() else ())
+                 if _ignored_native_scratch(entry)]
+
     def unreadable(error: OSError) -> None:
+        name = getattr(error, "filename", None)
+        if name and any(Path(name).is_relative_to(scratch) and Path(name) != scratch for scratch in scratches):
+            return  # an unlistable temp directory inside the executor's ignored scratch
         raise error
 
     found = []
