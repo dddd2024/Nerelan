@@ -71,10 +71,23 @@ def _plain_resolutions(body: str) -> set[str]:
     across lines, HTML blocks, lazy quotes, lone CR line breaks), so instead of
     parsing them a resolution is only read from an entry that has none of them.
     """
-    text = body.replace("\r\n", "\n").replace("\r", "\n")
+    text = _lines(body)
     if any(mark in text for mark in ("`", "~~~", "<")) or _QUOTE_LINE_RE.search(text):
         return set()
-    return {sha.lower() for sha in RESOLVED_RE.findall(text)}
+    lines = text.split("\n")
+    found = set()
+    for index, line in enumerate(lines):
+        match = RESOLVED_RE.fullmatch(line)
+        # Its own paragraph: no link title, code span or other inline construct
+        # can carry it, since none of them crosses a blank line.
+        if match and all(not lines[j].strip() for j in (index - 1, index + 1) if 0 <= j < len(lines)):
+            found.add(match.group(1).lower())
+    return found
+
+
+def _lines(body: str) -> str:
+    """CommonMark line endings (CRLF, lone CR, LF) as LF."""
+    return body.replace("\r\n", "\n").replace("\r", "\n")
 TRUSTED_ASSOCIATIONS = frozenset({"OWNER", "MEMBER", "COLLABORATOR"})
 
 # Runtime state, caches and local scratch that must never be committed.
@@ -152,7 +165,7 @@ def strip_code_fences(body: str) -> str:
 
 def _entry_decisions(body: str, head: str) -> set[str]:
     """Verdicts an entry gives ``head``: REJECT from the raw body, ACCEPT only outside code."""
-    decisions = {"REJECT" for decision, sha in VERDICT_RE.findall(body)
+    decisions = {"REJECT" for decision, sha in VERDICT_RE.findall(_lines(body))
                  if decision == "REJECT" and sha.lower() == head}
     decisions |= {"ACCEPT" for decision, sha in VERDICT_RE.findall(strip_code_fences(body))
                   if decision == "ACCEPT" and sha.lower() == head}
@@ -228,7 +241,7 @@ def unresolved_rejects(entries: Iterable[ReviewEntry]) -> list[str]:
                    for i, e in trusted if not e.dismissed]
     open_shas = set()
     for i, e in trusted:
-        for decision, sha in VERDICT_RE.findall(e.body or ""):
+        for decision, sha in VERDICT_RE.findall(_lines(e.body or "")):
             sha = sha.lower()
             if decision == "REJECT" and not any(j != i and at > e.created_at and sha in shas
                                                 for j, at, shas in resolutions):

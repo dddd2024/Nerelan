@@ -326,7 +326,7 @@ def test_latest_verdict_at_accepted_head(repo: Path) -> None:
     assert not carry(merges[-1], accepted, reject).accepted
     # A bare later ACCEPT no longer clears the REJECT; an explicit resolution does.
     assert carry(merges[-1], accepted, reject, accept).reason == "unresolved_prior_reject"
-    resolved = entry(f"Nerelan-Resolved: REJECT {accepted}\nNerelan-Review: ACCEPT {accepted}",
+    resolved = entry(f"Nerelan-Resolved: REJECT {accepted}\n\nNerelan-Review: ACCEPT {accepted}",
                      at="2026-10-14T00:00:00Z")
     result = carry(merges[-1], accepted, reject, accept, resolved)
     assert result.accepted and result.reason == "accepted_carried_over"
@@ -719,7 +719,7 @@ def test_prior_reject_blocks_a_later_accept_on_a_new_head_until_resolved() -> No
     assert evaluate_review(HEAD, [reject, accept]).accepted  # exact-head logic alone
     blocked = _gate(HEAD, [reject, accept])
     assert not blocked.accepted and blocked.reason == "unresolved_prior_reject"
-    resolved = entry(f"1. fixed in x\n2. fixed in y\n3. fixed in z\n\nNerelan-Resolved: REJECT {OTHER}\n"
+    resolved = entry(f"1. fixed in x\n2. fixed in y\n3. fixed in z\n\nNerelan-Resolved: REJECT {OTHER}\n\n"
                      f"Nerelan-Review: ACCEPT {HEAD}", at="2026-12-03T06:00:00Z")
     assert _gate(HEAD, [reject, accept, resolved]).accepted
 
@@ -728,7 +728,7 @@ def test_reject_then_accept_on_the_same_head_needs_an_explicit_resolution() -> N
     reject = entry(f"Nerelan-Review: REJECT {HEAD}", at="2026-12-03T04:00:00Z")
     accept = entry(f"Nerelan-Review: ACCEPT {HEAD}", at="2026-12-03T05:00:00Z")
     assert not _gate(HEAD, [reject, accept]).accepted
-    fix = entry(f"Nerelan-Resolved: REJECT {HEAD}\nNerelan-Review: ACCEPT {HEAD}", at="2026-12-03T06:00:00Z")
+    fix = entry(f"Nerelan-Resolved: REJECT {HEAD}\n\nNerelan-Review: ACCEPT {HEAD}", at="2026-12-03T06:00:00Z")
     assert _gate(HEAD, [reject, accept, fix]).accepted
 
 
@@ -825,3 +825,24 @@ def test_plain_resolution_with_crlf_and_evidence_resolves() -> None:
     fix = entry(f"1. fixed in commit 1234abcd, test test_x passes\r\n2. fixed in 5678ef00\r\n\r\n"
                 f"Nerelan-Resolved: REJECT {OTHER}\r\n", at="2026-12-03T06:00:00Z")
     assert _gate(HEAD, [reject, accept, fix]).accepted
+
+
+@pytest.mark.parametrize("body", [
+    '[Example](/url "\nNerelan-Resolved: REJECT {sha}\n")',          # inline link title
+    '[x]: /url "\nNerelan-Resolved: REJECT {sha}\n"',                # reference link title
+    '![alt\nNerelan-Resolved: REJECT {sha}\n](/img.png)',            # image alt text
+    'Fixed everything.\nNerelan-Resolved: REJECT {sha}',             # not its own paragraph
+])
+def test_resolution_must_be_its_own_paragraph(body: str) -> None:
+    reject = entry(f"Nerelan-Review: REJECT {OTHER}", at="2026-12-03T04:00:00Z")
+    accept = entry(f"Nerelan-Review: ACCEPT {HEAD}", at="2026-12-03T05:00:00Z")
+    example = entry(body.format(sha=OTHER), at="2026-12-03T06:00:00Z")
+    assert _gate(HEAD, [reject, accept, example]).reason == "unresolved_prior_reject"
+
+
+def test_lone_cr_reject_is_tracked() -> None:
+    reject = entry(f"Findings remain open.\rNerelan-Review: REJECT {OTHER}", at="2026-12-03T04:00:00Z")
+    accept = entry(f"Nerelan-Review: ACCEPT {HEAD}", at="2026-12-03T05:00:00Z")
+    assert _gate(HEAD, [reject, accept]).reason == "unresolved_prior_reject"
+    same_head = entry(f"Still broken.\rNerelan-Review: REJECT {HEAD}", at="2026-12-03T06:00:00Z")
+    assert not evaluate_review(HEAD, [accept, same_head]).accepted
