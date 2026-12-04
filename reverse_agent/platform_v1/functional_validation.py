@@ -5,6 +5,7 @@ the existing evidence table; Git's private index supplies immutable tree identit
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import locale
@@ -13,6 +14,7 @@ from pathlib import Path, PurePosixPath
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -40,6 +42,305 @@ _CATALOG = {
     "python_pytest": {"argv": ["@python", "-m", "pytest", "-q", "-p", "no:cacheprovider"], "timeout_seconds": 600},
     "npm_test": {"argv": ["@node", "@npm_cli", "test"], "timeout_seconds": 600},
 }
+# Host-prepared dependency trees for npm checks, one per exact lockfile (#1503).
+NODE_MODULES_CACHE_ENV = "REVERSE_AGENT_NODE_MODULES_CACHE"
+# Abandoned private cache builds older than this are swept by the next prepare.
+_STALE_BUILD_SECONDS = 6 * 3600
+_PACKAGE_LOCK_TIMEOUT_SECONDS = 1800
+
+
+def _lock_key(package_dir: Path) -> str | None:
+    lock = package_dir / "package-lock.json"
+    return hashlib.sha256(lock.read_bytes()).hexdigest() if lock.is_file() else None
+
+
+def _is_link(path: Path) -> bool:
+    """A symlink or Windows junction (any reparse point that redirects the path)."""
+    return path.is_symlink() or (hasattr(path, "is_junction") and path.is_junction())
+
+
+def _copy_tree(source: Path, target: Path) -> None:
+    if os.name == "nt":
+        # robocopy copies the ~26k-file tree in seconds and follows junctions (no /SL, /XJ);
+        # exit codes below 8 mean success.
+        result = subprocess.run(["robocopy", str(source), str(target), "/E", "/MT:16", "/R:1", "/W:1",
+                                 "/NFL", "/NDL", "/NJH", "/NJS", "/NP"], capture_output=True, check=False)
+        if result.returncode >= 8:
+            raise OSError("node_modules copy failed")
+    else:
+        # Links are kept (npm's .bin entries must stay links for their relative imports).
+        shutil.copytree(source, target, symlinks=True)
+    _privatize_links(target)
+
+
+def _privatize_links(root: Path) -> None:
+    """Keep links that stay inside ``root``; replace any that leave it with a private copy.
+
+    npm ``file:`` dependencies are links out of the cache; a check must get their
+    content, not a path to the original. Links between packages inside the copy
+    (``.bin/vitest -> ../vitest/vitest.mjs``) keep working as links.
+    """
+    inside = os.path.realpath(root)
+    for directory, dirs, files in os.walk(root, followlinks=False):
+        for name in (*dirs, *files):
+            entry = Path(directory) / name
+            if not _is_link(entry):
+                continue
+            real = os.path.realpath(entry)
+            if os.path.commonpath([os.path.normcase(real), os.path.normcase(inside)]) == os.path.normcase(inside):
+                continue
+            if not os.path.exists(real):
+                raise OSError("dangling node_modules link")
+            _remove_tree(entry)
+            if os.path.isdir(real):
+                shutil.copytree(real, entry, symlinks=False)  # outside content: no links kept
+            else:
+                shutil.copy2(real, entry)
+        dirs[:] = [d for d in dirs if not _is_link(Path(directory) / d)]
+
+
+def _remove_tree(path: Path) -> None:
+    """Remove a tree without following links inside it (or only the link itself); verify it is gone."""
+    if _is_link(path):
+        os.rmdir(path) if os.name == "nt" and not path.is_symlink() else os.unlink(path)
+    elif os.path.lexists(path):
+        if not path.is_dir():
+            os.unlink(path)  # a file named node_modules: unlink the name, never touch its metadata
+        else:
+            def writable(function, name, exc):
+                # Make a read-only entry removable, but never through a link or a shared
+                # (hard-linked) file: those would change metadata outside the worktree.
+                # Only a failed removal is retried; a failed open or scan keeps its own error.
+                if function not in (os.unlink, os.remove, os.rmdir):
+                    raise exc
+                info = os.lstat(name)
+                if (stat.S_ISLNK(info.st_mode) or getattr(info, "st_reparse_tag", 0)
+                        or (not stat.S_ISDIR(info.st_mode) and info.st_nlink != 1)):
+                    raise exc
+                os.chmod(name, 0o700, follow_symlinks=False) if os.name != "nt" else os.chmod(name, 0o700)
+                function(name)
+            # Python 3.12+ rmtree unlinks nested symlinks and junctions instead of following them.
+            shutil.rmtree(path, onexc=writable)
+    if os.path.lexists(path):
+        raise OSError("node_modules removal failed")
+
+
+def _contained(package_dir: Path, target: Path) -> Path:
+    """``target`` only while no component of the package directory has become a link.
+
+    The package directory was resolved inside the worktree before the check; this
+    re-check right before each copy or removal keeps them from following a link
+    that replaced the directory or an ancestor in the meantime.
+    """
+    if package_dir.resolve(strict=True) != package_dir or target.parent != package_dir:
+        raise OSError("package directory changed")
+    return target
+
+
+@contextlib.contextmanager
+def _package_lock(package_dir: Path):
+    """Serialize npm checks on one package directory, across threads and processes."""
+    name = hashlib.sha256(os.path.normcase(str(package_dir.resolve())).encode("utf-8")).hexdigest()[:32]
+    path = Path(tempfile.gettempdir()) / f"nerelan-npm-check-{name}.lock"
+    handle = open(path, "a+b")
+    deadline = time.monotonic() + _PACKAGE_LOCK_TIMEOUT_SECONDS
+    try:
+        while True:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    handle.seek(0)
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if time.monotonic() > deadline:
+                    raise TaskStoreError("functional_dependencies_unavailable")
+                time.sleep(.2)
+        try:
+            yield
+        finally:
+            if os.name == "nt":
+                import msvcrt
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+    finally:
+        handle.close()
+
+
+@contextlib.contextmanager
+def _npm_dependencies(package_dir: Path, worktree: Path | None = None):
+    """Give one npm check a fresh private copy of the host's node_modules for its exact lockfile.
+
+    A fresh task worktree has no ``node_modules`` (it is ignored), so its runner
+    could never start. When a tree prepared by :func:`prepare_node_modules` exists
+    for the byte-identical ``package-lock.json``, whatever ``node_modules`` the
+    worktree holds (a directory, a link, links inside it, a leftover) is removed
+    without following any link, and a fresh copy is made; with the cache
+    configured, an existing tree is removed even when this lockfile has no
+    prepared tree, so a leftover copy is never reused; ``node_modules`` is
+    ignored, so it is never part of the artifact. The check never sees the shared
+    cache, so code under test cannot change what a later check runs. A changed
+    lockfile gets no copy and the check reports that it could not run. Checks on
+    one package directory are serialized across processes. The copy is removed
+    afterwards; a removal failure never replaces the result, and a tree that
+    cannot be removed before the copy stops the check as unable to run.
+
+    Threat model: code under test runs as the host's OS user (no sandbox, #299),
+    so it can already read or change any file that user can, including this
+    cache. These rules keep the host from handing it the shared tree or reusing a
+    tree it touched; they do not, and cannot without a sandbox, stop a concurrent
+    same-user process from racing path checks.
+    """
+    root = os.environ.get(NODE_MODULES_CACHE_ENV, "").strip()
+    key = _lock_key(package_dir) if root else None
+    source = Path(root) / key / "node_modules" if key else None
+    if not root:
+        yield  # the host does not manage npm dependencies: nothing is touched
+        return
+    target = package_dir / "node_modules"
+    # Node and npm also resolve from every ancestor node_modules up to the worktree root.
+    scope = worktree if worktree is not None and package_dir.is_relative_to(worktree) else package_dir
+
+    def clear() -> None:
+        # Node and npm resolve from ancestor and (through imported sources) descendant
+        # node_modules, so every one in the worktree goes, never following a link.
+        for path in _node_modules_in(scope):
+            _remove_tree(_contained(path.parent, path))
+
+    with _package_lock(scope):  # one lock per worktree: no check removes another's copy
+        try:
+            clear()  # any existing tree goes, prepared lockfile or not, so nothing is reused
+        except OSError as exc:
+            raise TaskStoreError("functional_dependencies_unavailable") from exc
+        if source is None or not (source / ".package-lock.json").is_file():
+            yield  # no prepared tree for this exact lockfile: the check cannot start its runner
+            return
+        try:
+            if os.path.lexists(target):  # any spelling of node_modules left here stops the copy
+                raise OSError("node_modules still present")
+            _copy_tree(source, _contained(package_dir, target))
+            yield
+        finally:
+            with contextlib.suppress(OSError):
+                clear()
+
+
+def _node_modules_in(scope: Path) -> list[Path]:
+    """Every ``node_modules`` (directory, link or file, any letter case) under ``scope``.
+
+    Links are never followed; a directory that cannot be listed stops the search
+    with an error, so nothing a check left behind can hide in it. The one
+    exception is inside the executor's own top-level native TMP scratch (a plain
+    ``.nt-<hex>`` directory whose ignore file hides all of it, #1468): tests leave
+    owner-only temp directories there that the host cannot list. That scratch is
+    still searched, and every node_modules visible in it is returned.
+    """
+    from reverse_agent.executor_neutral.core import _ignored_native_scratch
+    scratches = [entry for entry in (scope.iterdir() if scope.is_dir() else ())
+                 if _ignored_native_scratch(entry)]
+
+    def unreadable(error: OSError) -> None:
+        name = getattr(error, "filename", None)
+        if name and any(Path(name).is_relative_to(scratch) and Path(name) != scratch for scratch in scratches):
+            return  # an unlistable temp directory inside the executor's ignored scratch
+        raise error
+
+    found = []
+    for directory, dirs, files in os.walk(scope, followlinks=False, onerror=unreadable):
+        found += [Path(directory) / name for name in (*dirs, *files) if name.casefold() == "node_modules"]
+        # Nothing is excluded (not even .git): any directory can hold a loader and its dependencies.
+        dirs[:] = [d for d in dirs if d.casefold() != "node_modules" and not _is_link(Path(directory) / d)]
+    return found
+
+
+def prepare_node_modules(package_dir: str | Path, cache_root: str | Path) -> Path:
+    """Install a trusted checkout's locked npm dependencies into the cache (operator step).
+
+    Runs ``npm ci --ignore-scripts`` (no lifecycle scripts) from copies of
+    ``package.json`` and the lockfile in a private build directory, then renames it
+    into place, so a concurrent or interrupted run never leaves a partial tree.
+    """
+    package_dir, cache_root = Path(package_dir), Path(cache_root)
+    key = _lock_key(package_dir)
+    if key is None:
+        raise ValueError("package-lock.json required")
+    cache_root.mkdir(parents=True, exist_ok=True)
+    for old in cache_root.glob("*.build-*"):
+        with contextlib.suppress(OSError):
+            if time.time() - old.stat().st_mtime > _STALE_BUILD_SECONDS:
+                _remove_tree(old)
+    target = cache_root / key
+    if (target / "node_modules" / ".package-lock.json").is_file():
+        return target / "node_modules"
+    build = Path(tempfile.mkdtemp(prefix=f"{key}.build-", dir=cache_root))
+    try:
+        for name in ("package.json", "package-lock.json"):
+            shutil.copyfile(package_dir / name, build / name)
+        node, npm = _resolved_argv("npm_test")[:2]
+        subprocess.run([node, npm, "ci", "--ignore-scripts", "--no-audit", "--no-fund"], cwd=build, check=True)
+        if not (build / "node_modules" / ".package-lock.json").is_file():
+            raise OSError("npm ci left no complete node_modules")
+        try:
+            os.rename(build, target)
+        except OSError:
+            if not (target / "node_modules" / ".package-lock.json").is_file():
+                raise  # not another run's completed tree
+    finally:
+        with contextlib.suppress(OSError):
+            _remove_tree(build)  # never replaces an earlier exception
+    return target / "node_modules"
+    cache_root.mkdir(parents=True, exist_ok=True)
+    for old in cache_root.glob("*.build-*"):
+        with contextlib.suppress(OSError):
+            if time.time() - old.stat().st_mtime > _STALE_BUILD_SECONDS:
+                _remove_tree(old)
+    build = Path(tempfile.mkdtemp(prefix=f"{key}.build-", dir=cache_root))
+    try:
+        for name in ("package.json", "package-lock.json"):
+            shutil.copyfile(package_dir / name, build / name)
+        node, npm = _resolved_argv("npm_test")[:2]
+        subprocess.run([node, npm, "ci", "--ignore-scripts", "--no-audit", "--no-fund"], cwd=build, check=True)
+        if not (build / "node_modules" / ".package-lock.json").is_file():
+            raise OSError("npm ci left no complete node_modules")
+        try:
+            os.rename(build, target)
+        except OSError:
+            if not (target / "node_modules" / ".package-lock.json").is_file():
+                raise  # not another run's completed tree
+    finally:
+        with contextlib.suppress(OSError):
+            _remove_tree(build)  # never replaces an earlier exception
+    return target / "node_modules"
+    cache_root.mkdir(parents=True, exist_ok=True)
+    build = Path(tempfile.mkdtemp(prefix=f"{key}.build-", dir=cache_root))
+    try:
+        for name in ("package.json", "package-lock.json"):
+            shutil.copyfile(package_dir / name, build / name)
+        node, npm = _resolved_argv("npm_test")[:2]
+        subprocess.run([node, npm, "ci", "--ignore-scripts", "--no-audit", "--no-fund"], cwd=build, check=True)
+        if not (build / "node_modules" / ".package-lock.json").is_file():
+            raise OSError("npm ci left no complete node_modules")
+        try:
+            os.rename(build, target)
+        except OSError:
+            if not (target / "node_modules" / ".package-lock.json").is_file():
+                raise  # not another run's completed tree
+    finally:
+        if build.exists():
+            _remove_tree(build)
+    return target / "node_modules"
+    target.mkdir(parents=True, exist_ok=True)
+    for name in ("package.json", "package-lock.json"):
+        shutil.copyfile(package_dir / name, target / name)
+    node, npm = _resolved_argv("npm_test")[:2]
+    subprocess.run([node, npm, "ci", "--ignore-scripts", "--no-audit", "--no-fund"], cwd=target, check=True)
+    return target / "node_modules"
 
 
 def canonical(value: Any) -> str:
@@ -472,7 +773,8 @@ def _run_check(check: Mapping[str, str], root: Path) -> dict[str, Any]:
             env.update(NPM_CONFIG_USERCONFIG=str(config_root / "user.npmrc"),
                        NPM_CONFIG_GLOBALCONFIG=str(config_root / "global.npmrc"),
                        NPM_CONFIG_CACHE=str(config_root / "cache"))
-        result = _run_process(check, argv, cwd, env)
+        with _npm_dependencies(cwd, root) if profile == "npm_test" else contextlib.nullcontext():
+            result = _run_process(check, argv, cwd, env)
         tail = result.pop("_output_tail")
         result["test_report"] = _test_report(report_kind, report, tail)
         if result["timed_out"]:
@@ -1054,3 +1356,22 @@ def accepted_checkpoint_proof(task: Any, run: Any) -> dict[str, Any]:
     except (TaskStoreError, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         return {**proof, "passed": False, "verified": False, "status": "UNVERIFIED",
                 "reason": str(exc) if isinstance(exc, TaskStoreError) else "functional_checkpoint_observation_failed"}
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """``prepare-node-modules <package dir>``: fill the npm check cache from a trusted checkout."""
+    import argparse
+    parser = argparse.ArgumentParser(prog="python -m reverse_agent.platform_v1.functional_validation")
+    sub = parser.add_subparsers(dest="command", required=True)
+    prepare = sub.add_parser("prepare-node-modules")
+    prepare.add_argument("package_dir")
+    prepare.add_argument("--cache", default=os.environ.get(NODE_MODULES_CACHE_ENV, ""))
+    args = parser.parse_args(argv)
+    if not args.cache:
+        parser.error(f"--cache or {NODE_MODULES_CACHE_ENV} is required")
+    print(prepare_node_modules(args.package_dir, args.cache))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

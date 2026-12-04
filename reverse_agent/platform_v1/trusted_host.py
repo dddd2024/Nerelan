@@ -1948,6 +1948,9 @@ class CombinedTrustedHost:
                 # The account itself refused a recent run: exhausted until it resets, whatever the estimate says.
                 return {"decision": "switch", "reason": "limit_hit", "window": None,
                         "until": datetime.fromtimestamp(until, timezone.utc).isoformat().replace("+00:00", "Z")}
+            exhausted = self._gateway_upstream_exhausted(binding, connection)
+            if exhausted is not None:
+                return exhausted
             need, source = None, "task_admission"
             if not task_specific:
                 records = _cached(self, "_task_records_cache", lambda: task_token_records(self._task_store))
@@ -1966,6 +1969,64 @@ class CombinedTrustedHost:
             return verdict
         except Exception:  # noqa: BLE001 - a quota estimate must never block dispatch by itself
             return {"decision": "error", "reason": "quota_check_failed"}
+
+    def _gateway_upstream_exhausted(self, binding: Mapping[str, Any],
+                                    connection: Mapping[str, Any]) -> dict[str, Any] | None:
+        """A Magpie gateway binding whose own upstream account Magpie reads as used up (#1533).
+
+        Native logins get this from ``quota_guard.check``; a gateway binding had no such
+        evidence, so a FRESH reading of 0 credits left still routed tasks to it. The
+        binding is exhausted when, for every upstream it can reach (one, or each member
+        of a routing group), the provider has exactly one account, its reading is FRESH,
+        and the window named after the model (else every limited window) is at 100 %
+        with a reset that has not passed, and the reading was observed within
+        ``GATEWAY_PACE_MAX_AGE_SECONDS``. Anything less certain returns None.
+        """
+        from .quota_guard import parse_time
+        from .resource_allowances import gateway_connection
+        from .routing_inputs import group_members, routing_group_id
+        model_id = binding.get("model_id") if isinstance(binding.get("model_id"), str) else ""
+        if "/" not in model_id or not gateway_connection(connection):
+            return None
+        if routing_group_id(model_id):  # also magpie/group/<id>, as the routing lookups resolve it
+            members = [m for m in group_members(model_id, self._routing_groups()) if "/" in m]
+        else:
+            members = [model_id]
+        if not members:
+            return None
+        self._subscription_quotas()
+        readings = getattr(self, "_magpie_account_readings", {})
+        accounts = {str(key).lower(): refs for key, refs in getattr(self, "_magpie_provider_accounts", {}).items()}
+        now = time.time()
+        hit: list[Mapping[str, Any]] = []
+        for member in members:
+            provider, model = member.split("/", 1)
+            refs = accounts.get(provider.lower()) or ()
+            reading = readings.get(refs[0]) if len(refs) == 1 else None
+            if not isinstance(reading, Mapping) or reading.get("state") != "FRESH":
+                return None
+            # A retained reading (a later Magpie fetch failed, or observation is off) is not
+            # current evidence: only one observed within the gateway age bound excludes.
+            observed = parse_time(reading.get("observed_at")) if reading.get("observed_at") else None
+            if observed is None or not 0 <= now - observed <= GATEWAY_PACE_MAX_AGE_SECONDS:
+                return None
+            windows = [w for w in reading.get("windows") or () if isinstance(w, Mapping)]
+            relevant = [w for w in windows if str(w.get("name", "")).casefold() == model.casefold()] or windows
+            # An unlimited window is room, never exhaustion; a promotion's own end is not a reset.
+            if not relevant or any(w.get("unlimited") or w.get("free_until") for w in relevant):
+                return None
+            for window in relevant:
+                used = window.get("used_percent")
+                resets = parse_time(window.get("resets_at")) if window.get("resets_at") else None
+                if type(used) not in (int, float) or used < 100 or (resets is not None and resets <= now):
+                    return None
+            hit += relevant
+        resets = [t for t in (parse_time(w.get("resets_at")) for w in hit if w.get("resets_at")) if t]
+        until = (datetime.fromtimestamp(min(resets), timezone.utc).isoformat().replace("+00:00", "Z")
+                 if len(resets) == len(hit) else None)
+        return {"decision": "switch", "reason": "observed_exhausted", "window": hit[0].get("name"),
+                "windows": sorted({str(w.get("name")) for w in hit}), "until": until,
+                "provider": members[0].split("/", 1)[0].lower(), "source": "magpie_gateway_reading"}
 
     def _account_quota_candidates(self, connection: Mapping[str, Any], quotas: Mapping[str, Any]) -> list[Mapping[str, Any]]:
         """Observations of this connection's own account.
