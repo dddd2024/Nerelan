@@ -178,7 +178,22 @@ ROUTE_FAULT_CLASSES = LIVENESS_STALL_CLASSES | frozenset({
 LIVENESS_COOLDOWN_SECONDS = 15 * 60
 LIVENESS_COOLDOWN_MAX_SECONDS = 2 * 3600
 LIVENESS_LOOKBACK_SECONDS = 24 * 3600
+# A persistent route fault (#1533, 2026-12-04): trae-cn/glm-5.3-max failed 46 of 46
+# attempts over three weeks, every one a route fault, yet a 2 h cap and a 24 h look-back
+# returned it as a clean "unproven" route every few hours. When the faults since the
+# path's last success (within a week) reach the streak, the cool-down may grow to a day.
+# It stays a cool-down, never a ban: one success clears it, and when it lapses the path
+# gets one more attempt before the next fault extends it again.
+PERSISTENT_FAULT_LOOKBACK_SECONDS = 7 * 24 * 3600
+PERSISTENT_FAULT_STREAK = 6
+PERSISTENT_FAULT_MAX_SECONDS = 24 * 3600
 LIVENESS_SUCCESS_STATUSES = frozenset({"READY_FOR_REVIEW"})
+
+
+def is_route_fault(classification: str | None) -> bool:
+    """The path did not serve the attempt: a route fault, or the provider refusing the model."""
+    value = classification or ""
+    return value in ROUTE_FAULT_CLASSES or value.startswith("MODEL_UNAVAILABLE:")
 
 
 def liveness_cooldown(attempts: Iterable[Mapping[str, Any]], *, now: float) -> dict[str, Any] | None:
@@ -186,22 +201,36 @@ def liveness_cooldown(attempts: Iterable[Mapping[str, Any]], *, now: float) -> d
 
     ``attempts`` are that binding's attempts, newest first, each with ``status``,
     ``failure_classification`` and ``at`` (epoch seconds of the outcome). Stalls since
-    the newest success count; other failures neither count nor clear.
+    the newest success count; other failures neither count nor clear. Faults older than
+    the day look-back only count toward a persistent-fault streak (one that outlasts a day).
     """
-    stalls, last = 0, None
+    stalls, streak, last, first = 0, 0, None, None
     for row in attempts:
         at = row.get("at")
-        if type(at) not in (int, float) or at > now or at < now - LIVENESS_LOOKBACK_SECONDS:
+        if type(at) not in (int, float) or at > now or at < now - PERSISTENT_FAULT_LOOKBACK_SECONDS:
             continue
         if row.get("status") in LIVENESS_SUCCESS_STATUSES:
             break  # a later success on this binding cleared every earlier stall
-        if row.get("status") == "FAILED" and row.get("failure_classification") in ROUTE_FAULT_CLASSES:
-            stalls += 1
+        if row.get("status") == "FAILED" and is_route_fault(row.get("failure_classification")):
+            streak += 1
             last = at if last is None else max(last, at)
-    if not stalls:
+            first = at if first is None else min(first, at)
+            if at >= now - LIVENESS_LOOKBACK_SECONDS:
+                stalls += 1
+    # Persistent only when the faults themselves span more than a day: a burst within
+    # one day keeps the ordinary cap however old it grows, so an expired hold is never
+    # revived by time alone.
+    persistent = (streak >= PERSISTENT_FAULT_STREAK and first is not None
+                  and last - first >= LIVENESS_LOOKBACK_SECONDS)
+    if not stalls and not persistent:
         return None
-    seconds = min(LIVENESS_COOLDOWN_SECONDS * 2 ** (stalls - 1), LIVENESS_COOLDOWN_MAX_SECONDS)
+    count = streak if persistent else stalls
+    cap = PERSISTENT_FAULT_MAX_SECONDS if persistent else LIVENESS_COOLDOWN_MAX_SECONDS
+    seconds = min(LIVENESS_COOLDOWN_SECONDS * 2 ** min(count - 1, 16), cap)
     until = last + seconds
     if until <= now:
         return None
+    if persistent:
+        return {"reason": "liveness_cooldown", "stalls": stalls, "since": last, "seconds": seconds, "until": until,
+                "persistent_faults": streak}
     return {"reason": "liveness_cooldown", "stalls": stalls, "since": last, "seconds": seconds, "until": until}
