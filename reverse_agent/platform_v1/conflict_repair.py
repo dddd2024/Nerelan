@@ -56,6 +56,36 @@ def is_protected_conflict_path(path: str) -> bool:
     return any(fnmatch.fnmatchcase(normalized, pat) for pat in _R2_PROTECTED_PATTERNS)
 
 
+def _stage0_index(wt_path: Path) -> dict[str, str]:
+    """Merged (stage 0) index entries as path -> "mode blob"."""
+    listed = _run_git(["ls-files", "-s", "-z"], cwd=wt_path)
+    entries: dict[str, str] = {}
+    for record in listed.stdout.split("\0"):
+        if not record or "\t" not in record:
+            continue
+        meta, path = record.split("\t", 1)
+        mode, blob, stage = meta.split()
+        if stage == "0":
+            entries[path] = f"{mode} {blob}"
+    return entries
+
+
+def _resolver_changed_paths(wt_path: Path, index_before: Mapping[str, str],
+                            untracked: Sequence[str]) -> set[str]:
+    """Paths the resolver changed: worktree edits, index changes and new files.
+
+    Paths main brought in through the automatic merge are staged before the
+    resolver runs and stay unchanged, so they are not attributed to it.
+    """
+    edited = _run_git(["diff", "--name-only", "-z"], cwd=wt_path)
+    changed = {path for path in edited.stdout.split("\0") if path}
+    index_after = _stage0_index(wt_path)
+    changed.update(path for path in set(index_before) | set(index_after)
+                   if index_before.get(path) != index_after.get(path))
+    changed.update(untracked)
+    return changed
+
+
 @dataclass(frozen=True)
 class ConflictRepairResult:
     status: str  # "REPAIRED", "AUTO_MERGED", "SKIPPED", "FAILED", "PENDING"
@@ -239,6 +269,9 @@ class MergeConflictRepairer:
                         head_sha,
                         conflicted_files=conflicted,
                     )
+                # Main's auto-merged changes are already staged here; only what the
+                # resolver changes after this point is its own work (#1869 dogfood).
+                index_before = _stage0_index(wt_path)
                 context = {
                     "repository": repository,
                     "landing_identity": identity,
@@ -286,17 +319,15 @@ class MergeConflictRepairer:
                     )
                 # Verify resolver did not leave untracked files or touch protected R2/R3 paths
                 status_res = _run_git(["status", "--porcelain=v1"], cwd=wt_path)
-                touched_paths: list[str] = []
                 untracked_paths: list[str] = []
                 for raw_line in status_res.stdout.splitlines():
                     if len(raw_line) >= 4:
                         code = raw_line[:2]
                         rel = raw_line[3:].strip().split(" -> ")[-1].strip('"')
-                        if rel:
-                            touched_paths.append(rel)
-                            if code == "??":
-                                untracked_paths.append(rel)
-                if any(is_protected_conflict_path(p) for p in touched_paths):
+                        if rel and code == "??":
+                            untracked_paths.append(rel)
+                if any(is_protected_conflict_path(p)
+                       for p in _resolver_changed_paths(wt_path, index_before, untracked_paths)):
                     self._mark_failed(identity, "conflict_repair_refused_protected_path")
                     return ConflictRepairResult(
                         "FAILED",

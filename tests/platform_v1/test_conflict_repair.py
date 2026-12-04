@@ -1052,3 +1052,46 @@ def test_a_failed_attempt_does_not_use_up_the_repair_round_of_a_later_head(tmp_p
     second = repaired.repair_landing(later, main_sha=main_sha, pr_branch=pr_branch, push=True)
     assert second.status == "REPAIRED", second
     assert control.count_conflict_repairs(blocked["goal_id"], 42) == 1
+
+
+def _main_changes_governance(repo: Path) -> str:
+    _git(["checkout", "main"], cwd=repo)
+    (repo / "AGENTS.md").write_text("# Governance updated on main\n", encoding="utf-8")
+    _git(["add", "."], cwd=repo)
+    _git(["commit", "-m", "main: governance update"], cwd=repo)
+    _git(["push", "origin", "main"], cwd=repo)
+    return _git(["rev-parse", "HEAD"], cwd=repo)
+
+
+def test_main_changes_to_protected_paths_are_not_attributed_to_the_resolver(tmp_path: Path):
+    bare, repo, pr_head, _main_sha, pr_branch = _make_conflicting_repo(tmp_path)
+    main_sha = _main_changes_governance(repo)
+    control, blocked = _setup_conflict_landing(tmp_path, pr_head)
+
+    def resolver(wt: Path, conflicted: tuple[str, ...], ctx: dict) -> bool:
+        assert conflicted == ("calc.py",)
+        (wt / "calc.py").write_text("def compute(x, bonus=0):\n    return x + 10 + bonus\n", encoding="utf-8")
+        return True
+
+    repairer = MergeConflictRepairer(control_store=control, repo_dir=repo, worktree_root=tmp_path / "wt",
+                                     resolver=resolver, landing_loop=_live_loop(control, bare, pr_branch))
+    res = repairer.repair_landing(blocked, main_sha=main_sha, pr_branch=pr_branch, push=True)
+    assert res.status == "REPAIRED", res
+    assert _git(["show", f"{res.new_head_sha}:AGENTS.md"], cwd=bare) == "# Governance updated on main"
+
+
+def test_a_resolver_edit_to_a_protected_path_is_still_refused(tmp_path: Path):
+    bare, repo, pr_head, _main_sha, pr_branch = _make_conflicting_repo(tmp_path)
+    main_sha = _main_changes_governance(repo)
+    control, blocked = _setup_conflict_landing(tmp_path, pr_head)
+
+    def resolver(wt: Path, conflicted: tuple[str, ...], ctx: dict) -> bool:
+        (wt / "calc.py").write_text("def compute(x, bonus=0):\n    return x + 10 + bonus\n", encoding="utf-8")
+        (wt / "AGENTS.md").write_text("# Rewritten by the resolver\n", encoding="utf-8")
+        return True
+
+    repairer = MergeConflictRepairer(control_store=control, repo_dir=repo, worktree_root=tmp_path / "wt",
+                                     resolver=resolver, landing_loop=_live_loop(control, bare, pr_branch))
+    res = repairer.repair_landing(blocked, main_sha=main_sha, pr_branch=pr_branch, push=True)
+    assert (res.status, res.reason) == ("FAILED", "conflict_repair_refused_protected_path")
+    assert _git(["rev-parse", f"refs/heads/{pr_branch}"], cwd=bare) == pr_head
