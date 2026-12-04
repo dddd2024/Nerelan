@@ -558,12 +558,26 @@ class DurableConflictResolver:
         if task_wt.parent != self.workspace_root:
             return False
         if task.status == "READY_FOR_REVIEW":
+            # Durable execution marks the attempt complete before this wrapper seals its
+            # resolution and settles its claim; a restart may land between them (#1859).
+            if not task_wt.is_dir() or (
+                    _run_git(["rev-parse", "HEAD"], cwd=task_wt).stdout.strip() != head_sha
+                    or _run_git(["rev-parse", "-q", "--verify", "MERGE_HEAD"], cwd=task_wt).stdout.strip() != main_sha):
+                return False
+            files = self._resolution_bytes(task_wt, conflicted_files)
+            if files is None:
+                return False
             sealed = _load_evidence(task, "ConflictRepairResolution", task.execution_id)
             if sealed is None:
-                raise ConflictRepairPending("conflict_repair_resolution_proof_missing")
-            files = self._resolution_bytes(task_wt, conflicted_files)
-            if files is None or sealed != self._resolution_hashes(files):
+                # Completed but never sealed: seal the attempt's own retained worktree,
+                # exactly as the uninterrupted path would have.
+                sealed = self._resolution_hashes(files)
+                self.store._bind_artifact_evidence(
+                    task.id, category="ConflictRepairResolution", label=task.execution_id, document=sealed,
+                )
+            if sealed != self._resolution_hashes(files):
                 return False
+            self._settle_surviving_claim(task.id)
             self._write_resolutions(wt_path, files)
             return True
         if task.status in {"RUNNING", "PREPARING_WORKSPACE"}:
@@ -578,16 +592,21 @@ class DurableConflictResolver:
         if self.quota_preparer is not None:
             try:
                 prep = self.quota_preparer(task)
-            except Exception:
+            except Exception as exc:
                 if self.dispatch_settler is not None:
                     self.dispatch_settler(task.id, False)
+                if str(exc).startswith("QUOTA_WAIT"):
+                    # A pool or account hold is temporary: keep the landing schedulable.
+                    raise ConflictRepairPending("conflict_repair_quota_wait") from exc
                 return False
             if isinstance(prep, Mapping) and (
                 prep.get("status") in {"QUOTA_WAIT", "BLOCKED"} or prep.get("hold")
             ):
                 if self.dispatch_settler is not None:
                     self.dispatch_settler(task.id, False)
-                return False
+                if prep.get("status") == "BLOCKED":
+                    return False
+                raise ConflictRepairPending("conflict_repair_quota_wait")
 
         # Reuse the task workspace and claim after restart. Never reinitialize an
         # interrupted worktree or run a second model against an unresolved attempt.
@@ -681,6 +700,26 @@ class DurableConflictResolver:
                     )
                 except Exception:
                     pass
+
+    def _settle_surviving_claim(self, task_id: str) -> None:
+        """Reconcile usage and settle a claim a restart left ACTIVE on a completed attempt."""
+        claim = self.control_store._conn.execute(
+            "SELECT window_id, epoch FROM platform_coordinator_claims "
+            "WHERE task_id = ? AND owner = 'conflict-repair' AND status = 'ACTIVE'", (task_id,)).fetchone()
+        if claim is None:
+            return
+        if self.usage_reconciler is not None:
+            try:
+                self.usage_reconciler(self.store.get_task(task_id))
+            except Exception:
+                pass
+        try:
+            self.control_store.complete_task_claim(
+                window_id=claim["window_id"], task_id=task_id, owner="conflict-repair",
+                epoch=int(claim["epoch"]), result="SUCCEEDED",
+            )
+        except Exception:
+            pass
 
     def _create_attempt(self, *, key, attempt, goal, window, repository, pr_number, head_sha):
         from .goal_service import PlannedTask

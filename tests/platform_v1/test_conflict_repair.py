@@ -826,7 +826,88 @@ def test_durable_conflict_resolver_respects_quota_hold_without_dispatching(tmp_p
         repo_dir_resolver=lambda repo_id: repo,
     )
     res = repairer.repair_landing(blocked, main_sha=main_sha, pr_branch=pr_branch, push=True)
-    assert res.status == "FAILED" and res.reason == "conflict_repair_resolver_returned_false"
+    # A quota hold is temporary: the landing stays parked on its conflict, so the
+    # repair scheduler picks it up again when capacity returns.
+    assert res.status == "PENDING" and res.reason == "conflict_repair_quota_wait"
     assert dispatched == []
     assert len(settled) == 1 and settled[0][1] is False
     assert _git(["rev-parse", f"refs/heads/{pr_branch}"], cwd=bare) == pr_head
+    after = control.get_landing(blocked["identity"])
+    assert (after["phase"], after["parking_reason"]) == ("BLOCKED", "pull_request_merge_conflict")
+    assert blocked["identity"] in {row["identity"] for row in control.list_conflict_blocked_landings()}
+
+
+def test_a_pool_hold_raised_by_the_preparer_is_a_quota_wait_not_a_failure(tmp_path: Path):
+    from reverse_agent.platform_v1.conflict_repair import DurableConflictResolver
+    from reverse_agent.platform_v1.run_store import TaskStoreError
+
+    bare, repo, pr_head, main_sha, pr_branch = _make_conflicting_repo(tmp_path)
+    control, blocked = _setup_conflict_landing(tmp_path, pr_head)
+
+    def held(task):
+        raise TaskStoreError("QUOTA_WAIT:pool_full:pool-a:3/3")
+
+    resolver = DurableConflictResolver(
+        store=control.task_store, control_store=control, durable_service_factory=lambda: None,
+        model_resolver=lambda probe, goal=None: {"executor_kind": "codex", "binding_ref": "b1"},
+        workspace_root=tmp_path / "task_ws", repo_dir_resolver=lambda repo_id: repo, quota_preparer=held,
+    )
+    repairer = MergeConflictRepairer(control_store=control, worktree_root=tmp_path / "conflict_ws",
+                                     resolver=resolver, repo_dir_resolver=lambda repo_id: repo)
+    res = repairer.repair_landing(blocked, main_sha=main_sha, pr_branch=pr_branch, push=True)
+    assert res.status == "PENDING" and res.reason == "conflict_repair_quota_wait"
+    assert control.get_landing(blocked["identity"])["parking_reason"] == "pull_request_merge_conflict"
+
+
+def test_a_completed_attempt_left_unsealed_with_an_active_claim_recovers_after_restart(tmp_path: Path):
+    from reverse_agent.platform_v1.conflict_repair import DurableConflictResolver
+
+    bare, repo, pr_head, main_sha, pr_branch = _make_conflicting_repo(tmp_path)
+    control, blocked = _setup_conflict_landing(tmp_path, pr_head)
+    executions, reconciled = [], []
+
+    class FakeDurable:
+        def execute_durable_single(self, task_id, *, preprepared_worktree, **_kwargs):
+            executions.append(task_id)
+            for status in ("PREPARING_WORKSPACE", "RUNNING", "VALIDATING", "READY_FOR_REVIEW"):
+                control.task_store.transition_to(task_id, status)
+            (preprepared_worktree / "calc.py").write_text(
+                "def compute(x, bonus=0):\n    return x + 10 + bonus\n", encoding="utf8",
+            )
+            return SimpleNamespace(success=True)
+
+    def build(active, route):
+        return MergeConflictRepairer(
+            control_store=active, repo_dir=repo, worktree_root=tmp_path / "merge-worktrees",
+            resolver=DurableConflictResolver(
+                store=active.task_store, control_store=active, durable_service_factory=FakeDurable,
+                model_resolver=route, workspace_root=tmp_path / "task-worktrees",
+                repo_dir_resolver=lambda _repository: repo,
+                usage_reconciler=lambda task: reconciled.append(task.id),
+            ),
+            landing_loop=_live_loop(active, bare, pr_branch),
+        )
+
+    first = build(control, lambda *_a, **_k: {"executor_kind": "codex", "binding_ref": "native"})
+    assert first.repair_landing(blocked, main_sha=main_sha, pr_branch=pr_branch, push=False).status == "REPAIRED"
+    task_id = executions[0]
+    # Simulate a process stop after durable completion, before sealing and settling.
+    conn = control.task_store._conn
+    conn.execute("DELETE FROM task_evidence WHERE task_id=? AND category='ConflictRepairResolution'", (task_id,))
+    conn.execute("UPDATE platform_coordinator_claims SET status='ACTIVE' WHERE task_id=?", (task_id,))
+    conn.execute("UPDATE platform_budget_reservations SET state='ACTIVE' WHERE task_id=?", (task_id,))
+    conn.commit()
+    reconciled.clear()
+
+    restarted = PlatformControlStore(TaskStore(tmp_path / "control.db"))
+
+    def no_route(*_args, **_kwargs):
+        pytest.fail("a restarted conflict repair routed a second model")
+
+    result = build(restarted, no_route).repair_landing(blocked, main_sha=main_sha, pr_branch=pr_branch)
+    assert result.status == "REPAIRED" and len(executions) == 1
+    task = restarted.task_store.get_task(task_id)
+    assert any(ref["category"] == "ConflictRepairResolution" for ref in task.evidence_refs)
+    status = restarted.task_store._conn.execute(
+        "SELECT status FROM platform_coordinator_claims WHERE task_id=?", (task_id,)).fetchone()[0]
+    assert status != "ACTIVE" and reconciled == [task_id]
