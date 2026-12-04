@@ -1019,3 +1019,36 @@ def test_a_repaired_head_that_conflicts_again_is_parked_without_a_second_repair(
     assert (second.status, second.reason) == ("SKIPPED", "conflict_repair_round_limit")
     assert resolved == [pr_head]
     assert _git(["rev-parse", f"refs/heads/{pr_branch}"], cwd=bare) == first.new_head_sha
+
+
+def test_a_failed_attempt_does_not_use_up_the_repair_round_of_a_later_head(tmp_path: Path):
+    bare, repo, pr_head, main_sha, pr_branch = _make_conflicting_repo(tmp_path)
+    control, blocked = _setup_conflict_landing(tmp_path, pr_head)
+    failed = MergeConflictRepairer(control_store=control, repo_dir=repo, worktree_root=tmp_path / "wt",
+                                   resolver=lambda *_args: False)
+    first = failed.repair_landing(blocked, main_sha=main_sha, pr_branch=pr_branch, push=False)
+    assert (first.status, first.reason) == ("FAILED", "conflict_repair_resolver_returned_false")
+
+    # The author pushes a new head that still conflicts with main.
+    _git(["checkout", pr_branch], cwd=repo)
+    (repo / "notes.txt").write_text("follow-up\n", encoding="utf-8")
+    _git(["add", "."], cwd=repo)
+    _git(["commit", "-m", "follow-up"], cwd=repo)
+    new_head = _git(["rev-parse", "HEAD"], cwd=repo)
+    _git(["push", "origin", pr_branch], cwd=repo)
+    landing = control.ensure_landing(repository="dddd2024/Nerelan", goal_id=blocked["goal_id"], pr_number=42,
+                                     head_sha=new_head, review_round=1)
+    control.lease_landing_tick(landing["identity"], 1000)
+    later = control.finish_landing_tick(landing["identity"], "BLOCKED", "pull_request_merge_conflict", 0,
+                                        lease=1000 + 300000)
+    assert control.count_conflict_repairs(blocked["goal_id"], 42) == 0
+
+    def resolver(wt: Path, conflicted: tuple[str, ...], ctx: dict) -> bool:
+        (wt / "calc.py").write_text("def compute(x, bonus=0):\n    return x + 10 + bonus\n", encoding="utf-8")
+        return True
+
+    repaired = MergeConflictRepairer(control_store=control, repo_dir=repo, worktree_root=tmp_path / "wt",
+                                     resolver=resolver, landing_loop=_live_loop(control, bare, pr_branch))
+    second = repaired.repair_landing(later, main_sha=main_sha, pr_branch=pr_branch, push=True)
+    assert second.status == "REPAIRED", second
+    assert control.count_conflict_repairs(blocked["goal_id"], 42) == 1

@@ -622,11 +622,16 @@ class PlatformControlStore:
         return tuple(dict(row) for row in rows)
 
     def count_conflict_repairs(self, goal_id: str, pr_number: int) -> int:
-        """Count completed or failed conflict-repair transitions for (goal_id, pr_number)."""
+        """Count completed conflict repairs (pushed and superseded) for (goal_id, pr_number).
+
+        A failed attempt parks only its own head and published nothing, so it must not
+        consume the round allowance of a later head of the same PR.
+        """
         with self._lock:
             row = self._conn.execute(
                 "SELECT COUNT(*) AS cnt FROM platform_landing_state "
-                "WHERE goal_id = ? AND pr_number = ? AND parking_reason LIKE 'conflict_repair_%'",
+                "WHERE goal_id = ? AND pr_number = ? AND phase = 'SUPERSEDED' "
+                "AND parking_reason = 'conflict_repair_superseded'",
                 (goal_id, int(pr_number)),
             ).fetchone()
         return int(row["cnt"]) if row else 0
