@@ -513,11 +513,15 @@ class DurableConflictResolver:
         dispatch_settler: Callable[[str, bool], None] | None = None,
         usage_reconciler: Callable[[Any], Any] | None = None,
         claim_lease_ms: int = DEFAULT_CLAIM_LEASE_MS,
+        account_status_provider: Callable | None = None,
+        binding_account_resolver: Callable | None = None,
     ) -> None:
         self.store = store
         self.control_store = control_store
         self.durable_service_factory = durable_service_factory
         self.model_resolver = model_resolver
+        self.account_status_provider = account_status_provider
+        self.binding_account_resolver = binding_account_resolver
         self.workspace_root = Path(workspace_root).resolve()
         self.repo_dir_resolver = repo_dir_resolver
         self.quota_preparer = quota_preparer
@@ -631,6 +635,7 @@ class DurableConflictResolver:
                 if self.dispatch_settler is not None:
                     self.dispatch_settler(task.id, False)
                 if str(exc).startswith("QUOTA_WAIT"):
+                    self._reroute_quota_held(task, goal, pr_number, head_sha)
                     # A pool or account hold is temporary: keep the landing schedulable.
                     raise ConflictRepairPending("conflict_repair_quota_wait") from exc
                 return False
@@ -641,6 +646,7 @@ class DurableConflictResolver:
                     self.dispatch_settler(task.id, False)
                 if prep.get("status") == "BLOCKED":
                     return False
+                self._reroute_quota_held(task, goal, pr_number, head_sha)
                 raise ConflictRepairPending("conflict_repair_quota_wait")
 
         # Reuse the task workspace and claim after restart. Never reinitialize an
@@ -771,15 +777,60 @@ class DurableConflictResolver:
         except Exception:
             pass
 
-    def _create_attempt(self, *, key, attempt, goal, window, repository, pr_number, head_sha):
+    @staticmethod
+    def _probe(pr_number):
         from .goal_service import PlannedTask
 
-        probe = PlannedTask(
+        return PlannedTask(
             id=f"conflict-probe-{pr_number}",
             title=f"Resolve merge conflict for PR #{pr_number}",
             instruction="Resolve the merge while preserving the behavior from both sides.",
             agent_role="coder",
         )
+
+    def _reroute_quota_held(self, task, goal, pr_number, head_sha):
+        from .goal_service import _reroute_guard_skip
+        from .model_router import model_identity, store_groups
+
+        if task.status != "QUEUED" or self._has_durable_run(task.id):
+            return
+        events = self.store.get_events(task.id)
+        if any(e.type == "MODEL_SELECTED" and e.metadata.get("reroute_reason") for e in events):
+            return
+        selected = next((e.metadata for e in reversed(events) if e.type == "MODEL_SELECTED"
+                         and e.metadata.get("binding_ref") == task.binding_ref), {})
+        if not selected:
+            return
+        probe = self._probe(pr_number)
+        held_tier = selected.get("tier")
+        try:
+            decision = self.model_resolver(
+                probe, goal=goal, quota_held_binding=task.binding_ref,
+                quota_preferred_tier=held_tier if type(held_tier) is int else 0,
+                probe_availability=False,
+            )
+        except TaskStoreError:
+            return
+        groups = store_groups(self.store)
+        same_model = bool(selected.get("model_id")) and model_identity(
+            str(decision.get("model_id") or ""), groups) == model_identity(str(selected["model_id"]), groups)
+        if (not decision.get("binding_ref") or decision["binding_ref"] == task.binding_ref or same_model
+                or (decision.get("liveness") or {}).get("fallback")
+                or type(decision.get("tier")) is not int or decision["tier"] < probe.difficulty):
+            return
+        if _reroute_guard_skip(self, decision)[0]:
+            return
+        native = decision["executor_kind"] in {"codex", "claude_code"}
+        self.control_store.reroute_held_task(
+            task.id, expected_binding=task.binding_ref, binding_ref=decision["binding_ref"],
+            executor_kind=decision["executor_kind"], branch=head_sha if native else "",
+            selection=dict(decision, reroute_reason="quota_hold", from_binding=task.binding_ref,
+                           held_tier=held_tier, required_tier=probe.difficulty,
+                           hold=self.control_store.quota_hold(task.id)),
+        )
+
+    def _create_attempt(self, *, key, attempt, goal, window, repository, pr_number, head_sha):
+        probe = self._probe(pr_number)
         route = self.model_resolver(probe, goal=goal)
         if not isinstance(route, Mapping):
             return None

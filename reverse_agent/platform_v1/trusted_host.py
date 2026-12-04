@@ -508,6 +508,8 @@ class CombinedTrustedHost:
             control_store=self._control_store,
             durable_service_factory=_durable_factory,
             model_resolver=self._resolve_task_model,
+            account_status_provider=self._goal_account_status_provider,
+            binding_account_resolver=self._binding_account_resolver,
             workspace_root=workspace_root,
             repo_dir_resolver=_resolve_repo,
             quota_preparer=self._prepare_task_quota,
