@@ -2051,7 +2051,7 @@ class CombinedTrustedHost:
         Cached on the connection's change counter, so routing across every binding reads
         the task table once, and a new stall or success is seen by the next routing call.
         """
-        from .quota_guard import LIVENESS_LOOKBACK_SECONDS
+        from .quota_guard import PERSISTENT_FAULT_LOOKBACK_SECONDS
         conn = self._task_store._conn
         key = conn.total_changes
         cached = getattr(self, "_liveness_attempts_cache", None)
@@ -2059,7 +2059,7 @@ class CombinedTrustedHost:
             return cached[2]
         connections = {c["connection_id"]: c for c in self._store.list_connections_public()}
         upstreams = {b["binding_id"]: self._liveness_upstream(b, connections) for b in self._store.list_bindings_public()}
-        since = datetime.fromtimestamp(time.time() - LIVENESS_LOOKBACK_SECONDS,
+        since = datetime.fromtimestamp(time.time() - PERSISTENT_FAULT_LOOKBACK_SECONDS,
                                        timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         grouped: dict[str, list[dict[str, Any]]] = {}
         for row in conn.execute(
