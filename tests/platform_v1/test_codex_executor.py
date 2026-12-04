@@ -530,3 +530,12 @@ def test_codex_review_without_stream_model_uses_locked_cli_model_and_records_usa
             store, task_id=task.id, prompt="Review diff",
         )
     store._conn.close()
+
+
+def test_an_author_event_names_the_host_locked_model_when_the_stream_names_none():
+    from reverse_agent.platform_v1.codex_executor import _reported_models
+    assert _reported_models(["gpt-x"], "codex", "locked") == {"models": ["gpt-x"]}
+    assert _reported_models([], "codex", "locked") == {"models": ["locked"], "model_source": "host_locked_cli_flag"}
+    # Claude Code must report what its own stream said; nothing is assumed for it.
+    assert _reported_models([], "claude_code", "locked") == {}
+    assert _reported_models([], "codex", "") == {}

@@ -398,3 +398,28 @@ def test_an_unencodable_review_answer_keeps_its_class():
     with pytest.raises(TaskStoreError) as error:
         parse_response("\ud800")
     assert str(error.value) == "model_review_invalid_output:response_not_utf8"
+
+
+def _codex_author(s, *, source_kind, source_id):
+    s["store"]._conn.execute("UPDATE tasks SET executor_kind = 'codex' WHERE id = ?", (s["producer"],))
+    s["store"]._conn.execute("UPDATE task_usage_observations SET provider_id = 'codex', source_kind = ?, "
+        "source_id = ?, status = 'PARTIAL' WHERE task_id = ?", (source_kind, source_id, s["producer"]))
+    s["store"]._conn.commit()
+    # Recorded before Codex events named the host-locked model: no "models" key.
+    s["store"].add_event(s["producer"], event_type="EXECUTOR_COMPLETED", title="Codex author fixture",
+        metadata={"executor_kind": "codex"})
+
+
+def test_a_legacy_codex_author_is_proved_by_the_hosts_own_turn_record(toolless):
+    s = toolless
+    _codex_author(s, source_kind="native_summary", source_id="codex-turn-abc")
+    result = run(s)
+    assert result.success, result
+    assert json.loads(evidence(s["store"], s["consumer"])[0]["detail"])["authors"] == ["author"]
+
+
+def test_a_codex_author_without_models_or_a_host_turn_record_stays_unproved(toolless):
+    s = toolless
+    _codex_author(s, source_kind="assistant_message", source_id="author-turn")
+    result = run(s)
+    assert not result.success and result.failure_classification == "review_not_independent"

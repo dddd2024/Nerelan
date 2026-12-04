@@ -1442,7 +1442,8 @@ class TaskStore:
 
         if category not in {"ArtifactContract", "AcceptedArtifact", "ArtifactInput", "ModelReview", "ReviewRepair",
                             "FailedAttemptTree", "ContractFixup", "FailedTreeRestored", "AttemptDisposition",
-                            "TimeoutCheckAttempt"}:
+                            "TimeoutCheckAttempt", "ConflictRepairAttempt", "ConflictRepairResolution",
+                            "ConflictMergeBinding"}:
             raise TaskStoreError("artifact_evidence_category_invalid")
         if category == "ModelReview" and lease is None:
             raise TaskStoreError("model_review_lease_required")

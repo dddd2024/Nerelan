@@ -8,17 +8,25 @@ markers remain or deterministic checks fail.
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import re
 import shutil
 import subprocess
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 
 from .run_store import TaskStoreError
+from .unattended_coordinator import DEFAULT_CLAIM_LEASE_MS, execute_with_claim_heartbeat
 
-MAX_CONFLICT_REPAIR_ROUNDS = 2
+if TYPE_CHECKING:
+    from .landing_loop import LandingLoopController
+
+# One repair per PR. The merge-review provenance (conflict_review._candidate) binds
+# a repaired head to the producer's AcceptedArtifact commit, so a second repair
+# on an already repaired head could be pushed but never reviewed or landed.
+MAX_CONFLICT_REPAIR_ROUNDS = 1
 _CONFLICT_MARKER_RE = re.compile(r"^(?:<{7}\s|={7}$|>{7}\s)", re.MULTILINE)
 _R2_PROTECTED_PATTERNS = (
     "AGENTS.md",
@@ -50,7 +58,7 @@ def is_protected_conflict_path(path: str) -> bool:
 
 @dataclass(frozen=True)
 class ConflictRepairResult:
-    status: str  # "REPAIRED", "AUTO_MERGED", "SKIPPED", "FAILED"
+    status: str  # "REPAIRED", "AUTO_MERGED", "SKIPPED", "FAILED", "PENDING"
     reason: str
     old_head_sha: str
     new_head_sha: str = ""
@@ -99,6 +107,10 @@ def _has_conflict_markers(worktree: Path, paths: Sequence[str]) -> list[str]:
 ConflictResolver = Callable[[Path, tuple[str, ...], Mapping[str, Any]], bool]
 
 
+class ConflictRepairPending(TaskStoreError):
+    """An existing attempt must settle before another side effect is considered."""
+
+
 class MergeConflictRepairer:
     """Bounded conflict-resolution helper for BLOCKED/pull_request_merge_conflict landings."""
 
@@ -106,30 +118,50 @@ class MergeConflictRepairer:
         self,
         *,
         control_store: Any,
-        repo_dir: str | Path,
         worktree_root: str | Path,
         resolver: ConflictResolver,
+        repo_dir: str | Path | None = None,
+        repo_dir_resolver: Callable[[str], Path | None] | None = None,
         validation_commands: Sequence[Sequence[str]] = (),
+        validation_commands_resolver: Callable[[str, tuple[str, ...]], Sequence[Sequence[str]]] | None = None,
         push_remote: str = "origin",
         max_rounds: int = MAX_CONFLICT_REPAIR_ROUNDS,
         pr_branch_lookup: Callable[[Mapping[str, Any]], str | None] | None = None,
+        landing_loop: LandingLoopController | None = None,
     ) -> None:
+        if repo_dir is None and repo_dir_resolver is None:
+            raise ValueError("repo_dir or repo_dir_resolver is required")
         self.control_store = control_store
-        self.repo_dir = Path(repo_dir).resolve()
+        self.repo_dir = Path(repo_dir).resolve() if repo_dir is not None else None
+        self.repo_dir_resolver = repo_dir_resolver
         self.worktree_root = Path(worktree_root).resolve()
         self.resolver = resolver
         self.validation_commands = tuple(tuple(cmd) for cmd in validation_commands)
+        self.validation_commands_resolver = validation_commands_resolver
         self.push_remote = push_remote
         self.max_rounds = max(1, int(max_rounds))
         self.pr_branch_lookup = pr_branch_lookup
+        self.landing_loop = landing_loop
 
-    def _ensure_commits_fetched(self, head_sha: str, main_sha: str, branch: str | None) -> bool:
+    def _resolve_repo_dir(self, repository: str) -> Path | None:
+        if self.repo_dir_resolver is not None and repository:
+            try:
+                resolved = self.repo_dir_resolver(repository)
+                if resolved is not None:
+                    return Path(resolved).resolve()
+            except Exception:
+                pass
+        return self.repo_dir
+
+    def _ensure_commits_fetched(
+        self, repo_dir: Path, head_sha: str, main_sha: str, branch: str | None
+    ) -> bool:
         for sha in (head_sha, main_sha):
-            check = _run_git(["cat-file", "-e", f"{sha}^{{commit}}"], cwd=self.repo_dir)
+            check = _run_git(["cat-file", "-e", f"{sha}^{{commit}}"], cwd=repo_dir)
             if check.returncode != 0:
                 refspecs = ["main"] + ([branch] if branch else [])
-                _run_git(["fetch", self.push_remote, *refspecs], cwd=self.repo_dir)
-                recheck = _run_git(["cat-file", "-e", f"{sha}^{{commit}}"], cwd=self.repo_dir)
+                _run_git(["fetch", self.push_remote, *refspecs], cwd=repo_dir)
+                recheck = _run_git(["cat-file", "-e", f"{sha}^{{commit}}"], cwd=repo_dir)
                 if recheck.returncode != 0:
                     return False
         return True
@@ -172,17 +204,23 @@ class MergeConflictRepairer:
             self._mark_failed(identity, "conflict_repair_branch_unknown")
             return ConflictRepairResult("FAILED", "conflict_repair_branch_unknown", head_sha)
 
-        if not self._ensure_commits_fetched(head_sha, main_sha, branch):
+        target_repo_dir = self._resolve_repo_dir(repository)
+        if target_repo_dir is None or not target_repo_dir.is_dir():
+            self._mark_failed(identity, "conflict_repair_repo_unavailable")
+            return ConflictRepairResult("FAILED", "conflict_repair_repo_unavailable", head_sha)
+
+        if not self._ensure_commits_fetched(target_repo_dir, head_sha, main_sha, branch):
             self._mark_failed(identity, "conflict_repair_commits_unavailable")
             return ConflictRepairResult("FAILED", "conflict_repair_commits_unavailable", head_sha)
 
         self.worktree_root.mkdir(parents=True, exist_ok=True)
         wt_path = self.worktree_root / f"conflict-{pr_number}-{uuid.uuid4().hex[:8]}"
-        add_res = _run_git(["worktree", "add", "--detach", str(wt_path), head_sha], cwd=self.repo_dir)
+        add_res = _run_git(["worktree", "add", "--detach", str(wt_path), head_sha], cwd=target_repo_dir)
         if add_res.returncode != 0:
             self._mark_failed(identity, "conflict_repair_worktree_add_failed")
             return ConflictRepairResult("FAILED", "conflict_repair_worktree_add_failed", head_sha)
 
+        retain_worktree = False
         try:
             merge_res = _run_git(["merge", "--no-commit", "--no-ff", main_sha], cwd=wt_path)
             conflicted = tuple(_unmerged_files(wt_path))
@@ -203,13 +241,25 @@ class MergeConflictRepairer:
                     )
                 context = {
                     "repository": repository,
+                    "landing_identity": identity,
                     "goal_id": goal_id,
                     "pr_number": pr_number,
                     "head_sha": head_sha,
                     "main_sha": main_sha,
                     "conflicted_files": conflicted,
                 }
-                ok = bool(self.resolver(wt_path, conflicted, context))
+                try:
+                    ok = bool(self.resolver(wt_path, conflicted, context))
+                except ConflictRepairPending as exc:
+                    return ConflictRepairResult("PENDING", str(exc), head_sha, conflicted_files=conflicted)
+                except Exception:
+                    self._mark_failed(identity, "conflict_repair_resolver_exception")
+                    return ConflictRepairResult(
+                        "FAILED",
+                        "conflict_repair_resolver_exception",
+                        head_sha,
+                        conflicted_files=conflicted,
+                    )
                 if not ok:
                     self._mark_failed(identity, "conflict_repair_resolver_returned_false")
                     return ConflictRepairResult(
@@ -299,7 +349,20 @@ class MergeConflictRepairer:
                     "FAILED", "conflict_repair_diff_check_failed", head_sha, conflicted_files=conflicted
                 )
 
-            for cmd in self.validation_commands:
+            resolved_cmds: list[tuple[str, ...]] = list(self.validation_commands)
+            if self.validation_commands_resolver is not None:
+                try:
+                    for extra_cmd in self.validation_commands_resolver(repository, conflicted):
+                        tup = tuple(str(t) for t in extra_cmd if str(t).strip())
+                        if tup:
+                            resolved_cmds.append(tup)
+                except Exception:
+                    self._mark_failed(identity, "conflict_repair_validation_resolver_failed")
+                    return ConflictRepairResult(
+                        "FAILED", "conflict_repair_validation_resolver_failed", head_sha, conflicted_files=conflicted
+                    )
+
+            for cmd in resolved_cmds:
                 try:
                     val = subprocess.run(
                         list(cmd),
@@ -340,39 +403,50 @@ class MergeConflictRepairer:
                 )
             new_head_sha = parts[0]
 
-            if push:
-                # Non-force push: naturally fails if remote branch moved past head_sha.
-                push_res = _run_git(
-                    ["push", self.push_remote, f"HEAD:refs/heads/{branch}"],
-                    cwd=wt_path,
-                )
-                if push_res.returncode != 0:
-                    self._mark_failed(identity, "conflict_repair_push_failed")
-                    return ConflictRepairResult(
-                        "FAILED", "conflict_repair_push_failed", head_sha, conflicted_files=conflicted
-                    )
+            if not push:
+                return ConflictRepairResult("REPAIRED", "conflict_validated_locally", head_sha, new_head_sha, conflicted)
+            if self.landing_loop is None or not branch:
+                return ConflictRepairResult("FAILED", "conflict_repair_push_authority_required", head_sha,
+                                            conflicted_files=conflicted)
+            tree_res = _run_git(["rev-parse", f"{new_head_sha}^{{tree}}"], cwd=wt_path)
+            if tree_res.returncode != 0:
+                return ConflictRepairResult("FAILED", "conflict_repair_tree_unavailable", head_sha)
+            window_id = self.control_store.get_goal(goal_id).window_id
+            try:
+                self.landing_loop.claim_conflict_push(identity, window_id=window_id, intent={
+                    "head_sha": head_sha,
+                    "main_sha": main_sha,
+                    "new_head_sha": new_head_sha,
+                    "tree_sha": tree_res.stdout.strip(),
+                    "head_branch": branch,
+                    "worktree": str(wt_path),
+                })
+            except TaskStoreError as exc:
+                return ConflictRepairResult("FAILED", str(exc), head_sha, conflicted_files=conflicted)
 
-            next_round = int(landing.get("review_round") or 1) + 1
-            new_state = self.control_store.complete_conflict_repair_landing(
-                old_identity=identity,
-                repository=repository,
-                goal_id=goal_id,
-                pr_number=pr_number,
-                new_head_sha=new_head_sha,
-                review_round=next_round,
-            )
+            # Once the intent exists, keep its worktree for recovery and exact-head review.
+            retain_worktree = True
+            try:
+                _run_git(["push", self.push_remote, f"{new_head_sha}:refs/heads/{branch}"], cwd=wt_path)
+            except (OSError, subprocess.SubprocessError):
+                pass  # A lost reply does not prove whether the update happened.
+            new_state = self.landing_loop.reconcile_conflict_push(identity, window_id=window_id)
+            if new_state is None:
+                return ConflictRepairResult("PENDING", "conflict_repair_push_unconfirmed", head_sha,
+                                            new_head_sha, conflicted)
             return ConflictRepairResult(
                 status="AUTO_MERGED" if auto_merged else "REPAIRED",
                 reason="conflict_repaired",
                 old_head_sha=head_sha,
                 new_head_sha=new_head_sha,
                 conflicted_files=conflicted,
-                new_landing_identity=str(new_state.get("identity") or ""),
+                new_landing_identity=str(new_state["identity"]),
             )
         finally:
-            _run_git(["worktree", "remove", "--force", str(wt_path)], cwd=self.repo_dir)
-            if wt_path.exists():
-                shutil.rmtree(wt_path, ignore_errors=True)
+            if not retain_worktree:
+                _run_git(["worktree", "remove", "--force", str(wt_path)], cwd=target_repo_dir)
+                if wt_path.exists():
+                    shutil.rmtree(wt_path, ignore_errors=True)
 
     def _mark_failed(self, identity: str, reason: str) -> None:
         try:
@@ -383,3 +457,365 @@ class MergeConflictRepairer:
             )
         except TaskStoreError:
             pass
+
+
+class DurableConflictResolver:
+    """Production ConflictResolver reusing TaskStore, model_router, quota, and DurableExecutionService.
+
+    Avoids any parallel agent execution path: every conflicted PR resolution is routed via
+    the official model resolver, admitted through quota_preparer, executed as a durable
+    single-mode TaskStore task with lease/heartbeat/checkpoints inside a task-named linked
+    worktree, settled/reconciled for usage, and only the resolved conflicted files (verified
+    free of conflict markers) are copied back to MergeConflictRepairer's merge worktree.
+    """
+
+    def __init__(
+        self,
+        *,
+        store: Any,
+        control_store: Any,
+        durable_service_factory: Callable[[], Any],
+        model_resolver: Callable[..., Mapping[str, Any]],
+        workspace_root: str | Path,
+        repo_dir_resolver: Callable[[str], Path | None],
+        quota_preparer: Callable[[Any], Mapping[str, Any] | None] | None = None,
+        dispatch_settler: Callable[[str, bool], None] | None = None,
+        usage_reconciler: Callable[[Any], Any] | None = None,
+        claim_lease_ms: int = DEFAULT_CLAIM_LEASE_MS,
+    ) -> None:
+        self.store = store
+        self.control_store = control_store
+        self.durable_service_factory = durable_service_factory
+        self.model_resolver = model_resolver
+        self.workspace_root = Path(workspace_root).resolve()
+        self.repo_dir_resolver = repo_dir_resolver
+        self.quota_preparer = quota_preparer
+        self.dispatch_settler = dispatch_settler
+        self.usage_reconciler = usage_reconciler
+        self.claim_lease_ms = max(1, claim_lease_ms)
+
+    def __call__(
+        self,
+        wt_path: Path,
+        conflicted_files: tuple[str, ...],
+        context: Mapping[str, Any],
+    ) -> bool:
+        try:
+            return self._resolve_impl(wt_path, conflicted_files, context)
+        except ConflictRepairPending:
+            raise
+        except Exception:
+            return False
+
+    def _resolve_impl(
+        self,
+        wt_path: Path,
+        conflicted_files: tuple[str, ...],
+        context: Mapping[str, Any],
+    ) -> bool:
+        repository = str(context.get("repository") or "")
+        goal_id = str(context.get("goal_id") or "")
+        pr_number = int(context.get("pr_number") or 0)
+        head_sha = str(context.get("head_sha") or "")
+        main_sha = str(context.get("main_sha") or "")
+        if not repository or not head_sha or not main_sha or not conflicted_files:
+            return False
+
+        repo_dir = self.repo_dir_resolver(repository)
+        if repo_dir is None or not Path(repo_dir).is_dir():
+            return False
+        repo_dir = Path(repo_dir).resolve()
+
+        goal = self.control_store.get_goal(goal_id)
+        window = self.control_store.get_window(goal.window_id)
+        if (
+            goal.repository != repository
+            or window.status != "ACTIVE"
+            or repository not in window.repositories
+            or not {"execute_task", "land_reviewed_pr"} <= set(window.capabilities)
+        ):
+            return False
+
+        identity = str(context.get("landing_identity") or "")
+        if not re.fullmatch(r"[0-9a-f]{64}", identity):
+            return False
+        attempt_key = f"conflict-repair:{identity}"
+        attempt = {
+            "landing_identity": identity, "goal_id": goal.id, "window_id": window.id,
+            "head_sha": head_sha, "main_sha": main_sha, "conflicted_files": list(conflicted_files),
+        }
+        task = self.store.find_by_idempotency_key(attempt_key)
+        if task is None:
+            task = self._create_attempt(
+                key=attempt_key, attempt=attempt, goal=goal, window=window,
+                repository=repository, pr_number=pr_number, head_sha=head_sha,
+            )
+            if task is None:
+                return False
+
+        from .artifact_handoff import _load_evidence
+        if _load_evidence(task, "ConflictRepairAttempt", task.execution_id) != attempt:
+            return False
+        binding_ref = task.binding_ref
+        task_wt = (self.workspace_root / task.id).resolve()
+        if task_wt.parent != self.workspace_root:
+            return False
+        if task.status == "READY_FOR_REVIEW":
+            # Durable execution marks the attempt complete before this wrapper seals its
+            # resolution and settles its claim; a restart may land between them (#1859).
+            if not task_wt.is_dir() or (
+                    _run_git(["rev-parse", "HEAD"], cwd=task_wt).stdout.strip() != head_sha
+                    or _run_git(["rev-parse", "-q", "--verify", "MERGE_HEAD"], cwd=task_wt).stdout.strip() != main_sha):
+                return False
+            files = self._resolution_bytes(task_wt, conflicted_files)
+            if files is None:
+                return False
+            sealed = _load_evidence(task, "ConflictRepairResolution", task.execution_id)
+            if sealed is None:
+                # Completed but never sealed: seal the attempt's own retained worktree,
+                # exactly as the uninterrupted path would have.
+                sealed = self._resolution_hashes(files)
+                self.store._bind_artifact_evidence(
+                    task.id, category="ConflictRepairResolution", label=task.execution_id, document=sealed,
+                )
+            if sealed != self._resolution_hashes(files):
+                return False
+            self._settle_surviving_claim(task.id)
+            self._write_resolutions(wt_path, files)
+            return True
+        if task.status in {"RUNNING", "PREPARING_WORKSPACE"}:
+            raise ConflictRepairPending("conflict_repair_attempt_in_progress")
+        if task.status not in {"QUEUED", "INTERRUPTED", "QUOTA_WAIT"}:
+            return False
+        # A quota-paused attempt resumes its checkpoint, as the coordinator does.
+        resuming = task.status == "INTERRUPTED" or (task.status == "QUOTA_WAIT" and self._has_durable_run(task.id))
+        if resuming and "resume_task" not in window.capabilities:
+            return False
+
+        # 3. Official quota admission + real budget reservation claim under the active window.
+        if self.quota_preparer is not None:
+            try:
+                prep = self.quota_preparer(task)
+            except Exception as exc:
+                if self.dispatch_settler is not None:
+                    self.dispatch_settler(task.id, False)
+                if str(exc).startswith("QUOTA_WAIT"):
+                    # A pool or account hold is temporary: keep the landing schedulable.
+                    raise ConflictRepairPending("conflict_repair_quota_wait") from exc
+                return False
+            if isinstance(prep, Mapping) and (
+                prep.get("status") in {"QUOTA_WAIT", "BLOCKED"} or prep.get("hold")
+            ):
+                if self.dispatch_settler is not None:
+                    self.dispatch_settler(task.id, False)
+                if prep.get("status") == "BLOCKED":
+                    return False
+                raise ConflictRepairPending("conflict_repair_quota_wait")
+
+        # Reuse the task workspace and claim after restart. Never reinitialize an
+        # interrupted worktree or run a second model against an unresolved attempt.
+        self.workspace_root.mkdir(parents=True, exist_ok=True)
+        if not task_wt.exists():
+            if resuming or _run_git(["worktree", "add", "--detach", str(task_wt), head_sha], cwd=repo_dir).returncode:
+                if self.dispatch_settler is not None:
+                    self.dispatch_settler(task.id, False)
+                return False
+            merge_res = _run_git(["merge", "--no-commit", "--no-ff", main_sha], cwd=task_wt)
+            if merge_res.returncode == 0 or tuple(_unmerged_files(task_wt)) != conflicted_files:
+                if self.dispatch_settler is not None:
+                    self.dispatch_settler(task.id, False)
+                return False
+        if (_run_git(["rev-parse", "HEAD"], cwd=task_wt).stdout.strip() != head_sha
+                or _run_git(["rev-parse", "-q", "--verify", "MERGE_HEAD"], cwd=task_wt).stdout.strip() != main_sha):
+            if self.dispatch_settler is not None:
+                self.dispatch_settler(task.id, False)
+            return False
+
+        claim_window_id = ""
+        claim_epoch = 0
+        succeeded = False
+        try:
+            try:
+                claim_epoch, _ = self.control_store.claim_task(
+                    window_id=window.id,
+                    task_id=task.id,
+                    owner="conflict-repair",
+                    lease_ms=self.claim_lease_ms,
+                    expected_binding=binding_ref,
+                )
+                claim_window_id = window.id
+            except TaskStoreError as exc:
+                if self.dispatch_settler is not None:
+                    self.dispatch_settler(task.id, False)
+                if str(exc) in {"task_already_claimed", "unknown_claim_task_held", "window_wip_limit_reached"}:
+                    raise ConflictRepairPending(str(exc)) from exc
+                if str(exc).startswith("QUOTA_WAIT") or str(exc) in {
+                        "quota_resume_requires_fresh_reservation", "quota_resume_requires_fresh_evidence"}:
+                    # Admission holds and a quota-paused checkpoint still waiting for a fresh
+                    # reservation are temporary, exactly as for ordinary dispatch.
+                    raise ConflictRepairPending("conflict_repair_quota_wait") from exc
+                return False
+            if self.dispatch_settler is not None:
+                self.dispatch_settler(task.id, True)
+
+            dur_svc = self.durable_service_factory()
+            def execute():
+                if resuming:
+                    return dur_svc.resume_single(task_id=task.id, lease_owner="conflict-repair")
+                return dur_svc.execute_durable_single(
+                    task.id, workspace_root=str(self.workspace_root), lease_owner="conflict-repair",
+                    preprepared_worktree=task_wt,
+                )
+
+            outcome = execute_with_claim_heartbeat(
+                self.control_store, window_id=claim_window_id, task_id=task.id, owner="conflict-repair",
+                epoch=claim_epoch, lease_ms=self.claim_lease_ms, execute=execute,
+            )
+            if (not getattr(outcome, "success", False)
+                    and getattr(outcome, "failure_classification", "") == "quota_paused"):
+                # A native quota pause kept a resumable checkpoint (QUOTA_WAIT): wait and
+                # resume it, never park the landing as a failed repair.
+                raise ConflictRepairPending("conflict_repair_quota_wait")
+            if (not getattr(outcome, "success", False)
+                    or not self.control_store.renew_claim(
+                        window_id=claim_window_id, task_id=task.id, owner="conflict-repair",
+                        epoch=claim_epoch, lease_ms=self.claim_lease_ms,
+                    )):
+                return False
+
+            files = self._resolution_bytes(task_wt, conflicted_files)
+            if files is None:
+                return False
+            sealed = self._resolution_hashes(files)
+            self.store._bind_artifact_evidence(
+                task.id, category="ConflictRepairResolution", label=task.execution_id, document=sealed,
+            )
+            self._write_resolutions(wt_path, files)
+            succeeded = True
+            return True
+        except ConflictRepairPending:
+            raise
+        except Exception:
+            return False
+        finally:
+            if claim_window_id and self.usage_reconciler is not None:
+                try:
+                    self.usage_reconciler(self.store.get_task(task.id))
+                except Exception:
+                    pass
+            if claim_window_id:
+                try:
+                    self.control_store.complete_task_claim(
+                        window_id=claim_window_id,
+                        task_id=task.id,
+                        owner="conflict-repair",
+                        epoch=claim_epoch,
+                        result="SUCCEEDED" if succeeded else "FAILED",
+                    )
+                except Exception:
+                    pass
+
+    def _has_durable_run(self, task_id: str) -> bool:
+        with self.store._lock:
+            return self.store._conn.execute(
+                "SELECT 1 FROM durable_runs WHERE task_id=? LIMIT 1", (task_id,)).fetchone() is not None
+
+    def _settle_surviving_claim(self, task_id: str) -> None:
+        """Reconcile usage and settle a claim a restart left ACTIVE on a completed attempt."""
+        claim = self.control_store._conn.execute(
+            "SELECT window_id, epoch FROM platform_coordinator_claims "
+            "WHERE task_id = ? AND owner = 'conflict-repair' AND status = 'ACTIVE'", (task_id,)).fetchone()
+        if claim is None:
+            return
+        if self.usage_reconciler is not None:
+            try:
+                self.usage_reconciler(self.store.get_task(task_id))
+            except Exception:
+                pass
+        try:
+            self.control_store.complete_task_claim(
+                window_id=claim["window_id"], task_id=task_id, owner="conflict-repair",
+                epoch=int(claim["epoch"]), result="SUCCEEDED",
+            )
+        except Exception:
+            pass
+
+    def _create_attempt(self, *, key, attempt, goal, window, repository, pr_number, head_sha):
+        from .goal_service import PlannedTask
+
+        probe = PlannedTask(
+            id=f"conflict-probe-{pr_number}",
+            title=f"Resolve merge conflict for PR #{pr_number}",
+            instruction="Resolve the merge while preserving the behavior from both sides.",
+            agent_role="coder",
+        )
+        route = self.model_resolver(probe, goal=goal)
+        if not isinstance(route, Mapping):
+            return None
+        executor_kind = str(route.get("executor_kind") or "").strip()
+        binding_ref = str(route.get("binding_ref") or route.get("binding_id") or "").strip()
+        if executor_kind not in {"opencode", "codex", "claude_code"} or not binding_ref:
+            return None
+        file_list = ", ".join(attempt["conflicted_files"])
+        title = (
+            f"Resolve merge conflict for PR #{pr_number} ({repository}) in [{file_list}]: "
+            "remove all conflict markers, preserve both sides, never git commit/push/reset, "
+            "and do not edit unrelated files."
+        )
+        with self.store._lock:
+            conn = self.store._conn
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                existing = self.store.find_by_idempotency_key(key)
+                if existing is not None:
+                    conn.commit()
+                    return existing
+                task = self.store.create_task(
+                    title=title[:500], repository=repository, executor_kind=executor_kind,
+                    orchestration_mode="single", binding_ref=binding_ref, permission_profile="AUTONOMOUS_WINDOW",
+                    policy_ref=window.policy_id, branch=head_sha, idempotency_key=key,
+                )
+                self.control_store.link_goal_task(
+                    goal.id, goal_revision=goal.revision, plan_task_id=key, task_id=task.id,
+                    dependencies=(), seq=9000 + pr_number,
+                )
+                self.store._bind_artifact_evidence(
+                    task.id, category="ConflictRepairAttempt", label=task.execution_id, document=attempt,
+                )
+                self.store.add_event(
+                    task.id, event_type="MODEL_SELECTED", title="Conflict repair model selected",
+                    metadata={**route, "binding_ref": binding_ref},
+                )
+                conn.commit()
+                return self.store.get_task(task.id)
+            except BaseException:
+                conn.rollback()
+                raise
+
+    @staticmethod
+    def _resolution_bytes(task_wt: Path, conflicted_files: tuple[str, ...]) -> dict[str, bytes] | None:
+        """Read only contained, marker-free conflict paths from the retained attempt."""
+        if not task_wt.is_dir() or _has_conflict_markers(task_wt, conflicted_files):
+            return None
+        root = task_wt.resolve()
+        files = {}
+        for rel in conflicted_files:
+            src = (root / rel).resolve()
+            if root not in src.parents or not src.is_file():
+                return None
+            files[rel] = src.read_bytes()
+        return files
+
+    @staticmethod
+    def _resolution_hashes(files: dict[str, bytes]) -> dict[str, str]:
+        return {name: hashlib.sha256(content).hexdigest() for name, content in files.items()}
+
+    @staticmethod
+    def _write_resolutions(wt_path: Path, files: dict[str, bytes]) -> None:
+        root = wt_path.resolve()
+        for rel, content in files.items():
+            dst = (root / rel).resolve()
+            if root not in dst.parents:
+                raise TaskStoreError("conflict_repair_target_outside_worktree")
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(content)
