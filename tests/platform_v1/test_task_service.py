@@ -3190,15 +3190,28 @@ def test_forbidden_response_carries_error_class(task_server):
 
 def test_an_in_memory_store_never_puts_task_workspaces_in_the_working_directory(tmp_path, monkeypatch):
     import os
-    from reverse_agent.platform_v1.run_store import default_task_workspace_root
+    from reverse_agent.platform_v1.run_store import memory_task_workspace_root
     from reverse_agent.platform_v1.task_execution import _resolve_workspace_root
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.delenv("REVERSE_AGENT_TASK_WORKSPACE_ROOT", raising=False)
     store = TaskStore(":memory:")
-    for root in (default_task_workspace_root(":memory:"), default_task_workspace_root(""),
+    for root in (memory_task_workspace_root(":memory:"), memory_task_workspace_root(""),
                  _resolve_workspace_root(store)):
-        assert not os.path.abspath(root).startswith(str(tmp_path)), root
+        assert root and not os.path.abspath(root).startswith(str(tmp_path)), root
     assert not (tmp_path / "task_workspaces").exists()
-    file_store = tmp_path / "db" / "tasks.sqlite3"
-    assert default_task_workspace_root(str(file_store)) == str(tmp_path / "db" / "task_workspaces")
+
+
+def test_a_file_backed_store_keeps_its_existing_workspace_location(tmp_path, monkeypatch):
+    import os
+    from reverse_agent.platform_v1.run_store import memory_task_workspace_root
+    from reverse_agent.platform_v1.task_execution import _resolve_workspace_root
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("REVERSE_AGENT_TASK_WORKSPACE_ROOT", raising=False)
+    (tmp_path / "db").mkdir()
+    relative = os.path.join("db", "..", "db", "tasks.sqlite3")
+    assert memory_task_workspace_root(relative) is None
+    store = TaskStore(relative)
+    # The resolver keeps its prior un-normalized dirname join for a file-backed store.
+    assert _resolve_workspace_root(store) == os.path.join(os.path.dirname(relative), "task_workspaces")

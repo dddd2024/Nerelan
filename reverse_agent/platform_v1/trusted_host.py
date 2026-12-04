@@ -801,9 +801,11 @@ class CombinedTrustedHost:
         return _provider
 
     def _task_workspace_root(self) -> str:
-        from .run_store import default_task_workspace_root
+        from .run_store import memory_task_workspace_root
+        db_path = self._task_store.db_path
         return (os.environ.get("REVERSE_AGENT_TASK_WORKSPACE_ROOT", "").strip()
-                or default_task_workspace_root(self._task_store.db_path))
+                or memory_task_workspace_root(db_path)
+                or os.path.join(os.path.dirname(os.path.abspath(db_path)) or ".", "task_workspaces"))
 
     def _agent_planner(self) -> Any:
         from .agent_planner import AgentPlanner

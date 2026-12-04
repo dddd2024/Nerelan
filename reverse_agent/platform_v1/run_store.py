@@ -262,19 +262,20 @@ class UsageObservation:
 # Store
 # ---------------------------------------------------------------------------
 
-def default_task_workspace_root(db_path: Any) -> str:
-    """Task workspaces sit beside the store file; an in-memory store gets a temp dir.
+def memory_task_workspace_root(db_path: Any) -> str | None:
+    """A temp workspace root for an in-memory store, or None for a file-backed one.
 
     An in-memory or unnamed store has no directory of its own. Resolving it against
     the working directory would create ``task_workspaces`` inside whatever checkout a
-    test or host check runs in, such as a frozen review worktree.
+    test or host check runs in, such as a frozen review worktree. File-backed stores
+    return None so each caller keeps its existing path normalization unchanged.
     """
     import os
     import tempfile
     path = str(db_path or "")
     if not path or path == ":memory:" or path.startswith("file::memory:"):
         return os.path.join(tempfile.gettempdir(), f"nerelan-memory-task-workspaces-{os.getpid()}")
-    return os.path.join(os.path.dirname(os.path.abspath(path)), "task_workspaces")
+    return None
 
 
 class TaskStoreError(Exception):

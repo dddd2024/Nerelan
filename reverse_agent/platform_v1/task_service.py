@@ -454,8 +454,8 @@ class _TaskHandler(BaseHTTPRequestHandler):
         if db_path and str(db_path) != ":memory:":
             # Resolve the store file first, so a symlinked database keeps its workspaces.
             return (Path(str(db_path)).resolve().parent / "task_workspaces").resolve()
-        from .run_store import default_task_workspace_root
-        return Path(default_task_workspace_root(db_path)).resolve()
+        from .run_store import memory_task_workspace_root
+        return Path(memory_task_workspace_root(db_path) or ".platform_v1_runtime/task_workspaces").resolve()
 
     def _do_get(self) -> None:
         if not self._check_origin():
@@ -1183,8 +1183,10 @@ class _TaskHandler(BaseHTTPRequestHandler):
                 command_id = str(payload.get("validation_command_id", "")) if payload else ""
                 if not workspace_root:
                     try:
-                        from .run_store import default_task_workspace_root
-                        workspace_root = default_task_workspace_root(self.store.db_path)
+                        from .run_store import memory_task_workspace_root
+                        db_path = self.store.db_path
+                        workspace_root = memory_task_workspace_root(db_path) or os.path.join(
+                            os.path.dirname(db_path) or ".", "task_workspaces")
                     except Exception:
                         workspace_root = os.path.join(
                             tempfile.gettempdir(), "issue151_task_workspaces"
