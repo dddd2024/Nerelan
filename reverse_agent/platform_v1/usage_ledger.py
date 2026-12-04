@@ -7,7 +7,7 @@ writes separately. Here every finished task becomes the same five counters, so t
 and prices compare like with like:
 
     input        non-cached input tokens
-    cache_read   input tokens served from the provider's prompt cache
+    cache_read   input tokens served from the provider's prompt cache (None when the CLI did not say)
     cache_write  input tokens written to the prompt cache (None when the CLI did not say)
     output       output tokens (reasoning included, as providers bill it)
     reasoning    the reasoning part of ``output`` when reported, informational only
@@ -138,11 +138,12 @@ def task_token_records(store: Any, *, limit: int = 500) -> list[dict[str, Any]]:
             "AND input_units IS NOT NULL AND output_units IS NOT NULL "
             f"AND task_id IN ({marks})", ids):
         acc = per_task.setdefault(row["task_id"], {
-            "input": 0, "cache_read": 0, "cache_write": None,
+            "input": 0, "cache_read": None, "cache_write": None,
             "output": 0, "reasoning": None,
         })
         acc["input"] += int(row["input_units"])
-        acc["cache_read"] += int(row["cache_read_units"] or 0)
+        if row["cache_read_units"] is not None:
+            acc["cache_read"] = (acc["cache_read"] or 0) + int(row["cache_read_units"])
         if row["cache_write_units"] is not None:
             acc["cache_write"] = (acc["cache_write"] or 0) + int(row["cache_write_units"])
         reason = int(row["reasoning_units"]) if row["reasoning_units"] is not None else None
@@ -374,13 +375,50 @@ def _elapsed_seconds(start: Any, end: Any) -> float | None:
     return round(seconds, 3) if seconds >= 0 else None
 
 
+def _cache_hit_sums() -> dict[str, int]:
+    return dict.fromkeys(("tasks", "input", "cache_read", "cache_write"), 0)
+
+
+def _tally_cache(entry: dict[str, Any], tokens: Mapping[str, int | None]) -> None:
+    """Split a task into cache-known vs cache-UNKNOWN, beside the write-UNKNOWN tally."""
+    if tokens.get("cache_read") is None:
+        entry["cache_read_unknown_tasks"] += 1
+        entry["cache_read_unknown_input"] += tokens.get("input") or 0
+    else:
+        hit = entry["cache_hit"]
+        hit["tasks"] += 1
+        hit["input"] += tokens.get("input") or 0
+        hit["cache_read"] += tokens.get("cache_read") or 0
+        hit["cache_write"] += tokens.get("cache_write") or 0
+    if tokens.get("cache_write") is None:
+        entry["cache_write_unknown_tasks"] += 1
+
+
+def cache_hit_rate(entry: Mapping[str, Any]) -> float | None:
+    """Cache reads over all prompt tokens of tasks whose cache reads are known.
+
+    Tasks that never reported a cache-read figure stay out of the rate: zero
+    reads on a task that reported ``cache_read = 0`` is a real zero, while a
+    task with no cache-read figure at all is UNKNOWN, not free caching. The
+    excluded input is reported separately as ``cache_read_unknown_input``.
+    Returns ``None`` when no task with tokens reported cache reads.
+    """
+    hit = entry.get("cache_hit") or {}
+    denom = hit.get("input", 0) + hit.get("cache_read", 0) + hit.get("cache_write", 0)
+    if denom <= 0:
+        return None
+    return round(hit.get("cache_read", 0) / denom, 6)
+
+
 def binding_token_totals(records: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     """Per binding: summed counters, how many tasks reported tokens, and the models seen."""
     totals: dict[str, dict[str, Any]] = {}
     for record in records:
         entry = totals.setdefault(record["binding_ref"], {
             **dict.fromkeys(COUNTERS, 0), "tasks": 0, "tasks_with_tokens": 0,
-            "cache_write_unknown_tasks": 0, "models": {}, "cli_reported_cost_usd": None})
+            "cache_write_unknown_tasks": 0, "cache_read_unknown_tasks": 0,
+            "cache_read_unknown_input": 0, "cache_hit": _cache_hit_sums(),
+            "models": {}, "cli_reported_cost_usd": None})
         entry["tasks"] += 1
         tokens = record["tokens"]
         if not tokens:
@@ -388,13 +426,16 @@ def binding_token_totals(records: list[dict[str, Any]]) -> dict[str, dict[str, A
         entry["tasks_with_tokens"] += 1
         for key in COUNTERS:
             entry[key] += tokens.get(key) or 0
-        if tokens.get("cache_write") is None:
-            entry["cache_write_unknown_tasks"] += 1
+        _tally_cache(entry, tokens)
         # Attribute the task's tokens to the one concrete model it reported, if exactly one.
         model = record["models"][0] if len(record["models"]) == 1 else ""
-        per_model = entry["models"].setdefault(model, dict.fromkeys(COUNTERS, 0))
+        per_model = entry["models"].setdefault(model, {
+            **dict.fromkeys(COUNTERS, 0), "cache_write_unknown_tasks": 0,
+            "cache_read_unknown_tasks": 0, "cache_read_unknown_input": 0,
+            "cache_hit": _cache_hit_sums()})
         for key in COUNTERS:
             per_model[key] += tokens.get(key) or 0
+        _tally_cache(per_model, tokens)
         if record["cli_reported_cost_usd"] is not None:
             entry["cli_reported_cost_usd"] = (entry["cli_reported_cost_usd"] or 0.0) + record["cli_reported_cost_usd"]
     return totals
