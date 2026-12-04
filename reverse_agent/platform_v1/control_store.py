@@ -622,11 +622,16 @@ class PlatformControlStore:
         return tuple(dict(row) for row in rows)
 
     def count_conflict_repairs(self, goal_id: str, pr_number: int) -> int:
-        """Count completed or failed conflict-repair transitions for (goal_id, pr_number)."""
+        """Count completed conflict repairs (pushed and superseded) for (goal_id, pr_number).
+
+        A failed attempt parks only its own head and published nothing, so it must not
+        consume the round allowance of a later head of the same PR.
+        """
         with self._lock:
             row = self._conn.execute(
                 "SELECT COUNT(*) AS cnt FROM platform_landing_state "
-                "WHERE goal_id = ? AND pr_number = ? AND parking_reason LIKE 'conflict_repair_%'",
+                "WHERE goal_id = ? AND pr_number = ? AND phase = 'SUPERSEDED' "
+                "AND parking_reason = 'conflict_repair_superseded'",
                 (goal_id, int(pr_number)),
             ).fetchone()
         return int(row["cnt"]) if row else 0
@@ -686,10 +691,23 @@ class PlatformControlStore:
                 self._conn.execute("ROLLBACK")
                 raise
 
-    def claim_landing_operation(self, identity: str, operation: str, *, window_id: str) -> str | None:
+    def claim_landing_operation(self, identity: str, operation: str, *, window_id: str,
+                                conflict_intent: Mapping[str, str] | None = None) -> str | None:
         """Atomic cross-connection claim. Interrupted claims are never auto-replayed."""
-        if operation not in {"review_comment", "update_branch", "mark_ready", "verdict", "merge"}:
+        if operation not in {"review_comment", "update_branch", "mark_ready", "verdict", "merge", "conflict_push"}:
             raise TaskStoreError("unsupported_landing_operation")
+        conflict_push = operation == "conflict_push"
+        intent = dict(conflict_intent) if conflict_intent is not None else {}
+        if conflict_push or conflict_intent is not None:
+            hashes = ("head_sha", "main_sha", "new_head_sha", "tree_sha")
+            if (not conflict_push or set(intent) != {*hashes, "head_branch", "worktree"}
+                    or any(not isinstance(intent.get(k), str) or not re.fullmatch(r"[0-9a-f]{40}", intent[k])
+                           for k in hashes)
+                    or len({intent["head_sha"], intent["main_sha"], intent["new_head_sha"]}) != 3
+                    or not isinstance(intent["head_branch"], str) or not intent["head_branch"]
+                    or intent["head_branch"] in {"main", "master"}
+                    or not isinstance(intent["worktree"], str) or not os.path.isabs(intent["worktree"])):
+                raise TaskStoreError("conflict_push_intent_invalid")
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
@@ -705,7 +723,7 @@ class PlatformControlStore:
                         or self.window_policy_binding(window_id)["policy_digest_sha256"]):
                     raise TaskStoreError("landing_window_denied")
                 if (self.is_owner_window(window) and window.capabilities == (OWNER_LANDING_CAPABILITY,)
-                        and operation in {"review_comment", "update_branch"}):
+                        and operation in {"review_comment", "update_branch", "conflict_push"}):
                     raise TaskStoreError("landing_recovery_write_outside_scope")
                 if operation != "review_comment":
                     self.check_owner_landing_scope(window, state["goal_id"], identity=identity)
@@ -713,7 +731,14 @@ class PlatformControlStore:
                 row = self._conn.execute(
                     "SELECT * FROM platform_landing_operations WHERE identity=? AND operation=?",
                     (identity, operation)).fetchone()
-                if state["phase"] in {"BLOCKED", "COMPLETE", "SUPERSEDED"} or state["next_attempt_ms"] > now or (row and (
+                if conflict_push:
+                    if (state["phase"] != "BLOCKED" or state["parking_reason"] != "pull_request_merge_conflict"
+                            or intent["head_sha"] != state["head_sha"]):
+                        raise TaskStoreError("conflict_push_state_changed")
+                elif state["phase"] in {"BLOCKED", "COMPLETE", "SUPERSEDED"}:
+                    self._conn.commit()
+                    return None
+                if state["next_attempt_ms"] > now or (row and (
                         row["status"] != "ABSENT" or row["next_attempt_ms"] > now)):
                     self._conn.commit()
                     return None
@@ -723,7 +748,7 @@ class PlatformControlStore:
                     "ON CONFLICT(identity,operation) DO UPDATE SET claim_id=excluded.claim_id, "
                     "window_id=excluded.window_id,status=excluded.status,next_attempt_ms=0",
                     (identity, operation, claim, window_id, "CLAIMED"))
-                self._landing_receipt(identity, operation, claim, window_id, "CLAIMED", {})
+                self._landing_receipt(identity, operation, claim, window_id, "CLAIMED", intent)
                 self._conn.commit()
                 return claim
             except BaseException:
@@ -736,6 +761,18 @@ class PlatformControlStore:
                 "SELECT * FROM platform_landing_operations WHERE identity=? AND operation=?",
                 (identity, operation)).fetchone()
             return dict(row) if row else None
+
+    def conflict_push_intent(self, identity: str, claim_id: str) -> dict[str, str]:
+        """Read the immutable parameters recorded before the matching push."""
+        with self._lock:
+            receipt = self._conn.execute(
+                "SELECT evidence_json FROM platform_landing_receipts "
+                "WHERE identity=? AND operation='conflict_push' AND claim_id=? AND outcome='CLAIMED'",
+                (identity, claim_id),
+            ).fetchone()
+        if receipt is None:
+            raise TaskStoreError("conflict_push_intent_missing")
+        return json.loads(receipt["evidence_json"])
 
     def pending_landing_operations(self, identity: str) -> tuple[str, ...]:
         with self._lock:
@@ -1118,7 +1155,7 @@ class PlatformControlStore:
                 "t.title, t.status, t.repository, t.orchestration_mode, t.failure_classification "
                 "FROM platform_goal_task_links l JOIN tasks t ON t.id = l.task_id "
                 "JOIN platform_goals g ON g.id = l.goal_id AND g.revision = l.goal_revision "
-                "WHERE l.goal_id = ? ORDER BY l.seq ASC",
+                "WHERE l.goal_id = ? AND l.plan_task_id NOT LIKE 'conflict-repair:%' ORDER BY l.seq ASC",
                 (goal_id,),
             ).fetchall()
             return tuple(
@@ -1137,6 +1174,7 @@ class PlatformControlStore:
                 "JOIN platform_goal_task_links l ON l.goal_id = g.id AND l.goal_revision = g.revision "
                 "JOIN tasks t ON t.id = l.task_id "
                 "WHERE g.window_id = ? AND g.status <> 'SUPERSEDED' AND t.status = 'READY_FOR_REVIEW' "
+                "AND l.plan_task_id NOT LIKE 'conflict-repair:%' "
                 "ORDER BY g.created_at ASC, l.seq ASC", (window_id,)).fetchall()
         return tuple(str(row["task_id"]) for row in rows)
 
@@ -1381,6 +1419,7 @@ class PlatformControlStore:
                 "JOIN tasks t ON t.id = l.task_id "
                 "LEFT JOIN platform_autonomous_windows w ON w.id = g.window_id "
                 "WHERE g.window_id = ? AND g.status = 'RUNNING' AND t.status IN ('QUEUED', 'INTERRUPTED', 'QUOTA_WAIT') "
+                "AND l.plan_task_id NOT LIKE 'conflict-repair:%' "
                 "AND NOT EXISTS ("
                 "SELECT 1 FROM json_each(l.dependencies_json) dependency "
                 "WHERE NOT EXISTS ("
@@ -1458,7 +1497,7 @@ class PlatformControlStore:
                 "AND k.goal_revision = platform_goals.revision) "
                 "AND NOT EXISTS (SELECT 1 FROM platform_goal_task_links AS k JOIN tasks AS t ON t.id = k.task_id "
                 "WHERE k.goal_id = platform_goals.id AND k.goal_revision = platform_goals.revision "
-                "AND t.status <> 'READY_FOR_REVIEW')",
+                "AND k.plan_task_id NOT LIKE 'conflict-repair:%' AND t.status <> 'READY_FOR_REVIEW')",
                 (_utc_now(), goal_id))
 
     def refresh_goal_status(self, goal_id: str) -> GoalRecord:

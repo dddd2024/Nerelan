@@ -441,3 +441,32 @@ def test_incremental_review_receives_previous_findings_and_repair_diff(review_se
     assert "incremental_review" in seen[0].prompt
     assert "previous_findings" in seen[0].prompt and "Incorrect value" in seen[0].prompt
     assert "repair_diff" in seen[0].prompt and f"# repaired {repair}" in seen[0].prompt
+
+
+def test_a_provider_refused_parked_attempt_still_counts_as_an_author(review_setup):
+    from reverse_agent.platform_v1 import model_review
+    store, control, service, goal_id = rejected(review_setup)
+    _, _, producer, review, *_ = review_setup
+    goal = control.get_goal(goal_id)
+    prior = store.create_task(title="refused", repository=goal.repository,
+                              executor_kind="claude_code", binding_ref="magpie-group-kimi")
+    store._conn.execute("UPDATE tasks SET status='BLOCKED', failure_classification='routing_retry_budget_exhausted' "
+                        "WHERE id=?", (prior.id,))
+    store._conn.execute(
+        "INSERT INTO platform_task_escalations (goal_id, goal_revision, plan_task_id, step, from_task_id, to_task_id, "
+        "from_role, to_role, reason, created_at) VALUES (?, ?, 'A', 1, ?, ?, 'coder', 'coder', "
+        "'owner_retry', '2026-01-01T00:00:00Z')", (goal_id, goal.revision, prior.id, producer))
+    store.append_usage_observation(prior.id, observation_id="obs-refused-1", execution_id=prior.execution_id,
+                                   role="executor", model_id="kimi", provider_id="claude-code",
+                                   source_kind="native_summary", source_id="claude_code-turn-1", status="PARTIAL",
+                                   input_units=10, output_units=1)
+    store._conn.commit()
+    binding = artifact_handoff.bind_consumer_input(store, review, allow_create=False)
+    # Parked without saying why the turn ended: authorship stays unproved.
+    with pytest.raises(TaskStoreError, match="review_not_independent"):
+        model_review.review_authors(store, store.get_task(review), binding)
+    store.add_event(prior.id, event_type="MODEL_SELECTION_FAILED", title="routing_retry_budget_exhausted",
+        metadata={"attempt_classification": "MODEL_UNAVAILABLE:model_not_supported",
+                  "reason": "routing_retry_budget_exhausted"})
+    _, _, actual = model_review.review_authors(store, store.get_task(review), binding)
+    assert "kimi" in actual

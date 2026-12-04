@@ -349,7 +349,7 @@ def recover_export_validation(store: Any, task_id: str, *, worktree: str | Path,
     return identity
 
 
-def load_input_binding(task: Any) -> dict[str, Any] | None:
+def load_input_binding(task: Any, *, include_merge: bool = True) -> dict[str, Any] | None:
     contract = load_handoff_contract(task)
     repair = _load_evidence(task, "ReviewRepair", task.execution_id)
     if contract is None or (contract["artifact_input"] is None and repair is None):
@@ -375,6 +375,9 @@ def load_input_binding(task: Any) -> dict[str, Any] | None:
                 or (binding["run_id"] and (type(binding["lease_epoch"]) is not int or binding["lease_epoch"] < 1))
                 or (not binding["run_id"] and binding["lease_epoch"] is not None)):
             raise ValueError
+        if include_merge:
+            from .conflict_review import project_merge_input
+            return project_merge_input(task, binding)
         return binding
     except (TypeError, ValueError, KeyError) as exc:
         raise TaskStoreError("artifact_input_binding_invalid") from exc
@@ -403,8 +406,11 @@ def _producer_worktree(store: Any, producer: Any, proof: Mapping[str, Any]) -> P
 
 
 def bind_consumer_input(store: Any, task_id: str, *, lease: Any = None,
-                        allow_create: bool = True) -> dict[str, Any] | None:
+                        allow_create: bool = True, include_merge: bool = True,
+                        preview: bool = False) -> dict[str, Any] | None:
     """Observe the exact producer and bind one consumer input before dispatch."""
+    if preview and (include_merge or lease is not None):
+        raise TaskStoreError("artifact_preview_requires_original_input")
     from .control_store import PlatformControlStore
     from .functional_validation import functional_evidence, git_output
     task = store.get_task(task_id)
@@ -444,9 +450,9 @@ def bind_consumer_input(store: Any, task_id: str, *, lease: Any = None,
                 or type(binding["lease_epoch"]) is not int
                 or not 1 <= binding["lease_epoch"] <= lease.epoch):
             raise TaskStoreError("artifact_input_lease_changed")
-        if lease is None and allow_create and binding["run_id"]:
+        if lease is None and allow_create and not preview and binding["run_id"]:
             raise TaskStoreError("artifact_input_requires_run_lease")
-        if allow_create:
+        if allow_create and not preview:
             store._bind_artifact_evidence(task.id, category=INPUT_CATEGORY, label=task.execution_id,
                                          document=binding, lease=lease)
         return binding
@@ -509,12 +515,12 @@ def bind_consumer_input(store: Any, task_id: str, *, lease: Any = None,
     if previous is None and not allow_create:
         raise TaskStoreError("artifact_input_not_bound")
     if previous is not None:
-        previous = load_input_binding(task)
+        previous = load_input_binding(task, include_merge=False)
     run_id = lease.run_id if lease is not None else (previous["run_id"] if previous else "")
     epoch = previous["lease_epoch"] if previous else (lease.epoch if lease is not None else None)
     if lease is not None and (type(epoch) is not int or not 1 <= epoch <= lease.epoch):
         raise TaskStoreError("artifact_input_lease_changed")
-    if lease is None and allow_create and run_id:
+    if lease is None and allow_create and not preview and run_id:
         raise TaskStoreError("artifact_input_requires_run_lease")
     binding = {key: contract[key] for key in ("version", "task_id", "repository", "goal_id", "goal_revision",
         "goal_artifact_digest", "plan_task_id", "base_commit", "capability")}
@@ -522,9 +528,15 @@ def bind_consumer_input(store: Any, task_id: str, *, lease: Any = None,
                    producer=accepted, producer_digest=_digest(accepted))
     if previous is not None and binding != previous:
         raise TaskStoreError("artifact_input_binding_conflict")
-    if allow_create:
+    if allow_create and not preview:
         store._bind_artifact_evidence(task_id, category=INPUT_CATEGORY, label=task.execution_id,
                                      document=binding, lease=lease)
+    if include_merge:
+        from .conflict_review import CATEGORY, project_merge_input, verified_merge_review
+        proof = _load_evidence(task, CATEGORY, task.execution_id)
+        if proof is not None:
+            verified_merge_review(store, task_id, live_head=proof["commit"]["sha"])
+            return project_merge_input(task, binding)
     return binding
 
 

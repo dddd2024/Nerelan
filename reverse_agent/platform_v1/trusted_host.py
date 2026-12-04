@@ -458,6 +458,72 @@ class CombinedTrustedHost:
         from .real_settlement import reconcile_task_usage_from_magpie
         return reconcile_task_usage_from_magpie(self._task_store, task, env=os.environ)
 
+    def _build_conflict_repairer(
+        self,
+        *,
+        workspace_root: str,
+        binding_resolver: Any,
+        landing_loop: Any,
+    ) -> Any:
+        """Build the production MergeConflictRepairer backed by DurableExecutionService."""
+        from .conflict_repair import DurableConflictResolver, MergeConflictRepairer
+        from .repository_workspace import RepositoryWorkspaceError, resolve_repository_workspace
+
+        def _resolve_repo(repository: str) -> Path | None:
+            try:
+                return resolve_repository_workspace(repository).repo_dir
+            except RepositoryWorkspaceError:
+                return None
+
+        def _durable_factory() -> DurableExecutionService:
+            return DurableExecutionService(
+                store=self._task_store,
+                router=self._router,
+                binding_resolver=binding_resolver,
+                lease_provider=self._lease_provider_factory(),
+                execution_authority_sha=self._execution_authority_sha,
+                planning_sha=self._planning_sha,
+            )
+
+        def _branch_lookup(landing: Mapping[str, Any]) -> str | None:
+            try:
+                obs = landing_loop.github.observe_pr(dict(landing))
+                branch = obs.get("head_branch")
+                return str(branch) if isinstance(branch, str) and branch.strip() else None
+            except Exception:
+                return None
+
+        def _validation_commands_for(
+            repository: str, conflicted_files: tuple[str, ...]
+        ) -> list[list[str]]:
+            import sys
+            cmds: list[list[str]] = []
+            py_files = [p for p in conflicted_files if p.endswith(".py")]
+            if py_files:
+                cmds.append([sys.executable, "-m", "py_compile", *py_files])
+            return cmds
+
+        resolver = DurableConflictResolver(
+            store=self._task_store,
+            control_store=self._control_store,
+            durable_service_factory=_durable_factory,
+            model_resolver=self._resolve_task_model,
+            workspace_root=workspace_root,
+            repo_dir_resolver=_resolve_repo,
+            quota_preparer=self._prepare_task_quota,
+            dispatch_settler=self._settle_task_dispatch,
+            usage_reconciler=self._reconcile_task_usage,
+        )
+        return MergeConflictRepairer(
+            control_store=self._control_store,
+            worktree_root=Path(workspace_root) / "_conflict_repairs",
+            resolver=resolver,
+            repo_dir_resolver=_resolve_repo,
+            validation_commands_resolver=_validation_commands_for,
+            pr_branch_lookup=_branch_lookup,
+            landing_loop=landing_loop,
+        )
+
     def _build_pool_monitor(self) -> Any:
         from .multi_account import MultiAccountConfig
         from .multi_account.dispatch import get_orchestrator
@@ -1882,6 +1948,9 @@ class CombinedTrustedHost:
                 # The account itself refused a recent run: exhausted until it resets, whatever the estimate says.
                 return {"decision": "switch", "reason": "limit_hit", "window": None,
                         "until": datetime.fromtimestamp(until, timezone.utc).isoformat().replace("+00:00", "Z")}
+            exhausted = self._gateway_upstream_exhausted(binding, connection)
+            if exhausted is not None:
+                return exhausted
             need, source = None, "task_admission"
             if not task_specific:
                 records = _cached(self, "_task_records_cache", lambda: task_token_records(self._task_store))
@@ -1900,6 +1969,64 @@ class CombinedTrustedHost:
             return verdict
         except Exception:  # noqa: BLE001 - a quota estimate must never block dispatch by itself
             return {"decision": "error", "reason": "quota_check_failed"}
+
+    def _gateway_upstream_exhausted(self, binding: Mapping[str, Any],
+                                    connection: Mapping[str, Any]) -> dict[str, Any] | None:
+        """A Magpie gateway binding whose own upstream account Magpie reads as used up (#1533).
+
+        Native logins get this from ``quota_guard.check``; a gateway binding had no such
+        evidence, so a FRESH reading of 0 credits left still routed tasks to it. The
+        binding is exhausted when, for every upstream it can reach (one, or each member
+        of a routing group), the provider has exactly one account, its reading is FRESH,
+        and the window named after the model (else every limited window) is at 100 %
+        with a reset that has not passed, and the reading was observed within
+        ``GATEWAY_PACE_MAX_AGE_SECONDS``. Anything less certain returns None.
+        """
+        from .quota_guard import parse_time
+        from .resource_allowances import gateway_connection
+        from .routing_inputs import group_members, routing_group_id
+        model_id = binding.get("model_id") if isinstance(binding.get("model_id"), str) else ""
+        if "/" not in model_id or not gateway_connection(connection):
+            return None
+        if routing_group_id(model_id):  # also magpie/group/<id>, as the routing lookups resolve it
+            members = [m for m in group_members(model_id, self._routing_groups()) if "/" in m]
+        else:
+            members = [model_id]
+        if not members:
+            return None
+        self._subscription_quotas()
+        readings = getattr(self, "_magpie_account_readings", {})
+        accounts = {str(key).lower(): refs for key, refs in getattr(self, "_magpie_provider_accounts", {}).items()}
+        now = time.time()
+        hit: list[Mapping[str, Any]] = []
+        for member in members:
+            provider, model = member.split("/", 1)
+            refs = accounts.get(provider.lower()) or ()
+            reading = readings.get(refs[0]) if len(refs) == 1 else None
+            if not isinstance(reading, Mapping) or reading.get("state") != "FRESH":
+                return None
+            # A retained reading (a later Magpie fetch failed, or observation is off) is not
+            # current evidence: only one observed within the gateway age bound excludes.
+            observed = parse_time(reading.get("observed_at")) if reading.get("observed_at") else None
+            if observed is None or not 0 <= now - observed <= GATEWAY_PACE_MAX_AGE_SECONDS:
+                return None
+            windows = [w for w in reading.get("windows") or () if isinstance(w, Mapping)]
+            relevant = [w for w in windows if str(w.get("name", "")).casefold() == model.casefold()] or windows
+            # An unlimited window is room, never exhaustion; a promotion's own end is not a reset.
+            if not relevant or any(w.get("unlimited") or w.get("free_until") for w in relevant):
+                return None
+            for window in relevant:
+                used = window.get("used_percent")
+                resets = parse_time(window.get("resets_at")) if window.get("resets_at") else None
+                if type(used) not in (int, float) or used < 100 or (resets is not None and resets <= now):
+                    return None
+            hit += relevant
+        resets = [t for t in (parse_time(w.get("resets_at")) for w in hit if w.get("resets_at")) if t]
+        until = (datetime.fromtimestamp(min(resets), timezone.utc).isoformat().replace("+00:00", "Z")
+                 if len(resets) == len(hit) else None)
+        return {"decision": "switch", "reason": "observed_exhausted", "window": hit[0].get("name"),
+                "windows": sorted({str(w.get("name")) for w in hit}), "until": until,
+                "provider": members[0].split("/", 1)[0].lower(), "source": "magpie_gateway_reading"}
 
     def _account_quota_candidates(self, connection: Mapping[str, Any], quotas: Mapping[str, Any]) -> list[Mapping[str, Any]]:
         """Observations of this connection's own account.
@@ -1990,7 +2117,7 @@ class CombinedTrustedHost:
         Cached on the connection's change counter, so routing across every binding reads
         the task table once, and a new stall or success is seen by the next routing call.
         """
-        from .quota_guard import LIVENESS_LOOKBACK_SECONDS
+        from .quota_guard import PERSISTENT_FAULT_LOOKBACK_SECONDS
         conn = self._task_store._conn
         key = conn.total_changes
         cached = getattr(self, "_liveness_attempts_cache", None)
@@ -1998,7 +2125,7 @@ class CombinedTrustedHost:
             return cached[2]
         connections = {c["connection_id"]: c for c in self._store.list_connections_public()}
         upstreams = {b["binding_id"]: self._liveness_upstream(b, connections) for b in self._store.list_bindings_public()}
-        since = datetime.fromtimestamp(time.time() - LIVENESS_LOOKBACK_SECONDS,
+        since = datetime.fromtimestamp(time.time() - PERSISTENT_FAULT_LOOKBACK_SECONDS,
                                        timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         grouped: dict[str, list[dict[str, Any]]] = {}
         for row in conn.execute(
@@ -2479,8 +2606,14 @@ class CombinedTrustedHost:
                 autonomy=self._autonomy_service,
                 github=RoutedLandingGitHubAdapter(self._control_store),
                 owner_decisions=self._landing_owner_decisions,
-                source_issue_closed=self._goal_service.stop_if_source_closed)
+                source_issue_closed=self._goal_service.stop_if_source_closed,
+                require_conflict_source_open=self._goal_service.require_source_open_for_conflict_push)
             from .workspace_reclaim import configured_disk_guard
+            conflict_repairer = self._build_conflict_repairer(
+                workspace_root=workspace_root,
+                binding_resolver=binding_resolver,
+                landing_loop=landing,
+            )
             self._coordinator = UnattendedCoordinator(
                 store=self._task_store,
                 control_store=self._control_store,
@@ -2506,6 +2639,7 @@ class CombinedTrustedHost:
                 # Independent of REVERSE_AGENT_WORKSPACE_RECLAIM: works when reclaim is off.
                 disk_guard=configured_disk_guard(workspace_root),
                 usage_reconciler=self._reconcile_task_usage,
+                conflict_repairer=conflict_repairer,
             )
             self._pool_monitor = self._build_pool_monitor()
             if os.environ.get("REVERSE_AGENT_MULTI_ACCOUNT_ENABLED") == "1":

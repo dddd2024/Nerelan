@@ -22,6 +22,7 @@ import time
 from typing import Any
 
 from .quota_forecast import PercentSample, UsageEvent, parse_time, usage_units
+from .subscription_quota import has_usable_rate_limit_windows, valid_used_percent
 
 MAX_AGE_SECONDS = 8 * 24 * 3600
 MAX_FILES = 40
@@ -77,6 +78,7 @@ def read_codex_history(codex_home: str | os.PathLike[str] | None = None, *, now:
     home = Path(codex_home or os.environ.get("CODEX_HOME") or Path.home() / ".codex")
     history = History()
     latest_at = -1.0
+    latest_has_windows = False
     for path in _recent(home / "sessions", "*/*/*/*.jsonl", now):
         model = ""
         try:
@@ -91,8 +93,11 @@ def read_codex_history(codex_home: str | os.PathLike[str] | None = None, *, now:
                 limits = payload.get("rate_limits")
                 if at is None or not isinstance(limits, dict):
                     continue
-                if at > latest_at:
-                    latest_at, history.latest = at, (payload, entry.get("timestamp"))
+                has_windows = has_usable_rate_limit_windows(limits)
+                if (has_windows and (not latest_has_windows or at > latest_at)) or (
+                    not has_windows and not latest_has_windows and at > latest_at
+                ):
+                    latest_at, latest_has_windows, history.latest = at, has_windows, (payload, entry.get("timestamp"))
                 last = (payload.get("info") or {}).get("last_token_usage") if isinstance(payload.get("info"), dict) else None
                 units = 0.0
                 if isinstance(last, dict) and model:
@@ -108,7 +113,7 @@ def read_codex_history(codex_home: str | os.PathLike[str] | None = None, *, now:
                     if not isinstance(window, dict):
                         continue
                     used, resets = window.get("used_percent"), window.get("resets_at")
-                    if type(used) in (int, float) and type(resets) is int:
+                    if valid_used_percent(used) and type(resets) is int:
                         history.percents.append(PercentSample(at, _WINDOWS.get(window.get("window_minutes"), key),
                                                               resets, float(used), units))
                 reached = limits.get("rate_limit_reached_type")
