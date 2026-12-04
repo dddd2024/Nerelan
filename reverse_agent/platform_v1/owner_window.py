@@ -598,7 +598,6 @@ class OwnerWindowAdmission:
                 goal_ids, hours=hours, max_tasks=max_tasks, max_concurrent=max_concurrent,
                 max_retries=max_retries, capabilities=capabilities, max_token_units=max_token_units,
                 max_cost_micro_units=max_cost_micro_units, continuous=continuous, terminal=surface == "terminal")
-            deadline = time.monotonic() + CONFIRM_SECONDS
             with host._task_store._lock, host._store._lock:
                 goal = host._control_store.get_goal(goal_ids[0])
                 envelope["repositories"] = [goal.repository]
@@ -606,6 +605,10 @@ class OwnerWindowAdmission:
             # Outside the locks: routing may refresh quota. A task that would launch with no
             # binding is refused at dispatch, so it is refused here, before the Owner is asked.
             preview = self._route_preview(json.loads(before))
+            # The confirmation clock starts when the scope is put to the confirmer, not before
+            # the host's own route preview, which can take minutes on a large live pool (#1881).
+            # Scope drift during the preview is still caught by the digest and validate().
+            deadline = time.monotonic() + CONFIRM_SECONDS
             code = secrets.token_hex(3).upper()
             confirmed = (confirm("", code, scope=json.loads(before)) if surface != "terminal"
                          else confirm(self.render(json.loads(before), code, preview), code))
