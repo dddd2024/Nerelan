@@ -312,6 +312,22 @@ def _recorded_native_usage(store, attempt_id: str) -> dict[str, int | None] | No
     return acc
 
 
+def _reported_models(stream_models, kind, locked_model):
+    """The ``models`` an author's EXECUTOR_COMPLETED event reports.
+
+    codex-cli's ``--json`` stream may omit the model on turn events when the host
+    locks it with ``--model``. The usage observation then records the locked model,
+    and so must this event: review independence compares the two, and an event
+    without models made every Codex-authored artifact unreviewable (#1555, #1870).
+    Claude Code (a subclass) must still report what its stream said.
+    """
+    if stream_models:
+        return {"models": list(stream_models)}
+    if kind == "codex" and locked_model:
+        return {"models": [locked_model], "model_source": "host_locked_cli_flag"}
+    return {}
+
+
 def _deduct_prior_session_usage(
     counters: Mapping[str, int | None],
     prior_usages: list[Mapping[str, int | None]],
@@ -805,7 +821,7 @@ class CodexExecutor:
                 # The agent's own session id is the only key that can join this
                 # attempt to its upstream requests (Magpie reports the same id).
                 **({"agent_session_id": turn.thread_id} if turn.thread_id else {}),
-                **({"models": turn.models} if turn.models else {}),
+                **_reported_models(turn.models, self.KIND, self._model_id),
                 **({"rate_limits": turn.rate_limits} if turn.rate_limits else {}),
                 **({"cli_reported_cost_usd": turn.reported_cost_usd}
                    if turn.reported_cost_usd is not None else {})}})
