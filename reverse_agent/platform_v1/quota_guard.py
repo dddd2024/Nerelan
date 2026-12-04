@@ -217,10 +217,11 @@ def liveness_cooldown(attempts: Iterable[Mapping[str, Any]], *, now: float) -> d
             first = at if first is None else min(first, at)
             if at >= now - LIVENESS_LOOKBACK_SECONDS:
                 stalls += 1
-    # Persistent only when the streak also outlasts the day look-back: a burst within
-    # one day keeps the ordinary cap.
+    # Persistent only when the faults themselves span more than a day: a burst within
+    # one day keeps the ordinary cap however old it grows, so an expired hold is never
+    # revived by time alone.
     persistent = (streak >= PERSISTENT_FAULT_STREAK and first is not None
-                  and first < now - LIVENESS_LOOKBACK_SECONDS)
+                  and last - first >= LIVENESS_LOOKBACK_SECONDS)
     if not stalls and not persistent:
         return None
     count = streak if persistent else stalls

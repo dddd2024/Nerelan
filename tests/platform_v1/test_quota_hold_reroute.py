@@ -541,3 +541,12 @@ def test_a_provider_refusing_the_model_is_a_route_fault():
     assert quota_guard.liveness_cooldown([refused], now=NOW)["stalls"] == 1
     assert quota_guard.is_route_fault("MODEL_UNAVAILABLE:model_not_supported")
     assert not quota_guard.is_route_fault("deterministic_validation_failure")
+
+
+def test_an_aging_burst_never_revives_an_expired_hold():
+    hour = 60 * MIN
+    # Eight faults within ten hours: the ordinary 2 h hold after the last one.
+    burst = [_stall(NOW - i * (10 * hour / 7)) for i in range(8)]
+    assert "persistent_faults" not in quota_guard.liveness_cooldown(burst, now=NOW)
+    for later in (13 * hour, 23 * hour, 25 * hour, 34 * hour):
+        assert quota_guard.liveness_cooldown(burst, now=NOW + later) is None
