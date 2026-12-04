@@ -446,7 +446,8 @@ class AgentPlanner:
         self._binding_model = binding_model
         self._repo_dir_for = repo_dir_for
         self._runner = runner
-        self._workspace_root = workspace_root or (Path(goal_service.store.db_path).absolute().parent / "task_workspaces")
+        from .run_store import default_task_workspace_root
+        self._workspace_root = workspace_root or Path(default_task_workspace_root(goal_service.store.db_path))
         self._binding_context = binding_context
         self._jobs: dict[str, PlanJob] = {}
         self._lock = threading.Lock()

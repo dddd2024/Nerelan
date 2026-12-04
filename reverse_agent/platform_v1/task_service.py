@@ -450,10 +450,8 @@ class _TaskHandler(BaseHTTPRequestHandler):
             configured = str(os.environ.get("REVERSE_AGENT_TASK_WORKSPACE_ROOT", "")).strip()
         if configured:
             return Path(configured).expanduser().resolve()
-        db_path = getattr(self.store, "db_path", "")
-        if db_path and str(db_path) != ":memory:":
-            return (Path(str(db_path)).resolve().parent / "task_workspaces").resolve()
-        return Path(".platform_v1_runtime/task_workspaces").resolve()
+        from .run_store import default_task_workspace_root
+        return Path(default_task_workspace_root(getattr(self.store, "db_path", ""))).resolve()
 
     def _do_get(self) -> None:
         if not self._check_origin():
@@ -1181,9 +1179,8 @@ class _TaskHandler(BaseHTTPRequestHandler):
                 command_id = str(payload.get("validation_command_id", "")) if payload else ""
                 if not workspace_root:
                     try:
-                        db_path = self.store.db_path
-                        db_dir = os.path.dirname(db_path) or "."
-                        workspace_root = os.path.join(db_dir, "task_workspaces")
+                        from .run_store import default_task_workspace_root
+                        workspace_root = default_task_workspace_root(self.store.db_path)
                     except Exception:
                         workspace_root = os.path.join(
                             tempfile.gettempdir(), "issue151_task_workspaces"
