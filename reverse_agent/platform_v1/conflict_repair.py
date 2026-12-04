@@ -23,7 +23,10 @@ from .unattended_coordinator import DEFAULT_CLAIM_LEASE_MS, execute_with_claim_h
 if TYPE_CHECKING:
     from .landing_loop import LandingLoopController
 
-MAX_CONFLICT_REPAIR_ROUNDS = 2
+# One repair per PR. The merge-review provenance (conflict_review._candidate) binds
+# a repaired head to the producer's AcceptedArtifact commit, so a second repair
+# on an already repaired head could be pushed but never reviewed or landed.
+MAX_CONFLICT_REPAIR_ROUNDS = 1
 _CONFLICT_MARKER_RE = re.compile(r"^(?:<{7}\s|={7}$|>{7}\s)", re.MULTILINE)
 _R2_PROTECTED_PATTERNS = (
     "AGENTS.md",
@@ -584,7 +587,8 @@ class DurableConflictResolver:
             raise ConflictRepairPending("conflict_repair_attempt_in_progress")
         if task.status not in {"QUEUED", "INTERRUPTED", "QUOTA_WAIT"}:
             return False
-        resuming = task.status == "INTERRUPTED"
+        # A quota-paused attempt resumes its checkpoint, as the coordinator does.
+        resuming = task.status == "INTERRUPTED" or (task.status == "QUOTA_WAIT" and self._has_durable_run(task.id))
         if resuming and "resume_task" not in window.capabilities:
             return False
 
@@ -645,6 +649,11 @@ class DurableConflictResolver:
                     self.dispatch_settler(task.id, False)
                 if str(exc) in {"task_already_claimed", "unknown_claim_task_held", "window_wip_limit_reached"}:
                     raise ConflictRepairPending(str(exc)) from exc
+                if str(exc).startswith("QUOTA_WAIT") or str(exc) in {
+                        "quota_resume_requires_fresh_reservation", "quota_resume_requires_fresh_evidence"}:
+                    # Admission holds and a quota-paused checkpoint still waiting for a fresh
+                    # reservation are temporary, exactly as for ordinary dispatch.
+                    raise ConflictRepairPending("conflict_repair_quota_wait") from exc
                 return False
             if self.dispatch_settler is not None:
                 self.dispatch_settler(task.id, True)
@@ -662,6 +671,11 @@ class DurableConflictResolver:
                 self.control_store, window_id=claim_window_id, task_id=task.id, owner="conflict-repair",
                 epoch=claim_epoch, lease_ms=self.claim_lease_ms, execute=execute,
             )
+            if (not getattr(outcome, "success", False)
+                    and getattr(outcome, "failure_classification", "") == "quota_paused"):
+                # A native quota pause kept a resumable checkpoint (QUOTA_WAIT): wait and
+                # resume it, never park the landing as a failed repair.
+                raise ConflictRepairPending("conflict_repair_quota_wait")
             if (not getattr(outcome, "success", False)
                     or not self.control_store.renew_claim(
                         window_id=claim_window_id, task_id=task.id, owner="conflict-repair",
@@ -700,6 +714,11 @@ class DurableConflictResolver:
                     )
                 except Exception:
                     pass
+
+    def _has_durable_run(self, task_id: str) -> bool:
+        with self.store._lock:
+            return self.store._conn.execute(
+                "SELECT 1 FROM durable_runs WHERE task_id=? LIMIT 1", (task_id,)).fetchone() is not None
 
     def _settle_surviving_claim(self, task_id: str) -> None:
         """Reconcile usage and settle a claim a restart left ACTIVE on a completed attempt."""

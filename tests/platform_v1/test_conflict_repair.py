@@ -911,3 +911,111 @@ def test_a_completed_attempt_left_unsealed_with_an_active_claim_recovers_after_r
     status = restarted.task_store._conn.execute(
         "SELECT status FROM platform_coordinator_claims WHERE task_id=?", (task_id,)).fetchone()[0]
     assert status != "ACTIVE" and reconciled == [task_id]
+
+
+def test_a_native_quota_pause_waits_then_resumes_the_same_checkpoint(tmp_path: Path):
+    from reverse_agent.platform_v1.conflict_repair import DurableConflictResolver
+
+    bare, repo, pr_head, main_sha, pr_branch = _make_conflicting_repo(tmp_path)
+    control, blocked = _setup_conflict_landing(tmp_path, pr_head)
+    store = control.task_store
+    window = control.active_window()
+    store._conn.execute("UPDATE platform_autonomous_windows SET capabilities_json=? WHERE id=?",
+                        (json.dumps([*window.capabilities, "resume_task"]), window.id))
+    store._conn.commit()
+    calls = []
+
+    class PausingDurable:
+        def execute_durable_single(self, task_id, *, preprepared_worktree, **_kwargs):
+            calls.append(("execute", task_id))
+            for status in ("PREPARING_WORKSPACE", "RUNNING"):
+                store.transition_to(task_id, status)
+            task = store.get_task(task_id)
+            # What interrupt_for_quota leaves behind: a durable run and a QUOTA_WAIT task.
+            store._conn.execute(
+                "INSERT INTO durable_runs (run_id, task_id, execution_id, worktree_path, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, '2026-12-04T00:00:00Z', '2026-12-04T00:00:00Z')",
+                ("run-" + task_id, task_id, task.execution_id, str(preprepared_worktree)))
+            claim = store._conn.execute("SELECT window_id, owner, epoch FROM platform_coordinator_claims "
+                                        "WHERE task_id=?", (task_id,)).fetchone()
+            control._finalize_task_claim(window_id=claim["window_id"], task_id=task_id, owner=claim["owner"],
+                epoch=claim["epoch"], claim_status="FAILED", count_completion=False,
+                receipt_reason="native_quota_paused", receipt_result="quota_forecast_wait")
+            store._conn.execute("UPDATE tasks SET status='QUOTA_WAIT', failure_classification='quota_paused' "
+                                "WHERE id=?", (task_id,))
+            store._conn.commit()
+            return SimpleNamespace(success=False, failure_classification="quota_paused")
+
+        def resume_single(self, *, task_id, lease_owner):
+            calls.append(("resume", task_id))
+            worktree = Path(store._conn.execute(
+                "SELECT worktree_path FROM durable_runs WHERE task_id=?", (task_id,)).fetchone()[0])
+            (worktree / "calc.py").write_text("def compute(x, bonus=0):\n    return x + 10 + bonus\n",
+                                              encoding="utf-8")
+            store._conn.execute("UPDATE tasks SET status='READY_FOR_REVIEW', failure_classification='' "
+                                "WHERE id=?", (task_id,))
+            store._conn.commit()
+            return SimpleNamespace(success=True)
+
+    repairer = MergeConflictRepairer(
+        control_store=control, repo_dir=repo, worktree_root=tmp_path / "merge-worktrees",
+        resolver=DurableConflictResolver(
+            store=store, control_store=control, durable_service_factory=PausingDurable,
+            model_resolver=lambda *_a, **_k: {"executor_kind": "codex", "binding_ref": "native"},
+            workspace_root=tmp_path / "task-worktrees", repo_dir_resolver=lambda _repository: repo,
+        ),
+        landing_loop=_live_loop(control, bare, pr_branch),
+    )
+    paused = repairer.repair_landing(blocked, main_sha=main_sha, pr_branch=pr_branch, push=False)
+    assert paused.status == "PENDING" and paused.reason == "conflict_repair_quota_wait"
+    after = control.get_landing(blocked["identity"])
+    assert (after["phase"], after["parking_reason"]) == ("BLOCKED", "pull_request_merge_conflict")
+    assert blocked["identity"] in {row["identity"] for row in control.list_conflict_blocked_landings()}
+
+    # Without a fresh quota reservation the claim is refused: still a wait, not a failure.
+    waiting = repairer.repair_landing(blocked, main_sha=main_sha, pr_branch=pr_branch, push=False)
+    assert waiting.status == "PENDING" and waiting.reason == "conflict_repair_quota_wait"
+    assert control.get_landing(blocked["identity"])["parking_reason"] == "pull_request_merge_conflict"
+
+    # Once the ordinary quota admission grants the claim (its pause-proof checks are
+    # covered by the coordinator's own tests), the same checkpoint is resumed.
+    def granted(*, window_id, task_id, owner, lease_ms, **_kwargs):
+        store._conn.execute("UPDATE platform_coordinator_claims SET status='ACTIVE', epoch=epoch+1, "
+                            "expires_at_ms=? WHERE task_id=?", (2**62, task_id))
+        store._conn.commit()
+        epoch = store._conn.execute("SELECT epoch FROM platform_coordinator_claims WHERE task_id=?",
+                                    (task_id,)).fetchone()[0]
+        return epoch, control.get_window(window_id)
+
+    control.claim_task = granted
+    resumed = repairer.repair_landing(blocked, main_sha=main_sha, pr_branch=pr_branch, push=False)
+    assert resumed.status == "REPAIRED", resumed
+    task_id = calls[0][1]
+    assert calls == [("execute", task_id), ("resume", task_id)]
+
+
+def test_a_repaired_head_that_conflicts_again_is_parked_without_a_second_repair(tmp_path: Path):
+    bare, repo, pr_head, main_sha, pr_branch = _make_conflicting_repo(tmp_path)
+    control, blocked = _setup_conflict_landing(tmp_path, pr_head)
+    resolved = []
+
+    def resolver(wt: Path, conflicted: tuple[str, ...], ctx: dict) -> bool:
+        resolved.append(ctx["head_sha"])
+        (wt / "calc.py").write_text("def compute(x, bonus=0):\n    return x + 10 + bonus\n", encoding="utf-8")
+        return True
+
+    repairer = MergeConflictRepairer(control_store=control, repo_dir=repo, worktree_root=tmp_path / "wt",
+                                     resolver=resolver, landing_loop=_live_loop(control, bare, pr_branch))
+    first = repairer.repair_landing(blocked, main_sha=main_sha, pr_branch=pr_branch, push=True)
+    assert first.status == "REPAIRED"
+    # Main conflicts again with the repaired head: its review provenance needs the
+    # producer's accepted commit as the merge's first parent, so no second repair.
+    control.task_store._conn.execute(
+        "UPDATE platform_landing_state SET phase='BLOCKED', parking_reason='pull_request_merge_conflict' "
+        "WHERE identity=?", (first.new_landing_identity,))
+    control.task_store._conn.commit()
+    again = control.get_landing(first.new_landing_identity)
+    second = repairer.repair_landing(again, main_sha=main_sha, pr_branch=pr_branch, push=True)
+    assert (second.status, second.reason) == ("SKIPPED", "conflict_repair_round_limit")
+    assert resolved == [pr_head]
+    assert _git(["rev-parse", f"refs/heads/{pr_branch}"], cwd=bare) == first.new_head_sha
