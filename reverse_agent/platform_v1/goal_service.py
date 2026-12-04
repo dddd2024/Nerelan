@@ -514,6 +514,22 @@ class GoalService:
             return self.control_store.supersede_closed_issue_goal(goal_id, revision=goal.revision)
         return False
 
+    def require_source_open_for_conflict_push(self, goal_id: str) -> None:
+        from .goal_source_issue import source_issue
+
+        goal = self.control_store.get_goal(goal_id)
+        if goal.status == "SUPERSEDED":
+            raise TaskStoreError("goal_source_issue_closed")
+        number = source_issue(goal)
+        if number is None:
+            return
+        state = self.source_issues.observe(goal, number) if self.source_issues is not None else None
+        if state == "CLOSED":
+            self.control_store.supersede_closed_issue_goal(goal_id, revision=goal.revision)
+            raise TaskStoreError("goal_source_issue_closed")
+        if state != "OPEN":
+            raise TaskStoreError("goal_source_issue_state_unknown")
+
     def _iter_goals(self, *, start_cursor: str | None = None, fallback_limit: int = 500):
         """Yield ``(goal, cursor_after_goal, page_next_cursor)`` across stored goals."""
         list_page = getattr(self.control_store, "list_goals_page", None)
@@ -1808,6 +1824,7 @@ class GoalService:
         continuous run only max_review_rounds bounds them.
         """
         from . import model_review, artifact_handoff as artifacts
+        from .conflict_review import CATEGORY as conflict_category
         outcomes = []
         with self.store._lock:
             owns_transaction = not self.store._conn.in_transaction
@@ -1830,6 +1847,8 @@ class GoalService:
                 for review_id, link in links.items():
                     review_plan = planned[review_id]
                     failed = self.store.get_task(link["task_id"])
+                    if artifacts._load_evidence(failed, conflict_category, failed.execution_id) is not None:
+                        continue  # Exact merge review findings belong to this landing and head.
                     if review_plan.artifact_input and artifacts.model_review_input(failed):
                         source_id = review_plan.artifact_input["plan_task_id"]
                         producer = self.store.get_task(links[source_id]["task_id"])
