@@ -450,8 +450,12 @@ class _TaskHandler(BaseHTTPRequestHandler):
             configured = str(os.environ.get("REVERSE_AGENT_TASK_WORKSPACE_ROOT", "")).strip()
         if configured:
             return Path(configured).expanduser().resolve()
+        db_path = getattr(self.store, "db_path", "")
+        if db_path and str(db_path) != ":memory:":
+            # Resolve the store file first, so a symlinked database keeps its workspaces.
+            return (Path(str(db_path)).resolve().parent / "task_workspaces").resolve()
         from .run_store import default_task_workspace_root
-        return Path(default_task_workspace_root(getattr(self.store, "db_path", ""))).resolve()
+        return Path(default_task_workspace_root(db_path)).resolve()
 
     def _do_get(self) -> None:
         if not self._check_origin():
