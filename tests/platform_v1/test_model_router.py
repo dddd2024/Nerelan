@@ -937,3 +937,102 @@ def test_clean_unproven_beats_cooling_proven_on_moderate_difficulty():
     with pytest.raises(Exception, match="review_not_independent"):
         choose([candidate("free-new", "unmeasured-free-model", cost="free")],
                difficulty=3, kind="review", author_models=("other-model",))
+
+
+# --- #1890: a route that only ever fails without a reply is not a clean unproven route ---
+
+
+def _unreliable_profile(streak=5, kind="review", completed=0):
+    return {"execution_reliability": {kind: {
+        "completed": completed, "non_completions": streak,
+        "consecutive_non_completions": streak - completed,
+        "recent_completed": float(completed), "recent_non_completions": float(streak - completed),
+        "recent_non_completion_ratio": 1.0 if not completed else round((streak - completed) / streak, 4),
+        "reliable": completed > 0}}}
+
+
+def test_mostly_non_completing_route_is_not_picked_as_prior_only_unproven_for_a_review():
+    from reverse_agent.platform_v1 import model_router
+    profiles = {"flaky": _unreliable_profile()}
+    # Another qualifying reviewer exists: the no-reply route is not offered as
+    # the clean unproven reviewer, and the decision records why it was not.
+    result = model_router.select_model(
+        [candidate("flaky", "new-model", cost="free"), candidate("proven", "kimi-k3", "subscription")],
+        difficulty=3, kind="review", author_models=("opus",), profiles=profiles,
+        capability_table=FIXTURE_TABLE)
+    assert result["binding_ref"] == "proven" and result["reason"] != "prior_only_unproven"
+    [row] = [c for c in result["candidates"] if c["binding_id"] == "flaky"]
+    assert row["unproven"] and row["execution_reliability"]["consecutive_non_completions"] == 5
+    assert row["execution_reliability"]["reliable"] is False
+    # A reliable unproven route keeps the old behaviour (chosen as the clean unproven
+    # reviewer when every proven candidate is degraded).
+    cooling = {"decision": "switch", "reason": "liveness_cooldown", "until": "2026-11-16T10:15:00Z", "stalls": 1}
+    result = model_router.select_model(
+        [candidate("fresh", "new-model", cost="free"),
+         candidate("proven", "kimi-k3", "subscription", quota=cooling)],
+        difficulty=3, kind="review", author_models=("opus",), capability_table=FIXTURE_TABLE)
+    assert result["binding_ref"] == "fresh" and result["reason"] == "prior_only_unproven"
+    # An unreliable one in the same degraded-proven pool is not: it stays out of
+    # clean_unproven, so the cooling-but-proven reviewer still carries the review.
+    result = model_router.select_model(
+        [candidate("flaky", "new-model", cost="free"),
+         candidate("proven", "kimi-k3", "subscription", quota=cooling)],
+        difficulty=3, kind="review", author_models=("opus",), profiles=profiles,
+        capability_table=FIXTURE_TABLE)
+    assert result["binding_ref"] == "proven"
+    json.dumps(result, allow_nan=False)
+
+
+def test_unreliable_route_explores_only_under_the_budget_with_growing_backoff():
+    from reverse_agent.platform_v1 import model_router
+    from reverse_agent.platform_v1.model_profiles import compute_agent_profiles
+    from reverse_agent.platform_v1.run_store import TaskStore
+    store = TaskStore(":memory:")
+    try:
+        for seq in range(5):
+            task = store.create_task(title="t", executor_kind="opencode", binding_ref="flaky", repository="o/r")
+            store._conn.execute("UPDATE tasks SET status='FAILED', failure_classification=? WHERE id=?",
+                                ("model_review_abandoned_no_reply", task.id))
+            store._conn.execute(
+                "INSERT INTO task_events (id, task_id, type, timestamp, title, description, raw_log, metadata) "
+                "VALUES (?, ?, 'MODEL_SELECTED', '', '', '', '', ?)",
+                (f"sel-{task.id}", task.id, '{"kind":"code","difficulty":3}'))
+        store._conn.commit()
+        profile = compute_agent_profiles(store)["flaky"]
+        assert profile["attempts"] == 0  # capability stays neutral
+        reliability = profile["execution_reliability"]["code"]
+        assert reliability["consecutive_non_completions"] == 5 and reliability["reliable"] is False
+        streak = reliability["consecutive_non_completions"]
+        slots = min(streak - 1, model_router.EXPLORATION_BACKOFF_MAX_SLOTS)
+        threshold = 0.1 / 2 ** slots
+        pool = [candidate("flaky", "new-model", cost="free")]
+        kwargs = dict(difficulty=3, kind="code", profiles={"flaky": profile}, capability_table=FIXTURE_TABLE)
+        # Outside the backoff threshold it is not explored; inside it the reason says exploration.
+        assert model_router.select_model(pool, exploration_draw=1.0, **kwargs)["reason"] != "exploration"
+        result = model_router.select_model(pool, exploration_draw=threshold / 2, **kwargs)
+        assert result["binding_ref"] == "flaky" and result["reason"] == "exploration"
+        # The backoff grows with the streak: a longer streak admits a smaller draw.
+        longer = {**profile, "execution_reliability": {"code": {**reliability,
+                    "consecutive_non_completions": streak + 2, "non_completions": streak + 2}}}
+        slots_longer = min(streak + 1, model_router.EXPLORATION_BACKOFF_MAX_SLOTS)
+        assert slots_longer > slots and 0.1 / 2 ** slots_longer < threshold
+        assert model_router.select_model(pool, exploration_draw=threshold / 2,
+                                         **{**kwargs, "profiles": {"flaky": longer}})["reason"] != "exploration"
+        assert model_router.select_model(pool, exploration_draw=0.1 / 2 ** slots_longer / 2,
+                                         **{**kwargs, "profiles": {"flaky": longer}})["reason"] == "exploration"
+        # One completed execution restores normal eligibility: it is clean unproven again.
+        task = store.create_task(title="t", executor_kind="opencode", binding_ref="flaky", repository="o/r")
+        store._conn.execute("UPDATE tasks SET status='COMPLETED' WHERE id=?", (task.id,))
+        store._conn.execute(
+            "INSERT INTO task_events (id, task_id, type, timestamp, title, description, raw_log, metadata) "
+            "VALUES (?, ?, 'MODEL_SELECTED', '', '', '', '', ?)",
+            (f"sel-{task.id}", task.id, '{"kind":"code","difficulty":3}'))
+        store._conn.commit()
+        restored = compute_agent_profiles(store)["flaky"]
+        assert restored["execution_reliability"]["code"]["reliable"] is True
+        result = model_router.select_model(pool, exploration_draw=1.0,
+                                           **{**kwargs, "profiles": {"flaky": restored}})
+        assert result["binding_ref"] == "flaky" and result["reason"] == "prior_only_unproven"
+        store._conn.close()
+    finally:
+        store._conn.close()

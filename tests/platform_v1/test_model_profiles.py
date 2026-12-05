@@ -573,6 +573,86 @@ def test_rejected_verdict_is_success_only_for_review_tasks(kind):
         store._conn.close()
 
 
+def _select_kind(store, task, kind, difficulty=4):
+    store._conn.execute(
+        "INSERT INTO task_events (id, task_id, type, timestamp, title, description, raw_log, metadata) "
+        "VALUES (?, ?, 'MODEL_SELECTED', '', '', '', '', ?)",
+        (f"sel-{task.id}", task.id, '{"kind":"%s","difficulty":%d}' % (kind, difficulty)))
+    store._conn.commit()
+
+
+def test_no_reply_rows_stay_capability_neutral_but_count_as_non_completions():
+    store = TaskStore(":memory:")
+    try:
+        for _ in range(5):
+            task = _task(store, "flaky", "FAILED", "model_review_abandoned_no_reply")
+            _select_kind(store, task, "review")
+        profile = compute_agent_profiles(store)["flaky"]
+        # Capability buckets stay unchanged by no-reply rows: the model was never judged.
+        assert (profile["attempts"], profile["ok"], profile["failed"]) == (0, 0, 0)
+        assert profile["success_rate"] is None and "task_buckets" not in profile
+        assert profile["failure_kinds"] == {}
+        assert profile["neutral_failures"] == {"model_review_abandoned_no_reply": 5}
+        # Execution reliability records them as non-completions of the review kind.
+        reliability = profile["execution_reliability"]["review"]
+        assert reliability["non_completions"] == 5 and reliability["completed"] == 0
+        assert reliability["consecutive_non_completions"] == 5
+        assert reliability["recent_non_completion_ratio"] == 1.0
+        assert reliability["reliable"] is False
+        store._conn.close()
+    finally:
+        store._conn.close()
+
+
+def test_a_completed_execution_restores_reliability_and_a_reject_counts_as_completed():
+    store = TaskStore(":memory:")
+    try:
+        for _ in range(5):
+            _select_kind(store, _task(store, "flaky", "FAILED", "model_review_abandoned_no_reply"), "review")
+        # A REJECT is a completed execution: the reviewer answered and judged (#1886).
+        _select_kind(store, _task(store, "flaky", "FAILED", "model_review_rejected"), "review")
+        profile = compute_agent_profiles(store)["flaky"]
+        reliability = profile["execution_reliability"]["review"]
+        assert reliability["completed"] == 1 and reliability["non_completions"] == 5
+        assert reliability["consecutive_non_completions"] == 0
+        assert reliability["reliable"] is True
+        # The REJECT was reclassified as a completed review for capability too.
+        assert profile["task_buckets"]["review:4"]["ok"] == 1
+        # A clean success also restores reliability.
+        for _ in range(4):
+            _select_kind(store, _task(store, "flaky2", "FAILED", "model_review_abandoned_no_reply"), "review")
+        _select_kind(store, _task(store, "flaky2", "COMPLETED"), "review")
+        reliability = compute_agent_profiles(store)["flaky2"]["execution_reliability"]["review"]
+        assert reliability["reliable"] is True and reliability["consecutive_non_completions"] == 0
+        # Reliability is per kind: review non-completions do not mark the code kind.
+        _select_kind(store, _task(store, "flaky2", "COMPLETED"), "code", difficulty=3)
+        profile = compute_agent_profiles(store)["flaky2"]
+        assert "code" in profile["execution_reliability"]
+        assert profile["execution_reliability"]["code"]["reliable"] is True
+        store._conn.close()
+    finally:
+        store._conn.close()
+
+
+def test_quota_and_overload_rows_are_neither_completions_nor_non_completions():
+    store = TaskStore(":memory:")
+    try:
+        for _ in range(3):
+            _select_kind(store, _task(store, "acct", "FAILED", "api_error_429"), "review")
+        task = _task(store, "acct", "FAILED", "executor_nonzero")
+        store._conn.execute("UPDATE tasks SET failure_detail=? WHERE id=?",
+                            ("opencode_nonzero:exit=1:executor_nonzero message=at capacity", task.id))
+        store._conn.commit()
+        _select_kind(store, task, "review")
+        profile = compute_agent_profiles(store)["acct"]
+        # Provider capacity answers say nothing about whether the route answers:
+        # no reliability evidence is recorded for them at all.
+        assert profile.get("execution_reliability", {}).get("review") is None
+        store._conn.close()
+    finally:
+        store._conn.close()
+
+
 def test_tier_report_compares_reclassification_without_writes():
     from reverse_agent.platform_v1.model_profiles import tier_report
 
