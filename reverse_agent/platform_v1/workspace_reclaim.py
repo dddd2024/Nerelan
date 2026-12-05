@@ -78,12 +78,15 @@ LOG = logging.getLogger(__name__)
 DEFAULT_RETENTION_DAYS = 3.0
 DEFAULT_LOW_DISK_GB = 10.0
 DEFAULT_LOW_DISK_RETENTION_DAYS = 1.0
-# A Goal with no open landing that has not changed this long stops holding its finished
-# tasks' worktrees, whatever its window: a continuous window never expires, so "window
-# active" alone held every finished Goal's worktrees forever (round 12, Owner decision
-# 2026-12-05 on disk management). The work stays recoverable: a clean worktree's commits
-# are pushed, and dirty or unpushed ones are kept unless preserve first writes them to
-# refs/nerelan/reclaimed/. A Goal that later resumes re-runs a step whose worktree is gone.
+# An unfinished Goal that is idle this long stops holding its tasks' worktrees, whatever
+# its window: a continuous window never expires, so "window active" alone held them
+# forever (round 12, Owner decision 2026-12-05 on disk management). Idle means: not
+# COMPLETED (publication may still read a completed Goal's results), no open landing,
+# every linked or escalated task terminal, and nothing (the Goal, any of those tasks)
+# changed for this long. Accepted results stay under refs/nerelan/accepted-artifacts/,
+# and dirty or unpushed work is kept unless preserve first writes it to
+# refs/nerelan/reclaimed/; a retried step whose producer worktree is gone does not yet
+# restore it from those refs, which is why only idle Goals are released.
 DEFAULT_STALE_GOAL_DAYS = 14.0
 LOW_DISK_SWEEP_SECONDS = 3600.0
 DEFAULT_DISPATCH_MIN_FREE_GB = 2.0
@@ -288,8 +291,9 @@ def _task_holds(db, *, now: float, retention_days: float,
     A Goal may still read its tasks' worktrees (handoff, review repair, publication,
     landing) until it is superseded or its landing is complete: all of them while its
     window is active or a landing is open, and otherwise those of its results, blocked
-    steps and rejected reviews until it is COMPLETED. A Goal with no open landing that
-    has not changed for ``stale_goal_days`` holds nothing, even in an active window.
+    steps and rejected reviews until it is COMPLETED. An unfinished Goal idle for
+    ``stale_goal_days`` (see ``DEFAULT_STALE_GOAL_DAYS``) holds nothing, even in an
+    active window.
     """
     if db is None:
         return {}
@@ -318,7 +322,7 @@ def _task_holds(db, *, now: float, retention_days: float,
                 "EXISTS(SELECT 1 FROM platform_landing_state s WHERE s.goal_id = g.id AND s.phase = 'COMPLETE'), "
                 "EXISTS(SELECT 1 FROM platform_landing_state s WHERE s.goal_id = g.id "
                 "AND s.phase NOT IN ('COMPLETE', 'SUPERSEDED')), "
-                f"l.is_esc, l.to_task_id, {changed_expr} "
+                f"l.is_esc, l.to_task_id, {changed_expr}, g.id "
                 # Keep active goal links as before, while only holding superseded escalation
                 # ancestors that may still feed repairs/publication/landing.
                 "FROM (SELECT goal_id, task_id, 0 AS is_esc, '' AS to_task_id FROM platform_goal_task_links "
@@ -330,18 +334,32 @@ def _task_holds(db, *, now: float, retention_days: float,
     finally:
         if conn is not None:
             conn.close()
+    goal_tasks: dict[str, set[str]] = {}
+    goal_changed: dict[str, str] = {}
+    for task_id, _s, _a, _l, _o, _e, to_task_id, changed, goal_id in goals:
+        goal_tasks.setdefault(goal_id, set()).update(t for t in (task_id, to_task_id) if t)
+        goal_changed[goal_id] = changed or ""
+
+    def idle(goal_id: str) -> bool:
+        stamps = [goal_changed.get(goal_id, "")]
+        for member in goal_tasks.get(goal_id, ()):
+            member_row = rows.get(member)
+            if member_row is None or member_row.get("status") not in TERMINAL_STATUSES:
+                return False
+            stamps.append(member_row.get("updated_at") or "")
+        moments = [_parse_utc(stamp) for stamp in stamps]
+        return all(m is not None for m in moments) and now - max(moments) >= stale_goal_days * 86400
+
     holds = {}
     for task_id, row in rows.items():
         finished_at = _parse_utc(row.get("updated_at"))
         if "updated_at" in row and (finished_at is None or now - finished_at < retention_days * 86400):
             holds[task_id] = f"task finished recently; retention {retention_days:g}"
-    for task_id, status, active, landed, landing, is_esc, to_task_id, goal_updated in goals:
+    for task_id, status, active, landed, landing, is_esc, to_task_id, _changed, goal_id in goals:
         row = rows.get(task_id, {})
         if status in ("SUPERSEDED", "CANCELLED") or (status == "COMPLETED" and landed):
             continue
-        goal_changed = _parse_utc(goal_updated or "")
-        if (not landing and goal_changed is not None
-                and now - goal_changed >= stale_goal_days * 86400):
+        if status != "COMPLETED" and not landing and idle(goal_id):
             continue
         if is_esc:
             dst_status = rows.get(to_task_id, {}).get("status", "") if to_task_id else ""
@@ -987,13 +1005,16 @@ def main(argv=None) -> int:
                         help="with --task-db: also reclaim terminal tasks' worktrees that hold work, "
                              "after keeping it under " + PRESERVE_PREFIX)
     parser.add_argument("--stale-goal-days", type=float, default=DEFAULT_STALE_GOAL_DAYS,
-                        help="a Goal of a non-active window, with no open landing, unchanged this "
-                             "long no longer holds its finished tasks' worktrees")
+                        help="an unfinished Goal with no open landing whose tasks are all terminal "
+                             "and that changed nothing for this many days no longer holds its "
+                             "tasks' worktrees (minimum 1)")
     parser.add_argument("--apply", action="store_true", help="delete; default is a dry run")
     parser.add_argument("--json", type=Path, help="write the full report here")
     args = parser.parse_args(argv)
     if args.retention_days < 0:
         parser.error("--retention-days must be >= 0")
+    if not args.stale_goal_days >= 1:
+        parser.error("--stale-goal-days must be >= 1")
     report = sweep(args.root, retention_days=args.retention_days, patterns=args.pattern,
                    include_clones=args.include_clones, task_db=args.task_db, apply=args.apply,
                    preserve=args.preserve, stale_goal_days=args.stale_goal_days)

@@ -832,24 +832,61 @@ def test_what_an_open_goal_may_need_is_kept(repo, root, tmp_path, kept, task_sta
     assert wt.exists() is kept and (entry["reason"] == "an open goal may still need it") is kept
 
 
-@pytest.mark.parametrize("kept,days_idle,kw", [
-    (False, 20, {}),                     # idle past the stale period: released
-    (False, 20, {"window": "BLOCKED"}),
-    (False, 20, {"window": "ACTIVE"}),   # a continuous window never ends: idle still releases
-    (True, 5, {}),                       # recently changed
-    (True, 5, {"window": "ACTIVE"}),
-    (True, 20, {"phase": "WAITING"}),    # an open landing may still use it
-    (True, None, {}),                    # no updated_at column: never stale
+def _two_task_goal_db(path, goal_status, window, goal_days, sibling_status, sibling_days, phase=""):
+    with sqlite3.connect(path) as db:
+        db.execute("CREATE TABLE tasks(id TEXT, status TEXT, updated_at TEXT, failure_classification TEXT)")
+        db.execute("INSERT INTO tasks VALUES('task-1', 'READY_FOR_REVIEW', ?, '')", (_iso(LATER - 20 * 86400),))
+        db.execute("INSERT INTO tasks VALUES('task-2', ?, ?, '')", (sibling_status, _iso(LATER - sibling_days * 86400)))
+        db.execute("CREATE TABLE platform_goals(id TEXT, status TEXT, window_id TEXT, updated_at TEXT)")
+        db.execute("INSERT INTO platform_goals VALUES('g', ?, 'w', ?)", (goal_status, _iso(LATER - goal_days * 86400)))
+        db.execute("CREATE TABLE platform_goal_task_links(goal_id TEXT, task_id TEXT)")
+        db.executemany("INSERT INTO platform_goal_task_links VALUES('g', ?)", [("task-1",), ("task-2",)])
+        db.execute("CREATE TABLE platform_autonomous_windows(id TEXT, status TEXT)")
+        db.execute("INSERT INTO platform_autonomous_windows VALUES('w', ?)", (window,))
+        db.execute("CREATE TABLE platform_landing_state(goal_id TEXT, phase TEXT)")
+        if phase:
+            db.execute("INSERT INTO platform_landing_state VALUES('g', ?)", (phase,))
+        db.execute("CREATE TABLE platform_task_escalations(goal_id TEXT, from_task_id TEXT, to_task_id TEXT)")
+
+
+@pytest.mark.parametrize("kept,goal_status,window,goal_days,sibling_status,sibling_days,phase", [
+    # Idle: unfinished, every task terminal, nothing changed for 20 days -> released in any window.
+    (False, "BLOCKED", "ACTIVE", 20, "FAILED", 20, ""),
+    (False, "RUNNING", "STOPPED", 20, "BLOCKED", 20, ""),
+    # Not idle: a sibling task still runs, or finished recently, though the goal row is old.
+    (True, "RUNNING", "ACTIVE", 20, "RUNNING", 0, ""),
+    (True, "RUNNING", "ACTIVE", 20, "FAILED", 5, ""),
+    (True, "BLOCKED", "ACTIVE", 5, "FAILED", 20, ""),
+    # A completed goal may still be published; an open landing may still read it.
+    (True, "COMPLETED", "ACTIVE", 20, "READY_FOR_REVIEW", 20, ""),
+    (True, "BLOCKED", "ACTIVE", 20, "FAILED", 20, "WAITING"),
 ])
-def test_a_stale_goal_stops_holding_worktrees(repo, root, tmp_path, kept, days_idle, kw):
-    wt = add_worktree(repo, root, "task-1")
+def test_only_an_idle_unfinished_goal_stops_holding_worktrees(
+        tmp_path, kept, goal_status, window, goal_days, sibling_status, sibling_days, phase):
     db = tmp_path / "tasks.sqlite3"
-    updated = None if days_idle is None else _iso(LATER - days_idle * 86400)
-    _goal_db(db, "READY_FOR_REVIEW", "RUNNING", goal_updated=updated, **kw)
+    _two_task_goal_db(db, goal_status, window, goal_days, sibling_status, sibling_days, phase)
     holds = workspace_reclaim._task_holds(db, now=LATER, retention_days=3)
     assert ("task-1" in holds) is kept
-    [record] = _reclaimer(root, db).reclaim_finished(LATER)
-    assert wt.exists() is kept and bool(record.get("removed")) is not kept
+
+
+def test_a_stale_goal_releases_its_worktree_through_the_reclaimer(repo, root, tmp_path):
+    wt = add_worktree(repo, root, "task-1")
+    db = tmp_path / "tasks.sqlite3"
+    _goal_db(db, "READY_FOR_REVIEW", "BLOCKED", window="ACTIVE", goal_updated=_iso(LATER - 20 * 86400))
+    [record] = _reclaimer(root, db).reclaim_finished(LATER)  # its task changed 5 days ago: not idle
+    assert record["reason"] == "an open goal may still need it" and wt.exists()
+    [record] = _reclaimer(root, db, stale_goal_days=4).reclaim_finished(LATER)
+    assert record.get("removed") and not wt.exists()
+    fresh_db = tmp_path / "fresh.sqlite3"
+    wt2 = add_worktree(repo, root, "task-1")
+    _goal_db(fresh_db, "READY_FOR_REVIEW", "BLOCKED", window="ACTIVE")  # no updated_at: never stale
+    [record] = _reclaimer(root, fresh_db).reclaim_finished(LATER)
+    assert record["reason"] == "an open goal may still need it" and wt2.exists()
+
+
+def test_stale_goal_days_has_a_floor_on_the_command_line(tmp_path):
+    with pytest.raises(SystemExit):
+        workspace_reclaim.main(["--root", str(tmp_path), "--stale-goal-days", "0"])
 
 
 def test_full_sweep_waits_for_the_task_not_only_the_tree(repo, root, tmp_path):
