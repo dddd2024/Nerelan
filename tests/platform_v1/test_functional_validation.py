@@ -246,6 +246,27 @@ def test_timeout_terminates_owned_descendants(tmp_path, monkeypatch, parent_wait
     assert not marker.exists(), "an owned descendant escaped termination"
 
 
+def test_timeout_scales_with_named_test_files_up_to_a_cap():
+    base = fv._CATALOG["python_pytest"]["timeout_seconds"]
+    check = {"profile_id": "python_pytest", "working_directory": "."}
+    assert fv.check_timeout_seconds(check) == base
+    assert fv.check_timeout_seconds({**check, "targets": ["a.py"]}) == base
+    assert fv.check_timeout_seconds({**check, "targets": ["a.py", "b.py"]}) == 2 * base
+    many = [f"t{i}.py" for i in range(fv.MAX_TIMEOUT_TARGETS + 4)]
+    assert fv.check_timeout_seconds({**check, "targets": many}) == fv.MAX_TIMEOUT_TARGETS * base
+    assert fv.check_timeout_seconds({"profile_id": "npm_test", "working_directory": "frontend"}) == (
+        fv._CATALOG["npm_test"]["timeout_seconds"])
+
+
+def test_multi_file_check_runs_past_the_single_file_budget(tmp_path, monkeypatch):
+    monkeypatch.setitem(fv._CATALOG["python_pytest"], "timeout_seconds", 2)
+    started = time.monotonic()
+    result = fv._run_process({"profile_id": "python_pytest", "working_directory": ".", "targets": ["a.py", "b.py"]},
+        [sys.executable, "-c", "import time; time.sleep(3)"], tmp_path, fv._environment(tmp_path))
+    assert result["timed_out"] is False and result["exit_code"] == 0
+    assert time.monotonic() - started >= 3
+
+
 def test_working_directory_real_link_escape_is_rejected(tmp_path):
     root, outside = tmp_path / "root", tmp_path / "outside"
     root.mkdir()
