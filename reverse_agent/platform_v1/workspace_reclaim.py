@@ -78,6 +78,13 @@ LOG = logging.getLogger(__name__)
 DEFAULT_RETENTION_DAYS = 3.0
 DEFAULT_LOW_DISK_GB = 10.0
 DEFAULT_LOW_DISK_RETENTION_DAYS = 1.0
+# A Goal with no open landing that has not changed this long stops holding its finished
+# tasks' worktrees, whatever its window: a continuous window never expires, so "window
+# active" alone held every finished Goal's worktrees forever (round 12, Owner decision
+# 2026-12-05 on disk management). The work stays recoverable: a clean worktree's commits
+# are pushed, and dirty or unpushed ones are kept unless preserve first writes them to
+# refs/nerelan/reclaimed/. A Goal that later resumes re-runs a step whose worktree is gone.
+DEFAULT_STALE_GOAL_DAYS = 14.0
 LOW_DISK_SWEEP_SECONDS = 3600.0
 DEFAULT_DISPATCH_MIN_FREE_GB = 2.0
 # A hold ends only clearly above the floor, so a reading that hovers there
@@ -274,13 +281,15 @@ def _task_rows(db) -> dict[str, tuple[str, str]] | None:
     return None if rows is None else {i: (s, u) for i, s, u in rows}
 
 
-def _task_holds(db, *, now: float, retention_days: float) -> dict[str, str] | None:
+def _task_holds(db, *, now: float, retention_days: float,
+                stale_goal_days: float = DEFAULT_STALE_GOAL_DAYS) -> dict[str, str] | None:
     """``{task_id: reason}`` for finished tasks whose worktree stays; ``None`` if unreadable.
 
     A Goal may still read its tasks' worktrees (handoff, review repair, publication,
     landing) until it is superseded or its landing is complete: all of them while its
     window is active or a landing is open, and otherwise those of its results, blocked
-    steps and rejected reviews until it is COMPLETED.
+    steps and rejected reviews until it is COMPLETED. A Goal with no open landing that
+    has not changed for ``stale_goal_days`` holds nothing, even in an active window.
     """
     if db is None:
         return {}
@@ -301,13 +310,15 @@ def _task_holds(db, *, now: float, retention_days: float) -> dict[str, str] | No
         if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='platform_goals'").fetchone():
             esc_cols = {r[1] for r in conn.execute("PRAGMA table_info(platform_task_escalations)").fetchall()}
             to_expr = "e.to_task_id" if "to_task_id" in esc_cols else "''"
+            goal_cols = {r[1] for r in conn.execute("PRAGMA table_info(platform_goals)").fetchall()}
+            changed_expr = "g.updated_at" if "updated_at" in goal_cols else "''"  # unknown: never stale
             goals = conn.execute(
                 "SELECT l.task_id, g.status, EXISTS(SELECT 1 FROM platform_autonomous_windows w "
                 "WHERE w.id = g.window_id AND w.status = 'ACTIVE'), "
                 "EXISTS(SELECT 1 FROM platform_landing_state s WHERE s.goal_id = g.id AND s.phase = 'COMPLETE'), "
                 "EXISTS(SELECT 1 FROM platform_landing_state s WHERE s.goal_id = g.id "
                 "AND s.phase NOT IN ('COMPLETE', 'SUPERSEDED')), "
-                "l.is_esc, l.to_task_id "
+                f"l.is_esc, l.to_task_id, {changed_expr} "
                 # Keep active goal links as before, while only holding superseded escalation
                 # ancestors that may still feed repairs/publication/landing.
                 "FROM (SELECT goal_id, task_id, 0 AS is_esc, '' AS to_task_id FROM platform_goal_task_links "
@@ -324,9 +335,13 @@ def _task_holds(db, *, now: float, retention_days: float) -> dict[str, str] | No
         finished_at = _parse_utc(row.get("updated_at"))
         if "updated_at" in row and (finished_at is None or now - finished_at < retention_days * 86400):
             holds[task_id] = f"task finished recently; retention {retention_days:g}"
-    for task_id, status, active, landed, landing, is_esc, to_task_id in goals:
+    for task_id, status, active, landed, landing, is_esc, to_task_id, goal_updated in goals:
         row = rows.get(task_id, {})
         if status in ("SUPERSEDED", "CANCELLED") or (status == "COMPLETED" and landed):
+            continue
+        goal_changed = _parse_utc(goal_updated or "")
+        if (not landing and goal_changed is not None
+                and now - goal_changed >= stale_goal_days * 86400):
             continue
         if is_esc:
             dst_status = rows.get(to_task_id, {}).get("status", "") if to_task_id else ""
@@ -610,11 +625,11 @@ def _reclaim_one(child: Path, opts: dict, apply: bool, stop=None) -> dict:
 def sweep(roots, *, retention_days: float = DEFAULT_RETENTION_DAYS,
           patterns=None, include_clones: bool = False, task_db=None,
           apply: bool = False, now: float | None = None, stop=None,
-          preserve: bool = False) -> dict:
+          preserve: bool = False, stale_goal_days: float = DEFAULT_STALE_GOAL_DAYS) -> dict:
     now = time.time() if now is None else now
     compiled = [re.compile(p, re.IGNORECASE) for p in (patterns or [])]
     statuses = _task_statuses(task_db)
-    holds = _task_holds(task_db, now=now, retention_days=retention_days)
+    holds = _task_holds(task_db, now=now, retention_days=retention_days, stale_goal_days=stale_goal_days)
     if holds is None:
         statuses = None  # unreadable: keep everything
     entries = []
@@ -683,6 +698,8 @@ def auto_config(env=None) -> dict:
         "poll_minutes": _env_number(env, "REVERSE_AGENT_WORKSPACE_RECLAIM_POLL_MINUTES",
                                     DEFAULT_POLL_MINUTES, 1.0),
         "preserve": env.get("REVERSE_AGENT_WORKSPACE_RECLAIM_PRESERVE", "").strip() == "1",
+        "stale_goal_days": _env_number(env, "REVERSE_AGENT_WORKSPACE_RECLAIM_STALE_GOAL_DAYS",
+                                       DEFAULT_STALE_GOAL_DAYS, 1.0),
         "low_disk_gb": _env_number(env, "REVERSE_AGENT_WORKSPACE_RECLAIM_LOW_DISK_GB",
                                    DEFAULT_LOW_DISK_GB, 0.0),
         "low_disk_retention_days": _env_number(
@@ -781,7 +798,7 @@ class AutoReclaimer:
                  poll_minutes=DEFAULT_POLL_MINUTES, state_path=None, clock=time.time,
                  preserve=False, low_disk_gb=DEFAULT_LOW_DISK_GB,
                  low_disk_retention_days=DEFAULT_LOW_DISK_RETENTION_DAYS,
-                 disk_usage=shutil.disk_usage):
+                 disk_usage=shutil.disk_usage, stale_goal_days=DEFAULT_STALE_GOAL_DAYS):
         if mode not in ("report", "apply"):
             raise ValueError(f"unsupported reclaim mode: {mode}")
         self.root = Path(root).absolute()
@@ -797,6 +814,7 @@ class AutoReclaimer:
         # Pressure only ever shortens the retention.
         self.low_disk_retention_days = min(float(low_disk_retention_days), self.retention_days)
         self.disk_usage = disk_usage
+        self.stale_goal_days = float(stale_goal_days)
         self._last_pressure_sweep: float | None = None
         self._handled: set[tuple[str, str]] = set()
         self._memory_state: dict = {}
@@ -860,7 +878,8 @@ class AutoReclaimer:
     def _opts(self, now, statuses):
         return dict(now=now, retention_days=self.retention_days, include_clones=False,
                     task_statuses=statuses, preserve=self.preserve,
-                    task_holds=_task_holds(self.task_db, now=now, retention_days=self.retention_days))
+                    task_holds=_task_holds(self.task_db, now=now, retention_days=self.retention_days,
+                                           stale_goal_days=self.stale_goal_days))
 
     def reclaim_finished(self, now: float) -> list[dict]:
         rows = _task_rows(self.task_db)
@@ -908,7 +927,8 @@ class AutoReclaimer:
     def full_sweep(self, now: float, *, retention_days: float | None = None) -> dict:
         retention = self.retention_days if retention_days is None else retention_days
         report = sweep([self.root], retention_days=retention, task_db=self.task_db,
-                       apply=self.apply, now=now, stop=self._stop.is_set, preserve=self.preserve)
+                       apply=self.apply, now=now, stop=self._stop.is_set, preserve=self.preserve,
+                       stale_goal_days=self.stale_goal_days)
         report["disk"] = self.disk()  # after the sweep: what it achieved
         for record in report["entries"]:
             self._log(record)
@@ -949,7 +969,8 @@ def configured_reclaimer(workspace_root, task_db, env=None) -> AutoReclaimer | N
                          interval_hours=config["interval_hours"],
                          poll_minutes=config["poll_minutes"], state_path=state_path,
                          preserve=config["preserve"], low_disk_gb=config["low_disk_gb"],
-                         low_disk_retention_days=config["low_disk_retention_days"])
+                         low_disk_retention_days=config["low_disk_retention_days"],
+                         stale_goal_days=config["stale_goal_days"])
 
 
 def main(argv=None) -> int:
@@ -965,6 +986,9 @@ def main(argv=None) -> int:
     parser.add_argument("--preserve", action="store_true",
                         help="with --task-db: also reclaim terminal tasks' worktrees that hold work, "
                              "after keeping it under " + PRESERVE_PREFIX)
+    parser.add_argument("--stale-goal-days", type=float, default=DEFAULT_STALE_GOAL_DAYS,
+                        help="a Goal of a non-active window, with no open landing, unchanged this "
+                             "long no longer holds its finished tasks' worktrees")
     parser.add_argument("--apply", action="store_true", help="delete; default is a dry run")
     parser.add_argument("--json", type=Path, help="write the full report here")
     args = parser.parse_args(argv)
@@ -972,7 +996,7 @@ def main(argv=None) -> int:
         parser.error("--retention-days must be >= 0")
     report = sweep(args.root, retention_days=args.retention_days, patterns=args.pattern,
                    include_clones=args.include_clones, task_db=args.task_db, apply=args.apply,
-                   preserve=args.preserve)
+                   preserve=args.preserve, stale_goal_days=args.stale_goal_days)
     if args.json:
         args.json.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
     for e in report["entries"]:

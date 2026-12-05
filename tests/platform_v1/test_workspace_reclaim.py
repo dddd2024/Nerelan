@@ -446,7 +446,7 @@ def _reclaimer(root, db, mode="apply", **kw):
 def test_auto_config_is_off_by_default_and_rejects_bad_values():
     assert workspace_reclaim.auto_config({}) == {
         "mode": "off", "retention_days": 3.0, "interval_hours": 24.0, "poll_minutes": 15.0,
-        "preserve": False, "low_disk_gb": 10.0, "low_disk_retention_days": 1.0}
+        "preserve": False, "low_disk_gb": 10.0, "low_disk_retention_days": 1.0, "stale_goal_days": 14.0}
     config = workspace_reclaim.auto_config({
         "REVERSE_AGENT_WORKSPACE_RECLAIM": "delete-all",
         "REVERSE_AGENT_WORKSPACE_RECLAIM_RETENTION_DAYS": "-1",
@@ -784,16 +784,21 @@ def test_a_node_modules_junction_is_unlinked_not_followed(repo, root, tmp_path, 
     assert (tmp_path / "shared" / "precious.txt").exists()
 
 
-def _goal_db(path, task_status, goal_status, window="STOPPED", phase="", classification="", escalated=False):
+def _goal_db(path, task_status, goal_status, window="STOPPED", phase="", classification="", escalated=False,
+             goal_updated=None):
     with sqlite3.connect(path) as db:
         db.execute("CREATE TABLE tasks(id TEXT, status TEXT, updated_at TEXT, failure_classification TEXT)")
         db.execute("INSERT INTO tasks VALUES('task-1', ?, ?, ?)",
                    (task_status, _iso(LATER - 5 * 86400), classification))
-        db.execute("CREATE TABLE platform_goals(id TEXT, status TEXT, window_id TEXT)")
+        if goal_updated is None:
+            db.execute("CREATE TABLE platform_goals(id TEXT, status TEXT, window_id TEXT)")
+            db.execute("INSERT INTO platform_goals VALUES('g', ?, 'w')", (goal_status,))
+        else:
+            db.execute("CREATE TABLE platform_goals(id TEXT, status TEXT, window_id TEXT, updated_at TEXT)")
+            db.execute("INSERT INTO platform_goals VALUES('g', ?, 'w', ?)", (goal_status, goal_updated))
         db.execute("CREATE TABLE platform_goal_task_links(goal_id TEXT, task_id TEXT)")
         db.execute("CREATE TABLE platform_autonomous_windows(id TEXT, status TEXT)")
         db.execute("CREATE TABLE platform_landing_state(goal_id TEXT, phase TEXT)")
-        db.execute("INSERT INTO platform_goals VALUES('g', ?, 'w')", (goal_status,))
         db.execute("CREATE TABLE platform_task_escalations(goal_id TEXT, from_task_id TEXT)")
         db.execute("INSERT INTO platform_task_escalations VALUES('g', 'task-1')" if escalated else
                    "INSERT INTO platform_goal_task_links VALUES('g', 'task-1')")
@@ -825,6 +830,26 @@ def test_what_an_open_goal_may_need_is_kept(repo, root, tmp_path, kept, task_sta
         assert record["reason"] == "an open goal may still need it"
     entry = _preserve_sweep(root, tmp_path)
     assert wt.exists() is kept and (entry["reason"] == "an open goal may still need it") is kept
+
+
+@pytest.mark.parametrize("kept,days_idle,kw", [
+    (False, 20, {}),                     # idle past the stale period: released
+    (False, 20, {"window": "BLOCKED"}),
+    (False, 20, {"window": "ACTIVE"}),   # a continuous window never ends: idle still releases
+    (True, 5, {}),                       # recently changed
+    (True, 5, {"window": "ACTIVE"}),
+    (True, 20, {"phase": "WAITING"}),    # an open landing may still use it
+    (True, None, {}),                    # no updated_at column: never stale
+])
+def test_a_stale_goal_stops_holding_worktrees(repo, root, tmp_path, kept, days_idle, kw):
+    wt = add_worktree(repo, root, "task-1")
+    db = tmp_path / "tasks.sqlite3"
+    updated = None if days_idle is None else _iso(LATER - days_idle * 86400)
+    _goal_db(db, "READY_FOR_REVIEW", "RUNNING", goal_updated=updated, **kw)
+    holds = workspace_reclaim._task_holds(db, now=LATER, retention_days=3)
+    assert ("task-1" in holds) is kept
+    [record] = _reclaimer(root, db).reclaim_finished(LATER)
+    assert wt.exists() is kept and bool(record.get("removed")) is not kept
 
 
 def test_full_sweep_waits_for_the_task_not_only_the_tree(repo, root, tmp_path):
