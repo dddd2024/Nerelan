@@ -820,7 +820,11 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
             floor = max(floor, failed_tier)
         eligible = eligible or {c["binding_id"] for c in ranked if c["tier"] >= floor} or {
             c["binding_id"] for c in ranked if c["tier"] == top}
-        best = min(c["liveness_rank"] for c in ranked if c["binding_id"] in eligible)
+        # An unreliable unproven route (#1890) must not knock a cooling reliable
+        # route out of contention before capability/provenness rules run.
+        reliable_eligible = {c["binding_id"] for c in ranked if c["binding_id"] in eligible
+                             and c.get("execution_reliability", {}).get("reliable", True)}
+        best = min(c["liveness_rank"] for c in ranked if c["binding_id"] in (reliable_eligible or eligible))
         kept = []
         for item in ranked:
             below_floor = bool(stall_tier) and item["binding_id"] not in eligible
@@ -842,22 +846,9 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
     if pin and pinned is None and not refused_models:
         raise ModelSelectionError("review_not_independent" if artifact_review else "pinned_model_unavailable", excluded=excluded, pin=pin)
     # Review fitness is a hard boundary before retry preferences. A weaker
-    # different model must not displace the only qualifying independent model.
-    # When every proven qualifying candidate is degraded, we relax the tier floor
-    # so an unproven fallback can still be selected (#1890). If there are NO
-    # proven qualifying candidates at all we stay strict (no independent reviewer).
-    if artifact_review:
-        proven_floor = [c for c in ranked if not c["unproven"] and c["tier"] >= difficulty]
-        if not proven_floor:
-            strict_floor = True
-        else:
-            has_healthy_proven = any(
-                c["availability_rank"] == 0 and c["liveness_rank"] == 0 and c["quota_penalty"] == 0
-                for c in proven_floor
-            )
-            strict_floor = has_healthy_proven
-    else:
-        strict_floor = has_held_qualifying and not pinned and not failed_model and not refused_models
+    # different model must not displace the only qualifying independent model,
+    # nor can an unproven model below difficulty gate landing (#1890).
+    strict_floor = artifact_review or (has_held_qualifying and not pinned and not failed_model and not refused_models)
     pool = [c for c in ranked if c["tier"] >= difficulty] if strict_floor else ranked
     if not pool:
         raise ModelSelectionError("review_not_independent", excluded=excluded)
@@ -923,6 +914,9 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
     if proven_pool and (has_healthy_proven or not clean_unproven or bool(failed_model)):
         pool = proven_pool
     qualifying = [c for c in pool if c["tier"] >= difficulty]
+    reliable_qualifying = [c for c in qualifying if c.get("execution_reliability", {}).get("reliable", True)]
+    if reliable_qualifying:
+        qualifying = reliable_qualifying
     has_healthy_qualifying = any(
         c["availability_rank"] == 0 and c["liveness_rank"] == 0 and c["quota_penalty"] == 0
         for c in qualifying
@@ -963,13 +957,7 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
                   "escalation_higher_tier" if chosen["tier"] > failed_tier else
                   "retry_different_model" if identity(chosen["model_id"]) != identity(failed_model) else "retry_only_model")
     if artifact_review and chosen["tier"] < difficulty:
-        proven_floor = [c for c in ranked if not c["unproven"] and c["tier"] >= difficulty]
-        has_healthy_proven = any(
-            c["availability_rank"] == 0 and c["liveness_rank"] == 0 and c["quota_penalty"] == 0
-            for c in proven_floor
-        )
-        if not proven_floor or has_healthy_proven:
-            raise ModelSelectionError("review_not_independent", excluded=excluded)
+        raise ModelSelectionError("review_not_independent", excluded=excluded)
     if liveness_fallback and not pinned and not (failed_model and not refused_models):
         # A capability retry keeps its escalation reason; the liveness block records the fallback.
         reason = ("liveness_same_binding_fallback" if chosen["liveness_rank"] == LIVENESS_AVOIDED

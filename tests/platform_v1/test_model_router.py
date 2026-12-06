@@ -952,33 +952,45 @@ def _unreliable_profile(streak=5, kind="review", completed=0):
 
 
 def test_mostly_non_completing_route_is_not_picked_as_prior_only_unproven_for_a_review():
+    from reverse_agent.platform_v1 import capability_benchmarks as cb
     from reverse_agent.platform_v1 import model_router
+    from reverse_agent.platform_v1.routing_capabilities import CapabilityTable
+    from tests.platform_v1.test_capability_benchmarks import five_models
     profiles = {"flaky": _unreliable_profile()}
+    table = CapabilityTable({"kimi-k3": {"tiers": {"review": 4}}})
+    table.benchmarks = cb.BenchmarkPriors(five_models(second_source=False))
     # Another qualifying reviewer exists: the no-reply route is not offered as
     # the clean unproven reviewer, and the decision records why it was not.
     result = model_router.select_model(
-        [candidate("flaky", "new-model", cost="free"), candidate("proven", "kimi-k3", "subscription")],
+        [candidate("flaky", "m3", cost="free"), candidate("proven", "kimi-k3", "subscription")],
         difficulty=3, kind="review", author_models=("opus",), profiles=profiles,
-        capability_table=FIXTURE_TABLE)
+        capability_table=table)
     assert result["binding_ref"] == "proven" and result["reason"] != "prior_only_unproven"
     [row] = [c for c in result["candidates"] if c["binding_id"] == "flaky"]
     assert row["unproven"] and row["execution_reliability"]["consecutive_non_completions"] == 5
     assert row["execution_reliability"]["reliable"] is False
-    # A reliable unproven route keeps the old behaviour (chosen as the clean unproven
-    # reviewer when every proven candidate is degraded).
+    # A reliable unproven route with a qualifying tier steps in when every proven
+    # reviewer is degraded, keeping the strict review tier floor intact.
     cooling = {"decision": "switch", "reason": "liveness_cooldown", "until": "2026-11-16T10:15:00Z", "stalls": 1}
     result = model_router.select_model(
-        [candidate("fresh", "new-model", cost="free"),
+        [candidate("fresh", "m3", cost="free"),
          candidate("proven", "kimi-k3", "subscription", quota=cooling)],
-        difficulty=3, kind="review", author_models=("opus",), capability_table=FIXTURE_TABLE)
+        difficulty=3, kind="review", author_models=("opus",), capability_table=table)
     assert result["binding_ref"] == "fresh" and result["reason"] == "prior_only_unproven"
+    # An underpowered unproven route (tier < difficulty) is never admitted as a
+    # reviewer even when every proven reviewer is cooling.
+    result = model_router.select_model(
+        [candidate("underpowered-new", "new-model", cost="free"),
+         candidate("proven", "kimi-k3", "subscription", quota=cooling)],
+        difficulty=3, kind="review", author_models=("opus",), capability_table=table)
+    assert result["binding_ref"] == "proven"
     # An unreliable one in the same degraded-proven pool is not: it stays out of
     # clean_unproven, so the cooling-but-proven reviewer still carries the review.
     result = model_router.select_model(
-        [candidate("flaky", "new-model", cost="free"),
+        [candidate("flaky", "m3", cost="free"),
          candidate("proven", "kimi-k3", "subscription", quota=cooling)],
         difficulty=3, kind="review", author_models=("opus",), profiles=profiles,
-        capability_table=FIXTURE_TABLE)
+        capability_table=table)
     assert result["binding_ref"] == "proven"
     json.dumps(result, allow_nan=False)
 
