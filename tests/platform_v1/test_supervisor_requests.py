@@ -839,3 +839,17 @@ class TestSupervisorLand:
         ])
         with pytest.raises(LAND.LandError, match=f"still pending after {LAND.WAIT_CI_TIMEOUT}s"):
             LAND.land(7, self.HEAD, False)
+
+
+def test_status_surfaces_downstream_review_wait(setup, monkeypatch):
+    from types import SimpleNamespace
+    goal = setup.planned("review-wait", "codex", "pinned")
+    control = setup.host._control_store
+    monkeypatch.setattr(control, "list_goal_tasks", lambda _: [
+        {"plan_task_id": "T0", "task_id": "implementation", "status": "QUEUED", "failure_classification": ""}])
+    monkeypatch.setattr(control.task_store, "get_events", lambda _: [
+        SimpleNamespace(type="MODEL_SELECTED", metadata={"review_outlook": {"state": "held", "until": 123.0}}),
+        SimpleNamespace(type="MODEL_SELECTED", metadata={"guard": "account_health"})])
+    summary = SupervisorRequests(setup.host)._goal_summary(goal)
+    assert summary["review_outlook"] == {"state": "held", "until": 123.0}
+    assert summary["steps"][0]["review_outlook"] == summary["review_outlook"]
