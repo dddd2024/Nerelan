@@ -1218,7 +1218,9 @@ def _retry_failure_context(
 
 
 def lesson_effectiveness_report(store: Any, *, repo_root: Path | str | None = None) -> dict[str, Any]:
-    """Summarize recurrence rate, success rate, and token/cost footprint per presented lesson (#1726)."""
+    """Summarize recurrence rate, success rate, and normalized usage/cost per presented lesson (#1726)."""
+    from .usage_ledger import cost_equivalent_units
+
     scope_by_id: dict[str, frozenset[str]] = {}
     if repo_root is not None:
         for item in load_verified_lessons(repo_root):
@@ -1255,7 +1257,12 @@ def lesson_effectiveness_report(store: Any, *, repo_root: Path | str | None = No
         total_presentations += presented_count
         succeeded_count = 0
         recurrence_count = 0
-        total_tokens = 0
+        observed_usage_count = 0
+        unknown_usage_count = 0
+        total_tokens_sum = 0
+        cost_equivalent_sum = 0
+        observed_cost_count = 0
+        unknown_cost_count = 0
         total_cost_micro_units = 0
         scoped_failures = scope_by_id.get(lid, frozenset())
         for tid in task_ids:
@@ -1269,21 +1276,71 @@ def lesson_effectiveness_report(store: Any, *, repo_root: Path | str | None = No
                         recurrence_count += 1
                 elif status in {"FAILED", "BLOCKED"} and fc:
                     recurrence_count += 1
-            if has_usage:
-                u_rows = _query(
-                    store,
-                    "SELECT COALESCE(SUM(COALESCE(input_units, 0) + COALESCE(output_units, 0) "
-                    "+ COALESCE(reasoning_units, 0)), 0), COALESCE(SUM(COALESCE(cost_micro_units, 0)), 0) "
-                    "FROM task_usage_observations WHERE task_id = ?",
-                    (tid,),
-                )
-                if u_rows:
-                    total_tokens += int(u_rows[0][0] or 0)
-                    total_cost_micro_units += int(u_rows[0][1] or 0)
+            if not has_usage:
+                unknown_usage_count += 1
+                unknown_cost_count += 1
+                continue
+            u_rows = _query(
+                store,
+                "SELECT source_kind, status, input_units, cache_read_units, cache_write_units, "
+                "output_units, reasoning_units, cost_micro_units "
+                "FROM task_usage_observations WHERE task_id = ?",
+                (tid,),
+            )
+            if not u_rows:
+                unknown_usage_count += 1
+                unknown_cost_count += 1
+                continue
+            obs_dicts = [
+                {
+                    "source_kind": r[0],
+                    "status": r[1],
+                    "input_units": r[2],
+                    "cache_read_units": r[3],
+                    "cache_write_units": r[4],
+                    "output_units": r[5],
+                    "reasoning_units": r[6],
+                    "cost_micro_units": r[7],
+                }
+                for r in u_rows
+            ]
+            token_vals = [cost_equivalent_units(obs) for obs in obs_dicts]
+            if all(val is not None for val in token_vals):
+                observed_usage_count += 1
+                cost_equivalent_sum += sum(int(val) for val in token_vals if val is not None)
+                for obs in obs_dicts:
+                    reasoning = 0 if obs["source_kind"] == "native_summary" else int(obs["reasoning_units"] or 0)
+                    total_tokens_sum += (
+                        int(obs["input_units"] or 0)
+                        + int(obs["cache_read_units"] or 0)
+                        + int(obs["cache_write_units"] or 0)
+                        + int(obs["output_units"] or 0)
+                        + reasoning
+                    )
+            else:
+                unknown_usage_count += 1
+            if all(obs["status"] == "OBSERVED" and obs["cost_micro_units"] is not None for obs in obs_dicts):
+                observed_cost_count += 1
+                total_cost_micro_units += sum(int(obs["cost_micro_units"]) for obs in obs_dicts)
+            else:
+                unknown_cost_count += 1
 
         success_rate = round(succeeded_count / presented_count, 4) if presented_count else 0.0
         recurrence_rate = round(recurrence_count / presented_count, 4) if presented_count else 0.0
-        avg_tokens = round(total_tokens / presented_count, 2) if presented_count else 0.0
+        usage_coverage = (
+            "observed" if unknown_usage_count == 0 and observed_usage_count > 0
+            else "partial" if observed_usage_count > 0
+            else "unknown"
+        )
+        cost_coverage = (
+            "observed" if unknown_cost_count == 0 and observed_cost_count > 0
+            else "partial" if observed_cost_count > 0
+            else "unknown"
+        )
+        total_tokens = total_tokens_sum if observed_usage_count > 0 else None
+        cost_equivalent_tokens = cost_equivalent_sum if observed_usage_count > 0 else None
+        avg_tokens = round(total_tokens_sum / observed_usage_count, 2) if observed_usage_count > 0 else None
+        cost_micro_units = total_cost_micro_units if observed_cost_count > 0 else None
         if presented_count < 3:
             recommendation = "insufficient_data"
         elif recurrence_rate >= 0.5 or success_rate < 0.34:
@@ -1296,9 +1353,16 @@ def lesson_effectiveness_report(store: Any, *, repo_root: Path | str | None = No
             "success_rate": success_rate,
             "recurrence_count": recurrence_count,
             "recurrence_rate": recurrence_rate,
+            "observed_usage_count": observed_usage_count,
+            "unknown_usage_count": unknown_usage_count,
+            "usage_coverage": usage_coverage,
             "total_tokens": total_tokens,
+            "cost_equivalent_tokens": cost_equivalent_tokens,
             "avg_tokens": avg_tokens,
-            "cost_micro_units": total_cost_micro_units,
+            "observed_cost_count": observed_cost_count,
+            "unknown_cost_count": unknown_cost_count,
+            "cost_coverage": cost_coverage,
+            "cost_micro_units": cost_micro_units,
             "recommendation": recommendation,
         }
     return {"total_presentations": total_presentations, "lessons": lessons_summary}

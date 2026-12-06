@@ -536,8 +536,9 @@ def test_lesson_effectiveness_report_measures_recurrence_success_and_cost(tmp_pa
             store._conn.execute(
                 "INSERT INTO task_usage_observations "
                 "(id, task_id, execution_id, role, model_id, provider_id, source_kind, source_id, status, "
-                "input_units, output_units, cost_micro_units, payload_digest, created_at) "
-                "VALUES (?, ?, ?, 'executor', 'm', 'p', 's', 'id', 'OBSERVED', ?, ?, ?, 'd', '')",
+                "input_units, cache_read_units, cache_write_units, output_units, reasoning_units, "
+                "cost_micro_units, payload_digest, created_at) "
+                "VALUES (?, ?, ?, 'executor', 'm', 'p', 'opencode', 'id', 'OBSERVED', ?, 0, 0, ?, 0, ?, 'd', '')",
                 (f"u-eol-{seq}", t.id, t.execution_id, tokens, 100, cost),
             )
 
@@ -573,15 +574,105 @@ def test_lesson_effectiveness_report_measures_recurrence_success_and_cost(tmp_pa
         assert eol["presented_count"] == 3
         assert eol["succeeded_count"] == 2
         assert eol["recurrence_count"] == 0
+        assert eol["usage_coverage"] == "observed"
+        assert eol["cost_coverage"] == "observed"
         assert eol["total_tokens"] == 3300
+        assert eol["cost_equivalent_tokens"] == 3300
+        assert eol["avg_tokens"] == 1100.0
         assert eol["cost_micro_units"] == 600
         assert eol["recommendation"] == "keep"
 
         noisy = report["lessons"]["stale-or-noisy"]
         assert noisy["presented_count"] == 3
         assert noisy["recurrence_count"] == 2
+        assert noisy["usage_coverage"] == "unknown"
+        assert noisy["total_tokens"] is None and noisy["avg_tokens"] is None
+        assert noisy["cost_coverage"] == "unknown" and noisy["cost_micro_units"] is None
         assert noisy["recommendation"] == "prune_candidate"
 
-        assert report["lessons"]["thin-sample"]["recommendation"] == "insufficient_data"
+        thin = report["lessons"]["thin-sample"]
+        assert thin["recommendation"] == "insufficient_data"
+        assert thin["usage_coverage"] == "unknown" and thin["total_tokens"] is None
+    finally:
+        store._conn.close()
+
+
+def test_lesson_effectiveness_report_normalizes_cache_native_summary_and_unknown_usage(tmp_path):
+    from reverse_agent.platform_v1.context_builder import lesson_effectiveness_report
+
+    store = TaskStore(str(tmp_path / "norm.db"))
+    try:
+        # 1. opencode cached observation: input=100, cache_read=900, output=20 -> raw=1020, cost_equiv=210
+        t_oc = store.create_task(title="oc", repository=REPO)
+        store.add_event(t_oc.id, event_type="EXECUTOR_RUNNING", title="ctx", metadata={"presented_lesson_ids": ["cache-l"]})
+        store._conn.execute(
+            "INSERT INTO task_usage_observations "
+            "(id, task_id, execution_id, role, model_id, provider_id, source_kind, source_id, status, "
+            "input_units, cache_read_units, cache_write_units, output_units, reasoning_units, "
+            "cost_micro_units, payload_digest, created_at) "
+            "VALUES ('u-oc', ?, ?, 'executor', 'm', 'p', 'opencode', 'id', 'OBSERVED', 100, 900, 0, 20, 0, 50, 'd', '')",
+            (t_oc.id, t_oc.execution_id),
+        )
+
+        # 2. native_summary observation: output=20 already includes reasoning=10 -> raw=120, cost_equiv=120
+        t_ns = store.create_task(title="ns", repository=REPO)
+        store.add_event(t_ns.id, event_type="EXECUTOR_RUNNING", title="ctx", metadata={"presented_lesson_ids": ["native-l"]})
+        store._conn.execute(
+            "INSERT INTO task_usage_observations "
+            "(id, task_id, execution_id, role, model_id, provider_id, source_kind, source_id, status, "
+            "input_units, cache_read_units, cache_write_units, output_units, reasoning_units, "
+            "cost_micro_units, payload_digest, created_at) "
+            "VALUES ('u-ns', ?, ?, 'executor', 'm', 'p', 'native_summary', 'id', 'OBSERVED', 100, 0, 0, 20, 10, 60, 'd', '')",
+            (t_ns.id, t_ns.execution_id),
+        )
+
+        # 3. UNKNOWN observation must stay unknown, never 0
+        t_unk = store.create_task(title="unk", repository=REPO)
+        store.add_event(t_unk.id, event_type="EXECUTOR_RUNNING", title="ctx", metadata={"presented_lesson_ids": ["unk-l"]})
+        store._conn.execute(
+            "INSERT INTO task_usage_observations "
+            "(id, task_id, execution_id, role, model_id, provider_id, source_kind, source_id, status, "
+            "input_units, cache_read_units, cache_write_units, output_units, reasoning_units, "
+            "cost_micro_units, payload_digest, created_at) "
+            "VALUES ('u-unk', ?, ?, 'executor', 'm', 'p', 'opencode', 'id', 'UNKNOWN', NULL, NULL, NULL, NULL, NULL, NULL, 'd', '')",
+            (t_unk.id, t_unk.execution_id),
+        )
+
+        # 4. Partial mix: 1 OBSERVED (native-l) + 1 UNKNOWN under shared lesson 'mix-l'
+        t_mix_ok = store.create_task(title="mix1", repository=REPO)
+        t_mix_unk = store.create_task(title="mix2", repository=REPO)
+        for tid in (t_mix_ok.id, t_mix_unk.id):
+            store.add_event(tid, event_type="EXECUTOR_RUNNING", title="ctx", metadata={"presented_lesson_ids": ["mix-l"]})
+        store._conn.execute(
+            "INSERT INTO task_usage_observations "
+            "(id, task_id, execution_id, role, model_id, provider_id, source_kind, source_id, status, "
+            "input_units, cache_read_units, cache_write_units, output_units, reasoning_units, "
+            "cost_micro_units, payload_digest, created_at) "
+            "VALUES ('u-m1', ?, ?, 'executor', 'm', 'p', 'opencode', 'id', 'OBSERVED', 300, 0, 0, 50, 25, 40, 'd', '')",
+            (t_mix_ok.id, t_mix_ok.execution_id),
+        )
+        store._conn.execute(
+            "INSERT INTO task_usage_observations "
+            "(id, task_id, execution_id, role, model_id, provider_id, source_kind, source_id, status, "
+            "input_units, cache_read_units, cache_write_units, output_units, reasoning_units, "
+            "cost_micro_units, payload_digest, created_at) "
+            "VALUES ('u-m2', ?, ?, 'executor', 'm', 'p', 'opencode', 'id', 'UNKNOWN', NULL, NULL, NULL, NULL, NULL, NULL, 'd', '')",
+            (t_mix_unk.id, t_mix_unk.execution_id),
+        )
+        store._conn.commit()
+
+        rep = lesson_effectiveness_report(store)["lessons"]
+        assert rep["cache-l"]["total_tokens"] == 1020
+        assert rep["cache-l"]["cost_equivalent_tokens"] == 210
+        assert rep["native-l"]["total_tokens"] == 120
+        assert rep["native-l"]["cost_equivalent_tokens"] == 120
+        assert rep["unk-l"]["usage_coverage"] == "unknown"
+        assert rep["unk-l"]["observed_usage_count"] == 0 and rep["unk-l"]["unknown_usage_count"] == 1
+        assert rep["unk-l"]["total_tokens"] is None and rep["unk-l"]["avg_tokens"] is None
+        assert rep["unk-l"]["cost_coverage"] == "unknown" and rep["unk-l"]["cost_micro_units"] is None
+        assert rep["mix-l"]["usage_coverage"] == "partial"
+        assert rep["mix-l"]["observed_usage_count"] == 1 and rep["mix-l"]["unknown_usage_count"] == 1
+        assert rep["mix-l"]["total_tokens"] == 375 and rep["mix-l"]["avg_tokens"] == 375.0
+        assert rep["mix-l"]["cost_coverage"] == "partial" and rep["mix-l"]["cost_micro_units"] == 40
     finally:
         store._conn.close()
