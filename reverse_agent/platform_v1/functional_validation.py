@@ -742,15 +742,75 @@ _SETUP_FILES_RE = re.compile(
     r"""(?:(?:\[\s*)?(?:"(?:setupFiles|globalSetup)"|'(?:setupFiles|globalSetup)'|`(?:setupFiles|globalSetup)`)(?:\s*\])?|\b(?:setupFiles|globalSetup)\b)\s*:\s*(\[[^\]]*\]|"[^"]*"|'[^']*'|`[^`]*`)"""
 )
 _STRING_RE = re.compile(r"\"([^\"]+)\"|'([^']+)'|`([^`]+)`")
-_JS_TOKEN_OR_COMMENT_RE = re.compile(
-    r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|`(?:\\.|[^`\\])*`|//[^\n]*|/\*[\s\S]*?\*/'
-)
+_JS_EXPR_END_KW = frozenset({
+    "return", "throw", "case", "in", "of", "typeof", "void", "delete",
+    "yield", "await", "else", "do", "new",
+})
 
 
 def _strip_js_comments(text: str) -> str:
-    return _JS_TOKEN_OR_COMMENT_RE.sub(
-        lambda m: m.group(0) if m.group(0)[0] in ('"', "'", "`") else " ", text
-    )
+    """Strip JS // and /* */ comments while preserving string and regex literals."""
+    out: list[str] = []
+    i, n = 0, len(text)
+    expr_end = False
+    while i < n:
+        ch = text[i]
+        if ch in ('"', "'", "`"):
+            quote, j = ch, i + 1
+            while j < n:
+                if text[j] == "\\":
+                    j += 2
+                    continue
+                if text[j] == quote:
+                    j += 1
+                    break
+                j += 1
+            out.append(text[i:j])
+            i, expr_end = j, True
+        elif ch == "/" and i + 1 < n and text[i + 1] == "/":
+            j = i + 2
+            while j < n and text[j] not in "\r\n\u2028\u2029":
+                j += 1
+            out.append(" ")
+            i = j
+        elif ch == "/" and i + 1 < n and text[i + 1] == "*":
+            end = text.find("*/", i + 2)
+            j = n if end == -1 else end + 2
+            out.append(" ")
+            i = j
+        elif ch == "/" and not expr_end:
+            j, in_class = i + 1, False
+            while j < n:
+                c = text[j]
+                if c == "\\":
+                    j += 2
+                    continue
+                if c == "[":
+                    in_class = True
+                elif c == "]" and in_class:
+                    in_class = False
+                elif c == "/" and not in_class:
+                    j += 1
+                    break
+                elif c in "\r\n\u2028\u2029":
+                    break
+                j += 1
+            out.append(text[i:j])
+            i, expr_end = j, True
+        elif ch.isalnum() or ch in ("_", "$"):
+            j = i + 1
+            while j < n and (text[j].isalnum() or text[j] in ("_", "$")):
+                j += 1
+            word = text[i:j]
+            out.append(word)
+            i = j
+            expr_end = word not in _JS_EXPR_END_KW
+        else:
+            out.append(ch)
+            if not ch.isspace() and ch not in "\r\n\u2028\u2029":
+                expr_end = ch in (")", "]")
+            i += 1
+    return "".join(out)
 def _runner_config_name(name: str) -> bool:
     folded = name.casefold()
     return folded in _RUNNER_CONFIG_NAMES or bool(_RUNNER_CONFIG_RE.fullmatch(folded))
