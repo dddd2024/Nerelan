@@ -859,6 +859,7 @@ def test_ignored_setup_file_named_by_the_reviewed_config_is_refused(vitest_proje
     'setupFiles: // note\u2029 ["./tests/setup.local.ts"]',
     'globalSetup /* comment */: "./tests/setup.local.ts"',
     'reCheck: /https?:\\/\\//, setupFiles /* note */: ["./tests/setup.local.ts"]',
+    'reQuote: /"/, setupFiles: ["./tests/setup.local.ts"]',
     r'"\x73etupFiles": ["./tests/setup.local.ts"]',
     r'["\u0073etupFiles"]: ["./tests/\x73etup.local.ts"]',
     r'set\u{75}pFiles: ["./tests/\u0073etup.local.ts"]',

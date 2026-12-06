@@ -898,7 +898,7 @@ def _strip_js_comments(text: str) -> str:
                 elif c in "\r\n\u2028\u2029":
                     break
                 j += 1
-            out.append(text[i:j])
+            out.append(" /re/ ")
             i, expr_end = j, True
         elif ch.isalnum() or ch in ("_", "$"):
             j = i + 1
