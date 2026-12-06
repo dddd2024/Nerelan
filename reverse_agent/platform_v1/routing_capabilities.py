@@ -145,17 +145,13 @@ def tier_detail(model: str, profile: Mapping[str, Any], kind: str, difficulty: i
                 fa_rate = quality.get('false_accept', 0) / attempts
                 if prior is not None:
                     expected = expected_success(prior['tier'], level)
-                    posterior = blend(expected, pseudo_count(prior['confidence']), ok, attempts)
                     if attempts >= PRIOR_GAP_MIN_ATTEMPTS and abs(rate - expected) >= PRIOR_GAP:
                         gaps.append(f'{kind}:{level}')
-                else:
-                    posterior = rate
-                good = (posterior >= DEMONSTRATED and fa_rate <= MAX_REVIEW_FALSE_ACCEPT_RATE
-                        and bucket.get('timeouts', 0) / max(1, bucket.get('attempts', attempts)) <= .2)
+                good = rate >= DEMONSTRATED and fa_rate <= MAX_REVIEW_FALSE_ACCEPT_RATE
                 bucket_tier = max(1, level if good else level - 1)
-                if attempts < PRIOR_GAP_MIN_ATTEMPTS and (posterior < DEMONSTRATED or fa_rate > MAX_REVIEW_FALSE_ACCEPT_RATE) and ok > 0:
+                if attempts < PRIOR_GAP_MIN_ATTEMPTS and (rate < DEMONSTRATED or fa_rate > MAX_REVIEW_FALSE_ACCEPT_RATE) and ok > 0:
                     thin_sample.append(f'{kind}:{level}')
-                measured.append((level, bucket_tier, posterior, attempts, rate))
+                measured.append((level, bucket_tier, rate, attempts, rate))
                 attempts_seen = max(attempts_seen, attempts)
             continue
         attempts = bucket.get('attempts', 0)
@@ -218,8 +214,10 @@ def tier_detail(model: str, profile: Mapping[str, Any], kind: str, difficulty: i
             tier = entry.get('tiers', {}).get(kind)
             if tier is not None:
                 return {**detail, 'tier': tier, 'unproven': False, 'source': 'owner_table'}
-            return {**detail, 'tier': prior['tier'], 'unproven': prior['confidence'] != 'high', 'source': 'benchmark'}
-        source = 'measured' if prior is None or attempts_seen >= MEASURED_DOMINATES else 'measured_with_prior'
+            return {**detail, 'tier': prior['tier'],
+                    'unproven': True if kind == 'review' else prior['confidence'] != 'high',
+                    'source': 'benchmark'}
+        source = 'measured' if (kind == 'review' or prior is None or attempts_seen >= MEASURED_DOMINATES) else 'measured_with_prior'
         if exact is not None:
             return {**detail, 'tier': exact, 'unproven': f'{kind}:{difficulty}' in thin_sample, 'source': source}
         unproven = all(f'{kind}:{level}' in thin_sample
@@ -230,7 +228,9 @@ def tier_detail(model: str, profile: Mapping[str, Any], kind: str, difficulty: i
     if tier is not None:
         return {**detail, 'tier': tier, 'unproven': False, 'source': 'owner_table'}
     if prior is not None:
-        # One source, or conflicting sources, still needs calibration before hard work.
-        return {**detail, 'tier': prior['tier'], 'unproven': prior['confidence'] != 'high', 'source': 'benchmark'}
+        # One source, or conflicting sources — and any review model without 5 adjudications (#1908) — stays unproven.
+        return {**detail, 'tier': prior['tier'],
+                'unproven': True if kind == 'review' else prior['confidence'] != 'high',
+                'source': 'benchmark'}
     # No name heuristic can establish competence; the prior remains unproven.
     return {**detail, 'tier': 2, 'unproven': True, 'source': 'prior'}

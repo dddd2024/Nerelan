@@ -15,7 +15,7 @@ import re
 import threading
 import time
 from statistics import median
-from typing import Any
+from typing import Any, Mapping, Sequence
 
 from .model_availability import (EXECUTOR_TERMINATED, HOST_RETRY_CLASSES, HOST_VERSION_CHANGED,
                                  OWNER_WINDOW_POOL_MISROUTE, REVIEW_REFUSED_RE, external_termination,
@@ -156,6 +156,15 @@ def compute_agent_profiles(store: Any, *, limit: int = 500, now: float | None = 
     return _compute_agent_profiles(store, limit=limit, now=now, reclassify=True)
 
 
+def _artifact_producer(payload: Mapping[str, Any]) -> tuple[str, str]:
+    producer = payload.get("producer")
+    if isinstance(producer, Mapping):
+        ptask = str(producer.get("task_id") or payload.get("producer_task_id") or "")
+        pexec = str(producer.get("execution_id") or payload.get("producer_execution_id") or "")
+        return ptask, pexec
+    return str(payload.get("producer_task_id") or ""), str(payload.get("producer_execution_id") or "")
+
+
 def _review_adjudications(
     conn: Any, review_rows: Sequence[Any], ids: Sequence[str]
 ) -> dict[str, str]:
@@ -163,8 +172,9 @@ def _review_adjudications(
 
     Returns ``task_id -> outcome`` in ``REVIEW_OUTCOMES`` using:
     1. Explicit ``ReviewAdjudication`` evidence rows;
-    2. Sibling/downstream ``FunctionalValidation``, ``ArtifactInput``, ``ReviewRepair``,
-       and ``task_changed_files`` evidence in ``TaskStore``.
+    2. Deterministic correlation with ``ArtifactInput`` (``producer.task_id`` /
+       ``producer.execution_id``), ``FunctionalValidation``, ``ReviewRepair``
+       (linked by ``review_task_id`` or producer), and non-empty ``task_changed_files``.
     Unadjudicated valid review replies are omitted (remain unadjudicated).
     """
     adjudicated: dict[str, str] = {}
@@ -172,6 +182,7 @@ def _review_adjudications(
         return adjudicated
     marks = ",".join("?" * len(ids))
     # 1. Explicit ReviewAdjudication evidence rows (including calibration & CI/revert records).
+    explicit_adjudicated: dict[str, str] = {}
     for row in conn.execute(
         f"SELECT task_id, detail FROM task_evidence WHERE category='ReviewAdjudication' AND task_id IN ({marks}) ORDER BY rowid",
         ids,
@@ -184,6 +195,7 @@ def _review_adjudications(
         outcome = str(payload.get("outcome") or "").lower()
         if target in ids and outcome in REVIEW_OUTCOMES:
             adjudicated[target] = outcome
+            explicit_adjudicated[target] = outcome
 
     # 2. Deterministic inference from ArtifactInput + ReviewRepair + FunctionalValidation.
     inputs: dict[str, tuple[str, str]] = {}
@@ -195,8 +207,7 @@ def _review_adjudications(
             payload = json.loads(row["detail"] or "{}")
         except (ValueError, TypeError):
             continue
-        ptask = str(payload.get("producer_task_id") or "")
-        pexec = str(payload.get("producer_execution_id") or "")
+        ptask, pexec = _artifact_producer(payload)
         if ptask:
             inputs[row["task_id"]] = (ptask, pexec)
 
@@ -220,18 +231,17 @@ def _review_adjudications(
     # All reviews pointing to the same producers (to correlate same-head vs post-fix verdicts).
     all_reviews: list[dict[str, Any]] = []
     for row in conn.execute(
-        f"SELECT e.task_id, e.detail, t.status, t.failure_classification, t.rowid "
-        f"FROM task_evidence e JOIN tasks t ON t.id = e.task_id "
-        f"WHERE e.category='ArtifactInput' ORDER BY t.rowid",
+        "SELECT e.task_id, e.detail, t.status, t.failure_classification, t.rowid "
+        "FROM task_evidence e JOIN tasks t ON t.id = e.task_id "
+        "WHERE e.category='ArtifactInput' ORDER BY t.rowid",
     ):
         try:
             payload = json.loads(row["detail"] or "{}")
         except (ValueError, TypeError):
             continue
-        ptask = str(payload.get("producer_task_id") or "")
+        ptask, pexec = _artifact_producer(payload)
         if ptask not in producer_ids:
             continue
-        pexec = str(payload.get("producer_execution_id") or "")
         clf = (row["failure_classification"] or "").lower()
         if row["status"] in OK_STATUSES:
             verdict = "accept"
@@ -245,29 +255,70 @@ def _review_adjudications(
                 "verdict": verdict, "rowid": row["rowid"],
             })
 
-    repair_paths: dict[str, set[str]] = {}
+    # ReviewRepair lives on the repair task (with review_task_id + producer) in production,
+    # or on the producer task itself in legacy fixtures.
+    repairs_by_review: dict[str, list[tuple[str, set[str]]]] = {}
+    repairs_by_producer: dict[str, list[tuple[str, set[str]]]] = {}
+    repair_task_ids: set[str] = set(producer_ids)
     for row in conn.execute(
-        f"SELECT task_id, detail FROM task_evidence WHERE category='ReviewRepair' AND task_id IN ({pmarks})",
-        producer_ids,
+        "SELECT task_id, detail FROM task_evidence WHERE category='ReviewRepair' ORDER BY rowid",
     ):
         try:
             payload = json.loads(row["detail"] or "{}")
         except (ValueError, TypeError):
             continue
+        rev_tid = str(payload.get("review_task_id") or "")
+        rptask, _ = _artifact_producer(payload)
+        if rev_tid not in ids and row["task_id"] not in producer_ids and rptask not in producer_ids:
+            continue
         paths = {str(f.get("path") or "") for f in (payload.get("findings") or []) if isinstance(f, dict) and f.get("path")}
-        if paths:
-            repair_paths.setdefault(row["task_id"], set()).update(paths)
+        repair_task_ids.add(row["task_id"])
+        if rev_tid:
+            repairs_by_review.setdefault(rev_tid, []).append((row["task_id"], paths))
+        owner_ptask = rptask or (row["task_id"] if row["task_id"] in producer_ids else "")
+        if owner_ptask:
+            repairs_by_producer.setdefault(owner_ptask, []).append((row["task_id"], paths))
 
-    changed_by_producer: dict[str, set[str]] = {}
+    rmarks = ",".join("?" * len(repair_task_ids))
+    changed_by_task: dict[str, set[str]] = {}
     for row in conn.execute(
-        f"SELECT task_id, path FROM task_changed_files WHERE task_id IN ({pmarks})",
-        producer_ids,
+        f"SELECT task_id, path FROM task_changed_files WHERE task_id IN ({rmarks})",
+        sorted(repair_task_ids),
     ):
-        changed_by_producer.setdefault(row["task_id"], set()).add(row["path"])
+        changed_by_task.setdefault(row["task_id"], set()).add(row["path"])
+
+    ok_repair_tasks: set[str] = set()
+    for row in conn.execute(
+        f"SELECT id, status FROM tasks WHERE id IN ({rmarks})",
+        sorted(repair_task_ids),
+    ):
+        if row["status"] in OK_STATUSES:
+            ok_repair_tasks.add(row["id"])
 
     by_producer: dict[str, list[dict[str, Any]]] = {}
     for item in all_reviews:
         by_producer.setdefault(item["ptask"], []).append(item)
+
+    def _has_verified_repair(review_tid: str, ptask: str, rowid: int, pexec: str) -> bool:
+        siblings = by_producer.get(ptask, [])
+        has_later_accept = any(
+            s["pexec"] != pexec and s["verdict"] == "accept" and s["rowid"] > rowid
+            for s in siblings
+        )
+        candidates = repairs_by_review.get(review_tid)
+        if candidates is None:
+            if not has_later_accept:
+                return False
+            candidates = repairs_by_producer.get(ptask, [])
+        for repair_tid, finding_paths in candidates:
+            changed = changed_by_task.get(repair_tid, set())
+            if not changed:
+                continue
+            if finding_paths and not (finding_paths & changed):
+                continue
+            if repair_tid in ok_repair_tasks:
+                return True
+        return False
 
     for row in review_rows:
         tid = row["id"]
@@ -283,31 +334,30 @@ def _review_adjudications(
             if (ptask, pexec) in failed_validations or (ptask, "") in failed_validations:
                 adjudicated[tid] = "false_accept"
                 continue
-            has_same_head_reject = any(
-                s["task_id"] != tid and s["pexec"] == pexec and s["verdict"] == "reject"
-                for s in siblings
-            )
-            has_later_fix_accept = any(
-                s["pexec"] != pexec and s["verdict"] == "accept" and s["rowid"] > row["rowid"]
-                for s in siblings
-            )
-            if has_same_head_reject and has_later_fix_accept:
+            same_head_rejects = [
+                s for s in siblings
+                if s["task_id"] != tid and s["pexec"] == pexec and s["verdict"] == "reject"
+            ]
+            if any(
+                explicit_adjudicated.get(s["task_id"]) == "true_reject"
+                or _has_verified_repair(s["task_id"], ptask, s["rowid"], pexec)
+                for s in same_head_rejects
+            ):
                 adjudicated[tid] = "false_accept"
         elif is_reject:
-            # True REJECT: a later execution of the producer changed a path and passed review.
-            has_later_accept = any(
-                s["pexec"] != pexec and s["verdict"] == "accept" and s["rowid"] > row["rowid"]
-                for s in siblings
-            )
-            findings = repair_paths.get(ptask, set())
-            changed = changed_by_producer.get(ptask, set())
-            if has_later_accept and (not findings or bool(findings & changed)):
+            # True REJECT requires objective repair/diff evidence matching findings (never empty diffs).
+            if _has_verified_repair(tid, ptask, row["rowid"], pexec):
                 adjudicated[tid] = "true_reject"
-            elif any(
-                s["task_id"] != tid and s["pexec"] == pexec and s["verdict"] == "accept"
-                and adjudicated.get(s["task_id"]) != "false_accept"
-                and (ptask, pexec) not in failed_validations
-                for s in siblings
+            # Never manufacture false_reject from an unadjudicated sibling ACCEPT; require
+            # explicit true_accept adjudication on the exact same producer execution.
+            elif (
+                (ptask, pexec) not in failed_validations
+                and (ptask, "") not in failed_validations
+                and any(
+                    s["task_id"] != tid and s["pexec"] == pexec
+                    and explicit_adjudicated.get(s["task_id"]) == "true_accept"
+                    for s in siblings
+                )
             ):
                 adjudicated[tid] = "false_reject"
     return adjudicated
