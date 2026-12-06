@@ -2133,7 +2133,11 @@ class GoalService:
 
                 producer = self.store.get_task(links[source_id]["task_id"])
                 accepted = artifacts._load_evidence(producer, artifacts.ACCEPTED_CATEGORY, producer.execution_id)
-                if not isinstance(accepted, Mapping) or accepted.get("task_id") != producer.id:
+                if (
+                    not isinstance(accepted, Mapping)
+                    or accepted.get("task_id") != producer.id
+                    or accepted.get("commit") != head_sha
+                ):
                     if owns_transaction:
                         self.store._conn.execute("COMMIT")
                     return None

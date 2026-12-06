@@ -426,7 +426,7 @@ class LandingLoopController:
                            and checks[name].get("status") == "completed"
                            and checks[name].get("conclusion") not in {"success", "SUCCESS"}), None)
             if failed is not None:
-                if self.goals is not None:
+                if self.goals is not None and pr.get("draft") is True and failed in {"baseline", "state-gate"}:
                     summary_reader = getattr(self.github, "observe_failed_check_summary", None)
                     try:
                         summary = tuple(summary_reader(state, failed)) if callable(summary_reader) else ()

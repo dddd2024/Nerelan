@@ -672,13 +672,82 @@ def test_request_failed_check_repair_preserves_full_accepted_artifact_and_binds_
     outcome = goal_service.request_failed_check_repair(
         saved.id,
         check_name="baseline",
-        head_sha=head,
+        head_sha=accepted["commit"],
         failed_lines=["FAILED test_app.py::test_ok"],
         identity=state["identity"],
     )
     assert outcome is not None
     bound = artifacts.bind_consumer_input(store.task_store, outcome["to_task_id"])
     assert bound["producer"] == accepted
+
+
+def test_ready_pr_and_diverged_head_fail_closed_without_creating_repairs(tmp_path, monkeypatch):
+    from reverse_agent.platform_v1 import artifact_handoff as artifacts, functional_validation as fv
+    from reverse_agent.platform_v1.goal_service import GoalService
+
+    store, window, state, github, loop, now = progress_loop(tmp_path, monkeypatch)
+    goal_service = GoalService(store=store.task_store, control_store=store, max_review_rounds=3)
+    saved = store.save_goal_plan(
+        state["goal_id"],
+        expected_revision=1,
+        spec_markdown="spec",
+        plan_markdown="plan",
+        tasks=[
+            {"id": "implement", "title": "Implement", "instruction": "Fix", "capability": "execute_task",
+             "kind": "code", "allowed_paths": ["app.py"],
+             "validation_checks": [{"profile_id": "python_pytest", "working_directory": ".", "targets": ["tests/test_a.py"]}]},
+            {"id": "review", "title": "Review", "instruction": "Review", "capability": "validate_task",
+             "kind": "review", "dependencies": ["implement"], "artifact_input": {"plan_task_id": "implement"}},
+        ],
+        acceptance_criteria=["green CI"],
+    )
+    store.approve_goal(saved.id, expected_revision=saved.revision)
+    producer = store.task_store.create_task(
+        title="Implement", repository=saved.repository, executor_kind="deterministic_fixture", idempotency_key="p1895-closed-impl"
+    )
+    reviewer = store.task_store.create_task(
+        title="Review", repository=saved.repository, executor_kind="deterministic_fixture", idempotency_key="p1895-closed-rev"
+    )
+    store.link_goal_task(saved.id, goal_revision=saved.revision, plan_task_id="implement", task_id=producer.id, dependencies=(), seq=0)
+    store.link_goal_task(saved.id, goal_revision=saved.revision, plan_task_id="review", task_id=reviewer.id, dependencies=("implement",), seq=1)
+    goal = store.get_goal(saved.id)
+    plan_impl = goal_service._normalize_task(goal.tasks[0], seq=0)
+    fn_contract = fv.freeze_contract(store.task_store, producer, goal=goal, plan_task=plan_impl, base_commit="a" * 40)
+    artifacts.freeze_handoff_contract(store.task_store, producer, goal=goal, plan_task=plan_impl, base_commit="a" * 40)
+    store.task_store._bind_artifact_evidence(
+        producer.id,
+        category=artifacts.ACCEPTED_CATEGORY,
+        label=producer.execution_id,
+        document={
+            "version": 1, "task_id": producer.id, "execution_id": producer.execution_id,
+            "repository": saved.repository, "goal_id": goal.id, "goal_revision": goal.revision,
+            "goal_artifact_digest": goal.artifact_digest, "plan_task_id": "implement",
+            "base_commit": "a" * 40, "contract_digest": fv.digest(fn_contract),
+            "result_digest": "d" * 64, "source_head": github.head, "tree": "e" * 40,
+            "commit": github.head, "ref": "refs/nerelan/accepted/p1895-fc", "run_id": "", "lease_epoch": None,
+        },
+    )
+    loop.goals = goal_service
+
+    # 1. Ready PR failing baseline or landing-state-gate must park without creating repairs.
+    github.draft = False
+    github.bad_check = "red"
+    ready_res = step(loop, state, window, now)
+    assert ready_res["phase"] == "BLOCKED"
+    assert ready_res["parking_reason"] == "required_check_failed:baseline"
+    assert list(store.list_task_escalations(saved.id)) == []
+
+    # 2. Draft PR whose head diverged from AcceptedArtifact commit (e.g. post-update_branch merge) must park without repairs.
+    github.draft = True
+    merge_head = "9" * 40
+    github.head = merge_head
+    diverged = store.ensure_landing(
+        repository=saved.repository, goal_id=saved.id, pr_number=1, head_sha=merge_head, review_round=2,
+    )
+    div_res = step(loop, diverged, window, now)
+    assert div_res["phase"] == "BLOCKED"
+    assert div_res["parking_reason"] == "required_check_failed:baseline"
+    assert list(store.list_task_escalations(saved.id)) == []
 
 
 def test_live_landing_observe_failed_check_summary_uses_actions_job_logs(tmp_path):
