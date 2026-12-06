@@ -402,3 +402,63 @@ def test_amended_landed_goal_without_new_tasks_does_not_inherit_prior_landing():
     report = build_report(control, store, window.id)
     assert report["accepted_delivery_costs"] == []
     assert report["cost_per_accepted_delivery"]["accepted_goal_count"] == 0
+
+
+def test_local_delivery_and_advisory_review_findings_count_as_accepted_deliveries():
+    import json
+
+    store = TaskStore(":memory:")
+    control = PlatformControlStore(store)
+    autonomy = AutonomyService(control_store=control, capabilities=CapabilityRegistry())
+    window = _budget_window(autonomy, policy_id="local-and-gate", max_tokens=0, reservation=0)
+
+    # 1. LocalDelivery / DELIVERED goal counts cleanly.
+    g_local = control.create_goal(title="Local proj", objective="Deliver locally", repository="local/quota-report", idempotency_key="g-loc", window_id=window.id)
+    t_loc = store.create_task(title="local-impl", repository="local/quota-report")
+    store._conn.execute("UPDATE tasks SET status='COMPLETED' WHERE id=?", (t_loc.id,))
+    store._conn.execute("UPDATE platform_goals SET status='COMPLETED' WHERE id=?", (g_local.id,))
+    control.link_goal_task(g_local.id, goal_revision=1, plan_task_id="implement", task_id=t_loc.id, dependencies=(), seq=1)
+    store.add_evidence(
+        t_loc.id, category="LocalDelivery", label=f"nerelan/{g_local.id}", value="a" * 40,
+        status="DELIVERED", detail=json.dumps({"goal_id": g_local.id, "task_id": t_loc.id, "commit_sha": "a" * 40}),
+    )
+
+    # 2. ModelReview raw REJECT with only low/medium findings passes gate_decision -> accepted.
+    g_adv = control.create_goal(title="Advisory review", objective="Fix", repository="dddd2024/Nerelan", idempotency_key="g-adv", window_id=window.id)
+    t_impl = store.create_task(title="adv-impl", repository="dddd2024/Nerelan")
+    t_rev = store.create_task(title="adv-rev", repository="dddd2024/Nerelan")
+    store._conn.execute("UPDATE tasks SET status='READY_FOR_REVIEW' WHERE id=?", (t_impl.id,))
+    store._conn.execute("UPDATE tasks SET status='COMPLETED' WHERE id=?", (t_rev.id,))
+    store._conn.execute("UPDATE platform_goals SET status='COMPLETED' WHERE id=?", (g_adv.id,))
+    control.link_goal_task(g_adv.id, goal_revision=1, plan_task_id="implement", task_id=t_impl.id, dependencies=(), seq=1)
+    control.link_goal_task(g_adv.id, goal_revision=1, plan_task_id="review", task_id=t_rev.id, dependencies=("implement",), seq=2)
+    store._bind_artifact_evidence(t_impl.id, category="AcceptedArtifact", label=t_impl.execution_id, document={"task_id": t_impl.id, "goal_revision": 1, "commit": "b" * 40, "tree": "c" * 40})
+    store._conn.execute(
+        "INSERT INTO task_evidence (id, task_id, category, label, value, status, detail, raw_json_digest) "
+        "VALUES ('ev-mr-adv', ?, 'ModelReview', ?, 'reject', 'BOUND', ?, 'mr-adv')",
+        (t_rev.id, t_rev.execution_id, json.dumps({"verdict": "REJECT", "findings": [{"severity": "low", "title": "nit"}]})),
+    )
+
+    # 3. ModelReview with high severity finding stays rejected and excluded.
+    g_blk = control.create_goal(title="Blocking review", objective="Fix", repository="dddd2024/Nerelan", idempotency_key="g-blk", window_id=window.id)
+    b_impl = store.create_task(title="blk-impl", repository="dddd2024/Nerelan")
+    b_rev = store.create_task(title="blk-rev", repository="dddd2024/Nerelan")
+    store._conn.execute("UPDATE tasks SET status='READY_FOR_REVIEW' WHERE id=?", (b_impl.id,))
+    store._conn.execute("UPDATE tasks SET status='COMPLETED' WHERE id=?", (b_rev.id,))
+    store._conn.execute("UPDATE platform_goals SET status='COMPLETED' WHERE id=?", (g_blk.id,))
+    control.link_goal_task(g_blk.id, goal_revision=1, plan_task_id="implement", task_id=b_impl.id, dependencies=(), seq=1)
+    control.link_goal_task(g_blk.id, goal_revision=1, plan_task_id="review", task_id=b_rev.id, dependencies=("implement",), seq=2)
+    store._bind_artifact_evidence(b_impl.id, category="AcceptedArtifact", label=b_impl.execution_id, document={"task_id": b_impl.id, "goal_revision": 1, "commit": "d" * 40, "tree": "e" * 40})
+    store._conn.execute(
+        "INSERT INTO task_evidence (id, task_id, category, label, value, status, detail, raw_json_digest) "
+        "VALUES ('ev-mr-blk', ?, 'ModelReview', ?, 'reject', 'BOUND', ?, 'mr-blk')",
+        (b_rev.id, b_rev.execution_id, json.dumps({"verdict": "REJECT", "findings": [{"severity": "high", "title": "bug"}]})),
+    )
+    store._conn.commit()
+
+    report = build_report(control, store, window.id)
+    by_id = {row["goal_id"]: row for row in report["accepted_delivery_costs"]}
+    assert set(by_id) == {g_local.id, g_adv.id}
+    assert by_id[g_local.id]["acceptance_basis"] == "local_delivery"
+    assert by_id[g_adv.id]["acceptance_basis"] == "independent_model_review"
+    assert g_blk.id not in by_id

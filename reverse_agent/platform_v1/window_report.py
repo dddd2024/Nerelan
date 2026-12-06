@@ -258,14 +258,22 @@ def _goal_acceptance_basis(
     if any(r.get("status") == "READY_FOR_REVIEW_FIXTURE" for r in current_tasks):
         return None
     try:
+        local_row = conn.execute(
+            f"SELECT 1 FROM task_evidence WHERE task_id IN ({placeholders}) "
+            "AND category = 'LocalDelivery' AND status = 'DELIVERED' LIMIT 1",
+            tuple(task_ids),
+        ).fetchone()
+        if local_row:
+            return "local_delivery"
         dir_row = conn.execute(
             f"SELECT 1 FROM task_evidence WHERE task_id IN ({placeholders}) "
-            "AND category = 'DirectoryDelivery' AND status = 'BOUND' LIMIT 1",
+            "AND category = 'DirectoryDelivery' AND status IN ('BOUND', 'DELIVERED') LIMIT 1",
             tuple(task_ids),
         ).fetchone()
         if dir_row:
             return "directory_delivery"
         if accepted_task_ids:
+            from . import model_review
             review_rows = conn.execute(
                 f"SELECT e.task_id, e.detail FROM task_evidence e JOIN tasks t ON t.id = e.task_id "
                 f"WHERE e.task_id IN ({placeholders}) AND e.category = 'ModelReview' "
@@ -277,12 +285,13 @@ def _goal_acceptance_basis(
                     payload = json.loads(r["detail"] or "{}")
                 except (TypeError, ValueError):
                     continue
-                verdict = str(
-                    payload.get("verdict")
-                    or (payload.get("result") or {}).get("verdict")
-                    or ""
-                ).upper()
-                if verdict != "ACCEPT":
+                result_doc = payload.get("result") if isinstance(payload.get("result"), Mapping) else payload
+                if not isinstance(result_doc, Mapping):
+                    continue
+                verdict = str(result_doc.get("verdict") or "").upper()
+                if verdict not in {"ACCEPT", "REJECT"}:
+                    continue
+                if model_review.gate_decision(result_doc) != "ACCEPT":
                     continue
                 in_row = conn.execute(
                     "SELECT detail FROM task_evidence WHERE task_id = ? AND category = 'ArtifactInput' AND status = 'BOUND' LIMIT 1",
@@ -296,7 +305,7 @@ def _goal_acceptance_basis(
                             continue
                     except (TypeError, ValueError):
                         continue
-                rev_head = str(payload.get("head") or (payload.get("result") or {}).get("head") or "")
+                rev_head = str(payload.get("head") or result_doc.get("head") or "")
                 if rev_head and accepted_commits and rev_head not in accepted_commits:
                     continue
                 return "independent_model_review"
