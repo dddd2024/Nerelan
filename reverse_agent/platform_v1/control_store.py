@@ -460,6 +460,7 @@ class PlatformControlStore:
                 );
                 """
             )
+            self._conn.execute("CREATE TABLE IF NOT EXISTS platform_conflict_repair_attempts (identity TEXT NOT NULL, authority TEXT NOT NULL, failure_reason TEXT NOT NULL DEFAULT '', rearmed_from TEXT NOT NULL DEFAULT '', PRIMARY KEY(identity, authority))")
             self._conn.execute("CREATE TABLE IF NOT EXISTS platform_quota_admissions (task_id TEXT PRIMARY KEY REFERENCES tasks(id), binding_ref TEXT NOT NULL, account_ref TEXT NOT NULL, evidence_json TEXT NOT NULL, need_json TEXT NOT NULL, small_task INTEGER NOT NULL, safety_buffer REAL NOT NULL, verdict_json TEXT NOT NULL DEFAULT '{}')")
             # Owner-approved standing window policies (Governance v2.1 D, #1310).
             self._conn.execute("CREATE TABLE IF NOT EXISTS platform_standing_windows (policy_id TEXT PRIMARY KEY, window_hours INTEGER NOT NULL, renew_until TEXT NOT NULL, status TEXT NOT NULL, stop_reason TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL)")
@@ -621,6 +622,62 @@ class PlatformControlStore:
             ).fetchall()
         return tuple(dict(row) for row in rows)
 
+    def rearm_host_conflict_repairs(self, window_id: str, authority: str) -> None:
+        """Scan a bounded batch of eligible failures in the active window."""
+        if not authority:
+            return
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT s.identity FROM platform_landing_state s JOIN platform_goals g ON g.id=s.goal_id "
+                "WHERE s.phase='BLOCKED' AND g.window_id=? AND s.parking_reason IN ("
+                "'conflict_repair_branch_unknown','conflict_repair_repo_unavailable',"
+                "'conflict_repair_commits_unavailable','conflict_repair_worktree_add_failed',"
+                "'conflict_repair_merge_failed_without_conflicts','conflict_repair_resolver_exception') "
+                "AND EXISTS (SELECT 1 FROM platform_conflict_repair_attempts a WHERE a.identity=s.identity "
+                "AND a.failure_reason=s.parking_reason AND a.authority<>?) "
+                "AND NOT EXISTS (SELECT 1 FROM platform_conflict_repair_attempts a "
+                "WHERE a.identity=s.identity AND a.authority=?) ORDER BY s.rowid LIMIT 10",
+                (window_id, authority, authority)).fetchall()
+        for row in rows:
+            self.prepare_conflict_repair(row["identity"], authority)
+
+    def prepare_conflict_repair(self, identity: str, authority: str) -> dict[str, Any]:
+        """Re-arm known host failures once per authority and preserve the reason."""
+        host_failures = {
+            "conflict_repair_branch_unknown", "conflict_repair_repo_unavailable",
+            "conflict_repair_commits_unavailable", "conflict_repair_worktree_add_failed",
+            "conflict_repair_merge_failed_without_conflicts", "conflict_repair_resolver_exception",
+        }
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                landing = self.get_landing(identity)
+                reason = landing["parking_reason"]
+                prior = self._conn.execute(
+                    "SELECT authority FROM platform_conflict_repair_attempts WHERE identity=? "
+                    "AND failure_reason=? AND authority<>? ORDER BY rowid DESC LIMIT 1",
+                    (identity, reason, authority)).fetchone()
+                if authority and landing["phase"] == "BLOCKED":
+                    if reason == "pull_request_merge_conflict":
+                        self._conn.execute(
+                            "INSERT OR IGNORE INTO platform_conflict_repair_attempts(identity,authority) VALUES (?,?)",
+                            (identity, authority))
+                    elif reason in host_failures and prior is not None:
+                        inserted = self._conn.execute(
+                            "INSERT OR IGNORE INTO platform_conflict_repair_attempts "
+                            "(identity,authority,rearmed_from) VALUES (?,?,?)",
+                            (identity, authority, json.dumps({"authority": prior["authority"], "reason": reason})))
+                        if inserted.rowcount == 1:
+                            self._conn.execute(
+                                "UPDATE platform_landing_state SET parking_reason='pull_request_merge_conflict', "
+                                "next_attempt_ms=0 WHERE identity=? AND phase='BLOCKED' AND parking_reason=?",
+                                (identity, reason))
+                self._conn.commit()
+                return self.get_landing(identity)
+            except BaseException:
+                self._conn.rollback()
+                raise
+
     def count_conflict_repairs(self, goal_id: str, pr_number: int) -> int:
         """Count completed conflict repairs (pushed and superseded) for (goal_id, pr_number).
 
@@ -654,6 +711,10 @@ class PlatformControlStore:
             )
             if cur.rowcount != 1:
                 raise TaskStoreError("landing_state_changed")
+            self._conn.execute(
+                "UPDATE platform_conflict_repair_attempts SET failure_reason=? WHERE identity=? "
+                "AND rowid=(SELECT MAX(rowid) FROM platform_conflict_repair_attempts WHERE identity=?)",
+                (parking_reason.strip(), identity, identity))
             return self.get_landing(identity)
 
     def complete_conflict_repair_landing(

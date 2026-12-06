@@ -636,6 +636,7 @@ class UnattendedCoordinator:
                     continue
                 self.landing_loop.tick(row["identity"], window_id=goal.window_id)
         if window is not None and self.conflict_repairer is not None and not self._refresh_disk_hold():
+            self.control_store.rearm_host_conflict_repairs(window.id, self.execution_authority_sha)
             for crow in self.control_store.list_conflict_blocked_landings(limit=10):
                 cgoal = self.control_store.get_goal(crow["goal_id"])
                 if cgoal.window_id != window.id:
@@ -661,6 +662,7 @@ class UnattendedCoordinator:
                             landing_state,
                             main_sha=str(observed["main_sha"]),
                             pr_branch=observed.get("head_branch"),
+                            execution_authority_sha=self.execution_authority_sha,
                         )
                         break
                 except Exception as exc:  # noqa: BLE001 - bounded conflict repair never blocks coordinator
