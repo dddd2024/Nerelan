@@ -247,7 +247,7 @@ def team_tasks(label: str, checks: list[dict[str, Any]], allowed_paths: list[str
     implement = {"id": "implement", "title": f"Implement {label}",
                  "instruction": "Follow the Goal objective and its scope rules.", "kind": "code",
                  "difficulty": difficulty["implement"], "difficulty_signals": difficulty["signals"],
-                 "verifiability": verifiability}
+                 "verifiability": verifiability, "change_risk": effective_tier}
     if not checks:
         return [implement]
     implement["validation_checks"] = checks
@@ -255,7 +255,8 @@ def team_tasks(label: str, checks: list[dict[str, Any]], allowed_paths: list[str
         implement["allowed_paths"] = allowed_paths
     review = {"id": "review", "title": f"Review {label}", "kind": "review", "agent_role": "reviewer",
               "difficulty": difficulty["review"], "difficulty_signals": difficulty["signals"], "dependencies": ["implement"],
-              "artifact_input": {"plan_task_id": "implement"}, "validation_checks": checks, "verifiability": verifiability,
+              "artifact_input": {"plan_task_id": "implement"}, "validation_checks": checks,
+              "verifiability": verifiability, "change_risk": effective_tier,
               "instruction": ("Review the implementation against the Goal objective: correctness, the "
                               "tests it names, and the scope rules. Do not modify files.")}
     return [implement, review]

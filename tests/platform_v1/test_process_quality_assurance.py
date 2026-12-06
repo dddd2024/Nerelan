@@ -241,3 +241,48 @@ def test_goal_service_normalizes_and_validates_verifiability_and_change_risk():
             {"id": "badr", "title": "Bad", "instruction": "x", "change_risk": "R9"},
             seq=0,
         )
+
+
+def test_quick_start_to_router_pipeline_enforces_change_risk_r2():
+    from reverse_agent.platform_v1.goal_service import GoalService
+    from reverse_agent.platform_v1.model_router import select_model
+
+    checks = [{"profile_id": "python_pytest", "working_directory": ".", "targets": ["tests/test_a.py"]}]
+    planned_raw = team_tasks("#1507", checks, ["app.py"], "Update app", risk_tier="R2")
+    assert planned_raw[0]["change_risk"] == "R2"
+    assert planned_raw[1]["change_risk"] == "R2"
+    impl = GoalService._normalize_task(planned_raw[0], seq=0)
+    assert impl.change_risk == "R2"
+
+    proven = {
+        "binding_id": "opencode/proven-mid",
+        "executor_id": "opencode",
+        "model_id": "provider/proven-3",
+        "cost_class": "subscription",
+        "availability": {"state": "DEGRADED", "detail": "cooldown"},
+    }
+    unproven = {
+        "binding_id": "opencode/unproven-free",
+        "executor_id": "opencode",
+        "model_id": "provider/unproven-free",
+        "cost_class": "free",
+        "availability": {"state": "AVAILABLE"},
+    }
+    profiles = {
+        "opencode/proven-mid": {
+            "task_buckets": {"code:2": {"attempts": 4, "success_rate": 1.0, "timeouts": 0}},
+        }
+    }
+    decision = select_model(
+        [proven, unproven],
+        difficulty=impl.difficulty,
+        kind=impl.kind,
+        profiles=profiles,
+        exploration_draw=0.0,
+        exploration_budget=0.2,
+        verifiability=impl.verifiability,
+        change_risk=impl.change_risk,
+    )
+    assert decision["binding_ref"] == "opencode/proven-mid"
+    assert decision["strict_quality_floor"] is True
+    assert decision["change_risk"] == "R2"

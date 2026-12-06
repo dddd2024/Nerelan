@@ -101,27 +101,71 @@ def build_report(control_store: Any, task_store: TaskStore, window_id: str) -> d
     }
 
 
-def _all_goal_task_rows(control_store: Any, task_store: TaskStore, goal_id: str) -> list[dict[str, str]]:
+def _all_goal_task_rows(control_store: Any, task_store: TaskStore, goal_id: str) -> list[dict[str, Any]]:
+    """Collect every attempt (active links + superseded escalations) for one Goal (#1533)."""
+    conn = task_store._conn
+    seen: dict[str, dict[str, Any]] = {}
     try:
-        rows = task_store._conn.execute(
+        links = conn.execute(
             "SELECT l.plan_task_id, l.task_id, t.status, t.failure_classification "
             "FROM platform_goal_task_links l JOIN tasks t ON t.id = l.task_id "
-            "WHERE l.goal_id = ? ORDER BY l.seq ASC, l.rowid ASC",
+            "WHERE l.goal_id = ? ORDER BY l.goal_revision ASC, l.seq ASC, l.rowid ASC",
             (goal_id,),
         ).fetchall()
     except Exception:
-        rows = []
-    if rows:
-        seen: dict[str, dict[str, str]] = {}
-        for r in rows:
-            tid = str(r["task_id"])
-            if tid not in seen:
-                seen[tid] = {
-                    "plan_task_id": str(r["plan_task_id"] or ""),
-                    "task_id": tid,
-                    "status": str(r["status"] or ""),
-                    "failure_classification": str(r["failure_classification"] or ""),
+        links = []
+    for r in links:
+        tid = str(r["task_id"])
+        seen[tid] = {
+            "plan_task_id": str(r["plan_task_id"] or ""),
+            "task_id": tid,
+            "status": str(r["status"] or ""),
+            "failure_classification": str(r["failure_classification"] or ""),
+            "escalation_reasons": [],
+            "active": True,
+        }
+    try:
+        escalations = conn.execute(
+            "SELECT e.plan_task_id, e.from_task_id, e.to_task_id, e.reason, "
+            "ft.status AS from_status, ft.failure_classification AS from_failure, "
+            "tt.status AS to_status, tt.failure_classification AS to_failure "
+            "FROM platform_task_escalations e "
+            "LEFT JOIN tasks ft ON ft.id = e.from_task_id "
+            "LEFT JOIN tasks tt ON tt.id = e.to_task_id "
+            "WHERE e.goal_id = ? ORDER BY e.goal_revision ASC, e.step ASC",
+            (goal_id,),
+        ).fetchall()
+    except Exception:
+        escalations = []
+    for e in escalations:
+        pid = str(e["plan_task_id"] or "")
+        reason = str(e["reason"] or "")
+        from_id = str(e["from_task_id"] or "")
+        to_id = str(e["to_task_id"] or "")
+        if from_id and from_id not in seen:
+            seen[from_id] = {
+                "plan_task_id": pid,
+                "task_id": from_id,
+                "status": str(e["from_status"] or ""),
+                "failure_classification": str(e["from_failure"] or ""),
+                "escalation_reasons": [],
+                "active": False,
+            }
+        if to_id:
+            entry = seen.get(to_id)
+            if entry is None:
+                entry = {
+                    "plan_task_id": pid,
+                    "task_id": to_id,
+                    "status": str(e["to_status"] or ""),
+                    "failure_classification": str(e["to_failure"] or ""),
+                    "escalation_reasons": [],
+                    "active": False,
                 }
+                seen[to_id] = entry
+            if reason:
+                entry["escalation_reasons"].append(reason)
+    if seen:
         return list(seen.values())
     return [
         {
@@ -129,15 +173,113 @@ def _all_goal_task_rows(control_store: Any, task_store: TaskStore, goal_id: str)
             "task_id": str(link["task_id"]),
             "status": str(link.get("status") or ""),
             "failure_classification": str(link.get("failure_classification") or ""),
+            "escalation_reasons": [],
+            "active": True,
         }
         for link in control_store.list_goal_tasks(goal_id)
     ]
 
 
+def _goal_acceptance_basis(
+    task_store: TaskStore, goal: Any, task_rows: list[dict[str, Any]]
+) -> str | None:
+    """Require durable acceptance evidence rather than EXECUTION_ONLY completion (#1533)."""
+    import json
+    conn = task_store._conn
+    try:
+        landed = conn.execute(
+            "SELECT 1 FROM platform_landing_state WHERE goal_id = ? AND phase = 'COMPLETE' LIMIT 1",
+            (goal.id,),
+        ).fetchone()
+        if landed:
+            return "landing_merged"
+        merged_receipt = conn.execute(
+            "SELECT 1 FROM platform_landing_receipts r "
+            "JOIN platform_landing_state s ON s.identity = r.identity "
+            "WHERE s.goal_id = ? AND r.operation = 'merge' AND r.outcome = 'SUCCEEDED' LIMIT 1",
+            (goal.id,),
+        ).fetchone()
+        if merged_receipt:
+            return "landing_merged"
+    except Exception:
+        pass
+
+    if getattr(goal, "status", "") != "COMPLETED" or not task_rows:
+        return None
+    if any(r.get("active") and r.get("status") == "READY_FOR_REVIEW_FIXTURE" for r in task_rows):
+        return None
+    task_ids = [r["task_id"] for r in task_rows]
+    placeholders = ",".join("?" for _ in task_ids)
+    try:
+        dir_row = conn.execute(
+            f"SELECT 1 FROM task_evidence WHERE task_id IN ({placeholders}) "
+            "AND category = 'DirectoryDelivery' AND status = 'BOUND' LIMIT 1",
+            tuple(task_ids),
+        ).fetchone()
+        if dir_row:
+            return "directory_delivery"
+        has_accepted_artifact = bool(conn.execute(
+            f"SELECT 1 FROM task_evidence WHERE task_id IN ({placeholders}) "
+            "AND category = 'AcceptedArtifact' AND status = 'BOUND' LIMIT 1",
+            tuple(task_ids),
+        ).fetchone())
+        if has_accepted_artifact:
+            review_rows = conn.execute(
+                f"SELECT e.detail FROM task_evidence e JOIN tasks t ON t.id = e.task_id "
+                f"WHERE e.task_id IN ({placeholders}) AND e.category = 'ModelReview' "
+                "AND e.status = 'BOUND' AND t.status IN ('READY_FOR_REVIEW', 'COMPLETED')",
+                tuple(task_ids),
+            ).fetchall()
+            for r in review_rows:
+                try:
+                    payload = json.loads(r["detail"] or "{}")
+                except (TypeError, ValueError):
+                    continue
+                verdict = str(
+                    payload.get("verdict")
+                    or (payload.get("result") or {}).get("verdict")
+                    or ""
+                ).upper()
+                if verdict == "ACCEPT":
+                    return "independent_model_review"
+    except Exception:
+        return None
+    return None
+
+
+def _row_usage_state(row: Mapping[str, Any]) -> tuple[str, int, int]:
+    """Classify one usage row as observed/partial/unknown without inventing missing counters."""
+    status = str(row.get("status") or "")
+    if status not in {"OBSERVED", "PARTIAL"}:
+        return "unknown", 0, 0
+    required = ["input_units", "cache_read_units", "cache_write_units", "output_units"]
+    if row.get("source_kind") != "native_summary":
+        required.append("reasoning_units")
+    present = [type(row.get(k)) is int and row[k] >= 0 for k in required]
+    if not any(present):
+        return "unknown", 0, 0
+    cache_read = int(row.get("cache_read_units") or 0) if type(row.get("cache_read_units")) is int else 0
+    reasoning = (
+        0
+        if row.get("source_kind") == "native_summary" or type(row.get("reasoning_units")) is not int
+        else int(row.get("reasoning_units") or 0)
+    )
+    measured = (
+        (int(row["input_units"]) if type(row.get("input_units")) is int else 0)
+        + cache_read
+        + (int(row["cache_write_units"]) if type(row.get("cache_write_units")) is int else 0)
+        + (int(row["output_units"]) if type(row.get("output_units")) is int else 0)
+        + reasoning
+    )
+    if status == "OBSERVED" and all(present):
+        return "observed", measured, cache_read
+    return "partial", measured, cache_read
+
+
 def _accepted_delivery_costs(
     control_store: Any, task_store: TaskStore, goals: Any
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Lifecycle cost per accepted Goal (#1533/#1304/#1267/#1527), keeping unknown distinct from 0."""
+    """Lifecycle cost per accepted Goal (#1533/#1304/#1267/#1527), keeping unknown/partial distinct from complete."""
     from .usage_ledger import cost_equivalent_units
 
     conn = task_store._conn
@@ -150,10 +292,11 @@ def _accepted_delivery_costs(
 
     deliveries: list[dict[str, Any]] = []
     for goal in goals:
-        if getattr(goal, "status", "") != "COMPLETED":
-            continue
         task_rows = _all_goal_task_rows(control_store, task_store, goal.id)
         if not task_rows:
+            continue
+        acceptance_basis = _goal_acceptance_basis(task_store, goal, task_rows)
+        if acceptance_basis is None:
             continue
         attempt_count = len(task_rows)
         failed_attempts = 0
@@ -161,11 +304,13 @@ def _accepted_delivery_costs(
         review_attempts = 0
         planning_attempts = 0
         observed_usage_tasks = 0
+        partial_usage_tasks = 0
         unknown_usage_tasks = 0
         observed_equiv_tasks = 0
         observed_cost_tasks = 0
+        partial_cost_tasks = 0
         unknown_cost_tasks = 0
-        total_tokens_sum = 0
+        measured_tokens_sum = 0
         cache_read_sum = 0
         cost_equivalent_sum = 0
         cost_micro_sum = 0
@@ -176,9 +321,14 @@ def _accepted_delivery_costs(
             tid = item["task_id"]
             plan_id = item["plan_task_id"]
             status = item["status"]
+            esc_reasons = tuple(item.get("escalation_reasons") or ())
             if status in {"FAILED", "BLOCKED", "INTERRUPTED", "CANCELLED"}:
                 failed_attempts += 1
-            if plan_id.startswith("conflict-repair:") or plan_id.startswith("repair"):
+            if (
+                plan_id.startswith("conflict-repair:")
+                or plan_id.startswith("repair")
+                or any(r.startswith("model_review_repair:") or "repair" in r or "conflict" in r for r in esc_reasons)
+            ):
                 rework_attempts += 1
             else:
                 try:
@@ -229,52 +379,52 @@ def _accepted_delivery_costs(
                 unknown_usage_tasks += 1
                 unknown_cost_tasks += 1
                 continue
-            has_tokens = all(
-                row.get("status") in {"OBSERVED", "PARTIAL"}
-                and (
-                    any(type(row.get(k)) is int and row[k] >= 0 for k in ("input_units", "cache_read_units", "cache_write_units", "output_units"))
-                    or (row.get("source_kind") != "native_summary" and type(row.get("reasoning_units")) is int and row["reasoning_units"] >= 0)
-                )
-                for row in obs_rows
-            )
-            if has_tokens:
+
+            row_states = [_row_usage_state(row) for row in obs_rows]
+            if all(state == "observed" for state, _, _ in row_states):
                 observed_usage_tasks += 1
-                for row in obs_rows:
-                    reasoning = 0 if row.get("source_kind") == "native_summary" else int(row.get("reasoning_units") or 0)
-                    cache_read = int(row.get("cache_read_units") or 0)
-                    cache_read_sum += cache_read
-                    total_tokens_sum += (
-                        int(row.get("input_units") or 0)
-                        + cache_read
-                        + int(row.get("cache_write_units") or 0)
-                        + int(row.get("output_units") or 0)
-                        + reasoning
-                    )
+                measured_tokens_sum += sum(m for _, m, _ in row_states)
+                cache_read_sum += sum(c for _, _, c in row_states)
+            elif any(state in {"observed", "partial"} for state, _, _ in row_states):
+                partial_usage_tasks += 1
+                measured_tokens_sum += sum(m for state, m, _ in row_states if state in {"observed", "partial"})
+                cache_read_sum += sum(c for state, _, c in row_states if state in {"observed", "partial"})
             else:
                 unknown_usage_tasks += 1
+
             eq_vals = [cost_equivalent_units(row) for row in obs_rows]
             if all(v is not None for v in eq_vals):
                 observed_equiv_tasks += 1
                 cost_equivalent_sum += sum(int(v) for v in eq_vals if v is not None)
-            if all(row.get("status") == "OBSERVED" and type(row.get("cost_micro_units")) is int for row in obs_rows):
+            has_all_cost = all(row.get("status") == "OBSERVED" and type(row.get("cost_micro_units")) is int for row in obs_rows)
+            has_any_cost = any(row.get("status") in {"OBSERVED", "PARTIAL"} and type(row.get("cost_micro_units")) is int for row in obs_rows)
+            if has_all_cost:
                 observed_cost_tasks += 1
                 cost_micro_sum += sum(int(row["cost_micro_units"]) for row in obs_rows)
+            elif has_any_cost:
+                partial_cost_tasks += 1
+                cost_micro_sum += sum(
+                    int(row["cost_micro_units"])
+                    for row in obs_rows
+                    if row.get("status") in {"OBSERVED", "PARTIAL"} and type(row.get("cost_micro_units")) is int
+                )
             else:
                 unknown_cost_tasks += 1
 
         usage_cov = (
-            "observed" if unknown_usage_tasks == 0 and observed_usage_tasks > 0
-            else "partial" if observed_usage_tasks > 0
+            "observed" if observed_usage_tasks == attempt_count and partial_usage_tasks == 0 and unknown_usage_tasks == 0
+            else "partial" if (observed_usage_tasks > 0 or partial_usage_tasks > 0)
             else "unknown"
         )
         cost_cov = (
-            "observed" if unknown_cost_tasks == 0 and observed_cost_tasks > 0
-            else "partial" if observed_cost_tasks > 0
+            "observed" if observed_cost_tasks == attempt_count and partial_cost_tasks == 0 and unknown_cost_tasks == 0
+            else "partial" if (observed_cost_tasks > 0 or partial_cost_tasks > 0)
             else "unknown"
         )
         deliveries.append({
             "goal_id": goal.id,
             "title": goal.title,
+            "acceptance_basis": acceptance_basis,
             "attempt_count": attempt_count,
             "planning_attempts": planning_attempts,
             "review_attempts": review_attempts,
@@ -283,33 +433,40 @@ def _accepted_delivery_costs(
             "usage_coverage": usage_cov,
             "cost_coverage": cost_cov,
             "observed_usage_tasks": observed_usage_tasks,
+            "partial_usage_tasks": partial_usage_tasks,
             "unknown_usage_tasks": unknown_usage_tasks,
-            "total_tokens": total_tokens_sum if observed_usage_tasks > 0 else None,
-            "cache_read_tokens": cache_read_sum if observed_usage_tasks > 0 else None,
+            "total_tokens": measured_tokens_sum if usage_cov == "observed" else None,
+            "measured_tokens": measured_tokens_sum if usage_cov != "unknown" else None,
+            "cache_read_tokens": cache_read_sum if usage_cov != "unknown" else None,
             "cost_equivalent_tokens": cost_equivalent_sum if observed_equiv_tasks == attempt_count and observed_equiv_tasks > 0 else None,
-            "cost_micro_units": cost_micro_sum if observed_cost_tasks > 0 else None,
+            "cost_micro_units": cost_micro_sum if cost_cov == "observed" else None,
+            "measured_cost_micro_units": cost_micro_sum if cost_cov != "unknown" else None,
             "wall_seconds": round(wall_seconds_sum, 3) if wall_observed > 0 else None,
         })
 
     accepted_count = len(deliveries)
     obs_deliv = [d for d in deliveries if d["total_tokens"] is not None]
+    partial_deliv = [d for d in deliveries if d["usage_coverage"] == "partial"]
+    measured_deliv = [d for d in deliveries if d["measured_tokens"] is not None]
     obs_eq_deliv = [d for d in deliveries if d["cost_equivalent_tokens"] is not None]
     obs_cost_deliv = [d for d in deliveries if d["cost_micro_units"] is not None]
     summary = {
         "accepted_goal_count": accepted_count,
         "observed_usage_deliveries": len(obs_deliv),
+        "partial_usage_deliveries": len(partial_deliv),
         "observed_cost_deliveries": len(obs_cost_deliv),
         "usage_coverage": (
             "observed" if accepted_count and len(obs_deliv) == accepted_count and all(d["usage_coverage"] == "observed" for d in deliveries)
-            else "partial" if obs_deliv
+            else "partial" if measured_deliv
             else "unknown"
         ),
         "cost_coverage": (
             "observed" if accepted_count and len(obs_cost_deliv) == accepted_count and all(d["cost_coverage"] == "observed" for d in deliveries)
-            else "partial" if obs_cost_deliv
+            else "partial" if any(d["measured_cost_micro_units"] is not None for d in deliveries)
             else "unknown"
         ),
         "avg_tokens_per_delivery": round(sum(d["total_tokens"] for d in obs_deliv) / len(obs_deliv), 2) if obs_deliv else None,
+        "avg_measured_tokens_per_delivery": round(sum(d["measured_tokens"] for d in measured_deliv) / len(measured_deliv), 2) if measured_deliv else None,
         "avg_cost_equivalent_per_delivery": round(sum(d["cost_equivalent_tokens"] for d in obs_eq_deliv) / len(obs_eq_deliv), 2) if obs_eq_deliv else None,
         "avg_cost_micro_units_per_delivery": round(sum(d["cost_micro_units"] for d in obs_cost_deliv) / len(obs_cost_deliv), 2) if obs_cost_deliv else None,
         "total_attempts": sum(d["attempt_count"] for d in deliveries),
