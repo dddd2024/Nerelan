@@ -127,6 +127,7 @@ class PlannedTask:
     needs: tuple[str, ...] = ()
     required_artifacts: tuple[dict[str, str], ...] = ()
     allowed_paths: tuple[str, ...] = ()
+    difficulty_signals: dict[str, Any] | None = None
 
 
 AGENT_TASK_ROLES = frozenset({"planner", "complex", "coder", "simple", "reviewer"})
@@ -451,6 +452,8 @@ def _plan_task_dict(task: "PlannedTask") -> dict[str, Any]:
         del payload["agent_role"]
     if not task.allowed_paths:
         del payload["allowed_paths"]
+    if task.difficulty_signals is None:
+        del payload["difficulty_signals"]
     return payload
 DEFAULT_AGENT_ROLE = "coder"
 
@@ -3111,6 +3114,13 @@ class GoalService:
             raise TaskStoreError(f"unsupported_plan_task_capability:{capability}")
         checks = normalize_checks(raw.get("validation_checks", ()))
         allowed_paths = normalize_allowed_paths(raw.get("allowed_paths", ()))
+        raw_signals = raw.get("difficulty_signals")
+        if raw_signals is None:
+            difficulty_signals = None
+        elif isinstance(raw_signals, Mapping):
+            difficulty_signals = dict(raw_signals)
+        else:
+            raise TaskStoreError("invalid_plan_task_difficulty_signals")
         artifact_input = normalize_input(raw.get("artifact_input"))
         command = raw.get("validation_command_id", "")
         if (not isinstance(command, str) or (command and
@@ -3149,6 +3159,7 @@ class GoalService:
             needs=needs,
             required_artifacts=required_artifacts,
             allowed_paths=allowed_paths,
+            difficulty_signals=difficulty_signals,
         )
 
     @staticmethod

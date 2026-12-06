@@ -313,6 +313,27 @@ def test_planned_goal_tasks_carry_difficulty_signals_and_pass_validation():
     assert quick_start.task_traits(review) == (3, "review")
 
 
+def test_quick_start_draft_preserves_difficulty_signals_in_persisted_goal(setup):
+    def reader(repository, number):
+        return {
+            "number": number,
+            "title": "Narrow scope change",
+            "state": "OPEN",
+            "url": f"https://github.com/{repository}/issues/{number}",
+            "body": "Only touch `reverse_agent/platform_v1/quick_start.py`. Run `python -m pytest -q tests/platform_v1/test_quick_start.py`.",
+        }
+
+    result = QuickStart(setup.host._goal_service, issue_reader=reader).draft("fix #1901", REPO)
+    drafted_tasks = result["goals"][0]["tasks"]
+    persisted = setup.host._control_store.get_goal(result["goals"][0]["id"]).tasks
+    for tasks in (drafted_tasks, persisted):
+        impl, rev = tasks
+        assert (impl["difficulty"], rev["difficulty"]) == (2, 3)
+        assert impl["difficulty_signals"] == rev["difficulty_signals"]
+        assert impl["difficulty_signals"]["source_path_count"] == 1
+        assert impl["difficulty_signals"]["high_risk"] is False
+
+
 def test_scope_reaches_only_a_checked_implementation_task():
     from reverse_agent.platform_v1.quick_start import team_tasks
     checks = [{"profile_id": "python_pytest", "working_directory": ".", "targets": ["tests/test_b.py"]}]
