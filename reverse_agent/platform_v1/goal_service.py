@@ -2132,6 +2132,11 @@ class GoalService:
                     raise TaskStoreError("routing_retry_budget_exhausted")
 
                 producer = self.store.get_task(links[source_id]["task_id"])
+                accepted = artifacts._load_evidence(producer, artifacts.ACCEPTED_CATEGORY, producer.execution_id)
+                if not isinstance(accepted, Mapping) or accepted.get("task_id") != producer.id:
+                    if owns_transaction:
+                        self.store._conn.execute("COMMIT")
+                    return None
                 source_plan = planned.get(source_id)
                 try:
                     base = self._approved_base(producer)
@@ -2163,18 +2168,7 @@ class GoalService:
                 if source_plan is not None and goal.artifact_digest:
                     freeze_contract(self.store, repair, goal=goal, plan_task=source_plan, base_commit=base)
                     freeze_handoff_contract(self.store, repair, goal=goal, plan_task=source_plan, base_commit=base)
-                accepted = artifacts._load_evidence(producer, artifacts.ACCEPTED_CATEGORY, producer.execution_id)
-                producer_identity: dict[str, Any] = {
-                    "task_id": producer.id,
-                    "commit": head_sha,
-                }
-                if accepted is not None:
-                    producer_identity.update({
-                        "execution_id": producer.execution_id,
-                        "ref": str(accepted.get("ref") or ""),
-                        "result_digest": str(accepted.get("result_digest") or ""),
-                        "tree": str(accepted.get("tree") or ""),
-                    })
+                producer_identity = dict(accepted)
                 nodeids = tuple(line for line in failed_lines if line.startswith("FAILED "))[:20]
                 findings = [
                     {"severity": "high", "title": f"required check failed: {check_name}", "message": line}
