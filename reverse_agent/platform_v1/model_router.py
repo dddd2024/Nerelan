@@ -944,7 +944,26 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
     reliable_qualifying = [c for c in qualifying if not _is_unreliable_unproven(c)]
     reason = "cheapest_qualifying"
     if pinned:
-        chosen, reason = pinned, "pin"
+        if _is_unreliable_unproven(pinned):
+            allow_pinned_probe = (
+                not failed_model and not artifact_review and difficulty <= 4
+                and exploration_budget > 0
+                and exploration_draw * exploration_backoff(
+                    pinned.get("execution_reliability", {}).get("consecutive_non_completions", 0),
+                    EXPLORATION_BACKOFF_MAX_SLOTS,
+                ) < exploration_budget
+            )
+            if not allow_pinned_probe:
+                excluded.append({"binding_id": pinned["binding_id"], "model_id": pinned["model_id"],
+                                 "filter": "execution_reliability_backoff"})
+                excluded_tiers[pinned["binding_id"]] = pinned["tier"]
+                raise ModelSelectionError(
+                    "review_not_independent" if artifact_review else "no_runnable_model",
+                    excluded=excluded, pin=pin,
+                )
+            chosen, reason = pinned, "exploration"
+        else:
+            chosen, reason = pinned, "pin"
     elif (not failed_model and not artifact_review and difficulty <= 4
           and exploration_draw < exploration_budget and exploratory):
         chosen, reason = exploratory[0], "exploration"

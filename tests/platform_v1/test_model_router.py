@@ -1055,3 +1055,46 @@ def test_unreliable_route_explores_only_under_the_budget_with_growing_backoff():
         store._conn.close()
     finally:
         store._conn.close()
+
+
+def test_pinned_unreliable_unproven_route_cannot_bypass_backoff():
+    from reverse_agent.platform_v1 import capability_benchmarks as cb
+    from reverse_agent.platform_v1 import model_router
+    from reverse_agent.platform_v1.routing_capabilities import CapabilityTable
+    from tests.platform_v1.test_capability_benchmarks import five_models
+    table = CapabilityTable({"kimi-k3": {"tiers": {"review": 4}}})
+    table.benchmarks = cb.BenchmarkPriors(five_models(second_source=False))
+    code_pool = [candidate("flaky", "m3", cost="free")]
+    code_profiles = {"flaky": _unreliable_profile(kind="code")}
+    with pytest.raises(model_router.ModelSelectionError, match="no_runnable_model") as exc_code:
+        model_router.select_model(
+            code_pool, difficulty=3, kind="code", pin="flaky",
+            profiles=code_profiles, capability_table=table, exploration_budget=0,
+        )
+    assert exc_code.value.decision["excluded_summary"] == {"execution_reliability_backoff": 1}
+
+    review_pool = [candidate("flaky", "m3", cost="free")]
+    review_profiles = {"flaky": _unreliable_profile(kind="review")}
+    for budget, draw in ((0, 1.0), (0.1, 0.0)):
+        with pytest.raises(model_router.ModelSelectionError, match="review_not_independent") as exc_rev:
+            model_router.select_model(
+                review_pool, difficulty=3, kind="review", author_models=("opus",), pin="flaky",
+                profiles=review_profiles, capability_table=table,
+                exploration_budget=budget, exploration_draw=draw,
+            )
+        assert exc_rev.value.decision["excluded_summary"] == {"execution_reliability_backoff": 1}
+
+    slots = min(5 - 1, model_router.EXPLORATION_BACKOFF_MAX_SLOTS)
+    threshold = 0.1 / 2 ** slots
+    probe = model_router.select_model(
+        code_pool, difficulty=3, kind="code", pin="flaky",
+        profiles=code_profiles, capability_table=table,
+        exploration_budget=0.1, exploration_draw=threshold / 2,
+    )
+    assert probe["binding_ref"] == "flaky" and probe["reason"] == "exploration"
+    with pytest.raises(model_router.ModelSelectionError, match="no_runnable_model"):
+        model_router.select_model(
+            code_pool, difficulty=3, kind="code", pin="flaky",
+            profiles=code_profiles, capability_table=table,
+            exploration_budget=0.1, exploration_draw=threshold * 2,
+        )
