@@ -109,18 +109,12 @@ HOST_VALIDATION_PREFIXES = ("functional_contract_", "functional_observation_fail
 # The stored classes an execution can end with without the route ever answering:
 # host retry/plumbing classes, entitlement answers and transport/dispatch
 # failures (#1890, see RELIABILITY_WINDOW above for how they are used).
-EXECUTION_NONCOMPLETION_CLASSES = frozenset({
-    "model_review_abandoned_no_reply", "review_not_independent", "ambiguous_external_operation",
-    "executor_dispatch_failed", "cleanup_unconfirmed", "review_diff_too_large",
-    "codex_frame_limit_exceeded", "claude_code_frame_limit_exceeded",
-    "codex_stream_limit_exceeded", "claude_code_stream_limit_exceeded",
-    "review_refused_by_upstream", "functional_check_not_run",
-    "orphaned_preparation", "executor_stalled", "server_stream_stalled",
-    "executor_terminated", "host_version_changed", UPSTREAM_CONNECTION,
-    OWNER_WINDOW_POOL_MISROUTE, BLOCKED_CLASS, PROVIDER_QUOTA_LIMIT,
-    *_RECLASSIFIED_EXECUTOR_CLASSES, *_RECLASSIFIED_VALIDATION_DETAILS,
-    *HOST_VALIDATION_DETAILS,
-})
+EXECUTION_NONCOMPLETION_CLASSES = (
+    HOST_PLUMBING_CLASSES
+    | HOST_RETRY_CLASSES
+    | HOST_VALIDATION_DETAILS
+    | frozenset({EXECUTOR_TERMINATED, HOST_VERSION_CHANGED, UPSTREAM_CONNECTION})
+)
 
 
 def neutral_failure(classification: str, detail: str) -> str:
@@ -200,15 +194,17 @@ def _execution_reliability(profile: dict[str, Any], kind: Any, status: str, clas
         outcome = "completed"
     elif status != "FAILED":
         return  # unfinished rows carry no outcome
+    elif classification == PROVIDER_QUOTA_LIMIT:
+        return  # provider capacity answer: no evidence about the route answering
     elif (classification in EXECUTION_NONCOMPLETION_CLASSES
-          or classification in HOST_RETRY_CLASSES
           or classification.startswith(("model_unavailable", "model_review_abandoned_no_reply"))
           or upstream_connection_failure(classification, detail)):
         outcome = "non_completion"
-    elif neutral_failure(classification, detail):
-        return  # capacity or the account's answer: no evidence about the route answering
     else:
-        outcome = "completed"  # a judged model failure is a completed execution
+        neutral = neutral_failure(classification, detail)
+        if neutral == "quota_or_rate_limit":
+            return  # capacity or the account's answer: no evidence about the route answering
+        outcome = "non_completion" if neutral else "completed"
     reliability = profile["_reliability"].setdefault(
         kind, {"completed": 0, "non_completions": 0, "_recent_completed": 0.0, "_recent_non_completions": 0.0,
                "consecutive_non_completions": 0, "_streak_done": False})
@@ -258,7 +254,7 @@ def _compute_agent_profiles(store: Any, *, limit: int, now: float | None,
     conn = store._conn
     tasks = conn.execute(
         "SELECT id, binding_ref, executor_kind, status, failure_classification, failure_detail, updated_at FROM tasks "
-        "WHERE binding_ref <> '' ORDER BY rowid DESC LIMIT ?", (limit,)).fetchall()
+        "WHERE binding_ref <> '' ORDER BY updated_at DESC, rowid DESC LIMIT ?", (limit,)).fetchall()
     if not tasks:
         return {}
     ids = [row["id"] for row in tasks]
@@ -305,8 +301,8 @@ def _compute_agent_profiles(store: Any, *, limit: int, now: float | None,
     refused_tasks = {row["task_id"] for row in conn.execute(
         f"SELECT DISTINCT task_id FROM task_events WHERE type='MODEL_REFUSED' AND task_id IN ({marks})", ids)}
     grouped: dict[str, dict[str, Any]] = {}
-    # Rows are newest-first (ORDER BY rowid DESC above), so the reliability
-    # counters a task updates always describe the attempts newer than it.
+    # Rows are newest-first (ORDER BY updated_at DESC, rowid DESC above), so the
+    # reliability counters a task updates always describe the attempts newer than it.
     for row in tasks:
         profile = grouped.setdefault(row["binding_ref"], {
             "binding_ref": row["binding_ref"], "executor_kind": row["executor_kind"], "attempts": 0,
@@ -340,8 +336,6 @@ def _compute_agent_profiles(store: Any, *, limit: int, now: float | None,
         if status == "FAILED" and classification == PROVIDER_QUOTA_LIMIT:
             # Provider-side capacity, seen before any capability was exercised:
             # keep only the tokens the attempt already spent.
-            _execution_reliability(profile, task_kinds.get(row["id"]), status, classification,
-                                   row["failure_detail"] or "", weight)
             profile["observed_tokens"] += tokens.get(row["id"], 0)
             profile["provider_quota_limited"] = profile.get("provider_quota_limited", 0) + 1
             attribution["upstream"] += 1

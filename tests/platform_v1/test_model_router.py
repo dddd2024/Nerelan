@@ -1019,8 +1019,14 @@ def test_unreliable_route_explores_only_under_the_budget_with_growing_backoff():
         threshold = 0.1 / 2 ** slots
         pool = [candidate("flaky", "new-model", cost="free")]
         kwargs = dict(difficulty=3, kind="code", profiles={"flaky": profile}, capability_table=FIXTURE_TABLE)
-        # Outside the backoff threshold it is not explored; inside it the reason says exploration.
-        assert model_router.select_model(pool, exploration_draw=1.0, **kwargs)["reason"] != "exploration"
+        # Outside the backoff threshold, sole unreliable route cannot bypass backoff (even on fallback).
+        with pytest.raises(model_router.ModelSelectionError, match="no_runnable_model"):
+            model_router.select_model(pool, exploration_draw=1.0, **kwargs)
+        with pytest.raises(model_router.ModelSelectionError, match="review_not_independent"):
+            model_router.select_model(
+                [candidate("flaky", "m3", cost="free")], difficulty=3, kind="review",
+                author_models=("opus",), profiles={"flaky": _unreliable_profile(kind="review")},
+                capability_table=FIXTURE_TABLE, exploration_budget=0, exploration_draw=1.0)
         result = model_router.select_model(pool, exploration_draw=threshold / 2, **kwargs)
         assert result["binding_ref"] == "flaky" and result["reason"] == "exploration"
         # The backoff grows with the streak: a longer streak admits a smaller draw.
@@ -1028,8 +1034,9 @@ def test_unreliable_route_explores_only_under_the_budget_with_growing_backoff():
                     "consecutive_non_completions": streak + 2, "non_completions": streak + 2}}}
         slots_longer = min(streak + 1, model_router.EXPLORATION_BACKOFF_MAX_SLOTS)
         assert slots_longer > slots and 0.1 / 2 ** slots_longer < threshold
-        assert model_router.select_model(pool, exploration_draw=threshold / 2,
-                                         **{**kwargs, "profiles": {"flaky": longer}})["reason"] != "exploration"
+        with pytest.raises(model_router.ModelSelectionError, match="no_runnable_model"):
+            model_router.select_model(pool, exploration_draw=threshold / 2,
+                                      **{**kwargs, "profiles": {"flaky": longer}})
         assert model_router.select_model(pool, exploration_draw=0.1 / 2 ** slots_longer / 2,
                                          **{**kwargs, "profiles": {"flaky": longer}})["reason"] == "exploration"
         # One completed execution restores normal eligibility: it is clean unproven again.

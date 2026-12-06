@@ -639,6 +639,7 @@ def test_quota_and_overload_rows_are_neither_completions_nor_non_completions():
     try:
         for _ in range(3):
             _select_kind(store, _task(store, "acct", "FAILED", "api_error_429"), "review")
+        _select_kind(store, _task(store, "acct", "FAILED", "provider_quota_limit"), "review")
         task = _task(store, "acct", "FAILED", "executor_nonzero")
         store._conn.execute("UPDATE tasks SET failure_detail=? WHERE id=?",
                             ("opencode_nonzero:exit=1:executor_nonzero message=at capacity", task.id))
@@ -648,6 +649,29 @@ def test_quota_and_overload_rows_are_neither_completions_nor_non_completions():
         # Provider capacity answers say nothing about whether the route answers:
         # no reliability evidence is recorded for them at all.
         assert profile.get("execution_reliability", {}).get("review") is None
+        store._conn.close()
+    finally:
+        store._conn.close()
+
+
+def test_transport_failures_count_as_non_completions_and_updated_at_orders_recovery():
+    store = TaskStore(":memory:")
+    try:
+        # An earlier-created task that completes later restores reliability.
+        recovered = _task(store, "srv", "COMPLETED",
+                          start="2026-12-01T00:00:00Z", end="2026-12-01T00:10:00Z")
+        for idx, cls in enumerate(("server_transport_failed", "server_event_disconnected",
+                                   "server_process_start_failed", "server_transport_failed")):
+            fail = _task(store, "srv", "FAILED", cls)
+            store._conn.execute("UPDATE tasks SET updated_at=? WHERE id=?",
+                                (f"2026-12-01T00:0{idx + 1}:00Z", fail.id))
+            _select_kind(store, fail, "review")
+        store._conn.execute("UPDATE tasks SET updated_at=? WHERE id=?", ("2026-12-01T00:08:00Z", recovered.id))
+        store._conn.commit()
+        _select_kind(store, recovered, "review")
+        rel = compute_agent_profiles(store)["srv"]["execution_reliability"]["review"]
+        assert rel["non_completions"] == 4 and rel["completed"] == 1
+        assert rel["consecutive_non_completions"] == 0 and rel["reliable"] is True
         store._conn.close()
     finally:
         store._conn.close()

@@ -936,20 +936,33 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
                        or exploration_draw * exploration_backoff(
                            c.get("execution_reliability", {}).get("consecutive_non_completions", 0),
                            EXPLORATION_BACKOFF_MAX_SLOTS) < exploration_budget]
+    # Unreliable unproven routes (#1890) may only enter via the backed-off
+    # exploratory branch above, never via ordinary qualifying/prior/underpowered fallback.
+    def _is_unreliable_unproven(c: Mapping[str, Any]) -> bool:
+        return bool(c["unproven"] and not c.get("execution_reliability", {}).get("reliable", True))
+    reliable_pool = [c for c in pool if not _is_unreliable_unproven(c)]
+    reliable_qualifying = [c for c in qualifying if not _is_unreliable_unproven(c)]
     reason = "cheapest_qualifying"
     if pinned:
         chosen, reason = pinned, "pin"
     elif (not failed_model and not artifact_review and difficulty <= 4
           and exploration_draw < exploration_budget and exploratory):
         chosen, reason = exploratory[0], "exploration"
-    elif qualifying and (has_healthy_qualifying or not clean_unproven or bool(failed_model) or difficulty > 4):
-        chosen = qualifying[0]
+    elif not reliable_pool:
+        for item in pool:
+            if _is_unreliable_unproven(item):
+                excluded.append({"binding_id": item["binding_id"], "model_id": item["model_id"],
+                                 "filter": "execution_reliability_backoff"})
+                excluded_tiers[item["binding_id"]] = item["tier"]
+        raise ModelSelectionError("review_not_independent" if artifact_review else "no_runnable_model", excluded=excluded)
+    elif reliable_qualifying and (has_healthy_qualifying or not clean_unproven or bool(failed_model) or difficulty > 4):
+        chosen = reliable_qualifying[0]
     elif clean_unproven and not failed_model and difficulty <= 4:
         chosen, reason = clean_unproven[0], "prior_only_unproven"
-    elif qualifying:
-        chosen = qualifying[0]
+    elif reliable_qualifying:
+        chosen = reliable_qualifying[0]
     else:
-        chosen, reason = max(pool, key=lambda c: c["tier"]), "underpowered"
+        chosen, reason = max(reliable_pool, key=lambda c: c["tier"]), "underpowered"
     if refused_models:
         reason = "refusal_redispatch"
     if failed_model and not pinned and reason != "underpowered" and not refused_models:
