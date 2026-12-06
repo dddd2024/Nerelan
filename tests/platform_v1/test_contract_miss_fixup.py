@@ -30,6 +30,7 @@ def host(tmp_path, monkeypatch):
     monkeypatch.setattr(fv, "git_output", lambda *args: "a" * 40)
     monkeypatch.setattr(fv, "_snapshot_workspace", lambda *args: (None, "b" * 40, ["app.py"], {"exit_code": 0}))
     monkeypatch.setattr(fv, "require_reviewable_patch", lambda *args, **kwargs: None)
+    monkeypatch.setattr(fv, "_require_reviewed_runner_inputs", lambda *args, **kwargs: None)
     monkeypatch.setattr(ah, "check_input_snapshot", lambda *args, **kw: None)
     task = SimpleNamespace(id="task", repository="owner/repo", executor_kind="codex")
     return tmp_path, lambda: fv.validate_functional(task, worktree=tmp_path, base_commit="a" * 40, execution_id="run")
