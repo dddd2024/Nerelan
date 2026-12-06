@@ -455,7 +455,8 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
                  rpm_by_pool: Mapping[str, int] | None = None,
                  tpm_by_pool: Mapping[str, int] | None = None,
                  executor_timeouts: Mapping[str, float] | None = None,
-                 quota_held_binding: str = "", quota_preferred_tier: int = 0, review_outlook: Any = None) -> dict[str, Any]:
+                 quota_held_binding: str = "", quota_preferred_tier: int = 0, review_outlook: Any = None,
+                 verifiability: str = "", change_risk: str = "") -> dict[str, Any]:
     """Pick from public binding metadata and precomputed quota observations.
 
     Scores prefer known availability/readiness, then quota, cost, success and speed.
@@ -482,6 +483,9 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
 
     if type(quota_buffer) not in (int, float) or not 0 <= quota_buffer <= 1:
         raise ValueError("invalid_quota_buffer")
+    norm_verifiability = str(verifiability or "").strip().lower()
+    norm_change_risk = str(change_risk or "").strip().upper()
+    strict_quality_floor = (norm_verifiability == "low") or (norm_change_risk in {"R2", "R3"})
     task_traits({"difficulty": difficulty, "kind": kind})
     context_need, needs = requirements({"context_need": context_need, "needs": needs})
     content = "security_simulation" if "security_simulation" in needs else kind
@@ -976,7 +980,7 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
         if c["unproven"] and c["availability_rank"] == 0 and c["liveness_rank"] == 0 and c["quota_penalty"] == 0
            and c.get("execution_reliability", {}).get("reliable", True)
     ]
-    if proven_pool and (has_healthy_proven or not clean_unproven or bool(failed_model)):
+    if proven_pool and (has_healthy_proven or not clean_unproven or bool(failed_model) or strict_quality_floor):
         pool = proven_pool
     qualifying = [c for c in pool if c["tier"] >= difficulty]
     reliable_qualifying = [c for c in qualifying if c.get("execution_reliability", {}).get("reliable", True)]
@@ -1010,6 +1014,7 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
         if _is_unreliable_unproven(pinned):
             allow_pinned_probe = (
                 not failed_model and not artifact_review and difficulty <= 4
+                and not strict_quality_floor
                 and exploration_budget > 0
                 and exploration_draw * exploration_backoff(
                     pinned.get("execution_reliability", {}).get("consecutive_non_completions", 0),
@@ -1024,12 +1029,14 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
                     "review_not_independent" if artifact_review else "no_runnable_model",
                     error_pin=pin,
                     reliability_recheck=(not failed_model and not artifact_review
-                                         and difficulty <= 4 and exploration_budget > 0),
+                                         and difficulty <= 4 and not strict_quality_floor
+                                         and exploration_budget > 0),
                 )
             chosen, reason = pinned, "exploration"
         else:
             chosen, reason = pinned, "pin"
     elif (not failed_model and not artifact_review and difficulty <= 4
+          and not strict_quality_floor
           and exploration_draw < exploration_budget and exploratory):
         chosen, reason = exploratory[0], "exploration"
     elif not reliable_pool:
@@ -1041,14 +1048,20 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
         raise _review_error(
             "review_not_independent" if artifact_review else "no_runnable_model",
             reliability_recheck=(not failed_model and not artifact_review
-                                 and difficulty <= 4 and exploration_budget > 0),
+                                 and difficulty <= 4 and not strict_quality_floor
+                                 and exploration_budget > 0),
         )
-    elif reliable_qualifying and (has_healthy_qualifying or not clean_unproven or bool(failed_model) or difficulty > 4):
+    elif reliable_qualifying and (has_healthy_qualifying or not clean_unproven or bool(failed_model) or difficulty > 4 or strict_quality_floor):
         chosen = reliable_qualifying[0]
-    elif clean_unproven and not failed_model and difficulty <= 4:
+    elif clean_unproven and not failed_model and difficulty <= 4 and not strict_quality_floor:
         chosen, reason = clean_unproven[0], "prior_only_unproven"
     elif reliable_qualifying:
         chosen = reliable_qualifying[0]
+    elif strict_quality_floor and not pinned:
+        raise _review_error(
+            "review_not_independent" if artifact_review else "no_runnable_model",
+            reliability_recheck=False,
+        )
     else:
         chosen, reason = max(reliable_pool, key=lambda c: c["tier"]), "underpowered"
     review_availability = (_review_availability([pinned] if pinned else reliable_pool,
@@ -1139,6 +1152,9 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
             "eta_seconds": chosen["eta_seconds"], "throughput": chosen["throughput"],
             **({"quota_admission": chosen["quota_admission"]} if chosen.get("quota_admission") else {}),
             **({"downgrade_fallback": True} if downgrade_fallback else {}),
+            **({"verifiability": norm_verifiability} if norm_verifiability else {}),
+            **({"change_risk": norm_change_risk} if norm_change_risk else {}),
+            **({"strict_quality_floor": True} if strict_quality_floor else {}),
             **({"liveness": {"avoided_bindings": list(avoid_bindings), "avoided_upstreams": sorted(avoid_upstreams),
                              "rank": chosen["liveness_rank"], "fallback": liveness_fallback,
                              "stall_tier": stall_tier}}

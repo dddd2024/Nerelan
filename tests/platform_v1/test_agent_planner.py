@@ -616,6 +616,10 @@ def test_deterministic_fast_path_plans_scoped_r1_without_runner_and_reports_conf
     assert status["token_usage"] == {"input_tokens": 0, "output_tokens": 0}
     assert goals.control_store.get_goal(goal.id).tasks[1]["difficulty"] == 4
     assert not calls
+    persisted = goals.control_store.list_goal_planning_usage(goal.id)
+    assert len(persisted) == 1
+    assert persisted[0]["usage_status"] == "confirmed_zero"
+    assert persisted[0]["input_units"] == 0 and persisted[0]["cost_micro_units"] == 0
 
     # Ineligible (R2 path, tricky dot normalization, or high difficulty) falls back cleanly to None.
     for blocked in ("AGENTS.md", "..AGENTS.md", "..docs/agents/x.md", "..requirements.txt", "/AGENTS.md", "."):

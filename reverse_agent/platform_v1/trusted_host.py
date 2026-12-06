@@ -1087,6 +1087,8 @@ class CombinedTrustedHost:
                                "cost_class": cost_class, "resources": resources}
             # Evaluate the same pure hard filters before spending a probe. A
             # catalog entry excluded by scope, quota or calibration costs no call.
+            task_verifiability = str(getattr(task, "verifiability", "") or "")
+            task_change_risk = str(getattr(task, "change_risk", "") or getattr(goal, "risk_tier", "") or "")
             try:
                 select_model([{**candidate, "availability": {"state": "AVAILABLE"}}],
                     difficulty=task.difficulty, kind=task.kind, role=role, profiles=profiles,
@@ -1097,7 +1099,8 @@ class CombinedTrustedHost:
                     reset_signal=signal, reset_buffer=owner.get("reset_buffer", .03),
                     weekly_pace=pace, groups=owner.get("groups", {}),
                     window_pool=pool_refs, quota_held_binding=quota_held_binding,
-                    executor_timeouts=executor_timeouts)
+                    executor_timeouts=executor_timeouts,
+                    verifiability=task_verifiability, change_risk=task_change_risk)
                 can_probe = True
             except ValueError:
                 can_probe = False
@@ -1128,6 +1131,8 @@ class CombinedTrustedHost:
         if os.environ.get("REVERSE_AGENT_MULTI_ACCOUNT_ENABLED") == "1":
             from .multi_account.dispatch import routing_feedback_snapshot
             feedback = routing_feedback_snapshot()
+        task_verifiability = str(getattr(task, "verifiability", "") or "")
+        task_change_risk = str(getattr(task, "change_risk", "") or getattr(goal, "risk_tier", "") or "")
         try:
             decision = select_model(candidates, difficulty=task.difficulty, kind=task.kind, role=role,
                                 profiles=profiles, pin=pin, capability_table=capability_table, allow_paid=allow_paid,
@@ -1147,7 +1152,8 @@ class CombinedTrustedHost:
                                 rpm_by_pool=rpm_by_pool,
                                 tpm_by_pool=tpm_by_pool, executor_timeouts=executor_timeouts,
                                 quota_held_binding=quota_held_binding,
-                                quota_preferred_tier=quota_preferred_tier, review_outlook=review_outlook)
+                                quota_preferred_tier=quota_preferred_tier, review_outlook=review_outlook,
+                                verifiability=task_verifiability, change_risk=task_change_risk)
             decision["context_packet_reservation"] = 16384 + 256
             if window_pool is not None:
                 decision["pool_source"] = window_pool["pool_source"]

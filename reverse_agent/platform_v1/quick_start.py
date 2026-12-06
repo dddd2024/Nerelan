@@ -197,6 +197,25 @@ def workspace_files(repository: str) -> Callable[[str], bool] | None:
     return exists
 
 
+def task_verifiability(
+    checks: list[dict[str, Any]] | tuple[Mapping[str, Any], ...],
+    allowed_paths: list[str] | tuple[str, ...] | None = None,
+    *,
+    risk_tier: str = "R1",
+) -> str:
+    """Explicitly classify how strongly automated checks & scope verify a task (#1507)."""
+    has_checks = bool(checks)
+    has_scope = bool(allowed_paths)
+    tier = str(risk_tier or "R1").upper()
+    if tier in {"R2", "R3"}:
+        return "medium" if (has_checks and has_scope) else "low"
+    if has_checks and has_scope:
+        return "high"
+    if has_checks:
+        return "medium"
+    return "low"
+
+
 def estimate_difficulty(allowed_paths: list[str] | None, checks: list[dict[str, Any]], body: str = "") -> dict[str, Any]:
     paths = list(allowed_paths or [])
     body_text = body or ""
@@ -221,11 +240,14 @@ def estimate_difficulty(allowed_paths: list[str] | None, checks: list[dict[str, 
 
 
 def team_tasks(label: str, checks: list[dict[str, Any]], allowed_paths: list[str] | None = None,
-               body: str = "") -> list[dict[str, Any]]:
+               body: str = "", *, risk_tier: str = "R1") -> list[dict[str, Any]]:
     difficulty = estimate_difficulty(allowed_paths, checks, body)
+    effective_tier = "R2" if (risk_tier == "R1" and difficulty["signals"]["high_risk"]) else risk_tier
+    verifiability = task_verifiability(checks, allowed_paths, risk_tier=effective_tier)
     implement = {"id": "implement", "title": f"Implement {label}",
                  "instruction": "Follow the Goal objective and its scope rules.", "kind": "code",
-                 "difficulty": difficulty["implement"], "difficulty_signals": difficulty["signals"]}
+                 "difficulty": difficulty["implement"], "difficulty_signals": difficulty["signals"],
+                 "verifiability": verifiability, "change_risk": effective_tier}
     if not checks:
         return [implement]
     implement["validation_checks"] = checks
@@ -234,6 +256,7 @@ def team_tasks(label: str, checks: list[dict[str, Any]], allowed_paths: list[str
     review = {"id": "review", "title": f"Review {label}", "kind": "review", "agent_role": "reviewer",
               "difficulty": difficulty["review"], "difficulty_signals": difficulty["signals"], "dependencies": ["implement"],
               "artifact_input": {"plan_task_id": "implement"}, "validation_checks": checks,
+              "verifiability": verifiability, "change_risk": effective_tier,
               "instruction": ("Review the implementation against the Goal objective: correctness, the "
                               "tests it names, and the scope rules. Do not modify files.")}
     return [implement, review]
