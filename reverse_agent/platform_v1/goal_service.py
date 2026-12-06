@@ -129,6 +129,8 @@ class PlannedTask:
     required_artifacts: tuple[dict[str, str], ...] = ()
     allowed_paths: tuple[str, ...] = ()
     difficulty_signals: dict[str, Any] | None = None
+    verifiability: str = ""
+    change_risk: str = ""
 
 
 AGENT_TASK_ROLES = frozenset({"planner", "complex", "coder", "simple", "reviewer"})
@@ -455,6 +457,10 @@ def _plan_task_dict(task: "PlannedTask") -> dict[str, Any]:
         del payload["allowed_paths"]
     if task.difficulty_signals is None:
         del payload["difficulty_signals"]
+    if not task.verifiability:
+        del payload["verifiability"]
+    if not task.change_risk:
+        del payload["change_risk"]
     return payload
 DEFAULT_AGENT_ROLE = "coder"
 
@@ -3211,6 +3217,12 @@ class GoalService:
         agent_role = str(raw.get("agent_role", "") or "").strip()
         if agent_role and agent_role not in AGENT_TASK_ROLES:
             raise TaskStoreError(f"unsupported_agent_role:{agent_role}")
+        verifiability = str(raw.get("verifiability", "") or "").strip().lower()
+        if verifiability not in {"", "high", "medium", "low"}:
+            raise TaskStoreError("invalid_plan_task_verifiability")
+        change_risk = str(raw.get("change_risk", "") or "").strip().upper()
+        if change_risk not in {"", "R0", "R1", "R2", "R3"}:
+            raise TaskStoreError("invalid_plan_task_change_risk")
         try:
             difficulty, kind = task_traits(raw)
             context_need, needs = requirements(raw)
@@ -3239,6 +3251,8 @@ class GoalService:
             required_artifacts=required_artifacts,
             allowed_paths=allowed_paths,
             difficulty_signals=difficulty_signals,
+            verifiability=verifiability,
+            change_risk=change_risk,
         )
 
     @staticmethod

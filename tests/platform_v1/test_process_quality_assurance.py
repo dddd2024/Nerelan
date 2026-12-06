@@ -133,3 +133,111 @@ def test_frozen_contract_accepts_valid_low_cost_fix_and_rejects_counterexamples(
     )
     with pytest.raises(TaskStoreError, match="artifact_functional_proof_required"):
         ah.retain_validated_artifact(store, task_id, "0" * 64, worktree=root)
+
+
+def test_router_respects_verifiability_and_change_risk_quality_floor():
+    from reverse_agent.platform_v1.model_router import select_model
+
+    proven = {
+        "binding_id": "opencode/proven-mid",
+        "executor_id": "opencode",
+        "model_id": "provider/proven-3",
+        "cost_class": "subscription",
+        "availability": {"state": "DEGRADED", "detail": "cooldown"},
+    }
+    unproven = {
+        "binding_id": "opencode/unproven-free",
+        "executor_id": "opencode",
+        "model_id": "provider/unproven-free",
+        "cost_class": "free",
+        "availability": {"state": "AVAILABLE"},
+    }
+    profiles = {
+        "opencode/proven-mid": {
+            "task_buckets": {"code:3": {"attempts": 4, "success_rate": 1.0, "timeouts": 0}},
+        }
+    }
+    # High verifiability + R1 permits bounded exploration / unproven override.
+    permissive = select_model(
+        [proven, unproven],
+        difficulty=3,
+        kind="code",
+        profiles=profiles,
+        exploration_draw=0.0,
+        exploration_budget=0.2,
+        verifiability="high",
+        change_risk="R1",
+    )
+    assert permissive["binding_ref"] == "opencode/unproven-free"
+    assert permissive["reason"] == "exploration"
+    assert permissive["verifiability"] == "high"
+    assert permissive["change_risk"] == "R1"
+    assert "strict_quality_floor" not in permissive
+
+    # Low verifiability blocks both exploratory and prior_only_unproven fallback.
+    low_ver = select_model(
+        [proven, unproven],
+        difficulty=3,
+        kind="code",
+        profiles=profiles,
+        exploration_draw=0.0,
+        exploration_budget=0.2,
+        verifiability="low",
+        change_risk="R1",
+    )
+    assert low_ver["binding_ref"] == "opencode/proven-mid"
+    assert low_ver["strict_quality_floor"] is True
+    assert low_ver["verifiability"] == "low"
+
+    # R2 governance/risky change blocks exploration/unproven override even when verifiability is high.
+    r2_strict = select_model(
+        [proven, unproven],
+        difficulty=3,
+        kind="code",
+        profiles=profiles,
+        exploration_draw=0.0,
+        exploration_budget=0.2,
+        verifiability="high",
+        change_risk="R2",
+    )
+    assert r2_strict["binding_ref"] == "opencode/proven-mid"
+    assert r2_strict["strict_quality_floor"] is True
+    assert r2_strict["change_risk"] == "R2"
+
+
+def test_goal_service_normalizes_and_validates_verifiability_and_change_risk():
+    from reverse_agent.platform_v1.goal_service import GoalService, _plan_task_dict
+
+    normalized = GoalService._normalize_task(
+        {
+            "id": "impl",
+            "title": "Implement core module",
+            "instruction": "Update handler and run tests",
+            "verifiability": "Low",
+            "change_risk": "r2",
+        },
+        seq=0,
+    )
+    assert normalized.verifiability == "low"
+    assert normalized.change_risk == "R2"
+    serialized = _plan_task_dict(normalized)
+    assert serialized["verifiability"] == "low"
+    assert serialized["change_risk"] == "R2"
+
+    legacy = GoalService._normalize_task(
+        {"id": "legacy", "title": "Legacy task", "instruction": "Run check"},
+        seq=1,
+    )
+    assert "verifiability" not in _plan_task_dict(legacy)
+    assert "change_risk" not in _plan_task_dict(legacy)
+
+    with pytest.raises(TaskStoreError, match="invalid_plan_task_verifiability"):
+        GoalService._normalize_task(
+            {"id": "badv", "title": "Bad", "instruction": "x", "verifiability": "maybe"},
+            seq=0,
+        )
+    with pytest.raises(TaskStoreError, match="invalid_plan_task_change_risk"):
+        GoalService._normalize_task(
+            {"id": "badr", "title": "Bad", "instruction": "x", "change_risk": "R9"},
+            seq=0,
+        )
