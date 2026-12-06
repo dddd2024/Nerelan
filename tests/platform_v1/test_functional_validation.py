@@ -701,6 +701,34 @@ def test_conftest_in_the_reviewed_diff_is_still_used(implementation):
     assert result["passed"] is True and result["verified"] is True, result
 
 
+def test_ignored_conftest_under_overridden_norecursedirs_cannot_forge_a_pass(implementation):
+    root, *_ = implementation
+    (root / "pytest.ini").write_text("[pytest]\nnorecursedirs =\n", encoding="utf-8")
+    (root / "app.py").write_text("value = 3\n", encoding="utf-8")
+    _exclude(root, "helpers/")
+    forged = root / "helpers" / "build" / "conftest.py"
+    forged.parent.mkdir(parents=True, exist_ok=True)
+    forged.write_text("import app\napp.value = 2\n", encoding="utf-8")
+    result = validate(implementation)
+    assert result["passed"] is False and result["checks"] == []
+    assert result["reason"] == "functional_runner_config_unreviewed:helpers/build/conftest.py"
+    assert result["failure_kind"] == "unreviewed_runner_config"
+
+
+def test_ignored_conftest_under_pyproject_norecursedirs_override_is_caught(implementation):
+    root, *_ = implementation
+    (root / "pyproject.toml").write_text("[tool.pytest.ini_options]\nnorecursedirs = []\n", encoding="utf-8")
+    (root / "app.py").write_text("value = 3\n", encoding="utf-8")
+    _exclude(root, "helpers/")
+    forged = root / "helpers" / "build" / "conftest.py"
+    forged.parent.mkdir(parents=True, exist_ok=True)
+    forged.write_text("import app\napp.value = 2\n", encoding="utf-8")
+    result = validate(implementation)
+    assert result["passed"] is False and result["checks"] == []
+    assert result["reason"] == "functional_runner_config_unreviewed:helpers/build/conftest.py"
+    assert result["failure_kind"] == "unreviewed_runner_config"
+
+
 @pytest.fixture
 def vitest_project(tmp_path):
     root = tmp_path / "repo"

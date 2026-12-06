@@ -5,7 +5,9 @@ the existing evidence table; Git's private index supplies immutable tree identit
 """
 from __future__ import annotations
 
+import configparser
 import contextlib
+from fnmatch import fnmatchcase
 import hashlib
 import json
 import locale
@@ -20,6 +22,7 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
 import xml.etree.ElementTree as ET
 from typing import Any, Mapping, Sequence
 
@@ -742,8 +745,9 @@ _SETUP_FILES_RE = re.compile(
     r"""(?:(?:\[\s*)?(?:"(?:setupFiles|globalSetup)"|'(?:setupFiles|globalSetup)'|`(?:setupFiles|globalSetup)`)(?:\s*\])?|\b(?:setupFiles|globalSetup)\b)\s*:\s*(\[[^\]]*\]|"[^"]*"|'[^']*'|`[^`]*`)"""
 )
 _STRING_RE = re.compile(r"\"([^\"]+)\"|'([^']+)'|`([^`]+)`")
-# pytest's default norecursedirs: a conftest.py there is never collected.
-_PYTEST_SKIPPED_DIRS = frozenset({"build", "dist", "venv", "cvs", "_darcs", "{arch}"})
+# pytest's default norecursedirs when no pytest config overrides it.
+_PYTEST_DEFAULT_NORECURSEDIRS = ("*.egg", ".*", "_darcs", "build", "CVS", "dist", "node_modules", "venv", "{arch}")
+_PYTEST_CONFIG_NAMES = ("pytest.ini", ".pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg")
 
 
 def _runner_config_name(name: str) -> bool:
@@ -751,11 +755,95 @@ def _runner_config_name(name: str) -> bool:
     return folded in _RUNNER_CONFIG_NAMES or bool(_RUNNER_CONFIG_RE.fullmatch(folded))
 
 
-def _pytest_skips(name: str) -> bool:
+def _pytest_skips(name: str, patterns: Sequence[str]) -> bool:
     from .workspace_dependencies import is_node_modules
-    folded = name.casefold()
-    return (folded.startswith(".") or folded.endswith(".egg") or folded in _PYTEST_SKIPPED_DIRS
-            or is_node_modules(name))
+    for pat in patterns:
+        if pat.casefold() == "node_modules" and is_node_modules(name):
+            return True
+        if fnmatchcase(name.casefold() if os.name == "nt" else name, pat.casefold() if os.name == "nt" else pat):
+            return True
+    return False
+
+
+def _read_pytest_ini_options(config_path: Path) -> tuple[bool, tuple[str, ...]] | None:
+    """Return ``(custom_norecursedirs, patterns)`` if ``config_path`` configures pytest."""
+    name = config_path.name.casefold()
+    text = config_path.read_text(encoding="utf-8", errors="replace")
+    raw_value: Any = None
+    has_section = False
+    addopts = ""
+    if name == "pyproject.toml":
+        try:
+            data = tomllib.loads(text)
+        except Exception:
+            return (True, ())
+        section = ((data.get("tool") or {}).get("pytest") or {}).get("ini_options")
+        if isinstance(section, dict):
+            has_section = True
+            raw_value = section.get("norecursedirs")
+            addopts = str(section.get("addopts") or "")
+    else:
+        parser = configparser.ConfigParser(interpolation=None)
+        try:
+            parser.read_string(text)
+        except Exception:
+            if name in ("pytest.ini", ".pytest.ini"):
+                return (True, ())
+            return None
+        section_name = "pytest" if name in ("pytest.ini", ".pytest.ini", "tox.ini") else "tool:pytest"
+        if parser.has_section(section_name):
+            has_section = True
+            if parser.has_option(section_name, "norecursedirs"):
+                raw_value = parser.get(section_name, "norecursedirs")
+            if parser.has_option(section_name, "addopts"):
+                addopts = parser.get(section_name, "addopts")
+        elif name in ("pytest.ini", ".pytest.ini"):
+            has_section = True
+    if not has_section:
+        return None
+    if "norecursedirs" in addopts:
+        return (True, ())
+    if raw_value is None:
+        return (False, _PYTEST_DEFAULT_NORECURSEDIRS)
+    if isinstance(raw_value, (list, tuple)):
+        return (True, tuple(str(item) for item in raw_value if str(item)))
+    return (True, tuple(str(raw_value).split()))
+
+
+def _pytest_config_start(collected: Sequence[Path], cwd: Path, root: Path) -> Path:
+    if not collected:
+        return cwd
+    try:
+        common = Path(os.path.commonpath([str(path) for path in collected]))
+    except ValueError:
+        return cwd
+    if not common.is_dir():
+        common = common.parent
+    return common if common.is_relative_to(root) else root
+
+
+def _pytest_norecursedirs(start_dir: Path, root: Path) -> tuple[bool, tuple[str, ...]]:
+    """Effective ``norecursedirs`` from the active reviewed pytest configuration."""
+    search_dirs: list[Path] = []
+    cur = start_dir if start_dir.is_dir() else start_dir.parent
+    while True:
+        search_dirs.append(cur)
+        if cur == root or cur.parent == cur:
+            break
+        cur = cur.parent
+    for directory in search_dirs:
+        by_name = {}
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if not entry.is_dir(follow_symlinks=False):
+                    by_name.setdefault(entry.name.casefold(), Path(entry.path))
+        for cfg_name in _PYTEST_CONFIG_NAMES:
+            cfg = by_name.get(cfg_name)
+            if cfg is not None:
+                parsed = _read_pytest_ini_options(cfg)
+                if parsed is not None:
+                    return parsed
+    return (False, _PYTEST_DEFAULT_NORECURSEDIRS)
 
 
 def _untracked_paths(root: Path) -> list[str]:
@@ -777,20 +865,22 @@ def _untracked_paths(root: Path) -> list[str]:
             if entry[:3] in ("?? ", "!! ")]
 
 
-def _collected_conftests(directory: Path) -> list[Path]:
+def _collected_conftests(
+    directory: Path, norecursedirs: Sequence[str] = _PYTEST_DEFAULT_NORECURSEDIRS, *, skip_pyvenv: bool = True
+) -> list[Path]:
     """conftest.py files pytest would collect below an ignored directory."""
     found = []
     stack = [directory]
     while stack:
         current = stack.pop()
-        if (current / "pyvenv.cfg").exists():
+        if skip_pyvenv and (current / "pyvenv.cfg").exists():
             continue
         with os.scandir(current) as entries:
             for entry in entries:
                 if entry.is_symlink() or os.path.isjunction(entry.path):
                     continue
                 if entry.is_dir(follow_symlinks=False):
-                    if not _pytest_skips(entry.name):
+                    if entry.name.casefold() != ".git" and not _pytest_skips(entry.name, norecursedirs):
                         stack.append(Path(entry.path))
                 elif entry.name.casefold() == "conftest.py":
                     found.append(Path(entry.path))
@@ -846,34 +936,49 @@ def _require_reviewed_runner_inputs(check: Mapping[str, Any], root: Path, tree: 
     if check["profile_id"] == "python_pytest" and not check.get("targets"):
         collected.append(cwd)
 
-    def pytest_collects(path: Path, *, directory: bool) -> bool:
-        for top in collected:
-            if path == top or path.is_relative_to(top):
-                parts = path.relative_to(top).parts
-                if not any(_pytest_skips(part) for part in (parts if directory else parts[:-1])):
-                    return True
-        return False
-
     candidates: set[Path] = set()
     for directory in anchors:
         with os.scandir(directory) as entries:
             candidates.update(Path(entry.path) for entry in entries
                               if _runner_config_name(entry.name) and not entry.is_dir())
-    for relative in _untracked_paths(root):
+    untracked = _untracked_paths(root)
+    for relative in untracked:
+        path = root.joinpath(*PurePosixPath(relative.rstrip("/")).parts)
+        if not relative.endswith("/") and _runner_config_name(path.name) and path.parent in anchors:
+            candidates.add(path)
+    # Require anchor runner configs to match the reviewed tree before reading
+    # pytest configuration (e.g. norecursedirs overrides) from disk.
+    for path in sorted(candidates):
+        _require_reviewed(root, tree, path)
+
+    config_start = _pytest_config_start(collected, cwd, root)
+    custom_norecurse, norecurse_patterns = _pytest_norecursedirs(config_start, root) if collected else (False, _PYTEST_DEFAULT_NORECURSEDIRS)
+
+    def pytest_collects(path: Path, *, directory: bool) -> bool:
+        for top in collected:
+            if path == top or path.is_relative_to(top):
+                parts = path.relative_to(top).parts
+                if not any(_pytest_skips(part, norecurse_patterns) for part in (parts if directory else parts[:-1])):
+                    return True
+        return False
+
+    conftest_candidates: set[Path] = set()
+    for relative in untracked:
         path = root.joinpath(*PurePosixPath(relative.rstrip("/")).parts)
         if relative.endswith("/"):
             if pytest_collects(path, directory=True):
-                candidates.update(_collected_conftests(path))
+                conftest_candidates.update(
+                    _collected_conftests(path, norecurse_patterns, skip_pyvenv=not custom_norecurse))
             # A targeted directory inside an ignored one is still collected.
             for top in collected:
                 if top != path and top.is_relative_to(path):
-                    candidates.update(_collected_conftests(top))
-        elif _runner_config_name(path.name) and path.parent in anchors:
-            candidates.add(path)
+                    conftest_candidates.update(
+                        _collected_conftests(top, norecurse_patterns, skip_pyvenv=not custom_norecurse))
         elif path.name.casefold() == "conftest.py" and pytest_collects(path, directory=False):
-            candidates.add(path)
-    for path in sorted(candidates):
+            conftest_candidates.add(path)
+    for path in sorted(conftest_candidates):
         _require_reviewed(root, tree, path)
+    candidates.update(conftest_candidates)
     for path in sorted(candidates):
         if path.parent == cwd and _VITEST_CONFIG_RE.fullmatch(path.name.casefold()):
             for setup in _setup_files(path, root):
