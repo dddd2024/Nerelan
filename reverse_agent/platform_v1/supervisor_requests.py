@@ -288,15 +288,29 @@ class SupervisorRequests:
             if item.get("goal_revision") == goal.revision:
                 key = str(item.get("plan_task_id"))
                 retries[key] = retries.get(key, 0) + 1
-        steps = {str(row["plan_task_id"]): {
-            "step": str(row["plan_task_id"]), "task_id": row["task_id"], "status": row["status"],
-            "failure": row["failure_classification"] or "", "tries": 1 + retries.get(str(row["plan_task_id"]), 0)}
-            for row in control.list_goal_tasks(goal.id)}
+        steps = {}
+        review_outlook = None
+        for row in control.list_goal_tasks(goal.id):
+            events = control.task_store.get_events(row["task_id"])
+            selected = next((event.metadata for event in reversed(events) if event.type == "MODEL_SELECTED"
+                             and (event.metadata.get("binding_ref") or event.metadata.get("review_outlook"))), {})
+            outlook = selected.get("review_outlook")
+            if outlook and (review_outlook is None or
+                    {"ready": 0, "held": 1, "none": 2}.get(outlook.get("state"), 0) >
+                    {"ready": 0, "held": 1, "none": 2}.get(review_outlook.get("state"), 0)):
+                review_outlook = outlook
+            steps[str(row["plan_task_id"])] = {
+                "step": str(row["plan_task_id"]), "task_id": row["task_id"], "status": row["status"],
+                "failure": row["failure_classification"] or "", "tries": 1 + retries.get(str(row["plan_task_id"]), 0),
+                **({"review_outlook": outlook} if outlook else {})}
         planned = [str(item.get("id")) for item in goal.tasks if isinstance(item, dict)]
-        return {"id": goal.id, "title": goal.title, "status": goal.status, "revision": goal.revision,
-                "window_id": goal.window_id or "", "updated_at": goal.updated_at,
-                "steps": [steps.get(step, {"step": step, "status": "NOT_STARTED", "tries": 0}) for step in planned]
-                + [entry for key, entry in steps.items() if key not in planned]}
+        result = {"id": goal.id, "title": goal.title, "status": goal.status, "revision": goal.revision,
+                  "window_id": goal.window_id or "", "updated_at": goal.updated_at,
+                  "steps": [steps.get(step, {"step": step, "status": "NOT_STARTED", "tries": 0}) for step in planned]
+                  + [entry for key, entry in steps.items() if key not in planned]}
+        if review_outlook:
+            result["review_outlook"] = review_outlook
+        return result
 
     def _status(self, goal_id: Any) -> dict[str, Any]:
         """Read-only: the active window and the recent Goals, or one Goal with its retry options."""

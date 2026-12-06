@@ -386,6 +386,22 @@ def _window_renewed_since(
     return week_start > announced - RENEWAL_MARGIN_SECONDS
 
 
+def _review_availability(ranked: Sequence[Mapping[str, Any]], excluded: Sequence[Mapping[str, Any]],
+                         difficulty: int) -> dict[str, Any]:
+    waits = []
+    for row in ranked:
+        if row["tier"] < difficulty or row["availability_rank"] or row["liveness_rank"]:
+            continue
+        admission = row.get("quota_admission") or {}
+        if admission.get("decision") != "quota_wait":
+            return {"state": "ready"}
+        waits.append(admission.get("until"))
+    waits.extend(row.get("retry_at") or (row.get("quota_admission") or {}).get("until")
+                 for row in excluded if row.get("review_quota_wait"))
+    known = [value for value in waits if value is not None]
+    return {"state": "held", **({"until": min(known)} if known else {})} if waits else {"state": "none"}
+
+
 class ModelSelectionError(ValueError):
     def __init__(self, reason: str, *, excluded: list[dict[str, Any]], refusals: Sequence[str] = (),
                  pin: str = "", reliability_recheck: bool = False):
@@ -394,6 +410,9 @@ class ModelSelectionError(ValueError):
         shown = [row for row in excluded if pin and row.get("binding_id") == pin] + [
             row for row in excluded if not pin or row.get("binding_id") != pin]
         self.decision = {"reason": reason, "excluded_candidates": shown[:10], "refusals": list(refusals)}
+        if any(row.get("review_quota_wait") for row in excluded):
+            self.decision["review_availability"] = _review_availability((), [row for row in excluded
+                if not pin or row.get("binding_id") == pin], 0)
         summary: dict[str, int] = {}
         for row in excluded:
             summary[str(row.get("filter"))] = summary.get(str(row.get("filter")), 0) + 1
@@ -436,7 +455,7 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
                  rpm_by_pool: Mapping[str, int] | None = None,
                  tpm_by_pool: Mapping[str, int] | None = None,
                  executor_timeouts: Mapping[str, float] | None = None,
-                 quota_held_binding: str = "", quota_preferred_tier: int = 0) -> dict[str, Any]:
+                 quota_held_binding: str = "", quota_preferred_tier: int = 0, review_outlook: Any = None) -> dict[str, Any]:
     """Pick from public binding metadata and precomputed quota observations.
 
     Scores prefer known availability/readiness, then quota, cost, success and speed.
@@ -594,6 +613,16 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
               or "tool_use" in needs and metadata.get("tool_use") is False
               or "chinese" in needs and metadata.get("chinese") is False):
             reason = "modality"
+        elif artifact_review and tier < difficulty:
+            reason = "below_task_capability"
+        elif reviewing and not identity(candidate["model_id"]):
+            reason = "review_identity_unknown"
+        elif reviewing and any(same_model_identity(candidate["model_id"], author, groups) for author in authors):
+            reason = "reviewer_is_author"
+        elif artifact_review and candidate.get("cost_class", "paid_api") == "paid_api" and not allow_paid:
+            reason = "paid_spend_disabled"
+        elif artifact_review and candidate.get("availability", {}).get("state") == "UNAVAILABLE":
+            reason = "availability:" + candidate.get("availability", {}).get("reason", "unverified")
         elif candidate.get("availability", {}).get("reason") == "no_credits":
             # A billing hold is not a quota window: it lasts until credits are
             # bought, so it is reported as itself rather than as the generic
@@ -678,6 +707,8 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
                 exclusion["quota_admission"] = admission
             elif reason in {"pool_concurrency_limit", "pool_rpm_limit", "pool_tpm_limit"}:
                 exclusion["retry_at"] = float(now + 30.0)
+            if artifact_review and reason in {"quota_capacity", "quota_exhausted", "weekly_pace"}:
+                exclusion["review_quota_wait"] = True
             excluded.append(exclusion)
             excluded_tiers[candidate["binding_id"]] = tier
             continue
@@ -1001,6 +1032,38 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
         chosen = reliable_qualifying[0]
     else:
         chosen, reason = max(reliable_pool, key=lambda c: c["tier"]), "underpowered"
+    review_availability = (_review_availability([pinned] if pinned else reliable_pool,
+        [row for row in excluded if not pin or row.get("binding_id") == pin], difficulty)
+        if artifact_review else None)
+    outlooks = {}
+    if review_outlook is not None:
+        # Evaluate the eligible reliable pool before evidence truncation, retaining all
+        # implementation constraints and complete metadata for the chosen route.
+        for item in reliable_pool:
+            outlooks[item["binding_id"]] = review_outlook(item)
+        outlook_rank = {"ready": 2, "held": 1, "none": 0}
+        if not pinned and reason != "exploration":
+            chosen_outlook = outlook_rank.get(outlooks.get(chosen["binding_id"], {}).get("state"), 0)
+            if chosen_outlook < 2:
+                alternatives = [
+                    item for item in reliable_pool
+                    if item["tier"] >= max(difficulty, stall_tier)
+                    and item["availability_rank"] <= chosen["availability_rank"]
+                    and item["liveness_rank"] <= chosen["liveness_rank"]
+                    and (item.get("quota_admission") or {}).get("decision") != "quota_wait"
+                    and outlook_rank.get(outlooks[item["binding_id"]].get("state"), 0) > chosen_outlook
+                ]
+                if alternatives:
+                    best_outlook = max(
+                        outlook_rank.get(outlooks[item["binding_id"]].get("state"), 0)
+                        for item in alternatives
+                    )
+                    chosen = next(
+                        item for item in alternatives
+                        if outlook_rank.get(outlooks[item["binding_id"]].get("state"), 0) == best_outlook
+                    )
+        if chosen["binding_id"] not in outlooks:
+            outlooks[chosen["binding_id"]] = review_outlook(chosen)
     if refused_models:
         reason = "refusal_redispatch"
     if failed_model and not pinned and reason != "underpowered" and not refused_models:
@@ -1042,6 +1105,8 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
     return {"difficulty": difficulty, "kind": kind, "binding_ref": chosen["binding_id"],
             "model_id": chosen["model_id"], "executor_kind": chosen["executor_id"], "tier": chosen["tier"], "reason": reason,
             "underpowered": chosen["tier"] < difficulty, "candidates": evidence,
+            **({"review_availability": review_availability} if review_availability else {}),
+            **({"review_outlook": outlooks[chosen["binding_id"]]} if outlooks else {}),
             "context_need": context_need, "needs": list(needs), "content_class": content,
             "excluded_candidates": excluded[:10], "excluded_summary": excluded_summary,
             "ranked_summary": {"count": len(ranked), "shown": len(top),
