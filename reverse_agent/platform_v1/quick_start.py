@@ -222,7 +222,32 @@ def workspace_files(repository: str) -> Callable[[str], bool] | None:
     return exists
 
 
-def team_tasks(label: str, checks: list[dict[str, Any]], allowed_paths: list[str] | None = None) -> list[dict[str, Any]]:
+def task_verifiability(
+    checks: list[dict[str, Any]] | tuple[Mapping[str, Any], ...],
+    allowed_paths: list[str] | tuple[str, ...] | None = None,
+    *,
+    risk_tier: str = "R1",
+) -> str:
+    """Explicitly classify how strongly automated checks & scope verify a task (#1507)."""
+    has_checks = bool(checks)
+    has_scope = bool(allowed_paths)
+    tier = str(risk_tier or "R1").upper()
+    if tier in {"R2", "R3"}:
+        return "medium" if (has_checks and has_scope) else "low"
+    if has_checks and has_scope:
+        return "high"
+    if has_checks:
+        return "medium"
+    return "low"
+
+
+def team_tasks(
+    label: str,
+    checks: list[dict[str, Any]],
+    allowed_paths: list[str] | None = None,
+    *,
+    risk_tier: str = "R1",
+) -> list[dict[str, Any]]:
     """Implement, then an independent review of that result, when there are checks to run.
 
     The review takes the implementation as its artifact input, so the router gives
@@ -230,8 +255,10 @@ def team_tasks(label: str, checks: list[dict[str, Any]], allowed_paths: list[str
     Draft PR and the landing loop records the review. Without checks there is
     nothing to hand over or rerun, so the Goal stays one implementation task.
     """
+    verifiability = task_verifiability(checks, allowed_paths, risk_tier=risk_tier)
     implement = {"id": "implement", "title": f"Implement {label}",
-                 "instruction": "Follow the Goal objective and its scope rules.", "kind": "code", "difficulty": 3}
+                 "instruction": "Follow the Goal objective and its scope rules.",
+                 "kind": "code", "difficulty": 3, "verifiability": verifiability}
     if not checks:
         return [implement]
     implement["validation_checks"] = checks
@@ -240,7 +267,7 @@ def team_tasks(label: str, checks: list[dict[str, Any]], allowed_paths: list[str
     review = {"id": "review", "title": f"Review {label}", "kind": "review", "agent_role": "reviewer",
               "difficulty": REVIEW_DIFFICULTY, "dependencies": ["implement"],
               "artifact_input": {"plan_task_id": "implement"},
-              "validation_checks": checks,
+              "validation_checks": checks, "verifiability": verifiability,
               "instruction": ("Review the implementation against the Goal objective: correctness, the "
                               "tests it names, and the scope rules. Do not modify files.")}
     return [implement, review]

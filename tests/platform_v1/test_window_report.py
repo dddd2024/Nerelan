@@ -230,3 +230,90 @@ def test_build_report_unknown_window_raises(tmp_path):
     control = PlatformControlStore(store)
     with pytest.raises(Exception):
         build_report(control, store, "missing-window")
+
+
+def test_accepted_delivery_costs_aggregate_failures_rework_review_and_unknown_coverage(tmp_path):
+    store = TaskStore(":memory:")
+    control = PlatformControlStore(store)
+    autonomy = AutonomyService(control_store=control, capabilities=CapabilityRegistry())
+    window = _budget_window(autonomy, policy_id="lifecycle-cost", max_tokens=0, reservation=0)
+
+    store.create_task(title="impl-fail", repository="dddd2024/Nerelan")
+    failed = store.create_task(title="impl-fail-1", repository="dddd2024/Nerelan")
+    rework = store.create_task(title="impl-rework", repository="dddd2024/Nerelan")
+    review = store.create_task(title="review-1", repository="dddd2024/Nerelan")
+    store._conn.execute("UPDATE tasks SET status='FAILED', failure_classification='check_failed' WHERE id=?", (failed.id,))
+    store._conn.execute("UPDATE tasks SET status='READY_FOR_REVIEW' WHERE id=?", (rework.id,))
+    store._conn.execute("UPDATE tasks SET status='COMPLETED' WHERE id=?", (review.id,))
+
+    g1 = control.create_goal(title="Accepted delivery", objective="Finish", repository="dddd2024/Nerelan", idempotency_key="g1", window_id=window.id)
+    store._conn.execute("UPDATE platform_goals SET status='COMPLETED', revision=2 WHERE id=?", (g1.id,))
+    # Revision 1 failed attempt + revision 2 rework + review + conflict-repair task.
+    links = [
+        (g1.id, 1, "implement", failed.id, 1),
+        (g1.id, 2, "repair-implement", rework.id, 1),
+        (g1.id, 2, "review", review.id, 2),
+    ]
+    for gid, rev, pid, tid, seq in links:
+        store._conn.execute(
+            "INSERT INTO platform_goal_task_links (goal_id, goal_revision, plan_task_id, task_id, dependencies_json, seq) "
+            "VALUES (?, ?, ?, ?, '[]', ?)",
+            (gid, rev, pid, tid, seq),
+        )
+    store.add_event(review.id, event_type="MODEL_SELECTED", title="sel", description="rev", metadata={"kind": "review", "difficulty": 4})
+    store.append_usage_observation(
+        failed.id, observation_id="u-fail", execution_id=failed.execution_id, role="executor",
+        model_id="m", provider_id="p", source_kind="opencode", source_id="1", status="OBSERVED",
+        input_units=500, cache_read_units=100, cache_write_units=0, output_units=80, reasoning_units=20, cost_micro_units=120,
+    )
+    store.append_usage_observation(
+        rework.id, observation_id="u-rework", execution_id=rework.execution_id, role="executor",
+        model_id="m", provider_id="p", source_kind="native_summary", source_id="2", status="PARTIAL",
+        input_units=300, cache_read_units=200, cache_write_units=None, output_units=50, reasoning_units=10, cost_micro_units=None,
+    )
+    store.append_usage_observation(
+        review.id, observation_id="u-rev", execution_id=review.execution_id, role="reviewer",
+        model_id="r", provider_id="p", source_kind="opencode", source_id="3", status="OBSERVED",
+        input_units=200, cache_read_units=0, cache_write_units=0, output_units=40, reasoning_units=0, cost_micro_units=60,
+    )
+
+    # Goal 2: accepted but zero usage rows -> must stay unknown (None), never coerced to 0.
+    unknown_task = store.create_task(title="unk", repository="dddd2024/Nerelan")
+    store._conn.execute("UPDATE tasks SET status='COMPLETED' WHERE id=?", (unknown_task.id,))
+    g2 = control.create_goal(title="Unknown cost delivery", objective="Done", repository="dddd2024/Nerelan", idempotency_key="g2", window_id=window.id)
+    store._conn.execute("UPDATE platform_goals SET status='COMPLETED' WHERE id=?", (g2.id,))
+    store._conn.execute(
+        "INSERT INTO platform_goal_task_links (goal_id, goal_revision, plan_task_id, task_id, dependencies_json, seq) "
+        "VALUES (?, 1, 'implement', ?, '[]', 1)",
+        (g2.id, unknown_task.id),
+    )
+    store._conn.commit()
+
+    report = build_report(control, store, window.id)
+    by_id = {row["goal_id"]: row for row in report["accepted_delivery_costs"]}
+    d1 = by_id[g1.id]
+    assert d1["attempt_count"] == 3
+    assert d1["failed_attempts"] == 1
+    assert d1["rework_attempts"] == 1
+    assert d1["review_attempts"] == 1
+    assert d1["total_tokens"] == 700 + 550 + 240  # reasoning=0 for PARTIAL native_summary
+    assert d1["cache_read_tokens"] == 300
+    assert d1["usage_coverage"] == "observed"
+    assert d1["cost_coverage"] == "partial"
+    assert d1["cost_micro_units"] == 180
+
+    d2 = by_id[g2.id]
+    assert d2["usage_coverage"] == "unknown"
+    assert d2["cost_coverage"] == "unknown"
+    assert d2["total_tokens"] is None
+    assert d2["cost_micro_units"] is None
+
+    summary = report["cost_per_accepted_delivery"]
+    assert summary["accepted_goal_count"] == 2
+    assert summary["total_attempts"] == 4
+    assert summary["total_failed_attempts"] == 1
+    assert summary["usage_coverage"] == "partial"
+    assert summary["cost_coverage"] == "partial"
+    assert summary["avg_tokens_per_delivery"] == 1490.0
+    assert summary["avg_cost_micro_units_per_delivery"] == 180.0
+    assert "## Accepted delivery unit costs" in render_markdown(report)
