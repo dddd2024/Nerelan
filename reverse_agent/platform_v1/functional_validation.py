@@ -738,10 +738,113 @@ _RUNNER_CONFIG_NAMES = frozenset({"conftest.py", "pytest.ini", ".pytest.ini", "p
 _RUNNER_CONFIG_RE = re.compile(r"(?:vitest|vite)\.(?:config|workspace)\.[cm]?[jt]sx?|vitest\.workspace\.json"
                                r"|\.mocharc(?:\.[a-z]+)?|\.pnp\.[a-z0-9.]+")
 _VITEST_CONFIG_RE = re.compile(r"(?:vitest|vite)\.config\.[cm]?[jt]sx?")
-_SETUP_FILES_RE = re.compile(
-    r"""(?:(?:\[\s*)?(?:"(?:setupFiles|globalSetup)"|'(?:setupFiles|globalSetup)'|`(?:setupFiles|globalSetup)`)(?:\s*\])?|\b(?:setupFiles|globalSetup)\b)\s*:\s*(\[[^\]]*\]|"[^"]*"|'[^']*'|`[^`]*`)"""
+_SETUP_KEYS = frozenset({"setupFiles", "globalSetup"})
+_JS_ESCAPE_RE = re.compile(
+    r"\\(?:x([0-9A-Fa-f]{2})|u\{([0-9A-Fa-f]+)\}|u([0-9A-Fa-f]{4})|(\r\n|\n|\r|\u2028|\u2029)|(['\"\\bfnrtv])|(.))"
 )
-_STRING_RE = re.compile(r"\"([^\"]+)\"|'([^']+)'|`([^`]+)`")
+
+
+def _decode_js_escapes(text: str) -> str:
+    def _sub(match: re.Match[str]) -> str:
+        hex2, brace, hex4, linecont, simple, other = match.groups()
+        code = hex2 or brace or hex4
+        if code is not None:
+            cp = int(code, 16)
+            return chr(cp) if 0 <= cp <= 0x10FFFF else match.group(0)
+        if linecont is not None:
+            return ""
+        if simple is not None:
+            return {"'": "'", '"': '"', "\\": "\\", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "\v"}[simple]
+        return other if other is not None else match.group(0)
+
+    return _JS_ESCAPE_RE.sub(_sub, text)
+
+
+def _skip_ws_and_sep(text: str, pos: int) -> int:
+    n = len(text)
+    while pos < n and text[pos].isspace():
+        pos += 1
+    return pos
+
+
+def _scan_js_string(text: str, pos: int) -> tuple[str, int] | None:
+    if pos >= len(text) or text[pos] not in ('"', "'", "`"):
+        return None
+    quote, j, n = text[pos], pos + 1, len(text)
+    while j < n:
+        if text[j] == "\\":
+            j += 2
+            continue
+        if text[j] == quote:
+            return _decode_js_escapes(text[pos + 1:j]), j + 1
+        j += 1
+    return _decode_js_escapes(text[pos + 1:n]), n
+
+
+def _extract_setup_values(cleaned: str) -> list[str]:
+    """Decode JS property keys & string setup values without being fooled by escapes."""
+    found: list[str] = []
+    i, n = 0, len(cleaned)
+    while i < n:
+        ch = cleaned[i]
+        key: str | None = None
+        next_i = i + 1
+        if ch in ('"', "'", "`"):
+            res = _scan_js_string(cleaned, i)
+            if res is not None:
+                key, next_i = res
+        elif ch == "[":
+            k_pos = _skip_ws_and_sep(cleaned, i + 1)
+            res = _scan_js_string(cleaned, k_pos)
+            if res is not None:
+                cand, after = res
+                close = _skip_ws_and_sep(cleaned, after)
+                if close < n and cleaned[close] == "]":
+                    key, next_i = cand, close + 1
+        elif (ch.isalpha() or ch in ("_", "$", "\\")) and (i == 0 or not (cleaned[i - 1].isalnum() or cleaned[i - 1] in ("_", "$", "\\"))):
+            j = i
+            while j < n and (cleaned[j].isalnum() or cleaned[j] in ("_", "$", "\\", "{", "}")):
+                j += 1
+            key, next_i = _decode_js_escapes(cleaned[i:j]), j
+        if key not in _SETUP_KEYS:
+            i = next_i
+            continue
+        colon = _skip_ws_and_sep(cleaned, next_i)
+        if colon >= n or cleaned[colon] != ":":
+            i = next_i
+            continue
+        val_pos = _skip_ws_and_sep(cleaned, colon + 1)
+        if val_pos >= n:
+            break
+        if cleaned[val_pos] in ('"', "'", "`"):
+            res = _scan_js_string(cleaned, val_pos)
+            if res is not None:
+                val, after = res
+                if val:
+                    found.append(val)
+                i = after
+                continue
+        if cleaned[val_pos] == "[":
+            pos = val_pos + 1
+            while pos < n:
+                pos = _skip_ws_and_sep(cleaned, pos)
+                if pos >= n or cleaned[pos] == "]":
+                    pos += 1
+                    break
+                if cleaned[pos] == ",":
+                    pos += 1
+                    continue
+                res = _scan_js_string(cleaned, pos)
+                if res is not None:
+                    val, pos = res
+                    if val:
+                        found.append(val)
+                else:
+                    pos += 1
+            i = pos
+            continue
+        i = val_pos + 1
+    return found
 _JS_EXPR_END_KW = frozenset({
     "return", "throw", "case", "in", "of", "typeof", "void", "delete",
     "yield", "await", "else", "do", "new",
@@ -871,14 +974,13 @@ def _setup_files(config: Path, root: Path) -> list[Path]:
         raise TaskStoreError("functional_runner_config_too_large")
     found = []
     cleaned = _strip_js_comments(config.read_text(encoding="utf-8", errors="replace"))
-    for block in _SETUP_FILES_RE.findall(cleaned):
-        for groups in _STRING_RE.findall(block):
-            value = next(part for part in groups if part).replace("\\", "/")
-            if "\x00" in value:
-                continue
-            path = config.parent.joinpath(*PurePosixPath(value).parts).resolve()
-            if path.is_relative_to(root) and path.is_file():
-                found.append(path)
+    for raw_value in _extract_setup_values(cleaned):
+        value = raw_value.replace("\\", "/")
+        if "\x00" in value:
+            continue
+        path = config.parent.joinpath(*PurePosixPath(value).parts).resolve()
+        if path.is_relative_to(root) and path.is_file():
+            found.append(path)
     return found
 
 

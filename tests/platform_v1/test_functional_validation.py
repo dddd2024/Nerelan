@@ -859,6 +859,10 @@ def test_ignored_setup_file_named_by_the_reviewed_config_is_refused(vitest_proje
     'setupFiles: // note\u2029 ["./tests/setup.local.ts"]',
     'globalSetup /* comment */: "./tests/setup.local.ts"',
     'reCheck: /https?:\\/\\//, setupFiles /* note */: ["./tests/setup.local.ts"]',
+    r'"\x73etupFiles": ["./tests/setup.local.ts"]',
+    r'["\u0073etupFiles"]: ["./tests/\x73etup.local.ts"]',
+    r'set\u{75}pFiles: ["./tests/\u0073etup.local.ts"]',
+    r'"\x67lobalSetup": "./tests/\u{73}etup.local.ts"',
 ])
 def test_quoted_and_computed_setup_keys_cannot_bypass_guard(vitest_project, decl):
     root, base, store, task_id = vitest_project
