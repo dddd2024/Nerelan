@@ -121,6 +121,40 @@ def priors_for(model='m5', **kwargs):
     return cb.BenchmarkPriors(data)
 
 
+@pytest.mark.parametrize('ok,attempts,tier,unproven', [
+    (2, 4, 4, True),
+    (0, 4, 2, False),
+    (2, cb.PRIOR_GAP_MIN_ATTEMPTS, 2, False),
+    (4, 4, 4, False),
+])
+def test_thin_sample_retains_prior_and_can_be_re_evaluated(ok, attempts, tier, unproven):
+    detail = routing_capabilities.tier_detail(
+        'm5', profile(3, ok, attempts), 'code', 3, benchmarks=priors_for())
+    assert detail['tier'] == tier
+    assert detail['unproven'] is unproven
+    assert detail.get('thin_sample', []) == (['code:3'] if unproven else [])
+
+
+def test_thin_sample_does_not_change_owner_override():
+    detail = routing_capabilities.tier_detail(
+        'm5', profile(3, 2, 4), 'code', 3,
+        override={'tiers': {'code': 1}}, benchmarks=priors_for())
+    assert detail == {'tier': 1, 'unproven': False, 'source': 'owner_override'}
+
+
+def test_thin_sample_floor_requires_high_confidence_and_tracks_selected_bucket():
+    low = routing_capabilities.tier_detail(
+        'm5', profile(3, 2, 4), 'code', 3, benchmarks=priors_for(second_source=False))
+    assert low['tier'] == 2 and low['unproven']
+    mixed = profile(3, 2, 4)
+    mixed['task_buckets'].update(profile(4, 5, 5)['task_buckets'])
+    exact = routing_capabilities.tier_detail('m5', mixed, 'code', 4, benchmarks=priors_for())
+    assert exact['tier'] == 4 and not exact['unproven']
+    assert exact['thin_sample'] == ['code:3']
+    off_target = routing_capabilities.tier_detail('m5', mixed, 'code', 2, benchmarks=priors_for())
+    assert off_target['tier'] == 4 and not off_target['unproven']
+
+
 def test_precedence_order():
     bench = priors_for()
     table = routing_capabilities.CapabilityTable({'m5': {'tiers': {'code': 2}}})

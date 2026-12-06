@@ -424,3 +424,290 @@ def test_feedback_compression_dedupes_lines_and_reports_saved_bytes():
     kept_paths = {f["path"] for f in parsed["findings"]}
     assert {"crit.py", "crit2.py"}.issubset(kept_paths)
     assert len(parsed["findings"]) + parsed.get("omitted_findings", 0) == 8
+
+
+def _write_verified_lessons(repo: Path) -> None:
+    lessons_dir = repo / "docs" / "experience"
+    lessons_dir.mkdir(parents=True, exist_ok=True)
+    (lessons_dir / "verified-lessons.json").write_text(
+        json.dumps({
+            "version": 1,
+            "lessons": [
+                {
+                    "id": "eol-guard",
+                    "status": "ENFORCED",
+                    "stale": False,
+                    "source": "PR #1844",
+                    "scope_paths": ["a.txt"],
+                    "scope_failures": ["line_ending_normalization_failed"],
+                    "summary": "Check .git exists before running git.",
+                },
+                {
+                    "id": "stale-or-noisy",
+                    "status": "WIRED",
+                    "stale": False,
+                    "source": "PR #999",
+                    "scope_paths": [],
+                    "scope_failures": ["check_timeout"],
+                    "summary": "Split long suites when checks time out.",
+                },
+            ],
+        }),
+        encoding="utf-8",
+    )
+
+
+def test_executor_context_injects_lessons_only_on_failure_repair_or_retry(tmp_path, repo):
+    from reverse_agent.platform_v1.context_builder import (
+        durable_context_metadata,
+        executor_context,
+        presented_lesson_ids,
+    )
+
+    _write_verified_lessons(repo)
+    _git(repo, "add", "docs/experience/verified-lessons.json")
+    _git(repo, "commit", "-qm", "add verified lessons")
+    head = _head(repo)
+
+    store, goal, first, *_ = _setup(tmp_path / "lessons.db")
+    # Clean first attempt receives ZERO lesson overhead even though title/lesson exist.
+    store._conn.execute("UPDATE tasks SET title = 'Fix line_ending_normalization_failed in a.txt' WHERE id = ?", (first.id,))
+    store._conn.commit()
+    clean_ctx = executor_context(store, task_id=first.id, workspace=repo, expected_head=head)
+    assert "Verified Repository Lessons" not in clean_ctx
+    assert presented_lesson_ids(clean_ctx) == ()
+    assert "presented_lesson_ids" not in durable_context_metadata(clean_ctx, head)
+
+    # Prior failed attempt on the same plan step triggers lesson injection on retry.
+    store.classify_failure(first.id, classification="line_ending_normalization_failed", detail="failed")
+    retry = store.create_task(title="Retry a.txt fix", repository=REPO)
+    control = PlatformControlStore(store)
+    control.escalate_goal_task(
+        goal.id,
+        goal_revision=goal.revision,
+        plan_task_id="p0",
+        from_task_id=first.id,
+        to_task_id=retry.id,
+        from_role="coder",
+        to_role="complex",
+        reason="retry after eol error",
+    )
+    retry_ctx = executor_context(store, task_id=retry.id, workspace=repo, expected_head=head)
+    assert "Verified Repository Lessons" in retry_ctx
+    assert "[eol-guard]" in retry_ctx
+    assert presented_lesson_ids(retry_ctx) == ("eol-guard",)
+    meta = durable_context_metadata(retry_ctx, head)
+    assert meta["presented_lesson_ids"] == ["eol-guard"]
+
+    # ContractFixup also triggers lesson injection using own failure_classification.
+    fixup_task = store.create_task(title="Retry after timeout", repository=REPO)
+    store._conn.execute(
+        "INSERT INTO platform_goal_task_links (goal_id, goal_revision, plan_task_id, task_id, "
+        "dependencies_json, seq) VALUES (?, ?, 'p9', ?, '[]', 9)",
+        (goal.id, goal.revision, fixup_task.id),
+    )
+    store._conn.execute("UPDATE tasks SET failure_classification = 'check_timeout' WHERE id = ?", (fixup_task.id,))
+    store._conn.commit()
+    fixup_ctx = executor_context(store, task_id=fixup_task.id, workspace=repo, expected_head=head)
+    assert presented_lesson_ids(fixup_ctx) == ("stale-or-noisy",)
+    store._conn.close()
+
+
+def test_lesson_effectiveness_report_measures_recurrence_success_and_cost(tmp_path, repo):
+    from reverse_agent.platform_v1.context_builder import lesson_effectiveness_report
+
+    _write_verified_lessons(repo)
+    store = TaskStore(str(tmp_path / "eff.db"))
+    try:
+        # eol-guard: 3 presentations -> 2 COMPLETED, 1 non-matching failure => keep
+        for seq, (status, fc, tokens, cost) in enumerate([
+            ("COMPLETED", "", 1000, 200),
+            ("READY_FOR_REVIEW", "", 1200, 250),
+            ("FAILED", "unrelated_error", 800, 150),
+        ]):
+            t = store.create_task(title=f"eol-{seq}", repository=REPO)
+            store._conn.execute("UPDATE tasks SET status = ?, failure_classification = ? WHERE id = ?", (status, fc, t.id))
+            store.add_event(
+                t.id,
+                event_type="EXECUTOR_RUNNING",
+                title="Durable context rebuilt",
+                metadata={"presented_lesson_ids": ["eol-guard"]},
+            )
+            store._conn.execute(
+                "INSERT INTO task_usage_observations "
+                "(id, task_id, execution_id, role, model_id, provider_id, source_kind, source_id, status, "
+                "input_units, cache_read_units, cache_write_units, output_units, reasoning_units, "
+                "cost_micro_units, payload_digest, created_at) "
+                "VALUES (?, ?, ?, 'executor', 'm', 'p', 'opencode', 'id', 'OBSERVED', ?, 0, 0, ?, 0, ?, 'd', '')",
+                (f"u-eol-{seq}", t.id, t.execution_id, tokens, 100, cost),
+            )
+
+        # stale-or-noisy: 3 presentations -> 2 check_timeout recurrences, 0 completed => prune_candidate
+        for seq, (status, fc) in enumerate([
+            ("FAILED", "check_timeout"),
+            ("BLOCKED", "check_timeout"),
+            ("FAILED", "other"),
+        ]):
+            t = store.create_task(title=f"noisy-{seq}", repository=REPO)
+            store._conn.execute("UPDATE tasks SET status = ?, failure_classification = ? WHERE id = ?", (status, fc, t.id))
+            store.add_event(
+                t.id,
+                event_type="EXECUTOR_RUNNING",
+                title="Durable context rebuilt",
+                metadata={"presented_lesson_ids": ["stale-or-noisy"]},
+            )
+
+        # thin-sample: 1 presentation => insufficient_data
+        t_thin = store.create_task(title="thin", repository=REPO)
+        store._conn.execute("UPDATE tasks SET status = 'COMPLETED' WHERE id = ?", (t_thin.id,))
+        store.add_event(
+            t_thin.id,
+            event_type="EXECUTOR_RUNNING",
+            title="Durable context rebuilt",
+            metadata={"presented_lesson_ids": ["thin-sample"]},
+        )
+        store._conn.commit()
+
+        report = lesson_effectiveness_report(store, repo_root=repo)
+        assert report["total_presentations"] == 7
+        eol = report["lessons"]["eol-guard"]
+        assert eol["presented_count"] == 3
+        assert eol["succeeded_count"] == 2
+        assert eol["recurrence_count"] == 0
+        assert eol["usage_coverage"] == "observed"
+        assert eol["cost_coverage"] == "observed"
+        assert eol["total_tokens"] == 3300
+        assert eol["cost_equivalent_tokens"] == 3300
+        assert eol["avg_tokens"] == 1100.0
+        assert eol["cost_micro_units"] == 600
+        assert eol["recommendation"] == "keep"
+
+        noisy = report["lessons"]["stale-or-noisy"]
+        assert noisy["presented_count"] == 3
+        assert noisy["recurrence_count"] == 2
+        assert noisy["usage_coverage"] == "unknown"
+        assert noisy["total_tokens"] is None and noisy["avg_tokens"] is None
+        assert noisy["cost_coverage"] == "unknown" and noisy["cost_micro_units"] is None
+        assert noisy["recommendation"] == "prune_candidate"
+
+        thin = report["lessons"]["thin-sample"]
+        assert thin["recommendation"] == "insufficient_data"
+        assert thin["usage_coverage"] == "unknown" and thin["total_tokens"] is None
+    finally:
+        store._conn.close()
+
+
+def test_lesson_effectiveness_report_normalizes_cache_native_summary_and_unknown_usage(tmp_path):
+    from reverse_agent.platform_v1.context_builder import lesson_effectiveness_report
+
+    store = TaskStore(str(tmp_path / "norm.db"))
+    try:
+        # 1. opencode cached observation: input=100, cache_read=900, output=20 -> raw=1020, cost_equiv=210
+        t_oc = store.create_task(title="oc", repository=REPO)
+        store.add_event(t_oc.id, event_type="EXECUTOR_RUNNING", title="ctx", metadata={"presented_lesson_ids": ["cache-l"]})
+        store._conn.execute(
+            "INSERT INTO task_usage_observations "
+            "(id, task_id, execution_id, role, model_id, provider_id, source_kind, source_id, status, "
+            "input_units, cache_read_units, cache_write_units, output_units, reasoning_units, "
+            "cost_micro_units, payload_digest, created_at) "
+            "VALUES ('u-oc', ?, ?, 'executor', 'm', 'p', 'opencode', 'id', 'OBSERVED', 100, 900, 0, 20, 0, 50, 'd', '')",
+            (t_oc.id, t_oc.execution_id),
+        )
+
+        # 2. native_summary observation: output=20 already includes reasoning=10 -> raw=120, cost_equiv=120
+        t_ns = store.create_task(title="ns", repository=REPO)
+        store.add_event(t_ns.id, event_type="EXECUTOR_RUNNING", title="ctx", metadata={"presented_lesson_ids": ["native-l"]})
+        store._conn.execute(
+            "INSERT INTO task_usage_observations "
+            "(id, task_id, execution_id, role, model_id, provider_id, source_kind, source_id, status, "
+            "input_units, cache_read_units, cache_write_units, output_units, reasoning_units, "
+            "cost_micro_units, payload_digest, created_at) "
+            "VALUES ('u-ns', ?, ?, 'executor', 'm', 'p', 'native_summary', 'id', 'OBSERVED', 100, 0, 0, 20, 10, 60, 'd', '')",
+            (t_ns.id, t_ns.execution_id),
+        )
+
+        # 3. UNKNOWN observation must stay unknown, never 0
+        t_unk = store.create_task(title="unk", repository=REPO)
+        store.add_event(t_unk.id, event_type="EXECUTOR_RUNNING", title="ctx", metadata={"presented_lesson_ids": ["unk-l"]})
+        store._conn.execute(
+            "INSERT INTO task_usage_observations "
+            "(id, task_id, execution_id, role, model_id, provider_id, source_kind, source_id, status, "
+            "input_units, cache_read_units, cache_write_units, output_units, reasoning_units, "
+            "cost_micro_units, payload_digest, created_at) "
+            "VALUES ('u-unk', ?, ?, 'executor', 'm', 'p', 'opencode', 'id', 'UNKNOWN', NULL, NULL, NULL, NULL, NULL, NULL, 'd', '')",
+            (t_unk.id, t_unk.execution_id),
+        )
+
+        # 4. Partial mix: 1 OBSERVED (native-l) + 1 UNKNOWN under shared lesson 'mix-l'
+        t_mix_ok = store.create_task(title="mix1", repository=REPO)
+        t_mix_unk = store.create_task(title="mix2", repository=REPO)
+        for tid in (t_mix_ok.id, t_mix_unk.id):
+            store.add_event(tid, event_type="EXECUTOR_RUNNING", title="ctx", metadata={"presented_lesson_ids": ["mix-l"]})
+        store._conn.execute(
+            "INSERT INTO task_usage_observations "
+            "(id, task_id, execution_id, role, model_id, provider_id, source_kind, source_id, status, "
+            "input_units, cache_read_units, cache_write_units, output_units, reasoning_units, "
+            "cost_micro_units, payload_digest, created_at) "
+            "VALUES ('u-m1', ?, ?, 'executor', 'm', 'p', 'opencode', 'id', 'OBSERVED', 300, 0, 0, 50, 25, 40, 'd', '')",
+            (t_mix_ok.id, t_mix_ok.execution_id),
+        )
+        store._conn.execute(
+            "INSERT INTO task_usage_observations "
+            "(id, task_id, execution_id, role, model_id, provider_id, source_kind, source_id, status, "
+            "input_units, cache_read_units, cache_write_units, output_units, reasoning_units, "
+            "cost_micro_units, payload_digest, created_at) "
+            "VALUES ('u-m2', ?, ?, 'executor', 'm', 'p', 'opencode', 'id', 'UNKNOWN', NULL, NULL, NULL, NULL, NULL, NULL, 'd', '')",
+            (t_mix_unk.id, t_mix_unk.execution_id),
+        )
+        store._conn.commit()
+
+        rep = lesson_effectiveness_report(store)["lessons"]
+        assert rep["cache-l"]["total_tokens"] == 1020
+        assert rep["cache-l"]["cost_equivalent_tokens"] == 210
+        assert rep["native-l"]["total_tokens"] == 120
+        assert rep["native-l"]["cost_equivalent_tokens"] == 120
+        assert rep["unk-l"]["usage_coverage"] == "unknown"
+        assert rep["unk-l"]["observed_usage_count"] == 0 and rep["unk-l"]["unknown_usage_count"] == 1
+        assert rep["unk-l"]["total_tokens"] is None and rep["unk-l"]["avg_tokens"] is None
+        assert rep["unk-l"]["cost_coverage"] == "unknown" and rep["unk-l"]["cost_micro_units"] is None
+        assert rep["mix-l"]["usage_coverage"] == "partial"
+        assert rep["mix-l"]["observed_usage_count"] == 1 and rep["mix-l"]["unknown_usage_count"] == 1
+        assert rep["mix-l"]["total_tokens"] == 375 and rep["mix-l"]["avg_tokens"] == 375.0
+        assert rep["mix-l"]["cost_coverage"] == "partial" and rep["mix-l"]["cost_micro_units"] == 40
+    finally:
+        store._conn.close()
+
+
+def test_lesson_effectiveness_ignores_running_tasks_for_pruning_and_preserves_partial_native_tokens(tmp_path):
+    from reverse_agent.platform_v1.context_builder import lesson_effectiveness_report
+
+    store = TaskStore(str(tmp_path / "live.db"))
+    try:
+        # Three RUNNING presentations must stay insufficient_data, not prune_candidate.
+        for i in range(3):
+            t = store.create_task(title=f"running-{i}", repository=REPO)
+            store._conn.execute("UPDATE tasks SET status = 'RUNNING' WHERE id = ?", (t.id,))
+            store.add_event(t.id, event_type="EXECUTOR_RUNNING", title="ctx", metadata={"presented_lesson_ids": ["active-l"]})
+            store._conn.execute(
+                "INSERT INTO task_usage_observations "
+                "(id, task_id, execution_id, role, model_id, provider_id, source_kind, source_id, status, "
+                "input_units, cache_read_units, cache_write_units, output_units, reasoning_units, "
+                "cost_micro_units, payload_digest, created_at) "
+                "VALUES (?, ?, ?, 'executor', 'gpt-6.1-sol', 'codex', 'native_summary', 'id', 'PARTIAL', 250, 50, NULL, 40, NULL, NULL, 'd', '')",
+                (f"u-part-{i}", t.id, t.execution_id),
+            )
+        store._conn.commit()
+
+        entry = lesson_effectiveness_report(store)["lessons"]["active-l"]
+        assert entry["presented_count"] == 3
+        assert entry["resolved_count"] == 0
+        assert entry["recommendation"] == "insufficient_data"
+        assert entry["usage_coverage"] == "observed"
+        assert entry["observed_usage_count"] == 3
+        assert entry["total_tokens"] == 1020
+        assert entry["avg_tokens"] == 340.0
+        assert entry["cost_equivalent_tokens"] is None
+        assert entry["cost_coverage"] == "unknown"
+        assert entry["cost_micro_units"] is None
+    finally:
+        store._conn.close()
