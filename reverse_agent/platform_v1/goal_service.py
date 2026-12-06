@@ -1282,7 +1282,8 @@ class GoalService:
             if self._review_intent_hold(task, plan_task):
                 continue
             events = self.store.get_events(task.id)
-            if any(event.type == "MODEL_SELECTED" and event.metadata.get("reroute_reason") for event in events):
+            if any(event.type == "MODEL_SELECTED" and event.metadata.get("reroute_reason") == "quota_hold"
+                   for event in events):
                 continue
             selected = next((event.metadata for event in reversed(events) if event.type == "MODEL_SELECTED"
                              and event.metadata.get("binding_ref") == task.binding_ref), {})
