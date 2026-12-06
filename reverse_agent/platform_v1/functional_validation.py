@@ -742,6 +742,15 @@ _SETUP_FILES_RE = re.compile(
     r"""(?:(?:\[\s*)?(?:"(?:setupFiles|globalSetup)"|'(?:setupFiles|globalSetup)'|`(?:setupFiles|globalSetup)`)(?:\s*\])?|\b(?:setupFiles|globalSetup)\b)\s*:\s*(\[[^\]]*\]|"[^"]*"|'[^']*'|`[^`]*`)"""
 )
 _STRING_RE = re.compile(r"\"([^\"]+)\"|'([^']+)'|`([^`]+)`")
+_JS_TOKEN_OR_COMMENT_RE = re.compile(
+    r'"(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\'|`(?:\\.|[^`\\])*`|//[^\n]*|/\*[\s\S]*?\*/'
+)
+
+
+def _strip_js_comments(text: str) -> str:
+    return _JS_TOKEN_OR_COMMENT_RE.sub(
+        lambda m: m.group(0) if m.group(0)[0] in ('"', "'", "`") else " ", text
+    )
 def _runner_config_name(name: str) -> bool:
     folded = name.casefold()
     return folded in _RUNNER_CONFIG_NAMES or bool(_RUNNER_CONFIG_RE.fullmatch(folded))
@@ -801,7 +810,8 @@ def _setup_files(config: Path, root: Path) -> list[Path]:
     if config.stat().st_size > 1048576:
         raise TaskStoreError("functional_runner_config_too_large")
     found = []
-    for block in _SETUP_FILES_RE.findall(config.read_text(encoding="utf-8", errors="replace")):
+    cleaned = _strip_js_comments(config.read_text(encoding="utf-8", errors="replace"))
+    for block in _SETUP_FILES_RE.findall(cleaned):
         for groups in _STRING_RE.findall(block):
             value = next(part for part in groups if part).replace("\\", "/")
             if "\x00" in value:
