@@ -890,6 +890,7 @@ def test_quoted_and_computed_setup_keys_cannot_bypass_guard(vitest_project, decl
     'setupFiles: "./tests/setup.ts".trim()',
     'setupFiles: ["./tests/setup.ts"].concat("./tests/setup.local.ts")',
     'globalSetup: ["./tests/setup.ts"].concat("./tests/setup.local.ts")',
+    'setupFiles: ["./tests/setup.ts"]\ninstanceof Array ? ["./tests/setup.local.ts"] : []',
     "globalSetup: setupVar",
 ])
 def test_dynamic_setup_expressions_fail_closed(vitest_project, decl):
@@ -909,6 +910,10 @@ def test_dynamic_setup_expressions_fail_closed(vitest_project, decl):
     'const setupFiles = ["./tests/setup.local.ts"]; export default { test: { setupFiles } };',
     'const cfg = { test: {} }; cfg.test.setupFiles = ["./tests/setup.local.ts"]; export default cfg;',
     'const cfg = { test: {} }; cfg.test["setupFiles"] = ["./tests/setup.local.ts"]; export default cfg;',
+    'const cfg = { test: {} }; cfg.test.setupFiles ||= ["./tests/setup.local.ts"]; export default cfg;',
+    'const cfg = { test: {} }; cfg.test.setupFiles ??= ["./tests/setup.local.ts"]; export default cfg;',
+    'const key = "setupFiles"; export default { test: { [key]: ["./tests/setup.local.ts"] } };',
+    'const key = "setup" + "Files"; export default { test: { [key]: ["./tests/setup.local.ts"] } };',
 ])
 def test_shorthand_and_mutated_setup_keys_fail_closed(vitest_project, script):
     root, base, store, task_id = vitest_project

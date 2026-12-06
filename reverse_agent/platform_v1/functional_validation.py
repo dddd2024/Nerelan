@@ -792,12 +792,28 @@ def _validate_expr_terminator(text: str, end: int, terminators: tuple[str, ...])
     next_ws = _skip_ws_and_sep(text, end)
     if next_ws < len(text):
         ch = text[next_ws]
-        has_newline = any(sep in text[end:next_ws] for sep in ("\n", "\r", "\u2028", "\u2029"))
-        if ch in _JS_EXPR_CONTINUATIONS or (
-            ch not in terminators and (terminators == (",", "]") or not has_newline)
-        ):
+        if ch in _JS_EXPR_CONTINUATIONS or ch not in terminators:
             raise ValueError("dynamic_setup_value")
     return next_ws
+
+
+def _find_matching_bracket(text: str, start: int) -> int | None:
+    """Return index of matching ']' for '[' at start, respecting strings and escapes."""
+    depth, j, n = 0, start, len(text)
+    while j < n:
+        c = text[j]
+        if c in ('"', "'", "`"):
+            res = _scan_js_string(text, j)
+            j = res[1] if res is not None else n
+            continue
+        if c == "[":
+            depth += 1
+        elif c == "]":
+            depth -= 1
+            if depth == 0:
+                return j
+        j += 1
+    return None
 
 
 def _scan_static_string_expr(text: str, pos: int, terminators: tuple[str, ...]) -> tuple[str, int]:
@@ -826,8 +842,6 @@ def _extract_setup_values(cleaned: str) -> list[str]:
     while i < n:
         ch = cleaned[i]
         key: str | None = None
-        is_bracket_key = False
-        is_ident_key = False
         next_i = i + 1
         if ch in ('"', "'", "`"):
             res = _scan_js_string(cleaned, i)
@@ -835,32 +849,34 @@ def _extract_setup_values(cleaned: str) -> list[str]:
                 key, next_i = res
         elif ch == "[":
             k_pos = _skip_ws_and_sep(cleaned, i + 1)
+            matched = False
             if k_pos < n and cleaned[k_pos] in ('"', "'", "`"):
                 try:
                     cand, close = _scan_static_string_expr(cleaned, k_pos, ("]",))
                     if close < n and cleaned[close] == "]":
-                        key, next_i, is_bracket_key = cand, close + 1, True
+                        key, next_i, matched = cand, close + 1, True
                 except ValueError:
                     pass
+            if not matched:
+                prev = i - 1
+                while prev >= 0 and cleaned[prev].isspace():
+                    prev -= 1
+                close = _find_matching_bracket(cleaned, i)
+                if close is not None and (prev < 0 or cleaned[prev] in ("{", ",")):
+                    after = _skip_ws_and_sep(cleaned, close + 1)
+                    if after < n and cleaned[after] == ":":
+                        raise ValueError("dynamic_setup_value")
         elif (ch.isalpha() or ch in ("_", "$", "\\")) and (i == 0 or not (cleaned[i - 1].isalnum() or cleaned[i - 1] in ("_", "$", "\\"))):
             j = i
             while j < n and (cleaned[j].isalnum() or cleaned[j] in ("_", "$", "\\", "{", "}")):
                 j += 1
-            key, next_i, is_ident_key = _decode_js_escapes(cleaned[i:j]), j, True
+            key, next_i = _decode_js_escapes(cleaned[i:j]), j
         if key not in _SETUP_KEYS:
             i = next_i
             continue
         colon = _skip_ws_and_sep(cleaned, next_i)
-        if colon >= n:
-            if is_ident_key:
-                raise ValueError("dynamic_setup_value")
-            i = next_i
-            continue
-        if cleaned[colon] != ":":
-            if (is_ident_key and cleaned[colon] in ("=", ",", "}")) or (is_bracket_key and cleaned[colon] == "="):
-                raise ValueError("dynamic_setup_value")
-            i = next_i
-            continue
+        if colon >= n or cleaned[colon] != ":":
+            raise ValueError("dynamic_setup_value")
         val_pos = _skip_ws_and_sep(cleaned, colon + 1)
         if val_pos >= n:
             raise ValueError("dynamic_setup_value")
