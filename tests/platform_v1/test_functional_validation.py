@@ -866,6 +866,7 @@ def test_ignored_setup_file_named_by_the_reviewed_config_is_refused(vitest_proje
     r'"\x67lobalSetup": "./tests/\u{73}etup.local.ts"',
     'setupFiles: "./tests/" + "setup.local.ts"',
     'setupFiles: ["./tests/" + "setup.local.ts"]',
+    '["setup" + "Files"]: ["./tests/setup.local.ts"]',
 ])
 def test_quoted_and_computed_setup_keys_cannot_bypass_guard(vitest_project, decl):
     root, base, store, task_id = vitest_project
@@ -887,6 +888,8 @@ def test_quoted_and_computed_setup_keys_cannot_bypass_guard(vitest_project, decl
     "setupFiles: getSetupFiles()",
     'setupFiles: ["./tests/" + name]',
     'setupFiles: "./tests/setup.ts".trim()',
+    'setupFiles: ["./tests/setup.ts"].concat("./tests/setup.local.ts")',
+    'globalSetup: ["./tests/setup.ts"].concat("./tests/setup.local.ts")',
     "globalSetup: setupVar",
 ])
 def test_dynamic_setup_expressions_fail_closed(vitest_project, decl):
@@ -897,6 +900,20 @@ def test_dynamic_setup_expressions_fail_closed(vitest_project, decl):
         encoding="utf-8",
     )
     result = fv.validate_functional(store.get_task(task_id), worktree=root, base_commit=base, execution_id="run-dynamic-setup")
+    assert result["passed"] is False and result["checks"] == []
+    assert result["reason"] == "functional_runner_config_unreviewed:frontend/vite.config.ts"
+    assert result["failure_kind"] == "unreviewed_runner_config"
+
+
+@pytest.mark.parametrize("script", [
+    'const setupFiles = ["./tests/setup.local.ts"]; export default { test: { setupFiles } };',
+    'const cfg = { test: {} }; cfg.test.setupFiles = ["./tests/setup.local.ts"]; export default cfg;',
+    'const cfg = { test: {} }; cfg.test["setupFiles"] = ["./tests/setup.local.ts"]; export default cfg;',
+])
+def test_shorthand_and_mutated_setup_keys_fail_closed(vitest_project, script):
+    root, base, store, task_id = vitest_project
+    (root / "frontend/vite.config.ts").write_text(script + "\n", encoding="utf-8")
+    result = fv.validate_functional(store.get_task(task_id), worktree=root, base_commit=base, execution_id="run-shorthand-setup")
     assert result["passed"] is False and result["checks"] == []
     assert result["reason"] == "functional_runner_config_unreviewed:frontend/vite.config.ts"
     assert result["failure_kind"] == "unreviewed_runner_config"
