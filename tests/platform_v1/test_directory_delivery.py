@@ -156,6 +156,106 @@ def test_snapshot_directory_refuses_symlink_or_junction_escape(tmp_path: Path) -
         snapshot_directory(ws)
 
 
+def test_posix_executable_mode_changes_detected_by_allowlist_and_post_check_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ws = _write_dir(tmp_path)
+    script = ws / "run.sh"
+    script.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+    if os.name != "nt":
+        os.chmod(script, 0o755)
+        before = snapshot_directory(ws)
+        assert before["run.sh"]["mode_bits"] == 0o111
+        (ws / "src" / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+        os.chmod(script, 0o644)
+        outside = deliver_directory_task(ws, before_manifest=before, allowed_paths=["src/app.py"])
+        assert outside["passed"] is False
+        assert outside["reason"] == "directory_path_outside_allowlist:run.sh"
+        assert [row["path"] for row in outside["changed_files"]] == ["run.sh", "src/app.py"]
+
+        os.chmod(script, 0o755)
+        mutated = deliver_directory_task(
+            ws,
+            before_manifest=before,
+            allowed_paths=["src/app.py"],
+            check_argv=[sys.executable, "-c", "import os; os.chmod('run.sh', 0o644)"],
+        )
+        assert mutated["passed"] is False and mutated["reason"] == "directory_mutated_during_check"
+        return
+
+    # Exercise the exact POSIX mode-bit tracking path cleanly on Windows hosts too.
+    import reverse_agent.platform_v1.directory_delivery as dd
+
+    fake_modes = {"run.sh": 0o100755}
+    real_scandir = os.scandir
+
+    class _PatchedEntry:
+        def __init__(self, entry: os.DirEntry[str]) -> None:
+            self._entry = entry
+            self.name = entry.name
+            self.path = entry.path
+
+        def is_symlink(self) -> bool:
+            return self._entry.is_symlink()
+
+        def is_dir(self, *, follow_symlinks: bool = True) -> bool:
+            return self._entry.is_dir(follow_symlinks=follow_symlinks)
+
+        def is_file(self, *, follow_symlinks: bool = True) -> bool:
+            return self._entry.is_file(follow_symlinks=follow_symlinks)
+
+        def stat(self, *, follow_symlinks: bool = True) -> object:
+            st = self._entry.stat(follow_symlinks=follow_symlinks)
+            override = fake_modes.get(self.name)
+            if override is None:
+                return st
+            return type(
+                "_Stat",
+                (),
+                {"st_size": st.st_size, "st_mode": override},
+            )()
+
+    class _PatchedScanDir:
+        def __init__(self, path: str | Path) -> None:
+            self._cm = real_scandir(path)
+
+        def __enter__(self) -> list[_PatchedEntry]:
+            return [_PatchedEntry(entry) for entry in self._cm.__enter__()]
+
+        def __exit__(self, *args: object) -> None:
+            return self._cm.__exit__(*args)
+
+    monkeypatch.setattr(dd, "_track_mode_bits", lambda: True)
+    monkeypatch.setattr(dd.os, "scandir", lambda p: _PatchedScanDir(p))
+
+    before = snapshot_directory(ws)
+    assert before["run.sh"]["mode_bits"] == 0o111
+    (ws / "src" / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+    fake_modes["run.sh"] = 0o100644
+    outside = deliver_directory_task(ws, before_manifest=before, allowed_paths=["src/app.py"])
+    assert outside["passed"] is False
+    assert outside["reason"] == "directory_path_outside_allowlist:run.sh"
+    assert [row["path"] for row in outside["changed_files"]] == ["run.sh", "src/app.py"]
+
+    fake_modes["run.sh"] = 0o100755
+    checks_seen = {"n": 0}
+
+    def _mutate_mode(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        checks_seen["n"] += 1
+        fake_modes["run.sh"] = 0o100644
+        return subprocess.CompletedProcess(args=args[0], returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(dd.subprocess, "run", _mutate_mode)
+    mutated = deliver_directory_task(
+        ws,
+        before_manifest=before,
+        allowed_paths=["src/app.py"],
+        check_argv=[sys.executable, "-c", "pass"],
+    )
+    assert checks_seen["n"] == 1
+    assert mutated["passed"] is False and mutated["reason"] == "directory_mutated_during_check"
+
+
 def test_directory_project_registration_resolution_and_github_publication_guard(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

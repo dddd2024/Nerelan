@@ -22,8 +22,12 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _track_mode_bits() -> bool:
+    return os.name != "nt"
+
+
 def snapshot_directory(root: str | Path) -> dict[str, dict[str, Any]]:
-    """Deterministic relative POSIX -> {size, sha256} manifest for a non-Git workspace.
+    """Deterministic relative POSIX -> {size, sha256, mode_bits} manifest for a non-Git workspace.
 
     Refuses symlinks and junctions inside scanned workspace trees so checks cannot
     smuggle mutations outside the directory boundary. Skips common VCS/cache/dep
@@ -48,7 +52,12 @@ def snapshot_directory(root: str | Path) -> dict[str, dict[str, Any]]:
                         stack.append(path)
                 elif entry.is_file(follow_symlinks=False):
                     rel = path.relative_to(base).as_posix()
-                    manifest[rel] = {"size": entry.stat().st_size, "sha256": _sha256_file(path)}
+                    st = entry.stat(follow_symlinks=False)
+                    manifest[rel] = {
+                        "size": st.st_size,
+                        "sha256": _sha256_file(path),
+                        "mode_bits": (st.st_mode & 0o111) if _track_mode_bits() else 0,
+                    }
     return dict(sorted(manifest.items()))
 
 
