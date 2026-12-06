@@ -1001,3 +1001,30 @@ def test_review_high_confidence_benchmark_cannot_bypass_adjudication_floor_and_p
         assert detail_adj["review_evidence_basis"] == "adjudicated_quality"
     finally:
         store2._conn.close()
+
+
+def test_model_review_rejected_verdicts_count_as_valid_review_reliability():
+    from reverse_agent.platform_v1.model_profiles import tier_report
+
+    store = TaskStore(":memory:")
+    try:
+        for i in range(5):
+            rev = _task(store, "strict-rev", "FAILED", "model_review_rejected")
+            _select_review(store, rev, difficulty=4)
+            store._conn.execute(
+                "INSERT INTO task_evidence (id, task_id, category, label, value, status, detail, raw_json_digest) "
+                "VALUES (?, ?, 'ReviewAdjudication', 'adj', 'v', 'BOUND', ?, 'tr')",
+                (f"tr-{i}", rev.id, json.dumps({"outcome": "true_reject"})),
+            )
+        store._conn.commit()
+        profiles = compute_agent_profiles(store)
+        prof = profiles["strict-rev"]
+        assert prof["review_reliability"] == {"attempts": 5, "ok": 5, "rate": 1.0}
+        assert prof["task_buckets"]["review:4"]["reliability"] == {"attempts": 5, "ok": 5, "rate": 1.0}
+        assert prof["review_quality"]["adjudicated"] == 5
+        assert prof["review_quality"]["true_reject"] == 5
+        assert prof["review_quality"]["accuracy"] == 1.0
+        report_after = tier_report(store)["strict-rev"]["review:4"]["after"]
+        assert report_after["reliability"] == {"attempts": 5, "ok": 5, "rate": 1.0}
+    finally:
+        store._conn.close()
