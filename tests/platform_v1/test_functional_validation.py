@@ -759,6 +759,28 @@ def test_ignored_setup_file_named_by_the_reviewed_config_is_refused(vitest_proje
     assert result["reason"] == "functional_runner_config_unreviewed:frontend/tests/setup.local.ts"
 
 
+@pytest.mark.parametrize("decl", [
+    '"setupFiles": ["./tests/setup.local.ts"]',
+    "'setupFiles': \"./tests/setup.local.ts\"",
+    '["setupFiles"]: ["./tests/setup.local.ts"]',
+    '"globalSetup": ["./tests/setup.local.ts"]',
+    "'globalSetup': './tests/setup.local.ts'",
+])
+def test_quoted_and_computed_setup_keys_cannot_bypass_guard(vitest_project, decl):
+    root, base, store, task_id = vitest_project
+    frontend = root / "frontend"
+    (frontend / "vite.config.ts").write_text(
+        f"export default {{ test: {{ {decl} }} }};\n",
+        encoding="utf-8",
+    )
+    _exclude(root, "*.local.ts")
+    (frontend / "tests/setup.local.ts").write_text("export {};\n", encoding="utf-8")
+    result = fv.validate_functional(store.get_task(task_id), worktree=root, base_commit=base, execution_id="run-quoted-setup")
+    assert result["passed"] is False and result["checks"] == []
+    assert result["reason"] == "functional_runner_config_unreviewed:frontend/tests/setup.local.ts"
+    assert result["failure_kind"] == "unreviewed_runner_config"
+
+
 def test_vitest_config_in_the_reviewed_diff_is_still_used(vitest_project):
     root, base, *_ = vitest_project
     root = root.resolve()

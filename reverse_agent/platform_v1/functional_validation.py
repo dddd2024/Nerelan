@@ -738,7 +738,9 @@ _RUNNER_CONFIG_NAMES = frozenset({"conftest.py", "pytest.ini", ".pytest.ini", "p
 _RUNNER_CONFIG_RE = re.compile(r"(?:vitest|vite)\.(?:config|workspace)\.[cm]?[jt]sx?|vitest\.workspace\.json"
                                r"|\.mocharc(?:\.[a-z]+)?|\.pnp\.[a-z0-9.]+")
 _VITEST_CONFIG_RE = re.compile(r"(?:vitest|vite)\.config\.[cm]?[jt]sx?")
-_SETUP_FILES_RE = re.compile(r"\b(?:setupFiles|globalSetup)\s*:\s*(\[[^\]]*\]|\"[^\"]*\"|'[^']*'|`[^`]*`)")
+_SETUP_FILES_RE = re.compile(
+    r"""(?:(?:\[\s*)?(?:"(?:setupFiles|globalSetup)"|'(?:setupFiles|globalSetup)'|`(?:setupFiles|globalSetup)`)(?:\s*\])?|\b(?:setupFiles|globalSetup)\b)\s*:\s*(\[[^\]]*\]|"[^"]*"|'[^']*'|`[^`]*`)"""
+)
 _STRING_RE = re.compile(r"\"([^\"]+)\"|'([^']+)'|`([^`]+)`")
 # pytest's default norecursedirs: a conftest.py there is never collected.
 _PYTEST_SKIPPED_DIRS = frozenset({"build", "dist", "venv", "cvs", "_darcs", "{arch}"})
