@@ -135,6 +135,29 @@ def tier_detail(model: str, profile: Mapping[str, Any], kind: str, difficulty: i
     thin_sample: list[str] = []
     for level in range(1, 6):
         bucket = profile.get('task_buckets', {}).get(f'{kind}:{level}', {})
+        if kind == 'review':
+            from .model_profiles import MAX_REVIEW_FALSE_ACCEPT_RATE, MIN_REVIEW_ADJUDICATIONS
+            quality = bucket.get('quality') or {}
+            attempts = int(quality.get('adjudicated', 0))
+            if attempts >= MIN_REVIEW_ADJUDICATIONS:
+                ok = int(quality.get('agreed', 0))
+                rate = ok / attempts
+                fa_rate = quality.get('false_accept', 0) / attempts
+                if prior is not None:
+                    expected = expected_success(prior['tier'], level)
+                    posterior = blend(expected, pseudo_count(prior['confidence']), ok, attempts)
+                    if attempts >= PRIOR_GAP_MIN_ATTEMPTS and abs(rate - expected) >= PRIOR_GAP:
+                        gaps.append(f'{kind}:{level}')
+                else:
+                    posterior = rate
+                good = (posterior >= DEMONSTRATED and fa_rate <= MAX_REVIEW_FALSE_ACCEPT_RATE
+                        and bucket.get('timeouts', 0) / max(1, bucket.get('attempts', attempts)) <= .2)
+                bucket_tier = max(1, level if good else level - 1)
+                if attempts < PRIOR_GAP_MIN_ATTEMPTS and (posterior < DEMONSTRATED or fa_rate > MAX_REVIEW_FALSE_ACCEPT_RATE) and ok > 0:
+                    thin_sample.append(f'{kind}:{level}')
+                measured.append((level, bucket_tier, posterior, attempts, rate))
+                attempts_seen = max(attempts_seen, attempts)
+            continue
         attempts = bucket.get('attempts', 0)
         if attempts >= 3:
             rate = bucket.get('success_rate') or 0
@@ -158,6 +181,13 @@ def tier_detail(model: str, profile: Mapping[str, Any], kind: str, difficulty: i
             measured.append((level, bucket_tier, posterior, attempts, rate))
             attempts_seen = max(attempts_seen, attempts)
     detail: dict[str, Any] = {}
+    if kind == 'review':
+        from .model_profiles import _empty_quality
+        rel = profile.get('review_reliability') or {}
+        qual = profile.get('review_quality') or {}
+        detail['review_reliability'] = dict(rel) if rel else {'attempts': 0, 'ok': 0, 'rate': None}
+        detail['review_quality'] = dict(qual) if qual else _empty_quality()
+        detail['review_evidence_basis'] = 'adjudicated_quality' if measured else 'reliability_only'
     if thin_sample:
         detail['thin_sample'] = thin_sample
     if prior is not None:
@@ -203,4 +233,4 @@ def tier_detail(model: str, profile: Mapping[str, Any], kind: str, difficulty: i
         # One source, or conflicting sources, still needs calibration before hard work.
         return {**detail, 'tier': prior['tier'], 'unproven': prior['confidence'] != 'high', 'source': 'benchmark'}
     # No name heuristic can establish competence; the prior remains unproven.
-    return {'tier': 2, 'unproven': True, 'source': 'prior'}
+    return {**detail, 'tier': 2, 'unproven': True, 'source': 'prior'}
