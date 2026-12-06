@@ -731,6 +731,436 @@ def _evaluate_expected_red(check: Mapping[str, Any], observed: Mapping[str, Any]
             "unexpected_failures": unexpected, "expected_red_met": met}
 
 
+# Files a test runner reads configuration or setup code from (#1605). Names match
+# without regard to case: Windows opens ``Conftest.py`` when asked for ``conftest.py``.
+_RUNNER_CONFIG_NAMES = frozenset({"conftest.py", "pytest.ini", ".pytest.ini", "pyproject.toml",
+                                  "setup.cfg", "tox.ini", ".npmrc", "package.json"})
+_RUNNER_CONFIG_RE = re.compile(r"(?:vitest|vite)\.(?:config|workspace)\.[cm]?[jt]sx?|vitest\.workspace\.json"
+                               r"|\.mocharc(?:\.[a-z]+)?|\.pnp\.[a-z0-9.]+")
+_VITEST_CONFIG_RE = re.compile(r"(?:vitest|vite)\.config\.[cm]?[jt]sx?")
+_SETUP_KEYS = frozenset({"setupFiles", "globalSetup"})
+_JS_ESCAPE_RE = re.compile(
+    r"\\(?:x([0-9A-Fa-f]{2})|u\{([0-9A-Fa-f]+)\}|u([0-9A-Fa-f]{4})|(\r\n|\n|\r|\u2028|\u2029)|(['\"\\bfnrtv])|(.))"
+)
+
+
+def _decode_js_escapes(text: str) -> str:
+    def _sub(match: re.Match[str]) -> str:
+        hex2, brace, hex4, linecont, simple, other = match.groups()
+        code = hex2 or brace or hex4
+        if code is not None:
+            cp = int(code, 16)
+            return chr(cp) if 0 <= cp <= 0x10FFFF else match.group(0)
+        if linecont is not None:
+            return ""
+        if simple is not None:
+            return {"'": "'", '"': '"', "\\": "\\", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t", "v": "\v"}[simple]
+        return other if other is not None else match.group(0)
+
+    return _JS_ESCAPE_RE.sub(_sub, text)
+
+
+def _skip_ws_and_sep(text: str, pos: int) -> int:
+    n = len(text)
+    while pos < n and text[pos].isspace():
+        pos += 1
+    return pos
+
+
+def _scan_js_string(
+    text: str, pos: int, *, allow_template_expr: bool = True
+) -> tuple[str, int] | None:
+    if pos >= len(text) or text[pos] not in ('"', "'", "`"):
+        return None
+    quote, j, n = text[pos], pos + 1, len(text)
+    while j < n:
+        if text[j] == "\\":
+            j += 2
+            continue
+        if quote == "`" and not allow_template_expr and text[j:j + 2] == "${":
+            raise ValueError("dynamic_setup_value")
+        if text[j] == quote:
+            return _decode_js_escapes(text[pos + 1:j]), j + 1
+        j += 1
+    return _decode_js_escapes(text[pos + 1:n]), n
+
+
+_JS_EXPR_CONTINUATIONS = frozenset({".", "(", "[", "?", "+", "-", "*", "/", "%", "=", "!", "<", ">", "&", "|", "^"})
+
+
+def _validate_expr_terminator(text: str, end: int, terminators: tuple[str, ...]) -> int:
+    next_ws = _skip_ws_and_sep(text, end)
+    if next_ws < len(text):
+        ch = text[next_ws]
+        if ch in _JS_EXPR_CONTINUATIONS or ch not in terminators:
+            raise ValueError("dynamic_setup_value")
+    return next_ws
+
+
+def _find_matching_bracket(text: str, start: int) -> int | None:
+    """Return index of matching ']' for '[' at start, respecting strings and escapes."""
+    depth, j, n = 0, start, len(text)
+    while j < n:
+        c = text[j]
+        if c in ('"', "'", "`"):
+            res = _scan_js_string(text, j)
+            j = res[1] if res is not None else n
+            continue
+        if c == "[":
+            depth += 1
+        elif c == "]":
+            depth -= 1
+            if depth == 0:
+                return j
+        j += 1
+    return None
+
+
+def _scan_static_string_expr(text: str, pos: int, terminators: tuple[str, ...]) -> tuple[str, int]:
+    res = _scan_js_string(text, pos, allow_template_expr=False)
+    if res is None:
+        raise ValueError("dynamic_setup_value")
+    parts = [res[0]]
+    end = res[1]
+    n = len(text)
+    next_ws = _skip_ws_and_sep(text, end)
+    while next_ws < n and text[next_ws] == "+":
+        rhs_pos = _skip_ws_and_sep(text, next_ws + 1)
+        rhs = _scan_js_string(text, rhs_pos, allow_template_expr=False)
+        if rhs is None:
+            raise ValueError("dynamic_setup_value")
+        parts.append(rhs[0])
+        end = rhs[1]
+        next_ws = _skip_ws_and_sep(text, end)
+    return "".join(parts), _validate_expr_terminator(text, end, terminators)
+
+
+def _extract_setup_values(cleaned: str) -> list[str]:
+    """Decode JS property keys & static setup values; fail closed on dynamic expressions."""
+    found: list[str] = []
+    i, n = 0, len(cleaned)
+    while i < n:
+        ch = cleaned[i]
+        key: str | None = None
+        next_i = i + 1
+        if ch in ('"', "'", "`"):
+            res = _scan_js_string(cleaned, i)
+            if res is not None:
+                key, next_i = res
+        elif ch == "[":
+            k_pos = _skip_ws_and_sep(cleaned, i + 1)
+            matched = False
+            if k_pos < n and cleaned[k_pos] in ('"', "'", "`"):
+                try:
+                    cand, close = _scan_static_string_expr(cleaned, k_pos, ("]",))
+                    if close < n and cleaned[close] == "]":
+                        key, next_i, matched = cand, close + 1, True
+                except ValueError:
+                    pass
+            if not matched:
+                prev = i - 1
+                while prev >= 0 and cleaned[prev].isspace():
+                    prev -= 1
+                close = _find_matching_bracket(cleaned, i)
+                if close is not None and (prev < 0 or cleaned[prev] in ("{", ",")):
+                    after = _skip_ws_and_sep(cleaned, close + 1)
+                    if after < n and cleaned[after] == ":":
+                        raise ValueError("dynamic_setup_value")
+        elif (ch.isalpha() or ch in ("_", "$", "\\")) and (i == 0 or not (cleaned[i - 1].isalnum() or cleaned[i - 1] in ("_", "$", "\\"))):
+            j = i
+            while j < n and (cleaned[j].isalnum() or cleaned[j] in ("_", "$", "\\", "{", "}")):
+                j += 1
+            key, next_i = _decode_js_escapes(cleaned[i:j]), j
+        if key not in _SETUP_KEYS:
+            i = next_i
+            continue
+        colon = _skip_ws_and_sep(cleaned, next_i)
+        if colon >= n or cleaned[colon] != ":":
+            raise ValueError("dynamic_setup_value")
+        val_pos = _skip_ws_and_sep(cleaned, colon + 1)
+        if val_pos >= n:
+            raise ValueError("dynamic_setup_value")
+        if cleaned[val_pos] in ('"', "'", "`"):
+            val, after = _scan_static_string_expr(cleaned, val_pos, (",", "}", ";", ")"))
+            if val:
+                found.append(val)
+            i = after
+            continue
+        if cleaned[val_pos] == "[":
+            pos = val_pos + 1
+            expect_item = True
+            while pos < n:
+                pos = _skip_ws_and_sep(cleaned, pos)
+                if pos >= n:
+                    raise ValueError("dynamic_setup_value")
+                if cleaned[pos] == "]":
+                    pos += 1
+                    break
+                if cleaned[pos] == ",":
+                    pos += 1
+                    expect_item = True
+                    continue
+                if not expect_item:
+                    raise ValueError("dynamic_setup_value")
+                val, pos = _scan_static_string_expr(cleaned, pos, (",", "]"))
+                if val:
+                    found.append(val)
+                expect_item = False
+            i = _validate_expr_terminator(cleaned, pos, (",", "}", ";", ")"))
+            continue
+        raise ValueError("dynamic_setup_value")
+    return found
+_JS_EXPR_END_KW = frozenset({
+    "return", "throw", "case", "in", "of", "typeof", "void", "delete",
+    "yield", "await", "else", "do", "new",
+})
+
+
+def _strip_js_comments(text: str) -> str:
+    """Strip JS // and /* */ comments while preserving string and regex literals."""
+    out: list[str] = []
+    i, n = 0, len(text)
+    expr_end = False
+    while i < n:
+        ch = text[i]
+        if ch in ('"', "'", "`"):
+            quote, j = ch, i + 1
+            while j < n:
+                if text[j] == "\\":
+                    j += 2
+                    continue
+                if text[j] == quote:
+                    j += 1
+                    break
+                j += 1
+            out.append(text[i:j])
+            i, expr_end = j, True
+        elif ch == "/" and i + 1 < n and text[i + 1] == "/":
+            j = i + 2
+            while j < n and text[j] not in "\r\n\u2028\u2029":
+                j += 1
+            out.append(" ")
+            i = j
+        elif ch == "/" and i + 1 < n and text[i + 1] == "*":
+            end = text.find("*/", i + 2)
+            j = n if end == -1 else end + 2
+            out.append(" ")
+            i = j
+        elif ch == "/" and not expr_end:
+            j, in_class = i + 1, False
+            while j < n:
+                c = text[j]
+                if c == "\\":
+                    j += 2
+                    continue
+                if c == "[":
+                    in_class = True
+                elif c == "]" and in_class:
+                    in_class = False
+                elif c == "/" and not in_class:
+                    j += 1
+                    break
+                elif c in "\r\n\u2028\u2029":
+                    break
+                j += 1
+            out.append(" /re/ ")
+            i, expr_end = j, True
+        elif ch.isalnum() or ch in ("_", "$"):
+            j = i + 1
+            while j < n and (text[j].isalnum() or text[j] in ("_", "$")):
+                j += 1
+            word = text[i:j]
+            out.append(word)
+            i = j
+            expr_end = word not in _JS_EXPR_END_KW
+        else:
+            out.append(ch)
+            if not ch.isspace() and ch not in "\r\n\u2028\u2029":
+                expr_end = ch in (")", "]")
+            i += 1
+    return "".join(out)
+def _runner_config_name(name: str) -> bool:
+    folded = name.casefold()
+    return folded in _RUNNER_CONFIG_NAMES or bool(_RUNNER_CONFIG_RE.fullmatch(folded))
+
+
+def _untracked_paths(root: Path) -> list[str]:
+    """Every untracked and ignored path ``git status`` reports, whatever the ignore rules.
+
+    Ignore rules (``.git/info/exclude`` and global excludes live outside the task
+    worktree) only move a path from ``??`` to ``!!``; both are listed. An ignored
+    directory is reported once, with a trailing slash. Optional locks stay off so
+    the real index is never refreshed.
+    """
+    result = subprocess.run(
+        ["git", "--no-optional-locks", "-C", str(root), "-c", "core.fsmonitor=false",
+         "-c", "core.untrackedCache=false", "status", "--porcelain=v1", "-z", "--no-renames",
+         "--ignored=matching", "--untracked-files=all"],
+        stdin=subprocess.DEVNULL, capture_output=True, timeout=120, check=False)
+    if result.returncode:
+        raise TaskStoreError("functional_git_observation_failed")
+    return [entry[3:] for entry in result.stdout.decode("utf-8", "surrogateescape").split("\0")
+            if entry[:3] in ("?? ", "!! ")]
+
+
+def _collected_conftests(
+    directory: Path, *, skip_pyvenv: bool = True, check_root_conftest: bool = False
+) -> list[Path]:
+    """conftest.py files pytest might collect or preload below an untracked directory."""
+    from .workspace_dependencies import is_node_modules
+    found = []
+    stack = [directory]
+    while stack:
+        current = stack.pop()
+        if skip_pyvenv and (current / "pyvenv.cfg").is_file():
+            if check_root_conftest and current == directory:
+                with os.scandir(current) as entries:
+                    for entry in entries:
+                        if (not entry.is_symlink() and not os.path.isjunction(entry.path)
+                                and not entry.is_dir(follow_symlinks=False)
+                                and entry.name.casefold() == "conftest.py"):
+                            found.append(Path(entry.path))
+            continue
+        with os.scandir(current) as entries:
+            for entry in entries:
+                if entry.is_symlink() or os.path.isjunction(entry.path):
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    if entry.name.casefold() != ".git" and not is_node_modules(entry.name):
+                        stack.append(Path(entry.path))
+                elif entry.name.casefold() == "conftest.py":
+                    found.append(Path(entry.path))
+    return found
+
+
+def _setup_files(config: Path, root: Path) -> list[Path]:
+    """Existing workspace files a vitest/vite config names as setupFiles or globalSetup."""
+    if config.stat().st_size > 1048576:
+        raise TaskStoreError("functional_runner_config_too_large")
+    found = []
+    cleaned = _strip_js_comments(config.read_text(encoding="utf-8", errors="replace"))
+    try:
+        values = _extract_setup_values(cleaned)
+    except ValueError as exc:
+        relative = config.relative_to(root).as_posix() if config.is_relative_to(root) else config.name
+        raise TaskStoreError(f"functional_runner_config_unreviewed:{relative}") from exc
+    for raw_value in values:
+        value = raw_value.replace("\\", "/")
+        if "\x00" in value:
+            continue
+        path = config.parent.joinpath(*PurePosixPath(value).parts).resolve()
+        if path.is_relative_to(root) and path.is_file():
+            found.append(path)
+    return found
+
+
+def _require_reviewed(root: Path, tree: str, path: Path) -> None:
+    """``path`` must be a blob of the reviewed tree with exactly its on-disk content."""
+    relative = path.relative_to(root).as_posix()
+    entry = git_output(root, "ls-tree", "-z", tree, "--", relative).rstrip("\0")
+    meta, _, name = entry.partition("\t")
+    fields = meta.split(" ")
+    same_name = name == relative or (os.name == "nt" and name.casefold() == relative.casefold())
+    if (len(fields) != 3 or fields[1] != "blob" or not same_name
+            or git_output(root, "hash-object", "--", relative) != fields[2]):
+        raise TaskStoreError(f"functional_runner_config_unreviewed:{relative}")
+
+
+def _require_reviewed_runner_inputs(check: Mapping[str, Any], root: Path, tree: str) -> None:
+    """Refuse a check whose runner would load configuration the review never saw (#1605).
+
+    A runner may prefer an untracked file over a tracked one (vitest picks an
+    ignored ``vitest.config.mjs`` over the tracked ``vite.config.ts``; pytest loads
+    every ``conftest.py`` on its way to a test). Each such file on disk must be in
+    the reviewed tree with the same content. The tree decides, not ignore rules:
+    a task can hide a file through ``.git/info/exclude`` or a global excludes file.
+    """
+    cwd = _working_directory(root, check["working_directory"])
+    anchors = {cwd, *(parent for parent in cwd.parents if parent.is_relative_to(root))}
+    collected = []
+    for target in check.get("targets", ()):
+        path = cwd.joinpath(*PurePosixPath(target).parts).resolve()
+        anchors.update(parent for parent in path.parents if parent.is_relative_to(root))
+        if path.is_dir():
+            anchors.add(path)
+            collected.append(path)
+    if check["profile_id"] == "python_pytest" and not check.get("targets"):
+        collected.append(cwd)
+
+    candidates: set[Path] = set()
+    for directory in anchors:
+        with os.scandir(directory) as entries:
+            candidates.update(Path(entry.path) for entry in entries
+                              if _runner_config_name(entry.name) and not entry.is_dir())
+    untracked = _untracked_paths(root)
+    for relative in untracked:
+        path = root.joinpath(*PurePosixPath(relative.rstrip("/")).parts)
+        if not relative.endswith("/") and _runner_config_name(path.name) and path.parent in anchors:
+            candidates.add(path)
+    # Require anchor runner configs to match the reviewed tree first.
+    for path in sorted(candidates):
+        _require_reviewed(root, tree, path)
+
+    skip_pyvenv = not any(
+        "collect-in-virtualenv" in (path.read_text(encoding="utf-8", errors="replace").lower())
+        or "collect_in_virtualenv" in (path.read_text(encoding="utf-8", errors="replace").lower())
+        for path in candidates
+        if path.name.casefold() in {"pytest.ini", ".pytest.ini", "pyproject.toml", "tox.ini", "setup.cfg"}
+    )
+
+    def pytest_may_load(path: Path, *, directory: bool) -> bool:
+        from .workspace_dependencies import is_node_modules
+        for top in collected:
+            if path == top or path.is_relative_to(top):
+                parts = path.relative_to(top).parts
+                if not any(part.casefold() == ".git" or is_node_modules(part) for part in (parts if directory else parts[:-1])):
+                    return True
+        if check["profile_id"] == "python_pytest":
+            for anchor in anchors:
+                if path.is_relative_to(anchor):
+                    rel_parts = path.relative_to(anchor).parts
+                    if rel_parts and rel_parts[0].casefold().startswith("test"):
+                        if not any(part.casefold() == ".git" or is_node_modules(part) for part in (rel_parts if directory else rel_parts[:-1])):
+                            return True
+        return False
+
+    conftest_candidates: set[Path] = set()
+    def is_test_preload_dir(p: Path) -> bool:
+        return check["profile_id"] == "python_pytest" and any(
+            p.parent == anchor and p.name.casefold().startswith("test") for anchor in anchors
+        )
+    for relative in untracked:
+        path = root.joinpath(*PurePosixPath(relative.rstrip("/")).parts)
+        if relative.endswith("/"):
+            if pytest_may_load(path, directory=True):
+                conftest_candidates.update(
+                    _collected_conftests(path, skip_pyvenv=skip_pyvenv, check_root_conftest=is_test_preload_dir(path)))
+            # A targeted directory or anchor/test* dir inside an ignored tree is still inspectable.
+            for top in collected:
+                if top != path and top.is_relative_to(path):
+                    conftest_candidates.update(
+                        _collected_conftests(top, skip_pyvenv=skip_pyvenv, check_root_conftest=is_test_preload_dir(top)))
+            if check["profile_id"] == "python_pytest":
+                for anchor in anchors:
+                    if anchor == path or anchor.is_relative_to(path):
+                        with os.scandir(anchor) as entries:
+                            for entry in entries:
+                                if (not entry.is_symlink() and not os.path.isjunction(entry.path)
+                                        and entry.is_dir(follow_symlinks=False)
+                                        and entry.name.casefold().startswith("test")):
+                                    conftest_candidates.update(
+                                        _collected_conftests(Path(entry.path), skip_pyvenv=skip_pyvenv, check_root_conftest=True))
+        elif path.name.casefold() == "conftest.py" and pytest_may_load(path, directory=False):
+            conftest_candidates.add(path)
+    for path in sorted(conftest_candidates):
+        _require_reviewed(root, tree, path)
+    candidates.update(conftest_candidates)
+    for path in sorted(candidates):
+        if path.parent == cwd and _VITEST_CONFIG_RE.fullmatch(path.name.casefold()):
+            for setup in _setup_files(path, root):
+                _require_reviewed(root, tree, setup)
+
+
 def _run_check(check: Mapping[str, str], root: Path) -> dict[str, Any]:
     profile = check["profile_id"]
     missing = _missing_targets([check], root)
@@ -1044,6 +1474,8 @@ def validate_functional(task: Any, *, worktree: str | Path, base_commit: str, ex
             result["missing_targets"] = missing
             raise TaskStoreError("\n".join(f"functional_target_missing:{path}" for path in missing))
         for check in contract["checks"]:
+            _require_reviewed_runner_inputs(check, root, before)
+        for check in contract["checks"]:
             observed = _run_check(check, root)
             if "expected_failures" in check:
                 observed.update(_evaluate_expected_red(check, observed))
@@ -1096,6 +1528,8 @@ def validate_functional(task: Any, *, worktree: str | Path, base_commit: str, ex
         result["failure_kind"] = (
             "target_mismatch" if reason.startswith("functional_target_missing:") else
             "patch_hygiene" if reason == "functional_patch_hygiene_failed" else
+            # The task left runner configuration outside the reviewed diff (#1605).
+            "unreviewed_runner_config" if reason.startswith("functional_runner_config_unreviewed:") else
             "check_timeout" if reason == "check_timeout" else
             "expected_red" if reason.startswith(("expected_red_missing:", "expected_red_unexpected:")) else
             "capability_failure" if reason == "functional_check_failed" and any(
