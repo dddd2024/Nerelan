@@ -595,6 +595,26 @@ def test_failed_current_head_check_creates_one_bounded_frozen_repair(tmp_path, m
     new_state = store.ensure_landing(repository=saved.repository, goal_id=saved.id, pr_number=1, head_sha=github.head, review_round=2)
     second = step(loop, new_state, window, now)
     assert second["parking_reason"] == "required_check_failed:baseline"
+    repair_two_id = [
+        row["to_task_id"] for row in store.list_task_escalations(saved.id)
+        if row["reason"].startswith("model_review_repair:")
+    ][-1]
+    repair_two = store.task_store.get_task(repair_two_id)
+    store.task_store._bind_artifact_evidence(
+        repair_two.id,
+        category=artifacts.ACCEPTED_CATEGORY,
+        label=repair_two.execution_id,
+        document={
+            **accepted_doc,
+            "task_id": repair_two.id,
+            "execution_id": repair_two.execution_id,
+            "source_head": "c" * 40,
+            "commit": "c" * 40,
+            "ref": "refs/nerelan/accepted/p1895-fix2",
+            "result_digest": "e" * 64,
+            "tree": "2" * 40,
+        },
+    )
     github.head = "c" * 40
     third_state = store.ensure_landing(repository=saved.repository, goal_id=saved.id, pr_number=1, head_sha=github.head, review_round=3)
     assert step(loop, third_state, window, now)["parking_reason"] == "model_review_round_limit"
@@ -748,6 +768,92 @@ def test_ready_pr_and_diverged_head_fail_closed_without_creating_repairs(tmp_pat
     assert div_res["phase"] == "BLOCKED"
     assert div_res["parking_reason"] == "required_check_failed:baseline"
     assert list(store.list_task_escalations(saved.id)) == []
+
+
+def test_multi_producer_head_matching_and_two_retry_budget_reservation(tmp_path, monkeypatch):
+    from reverse_agent.platform_v1 import artifact_handoff as artifacts, functional_validation as fv
+    from reverse_agent.platform_v1.goal_service import GoalService
+    from reverse_agent.platform_v1.run_store import TaskStoreError
+
+    store, window, state, github, loop, now = progress_loop(tmp_path, monkeypatch)
+    # Configure window as non-continuous with max_retries=1 to verify +2 retry reservation.
+    store.task_store._conn.execute(
+        "UPDATE platform_autonomous_windows SET expires_at = '2099-01-01T00:00:00Z', max_retries = 1 WHERE id = ?",
+        (window.id,),
+    )
+    store.task_store._conn.commit()
+    goal_service = GoalService(store=store.task_store, control_store=store, max_review_rounds=3)
+    goal_rec = store.create_goal(
+        title="Multi-producer",
+        objective="Two producers",
+        repository=state["repository"],
+        idempotency_key="multi-prod-g",
+        window_id=window.id,
+    )
+    saved = store.save_goal_plan(
+        goal_rec.id,
+        expected_revision=1,
+        spec_markdown="spec",
+        plan_markdown="plan",
+        tasks=[
+            {"id": "impl_a", "title": "Impl A", "instruction": "Fix A", "capability": "execute_task",
+             "kind": "code", "allowed_paths": ["a.py"],
+             "validation_checks": [{"profile_id": "python_pytest", "working_directory": ".", "targets": ["tests/test_a.py"]}]},
+            {"id": "rev_a", "title": "Rev A", "instruction": "Review A", "capability": "validate_task",
+             "kind": "review", "dependencies": ["impl_a"], "artifact_input": {"plan_task_id": "impl_a"}},
+            {"id": "impl_b", "title": "Impl B", "instruction": "Fix B", "capability": "execute_task",
+             "kind": "code", "allowed_paths": ["b.py"],
+             "validation_checks": [{"profile_id": "python_pytest", "working_directory": ".", "targets": ["tests/test_b.py"]}]},
+            {"id": "rev_b", "title": "Rev B", "instruction": "Review B", "capability": "validate_task",
+             "kind": "review", "dependencies": ["impl_b"], "artifact_input": {"plan_task_id": "impl_b"}},
+        ],
+        acceptance_criteria=["green CI"],
+    )
+    store.approve_goal(saved.id, expected_revision=saved.revision)
+    p_a = store.task_store.create_task(title="A", repository=saved.repository, executor_kind="deterministic_fixture", idempotency_key="mp-pa")
+    r_a = store.task_store.create_task(title="RA", repository=saved.repository, executor_kind="deterministic_fixture", idempotency_key="mp-ra")
+    p_b = store.task_store.create_task(title="B", repository=saved.repository, executor_kind="deterministic_fixture", idempotency_key="mp-pb")
+    r_b = store.task_store.create_task(title="RB", repository=saved.repository, executor_kind="deterministic_fixture", idempotency_key="mp-rb")
+    store.link_goal_task(saved.id, goal_revision=saved.revision, plan_task_id="impl_a", task_id=p_a.id, dependencies=(), seq=0)
+    store.link_goal_task(saved.id, goal_revision=saved.revision, plan_task_id="rev_a", task_id=r_a.id, dependencies=("impl_a",), seq=1)
+    store.link_goal_task(saved.id, goal_revision=saved.revision, plan_task_id="impl_b", task_id=p_b.id, dependencies=(), seq=2)
+    store.link_goal_task(saved.id, goal_revision=saved.revision, plan_task_id="rev_b", task_id=r_b.id, dependencies=("impl_b",), seq=3)
+
+    goal = store.get_goal(saved.id)
+    for idx, (pid, prod, commit_sha) in enumerate((("impl_a", p_a, "1" * 40), ("impl_b", p_b, "2" * 40))):
+        plan_t = goal_service._normalize_task(goal.tasks[idx * 2], seq=idx * 2)
+        fn_c = fv.freeze_contract(store.task_store, prod, goal=goal, plan_task=plan_t, base_commit="a" * 40)
+        artifacts.freeze_handoff_contract(store.task_store, prod, goal=goal, plan_task=plan_t, base_commit="a" * 40)
+        store.task_store._bind_artifact_evidence(
+            prod.id,
+            category=artifacts.ACCEPTED_CATEGORY,
+            label=prod.execution_id,
+            document={
+                "version": 1, "task_id": prod.id, "execution_id": prod.execution_id,
+                "repository": saved.repository, "goal_id": goal.id, "goal_revision": goal.revision,
+                "goal_artifact_digest": goal.artifact_digest, "plan_task_id": pid,
+                "base_commit": "a" * 40, "contract_digest": fv.digest(fn_c),
+                "result_digest": "d" * 64, "source_head": commit_sha, "tree": "e" * 40,
+                "commit": commit_sha, "ref": f"refs/nerelan/accepted/{pid}", "run_id": "", "lease_epoch": None,
+            },
+        )
+
+    # With max_retries=1 and a paired reviewer, reserving +2 retries rejects cleanly.
+    with pytest.raises(TaskStoreError, match="routing_retry_budget_exhausted"):
+        goal_service.request_failed_check_repair(
+            saved.id, check_name="baseline", head_sha="2" * 40, failed_lines=["FAILED tests/test_b.py::test_x"],
+        )
+
+    # Raising window max_retries=2 selects impl_b (matching head_sha) and links ReviewRepair to rev_b.
+    store._conn.execute("UPDATE platform_autonomous_windows SET max_retries = 2 WHERE id = ?", (window.id,))
+    store._conn.commit()
+    res = goal_service.request_failed_check_repair(
+        saved.id, check_name="baseline", head_sha="2" * 40, failed_lines=["FAILED tests/test_b.py::test_x"],
+    )
+    assert res is not None and res["plan_task_id"] == "impl_b" and res["from_task_id"] == p_b.id
+    repair_task = store.task_store.get_task(res["to_task_id"])
+    ev = artifacts._load_evidence(repair_task, "ReviewRepair", repair_task.execution_id)
+    assert ev["review_task_id"] == r_b.id and ev["producer"]["task_id"] == p_b.id
 
 
 def test_live_landing_observe_failed_check_summary_uses_actions_job_logs(tmp_path):

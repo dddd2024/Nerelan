@@ -2086,27 +2086,39 @@ class GoalService:
                     if owns_transaction:
                         self.store._conn.execute("COMMIT")
                     return None
-                review_id = next(
-                    (
-                        pid for pid in links
-                        if pid in planned and planned[pid].kind == "review" and planned[pid].artifact_input
-                    ),
-                    None,
-                )
-                if review_id is not None:
-                    source_id = planned[review_id].artifact_input["plan_task_id"]
-                    if source_id not in links:
-                        if owns_transaction:
-                            self.store._conn.execute("COMMIT")
-                        return None
-                    review_task_id = links[review_id]["task_id"]
-                else:
-                    source_id = next((pid for pid in links if pid != "review"), None)
-                    if source_id is None:
-                        if owns_transaction:
-                            self.store._conn.execute("COMMIT")
-                        return None
-                    review_task_id = links[source_id]["task_id"]
+                review_pairs: list[tuple[str, str | None, str]] = []
+                covered_sources: set[str] = set()
+                for pid in links:
+                    if pid in planned and planned[pid].kind == "review" and planned[pid].artifact_input:
+                        sid = planned[pid].artifact_input["plan_task_id"]
+                        if sid in links:
+                            review_pairs.append((sid, pid, links[pid]["task_id"]))
+                            covered_sources.add(sid)
+                for pid in links:
+                    if pid in covered_sources or pid == "review":
+                        continue
+                    if pid in planned and planned[pid].kind == "review":
+                        continue
+                    review_pairs.append((pid, None, links[pid]["task_id"]))
+
+                matched: tuple[str, str | None, str, Any, Mapping[str, Any]] | None = None
+                for sid, rev_id, rev_tid in review_pairs:
+                    cand_producer = self.store.get_task(links[sid]["task_id"])
+                    cand_accepted = artifacts._load_evidence(
+                        cand_producer, artifacts.ACCEPTED_CATEGORY, cand_producer.execution_id
+                    )
+                    if (
+                        isinstance(cand_accepted, Mapping)
+                        and cand_accepted.get("task_id") == cand_producer.id
+                        and cand_accepted.get("commit") == head_sha
+                    ):
+                        matched = (sid, rev_id, rev_tid, cand_producer, cand_accepted)
+                        break
+                if matched is None:
+                    if owns_transaction:
+                        self.store._conn.execute("COMMIT")
+                    return None
+                source_id, review_id, review_task_id, producer, accepted = matched
 
                 history = self._escalations(goal_id)
                 rounds = [
@@ -2128,19 +2140,14 @@ class GoalService:
                         window = self.control_store.get_window(goal.window_id)
                     except TaskStoreError:
                         window = None
-                if window is not None and not window.continuous and _routing_retries_spent(history) + 1 > window.max_retries:
+                needed_retries = 2 if review_id is not None else 1
+                if (
+                    window is not None
+                    and not window.continuous
+                    and _routing_retries_spent(history) + needed_retries > window.max_retries
+                ):
                     raise TaskStoreError("routing_retry_budget_exhausted")
 
-                producer = self.store.get_task(links[source_id]["task_id"])
-                accepted = artifacts._load_evidence(producer, artifacts.ACCEPTED_CATEGORY, producer.execution_id)
-                if (
-                    not isinstance(accepted, Mapping)
-                    or accepted.get("task_id") != producer.id
-                    or accepted.get("commit") != head_sha
-                ):
-                    if owns_transaction:
-                        self.store._conn.execute("COMMIT")
-                    return None
                 source_plan = planned.get(source_id)
                 try:
                     base = self._approved_base(producer)
