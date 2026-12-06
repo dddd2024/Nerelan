@@ -589,3 +589,118 @@ def test_agent_planner_usage_is_persisted_and_included_in_accepted_delivery_cost
     assert dz["cost_coverage"] == "observed"
     assert dz["cost_micro_units"] == 75
     assert report["cost_per_accepted_delivery"]["total_planning_attempts"] == 4
+
+
+def test_agent_planner_unsettled_attempt_and_error_redaction_hold_lifecycle_invariants(tmp_path, monkeypatch):
+    import json
+    import sqlite3
+    import subprocess
+    from reverse_agent.platform_v1.agent_planner import AgentPlanner, PlannerOutput
+    from reverse_agent.platform_v1.goal_service import GoalService
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Tester"], check=True, capture_output=True)
+    (repo / "README.md").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+
+    store = TaskStore(tmp_path / "tasks.sqlite3")
+    control = PlatformControlStore(store)
+    goals = GoalService(store=store, control_store=control)
+    autonomy = AutonomyService(control_store=control, capabilities=CapabilityRegistry())
+    window = _budget_window(autonomy, policy_id="planner-safety", max_tokens=0, reservation=0)
+
+    # 1. Pre-call persistence failure prevents invoking the paid planner runner.
+    g_block = control.create_goal(title="Block before call", objective="Obj", repository="dddd2024/Nerelan",
+                                  orchestration_mode="agent_team", idempotency_key="g-blk-pre", window_id=window.id)
+    invoked = {"count": 0}
+    orig_record = control.record_planning_usage
+    monkeypatch.setattr(control, "record_planning_usage", lambda *a, **kw: (_ for _ in ()).throw(sqlite3.OperationalError("disk full")))
+    p_block = AgentPlanner(
+        goal_service=goals,
+        roster_resolver=lambda _role: ("codex", "codex/gpt"),
+        binding_model=lambda _ref: "gpt-test",
+        repo_dir_for=lambda _repo: str(repo),
+        workspace_root=tmp_path / "wt",
+        runner=lambda **_: (invoked.__setitem__("count", invoked["count"] + 1) or PlannerOutput("{}", None)),
+    )
+    res_block = p_block.start(g_block.id, expected_revision=1, background=False)
+    assert res_block["status"] == "FAILED" and res_block["error"] == "planning_usage_persist_failed"
+    assert invoked["count"] == 0
+    monkeypatch.setattr(control, "record_planning_usage", orig_record)
+
+    # 2. Failed settlement leaves RUNNING/unknown attempt + untrusted secret-bearing role is stripped,
+    #    keeping subsequent delivery coverage incomplete ("partial") rather than silently understating cost.
+    g_repro = control.create_goal(title="Settle failure + redaction", objective="Obj", repository="dddd2024/Nerelan",
+                                  orchestration_mode="agent_team", idempotency_key="g-repro", window_id=window.id)
+    bad_plan = json.dumps({"tasks": [{"id": "T001", "title": "x", "instruction": "y", "agent_role": "sk-secret1234567890", "kind": "code", "difficulty": 2}]})
+    good_plan = json.dumps({"tasks": [{"id": "T001", "title": "x", "instruction": "y", "kind": "code", "difficulty": 2, "dependencies": []}], "acceptance_criteria": ["ok"]})
+
+    # First attempt: bad role + settlement fails -> pre-recorded RUNNING/unknown row stays.
+    orig_settle = control.settle_planning_usage
+    monkeypatch.setattr(control, "settle_planning_usage", lambda *a, **kw: (_ for _ in ()).throw(sqlite3.OperationalError("locked")))
+    p1 = AgentPlanner(
+        goal_service=goals,
+        roster_resolver=lambda _role: ("codex", "codex/gpt"),
+        binding_model=lambda _ref: "gpt-test",
+        repo_dir_for=lambda _repo: str(repo),
+        workspace_root=tmp_path / "wt",
+        runner=lambda **_: PlannerOutput(bad_plan, {"input_tokens": 50, "cached_input_tokens": 0, "output_tokens": 10, "cost_micro_units": 50}),
+    )
+    assert p1.start(g_repro.id, expected_revision=1, background=False)["status"] == "FAILED"
+
+    # Second attempt: settlement succeeds with bad role -> error payload stripped and unknown usage keys allowlisted.
+    monkeypatch.setattr(control, "settle_planning_usage", orig_settle)
+    p2 = AgentPlanner(
+        goal_service=goals,
+        roster_resolver=lambda _role: ("codex", "codex/gpt"),
+        binding_model=lambda _ref: "gpt-test",
+        repo_dir_for=lambda _repo: str(repo),
+        workspace_root=tmp_path / "wt",
+        runner=lambda **_: PlannerOutput(bad_plan, {"input_tokens": 10, "cached_input_tokens": 0, "output_tokens": 5, "cost_micro_units": 5, "secret_note": 99}),
+    )
+    assert p2.start(g_repro.id, expected_revision=1, background=False)["status"] == "FAILED"
+
+    # Third attempt succeeds cleanly with complete counters + micro-cost.
+    p3 = AgentPlanner(
+        goal_service=goals,
+        roster_resolver=lambda _role: ("codex", "codex/gpt"),
+        binding_model=lambda _ref: "gpt-test",
+        repo_dir_for=lambda _repo: str(repo),
+        workspace_root=tmp_path / "wt",
+        runner=lambda **_: PlannerOutput(good_plan, {"input_tokens": 20, "cached_input_tokens": 0, "output_tokens": 10, "cost_micro_units": 20}),
+    )
+    assert p3.start(g_repro.id, expected_revision=1, background=False)["status"] == "PLANNED"
+
+    rows = control.list_goal_planning_usage(g_repro.id)
+    assert len(rows) == 3
+    assert rows[0]["status"] == "RUNNING" and rows[0]["usage_status"] == "unknown"
+    assert rows[1]["error"] == "unsupported_agent_role"
+    assert "sk-secret" not in rows[1]["error"]
+    assert "secret_note" not in json.loads(rows[1]["usage_json"])
+
+    task = store.create_task(title="impl-repro", repository="dddd2024/Nerelan")
+    store._conn.execute("UPDATE tasks SET status='COMPLETED' WHERE id=?", (task.id,))
+    store._conn.execute("UPDATE platform_goals SET status='COMPLETED' WHERE id=?", (g_repro.id,))
+    control.link_goal_task(g_repro.id, goal_revision=1, plan_task_id="T001", task_id=task.id, dependencies=(), seq=1)
+    store.add_evidence(
+        task.id, category="LocalDelivery", label=f"nerelan/{g_repro.id}", value="a" * 40,
+        status="DELIVERED", detail=json.dumps({"goal_id": g_repro.id, "task_id": task.id, "commit_sha": "a" * 40}),
+    )
+    store.append_usage_observation(
+        task.id, observation_id="u-repro", execution_id=task.execution_id, role="executor",
+        model_id="m", provider_id="p", source_kind="opencode", source_id="1", status="OBSERVED",
+        input_units=100, cache_read_units=0, cache_write_units=0, output_units=20, reasoning_units=0, cost_micro_units=90,
+    )
+    store._conn.commit()
+
+    report = build_report(control, store, window.id)
+    row = report["accepted_delivery_costs"][0]
+    assert row["planning_attempts"] == 3
+    assert row["usage_coverage"] == "partial"
+    assert row["total_tokens"] is None
+    assert row["cost_coverage"] == "partial"
+    assert row["cost_micro_units"] is None

@@ -120,6 +120,30 @@ def _first_nonneg_int(mapping: Mapping[str, Any], *keys: str) -> int | None:
     return None
 
 
+_ALLOWED_PLANNING_USAGE_KEYS = frozenset({
+    "input_tokens", "input_units",
+    "cached_input_tokens", "cache_read_units", "cache_read_tokens",
+    "cache_write_input_tokens", "cache_write_units", "cache_write_tokens",
+    "output_tokens", "output_units",
+    "reasoning_output_tokens", "reasoning_units", "reasoning_tokens",
+    "cost_micro_units",
+})
+
+
+def _sanitize_planning_error(error: Any) -> str:
+    """Keep only allowlisted error codes so untrusted planner text or secrets never enter durable storage."""
+    raw = str(error or "").strip()
+    if not raw:
+        return ""
+    if raw.startswith("agent_planner_error:"):
+        tail = raw.split(":", 1)[1].split(":", 1)[0]
+        code = re.sub(r"[^A-Za-z0-9_.-]", "", tail)[:80]
+        return f"agent_planner_error:{code}" if code else "agent_planner_error:unknown"
+    head = raw.split(":", 1)[0]
+    code = re.sub(r"[^A-Za-z0-9_.-]", "", head)[:80]
+    return code or "planning_failed"
+
+
 def _normalize_planning_usage(
     executor_kind: str,
     usage_status: str,
@@ -132,7 +156,7 @@ def _normalize_planning_usage(
     sanitized = {
         str(k): int(v)
         for k, v in usage.items()
-        if isinstance(k, str) and type(v) is int and v >= 0
+        if isinstance(k, str) and k in _ALLOWED_PLANNING_USAGE_KEYS and type(v) is int and v >= 0
     }
     cached = _first_nonneg_int(usage, "cached_input_tokens", "cache_read_units", "cache_read_tokens")
     in_raw = _first_nonneg_int(usage, "input_tokens", "input_units")
@@ -4043,14 +4067,15 @@ class PlatformControlStore:
         usage: Mapping[str, Any] | None = None,
         error: str = "",
         wall_seconds: float | None = None,
-    ) -> None:
+    ) -> int:
         """Persist one Goal planning attempt and its observed or unknown usage (#1533/#1507)."""
         in_u, cr_u, cw_u, out_u, reas_u, cost_u, usage_json = _normalize_planning_usage(
             executor_kind, usage_status, usage
         )
         wall = float(wall_seconds) if isinstance(wall_seconds, (int, float)) and wall_seconds >= 0 else None
+        safe_error = _sanitize_planning_error(error)
         with self._lock:
-            self._conn.execute(
+            cur = self._conn.execute(
                 "INSERT INTO platform_goal_planning_usage ("
                 "goal_id, goal_revision, executor_kind, binding_ref, status, usage_status, "
                 "input_units, cache_read_units, cache_write_units, output_units, reasoning_units, "
@@ -4070,9 +4095,51 @@ class PlatformControlStore:
                     reas_u,
                     cost_u,
                     usage_json,
-                    str(error or "")[:200],
+                    safe_error,
                     wall,
                     _utc_now(),
+                ),
+            )
+            self._conn.commit()
+            return int(cur.lastrowid)
+
+    def settle_planning_usage(
+        self,
+        attempt_id: int,
+        *,
+        executor_kind: str,
+        status: str,
+        usage_status: str,
+        usage: Mapping[str, Any] | None = None,
+        error: str = "",
+        wall_seconds: float | None = None,
+    ) -> None:
+        """Update an already-persisted planning attempt row after execution completes or fails."""
+        in_u, cr_u, cw_u, out_u, reas_u, cost_u, usage_json = _normalize_planning_usage(
+            executor_kind, usage_status, usage
+        )
+        wall = float(wall_seconds) if isinstance(wall_seconds, (int, float)) and wall_seconds >= 0 else None
+        safe_error = _sanitize_planning_error(error)
+        with self._lock:
+            self._conn.execute(
+                "UPDATE platform_goal_planning_usage SET "
+                "status = ?, usage_status = ?, input_units = ?, cache_read_units = ?, "
+                "cache_write_units = ?, output_units = ?, reasoning_units = ?, "
+                "cost_micro_units = ?, usage_json = ?, error = ?, wall_seconds = ? "
+                "WHERE id = ?",
+                (
+                    status,
+                    usage_status,
+                    in_u,
+                    cr_u,
+                    cw_u,
+                    out_u,
+                    reas_u,
+                    cost_u,
+                    usage_json,
+                    safe_error,
+                    wall,
+                    int(attempt_id),
                 ),
             )
             self._conn.commit()
