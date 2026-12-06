@@ -1,6 +1,8 @@
 """Agent profiles learned from real task outcomes (provider-free)."""
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from reverse_agent.platform_v1 import durable_execution as de
@@ -573,6 +575,110 @@ def test_rejected_verdict_is_success_only_for_review_tasks(kind):
         store._conn.close()
 
 
+def _select_kind(store, task, kind, difficulty=4):
+    store._conn.execute(
+        "INSERT INTO task_events (id, task_id, type, timestamp, title, description, raw_log, metadata) "
+        "VALUES (?, ?, 'MODEL_SELECTED', '', '', '', '', ?)",
+        (f"sel-{task.id}", task.id, '{"kind":"%s","difficulty":%d}' % (kind, difficulty)))
+    store._conn.commit()
+
+
+def test_no_reply_rows_stay_capability_neutral_but_count_as_non_completions():
+    store = TaskStore(":memory:")
+    try:
+        for _ in range(5):
+            task = _task(store, "flaky", "FAILED", "model_review_abandoned_no_reply")
+            _select_kind(store, task, "review")
+        profile = compute_agent_profiles(store)["flaky"]
+        # Capability buckets stay unchanged by no-reply rows: the model was never judged.
+        assert (profile["attempts"], profile["ok"], profile["failed"]) == (0, 0, 0)
+        assert profile["success_rate"] is None and "task_buckets" not in profile
+        assert profile["failure_kinds"] == {}
+        assert profile["neutral_failures"] == {"model_review_abandoned_no_reply": 5}
+        # Execution reliability records them as non-completions of the review kind.
+        reliability = profile["execution_reliability"]["review"]
+        assert reliability["non_completions"] == 5 and reliability["completed"] == 0
+        assert reliability["consecutive_non_completions"] == 5
+        assert reliability["recent_non_completion_ratio"] == 1.0
+        assert reliability["reliable"] is False
+        store._conn.close()
+    finally:
+        store._conn.close()
+
+
+def test_a_completed_execution_restores_reliability_and_a_reject_counts_as_completed():
+    store = TaskStore(":memory:")
+    try:
+        for _ in range(5):
+            _select_kind(store, _task(store, "flaky", "FAILED", "model_review_abandoned_no_reply"), "review")
+        # A REJECT is a completed execution: the reviewer answered and judged (#1886).
+        _select_kind(store, _task(store, "flaky", "FAILED", "model_review_rejected"), "review")
+        profile = compute_agent_profiles(store)["flaky"]
+        reliability = profile["execution_reliability"]["review"]
+        assert reliability["completed"] == 1 and reliability["non_completions"] == 5
+        assert reliability["consecutive_non_completions"] == 0
+        assert reliability["reliable"] is True
+        # The REJECT was reclassified as a completed review for capability too.
+        assert profile["task_buckets"]["review:4"]["ok"] == 1
+        # A clean success also restores reliability.
+        for _ in range(4):
+            _select_kind(store, _task(store, "flaky2", "FAILED", "model_review_abandoned_no_reply"), "review")
+        _select_kind(store, _task(store, "flaky2", "COMPLETED"), "review")
+        reliability = compute_agent_profiles(store)["flaky2"]["execution_reliability"]["review"]
+        assert reliability["reliable"] is True and reliability["consecutive_non_completions"] == 0
+        # Reliability is per kind: review non-completions do not mark the code kind.
+        _select_kind(store, _task(store, "flaky2", "COMPLETED"), "code", difficulty=3)
+        profile = compute_agent_profiles(store)["flaky2"]
+        assert "code" in profile["execution_reliability"]
+        assert profile["execution_reliability"]["code"]["reliable"] is True
+        store._conn.close()
+    finally:
+        store._conn.close()
+
+
+def test_quota_and_overload_rows_are_neither_completions_nor_non_completions():
+    store = TaskStore(":memory:")
+    try:
+        for _ in range(3):
+            _select_kind(store, _task(store, "acct", "FAILED", "api_error_429"), "review")
+        _select_kind(store, _task(store, "acct", "FAILED", "provider_quota_limit"), "review")
+        task = _task(store, "acct", "FAILED", "executor_nonzero")
+        store._conn.execute("UPDATE tasks SET failure_detail=? WHERE id=?",
+                            ("opencode_nonzero:exit=1:executor_nonzero message=at capacity", task.id))
+        store._conn.commit()
+        _select_kind(store, task, "review")
+        profile = compute_agent_profiles(store)["acct"]
+        # Provider capacity answers say nothing about whether the route answers:
+        # no reliability evidence is recorded for them at all.
+        assert profile.get("execution_reliability", {}).get("review") is None
+        store._conn.close()
+    finally:
+        store._conn.close()
+
+
+def test_transport_failures_count_as_non_completions_and_updated_at_orders_recovery():
+    store = TaskStore(":memory:")
+    try:
+        # An earlier-created task that completes later restores reliability.
+        recovered = _task(store, "srv", "COMPLETED",
+                          start="2026-12-01T00:00:00Z", end="2026-12-01T00:10:00Z")
+        for idx, cls in enumerate(("server_transport_failed", "server_event_disconnected",
+                                   "server_process_start_failed", "server_transport_failed")):
+            fail = _task(store, "srv", "FAILED", cls)
+            store._conn.execute("UPDATE tasks SET updated_at=? WHERE id=?",
+                                (f"2026-12-01T00:0{idx + 1}:00Z", fail.id))
+            _select_kind(store, fail, "review")
+        store._conn.execute("UPDATE tasks SET updated_at=? WHERE id=?", ("2026-12-01T00:08:00Z", recovered.id))
+        store._conn.commit()
+        _select_kind(store, recovered, "review")
+        rel = compute_agent_profiles(store)["srv"]["execution_reliability"]["review"]
+        assert rel["non_completions"] == 4 and rel["completed"] == 1
+        assert rel["consecutive_non_completions"] == 0 and rel["reliable"] is True
+        store._conn.close()
+    finally:
+        store._conn.close()
+
+
 def test_tier_report_compares_reclassification_without_writes():
     from reverse_agent.platform_v1.model_profiles import tier_report
 
@@ -593,13 +699,332 @@ def test_tier_report_compares_reclassification_without_writes():
         store._conn.execute("PRAGMA query_only=ON")
         report = tier_report(store)
         assert report["reviewer"]["review:4"] == {
-            "before": {"attempts": 3, "ok": 0, "tier": 3},
-            "after": {"attempts": 3, "ok": 3, "tier": 4}}
+            "before": {
+                "attempts": 3, "ok": 0, "tier": 2,
+                "reliability": {"attempts": 3, "ok": 0, "rate": 0.0},
+                "quality": {"adjudicated": 0, "agreed": 0, "true_accept": 0, "false_accept": 0,
+                            "true_reject": 0, "false_reject": 0, "accuracy": None, "false_accept_rate": None},
+            },
+            "after": {
+                "attempts": 3, "ok": 3, "tier": 2,
+                "reliability": {"attempts": 3, "ok": 3, "rate": 1.0},
+                "quality": {"adjudicated": 0, "agreed": 0, "true_accept": 0, "false_accept": 0,
+                            "true_reject": 0, "false_reject": 0, "accuracy": None, "false_accept_rate": None},
+            },
+        }
         assert report["coder"]["code:3"] == {
             "before": {"attempts": 6, "ok": 3, "tier": 2},
             "after": {"attempts": 3, "ok": 3, "tier": 3}}
         assert set(tier_report(store, kinds=("review",))["coder"]) == {f"review:{i}" for i in range(1, 6)}
         assert store._conn.total_changes == changes
         assert list(store._conn.iterdump()) == snapshot
+    finally:
+        store._conn.close()
+
+
+def _select_review(store, task, *, difficulty=4):
+    store._conn.execute(
+        "INSERT INTO task_events (id, task_id, type, timestamp, title, description, raw_log, metadata) "
+        "VALUES (?, ?, 'MODEL_SELECTED', '2026-12-06T00:00:00Z', '', '', '', ?)",
+        (f"sel-{task.id}", task.id, json.dumps({"kind": "review", "difficulty": difficulty})),
+    )
+
+
+def test_always_accept_reviewer_with_ten_valid_replies_and_zero_adjudications_stays_unproven():
+    from reverse_agent.platform_v1.model_profiles import tier_report
+    from reverse_agent.platform_v1.routing_capabilities import tier_detail
+
+    store = TaskStore(":memory:")
+    try:
+        for _ in range(10):
+            t = _task(store, "yes-man", "READY_FOR_REVIEW")
+            _select_review(store, t, difficulty=4)
+        store._conn.commit()
+        profile = compute_agent_profiles(store)["yes-man"]
+        assert profile["review_reliability"] == {"attempts": 10, "ok": 10, "rate": 1.0}
+        assert profile["review_quality"]["adjudicated"] == 0
+        detail = tier_detail("unmeasured-reviewer", profile, "review", 4)
+        assert detail["unproven"] is True
+        assert detail["tier"] == 2
+        assert detail["review_evidence_basis"] == "reliability_only"
+        cell = tier_report(store, kinds=("review",))["yes-man"]["review:4"]["after"]
+        assert cell["reliability"] == {"attempts": 10, "ok": 10, "rate": 1.0}
+        assert cell["quality"]["adjudicated"] == 0
+        assert cell["tier"] == 2
+    finally:
+        store._conn.close()
+
+
+def test_reviewer_with_five_adjudicated_true_verdicts_becomes_demonstrated():
+    from reverse_agent.platform_v1.model_profiles import tier_report
+    from reverse_agent.platform_v1.routing_capabilities import tier_detail
+
+    store = TaskStore(":memory:")
+    try:
+        for i in range(5):
+            rev = _task(store, "good-rev", "READY_FOR_REVIEW" if i < 3 else "FAILED",
+                        "" if i < 3 else "model_review_rejected")
+            _select_review(store, rev, difficulty=4)
+            outcome = "true_accept" if i < 3 else "true_reject"
+            store._conn.execute(
+                "INSERT INTO task_evidence (id, task_id, category, label, value, status, detail, raw_json_digest) "
+                "VALUES (?, ?, 'ReviewAdjudication', 'adj', 'v', 'BOUND', ?, 'd')",
+                (f"adj-{i}", rev.id, json.dumps({"outcome": outcome})),
+            )
+        store._conn.commit()
+        profile = compute_agent_profiles(store)["good-rev"]
+        assert profile["review_quality"]["adjudicated"] == 5
+        assert profile["review_quality"]["agreed"] == 5
+        assert profile["review_quality"]["false_accept_rate"] == 0.0
+        detail = tier_detail("unmeasured-reviewer", profile, "review", 4)
+        assert detail["unproven"] is False
+        assert detail["tier"] == 4
+        assert detail["source"] == "measured"
+        assert detail["review_evidence_basis"] == "adjudicated_quality"
+        cell = tier_report(store, kinds=("review",))["good-rev"]["review:4"]["after"]
+        assert cell["tier"] == 4
+        assert cell["quality"]["agreed"] == 5
+    finally:
+        store._conn.close()
+
+
+def test_false_accept_from_failed_required_check_and_repair_adjudication_count_against_quality():
+    from reverse_agent.platform_v1.routing_capabilities import tier_detail
+
+    store = TaskStore(":memory:")
+    try:
+        # Producer run-1 accepted by rev-a, yet FunctionalValidation failed on run-1 -> false_accept!
+        prod = _task(store, "impl", "READY_FOR_REVIEW")
+        rev_bad = _task(store, "rev-a", "READY_FOR_REVIEW")
+        _select_review(store, rev_bad, difficulty=4)
+        store._conn.execute(
+            "INSERT INTO task_evidence (id, task_id, category, label, value, status, detail, raw_json_digest) VALUES "
+            "(?, ?, 'ArtifactInput', 'in', 'v', 'BOUND', ?, 'd1'), "
+            "(?, ?, 'FunctionalValidation', 'fv', 'v', 'BOUND', ?, 'd2')",
+            (
+                "ai-1", rev_bad.id, json.dumps({"producer_task_id": prod.id, "producer_execution_id": "run-1"}),
+                "fv-1", prod.id, json.dumps({"execution_id": "run-1", "passed": False}),
+            ),
+        )
+        # Producer run-2 rejected by rev-b (true_reject after repair on finding path & run-3 accept)
+        # while peer rev-false-rej rejected run-3 even though run-3 was already accepted with no code change (false_reject).
+        rev_good = _task(store, "rev-b", "FAILED", "model_review_rejected")
+        rev_accept_3 = _task(store, "rev-b", "READY_FOR_REVIEW")
+        rev_false_rej = _task(store, "rev-c", "FAILED", "model_review_rejected")
+        for r in (rev_good, rev_accept_3, rev_false_rej):
+            _select_review(store, r, difficulty=4)
+        store._conn.execute(
+            "INSERT INTO task_evidence (id, task_id, category, label, value, status, detail, raw_json_digest) VALUES "
+            "(?, ?, 'ArtifactInput', 'in', 'v', 'BOUND', ?, 'd3'), "
+            "(?, ?, 'ArtifactInput', 'in', 'v', 'BOUND', ?, 'd4'), "
+            "(?, ?, 'ArtifactInput', 'in', 'v', 'BOUND', ?, 'd5'), "
+            "(?, ?, 'ReviewRepair', 'rep', 'v', 'BOUND', ?, 'd6')",
+            (
+                "ai-2", rev_good.id, json.dumps({"producer_task_id": prod.id, "producer_execution_id": "run-2"}),
+                "ai-3", rev_accept_3.id, json.dumps({"producer_task_id": prod.id, "producer_execution_id": "run-3"}),
+                "ai-4", rev_false_rej.id, json.dumps({"producer_task_id": prod.id, "producer_execution_id": "run-3"}),
+                "rr-1", prod.id, json.dumps({"findings": [{"path": "app.py"}]}),
+            ),
+        )
+        store._conn.execute(
+            "INSERT INTO task_changed_files (task_id, path, status, additions, deletions, diff_digest) "
+            "VALUES (?, 'app.py', 'M', 1, 1, 'd')",
+            (prod.id,),
+        )
+        # Add explicit true_accept adjudication for rev_accept_3 so rev_false_rej contradicts an adjudicated accept;
+        # without explicit adjudication, sibling replies must never manufacture false_reject.
+        store._conn.execute(
+            "INSERT INTO task_evidence (id, task_id, category, label, value, status, detail, raw_json_digest) "
+            "VALUES ('ta-acc3', ?, 'ReviewAdjudication', 'adj', 'v', 'BOUND', ?, 'd7')",
+            (rev_accept_3.id, json.dumps({"outcome": "true_accept"})),
+        )
+        # Add 4 more true_accepts for rev-a so total adjudicated = 5 with 1 false_accept (rate=0.2, accuracy=0.8),
+        # plus one more false_accept to push false_accept_rate above 0.2 -> demoted to tier 3.
+        for i in range(4):
+            t = _task(store, "rev-a", "READY_FOR_REVIEW")
+            _select_review(store, t, difficulty=4)
+            store._conn.execute(
+                "INSERT INTO task_evidence (id, task_id, category, label, value, status, detail, raw_json_digest) "
+                "VALUES (?, ?, 'ReviewAdjudication', 'adj', 'v', 'BOUND', ?, 'da')",
+                (f"ta-{i}", t.id, json.dumps({"outcome": "true_accept"})),
+            )
+        t_extra_fa = _task(store, "rev-a", "READY_FOR_REVIEW")
+        _select_review(store, t_extra_fa, difficulty=4)
+        store._conn.execute(
+            "INSERT INTO task_evidence (id, task_id, category, label, value, status, detail, raw_json_digest) "
+            "VALUES (?, ?, 'ReviewAdjudication', 'adj', 'v', 'BOUND', ?, 'db')",
+            ("fa-2", t_extra_fa.id, json.dumps({"outcome": "false_accept"})),
+        )
+        store._conn.commit()
+        profiles = compute_agent_profiles(store)
+        pa = profiles["rev-a"]
+        assert pa["review_quality"]["false_accept"] == 2
+        assert pa["review_quality"]["adjudicated"] == 6
+        assert tier_detail("unmeasured", pa, "review", 4)["tier"] == 3  # demoted below 4 due to false ACCEPTs
+        assert profiles["rev-b"]["review_quality"]["true_reject"] == 1
+        assert profiles["rev-c"]["review_quality"]["false_reject"] == 1
+    finally:
+        store._conn.close()
+
+
+def test_production_nested_artifact_input_and_repair_task_correlation():
+    store = TaskStore(":memory:")
+    try:
+        prod = _task(store, "impl", "READY_FOR_REVIEW")
+        rev_fa = _task(store, "rev-nested", "READY_FOR_REVIEW")
+        rev_tr = _task(store, "rev-tr", "FAILED", "model_review_rejected")
+        repair = _task(store, "impl", "READY_FOR_REVIEW")
+        for r in (rev_fa, rev_tr):
+            _select_review(store, r, difficulty=4)
+        store._conn.execute(
+            "INSERT INTO task_evidence (id, task_id, category, label, value, status, detail, raw_json_digest) VALUES "
+            "(?, ?, 'ArtifactInput', 'in', 'v', 'BOUND', ?, 'n1'), "
+            "(?, ?, 'FunctionalValidation', 'fv', 'v', 'BOUND', ?, 'n2'), "
+            "(?, ?, 'ArtifactInput', 'in', 'v', 'BOUND', ?, 'n3'), "
+            "(?, ?, 'ReviewRepair', 'rep', 'v', 'BOUND', ?, 'n4')",
+            (
+                "ai-n1", rev_fa.id, json.dumps({"producer": {"task_id": prod.id, "execution_id": "exec-1"}}),
+                "fv-n1", prod.id, json.dumps({"execution_id": "exec-1", "passed": False}),
+                "ai-n2", rev_tr.id, json.dumps({"producer": {"task_id": prod.id, "execution_id": "exec-2"}}),
+                "rr-n1", repair.id, json.dumps({
+                    "review_task_id": rev_tr.id,
+                    "producer": {"task_id": prod.id, "execution_id": "exec-2"},
+                    "findings": [{"path": "mod.py"}],
+                }),
+            ),
+        )
+        store._conn.execute(
+            "INSERT INTO task_changed_files (task_id, path, status, additions, deletions, diff_digest) "
+            "VALUES (?, 'mod.py', 'M', 2, 1, 'd')",
+            (repair.id,),
+        )
+        store._conn.commit()
+        profiles = compute_agent_profiles(store)
+        assert profiles["rev-nested"]["review_quality"]["false_accept"] == 1
+        assert profiles["rev-tr"]["review_quality"]["true_reject"] == 1
+    finally:
+        store._conn.close()
+
+
+def test_unadjudicated_sibling_replies_and_empty_repairs_never_manufacture_quality():
+    store = TaskStore(":memory:")
+    try:
+        prod = _task(store, "impl", "READY_FOR_REVIEW")
+        rev_rej = _task(store, "rev-x", "FAILED", "model_review_rejected")
+        rev_acc_same = _task(store, "rev-y", "READY_FOR_REVIEW")
+        rev_acc_later = _task(store, "rev-z", "READY_FOR_REVIEW")
+        for r in (rev_rej, rev_acc_same, rev_acc_later):
+            _select_review(store, r, difficulty=4)
+        store._conn.execute(
+            "INSERT INTO task_evidence (id, task_id, category, label, value, status, detail, raw_json_digest) VALUES "
+            "(?, ?, 'ArtifactInput', 'in', 'v', 'BOUND', ?, 'u1'), "
+            "(?, ?, 'ArtifactInput', 'in', 'v', 'BOUND', ?, 'u2'), "
+            "(?, ?, 'ArtifactInput', 'in', 'v', 'BOUND', ?, 'u3')",
+            (
+                "ai-u1", rev_rej.id, json.dumps({"producer": {"task_id": prod.id, "execution_id": "exec-a"}}),
+                "ai-u2", rev_acc_same.id, json.dumps({"producer": {"task_id": prod.id, "execution_id": "exec-a"}}),
+                "ai-u3", rev_acc_later.id, json.dumps({"producer": {"task_id": prod.id, "execution_id": "exec-b"}}),
+            ),
+        )
+        store._conn.commit()
+        profiles = compute_agent_profiles(store)
+        assert profiles["rev-x"]["review_quality"]["adjudicated"] == 0
+        assert profiles["rev-y"]["review_quality"]["adjudicated"] == 0
+        assert profiles["rev-z"]["review_quality"]["adjudicated"] == 0
+    finally:
+        store._conn.close()
+
+
+def test_executionless_failed_validation_does_not_poison_later_execution_accept():
+    store = TaskStore(":memory:")
+    try:
+        prod = _task(store, "impl", "READY_FOR_REVIEW")
+        rev_run2 = _task(store, "rev-clean", "READY_FOR_REVIEW")
+        _select_review(store, rev_run2, difficulty=4)
+        store._conn.execute(
+            "INSERT INTO task_evidence (id, task_id, category, label, value, status, detail, raw_json_digest) VALUES "
+            "('fv-noexec', ?, 'FunctionalValidation', 'fv', 'v', 'BOUND', ?, 'e1'), "
+            "('ai-run2', ?, 'ArtifactInput', 'in', 'v', 'BOUND', ?, 'e2')",
+            (
+                prod.id, json.dumps({"passed": False}),
+                rev_run2.id, json.dumps({"producer": {"task_id": prod.id, "execution_id": "run-2"}}),
+            ),
+        )
+        store._conn.commit()
+        profiles = compute_agent_profiles(store)
+        assert profiles["rev-clean"]["review_quality"]["adjudicated"] == 0
+        assert profiles["rev-clean"]["review_quality"]["false_accept"] == 0
+    finally:
+        store._conn.close()
+
+
+def test_review_high_confidence_benchmark_cannot_bypass_adjudication_floor_and_priors_do_not_distort_quality():
+    from reverse_agent.platform_v1 import capability_benchmarks as cb
+    from reverse_agent.platform_v1.routing_capabilities import tier_detail
+    from tests.platform_v1.test_capability_benchmarks import five_models
+
+    bench = cb.BenchmarkPriors(five_models())
+    # 0 adjudications + 10 valid replies + high-confidence m5 benchmark prior -> must remain unproven=True.
+    store = TaskStore(":memory:")
+    try:
+        for _ in range(10):
+            rev = _task(store, "yes-man", "READY_FOR_REVIEW")
+            _select_review(store, rev, difficulty=4)
+        store._conn.commit()
+        profile_unadj = compute_agent_profiles(store)["yes-man"]
+        detail_unadj = tier_detail("m5", profile_unadj, "review", 4, benchmarks=bench)
+        assert detail_unadj["unproven"] is True
+        assert detail_unadj["review_evidence_basis"] == "reliability_only"
+    finally:
+        store._conn.close()
+
+    # 5/5 adjudicated true verdicts + weak m1 benchmark prior + 3 non-verdict timeouts -> tier 4, unproven=False.
+    store2 = TaskStore(":memory:")
+    try:
+        for i in range(5):
+            rev = _task(store2, "pure-rev", "READY_FOR_REVIEW")
+            _select_review(store2, rev, difficulty=4)
+            store2._conn.execute(
+                "INSERT INTO task_evidence (id, task_id, category, label, value, status, detail, raw_json_digest) "
+                "VALUES (?, ?, 'ReviewAdjudication', 'adj', 'v', 'BOUND', ?, 'pq')",
+                (f"pq-{i}", rev.id, json.dumps({"outcome": "true_accept"})),
+            )
+        for _ in range(3):
+            to_rev = _task(store2, "pure-rev", "FAILED", "executor_timeout")
+            _select_review(store2, to_rev, difficulty=4)
+        store2._conn.commit()
+        profile_adj = compute_agent_profiles(store2)["pure-rev"]
+        detail_adj = tier_detail("m1", profile_adj, "review", 4, benchmarks=bench)
+        assert detail_adj["tier"] == 4
+        assert detail_adj["unproven"] is False
+        assert detail_adj["source"] == "measured"
+        assert detail_adj["review_evidence_basis"] == "adjudicated_quality"
+    finally:
+        store2._conn.close()
+
+
+def test_model_review_rejected_verdicts_count_as_valid_review_reliability():
+    from reverse_agent.platform_v1.model_profiles import tier_report
+
+    store = TaskStore(":memory:")
+    try:
+        for i in range(5):
+            rev = _task(store, "strict-rev", "FAILED", "model_review_rejected")
+            _select_review(store, rev, difficulty=4)
+            store._conn.execute(
+                "INSERT INTO task_evidence (id, task_id, category, label, value, status, detail, raw_json_digest) "
+                "VALUES (?, ?, 'ReviewAdjudication', 'adj', 'v', 'BOUND', ?, 'tr')",
+                (f"tr-{i}", rev.id, json.dumps({"outcome": "true_reject"})),
+            )
+        store._conn.commit()
+        profiles = compute_agent_profiles(store)
+        prof = profiles["strict-rev"]
+        assert prof["review_reliability"] == {"attempts": 5, "ok": 5, "rate": 1.0}
+        assert prof["task_buckets"]["review:4"]["reliability"] == {"attempts": 5, "ok": 5, "rate": 1.0}
+        assert prof["review_quality"]["adjudicated"] == 5
+        assert prof["review_quality"]["true_reject"] == 5
+        assert prof["review_quality"]["accuracy"] == 1.0
+        report_after = tier_report(store)["strict-rev"]["review:4"]["after"]
+        assert report_after["reliability"] == {"attempts": 5, "ok": 5, "rate": 1.0}
     finally:
         store._conn.close()

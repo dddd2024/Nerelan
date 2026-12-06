@@ -1347,3 +1347,123 @@ class TestCardRequest:
         route = handler[handler.index('["api", "owner-window", "request"]'):]
         route = route[:route.index('["api", "owner-window", "preflight"]')]
         assert "admit" not in route and "activate" not in route
+
+
+class TestSupervisorAdmit:
+    """#1893: one-request admission; the host computes scope and route preview once."""
+
+    @pytest.fixture
+    def state(self, setup, tmp_path, monkeypatch):
+        monkeypatch.setattr(setup.host._store, "_state_path", tmp_path / "model_setup_state.json", raising=False)
+        settings = tmp_path / "owner_window_settings.json"
+        settings.write_text(json.dumps({"supervisor_activation": True}), encoding="utf-8")
+        return settings
+
+    def test_it_activates_with_the_same_receipt_as_activate(self, setup, state):
+        a, b = setup.planned("a", "codex", "pinned"), setup.planned("b", "opencode", "free")
+        window = setup.host._owner_window_admission.admit_once_from_supervisor(
+            [a.id, b.id], preset="day", requested_by="claude-supervisor")
+        assert window.confirmation_mode == OWNER_WINDOW_MODE and window.status == "ACTIVE"
+        rows = setup.db._conn.execute("SELECT evidence_json FROM platform_operation_receipts WHERE operation_type = ?",
+                                      (OWNER_WINDOW_RECEIPT,)).fetchall()
+        evidence = [json.loads(row["evidence_json"]) for row in rows]
+        assert len(evidence) == 2
+        assert {item["mechanism"] for item in evidence} == {
+            "supervisor request file under the Owner's standing delegation; preset bounds only"}
+        assert {item["requested_by"] for item in evidence} == {"claude-supervisor"}
+
+    def test_one_request_computes_the_route_preview_once(self, setup, state, monkeypatch):
+        a = setup.planned("a", "codex", "pinned")
+        admission = setup.host._owner_window_admission
+        previews = []
+        original = admission._route_preview
+        monkeypatch.setattr(admission, "_route_preview",
+                            lambda scope: previews.append(scope) or original(scope))
+        window = admission.admit_once_from_supervisor([a.id], preset="day", requested_by="test")
+        assert window.status == "ACTIVE" and len(previews) == 1
+
+    def test_a_changed_scope_is_refused_like_activate(self, setup, state, monkeypatch):
+        a = setup.planned("a", "codex", "pinned")
+        admission = setup.host._owner_window_admission
+        original = admission.preflight
+        calls = []
+
+        def replan_after_preflight(goal_ids, **request):
+            report = original(goal_ids, **request)
+            if not calls:
+                setup.host._goal_service.plan(a.id, expected_revision=a.revision, tasks=[
+                    {"id": "T0", "title": "Different", "instruction": "Other work"}])
+            calls.append(1)
+            return report
+
+        monkeypatch.setattr(admission, "preflight", replan_after_preflight)
+        with pytest.raises(TaskStoreError, match="owner_window_scope_changed"):
+            admission.admit_once_from_supervisor([a.id], preset="day", requested_by="test")
+        replanned = setup.host._control_store.get_goal(a.id)
+        untouched(setup, replanned)
+
+    def test_a_stale_digest_is_refused_like_activate(self, setup, state, monkeypatch):
+        a = setup.planned("a", "codex", "pinned")
+        admission = setup.host._owner_window_admission
+
+        def bad_confirm(_text, _code, *, scope):
+            raise TaskStoreError("owner_window_scope_changed")
+
+        monkeypatch.setattr(admission, "_digest_confirm", lambda cd: bad_confirm)
+
+        with pytest.raises(TaskStoreError, match="owner_window_scope_changed"):
+            admission.admit_once_from_supervisor([a.id], preset="day", requested_by="test")
+        untouched(setup, a)
+
+    def test_a_closed_source_issue_is_refused_like_activate(self, setup, state, monkeypatch):
+        a = setup.planned("a", "codex", "pinned")
+        monkeypatch.setattr(setup.host._goal_service, "stop_if_source_closed",
+                            lambda goal_id, **kwargs: True)
+        with pytest.raises(TaskStoreError, match=f"goal_source_issue_closed:{a.id}"):
+            setup.host._owner_window_admission.admit_once_from_supervisor(
+                [a.id], preset="day", requested_by="test")
+        untouched(setup, a)
+
+    def test_a_failing_preflight_is_refused_and_activates_nothing(self, setup, state):
+        # A routed single goal with no binding fails the preflight's routing check.
+        goal = setup.host._goal_service.create({"objective": "Unroutable", "repository": "owner/repo",
+                                                "idempotency_key": "unroutable", "executor_kind": "codex",
+                                                "binding_ref": "", "orchestration_mode": "single"})
+        goal = setup.host._goal_service.plan(goal.id, expected_revision=goal.revision, tasks=[
+            {"id": "T0", "title": "Work", "instruction": "Do the bounded work"}]).goal
+        with pytest.raises(TaskStoreError, match="owner_window_admit_preflight_failed:owner_window_task_unroutable"):
+            setup.host._owner_window_admission.admit_once_from_supervisor(
+                [goal.id], preset="day", requested_by="test")
+        untouched(setup, goal)
+
+    def test_it_is_off_with_the_switch(self, setup, state):
+        a = setup.planned("a", "codex", "pinned")
+        state.unlink()
+        with pytest.raises(TaskStoreError, match="owner_window_supervisor_activation_disabled"):
+            setup.host._owner_window_admission.admit_once_from_supervisor(
+                [a.id], preset="day", requested_by="test")
+        untouched(setup, a)
+
+    def test_strict_terminal_mode_refuses_it(self, setup, state):
+        a = setup.planned("a", "codex", "pinned")
+        state.write_text(json.dumps({"confirmation": "terminal", "supervisor_activation": True}), encoding="utf-8")
+        with pytest.raises(TaskStoreError, match="owner_window_supervisor_activation_disabled"):
+            setup.host._owner_window_admission.admit_once_from_supervisor(
+                [a.id], preset="day", requested_by="test")
+        untouched(setup, a)
+
+    @pytest.mark.parametrize("label", [5, {"a": 1}, None])
+    def test_a_non_string_requester_is_refused(self, setup, state, label):
+        a = setup.planned("a", "codex", "pinned")
+        with pytest.raises(TaskStoreError, match="owner_window_request_invalid"):
+            setup.host._owner_window_admission.admit_once_from_supervisor(
+                [a.id], preset="day", requested_by=label)
+        untouched(setup, a)
+
+    @pytest.mark.parametrize("preset", ["", "month", None])
+    def test_an_unknown_preset_is_refused(self, setup, state, preset):
+        a = setup.planned("a", "codex", "pinned")
+        with pytest.raises(TaskStoreError, match="owner_window_preset_invalid"):
+            setup.host._owner_window_admission.admit_once_from_supervisor(
+                [a.id], preset=preset, requested_by="test")
+        untouched(setup, a)

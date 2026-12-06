@@ -1405,6 +1405,52 @@ def test_review_outlook_records_quota_wait_even_without_reset(until):
     store._conn.close()
 
 
+def test_review_outlook_reports_none_for_unreliable_unproven_quota_excluded_reviewer():
+    from types import SimpleNamespace
+    from reverse_agent.platform_v1 import capability_benchmarks as cb
+    from reverse_agent.platform_v1.model_router import ModelSelectionError, select_model
+    from reverse_agent.platform_v1.routing_capabilities import CapabilityTable
+    from tests.platform_v1.test_capability_benchmarks import five_models
+    from tests.platform_v1.test_model_router import _unreliable_profile, candidate
+
+    store, _, _, service = _services()
+    tasks = [{"id": "implement", "title": "Edit", "instruction": "Edit", "kind": "code", "difficulty": 3},
+             {"id": "review", "title": "Review", "instruction": "Review", "kind": "review", "difficulty": 3,
+              "dependencies": ["implement"], "artifact_input": {"plan_task_id": "implement"}}]
+    goal = SimpleNamespace(tasks=tasks, id="not-launched", revision=1)
+    table = CapabilityTable({"glm-5.3": {"tiers": {"code": 3, "review": 3}}})
+    table.benchmarks = cb.BenchmarkPriors(five_models(second_source=False))
+    quota = {"reason": "quota_capacity", "until": "2099-01-01T00:00:00Z"}
+    review_profiles = {"flaky-rev": _unreliable_profile(kind="review")}
+
+    def resolver(task, *, goal, review_outlook=None, **kwargs):
+        if task.kind == "review":
+            try:
+                return select_model(
+                    [candidate("flaky-rev", "m3", "free", quota=quota)],
+                    difficulty=3, kind="review", author_models=kwargs.get("author_models", ()),
+                    profiles=review_profiles, capability_table=table,
+                )
+            except ModelSelectionError as exc:
+                err = TaskStoreError(str(exc))
+                err.decision = exc.decision
+                raise err from exc
+        return {
+            "binding_ref": "impl",
+            "review_outlook": review_outlook({"model_id": "glm-5.3", "binding_id": "impl", "executor_id": "opencode"}),
+        }
+
+    service.task_resolver = resolver
+    result = service._resolve_with_review(service._normalize_task(tasks[0], seq=0), goal=goal, _outlook_authors=lambda _: {})
+    assert result["review_outlook"] == {"state": "none"}
+
+    review_profiles.clear()
+    held_result = service._resolve_with_review(service._normalize_task(tasks[0], seq=0), goal=goal, _outlook_authors=lambda _: {})
+    assert held_result["review_outlook"]["state"] == "held"
+    assert "until" in held_result["review_outlook"]
+    store._conn.close()
+
+
 
 def test_implementation_reserves_only_ready_review_family_in_router_choice():
     from types import SimpleNamespace
