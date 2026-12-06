@@ -111,6 +111,24 @@ def test_deliver_directory_task_refuses_empty_out_of_scope_failing_and_mutated_r
         check_argv=[sys.executable, "-c", "import pathlib; pathlib.Path('src/side.txt').write_text('x')"],
     )
     assert mutated["passed"] is False and mutated["reason"] == "directory_mutated_during_check"
+    (ws / "src" / "side.txt").unlink()
+
+    timed_out = deliver_directory_task(
+        ws,
+        before_manifest=before,
+        allowed_paths=["src/app.py"],
+        check_argv=[sys.executable, "-c", "import time; time.sleep(2)"],
+        timeout_seconds=0.1,
+    )
+    assert timed_out["passed"] is False and timed_out["reason"] == "directory_check_timeout"
+
+    launch_err = deliver_directory_task(
+        ws,
+        before_manifest=before,
+        allowed_paths=["src/app.py"],
+        check_argv=["nonexistent-directory-check-binary-xyz"],
+    )
+    assert launch_err["passed"] is False and launch_err["reason"] == "directory_check_launch_failed"
 
 
 def test_snapshot_directory_refuses_symlink_or_junction_escape(tmp_path: Path) -> None:
@@ -164,6 +182,16 @@ def test_directory_project_registration_resolution_and_github_publication_guard(
         environ={"REVERSE_AGENT_PROJECT_REGISTRY": str(registry)},
     )
     assert explicit.mode == "directory"
+
+    other_dir = tmp_path / "other-plain-dir"
+    other_dir.mkdir()
+    with pytest.raises(RepositoryWorkspaceError) as mismatch:
+        resolve_repository_workspace(
+            "local/plain-notes",
+            source_dir=other_dir,
+            environ={"REVERSE_AGENT_PROJECT_REGISTRY": str(registry)},
+        )
+    assert mismatch.value.code == "repository_workspace_mismatch"
 
     data = json.loads(registry.read_text(encoding="utf-8"))
     assert data["projects"]["local/plain-notes"]["mode"] == "directory"

@@ -26,8 +26,11 @@ def snapshot_directory(root: str | Path) -> dict[str, dict[str, Any]]:
     """Deterministic relative POSIX -> {size, sha256} manifest for a non-Git workspace.
 
     Refuses symlinks and junctions inside scanned workspace trees so checks cannot
-    smuggle mutations outside the directory boundary.
+    smuggle mutations outside the directory boundary. Skips common VCS/cache/dep
+    trees listed in ``_SKIPPED_DIRS`` (``.git``, ``__pycache__``, ``.pytest_cache``,
+    ``node_modules``) so tool-generated caches are not hashed into receipts.
     """
+    is_junction = getattr(os.path, "isjunction", None)
     base = Path(root).expanduser().resolve(strict=True)
     if not base.is_dir():
         raise TaskStoreError("directory_workspace_invalid")
@@ -37,7 +40,7 @@ def snapshot_directory(root: str | Path) -> dict[str, dict[str, Any]]:
         current = stack.pop()
         with os.scandir(current) as entries:
             for entry in entries:
-                if entry.is_symlink() or os.path.isjunction(entry.path):
+                if entry.is_symlink() or (callable(is_junction) and is_junction(entry.path)):
                     raise TaskStoreError(f"directory_symlink_forbidden:{entry.name}")
                 path = Path(entry.path)
                 if entry.is_dir(follow_symlinks=False):
@@ -108,17 +111,38 @@ def deliver_directory_task(
     check_summary: dict[str, Any] | None = None
     if check_argv:
         argv = [str(part) for part in check_argv]
-        proc = subprocess.run(
-            argv,
-            cwd=str(root),
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout_seconds,
-            check=False,
-        )
+        try:
+            proc = subprocess.run(
+                argv,
+                cwd=str(root),
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_seconds,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return {
+                "mode": "directory",
+                "passed": False,
+                "verified": False,
+                "reason": "directory_check_timeout",
+                "changed_files": changes,
+                "check": {"argv": argv, "exit_code": None, "timed_out": True},
+                "receipt_digest": "",
+            }
+        except OSError:
+            return {
+                "mode": "directory",
+                "passed": False,
+                "verified": False,
+                "reason": "directory_check_launch_failed",
+                "changed_files": changes,
+                "check": {"argv": argv, "exit_code": None, "launch_failed": True},
+                "receipt_digest": "",
+            }
         check_summary = {
             "argv": argv,
             "exit_code": int(proc.returncode),
