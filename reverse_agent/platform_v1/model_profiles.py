@@ -15,7 +15,7 @@ import re
 import threading
 import time
 from statistics import median
-from typing import Any
+from typing import Any, Mapping, Sequence
 
 from .model_availability import (EXECUTOR_TERMINATED, HOST_RETRY_CLASSES, HOST_VERSION_CHANGED,
                                  OWNER_WINDOW_POOL_MISROUTE, REVIEW_REFUSED_RE, external_termination,
@@ -34,6 +34,9 @@ PROVIDER_QUOTA_LIMIT = "provider_quota_limit"
 # OpenCode reports EXECUTOR_RUNNING; native CLIs start right after WORKSPACE_READY.
 _STARTS, _ENDS = ("EXECUTOR_RUNNING", "WORKSPACE_READY"), ("EXECUTOR_COMPLETED", "EXECUTOR_FINISHED")
 MIN_SAMPLES = 2
+MIN_REVIEW_ADJUDICATIONS = 5
+MAX_REVIEW_FALSE_ACCEPT_RATE = 0.2
+REVIEW_OUTCOMES = frozenset({"true_accept", "false_accept", "true_reject", "false_reject"})
 RELIABILITY_HALF_LIFE_SECONDS = 72 * 3600
 
 # Failures that say nothing about what the model can do, so they are neither an
@@ -248,12 +251,240 @@ def compute_agent_profiles(store: Any, *, limit: int = 500, now: float | None = 
     return _compute_agent_profiles(store, limit=limit, now=now, reclassify=True)
 
 
+def _artifact_producer(payload: Mapping[str, Any]) -> tuple[str, str]:
+    producer = payload.get("producer")
+    if isinstance(producer, Mapping):
+        ptask = str(producer.get("task_id") or payload.get("producer_task_id") or "")
+        pexec = str(producer.get("execution_id") or payload.get("producer_execution_id") or "")
+        return ptask, pexec
+    return str(payload.get("producer_task_id") or ""), str(payload.get("producer_execution_id") or "")
+
+
+def _review_adjudications(
+    conn: Any, review_rows: Sequence[Any], ids: Sequence[str]
+) -> dict[str, str]:
+    """Derive deterministic review quality outcomes from recorded host facts (#1908).
+
+    Returns ``task_id -> outcome`` in ``REVIEW_OUTCOMES`` using:
+    1. Explicit ``ReviewAdjudication`` evidence rows;
+    2. Deterministic correlation with ``ArtifactInput`` (``producer.task_id`` /
+       ``producer.execution_id``), ``FunctionalValidation``, ``ReviewRepair``
+       (linked by ``review_task_id`` or producer), and non-empty ``task_changed_files``.
+    Unadjudicated valid review replies are omitted (remain unadjudicated).
+    """
+    adjudicated: dict[str, str] = {}
+    if not review_rows:
+        return adjudicated
+    marks = ",".join("?" * len(ids))
+    # 1. Explicit ReviewAdjudication evidence rows (including calibration & CI/revert records).
+    explicit_adjudicated: dict[str, str] = {}
+    for row in conn.execute(
+        f"SELECT task_id, detail FROM task_evidence WHERE category='ReviewAdjudication' AND task_id IN ({marks}) ORDER BY rowid",
+        ids,
+    ):
+        try:
+            payload = json.loads(row["detail"] or "{}")
+        except (ValueError, TypeError):
+            payload = {}
+        target = str(payload.get("task_id") or row["task_id"])
+        outcome = str(payload.get("outcome") or "").lower()
+        if target in ids and outcome in REVIEW_OUTCOMES:
+            adjudicated[target] = outcome
+            explicit_adjudicated[target] = outcome
+
+    # 2. Deterministic inference from ArtifactInput + ReviewRepair + FunctionalValidation.
+    inputs: dict[str, tuple[str, str]] = {}
+    for row in conn.execute(
+        f"SELECT task_id, detail FROM task_evidence WHERE category='ArtifactInput' AND task_id IN ({marks})",
+        ids,
+    ):
+        try:
+            payload = json.loads(row["detail"] or "{}")
+        except (ValueError, TypeError):
+            continue
+        ptask, pexec = _artifact_producer(payload)
+        if ptask:
+            inputs[row["task_id"]] = (ptask, pexec)
+
+    if not inputs:
+        return adjudicated
+
+    producer_ids = sorted({pt for pt, _ in inputs.values()})
+    pmarks = ",".join("?" * len(producer_ids))
+    failed_validations: set[tuple[str, str]] = set()
+    for row in conn.execute(
+        f"SELECT task_id, detail FROM task_evidence WHERE category='FunctionalValidation' AND task_id IN ({pmarks})",
+        producer_ids,
+    ):
+        try:
+            payload = json.loads(row["detail"] or "{}")
+        except (ValueError, TypeError):
+            continue
+        if payload.get("passed") is False:
+            failed_validations.add((row["task_id"], str(payload.get("execution_id") or "")))
+
+    # All reviews pointing to the same producers (to correlate same-head vs post-fix verdicts).
+    all_reviews: list[dict[str, Any]] = []
+    for row in conn.execute(
+        "SELECT e.task_id, e.detail, t.status, t.failure_classification, t.rowid "
+        "FROM task_evidence e JOIN tasks t ON t.id = e.task_id "
+        "WHERE e.category='ArtifactInput' ORDER BY t.rowid",
+    ):
+        try:
+            payload = json.loads(row["detail"] or "{}")
+        except (ValueError, TypeError):
+            continue
+        ptask, pexec = _artifact_producer(payload)
+        if ptask not in producer_ids:
+            continue
+        clf = (row["failure_classification"] or "").lower()
+        if row["status"] in OK_STATUSES:
+            verdict = "accept"
+        elif row["status"] == "FAILED" and clf == "model_review_rejected":
+            verdict = "reject"
+        else:
+            verdict = ""
+        if verdict:
+            all_reviews.append({
+                "task_id": row["task_id"], "ptask": ptask, "pexec": pexec,
+                "verdict": verdict, "rowid": row["rowid"],
+            })
+
+    # ReviewRepair lives on the repair task (with review_task_id + producer) in production,
+    # or on the producer task itself in legacy fixtures.
+    repairs_by_review: dict[str, list[tuple[str, set[str]]]] = {}
+    repairs_by_producer: dict[str, list[tuple[str, set[str]]]] = {}
+    repair_task_ids: set[str] = set(producer_ids)
+    for row in conn.execute(
+        "SELECT task_id, detail FROM task_evidence WHERE category='ReviewRepair' ORDER BY rowid",
+    ):
+        try:
+            payload = json.loads(row["detail"] or "{}")
+        except (ValueError, TypeError):
+            continue
+        rev_tid = str(payload.get("review_task_id") or "")
+        rptask, _ = _artifact_producer(payload)
+        if rev_tid not in ids and row["task_id"] not in producer_ids and rptask not in producer_ids:
+            continue
+        paths = {str(f.get("path") or "") for f in (payload.get("findings") or []) if isinstance(f, dict) and f.get("path")}
+        repair_task_ids.add(row["task_id"])
+        if rev_tid:
+            repairs_by_review.setdefault(rev_tid, []).append((row["task_id"], paths))
+        owner_ptask = rptask or (row["task_id"] if row["task_id"] in producer_ids else "")
+        if owner_ptask:
+            repairs_by_producer.setdefault(owner_ptask, []).append((row["task_id"], paths))
+
+    rmarks = ",".join("?" * len(repair_task_ids))
+    changed_by_task: dict[str, set[str]] = {}
+    for row in conn.execute(
+        f"SELECT task_id, path FROM task_changed_files WHERE task_id IN ({rmarks})",
+        sorted(repair_task_ids),
+    ):
+        changed_by_task.setdefault(row["task_id"], set()).add(row["path"])
+
+    ok_repair_tasks: set[str] = set()
+    for row in conn.execute(
+        f"SELECT id, status FROM tasks WHERE id IN ({rmarks})",
+        sorted(repair_task_ids),
+    ):
+        if row["status"] in OK_STATUSES:
+            ok_repair_tasks.add(row["id"])
+
+    by_producer: dict[str, list[dict[str, Any]]] = {}
+    for item in all_reviews:
+        by_producer.setdefault(item["ptask"], []).append(item)
+
+    def _has_verified_repair(review_tid: str, ptask: str, rowid: int, pexec: str) -> bool:
+        siblings = by_producer.get(ptask, [])
+        has_later_accept = any(
+            s["pexec"] != pexec and s["verdict"] == "accept" and s["rowid"] > rowid
+            for s in siblings
+        )
+        candidates = repairs_by_review.get(review_tid)
+        if candidates is None:
+            if not has_later_accept:
+                return False
+            candidates = repairs_by_producer.get(ptask, [])
+        for repair_tid, finding_paths in candidates:
+            changed = changed_by_task.get(repair_tid, set())
+            if not changed:
+                continue
+            if finding_paths and not (finding_paths & changed):
+                continue
+            if repair_tid in ok_repair_tasks:
+                return True
+        return False
+
+    for row in review_rows:
+        tid = row["id"]
+        if tid in adjudicated or tid not in inputs:
+            continue
+        ptask, pexec = inputs[tid]
+        status = row["status"]
+        clf = (row["failure_classification"] or "").lower()
+        is_accept = status in OK_STATUSES
+        is_reject = status == "FAILED" and clf == "model_review_rejected"
+        siblings = by_producer.get(ptask, [])
+        if is_accept:
+            if (ptask, pexec) in failed_validations:
+                adjudicated[tid] = "false_accept"
+                continue
+            same_head_rejects = [
+                s for s in siblings
+                if s["task_id"] != tid and s["pexec"] == pexec and s["verdict"] == "reject"
+            ]
+            if any(
+                explicit_adjudicated.get(s["task_id"]) == "true_reject"
+                or _has_verified_repair(s["task_id"], ptask, s["rowid"], pexec)
+                for s in same_head_rejects
+            ):
+                adjudicated[tid] = "false_accept"
+        elif is_reject:
+            # True REJECT requires objective repair/diff evidence matching findings (never empty diffs).
+            if _has_verified_repair(tid, ptask, row["rowid"], pexec):
+                adjudicated[tid] = "true_reject"
+            # Never manufacture false_reject from an unadjudicated sibling ACCEPT; require
+            # explicit true_accept adjudication on the exact same producer execution.
+            elif (
+                (ptask, pexec) not in failed_validations
+                and (ptask, "") not in failed_validations
+                and any(
+                    s["task_id"] != tid and s["pexec"] == pexec
+                    and explicit_adjudicated.get(s["task_id"]) == "true_accept"
+                    for s in siblings
+                )
+            ):
+                adjudicated[tid] = "false_reject"
+    return adjudicated
+
+
+def _empty_quality() -> dict[str, Any]:
+    return {"adjudicated": 0, "agreed": 0, "true_accept": 0, "false_accept": 0,
+            "true_reject": 0, "false_reject": 0, "accuracy": None, "false_accept_rate": None}
+
+
+def _finalize_quality(counts: Mapping[str, Any]) -> dict[str, Any]:
+    adj = int(counts.get("adjudicated", 0))
+    agreed = int(counts.get("true_accept", 0)) + int(counts.get("true_reject", 0))
+    fa = int(counts.get("false_accept", 0))
+    return {
+        "adjudicated": adj,
+        "agreed": agreed,
+        "true_accept": int(counts.get("true_accept", 0)),
+        "false_accept": fa,
+        "true_reject": int(counts.get("true_reject", 0)),
+        "false_reject": int(counts.get("false_reject", 0)),
+        "accuracy": round(agreed / adj, 4) if adj else None,
+        "false_accept_rate": round(fa / adj, 4) if adj else None,
+    }
+
+
 def _compute_agent_profiles(store: Any, *, limit: int, now: float | None,
                             reclassify: bool) -> dict[str, dict[str, Any]]:
     now_ts = time.time() if now is None else float(now)
     conn = store._conn
     tasks = conn.execute(
-        "SELECT id, binding_ref, executor_kind, status, failure_classification, failure_detail, updated_at FROM tasks "
+        "SELECT rowid, id, binding_ref, executor_kind, status, failure_classification, failure_detail, updated_at FROM tasks "
         "WHERE binding_ref <> '' ORDER BY updated_at DESC, rowid DESC LIMIT ?", (limit,)).fetchall()
     if not tasks:
         return {}
@@ -300,6 +531,8 @@ def _compute_agent_profiles(store: Any, *, limit: int, now: float | None,
             continue
     refused_tasks = {row["task_id"] for row in conn.execute(
         f"SELECT DISTINCT task_id FROM task_events WHERE type='MODEL_REFUSED' AND task_id IN ({marks})", ids)}
+    review_rows = [row for row in tasks if task_kinds.get(row["id"]) == "review"]
+    review_adjudications = _review_adjudications(conn, review_rows, ids) if reclassify else {}
     grouped: dict[str, dict[str, Any]] = {}
     # Rows are newest-first (ORDER BY updated_at DESC, rowid DESC above), so the
     # reliability counters a task updates always describe the attempts newer than it.
@@ -308,6 +541,8 @@ def _compute_agent_profiles(store: Any, *, limit: int, now: float | None,
             "binding_ref": row["binding_ref"], "executor_kind": row["executor_kind"], "attempts": 0,
             "ok": 0, "failed": 0, "timeouts": 0, "rate_limited": 0, "failure_kinds": {}, "observed_tokens": 0,
             "failure_attribution": {"capability": 0, "upstream": 0, "executor": 0},
+            "review_reliability": {"attempts": 0, "ok": 0, "rate": None},
+            "review_quality": _empty_quality(),
             "_recent_attempts": 0.0, "_recent_ok": 0.0,
             "_ok_seconds": [], "_timeout_seconds": [], "_ok_tokens": [], "_reliability": {}})
         attribution = profile["failure_attribution"]
@@ -386,9 +621,13 @@ def _compute_agent_profiles(store: Any, *, limit: int, now: float | None,
         if any(code in classification for code in ("protocol", "malformed_tool", "tool_call")):
             profile["tool_errors"] = profile.get("tool_errors", 0) + 1
         if row["id"] in traits and (status in OK_STATUSES or status == "FAILED"):
-            bucket = profile.setdefault("task_buckets", {}).setdefault(traits[row["id"]],
-                        {"attempts": 0, "ok": 0, "timeouts": 0, "_recent_attempts": 0.0, "_recent_ok": 0.0,
-                         "_seconds": [], "_tokens": []})
+            trait_key = traits[row["id"]]
+            is_review_trait = trait_key.startswith("review:")
+            bucket = profile.setdefault("task_buckets", {}).setdefault(trait_key, {
+                "attempts": 0, "ok": 0, "timeouts": 0, "_recent_attempts": 0.0, "_recent_ok": 0.0,
+                "_seconds": [], "_tokens": [],
+                **({"quality": _empty_quality()} if is_review_trait else {}),
+            })
             bucket["attempts"] += 1
             bucket["ok"] += int(status in OK_STATUSES)
             bucket["_recent_attempts"] += weight
@@ -399,6 +638,16 @@ def _compute_agent_profiles(store: Any, *, limit: int, now: float | None,
                 bucket["_seconds"].append(seconds)
             if row["id"] in tokens and status in OK_STATUSES:
                 bucket["_tokens"].append(tokens[row["id"]])
+            if is_review_trait:
+                profile["review_reliability"]["attempts"] += 1
+                profile["review_reliability"]["ok"] += int(status in OK_STATUSES)
+                adj_outcome = review_adjudications.get(row["id"])
+                if adj_outcome in REVIEW_OUTCOMES:
+                    for target in (bucket["quality"], profile["review_quality"]):
+                        target["adjudicated"] += 1
+                        target[adj_outcome] += 1
+                        if adj_outcome in ("true_accept", "true_reject"):
+                            target["agreed"] += 1
         if status in OK_STATUSES or status == "FAILED":
             profile["observed_tokens"] += tokens.get(row["id"], 0)
         if status in OK_STATUSES:
@@ -427,7 +676,7 @@ def _compute_agent_profiles(store: Any, *, limit: int, now: float | None,
         profile["refusal_rates"] = {content: evidence["refusals"] / evidence["attempts"]
                                      for content, evidence in profile.get("content_attempts", {}).items()}
         profile["tool_reliability"] = 1 - profile.get("tool_errors", 0) / max(1, profile["attempts"])
-        for bucket in profile.get("task_buckets", {}).values():
+        for key, bucket in profile.get("task_buckets", {}).items():
             values = bucket.pop("_seconds")
             bucket["success_rate"] = bucket["ok"] / bucket["attempts"]
             ra = bucket.pop("_recent_attempts")
@@ -438,6 +687,16 @@ def _compute_agent_profiles(store: Any, *, limit: int, now: float | None,
             bucket["median_ok_seconds"] = median(values) if values else None
             bucket_tokens = bucket.pop("_tokens")
             bucket["median_ok_tokens"] = median(bucket_tokens) if bucket_tokens else None
+            if key.startswith("review:"):
+                bucket["reliability"] = {
+                    "attempts": bucket["attempts"],
+                    "ok": bucket["ok"],
+                    "rate": round(bucket["ok"] / bucket["attempts"], 4) if bucket["attempts"] else None,
+                }
+                bucket["quality"] = _finalize_quality(bucket.get("quality") or {})
+        rel = profile["review_reliability"]
+        rel["rate"] = round(rel["ok"] / rel["attempts"], 4) if rel["attempts"] else None
+        profile["review_quality"] = _finalize_quality(profile["review_quality"])
         ok_seconds, ok_tokens = profile.pop("_ok_seconds"), profile.pop("_ok_tokens")
         timeout_seconds = profile.pop("_timeout_seconds")
         ra = profile.pop("_recent_attempts")
@@ -463,7 +722,7 @@ def tier_report(store: Any, kinds: tuple[str, ...] = ("code", "review")) -> dict
     Tiers use measured evidence and the resolver's default fallback, without
     Owner overrides or benchmark priors. No cached profiles or stored rows change.
     """
-    from .routing_capabilities import tier_evidence
+    from .routing_capabilities import tier_detail
 
     now = time.time()
     before = _compute_agent_profiles(store, limit=500, now=now, reclassify=False)
@@ -478,8 +737,17 @@ def tier_report(store: Any, kinds: tuple[str, ...] = ("code", "review")) -> dict
                 for name, profiles in (("before", before), ("after", after)):
                     profile = profiles.get(binding, {})
                     bucket = profile.get("task_buckets", {}).get(key, {})
-                    sides[name] = {"attempts": bucket.get("attempts", 0), "ok": bucket.get("ok", 0),
-                                   "tier": tier_evidence(binding, profile, kind, difficulty)[0]}
+                    resolved = tier_detail(binding, profile, kind, difficulty)
+                    entry = {"attempts": bucket.get("attempts", 0), "ok": bucket.get("ok", 0),
+                             "tier": resolved["tier"]}
+                    if kind == "review":
+                        entry["reliability"] = bucket.get("reliability", {
+                            "attempts": bucket.get("attempts", 0),
+                            "ok": bucket.get("ok", 0),
+                            "rate": round(bucket["ok"] / bucket["attempts"], 4) if bucket.get("attempts") else None,
+                        })
+                        entry["quality"] = bucket.get("quality", _empty_quality())
+                    sides[name] = entry
                 buckets[key] = sides
         report[binding] = buckets
     return report
