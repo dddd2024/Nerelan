@@ -10,6 +10,12 @@ the launcher's client session and without a terminal:
         --preset day --goal G1 --goal G2
     python -m reverse_agent.platform_v1.supervisor_requests --state-dir DIR activate \
         --preset day --goal G1 --goal G2 --card-digest <from preflight>
+    python -m reverse_agent.platform_v1.supervisor_requests --state-dir DIR admit \
+        --preset day --goal G1 --goal G2
+
+``admit`` (#1893) is ``preflight`` and ``activate`` in one request: the host computes
+the scope and route preview once, digest-confirms it and admits. ``preflight`` stays
+for read-only inspection.
 
 Owner decision 2026-11-14 lets an external agent operate the host as the Owner can in
 the client, behind the same switch:
@@ -75,6 +81,8 @@ _FIELDS = {
     "draft": {"action", "text", "repository", "preset"},
     "preflight": {"action", "goal_ids", "preset"},
     "activate": {"action", "goal_ids", "preset", "card_digest", "requested_by"},
+    # #1893: one-request admission; the host computes scope and route preview once.
+    "admit": {"action", "goal_ids", "preset", "requested_by"},
     # Owner decision 2026-11-14: an external agent may also read state, stop a window
     # and retry a stopped step, as the Owner can in the client.
     "status": {"action", "goal_id"},
@@ -228,6 +236,10 @@ class SupervisorRequests:
                 result = window_to_dict(admission.admit_from_supervisor(
                     payload.get("goal_ids"), preset=payload.get("preset"),
                     card_digest=payload.get("card_digest"), requested_by=payload.get("requested_by", "")))
+            elif action == "admit":
+                result = window_to_dict(admission.admit_once_from_supervisor(
+                    payload.get("goal_ids"), preset=payload.get("preset"),
+                    requested_by=payload.get("requested_by", "")))
             elif action == "status":
                 result = self._status(payload.get("goal_id", ""))
             elif action == "stop_window":
@@ -288,15 +300,29 @@ class SupervisorRequests:
             if item.get("goal_revision") == goal.revision:
                 key = str(item.get("plan_task_id"))
                 retries[key] = retries.get(key, 0) + 1
-        steps = {str(row["plan_task_id"]): {
-            "step": str(row["plan_task_id"]), "task_id": row["task_id"], "status": row["status"],
-            "failure": row["failure_classification"] or "", "tries": 1 + retries.get(str(row["plan_task_id"]), 0)}
-            for row in control.list_goal_tasks(goal.id)}
+        steps = {}
+        review_outlook = None
+        for row in control.list_goal_tasks(goal.id):
+            events = control.task_store.get_events(row["task_id"])
+            selected = next((event.metadata for event in reversed(events) if event.type == "MODEL_SELECTED"
+                             and (event.metadata.get("binding_ref") or event.metadata.get("review_outlook"))), {})
+            outlook = selected.get("review_outlook")
+            if outlook and (review_outlook is None or
+                    {"ready": 0, "held": 1, "none": 2}.get(outlook.get("state"), 0) >
+                    {"ready": 0, "held": 1, "none": 2}.get(review_outlook.get("state"), 0)):
+                review_outlook = outlook
+            steps[str(row["plan_task_id"])] = {
+                "step": str(row["plan_task_id"]), "task_id": row["task_id"], "status": row["status"],
+                "failure": row["failure_classification"] or "", "tries": 1 + retries.get(str(row["plan_task_id"]), 0),
+                **({"review_outlook": outlook} if outlook else {})}
         planned = [str(item.get("id")) for item in goal.tasks if isinstance(item, dict)]
-        return {"id": goal.id, "title": goal.title, "status": goal.status, "revision": goal.revision,
-                "window_id": goal.window_id or "", "updated_at": goal.updated_at,
-                "steps": [steps.get(step, {"step": step, "status": "NOT_STARTED", "tries": 0}) for step in planned]
-                + [entry for key, entry in steps.items() if key not in planned]}
+        result = {"id": goal.id, "title": goal.title, "status": goal.status, "revision": goal.revision,
+                  "window_id": goal.window_id or "", "updated_at": goal.updated_at,
+                  "steps": [steps.get(step, {"step": step, "status": "NOT_STARTED", "tries": 0}) for step in planned]
+                  + [entry for key, entry in steps.items() if key not in planned]}
+        if review_outlook:
+            result["review_outlook"] = review_outlook
+        return result
 
     def _status(self, goal_id: Any) -> dict[str, Any]:
         """Read-only: the active window and the recent Goals, or one Goal with its retry options."""
@@ -393,12 +419,13 @@ def main(argv: list[str] | None = None) -> int:
     draft.add_argument("--text", required=True)
     draft.add_argument("--repository", required=True)
     draft.add_argument("--preset", default="")
-    for name in ("preflight", "activate"):
+    for name in ("preflight", "activate", "admit"):
         sub = actions.add_parser(name)
         sub.add_argument("--preset", required=True)
         sub.add_argument("--goal", action="append", required=True, dest="goal_ids")
         if name == "activate":
             sub.add_argument("--card-digest", required=True)
+        if name in ("activate", "admit"):
             sub.add_argument("--requested-by", default="")
     status = actions.add_parser("status")
     status.add_argument("--goal", default="", dest="goal_id")

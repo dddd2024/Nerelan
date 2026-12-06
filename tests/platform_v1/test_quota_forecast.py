@@ -627,3 +627,39 @@ def test_status_line_command_runs_unquoted_and_old_forms_are_still_recognised(tm
     # POSIX shells handle a quoted command, so no wrapper is written there.
     monkeypatch.setattr(sl, "_WINDOWS", False)
     assert sl.command_for(target).startswith('"C:/Program Files/')
+
+
+def test_typical_need_memo_scans_each_binding_once_and_agrees(monkeypatch):
+    from reverse_agent.platform_v1 import quota_guard
+    bindings = [{"binding_id": f"b{i}", "connection_id": "c", "model_id": "glm-5.2"} for i in range(6)]
+    records = [{"binding_ref": "b0", "ok": True, "models": [], "tokens": {"input": 1_000_000}}]
+    plain = [quota_guard.typical_need(records, b, bindings) for b in bindings]
+    calls = []
+    real = quota_guard.typical_task_units
+    monkeypatch.setattr(quota_guard, "typical_task_units", lambda *a: calls.append(a[1:]) or real(*a))
+    memo: dict = {}
+    assert [quota_guard.typical_need(records, b, bindings, memo=memo) for b in bindings] == plain
+    # Without the memo every binding re-scans every connection member: 6 own + 6x6 fallback.
+    assert len(calls) == len(set(calls)) == len(bindings)
+
+
+def test_bindings_snapshot_is_reused_within_its_ttl(monkeypatch):
+    from reverse_agent.platform_v1 import trusted_host
+
+    class Store:
+        builds = 0
+
+        def list_bindings_public(self):
+            Store.builds += 1
+            return [{"binding_id": "b"}]
+
+    host = trusted_host.CombinedTrustedHost.__new__(trusted_host.CombinedTrustedHost)
+    host._store = Store()
+    clock = [100.0]
+    monkeypatch.setattr(trusted_host.time, "monotonic", lambda: clock[0])
+    for _ in range(50):
+        assert host._bindings_snapshot() == [{"binding_id": "b"}]
+    assert Store.builds == 1
+    clock[0] += trusted_host.BINDINGS_SNAPSHOT_SECONDS + 0.1
+    host._bindings_snapshot()
+    assert Store.builds == 2

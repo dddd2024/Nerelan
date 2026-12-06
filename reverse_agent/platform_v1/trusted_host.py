@@ -318,11 +318,21 @@ class CombinedTrustedHost:
         return refs[0] if len(refs) == 1 else None  # with more than one, which refused is unknown
 
     def _binding_reset_account(self, binding_ref: str) -> "tuple[str | None, str]":
-        binding = next((b for b in self._store.list_bindings_public() if b["binding_id"] == binding_ref), None)
+        binding = next((b for b in self._bindings_snapshot() if b["binding_id"] == binding_ref), None)
         if binding is None:
             return None, ""
         connection = self._store.get_connection_public(binding["connection_id"])
         return self._reset_account(connection, binding), binding["model_id"]
+
+    def _bindings_snapshot(self) -> list[dict[str, Any]]:
+        """The public binding list, reused for a few seconds by per-binding quota checks.
+
+        Building it evaluates every binding's dispatch block; per-binding checks that
+        each rebuilt it made one routing call O(bindings^2) (round 12: a two-task route
+        preview spent 20 s of 40 s here). A binding change is seen within seconds.
+        """
+        return _cached(self, "_bindings_snapshot_cache", self._store.list_bindings_public,
+                       seconds=BINDINGS_SNAPSHOT_SECONDS)
 
     def _quota_reset_released(self, binding_ref: str, failed_at: float,
                               stated_reset: "float | None" = None) -> bool:
@@ -898,7 +908,7 @@ class CombinedTrustedHost:
                             refused_models: Sequence[str] = (), forecast: bool = False, quota_evidence: Mapping[str, Any] | None = None,
                             probe_availability: bool = True, avoid_bindings: Sequence[str] = (),
                             stall_tier: int | None = None, quota_held_binding: str = "",
-                            quota_preferred_tier: int = 0) -> dict[str, Any]:
+                            quota_preferred_tier: int = 0, review_outlook: Any = None) -> dict[str, Any]:
         """Route across the entire runnable catalog, including discovered connections."""
         if (task.kind == "review" or task.agent_role == "reviewer") and task.artifact_input is None:
             raise TaskStoreError("model_review_artifact_input_required")
@@ -1137,7 +1147,7 @@ class CombinedTrustedHost:
                                 rpm_by_pool=rpm_by_pool,
                                 tpm_by_pool=tpm_by_pool, executor_timeouts=executor_timeouts,
                                 quota_held_binding=quota_held_binding,
-                                quota_preferred_tier=quota_preferred_tier)
+                                quota_preferred_tier=quota_preferred_tier, review_outlook=review_outlook)
             decision["context_packet_reservation"] = 16384 + 256
             if window_pool is not None:
                 decision["pool_source"] = window_pool["pool_source"]
@@ -1959,7 +1969,13 @@ class CombinedTrustedHost:
             need, source = None, "task_admission"
             if not task_specific:
                 records = _cached(self, "_task_records_cache", lambda: task_token_records(self._task_store))
-                need, source = typical_need(records, binding, self._store.list_bindings_public())
+                # One memo per records snapshot: every binding's typical task is computed once,
+                # not once per binding checked (route previews were quadratic, round 12).
+                memo = getattr(self, "_typical_need_memo", None)
+                if memo is None or memo[0] is not records:
+                    memo = (records, {})
+                    self._typical_need_memo = memo
+                need, source = typical_need(records, binding, self._bindings_snapshot(), memo=memo[1])
             verdict = check(connection, {connection.get("executor_provider_id"): self._account_quota(connection)}, need)
             verdict = verdict | {"need_source": source} if verdict else None
             if verdict is None or verdict.get("decision") in {"ok", "warn"}:
@@ -2170,7 +2186,7 @@ class CombinedTrustedHost:
         connections = {c["connection_id"] for c in self._store.list_connections_public()
                        if c.get("account_ref") == account} if account else set()
         connections.add(connection.get("connection_id"))
-        candidates = [b for b in self._store.list_bindings_public() if b["connection_id"] in connections]
+        candidates = [b for b in self._bindings_snapshot() if b["connection_id"] in connections]
         from .resource_allowances import gateway_connection
         namespace = _upstream_namespace(binding) if binding is not None and not account else ""
         if namespace and gateway_connection(connection):
@@ -2824,6 +2840,7 @@ class CombinedTrustedHost:
 
 
 _CACHE_SECONDS = 60.0
+BINDINGS_SNAPSHOT_SECONDS = 5.0
 # Reserved keys in the mixed quota map. Provider keys stay the legacy summary;
 # these never equal a provider id, so per-account and displaced local evidence
 # cannot overwrite it or each other.
@@ -2902,11 +2919,11 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
-def _cached(owner: Any, attribute: str, compute: Any) -> Any:
+def _cached(owner: Any, attribute: str, compute: Any, seconds: float | None = None) -> Any:
     """Recompute an expensive read at most once a minute per host."""
     now = time.monotonic()
     cached = getattr(owner, attribute, None)
-    if cached is None or now - cached[0] > _CACHE_SECONDS:
+    if cached is None or now - cached[0] > (_CACHE_SECONDS if seconds is None else seconds):
         cached = (now, compute())
         setattr(owner, attribute, cached)
     return cached[1]

@@ -42,6 +42,10 @@ _CATALOG = {
     "python_pytest": {"argv": ["@python", "-m", "pytest", "-q", "-p", "no:cacheprovider"], "timeout_seconds": 600},
     "npm_test": {"argv": ["@node", "@npm_cli", "test"], "timeout_seconds": 600},
 }
+# A check naming several test files gets the profile's timeout once per file, up to
+# this many times: one fixed budget made multi-file checks of the slower suites
+# time out on every attempt (round 12, #1895's checks needed about 700 s for two files).
+MAX_TIMEOUT_TARGETS = 3
 # Host-prepared dependency trees for npm checks, one per exact lockfile (#1503).
 NODE_MODULES_CACHE_ENV = "REVERSE_AGENT_NODE_MODULES_CACHE"
 # Abandoned private cache builds older than this are swept by the next prepare.
@@ -904,6 +908,12 @@ def _test_report(kind: str, report: Path, tail: bytes) -> dict[str, Any]:
     return result
 
 
+def check_timeout_seconds(check: Mapping[str, Any]) -> int:
+    """The profile's timeout, scaled by the number of named test files (capped)."""
+    targets = check.get("targets") or ()
+    return _CATALOG[check["profile_id"]]["timeout_seconds"] * min(max(1, len(targets)), MAX_TIMEOUT_TARGETS)
+
+
 def _run_process(check: Mapping[str, str], argv: list[str], cwd: Path, env: dict[str, str]) -> dict[str, Any]:
     profile = check["profile_id"]
     started = time.monotonic()
@@ -941,7 +951,7 @@ def _run_process(check: Mapping[str, str], argv: list[str], cwd: Path, env: dict
     reader.start()
     timed_out = False
     try:
-        proc.wait(timeout=_CATALOG[profile]["timeout_seconds"])
+        proc.wait(timeout=check_timeout_seconds(check))
         reader.join(timeout=2)
         if reader.is_alive():
             timed_out = True

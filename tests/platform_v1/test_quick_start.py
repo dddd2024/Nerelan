@@ -6,7 +6,7 @@ import json
 import pytest
 
 from reverse_agent.platform_v1 import quick_start
-from reverse_agent.platform_v1.quick_start import QuickStart, parse, presets, window_request
+from reverse_agent.platform_v1.quick_start import QuickStart, estimate_difficulty, parse, presets, window_request
 from reverse_agent.platform_v1.run_store import TaskStoreError
 from tests.platform_v1.test_owner_window import admit, setup  # noqa: F401 - fixture reuse
 
@@ -181,7 +181,6 @@ class TestTeamTemplate:
         assert (implement["id"], review["id"]) == ("implement", "review")
         assert review["kind"] == "review" and review["artifact_input"] == {"plan_task_id": "implement"}
         assert review["dependencies"] == ["implement"]
-        # Owner decision 2026-11-10 (D4): the reviewer must be one capability tier above the author's task.
         assert (implement["difficulty"], review["difficulty"]) == (3, 4)
         targets = [check.get("targets") for check in implement["validation_checks"]]
         assert targets == [["tests/platform_v1/test_window_report.py"]]
@@ -285,6 +284,54 @@ class TestUnpublishableDrafts:
 def test_an_explicit_scope_sentence_becomes_allowed_paths(text, paths):
     from reverse_agent.platform_v1.quick_start import allowed_paths_from_text
     assert allowed_paths_from_text(text) == paths
+
+
+def test_estimate_difficulty_uses_scope_risk_and_size():
+    checks = [{"profile_id": "python_pytest", "working_directory": ".", "targets": ["tests/test_b.py"]}]
+    narrow = estimate_difficulty(["a/b.py"], checks, "short body")
+    assert (narrow["implement"], narrow["review"]) == (2, 3)
+    risky = estimate_difficulty(["a/b.py"], checks, "Only touch `.github/workflows/ci.yml`.")
+    assert (risky["implement"], risky["review"]) == (4, 4)
+    root_risky = estimate_difficulty(["a/b.py"], checks, "Only touch `pyproject.toml`.")
+    assert (root_risky["implement"], root_risky["review"]) == (4, 4)
+    no_scope = estimate_difficulty([], checks, "short body")
+    assert (no_scope["implement"], no_scope["review"]) == (3, 4)
+    assert estimate_difficulty([f"src/{index}.py" for index in range(6)], checks)["implement"] == 4
+    assert estimate_difficulty(["src/app.py", *[f"tests/test_{index}.py" for index in range(4)]], checks)["implement"] == 3
+
+
+def test_planned_goal_tasks_carry_difficulty_signals_and_pass_validation():
+    checks = [{"profile_id": "python_pytest", "working_directory": ".", "targets": [
+        "tests/platform_v1/test_quick_start.py"]}]
+    tasks = quick_start.team_tasks("#1901", checks, ["src/app.py"], "short body")
+    implement, review = tasks
+    assert (implement["difficulty"], review["difficulty"]) == (2, 3)
+    assert implement["difficulty_signals"] == review["difficulty_signals"]
+    assert implement["difficulty_signals"]["source_path_count"] == 1
+    assert implement["difficulty_signals"]["high_risk"] is False
+    assert quick_start.task_traits(implement) == (2, "code")
+    assert quick_start.task_traits(review) == (3, "review")
+
+
+def test_quick_start_draft_preserves_difficulty_signals_in_persisted_goal(setup):
+    def reader(repository, number):
+        return {
+            "number": number,
+            "title": "Narrow scope change",
+            "state": "OPEN",
+            "url": f"https://github.com/{repository}/issues/{number}",
+            "body": "Only touch `reverse_agent/platform_v1/quick_start.py`. Run `python -m pytest -q tests/platform_v1/test_quick_start.py`.",
+        }
+
+    result = QuickStart(setup.host._goal_service, issue_reader=reader).draft("fix #1901", REPO)
+    drafted_tasks = result["goals"][0]["tasks"]
+    persisted = setup.host._control_store.get_goal(result["goals"][0]["id"]).tasks
+    for tasks in (drafted_tasks, persisted):
+        impl, rev = tasks
+        assert (impl["difficulty"], rev["difficulty"]) == (2, 3)
+        assert impl["difficulty_signals"] == rev["difficulty_signals"]
+        assert impl["difficulty_signals"]["source_path_count"] == 1
+        assert impl["difficulty_signals"]["high_risk"] is False
 
 
 def test_scope_reaches_only_a_checked_implementation_task():

@@ -1,8 +1,11 @@
 """Supervisor requests (Owner decision 2026-11-10). Provider-free: no server, model or dispatch."""
 from __future__ import annotations
 
+import importlib.util
 import json
+from pathlib import Path
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -13,6 +16,12 @@ from reverse_agent.platform_v1.run_store import TaskStoreError
 from reverse_agent.platform_v1.supervisor_requests import DIRECTORY, SupervisorRequests
 
 from test_owner_window import setup, untouched  # noqa: F401 - shared fixture (rootdir import mode)
+
+_spec = importlib.util.spec_from_file_location(
+    "supervisor_land", Path(__file__).resolve().parents[2] / "scripts" / "supervisor_land.py")
+LAND = importlib.util.module_from_spec(_spec)
+sys.modules["supervisor_land"] = LAND
+_spec.loader.exec_module(LAND)
 
 
 @pytest.fixture
@@ -550,3 +559,297 @@ class TestFollowUps:
                             lambda state_dir, payload, **kwargs: calls.append(payload) or {"ok": True})
         assert supervisor_requests.main(["--state-dir", str(tmp_path), *cli_args]) == 0
         assert calls == [expected_payload]
+
+
+class TestAdmitRequest:
+    """#1893: the one-request admission through request files and the CLI."""
+
+    put = TestRequestFiles.put
+    result = TestRequestFiles.result
+
+    def test_admit_through_a_request_file_activates(self, setup, state):  # noqa: F811
+        a = setup.planned("a", "codex", "pinned")
+        watcher = SupervisorRequests(setup.host)
+        request = self.put(state, "a1a1a1a1", {"action": "admit", "preset": "trial",
+                                               "goal_ids": [a.id], "requested_by": "test"})
+        assert watcher.poll_once() == 1 and not request.exists()
+        answer = self.result(state, "a1a1a1a1")
+        assert answer["ok"] is True and answer["action"] == "admit"
+        assert answer["result"]["status"] == "ACTIVE"
+        assert len(setup.host._control_store.list_windows()) == 1
+
+    def test_a_request_cannot_carry_a_digest_or_bounds(self, setup, state):  # noqa: F811
+        a = setup.planned("a", "codex", "pinned")
+        for name, extra in (("a2a2a2a2", {"card_digest": "0" * 64}), ("a3a3a3a3", {"hours": 100})):
+            self.put(state, name, {"action": "admit", "preset": "trial", "goal_ids": [a.id], **extra})
+            assert SupervisorRequests(setup.host).poll_once() == 1
+            assert self.result(state, name)["error"] == "supervisor_request_invalid"
+        untouched(setup, a)
+
+    def test_a_refusal_is_reported_not_raised(self, setup, state):  # noqa: F811
+        a = setup.planned("a", "codex", "pinned")
+        self.put(state, "a4a4a4a4", {"action": "admit", "preset": "month", "goal_ids": [a.id]})
+        assert SupervisorRequests(setup.host).poll_once() == 1
+        answer = self.result(state, "a4a4a4a4")
+        assert answer == {"ok": False, "action": "admit", "error": "owner_window_preset_invalid"}
+        untouched(setup, a)
+
+    def test_cli_parses_admit(self, tmp_path, monkeypatch):
+        calls = []
+        monkeypatch.setattr(supervisor_requests, "submit",
+                            lambda state_dir, payload, **kwargs: calls.append(payload) or {"ok": True})
+        assert supervisor_requests.main(["--state-dir", str(tmp_path), "admit", "--preset", "day",
+                                         "--goal", "g1", "--goal", "g2", "--requested-by", "sup"]) == 0
+        assert calls == [{"action": "admit", "preset": "day", "goal_ids": ["g1", "g2"],
+                          "requested_by": "sup"}]
+
+
+class TestSupervisorLand:
+    """#1893: scripted review/verdict/landing steps with a fake ``gh`` and ``git``.
+
+    The script never touches the network here: every subprocess goes through the
+    fake ``run`` below, which asserts the argv shape and answers canned data.
+    """
+
+    HEAD = "b" * 40
+    MAIN = "a" * 40
+    MERGE = "c" * 40
+
+    @pytest.fixture
+    def fake(self, monkeypatch):
+        calls = []
+
+        def run(argv, **kwargs):
+            calls.append((tuple(argv), kwargs))
+            raise AssertionError(f"unexpected subprocess: {argv}")
+
+        monkeypatch.setattr(LAND, "run", run)
+        return calls
+
+    def queue(self, fake, monkeypatch, handler):
+        """Answer subprocess calls in order; a call with no answer fails the test."""
+        answers = list(handler)
+
+        def run(argv, **kwargs):
+            fake.append((tuple(argv), kwargs))
+            if not answers:
+                raise AssertionError(f"unexpected subprocess: {argv}")
+            prefix, output = answers.pop(0)
+            assert tuple(argv[:len(prefix)]) == prefix, f"expected {prefix}, got {argv}"
+            if isinstance(output, Exception):
+                raise output
+            return output
+
+        monkeypatch.setattr(LAND, "run", run)
+
+    def test_post_verdict_refuses_forbidden_characters(self, fake, tmp_path, monkeypatch):
+        for mark in ("a `code` span", "~~~\ncode\n~~~", "a <b>tag</b>", "> a quote line"):
+            body = tmp_path / "body.md"
+            body.write_text(f"Reviewed. {mark}", encoding="utf-8")
+            with pytest.raises(LAND.LandError, match="plain text"):
+                LAND.post_verdict(7, self.HEAD, "ACCEPT", "op-1", str(body))
+            with pytest.raises(LAND.LandError, match="plain text"):
+                LAND.post_resolution(7, ["d" * 40], str(body))
+        assert fake == []  # refused before any subprocess
+
+    def test_post_verdict_posts_marker_body_then_verdict_line(self, fake, tmp_path, monkeypatch):
+        body = tmp_path / "body.md"
+        body.write_text("All checks pass.\n", encoding="utf-8")
+        posted = []
+        monkeypatch.setattr(LAND, "post_comment", lambda number, text: posted.append((number, text)))
+        result = LAND.post_verdict(7, self.HEAD.upper(), "ACCEPT", "op-9", str(body))
+        assert result == {"ok": True, "pr": 7, "verdict": "ACCEPT", "head": self.HEAD, "operation": "op-9"}
+        number, text = posted[0]
+        assert number == 7
+        lines = text.splitlines()
+        assert lines[0] == "Nerelan-Operation: op-9"
+        assert lines[-1] == f"Nerelan-Review: ACCEPT {self.HEAD}"
+        assert "All checks pass." in lines
+
+    def test_the_resolution_comment_has_one_paragraph_per_sha(self, fake, tmp_path, monkeypatch):
+        body = tmp_path / "body.md"
+        body.write_text("Findings addressed.", encoding="utf-8")
+        posted = []
+        monkeypatch.setattr(LAND, "post_comment", lambda number, text: posted.append(text))
+        shas = ["d" * 40, "e" * 40]
+        result = LAND.post_resolution(7, shas, str(body))
+        assert result["resolved"] == shas
+        paragraphs = [part for part in posted[0].strip().split("\n\n") if part]
+        assert paragraphs == ["Findings addressed.",
+                              f"Nerelan-Resolved: REJECT {shas[0]}",
+                              f"Nerelan-Resolved: REJECT {shas[1]}"]
+
+    def land_fakes(self, monkeypatch, *, verdict_passed, gate_states=(), draft=False):
+        """The full happy-path environment for ``land``; returns the subprocess log."""
+        calls = []
+        checks_calls = [0]
+
+        def run(argv, **kwargs):
+            calls.append(tuple(argv))
+            head = tuple(argv)
+            if head == ("git", "fetch", "origin", "main") or head[1:3] == ("fetch", "origin"):
+                return ""
+            if head == ("git", "rev-parse", "FETCH_HEAD"):
+                return self.HEAD + "\n"
+            if head == ("git", "rev-parse", "origin/main"):
+                fetches = sum(1 for call in calls if call[:3] == ("git", "fetch", "origin"))
+                return (self.MAIN if fetches < 3 else self.MERGE) + "\n"
+            if head == ("git", "show", "-s", "--format=%P", self.MERGE):
+                return f"{self.MAIN} {self.HEAD}\n"
+            if head[:2] == ("gh", "repo"):
+                return json.dumps({"nameWithOwner": "owner/repo"})
+            if head[:2] == ("gh", "pr") and argv[2] == "view":
+                return json.dumps({"headRefOid": self.HEAD, "isDraft": draft, "title": "t", "body": "", "url": ""})
+            if head[:2] == ("gh", "pr") and argv[2] in {"ready", "merge", "comment"}:
+                return ""
+            if head[:3] == ("gh", "run", "rerun"):
+                return ""
+            if head[1:3] == ("-m", "reverse_agent.landing_review") or "reverse_agent.landing_review" in head:
+                return json.dumps({"gate": "verdict", "passed": verdict_passed,
+                                   "reason": "accepted" if verdict_passed else "no_review_verdict_for_exact_head"})
+            raise AssertionError(f"unexpected subprocess: {argv}")
+
+        def fake_checks(number):
+            checks_calls[0] += 1
+            index = min(checks_calls[0], len(gate_states)) - 1
+            if not gate_states:
+                return []
+            state, started = gate_states[index]
+            return [{"name": "landing-state-gate", "state": state, "startedAt": started,
+                     "completedAt": started, "link": "https://x/actions/runs/42"}]
+
+        monkeypatch.setattr(LAND, "run", run)
+        monkeypatch.setattr(LAND, "checks", fake_checks)
+        monkeypatch.setattr(LAND.time, "sleep", lambda seconds: None)
+        return calls
+
+    def test_land_refuses_to_merge_when_passed_is_false(self, monkeypatch):
+        calls = self.land_fakes(monkeypatch, verdict_passed=False)
+        with pytest.raises(LAND.LandError, match="no_review_verdict_for_exact_head"):
+            LAND.land(7, self.HEAD, False)
+        assert not any(call[1:3] == ("pr", "merge") for call in calls)
+
+    def test_land_merges_the_exact_head_and_confirms_main_advanced(self, monkeypatch):
+        calls = self.land_fakes(monkeypatch, verdict_passed=True)
+        result = LAND.land(7, self.HEAD, False)
+        assert result["ok"] is True and result["merge_commit"] == self.MERGE
+        merge = next(call for call in calls if call[1:3] == ("pr", "merge"))
+        assert merge == ("gh", "pr", "merge", "7", "--merge", "--match-head-commit", self.HEAD)
+        assert not any("push" in call for call in calls)
+
+    def test_land_marks_a_draft_ready_before_merging(self, monkeypatch):
+        calls = self.land_fakes(monkeypatch, verdict_passed=True, draft=True)
+        LAND.land(7, self.HEAD, False)
+        ready = next(index for index, call in enumerate(calls) if call[1:3] == ("pr", "ready"))
+        merge = next(index for index, call in enumerate(calls) if call[1:3] == ("pr", "merge"))
+        assert ready < merge
+
+    def test_land_reruns_a_failed_gate_once_when_a_newer_verdict_exists(self, monkeypatch):
+        calls = self.land_fakes(monkeypatch, verdict_passed=True, gate_states=[
+            ("FAILURE", "2026-12-04T10:00:00Z"), ("SUCCESS", "2026-12-04T11:00:00Z")])
+        monkeypatch.setattr(LAND, "latest_verdict_at",
+                            lambda number, head: "2026-12-04T10:30:00Z")
+        result = LAND.land(7, self.HEAD, False)
+        assert result["ok"] is True
+        reruns = [call for call in calls if call[1:3] == ("run", "rerun")]
+        assert reruns == [("gh", "run", "rerun", "42", "--failed")]
+
+    def test_land_refuses_a_failed_gate_with_no_newer_verdict(self, monkeypatch):
+        calls = self.land_fakes(monkeypatch, verdict_passed=True, gate_states=[
+            ("FAILURE", "2026-12-04T10:00:00Z")])
+        monkeypatch.setattr(LAND, "latest_verdict_at",
+                            lambda number, head: "2026-12-04T09:00:00Z")
+        with pytest.raises(LAND.LandError, match="no newer verdict"):
+            LAND.land(7, self.HEAD, False)
+        assert not any(call[1:3] == ("run", "rerun") for call in calls)
+        assert not any(call[1:3] == ("pr", "merge") for call in calls)
+
+    def test_land_never_reruns_the_gate_twice(self, monkeypatch):
+        calls = self.land_fakes(monkeypatch, verdict_passed=True, gate_states=[
+            ("FAILURE", "2026-12-04T10:00:00Z"), ("FAILURE", "2026-12-04T11:00:00Z")])
+        monkeypatch.setattr(LAND, "latest_verdict_at",
+                            lambda number, head: "2026-12-04T10:30:00Z")
+        with pytest.raises(LAND.LandError, match="failed again after the single rerun"):
+            LAND.land(7, self.HEAD, False)
+        assert len([call for call in calls if call[1:3] == ("run", "rerun")]) == 1
+        assert not any(call[1:3] == ("pr", "merge") for call in calls)
+
+    def test_checks_requests_json_and_accepts_pending_or_failed_exit_codes(self, monkeypatch):
+        seen = []
+
+        def fake_subprocess_run(argv, **kwargs):
+            seen.append(list(argv))
+            code = fake_subprocess_run.returncode
+            payload = json.dumps([{"name": "baseline", "state": "PENDING",
+                                   "link": "", "startedAt": "", "completedAt": ""}]).encode("utf-8")
+            return SimpleNamespace(returncode=code, stdout=payload, stderr=b"bad exit")
+
+        monkeypatch.setattr(LAND.subprocess, "run", fake_subprocess_run)
+        for code in (0, 1, 8):
+            fake_subprocess_run.returncode = code
+            rows = LAND.checks(7)
+            assert rows and rows[0]["name"] == "baseline"
+            assert seen[-1][:5] == ["gh", "pr", "checks", "7", "--json"]
+            assert seen[-1][5] == "name,state,link,startedAt,completedAt"
+        fake_subprocess_run.returncode = 2
+        with pytest.raises(LAND.LandError, match="failed \\(2\\)"):
+            LAND.checks(7)
+
+    def test_wait_ci_reruns_failed_gate_instead_of_timing_out(self, monkeypatch):
+        calls = self.land_fakes(monkeypatch, verdict_passed=True, gate_states=[
+            ("FAILURE", "2026-12-04T10:00:00Z"),
+            ("FAILURE", "2026-12-04T10:00:00Z"),
+            ("SUCCESS", "2026-12-04T11:00:00Z"),
+        ])
+        monkeypatch.setattr(LAND, "latest_verdict_at",
+                            lambda number, head: "2026-12-04T10:30:00Z")
+        result = LAND.land(7, self.HEAD, True)
+        assert result["ok"] is True and result["merge_commit"] == self.MERGE
+        reruns = [call for call in calls if call[1:3] == ("run", "rerun")]
+        assert reruns == [("gh", "run", "rerun", "42", "--failed")]
+
+    def test_rerun_ignores_stale_failure_snapshot_until_new_attempt_settles(self, monkeypatch):
+        monkeypatch.setattr(LAND, "latest_verdict_at",
+                            lambda number, head: "2026-12-04T10:30:00Z")
+
+        # Stale unchanged failure snapshot right after rerun followed by SUCCESS.
+        calls_ok = self.land_fakes(monkeypatch, verdict_passed=True, gate_states=[
+            ("FAILURE", "2026-12-04T10:00:00Z"),
+            ("FAILURE", "2026-12-04T10:00:00Z"),
+            ("SUCCESS", "2026-12-04T11:00:00Z"),
+        ])
+        assert LAND.land(7, self.HEAD, False)["ok"] is True
+        assert [c for c in calls_ok if c[1:3] == ("run", "rerun")] == [("gh", "run", "rerun", "42", "--failed")]
+
+        # Stale failure snapshot followed by a NEW attempt that fails raises immediately.
+        calls_fail = self.land_fakes(monkeypatch, verdict_passed=True, gate_states=[
+            ("FAILURE", "2026-12-04T10:00:00Z"),
+            ("FAILURE", "2026-12-04T10:00:00Z"),
+            ("FAILURE", "2026-12-04T11:00:00Z"),
+        ])
+        with pytest.raises(LAND.LandError, match="failed again after the single rerun"):
+            LAND.land(7, self.HEAD, False)
+        assert len([c for c in calls_fail if c[1:3] == ("run", "rerun")]) == 1
+
+        # Stale failure snapshot that never transitions times out cleanly.
+        ticks = iter([0.0, 0.0, float(LAND.WAIT_CI_TIMEOUT)])
+        monkeypatch.setattr(LAND.time, "monotonic", lambda: next(ticks))
+        self.land_fakes(monkeypatch, verdict_passed=True, gate_states=[
+            ("FAILURE", "2026-12-04T10:00:00Z"),
+        ])
+        with pytest.raises(LAND.LandError, match=f"still pending after {LAND.WAIT_CI_TIMEOUT}s"):
+            LAND.land(7, self.HEAD, False)
+
+
+def test_status_surfaces_downstream_review_wait(setup, monkeypatch):
+    from types import SimpleNamespace
+    goal = setup.planned("review-wait", "codex", "pinned")
+    control = setup.host._control_store
+    monkeypatch.setattr(control, "list_goal_tasks", lambda _: [
+        {"plan_task_id": "T0", "task_id": "implementation", "status": "QUEUED", "failure_classification": ""}])
+    monkeypatch.setattr(control.task_store, "get_events", lambda _: [
+        SimpleNamespace(type="MODEL_SELECTED", metadata={"review_outlook": {"state": "held", "until": 123.0}}),
+        SimpleNamespace(type="MODEL_SELECTED", metadata={"guard": "account_health"})])
+    summary = SupervisorRequests(setup.host)._goal_summary(goal)
+    assert summary["review_outlook"] == {"state": "held", "until": 123.0}
+    assert summary["steps"][0]["review_outlook"] == summary["review_outlook"]
