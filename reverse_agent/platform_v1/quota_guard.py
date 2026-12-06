@@ -39,15 +39,28 @@ def typical_task_units(records: Iterable[Mapping[str, Any]], binding_id: str, mo
 
 
 def typical_need(records: Sequence[Mapping[str, Any]], binding: Mapping[str, Any],
-                 bindings: Sequence[Mapping[str, Any]]) -> tuple[float | None, str]:
-    """The binding's own typical task, else its connection's, else any task's, with the source."""
-    own = typical_task_units(records, binding["binding_id"], binding["model_id"])
+                 bindings: Sequence[Mapping[str, Any]],
+                 memo: dict[tuple[str, str], float | None] | None = None) -> tuple[float | None, str]:
+    """The binding's own typical task, else its connection's, else any task's, with the source.
+
+    ``memo`` (valid for one ``records`` snapshot) keeps each binding's value, so checking
+    every binding against the same records scans them once per binding, not per pair.
+    """
+    def units(binding_id: str, model_id: str) -> float | None:
+        if memo is None:
+            return typical_task_units(records, binding_id, model_id)
+        key = (binding_id, model_id)
+        if key not in memo:
+            memo[key] = typical_task_units(records, binding_id, model_id)
+        return memo[key]
+
+    own = units(binding["binding_id"], binding["model_id"])
     if own is not None:
         return own, "binding"
     for scope, members in (("connection", [b for b in bindings if b["connection_id"] == binding["connection_id"]]),
                            ("all_tasks", list(bindings))):
         values = [value for member in members
-                  if (value := typical_task_units(records, member["binding_id"], member["model_id"])) is not None]
+                  if (value := units(member["binding_id"], member["model_id"])) is not None]
         if values:
             return round(median(values), 4), scope
     return None, "none"
