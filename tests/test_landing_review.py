@@ -136,7 +136,10 @@ def test_fetch_skips_dismissed_and_pending_reviews(monkeypatch: pytest.MonkeyPat
         ]
 
     monkeypatch.setattr(landing_review, "_api_get_all", fake_get_all)
-    assert landing_review.fetch_review_entries("o/r", 1, "t") == []
+    entries = landing_review.fetch_review_entries("o/r", 1, "t")
+    # Pending is skipped; a dismissed review is kept, marked, and never accepts.
+    assert [(e.author, e.dismissed) for e in entries] == [("a", True)]
+    assert not landing_review.evaluate_review_with_carry_over(HEAD, entries).accepted
 
 
 def test_invalid_head_fails_closed() -> None:
@@ -321,7 +324,12 @@ def test_latest_verdict_at_accepted_head(repo: Path) -> None:
     reject = entry(f"Nerelan-Review: REJECT {accepted}", at="2026-10-12T00:00:00Z")
     accept = entry(f"Nerelan-Review: ACCEPT {accepted}", at="2026-10-13T00:00:00Z")
     assert not carry(merges[-1], accepted, reject).accepted
-    assert carry(merges[-1], accepted, reject, accept).accepted
+    # A bare later ACCEPT no longer clears the REJECT; an explicit resolution does.
+    assert carry(merges[-1], accepted, reject, accept).reason == "unresolved_prior_reject"
+    resolved = entry(f"Nerelan-Resolved: REJECT {accepted}\n\nNerelan-Review: ACCEPT {accepted}",
+                     at="2026-10-14T00:00:00Z")
+    result = carry(merges[-1], accepted, reject, accept, resolved)
+    assert result.accepted and result.reason == "accepted_carried_over"
 
 
 @pytest.mark.parametrize("decision", ["ACCEPT", "REJECT"])
@@ -699,3 +707,152 @@ def test_review_command_does_not_accept_gh_auth_source(tmp_path: Path) -> None:
         landing_review.main(["review", "--event-path", str(event), "--repository", GH_REPO,
                              "--auth-source", "gh"])
     assert info.value.code == 2
+
+
+def _gate(head: str, entries: list[ReviewEntry]):
+    return landing_review.evaluate_review_with_carry_over(head, entries)
+
+
+def test_prior_reject_blocks_a_later_accept_on_a_new_head_until_resolved() -> None:
+    reject = entry(f"Findings 1-3.\n\nNerelan-Review: REJECT {OTHER}", at="2026-12-03T04:00:00Z")
+    accept = entry(f"Nerelan-Review: ACCEPT {HEAD}", at="2026-12-03T05:00:00Z")
+    assert evaluate_review(HEAD, [reject, accept]).accepted  # exact-head logic alone
+    blocked = _gate(HEAD, [reject, accept])
+    assert not blocked.accepted and blocked.reason == "unresolved_prior_reject"
+    resolved = entry(f"1. fixed in x\n2. fixed in y\n3. fixed in z\n\nNerelan-Resolved: REJECT {OTHER}\n\n"
+                     f"Nerelan-Review: ACCEPT {HEAD}", at="2026-12-03T06:00:00Z")
+    assert _gate(HEAD, [reject, accept, resolved]).accepted
+
+
+def test_reject_then_accept_on_the_same_head_needs_an_explicit_resolution() -> None:
+    reject = entry(f"Nerelan-Review: REJECT {HEAD}", at="2026-12-03T04:00:00Z")
+    accept = entry(f"Nerelan-Review: ACCEPT {HEAD}", at="2026-12-03T05:00:00Z")
+    assert not _gate(HEAD, [reject, accept]).accepted
+    fix = entry(f"Nerelan-Resolved: REJECT {HEAD}\n\nNerelan-Review: ACCEPT {HEAD}", at="2026-12-03T06:00:00Z")
+    assert _gate(HEAD, [reject, accept, fix]).accepted
+
+
+@pytest.mark.parametrize("resolution", [
+    "> Nerelan-Resolved: REJECT {sha}",                    # quoted
+    "```\nNerelan-Resolved: REJECT {sha}\n```",            # fenced
+    "see Nerelan-Resolved: REJECT {sha}",                  # not at line start
+])
+def test_resolution_must_be_an_own_line_outside_code(resolution: str) -> None:
+    reject = entry(f"Nerelan-Review: REJECT {OTHER}", at="2026-12-03T04:00:00Z")
+    accept = entry(resolution.format(sha=OTHER) + f"\nNerelan-Review: ACCEPT {HEAD}", at="2026-12-03T05:00:00Z")
+    assert not _gate(HEAD, [reject, accept]).accepted
+
+
+def test_resolution_must_be_trusted_later_and_separate() -> None:
+    reject = entry(f"Nerelan-Review: REJECT {OTHER}", at="2026-12-03T04:00:00Z")
+    accept = entry(f"Nerelan-Review: ACCEPT {HEAD}", at="2026-12-03T05:00:00Z")
+    untrusted = entry(f"Nerelan-Resolved: REJECT {OTHER}", at="2026-12-03T06:00:00Z", association="NONE")
+    earlier = entry(f"Nerelan-Resolved: REJECT {OTHER}", at="2026-12-03T03:00:00Z")
+    same = entry(f"Nerelan-Review: REJECT {OTHER}\nNerelan-Resolved: REJECT {OTHER}", at="2026-12-03T04:00:00Z")
+    for extra in (untrusted, earlier):
+        assert not _gate(HEAD, [reject, accept, extra]).accepted
+    assert not _gate(HEAD, [same, accept]).accepted
+    # A new REJECT of the same sha after its resolution opens it again.
+    resolved = entry(f"Nerelan-Resolved: REJECT {OTHER}", at="2026-12-03T06:00:00Z")
+    again = entry(f"Nerelan-Review: REJECT {OTHER}", at="2026-12-03T07:00:00Z")
+    assert _gate(HEAD, [reject, accept, resolved]).accepted
+    assert not _gate(HEAD, [reject, accept, resolved, again]).accepted
+
+
+@pytest.mark.parametrize("body", [
+    "- ```text\n  Nerelan-Resolved: REJECT {sha}\n  ```",          # fence opened on a list marker
+    "> Example syntax:\nNerelan-Resolved: REJECT {sha}",           # lazy blockquote continuation
+    "1. ~~~\nNerelan-Resolved: REJECT {sha}\n~~~",                 # tilde fence on an ordered list item
+])
+def test_examples_and_quotations_never_resolve(body: str) -> None:
+    reject = entry(f"Nerelan-Review: REJECT {OTHER}", at="2026-12-03T04:00:00Z")
+    accept = entry(body.format(sha=OTHER) + f"\nNerelan-Review: ACCEPT {HEAD}", at="2026-12-03T05:00:00Z")
+    assert not _gate(HEAD, [reject, accept]).accepted
+
+
+def test_dismissed_review_keeps_its_reject_open_and_cannot_resolve() -> None:
+    dismissed = ReviewEntry(body=f"Nerelan-Review: REJECT {OTHER}", author="rev", association="OWNER",
+                            created_at="2026-12-03T04:00:00Z", dismissed=True)
+    accept = entry(f"Nerelan-Review: ACCEPT {HEAD}", at="2026-12-03T05:00:00Z")
+    assert _gate(HEAD, [dismissed, accept]).reason == "unresolved_prior_reject"
+    dismissed_fix = ReviewEntry(body=f"Nerelan-Resolved: REJECT {OTHER}", author="rev", association="OWNER",
+                                created_at="2026-12-03T06:00:00Z", dismissed=True)
+    assert not _gate(HEAD, [dismissed, accept, dismissed_fix]).accepted
+    fix = entry(f"Nerelan-Resolved: REJECT {OTHER}", at="2026-12-03T06:00:00Z")
+    assert _gate(HEAD, [dismissed, accept, fix]).accepted
+    # A dismissed ACCEPT still never accepts the head.
+    dismissed_accept = ReviewEntry(body=f"Nerelan-Review: ACCEPT {HEAD}", author="rev", association="OWNER",
+                                   created_at="2026-12-03T05:00:00Z", dismissed=True)
+    assert not _gate(HEAD, [dismissed_accept]).accepted
+
+
+def test_resolution_in_the_same_second_does_not_clear_a_reject() -> None:
+    accept = entry(f"Nerelan-Review: ACCEPT {HEAD}", at="2026-12-03T05:00:00Z")
+    fix = entry(f"Nerelan-Resolved: REJECT {OTHER}", at="2026-12-03T06:00:00Z")
+    again = entry(f"Nerelan-Review: REJECT {OTHER}", at="2026-12-03T06:00:00Z")
+    assert not _gate(HEAD, [accept, fix, again]).accepted
+
+
+def test_fetch_keeps_dismissed_reviews_marked_and_skips_pending(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake(url, token):
+        if url.endswith("/comments"):
+            return []
+        return [{"state": "DISMISSED", "body": f"Nerelan-Review: REJECT {OTHER}", "user": {"login": "r"},
+                 "author_association": "OWNER", "submitted_at": "2026-12-03T04:00:00Z"},
+                {"state": "PENDING", "body": f"Nerelan-Review: REJECT {OTHER}", "user": {"login": "r"},
+                 "author_association": "OWNER", "submitted_at": "2026-12-03T04:00:00Z"}]
+    monkeypatch.setattr(landing_review, "_api_get_all", fake)
+    entries = landing_review.fetch_review_entries("o/r", 1, "t")
+    assert [e.dismissed for e in entries] == [True]
+
+
+@pytest.mark.parametrize("body", [
+    "Example:\r```text\nNerelan-Resolved: REJECT {sha}",           # lone CR before a fence
+    "Intro\r> Example syntax:\nNerelan-Resolved: REJECT {sha}",     # lone CR before a quote
+    "Example: ``\nNerelan-Resolved: REJECT {sha}\n``",             # multi-line inline code
+    "<pre>\nNerelan-Resolved: REJECT {sha}\n</pre>",                # HTML block
+])
+def test_any_markup_voids_a_resolution(body: str) -> None:
+    reject = entry(f"Nerelan-Review: REJECT {OTHER}", at="2026-12-03T04:00:00Z")
+    accept = entry(f"Nerelan-Review: ACCEPT {HEAD}", at="2026-12-03T05:00:00Z")
+    example = entry(body.format(sha=OTHER), at="2026-12-03T06:00:00Z")
+    assert _gate(HEAD, [reject, accept, example]).reason == "unresolved_prior_reject"
+
+
+def test_plain_resolution_with_crlf_and_evidence_resolves() -> None:
+    reject = entry(f"Nerelan-Review: REJECT {OTHER}", at="2026-12-03T04:00:00Z")
+    accept = entry(f"Nerelan-Review: ACCEPT {HEAD}", at="2026-12-03T05:00:00Z")
+    fix = entry(f"1. fixed in commit 1234abcd, test test_x passes\r\n2. fixed in 5678ef00\r\n\r\n"
+                f"Nerelan-Resolved: REJECT {OTHER}\r\n", at="2026-12-03T06:00:00Z")
+    assert _gate(HEAD, [reject, accept, fix]).accepted
+
+
+@pytest.mark.parametrize("body", [
+    '[Example](/url "\nNerelan-Resolved: REJECT {sha}\n")',          # inline link title
+    '[x]: /url "\nNerelan-Resolved: REJECT {sha}\n"',                # reference link title
+    '![alt\nNerelan-Resolved: REJECT {sha}\n](/img.png)',            # image alt text
+    'Fixed everything.\nNerelan-Resolved: REJECT {sha}',             # not its own paragraph
+])
+def test_resolution_must_be_its_own_paragraph(body: str) -> None:
+    reject = entry(f"Nerelan-Review: REJECT {OTHER}", at="2026-12-03T04:00:00Z")
+    accept = entry(f"Nerelan-Review: ACCEPT {HEAD}", at="2026-12-03T05:00:00Z")
+    example = entry(body.format(sha=OTHER), at="2026-12-03T06:00:00Z")
+    assert _gate(HEAD, [reject, accept, example]).reason == "unresolved_prior_reject"
+
+
+def test_lone_cr_reject_is_tracked() -> None:
+    reject = entry(f"Findings remain open.\rNerelan-Review: REJECT {OTHER}", at="2026-12-03T04:00:00Z")
+    accept = entry(f"Nerelan-Review: ACCEPT {HEAD}", at="2026-12-03T05:00:00Z")
+    assert _gate(HEAD, [reject, accept]).reason == "unresolved_prior_reject"
+    same_head = entry(f"Still broken.\rNerelan-Review: REJECT {HEAD}", at="2026-12-03T06:00:00Z")
+    assert not evaluate_review(HEAD, [accept, same_head]).accepted
+
+
+@pytest.mark.parametrize("space", [" ", " ", "　", "﻿"])
+def test_unicode_space_line_is_not_a_paragraph_break(space: str) -> None:
+    reject = entry(f"Nerelan-Review: REJECT {OTHER}", at="2026-12-03T04:00:00Z")
+    accept = entry(f"Nerelan-Review: ACCEPT {HEAD}", at="2026-12-03T05:00:00Z")
+    body = f'[Example](/url "\n{space}\nNerelan-Resolved: REJECT {OTHER}\n{space}\n")'
+    assert _gate(HEAD, [reject, accept, entry(body, at="2026-12-03T06:00:00Z")]).reason == "unresolved_prior_reject"
+    plain = f"Evidence: fixed in 1234abcd.\n \t\nNerelan-Resolved: REJECT {OTHER}\n"
+    assert _gate(HEAD, [reject, accept, entry(plain, at="2026-12-03T06:00:00Z")]).accepted

@@ -563,6 +563,34 @@ class TestAdmission:
             admit(setup.host, (a.id,), confirm=lambda text, code: False)
         untouched(setup, a)
 
+    def test_a_slow_route_preview_does_not_use_up_the_confirmation_time(self, setup, monkeypatch):
+        # 2026-12-04: a 280 s preview on a 200-binding pool expired every supervisor activation (#1881).
+        a = setup.planned("a", "codex", "pinned")
+        clock = [1000.0]
+        monkeypatch.setattr(owner_window.time, "monotonic", lambda: clock[0])
+        preview = owner_window.OwnerWindowAdmission._route_preview
+
+        def slow_preview(self, scope):
+            clock[0] += owner_window.CONFIRM_SECONDS + 60
+            return preview(self, scope)
+
+        monkeypatch.setattr(owner_window.OwnerWindowAdmission, "_route_preview", slow_preview)
+        window, _ = admit(setup.host, (a.id,))
+        assert window.confirmation_mode == OWNER_WINDOW_MODE
+
+    def test_a_confirmation_slower_than_the_limit_still_expires(self, setup, monkeypatch):
+        a = setup.planned("a", "codex", "pinned")
+        clock = [1000.0]
+        monkeypatch.setattr(owner_window.time, "monotonic", lambda: clock[0])
+
+        def slow_owner(text, code):
+            clock[0] += owner_window.CONFIRM_SECONDS + 1
+            return True
+
+        with pytest.raises(TaskStoreError, match="owner_window_confirmation_expired"):
+            admit(setup.host, (a.id,), confirm=slow_owner)
+        untouched(setup, a)
+
     def test_a_goal_edited_while_the_owner_reads_rolls_back(self, setup):
         a = setup.planned("a", "codex", "pinned")
         goals = setup.host._goal_service
