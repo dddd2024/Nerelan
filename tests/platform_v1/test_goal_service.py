@@ -1451,6 +1451,39 @@ def test_review_outlook_reports_none_for_unreliable_unproven_quota_excluded_revi
     store._conn.close()
 
 
+def test_review_outlook_handles_mixed_iso_string_and_float_until_across_reviews():
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    store, control, _, service = _services()
+    tasks = [
+        {"id": "implement", "title": "Edit", "instruction": "Edit", "kind": "code", "difficulty": 3},
+        {"id": "review1", "title": "Review 1", "instruction": "Review", "kind": "review", "difficulty": 4,
+         "dependencies": ["implement"], "artifact_input": {"plan_task_id": "implement"}},
+        {"id": "review2", "title": "Review 2", "instruction": "Review", "kind": "review", "difficulty": 4,
+         "dependencies": ["implement"], "artifact_input": {"plan_task_id": "implement"}},
+    ]
+    goal = SimpleNamespace(tasks=tasks, id="not-launched", revision=1)
+    earlier_ts = 1_800_000_100.0
+    later_ts = 1_800_000_900.0
+    later_iso = datetime.fromtimestamp(later_ts, timezone.utc).isoformat().replace("+00:00", "Z")
+
+    def resolver(task, *, goal, review_outlook=None, **kwargs):
+        if task.id == "review1":
+            return {"binding_ref": "r1", "quota_admission": {"decision": "quota_wait", "until": later_iso}}
+        if task.id == "review2":
+            return {"binding_ref": "", "excluded_candidates": [
+                {"filter": "quota_capacity", "retry_at": earlier_ts},
+                {"filter": "weekly_pace", "quota_admission": {"until": later_iso}},
+            ]}
+        return {"binding_ref": "impl", "review_outlook": review_outlook({"model_id": "a", "binding_id": "impl", "executor_id": "opencode"})}
+
+    service.task_resolver = resolver
+    res = service._resolve_with_review(service._normalize_task(tasks[0], seq=0), goal=goal, _outlook_authors=lambda _: {})
+    assert res["review_outlook"] == {"state": "held", "until": later_ts}
+    store._conn.close()
+
+
 
 def test_implementation_reserves_only_ready_review_family_in_router_choice():
     from types import SimpleNamespace
