@@ -1249,17 +1249,24 @@ def lesson_effectiveness_report(store: Any, *, repo_root: Path | str | None = No
         store,
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'task_usage_observations'",
     ))
+    _resolved_statuses = frozenset({
+        "COMPLETED", "READY_FOR_REVIEW", "READY_FOR_REVIEW_FIXTURE", "FAILED", "BLOCKED", "CANCELLED",
+    })
+    _usage_keys = ("input_units", "cache_read_units", "cache_write_units", "output_units")
+
     lessons_summary: dict[str, dict[str, Any]] = {}
     total_presentations = 0
     for lid in sorted(presentations):
         task_ids = sorted(presentations[lid])
         presented_count = len(task_ids)
         total_presentations += presented_count
+        resolved_count = 0
         succeeded_count = 0
         recurrence_count = 0
         observed_usage_count = 0
         unknown_usage_count = 0
         total_tokens_sum = 0
+        observed_equiv_count = 0
         cost_equivalent_sum = 0
         observed_cost_count = 0
         unknown_cost_count = 0
@@ -1269,9 +1276,11 @@ def lesson_effectiveness_report(store: Any, *, repo_root: Path | str | None = No
             t_rows = _query(store, "SELECT status, failure_classification FROM tasks WHERE id = ?", (tid,))
             if t_rows:
                 status, fc = str(t_rows[0][0] or ""), str(t_rows[0][1] or "").strip().lower()
-                if status in {"COMPLETED", "READY_FOR_REVIEW"}:
+                if status in _resolved_statuses:
+                    resolved_count += 1
+                if status in {"COMPLETED", "READY_FOR_REVIEW", "READY_FOR_REVIEW_FIXTURE"}:
                     succeeded_count += 1
-                elif scoped_failures:
+                elif status in _resolved_statuses and scoped_failures:
                     if fc in scoped_failures:
                         recurrence_count += 1
                 elif status in {"FAILED", "BLOCKED"} and fc:
@@ -1304,10 +1313,16 @@ def lesson_effectiveness_report(store: Any, *, repo_root: Path | str | None = No
                 }
                 for r in u_rows
             ]
-            token_vals = [cost_equivalent_units(obs) for obs in obs_dicts]
-            if all(val is not None for val in token_vals):
+            has_measured_tokens = all(
+                obs["status"] in {"OBSERVED", "PARTIAL"}
+                and (
+                    any(type(obs[k]) is int and obs[k] >= 0 for k in _usage_keys)
+                    or (obs["source_kind"] != "native_summary" and type(obs["reasoning_units"]) is int and obs["reasoning_units"] >= 0)
+                )
+                for obs in obs_dicts
+            )
+            if has_measured_tokens:
                 observed_usage_count += 1
-                cost_equivalent_sum += sum(int(val) for val in token_vals if val is not None)
                 for obs in obs_dicts:
                     reasoning = 0 if obs["source_kind"] == "native_summary" else int(obs["reasoning_units"] or 0)
                     total_tokens_sum += (
@@ -1319,14 +1334,18 @@ def lesson_effectiveness_report(store: Any, *, repo_root: Path | str | None = No
                     )
             else:
                 unknown_usage_count += 1
+            token_vals = [cost_equivalent_units(obs) for obs in obs_dicts]
+            if all(val is not None for val in token_vals):
+                observed_equiv_count += 1
+                cost_equivalent_sum += sum(int(val) for val in token_vals if val is not None)
             if all(obs["status"] == "OBSERVED" and obs["cost_micro_units"] is not None for obs in obs_dicts):
                 observed_cost_count += 1
                 total_cost_micro_units += sum(int(obs["cost_micro_units"]) for obs in obs_dicts)
             else:
                 unknown_cost_count += 1
 
-        success_rate = round(succeeded_count / presented_count, 4) if presented_count else 0.0
-        recurrence_rate = round(recurrence_count / presented_count, 4) if presented_count else 0.0
+        success_rate = round(succeeded_count / resolved_count, 4) if resolved_count else 0.0
+        recurrence_rate = round(recurrence_count / resolved_count, 4) if resolved_count else 0.0
         usage_coverage = (
             "observed" if unknown_usage_count == 0 and observed_usage_count > 0
             else "partial" if observed_usage_count > 0
@@ -1338,10 +1357,10 @@ def lesson_effectiveness_report(store: Any, *, repo_root: Path | str | None = No
             else "unknown"
         )
         total_tokens = total_tokens_sum if observed_usage_count > 0 else None
-        cost_equivalent_tokens = cost_equivalent_sum if observed_usage_count > 0 else None
+        cost_equivalent_tokens = cost_equivalent_sum if observed_equiv_count > 0 else None
         avg_tokens = round(total_tokens_sum / observed_usage_count, 2) if observed_usage_count > 0 else None
         cost_micro_units = total_cost_micro_units if observed_cost_count > 0 else None
-        if presented_count < 3:
+        if resolved_count < 3:
             recommendation = "insufficient_data"
         elif recurrence_rate >= 0.5 or success_rate < 0.34:
             recommendation = "prune_candidate"
@@ -1349,6 +1368,7 @@ def lesson_effectiveness_report(store: Any, *, repo_root: Path | str | None = No
             recommendation = "keep"
         lessons_summary[lid] = {
             "presented_count": presented_count,
+            "resolved_count": resolved_count,
             "succeeded_count": succeeded_count,
             "success_rate": success_rate,
             "recurrence_count": recurrence_count,

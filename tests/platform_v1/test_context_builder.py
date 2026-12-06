@@ -676,3 +676,38 @@ def test_lesson_effectiveness_report_normalizes_cache_native_summary_and_unknown
         assert rep["mix-l"]["cost_coverage"] == "partial" and rep["mix-l"]["cost_micro_units"] == 40
     finally:
         store._conn.close()
+
+
+def test_lesson_effectiveness_ignores_running_tasks_for_pruning_and_preserves_partial_native_tokens(tmp_path):
+    from reverse_agent.platform_v1.context_builder import lesson_effectiveness_report
+
+    store = TaskStore(str(tmp_path / "live.db"))
+    try:
+        # Three RUNNING presentations must stay insufficient_data, not prune_candidate.
+        for i in range(3):
+            t = store.create_task(title=f"running-{i}", repository=REPO)
+            store._conn.execute("UPDATE tasks SET status = 'RUNNING' WHERE id = ?", (t.id,))
+            store.add_event(t.id, event_type="EXECUTOR_RUNNING", title="ctx", metadata={"presented_lesson_ids": ["active-l"]})
+            store._conn.execute(
+                "INSERT INTO task_usage_observations "
+                "(id, task_id, execution_id, role, model_id, provider_id, source_kind, source_id, status, "
+                "input_units, cache_read_units, cache_write_units, output_units, reasoning_units, "
+                "cost_micro_units, payload_digest, created_at) "
+                "VALUES (?, ?, ?, 'executor', 'gpt-6.1-sol', 'codex', 'native_summary', 'id', 'PARTIAL', 250, 50, NULL, 40, NULL, NULL, 'd', '')",
+                (f"u-part-{i}", t.id, t.execution_id),
+            )
+        store._conn.commit()
+
+        entry = lesson_effectiveness_report(store)["lessons"]["active-l"]
+        assert entry["presented_count"] == 3
+        assert entry["resolved_count"] == 0
+        assert entry["recommendation"] == "insufficient_data"
+        assert entry["usage_coverage"] == "observed"
+        assert entry["observed_usage_count"] == 3
+        assert entry["total_tokens"] == 1020
+        assert entry["avg_tokens"] == 340.0
+        assert entry["cost_equivalent_tokens"] is None
+        assert entry["cost_coverage"] == "unknown"
+        assert entry["cost_micro_units"] is None
+    finally:
+        store._conn.close()
