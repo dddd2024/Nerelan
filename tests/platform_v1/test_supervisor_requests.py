@@ -5,6 +5,7 @@ import importlib.util
 import json
 from pathlib import Path
 import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -642,11 +643,13 @@ class TestSupervisorLand:
         monkeypatch.setattr(LAND, "run", run)
 
     def test_post_verdict_refuses_forbidden_characters(self, fake, tmp_path, monkeypatch):
-        for mark in ("a `code` span", "a <b>tag</b>", "> a quote line"):
+        for mark in ("a `code` span", "~~~\ncode\n~~~", "a <b>tag</b>", "> a quote line"):
             body = tmp_path / "body.md"
             body.write_text(f"Reviewed. {mark}", encoding="utf-8")
             with pytest.raises(LAND.LandError, match="plain text"):
                 LAND.post_verdict(7, self.HEAD, "ACCEPT", "op-1", str(body))
+            with pytest.raises(LAND.LandError, match="plain text"):
+                LAND.post_resolution(7, ["d" * 40], str(body))
         assert fake == []  # refused before any subprocess
 
     def test_post_verdict_posts_marker_body_then_verdict_line(self, fake, tmp_path, monkeypatch):
@@ -770,3 +773,37 @@ class TestSupervisorLand:
             LAND.land(7, self.HEAD, False)
         assert len([call for call in calls if call[1:3] == ("run", "rerun")]) == 1
         assert not any(call[1:3] == ("pr", "merge") for call in calls)
+
+    def test_checks_requests_json_and_accepts_pending_or_failed_exit_codes(self, monkeypatch):
+        seen = []
+
+        def fake_subprocess_run(argv, **kwargs):
+            seen.append(list(argv))
+            code = fake_subprocess_run.returncode
+            payload = json.dumps([{"name": "baseline", "state": "PENDING",
+                                   "link": "", "startedAt": "", "completedAt": ""}]).encode("utf-8")
+            return SimpleNamespace(returncode=code, stdout=payload, stderr=b"bad exit")
+
+        monkeypatch.setattr(LAND.subprocess, "run", fake_subprocess_run)
+        for code in (0, 1, 8):
+            fake_subprocess_run.returncode = code
+            rows = LAND.checks(7)
+            assert rows and rows[0]["name"] == "baseline"
+            assert seen[-1][:5] == ["gh", "pr", "checks", "7", "--json"]
+            assert seen[-1][5] == "name,state,link,startedAt,completedAt"
+        fake_subprocess_run.returncode = 2
+        with pytest.raises(LAND.LandError, match="failed \\(2\\)"):
+            LAND.checks(7)
+
+    def test_wait_ci_reruns_failed_gate_instead_of_timing_out(self, monkeypatch):
+        calls = self.land_fakes(monkeypatch, verdict_passed=True, gate_states=[
+            ("FAILURE", "2026-12-04T10:00:00Z"),
+            ("FAILURE", "2026-12-04T10:00:00Z"),
+            ("SUCCESS", "2026-12-04T11:00:00Z"),
+        ])
+        monkeypatch.setattr(LAND, "latest_verdict_at",
+                            lambda number, head: "2026-12-04T10:30:00Z")
+        result = LAND.land(7, self.HEAD, True)
+        assert result["ok"] is True and result["merge_commit"] == self.MERGE
+        reruns = [call for call in calls if call[1:3] == ("run", "rerun")]
+        assert reruns == [("gh", "run", "rerun", "42", "--failed")]

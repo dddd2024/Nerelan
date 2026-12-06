@@ -60,7 +60,7 @@ class LandError(RuntimeError):
     """A step refused or failed; the message is the whole report."""
 
 
-def run(argv: list[str], *, timeout: int = DEFAULT_TIMEOUT) -> str:
+def run(argv: list[str], *, timeout: int = DEFAULT_TIMEOUT, ok_codes: tuple[int, ...] = (0,)) -> str:
     """One subprocess call, UTF-8 decoded, errors raised with stderr, never shell."""
     try:
         result = subprocess.run(argv, shell=False, check=False, capture_output=True,
@@ -70,15 +70,15 @@ def run(argv: list[str], *, timeout: int = DEFAULT_TIMEOUT) -> str:
     except OSError:
         raise LandError(f"executable unavailable: {argv[0]}") from None
     stdout = result.stdout.decode("utf-8", errors="replace")
-    if result.returncode != 0:
+    if result.returncode not in ok_codes:
         stderr = result.stderr.decode("utf-8", errors="replace").strip()[:500]
         raise LandError(f"{' '.join(argv[:3])} failed ({result.returncode}): {stderr}")
     return stdout
 
 
-def gh_json(*args: str, timeout: int = DEFAULT_TIMEOUT) -> object:
+def gh_json(*args: str, timeout: int = DEFAULT_TIMEOUT, ok_codes: tuple[int, ...] = (0,)) -> object:
     try:
-        return json.loads(run(["gh", *args], timeout=timeout))
+        return json.loads(run(["gh", *args], timeout=timeout, ok_codes=ok_codes))
     except ValueError:
         raise LandError(f"gh returned invalid JSON: {' '.join(args[:3])}") from None
 
@@ -172,10 +172,10 @@ def read_body(body_file: str) -> str:
 
 
 def refuse_gate_markup(body: str) -> None:
-    """The gate's parser reads only plain entries: no backticks, no ``<``, no quote lines."""
+    """The gate's parser reads only plain entries: no backticks, ``~~~``, ``<``, or quote lines."""
     text = body.replace("\r\n", "\n").replace("\r", "\n")
-    if "`" in text or "<" in text or QUOTE_LINE_RE.search(text):
-        raise LandError("body contains a backtick, '<' or a quote line; the gate's "
+    if "`" in text or "~~~" in text or "<" in text or QUOTE_LINE_RE.search(text):
+        raise LandError("body contains a backtick, '~~~', '<' or a quote line; the gate's "
                         "parser reads only plain text")
 
 
@@ -215,6 +215,7 @@ def post_resolution(number: int, resolved: list[str], body_file: str) -> dict:
 
 def wait_for_checks(number: int, head: str) -> None:
     deadline = time.monotonic() + WAIT_CI_TIMEOUT
+    reran_gate = False
     while True:
         states = [(str(item.get("name", "")), str(item.get("state", "")).upper())
                   for item in checks(number)]
@@ -223,13 +224,21 @@ def wait_for_checks(number: int, head: str) -> None:
         failing = [name for name, state in states if state in {"FAILURE", "ERROR", "CANCELLED", "TIMED_OUT"}]
         if any(name != GATE for name in failing):
             raise LandError("required checks failed: " + ", ".join(name for name in failing if name != GATE))
+        if GATE in failing:
+            if reran_gate:
+                raise LandError(f"{GATE} failed again after the single rerun; not retrying further")
+            rerun_failed_gate_once(number, head)
+            reran_gate = True
+            continue
         if time.monotonic() >= deadline:
             raise LandError(f"checks still pending after {WAIT_CI_TIMEOUT}s")
         time.sleep(15)
 
 
 def checks(number: int) -> list[dict]:
-    found = gh_json("pr", "checks", str(number))
+    found = gh_json("pr", "checks", str(number),
+                    "--json", "name,state,link,startedAt,completedAt",
+                    ok_codes=(0, 1, 8))
     return [item for item in found if isinstance(item, dict)] if isinstance(found, list) else []
 
 
@@ -303,7 +312,8 @@ def land(number: int, head: str, wait_ci: bool) -> dict:
         run(["gh", "pr", "ready", str(number)])
     if wait_ci:
         wait_for_checks(number, head)
-    rerun_failed_gate_once(number, head)
+    else:
+        rerun_failed_gate_once(number, head)
     verdict = verdict_passed(repo, number, head)
     if not verdict["passed"]:
         raise LandError(f"verdict gate refused the merge: {verdict.get('reason', '')}")
