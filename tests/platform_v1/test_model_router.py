@@ -1009,3 +1009,29 @@ def test_review_preference_uses_plan_floor_not_original_implementer_tier():
         "state": "ready" if row["binding_id"] == "a" else "none"})
     assert result["binding_ref"] == "a"
     assert result["tier"] == 4
+
+
+def test_review_outlook_prefers_ready_over_held_over_none():
+    # Equal capability: held outranks none when no ready reviewer exists.
+    pool_none_held = [candidate("a-none", "kimi-k3"), candidate("b-held", "deepseek-v4-pro", "subscription")]
+    result = choose(pool_none_held, difficulty=4, review_outlook=lambda row: {
+        "state": "held" if row["binding_id"] == "b-held" else "none",
+        **({"until": 123} if row["binding_id"] == "b-held" else {}),
+    })
+    assert result["binding_ref"] == "b-held"
+    assert result["review_outlook"] == {"state": "held", "until": 123}
+
+    # With ready present, ready outranks held and none; weaker ready never displaces stronger held/none.
+    pool_all = [candidate("a-none", "kimi-k3"), candidate("b-held", "deepseek-v4-pro", "subscription"),
+                candidate("c-ready", "opus", "subscription")]
+    result_all = choose(pool_all, difficulty=4, review_outlook=lambda row: {
+        "state": row["binding_id"].split("-")[1],
+        **({"until": 123} if row["binding_id"] == "b-held" else {}),
+    })
+    assert result_all["binding_ref"] == "c-ready"
+    assert result_all["review_outlook"] == {"state": "ready"}
+
+    pool_weak_held = [candidate("strong-none", "kimi-k3"), candidate("weak-held", "glm-5.3")]
+    result_floor = choose(pool_weak_held, difficulty=4, review_outlook=lambda row: {
+        "state": "held" if row["binding_id"] == "weak-held" else "none"})
+    assert result_floor["binding_ref"] == "strong-none"

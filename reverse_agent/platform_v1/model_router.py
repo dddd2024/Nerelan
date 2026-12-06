@@ -929,14 +929,27 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
         # implementation constraints and complete metadata for the chosen route.
         for item in pool:
             outlooks[item["binding_id"]] = review_outlook(item)
-        if not pinned and outlooks.get(chosen["binding_id"], {}).get("state") != "ready":
-            ready = [item for item in pool if item["tier"] >= max(difficulty, stall_tier)
-                     and item["availability_rank"] <= chosen["availability_rank"]
-                     and item["liveness_rank"] <= chosen["liveness_rank"]
-                     and (item.get("quota_admission") or {}).get("decision") != "quota_wait"
-                     and outlooks[item["binding_id"]]["state"] == "ready"]
-            if ready:
-                chosen = ready[0]
+        outlook_rank = {"ready": 2, "held": 1, "none": 0}
+        if not pinned:
+            chosen_outlook = outlook_rank.get(outlooks.get(chosen["binding_id"], {}).get("state"), 0)
+            if chosen_outlook < 2:
+                alternatives = [
+                    item for item in pool
+                    if item["tier"] >= max(difficulty, stall_tier)
+                    and item["availability_rank"] <= chosen["availability_rank"]
+                    and item["liveness_rank"] <= chosen["liveness_rank"]
+                    and (item.get("quota_admission") or {}).get("decision") != "quota_wait"
+                    and outlook_rank.get(outlooks[item["binding_id"]].get("state"), 0) > chosen_outlook
+                ]
+                if alternatives:
+                    best_outlook = max(
+                        outlook_rank.get(outlooks[item["binding_id"]].get("state"), 0)
+                        for item in alternatives
+                    )
+                    chosen = next(
+                        item for item in alternatives
+                        if outlook_rank.get(outlooks[item["binding_id"]].get("state"), 0) == best_outlook
+                    )
         if chosen["binding_id"] not in outlooks:
             outlooks[chosen["binding_id"]] = review_outlook(chosen)
     if refused_models:

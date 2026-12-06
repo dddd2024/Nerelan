@@ -1435,6 +1435,34 @@ def test_implementation_reserves_only_ready_review_family_in_router_choice():
     store._conn.close()
 
 
+def test_review_outlook_filters_authorship_kwargs_for_custom_resolvers():
+    from types import SimpleNamespace
+    store, control, _, service = _services()
+    tasks = [{"id": "implement", "title": "Edit", "instruction": "Edit", "kind": "code", "difficulty": 3},
+             {"id": "review", "title": "Review", "instruction": "Review", "kind": "review", "difficulty": 4,
+              "dependencies": ["implement"], "artifact_input": {"plan_task_id": "implement"}}]
+    goal = SimpleNamespace(tasks=tasks, id="not-launched", revision=1)
+    seen = []
+
+    def resolver(task, *, goal=None, review_outlook=None, author_models=(), author_executors=()):
+        if task.kind == "review":
+            seen.append((author_models, author_executors))
+            return {"binding_ref": "reviewer"}
+        row = {"model_id": "", "binding_id": "impl-b", "executor_id": "opencode"}
+        return {"binding_ref": "impl-b", "review_outlook": review_outlook(row)}
+
+    service.task_resolver = resolver
+    result = service._resolve_with_review(
+        service._normalize_task(tasks[0], seq=0),
+        goal=goal,
+        _outlook_authors=lambda _: {},
+    )
+    assert result["binding_ref"] == "impl-b"
+    assert result["review_outlook"] == {"state": "ready"}
+    assert seen == [(("",), ("opencode",))]
+    store._conn.close()
+
+
 def test_quota_reroute_allows_author_conflict_rebound_to_consume_no_budget(monkeypatch):
     from test_agent_escalation import _review_goal, _author_on
     from test_quota_hold_reroute import _hold

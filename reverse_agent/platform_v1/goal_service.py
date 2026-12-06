@@ -1172,11 +1172,15 @@ class GoalService:
                     authors["author_bindings"] = (*authors.get("author_bindings", ()), candidate["binding_id"])
                 authors["author_executors"] = (*authors.get("author_executors", ()), candidate["executor_id"])
                 params = inspect.signature(self.task_resolver).parameters
-                accepts_probe = ("probe_availability" in params
-                                 or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()))
-                probe = {"probe_availability": False} if accepts_probe else {}
+                has_varkw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+                call_kwargs: dict[str, Any] = {}
+                if has_varkw or "probe_availability" in params:
+                    call_kwargs["probe_availability"] = False
+                for key, value in authors.items():
+                    if has_varkw or key in params:
+                        call_kwargs[key] = value
                 try:
-                    selected = self.task_resolver(review, goal=goal, **probe, **authors)
+                    selected = self.task_resolver(review, goal=goal, **call_kwargs)
                 except TaskStoreError as exc:
                     selected = getattr(exc, "decision", {})
                 if selected.get("review_availability"):
