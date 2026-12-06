@@ -379,3 +379,26 @@ def test_amended_goal_revision_cannot_borrow_prior_revision_acceptance():
     report = build_report(control, store, window.id)
     assert report["accepted_delivery_costs"] == []
     assert report["cost_per_accepted_delivery"]["accepted_goal_count"] == 0
+
+
+def test_amended_landed_goal_without_new_tasks_does_not_inherit_prior_landing():
+    store = TaskStore(":memory:")
+    control = PlatformControlStore(store)
+    autonomy = AutonomyService(control_store=control, capabilities=CapabilityRegistry())
+    window = _budget_window(autonomy, policy_id="amend-landed", max_tokens=0, reservation=0)
+
+    g = control.create_goal(title="Landed", objective="V1", repository="dddd2024/Nerelan", idempotency_key="g-amend-land", window_id=window.id)
+    t1 = store.create_task(title="v1-impl", repository="dddd2024/Nerelan")
+    store._conn.execute("UPDATE tasks SET status='READY_FOR_REVIEW' WHERE id=?", (t1.id,))
+    control.link_goal_task(g.id, goal_revision=1, plan_task_id="implement", task_id=t1.id, dependencies=(), seq=1)
+    store._conn.execute(
+        "INSERT INTO platform_landing_state (identity, repository, goal_id, pr_number, head_sha, review_round, phase, next_attempt_ms) "
+        "VALUES ('land-amend', 'dddd2024/Nerelan', ?, 123, ?, 1, 'COMPLETE', 0)",
+        (g.id, "a" * 40),
+    )
+    store._conn.commit()
+    control.amend_goal(g.id, expected_revision=1, objective="V2")
+
+    report = build_report(control, store, window.id)
+    assert report["accepted_delivery_costs"] == []
+    assert report["cost_per_accepted_delivery"]["accepted_goal_count"] == 0

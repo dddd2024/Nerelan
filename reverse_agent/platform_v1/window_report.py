@@ -248,7 +248,7 @@ def _goal_acceptance_basis(
             current_tasks and any(r["status"] in {"PENDING", "PREPARING_WORKSPACE", "RUNNING", "FAILED", "BLOCKED"} for r in current_tasks)
         ):
             head_sha = str(landed["head_sha"] or "")
-            if current_rev <= 1 or not current_tasks or (head_sha and head_sha in (accepted_commits | pub_commits)):
+            if current_rev <= 1 or (head_sha and head_sha in (accepted_commits | pub_commits)):
                 return "landing_merged"
     except Exception:
         pass

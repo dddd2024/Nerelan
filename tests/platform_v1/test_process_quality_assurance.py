@@ -331,3 +331,55 @@ def test_pinned_unreliable_exploration_also_blocked_by_strict_quality_floor():
                 verifiability=ver,
                 change_risk=risk,
             )
+
+
+def test_unpinned_strict_quality_floor_disables_automatic_resource_retry(monkeypatch):
+    from reverse_agent.platform_v1.goal_service import _initial_resource_wait
+    from reverse_agent.platform_v1.model_router import ModelSelectionError, select_model
+
+    monkeypatch.setenv("REVERSE_AGENT_MULTI_ACCOUNT_ENABLED", "1")
+
+    unreliable = {
+        "binding_id": "opencode/unproven-unpinned",
+        "executor_id": "opencode",
+        "model_id": "provider/unproven-free",
+        "cost_class": "free",
+        "availability": {"state": "AVAILABLE"},
+    }
+    profiles = {
+        "opencode/unproven-unpinned": {
+            "execution_reliability": {
+                "code": {"reliable": False, "consecutive_non_completions": 2, "non_completions": 2},
+            },
+        }
+    }
+    # Permissive task still sets temporary_resource_blocked / retry marker.
+    with pytest.raises(ModelSelectionError) as perm_exc:
+        select_model(
+            [unreliable],
+            difficulty=2,
+            kind="code",
+            profiles=profiles,
+            exploration_draw=0.9,
+            exploration_budget=0.5,
+            verifiability="high",
+            change_risk="R1",
+        )
+    assert perm_exc.value.decision.get("temporary_resource_blocked") is True
+    assert _initial_resource_wait(perm_exc.value.decision) is not None
+
+    # Strict quality floor (low verifiability or R2/R3) must never schedule reliability retries.
+    for ver, risk in (("low", "R1"), ("high", "R2")):
+        with pytest.raises(ModelSelectionError) as exc_info:
+            select_model(
+                [unreliable],
+                difficulty=2,
+                kind="code",
+                profiles=profiles,
+                exploration_draw=0.0,
+                exploration_budget=0.5,
+                verifiability=ver,
+                change_risk=risk,
+            )
+        assert "temporary_resource_blocked" not in exc_info.value.decision
+        assert _initial_resource_wait(exc_info.value.decision) is None

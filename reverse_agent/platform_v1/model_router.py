@@ -1048,7 +1048,8 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
         raise _review_error(
             "review_not_independent" if artifact_review else "no_runnable_model",
             reliability_recheck=(not failed_model and not artifact_review
-                                 and difficulty <= 4 and exploration_budget > 0),
+                                 and difficulty <= 4 and not strict_quality_floor
+                                 and exploration_budget > 0),
         )
     elif reliable_qualifying and (has_healthy_qualifying or not clean_unproven or bool(failed_model) or difficulty > 4 or strict_quality_floor):
         chosen = reliable_qualifying[0]
