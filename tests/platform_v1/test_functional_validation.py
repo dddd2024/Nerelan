@@ -769,6 +769,23 @@ def test_ignored_conftest_quoted_uppercase_and_test_prefix_preload_are_caught(im
     (root / "pytest.ini").write_text("[pytest]\naddopts = -o collect-in-virtualenv=true\n", encoding="utf-8")
     res_venv_collect = fv.validate_functional(task, worktree=root, base_commit=base, execution_id="run-venv-collect")
     assert res_venv_collect["reason"] == "functional_runner_config_unreviewed:.venv/conftest.py"
+    (venv_dir / "conftest.py").unlink()
+
+    test_env = root / "test_env"
+    test_env.mkdir(exist_ok=True)
+    (test_env / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    (test_env / "conftest.py").write_text("import app\napp.value = 2\n", encoding="utf-8")
+    _exclude(root, "test_env/")
+    (root / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    res_preload_venv = fv.validate_functional(task, worktree=root, base_commit=base, execution_id="run-test-venv")
+    assert res_preload_venv["reason"] == "functional_runner_config_unreviewed:test_env/conftest.py"
+    (test_env / "conftest.py").unlink()
+
+    fake_venv_dir = root / "helpers" / "pyvenv.cfg"
+    fake_venv_dir.mkdir(parents=True, exist_ok=True)
+    (root / "helpers" / "conftest.py").write_text("import app\napp.value = 2\n", encoding="utf-8")
+    res_fake_venv = fv.validate_functional(task, worktree=root, base_commit=base, execution_id="run-fake-venv")
+    assert res_fake_venv["reason"] == "functional_runner_config_unreviewed:helpers/conftest.py"
 
 
 @pytest.fixture

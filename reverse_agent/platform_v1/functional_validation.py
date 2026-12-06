@@ -766,14 +766,23 @@ def _untracked_paths(root: Path) -> list[str]:
             if entry[:3] in ("?? ", "!! ")]
 
 
-def _collected_conftests(directory: Path, *, skip_pyvenv: bool = True) -> list[Path]:
+def _collected_conftests(
+    directory: Path, *, skip_pyvenv: bool = True, check_root_conftest: bool = False
+) -> list[Path]:
     """conftest.py files pytest might collect or preload below an untracked directory."""
     from .workspace_dependencies import is_node_modules
     found = []
     stack = [directory]
     while stack:
         current = stack.pop()
-        if skip_pyvenv and (current / "pyvenv.cfg").exists():
+        if skip_pyvenv and (current / "pyvenv.cfg").is_file():
+            if check_root_conftest and current == directory:
+                with os.scandir(current) as entries:
+                    for entry in entries:
+                        if (not entry.is_symlink() and not os.path.isjunction(entry.path)
+                                and not entry.is_dir(follow_symlinks=False)
+                                and entry.name.casefold() == "conftest.py"):
+                            found.append(Path(entry.path))
             continue
         with os.scandir(current) as entries:
             for entry in entries:
@@ -874,15 +883,21 @@ def _require_reviewed_runner_inputs(check: Mapping[str, Any], root: Path, tree: 
         return False
 
     conftest_candidates: set[Path] = set()
+    def is_test_preload_dir(p: Path) -> bool:
+        return check["profile_id"] == "python_pytest" and any(
+            p.parent == anchor and p.name.casefold().startswith("test") for anchor in anchors
+        )
     for relative in untracked:
         path = root.joinpath(*PurePosixPath(relative.rstrip("/")).parts)
         if relative.endswith("/"):
             if pytest_may_load(path, directory=True):
-                conftest_candidates.update(_collected_conftests(path, skip_pyvenv=skip_pyvenv))
+                conftest_candidates.update(
+                    _collected_conftests(path, skip_pyvenv=skip_pyvenv, check_root_conftest=is_test_preload_dir(path)))
             # A targeted directory or anchor/test* dir inside an ignored tree is still inspectable.
             for top in collected:
                 if top != path and top.is_relative_to(path):
-                    conftest_candidates.update(_collected_conftests(top, skip_pyvenv=skip_pyvenv))
+                    conftest_candidates.update(
+                        _collected_conftests(top, skip_pyvenv=skip_pyvenv, check_root_conftest=is_test_preload_dir(top)))
             if check["profile_id"] == "python_pytest":
                 for anchor in anchors:
                     if anchor == path or anchor.is_relative_to(path):
@@ -892,7 +907,7 @@ def _require_reviewed_runner_inputs(check: Mapping[str, Any], root: Path, tree: 
                                         and entry.is_dir(follow_symlinks=False)
                                         and entry.name.casefold().startswith("test")):
                                     conftest_candidates.update(
-                                        _collected_conftests(Path(entry.path), skip_pyvenv=skip_pyvenv))
+                                        _collected_conftests(Path(entry.path), skip_pyvenv=skip_pyvenv, check_root_conftest=True))
         elif path.name.casefold() == "conftest.py" and pytest_may_load(path, directory=False):
             conftest_candidates.add(path)
     for path in sorted(conftest_candidates):
