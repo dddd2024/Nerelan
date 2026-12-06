@@ -273,6 +273,12 @@ def rerun_failed_gate_once(number: int, head: str) -> None:
     match = re.search(r"/actions/runs/(\d+)", link)
     if not match:
         raise LandError(f"{GATE} failed but its run id is unknown: {link}")
+    prior_attempt = (
+        str(gate.get("state", "")).upper(),
+        str(gate.get("startedAt") or ""),
+        str(gate.get("completedAt") or ""),
+        link,
+    )
     run(["gh", "run", "rerun", match.group(1), "--failed"])
     deadline = time.monotonic() + WAIT_CI_TIMEOUT
     while True:
@@ -281,7 +287,14 @@ def rerun_failed_gate_once(number: int, head: str) -> None:
         if state in {"SUCCESS", "SKIPPED", "NEUTRAL"}:
             return
         if state in {"FAILURE", "ERROR", "TIMED_OUT", "CANCELLED"}:
-            raise LandError(f"{GATE} failed again after the single rerun; not retrying further")
+            current_attempt = (
+                state,
+                str((again or {}).get("startedAt") or ""),
+                str((again or {}).get("completedAt") or ""),
+                str((again or {}).get("link") or ""),
+            )
+            if current_attempt != prior_attempt:
+                raise LandError(f"{GATE} failed again after the single rerun; not retrying further")
         if time.monotonic() >= deadline:
             raise LandError(f"{GATE} still pending after {WAIT_CI_TIMEOUT}s")
         time.sleep(15)

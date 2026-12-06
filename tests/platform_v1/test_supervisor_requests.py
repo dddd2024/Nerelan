@@ -807,3 +807,35 @@ class TestSupervisorLand:
         assert result["ok"] is True and result["merge_commit"] == self.MERGE
         reruns = [call for call in calls if call[1:3] == ("run", "rerun")]
         assert reruns == [("gh", "run", "rerun", "42", "--failed")]
+
+    def test_rerun_ignores_stale_failure_snapshot_until_new_attempt_settles(self, monkeypatch):
+        monkeypatch.setattr(LAND, "latest_verdict_at",
+                            lambda number, head: "2026-12-04T10:30:00Z")
+
+        # Stale unchanged failure snapshot right after rerun followed by SUCCESS.
+        calls_ok = self.land_fakes(monkeypatch, verdict_passed=True, gate_states=[
+            ("FAILURE", "2026-12-04T10:00:00Z"),
+            ("FAILURE", "2026-12-04T10:00:00Z"),
+            ("SUCCESS", "2026-12-04T11:00:00Z"),
+        ])
+        assert LAND.land(7, self.HEAD, False)["ok"] is True
+        assert [c for c in calls_ok if c[1:3] == ("run", "rerun")] == [("gh", "run", "rerun", "42", "--failed")]
+
+        # Stale failure snapshot followed by a NEW attempt that fails raises immediately.
+        calls_fail = self.land_fakes(monkeypatch, verdict_passed=True, gate_states=[
+            ("FAILURE", "2026-12-04T10:00:00Z"),
+            ("FAILURE", "2026-12-04T10:00:00Z"),
+            ("FAILURE", "2026-12-04T11:00:00Z"),
+        ])
+        with pytest.raises(LAND.LandError, match="failed again after the single rerun"):
+            LAND.land(7, self.HEAD, False)
+        assert len([c for c in calls_fail if c[1:3] == ("run", "rerun")]) == 1
+
+        # Stale failure snapshot that never transitions times out cleanly.
+        ticks = iter([0.0, 0.0, float(LAND.WAIT_CI_TIMEOUT)])
+        monkeypatch.setattr(LAND.time, "monotonic", lambda: next(ticks))
+        self.land_fakes(monkeypatch, verdict_passed=True, gate_states=[
+            ("FAILURE", "2026-12-04T10:00:00Z"),
+        ])
+        with pytest.raises(LAND.LandError, match=f"still pending after {LAND.WAIT_CI_TIMEOUT}s"):
+            LAND.land(7, self.HEAD, False)
