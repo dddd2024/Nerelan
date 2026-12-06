@@ -1379,3 +1379,87 @@ def test_compact_quota_fit_for_plan_omits_absent_status_in_deep_alternative():
         },
     })
     assert compact["alternative"]["alternative"] == {}
+
+
+def test_quota_reroute_allows_author_conflict_rebound_to_consume_no_budget(monkeypatch):
+    from test_agent_escalation import _review_goal, _author_on
+    from test_quota_hold_reroute import _hold
+    store, control, goals, goal, author, review = _review_goal(monkeypatch, "quota-after-rebind")
+    store._conn.execute("UPDATE tasks SET binding_ref=? WHERE id=?", ("rev-binding", review))
+    store._conn.commit()
+    _author_on(store, author, "trae-impl", "trae-cn/glm-5.3-max")
+    store.add_event(review, event_type="MODEL_SELECTED", title="Model selected", description="kimi-rev",
+                    metadata={"binding_ref": "kimi-rev", "model_id": "kimi-k3", "tier": 4,
+                              "reroute_reason": "review_author_conflict"})
+    store._conn.execute("UPDATE tasks SET binding_ref='kimi-rev' WHERE id=?", (review,))
+    store._conn.commit()
+    _hold(store, control, review, binding="kimi-rev", tier=4)
+    second = {"binding_ref": "deepseek-rev", "executor_kind": "opencode", "model_id": "deepseek-v4-pro",
+              "tier": 4, "reason": "cheapest_qualifying"}
+
+    def resolve(plan_task, *, goal, quota_held_binding="", probe_availability=False, **kwargs):
+        return dict(second)
+
+    goals.task_resolver = resolve
+    moved = goals.reroute_quota_held(goal.id)
+    quota_moves = [m for m in moved if m["reason"] == "quota_hold_reroute"]
+    assert len(quota_moves) == 1 and quota_moves[0]["to_binding"] == "deepseek-rev"
+    task = store.get_task(review)
+    assert (task.binding_ref, task.status) == ("deepseek-rev", "QUEUED")
+    latest = [e for e in store.get_events(review) if e.type == "MODEL_SELECTED"][-1]
+    assert latest.metadata["reroute_reason"] == "quota_hold"
+
+
+def test_flap_guard_still_blocks_second_quota_move_after_review_author_conflict(monkeypatch):
+    from test_agent_escalation import _review_goal, _author_on
+    store, control, goals, goal, author, review = _review_goal(monkeypatch, "flap-after-rebind")
+    store._conn.execute("UPDATE tasks SET binding_ref=? WHERE id=?", ("rev-binding", review))
+    store._conn.commit()
+    _author_on(store, author, "trae-impl", "trae-cn/glm-5.3-max")
+    store.add_event(review, event_type="MODEL_SELECTED", title="Model selected", description="kimi-rev",
+                    metadata={"binding_ref": "kimi-rev", "model_id": "kimi-k3", "tier": 4,
+                              "reroute_reason": "review_author_conflict"})
+    store._conn.execute("UPDATE tasks SET binding_ref='kimi-rev' WHERE id=?", (review,))
+    store._conn.commit()
+    store.add_event(review, event_type="MODEL_SELECTED", title="Model selected", description="deepseek-rev",
+                    metadata={"binding_ref": "deepseek-rev", "model_id": "deepseek-v4-pro", "tier": 4,
+                              "reroute_reason": "quota_hold"})
+    store._conn.execute("UPDATE tasks SET binding_ref='deepseek-rev' WHERE id=?", (review,))
+    store._conn.commit()
+    from test_quota_hold_reroute import _hold
+    _hold(store, control, review, binding="deepseek-rev", tier=4)
+
+    second = {"binding_ref": "yet-another", "executor_kind": "opencode", "model_id": "glm-5.3",
+              "tier": 4, "reason": "cheapest_qualifying"}
+    goals.task_resolver = lambda pt, **kw: dict(second)
+    assert goals.reroute_quota_held(goal.id) == ()
+    assert store.get_task(review).binding_ref == "deepseek-rev"
+
+
+def test_quota_reroute_never_chooses_author_model(monkeypatch):
+    from test_agent_escalation import _review_goal, _author_on
+    from test_quota_hold_reroute import _hold
+    store, control, goals, goal, author, review = _review_goal(monkeypatch, "author-model-excluded")
+    store._conn.execute("UPDATE tasks SET binding_ref=? WHERE id=?", ("rev-binding", review))
+    store._conn.commit()
+    _author_on(store, author, "trae-impl", "trae-cn/glm-5.3-max")
+    store.add_event(review, event_type="MODEL_SELECTED", title="Model selected", description="kimi-rev",
+                    metadata={"binding_ref": "kimi-rev", "model_id": "kimi-k3", "tier": 4,
+                              "reroute_reason": "review_author_conflict"})
+    store._conn.execute("UPDATE tasks SET binding_ref='kimi-rev' WHERE id=?", (review,))
+    store._conn.commit()
+    _hold(store, control, review, binding="kimi-rev", tier=4)
+
+    calls = []
+
+    def resolve(plan_task, *, goal, quota_held_binding="", probe_availability=False, **kwargs):
+        calls.append(kwargs.get("author_models", ()))
+        return {"binding_ref": "deepseek-rev", "executor_kind": "opencode", "model_id": "deepseek-v4-pro",
+                "tier": 4, "reason": "cheapest_qualifying"}
+
+    goals.task_resolver = resolve
+    moved = goals.reroute_quota_held(goal.id)
+    quota_moves = [m for m in moved if m["reason"] == "quota_hold_reroute"]
+    assert len(quota_moves) == 1
+    assert "trae-cn/glm-5.3-max" in calls[0]
+    assert store.get_task(review).binding_ref == "deepseek-rev"
