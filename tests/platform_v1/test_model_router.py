@@ -1123,3 +1123,31 @@ def test_pinned_unreliable_unproven_route_cannot_bypass_backoff():
             profiles=code_profiles, capability_table=table,
             exploration_budget=0.1, exploration_draw=threshold * 2,
         )
+
+
+def test_retry_narrowing_filters_unreliable_unproven_routes_before_discarding_healthy_peers():
+    from reverse_agent.platform_v1 import capability_benchmarks as cb
+    from reverse_agent.platform_v1 import model_router
+    from reverse_agent.platform_v1.routing_capabilities import CapabilityTable
+    from tests.platform_v1.test_capability_benchmarks import five_models
+    table = CapabilityTable({"kimi-k3": {"tiers": {"code": 3, "review": 3}}})
+    table.benchmarks = cb.BenchmarkPriors(five_models(second_source=False))
+
+    code_result = model_router.select_model(
+        [candidate("flaky-high", "m4", cost="free"), candidate("healthy-same", "kimi-k3", "subscription")],
+        difficulty=3, kind="code", failed_model="opus", failed_tier=3,
+        profiles={"flaky-high": _unreliable_profile(kind="code")},
+        capability_table=table, exploration_budget=0,
+    )
+    assert code_result["binding_ref"] == "healthy-same"
+    assert code_result["reason"] == "retry_different_model"
+
+    review_result = model_router.select_model(
+        [candidate("flaky-high", "m4", cost="free"), candidate("healthy-same", "kimi-k3", "subscription")],
+        difficulty=3, kind="review", author_models=("glm-5.3",),
+        failed_model="opus", failed_tier=3,
+        profiles={"flaky-high": _unreliable_profile(kind="review")},
+        capability_table=table, exploration_budget=0,
+    )
+    assert review_result["binding_ref"] == "healthy-same"
+    assert review_result["reason"] == "retry_different_model"

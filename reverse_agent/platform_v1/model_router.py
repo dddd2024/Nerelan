@@ -852,10 +852,15 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
     pool = [c for c in ranked if c["tier"] >= difficulty] if strict_floor else ranked
     if not pool:
         raise ModelSelectionError("review_not_independent", excluded=excluded)
+    # Unreliable unproven routes (#1890) may only enter via bounded exploration,
+    # never by crowding out a healthy alternative during retry/quota/review narrowing.
+    def _is_unreliable_unproven(c: Mapping[str, Any]) -> bool:
+        return bool(c["unproven"] and not c.get("execution_reliability", {}).get("reliable", True))
     if quota_held_binding and quota_preferred_tier and not pinned:
         # #1313 D: prefer an equal or stronger route when it can dispatch. The
         # task floor still admits a lower-tier route when no such route is ready.
         preferred = [c for c in pool if c["tier"] >= quota_preferred_tier
+                     and not _is_unreliable_unproven(c)
                      and c["availability_rank"] == 0 and c["liveness_rank"] == LIVENESS_CLEAN]
         pool = preferred or pool
     if refused_models:
@@ -865,20 +870,23 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
     if failed_model and not pinned and not refused_models:
         # Compare tiers before preferring a different model: a weaker distinct
         # model must never displace an eligible equal-or-higher one (#1280).
+        retry_pool = [c for c in pool if not _is_unreliable_unproven(c)]
+        candidate_pool = retry_pool or pool
         def distinct(items):
             return [c for c in items if identity(c["model_id"]) != identity(failed_model)]
-        higher = [c for c in pool if c["tier"] > failed_tier]
-        same = [c for c in pool if c["tier"] == failed_tier]
+        higher = [c for c in candidate_pool if c["tier"] > failed_tier]
+        same = [c for c in candidate_pool if c["tier"] == failed_tier]
         if higher:
             pool = distinct(higher) or higher
         elif same:
             pool = distinct(same) or same
         else:
             downgrade_fallback = True  # nothing eligible at or above the failed tier
-            pool = [c for c in pool if c["tier"] == max(item["tier"] for item in pool)]
+            pool = [c for c in candidate_pool if c["tier"] == max(item["tier"] for item in candidate_pool)]
     if artifact_review and codex_authored and not pinned:
-        best_availability = min(c["availability_rank"] for c in pool)
-        independent_toolless = [c for c in pool if c["review_transport"] in {"toolless", "claude_code"}
+        review_pool = [c for c in pool if not _is_unreliable_unproven(c)] or pool
+        best_availability = min(c["availability_rank"] for c in review_pool)
+        independent_toolless = [c for c in review_pool if c["review_transport"] in {"toolless", "claude_code"}
                                 and c["availability_rank"] == best_availability]
         pool = independent_toolless or pool
     def expiring(c: Mapping[str, Any]) -> float:
@@ -938,8 +946,6 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
                            EXPLORATION_BACKOFF_MAX_SLOTS) < exploration_budget]
     # Unreliable unproven routes (#1890) may only enter via the backed-off
     # exploratory branch above, never via ordinary qualifying/prior/underpowered fallback.
-    def _is_unreliable_unproven(c: Mapping[str, Any]) -> bool:
-        return bool(c["unproven"] and not c.get("execution_reliability", {}).get("reliable", True))
     reliable_pool = [c for c in pool if not _is_unreliable_unproven(c)]
     reliable_qualifying = [c for c in qualifying if not _is_unreliable_unproven(c)]
     reason = "cheapest_qualifying"
