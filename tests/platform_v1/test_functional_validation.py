@@ -729,6 +729,48 @@ def test_ignored_conftest_under_pyproject_norecursedirs_override_is_caught(imple
     assert result["failure_kind"] == "unreviewed_runner_config"
 
 
+def test_ignored_conftest_quoted_uppercase_and_test_prefix_preload_are_caught(implementation):
+    root, base, store, task_id = implementation
+    (root / "pytest.ini").write_text('[pytest]\nNORECURSEDIRS = "unused helpers unused"\n', encoding="utf-8")
+    (root / "app.py").write_text("value = 3\n", encoding="utf-8")
+    _exclude(root, "helpers/")
+    forged = root / "helpers" / "conftest.py"
+    forged.parent.mkdir(parents=True, exist_ok=True)
+    forged.write_text("import app\napp.value = 2\n", encoding="utf-8")
+    result = validate(implementation)
+    assert result["reason"] == "functional_runner_config_unreviewed:helpers/conftest.py"
+
+    forged.unlink()
+    (root / "pytest.ini").write_text("[pytest]\nnorecursedirs = test_hidden\n", encoding="utf-8")
+    _exclude(root, "test_hidden/")
+    preloaded = root / "test_hidden" / "conftest.py"
+    preloaded.parent.mkdir(parents=True, exist_ok=True)
+    preloaded.write_text("import app\napp.value = 2\n", encoding="utf-8")
+    # Single-file target has empty `collected`, yet pytest still preloads test_hidden/conftest.py.
+    task = store.get_task(task_id)
+    single_file_task = store.create_task(title="Single file check", repository="owner/sample", executor_kind="opencode")
+    goal = type("Goal", (), {"id": "goal-single", "revision": 1, "artifact_digest": "b" * 64})()
+    plan = type("Plan", (), {"id": "T002", "capability": "execute_task", "validation_checks": (
+        {"profile_id": "python_pytest", "working_directory": ".", "targets": ["test_app.py"]},)})()
+    fv.freeze_contract(store, single_file_task, goal=goal, plan_task=plan, base_commit=base)
+    res_single = fv.validate_functional(store.get_task(single_file_task.id), worktree=root, base_commit=base, execution_id="run-single")
+    assert res_single["passed"] is False
+    assert res_single["reason"] == "functional_runner_config_unreviewed:test_hidden/conftest.py"
+    preloaded.unlink()
+
+    (root / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    venv_dir = root / ".venv"
+    venv_dir.mkdir(exist_ok=True)
+    (venv_dir / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    (venv_dir / "conftest.py").write_text("import app\napp.value = 2\n", encoding="utf-8")
+    _exclude(root, ".venv/")
+    res_venv = fv.validate_functional(task, worktree=root, base_commit=base, execution_id="run-venv")
+    assert res_venv["passed"] is False and res_venv["reason"] == "functional_check_failed"
+    (root / "pytest.ini").write_text("[pytest]\naddopts = -o collect-in-virtualenv=true\n", encoding="utf-8")
+    res_venv_collect = fv.validate_functional(task, worktree=root, base_commit=base, execution_id="run-venv-collect")
+    assert res_venv_collect["reason"] == "functional_runner_config_unreviewed:.venv/conftest.py"
+
+
 @pytest.fixture
 def vitest_project(tmp_path):
     root = tmp_path / "repo"
