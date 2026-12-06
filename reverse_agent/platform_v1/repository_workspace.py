@@ -402,7 +402,10 @@ def resolve_repository_workspace(
         if not candidate.is_dir():
             raise RepositoryWorkspaceError("repository_workspace_invalid")
         if registered is not None and registered.mode == "directory":
-            reg_root = registered.repo_dir.resolve(strict=True)
+            try:
+                reg_root = registered.repo_dir.expanduser().resolve(strict=True)
+            except (OSError, RuntimeError) as exc:
+                raise RepositoryWorkspaceError("repository_workspace_invalid") from exc
             if candidate == reg_root:
                 return RepositoryWorkspaceBinding(repository=expected, repo_dir=reg_root, mode="directory")
             raise RepositoryWorkspaceError("repository_workspace_mismatch")

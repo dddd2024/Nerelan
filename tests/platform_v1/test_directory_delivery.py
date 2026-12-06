@@ -193,6 +193,16 @@ def test_directory_project_registration_resolution_and_github_publication_guard(
         )
     assert mismatch.value.code == "repository_workspace_mismatch"
 
+    # With a registered directory project, REVERSE_AGENT_REPO_DIR pointing elsewhere is ignored (bound to reg root).
+    env_bound = resolve_repository_workspace(
+        "local/plain-notes",
+        environ={
+            "REVERSE_AGENT_PROJECT_REGISTRY": str(registry),
+            "REVERSE_AGENT_REPO_DIR": str(other_dir),
+        },
+    )
+    assert env_bound.mode == "directory" and env_bound.repo_dir == ws.resolve()
+
     data = json.loads(registry.read_text(encoding="utf-8"))
     assert data["projects"]["local/plain-notes"]["mode"] == "directory"
 
