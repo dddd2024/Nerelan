@@ -704,3 +704,28 @@ def test_agent_planner_unsettled_attempt_and_error_redaction_hold_lifecycle_inva
     assert row["total_tokens"] is None
     assert row["cost_coverage"] == "partial"
     assert row["cost_micro_units"] is None
+
+    # 3. Planning-usage table discovery or per-goal read errors must NOT restore complete coverage.
+    class _LockedConn:
+        def __init__(self, inner, fail_substr: str):
+            self._inner = inner
+            self._fail_substr = fail_substr
+
+        def execute(self, sql, params=()):
+            if self._fail_substr in sql:
+                raise sqlite3.OperationalError("database is locked")
+            return self._inner.execute(sql, params)
+
+    real_conn = store._conn
+    try:
+        for fail_sql in ("FROM platform_goal_planning_usage", "name = 'platform_goal_planning_usage'"):
+            store._conn = _LockedConn(real_conn, fail_sql)
+            locked_report = build_report(control, store, window.id)
+            locked_row = locked_report["accepted_delivery_costs"][0]
+            assert locked_row["usage_coverage"] == "partial"
+            assert locked_row["total_tokens"] is None
+            assert locked_row["cost_coverage"] == "partial"
+            assert locked_row["cost_micro_units"] is None
+            assert locked_row["cost_equivalent_tokens"] is None
+    finally:
+        store._conn = real_conn

@@ -434,12 +434,14 @@ def _accepted_delivery_costs(
         ).fetchone())
     except Exception:
         has_usage_table = False
+    planning_probe_failed = False
     try:
         has_planning_table = bool(conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'platform_goal_planning_usage'"
         ).fetchone())
     except Exception:
         has_planning_table = False
+        planning_probe_failed = True
 
     deliveries: list[dict[str, Any]] = []
     for goal in goals:
@@ -450,6 +452,7 @@ def _accepted_delivery_costs(
         if acceptance_basis is None:
             continue
         planning_rows: list[dict[str, Any]] = []
+        planning_read_failed = planning_probe_failed
         if has_planning_table:
             try:
                 planning_rows = [dict(r) for r in conn.execute(
@@ -460,6 +463,7 @@ def _accepted_delivery_costs(
                 ).fetchall()]
             except Exception:
                 planning_rows = []
+                planning_read_failed = True
         attempt_count = len(task_rows) + len(planning_rows)
         failed_attempts = 0
         rework_attempts = 0
@@ -467,11 +471,11 @@ def _accepted_delivery_costs(
         planning_attempts = len(planning_rows)
         observed_usage_tasks = 0
         partial_usage_tasks = 0
-        unknown_usage_tasks = 0
+        unknown_usage_tasks = 1 if planning_read_failed else 0
         observed_equiv_tasks = 0
         observed_cost_tasks = 0
         partial_cost_tasks = 0
-        unknown_cost_tasks = 0
+        unknown_cost_tasks = 1 if planning_read_failed else 0
         measured_tokens_sum = 0
         cache_read_sum = 0
         cost_equivalent_sum = 0
@@ -626,7 +630,11 @@ def _accepted_delivery_costs(
             "total_tokens": measured_tokens_sum if usage_cov == "observed" else None,
             "measured_tokens": measured_tokens_sum if usage_cov != "unknown" else None,
             "cache_read_tokens": cache_read_sum if usage_cov != "unknown" else None,
-            "cost_equivalent_tokens": cost_equivalent_sum if observed_equiv_tasks == attempt_count and observed_equiv_tasks > 0 else None,
+            "cost_equivalent_tokens": (
+                cost_equivalent_sum
+                if not planning_read_failed and observed_equiv_tasks == attempt_count and observed_equiv_tasks > 0
+                else None
+            ),
             "cost_micro_units": cost_micro_sum if cost_cov == "observed" else None,
             "measured_cost_micro_units": cost_micro_sum if cost_cov != "unknown" else None,
             "wall_seconds": round(wall_seconds_sum, 3) if wall_observed > 0 else None,
