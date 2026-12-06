@@ -556,7 +556,11 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
         # answer is not a clean unproven route (#1890); the figures go to the evidence.
         reliability = execution_reliability(profile, kind) if unproven else None
         # The decision record cites benchmark sources and confidence (issue 1264).
-        tier_basis = {key: detail[key] for key in ("benchmark", "prior_gap") if key in detail}
+        tier_basis = {
+            key: detail[key]
+            for key in ("benchmark", "prior_gap", "review_reliability", "review_quality", "review_evidence_basis")
+            if key in detail
+        }
         reset = reset_decision(reset_signal, now=now, buffer=reset_buffer,
                                weekly_remaining=candidate.get("weekly_headroom"), short_resets_at=candidate.get("short_resets_at"))
         if reset["drain"] and _window_renewed_since(
@@ -1129,6 +1133,8 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
             "reset": chosen["reset"],
             "score_breakdown": chosen["score_breakdown"], "context_window": chosen["context_window"],
             "tier_source": chosen["tier_source"], "tier_basis": chosen["tier_basis"], "reset_observations": reset_observations,
+            **({"review_evidence_basis": chosen["tier_basis"]["review_evidence_basis"]}
+               if "review_evidence_basis" in chosen["tier_basis"] else {}),
             "characteristics": chosen["characteristics"],
             "eta_seconds": chosen["eta_seconds"], "throughput": chosen["throughput"],
             **({"quota_admission": chosen["quota_admission"]} if chosen.get("quota_admission") else {}),
