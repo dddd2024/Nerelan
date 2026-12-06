@@ -969,6 +969,239 @@ def test_clean_unproven_beats_cooling_proven_on_moderate_difficulty():
                difficulty=3, kind="review", author_models=("other-model",))
 
 
+# --- #1890: a route that only ever fails without a reply is not a clean unproven route ---
+
+
+def _unreliable_profile(streak=5, kind="review", completed=0):
+    return {"execution_reliability": {kind: {
+        "completed": completed, "non_completions": streak,
+        "consecutive_non_completions": streak - completed,
+        "recent_completed": float(completed), "recent_non_completions": float(streak - completed),
+        "recent_non_completion_ratio": 1.0 if not completed else round((streak - completed) / streak, 4),
+        "reliable": completed > 0}}}
+
+
+def test_mostly_non_completing_route_is_not_picked_as_prior_only_unproven_for_a_review():
+    from reverse_agent.platform_v1 import capability_benchmarks as cb
+    from reverse_agent.platform_v1 import model_router
+    from reverse_agent.platform_v1.routing_capabilities import CapabilityTable
+    from tests.platform_v1.test_capability_benchmarks import five_models
+    profiles = {"flaky": _unreliable_profile()}
+    table = CapabilityTable({"kimi-k3": {"tiers": {"review": 4}}})
+    table.benchmarks = cb.BenchmarkPriors(five_models(second_source=False))
+    # Another qualifying reviewer exists: the no-reply route is not offered as
+    # the clean unproven reviewer, and the decision records why it was not.
+    result = model_router.select_model(
+        [candidate("flaky", "m3", cost="free"), candidate("proven", "kimi-k3", "subscription")],
+        difficulty=3, kind="review", author_models=("opus",), profiles=profiles,
+        capability_table=table)
+    assert result["binding_ref"] == "proven" and result["reason"] != "prior_only_unproven"
+    [row] = [c for c in result["candidates"] if c["binding_id"] == "flaky"]
+    assert row["unproven"] and row["execution_reliability"]["consecutive_non_completions"] == 5
+    assert row["execution_reliability"]["reliable"] is False
+    # A reliable unproven route with a qualifying tier steps in when every proven
+    # reviewer is degraded, keeping the strict review tier floor intact.
+    cooling = {"decision": "switch", "reason": "liveness_cooldown", "until": "2026-11-16T10:15:00Z", "stalls": 1}
+    result = model_router.select_model(
+        [candidate("fresh", "m3", cost="free"),
+         candidate("proven", "kimi-k3", "subscription", quota=cooling)],
+        difficulty=3, kind="review", author_models=("opus",), capability_table=table)
+    assert result["binding_ref"] == "fresh" and result["reason"] == "prior_only_unproven"
+    # An underpowered unproven route (tier < difficulty) is never admitted as a
+    # reviewer even when every proven reviewer is cooling.
+    result = model_router.select_model(
+        [candidate("underpowered-new", "new-model", cost="free"),
+         candidate("proven", "kimi-k3", "subscription", quota=cooling)],
+        difficulty=3, kind="review", author_models=("opus",), capability_table=table)
+    assert result["binding_ref"] == "proven"
+    # An unreliable one in the same degraded-proven pool is not: it stays out of
+    # clean_unproven, so the cooling-but-proven reviewer still carries the review.
+    result = model_router.select_model(
+        [candidate("flaky", "m3", cost="free"),
+         candidate("proven", "kimi-k3", "subscription", quota=cooling)],
+        difficulty=3, kind="review", author_models=("opus",), profiles=profiles,
+        capability_table=table)
+    assert result["binding_ref"] == "proven"
+    json.dumps(result, allow_nan=False)
+
+
+def test_unreliable_route_explores_only_under_the_budget_with_growing_backoff():
+    from reverse_agent.platform_v1 import model_router
+    from reverse_agent.platform_v1.model_profiles import compute_agent_profiles
+    from reverse_agent.platform_v1.run_store import TaskStore
+    store = TaskStore(":memory:")
+    try:
+        for seq in range(5):
+            task = store.create_task(title="t", executor_kind="opencode", binding_ref="flaky", repository="o/r")
+            store._conn.execute("UPDATE tasks SET status='FAILED', failure_classification=? WHERE id=?",
+                                ("model_review_abandoned_no_reply", task.id))
+            store._conn.execute(
+                "INSERT INTO task_events (id, task_id, type, timestamp, title, description, raw_log, metadata) "
+                "VALUES (?, ?, 'MODEL_SELECTED', '', '', '', '', ?)",
+                (f"sel-{task.id}", task.id, '{"kind":"code","difficulty":3}'))
+        store._conn.commit()
+        profile = compute_agent_profiles(store)["flaky"]
+        assert profile["attempts"] == 0  # capability stays neutral
+        reliability = profile["execution_reliability"]["code"]
+        assert reliability["consecutive_non_completions"] == 5 and reliability["reliable"] is False
+        streak = reliability["consecutive_non_completions"]
+        slots = min(streak - 1, model_router.EXPLORATION_BACKOFF_MAX_SLOTS)
+        threshold = 0.1 / 2 ** slots
+        pool = [candidate("flaky", "new-model", cost="free")]
+        kwargs = dict(difficulty=3, kind="code", profiles={"flaky": profile}, capability_table=FIXTURE_TABLE)
+        # Outside the backoff threshold, sole unreliable route cannot bypass backoff (even on fallback).
+        with pytest.raises(model_router.ModelSelectionError, match="no_runnable_model"):
+            model_router.select_model(pool, exploration_draw=1.0, **kwargs)
+        with pytest.raises(model_router.ModelSelectionError, match="review_not_independent"):
+            model_router.select_model(
+                [candidate("flaky", "m3", cost="free")], difficulty=3, kind="review",
+                author_models=("opus",), profiles={"flaky": _unreliable_profile(kind="review")},
+                capability_table=FIXTURE_TABLE, exploration_budget=0, exploration_draw=1.0)
+        result = model_router.select_model(pool, exploration_draw=threshold / 2, **kwargs)
+        assert result["binding_ref"] == "flaky" and result["reason"] == "exploration"
+        # The backoff grows with the streak: a longer streak admits a smaller draw.
+        longer = {**profile, "execution_reliability": {"code": {**reliability,
+                    "consecutive_non_completions": streak + 2, "non_completions": streak + 2}}}
+        slots_longer = min(streak + 1, model_router.EXPLORATION_BACKOFF_MAX_SLOTS)
+        assert slots_longer > slots and 0.1 / 2 ** slots_longer < threshold
+        with pytest.raises(model_router.ModelSelectionError, match="no_runnable_model"):
+            model_router.select_model(pool, exploration_draw=threshold / 2,
+                                      **{**kwargs, "profiles": {"flaky": longer}})
+        assert model_router.select_model(pool, exploration_draw=0.1 / 2 ** slots_longer / 2,
+                                         **{**kwargs, "profiles": {"flaky": longer}})["reason"] == "exploration"
+        # One completed execution restores normal eligibility: it is clean unproven again.
+        task = store.create_task(title="t", executor_kind="opencode", binding_ref="flaky", repository="o/r")
+        store._conn.execute("UPDATE tasks SET status='COMPLETED' WHERE id=?", (task.id,))
+        store._conn.execute(
+            "INSERT INTO task_events (id, task_id, type, timestamp, title, description, raw_log, metadata) "
+            "VALUES (?, ?, 'MODEL_SELECTED', '', '', '', '', ?)",
+            (f"sel-{task.id}", task.id, '{"kind":"code","difficulty":3}'))
+        store._conn.commit()
+        restored = compute_agent_profiles(store)["flaky"]
+        assert restored["execution_reliability"]["code"]["reliable"] is True
+        result = model_router.select_model(pool, exploration_draw=1.0,
+                                           **{**kwargs, "profiles": {"flaky": restored}})
+        assert result["binding_ref"] == "flaky" and result["reason"] == "prior_only_unproven"
+        store._conn.close()
+    finally:
+        store._conn.close()
+
+
+def test_pinned_unreliable_unproven_route_cannot_bypass_backoff():
+    from reverse_agent.platform_v1 import capability_benchmarks as cb
+    from reverse_agent.platform_v1 import model_router
+    from reverse_agent.platform_v1.routing_capabilities import CapabilityTable
+    from tests.platform_v1.test_capability_benchmarks import five_models
+    table = CapabilityTable({"kimi-k3": {"tiers": {"review": 4}}})
+    table.benchmarks = cb.BenchmarkPriors(five_models(second_source=False))
+    code_pool = [candidate("flaky", "m3", cost="free")]
+    code_profiles = {"flaky": _unreliable_profile(kind="code")}
+    with pytest.raises(model_router.ModelSelectionError, match="no_runnable_model") as exc_code:
+        model_router.select_model(
+            code_pool, difficulty=3, kind="code", pin="flaky",
+            profiles=code_profiles, capability_table=table, exploration_budget=0,
+        )
+    assert exc_code.value.decision["excluded_summary"] == {"execution_reliability_backoff": 1}
+
+    review_pool = [candidate("flaky", "m3", cost="free")]
+    review_profiles = {"flaky": _unreliable_profile(kind="review")}
+    for budget, draw in ((0, 1.0), (0.1, 0.0)):
+        with pytest.raises(model_router.ModelSelectionError, match="review_not_independent") as exc_rev:
+            model_router.select_model(
+                review_pool, difficulty=3, kind="review", author_models=("opus",), pin="flaky",
+                profiles=review_profiles, capability_table=table,
+                exploration_budget=budget, exploration_draw=draw,
+            )
+        assert exc_rev.value.decision["excluded_summary"] == {"execution_reliability_backoff": 1}
+
+    slots = min(5 - 1, model_router.EXPLORATION_BACKOFF_MAX_SLOTS)
+    threshold = 0.1 / 2 ** slots
+    probe = model_router.select_model(
+        code_pool, difficulty=3, kind="code", pin="flaky",
+        profiles=code_profiles, capability_table=table,
+        exploration_budget=0.1, exploration_draw=threshold / 2,
+    )
+    assert probe["binding_ref"] == "flaky" and probe["reason"] == "exploration"
+    with pytest.raises(model_router.ModelSelectionError, match="no_runnable_model"):
+        model_router.select_model(
+            code_pool, difficulty=3, kind="code", pin="flaky",
+            profiles=code_profiles, capability_table=table,
+            exploration_budget=0.1, exploration_draw=threshold * 2,
+        )
+
+
+def test_retry_narrowing_filters_unreliable_unproven_routes_before_discarding_healthy_peers():
+    from reverse_agent.platform_v1 import capability_benchmarks as cb
+    from reverse_agent.platform_v1 import model_router
+    from reverse_agent.platform_v1.routing_capabilities import CapabilityTable
+    from tests.platform_v1.test_capability_benchmarks import five_models
+    table = CapabilityTable({"kimi-k3": {"tiers": {"code": 3, "review": 3}}})
+    table.benchmarks = cb.BenchmarkPriors(five_models(second_source=False))
+
+    code_result = model_router.select_model(
+        [candidate("flaky-high", "m4", cost="free"), candidate("healthy-same", "kimi-k3", "subscription")],
+        difficulty=3, kind="code", failed_model="opus", failed_tier=3,
+        profiles={"flaky-high": _unreliable_profile(kind="code")},
+        capability_table=table, exploration_budget=0,
+    )
+    assert code_result["binding_ref"] == "healthy-same"
+    assert code_result["reason"] == "retry_different_model"
+
+    review_result = model_router.select_model(
+        [candidate("flaky-high", "m4", cost="free"), candidate("healthy-same", "kimi-k3", "subscription")],
+        difficulty=3, kind="review", author_models=("glm-5.3",),
+        failed_model="opus", failed_tier=3,
+        profiles={"flaky-high": _unreliable_profile(kind="review")},
+        capability_table=table, exploration_budget=0,
+    )
+    assert review_result["binding_ref"] == "healthy-same"
+    assert review_result["reason"] == "retry_different_model"
+
+    cooling_peer = candidate("healthy-cooling", "kimi-k3", "subscription")
+    cooling_peer["quota"] = {"status": "cooldown", "until": "2099-01-01T00:00:00Z"}
+    for kind, extra in (("code", {}), ("review", {"author_models": ("glm-5.3",)})):
+        res = model_router.select_model(
+            [candidate("flaky-high", "m4", cost="free"), cooling_peer],
+            difficulty=3, kind=kind, failed_model="opus", failed_tier=3,
+            profiles={"flaky-high": _unreliable_profile(kind=kind)},
+            capability_table=table, exploration_budget=0, **extra,
+        )
+        assert res["binding_ref"] == "healthy-cooling"
+        assert res["reason"] == "retry_different_model"
+
+
+def test_missed_exploration_backoff_sets_temporary_resource_blocked():
+    from reverse_agent.platform_v1 import capability_benchmarks as cb
+    from reverse_agent.platform_v1 import goal_service, model_router
+    from reverse_agent.platform_v1.routing_capabilities import CapabilityTable
+    from tests.platform_v1.test_capability_benchmarks import five_models
+    table = CapabilityTable()
+    table.benchmarks = cb.BenchmarkPriors(five_models(second_source=False))
+    pool = [candidate("flaky", "m4", cost="free")]
+    profiles = {"flaky": _unreliable_profile(kind="code")}
+
+    with pytest.raises(model_router.ModelSelectionError) as exc_info:
+        model_router.select_model(
+            pool, difficulty=3, kind="code", profiles=profiles,
+            capability_table=table, exploration_budget=0.1, exploration_draw=1.0,
+        )
+    assert exc_info.value.decision["temporary_resource_blocked"] is True
+    assert exc_info.value.decision["excluded_summary"] == {"execution_reliability_backoff": 1}
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("REVERSE_AGENT_MULTI_ACCOUNT_ENABLED", "1")
+        wait = goal_service._initial_resource_wait(exc_info.value.decision)
+        assert wait is not None and wait["kind"] == "resource"
+
+    with pytest.raises(model_router.ModelSelectionError) as exc_rev:
+        model_router.select_model(
+            pool, difficulty=3, kind="review", author_models=("glm-5.3",),
+            profiles={"flaky": _unreliable_profile(kind="review")},
+            capability_table=table, exploration_budget=0.1, exploration_draw=1.0,
+        )
+    assert "temporary_resource_blocked" not in exc_rev.value.decision
+
+
 @pytest.mark.parametrize("options", [{}, {"quota_held_binding": "old", "quota_preferred_tier": 4},
                                       {"avoid_bindings": ("old",), "stall_tier": 4},
                                       {"failed_model": "glm-5.3", "failed_tier": 3}])
@@ -1060,3 +1293,38 @@ def test_review_outlook_prefers_ready_over_held_over_none():
     result_floor = choose(pool_weak_held, difficulty=4, review_outlook=lambda row: {
         "state": "held" if row["binding_id"] == "weak-held" else "none"})
     assert result_floor["binding_ref"] == "strong-none"
+
+
+def test_review_outlook_does_not_swap_to_unreliable_unproven_route():
+    from reverse_agent.platform_v1 import capability_benchmarks as cb
+    from reverse_agent.platform_v1 import model_router
+    from reverse_agent.platform_v1.routing_capabilities import CapabilityTable
+    from tests.platform_v1.test_capability_benchmarks import five_models
+    table = CapabilityTable({"kimi-k3": {"tiers": {"code": 3, "review": 3}}})
+    table.benchmarks = cb.BenchmarkPriors(five_models(second_source=False))
+    result = model_router.select_model(
+        [candidate("healthy-none", "kimi-k3", "subscription"), candidate("flaky-ready", "m4", "free")],
+        difficulty=3, kind="code", profiles={"flaky-ready": _unreliable_profile(kind="code")},
+        capability_table=table, exploration_budget=0,
+        review_outlook=lambda row: {"state": "ready" if row["binding_id"] == "flaky-ready" else "none"},
+    )
+    assert result["binding_ref"] == "healthy-none"
+
+    flaky_quota = candidate("flaky-quota", "m3", "free", quota={"reason": "quota_capacity", "until": "2099-01-01T00:00:00Z"})
+    table.benchmarks = cb.BenchmarkPriors(five_models(second_source=False))
+    with pytest.raises(model_router.ModelSelectionError) as exc_q:
+        model_router.select_model(
+            [flaky_quota], difficulty=3, kind="review", author_models=("glm-5.3",),
+            profiles={"flaky-quota": _unreliable_profile(kind="review")},
+            capability_table=table,
+        )
+    assert exc_q.value.decision["review_availability"] == {"state": "none"}
+
+    healthy_quota = candidate("healthy-quota", "m3", "free", quota={"reason": "quota_capacity", "until": "2099-01-01T00:00:00Z"})
+    with pytest.raises(model_router.ModelSelectionError) as exc_h:
+        model_router.select_model(
+            [healthy_quota], difficulty=3, kind="review", author_models=("glm-5.3",),
+            profiles={},
+            capability_table=table,
+        )
+    assert exc_h.value.decision["review_availability"]["state"] == "held"
