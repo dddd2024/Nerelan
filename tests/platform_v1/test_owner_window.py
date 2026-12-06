@@ -468,7 +468,7 @@ class TestAdmission:
             autonomy=AutonomyService(control_store=control, capabilities=CapabilityRegistry()))
         r_state = control.ensure_landing(repository=g1.repository, goal_id=g1.id,
                                          pr_number=100, head_sha=github_red.head, review_round=1)
-        assert step(loop_r, r_state, window, now)["parking_reason"] == "fresh_current_head_checks_required"
+        assert step(loop_r, r_state, window, now)["parking_reason"] == "required_check_failed:baseline"
         assert not github_red.merged
 
         github_r3 = ProgressGitHub()

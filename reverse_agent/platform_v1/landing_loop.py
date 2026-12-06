@@ -31,11 +31,13 @@ def merge_confirmed(pr):
 class LandingLoopController:
     def __init__(self, *, control_store: PlatformControlStore,
                  autonomy: AutonomyService, github: LandingGitHubAdapter, owner_decisions=None,
+                 goals=None,
                  source_issue_closed: Callable[..., bool] | None = None,
                  require_conflict_source_open: Callable[[str], None] | None = None) -> None:
         self.control_store = control_store
         self.autonomy = autonomy
         self.github = github
+        self.goals = goals
         self.owner_decisions = owner_decisions or (lambda state: ())
         self.source_issue_closed = source_issue_closed
         self.require_conflict_source_open = require_conflict_source_open
@@ -419,6 +421,29 @@ class LandingLoopController:
                 return finish("BLOCKED", "pull_request_merge_conflict")
             checks = self.github.observe_checks(state).get("checks", {})
             required = ["baseline", "state-gate"] + ([] if pr.get("draft") else ["landing-state-gate"])
+            failed = next((name for name in required
+                           if checks.get(name, {}).get("head_sha") == state["head_sha"]
+                           and checks[name].get("status") == "completed"
+                           and checks[name].get("conclusion") not in {"success", "SUCCESS"}), None)
+            if failed is not None:
+                if self.goals is not None and pr.get("draft") is True and failed in {"baseline", "state-gate"}:
+                    summary_reader = getattr(self.github, "observe_failed_check_summary", None)
+                    try:
+                        summary = tuple(summary_reader(state, failed)) if callable(summary_reader) else ()
+                    except (GitHubAdapterError, OSError, ValueError):
+                        summary = ()
+                    try:
+                        self.goals.request_failed_check_repair(
+                            state["goal_id"],
+                            check_name=failed,
+                            head_sha=state["head_sha"],
+                            failed_lines=summary,
+                            identity=state["identity"],
+                        )
+                    except TaskStoreError as exc:
+                        return finish("BLOCKED", str(exc))
+                return finish("BLOCKED", "required_check_failed:" + failed)
+
             if not all(checks.get(name, {}).get("head_sha") == state["head_sha"]
                        and checks[name].get("status") == "completed"
                        and checks[name].get("conclusion") == "success"

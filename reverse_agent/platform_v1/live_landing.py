@@ -93,6 +93,66 @@ class LiveLandingGitHubAdapter:
                     suite=(row.get("check_suite") or {}).get("id"))
         return {"checks": checks}
 
+    def observe_failed_check_summary(self, state, check_name):
+        """Return up to 20 bounded pytest FAILED lines from the matching Actions job log."""
+        checks = self.observe_checks(state).get("checks", {})
+        check = checks.get(check_name) or {}
+        suite_id = check.get("suite")
+        if not suite_id:
+            return ()
+        try:
+            runs = self._api(
+                state,
+                f"actions/runs?head_sha={state['head_sha']}&per_page=100",
+            ).get("workflow_runs", ())
+            run_id = next(
+                (
+                    run.get("id")
+                    for run in runs
+                    if run.get("head_sha") == state["head_sha"]
+                    and run.get("check_suite_id") == suite_id
+                    and run.get("id") is not None
+                ),
+                None,
+            )
+            if run_id is None:
+                return ()
+            jobs = self._api(
+                state,
+                f"actions/runs/{run_id}/jobs?per_page=100",
+            ).get("jobs", ())
+            job_id = next(
+                (
+                    job.get("id")
+                    for job in jobs
+                    if job.get("name") == check_name and job.get("id") is not None
+                ),
+                None,
+            )
+            if job_id is None:
+                return ()
+            log_text = self._run(
+                ["gh", "api", f"repos/{state['repository']}/actions/jobs/{job_id}/logs"],
+                json_output=False,
+            )
+        except (GitHubAdapterError, OSError, ValueError):
+            return ()
+        failed = []
+        for raw in str(log_text or "").splitlines():
+            # Actions logs often prepend a UTC timestamp before the pytest line.
+            idx = raw.find("FAILED ")
+            if idx == -1:
+                continue
+            prefix = raw[:idx].strip()
+            if prefix and not (len(prefix) >= 20 and prefix[4:5] == "-" and prefix.endswith("Z")):
+                continue
+            line = raw[idx:].strip()[:240]
+            if line not in failed:
+                failed.append(line)
+                if len(failed) >= 20:
+                    break
+        return tuple(failed)
+
     def observe_main(self, state, main_sha):
         """Whether main's own required checks stop merges, and which of their runs to rerun.
 

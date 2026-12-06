@@ -2052,6 +2052,185 @@ class GoalService:
         self.control_store.refresh_goal_status(goal_id)
         return tuple(outcomes)
 
+    def request_failed_check_repair(
+        self,
+        goal_id: str,
+        *,
+        check_name: str,
+        head_sha: str,
+        failed_lines: Sequence[str] = (),
+        identity: str = "",
+    ) -> dict[str, Any] | None:
+        """Create one bounded repair task reusing GoalService contracts when a PR check fails (#1895)."""
+        from . import artifact_handoff as artifacts, model_review
+
+        reason = f"model_review_repair:check:{head_sha}:{check_name}"
+        outcome: dict[str, Any] | None = None
+        with self.store._lock:
+            owns_transaction = not self.store._conn.in_transaction
+            if owns_transaction:
+                self.store._conn.execute("BEGIN IMMEDIATE")
+            try:
+                goal = self.control_store.get_goal(goal_id)
+                planned = {
+                    raw["id"]: self._normalize_task(raw, seq=seq)
+                    for seq, raw in enumerate(goal.tasks)
+                    if isinstance(raw, Mapping) and raw.get("id")
+                }
+                links = {
+                    row["plan_task_id"]: row
+                    for row in self.control_store.list_goal_tasks(goal_id)
+                    if int(row["goal_revision"]) == goal.revision
+                }
+                if not links:
+                    if owns_transaction:
+                        self.store._conn.execute("COMMIT")
+                    return None
+                review_pairs: list[tuple[str, str | None, str]] = []
+                covered_sources: set[str] = set()
+                for pid in links:
+                    if pid in planned and planned[pid].kind == "review" and planned[pid].artifact_input:
+                        sid = planned[pid].artifact_input["plan_task_id"]
+                        if sid in links:
+                            review_pairs.append((sid, pid, links[pid]["task_id"]))
+                            covered_sources.add(sid)
+                for pid in links:
+                    if pid in covered_sources or pid == "review":
+                        continue
+                    if pid in planned and planned[pid].kind == "review":
+                        continue
+                    review_pairs.append((pid, None, links[pid]["task_id"]))
+
+                matched: tuple[str, str | None, str, Any, Mapping[str, Any]] | None = None
+                for sid, rev_id, rev_tid in review_pairs:
+                    cand_producer = self.store.get_task(links[sid]["task_id"])
+                    cand_accepted = artifacts._load_evidence(
+                        cand_producer, artifacts.ACCEPTED_CATEGORY, cand_producer.execution_id
+                    )
+                    if (
+                        isinstance(cand_accepted, Mapping)
+                        and cand_accepted.get("task_id") == cand_producer.id
+                        and cand_accepted.get("commit") == head_sha
+                    ):
+                        matched = (sid, rev_id, rev_tid, cand_producer, cand_accepted)
+                        break
+                if matched is None:
+                    if owns_transaction:
+                        self.store._conn.execute("COMMIT")
+                    return None
+                source_id, review_id, review_task_id, producer, accepted = matched
+
+                history = self._escalations(goal_id)
+                rounds = [
+                    row for row in history
+                    if int(row["goal_revision"]) == goal.revision
+                    and row["plan_task_id"] == source_id
+                    and row["reason"].startswith("model_review_repair:")
+                ]
+                if any(row["reason"] == reason for row in rounds):
+                    if owns_transaction:
+                        self.store._conn.execute("COMMIT")
+                    return None
+                if len(rounds) + 1 >= self.max_review_rounds:
+                    raise TaskStoreError("model_review_round_limit")
+
+                window = None
+                if goal.window_id:
+                    try:
+                        window = self.control_store.get_window(goal.window_id)
+                    except TaskStoreError:
+                        window = None
+                needed_retries = 2 if review_id is not None else 1
+                if (
+                    window is not None
+                    and not window.continuous
+                    and _routing_retries_spent(history) + needed_retries > window.max_retries
+                ):
+                    raise TaskStoreError("routing_retry_budget_exhausted")
+
+                source_plan = planned.get(source_id)
+                try:
+                    base = self._approved_base(producer)
+                except TaskStoreError:
+                    base = head_sha
+                repair_decision = None
+                if self.task_resolver is not None and source_plan is not None:
+                    repair_decision = self._resolve_with_review(source_plan, goal=goal)
+                repair_executor = repair_decision["executor_kind"] if repair_decision else producer.executor_kind
+                title = (
+                    self._execution_title(goal, source_plan)
+                    if source_plan is not None
+                    else producer.title
+                )
+                idem = f"landing:{identity or goal.id}:head:{head_sha}:check:{check_name}:round:{len(rounds) + 1}"
+                repair = self.store.create_task(
+                    title=title,
+                    repository=goal.repository,
+                    executor_kind=repair_executor,
+                    binding_ref=repair_decision["binding_ref"] if repair_decision else producer.binding_ref,
+                    model_profile_ref="" if repair_decision else producer.model_profile_ref,
+                    branch=base if repair_executor in {"codex", "claude_code"} else "",
+                    permission_profile=producer.permission_profile,
+                    policy_ref=producer.policy_ref,
+                    idempotency_key=idem,
+                )
+                if repair_decision is not None:
+                    self._record_model_selection(repair, repair_decision)
+                if source_plan is not None and goal.artifact_digest:
+                    freeze_contract(self.store, repair, goal=goal, plan_task=source_plan, base_commit=base)
+                    freeze_handoff_contract(self.store, repair, goal=goal, plan_task=source_plan, base_commit=base)
+                producer_identity = dict(accepted)
+                nodeids = tuple(line for line in failed_lines if line.startswith("FAILED "))[:20]
+                findings = [
+                    {"severity": "high", "title": f"required check failed: {check_name}", "message": line}
+                    for line in nodeids
+                ] or [
+                    {
+                        "severity": "high",
+                        "title": f"required check failed: {check_name}",
+                        "message": f"CI check {check_name} failed on head {head_sha}",
+                    }
+                ]
+                repair_doc = {
+                    "review_task_id": review_task_id,
+                    "findings": findings,
+                    "producer": producer_identity,
+                    "check_name": check_name,
+                    "head_sha": head_sha,
+                }
+                repair_doc["review_digest"] = model_review.digest({"verdict": "REJECT", "findings": findings})
+                self.store._bind_artifact_evidence(
+                    repair.id,
+                    category="ReviewRepair",
+                    label=repair.execution_id,
+                    document=repair_doc,
+                )
+                role = source_plan.agent_role if source_plan is not None else ""
+                self.control_store.escalate_goal_task(
+                    goal.id,
+                    goal_revision=goal.revision,
+                    plan_task_id=source_id,
+                    from_task_id=producer.id,
+                    to_task_id=repair.id,
+                    from_role=role,
+                    to_role=role,
+                    reason=reason,
+                )
+                outcome = {
+                    "plan_task_id": source_id,
+                    "from_task_id": producer.id,
+                    "to_task_id": repair.id,
+                    "reason": reason,
+                }
+                if owns_transaction:
+                    self.store._conn.execute("COMMIT")
+            except BaseException:
+                if owns_transaction:
+                    self.store._conn.execute("ROLLBACK")
+                raise
+        self.control_store.refresh_goal_status(goal_id)
+        return outcome
+
     def escalate_failed_tasks(self, goal_id: str) -> tuple[dict[str, Any], ...]:
         """Retry FAILED agent_team tasks by measured tier (legacy resolvers use roles).
 

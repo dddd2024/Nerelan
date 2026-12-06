@@ -2627,6 +2627,7 @@ class CombinedTrustedHost:
                 autonomy=self._autonomy_service,
                 github=RoutedLandingGitHubAdapter(self._control_store),
                 owner_decisions=self._landing_owner_decisions,
+                goals=self._goal_service,
                 source_issue_closed=self._goal_service.stop_if_source_closed,
                 require_conflict_source_open=self._goal_service.require_source_open_for_conflict_push)
             from .workspace_reclaim import configured_disk_guard
