@@ -93,6 +93,36 @@ class LiveLandingGitHubAdapter:
                     suite=(row.get("check_suite") or {}).get("id"))
         return {"checks": checks}
 
+    def observe_failed_check_summary(self, state, check_name):
+        """Return up to 20 bounded pytest FAILED lines from the GitHub Actions job log."""
+        checks = self.observe_checks(state).get("checks", {})
+        check = checks.get(check_name) or {}
+        job_id = check.get("id")
+        if not job_id:
+            return ()
+        try:
+            log_text = self._run(
+                ["gh", "api", f"repos/{state['repository']}/actions/jobs/{job_id}/logs"],
+                json_output=False,
+            )
+        except (GitHubAdapterError, OSError, ValueError):
+            return ()
+        failed = []
+        for raw in str(log_text or "").splitlines():
+            # Actions logs often prepend a UTC timestamp before the pytest line.
+            idx = raw.find("FAILED ")
+            if idx == -1:
+                continue
+            prefix = raw[:idx].strip()
+            if prefix and not (len(prefix) >= 20 and prefix[4:5] == "-" and prefix.endswith("Z")):
+                continue
+            line = raw[idx:].strip()[:240]
+            if line not in failed:
+                failed.append(line)
+                if len(failed) >= 20:
+                    break
+        return tuple(failed)
+
     def observe_main(self, state, main_sha):
         """Whether main's own required checks stop merges, and which of their runs to rerun.
 

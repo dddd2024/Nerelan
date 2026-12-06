@@ -399,7 +399,11 @@ class ProgressGitHub(FakeGitHubAdapter):
         self.accepted = True
         self.premerge = True
         self.bad_check = None
+        self.failed_summary = ("FAILED tests/platform_v1/test_owner_window.py::test_continuous_window",)
         self.fail = False
+
+    def observe_failed_check_summary(self, state, check_name):
+        return self.failed_summary
 
     def observe_pr(self, state):
         from reverse_agent.platform_v1.github_adapter import GitHubAdapterError
@@ -463,6 +467,117 @@ def progress_loop(tmp_path, monkeypatch):
 def step(loop, state, window, now):
     now[0] += 60001
     return loop.tick(state["identity"], window_id=window.id)
+
+
+def test_failed_current_head_check_creates_one_bounded_frozen_repair(tmp_path, monkeypatch):
+    from reverse_agent.platform_v1 import artifact_handoff as artifacts, functional_validation as fv
+    from reverse_agent.platform_v1.goal_service import GoalService
+    from reverse_agent.platform_v1.unattended_coordinator import UnattendedCoordinator
+
+    store, window, state, github, loop, now = progress_loop(tmp_path, monkeypatch)
+    goal_service = GoalService(store=store.task_store, control_store=store, max_review_rounds=3)
+    base = "a" * 40
+    saved = store.save_goal_plan(
+        state["goal_id"],
+        expected_revision=1,
+        spec_markdown="spec",
+        plan_markdown="plan",
+        tasks=[
+            {"id": "implement", "title": "Implement", "instruction": "Fix", "capability": "execute_task",
+             "kind": "code", "allowed_paths": ["app.py"],
+             "validation_checks": [{"profile_id": "python_pytest", "working_directory": ".", "targets": ["tests/test_a.py"]}]},
+            {"id": "review", "title": "Review", "instruction": "Review", "capability": "validate_task",
+             "kind": "review", "dependencies": ["implement"], "artifact_input": {"plan_task_id": "implement"}},
+        ],
+        acceptance_criteria=["green CI"],
+    )
+    store.approve_goal(saved.id, expected_revision=saved.revision)
+    producer = store.task_store.create_task(
+        title="Implement", repository=saved.repository, executor_kind="deterministic_fixture", idempotency_key="p1895-impl"
+    )
+    reviewer = store.task_store.create_task(
+        title="Review", repository=saved.repository, executor_kind="deterministic_fixture", idempotency_key="p1895-rev"
+    )
+    store.link_goal_task(saved.id, goal_revision=saved.revision, plan_task_id="implement", task_id=producer.id, dependencies=(), seq=0)
+    store.link_goal_task(saved.id, goal_revision=saved.revision, plan_task_id="review", task_id=reviewer.id, dependencies=("implement",), seq=1)
+    goal = store.get_goal(saved.id)
+    plan_impl = goal_service._normalize_task(goal.tasks[0], seq=0)
+    fv.freeze_contract(store.task_store, producer, goal=goal, plan_task=plan_impl, base_commit=base)
+    artifacts.freeze_handoff_contract(store.task_store, producer, goal=goal, plan_task=plan_impl, base_commit=base)
+    store.task_store._bind_artifact_evidence(
+        producer.id, category=artifacts.ACCEPTED_CATEGORY, label=producer.execution_id,
+        document={"commit": github.head, "ref": "refs/nerelan/accepted/p1895", "result_digest": "d" * 64, "tree": "e" * 40},
+    )
+    loop.goals = goal_service
+    github.bad_check = "red"
+
+    first = step(loop, state, window, now)
+    assert first["parking_reason"] == "required_check_failed:baseline"
+    repairs = [row for row in store.list_task_escalations(saved.id) if row["reason"].startswith("model_review_repair:")]
+    assert len(repairs) == 1
+    repair_task = store.task_store.get_task(repairs[0]["to_task_id"])
+    repair_evidence = artifacts._load_evidence(repair_task, "ReviewRepair", repair_task.execution_id)
+    assert repair_evidence["review_task_id"] == reviewer.id
+    assert repair_evidence["producer"]["commit"] == github.head
+    assert repair_evidence["producer"]["execution_id"] == producer.execution_id
+    assert repair_evidence["findings"][0]["message"] == "FAILED tests/platform_v1/test_owner_window.py::test_continuous_window"
+    assert fv.load_contract(repair_task) is not None
+    assert artifacts.load_handoff_contract(repair_task) is not None
+
+    # Repeat tick on the same head must not duplicate the repair.
+    assert step(loop, state, window, now)["parking_reason"] == "required_check_failed:baseline"
+    assert len(store.list_task_escalations(saved.id)) == 1
+
+    # Coordinator recognizes required_check_failed as republishable once review passes.
+    coord = UnattendedCoordinator(store=store.task_store, control_store=store, autonomy=loop.autonomy,
+                                  router=None, workspace_root=tmp_path, landing_loop=loop, goals=goal_service)
+    assert coord._republishes_rejected_head(goal, repair_task, {"commit": "b" * 40}, first) is False
+
+    # Round limit stops additional check-failure repairs cleanly.
+    github.head = "b" * 40
+    new_state = store.ensure_landing(repository=saved.repository, goal_id=saved.id, pr_number=1, head_sha=github.head, review_round=2)
+    second = step(loop, new_state, window, now)
+    assert second["parking_reason"] == "required_check_failed:baseline"
+    github.head = "c" * 40
+    third_state = store.ensure_landing(repository=saved.repository, goal_id=saved.id, pr_number=1, head_sha=github.head, review_round=3)
+    assert step(loop, third_state, window, now)["parking_reason"] == "model_review_round_limit"
+
+
+def test_live_landing_observe_failed_check_summary_uses_actions_job_logs(tmp_path):
+    from reverse_agent.platform_v1.github_adapter import GitHubAdapterError
+    from reverse_agent.platform_v1.live_landing import LiveLandingGitHubAdapter
+
+    adapter = LiveLandingGitHubAdapter(tmp_path)
+    calls = []
+
+    def fake_run(args, *, json_output=True, verdict=False, checker=False):
+        calls.append((list(args), json_output))
+        if "check-runs" in args[-1]:
+            return [{"check_runs": [{"id": 9988, "name": "baseline", "head_sha": "a" * 40,
+                                     "status": "completed", "conclusion": "failure",
+                                     "completed_at": "2026-12-06T00:00:00Z", "app": {"slug": "github-actions"}}]}]
+        assert args == ["gh", "api", "repos/owner/repo/actions/jobs/9988/logs"]
+        assert json_output is False
+        return (
+            "2026-12-06T07:09:12.1234567Z passed 10\n"
+            "2026-12-06T07:09:12.1234568Z FAILED tests/platform_v1/test_a.py::test_one\n"
+            "FAILED tests/platform_v1/test_b.py::test_two - AssertionError\n"
+        )
+
+    adapter._run = fake_run
+    summary = adapter.observe_failed_check_summary({"repository": "owner/repo", "head_sha": "a" * 40}, "baseline")
+    assert summary == (
+        "FAILED tests/platform_v1/test_a.py::test_one",
+        "FAILED tests/platform_v1/test_b.py::test_two - AssertionError",
+    )
+
+    def fail_logs(args, *, json_output=True, verdict=False, checker=False):
+        if "logs" in args[-1]:
+            raise GitHubAdapterError("logs_unavailable")
+        return fake_run(args, json_output=json_output)
+
+    adapter._run = fail_logs
+    assert adapter.observe_failed_check_summary({"repository": "owner/repo", "head_sha": "a" * 40}, "baseline") == ()
 
 
 def test_unattended_accept_to_merge_and_restart_receipt(tmp_path, monkeypatch):

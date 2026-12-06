@@ -501,7 +501,9 @@ class UnattendedCoordinator:
         reason = str(landing.get("parking_reason") or "")
         if (landing.get("head_sha") == accepted.get("commit")
                 or not (landing.get("phase") == "WAITING"
-                        or landing.get("phase") == "BLOCKED" and (not reason or "reject" in reason or reason == "landing_head_race"))):
+                        or landing.get("phase") == "BLOCKED"
+                        and (not reason or "reject" in reason or reason == "landing_head_race"
+                             or reason.startswith("required_check_failed:")))):
             return False
         comment = self.control_store.landing_operation(landing["identity"], "review_comment")
         if comment is None or comment["status"] != "SUCCEEDED":
@@ -535,7 +537,7 @@ class UnattendedCoordinator:
         reason = str(landing.get("parking_reason") or "")
         if (landing.get("head_sha") == accepted.get("commit")
                 or landing.get("phase") != "BLOCKED"
-                or reason
+                or (reason and not reason.startswith("required_check_failed:"))
                 or self.control_store.landing_operation(landing["identity"], "review_comment") is not None):
             return False
         review = self._planned_review(goal, task)
