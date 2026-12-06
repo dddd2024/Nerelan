@@ -387,7 +387,8 @@ def _window_renewed_since(
 
 
 class ModelSelectionError(ValueError):
-    def __init__(self, reason: str, *, excluded: list[dict[str, Any]], refusals: Sequence[str] = (), pin: str = ""):
+    def __init__(self, reason: str, *, excluded: list[dict[str, Any]], refusals: Sequence[str] = (),
+                 pin: str = "", reliability_recheck: bool = False):
         super().__init__(reason)
         # The pinned binding's own refusal leads the list so the 10-row cap cannot hide it (#1521).
         shown = [row for row in excluded if pin and row.get("binding_id") == pin] + [
@@ -402,9 +403,12 @@ class ModelSelectionError(ValueError):
             pin_row = next((row for row in excluded if row.get("binding_id") == pin), None)
             self.decision["pin"] = pin
             self.decision["pin_filter"] = pin_row.get("filter") if pin_row else "pin_not_candidate"
-        resources = [row for row in excluded if row.get("filter") in {
+        temporary = {
             "account_quarantined", "quota_exhausted", "weekly_pace",
             "pool_concurrency_limit", "pool_rpm_limit", "pool_tpm_limit"}
+        if reliability_recheck:
+            temporary.add("execution_reliability_backoff")
+        resources = [row for row in excluded if row.get("filter") in temporary
                      and (not pin or row.get("binding_id") == pin)]
         if resources:
             due = [row["retry_at"] for row in resources if type(row.get("retry_at")) in (int, float)
@@ -787,10 +791,15 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
                                     excluded=excluded, refusals=refused_models, pin=pin)
         error.decision["reset"] = reset_decision(reset_signal, now=now, buffer=reset_buffer, demand=False)
         raise error
+    # Unreliable unproven routes (#1890) may only enter via bounded exploration,
+    # never by crowding out a healthy alternative during liveness/retry/quota/review narrowing.
+    def _is_unreliable_unproven(c: Mapping[str, Any]) -> bool:
+        return bool(c["unproven"] and not c.get("execution_reliability", {}).get("reliable", True))
     has_held_qualifying = any(c["tier"] >= difficulty and (c.get("quota_admission") or {}).get("decision") == "quota_wait"
                              for c in ranked)
     if has_held_qualifying and not failed_model and not stall_tier and not refused_models and any(
             c["tier"] >= difficulty and c["liveness_rank"] == LIVENESS_CLEAN
+            and not _is_unreliable_unproven(c)
             and (c.get("quota_admission") or {}).get("decision") != "quota_wait" for c in ranked):
         # Keep an explicit pin. An unpinned task can queue on its qualified held
         # binding when every qualifying option is held, and dispatch checks again.
@@ -808,26 +817,27 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
         # reaches it, only the strongest tier present competes, so a stall never moves a
         # step to a weaker model than the one that stalled.
         floor = max(difficulty, stall_tier)
-        top = max(c["tier"] for c in ranked)
+        reliable_ranked = [c for c in ranked if not _is_unreliable_unproven(c)]
+        tier_source = reliable_ranked or ranked
+        top = max(c["tier"] for c in tier_source)
         eligible = set()
         if failed_model and not refused_models:
             # A capability retry must still reach the models escalation needs: a higher
             # tier first, then a distinct model at the failed tier. A cooling one among
             # them is ranked lower, never removed in favour of the model that just failed.
-            eligible = {c["binding_id"] for c in ranked if c["tier"] > failed_tier} or {
-                c["binding_id"] for c in ranked if c["tier"] == failed_tier
+            eligible = {c["binding_id"] for c in tier_source if c["tier"] > failed_tier} or {
+                c["binding_id"] for c in tier_source if c["tier"] == failed_tier
                 and identity(c["model_id"]) != identity(failed_model)}
             floor = max(floor, failed_tier)
-        eligible = eligible or {c["binding_id"] for c in ranked if c["tier"] >= floor} or {
-            c["binding_id"] for c in ranked if c["tier"] == top}
-        # An unreliable unproven route (#1890) must not knock a cooling reliable
-        # route out of contention before capability/provenness rules run.
-        reliable_eligible = {c["binding_id"] for c in ranked if c["binding_id"] in eligible
-                             and c.get("execution_reliability", {}).get("reliable", True)}
-        best = min(c["liveness_rank"] for c in ranked if c["binding_id"] in (reliable_eligible or eligible))
+        eligible = eligible or {c["binding_id"] for c in tier_source if c["tier"] >= floor} or {
+            c["binding_id"] for c in tier_source if c["tier"] == top}
+        ranked_top = max(c["tier"] for c in ranked)
+        stall_eligible = {c["binding_id"] for c in ranked if c["tier"] >= floor} or {
+            c["binding_id"] for c in ranked if c["tier"] == ranked_top}
+        best = min(c["liveness_rank"] for c in ranked if c["binding_id"] in eligible)
         kept = []
         for item in ranked:
-            below_floor = bool(stall_tier) and item["binding_id"] not in eligible
+            below_floor = bool(stall_tier) and item["binding_id"] not in stall_eligible
             if item["binding_id"] == pin or (item["liveness_rank"] <= best and not below_floor):
                 kept.append(item)
                 continue
@@ -852,10 +862,6 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
     pool = [c for c in ranked if c["tier"] >= difficulty] if strict_floor else ranked
     if not pool:
         raise ModelSelectionError("review_not_independent", excluded=excluded)
-    # Unreliable unproven routes (#1890) may only enter via bounded exploration,
-    # never by crowding out a healthy alternative during retry/quota/review narrowing.
-    def _is_unreliable_unproven(c: Mapping[str, Any]) -> bool:
-        return bool(c["unproven"] and not c.get("execution_reliability", {}).get("reliable", True))
     if quota_held_binding and quota_preferred_tier and not pinned:
         # #1313 D: prefer an equal or stronger route when it can dispatch. The
         # task floor still admits a lower-tier route when no such route is ready.
@@ -966,6 +972,8 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
                 raise ModelSelectionError(
                     "review_not_independent" if artifact_review else "no_runnable_model",
                     excluded=excluded, pin=pin,
+                    reliability_recheck=(not failed_model and not artifact_review
+                                         and difficulty <= 4 and exploration_budget > 0),
                 )
             chosen, reason = pinned, "exploration"
         else:
@@ -979,7 +987,12 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
                 excluded.append({"binding_id": item["binding_id"], "model_id": item["model_id"],
                                  "filter": "execution_reliability_backoff"})
                 excluded_tiers[item["binding_id"]] = item["tier"]
-        raise ModelSelectionError("review_not_independent" if artifact_review else "no_runnable_model", excluded=excluded)
+        raise ModelSelectionError(
+            "review_not_independent" if artifact_review else "no_runnable_model",
+            excluded=excluded,
+            reliability_recheck=(not failed_model and not artifact_review
+                                 and difficulty <= 4 and exploration_budget > 0),
+        )
     elif reliable_qualifying and (has_healthy_qualifying or not clean_unproven or bool(failed_model) or difficulty > 4):
         chosen = reliable_qualifying[0]
     elif clean_unproven and not failed_model and difficulty <= 4:

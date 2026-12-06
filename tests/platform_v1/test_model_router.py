@@ -1151,3 +1151,47 @@ def test_retry_narrowing_filters_unreliable_unproven_routes_before_discarding_he
     )
     assert review_result["binding_ref"] == "healthy-same"
     assert review_result["reason"] == "retry_different_model"
+
+    cooling_peer = candidate("healthy-cooling", "kimi-k3", "subscription")
+    cooling_peer["quota"] = {"status": "cooldown", "until": "2099-01-01T00:00:00Z"}
+    for kind, extra in (("code", {}), ("review", {"author_models": ("glm-5.3",)})):
+        res = model_router.select_model(
+            [candidate("flaky-high", "m4", cost="free"), cooling_peer],
+            difficulty=3, kind=kind, failed_model="opus", failed_tier=3,
+            profiles={"flaky-high": _unreliable_profile(kind=kind)},
+            capability_table=table, exploration_budget=0, **extra,
+        )
+        assert res["binding_ref"] == "healthy-cooling"
+        assert res["reason"] == "retry_different_model"
+
+
+def test_missed_exploration_backoff_sets_temporary_resource_blocked():
+    from reverse_agent.platform_v1 import capability_benchmarks as cb
+    from reverse_agent.platform_v1 import goal_service, model_router
+    from reverse_agent.platform_v1.routing_capabilities import CapabilityTable
+    from tests.platform_v1.test_capability_benchmarks import five_models
+    table = CapabilityTable()
+    table.benchmarks = cb.BenchmarkPriors(five_models(second_source=False))
+    pool = [candidate("flaky", "m4", cost="free")]
+    profiles = {"flaky": _unreliable_profile(kind="code")}
+
+    with pytest.raises(model_router.ModelSelectionError) as exc_info:
+        model_router.select_model(
+            pool, difficulty=3, kind="code", profiles=profiles,
+            capability_table=table, exploration_budget=0.1, exploration_draw=1.0,
+        )
+    assert exc_info.value.decision["temporary_resource_blocked"] is True
+    assert exc_info.value.decision["excluded_summary"] == {"execution_reliability_backoff": 1}
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("REVERSE_AGENT_MULTI_ACCOUNT_ENABLED", "1")
+        wait = goal_service._initial_resource_wait(exc_info.value.decision)
+        assert wait is not None and wait["kind"] == "resource"
+
+    with pytest.raises(model_router.ModelSelectionError) as exc_rev:
+        model_router.select_model(
+            pool, difficulty=3, kind="review", author_models=("glm-5.3",),
+            profiles={"flaky": _unreliable_profile(kind="review")},
+            capability_table=table, exploration_budget=0.1, exploration_draw=1.0,
+        )
+    assert "temporary_resource_blocked" not in exc_rev.value.decision
