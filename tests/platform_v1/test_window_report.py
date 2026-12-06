@@ -343,3 +343,39 @@ def test_accepted_delivery_costs_aggregate_escalations_durable_acceptance_and_pa
     assert summary["cost_coverage"] == "partial"
     assert summary["avg_cost_micro_units_per_delivery"] == 90.0
     assert "## Accepted delivery unit costs" in render_markdown(report)
+
+
+def test_amended_goal_revision_cannot_borrow_prior_revision_acceptance():
+    store = TaskStore(":memory:")
+    control = PlatformControlStore(store)
+    autonomy = AutonomyService(control_store=control, capabilities=CapabilityRegistry())
+    window = _budget_window(autonomy, policy_id="amend-cost", max_tokens=0, reservation=0)
+
+    g = control.create_goal(title="Amendable", objective="V1", repository="dddd2024/Nerelan", idempotency_key="gamend", window_id=window.id)
+    v1_impl = store.create_task(title="v1-impl", repository="dddd2024/Nerelan")
+    v1_rev = store.create_task(title="v1-rev", repository="dddd2024/Nerelan")
+    store._conn.execute("UPDATE tasks SET status='READY_FOR_REVIEW' WHERE id=?", (v1_impl.id,))
+    store._conn.execute("UPDATE tasks SET status='COMPLETED' WHERE id=?", (v1_rev.id,))
+    control.link_goal_task(g.id, goal_revision=1, plan_task_id="implement", task_id=v1_impl.id, dependencies=(), seq=1)
+    control.link_goal_task(g.id, goal_revision=1, plan_task_id="review", task_id=v1_rev.id, dependencies=("implement",), seq=2)
+    store._bind_artifact_evidence(
+        v1_impl.id, category="AcceptedArtifact", label=v1_impl.execution_id,
+        document={"task_id": v1_impl.id, "goal_revision": 1, "commit": "a" * 40, "tree": "b" * 40},
+    )
+    import json
+    store._conn.execute(
+        "INSERT INTO task_evidence (id, task_id, category, label, value, status, detail, raw_json_digest) "
+        "VALUES ('ev-mr-v1', ?, 'ModelReview', ?, 'accept', 'BOUND', ?, 'mr-v1')",
+        (v1_rev.id, v1_rev.execution_id, json.dumps({"verdict": "ACCEPT", "head": "a" * 40})),
+    )
+
+    # Goal moves to revision 2 with a new unreviewed task in READY_FOR_REVIEW.
+    v2_impl = store.create_task(title="v2-impl", repository="dddd2024/Nerelan")
+    store._conn.execute("UPDATE tasks SET status='READY_FOR_REVIEW' WHERE id=?", (v2_impl.id,))
+    store._conn.execute("UPDATE platform_goals SET status='COMPLETED', revision=2 WHERE id=?", (g.id,))
+    control.link_goal_task(g.id, goal_revision=2, plan_task_id="implement", task_id=v2_impl.id, dependencies=(), seq=1)
+    store._conn.commit()
+
+    report = build_report(control, store, window.id)
+    assert report["accepted_delivery_costs"] == []
+    assert report["cost_per_accepted_delivery"]["accepted_goal_count"] == 0

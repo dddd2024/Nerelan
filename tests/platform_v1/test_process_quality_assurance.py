@@ -286,3 +286,48 @@ def test_quick_start_to_router_pipeline_enforces_change_risk_r2():
     assert decision["binding_ref"] == "opencode/proven-mid"
     assert decision["strict_quality_floor"] is True
     assert decision["change_risk"] == "R2"
+
+
+def test_pinned_unreliable_exploration_also_blocked_by_strict_quality_floor():
+    from reverse_agent.platform_v1.model_router import select_model
+
+    unreliable = {
+        "binding_id": "opencode/unproven-pinned",
+        "executor_id": "opencode",
+        "model_id": "provider/unproven-free",
+        "cost_class": "free",
+        "availability": {"state": "AVAILABLE"},
+    }
+    profiles = {
+        "opencode/unproven-pinned": {
+            "execution_reliability": {
+                "code": {"reliable": False, "consecutive_non_completions": 2, "non_completions": 2},
+            },
+        }
+    }
+    ok = select_model(
+        [unreliable],
+        difficulty=2,
+        kind="code",
+        pin="opencode/unproven-pinned",
+        profiles=profiles,
+        exploration_draw=0.0,
+        exploration_budget=0.5,
+        verifiability="high",
+        change_risk="R1",
+    )
+    assert ok["reason"] == "exploration"
+
+    for ver, risk in (("low", "R1"), ("high", "R2")):
+        with pytest.raises(ValueError, match="no_runnable_model"):
+            select_model(
+                [unreliable],
+                difficulty=2,
+                kind="code",
+                pin="opencode/unproven-pinned",
+                profiles=profiles,
+                exploration_draw=0.0,
+                exploration_budget=0.5,
+                verifiability=ver,
+                change_risk=risk,
+            )

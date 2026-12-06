@@ -1014,6 +1014,7 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
         if _is_unreliable_unproven(pinned):
             allow_pinned_probe = (
                 not failed_model and not artifact_review and difficulty <= 4
+                and not strict_quality_floor
                 and exploration_budget > 0
                 and exploration_draw * exploration_backoff(
                     pinned.get("execution_reliability", {}).get("consecutive_non_completions", 0),
@@ -1028,7 +1029,8 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
                     "review_not_independent" if artifact_review else "no_runnable_model",
                     error_pin=pin,
                     reliability_recheck=(not failed_model and not artifact_review
-                                         and difficulty <= 4 and exploration_budget > 0),
+                                         and difficulty <= 4 and not strict_quality_floor
+                                         and exploration_budget > 0),
                 )
             chosen, reason = pinned, "exploration"
         else:

@@ -107,7 +107,7 @@ def _all_goal_task_rows(control_store: Any, task_store: TaskStore, goal_id: str)
     seen: dict[str, dict[str, Any]] = {}
     try:
         links = conn.execute(
-            "SELECT l.plan_task_id, l.task_id, t.status, t.failure_classification "
+            "SELECT l.goal_revision, l.plan_task_id, l.task_id, t.status, t.failure_classification "
             "FROM platform_goal_task_links l JOIN tasks t ON t.id = l.task_id "
             "WHERE l.goal_id = ? ORDER BY l.goal_revision ASC, l.seq ASC, l.rowid ASC",
             (goal_id,),
@@ -117,6 +117,7 @@ def _all_goal_task_rows(control_store: Any, task_store: TaskStore, goal_id: str)
     for r in links:
         tid = str(r["task_id"])
         seen[tid] = {
+            "goal_revision": int(r["goal_revision"] or 0),
             "plan_task_id": str(r["plan_task_id"] or ""),
             "task_id": tid,
             "status": str(r["status"] or ""),
@@ -126,7 +127,7 @@ def _all_goal_task_rows(control_store: Any, task_store: TaskStore, goal_id: str)
         }
     try:
         escalations = conn.execute(
-            "SELECT e.plan_task_id, e.from_task_id, e.to_task_id, e.reason, "
+            "SELECT e.goal_revision, e.plan_task_id, e.from_task_id, e.to_task_id, e.reason, "
             "ft.status AS from_status, ft.failure_classification AS from_failure, "
             "tt.status AS to_status, tt.failure_classification AS to_failure "
             "FROM platform_task_escalations e "
@@ -138,12 +139,14 @@ def _all_goal_task_rows(control_store: Any, task_store: TaskStore, goal_id: str)
     except Exception:
         escalations = []
     for e in escalations:
+        rev = int(e["goal_revision"] or 0)
         pid = str(e["plan_task_id"] or "")
         reason = str(e["reason"] or "")
         from_id = str(e["from_task_id"] or "")
         to_id = str(e["to_task_id"] or "")
         if from_id and from_id not in seen:
             seen[from_id] = {
+                "goal_revision": rev,
                 "plan_task_id": pid,
                 "task_id": from_id,
                 "status": str(e["from_status"] or ""),
@@ -155,6 +158,7 @@ def _all_goal_task_rows(control_store: Any, task_store: TaskStore, goal_id: str)
             entry = seen.get(to_id)
             if entry is None:
                 entry = {
+                    "goal_revision": rev,
                     "plan_task_id": pid,
                     "task_id": to_id,
                     "status": str(e["to_status"] or ""),
@@ -169,6 +173,7 @@ def _all_goal_task_rows(control_store: Any, task_store: TaskStore, goal_id: str)
         return list(seen.values())
     return [
         {
+            "goal_revision": int(link.get("goal_revision") or 0),
             "plan_task_id": str(link.get("plan_task_id") or ""),
             "task_id": str(link["task_id"]),
             "status": str(link.get("status") or ""),
@@ -183,33 +188,75 @@ def _all_goal_task_rows(control_store: Any, task_store: TaskStore, goal_id: str)
 def _goal_acceptance_basis(
     task_store: TaskStore, goal: Any, task_rows: list[dict[str, Any]]
 ) -> str | None:
-    """Require durable acceptance evidence rather than EXECUTION_ONLY completion (#1533)."""
+    """Require durable acceptance evidence bound to the current Goal revision (#1533)."""
     import json
     conn = task_store._conn
+    current_rev = int(getattr(goal, "revision", 1) or 1)
+    current_tasks = [r for r in task_rows if r.get("active") and int(r.get("goal_revision") or 0) == current_rev]
+    task_ids = [r["task_id"] for r in current_tasks]
+    placeholders = ",".join("?" for _ in task_ids)
+
+    accepted_commits: set[str] = set()
+    accepted_task_ids: set[str] = set()
+    if task_ids:
+        try:
+            accepted_rows = conn.execute(
+                f"SELECT task_id, detail FROM task_evidence WHERE task_id IN ({placeholders}) "
+                "AND category = 'AcceptedArtifact' AND status = 'BOUND'",
+                tuple(task_ids),
+            ).fetchall()
+        except Exception:
+            accepted_rows = []
+        for ar in accepted_rows:
+            try:
+                adoc = json.loads(ar["detail"] or "{}")
+            except (TypeError, ValueError):
+                continue
+            doc_rev = adoc.get("goal_revision")
+            if doc_rev is not None and int(doc_rev) != current_rev:
+                continue
+            accepted_task_ids.add(str(ar["task_id"]))
+            if isinstance(adoc.get("commit"), str) and adoc["commit"]:
+                accepted_commits.add(adoc["commit"])
+            if isinstance(adoc.get("source_head"), str) and adoc["source_head"]:
+                accepted_commits.add(adoc["source_head"])
+
+    pub_commits: set[str] = set()
+    if current_rev > 1 and task_ids:
+        try:
+            pub_rows = conn.execute(
+                f"SELECT commit_sha FROM platform_publications WHERE task_id IN ({placeholders})",
+                tuple(task_ids),
+            ).fetchall()
+            pub_commits = {str(r["commit_sha"] or "") for r in pub_rows if r["commit_sha"]}
+        except Exception:
+            pub_commits = set()
+
     try:
         landed = conn.execute(
-            "SELECT 1 FROM platform_landing_state WHERE goal_id = ? AND phase = 'COMPLETE' LIMIT 1",
+            "SELECT head_sha FROM platform_landing_state WHERE goal_id = ? AND phase = 'COMPLETE' LIMIT 1",
             (goal.id,),
         ).fetchone()
-        if landed:
-            return "landing_merged"
-        merged_receipt = conn.execute(
-            "SELECT 1 FROM platform_landing_receipts r "
-            "JOIN platform_landing_state s ON s.identity = r.identity "
-            "WHERE s.goal_id = ? AND r.operation = 'merge' AND r.outcome = 'SUCCEEDED' LIMIT 1",
-            (goal.id,),
-        ).fetchone()
-        if merged_receipt:
-            return "landing_merged"
+        if not landed:
+            landed = conn.execute(
+                "SELECT s.head_sha FROM platform_landing_receipts r "
+                "JOIN platform_landing_state s ON s.identity = r.identity "
+                "WHERE s.goal_id = ? AND r.operation = 'merge' AND r.outcome = 'SUCCEEDED' LIMIT 1",
+                (goal.id,),
+            ).fetchone()
+        if landed and not (
+            current_tasks and any(r["status"] in {"PENDING", "PREPARING_WORKSPACE", "RUNNING", "FAILED", "BLOCKED"} for r in current_tasks)
+        ):
+            head_sha = str(landed["head_sha"] or "")
+            if current_rev <= 1 or not current_tasks or (head_sha and head_sha in (accepted_commits | pub_commits)):
+                return "landing_merged"
     except Exception:
         pass
 
-    if getattr(goal, "status", "") != "COMPLETED" or not task_rows:
+    if getattr(goal, "status", "") != "COMPLETED" or not current_tasks:
         return None
-    if any(r.get("active") and r.get("status") == "READY_FOR_REVIEW_FIXTURE" for r in task_rows):
+    if any(r.get("status") == "READY_FOR_REVIEW_FIXTURE" for r in current_tasks):
         return None
-    task_ids = [r["task_id"] for r in task_rows]
-    placeholders = ",".join("?" for _ in task_ids)
     try:
         dir_row = conn.execute(
             f"SELECT 1 FROM task_evidence WHERE task_id IN ({placeholders}) "
@@ -218,14 +265,9 @@ def _goal_acceptance_basis(
         ).fetchone()
         if dir_row:
             return "directory_delivery"
-        has_accepted_artifact = bool(conn.execute(
-            f"SELECT 1 FROM task_evidence WHERE task_id IN ({placeholders}) "
-            "AND category = 'AcceptedArtifact' AND status = 'BOUND' LIMIT 1",
-            tuple(task_ids),
-        ).fetchone())
-        if has_accepted_artifact:
+        if accepted_task_ids:
             review_rows = conn.execute(
-                f"SELECT e.detail FROM task_evidence e JOIN tasks t ON t.id = e.task_id "
+                f"SELECT e.task_id, e.detail FROM task_evidence e JOIN tasks t ON t.id = e.task_id "
                 f"WHERE e.task_id IN ({placeholders}) AND e.category = 'ModelReview' "
                 "AND e.status = 'BOUND' AND t.status IN ('READY_FOR_REVIEW', 'COMPLETED')",
                 tuple(task_ids),
@@ -240,8 +282,24 @@ def _goal_acceptance_basis(
                     or (payload.get("result") or {}).get("verdict")
                     or ""
                 ).upper()
-                if verdict == "ACCEPT":
-                    return "independent_model_review"
+                if verdict != "ACCEPT":
+                    continue
+                in_row = conn.execute(
+                    "SELECT detail FROM task_evidence WHERE task_id = ? AND category = 'ArtifactInput' AND status = 'BOUND' LIMIT 1",
+                    (r["task_id"],),
+                ).fetchone()
+                if in_row is not None:
+                    try:
+                        in_doc = json.loads(in_row["detail"] or "{}")
+                        prod_id = str((in_doc.get("producer") or {}).get("task_id") or "")
+                        if prod_id and prod_id not in accepted_task_ids:
+                            continue
+                    except (TypeError, ValueError):
+                        continue
+                rev_head = str(payload.get("head") or (payload.get("result") or {}).get("head") or "")
+                if rev_head and accepted_commits and rev_head not in accepted_commits:
+                    continue
+                return "independent_model_review"
     except Exception:
         return None
     return None
