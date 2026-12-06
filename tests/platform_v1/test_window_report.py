@@ -462,3 +462,130 @@ def test_local_delivery_and_advisory_review_findings_count_as_accepted_deliverie
     assert by_id[g_local.id]["acceptance_basis"] == "local_delivery"
     assert by_id[g_adv.id]["acceptance_basis"] == "independent_model_review"
     assert g_blk.id not in by_id
+
+
+def test_agent_planner_usage_is_persisted_and_included_in_accepted_delivery_costs(tmp_path):
+    import json
+    import subprocess
+    from reverse_agent.platform_v1.agent_planner import AgentPlanner, PlannerOutput
+    from reverse_agent.platform_v1.goal_service import GoalService
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "Tester"], check=True, capture_output=True)
+    (repo / "README.md").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "README.md"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-m", "init"], check=True, capture_output=True)
+
+    store = TaskStore(tmp_path / "tasks.sqlite3")
+    control = PlatformControlStore(store)
+    goals = GoalService(store=store, control_store=control)
+    autonomy = AutonomyService(control_store=control, capabilities=CapabilityRegistry())
+    window = _budget_window(autonomy, policy_id="planner-cost", max_tokens=0, reservation=0)
+
+    def _finish_local_delivery(goal_id: str, title: str, tok_in: int, cost: int):
+        task = store.create_task(title=title, repository="dddd2024/Nerelan")
+        store._conn.execute("UPDATE tasks SET status='COMPLETED' WHERE id=?", (task.id,))
+        store._conn.execute("UPDATE platform_goals SET status='COMPLETED' WHERE id=?", (goal_id,))
+        control.link_goal_task(goal_id, goal_revision=1, plan_task_id="T001", task_id=task.id, dependencies=(), seq=1)
+        store.add_evidence(
+            task.id, category="LocalDelivery", label=f"nerelan/{goal_id}", value="a" * 40,
+            status="DELIVERED", detail=json.dumps({"goal_id": goal_id, "task_id": task.id, "commit_sha": "a" * 40}),
+        )
+        store.append_usage_observation(
+            task.id, observation_id=f"u-{goal_id}", execution_id=task.execution_id, role="executor",
+            model_id="m", provider_id="p", source_kind="opencode", source_id="1", status="OBSERVED",
+            input_units=tok_in, cache_read_units=0, cache_write_units=0, output_units=50, reasoning_units=0, cost_micro_units=cost,
+        )
+
+    plan_json = json.dumps({"tasks": [{"id": "T001", "title": "impl", "instruction": "do", "difficulty": 2, "kind": "code", "dependencies": []}], "acceptance_criteria": ["ok"]})
+
+    # 1. Codex planner with full counters + micro-cost -> complete observed coverage including planner.
+    g_full = control.create_goal(title="Full planner telemetry", objective="Obj1", repository="dddd2024/Nerelan",
+                                 orchestration_mode="agent_team", idempotency_key="g-full", window_id=window.id)
+    p_full = AgentPlanner(
+        goal_service=goals,
+        roster_resolver=lambda _role: ("codex", "codex/gpt"),
+        binding_model=lambda _ref: "gpt-test",
+        repo_dir_for=lambda _repo: str(repo),
+        workspace_root=tmp_path / "wt",
+        runner=lambda **_: PlannerOutput(
+            plan_json, {"input_tokens": 100, "cached_input_tokens": 20, "output_tokens": 30, "cost_micro_units": 50}
+        ),
+    )
+    assert p_full.start(g_full.id, expected_revision=1, background=False)["status"] == "PLANNED"
+    _finish_local_delivery(g_full.id, "t-full", 200, 90)
+
+    # 2. Failed attempt with unknown usage + retry with OpenCode partial counters (no micro-cost).
+    g_part = control.create_goal(title="Retry partial planner", objective="Obj2", repository="dddd2024/Nerelan",
+                                 orchestration_mode="agent_team", idempotency_key="g-part", window_id=window.id)
+    calls = {"n": 0}
+
+    def retry_runner(**_):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return PlannerOutput("not json", None)
+        return PlannerOutput(plan_json, {"input_tokens": 120, "output_tokens": 45})
+
+    p_part = AgentPlanner(
+        goal_service=goals,
+        roster_resolver=lambda _role: ("opencode", "opencode/cheap"),
+        binding_model=lambda _ref: "cheap",
+        repo_dir_for=lambda _repo: str(repo),
+        workspace_root=tmp_path / "wt",
+        runner=retry_runner,
+    )
+    assert p_part.start(g_part.id, expected_revision=1, background=False)["status"] == "FAILED"
+    assert p_part.start(g_part.id, expected_revision=1, background=False)["status"] == "PLANNED"
+    _finish_local_delivery(g_part.id, "t-part", 100, 40)
+
+    # 3. Deterministic fast-path adds planning_attempts=1 with confirmed_zero (no penalty).
+    g_fast = control.create_goal(title="Fast path", objective="Obj3", repository="dddd2024/Nerelan",
+                                 orchestration_mode="agent_team", idempotency_key="g-fast", window_id=window.id)
+    p_fast = AgentPlanner(
+        goal_service=goals,
+        roster_resolver=lambda _role: ("codex", "codex/gpt"),
+        binding_model=lambda _ref: "gpt-test",
+        repo_dir_for=lambda _repo: str(repo),
+        workspace_root=tmp_path / "wt",
+        runner=lambda **_: pytest.fail("fast path must not invoke runner"),
+    )
+    assert p_fast.start(
+        g_fast.id, expected_revision=1, background=False,
+        fast_path_spec={"difficulty": 2, "allowed_paths": ["README.md"], "validation_checks": [{"profile_id": "python_pytest", "working_directory": "."}]},
+    )["status"] == "PLANNED"
+    _finish_local_delivery(g_fast.id, "t-fast", 150, 75)
+    store._conn.commit()
+
+    report = build_report(control, store, window.id)
+    by_id = {row["goal_id"]: row for row in report["accepted_delivery_costs"]}
+    assert set(by_id) == {g_full.id, g_part.id, g_fast.id}
+
+    df = by_id[g_full.id]
+    assert df["attempt_count"] == 2
+    assert df["planning_attempts"] == 1
+    assert df["usage_coverage"] == "observed"
+    assert df["total_tokens"] == 130 + 250
+    assert df["cost_coverage"] == "observed"
+    assert df["cost_micro_units"] == 50 + 90
+
+    dp = by_id[g_part.id]
+    assert dp["attempt_count"] == 3
+    assert dp["planning_attempts"] == 2
+    assert dp["failed_attempts"] == 1
+    assert dp["usage_coverage"] == "partial"
+    assert dp["total_tokens"] is None
+    assert dp["measured_tokens"] == 165 + 150
+    assert dp["cost_coverage"] == "partial"
+    assert dp["cost_micro_units"] is None
+
+    dz = by_id[g_fast.id]
+    assert dz["attempt_count"] == 2
+    assert dz["planning_attempts"] == 1
+    assert dz["usage_coverage"] == "observed"
+    assert dz["total_tokens"] == 200
+    assert dz["cost_coverage"] == "observed"
+    assert dz["cost_micro_units"] == 75
+    assert report["cost_per_accepted_delivery"]["total_planning_attempts"] == 4

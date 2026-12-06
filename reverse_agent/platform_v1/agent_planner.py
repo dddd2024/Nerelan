@@ -494,6 +494,7 @@ class AgentPlanner:
                     usage_status="confirmed_zero",
                 )
                 self._jobs[goal_id] = job
+            self._persist_planning_usage(job, goal, executor_kind="host_fast_path", binding_ref="deterministic")
             return self.status(goal_id)
         executor_kind, binding_ref = self._roster("planner")
         if executor_kind not in {"claude_code", "codex", "opencode"}:
@@ -575,6 +576,30 @@ class AgentPlanner:
                         goal.id, binding_ref, error, transient)
         with self._lock:
             job.status, job.error, job.finished_at, job.transient = outcome, error, time.time(), transient
+        self._persist_planning_usage(job, goal, executor_kind=executor_kind, binding_ref=binding_ref)
+
+    def _persist_planning_usage(
+        self, job: PlanJob, goal: Any, *, executor_kind: str, binding_ref: str
+    ) -> None:
+        recorder = getattr(getattr(self._goals, "control_store", None), "record_planning_usage", None)
+        if not callable(recorder):
+            return
+        usage_status = job.usage_status or ("observed_tokens" if job.usage is not None else "unknown")
+        wall = max(0.0, float(job.finished_at - job.started_at)) if job.finished_at >= job.started_at else None
+        try:
+            recorder(
+                goal.id,
+                goal_revision=int(getattr(goal, "revision", 1) or 1),
+                executor_kind=executor_kind,
+                binding_ref=binding_ref,
+                status=job.status,
+                usage_status=usage_status,
+                usage=job.usage,
+                error=job.error,
+                wall_seconds=wall,
+            )
+        except Exception as exc:  # noqa: BLE001 - best-effort telemetry persistence must not crash background job
+            LOG.warning("failed to persist planning usage goal=%s: %s", goal.id, exc)
 
 
 def build_fast_path_plan(

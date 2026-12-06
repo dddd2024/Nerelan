@@ -343,6 +343,84 @@ def _row_usage_state(row: Mapping[str, Any]) -> tuple[str, int, int]:
     return "partial", measured, cache_read
 
 
+def _planning_row_state(row: Mapping[str, Any], cost_eq_fn: Any) -> dict[str, Any]:
+    """Classify one persisted planning attempt without silently dropping cost or coverage gaps."""
+    executor_kind = str(row.get("executor_kind") or "")
+    usage_status = str(row.get("usage_status") or "")
+    failed = str(row.get("status") or "") == "FAILED"
+    raw_wall = row.get("wall_seconds")
+    wall = float(raw_wall) if isinstance(raw_wall, (int, float)) and raw_wall >= 0 else None
+    if usage_status == "confirmed_zero":
+        return {
+            "failed": failed,
+            "wall": wall,
+            "token_state": "observed",
+            "measured": 0,
+            "cache_read": 0,
+            "cost_eq": 0,
+            "cost_state": "observed",
+            "cost_micro": 0,
+        }
+    if usage_status != "observed_tokens":
+        return {
+            "failed": failed,
+            "wall": wall,
+            "token_state": "unknown",
+            "measured": 0,
+            "cache_read": 0,
+            "cost_eq": None,
+            "cost_state": "unknown",
+            "cost_micro": 0,
+        }
+    is_native = executor_kind in {"codex", "claude_code"}
+    if executor_kind == "codex":
+        required = ("input_units", "cache_read_units", "output_units")
+    elif executor_kind == "claude_code":
+        required = ("input_units", "cache_read_units", "cache_write_units", "output_units")
+    else:
+        required = ("input_units", "cache_read_units", "cache_write_units", "output_units", "reasoning_units")
+    present_any = any(type(row.get(k)) is int and row[k] >= 0 for k in _USAGE_COUNTERS)
+    if not present_any:
+        token_state = "unknown"
+        measured = 0
+        cache_read = 0
+        cost_eq = None
+    else:
+        complete = all(type(row.get(k)) is int and row[k] >= 0 for k in required)
+        token_state = "observed" if complete else "partial"
+        cache_read = int(row["cache_read_units"]) if type(row.get("cache_read_units")) is int and row["cache_read_units"] >= 0 else 0
+        reasoning = (
+            0
+            if is_native or type(row.get("reasoning_units")) is not int or row["reasoning_units"] < 0
+            else int(row["reasoning_units"])
+        )
+        measured = (
+            (int(row["input_units"]) if type(row.get("input_units")) is int and row["input_units"] >= 0 else 0)
+            + cache_read
+            + (int(row["cache_write_units"]) if type(row.get("cache_write_units")) is int and row["cache_write_units"] >= 0 else 0)
+            + (int(row["output_units"]) if type(row.get("output_units")) is int and row["output_units"] >= 0 else 0)
+            + reasoning
+        )
+        obs_like = {
+            "status": "OBSERVED" if token_state == "observed" else "PARTIAL",
+            "source_kind": "native_summary" if is_native else "opencode",
+            **{k: row.get(k) for k in _USAGE_COUNTERS},
+        }
+        cost_eq = cost_eq_fn(obs_like) if token_state == "observed" else None
+    cost_u = row.get("cost_micro_units")
+    has_cost = type(cost_u) is int and cost_u >= 0
+    return {
+        "failed": failed,
+        "wall": wall,
+        "token_state": token_state,
+        "measured": measured,
+        "cache_read": cache_read,
+        "cost_eq": cost_eq,
+        "cost_state": "observed" if has_cost else "unknown",
+        "cost_micro": int(cost_u) if has_cost else 0,
+    }
+
+
 def _accepted_delivery_costs(
     control_store: Any, task_store: TaskStore, goals: Any
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -356,6 +434,12 @@ def _accepted_delivery_costs(
         ).fetchone())
     except Exception:
         has_usage_table = False
+    try:
+        has_planning_table = bool(conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'platform_goal_planning_usage'"
+        ).fetchone())
+    except Exception:
+        has_planning_table = False
 
     deliveries: list[dict[str, Any]] = []
     for goal in goals:
@@ -365,11 +449,22 @@ def _accepted_delivery_costs(
         acceptance_basis = _goal_acceptance_basis(task_store, goal, task_rows)
         if acceptance_basis is None:
             continue
-        attempt_count = len(task_rows)
+        planning_rows: list[dict[str, Any]] = []
+        if has_planning_table:
+            try:
+                planning_rows = [dict(r) for r in conn.execute(
+                    "SELECT executor_kind, status, usage_status, input_units, cache_read_units, "
+                    "cache_write_units, output_units, reasoning_units, cost_micro_units, wall_seconds "
+                    "FROM platform_goal_planning_usage WHERE goal_id = ? ORDER BY id ASC",
+                    (goal.id,),
+                ).fetchall()]
+            except Exception:
+                planning_rows = []
+        attempt_count = len(task_rows) + len(planning_rows)
         failed_attempts = 0
         rework_attempts = 0
         review_attempts = 0
-        planning_attempts = 0
+        planning_attempts = len(planning_rows)
         observed_usage_tasks = 0
         partial_usage_tasks = 0
         unknown_usage_tasks = 0
@@ -383,6 +478,32 @@ def _accepted_delivery_costs(
         cost_micro_sum = 0
         wall_seconds_sum = 0.0
         wall_observed = 0
+
+        for prow in planning_rows:
+            pstate = _planning_row_state(prow, cost_equivalent_units)
+            if pstate["failed"]:
+                failed_attempts += 1
+            if pstate["wall"] is not None:
+                wall_seconds_sum += pstate["wall"]
+                wall_observed += 1
+            if pstate["token_state"] == "observed":
+                observed_usage_tasks += 1
+                measured_tokens_sum += pstate["measured"]
+                cache_read_sum += pstate["cache_read"]
+            elif pstate["token_state"] == "partial":
+                partial_usage_tasks += 1
+                measured_tokens_sum += pstate["measured"]
+                cache_read_sum += pstate["cache_read"]
+            else:
+                unknown_usage_tasks += 1
+            if pstate["cost_eq"] is not None:
+                observed_equiv_tasks += 1
+                cost_equivalent_sum += int(pstate["cost_eq"])
+            if pstate["cost_state"] == "observed":
+                observed_cost_tasks += 1
+                cost_micro_sum += pstate["cost_micro"]
+            else:
+                unknown_cost_tasks += 1
 
         for item in task_rows:
             tid = item["task_id"]
@@ -537,6 +658,7 @@ def _accepted_delivery_costs(
         "avg_cost_equivalent_per_delivery": round(sum(d["cost_equivalent_tokens"] for d in obs_eq_deliv) / len(obs_eq_deliv), 2) if obs_eq_deliv else None,
         "avg_cost_micro_units_per_delivery": round(sum(d["cost_micro_units"] for d in obs_cost_deliv) / len(obs_cost_deliv), 2) if obs_cost_deliv else None,
         "total_attempts": sum(d["attempt_count"] for d in deliveries),
+        "total_planning_attempts": sum(d["planning_attempts"] for d in deliveries),
         "total_failed_attempts": sum(d["failed_attempts"] for d in deliveries),
         "total_rework_attempts": sum(d["rework_attempts"] for d in deliveries),
         "total_review_attempts": sum(d["review_attempts"] for d in deliveries),
