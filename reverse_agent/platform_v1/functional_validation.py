@@ -767,7 +767,9 @@ def _skip_ws_and_sep(text: str, pos: int) -> int:
     return pos
 
 
-def _scan_js_string(text: str, pos: int) -> tuple[str, int] | None:
+def _scan_js_string(
+    text: str, pos: int, *, allow_template_expr: bool = True
+) -> tuple[str, int] | None:
     if pos >= len(text) or text[pos] not in ('"', "'", "`"):
         return None
     quote, j, n = text[pos], pos + 1, len(text)
@@ -775,14 +777,45 @@ def _scan_js_string(text: str, pos: int) -> tuple[str, int] | None:
         if text[j] == "\\":
             j += 2
             continue
+        if quote == "`" and not allow_template_expr and text[j:j + 2] == "${":
+            raise ValueError("dynamic_setup_value")
         if text[j] == quote:
             return _decode_js_escapes(text[pos + 1:j]), j + 1
         j += 1
     return _decode_js_escapes(text[pos + 1:n]), n
 
 
+_JS_EXPR_CONTINUATIONS = frozenset({".", "(", "[", "?", "+", "-", "*", "/", "%", "=", "!", "<", ">", "&", "|", "^"})
+
+
+def _scan_static_string_expr(text: str, pos: int, terminators: tuple[str, ...]) -> tuple[str, int]:
+    res = _scan_js_string(text, pos, allow_template_expr=False)
+    if res is None:
+        raise ValueError("dynamic_setup_value")
+    parts = [res[0]]
+    end = res[1]
+    n = len(text)
+    next_ws = _skip_ws_and_sep(text, end)
+    while next_ws < n and text[next_ws] == "+":
+        rhs_pos = _skip_ws_and_sep(text, next_ws + 1)
+        rhs = _scan_js_string(text, rhs_pos, allow_template_expr=False)
+        if rhs is None:
+            raise ValueError("dynamic_setup_value")
+        parts.append(rhs[0])
+        end = rhs[1]
+        next_ws = _skip_ws_and_sep(text, end)
+    if next_ws < n:
+        ch = text[next_ws]
+        has_newline = any(sep in text[end:next_ws] for sep in ("\n", "\r", "\u2028", "\u2029"))
+        if ch in _JS_EXPR_CONTINUATIONS or (
+            ch not in terminators and (terminators == (",", "]") or not has_newline)
+        ):
+            raise ValueError("dynamic_setup_value")
+    return "".join(parts), next_ws
+
+
 def _extract_setup_values(cleaned: str) -> list[str]:
-    """Decode JS property keys & string setup values without being fooled by escapes."""
+    """Decode JS property keys & static setup values; fail closed on dynamic expressions."""
     found: list[str] = []
     i, n = 0, len(cleaned)
     while i < n:
@@ -815,35 +848,36 @@ def _extract_setup_values(cleaned: str) -> list[str]:
             continue
         val_pos = _skip_ws_and_sep(cleaned, colon + 1)
         if val_pos >= n:
-            break
+            raise ValueError("dynamic_setup_value")
         if cleaned[val_pos] in ('"', "'", "`"):
-            res = _scan_js_string(cleaned, val_pos)
-            if res is not None:
-                val, after = res
-                if val:
-                    found.append(val)
-                i = after
-                continue
+            val, after = _scan_static_string_expr(cleaned, val_pos, (",", "}", ";", ")"))
+            if val:
+                found.append(val)
+            i = after
+            continue
         if cleaned[val_pos] == "[":
             pos = val_pos + 1
+            expect_item = True
             while pos < n:
                 pos = _skip_ws_and_sep(cleaned, pos)
-                if pos >= n or cleaned[pos] == "]":
+                if pos >= n:
+                    raise ValueError("dynamic_setup_value")
+                if cleaned[pos] == "]":
                     pos += 1
                     break
                 if cleaned[pos] == ",":
                     pos += 1
+                    expect_item = True
                     continue
-                res = _scan_js_string(cleaned, pos)
-                if res is not None:
-                    val, pos = res
-                    if val:
-                        found.append(val)
-                else:
-                    pos += 1
+                if not expect_item:
+                    raise ValueError("dynamic_setup_value")
+                val, pos = _scan_static_string_expr(cleaned, pos, (",", "]"))
+                if val:
+                    found.append(val)
+                expect_item = False
             i = pos
             continue
-        i = val_pos + 1
+        raise ValueError("dynamic_setup_value")
     return found
 _JS_EXPR_END_KW = frozenset({
     "return", "throw", "case", "in", "of", "typeof", "void", "delete",
@@ -974,7 +1008,12 @@ def _setup_files(config: Path, root: Path) -> list[Path]:
         raise TaskStoreError("functional_runner_config_too_large")
     found = []
     cleaned = _strip_js_comments(config.read_text(encoding="utf-8", errors="replace"))
-    for raw_value in _extract_setup_values(cleaned):
+    try:
+        values = _extract_setup_values(cleaned)
+    except ValueError as exc:
+        relative = config.relative_to(root).as_posix() if config.is_relative_to(root) else config.name
+        raise TaskStoreError(f"functional_runner_config_unreviewed:{relative}") from exc
+    for raw_value in values:
         value = raw_value.replace("\\", "/")
         if "\x00" in value:
             continue

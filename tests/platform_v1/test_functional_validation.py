@@ -864,6 +864,8 @@ def test_ignored_setup_file_named_by_the_reviewed_config_is_refused(vitest_proje
     r'["\u0073etupFiles"]: ["./tests/\x73etup.local.ts"]',
     r'set\u{75}pFiles: ["./tests/\u0073etup.local.ts"]',
     r'"\x67lobalSetup": "./tests/\u{73}etup.local.ts"',
+    'setupFiles: "./tests/" + "setup.local.ts"',
+    'setupFiles: ["./tests/" + "setup.local.ts"]',
 ])
 def test_quoted_and_computed_setup_keys_cannot_bypass_guard(vitest_project, decl):
     root, base, store, task_id = vitest_project
@@ -878,6 +880,37 @@ def test_quoted_and_computed_setup_keys_cannot_bypass_guard(vitest_project, decl
     assert result["passed"] is False and result["checks"] == []
     assert result["reason"] == "functional_runner_config_unreviewed:frontend/tests/setup.local.ts"
     assert result["failure_kind"] == "unreviewed_runner_config"
+
+
+@pytest.mark.parametrize("decl", [
+    "setupFiles: `./tests/${name}.ts`",
+    "setupFiles: getSetupFiles()",
+    'setupFiles: ["./tests/" + name]',
+    'setupFiles: "./tests/setup.ts".trim()',
+    "globalSetup: setupVar",
+])
+def test_dynamic_setup_expressions_fail_closed(vitest_project, decl):
+    root, base, store, task_id = vitest_project
+    frontend = root / "frontend"
+    (frontend / "vite.config.ts").write_text(
+        f"export default {{ test: {{ {decl} }} }};\n",
+        encoding="utf-8",
+    )
+    result = fv.validate_functional(store.get_task(task_id), worktree=root, base_commit=base, execution_id="run-dynamic-setup")
+    assert result["passed"] is False and result["checks"] == []
+    assert result["reason"] == "functional_runner_config_unreviewed:frontend/vite.config.ts"
+    assert result["failure_kind"] == "unreviewed_runner_config"
+
+
+def test_unrelated_template_literal_does_not_trip_setup_guard(vitest_project):
+    root, base, *_ = vitest_project
+    root = root.resolve()
+    (root / "frontend/vite.config.ts").write_text(
+        'const host = "x"; export default { define: { URL: `https://${host}` }, test: { setupFiles: ["./tests/setup.ts"] } };\n',
+        encoding="utf-8",
+    )
+    tree = fv._snapshot_workspace(root, base)[1]
+    fv._require_reviewed_runner_inputs({"profile_id": "npm_test", "working_directory": "frontend"}, root, tree)
 
 
 def test_vitest_config_in_the_reviewed_diff_is_still_used(vitest_project):
