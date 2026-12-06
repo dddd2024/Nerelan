@@ -1309,3 +1309,13 @@ def test_review_outlook_does_not_swap_to_unreliable_unproven_route():
         review_outlook=lambda row: {"state": "ready" if row["binding_id"] == "flaky-ready" else "none"},
     )
     assert result["binding_ref"] == "healthy-none"
+
+    flaky_quota = candidate("flaky-quota", "m3", "free", quota={"reason": "quota_capacity", "until": "2099-01-01T00:00:00Z"})
+    table.benchmarks = cb.BenchmarkPriors(five_models(second_source=False))
+    with pytest.raises(model_router.ModelSelectionError) as exc_q:
+        model_router.select_model(
+            [flaky_quota], difficulty=3, kind="review", author_models=("glm-5.3",),
+            profiles={"flaky-quota": _unreliable_profile(kind="review")},
+            capability_table=table,
+        )
+    assert (exc_q.value.decision.get("review_availability") or {"state": "none"}) == {"state": "none"}

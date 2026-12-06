@@ -707,7 +707,8 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
                 exclusion["quota_admission"] = admission
             elif reason in {"pool_concurrency_limit", "pool_rpm_limit", "pool_tpm_limit"}:
                 exclusion["retry_at"] = float(now + 30.0)
-            if artifact_review and reason in {"quota_capacity", "quota_exhausted", "weekly_pace"}:
+            unreliable_unproven = bool(unproven and reliability is not None and not reliability.get("reliable", True))
+            if artifact_review and not unreliable_unproven and reason in {"quota_capacity", "quota_exhausted", "weekly_pace"}:
                 exclusion["review_quota_wait"] = True
             excluded.append(exclusion)
             excluded_tiers[candidate["binding_id"]] = tier
