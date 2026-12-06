@@ -1168,10 +1168,15 @@ class GoalService:
                     return {"state": "none"}
                 authors = {key: tuple(value) for key, value in authors.items()}
                 authors["author_models"] = (*authors.get("author_models", ()), candidate["model_id"])
-                authors["author_bindings"] = (*authors.get("author_bindings", ()), candidate["binding_id"])
+                if not candidate.get("model_id"):
+                    authors["author_bindings"] = (*authors.get("author_bindings", ()), candidate["binding_id"])
                 authors["author_executors"] = (*authors.get("author_executors", ()), candidate["executor_id"])
+                params = inspect.signature(self.task_resolver).parameters
+                accepts_probe = ("probe_availability" in params
+                                 or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()))
+                probe = {"probe_availability": False} if accepts_probe else {}
                 try:
-                    selected = self.task_resolver(review, goal=goal, probe_availability=False, **authors)
+                    selected = self.task_resolver(review, goal=goal, **probe, **authors)
                 except TaskStoreError as exc:
                     selected = getattr(exc, "decision", {})
                 if selected.get("review_availability"):
@@ -1199,11 +1204,7 @@ class GoalService:
 
         if "review_outlook" in inspect.signature(self.task_resolver).parameters:
             return self.task_resolver(plan_task, goal=goal, review_outlook=outlook, **kwargs)
-        decision = dict(self.task_resolver(plan_task, goal=goal, **kwargs))
-        if decision.get("binding_ref"):
-            decision["review_outlook"] = outlook({"model_id": decision.get("model_id", ""),
-                "binding_id": decision["binding_ref"], "executor_id": decision.get("executor_kind", "")})
-        return decision
+        return self.task_resolver(plan_task, goal=goal, **kwargs)
 
     @staticmethod
     def _review_ancestry(task: PlannedTask, planned: Mapping[str, PlannedTask]) -> tuple[str, ...]:
@@ -1350,7 +1351,8 @@ class GoalService:
             if self._review_intent_hold(task, plan_task):
                 continue
             events = self.store.get_events(task.id)
-            if any(event.type == "MODEL_SELECTED" and event.metadata.get("reroute_reason") for event in events):
+            if any(event.type == "MODEL_SELECTED" and event.metadata.get("reroute_reason") == "quota_hold"
+                   for event in events):
                 continue
             selected = next((event.metadata for event in reversed(events) if event.type == "MODEL_SELECTED"
                              and event.metadata.get("binding_ref") == task.binding_ref), {})
