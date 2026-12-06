@@ -1057,6 +1057,11 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
         chosen, reason = clean_unproven[0], "prior_only_unproven"
     elif reliable_qualifying:
         chosen = reliable_qualifying[0]
+    elif strict_quality_floor and not pinned:
+        raise _review_error(
+            "review_not_independent" if artifact_review else "no_runnable_model",
+            reliability_recheck=False,
+        )
     else:
         chosen, reason = max(reliable_pool, key=lambda c: c["tier"]), "underpowered"
     review_availability = (_review_availability([pinned] if pinned else reliable_pool,

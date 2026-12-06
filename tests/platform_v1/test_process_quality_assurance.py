@@ -383,3 +383,39 @@ def test_unpinned_strict_quality_floor_disables_automatic_resource_retry(monkeyp
             )
         assert "temporary_resource_blocked" not in exc_info.value.decision
         assert _initial_resource_wait(exc_info.value.decision) is None
+
+
+def test_strict_quality_floor_rejects_underpowered_fallback_when_proven_unavailable():
+    from reverse_agent.platform_v1.model_router import ModelSelectionError, select_model
+
+    underpowered_unproven = {
+        "binding_id": "opencode/unproven-free",
+        "executor_id": "opencode",
+        "model_id": "provider/unproven-free",
+        "cost_class": "free",
+        "availability": {"state": "AVAILABLE"},
+    }
+    # Permissive (high verifiability, R1) allows tier-2 underpowered prior fallback for difficulty=3.
+    permissive = select_model(
+        [underpowered_unproven],
+        difficulty=3,
+        kind="code",
+        verifiability="high",
+        change_risk="R1",
+    )
+    assert permissive["underpowered"] is True
+    assert permissive["reason"] == "prior_only_unproven"
+
+    # Strict quality floor (low verifiability or R2) must reject instead of falling back underpowered.
+    for ver, risk in (("low", "R1"), ("high", "R2")):
+        with pytest.raises(ModelSelectionError, match="no_runnable_model") as exc_info:
+            select_model(
+                [underpowered_unproven],
+                difficulty=3,
+                kind="code",
+                verifiability=ver,
+                change_risk=risk,
+                exploration_draw=0.0,
+                exploration_budget=0.2,
+            )
+        assert "temporary_resource_blocked" not in exc_info.value.decision
