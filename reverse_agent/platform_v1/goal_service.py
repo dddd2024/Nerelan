@@ -1200,18 +1200,29 @@ class GoalService:
                 ready = (selected.get("binding_ref") and not held
                          and (selected.get("score_breakdown") or {}).get("availability_rank", 0) == 0
                          and (selected.get("liveness") or {}).get("rank", 0) == 0)
+                from .model_router import _parse_reset_ts
+
                 waits = [admission.get("until")] if held else []
                 if not selected.get("binding_ref"):
                     for row in selected.get("excluded_candidates", ()):
                         if row.get("filter") in {"quota_capacity", "quota_exhausted", "weekly_pace"}:
-                            waits.append(row.get("retry_at") or (row.get("quota_admission") or {}).get("until"))
+                            waits.append(
+                                row["retry_at"]
+                                if row.get("retry_at") is not None
+                                else (row.get("quota_admission") or {}).get("until")
+                            )
                 state = "ready" if ready else "held" if waits else "none"
-                untils = [value for value in waits if value is not None]
+                untils = [ts for ts in (_parse_reset_ts(value) for value in waits) if ts is not None]
                 states.append({"state": state, **({"until": min(untils)} if untils else {})})
             if all(row["state"] == "ready" for row in states):
                 return {"state": "ready"}
             if all(row["state"] in {"ready", "held"} for row in states):
-                waits = [row["until"] for row in states if "until" in row]
+                from .model_router import _parse_reset_ts
+
+                waits = [
+                    ts for ts in (_parse_reset_ts(row.get("until")) for row in states if "until" in row)
+                    if ts is not None
+                ]
                 return {"state": "held", **({"until": max(waits)} if waits else {})}
             return {"state": "none"}
 

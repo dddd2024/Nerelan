@@ -1328,3 +1328,17 @@ def test_review_outlook_does_not_swap_to_unreliable_unproven_route():
             capability_table=table,
         )
     assert exc_h.value.decision["review_availability"]["state"] == "held"
+
+
+def test_review_availability_handles_mixed_iso_string_and_float_until_values():
+    from datetime import datetime, timezone
+
+    earlier_ts = 1_800_000_100.0
+    later_iso = datetime.fromtimestamp(1_800_000_500.0, timezone.utc).isoformat().replace("+00:00", "Z")
+    pool = [
+        candidate("iso-held", "kimi-k3", quota_admission={"decision": "quota_wait", "until": later_iso}),
+        candidate("float-held", "deepseek-v4-pro", quota={"reason": "quota_capacity", "until": datetime.fromtimestamp(earlier_ts, timezone.utc).isoformat()}),
+        candidate("bad-until", "opus", quota_admission={"decision": "quota_wait", "until": "not-a-timestamp"}),
+    ]
+    result = choose(pool, difficulty=4, kind="review", author_models=("glm-5.3",))
+    assert result["review_availability"] == {"state": "held", "until": earlier_ts}

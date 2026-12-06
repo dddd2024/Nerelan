@@ -396,9 +396,11 @@ def _review_availability(ranked: Sequence[Mapping[str, Any]], excluded: Sequence
         if admission.get("decision") != "quota_wait":
             return {"state": "ready"}
         waits.append(admission.get("until"))
-    waits.extend(row.get("retry_at") or (row.get("quota_admission") or {}).get("until")
-                 for row in excluded if row.get("review_quota_wait"))
-    known = [value for value in waits if value is not None]
+    waits.extend(
+        row["retry_at"] if row.get("retry_at") is not None else (row.get("quota_admission") or {}).get("until")
+        for row in excluded if row.get("review_quota_wait")
+    )
+    known = [ts for ts in (_parse_reset_ts(value) for value in waits) if ts is not None]
     return {"state": "held", **({"until": min(known)} if known else {})} if waits else {"state": "none"}
 
 
