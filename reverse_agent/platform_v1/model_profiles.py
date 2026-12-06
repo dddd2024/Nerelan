@@ -331,7 +331,7 @@ def _review_adjudications(
         is_reject = status == "FAILED" and clf == "model_review_rejected"
         siblings = by_producer.get(ptask, [])
         if is_accept:
-            if (ptask, pexec) in failed_validations or (ptask, "") in failed_validations:
+            if (ptask, pexec) in failed_validations:
                 adjudicated[tid] = "false_accept"
                 continue
             same_head_rejects = [

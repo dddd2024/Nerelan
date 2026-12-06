@@ -831,6 +831,29 @@ def test_unadjudicated_sibling_replies_and_empty_repairs_never_manufacture_quali
         store._conn.close()
 
 
+def test_executionless_failed_validation_does_not_poison_later_execution_accept():
+    store = TaskStore(":memory:")
+    try:
+        prod = _task(store, "impl", "READY_FOR_REVIEW")
+        rev_run2 = _task(store, "rev-clean", "READY_FOR_REVIEW")
+        _select_review(store, rev_run2, difficulty=4)
+        store._conn.execute(
+            "INSERT INTO task_evidence (id, task_id, category, label, value, status, detail, raw_json_digest) VALUES "
+            "('fv-noexec', ?, 'FunctionalValidation', 'fv', 'v', 'BOUND', ?, 'e1'), "
+            "('ai-run2', ?, 'ArtifactInput', 'in', 'v', 'BOUND', ?, 'e2')",
+            (
+                prod.id, json.dumps({"passed": False}),
+                rev_run2.id, json.dumps({"producer": {"task_id": prod.id, "execution_id": "run-2"}}),
+            ),
+        )
+        store._conn.commit()
+        profiles = compute_agent_profiles(store)
+        assert profiles["rev-clean"]["review_quality"]["adjudicated"] == 0
+        assert profiles["rev-clean"]["review_quality"]["false_accept"] == 0
+    finally:
+        store._conn.close()
+
+
 def test_review_high_confidence_benchmark_cannot_bypass_adjudication_floor_and_priors_do_not_distort_quality():
     from reverse_agent.platform_v1 import capability_benchmarks as cb
     from reverse_agent.platform_v1.routing_capabilities import tier_detail
