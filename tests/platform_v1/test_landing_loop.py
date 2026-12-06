@@ -532,6 +532,36 @@ def test_failed_current_head_check_creates_one_bounded_frozen_repair(tmp_path, m
     coord = UnattendedCoordinator(store=store.task_store, control_store=store, autonomy=loop.autonomy,
                                   router=None, workspace_root=tmp_path, landing_loop=loop, goals=goal_service)
     assert coord._republishes_rejected_head(goal, repair_task, {"commit": "b" * 40}, first) is False
+    artifacts.freeze_handoff_contract(store.task_store, repair_task, goal=goal, plan_task=plan_impl, base_commit=base)
+    store.task_store._bind_artifact_evidence(
+        repair_task.id, category=artifacts.ACCEPTED_CATEGORY, label=repair_task.execution_id,
+        document={"commit": "b" * 40, "ref": "refs/nerelan/accepted/p1895-fix", "result_digest": "f" * 64, "tree": "1" * 40},
+    )
+    reviewer_done = store.task_store.create_task(
+        title="Review repaired", repository=saved.repository, executor_kind="deterministic_fixture", idempotency_key="p1895-rev2"
+    )
+    reviewer_done = store.task_store.set_state(reviewer_done.id, "READY_FOR_REVIEW")
+    import json
+    store.task_store._conn.execute(
+        "INSERT INTO task_evidence (id, task_id, category, label, value, status, detail, raw_json_digest) "
+        "VALUES (?, ?, 'ModelReview', ?, 'accept', 'BOUND', ?, 'mr-digest')",
+        ("mr-p1895", reviewer_done.id, reviewer_done.execution_id, json.dumps({"verdict": "ACCEPT", "head": "b" * 40})),
+    )
+    store.task_store._conn.commit()
+    store.escalate_goal_task(
+        saved.id, goal_revision=saved.revision, plan_task_id="review",
+        from_task_id=reviewer.id, to_task_id=reviewer_done.id, from_role="", to_role="",
+        reason="model_review_refresh",
+    )
+    assert coord._republishes_uncommented_blocked_head(goal, repair_task, {"commit": "b" * 40}, first) is True
+    store.schedule_landing(first["identity"], expected_phase="BLOCKED", phase="WAITING")
+    claim = loop.claim(first["identity"], "review_comment", window_id=window.id)
+    store.record_landing_outcome(first["identity"], "review_comment", claim, outcome="SUCCEEDED", evidence={"head": github.head})
+    re_parked = step(loop, state, window, now)
+    assert re_parked["parking_reason"] == "required_check_failed:baseline"
+    assert len([row for row in store.list_task_escalations(saved.id)
+                if row["reason"].startswith("model_review_repair:")]) == 1
+    assert coord._republishes_rejected_head(goal, repair_task, {"commit": "b" * 40}, re_parked) is True
 
     # Round limit stops additional check-failure repairs cleanly.
     github.head = "b" * 40
@@ -552,10 +582,16 @@ def test_live_landing_observe_failed_check_summary_uses_actions_job_logs(tmp_pat
 
     def fake_run(args, *, json_output=True, verdict=False, checker=False):
         calls.append((list(args), json_output))
-        if "check-runs" in args[-1]:
-            return [{"check_runs": [{"id": 9988, "name": "baseline", "head_sha": "a" * 40,
+        endpoint = args[-1]
+        if "check-runs" in endpoint:
+            return [{"check_runs": [{"id": 1111, "name": "baseline", "head_sha": "a" * 40,
                                      "status": "completed", "conclusion": "failure",
-                                     "completed_at": "2026-12-06T00:00:00Z", "app": {"slug": "github-actions"}}]}]
+                                     "completed_at": "2026-12-06T00:00:00Z",
+                                     "check_suite": {"id": 2222}, "app": {"slug": "github-actions"}}]}]
+        if "actions/runs?head_sha=" in endpoint:
+            return {"workflow_runs": [{"id": 3333, "head_sha": "a" * 40, "check_suite_id": 2222}]}
+        if "actions/runs/3333/jobs" in endpoint:
+            return {"jobs": [{"id": 4444, "name": "other"}, {"id": 9988, "name": "baseline"}]}
         assert args == ["gh", "api", "repos/owner/repo/actions/jobs/9988/logs"]
         assert json_output is False
         return (

@@ -94,13 +94,43 @@ class LiveLandingGitHubAdapter:
         return {"checks": checks}
 
     def observe_failed_check_summary(self, state, check_name):
-        """Return up to 20 bounded pytest FAILED lines from the GitHub Actions job log."""
+        """Return up to 20 bounded pytest FAILED lines from the matching Actions job log."""
         checks = self.observe_checks(state).get("checks", {})
         check = checks.get(check_name) or {}
-        job_id = check.get("id")
-        if not job_id:
+        suite_id = check.get("suite")
+        if not suite_id:
             return ()
         try:
+            runs = self._api(
+                state,
+                f"actions/runs?head_sha={state['head_sha']}&per_page=100",
+            ).get("workflow_runs", ())
+            run_id = next(
+                (
+                    run.get("id")
+                    for run in runs
+                    if run.get("head_sha") == state["head_sha"]
+                    and run.get("check_suite_id") == suite_id
+                    and run.get("id") is not None
+                ),
+                None,
+            )
+            if run_id is None:
+                return ()
+            jobs = self._api(
+                state,
+                f"actions/runs/{run_id}/jobs?per_page=100",
+            ).get("jobs", ())
+            job_id = next(
+                (
+                    job.get("id")
+                    for job in jobs
+                    if job.get("name") == check_name and job.get("id") is not None
+                ),
+                None,
+            )
+            if job_id is None:
+                return ()
             log_text = self._run(
                 ["gh", "api", f"repos/{state['repository']}/actions/jobs/{job_id}/logs"],
                 json_output=False,
