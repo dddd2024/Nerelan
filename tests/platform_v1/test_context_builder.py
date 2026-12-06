@@ -424,3 +424,164 @@ def test_feedback_compression_dedupes_lines_and_reports_saved_bytes():
     kept_paths = {f["path"] for f in parsed["findings"]}
     assert {"crit.py", "crit2.py"}.issubset(kept_paths)
     assert len(parsed["findings"]) + parsed.get("omitted_findings", 0) == 8
+
+
+def _write_verified_lessons(repo: Path) -> None:
+    lessons_dir = repo / "docs" / "experience"
+    lessons_dir.mkdir(parents=True, exist_ok=True)
+    (lessons_dir / "verified-lessons.json").write_text(
+        json.dumps({
+            "version": 1,
+            "lessons": [
+                {
+                    "id": "eol-guard",
+                    "status": "ENFORCED",
+                    "stale": False,
+                    "source": "PR #1844",
+                    "scope_paths": ["a.txt"],
+                    "scope_failures": ["line_ending_normalization_failed"],
+                    "summary": "Check .git exists before running git.",
+                },
+                {
+                    "id": "stale-or-noisy",
+                    "status": "WIRED",
+                    "stale": False,
+                    "source": "PR #999",
+                    "scope_paths": [],
+                    "scope_failures": ["check_timeout"],
+                    "summary": "Split long suites when checks time out.",
+                },
+            ],
+        }),
+        encoding="utf-8",
+    )
+
+
+def test_executor_context_injects_lessons_only_on_failure_repair_or_retry(tmp_path, repo):
+    from reverse_agent.platform_v1.context_builder import (
+        durable_context_metadata,
+        executor_context,
+        presented_lesson_ids,
+    )
+
+    _write_verified_lessons(repo)
+    _git(repo, "add", "docs/experience/verified-lessons.json")
+    _git(repo, "commit", "-qm", "add verified lessons")
+    head = _head(repo)
+
+    store, goal, first, *_ = _setup(tmp_path / "lessons.db")
+    # Clean first attempt receives ZERO lesson overhead even though title/lesson exist.
+    store._conn.execute("UPDATE tasks SET title = 'Fix line_ending_normalization_failed in a.txt' WHERE id = ?", (first.id,))
+    store._conn.commit()
+    clean_ctx = executor_context(store, task_id=first.id, workspace=repo, expected_head=head)
+    assert "Verified Repository Lessons" not in clean_ctx
+    assert presented_lesson_ids(clean_ctx) == ()
+    assert "presented_lesson_ids" not in durable_context_metadata(clean_ctx, head)
+
+    # Prior failed attempt on the same plan step triggers lesson injection on retry.
+    store.classify_failure(first.id, classification="line_ending_normalization_failed", detail="failed")
+    retry = store.create_task(title="Retry a.txt fix", repository=REPO)
+    control = PlatformControlStore(store)
+    control.escalate_goal_task(
+        goal.id,
+        goal_revision=goal.revision,
+        plan_task_id="p0",
+        from_task_id=first.id,
+        to_task_id=retry.id,
+        from_role="coder",
+        to_role="complex",
+        reason="retry after eol error",
+    )
+    retry_ctx = executor_context(store, task_id=retry.id, workspace=repo, expected_head=head)
+    assert "Verified Repository Lessons" in retry_ctx
+    assert "[eol-guard]" in retry_ctx
+    assert presented_lesson_ids(retry_ctx) == ("eol-guard",)
+    meta = durable_context_metadata(retry_ctx, head)
+    assert meta["presented_lesson_ids"] == ["eol-guard"]
+
+    # ContractFixup also triggers lesson injection using own failure_classification.
+    fixup_task = store.create_task(title="Retry after timeout", repository=REPO)
+    store._conn.execute(
+        "INSERT INTO platform_goal_task_links (goal_id, goal_revision, plan_task_id, task_id, "
+        "dependencies_json, seq) VALUES (?, ?, 'p9', ?, '[]', 9)",
+        (goal.id, goal.revision, fixup_task.id),
+    )
+    store._conn.execute("UPDATE tasks SET failure_classification = 'check_timeout' WHERE id = ?", (fixup_task.id,))
+    store._conn.commit()
+    fixup_ctx = executor_context(store, task_id=fixup_task.id, workspace=repo, expected_head=head)
+    assert presented_lesson_ids(fixup_ctx) == ("stale-or-noisy",)
+    store._conn.close()
+
+
+def test_lesson_effectiveness_report_measures_recurrence_success_and_cost(tmp_path, repo):
+    from reverse_agent.platform_v1.context_builder import lesson_effectiveness_report
+
+    _write_verified_lessons(repo)
+    store = TaskStore(str(tmp_path / "eff.db"))
+    try:
+        # eol-guard: 3 presentations -> 2 COMPLETED, 1 non-matching failure => keep
+        for seq, (status, fc, tokens, cost) in enumerate([
+            ("COMPLETED", "", 1000, 200),
+            ("READY_FOR_REVIEW", "", 1200, 250),
+            ("FAILED", "unrelated_error", 800, 150),
+        ]):
+            t = store.create_task(title=f"eol-{seq}", repository=REPO)
+            store._conn.execute("UPDATE tasks SET status = ?, failure_classification = ? WHERE id = ?", (status, fc, t.id))
+            store.add_event(
+                t.id,
+                event_type="EXECUTOR_RUNNING",
+                title="Durable context rebuilt",
+                metadata={"presented_lesson_ids": ["eol-guard"]},
+            )
+            store._conn.execute(
+                "INSERT INTO task_usage_observations "
+                "(id, task_id, execution_id, role, model_id, provider_id, source_kind, source_id, status, "
+                "input_units, output_units, cost_micro_units, payload_digest, created_at) "
+                "VALUES (?, ?, ?, 'executor', 'm', 'p', 's', 'id', 'OBSERVED', ?, ?, ?, 'd', '')",
+                (f"u-eol-{seq}", t.id, t.execution_id, tokens, 100, cost),
+            )
+
+        # stale-or-noisy: 3 presentations -> 2 check_timeout recurrences, 0 completed => prune_candidate
+        for seq, (status, fc) in enumerate([
+            ("FAILED", "check_timeout"),
+            ("BLOCKED", "check_timeout"),
+            ("FAILED", "other"),
+        ]):
+            t = store.create_task(title=f"noisy-{seq}", repository=REPO)
+            store._conn.execute("UPDATE tasks SET status = ?, failure_classification = ? WHERE id = ?", (status, fc, t.id))
+            store.add_event(
+                t.id,
+                event_type="EXECUTOR_RUNNING",
+                title="Durable context rebuilt",
+                metadata={"presented_lesson_ids": ["stale-or-noisy"]},
+            )
+
+        # thin-sample: 1 presentation => insufficient_data
+        t_thin = store.create_task(title="thin", repository=REPO)
+        store._conn.execute("UPDATE tasks SET status = 'COMPLETED' WHERE id = ?", (t_thin.id,))
+        store.add_event(
+            t_thin.id,
+            event_type="EXECUTOR_RUNNING",
+            title="Durable context rebuilt",
+            metadata={"presented_lesson_ids": ["thin-sample"]},
+        )
+        store._conn.commit()
+
+        report = lesson_effectiveness_report(store, repo_root=repo)
+        assert report["total_presentations"] == 7
+        eol = report["lessons"]["eol-guard"]
+        assert eol["presented_count"] == 3
+        assert eol["succeeded_count"] == 2
+        assert eol["recurrence_count"] == 0
+        assert eol["total_tokens"] == 3300
+        assert eol["cost_micro_units"] == 600
+        assert eol["recommendation"] == "keep"
+
+        noisy = report["lessons"]["stale-or-noisy"]
+        assert noisy["presented_count"] == 3
+        assert noisy["recurrence_count"] == 2
+        assert noisy["recommendation"] == "prune_candidate"
+
+        assert report["lessons"]["thin-sample"]["recommendation"] == "insufficient_data"
+    finally:
+        store._conn.close()
