@@ -1318,4 +1318,13 @@ def test_review_outlook_does_not_swap_to_unreliable_unproven_route():
             profiles={"flaky-quota": _unreliable_profile(kind="review")},
             capability_table=table,
         )
-    assert (exc_q.value.decision.get("review_availability") or {"state": "none"}) == {"state": "none"}
+    assert exc_q.value.decision["review_availability"] == {"state": "none"}
+
+    healthy_quota = candidate("healthy-quota", "m3", "free", quota={"reason": "quota_capacity", "until": "2099-01-01T00:00:00Z"})
+    with pytest.raises(model_router.ModelSelectionError) as exc_h:
+        model_router.select_model(
+            [healthy_quota], difficulty=3, kind="review", author_models=("glm-5.3",),
+            profiles={},
+            capability_table=table,
+        )
+    assert exc_h.value.decision["review_availability"]["state"] == "held"

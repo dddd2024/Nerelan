@@ -489,14 +489,26 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
     ranked, excluded, reset_observations = [], [], []
     # A binding this step stalled on also marks its upstream: siblings there likely hang too.
     avoid_upstreams = {*avoid_upstreams, *(upstream_key(c) for c in candidates if c["binding_id"] in avoid_bindings)}
+    def _review_error(reason: str, *, refusals: Sequence[str] = (), error_pin: str = "",
+                      reliability_recheck: bool = False) -> ModelSelectionError:
+        err = ModelSelectionError(reason, excluded=excluded, refusals=refusals,
+                                  pin=error_pin, reliability_recheck=reliability_recheck)
+        if artifact_review or reviewing:
+            err.decision["review_availability"] = _review_availability(
+                (),
+                [row for row in excluded if not pin or row.get("binding_id") == pin],
+                difficulty,
+            )
+        return err
+
     artifact_review = (kind == "review" or role == "reviewer") and bool(author_models)
     if artifact_review and any(not isinstance(m, str) or not identity(m) for m in author_models):
-        raise ModelSelectionError("review_not_independent", excluded=[])
+        raise _review_error("review_not_independent")
     authors = {identity(m) for m in (*author_models, author_model) if m}
     reviewing = kind == "review" or role == "reviewer"
     if reviewing and "" in authors:
         # An undeclared routing group authored: nothing can be proven independent of it.
-        raise ModelSelectionError("review_not_independent", excluded=[])
+        raise _review_error("review_not_independent")
     codex_authored = artifact_review and ("codex" in author_executors or any(
         c.get("executor_id") == "codex" and isinstance(c.get("model_id"), str)
         and identity(c["model_id"]) in authors for c in candidates))
@@ -819,8 +831,11 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
             pass
     ranked.sort(key=lambda c: (c["availability_rank"], *c["score"], c["binding_id"]))
     if not ranked:
-        error = ModelSelectionError("review_not_independent" if artifact_review else "no_willing_model" if refused_models or "security_simulation" in needs else "no_runnable_model",
-                                    excluded=excluded, refusals=refused_models, pin=pin)
+        error = _review_error(
+            "review_not_independent" if artifact_review else "no_willing_model" if refused_models or "security_simulation" in needs else "no_runnable_model",
+            refusals=refused_models,
+            error_pin=pin,
+        )
         error.decision["reset"] = reset_decision(reset_signal, now=now, buffer=reset_buffer, demand=False)
         raise error
     # Unreliable unproven routes (#1890) may only enter via bounded exploration,
@@ -886,14 +901,14 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
         liveness_fallback = best >= LIVENESS_COOLING
     pinned = next((c for c in ranked if c["binding_id"] == pin), None)
     if pin and pinned is None and not refused_models:
-        raise ModelSelectionError("review_not_independent" if artifact_review else "pinned_model_unavailable", excluded=excluded, pin=pin)
+        raise _review_error("review_not_independent" if artifact_review else "pinned_model_unavailable", error_pin=pin)
     # Review fitness is a hard boundary before retry preferences. A weaker
     # different model must not displace the only qualifying independent model,
     # nor can an unproven model below difficulty gate landing (#1890).
     strict_floor = artifact_review or (has_held_qualifying and not pinned and not failed_model and not refused_models)
     pool = [c for c in ranked if c["tier"] >= difficulty] if strict_floor else ranked
     if not pool:
-        raise ModelSelectionError("review_not_independent", excluded=excluded)
+        raise _review_error("review_not_independent")
     if quota_held_binding and quota_preferred_tier and not pinned:
         # #1313 D: prefer an equal or stronger route when it can dispatch. The
         # task floor still admits a lower-tier route when no such route is ready.
@@ -1001,9 +1016,9 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
                 excluded.append({"binding_id": pinned["binding_id"], "model_id": pinned["model_id"],
                                  "filter": "execution_reliability_backoff"})
                 excluded_tiers[pinned["binding_id"]] = pinned["tier"]
-                raise ModelSelectionError(
+                raise _review_error(
                     "review_not_independent" if artifact_review else "no_runnable_model",
-                    excluded=excluded, pin=pin,
+                    error_pin=pin,
                     reliability_recheck=(not failed_model and not artifact_review
                                          and difficulty <= 4 and exploration_budget > 0),
                 )
@@ -1019,9 +1034,8 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
                 excluded.append({"binding_id": item["binding_id"], "model_id": item["model_id"],
                                  "filter": "execution_reliability_backoff"})
                 excluded_tiers[item["binding_id"]] = item["tier"]
-        raise ModelSelectionError(
+        raise _review_error(
             "review_not_independent" if artifact_review else "no_runnable_model",
-            excluded=excluded,
             reliability_recheck=(not failed_model and not artifact_review
                                  and difficulty <= 4 and exploration_budget > 0),
         )
@@ -1072,7 +1086,7 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
                   "escalation_higher_tier" if chosen["tier"] > failed_tier else
                   "retry_different_model" if identity(chosen["model_id"]) != identity(failed_model) else "retry_only_model")
     if artifact_review and chosen["tier"] < difficulty:
-        raise ModelSelectionError("review_not_independent", excluded=excluded)
+        raise _review_error("review_not_independent")
     if liveness_fallback and not pinned and not (failed_model and not refused_models):
         # A capability retry keeps its escalation reason; the liveness block records the fallback.
         reason = ("liveness_same_binding_fallback" if chosen["liveness_rank"] == LIVENESS_AVOIDED
