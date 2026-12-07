@@ -1039,3 +1039,69 @@ def test_cold_turn_split_and_calibration_aging_shrinkage_and_outlier_guard():
     )
     assert live_win["calibration_meta"]["five_hour"]["basis"] == "live_capacity"
     assert live_win["windows"]["weekly"] == reservation.UNCALIBRATED_WINDOW_NEED["weekly"]
+
+
+def test_delta_calibration_rejects_excessive_observation_gaps():
+    gap = reservation.DELTA_MAX_OBSERVATION_GAP_SECONDS
+    rows = [_settled("t", 10_000, 10_500, units=0.786)]
+    # Within boundary on both ends succeeds.
+    ok = reservation.delta_calibration(
+        "t", _magpie(10_000 - gap, 52, 28), _magpie(10_500 + gap, 74, 32), rows,
+    )
+    assert ok == pytest.approx({"five_hour": 0.786 / 23, "weekly": 0.786 / 5})
+    # Excessive pre-start or post-finish gap refuses calibration.
+    assert reservation.delta_calibration(
+        "t", _magpie(10_000 - gap - 1, 52, 28), _magpie(10_500 + 100, 74, 32), rows,
+    ) == {}
+    assert reservation.delta_calibration(
+        "t", _magpie(10_000 - 100, 52, 28), _magpie(10_500 + gap + 1, 74, 32), rows,
+    ) == {}
+
+
+def test_effective_calibration_retains_upper_cluster_for_delta_lower_bounds():
+    now = reservation.quota_forecast.parse_time("2026-12-07T04:00:00Z")
+    # Production #1921 sample set: uncontaminated run (0.070 / 0.245) outnumbered by noisy external runs.
+    ev = {
+        "basis": "provider_delta_lower_bound",
+        "delta_samples": {
+            "five_hour": [0.003800625, 0.070024, 0.005837939393939394, 0.0014274782608695651],
+            "weekly": [0.02027, 0.245084, 0.03210866666666667, 0.008208, 0.008570133333333334],
+        },
+        "delta_after": {"observed_at": "2026-12-06T16:05:11Z"},
+    }
+    eff = reservation.effective_calibration(
+        {"five_hour": 0.004819282196969697, "weekly": 0.02027}, ev, now=now,
+    )
+    assert eff["five_hour"]["rate"] == pytest.approx(0.070024)
+    assert eff["five_hour"]["samples"] == 1
+    assert eff["weekly"]["rate"] == pytest.approx(0.245084)
+    assert eff["weekly"]["samples"] == 1
+
+    need = reservation.cap_need_to_window(
+        reservation.window_need(
+            {"units": {"median": 1.847528, "p80": 2.5593192}, "uncertain": False},
+            "c38", {"c38": {"five_hour": 0.004819282196969697, "weekly": 0.02027}},
+            calibration_evidence={"c38": ev}, now=now,
+        ),
+        buffer=10,
+    )
+    assert need["windows"]["weekly"]["p80"] < 15.0
+
+    ok_evidence = {
+        "account_ref": "c38", "source": "magpie", "provenance": "EXTERNAL_MAGPIE",
+        "observed_at": "2026-12-07T03:59:14Z",
+        "windows": [
+            {"window": "five_hour", "used_percent": 5, "resets_at": "2026-12-07T09:01:02Z"},
+            {"window": "weekly", "used_percent": 60, "resets_at": "2026-12-10T07:41:52Z"},
+        ],
+    }
+    assert reservation.admission(ok_evidence, need, now=now)["decision"] == "ok"
+
+    tight_evidence = dict(
+        ok_evidence,
+        windows=[
+            {"window": "five_hour", "used_percent": 5, "resets_at": "2026-12-07T09:01:02Z"},
+            {"window": "weekly", "used_percent": 85, "resets_at": "2026-12-10T07:41:52Z"},
+        ],
+    )
+    assert reservation.admission(tight_evidence, need, now=now)["decision"] == "quota_wait"
