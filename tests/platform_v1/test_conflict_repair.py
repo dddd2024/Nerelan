@@ -1111,6 +1111,30 @@ def test_model_failures_are_not_rearmed_after_authority_change(tmp_path: Path, r
     assert control.count_conflict_repairs(blocked["goal_id"], 42) == 0
 
 
+@pytest.mark.parametrize("suffix,rearmed", [
+    ("executor_dispatch_failed", True),
+    ("cleanup_unconfirmed", False), ("ambiguous_external_operation", False),
+    ("stream_budget_abort_unknown", False), ("server_transport_internal_failure", False),
+    ("not_a_host_class", False),
+])
+def test_persisted_host_failure_reason_rearms_only_for_a_settled_host_class(
+        tmp_path: Path, suffix: str, rearmed: bool):
+    """Both re-arm entry points validate the reason's class, not only its prefix."""
+    reason = "conflict_repair_host_failure:" + suffix
+    for entry in ("prepare", "scan"):
+        (tmp_path / entry).mkdir()
+        control, blocked = _setup_conflict_landing(tmp_path / entry, "a" * 40)
+        identity = blocked["identity"]
+        control.prepare_conflict_repair(identity, "old-host")
+        control.transition_conflict_landing(identity, phase="BLOCKED", parking_reason=reason)
+        if entry == "prepare":
+            control.prepare_conflict_repair(identity, "new-host")
+        else:
+            control.rearm_host_conflict_repairs(control.active_window().id, "new-host")
+        expected = "pull_request_merge_conflict" if rearmed else reason
+        assert control.get_landing(identity)["parking_reason"] == expected, entry
+
+
 def test_host_failure_rearms_once_per_authority_and_preserves_evidence(tmp_path: Path):
     control, blocked = _setup_conflict_landing(tmp_path, "a" * 40)
     identity = blocked["identity"]
@@ -1301,3 +1325,201 @@ def test_conflict_quota_reroute_keeps_model_floor_identity_and_account_guard(can
     # Any attempt to use the absent ControlStore reroute method fails this test.
     resolver._reroute_quota_held(SimpleNamespace(id="task", status="QUEUED", binding_ref="a"),
                                 SimpleNamespace(), 42, "a" * 40)
+
+
+# --- #1912: host/executor failures of a repair attempt are re-armable ---------------------
+
+_RESOLVED_CALC = "def compute(x, bonus=0):\n    return x + 10 + bonus\n"
+
+
+class _ScriptedDurable:
+    """Durable execution whose attempts follow a script: a failure class, or '' for success."""
+
+    def __init__(self, store, script: list[str], executions: list[str]):
+        self.store, self.script, self.executions = store, script, executions
+
+    def __call__(self):
+        return self
+
+    def execute_durable_single(self, task_id, *, preprepared_worktree, **_kwargs):
+        self.executions.append(task_id)
+        failure = self.script.pop(0)
+        for status in ("PREPARING_WORKSPACE", "RUNNING"):
+            self.store.transition_to(task_id, status)
+        if failure:
+            self.store._conn.execute(
+                "UPDATE tasks SET status='FAILED', failure_classification=? WHERE id=?", (failure, task_id))
+            self.store._conn.commit()
+            return SimpleNamespace(success=False, failure_classification=failure)
+        (preprepared_worktree / "calc.py").write_text(_RESOLVED_CALC, encoding="utf-8")
+        for status in ("VALIDATING", "READY_FOR_REVIEW"):
+            self.store.transition_to(task_id, status)
+        return SimpleNamespace(success=True)
+
+
+def _durable_repairer(tmp_path, control, repo, bare, pr_branch, durable, *, preparer=None):
+    from reverse_agent.platform_v1.conflict_repair import DurableConflictResolver
+
+    return MergeConflictRepairer(
+        control_store=control, repo_dir=repo, worktree_root=tmp_path / "merge-worktrees",
+        resolver=DurableConflictResolver(
+            store=control.task_store, control_store=control, durable_service_factory=durable,
+            model_resolver=lambda *_a, **_k: {"executor_kind": "codex", "binding_ref": "native"},
+            workspace_root=tmp_path / "task-worktrees", repo_dir_resolver=lambda _repository: repo,
+            quota_preparer=preparer,
+        ),
+        landing_loop=_live_loop(control, bare, pr_branch),
+    )
+
+
+def test_executor_launch_failure_parks_as_host_failure_and_a_new_authority_runs_a_fresh_attempt(tmp_path: Path):
+    bare, repo, pr_head, main_sha, pr_branch = _make_conflicting_repo(tmp_path)
+    control, blocked = _setup_conflict_landing(tmp_path, pr_head)
+    identity, window_id = blocked["identity"], control.active_window().id
+    executions: list[str] = []
+    durable = _ScriptedDurable(control.task_store, ["codex_tool_launch_failed", ""], executions)
+    repairer = _durable_repairer(tmp_path, control, repo, bare, pr_branch, durable)
+
+    first = repairer.repair_landing(blocked, main_sha=main_sha, pr_branch=pr_branch, push=False,
+                                    execution_authority_sha="old-host")
+    reason = "conflict_repair_host_failure:codex_tool_launch_failed"
+    assert (first.status, first.reason) == ("FAILED", reason)
+    assert control.get_landing(identity)["parking_reason"] == reason
+
+    # The same authority never retries it; a newer host re-arms it exactly once.
+    control.rearm_host_conflict_repairs(window_id, "old-host")
+    assert control.get_landing(identity)["parking_reason"] == reason
+    control.rearm_host_conflict_repairs(window_id, "new-host")
+    rearmed = control.get_landing(identity)
+    assert (rearmed["phase"], rearmed["parking_reason"]) == ("BLOCKED", "pull_request_merge_conflict")
+
+    # The failed task (same key, retained worktree) is not reused: a fresh attempt runs.
+    second = repairer.repair_landing(rearmed, main_sha=main_sha, pr_branch=pr_branch, push=False,
+                                     execution_authority_sha="new-host")
+    assert second.status == "REPAIRED", second
+    assert len(executions) == 2 and executions[0] != executions[1]
+    assert control.task_store.get_task(executions[0]).status == "FAILED"
+    assert (tmp_path / "task-worktrees" / executions[0]).is_dir()
+
+
+@pytest.mark.parametrize("unsettled", [
+    "cleanup_unconfirmed", "ambiguous_external_operation", "stream_budget_abort_unknown",
+    "server_transport_internal_failure"])
+def test_unsettled_attempt_is_held_and_never_replaced(tmp_path: Path, unsettled: str):
+    """An attempt whose execution may still be live (process tree not confirmed stopped,
+    an existing external operation, an unconfirmed abort) must not get a sibling."""
+    from reverse_agent.platform_v1.conflict_repair import is_host_failure_class
+    from reverse_agent.platform_v1.model_profiles import HOST_PLUMBING_CLASSES
+    from reverse_agent.platform_v1.model_availability import HOST_RETRY_CLASSES
+    assert unsettled in HOST_PLUMBING_CLASSES | HOST_RETRY_CLASSES
+    assert not is_host_failure_class(unsettled)
+    assert unsettled not in PlatformControlStore._host_failure_classes()
+    bare, repo, pr_head, main_sha, pr_branch = _make_conflicting_repo(tmp_path)
+    control, blocked = _setup_conflict_landing(tmp_path, pr_head)
+    identity, window_id = blocked["identity"], control.active_window().id
+    executions: list[str] = []
+    durable = _ScriptedDurable(control.task_store, [unsettled, ""], executions)
+    repairer = _durable_repairer(tmp_path, control, repo, bare, pr_branch, durable)
+
+    first = repairer.repair_landing(blocked, main_sha=main_sha, pr_branch=pr_branch, push=False,
+                                    execution_authority_sha="old-host")
+    assert (first.status, first.reason) == ("FAILED", "conflict_repair_resolver_returned_false")
+    # Neither a newer authority's re-arm nor a direct retry replaces the uncertain attempt.
+    control.rearm_host_conflict_repairs(window_id, "new-host")
+    landing = control.get_landing(identity)
+    assert landing["parking_reason"] == "conflict_repair_resolver_returned_false"
+    again = repairer.repair_landing(dict(landing, parking_reason="pull_request_merge_conflict"),
+                                    main_sha=main_sha, pr_branch=pr_branch, push=False,
+                                    execution_authority_sha="new-host")
+    assert again.status in {"FAILED", "SKIPPED"}, again
+    assert len(executions) == 1
+
+
+def test_logical_failure_of_an_attempt_is_never_rearmed(tmp_path: Path):
+    bare, repo, pr_head, main_sha, pr_branch = _make_conflicting_repo(tmp_path)
+    control, blocked = _setup_conflict_landing(tmp_path, pr_head)
+    identity, window_id = blocked["identity"], control.active_window().id
+    executions: list[str] = []
+    durable = _ScriptedDurable(control.task_store, ["model_refused"], executions)
+    repairer = _durable_repairer(tmp_path, control, repo, bare, pr_branch, durable)
+
+    first = repairer.repair_landing(blocked, main_sha=main_sha, pr_branch=pr_branch, push=False,
+                                    execution_authority_sha="old-host")
+    assert (first.status, first.reason) == ("FAILED", "conflict_repair_resolver_returned_false")
+    control.rearm_host_conflict_repairs(window_id, "new-host")
+    control.prepare_conflict_repair(identity, "third-host")
+    assert control.get_landing(identity)["parking_reason"] == "conflict_repair_resolver_returned_false"
+    assert len(executions) == 1
+
+
+def test_legacy_resolver_false_after_a_host_launch_failure_is_rearmed_and_repaired(tmp_path: Path):
+    """A landing parked before #1912 with the collapsed reason, and no attempt rows at all."""
+    bare, repo, pr_head, main_sha, pr_branch = _make_conflicting_repo(tmp_path)
+    control, blocked = _setup_conflict_landing(tmp_path, pr_head)
+    identity, window_id = blocked["identity"], control.active_window().id
+    executions: list[str] = []
+    durable = _ScriptedDurable(control.task_store, ["codex_tool_launch_failed", ""], executions)
+    repairer = _durable_repairer(tmp_path, control, repo, bare, pr_branch, durable)
+    repairer.repair_landing(blocked, main_sha=main_sha, pr_branch=pr_branch, push=False)
+    # Reproduce the legacy production row: the real collapsed reason and no attempt rows.
+    conn = control.task_store._conn
+    conn.execute("UPDATE platform_landing_state SET parking_reason=? WHERE identity=?",
+                 ("conflict_repair_resolver_returned_false", identity))
+    conn.execute("DELETE FROM platform_conflict_repair_attempts WHERE identity=?", (identity,))
+    conn.commit()
+
+    control.rearm_host_conflict_repairs(window_id, "new-host")
+    rearmed = control.get_landing(identity)
+    assert rearmed["parking_reason"] == "pull_request_merge_conflict"
+    row = conn.execute("SELECT rearmed_from FROM platform_conflict_repair_attempts WHERE identity=? "
+                       "AND authority='new-host'", (identity,)).fetchone()
+    assert json.loads(row[0]) == {"authority": "", "reason": "conflict_repair_resolver_returned_false",
+                                  "legacy": True}
+    result = repairer.repair_landing(rearmed, main_sha=main_sha, pr_branch=pr_branch, push=False,
+                                     execution_authority_sha="new-host")
+    assert result.status == "REPAIRED", result
+    assert len(executions) == 2 and executions[0] != executions[1]
+
+
+def test_legacy_resolver_false_before_execution_is_rearmed_once_per_authority(tmp_path: Path):
+    """#1876's shape: the resolver gave up during host-side admission; the task stayed QUEUED."""
+    bare, repo, pr_head, main_sha, pr_branch = _make_conflicting_repo(tmp_path)
+    control, blocked = _setup_conflict_landing(tmp_path, pr_head)
+    identity, window_id = blocked["identity"], control.active_window().id
+    executions: list[str] = []
+    admission = {"status": "BLOCKED"}
+    durable = _ScriptedDurable(control.task_store, [""], executions)
+    repairer = _durable_repairer(tmp_path, control, repo, bare, pr_branch, durable,
+                                 preparer=lambda _task: dict(admission))
+
+    first = repairer.repair_landing(blocked, main_sha=main_sha, pr_branch=pr_branch, push=False,
+                                    execution_authority_sha="old-host")
+    assert (first.status, first.reason) == ("FAILED", "conflict_repair_resolver_returned_false")
+    assert executions == []
+    control.rearm_host_conflict_repairs(window_id, "old-host")
+    assert control.get_landing(identity)["parking_reason"] == "conflict_repair_resolver_returned_false"
+
+    admission["status"] = "ADMITTED"
+    control.rearm_host_conflict_repairs(window_id, "new-host")
+    rearmed = control.get_landing(identity)
+    assert rearmed["parking_reason"] == "pull_request_merge_conflict"
+    result = repairer.repair_landing(rearmed, main_sha=main_sha, pr_branch=pr_branch, push=False,
+                                     execution_authority_sha="new-host")
+    assert result.status == "REPAIRED", result
+    assert len(executions) == 1
+
+
+@pytest.mark.parametrize("failure", ["model_refused", "validation_failed", "model_review_rejected"])
+def test_legacy_resolver_false_after_a_logical_task_failure_stays_parked(tmp_path: Path, failure: str):
+    bare, repo, pr_head, main_sha, pr_branch = _make_conflicting_repo(tmp_path)
+    control, blocked = _setup_conflict_landing(tmp_path, pr_head)
+    identity, window_id = blocked["identity"], control.active_window().id
+    durable = _ScriptedDurable(control.task_store, [failure], [])
+    repairer = _durable_repairer(tmp_path, control, repo, bare, pr_branch, durable)
+    repairer.repair_landing(blocked, main_sha=main_sha, pr_branch=pr_branch, push=False)
+    conn = control.task_store._conn
+    conn.execute("DELETE FROM platform_conflict_repair_attempts WHERE identity=?", (identity,))
+    conn.commit()
+    control.rearm_host_conflict_repairs(window_id, "new-host")
+    assert control.prepare_conflict_repair(identity, "new-host")["parking_reason"] == \
+        "conflict_repair_resolver_returned_false"
