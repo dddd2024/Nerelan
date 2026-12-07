@@ -132,7 +132,8 @@ def claude_usage(document: Mapping[str, Any]) -> dict[str, Any]:
               "cache_read_units": _int(usage.get("cache_read_input_tokens")),
               "cache_write_units": _int(usage.get("cache_creation_input_tokens")),
               "output_units": _int(usage.get("output_tokens")),
-              "reasoning_units": None}
+              # Thinking tokens are part of output_tokens; reported separately when present.
+              "reasoning_units": _int((usage.get("output_tokens_details") or {}).get("thinking_tokens"))}
     price = document.get("total_cost_usd")
     return {"usage": totals, "turns": _int(document.get("num_turns")),
             "list_price_usd": price if isinstance(price, (int, float)) and not isinstance(price, bool) else None,

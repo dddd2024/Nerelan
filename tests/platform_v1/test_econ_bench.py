@@ -32,10 +32,11 @@ def test_codex_usage_without_reports_stays_unknown_not_zero():
 
 def test_claude_usage_maps_fields_and_keeps_missing_ones_unknown():
     parsed = bench.claude_usage({"usage": {"input_tokens": 12, "cache_read_input_tokens": 3000,
-                                           "cache_creation_input_tokens": 400, "output_tokens": 90},
+                                           "cache_creation_input_tokens": 400, "output_tokens": 90,
+                                           "output_tokens_details": {"thinking_tokens": 30}},
                                  "total_cost_usd": 0.42, "num_turns": 7, "is_error": False})
     assert parsed["usage"] == {"input_units": 12, "cache_read_units": 3000, "cache_write_units": 400,
-                               "output_units": 90, "reasoning_units": None}
+                               "output_units": 90, "reasoning_units": 30}
     assert parsed["list_price_usd"] == 0.42 and parsed["turns"] == 7
     assert bench.claude_usage({})["usage"]["input_units"] is None
     assert bench.claude_usage({"usage": {"input_tokens": True}})["usage"]["input_units"] is None
