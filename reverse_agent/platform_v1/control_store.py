@@ -435,6 +435,7 @@ class PlatformControlStore:
                     observed_cost_micro_units INTEGER NOT NULL DEFAULT 0,
                     unknown_observation_count INTEGER NOT NULL DEFAULT 0,
                     stop_reason TEXT NOT NULL DEFAULT '',
+                    cost_cohort_id TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     UNIQUE(policy_id, policy_revision)
@@ -592,11 +593,17 @@ class PlatformControlStore:
                 ("confirmation_provenance_json", "TEXT NOT NULL DEFAULT '{}'"),
                 ("delegation_slot_id", "TEXT NOT NULL DEFAULT ''"),
                 ("policy_authority_json", "TEXT NOT NULL DEFAULT '{}'"),
+                ("cost_cohort_id", "TEXT NOT NULL DEFAULT ''"),
             ):
                 if column not in window_columns:
                     self._conn.execute(
                         f"ALTER TABLE platform_autonomous_windows ADD COLUMN {column} {definition}"
                     )
+            self._conn.execute(
+                "UPDATE platform_autonomous_windows SET cost_cohort_id = id "
+                "WHERE cost_cohort_id = '' AND confirmation_mode = ? AND expires_at = ''",
+                (OWNER_WINDOW_MODE,),
+            )
             self._conn.execute(
                 "CREATE UNIQUE INDEX IF NOT EXISTS idx_platform_window_delegation_slot "
                 "ON platform_autonomous_windows(delegation_slot_id) WHERE delegation_slot_id <> ''"
@@ -2439,6 +2446,16 @@ class PlatformControlStore:
                         (int(payload.get("max_cost_micro_units", 0)),)).fetchone() is not None:
                     # Concurrent runs spend against one cost cap; a run with another cap would widen it.
                     raise TaskStoreError("separate_run_cost_cap_mismatch")
+                cohort_id = ""
+                if continuous:
+                    existing_cohort = cur.execute(
+                        "SELECT COALESCE(NULLIF(cost_cohort_id, ''), id) AS cohort_id "
+                        "FROM platform_autonomous_windows WHERE status = 'ACTIVE' "
+                        "AND confirmation_mode = ? AND expires_at = '' "
+                        "ORDER BY created_at ASC LIMIT 1",
+                        (OWNER_WINDOW_MODE,),
+                    ).fetchone()
+                    cohort_id = str(existing_cohort["cohort_id"]) if (separate_run and existing_cohort is not None) else window_id
                 cur.execute(
                     "INSERT INTO platform_autonomous_windows "
                     "(id, policy_id, policy_revision, policy_digest, owner_identity, confirmation, "
@@ -2447,8 +2464,8 @@ class PlatformControlStore:
                     "retries_used, max_token_units, max_cost_micro_units, "
                     "per_task_token_reservation, per_task_cost_reservation, provider_quota_state, "
                     "enforcement_class, observed_token_units, observed_cost_micro_units, "
-                    "unknown_observation_count, stop_reason, created_at, updated_at) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?, ?, 0, 0, 0, '', ?, ?)",
+                    "unknown_observation_count, stop_reason, cost_cohort_id, created_at, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?, ?, ?, 0, 0, 0, ?, ?, ?, ?, ?, ?, 0, 0, 0, '', ?, ?, ?)",
                     (
                         window_id,
                         str(payload["policy_id"]),
@@ -2469,6 +2486,7 @@ class PlatformControlStore:
                         int(payload.get("per_task_cost_reservation", 0)),
                         str(payload.get("provider_quota_state", "NOT_CONFIGURED")),
                         str(payload.get("enforcement_class", "POST_RUN_OBSERVED")),
+                        cohort_id,
                         now,
                         now,
                     ),
@@ -2933,18 +2951,22 @@ class PlatformControlStore:
         if max_cost > 0:
             observed_cost, reserved_cost = int(window["observed_cost_micro_units"]), int(reserved["cost_units"])
             if self._row_to_window(window).continuous:
-                # Concurrent continuous runs spend against one cost cap, not one each (#1552).
+                cohort_id = str(window["cost_cohort_id"] or window["id"]) if "cost_cohort_id" in window.keys() else str(window["id"])
+                # Concurrent continuous runs share one cost cap across lifecycle transitions (#1552).
                 observed_cost += int(self._conn.execute(
                     "SELECT COALESCE(SUM(observed_cost_micro_units), 0) FROM platform_autonomous_windows "
-                    "WHERE id <> ? AND status = 'ACTIVE' AND confirmation_mode = ? AND expires_at = ''",
-                    (window["id"], OWNER_WINDOW_MODE)).fetchone()[0])
+                    "WHERE id <> ? AND COALESCE(NULLIF(cost_cohort_id, ''), id) = ? "
+                    "AND confirmation_mode = ? AND expires_at = ''",
+                    (window["id"], cohort_id, OWNER_WINDOW_MODE)).fetchone()[0])
                 reserved_cost += int(self._conn.execute(
                     "SELECT COALESCE(SUM(r.reserved_cost_micro_units), 0) FROM platform_budget_reservations r "
                     "JOIN platform_autonomous_windows w ON w.id = r.window_id "
-                    "WHERE r.state = 'ACTIVE' AND w.id <> ? AND w.status = 'ACTIVE' "
+                    "WHERE r.state = 'ACTIVE' AND w.id <> ? "
+                    "AND COALESCE(NULLIF(w.cost_cohort_id, ''), w.id) = ? "
                     "AND w.confirmation_mode = ? AND w.expires_at = ''",
-                    (window["id"], OWNER_WINDOW_MODE)).fetchone()[0])
-            if observed_cost + reserved_cost + int(window["per_task_cost_reservation"]) > max_cost:
+                    (window["id"], cohort_id, OWNER_WINDOW_MODE)).fetchone()[0])
+            if (observed_cost + reserved_cost >= max_cost
+                    or observed_cost + reserved_cost + int(window["per_task_cost_reservation"]) > max_cost):
                 return "window_cost_budget_exhausted"
         return None
 
@@ -3011,15 +3033,18 @@ class PlatformControlStore:
             if int(active_count) >= int(window["max_concurrent_tasks"]):
                 raise TaskStoreError("window_wip_limit_reached")
             if continuous:
-                runs = [self._row_to_window(row) for row in cur.execute(
-                    "SELECT * FROM platform_autonomous_windows WHERE status = 'ACTIVE' "
-                    "AND confirmation_mode = ? AND expires_at = ''", (OWNER_WINDOW_MODE,)).fetchall()]
-                if len(runs) > 1:
+                live_runs = [self._row_to_window(row) for row in cur.execute(
+                    "SELECT * FROM platform_autonomous_windows w WHERE w.confirmation_mode = ? "
+                    "AND w.expires_at = '' AND (w.status = 'ACTIVE' OR EXISTS ("
+                    "SELECT 1 FROM platform_coordinator_claims c WHERE c.window_id = w.id "
+                    "AND c.status = 'ACTIVE' AND c.expires_at_ms > ?))",
+                    (OWNER_WINDOW_MODE, now_ms)).fetchall()]
+                if len(live_runs) > 1:
                     # A stopped run's live attempts still hold their slots.
                     running = cur.execute(
                         "SELECT COUNT(*) AS c FROM platform_coordinator_claims WHERE status = 'ACTIVE' "
                         "AND expires_at_ms > ?", (now_ms,)).fetchone()["c"]
-                    if int(running) >= self.aggregate_concurrency(runs):
+                    if int(running) >= self.aggregate_concurrency(live_runs):
                         raise TaskStoreError("aggregate_wip_limit_reached")
             task = cur.execute("SELECT status, binding_ref FROM tasks WHERE id = ?", (task_id,)).fetchone()
             if task is None:

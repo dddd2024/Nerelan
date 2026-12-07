@@ -402,6 +402,115 @@ class TestConcurrentRuns:
         with pytest.raises(TaskStoreError, match="window_cost_budget_exhausted"):
             self.claim(setup, b, second)
 
+    def test_shared_cost_cap_persists_when_sibling_stops_with_active_reservation(self, setup):
+        a, b, first, second = self.two(setup, max_cost_micro_units=100)
+        control = setup.host._control_store
+        task_id = control.list_goal_tasks(a.id)[0]["task_id"]
+        epoch, _ = self.claim(setup, a, first)
+        control.stop_window(first.id)
+        with pytest.raises(TaskStoreError, match="window_cost_budget_exhausted"):
+            self.claim(setup, b, second)
+        execution_id = setup.db.get_task(task_id, event_limit=0).execution_id
+        setup.db.append_usage_observation(
+            task_id,
+            observation_id="obs-stop-release",
+            execution_id=execution_id,
+            role="implementer",
+            model_id="gpt-6.1-sol",
+            provider_id="openai",
+            source_kind="test",
+            source_id="src-release",
+            status="OBSERVED",
+            input_units=10,
+            output_units=10,
+            reasoning_units=0,
+            cache_read_units=0,
+            cache_write_units=0,
+            cost_micro_units=100,
+        )
+        control.complete_task_claim(
+            window_id=first.id,
+            task_id=task_id,
+            owner="test",
+            epoch=epoch,
+            result="ok",
+        )
+        control.stop_window(second.id)
+        fresh = setup.planned("fresh", "codex", "pinned")
+        third = self.open(setup, fresh, max_cost_micro_units=100)
+        assert self.claim(setup, fresh, third)[0] == 1
+
+    def test_shared_cost_cap_persists_when_sibling_blocks_after_settlement(self, setup):
+        a, b, first, second = self.two(setup, max_cost_micro_units=100)
+        control = setup.host._control_store
+        task_id = control.list_goal_tasks(a.id)[0]["task_id"]
+        epoch, _ = self.claim(setup, a, first)
+        execution_id = setup.db.get_task(task_id, event_limit=0).execution_id
+        setup.db.append_usage_observation(
+            task_id,
+            observation_id="obs-cap-hit",
+            execution_id=execution_id,
+            role="implementer",
+            model_id="gpt-6.1-sol",
+            provider_id="openai",
+            source_kind="test",
+            source_id="src-1",
+            status="OBSERVED",
+            input_units=10,
+            output_units=10,
+            reasoning_units=0,
+            cache_read_units=0,
+            cache_write_units=0,
+            cost_micro_units=105,
+        )
+        control.complete_task_claim(
+            window_id=first.id,
+            task_id=task_id,
+            owner="test",
+            epoch=epoch,
+            result="ok",
+        )
+        assert control.get_window(first.id).status == "BLOCKED"
+        with pytest.raises(TaskStoreError, match="window_cost_budget_exhausted"):
+            self.claim(setup, b, second)
+
+    def test_aggregate_concurrency_counts_stopped_sibling_live_claims(self, setup):
+        a, b, first, second = self.two(setup, tasks=3, max_concurrent=3)
+        control = setup.host._control_store
+        epochs = [self.claim(setup, a, first, idx)[0] for idx in range(3)]
+        control.stop_window(first.id)
+        with pytest.raises(TaskStoreError, match="aggregate_wip_limit_reached"):
+            self.claim(setup, b, second, 0)
+        first_task = control.list_goal_tasks(a.id)[0]["task_id"]
+        execution_id = setup.db.get_task(first_task, event_limit=0).execution_id
+        setup.db.append_usage_observation(
+            first_task,
+            observation_id="obs-free-slot",
+            execution_id=execution_id,
+            role="implementer",
+            model_id="gpt-6.1-sol",
+            provider_id="openai",
+            source_kind="test",
+            source_id="src-slot",
+            status="OBSERVED",
+            input_units=1,
+            output_units=1,
+            reasoning_units=0,
+            cache_read_units=0,
+            cache_write_units=0,
+            cost_micro_units=0,
+        )
+        control.complete_task_claim(
+            window_id=first.id,
+            task_id=first_task,
+            owner="test",
+            epoch=epochs[0],
+            result="ok",
+        )
+        assert self.claim(setup, b, second, 0)[0] == 1
+        with pytest.raises(TaskStoreError, match="aggregate_wip_limit_reached"):
+            self.claim(setup, b, second, 1)
+
     def test_bounded_windows_stay_exclusive(self, setup):
         a, b = setup.planned("a", "codex", "pinned"), setup.planned("b", "codex", "pinned")
         bounded, _ = admit(setup.host, (a.id,))
