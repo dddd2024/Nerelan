@@ -186,11 +186,6 @@ def post_comment(number: int, body: str) -> None:
 
 def post_verdict(number: int, head: str, verdict: str, operation: str, body_file: str) -> dict:
     head = check_sha(head)
-    # A verdict names one sha; a mistyped or stale one is accepted by GitHub and then
-    # silently ignored by the gate. Only the PR's live head may be judged here.
-    live = str(pull_request(number).get("headRefOid") or "").lower()
-    if live != head:
-        raise LandError(f"{head} is not the PR's live head {live or '(unknown)'}")
     if verdict not in {"ACCEPT", "REJECT"}:
         raise LandError(f"--verdict must be ACCEPT or REJECT, not {verdict!r}")
     operation = (operation or "").strip()
@@ -198,6 +193,11 @@ def post_verdict(number: int, head: str, verdict: str, operation: str, body_file
         raise LandError("--operation is required")
     body = read_body(body_file)
     refuse_gate_markup(body)
+    # A verdict names one sha; a mistyped or stale one is accepted by GitHub and then
+    # silently ignored by the gate. Only the PR's live head may be judged here.
+    live = str(pull_request(number).get("headRefOid") or "").lower()
+    if live != head:
+        raise LandError(f"{head} is not the PR's live head {live or '(unknown)'}")
     comment = f"Nerelan-Operation: {operation}\n\n{body.strip()}\n\nNerelan-Review: {verdict} {head}\n"
     post_comment(number, comment)
     return {"ok": True, "pr": number, "verdict": verdict, "head": head, "operation": operation}
