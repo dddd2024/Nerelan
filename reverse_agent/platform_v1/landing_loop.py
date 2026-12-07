@@ -280,8 +280,15 @@ class LandingLoopController:
             (state["repository"], state["goal_id"], state["pr_number"])).fetchall()
         heads = {row["claim_id"]: row["head_sha"] for row in rows}
         found = []
+        # Each host claim posts exactly one comment. A marker seen in more than
+        # one entry (in any field of any author) means a copy exists, and a copy
+        # cannot be told from the original: no entry with that claim is the host's.
+        copied = {claim for claim in heads
+                  if sum(f"<!-- nerelan-operation:{claim} -->" in (c.get("body") or "") for c in comments) > 1}
         for index, comment in enumerate(comments):
             body = comment.get("body") or ""
+            if any(f"<!-- nerelan-operation:{claim} -->" in body for claim in copied):
+                continue
             if (comment.get("host") is not True or comment.get("dismissed")
                     or comment.get("association") not in TRUSTED_ASSOCIATIONS or not comment.get("created_at")):
                 continue

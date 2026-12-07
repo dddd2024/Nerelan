@@ -2027,14 +2027,16 @@ def test_no_resolution_without_host_verified_repair(review_setup, monkeypatch):
 
 def test_human_and_unreviewed_rejects_are_never_auto_resolved(review_setup, monkeypatch):
     control, goal, state, github, loop = resolve_loop(review_setup, monkeypatch)
-    claim = _host_verdict(loop, control, state, goal.window_id, "REJECT", "1" * 40)
+    _host_verdict(loop, control, state, goal.window_id, "REJECT", "1" * 40)
+    claim = _host_verdict(loop, control, state, goal.window_id, "REJECT", "6" * 40)
     github.add("Nerelan-Review: REJECT " + "2" * 40, author="dddd2024")
-    # A copied host marker on a sha the host never reviewed does not count either.
+    # A copied host marker on a sha the host never reviewed does not count, and the
+    # copy also voids the original it was taken from (fail closed on that claim).
     github.add(f"<!-- nerelan-operation:{claim} -->\nNerelan-Review: REJECT " + "3" * 40, author="someone")
     loop.post_review(state["identity"], review_setup[3], window_id=goal.window_id)
     resolution, = _resolutions(github)
     assert landing_review._plain_resolutions(resolution["body"]) == {"1" * 40}
-    assert landing_review.unresolved_rejects(github.entries()) == ["2" * 40, "3" * 40]
+    assert landing_review.unresolved_rejects(github.entries()) == ["2" * 40, "3" * 40, "6" * 40]
 
 
 def test_reject_after_accept_blocks_any_resolution(review_setup, monkeypatch):
@@ -2247,3 +2249,15 @@ def test_tick_retries_transient_resolution_failures(tmp_path, monkeypatch, failu
     assert landing_review.unresolved_rejects(github.entries()) == []
     assert result["parking_reason"] != "unresolved_prior_reject"
     assert ("mark_ready", store.landing_operation(state["identity"], "mark_ready")["claim_id"]) in github.calls
+
+
+def test_same_account_copy_of_a_host_reject_is_never_resolved(review_setup, monkeypatch):
+    control, goal, state, github, loop = resolve_loop(review_setup, monkeypatch)
+    _host_verdict(loop, control, state, goal.window_id, "REJECT", "1" * 40)
+    _host_verdict(loop, control, state, goal.window_id, "REJECT", "2" * 40)
+    original = next(c for c in github.thread if "REJECT " + "1" * 40 in c["body"])
+    github.add(original["body"], author="host")  # a person posting through the host's own account
+    loop.post_review(state["identity"], review_setup[3], window_id=goal.window_id)
+    resolution, = _resolutions(github)
+    assert landing_review._plain_resolutions(resolution["body"]) == {"2" * 40}
+    assert landing_review.unresolved_rejects(github.entries()) == ["1" * 40]
