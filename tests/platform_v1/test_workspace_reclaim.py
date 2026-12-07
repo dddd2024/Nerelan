@@ -857,11 +857,16 @@ def _two_task_goal_db(path, goal_status, window, goal_days, sibling_status, sibl
     (True, "RUNNING", "ACTIVE", 20, "RUNNING", 0, ""),
     (True, "RUNNING", "ACTIVE", 20, "FAILED", 5, ""),
     (True, "BLOCKED", "ACTIVE", 5, "FAILED", 20, ""),
-    # A completed goal may still be published; an open landing may still read it.
-    (True, "COMPLETED", "ACTIVE", 20, "READY_FOR_REVIEW", 20, ""),
+    # An idle completed goal awaiting publication is released too: its accepted producer
+    # worktree is restored from the accepted-artifact ref when publication needs it (#1909).
+    (False, "COMPLETED", "ACTIVE", 20, "READY_FOR_REVIEW", 20, ""),
+    (True, "COMPLETED", "ACTIVE", 5, "READY_FOR_REVIEW", 20, ""),
+    (True, "COMPLETED", "ACTIVE", 20, "READY_FOR_REVIEW", 5, ""),
+    # An open landing may still read it, completed or not.
     (True, "BLOCKED", "ACTIVE", 20, "FAILED", 20, "WAITING"),
+    (True, "COMPLETED", "ACTIVE", 20, "READY_FOR_REVIEW", 20, "WAITING"),
 ])
-def test_only_an_idle_unfinished_goal_stops_holding_worktrees(
+def test_only_an_idle_goal_stops_holding_worktrees(
         tmp_path, kept, goal_status, window, goal_days, sibling_status, sibling_days, phase):
     db = tmp_path / "tasks.sqlite3"
     _two_task_goal_db(db, goal_status, window, goal_days, sibling_status, sibling_days, phase)
