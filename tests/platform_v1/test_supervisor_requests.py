@@ -704,6 +704,7 @@ class TestSupervisorLand:
         body.write_text("All checks pass.\n", encoding="utf-8")
         posted = []
         monkeypatch.setattr(LAND, "post_comment", lambda number, text: posted.append((number, text)))
+        monkeypatch.setattr(LAND, "pull_request", lambda number: {"headRefOid": self.HEAD})
         result = LAND.post_verdict(7, self.HEAD.upper(), "ACCEPT", "op-9", str(body))
         assert result == {"ok": True, "pr": 7, "verdict": "ACCEPT", "head": self.HEAD, "operation": "op-9"}
         number, text = posted[0]
@@ -836,8 +837,9 @@ class TestSupervisorLand:
             fake_subprocess_run.returncode = code
             rows = LAND.checks(7)
             assert rows and rows[0]["name"] == "baseline"
-            assert seen[-1][:5] == ["gh", "pr", "checks", "7", "--json"]
-            assert seen[-1][5] == "name,state,link,startedAt,completedAt"
+            # Only required checks gate a merge (#1928).
+            assert seen[-1][:6] == ["gh", "pr", "checks", "7", "--required", "--json"]
+            assert seen[-1][6] == "name,state,link,startedAt,completedAt"
         fake_subprocess_run.returncode = 2
         with pytest.raises(LAND.LandError, match="failed \\(2\\)"):
             LAND.checks(7)
