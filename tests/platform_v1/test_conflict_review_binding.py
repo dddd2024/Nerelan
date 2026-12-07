@@ -17,8 +17,8 @@ def tmp_path(tmp_path_factory):
     return tmp_path_factory.mktemp("cr")
 
 
-@pytest.fixture
-def repair_binding(review_setup, goal_checks):
+@pytest.fixture(params=["first", "rearmed"])
+def repair_binding(request, review_setup, goal_checks):
     store, _, producer_id, recipient, *_ = review_setup
     root, base, _, control, _, _, window = goal_checks
     original = artifacts.bind_consumer_input(store, recipient)
@@ -42,11 +42,22 @@ def repair_binding(review_setup, goal_checks):
     control._landing_receipt(identity, "conflict_push", claim, window.id, "SUCCEEDED",
         {"observed_head": merge, "commit": {"sha": merge, "tree": producer["tree"],
                                             "parents": [producer["commit"], main]}})
+    key = "conflict-repair:" + identity
+    if request.param == "rearmed":
+        # #1929: the first attempt never ran (QUEUED, no usage) and still holds the
+        # bare key; the host re-armed a fresh attempt under a suffixed key.
+        legacy = store.create_task(title="Resolve conflict", repository=goal.repository,
+            executor_kind="codex", binding_ref="local-test-binding", idempotency_key=key)
+        control.link_goal_task(goal.id, goal_revision=goal.revision,
+            plan_task_id=key, task_id=legacy.id, dependencies=(), seq=9041)
+        store._bind_artifact_evidence(legacy.id, category="ConflictRepairAttempt",
+            label=legacy.execution_id, document={"landing_identity": identity, "goal_id": goal.id,
+            "window_id": window.id, "head_sha": "0" * 40, "main_sha": main, "conflicted_files": ["app.py"]})
+        key += ":" + "ab" * 32
     resolver = store.create_task(title="Resolve conflict", repository=goal.repository,
-        executor_kind="codex", binding_ref="local-test-binding",
-        idempotency_key="conflict-repair:" + identity)
+        executor_kind="codex", binding_ref="local-test-binding", idempotency_key=key)
     control.link_goal_task(goal.id, goal_revision=goal.revision,
-        plan_task_id="conflict-repair:" + identity, task_id=resolver.id, dependencies=(), seq=9042)
+        plan_task_id=key, task_id=resolver.id, dependencies=(), seq=9042)
     store._bind_artifact_evidence(resolver.id, category="ConflictRepairAttempt",
         label=resolver.execution_id, document={"landing_identity": identity, "goal_id": goal.id,
         "window_id": window.id, "head_sha": producer["commit"], "main_sha": main,
