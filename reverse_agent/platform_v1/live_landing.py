@@ -205,18 +205,36 @@ class LiveLandingGitHubAdapter:
                     outcome="SUCCEEDED" if found else "UNKNOWN")
 
     def observe_review_comments(self, state):
-        """PR conversation comments with author trust and time, for host-verdict reconciliation."""
-        return [dict(body=c.get("body") or "", author=(c.get("user") or {}).get("login", ""),
-                     association=c.get("author_association", ""), created_at=c.get("created_at") or "")
-                for c in self._pages(state, f"issues/{state['pr_number']}/comments?per_page=100")]
+        """Every review entry the landing gate reads, comments and submitted reviews alike.
+
+        Dismissed reviews are kept (flagged), because their REJECTs still block.
+        ``host`` marks entries written by the authenticated account this host posts as.
+        """
+        login = self._run(["gh", "api", "user"]).get("login") or ""
+        entries = []
+        for suffix, timestamp in (("comments", "created_at"), ("reviews", "submitted_at")):
+            kind = "issues" if suffix == "comments" else "pulls"
+            for row in self._pages(state, f"{kind}/{state['pr_number']}/{suffix}?per_page=100"):
+                review_state = (row.get("state") or "").upper()
+                if review_state == "PENDING":
+                    continue
+                author = (row.get("user") or {}).get("login", "")
+                entries.append(dict(body=row.get("body") or "", author=author,
+                                    association=row.get("author_association", ""),
+                                    created_at=row.get(timestamp) or "", dismissed=review_state == "DISMISSED",
+                                    host=suffix == "comments" and bool(login) and author == login))
+        return entries
 
     def reconcile_resolve_comment(self, state, claim_id):
         # Resolutions must stay plain text, so their marker is a plain final line.
+        # A missing comment is ABSENT, not UNKNOWN: the resolver re-verifies every
+        # condition before it posts again, and a duplicate resolution is harmless,
+        # while UNKNOWN would park the landing for good after a crash before posting.
         marker = "Nerelan-Operation: " + claim_id
         comments = self._pages(state, f"issues/{state['pr_number']}/comments?per_page=100")
         found = any(marker in (c.get("body") or "").splitlines() for c in comments)
         return dict(identity=state["identity"], operation="resolve_comment", claim_id=claim_id,
-                    outcome="SUCCEEDED" if found else "UNKNOWN")
+                    outcome="SUCCEEDED" if found else "ABSENT")
 
     def post_review_comment(self, state, claim_id, body):
         self._run(["gh", "api", f"repos/{state['repository']}/issues/{state['pr_number']}/comments",

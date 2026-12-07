@@ -219,12 +219,25 @@ class LandingLoopController:
             return None
 
     def _verified_repair(self, state: dict[str, Any]) -> dict[str, Any] | None:
-        """The goal's own producer whose accepted, functionally verified artifact is this PR's head."""
+        """The producer whose accepted, functionally verified artifact is this PR's head.
+
+        ``superseded`` holds the accepted commits of the tasks it repaired, reached
+        only through ``model_review_repair`` escalations of the same goal: the
+        earlier heads of this repair chain, and nothing else.
+        """
         from . import functional_validation as functional
         store = self.control_store
+        escalations = store.list_task_escalations(state["goal_id"])
         task_ids = [row["task_id"] for row in store.list_goal_tasks(state["goal_id"])]
-        task_ids += [row["from_task_id"] for row in store.list_task_escalations(state["goal_id"])
+        task_ids += [row["from_task_id"] for row in escalations
                      if row.get("from_task_id") and row["from_task_id"] not in task_ids]
+        repaired_from = {row["to_task_id"]: row["from_task_id"] for row in escalations
+                         if str(row.get("reason", "")).startswith("model_review_repair:")}
+
+        def accepted_commit(task):
+            accepted = artifacts._load_evidence(task, artifacts.ACCEPTED_CATEGORY, task.execution_id)
+            return (accepted or {}).get("commit")
+
         for task_id in task_ids:
             try:
                 task = store.task_store.get_task(task_id)
@@ -233,22 +246,33 @@ class LandingLoopController:
             record = store.get_publication(task.id)
             if not record or record.pr_number != state["pr_number"] or record.commit_sha != state["head_sha"]:
                 continue
-            accepted = artifacts._load_evidence(task, artifacts.ACCEPTED_CATEGORY, task.execution_id)
             proof = functional.functional_evidence(task)
-            if (accepted and accepted.get("commit") == state["head_sha"]
-                    and proof.get("verified") is True and proof.get("status") == "VERIFIED"):
-                return {"task_id": task.id, "checks": len(proof.get("checks") or ()),
-                        "result_digest": proof.get("result_digest", "")}
+            if (accepted_commit(task) != state["head_sha"]
+                    or proof.get("verified") is not True or proof.get("status") != "VERIFIED"):
+                continue
+            superseded, seen, current = set(), {task.id}, task.id
+            while current in repaired_from and repaired_from[current] not in seen:
+                current = repaired_from[current]
+                seen.add(current)
+                try:
+                    commit = accepted_commit(store.task_store.get_task(current))
+                except TaskStoreError:
+                    continue
+                if commit and commit != state["head_sha"]:
+                    superseded.add(commit)
+            return {"task_id": task.id, "checks": len(proof.get("checks") or ()),
+                    "result_digest": proof.get("result_digest", ""), "superseded": superseded}
         return None
 
-    def _host_verdicts(self, state: dict[str, Any], comments: list[dict[str, Any]]) -> list[tuple[str, str, str]]:
-        """(created_at, decision, sha) of verdicts this host posted for this PR's own landing heads.
+    def _host_verdicts(self, state: dict[str, Any], comments: list[dict[str, Any]]) -> list[tuple[int, str, str, str]]:
+        """(index, created_at, decision, sha) of verdicts this host posted for this PR's landing heads.
 
-        A comment counts only when it carries the marker of exactly one review_comment
-        claim that this store reconciled as SUCCEEDED for a landing of the same goal
-        and PR, and only for verdict lines naming that landing's head.
+        A comment counts only when the adapter attributes it to the host's own
+        authenticated account, it carries the marker of exactly one review_comment
+        claim this store reconciled as SUCCEEDED for a landing of the same goal and
+        PR, and its verdict line names that landing's head.
         """
-        from reverse_agent.landing_review import VERDICT_RE
+        from reverse_agent.landing_review import TRUSTED_ASSOCIATIONS, VERDICT_RE
         rows = self.control_store._conn.execute(
             "SELECT l.head_sha, r.claim_id FROM platform_landing_state l JOIN platform_landing_receipts r "
             "ON r.identity = l.identity WHERE l.repository=? AND l.goal_id=? AND l.pr_number=? "
@@ -256,28 +280,32 @@ class LandingLoopController:
             (state["repository"], state["goal_id"], state["pr_number"])).fetchall()
         heads = {row["claim_id"]: row["head_sha"] for row in rows}
         found = []
-        for comment in comments:
+        for index, comment in enumerate(comments):
             body = comment.get("body") or ""
-            claims = [claim for claim in heads if f"<!-- nerelan-operation:{claim} -->" in body]
-            if len(claims) != 1 or not comment.get("created_at"):
+            if (comment.get("host") is not True or comment.get("dismissed")
+                    or comment.get("association") not in TRUSTED_ASSOCIATIONS or not comment.get("created_at")):
                 continue
-            for decision, sha in VERDICT_RE.findall(body):
-                if sha.lower() == heads[claims[0]]:
-                    found.append((comment["created_at"], decision, sha.lower()))
+            claims = [claim for claim in heads if f"<!-- nerelan-operation:{claim} -->" in body]
+            verdicts = VERDICT_RE.findall(body)
+            if len(claims) != 1 or len(verdicts) != 1 or verdicts[0][1].lower() != heads[claims[0]]:
+                continue
+            found.append((index, comment["created_at"], verdicts[0][0], verdicts[0][1].lower()))
         return found
 
     def resolve_prior_rejects(self, identity: str, *, window_id: str) -> dict[str, Any] | None:
         """Post ``Nerelan-Resolved`` for this host's own REJECTs superseded by a verified repair.
 
-        Every condition must hold, or nothing is written:
+        Returns the new receipt with ``posted=True`` only when this call wrote a
+        comment. Every condition must hold, or nothing is written:
         - the head is the goal's own published producer commit with an accepted
-          artifact and VERIFIED functional checks (a host-verified repair);
+          artifact and VERIFIED functional checks;
         - the latest trusted verdict on the exact head is ACCEPT, and this host
           posted an ACCEPT for that exact head;
         - no trusted REJECT of any commit was posted at or after that ACCEPT;
-        - each resolved sha was REJECTed by this host for an earlier head of the
-          same PR, before that ACCEPT, and is still unresolved.
-        Human REJECTs and REJECTs of commits the host never reviewed stay open.
+        - each resolved sha is the accepted commit of a task this producer repaired
+          (model_review_repair escalations), was REJECTed by this host before that
+          ACCEPT, is still unresolved, and no other entry ever REJECTed it.
+        Human REJECTs, and every sha a human also REJECTed, stay open.
         """
         from reverse_agent.landing_review import (TRUSTED_ASSOCIATIONS, VERDICT_RE, ReviewEntry,
                                                   evaluate_review, unresolved_rejects)
@@ -288,25 +316,31 @@ class LandingLoopController:
             if existing["status"] != "ABSENT":
                 return existing
         repair = self._verified_repair(state)
-        if repair is None:
+        if repair is None or not repair["superseded"]:
             return None
         comments = list(self.github.observe_review_comments(state))
         entries = [ReviewEntry(body=c.get("body") or "", author=c.get("author", ""),
-                               association=c.get("association", ""), created_at=c.get("created_at") or "")
+                               association=c.get("association", ""), created_at=c.get("created_at") or "",
+                               dismissed=bool(c.get("dismissed")))
                    for c in comments]
         if not evaluate_review(head, entries).accepted:
             return None
         verdicts = self._host_verdicts(state, comments)
-        accepts = [at for at, decision, sha in verdicts if decision == "ACCEPT" and sha == head]
+        accepts = [at for _, at, decision, sha in verdicts if decision == "ACCEPT" and sha == head]
         if not accepts:
             return None
         accepted_at = max(accepts)
+        # REJECT lines count from every trusted raw body, dismissed reviews included.
         if any(e.association in TRUSTED_ASSOCIATIONS and e.created_at and e.created_at >= accepted_at
                and any(d == "REJECT" for d, _ in VERDICT_RE.findall(e.body)) for e in entries):
             return None
+        host_indexes = {index for index, *_ in verdicts}
+        foreign = {sha.lower() for index, e in enumerate(entries) if index not in host_indexes
+                   for d, sha in VERDICT_RE.findall(e.body) if d == "REJECT"}
         open_shas = set(unresolved_rejects(entries))
-        shas = sorted({sha for at, decision, sha in verdicts
-                       if decision == "REJECT" and sha != head and at < accepted_at and sha in open_shas})
+        shas = sorted({sha for _, at, decision, sha in verdicts
+                       if decision == "REJECT" and sha != head and at < accepted_at and sha in open_shas
+                       and sha in repair["superseded"] and sha not in foreign})
         if not shas or self._source_closed(state["goal_id"], fresh=True):
             return None
         claim_id = self.claim(identity, "resolve_comment", window_id=window_id)
@@ -318,14 +352,14 @@ class LandingLoopController:
                  f"published head {head}, and its {repair['checks']} approved functional checks passed "
                  f"(result digest {repair['result_digest']}).",
                  f"A fresh independent review accepted exact head {head}. Each REJECT below was this "
-                 "host's verdict on an earlier head of the same repair chain; the verified repair and "
+                 "host's verdict on an earlier head that this producer repaired; the verified repair and "
                  "the fresh review supersede its blocking findings."]
         for sha in shas:
             lines += ["", f"Nerelan-Resolved: REJECT {sha}"]
         lines += ["", RESOLVE_MARKER + claim_id]
         self._require_source_before_write(state, "resolve_comment", claim_id)
         self.github.post_review_comment(state, claim_id, "\n".join(lines))
-        return self.reconcile(identity, "resolve_comment", window_id=window_id)
+        return dict(self.reconcile(identity, "resolve_comment", window_id=window_id), posted=True)
 
     def _authorize(
         self,
@@ -582,7 +616,7 @@ class LandingLoopController:
                 reason = verdict.get("reason", "review_required")
                 if reason == "unresolved_prior_reject":
                     posted = self._resolve_quietly(identity, window_id=window_id)
-                    if posted is not None and posted.get("status") == "SUCCEEDED":
+                    if posted is not None and posted.get("posted") and posted.get("status") == "SUCCEEDED":
                         # Re-run the checker on the next tick; it stays authoritative.
                         return finish("WAITING", "prior_reject_resolution_posted", delay=0)
                 if "reject" in reason:
