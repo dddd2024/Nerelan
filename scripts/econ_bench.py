@@ -288,18 +288,35 @@ def pytest_counts(output: str) -> dict[str, int]:
     return counts
 
 
+def insert_workspace(path: list[str], root: str, site_dirs: Iterable[str]) -> list[str]:
+    """Put the workspace after the standard library and before installed packages.
+
+    An arm's module can then never shadow the stdlib, while the workspace's own
+    package wins over an installed copy of the same name in site-packages.
+    """
+    def norm(entry: str) -> str:
+        return os.path.normcase(os.path.abspath(entry or "."))
+    sites = {norm(entry) for entry in site_dirs}
+    index = next((i for i, entry in enumerate(path) if norm(entry) in sites), len(path))
+    path.insert(index, root)
+    return path
+
+
 # Run pytest from the benchmark interpreter's own installation: -E ignores PYTHON*
 # variables and -P keeps the working directory off sys.path, so an arm-written pytest.py,
-# _pytest/ or plugin module cannot replace the runner. The repository is appended
-# after pytest is imported, so its modules never shadow the runner or the stdlib.
+# _pytest/ or plugin module cannot replace the runner. The workspace joins sys.path only
+# after pytest is imported, ahead of site-packages (see insert_workspace).
 _TRUSTED_RUNNER = (
-    "import sys, pytest; root = sys.argv[1]; sys.path.append(root); "
-    "sys.exit(pytest.main(sys.argv[2:]))"
+    "import sys, site, pytest; sys.path.insert(0, sys.argv[1]); import econ_bench; sys.path.pop(0); "
+    "econ_bench.insert_workspace(sys.path, sys.argv[2], "
+    "[*site.getsitepackages(), site.getusersitepackages()]); "
+    "sys.exit(pytest.main(sys.argv[3:]))"
 )
 
 
 def trusted_pytest_command(repo: Path, tests: Iterable[str]) -> list[str]:
-    return [sys.executable, "-E", "-P", "-c", _TRUSTED_RUNNER, str(repo), *tests, "-q", "-p", "no:cacheprovider",
+    return [sys.executable, "-E", "-P", "-c", _TRUSTED_RUNNER, str(Path(__file__).resolve().parent), str(repo),
+            *tests, "-q", "-p", "no:cacheprovider",
             "--rootdir", str(repo)]
 
 

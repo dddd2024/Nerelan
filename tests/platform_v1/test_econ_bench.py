@@ -268,3 +268,26 @@ def test_a_cached_reference_inventory_is_reused_only_for_the_same_task(tmp_path,
                     {"merge": "a" * 40, "hidden_tests": ["tests/a.py", "tests/b.py"]}):
         with pytest.raises(RuntimeError, match="recomputed"):
             bench.reference_counts({"id": "TZ", **changed})
+
+
+def test_workspace_goes_after_the_stdlib_and_before_installed_packages(tmp_path):
+    stdlib, site_dir, user_site = str(tmp_path / "lib"), str(tmp_path / "site"), str(tmp_path / "user")
+    path = bench.insert_workspace([stdlib, site_dir, user_site], "WS", [site_dir, user_site])
+    assert path == [stdlib, "WS", site_dir, user_site]
+    # No site directory on the path: the workspace goes last.
+    assert bench.insert_workspace([stdlib], "WS", [site_dir]) == [stdlib, "WS"]
+
+
+def test_an_installed_package_never_replaces_the_workspace_copy(tmp_path):
+    """End to end through the trusted runner: the workspace package wins."""
+    import subprocess
+    import sys
+    repo = tmp_path / "repo"
+    (repo / "benchpkg_1927").mkdir(parents=True)
+    (repo / "benchpkg_1927" / "__init__.py").write_text("WHERE = 'workspace'\n")
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_where.py").write_text(
+        "import benchpkg_1927\n\ndef test_where():\n    assert benchpkg_1927.WHERE == 'workspace'\n")
+    proc = subprocess.run(bench.trusted_pytest_command(repo, ["tests/test_where.py"]), cwd=repo,
+                          capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
