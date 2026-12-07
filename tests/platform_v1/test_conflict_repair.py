@@ -1111,6 +1111,30 @@ def test_model_failures_are_not_rearmed_after_authority_change(tmp_path: Path, r
     assert control.count_conflict_repairs(blocked["goal_id"], 42) == 0
 
 
+@pytest.mark.parametrize("suffix,rearmed", [
+    ("executor_dispatch_failed", True),
+    ("cleanup_unconfirmed", False), ("ambiguous_external_operation", False),
+    ("stream_budget_abort_unknown", False), ("server_transport_internal_failure", False),
+    ("not_a_host_class", False),
+])
+def test_persisted_host_failure_reason_rearms_only_for_a_settled_host_class(
+        tmp_path: Path, suffix: str, rearmed: bool):
+    """Both re-arm entry points validate the reason's class, not only its prefix."""
+    reason = "conflict_repair_host_failure:" + suffix
+    for entry in ("prepare", "scan"):
+        (tmp_path / entry).mkdir()
+        control, blocked = _setup_conflict_landing(tmp_path / entry, "a" * 40)
+        identity = blocked["identity"]
+        control.prepare_conflict_repair(identity, "old-host")
+        control.transition_conflict_landing(identity, phase="BLOCKED", parking_reason=reason)
+        if entry == "prepare":
+            control.prepare_conflict_repair(identity, "new-host")
+        else:
+            control.rearm_host_conflict_repairs(control.active_window().id, "new-host")
+        expected = "pull_request_merge_conflict" if rearmed else reason
+        assert control.get_landing(identity)["parking_reason"] == expected, entry
+
+
 def test_host_failure_rearms_once_per_authority_and_preserves_evidence(tmp_path: Path):
     control, blocked = _setup_conflict_landing(tmp_path, "a" * 40)
     identity = blocked["identity"]
@@ -1379,7 +1403,8 @@ def test_executor_launch_failure_parks_as_host_failure_and_a_new_authority_runs_
 
 
 @pytest.mark.parametrize("unsettled", [
-    "cleanup_unconfirmed", "ambiguous_external_operation", "stream_budget_abort_unknown"])
+    "cleanup_unconfirmed", "ambiguous_external_operation", "stream_budget_abort_unknown",
+    "server_transport_internal_failure"])
 def test_unsettled_attempt_is_held_and_never_replaced(tmp_path: Path, unsettled: str):
     """An attempt whose execution may still be live (process tree not confirmed stopped,
     an existing external operation, an unconfirmed abort) must not get a sibling."""

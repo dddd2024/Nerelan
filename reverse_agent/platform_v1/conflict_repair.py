@@ -155,12 +155,15 @@ class ConflictRepairHostFailure(TaskStoreError):
 
 # Failures that leave the prior execution unsettled: the executor could not confirm its
 # process tree stopped, an external operation already exists and may still be running, or
-# a budget abort was sent without confirmation. They are neutral for model evaluation but
+# a budget abort was sent without confirmation, or the OpenCode server path raised an
+# unexpected exception (which includes a failed server shutdown, so the process may still
+# run). They are neutral for model evaluation but
 # never safe to replace: a fresh attempt (with a new idempotency key) could run beside the
 # unresolved first one, so the hold stays until it is reconciled, as goal retries do.
 CLEANUP_UNCERTAIN_CLASS = "cleanup_unconfirmed"
 UNSETTLED_EXECUTION_CLASSES = frozenset({
-    CLEANUP_UNCERTAIN_CLASS, "ambiguous_external_operation", "stream_budget_abort_unknown"})
+    CLEANUP_UNCERTAIN_CLASS, "ambiguous_external_operation", "stream_budget_abort_unknown",
+    "server_transport_internal_failure"})
 
 
 def is_host_failure_class(failure_classification: str) -> bool:

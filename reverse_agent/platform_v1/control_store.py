@@ -732,6 +732,15 @@ class PlatformControlStore:
         # second executor beside the first.
         return tuple(sorted((HOST_PLUMBING_CLASSES | HOST_RETRY_CLASSES) - UNSETTLED_EXECUTION_CLASSES))
 
+    def _host_failure_reasons(self) -> tuple[str, ...]:
+        """Every re-armable ``conflict_repair_host_failure:<class>`` reason: the suffix must
+        be a current host failure class, so a persisted reason naming an unsettled class
+        (or anything else) is never re-armed."""
+        return tuple(self._HOST_FAILURE_PREFIX + name for name in self._host_failure_classes())
+
+    def _rearmable_host_reason(self, reason: str) -> bool:
+        return reason in self._HOST_CONFLICT_REPAIR_REASONS or reason in self._host_failure_reasons()
+
     def _legacy_host_failure_sql(self, alias: str) -> tuple[str, tuple[str, ...]]:
         """SQL for a landing parked before #1912 whose repair never failed on its merits.
 
@@ -758,19 +767,19 @@ class PlatformControlStore:
         if not authority:
             return
         legacy_sql, legacy_args = self._legacy_host_failure_sql("s")
-        host = ",".join("?" * len(self._HOST_CONFLICT_REPAIR_REASONS))
+        reasons = (*self._HOST_CONFLICT_REPAIR_REASONS, *self._host_failure_reasons())
+        host = ",".join("?" * len(reasons))
         with self._lock:
             rows = self._conn.execute(
                 "SELECT s.identity FROM platform_landing_state s JOIN platform_goals g ON g.id=s.goal_id "
                 "WHERE s.phase='BLOCKED' AND g.window_id=? AND ("
-                f"((s.parking_reason IN ({host}) OR s.parking_reason LIKE ?) "
+                f"(s.parking_reason IN ({host}) "
                 "AND EXISTS (SELECT 1 FROM platform_conflict_repair_attempts a WHERE a.identity=s.identity "
                 "AND a.failure_reason=s.parking_reason AND a.authority<>?)) "
                 f"OR {legacy_sql}) "
                 "AND NOT EXISTS (SELECT 1 FROM platform_conflict_repair_attempts a "
                 "WHERE a.identity=s.identity AND a.authority=?) ORDER BY s.rowid LIMIT 10",
-                (window_id, *self._HOST_CONFLICT_REPAIR_REASONS, self._HOST_FAILURE_PREFIX + "%",
-                 authority, *legacy_args, authority)).fetchall()
+                (window_id, *reasons, authority, *legacy_args, authority)).fetchall()
         for row in rows:
             self.prepare_conflict_repair(row["identity"], authority)
 
@@ -792,9 +801,7 @@ class PlatformControlStore:
                         self._conn.execute(
                             "INSERT OR IGNORE INTO platform_conflict_repair_attempts(identity,authority) VALUES (?,?)",
                             (identity, authority))
-                    elif prior is not None and (
-                            reason in self._HOST_CONFLICT_REPAIR_REASONS
-                            or reason.startswith(self._HOST_FAILURE_PREFIX)):
+                    elif prior is not None and self._rearmable_host_reason(reason):
                         rearmed_from = {"authority": prior["authority"], "reason": reason}
                     elif reason == self._LEGACY_RESOLVER_FALSE and self._conn.execute(
                             f"SELECT 1 FROM platform_landing_state s WHERE s.identity=? AND {legacy_sql}",
