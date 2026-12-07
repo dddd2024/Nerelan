@@ -1937,62 +1937,168 @@ def test_live_observe_pr_excludes_transient_mergeable_state_from_equality():
     assert "mergeable_state" not in first
 
 
-def test_extract_prior_rejects_helpers():
-    from reverse_agent.platform_v1.landing_loop import _extract_prior_rejects
-    REJ_A = 'Nerelan-Review: REJECT ' + 'a' * 40
-    ACC_B = 'Nerelan-Review: ACCEPT ' + 'b' * 40
-    RES_A = 'Nerelan-Resolved: REJECT ' + 'a' * 40
-    ACC_B2 = 'Nerelan-Review: ACCEPT ' + 'b' * 40
-
-    assert _extract_prior_rejects([('', REJ_A)], 'b' * 40) == []
-    assert _extract_prior_rejects([('', REJ_A), ('', RES_A), ('', ACC_B)], 'b' * 40) == []
-    assert _extract_prior_rejects([('', REJ_A), ('', ACC_B)], 'b' * 40) == [('a' * 40, '')]
-    assert _extract_prior_rejects([('', REJ_A), ('', ACC_B), ('', RES_A)], 'b' * 40) == []
-    assert _extract_prior_rejects([('', ACC_B)], 'b' * 40) == []
-    # REJECT after the target ACCEPT must not be counted as prior.
-    assert _extract_prior_rejects([('', REJ_A), ('', ACC_B), ('', REJ_A), ('', ACC_B2)], 'b' * 40) == [('a' * 40, '')]
+# --- #1911: resolve this host's own REJECTs after a verified repair passes fresh review ---
+from reverse_agent import landing_review
 
 
-def test_post_review_accept_also_resolves_prior_reject(tmp_path):
-    path = tmp_path / 'tasks.sqlite3'
-    store, window, state, fake, loop = setup_loop(path)
-    identity = state['identity']
+class ResolveGitHub(CommentGitHub):
+    """PR conversation with ordered timestamps; host comments are trusted (OWNER)."""
 
-    reject_body = (
-        'Independent review: raw_verdict=REJECT, gate_decision=REJECT (1 blocking, 0 advisory findings).\n'
-        '<!-- nerelan-operation:claim-reject-1 -->\n'
-        'Nerelan-Review: REJECT ' + 'a' * 40
-    )
-    store._conn.execute(
-        'INSERT INTO platform_landing_receipts (identity,operation,claim_id,window_id,outcome,evidence_json,created_at) '
-        'VALUES (?,?,?,?,?,?,?)',
-        (identity, 'review_comment', 'claim-reject-1', window.id, 'SUCCEEDED',
-         '{"body": "' + reject_body.replace('"', '\\"') + '"}',
-         '2026-10-11T00:00:00Z'),
-    )
-    store._conn.commit()
+    def __init__(self):
+        super().__init__()
+        self.thread = []
+        self.fail_comments = False
 
-    store.ensure_landing(repository=state['repository'], goal_id=state['goal_id'],
-                         pr_number=state['pr_number'], head_sha='c' * 40, review_round=2)
+    def add(self, body, association="OWNER", author="host"):
+        self.thread.append(dict(body=body, association=association, author=author,
+                                created_at=f"2026-12-07T00:00:{len(self.thread):02d}Z"))
 
-    fake.outcome = 'SUCCEEDED'
-    loop._emit_resolve_comment(identity, 'a' * 40, window_id=window.id)
+    def post_review_comment(self, state, claim_id, body):
+        self.add(body)
+        super().post_review_comment(state, claim_id, body)
 
-    resolve_posts = [c for c in fake.calls if c[0] == 'post_review_comment']
-    assert len(resolve_posts) >= 1
-    body = resolve_posts[-1][2]
-    assert 'Nerelan-Resolved: REJECT ' + 'a' * 40 in body
-    assert 'Nerelan-Review' not in body
-    assert '~~~' not in body and '```' not in body
+    def observe_review_comments(self, state):
+        from reverse_agent.platform_v1.github_adapter import GitHubAdapterError
+        if self.fail_comments:
+            raise GitHubAdapterError("rate_limit")
+        return list(self.thread)
+
+    def reconcile_resolve_comment(self, state, claim_id):
+        found = any(("Nerelan-Operation: " + claim_id) in c["body"].splitlines() for c in self.thread)
+        return dict(identity=state["identity"], claim_id=claim_id, operation="resolve_comment",
+                    outcome="SUCCEEDED" if found else "ABSENT")
+
+    def entries(self):
+        return [landing_review.ReviewEntry(**c) for c in self.thread]
 
 
-def test_emit_resolve_comment_serialises_with_pending_review_comment(tmp_path):
-    path = tmp_path / 'tasks.sqlite3'
-    store, window, state, fake, loop = setup_loop(path)
-    identity = state['identity']
-    claim = loop.claim(identity, 'review_comment', window_id=window.id)
-    assert claim is not None
-    fake.outcome = 'UNKNOWN'
-    fake.calls.clear()
-    loop._emit_resolve_comment(identity, 'a' * 40, window_id=window.id)
-    assert not any(c[0] == 'post_review_comment' and 'Resolved' in c[2] for c in fake.calls)
+def _host_verdict(loop, control, state, window_id, decision, sha):
+    """Post a host verdict for an earlier landing head of the same PR, through real claims."""
+    earlier = control.ensure_landing(repository=state["repository"], goal_id=state["goal_id"],
+                                     pr_number=state["pr_number"], head_sha=sha, review_round=1)
+    claim = loop.claim(earlier["identity"], "review_comment", window_id=window_id)
+    loop.github.post_review_comment(earlier, claim, f"Independent review.\n<!-- nerelan-operation:{claim} -->\n"
+                                    f"Nerelan-Review: {decision} {sha}")
+    assert loop.reconcile(earlier["identity"], "review_comment", window_id=window_id)["status"] == "SUCCEEDED"
+    return claim
+
+
+def resolve_loop(review_setup, monkeypatch, *, verified=True):
+    assert run_review(review_setup).success
+    control, goal, state, _, loop = review_loop(review_setup)
+    github = ResolveGitHub()
+    loop.github = github
+    monkeypatch.setattr(loop, "_verified_repair", lambda s: (
+        {"task_id": review_setup[2], "checks": 2, "result_digest": "e" * 64} if verified else None))
+    return control, goal, state, github, loop
+
+
+def _resolutions(github):
+    return [c for c in github.thread if "Nerelan-Resolved" in c["body"]]
+
+
+def test_post_review_accept_resolves_host_reject_of_earlier_repair_head(review_setup, monkeypatch):
+    control, goal, state, github, loop = resolve_loop(review_setup, monkeypatch)
+    _host_verdict(loop, control, state, goal.window_id, "REJECT", "1" * 40)
+    assert landing_review.unresolved_rejects(github.entries()) == ["1" * 40]
+    receipt = loop.post_review(state["identity"], review_setup[3], window_id=goal.window_id)
+    assert receipt["status"] == "SUCCEEDED"
+    resolution, = _resolutions(github)
+    assert landing_review._plain_resolutions(resolution["body"]) == {"1" * 40}
+    assert "Nerelan-Review" not in resolution["body"]
+    assert landing_review.unresolved_rejects(github.entries()) == []
+    assert landing_review.evaluate_review_with_carry_over(state["head_sha"], github.entries()).accepted
+    assert control.landing_operation(state["identity"], "resolve_comment")["status"] == "SUCCEEDED"
+    # Idempotent: a second pass reconciles the durable claim and never reposts.
+    assert loop.resolve_prior_rejects(state["identity"], window_id=goal.window_id)["status"] == "SUCCEEDED"
+    assert len(_resolutions(github)) == 1
+
+
+def test_no_resolution_without_host_verified_repair(review_setup, monkeypatch):
+    control, goal, state, github, loop = resolve_loop(review_setup, monkeypatch, verified=False)
+    _host_verdict(loop, control, state, goal.window_id, "REJECT", "1" * 40)
+    assert loop.post_review(state["identity"], review_setup[3], window_id=goal.window_id)["status"] == "SUCCEEDED"
+    assert _resolutions(github) == []
+    assert control.landing_operation(state["identity"], "resolve_comment") is None
+
+
+def test_human_and_unreviewed_rejects_are_never_auto_resolved(review_setup, monkeypatch):
+    control, goal, state, github, loop = resolve_loop(review_setup, monkeypatch)
+    claim = _host_verdict(loop, control, state, goal.window_id, "REJECT", "1" * 40)
+    github.add("Nerelan-Review: REJECT " + "2" * 40, author="dddd2024")
+    # A copied host marker on a sha the host never reviewed does not count either.
+    github.add(f"<!-- nerelan-operation:{claim} -->\nNerelan-Review: REJECT " + "3" * 40, author="someone")
+    loop.post_review(state["identity"], review_setup[3], window_id=goal.window_id)
+    resolution, = _resolutions(github)
+    assert landing_review._plain_resolutions(resolution["body"]) == {"1" * 40}
+    assert landing_review.unresolved_rejects(github.entries()) == ["2" * 40, "3" * 40]
+
+
+def test_reject_after_accept_blocks_any_resolution(review_setup, monkeypatch):
+    control, goal, state, github, loop = resolve_loop(review_setup, monkeypatch)
+    _host_verdict(loop, control, state, goal.window_id, "REJECT", "1" * 40)
+    github.fail_comments = True
+    assert loop.post_review(state["identity"], review_setup[3], window_id=goal.window_id)["status"] == "SUCCEEDED"
+    github.fail_comments = False
+    github.add("Nerelan-Review: REJECT " + "4" * 40, author="dddd2024")
+    assert loop.resolve_prior_rejects(state["identity"], window_id=goal.window_id) is None
+    assert _resolutions(github) == []
+
+
+def test_post_review_survives_resolution_failure(review_setup, monkeypatch):
+    control, goal, state, github, loop = resolve_loop(review_setup, monkeypatch)
+    _host_verdict(loop, control, state, goal.window_id, "REJECT", "1" * 40)
+    github.fail_comments = True
+    receipt = loop.post_review(state["identity"], review_setup[3], window_id=goal.window_id)
+    assert receipt["status"] == "SUCCEEDED"
+    assert _resolutions(github) == []
+    assert control.landing_operation(state["identity"], "resolve_comment") is None
+
+
+class ResolveProgressGitHub(ProgressGitHub):
+    def __init__(self):
+        super().__init__()
+        self.thread = []
+        self.comments = {}
+
+    add = ResolveGitHub.add
+    observe_review_comments = ResolveGitHub.observe_review_comments
+    reconcile_resolve_comment = ResolveGitHub.reconcile_resolve_comment
+    entries = ResolveGitHub.entries
+    fail_comments = False
+
+    def post_review_comment(self, state, claim_id, body):
+        self.comments[claim_id] = body
+        self.add(body)
+
+    def reconcile_review_comment(self, state, claim_id):
+        return dict(identity=state["identity"], claim_id=claim_id, operation="review_comment",
+                    outcome="SUCCEEDED" if claim_id in self.comments else "ABSENT")
+
+    def invoke_verdict(self, state, claim_id):
+        self.calls.append(("verdict", claim_id))
+        verdict = landing_review.evaluate_review_with_carry_over(state["head_sha"], self.entries())
+        return dict(passed=verdict.accepted, reason=verdict.reason)
+
+
+@pytest.mark.parametrize("verified", [True, False])
+def test_tick_resolves_unresolved_prior_reject_then_reassesses(tmp_path, monkeypatch, verified):
+    store, window, state, _, loop, now = progress_loop(tmp_path, monkeypatch)
+    github = ResolveProgressGitHub()
+    loop.github = github
+    monkeypatch.setattr(loop, "_verified_repair", lambda s: (
+        {"task_id": "task-repair", "checks": 1, "result_digest": "e" * 64} if verified else None))
+    _host_verdict(loop, store, state, window.id, "REJECT", "1" * 40)
+    claim = loop.claim(state["identity"], "review_comment", window_id=window.id)
+    github.post_review_comment(state, claim, f"<!-- nerelan-operation:{claim} -->\n"
+                               f"Nerelan-Review: ACCEPT {state['head_sha']}")
+    loop.reconcile(state["identity"], "review_comment", window_id=window.id)
+    result = step(loop, state, window, now)
+    if not verified:
+        assert (result["phase"], result["parking_reason"]) == ("BLOCKED", "unresolved_prior_reject")
+        assert _resolutions(github) == []
+        return
+    assert (result["phase"], result["parking_reason"]) == ("WAITING", "prior_reject_resolution_posted")
+    assert landing_review.unresolved_rejects(github.entries()) == []
+    step(loop, state, window, now)
+    assert ("mark_ready", store.landing_operation(state["identity"], "mark_ready")["claim_id"]) in github.calls
