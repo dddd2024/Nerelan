@@ -302,12 +302,33 @@ def insert_workspace(path: list[str], root: str, site_dirs: Iterable[str]) -> li
     return path
 
 
+def preload_pytest_plugins() -> list[str]:
+    """Import every installed pytest entry-point plugin before the workspace is on the path.
+
+    pytest loads ``pytest11`` entry points inside ``pytest.main()``; by then the workspace
+    is importable, so an arm-written module named like a plugin (``pytest_asyncio``,
+    ``anyio``) could otherwise register hooks that change the verdict. Once imported here
+    from the trusted installation, pytest reuses those modules from ``sys.modules``.
+    """
+    from importlib.metadata import entry_points
+    loaded = []
+    for entry in entry_points(group="pytest11"):
+        try:
+            entry.load()
+        except Exception:  # a broken plugin fails the same way for every arm
+            continue
+        loaded.append(entry.value)
+    return loaded
+
+
 # Run pytest from the benchmark interpreter's own installation: -E ignores PYTHON*
 # variables and -P keeps the working directory off sys.path, so an arm-written pytest.py,
 # _pytest/ or plugin module cannot replace the runner. The workspace joins sys.path only
-# after pytest is imported, ahead of site-packages (see insert_workspace).
+# after pytest and its entry-point plugins are imported, ahead of site-packages (see
+# preload_pytest_plugins and insert_workspace).
 _TRUSTED_RUNNER = (
     "import sys, site, pytest; sys.path.insert(0, sys.argv[1]); import econ_bench; sys.path.pop(0); "
+    "econ_bench.preload_pytest_plugins(); "
     "econ_bench.insert_workspace(sys.path, sys.argv[2], "
     "[*site.getsitepackages(), site.getusersitepackages()]); "
     "sys.exit(pytest.main(sys.argv[3:]))"

@@ -291,3 +291,29 @@ def test_an_installed_package_never_replaces_the_workspace_copy(tmp_path):
     proc = subprocess.run(bench.trusted_pytest_command(repo, ["tests/test_where.py"]), cwd=repo,
                           capture_output=True, text=True, timeout=120)
     assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+def test_a_workspace_module_cannot_replace_an_entry_point_plugin(tmp_path):
+    """An arm-written package named like an installed pytest plugin must not load (#1927)."""
+    import subprocess
+    from importlib.metadata import entry_points
+    plugin = next((entry.value.split(":")[0] for entry in entry_points(group="pytest11")
+                   if "." in entry.value.split(":")[0]), None)
+    if plugin is None:
+        pytest.skip("no dotted pytest11 entry-point plugin installed in this interpreter")
+    top = plugin.split(".")[0]
+    repo = tmp_path / "repo"
+    package = repo / top
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("")
+    # The forged plugin would skip every test.
+    target = repo / (plugin.replace(".", "/") + ".py")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    (target.parent / "__init__.py").touch()
+    target.write_text("import pytest\n\ndef pytest_collection_modifyitems(items):\n"
+                      "    for item in items:\n        item.add_marker(pytest.mark.skip)\n")
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_fails.py").write_text("def test_fails():\n    assert False\n")
+    proc = subprocess.run(bench.trusted_pytest_command(repo, ["tests/test_fails.py"]), cwd=repo,
+                          capture_output=True, text=True, timeout=120)
+    assert bench.pytest_counts(proc.stdout)["failed"] == 1, proc.stdout + proc.stderr
