@@ -522,6 +522,48 @@ def test_reclaimed_producer_worktree_is_restored_from_its_accepted_ref(goal_chec
     assert created[1].calls == []
 
 
+@pytest.mark.parametrize("redirect", ["dangling_link", "linked_parent"])
+def test_reclaimed_producer_is_never_restored_through_a_redirected_path(goal_checks, tmp_path, redirect):
+    import os
+    import shutil
+    from reverse_agent.platform_v1.artifact_handoff import INPUT_CATEGORY, _load_evidence, bind_consumer_input
+    root, _, store, *_ = goal_checks
+    producer, consumer, created, router, service = dependent_execution(goal_checks, "ordinary", "single")
+    assert service.execute(producer, workspace_root=str(tmp_path / "worktrees")).success
+    worktree = created[0].prepared.worktree
+    reclaim_worktree(worktree)
+    outside = tmp_path / "outside"
+
+    def link(target, at):
+        try:
+            os.symlink(target, at, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            # Unprivileged Windows: a directory junction redirects the same way.
+            _winapi = pytest.importorskip("_winapi")
+            _winapi.CreateJunction(str(target), str(at))
+
+    if redirect == "dangling_link":
+        # A link at the recorded path to a directory that no longer exists.
+        (outside / "checkout").mkdir(parents=True)
+        link(outside / "checkout", worktree)
+        (outside / "checkout").rmdir()
+    else:
+        # The recorded parent now points elsewhere; the checkout would land outside.
+        parent = worktree.parent
+        outside.mkdir()
+        shutil.rmtree(parent)
+        link(outside, parent)
+    registered = git(root, "worktree", "list", "--porcelain")
+    lease = durable(store, router).acquire_lease(task_id=consumer, lease_owner="input-owner")
+    with pytest.raises(TaskStoreError, match="artifact_producer_worktree_reclaimed"):
+        bind_consumer_input(store, consumer, lease=lease)
+    assert not (outside / "checkout").exists()
+    assert not (outside / worktree.name).exists()
+    assert git(root, "worktree", "list", "--porcelain") == registered
+    consumer_task = store.get_task(consumer)
+    assert _load_evidence(consumer_task, INPUT_CATEGORY, consumer_task.execution_id) is None
+
+
 @pytest.mark.parametrize("ref_state", ["missing", "tampered"])
 def test_reclaimed_producer_without_its_verified_ref_is_not_restored(goal_checks, tmp_path, ref_state):
     from reverse_agent.platform_v1.artifact_handoff import (ACCEPTED_CATEGORY, INPUT_CATEGORY, _load_evidence,

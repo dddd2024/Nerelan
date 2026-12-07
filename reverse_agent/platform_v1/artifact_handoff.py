@@ -383,6 +383,32 @@ def load_input_binding(task: Any, *, include_merge: bool = True) -> dict[str, An
         raise TaskStoreError("artifact_input_binding_invalid") from exc
 
 
+def _restore_target_safe(path: Path) -> bool:
+    """The recorded worktree path, unresolved, may be recreated only where it says.
+
+    Nothing may exist at the path (not even a dangling link), and no ancestor may be a
+    link or junction that redirects the checkout elsewhere: the real path of the parent
+    must equal its recorded spelling.
+    """
+    if not path.is_absolute() or os.path.lexists(path):
+        return False
+    # The nearest existing ancestor (git creates missing ones) must not be redirected;
+    # a missing intermediate may not be a dangling link either.
+    ancestor = os.path.normpath(str(path.parent))
+    while not os.path.exists(ancestor):
+        if os.path.lexists(ancestor):
+            return False
+        parent = os.path.dirname(ancestor)
+        if parent == ancestor:
+            return False
+        ancestor = parent
+    try:
+        real = os.path.realpath(ancestor, strict=True)
+    except (OSError, ValueError):
+        return False
+    return os.path.normcase(real) == os.path.normcase(ancestor)
+
+
 def _restore_reclaimed_worktree(store: Any, producer: Any, proof: Mapping[str, Any], path: Path) -> Path:
     """Recreate a reclaimed producer worktree from its verified accepted-artifact ref.
 
@@ -397,7 +423,7 @@ def _restore_reclaimed_worktree(store: Any, producer: Any, proof: Mapping[str, A
     accepted = _load_evidence(producer, ACCEPTED_CATEGORY, producer.execution_id)
     if (not isinstance(accepted, Mapping) or accepted.get("ref") != _retention_ref(producer)
             or accepted.get("source_head") != proof.get("head") or accepted.get("tree") != proof.get("tree")
-            or accepted.get("run_id") != proof.get("run_id") or os.path.lexists(path)
+            or accepted.get("run_id") != proof.get("run_id") or not _restore_target_safe(path)
             or not all(isinstance(accepted.get(key), str) and re.fullmatch(r"[0-9a-f]{40}", accepted[key])
                        for key in ("commit", "tree", "source_head"))):
         raise reclaimed
@@ -439,15 +465,16 @@ def _producer_worktree(store: Any, producer: Any, proof: Mapping[str, Any]) -> P
     if proof["run_id"]:
         from .functional_validation import accepted_checkpoint_proof
         run = store._get_durable_run(proof["run_id"])
-        path = Path(run.worktree_path).resolve()
+        recorded = Path(run.worktree_path)
+        path = recorded.resolve()
         if run.task_id != producer.id:
             raise TaskStoreError("artifact_producer_checkpoint_changed")
         if not path.is_dir():
-            path = _restore_reclaimed_worktree(store, producer, proof, path)
+            path = _restore_reclaimed_worktree(store, producer, proof, recorded)
         if not accepted_checkpoint_proof(producer, run)["passed"]:
             raise TaskStoreError("artifact_producer_checkpoint_changed")
     else:
-        paths = set()
+        paths: dict[Path, Path] = {}
         for event in producer.events:
             if event.get("type") != "WORKSPACE_READY":
                 continue
@@ -456,13 +483,14 @@ def _producer_worktree(store: Any, producer: Any, proof: Mapping[str, Any]) -> P
                 metadata = json.loads(metadata)
             if (isinstance(metadata, Mapping) and metadata.get("execution_id") == producer.execution_id
                     and isinstance(metadata.get("workspace"), str)):
-                paths.add(Path(metadata["workspace"]).resolve())
+                recorded = Path(metadata["workspace"])
+                paths[recorded.resolve()] = recorded
         if len(paths) != 1:
             raise TaskStoreError("artifact_producer_worktree_ambiguous")
-        path = next(iter(paths))
+        path, recorded = next(iter(paths.items()))
     if path.is_dir():
         return path
-    return _restore_reclaimed_worktree(store, producer, proof, path)
+    return _restore_reclaimed_worktree(store, producer, proof, recorded)
 
 
 def bind_consumer_input(store: Any, task_id: str, *, lease: Any = None,
