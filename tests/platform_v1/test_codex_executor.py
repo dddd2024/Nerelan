@@ -539,3 +539,48 @@ def test_an_author_event_names_the_host_locked_model_when_the_stream_names_none(
     # Claude Code must report what its own stream said; nothing is assumed for it.
     assert _reported_models([], "claude_code", "locked") == {}
     assert _reported_models([], "codex", "") == {}
+
+
+def test_attach_failure_with_an_unconfirmed_stop_reports_cleanup_uncertainty(repository, tmp_path, monkeypatch):
+    """#1912 review: the job-attach cleanup path must not leak a bare timeout."""
+    import os as real_os
+    from reverse_agent.platform_v1 import codex_executor as module
+    from reverse_agent.platform_v1 import functional_validation as fv
+    repo, base = repository
+
+    class FakeJob:
+        def attach_and_resume(self, proc):
+            raise OSError("attach failed")
+
+        def close(self):
+            pass
+
+    class StuckProc:
+        pid = 4242
+
+        def poll(self):
+            return None
+
+        def kill(self):
+            pass
+
+        def wait(self, timeout=None):
+            raise subprocess.TimeoutExpired("codex", timeout)
+
+    class NtOs:
+        name = "nt"
+
+        def __getattr__(self, attribute):
+            return getattr(real_os, attribute)
+
+    monkeypatch.setattr(fv, "_WindowsJob", FakeJob)
+    monkeypatch.setattr(module, "os", NtOs())
+    for flag in ("CREATE_NEW_PROCESS_GROUP", "CREATE_NO_WINDOW"):
+        monkeypatch.setattr(subprocess, flag, getattr(subprocess, flag, 0), raising=False)
+    executor = CodexExecutor(model_id="gpt-5.4", repo_dir=str(repo), base_ref=base, codex_exe=sys.executable,
+        timeout=5, process_factory=lambda argv, **kwargs: StuckProc(),
+        readiness_probe=lambda _: "managed_login_ready", parent_env={"PATH": str(Path(sys.executable).parent)})
+    store = SimpleNamespace(get_task=lambda _: SimpleNamespace(title="Bounded fixture instruction"))
+    with pytest.raises(fv.ProcessCleanupUnconfirmed) as caught:
+        executor.execute("attach-1", store, workspace_root=str(tmp_path / "workspaces"))
+    assert isinstance(caught.value.__cause__, subprocess.TimeoutExpired)

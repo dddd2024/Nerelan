@@ -931,7 +931,7 @@ class CodexExecutor:
         return code
 
     def _stream_once(self, prepared, prompt, parser, *, runtime_path=None):
-        from .functional_validation import _WindowsJob, _terminate
+        from .functional_validation import ProcessCleanupUnconfirmed, _WindowsJob, _terminate
         from .native_quota import QuotaBoundary
         environment = _task_temp_env(runtime_path or prepared.worktree, self._child_env())
         job = _WindowsJob() if os.name == "nt" else None
@@ -946,9 +946,13 @@ class CodexExecutor:
                     job.attach_and_resume(proc)
                 except BaseException:
                     job.close()
-                    if proc.poll() is None:
-                        proc.kill()
-                    proc.wait(timeout=5)
+                    try:
+                        if proc.poll() is None:
+                            proc.kill()
+                        proc.wait(timeout=5)
+                    except (OSError, subprocess.TimeoutExpired) as cleanup_error:
+                        raise ProcessCleanupUnconfirmed(
+                            f"process {proc.pid} not confirmed stopped after attach failure") from cleanup_error
                     raise
         except BaseException:
             if job:

@@ -4408,7 +4408,7 @@ def test_stated_failure_reset_survives_fenced_persistence(tmp_path, monkeypatch,
 
 
 @pytest.mark.parametrize("unconfirmed,expected", [
-    (True, "cleanup_unconfirmed"), (False, "executor_dispatch_failed")])
+    (True, "cleanup_unconfirmed"), ("raw", "cleanup_unconfirmed"), (False, "executor_dispatch_failed")])
 def test_executor_exception_with_an_unconfirmed_stop_is_cleanup_uncertainty(tmp_path, unconfirmed, expected):
     """An executor whose owned process could not be confirmed stopped must not look like a
     plain dispatch failure: that class is replaceable, this one is held (#1912 review)."""
@@ -4426,13 +4426,16 @@ def test_executor_exception_with_an_unconfirmed_stop_is_cleanup_uncertainty(tmp_
             self._inner = DeterministicFixtureExecutor(**kwargs)
 
         def execute(self, task_id, store, **kw):
+            if not unconfirmed:
+                raise RuntimeError("launch failed")
             try:
                 raise subprocess.TimeoutExpired("codex", 10)
             except subprocess.TimeoutExpired as exc:
-                if unconfirmed:
-                    # As codex_executor re-raises _terminate's failure from its cleanup.
-                    raise ProcessCleanupUnconfirmed("process 1 not confirmed stopped") from exc
-                raise RuntimeError("launch failed") from None
+                if unconfirmed == "raw":
+                    # A cleanup wait that times out and escapes unwrapped.
+                    raise
+                # As codex_executor re-raises _terminate's failure from its cleanup.
+                raise ProcessCleanupUnconfirmed("process 1 not confirmed stopped") from exc
 
         def __getattr__(self, name):
             return getattr(self._inner, name)
@@ -4446,7 +4449,7 @@ def test_executor_exception_with_an_unconfirmed_stop_is_cleanup_uncertainty(tmp_
     assert not outcome.success and outcome.failure_classification == expected
     after = store.get_task(task.id)
     assert after.status == "FAILED" and after.failure_classification == expected
-    assert is_host_failure_class(expected) is (not unconfirmed)
+    assert is_host_failure_class(expected) is (expected == "executor_dispatch_failed")
 
 
 def test_terminate_reports_an_unconfirmed_stop():

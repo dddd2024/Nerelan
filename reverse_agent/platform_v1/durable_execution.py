@@ -99,13 +99,17 @@ HEARTBEAT_STORAGE_MAX_FAILURES = 3
 
 def _cleanup_unconfirmed_exception(exc: BaseException) -> bool:
     """True when ``exc`` or anything in its cause/context chain reports an owned
-    process that could not be confirmed stopped."""
+    process that could not be confirmed stopped.
+
+    A bare ``subprocess.TimeoutExpired`` escaping an executor counts too: some process
+    did not exit in time, and nothing proves it was stopped afterwards. Holding a settled
+    attempt costs an Owner look; replacing a live one runs two executors side by side."""
     from .functional_validation import ProcessCleanupUnconfirmed
     seen: set[int] = set()
     current: BaseException | None = exc
     while current is not None and id(current) not in seen:
         seen.add(id(current))
-        if (isinstance(current, ProcessCleanupUnconfirmed)
+        if (isinstance(current, (ProcessCleanupUnconfirmed, subprocess.TimeoutExpired))
                 or type(current).__name__ == "OwnedCliCleanupUnconfirmedError"):
             return True
         current = current.__cause__ or current.__context__
