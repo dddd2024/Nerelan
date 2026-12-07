@@ -184,8 +184,9 @@ LIVENESS_STALL_CLASSES = frozenset({"executor_stalled", "server_stream_stalled"}
 # session or connection), whatever the model could have done. They cool that pool down
 # like a stall. Routing scored free pools at cost 0 and their reliability only as a
 # 0.1 tie-breaker, so pools failing most attempts kept winning (#1533, 2026-11-26:
-# 59 of 89 failures since 11-20 were these). Stall-specific retry rules still use
-# LIVENESS_STALL_CLASSES alone.
+# 59 of 89 failures since 11-20 were these). MODEL_UNAVAILABLE (and its durable
+# "MODEL_UNAVAILABLE:<marker>" form, #1871) is the upstream refusing the attempt itself.
+# Stall-specific retry rules still use LIVENESS_STALL_CLASSES alone.
 ROUTE_FAULT_CLASSES = LIVENESS_STALL_CLASSES | frozenset({
     "model_review_abandoned_no_reply", "api_error_429", "server_session_error", "network_provider_failure"})
 LIVENESS_COOLDOWN_SECONDS = 15 * 60
@@ -206,7 +207,7 @@ LIVENESS_SUCCESS_STATUSES = frozenset({"READY_FOR_REVIEW"})
 def is_route_fault(classification: str | None) -> bool:
     """The path did not serve the attempt: a route fault, or the provider refusing the model."""
     value = classification or ""
-    return value in ROUTE_FAULT_CLASSES or value.startswith("MODEL_UNAVAILABLE:")
+    return value in ROUTE_FAULT_CLASSES or value.split(":", 1)[0] == "MODEL_UNAVAILABLE"
 
 
 def liveness_cooldown(attempts: Iterable[Mapping[str, Any]], *, now: float) -> dict[str, Any] | None:

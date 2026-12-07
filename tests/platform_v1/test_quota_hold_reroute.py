@@ -401,16 +401,132 @@ def test_cooldown_reads_the_task_table_once_per_routing_pass(monkeypatch, tmp_pa
 
 
 @pytest.mark.parametrize("classification", ["model_review_abandoned_no_reply", "api_error_429",
-                                            "server_session_error", "network_provider_failure"])
+                                            "server_session_error", "network_provider_failure",
+                                            "MODEL_UNAVAILABLE", "MODEL_UNAVAILABLE:model_not_supported"])
 def test_a_route_fault_cools_the_pool_down_like_a_stall(classification):
     # #1533: a pool that did not serve the attempt is avoided for a while, so
-    # routing stops choosing a free pool that keeps failing.
+    # routing stops choosing a free pool that keeps failing. MODEL_UNAVAILABLE
+    # (and its durable "<marker>" form) is the upstream refusing the attempt (#1871).
     fault = {"status": "FAILED", "failure_classification": classification, "at": NOW - MIN}
     hold = quota_guard.liveness_cooldown([fault], now=NOW)
     assert hold is not None and hold["stalls"] == 1
     assert quota_guard.liveness_cooldown([_ok(NOW), fault], now=NOW) is None
     # Stall-specific retry rules keep their own, narrower set.
     assert classification not in quota_guard.LIVENESS_STALL_CLASSES
+
+
+def test_a_parked_budget_attempt_still_cools_its_pool(monkeypatch, tmp_path):
+    """#1871: a routing-retry-budget park still counts as its parked attempt."""
+    host, attempt = _stall_host(monkeypatch, tmp_path)
+
+    def park(binding, attempt_class):
+        task = host._task_store.create_task(title="parked", binding_ref=binding, executor_kind="opencode")
+        host._task_store._conn.execute(
+            "UPDATE tasks SET status='BLOCKED', failure_classification='routing_retry_budget_exhausted', "
+            "failure_detail=?, updated_at=? WHERE id=?",
+            (json.dumps({"reason": "routing_retry_budget_exhausted", "attempt_classification": attempt_class}),
+             _iso(NOW - MIN), task.id))
+        host._task_store._conn.commit()
+
+    park("cheap", "MODEL_UNAVAILABLE:model_not_supported")
+    verdict = host._quota_check(host._store.get_binding_public("cheap"))
+    assert verdict["reason"] == "liveness_cooldown" and verdict["stalls"] == 1
+    # A later success on the binding still clears the parked attempt's fault.
+    attempt("cheap", status="READY_FOR_REVIEW", classification="", at=NOW - 1)
+    assert host._quota_check(host._store.get_binding_public("cheap")) is None
+
+    host, _ = _stall_host(monkeypatch, tmp_path)
+
+    def park_raw(binding, *, classification="routing_retry_budget_exhausted", detail):
+        task = host._task_store.create_task(title="parked", binding_ref=binding, executor_kind="opencode")
+        host._task_store._conn.execute(
+            "UPDATE tasks SET status='BLOCKED', failure_classification=?, failure_detail=?, updated_at=? WHERE id=?",
+            (classification, json.dumps(detail), _iso(NOW - MIN), task.id))
+        host._task_store._conn.commit()
+
+    park_raw("cheap", detail={"reason": "routing_retry_budget_exhausted"})
+    assert host._quota_check(host._store.get_binding_public("cheap")) is None  # no attempt class recorded
+    park_raw("cheap", classification="policy_blocked", detail={"reason": "policy_blocked"})
+    assert host._quota_check(host._store.get_binding_public("cheap")) is None  # not a budget park
+
+
+def test_a_parked_budget_attempt_keeps_its_availability_evidence(monkeypatch, tmp_path):
+    """#1871: parking must not erase the parked attempt's own availability evidence."""
+    import time
+    from test_model_router import fixture_host
+    from reverse_agent.platform_v1.model_availability import AvailabilityCache
+    from reverse_agent.platform_v1.run_store import TaskStore
+    host = fixture_host(monkeypatch, tmp_path)
+    monkeypatch.delattr(host, "_routing_availability")
+    host._availability_cache = AvailabilityCache()
+    host._task_store = TaskStore(":memory:")
+    for binding_id in ("blocked", "other-block"):
+        host._store.upsert_binding({"binding_id": binding_id, "name": binding_id, "executor_id": "opencode",
+                                    "connection_id": "free-api", "model_id": "flash-lite", "enabled": True})
+
+    def park(binding, *, classification="routing_retry_budget_exhausted", detail):
+        task = host._task_store.create_task(title="parked", binding_ref=binding, executor_kind="opencode")
+        host._task_store._conn.execute(
+            "UPDATE tasks SET status='BLOCKED', failure_classification=?, failure_detail=?, updated_at=? WHERE id=?",
+            (classification, json.dumps(detail), _iso(time.time() - 60), task.id))
+        host._task_store._conn.commit()
+
+    park("cheap", detail={"reason": "routing_retry_budget_exhausted",
+                          "attempt_classification": "MODEL_UNAVAILABLE:model_not_supported"})
+    park("mid", detail={"reason": "routing_retry_budget_exhausted", "attempt_classification": "MODEL_REFUSED"})
+    park("blocked", detail={"reason": "routing_retry_budget_exhausted"})  # no attempt class recorded
+    park("other-block", classification="policy_blocked", detail={"reason": "policy_blocked"})
+
+    def verdict(binding_id):
+        binding = host._store.get_binding_public(binding_id)
+        connection = host._store.get_connection_public(binding["connection_id"])
+        return host._routing_availability(binding, connection, allow_paid=False, cost_class="free",
+                                          probe_allowed=False)
+
+    unavailable = verdict("cheap")
+    assert (unavailable["state"], unavailable["reason"]) == ("UNAVAILABLE", "model_not_supported")
+    assert verdict("mid")["state"] == "AVAILABLE"  # a parked refusal is still success evidence
+    for binding_id in ("blocked", "other-block"):
+        result = verdict(binding_id)
+        assert (result["state"], result["reason"]) == ("UNKNOWN", "unverified")
+
+
+def test_parking_keeps_the_attempt_class_for_the_next_route(monkeypatch, tmp_path):
+    """#1871 end to end: a parked MODEL_UNAVAILABLE attempt still rests its binding."""
+    import time
+    from test_model_router import fixture_host
+    from tests.platform_v1.test_agent_team import _team, _window_payload
+    from reverse_agent.platform_v1.model_availability import AvailabilityCache, observation
+    host = fixture_host(monkeypatch, tmp_path)
+    monkeypatch.delattr(host, "_routing_availability")
+    store, control, autonomy, goals = _team(monkeypatch, {})
+    host._task_store = store
+    host._availability_cache = AvailabilityCache()
+    for row in host._store.list_bindings_public():
+        connection = host._store.get_connection_public(row["connection_id"])
+        host._availability_cache.remember(row, connection, observation(now=time.time() - 10, success=True))
+    goals.task_resolver = host._resolve_task_model
+    goal = goals.create({"objective": "Authorized work", "repository": "dddd2024/Nerelan",
+        "idempotency_key": "parked-evidence", "executor_kind": "opencode", "orchestration_mode": "agent_team"})
+    goals.plan(goal.id, expected_revision=1, tasks=[{"id": "T1", "title": "Edit", "instruction": "Edit", "difficulty": 2}])
+    goals.approve(goal.id, expected_revision=1)
+    goals.launch(goal.id, expected_revision=1,
+                 window_id=autonomy.activate({**_window_payload(goal.repository), "max_retries": 0}).id)
+    task = store.get_task(control.list_goal_tasks(goal.id)[0]["task_id"])
+    assert task.binding_ref == "cheap"
+    store._conn.execute("UPDATE tasks SET status='FAILED', "
+                        "failure_classification='MODEL_UNAVAILABLE:model_not_supported' WHERE id=?", (task.id,))
+    store._conn.commit()
+    assert not goals.escalate_failed_tasks(goal.id)  # the budget is spent: parked, not retried
+    parked = store.get_task(task.id)
+    assert (parked.status, parked.failure_classification) == ("BLOCKED", "routing_retry_budget_exhausted")
+    assert json.loads(parked.failure_detail)["attempt_classification"] == "MODEL_UNAVAILABLE:model_not_supported"
+    # The park did not erase the evidence: the next routing still rests the binding.
+    result = host._resolve_task_model(goals._normalize_task(control.get_goal(goal.id).tasks[0], seq=0),
+                                      goal=control.get_goal(goal.id), probe_availability=False)
+    assert result["binding_ref"] != "cheap"
+    assert any(row["binding_id"] == "cheap" and row["filter"] == "availability:model_not_supported"
+               for row in result["excluded_candidates"])
 
 
 # --- #1533: shared-pool refusals before claim feed the same reroute ----------------------
