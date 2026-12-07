@@ -96,6 +96,25 @@ HEARTBEAT_STORAGE_MAX_FAILURES = 3
 # Exceptions
 # ---------------------------------------------------------------------------
 
+
+def _cleanup_unconfirmed_exception(exc: BaseException) -> bool:
+    """True when ``exc`` or anything in its cause/context chain reports an owned
+    process that could not be confirmed stopped.
+
+    A bare ``subprocess.TimeoutExpired`` escaping an executor counts too: some process
+    did not exit in time, and nothing proves it was stopped afterwards. Holding a settled
+    attempt costs an Owner look; replacing a live one runs two executors side by side."""
+    from .functional_validation import ProcessCleanupUnconfirmed
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if (isinstance(current, (ProcessCleanupUnconfirmed, subprocess.TimeoutExpired))
+                or type(current).__name__ == "OwnedCliCleanupUnconfirmedError"):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
 class DurableError(Exception):
     """Base exception for durable execution errors."""
 
@@ -1441,9 +1460,13 @@ class DurableExecutionService:
                 event_callback=fenced_cb,
             )
         except Exception as exc:
+            # An exception that says an owned process may still run is cleanup uncertainty,
+            # not a dispatch failure: it is held, never replaced by a sibling (#1912 review).
+            dispatch_class = ("cleanup_unconfirmed" if _cleanup_unconfirmed_exception(exc)
+                              else "executor_dispatch_failed")
             self.store._fenced_classify_failure(
                 lease.run_id, task_id,
-                classification="executor_dispatch_failed",
+                classification=dispatch_class,
                 detail=f"executor_dispatch_exception:{exc}",
                 owner=lease.owner, epoch=lease.epoch,
             )
@@ -1453,7 +1476,7 @@ class DurableExecutionService:
                 validation_command_id="",
                 validation_exit_code=-1,
                 validation_output_digest="",
-                failure_classification="executor_dispatch_failed",
+                failure_classification=dispatch_class,
                 failure_detail=f"executor_dispatch_exception:{exc}",
                 owner=lease.owner, epoch=lease.epoch,
             )
@@ -1754,9 +1777,13 @@ class DurableExecutionService:
                 event_callback=fenced_cb,
             )
         except Exception as exc:
+            # An exception that says an owned process may still run is cleanup uncertainty,
+            # not a dispatch failure: it is held, never replaced by a sibling (#1912 review).
+            dispatch_class = ("cleanup_unconfirmed" if _cleanup_unconfirmed_exception(exc)
+                              else "executor_dispatch_failed")
             self.store._fenced_classify_failure(
                 lease.run_id, task_id,
-                classification="executor_dispatch_failed",
+                classification=dispatch_class,
                 detail=f"executor_dispatch_exception:{exc}",
                 owner=lease.owner, epoch=lease.epoch,
             )
@@ -1766,7 +1793,7 @@ class DurableExecutionService:
                 validation_command_id="",
                 validation_exit_code=-1,
                 validation_output_digest="",
-                failure_classification="executor_dispatch_failed",
+                failure_classification=dispatch_class,
                 failure_detail=f"executor_dispatch_exception:{exc}",
                 owner=lease.owner, epoch=lease.epoch,
             )
