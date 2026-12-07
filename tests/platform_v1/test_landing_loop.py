@@ -1791,7 +1791,7 @@ def test_routed_adapter_skips_ineligible_producers_and_keeps_read_only_fallback(
     repo_dir = tmp_path / "repo"
     repo_dir.mkdir()
     workspaces = {"unverified": good_wt, "gone": tmp_path / "gone_wt", "other_pr": other_wt, "good": good_wt}
-    tasks = {task_id: SimpleNamespace(id=task_id, execution_id="exec-" + task_id, events=[
+    tasks = {task_id: SimpleNamespace(id=task_id, execution_id="exec-" + task_id, evidence_refs=[], events=[
         {"type": "WORKSPACE_READY", "metadata": {"execution_id": "exec-" + task_id, "workspace": str(path)}}])
         for task_id, path in workspaces.items()}
     goal_tasks = [{"task_id": "unverified"}, {"task_id": "gone"}, {"task_id": "other_pr"}]
