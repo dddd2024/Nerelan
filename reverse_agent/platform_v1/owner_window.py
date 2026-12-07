@@ -60,6 +60,9 @@ from .repository_workspace import resolve_repository_workspace
 from .run_store import TaskStoreError
 
 CONFIRM_SECONDS = 300
+# #1881: the route preview is advice for the Owner; activation routes again inside its
+# transaction and refuses an unbound task. Goals past this budget are listed unpreviewed.
+PREVIEW_SECONDS = 60
 MAX_SCOPE_CHARS = 40_000
 _GOAL_ID = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_-]{0,255}")
 _EXECUTORS = {"opencode", "codex", "claude_code"}
@@ -165,6 +168,24 @@ class OwnerWindowAdmission:
         store = self._host._store
         return resolve_pool(store, read_overrides(getattr(store, "_state_path", None)))
 
+    def _window_bindings(self) -> dict[str, dict[str, Any]]:
+        """Bindings a continuous window's live pool may contain, read cheaply (#1881).
+
+        Enabled, not paid API and not Owner-excluded: the static membership a pinned
+        Goal must satisfy when it is appended. No resolution, session or availability
+        state, so it does not move every few minutes the way the live pool does.
+        """
+        from .routing_inputs import binding_cost_class, read_overrides
+        store = self._host._store
+        owner = read_overrides(getattr(store, "_state_path", None))
+        excluded = {ref for ref, override in owner.get("bindings", {}).items()
+                    if isinstance(override, Mapping) and override.get("exclude") is True}
+        connections = {c["connection_id"]: c for c in store.list_connections_public()}
+        return {binding["binding_id"]: {"binding_ref": binding["binding_id"], "model_id": binding.get("model_id", "?")}
+                for binding in store.list_bindings_public()
+                if binding.get("enabled") and binding["binding_id"] not in excluded
+                and binding_cost_class(binding, connections.get(binding.get("connection_id"), {}), owner) != "paid_api"}
+
     def _scope(self, goal_ids: Sequence[str], envelope: dict[str, Any]) -> dict[str, Any]:
         """Persisted truth for the prompt and for the in-transaction recheck."""
         host = self._host
@@ -201,19 +222,25 @@ class OwnerWindowAdmission:
         workspace = resolve_repository_workspace(repository)
         if workspace.repository != repository:
             raise TaskStoreError("owner_window_repository_changed")
-        pool, shown, skipped = self._pool()
         pinned = {goal.binding_ref for goal in goals if goal.binding_ref}
-        if not appending and not pinned <= {entry["binding_ref"] for entry in pool}:
-            raise TaskStoreError("owner_window_pinned_binding_outside_pool")
         scope = {"goals": [asdict(goal) for goal in goals], "repository": repository,
                  "workspace": str(workspace.repo_dir), "base_sha": repository_base(repository),
-                 "envelope": envelope, "approved_pool": pool, "pool_display": shown,
-                 "pool_skipped": skipped, "paid_api": "excluded",
+                 "envelope": envelope, "paid_api": "excluded",
                  "host_instance": self._instance, "os_user": getpass.getuser()}
         if appending:
-            scope.pop("approved_pool")
-            scope.pop("pool_display")
-            scope.pop("pool_skipped")
+            # #1881: an append routes from the running window's live pool (#1667), so its
+            # scope binds the Goals, not the pool's moment-to-moment availability. The mode
+            # is part of the scope: if the window ends before activation, the recomputed
+            # scope is a new window's and the confirmation no longer matches.
+            if not pinned <= set(self._window_bindings()):
+                raise TaskStoreError("owner_window_pinned_binding_outside_pool")
+            scope["admission"] = "append_live_pool"
+            return scope
+        pool, shown, skipped = self._pool()
+        if not pinned <= {entry["binding_ref"] for entry in pool}:
+            raise TaskStoreError("owner_window_pinned_binding_outside_pool")
+        scope.update({"admission": "new_window", "approved_pool": pool, "pool_display": shown,
+                      "pool_skipped": skipped})
         return scope
 
     @staticmethod
@@ -260,7 +287,7 @@ class OwnerWindowAdmission:
             raise TaskStoreError("owner_window_scope_too_large")
         return text
 
-    def _route_preview(self, scope: dict[str, Any]) -> list[str]:
+    def _route_preview(self, scope: dict[str, Any], *, budget_seconds: float = PREVIEW_SECONDS) -> list[str]:
         """The binding each task is expected to launch on; refuses a scope where any has none.
 
         Uses the same routing as launch (``GoalService._route_tasks``), with availability
@@ -268,15 +295,27 @@ class OwnerWindowAdmission:
         nothing, but like launch it may refresh quota and bind newly discovered models.
         A routed ``single``/``sequential_team`` Goal gets no binding at launch, so an Owner
         window cannot run it.
+
+        Bounded (#1881): the static refusal above is checked for every Goal, but once
+        ``budget_seconds`` have passed the remaining Goals are not routed here. They are
+        listed as unpreviewed; activation still routes each task inside its transaction
+        and refuses one that comes back unbound (``owner_window_task_unbound``).
         """
         goals = self._host._goal_service
-        pool = {entry["binding_ref"]: entry for entry in scope.get("approved_pool", self._pool()[0])}
+        deadline = time.monotonic() + budget_seconds
+        if "approved_pool" in scope:
+            pool = {entry["binding_ref"]: entry for entry in scope["approved_pool"]}
+        else:
+            pool = self._window_bindings()
         lines, problems = [], []
         for snapshot in scope["goals"]:
             if not snapshot["binding_ref"] and (snapshot["orchestration_mode"] != "agent_team"
                                                 or goals.task_resolver is None):
                 problems.append(f"{snapshot['id']}:routed_{snapshot['orchestration_mode']}_goal_gets_no_binding"
                                 f"_use_agent_team_or_pin_a_binding")
+                continue
+            if time.monotonic() >= deadline:
+                lines.append(f"- {snapshot['id']}: not previewed (time budget); routed at activation")
                 continue
             goal = self._host._control_store.get_goal(snapshot["id"])
             planned = tuple(goals._normalize_task(raw, seq=seq) for seq, raw in enumerate(snapshot["tasks"]))
@@ -591,14 +630,9 @@ class OwnerWindowAdmission:
                 add("model_pool", "" if scope["approved_pool"] else "owner_window_pool_empty",
                     f"{len(scope['approved_pool'])} bindings offered, {len(scope['pool_skipped'])} not offered")
             else:
-                add("model_pool", "", "live pool used by the active continuous window")
+                add("model_pool", "", "live pool of the active continuous window")
             try:
-                preview_scope = scope
-                if "approved_pool" not in preview_scope:
-                    preview_scope = dict(scope)
-                    preview_scope["approved_pool"] = self._pool()[0]
-                result["preview"] = self._route_preview(preview_scope)
-
+                result["preview"] = self._route_preview(scope)
                 add("routing", "", f"{len(result['preview'])} tasks with routing plans")
                 # #1893: the one-request admission reuses this exact scope and preview,
                 # so the slow route preview is computed once per admit request.
@@ -612,8 +646,7 @@ class OwnerWindowAdmission:
                            "mode": goal["orchestration_mode"],
                            "tasks": [{"id": task.get("id"), "title": task.get("title")} for task in goal["tasks"]]}
                           for goal in scope["goals"]],
-                 "pool": scope.get("pool_display", []), "pool_skipped": scope.get("pool_skipped", []),
-
+                "pool": scope.get("pool_display", []), "pool_skipped": scope.get("pool_skipped", []),
                 "envelope": {key: env[key] for key in (
                     "starts_at", "expires_at", "capabilities", "max_tasks", "max_concurrent_tasks",
                     "max_retries", "max_token_units", "max_cost_micro_units")},
@@ -677,11 +710,7 @@ class OwnerWindowAdmission:
             approved = json.loads(before)
 
             def validate() -> None:
-                current_scope = self._scope(goal_ids, envelope)
-                if "approved_pool" not in json.loads(before):
-                    for key in ("approved_pool", "pool_display", "pool_skipped"):
-                        current_scope.pop(key, None)
-                if canonical_json(current_scope) != before:
+                if canonical_json(self._scope(goal_ids, envelope)) != before:
                     raise TaskStoreError("owner_window_scope_changed")
                 if time.monotonic() >= deadline:
                     raise TaskStoreError("owner_window_confirmation_expired")
@@ -697,8 +726,10 @@ class OwnerWindowAdmission:
                     raise TaskStoreError("owner_window_missing")
                 provenance_base = {"host_instance_id": self._instance, "os_user": approved["os_user"],
                                    "scope_digest": sha256_json(approved), "goals": list(goal_ids),
-                                    "envelope": envelope, "approved_pool": approved.get("approved_pool", live_pool(host._store)),
-
+                                   "envelope": envelope, "admission": approved["admission"],
+                                   # An append records the live pool it was admitted into.
+                                   "approved_pool": (approved["approved_pool"] if "approved_pool" in approved
+                                                     else live_pool(host._store)),
                                    "workspace": approved["workspace"], "base_sha": approved["base_sha"],
                                    "mechanism": _MECHANISMS[surface]}
                 if surface == "supervisor":
