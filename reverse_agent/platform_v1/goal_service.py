@@ -10,6 +10,7 @@ from __future__ import annotations
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass, replace
 import os
+import inspect
 import re
 import json
 import time
@@ -127,6 +128,9 @@ class PlannedTask:
     needs: tuple[str, ...] = ()
     required_artifacts: tuple[dict[str, str], ...] = ()
     allowed_paths: tuple[str, ...] = ()
+    difficulty_signals: dict[str, Any] | None = None
+    verifiability: str = ""
+    change_risk: str = ""
 
 
 AGENT_TASK_ROLES = frozenset({"planner", "complex", "coder", "simple", "reviewer"})
@@ -451,6 +455,12 @@ def _plan_task_dict(task: "PlannedTask") -> dict[str, Any]:
         del payload["agent_role"]
     if not task.allowed_paths:
         del payload["allowed_paths"]
+    if task.difficulty_signals is None:
+        del payload["difficulty_signals"]
+    if not task.verifiability:
+        del payload["verifiability"]
+    if not task.change_risk:
+        del payload["change_risk"]
     return payload
 DEFAULT_AGENT_ROLE = "coder"
 
@@ -513,6 +523,22 @@ class GoalService:
         if self.source_issues is not None and self.source_issues.closed(goal, fresh=fresh):
             return self.control_store.supersede_closed_issue_goal(goal_id, revision=goal.revision)
         return False
+
+    def require_source_open_for_conflict_push(self, goal_id: str) -> None:
+        from .goal_source_issue import source_issue
+
+        goal = self.control_store.get_goal(goal_id)
+        if goal.status == "SUPERSEDED":
+            raise TaskStoreError("goal_source_issue_closed")
+        number = source_issue(goal)
+        if number is None:
+            return
+        state = self.source_issues.observe(goal, number) if self.source_issues is not None else None
+        if state == "CLOSED":
+            self.control_store.supersede_closed_issue_goal(goal_id, revision=goal.revision)
+            raise TaskStoreError("goal_source_issue_closed")
+        if state != "OPEN":
+            raise TaskStoreError("goal_source_issue_state_unknown")
 
     def _iter_goals(self, *, start_cursor: str | None = None, fallback_limit: int = 500):
         """Yield ``(goal, cursor_after_goal, page_next_cursor)`` across stored goals."""
@@ -1033,7 +1059,7 @@ class GoalService:
                 checked += 1
                 try:
                     arguments = {key: value for key, value in authors.items() if key != "_initial_author_snapshot"}
-                    decision = self.task_resolver(plan, goal=goal, probe_availability=False, **arguments)
+                    decision = self._resolve_with_review(plan, goal=goal, probe_availability=False, **arguments)
                     if (not isinstance(decision, Mapping)
                             or decision.get("executor_kind") not in {"opencode", "codex", "claude_code"}
                             or any(not isinstance(decision.get(key), str) or not decision[key]
@@ -1094,7 +1120,18 @@ class GoalService:
                             "author_bindings": tuple(binding for binding, model in zip(author_bindings, author_models)
                                                      if not model)} if ancestry else {}
                     probe = {} if probe_availability else {"probe_availability": False}
-                    decision = dict(self.task_resolver(item, goal=replace(goal, window_id=window_id), **args, **probe))
+                    def outlook_authors(review: PlannedTask) -> dict[str, Any]:
+                        sources = [source for source in self._review_ancestry(
+                            review, {t.id: t for t in planned_tasks}) if source != item.id]
+                        routes = [resolve(indices[source]) for source in sources]
+                        if any(not route[1] for route in routes):
+                            raise TaskStoreError("review_not_independent")
+                        return {"author_models": tuple(decisions[indices[source]].get("model_id", "")
+                                                       for source in sources),
+                                "author_bindings": tuple(route[1] for route in routes),
+                                "author_executors": tuple(route[0] for route in routes)}
+                    decision = dict(self._resolve_with_review(item, goal=replace(goal, window_id=window_id),
+                                    _outlook_authors=outlook_authors, **args, **probe))
                     decision.pop(_INITIAL_WAIT, None)
                 except TaskStoreError as exc:
                     if str(exc) not in {"no_willing_model", "no_runnable_model", "pinned_model_unavailable", "review_not_independent"}:
@@ -1120,6 +1157,78 @@ class GoalService:
             return resolved[seq]
 
         return [resolve(seq) for seq in range(len(planned_tasks))], decisions
+
+    def _resolve_with_review(self, plan_task: PlannedTask, *, goal: Any,
+                             _outlook_authors: Any = None, **kwargs: Any) -> dict[str, Any]:
+        planned = tuple(self._normalize_task(raw, seq=seq) for seq, raw in enumerate(goal.tasks))
+        reviews = tuple(item for item in planned
+                        if item.artifact_input and item.artifact_input.get("plan_task_id") == plan_task.id
+                        and (item.kind == "review" or item.agent_role == "reviewer"))
+        if not reviews:
+            return self.task_resolver(plan_task, goal=goal, **kwargs)
+
+        def outlook(candidate: Mapping[str, Any]) -> dict[str, Any]:
+            states = []
+            for review in reviews:
+                try:
+                    authors = (_outlook_authors(review) if _outlook_authors else
+                               self._review_authors(review, goal, {item.id: item for item in planned}))
+                except TaskStoreError:
+                    return {"state": "none"}
+                authors = {key: tuple(value) for key, value in authors.items()}
+                authors["author_models"] = (*authors.get("author_models", ()), candidate["model_id"])
+                if not candidate.get("model_id"):
+                    authors["author_bindings"] = (*authors.get("author_bindings", ()), candidate["binding_id"])
+                authors["author_executors"] = (*authors.get("author_executors", ()), candidate["executor_id"])
+                params = inspect.signature(self.task_resolver).parameters
+                has_varkw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+                call_kwargs: dict[str, Any] = {}
+                if has_varkw or "probe_availability" in params:
+                    call_kwargs["probe_availability"] = False
+                for key, value in authors.items():
+                    if has_varkw or key in params:
+                        call_kwargs[key] = value
+                try:
+                    selected = self.task_resolver(review, goal=goal, **call_kwargs)
+                except TaskStoreError as exc:
+                    selected = getattr(exc, "decision", {})
+                if selected.get("review_availability"):
+                    states.append(selected["review_availability"])
+                    continue
+                admission = selected.get("quota_admission") or {}
+                held = admission.get("decision") == "quota_wait"
+                ready = (selected.get("binding_ref") and not held
+                         and (selected.get("score_breakdown") or {}).get("availability_rank", 0) == 0
+                         and (selected.get("liveness") or {}).get("rank", 0) == 0)
+                from .model_router import _parse_reset_ts
+
+                waits = [admission.get("until")] if held else []
+                if not selected.get("binding_ref"):
+                    for row in selected.get("excluded_candidates", ()):
+                        if row.get("filter") in {"quota_capacity", "quota_exhausted", "weekly_pace"}:
+                            waits.append(
+                                row["retry_at"]
+                                if row.get("retry_at") is not None
+                                else (row.get("quota_admission") or {}).get("until")
+                            )
+                state = "ready" if ready else "held" if waits else "none"
+                untils = [ts for ts in (_parse_reset_ts(value) for value in waits) if ts is not None]
+                states.append({"state": state, **({"until": min(untils)} if untils else {})})
+            if all(row["state"] == "ready" for row in states):
+                return {"state": "ready"}
+            if all(row["state"] in {"ready", "held"} for row in states):
+                from .model_router import _parse_reset_ts
+
+                waits = [
+                    ts for ts in (_parse_reset_ts(row.get("until")) for row in states if "until" in row)
+                    if ts is not None
+                ]
+                return {"state": "held", **({"until": max(waits)} if waits else {})}
+            return {"state": "none"}
+
+        if "review_outlook" in inspect.signature(self.task_resolver).parameters:
+            return self.task_resolver(plan_task, goal=goal, review_outlook=outlook, **kwargs)
+        return self.task_resolver(plan_task, goal=goal, **kwargs)
 
     @staticmethod
     def _review_ancestry(task: PlannedTask, planned: Mapping[str, PlannedTask]) -> tuple[str, ...]:
@@ -1228,7 +1337,7 @@ class GoalService:
         tiers = [tier for tier in tiers if type(tier) is int and 1 <= tier <= 5]
         floor = max(tiers) if tiers else None
         try:
-            decision = self.task_resolver(plan_task, goal=goal, avoid_bindings=tuple(avoided),
+            decision = self._resolve_with_review(plan_task, goal=goal, avoid_bindings=tuple(avoided),
                                           stall_tier=floor, **self._review_authors(plan_task, goal, planned))
         except TaskStoreError as exc:
             return None, f"selection_failed:{exc}"
@@ -1266,7 +1375,8 @@ class GoalService:
             if self._review_intent_hold(task, plan_task):
                 continue
             events = self.store.get_events(task.id)
-            if any(event.type == "MODEL_SELECTED" and event.metadata.get("reroute_reason") for event in events):
+            if any(event.type == "MODEL_SELECTED" and event.metadata.get("reroute_reason") == "quota_hold"
+                   for event in events):
                 continue
             selected = next((event.metadata for event in reversed(events) if event.type == "MODEL_SELECTED"
                              and event.metadata.get("binding_ref") == task.binding_ref), {})
@@ -1279,7 +1389,7 @@ class GoalService:
             # Avoid the step's stalled bindings with the task's own floor: stall-tier rules stay with stall retries.
             avoid = {"avoid_bindings": tuple(stalled), "stall_tier": plan_task.difficulty} if stalled else {}
             try:
-                decision = self.task_resolver(plan_task, goal=goal, quota_held_binding=task.binding_ref,
+                decision = self._resolve_with_review(plan_task, goal=goal, quota_held_binding=task.binding_ref,
                                               quota_preferred_tier=held_tier if type(held_tier) is int else 0,
                                               probe_availability=False, **avoid,
                                               **self._review_authors(plan_task, goal, planned))
@@ -1359,7 +1469,7 @@ class GoalService:
             if not conflicted:
                 continue
             try:
-                decision = self.task_resolver(plan_task, goal=goal, probe_availability=False, **authors)
+                decision = self._resolve_with_review(plan_task, goal=goal, probe_availability=False, **authors)
             except TaskStoreError:
                 continue  # no independent reviewer now: the step waits, as dispatch would refuse it
             new_model = model_identity(str(decision.get("model_id") or ""), groups)
@@ -1808,6 +1918,7 @@ class GoalService:
         continuous run only max_review_rounds bounds them.
         """
         from . import model_review, artifact_handoff as artifacts
+        from .conflict_review import CATEGORY as conflict_category
         outcomes = []
         with self.store._lock:
             owns_transaction = not self.store._conn.in_transaction
@@ -1830,6 +1941,8 @@ class GoalService:
                 for review_id, link in links.items():
                     review_plan = planned[review_id]
                     failed = self.store.get_task(link["task_id"])
+                    if artifacts._load_evidence(failed, conflict_category, failed.execution_id) is not None:
+                        continue  # Exact merge review findings belong to this landing and head.
                     if review_plan.artifact_input and artifacts.model_review_input(failed):
                         source_id = review_plan.artifact_input["plan_task_id"]
                         producer = self.store.get_task(links[source_id]["task_id"])
@@ -1924,7 +2037,7 @@ class GoalService:
                     source_plan = planned[source_id]
                     base = self._approved_base(producer)
                     try:
-                        repair_decision = self.task_resolver(source_plan, goal=goal) if self.task_resolver is not None else None
+                        repair_decision = self._resolve_with_review(source_plan, goal=goal) if self.task_resolver is not None else None
                     except TaskStoreError as exc:
                         if not budget_parked:  # a parked review stays parked; re-blocking it raises
                             self.store.block_model_selection(failed.id, decision=getattr(exc, "decision", {"reason": str(exc)}))
@@ -1957,6 +2070,185 @@ class GoalService:
                 raise
         self.control_store.refresh_goal_status(goal_id)
         return tuple(outcomes)
+
+    def request_failed_check_repair(
+        self,
+        goal_id: str,
+        *,
+        check_name: str,
+        head_sha: str,
+        failed_lines: Sequence[str] = (),
+        identity: str = "",
+    ) -> dict[str, Any] | None:
+        """Create one bounded repair task reusing GoalService contracts when a PR check fails (#1895)."""
+        from . import artifact_handoff as artifacts, model_review
+
+        reason = f"model_review_repair:check:{head_sha}:{check_name}"
+        outcome: dict[str, Any] | None = None
+        with self.store._lock:
+            owns_transaction = not self.store._conn.in_transaction
+            if owns_transaction:
+                self.store._conn.execute("BEGIN IMMEDIATE")
+            try:
+                goal = self.control_store.get_goal(goal_id)
+                planned = {
+                    raw["id"]: self._normalize_task(raw, seq=seq)
+                    for seq, raw in enumerate(goal.tasks)
+                    if isinstance(raw, Mapping) and raw.get("id")
+                }
+                links = {
+                    row["plan_task_id"]: row
+                    for row in self.control_store.list_goal_tasks(goal_id)
+                    if int(row["goal_revision"]) == goal.revision
+                }
+                if not links:
+                    if owns_transaction:
+                        self.store._conn.execute("COMMIT")
+                    return None
+                review_pairs: list[tuple[str, str | None, str]] = []
+                covered_sources: set[str] = set()
+                for pid in links:
+                    if pid in planned and planned[pid].kind == "review" and planned[pid].artifact_input:
+                        sid = planned[pid].artifact_input["plan_task_id"]
+                        if sid in links:
+                            review_pairs.append((sid, pid, links[pid]["task_id"]))
+                            covered_sources.add(sid)
+                for pid in links:
+                    if pid in covered_sources or pid == "review":
+                        continue
+                    if pid in planned and planned[pid].kind == "review":
+                        continue
+                    review_pairs.append((pid, None, links[pid]["task_id"]))
+
+                matched: tuple[str, str | None, str, Any, Mapping[str, Any]] | None = None
+                for sid, rev_id, rev_tid in review_pairs:
+                    cand_producer = self.store.get_task(links[sid]["task_id"])
+                    cand_accepted = artifacts._load_evidence(
+                        cand_producer, artifacts.ACCEPTED_CATEGORY, cand_producer.execution_id
+                    )
+                    if (
+                        isinstance(cand_accepted, Mapping)
+                        and cand_accepted.get("task_id") == cand_producer.id
+                        and cand_accepted.get("commit") == head_sha
+                    ):
+                        matched = (sid, rev_id, rev_tid, cand_producer, cand_accepted)
+                        break
+                if matched is None:
+                    if owns_transaction:
+                        self.store._conn.execute("COMMIT")
+                    return None
+                source_id, review_id, review_task_id, producer, accepted = matched
+
+                history = self._escalations(goal_id)
+                rounds = [
+                    row for row in history
+                    if int(row["goal_revision"]) == goal.revision
+                    and row["plan_task_id"] == source_id
+                    and row["reason"].startswith("model_review_repair:")
+                ]
+                if any(row["reason"] == reason for row in rounds):
+                    if owns_transaction:
+                        self.store._conn.execute("COMMIT")
+                    return None
+                if len(rounds) + 1 >= self.max_review_rounds:
+                    raise TaskStoreError("model_review_round_limit")
+
+                window = None
+                if goal.window_id:
+                    try:
+                        window = self.control_store.get_window(goal.window_id)
+                    except TaskStoreError:
+                        window = None
+                needed_retries = 2 if review_id is not None else 1
+                if (
+                    window is not None
+                    and not window.continuous
+                    and _routing_retries_spent(history) + needed_retries > window.max_retries
+                ):
+                    raise TaskStoreError("routing_retry_budget_exhausted")
+
+                source_plan = planned.get(source_id)
+                try:
+                    base = self._approved_base(producer)
+                except TaskStoreError:
+                    base = head_sha
+                repair_decision = None
+                if self.task_resolver is not None and source_plan is not None:
+                    repair_decision = self._resolve_with_review(source_plan, goal=goal)
+                repair_executor = repair_decision["executor_kind"] if repair_decision else producer.executor_kind
+                title = (
+                    self._execution_title(goal, source_plan)
+                    if source_plan is not None
+                    else producer.title
+                )
+                idem = f"landing:{identity or goal.id}:head:{head_sha}:check:{check_name}:round:{len(rounds) + 1}"
+                repair = self.store.create_task(
+                    title=title,
+                    repository=goal.repository,
+                    executor_kind=repair_executor,
+                    binding_ref=repair_decision["binding_ref"] if repair_decision else producer.binding_ref,
+                    model_profile_ref="" if repair_decision else producer.model_profile_ref,
+                    branch=base if repair_executor in {"codex", "claude_code"} else "",
+                    permission_profile=producer.permission_profile,
+                    policy_ref=producer.policy_ref,
+                    idempotency_key=idem,
+                )
+                if repair_decision is not None:
+                    self._record_model_selection(repair, repair_decision)
+                if source_plan is not None and goal.artifact_digest:
+                    freeze_contract(self.store, repair, goal=goal, plan_task=source_plan, base_commit=base)
+                    freeze_handoff_contract(self.store, repair, goal=goal, plan_task=source_plan, base_commit=base)
+                producer_identity = dict(accepted)
+                nodeids = tuple(line for line in failed_lines if line.startswith("FAILED "))[:20]
+                findings = [
+                    {"severity": "high", "title": f"required check failed: {check_name}", "message": line}
+                    for line in nodeids
+                ] or [
+                    {
+                        "severity": "high",
+                        "title": f"required check failed: {check_name}",
+                        "message": f"CI check {check_name} failed on head {head_sha}",
+                    }
+                ]
+                repair_doc = {
+                    "review_task_id": review_task_id,
+                    "findings": findings,
+                    "producer": producer_identity,
+                    "check_name": check_name,
+                    "head_sha": head_sha,
+                }
+                repair_doc["review_digest"] = model_review.digest({"verdict": "REJECT", "findings": findings})
+                self.store._bind_artifact_evidence(
+                    repair.id,
+                    category="ReviewRepair",
+                    label=repair.execution_id,
+                    document=repair_doc,
+                )
+                role = source_plan.agent_role if source_plan is not None else ""
+                self.control_store.escalate_goal_task(
+                    goal.id,
+                    goal_revision=goal.revision,
+                    plan_task_id=source_id,
+                    from_task_id=producer.id,
+                    to_task_id=repair.id,
+                    from_role=role,
+                    to_role=role,
+                    reason=reason,
+                )
+                outcome = {
+                    "plan_task_id": source_id,
+                    "from_task_id": producer.id,
+                    "to_task_id": repair.id,
+                    "reason": reason,
+                }
+                if owns_transaction:
+                    self.store._conn.execute("COMMIT")
+            except BaseException:
+                if owns_transaction:
+                    self.store._conn.execute("ROLLBACK")
+                raise
+        self.control_store.refresh_goal_status(goal_id)
+        return outcome
 
     def escalate_failed_tasks(self, goal_id: str) -> tuple[dict[str, Any], ...]:
         """Retry FAILED agent_team tasks by measured tier (legacy resolvers use roles).
@@ -2247,7 +2539,7 @@ class GoalService:
                     retry_args = {"refused_models": refused_models} if refused_models else {}
                     retry_args.update(self._review_authors(plan_task, goal, planned))
                     # Non-model failures say nothing about capability: do not raise the tier floor.
-                    decision = self.task_resolver(plan_task, goal=goal,
+                    decision = self._resolve_with_review(plan_task, goal=goal,
                                                   failed_binding="" if (refusal or refused_models or unavailable
                                                                         or no_reply or channel_fault)
                                                   else failed.binding_ref,
@@ -2653,7 +2945,7 @@ class GoalService:
         if self.task_resolver is not None:
             # The Owner's pick is a pin, so the router still checks it is runnable and records its evidence.
             routed_goal = replace(goal, binding_ref=binding_ref) if binding_ref else goal
-            decision = self.task_resolver(plan_task, goal=routed_goal, failed_binding="",
+            decision = self._resolve_with_review(plan_task, goal=routed_goal, failed_binding="",
                                           **self._review_authors(plan_task, goal, planned))
             if binding_ref and decision.get("binding_ref") != binding_ref:
                 raise TaskStoreError("owner_retry_model_unavailable")
@@ -2922,6 +3214,9 @@ class GoalService:
                         # changed a Task during reconciliation on this connection.
                         goal = self.control_store.refresh_goal_status(goal_id)
                 response = goal_to_dict(goal, links=links)
+                outlooks = {link["plan_task_id"]: link["review_outlook"] for link in links if link.get("review_outlook")}
+                if outlooks:
+                    response["review_outlook"] = outlooks
                 response["quota_fit"] = None
                 response["account_accounting"] = self.control_store.account_budget_summary(goal.window_id) if goal.window_id else {}
                 conn.execute("COMMIT" if owns_transaction else "RELEASE goal_response_snapshot")
@@ -3003,7 +3298,10 @@ class GoalService:
                     accepted = None
                 if accepted is None:
                     blocked = "functional_validation_not_accepted"
+        selection = next((event.metadata for event in reversed(self.store.get_events(task.id))
+                          if event.type == "MODEL_SELECTED" and event.metadata.get("binding_ref") == task.binding_ref), {})
         return {
+            **({"review_outlook": selection["review_outlook"]} if selection.get("review_outlook") else {}),
             **link, "executor_kind": task.executor_kind, "binding_ref": task.binding_ref,
             "functional_validation": proof,
             "publication": publication_projection(publication),
@@ -3093,6 +3391,13 @@ class GoalService:
             raise TaskStoreError(f"unsupported_plan_task_capability:{capability}")
         checks = normalize_checks(raw.get("validation_checks", ()))
         allowed_paths = normalize_allowed_paths(raw.get("allowed_paths", ()))
+        raw_signals = raw.get("difficulty_signals")
+        if raw_signals is None:
+            difficulty_signals = None
+        elif isinstance(raw_signals, Mapping):
+            difficulty_signals = dict(raw_signals)
+        else:
+            raise TaskStoreError("invalid_plan_task_difficulty_signals")
         artifact_input = normalize_input(raw.get("artifact_input"))
         command = raw.get("validation_command_id", "")
         if (not isinstance(command, str) or (command and
@@ -3104,6 +3409,12 @@ class GoalService:
         agent_role = str(raw.get("agent_role", "") or "").strip()
         if agent_role and agent_role not in AGENT_TASK_ROLES:
             raise TaskStoreError(f"unsupported_agent_role:{agent_role}")
+        verifiability = str(raw.get("verifiability", "") or "").strip().lower()
+        if verifiability not in {"", "high", "medium", "low"}:
+            raise TaskStoreError("invalid_plan_task_verifiability")
+        change_risk = str(raw.get("change_risk", "") or "").strip().upper()
+        if change_risk not in {"", "R0", "R1", "R2", "R3"}:
+            raise TaskStoreError("invalid_plan_task_change_risk")
         try:
             difficulty, kind = task_traits(raw)
             context_need, needs = requirements(raw)
@@ -3131,6 +3442,9 @@ class GoalService:
             needs=needs,
             required_artifacts=required_artifacts,
             allowed_paths=allowed_paths,
+            difficulty_signals=difficulty_signals,
+            verifiability=verifiability,
+            change_risk=change_risk,
         )
 
     @staticmethod

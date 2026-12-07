@@ -162,6 +162,12 @@ def codex_child_env(parent: Mapping[str, str]) -> dict[str, str]:
     return {k: v for k, v in parent.items() if k.casefold() in allowed}
 
 
+def _new_job():
+    """The Windows job object owning the CLI's process tree (None elsewhere)."""
+    from .functional_validation import _WindowsJob
+    return _WindowsJob() if os.name == "nt" else None
+
+
 def resolve_codex_cli(exe: str | None = None) -> str:
     candidate = exe or os.environ.get("REVERSE_AGENT_CODEX_EXE") or shutil.which("codex.exe" if os.name == "nt" else "codex")
     if not candidate:
@@ -310,6 +316,22 @@ def _recorded_native_usage(store, attempt_id: str) -> dict[str, int | None] | No
         if row["reasoning_units"] is not None:
             acc["reasoning"] = int(acc["reasoning"] or 0) + int(row["reasoning_units"])
     return acc
+
+
+def _reported_models(stream_models, kind, locked_model):
+    """The ``models`` an author's EXECUTOR_COMPLETED event reports.
+
+    codex-cli's ``--json`` stream may omit the model on turn events when the host
+    locks it with ``--model``. The usage observation then records the locked model,
+    and so must this event: review independence compares the two, and an event
+    without models made every Codex-authored artifact unreviewable (#1555, #1870).
+    Claude Code (a subclass) must still report what its stream said.
+    """
+    if stream_models:
+        return {"models": list(stream_models)}
+    if kind == "codex" and locked_model:
+        return {"models": [locked_model], "model_source": "host_locked_cli_flag"}
+    return {}
 
 
 def _deduct_prior_session_usage(
@@ -805,7 +827,7 @@ class CodexExecutor:
                 # The agent's own session id is the only key that can join this
                 # attempt to its upstream requests (Magpie reports the same id).
                 **({"agent_session_id": turn.thread_id} if turn.thread_id else {}),
-                **({"models": turn.models} if turn.models else {}),
+                **_reported_models(turn.models, self.KIND, self._model_id),
                 **({"rate_limits": turn.rate_limits} if turn.rate_limits else {}),
                 **({"cli_reported_cost_usd": turn.reported_cost_usd}
                    if turn.reported_cost_usd is not None else {})}})
@@ -915,10 +937,10 @@ class CodexExecutor:
         return code
 
     def _stream_once(self, prepared, prompt, parser, *, runtime_path=None):
-        from .functional_validation import _WindowsJob, _terminate
+        from .functional_validation import ProcessCleanupUnconfirmed, _terminate
         from .native_quota import QuotaBoundary
         environment = _task_temp_env(runtime_path or prepared.worktree, self._child_env())
-        job = _WindowsJob() if os.name == "nt" else None
+        job = _new_job()
         try:
             proc = self._process_factory(self._argv(prepared),
                 cwd=str(prepared.worktree), env=environment, stdin=subprocess.PIPE,
@@ -930,9 +952,13 @@ class CodexExecutor:
                     job.attach_and_resume(proc)
                 except BaseException:
                     job.close()
-                    if proc.poll() is None:
-                        proc.kill()
-                    proc.wait(timeout=5)
+                    try:
+                        if proc.poll() is None:
+                            proc.kill()
+                        proc.wait(timeout=5)
+                    except (OSError, subprocess.TimeoutExpired) as cleanup_error:
+                        raise ProcessCleanupUnconfirmed(
+                            f"process {proc.pid} not confirmed stopped after attach failure") from cleanup_error
                     raise
         except BaseException:
             if job:

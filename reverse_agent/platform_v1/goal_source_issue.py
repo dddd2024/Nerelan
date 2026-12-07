@@ -54,6 +54,19 @@ class GoalSourceIssues:
         self._cache: OrderedDict[tuple[str, int], tuple[float, bool]] = OrderedDict()
         self._lock = Lock()
 
+    def observe(self, goal: GoalRecord, number: int) -> str | None:
+        """Read the exact source state. Preserve unknown results for sensitive writes."""
+        try:
+            issue = self._reader(goal.repository, number)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return None
+        url = f"https://github.com/{goal.repository}/issues/{number}"
+        if (not isinstance(issue, Mapping) or type(issue.get("number")) is not int or issue["number"] != number
+                or str(issue.get("url", "")).casefold() != url.casefold()):
+            return None
+        state = issue.get("state")
+        return state if state in ("OPEN", "CLOSED") else None
+
     def closed(self, goal: GoalRecord, *, fresh: bool = False) -> bool:
         number = source_issue(goal)
         if number is None:
@@ -64,14 +77,7 @@ class GoalSourceIssues:
             cached = self._cache.get(key)
             if not fresh and cached is not None and now < cached[0]:
                 return cached[1]
-            try:
-                issue = self._reader(goal.repository, number)
-            except (OSError, subprocess.SubprocessError, ValueError):
-                issue = {}
-            url = f"https://github.com/{goal.repository}/issues/{number}"
-            closed = (isinstance(issue, Mapping) and type(issue.get("number")) is int and issue["number"] == number
-                      and str(issue.get("url", "")).casefold() == url.casefold()
-                      and issue.get("state") == "CLOSED")
+            closed = self.observe(goal, number) == "CLOSED"
             self._cache[key] = (time.monotonic() + _TTL_SECONDS, closed)
             self._cache.move_to_end(key)
             if len(self._cache) > _CACHE_LIMIT:

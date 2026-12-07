@@ -1154,9 +1154,10 @@ class TaskExecutionError(Exception):
 
 def _resolve_workspace_root(store: TaskStore) -> str:
     try:
+        from .run_store import memory_task_workspace_root
         db_path = store.db_path
-        db_dir = os.path.dirname(db_path) or "."
-        workspace_root = os.path.join(db_dir, "task_workspaces")
+        workspace_root = memory_task_workspace_root(db_path) or os.path.join(
+            os.path.dirname(db_path) or ".", "task_workspaces")
     except Exception:
         workspace_root = os.path.join(
             tempfile.gettempdir(), "issue151_task_workspaces"

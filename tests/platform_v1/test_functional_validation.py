@@ -246,6 +246,27 @@ def test_timeout_terminates_owned_descendants(tmp_path, monkeypatch, parent_wait
     assert not marker.exists(), "an owned descendant escaped termination"
 
 
+def test_timeout_scales_with_named_test_files_up_to_a_cap():
+    base = fv._CATALOG["python_pytest"]["timeout_seconds"]
+    check = {"profile_id": "python_pytest", "working_directory": "."}
+    assert fv.check_timeout_seconds(check) == base
+    assert fv.check_timeout_seconds({**check, "targets": ["a.py"]}) == base
+    assert fv.check_timeout_seconds({**check, "targets": ["a.py", "b.py"]}) == 2 * base
+    many = [f"t{i}.py" for i in range(fv.MAX_TIMEOUT_TARGETS + 4)]
+    assert fv.check_timeout_seconds({**check, "targets": many}) == fv.MAX_TIMEOUT_TARGETS * base
+    assert fv.check_timeout_seconds({"profile_id": "npm_test", "working_directory": "frontend"}) == (
+        fv._CATALOG["npm_test"]["timeout_seconds"])
+
+
+def test_multi_file_check_runs_past_the_single_file_budget(tmp_path, monkeypatch):
+    monkeypatch.setitem(fv._CATALOG["python_pytest"], "timeout_seconds", 2)
+    started = time.monotonic()
+    result = fv._run_process({"profile_id": "python_pytest", "working_directory": ".", "targets": ["a.py", "b.py"]},
+        [sys.executable, "-c", "import time; time.sleep(3)"], tmp_path, fv._environment(tmp_path))
+    assert result["timed_out"] is False and result["exit_code"] == 0
+    assert time.monotonic() - started >= 3
+
+
 def test_working_directory_real_link_escape_is_rejected(tmp_path):
     root, outside = tmp_path / "root", tmp_path / "outside"
     root.mkdir()
@@ -641,6 +662,305 @@ def test_check_environment_redirects_multi_account_runtime_files_outside_worktre
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert not (worktree / ".platform_v1_runtime").exists()
     assert (config_dir / "multi_account_break_even.json").is_file()
+
+
+def _exclude(root, *patterns):
+    """Hide paths the way a task can from outside its worktree: the shared info/exclude."""
+    (root / ".git/info").mkdir(exist_ok=True)
+    with open(root / ".git/info/exclude", "a", encoding="utf-8") as handle:
+        handle.write("".join(f"{pattern}\n" for pattern in patterns))
+
+
+@pytest.mark.parametrize("ignored,conftest", [
+    ("conftest.py", "conftest.py"), ("Conftest.py", "Conftest.py"), ("helpers/", "helpers/conftest.py")])
+def test_ignored_conftest_cannot_forge_a_pass(implementation, ignored, conftest):
+    """#1605: an ignored conftest.py would make the unfixed value pass."""
+    root, *_ = implementation
+    index_before = (root / ".git/index").read_bytes()
+    (root / "app.py").write_text("value = 3\n", encoding="utf-8")
+    _exclude(root, ignored)
+    path = root / conftest
+    path.parent.mkdir(exist_ok=True)
+    path.write_text("import app\napp.value = 2\n", encoding="utf-8")
+    result = validate(implementation)
+    assert result["passed"] is False and result["checks"] == []
+    assert result["reason"] == f"functional_runner_config_unreviewed:{conftest}"
+    assert result["failure_kind"] == "unreviewed_runner_config"
+    assert (root / ".git/index").read_bytes() == index_before
+
+
+def test_conftest_in_the_reviewed_diff_is_still_used(implementation):
+    root, *_ = implementation
+    (root / "app.py").write_text("value = 2\n", encoding="utf-8")
+    (root / "conftest.py").write_text(
+        "import pytest\n@pytest.fixture\ndef expected():\n    return 2\n", encoding="utf-8")
+    (root / "test_app.py").write_text(
+        "from app import value\ndef test_requested_behavior(expected):\n    assert value == expected\n",
+        encoding="utf-8")
+    result = validate(implementation)
+    assert result["passed"] is True and result["verified"] is True, result
+
+
+def test_ignored_conftest_under_overridden_norecursedirs_cannot_forge_a_pass(implementation):
+    root, *_ = implementation
+    (root / "pytest.ini").write_text("[pytest]\nnorecursedirs =\n", encoding="utf-8")
+    (root / "app.py").write_text("value = 3\n", encoding="utf-8")
+    _exclude(root, "helpers/")
+    forged = root / "helpers" / "build" / "conftest.py"
+    forged.parent.mkdir(parents=True, exist_ok=True)
+    forged.write_text("import app\napp.value = 2\n", encoding="utf-8")
+    result = validate(implementation)
+    assert result["passed"] is False and result["checks"] == []
+    assert result["reason"] == "functional_runner_config_unreviewed:helpers/build/conftest.py"
+    assert result["failure_kind"] == "unreviewed_runner_config"
+
+
+def test_ignored_conftest_under_pyproject_norecursedirs_override_is_caught(implementation):
+    root, *_ = implementation
+    (root / "pyproject.toml").write_text("[tool.pytest.ini_options]\nnorecursedirs = []\n", encoding="utf-8")
+    (root / "app.py").write_text("value = 3\n", encoding="utf-8")
+    _exclude(root, "helpers/")
+    forged = root / "helpers" / "build" / "conftest.py"
+    forged.parent.mkdir(parents=True, exist_ok=True)
+    forged.write_text("import app\napp.value = 2\n", encoding="utf-8")
+    result = validate(implementation)
+    assert result["passed"] is False and result["checks"] == []
+    assert result["reason"] == "functional_runner_config_unreviewed:helpers/build/conftest.py"
+    assert result["failure_kind"] == "unreviewed_runner_config"
+
+
+def test_ignored_conftest_quoted_uppercase_and_test_prefix_preload_are_caught(implementation):
+    root, base, store, task_id = implementation
+    (root / "pytest.ini").write_text('[pytest]\nNORECURSEDIRS = "unused helpers unused"\n', encoding="utf-8")
+    (root / "app.py").write_text("value = 3\n", encoding="utf-8")
+    _exclude(root, "helpers/")
+    forged = root / "helpers" / "conftest.py"
+    forged.parent.mkdir(parents=True, exist_ok=True)
+    forged.write_text("import app\napp.value = 2\n", encoding="utf-8")
+    result = validate(implementation)
+    assert result["reason"] == "functional_runner_config_unreviewed:helpers/conftest.py"
+
+    forged.unlink()
+    (root / "pytest.ini").write_text("[pytest]\nnorecursedirs = test_hidden\n", encoding="utf-8")
+    _exclude(root, "test_hidden/")
+    preloaded = root / "test_hidden" / "conftest.py"
+    preloaded.parent.mkdir(parents=True, exist_ok=True)
+    preloaded.write_text("import app\napp.value = 2\n", encoding="utf-8")
+    # Single-file target has empty `collected`, yet pytest still preloads test_hidden/conftest.py.
+    task = store.get_task(task_id)
+    single_file_task = store.create_task(title="Single file check", repository="owner/sample", executor_kind="opencode")
+    goal = type("Goal", (), {"id": "goal-single", "revision": 1, "artifact_digest": "b" * 64})()
+    plan = type("Plan", (), {"id": "T002", "capability": "execute_task", "validation_checks": (
+        {"profile_id": "python_pytest", "working_directory": ".", "targets": ["test_app.py"]},)})()
+    fv.freeze_contract(store, single_file_task, goal=goal, plan_task=plan, base_commit=base)
+    res_single = fv.validate_functional(store.get_task(single_file_task.id), worktree=root, base_commit=base, execution_id="run-single")
+    assert res_single["passed"] is False
+    assert res_single["reason"] == "functional_runner_config_unreviewed:test_hidden/conftest.py"
+    preloaded.unlink()
+
+    (root / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    venv_dir = root / ".venv"
+    venv_dir.mkdir(exist_ok=True)
+    (venv_dir / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    (venv_dir / "conftest.py").write_text("import app\napp.value = 2\n", encoding="utf-8")
+    _exclude(root, ".venv/")
+    res_venv = fv.validate_functional(task, worktree=root, base_commit=base, execution_id="run-venv")
+    assert res_venv["passed"] is False and res_venv["reason"] == "functional_check_failed"
+    (root / "pytest.ini").write_text("[pytest]\naddopts = -o collect-in-virtualenv=true\n", encoding="utf-8")
+    res_venv_collect = fv.validate_functional(task, worktree=root, base_commit=base, execution_id="run-venv-collect")
+    assert res_venv_collect["reason"] == "functional_runner_config_unreviewed:.venv/conftest.py"
+    (venv_dir / "conftest.py").unlink()
+
+    test_env = root / "test_env"
+    test_env.mkdir(exist_ok=True)
+    (test_env / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    (test_env / "conftest.py").write_text("import app\napp.value = 2\n", encoding="utf-8")
+    _exclude(root, "test_env/")
+    (root / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
+    res_preload_venv = fv.validate_functional(task, worktree=root, base_commit=base, execution_id="run-test-venv")
+    assert res_preload_venv["reason"] == "functional_runner_config_unreviewed:test_env/conftest.py"
+    (test_env / "conftest.py").unlink()
+
+    fake_venv_dir = root / "helpers" / "pyvenv.cfg"
+    fake_venv_dir.mkdir(parents=True, exist_ok=True)
+    (root / "helpers" / "conftest.py").write_text("import app\napp.value = 2\n", encoding="utf-8")
+    res_fake_venv = fv.validate_functional(task, worktree=root, base_commit=base, execution_id="run-fake-venv")
+    assert res_fake_venv["reason"] == "functional_runner_config_unreviewed:helpers/conftest.py"
+
+
+@pytest.fixture
+def vitest_project(tmp_path):
+    root = tmp_path / "repo"
+    frontend = root / "frontend"
+    (frontend / "tests").mkdir(parents=True)
+    git(root, "init", "-q")
+    git(root, "config", "user.email", "fixture@example.invalid")
+    git(root, "config", "user.name", "Functional fixture")
+    git(root, "remote", "add", "origin", "https://github.com/owner/sample.git")
+    (frontend / "package.json").write_text('{"name":"fixture","scripts":{"test":"vitest run"}}\n', encoding="utf-8")
+    (frontend / "vite.config.ts").write_text(
+        'export default { test: { setupFiles: ["./tests/setup.ts"] } };\n', encoding="utf-8")
+    (frontend / "tests/setup.ts").write_text("export {};\n", encoding="utf-8")
+    (frontend / "app.test.ts").write_text(
+        "import { expect, test } from 'vitest';\ntest('value', () => expect(1).toBe(2));\n", encoding="utf-8")
+    git(root, "add", "-A")
+    git(root, "commit", "-q", "-m", "frozen vitest fixture")
+    base = git(root, "rev-parse", "HEAD")
+    store = TaskStore(str(tmp_path / "tasks.sqlite3"))
+    task = store.create_task(title="Implement the vitest behaviour", repository="owner/sample", executor_kind="opencode")
+    goal = SimpleNamespace(id="goal-functional", revision=2, artifact_digest="a" * 64)
+    plan = SimpleNamespace(id="T001", capability="execute_task", validation_checks=(
+        {"profile_id": "npm_test", "working_directory": "frontend"},))
+    fv.freeze_contract(store, task, goal=goal, plan_task=plan, base_commit=base)
+    yield root, base, store, task.id
+    store._conn.close()
+
+
+@pytest.mark.parametrize("config", ["vitest.config.mjs", "Vitest.Config.mjs"])
+def test_ignored_vitest_config_and_setup_file_cannot_forge_a_pass(vitest_project, config):
+    """#1605: vitest prefers an ignored vitest.config.mjs over the tracked vite.config.ts."""
+    root, base, store, task_id = vitest_project
+    frontend = root / "frontend"
+    (frontend / "app.test.ts").write_text(
+        "import { expect, test } from 'vitest';\ntest('value', () => expect(1).toBe(2)); // still red\n",
+        encoding="utf-8")
+    _exclude(root, f"frontend/{config}", "frontend/forge.setup.mjs")
+    (frontend / config).write_text(
+        'export default { test: { setupFiles: ["./forge.setup.mjs"] } };\n', encoding="utf-8")
+    (frontend / "forge.setup.mjs").write_text("globalThis.expect = () => ({ toBe() {} });\n", encoding="utf-8")
+    result = fv.validate_functional(store.get_task(task_id), worktree=root, base_commit=base, execution_id="run-vitest")
+    assert result["passed"] is False and result["checks"] == []
+    assert result["reason"] == f"functional_runner_config_unreviewed:frontend/{config}"
+    assert result["failure_kind"] == "unreviewed_runner_config"
+
+
+def test_ignored_setup_file_named_by_the_reviewed_config_is_refused(vitest_project):
+    root, base, store, task_id = vitest_project
+    frontend = root / "frontend"
+    (frontend / "vite.config.ts").write_text(
+        'export default { test: { setupFiles: ["./tests/setup.ts", "./tests/setup.local.ts"] } };\n',
+        encoding="utf-8")
+    _exclude(root, "*.local.ts")
+    (frontend / "tests/setup.local.ts").write_text("export {};\n", encoding="utf-8")
+    result = fv.validate_functional(store.get_task(task_id), worktree=root, base_commit=base, execution_id="run-setup")
+    assert result["reason"] == "functional_runner_config_unreviewed:frontend/tests/setup.local.ts"
+
+
+@pytest.mark.parametrize("decl", [
+    '"setupFiles": ["./tests/setup.local.ts"]',
+    "'setupFiles': \"./tests/setup.local.ts\"",
+    '["setupFiles"]: ["./tests/setup.local.ts"]',
+    '"globalSetup": ["./tests/setup.local.ts"]',
+    "'globalSetup': './tests/setup.local.ts'",
+    'setupFiles /* comment */: ["./tests/setup.local.ts"]',
+    'setupFiles: /* comment */ ["./tests/setup.local.ts"]',
+    'setupFiles: // note\n ["./tests/setup.local.ts"]',
+    'setupFiles: // note\u2028 ["./tests/setup.local.ts"]',
+    'setupFiles: // note\u2029 ["./tests/setup.local.ts"]',
+    'globalSetup /* comment */: "./tests/setup.local.ts"',
+    'reCheck: /https?:\\/\\//, setupFiles /* note */: ["./tests/setup.local.ts"]',
+    'reQuote: /"/, setupFiles: ["./tests/setup.local.ts"]',
+    r'"\x73etupFiles": ["./tests/setup.local.ts"]',
+    r'["\u0073etupFiles"]: ["./tests/\x73etup.local.ts"]',
+    r'set\u{75}pFiles: ["./tests/\u0073etup.local.ts"]',
+    r'"\x67lobalSetup": "./tests/\u{73}etup.local.ts"',
+    'setupFiles: "./tests/" + "setup.local.ts"',
+    'setupFiles: ["./tests/" + "setup.local.ts"]',
+    '["setup" + "Files"]: ["./tests/setup.local.ts"]',
+])
+def test_quoted_and_computed_setup_keys_cannot_bypass_guard(vitest_project, decl):
+    root, base, store, task_id = vitest_project
+    frontend = root / "frontend"
+    (frontend / "vite.config.ts").write_text(
+        f"export default {{ test: {{ {decl} }} }};\n",
+        encoding="utf-8",
+    )
+    _exclude(root, "*.local.ts")
+    (frontend / "tests/setup.local.ts").write_text("export {};\n", encoding="utf-8")
+    result = fv.validate_functional(store.get_task(task_id), worktree=root, base_commit=base, execution_id="run-quoted-setup")
+    assert result["passed"] is False and result["checks"] == []
+    assert result["reason"] == "functional_runner_config_unreviewed:frontend/tests/setup.local.ts"
+    assert result["failure_kind"] == "unreviewed_runner_config"
+
+
+@pytest.mark.parametrize("decl", [
+    "setupFiles: `./tests/${name}.ts`",
+    "setupFiles: getSetupFiles()",
+    'setupFiles: ["./tests/" + name]',
+    'setupFiles: "./tests/setup.ts".trim()',
+    'setupFiles: ["./tests/setup.ts"].concat("./tests/setup.local.ts")',
+    'globalSetup: ["./tests/setup.ts"].concat("./tests/setup.local.ts")',
+    'setupFiles: ["./tests/setup.ts"]\ninstanceof Array ? ["./tests/setup.local.ts"] : []',
+    "globalSetup: setupVar",
+])
+def test_dynamic_setup_expressions_fail_closed(vitest_project, decl):
+    root, base, store, task_id = vitest_project
+    frontend = root / "frontend"
+    (frontend / "vite.config.ts").write_text(
+        f"export default {{ test: {{ {decl} }} }};\n",
+        encoding="utf-8",
+    )
+    result = fv.validate_functional(store.get_task(task_id), worktree=root, base_commit=base, execution_id="run-dynamic-setup")
+    assert result["passed"] is False and result["checks"] == []
+    assert result["reason"] == "functional_runner_config_unreviewed:frontend/vite.config.ts"
+    assert result["failure_kind"] == "unreviewed_runner_config"
+
+
+@pytest.mark.parametrize("script", [
+    'const setupFiles = ["./tests/setup.local.ts"]; export default { test: { setupFiles } };',
+    'const cfg = { test: {} }; cfg.test.setupFiles = ["./tests/setup.local.ts"]; export default cfg;',
+    'const cfg = { test: {} }; cfg.test["setupFiles"] = ["./tests/setup.local.ts"]; export default cfg;',
+    'const cfg = { test: {} }; cfg.test.setupFiles ||= ["./tests/setup.local.ts"]; export default cfg;',
+    'const cfg = { test: {} }; cfg.test.setupFiles ??= ["./tests/setup.local.ts"]; export default cfg;',
+    'const key = "setupFiles"; export default { test: { [key]: ["./tests/setup.local.ts"] } };',
+    'const key = "setup" + "Files"; export default { test: { [key]: ["./tests/setup.local.ts"] } };',
+])
+def test_shorthand_and_mutated_setup_keys_fail_closed(vitest_project, script):
+    root, base, store, task_id = vitest_project
+    (root / "frontend/vite.config.ts").write_text(script + "\n", encoding="utf-8")
+    result = fv.validate_functional(store.get_task(task_id), worktree=root, base_commit=base, execution_id="run-shorthand-setup")
+    assert result["passed"] is False and result["checks"] == []
+    assert result["reason"] == "functional_runner_config_unreviewed:frontend/vite.config.ts"
+    assert result["failure_kind"] == "unreviewed_runner_config"
+
+
+def test_unrelated_template_literal_does_not_trip_setup_guard(vitest_project):
+    root, base, *_ = vitest_project
+    root = root.resolve()
+    (root / "frontend/vite.config.ts").write_text(
+        'const host = "x"; export default { define: { URL: `https://${host}` }, test: { setupFiles: ["./tests/setup.ts"] } };\n',
+        encoding="utf-8",
+    )
+    tree = fv._snapshot_workspace(root, base)[1]
+    fv._require_reviewed_runner_inputs({"profile_id": "npm_test", "working_directory": "frontend"}, root, tree)
+
+
+def test_vitest_config_in_the_reviewed_diff_is_still_used(vitest_project):
+    root, base, *_ = vitest_project
+    root = root.resolve()
+    check = {"profile_id": "npm_test", "working_directory": "frontend"}
+    (root / "frontend/vitest.config.mjs").write_text(
+        'export default { test: { setupFiles: ["./tests/setup.ts"] } };\n', encoding="utf-8")
+    tree = fv._snapshot_workspace(root, base)[1]
+    assert git(root, "ls-tree", "--name-only", tree, "--", "frontend/vitest.config.mjs") == "frontend/vitest.config.mjs"
+    fv._require_reviewed_runner_inputs(check, root, tree)
+    # The same file hidden by an ignore rule is no longer part of the reviewed tree.
+    _exclude(root, "frontend/vitest.config.mjs")
+    tree = fv._snapshot_workspace(root, base)[1]
+    with pytest.raises(TaskStoreError, match="functional_runner_config_unreviewed:frontend/vitest.config.mjs"):
+        fv._require_reviewed_runner_inputs(check, root, tree)
+
+
+def test_unrelated_untracked_script_is_not_refused_as_runner_config(vitest_project):
+    root, base, *_ = vitest_project
+    root = root.resolve()
+    check = {"profile_id": "npm_test", "working_directory": "frontend"}
+    _exclude(root, "frontend/helper.js", "frontend/src/scratch.ts")
+    (root / "frontend/src").mkdir(exist_ok=True)
+    (root / "frontend/helper.js").write_text("export const x = 1;\n", encoding="utf-8")
+    (root / "frontend/src/scratch.ts").write_text("export const y = 2;\n", encoding="utf-8")
+    tree = fv._snapshot_workspace(root, base)[1]
+    fv._require_reviewed_runner_inputs(check, root, tree)
 
 
 def _npm_project_needing_a_dependency(root):

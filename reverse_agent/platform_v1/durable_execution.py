@@ -96,6 +96,25 @@ HEARTBEAT_STORAGE_MAX_FAILURES = 3
 # Exceptions
 # ---------------------------------------------------------------------------
 
+
+def _cleanup_unconfirmed_exception(exc: BaseException) -> bool:
+    """True when ``exc`` or anything in its cause/context chain reports an owned
+    process that could not be confirmed stopped.
+
+    A bare ``subprocess.TimeoutExpired`` escaping an executor counts too: some process
+    did not exit in time, and nothing proves it was stopped afterwards. Holding a settled
+    attempt costs an Owner look; replacing a live one runs two executors side by side."""
+    from .functional_validation import ProcessCleanupUnconfirmed
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if (isinstance(current, (ProcessCleanupUnconfirmed, subprocess.TimeoutExpired))
+                or type(current).__name__ == "OwnedCliCleanupUnconfirmedError"):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
 class DurableError(Exception):
     """Base exception for durable execution errors."""
 
@@ -971,6 +990,7 @@ class DurableExecutionService:
         *,
         workspace_root: str,
         lease_owner: str = "task-api",
+        preprepared_worktree: str | Path | None = None,
     ) -> Any:
         """Execute a new durable single-mode run with atomic lease acquisition.
 
@@ -1010,6 +1030,7 @@ class DurableExecutionService:
             return _hb.heartbeat_during(
                 lambda: self._execute_single_with_lease(
                     task_id, workspace_root, lease,
+                    preprepared_worktree=preprepared_worktree,
                 )
             )
         except _CrashSimulated:
@@ -1082,6 +1103,8 @@ class DurableExecutionService:
         task_id: str,
         workspace_root: str,
         lease: LeaseHandle,
+        *,
+        preprepared_worktree: str | Path | None = None,
     ) -> Any:
         """Execute a durable single-mode run: one executor dispatch,
         fenced checkpoints, validation, terminalization.
@@ -1170,6 +1193,34 @@ class DurableExecutionService:
         use_prepare = executor_kind in {"opencode", "codex", "claude_code"}
 
         if use_prepare:
+            pre_wt_path: Path | None = None
+            pre_wt_head: str = ""
+            if preprepared_worktree is not None:
+                pre_wt_path = Path(preprepared_worktree).resolve()
+                expected_wt = (Path(workspace_root).resolve() / task_id).resolve()
+                pre_wt_head = (
+                    self._git_rev_parse_head(str(pre_wt_path))
+                    if pre_wt_path == expected_wt and pre_wt_path.is_dir()
+                    else ""
+                )
+                if not pre_wt_head:
+                    self.store._fenced_classify_failure(
+                        lease.run_id, task_id,
+                        classification="blocked",
+                        detail=f"preprepared_worktree_invalid:{pre_wt_path}",
+                        owner=lease.owner, epoch=lease.epoch,
+                    )
+                    final = self.store.get_task(task_id)
+                    return TaskExecutionOutcome(
+                        task_id=task_id,
+                        execution_id=final.execution_id,
+                        success=False, validation_command_id="",
+                        validation_exit_code=-1,
+                        failure_classification=final.failure_classification,
+                        failure_detail=final.failure_detail,
+                    )
+                if executor_kind in {"codex", "claude_code"}:
+                    executor_kwargs["base_ref"] = pre_wt_head
             try:
                 executor = self.router.create_executor(
                     executor_kind=executor_kind, **executor_kwargs
@@ -1195,12 +1246,22 @@ class DurableExecutionService:
                     self.store, lease.run_id, task_id,
                     lease.owner, lease.epoch,
                 )
-                prepared = executor.prepare_worktree_once(
-                    task_id, Path(workspace_root),
-                    prepared_cb
-                )
-                from .contract_recovery import restore_failed_tree
-                restore_failed_tree(self.store, task_id, worktree=prepared.worktree, lease=lease)
+                if pre_wt_path is not None:
+                    reconstruct = getattr(executor, "reconstruct_prepared_context", None)
+                    if not callable(reconstruct):
+                        raise TaskExecutionError(f"executor_missing_reconstruct:{executor_kind}")
+                    prepared = reconstruct(
+                        worktree_path=pre_wt_path,
+                        base_sha=pre_wt_head,
+                        execution_id=f"exec-{task_id}",
+                    )
+                else:
+                    prepared = executor.prepare_worktree_once(
+                        task_id, Path(workspace_root),
+                        prepared_cb
+                    )
+                    from .contract_recovery import restore_failed_tree
+                    restore_failed_tree(self.store, task_id, worktree=prepared.worktree, lease=lease)
             except Exception as exc:
                 self.store._fenced_classify_failure(
                     lease.run_id, task_id,
@@ -1399,9 +1460,13 @@ class DurableExecutionService:
                 event_callback=fenced_cb,
             )
         except Exception as exc:
+            # An exception that says an owned process may still run is cleanup uncertainty,
+            # not a dispatch failure: it is held, never replaced by a sibling (#1912 review).
+            dispatch_class = ("cleanup_unconfirmed" if _cleanup_unconfirmed_exception(exc)
+                              else "executor_dispatch_failed")
             self.store._fenced_classify_failure(
                 lease.run_id, task_id,
-                classification="executor_dispatch_failed",
+                classification=dispatch_class,
                 detail=f"executor_dispatch_exception:{exc}",
                 owner=lease.owner, epoch=lease.epoch,
             )
@@ -1411,7 +1476,7 @@ class DurableExecutionService:
                 validation_command_id="",
                 validation_exit_code=-1,
                 validation_output_digest="",
-                failure_classification="executor_dispatch_failed",
+                failure_classification=dispatch_class,
                 failure_detail=f"executor_dispatch_exception:{exc}",
                 owner=lease.owner, epoch=lease.epoch,
             )
@@ -1712,9 +1777,13 @@ class DurableExecutionService:
                 event_callback=fenced_cb,
             )
         except Exception as exc:
+            # An exception that says an owned process may still run is cleanup uncertainty,
+            # not a dispatch failure: it is held, never replaced by a sibling (#1912 review).
+            dispatch_class = ("cleanup_unconfirmed" if _cleanup_unconfirmed_exception(exc)
+                              else "executor_dispatch_failed")
             self.store._fenced_classify_failure(
                 lease.run_id, task_id,
-                classification="executor_dispatch_failed",
+                classification=dispatch_class,
                 detail=f"executor_dispatch_exception:{exc}",
                 owner=lease.owner, epoch=lease.epoch,
             )
@@ -1724,7 +1793,7 @@ class DurableExecutionService:
                 validation_command_id="",
                 validation_exit_code=-1,
                 validation_output_digest="",
-                failure_classification="executor_dispatch_failed",
+                failure_classification=dispatch_class,
                 failure_detail=f"executor_dispatch_exception:{exc}",
                 owner=lease.owner, epoch=lease.epoch,
             )

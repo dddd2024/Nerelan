@@ -530,3 +530,49 @@ def test_codex_review_without_stream_model_uses_locked_cli_model_and_records_usa
             store, task_id=task.id, prompt="Review diff",
         )
     store._conn.close()
+
+
+def test_an_author_event_names_the_host_locked_model_when_the_stream_names_none():
+    from reverse_agent.platform_v1.codex_executor import _reported_models
+    assert _reported_models(["gpt-x"], "codex", "locked") == {"models": ["gpt-x"]}
+    assert _reported_models([], "codex", "locked") == {"models": ["locked"], "model_source": "host_locked_cli_flag"}
+    # Claude Code must report what its own stream said; nothing is assumed for it.
+    assert _reported_models([], "claude_code", "locked") == {}
+    assert _reported_models([], "codex", "") == {}
+
+
+def test_attach_failure_with_an_unconfirmed_stop_reports_cleanup_uncertainty(repository, tmp_path, monkeypatch):
+    """#1912 review: the job-attach cleanup path must not leak a bare timeout."""
+    from reverse_agent.platform_v1 import codex_executor as module
+    from reverse_agent.platform_v1 import functional_validation as fv
+    repo, base = repository
+
+    class FakeJob:
+        def attach_and_resume(self, proc):
+            raise OSError("attach failed")
+
+        def close(self):
+            pass
+
+    class StuckProc:
+        pid = 4242
+
+        def poll(self):
+            return None
+
+        def kill(self):
+            pass
+
+        def wait(self, timeout=None):
+            raise subprocess.TimeoutExpired("codex", timeout)
+
+    monkeypatch.setattr(module, "_new_job", FakeJob)
+    for flag in ("CREATE_NEW_PROCESS_GROUP", "CREATE_NO_WINDOW"):
+        monkeypatch.setattr(subprocess, flag, getattr(subprocess, flag, 0), raising=False)
+    executor = CodexExecutor(model_id="gpt-5.4", repo_dir=str(repo), base_ref=base, codex_exe=sys.executable,
+        timeout=5, process_factory=lambda argv, **kwargs: StuckProc(),
+        readiness_probe=lambda _: "managed_login_ready", parent_env={"PATH": str(Path(sys.executable).parent)})
+    store = SimpleNamespace(get_task=lambda _: SimpleNamespace(title="Bounded fixture instruction"))
+    with pytest.raises(fv.ProcessCleanupUnconfirmed) as caught:
+        executor.execute("attach-1", store, workspace_root=str(tmp_path / "workspaces"))
+    assert isinstance(caught.value.__cause__, subprocess.TimeoutExpired)

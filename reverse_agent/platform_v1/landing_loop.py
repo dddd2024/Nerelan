@@ -16,6 +16,19 @@ from . import artifact_handoff as artifacts, model_review
 
 
 RED_MAIN_RECHECK_MS = 5 * 60_000
+R2_PATH_PATTERNS = (
+    "AGENTS.md", "docs/agents/*", ".github/workflows/*", "reverse_agent/landing_review.py",
+    "requirements*.txt", "pyproject.toml", "frontend/package.json", "frontend/package-lock.json",
+)
+
+RESOLVE_MARKER = "Nerelan-Operation: "
+
+
+def _plain(text: str) -> str:
+    """One line of plain text the gate accepts: no backtick, tilde fence, angle bracket
+    or quote line, so model-written findings can never void the resolution."""
+    flat = " ".join(str(text).split())
+    return flat.replace("`", "'").replace("~~~", "-").replace("<", "(").replace(">", ")")
 
 
 def merge_confirmed(pr):
@@ -27,12 +40,16 @@ def merge_confirmed(pr):
 class LandingLoopController:
     def __init__(self, *, control_store: PlatformControlStore,
                  autonomy: AutonomyService, github: LandingGitHubAdapter, owner_decisions=None,
-                 source_issue_closed: Callable[..., bool] | None = None) -> None:
+                 goals=None,
+                 source_issue_closed: Callable[..., bool] | None = None,
+                 require_conflict_source_open: Callable[[str], None] | None = None) -> None:
         self.control_store = control_store
         self.autonomy = autonomy
         self.github = github
+        self.goals = goals
         self.owner_decisions = owner_decisions or (lambda state: ())
         self.source_issue_closed = source_issue_closed
+        self.require_conflict_source_open = require_conflict_source_open
 
     def _source_closed(self, goal_id: str, *, fresh: bool = False) -> bool:
         return (self.control_store.get_goal(goal_id).status == "SUPERSEDED"
@@ -157,6 +174,9 @@ class LandingLoopController:
             raise TaskStoreError("model_review_evidence_required")
         run = store._get_durable_run(json.loads(rows[0]["detail"])["run_id"])
         evidence = model_review.verified_evidence(store, task, run, require_accept=False)
+        if ("conflict_merge" in binding and model_review.gate_decision(evidence["result"]) == "ACCEPT"
+                and task.status != "READY_FOR_REVIEW"):
+            raise TaskStoreError("conflict_merge_review_checks_pending")
         pending = store._conn.execute("SELECT * FROM platform_coordinator_claims WHERE task_id=? AND window_id=? AND status='ACTIVE'",
             (task.id, window_id)).fetchone()
         if (pending is not None and pending["owner"] == "landing-review-" + identity
@@ -191,7 +211,193 @@ class LandingLoopController:
                 f"Nerelan-Review: {decision} {state['head_sha']}")
         self._require_source_before_write(state, "review_comment", claim_id)
         self.github.post_review_comment(state, claim_id, body)
-        return self.reconcile(identity, "review_comment", window_id=window_id)
+        receipt = self.reconcile(identity, "review_comment", window_id=window_id)
+        if receipt["status"] == "SUCCEEDED" and decision == "ACCEPT":
+            # The ACCEPT is already durable; a failed resolution must never turn
+            # this call into a failure a caller might retry. The tick retries it.
+            self._resolve_quietly(identity, window_id=window_id)
+        return receipt
+
+    def _resolve_quietly(self, identity: str, *, window_id: str) -> dict[str, Any] | None:
+        from .github_adapter import GitHubAdapterError
+        try:
+            return self.resolve_prior_rejects(identity, window_id=window_id)
+        except (TaskStoreError, GitHubAdapterError, OSError, ValueError, TimeoutError, KeyError):
+            return None
+
+    def _verified_repair(self, state: dict[str, Any]) -> dict[str, Any] | None:
+        """The producer whose accepted, functionally verified artifact is this PR's head.
+
+        ``superseded`` holds the accepted commits of the tasks it repaired, reached
+        only through ``model_review_repair`` escalations of the same goal: the
+        earlier heads of this repair chain, and nothing else.
+        """
+        from . import functional_validation as functional
+        store = self.control_store
+        escalations = store.list_task_escalations(state["goal_id"])
+        task_ids = [row["task_id"] for row in store.list_goal_tasks(state["goal_id"])]
+        task_ids += [row["from_task_id"] for row in escalations
+                     if row.get("from_task_id") and row["from_task_id"] not in task_ids]
+        repaired_from = {row["to_task_id"]: row["from_task_id"] for row in escalations
+                         if str(row.get("reason", "")).startswith("model_review_repair:")}
+
+        def accepted_commit(task):
+            accepted = artifacts._load_evidence(task, artifacts.ACCEPTED_CATEGORY, task.execution_id)
+            return (accepted or {}).get("commit")
+
+        for task_id in task_ids:
+            try:
+                task = store.task_store.get_task(task_id)
+            except TaskStoreError:
+                continue
+            record = store.get_publication(task.id)
+            if not record or record.pr_number != state["pr_number"] or record.commit_sha != state["head_sha"]:
+                continue
+            proof = functional.functional_evidence(task)
+            if (accepted_commit(task) != state["head_sha"]
+                    or proof.get("verified") is not True or proof.get("status") != "VERIFIED"):
+                continue
+            superseded, seen, current = set(), {task.id}, task.id
+            while current in repaired_from and repaired_from[current] not in seen:
+                current = repaired_from[current]
+                seen.add(current)
+                try:
+                    commit = accepted_commit(store.task_store.get_task(current))
+                except TaskStoreError:
+                    continue
+                if commit and commit != state["head_sha"]:
+                    superseded.add(commit)
+            # The findings the fresh review of this head was given, keyed by the commit they
+            # were raised on: only the immediately repaired head (#1924 review). Findings of
+            # older rounds never reached that reviewer, so they cannot be shown resolved here.
+            repair_doc = artifacts._load_evidence(task, "ReviewRepair", task.execution_id)
+            reviewed: dict[str, list[dict[str, Any]]] = {}
+            if isinstance(repair_doc, dict) and isinstance(repair_doc.get("producer"), dict):
+                prior = str(repair_doc["producer"].get("commit") or "").lower()
+                findings = [f for f in repair_doc.get("findings") or () if isinstance(f, dict)]
+                if prior and prior != state["head_sha"] and findings:
+                    reviewed[prior] = findings
+            return {"task_id": task.id, "checks": len(proof.get("checks") or ()),
+                    "result_digest": proof.get("result_digest", ""), "superseded": superseded,
+                    "reviewed_findings": reviewed}
+        return None
+
+    def _host_verdicts(self, state: dict[str, Any], comments: list[dict[str, Any]]) -> list[tuple[int, str, str, str]]:
+        """(index, created_at, decision, sha) of verdicts this host posted for this PR's landing heads.
+
+        A comment counts only when the adapter attributes it to the host's own
+        authenticated account, it carries the marker of exactly one review_comment
+        claim this store reconciled as SUCCEEDED for a landing of the same goal and
+        PR, and its verdict line names that landing's head.
+        """
+        from reverse_agent.landing_review import TRUSTED_ASSOCIATIONS, VERDICT_RE, _lines
+        rows = self.control_store._conn.execute(
+            "SELECT l.head_sha, r.claim_id FROM platform_landing_state l JOIN platform_landing_receipts r "
+            "ON r.identity = l.identity WHERE l.repository=? AND l.goal_id=? AND l.pr_number=? "
+            "AND r.operation='review_comment' AND r.outcome='SUCCEEDED'",
+            (state["repository"], state["goal_id"], state["pr_number"])).fetchall()
+        heads = {row["claim_id"]: row["head_sha"] for row in rows}
+        found = []
+        # Each host claim posts exactly one comment. A marker seen in more than
+        # one entry (in any field of any author) means a copy exists, and a copy
+        # cannot be told from the original: no entry with that claim is the host's.
+        copied = {claim for claim in heads
+                  if sum(f"<!-- nerelan-operation:{claim} -->" in (c.get("body") or "") for c in comments) > 1}
+        for index, comment in enumerate(comments):
+            body = comment.get("body") or ""
+            if any(f"<!-- nerelan-operation:{claim} -->" in body for claim in copied):
+                continue
+            if (comment.get("host") is not True or comment.get("dismissed")
+                    or comment.get("association") not in TRUSTED_ASSOCIATIONS or not comment.get("created_at")):
+                continue
+            claims = [claim for claim in heads if f"<!-- nerelan-operation:{claim} -->" in body]
+            verdicts = VERDICT_RE.findall(_lines(body))
+            if len(claims) != 1 or len(verdicts) != 1 or verdicts[0][1].lower() != heads[claims[0]]:
+                continue
+            found.append((index, comment["created_at"], verdicts[0][0], verdicts[0][1].lower()))
+        return found
+
+    def resolve_prior_rejects(self, identity: str, *, window_id: str) -> dict[str, Any] | None:
+        """Post ``Nerelan-Resolved`` for this host's own REJECTs superseded by a verified repair.
+
+        Returns the new receipt with ``posted=True`` only when this call wrote a
+        comment. Every condition must hold, or nothing is written:
+        - the head is the goal's own published producer commit with an accepted
+          artifact and VERIFIED functional checks;
+        - the latest trusted verdict on the exact head is ACCEPT, and this host
+          posted an ACCEPT for that exact head;
+        - no trusted REJECT of any commit was posted at or after that ACCEPT;
+        - each resolved sha is the accepted commit of a task this producer repaired
+          (model_review_repair escalations), was REJECTed by this host before that
+          ACCEPT, is still unresolved, and no other entry ever REJECTed it;
+        - its blocking findings were the ones handed to the fresh review of this head,
+          and the comment lists each finding with the evidence that resolves it.
+        Human REJECTs, and every sha a human also REJECTed, stay open.
+        """
+        # Every REJECT scan normalizes line endings exactly as the gate does (_lines).
+        from reverse_agent.landing_review import (TRUSTED_ASSOCIATIONS, VERDICT_RE, ReviewEntry, _lines,
+                                                  evaluate_review, unresolved_rejects)
+        state = self.control_store.get_landing(identity)
+        head = state["head_sha"]
+        if self.control_store.landing_operation(identity, "resolve_comment") is not None:
+            existing = self.reconcile(identity, "resolve_comment", window_id=window_id)
+            if existing["status"] != "ABSENT":
+                return existing
+        repair = self._verified_repair(state)
+        if repair is None or not repair["superseded"]:
+            return None
+        comments = list(self.github.observe_review_comments(state))
+        entries = [ReviewEntry(body=c.get("body") or "", author=c.get("author", ""),
+                               association=c.get("association", ""), created_at=c.get("created_at") or "",
+                               dismissed=bool(c.get("dismissed")))
+                   for c in comments]
+        if not evaluate_review(head, entries).accepted:
+            return None
+        verdicts = self._host_verdicts(state, comments)
+        accepts = [at for _, at, decision, sha in verdicts if decision == "ACCEPT" and sha == head]
+        if not accepts:
+            return None
+        accepted_at = max(accepts)
+        # REJECT lines count from every trusted raw body, dismissed reviews included.
+        if any(e.association in TRUSTED_ASSOCIATIONS and e.created_at and e.created_at >= accepted_at
+               and any(d == "REJECT" for d, _ in VERDICT_RE.findall(_lines(e.body))) for e in entries):
+            return None
+        host_indexes = {index for index, *_ in verdicts}
+        foreign = {sha.lower() for index, e in enumerate(entries) if index not in host_indexes
+                   for d, sha in VERDICT_RE.findall(_lines(e.body)) if d == "REJECT"}
+        open_shas = set(unresolved_rejects(entries))
+        shas = sorted({sha for _, at, decision, sha in verdicts
+                       if decision == "REJECT" and sha != head and at < accepted_at and sha in open_shas
+                       and sha in repair["superseded"] and sha not in foreign
+                       and repair.get("reviewed_findings", {}).get(sha)})
+        if not shas or self._source_closed(state["goal_id"], fresh=True):
+            return None
+        claim_id = self.claim(identity, "resolve_comment", window_id=window_id)
+        if not claim_id:
+            return None
+        # Plain text only: the gate ignores resolutions in any entry with a
+        # backtick, tilde fence, angle bracket or quote line.
+        lines = [f"Host-verified repair on PR {state['pr_number']}: producer task {repair['task_id']} "
+                 f"published head {head}, and its {repair['checks']} approved functional checks passed "
+                 f"(result digest {repair['result_digest']}).",
+                 f"A fresh independent review accepted exact head {head}. Each REJECT below was this "
+                 "host's verdict on an earlier head that this producer repaired; the verified repair and "
+                 "the fresh review supersede its blocking findings."]
+        for sha in shas:
+            lines += ["", f"Findings of the REJECT of {sha}, each with its resolving evidence:"]
+            for number, finding in enumerate(repair["reviewed_findings"][sha], 1):
+                where = _plain(f"{finding.get('path', '')}:{finding.get('line', '')}")
+                lines.append(
+                    f"{number}. {_plain(str(finding.get('severity', '')))} at {where}: "
+                    f"{_plain(str(finding.get('message', '')))[:400]} Evidence: repaired in commit {head} "
+                    f"by task {repair['task_id']}; the fresh independent review received this finding "
+                    f"with the repair diff from {sha} and accepted {head}; functional checks passed "
+                    f"(result digest {repair['result_digest']}).")
+            lines += ["", f"Nerelan-Resolved: REJECT {sha}"]
+        lines += ["", RESOLVE_MARKER + claim_id]
+        self._require_source_before_write(state, "resolve_comment", claim_id)
+        self.github.post_review_comment(state, claim_id, "\n".join(lines))
+        return dict(self.reconcile(identity, "resolve_comment", window_id=window_id), posted=True)
 
     def _authorize(
         self,
@@ -202,7 +408,8 @@ class LandingLoopController:
         record_receipt: bool = True,
     ) -> None:
         window = self.control_store.get_window(window_id)
-        capability = ("open_draft_pr" if operation == "review_comment" and "open_draft_pr" in window.capabilities
+        capability = ("open_draft_pr" if operation in {"review_comment", "resolve_comment"}
+                      and "open_draft_pr" in window.capabilities
                       else OWNER_LANDING_CAPABILITY)
         if capability == OWNER_LANDING_CAPABILITY and capability in window.capabilities:
             self.control_store.check_owner_landing_scope(window, state["goal_id"], identity=state["identity"])
@@ -217,6 +424,78 @@ class LandingLoopController:
         self._authorize(state, window_id, operation)
         return self.control_store.claim_landing_operation(identity, operation, window_id=window_id)
 
+    def claim_conflict_push(self, identity: str, *, window_id: str, intent: dict[str, str]) -> str:
+        """Persist the exact Git target, then re-read live authority at the push boundary."""
+        state = self.control_store.get_landing(identity)
+        self._authorize(state, window_id, "conflict_push")
+        claim = self.control_store.claim_landing_operation(
+            identity, "conflict_push", window_id=window_id, conflict_intent=intent,
+        )
+        if claim is None:
+            raise TaskStoreError("conflict_push_already_claimed")
+        try:
+            if self.require_conflict_source_open is not None:
+                self.require_conflict_source_open(state["goal_id"])
+            else:
+                self._require_source_before_write(state, "conflict_push", claim, fresh=True)
+            pr = self.github.observe_pr(state)
+            if (pr.get("state") != "OPEN" or pr.get("conflicting") is not True
+                    or pr.get("repository") != state["repository"]
+                    or pr.get("head_repository") != state["repository"]
+                    or pr.get("base_branch") != "main"
+                    or pr.get("head_branch") != intent["head_branch"]
+                    or pr.get("head_sha") != intent["head_sha"]
+                    or pr.get("main_sha") != intent["main_sha"]
+                    or self.control_store.get_landing(identity) != state):
+                raise TaskStoreError("conflict_push_scope_changed")
+            self._authorize(state, window_id, "conflict_push", record_receipt=False)
+        except Exception:
+            if self.control_store.landing_operation(identity, "conflict_push")["status"] == "CLAIMED":
+                self.control_store.record_landing_outcome(
+                    identity, "conflict_push", claim, outcome="ABSENT",
+                    evidence={"reason": "conflict_push_preflight_failed"},
+                )
+            raise
+        return claim
+
+    def reconcile_conflict_push(self, identity: str, *, window_id: str) -> dict[str, Any] | None:
+        """Confirm the exact intended Git object before advancing the blocked landing."""
+        store = self.control_store
+        state = store.get_landing(identity)
+        operation = store.landing_operation(identity, "conflict_push")
+        if operation is None or operation["status"] == "ABSENT":
+            return None
+        self._authorize(state, window_id, "conflict_push", record_receipt=False)
+        claim = operation["claim_id"]
+        intent = store.conflict_push_intent(identity, claim)
+        pr = self.github.observe_pr(state)
+        target = (pr.get("repository") == state["repository"]
+                  and pr.get("head_repository") == state["repository"]
+                  and pr.get("base_branch") == "main"
+                  and pr.get("head_branch") == intent["head_branch"]
+                  and pr.get("head_sha") == intent["new_head_sha"])
+        if operation["status"] in {"CLAIMED", "UNKNOWN"}:
+            proof = self.github.observe_conflict_commit(state, intent["new_head_sha"]) if target else {}
+            confirmed = (proof.get("sha") == intent["new_head_sha"]
+                         and proof.get("tree") == intent["tree_sha"]
+                         and proof.get("parents") == [intent["head_sha"], intent["main_sha"]])
+            if confirmed or operation["status"] == "CLAIMED":
+                store.record_landing_outcome(
+                    identity, "conflict_push", claim,
+                    outcome="SUCCEEDED" if confirmed else "UNKNOWN",
+                    evidence={"observed_head": pr.get("head_sha"), "commit": proof},
+                )
+            if not confirmed:
+                return None
+        elif operation["status"] != "SUCCEEDED" or not target:
+            return None
+        if pr.get("state") != "OPEN" or self._source_closed(state["goal_id"], fresh=True):
+            return None
+        return store.complete_conflict_repair_landing(
+            old_identity=identity, repository=state["repository"], goal_id=state["goal_id"],
+            pr_number=state["pr_number"], new_head_sha=intent["new_head_sha"], review_round=state["review_round"] + 1,
+        )
+
     def reconcile(self, identity: str, operation: str, *, window_id: str,
                   next_attempt_ms: int = 0) -> dict[str, Any]:
         state = self.control_store.get_landing(identity)
@@ -226,9 +505,12 @@ class LandingLoopController:
             raise TaskStoreError("landing_operation_not_found")
         if claim["status"] not in {"CLAIMED", "UNKNOWN"}:
             return claim
-        observed = (self.github.reconcile_review_comment(state, claim["claim_id"])
-                    if operation == "review_comment" else
-                    self.github.reconcile_operation(state, operation, claim["claim_id"]))
+        if operation == "review_comment":
+            observed = self.github.reconcile_review_comment(state, claim["claim_id"])
+        elif operation == "resolve_comment":
+            observed = self.github.reconcile_resolve_comment(state, claim["claim_id"])
+        else:
+            observed = self.github.reconcile_operation(state, operation, claim["claim_id"])
         if (observed.get("identity") != identity
                 or observed.get("claim_id") != claim["claim_id"]
                 or observed.get("operation") != operation):
@@ -330,9 +612,7 @@ class LandingLoopController:
             if any(any(part in {".aws", ".ssh", "secrets", "credentials"} for part in p.lower().split("/"))
                    or p.lower().endswith((".pem", ".key")) for p in paths):
                 return finish("BLOCKED", "r3_action_specific_owner_authorization_required")
-            r2 = any(any(fnmatch.fnmatchcase(p, pattern) for pattern in (
-                "AGENTS.md", "docs/agents/*", ".github/workflows/*", "reverse_agent/landing_review.py",
-                "requirements*.txt", "pyproject.toml", "frontend/package.json", "frontend/package-lock.json")) for p in paths)
+            r2 = any(any(fnmatch.fnmatchcase(p, pattern) for pattern in R2_PATH_PATTERNS) for p in paths)
             decisions = tuple(d for d in self.owner_decisions(state) if d and d in pr.get("body", ""))
             if r2 and not decisions:
                 return finish("BLOCKED", "r2_trusted_owner_decision_required")
@@ -340,6 +620,29 @@ class LandingLoopController:
                 return finish("BLOCKED", "pull_request_merge_conflict")
             checks = self.github.observe_checks(state).get("checks", {})
             required = ["baseline", "state-gate"] + ([] if pr.get("draft") else ["landing-state-gate"])
+            failed = next((name for name in required
+                           if checks.get(name, {}).get("head_sha") == state["head_sha"]
+                           and checks[name].get("status") == "completed"
+                           and checks[name].get("conclusion") not in {"success", "SUCCESS"}), None)
+            if failed is not None:
+                if self.goals is not None and pr.get("draft") is True and failed in {"baseline", "state-gate"}:
+                    summary_reader = getattr(self.github, "observe_failed_check_summary", None)
+                    try:
+                        summary = tuple(summary_reader(state, failed)) if callable(summary_reader) else ()
+                    except (GitHubAdapterError, OSError, ValueError):
+                        summary = ()
+                    try:
+                        self.goals.request_failed_check_repair(
+                            state["goal_id"],
+                            check_name=failed,
+                            head_sha=state["head_sha"],
+                            failed_lines=summary,
+                            identity=state["identity"],
+                        )
+                    except TaskStoreError as exc:
+                        return finish("BLOCKED", str(exc))
+                return finish("BLOCKED", "required_check_failed:" + failed)
+
             if not all(checks.get(name, {}).get("head_sha") == state["head_sha"]
                        and checks[name].get("status") == "completed"
                        and checks[name].get("conclusion") == "success"
@@ -349,6 +652,19 @@ class LandingLoopController:
             verdict = self.github.invoke_verdict(state, "assessment")
             if not verdict.get("passed"):
                 reason = verdict.get("reason", "review_required")
+                if reason == "unresolved_prior_reject":
+                    # GitHub/transport errors propagate to the backoff below (WAITING),
+                    # so a transient failure before or after posting is retried rather
+                    # than parked; only a resolution that is not eligible blocks.
+                    try:
+                        posted = self.resolve_prior_rejects(identity, window_id=window_id)
+                    except (TaskStoreError, KeyError):
+                        posted = None
+                    if posted is not None and posted.get("status") != "SUCCEEDED":
+                        return finish("WAITING", "prior_reject_resolution_pending", delay=60000)
+                    if posted is not None and posted.get("posted"):
+                        # Re-run the checker on the next tick; it stays authoritative.
+                        return finish("WAITING", "prior_reject_resolution_posted", delay=0)
                 if "reject" in reason:
                     return finish("BLOCKED", reason)
                 if not pr.get("behind"):

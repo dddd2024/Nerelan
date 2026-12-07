@@ -335,11 +335,21 @@ class CombinedTrustedHost:
         return refs[0] if len(refs) == 1 else None  # with more than one, which refused is unknown
 
     def _binding_reset_account(self, binding_ref: str) -> "tuple[str | None, str]":
-        binding = next((b for b in self._store.list_bindings_public() if b["binding_id"] == binding_ref), None)
+        binding = next((b for b in self._bindings_snapshot() if b["binding_id"] == binding_ref), None)
         if binding is None:
             return None, ""
         connection = self._store.get_connection_public(binding["connection_id"])
         return self._reset_account(connection, binding), binding["model_id"]
+
+    def _bindings_snapshot(self) -> list[dict[str, Any]]:
+        """The public binding list, reused for a few seconds by per-binding quota checks.
+
+        Building it evaluates every binding's dispatch block; per-binding checks that
+        each rebuilt it made one routing call O(bindings^2) (round 12: a two-task route
+        preview spent 20 s of 40 s here). A binding change is seen within seconds.
+        """
+        return _cached(self, "_bindings_snapshot_cache", self._store.list_bindings_public,
+                       seconds=BINDINGS_SNAPSHOT_SECONDS)
 
     def _quota_reset_released(self, binding_ref: str, failed_at: float,
                               stated_reset: "float | None" = None) -> bool:
@@ -474,6 +484,74 @@ class CombinedTrustedHost:
         """Reconcile missing/incomplete task usage against Magpie via positive identity (#1531)."""
         from .real_settlement import reconcile_task_usage_from_magpie
         return reconcile_task_usage_from_magpie(self._task_store, task, env=os.environ)
+
+    def _build_conflict_repairer(
+        self,
+        *,
+        workspace_root: str,
+        binding_resolver: Any,
+        landing_loop: Any,
+    ) -> Any:
+        """Build the production MergeConflictRepairer backed by DurableExecutionService."""
+        from .conflict_repair import DurableConflictResolver, MergeConflictRepairer
+        from .repository_workspace import RepositoryWorkspaceError, resolve_repository_workspace
+
+        def _resolve_repo(repository: str) -> Path | None:
+            try:
+                return resolve_repository_workspace(repository).repo_dir
+            except RepositoryWorkspaceError:
+                return None
+
+        def _durable_factory() -> DurableExecutionService:
+            return DurableExecutionService(
+                store=self._task_store,
+                router=self._router,
+                binding_resolver=binding_resolver,
+                lease_provider=self._lease_provider_factory(),
+                execution_authority_sha=self._execution_authority_sha,
+                planning_sha=self._planning_sha,
+            )
+
+        def _branch_lookup(landing: Mapping[str, Any]) -> str | None:
+            try:
+                obs = landing_loop.github.observe_pr(dict(landing))
+                branch = obs.get("head_branch")
+                return str(branch) if isinstance(branch, str) and branch.strip() else None
+            except Exception:
+                return None
+
+        def _validation_commands_for(
+            repository: str, conflicted_files: tuple[str, ...]
+        ) -> list[list[str]]:
+            import sys
+            cmds: list[list[str]] = []
+            py_files = [p for p in conflicted_files if p.endswith(".py")]
+            if py_files:
+                cmds.append([sys.executable, "-m", "py_compile", *py_files])
+            return cmds
+
+        resolver = DurableConflictResolver(
+            store=self._task_store,
+            control_store=self._control_store,
+            durable_service_factory=_durable_factory,
+            model_resolver=self._resolve_task_model,
+            account_status_provider=self._goal_account_status_provider,
+            binding_account_resolver=self._binding_account_resolver,
+            workspace_root=workspace_root,
+            repo_dir_resolver=_resolve_repo,
+            quota_preparer=self._prepare_task_quota,
+            dispatch_settler=self._settle_task_dispatch,
+            usage_reconciler=self._reconcile_task_usage,
+        )
+        return MergeConflictRepairer(
+            control_store=self._control_store,
+            worktree_root=Path(workspace_root) / "_conflict_repairs",
+            resolver=resolver,
+            repo_dir_resolver=_resolve_repo,
+            validation_commands_resolver=_validation_commands_for,
+            pr_branch_lookup=_branch_lookup,
+            landing_loop=landing_loop,
+        )
 
     def _build_pool_monitor(self) -> Any:
         from .multi_account import MultiAccountConfig
@@ -752,8 +830,11 @@ class CombinedTrustedHost:
         return _provider
 
     def _task_workspace_root(self) -> str:
-        return os.environ.get("REVERSE_AGENT_TASK_WORKSPACE_ROOT", "").strip() or os.path.join(
-            os.path.dirname(os.path.abspath(self._task_store.db_path)) or ".", "task_workspaces")
+        from .run_store import memory_task_workspace_root
+        db_path = self._task_store.db_path
+        return (os.environ.get("REVERSE_AGENT_TASK_WORKSPACE_ROOT", "").strip()
+                or memory_task_workspace_root(db_path)
+                or os.path.join(os.path.dirname(os.path.abspath(db_path)) or ".", "task_workspaces"))
 
     def _agent_planner(self) -> Any:
         from .agent_planner import AgentPlanner
@@ -844,7 +925,7 @@ class CombinedTrustedHost:
                             refused_models: Sequence[str] = (), forecast: bool = False, quota_evidence: Mapping[str, Any] | None = None,
                             probe_availability: bool = True, avoid_bindings: Sequence[str] = (),
                             stall_tier: int | None = None, quota_held_binding: str = "",
-                            quota_preferred_tier: int = 0) -> dict[str, Any]:
+                            quota_preferred_tier: int = 0, review_outlook: Any = None) -> dict[str, Any]:
         """Route across the entire runnable catalog, including discovered connections."""
         if (task.kind == "review" or task.agent_role == "reviewer") and task.artifact_input is None:
             raise TaskStoreError("model_review_artifact_input_required")
@@ -1023,6 +1104,8 @@ class CombinedTrustedHost:
                                "cost_class": cost_class, "resources": resources}
             # Evaluate the same pure hard filters before spending a probe. A
             # catalog entry excluded by scope, quota or calibration costs no call.
+            task_verifiability = str(getattr(task, "verifiability", "") or "")
+            task_change_risk = str(getattr(task, "change_risk", "") or getattr(goal, "risk_tier", "") or "")
             try:
                 select_model([{**candidate, "availability": {"state": "AVAILABLE"}}],
                     difficulty=task.difficulty, kind=task.kind, role=role, profiles=profiles,
@@ -1033,7 +1116,8 @@ class CombinedTrustedHost:
                     reset_signal=signal, reset_buffer=owner.get("reset_buffer", .03),
                     weekly_pace=pace, groups=owner.get("groups", {}),
                     window_pool=pool_refs, quota_held_binding=quota_held_binding,
-                    executor_timeouts=executor_timeouts)
+                    executor_timeouts=executor_timeouts,
+                    verifiability=task_verifiability, change_risk=task_change_risk)
                 can_probe = True
             except ValueError:
                 can_probe = False
@@ -1064,6 +1148,8 @@ class CombinedTrustedHost:
         if os.environ.get("REVERSE_AGENT_MULTI_ACCOUNT_ENABLED") == "1":
             from .multi_account.dispatch import routing_feedback_snapshot
             feedback = routing_feedback_snapshot()
+        task_verifiability = str(getattr(task, "verifiability", "") or "")
+        task_change_risk = str(getattr(task, "change_risk", "") or getattr(goal, "risk_tier", "") or "")
         try:
             decision = select_model(candidates, difficulty=task.difficulty, kind=task.kind, role=role,
                                 profiles=profiles, pin=pin, capability_table=capability_table, allow_paid=allow_paid,
@@ -1083,7 +1169,8 @@ class CombinedTrustedHost:
                                 rpm_by_pool=rpm_by_pool,
                                 tpm_by_pool=tpm_by_pool, executor_timeouts=executor_timeouts,
                                 quota_held_binding=quota_held_binding,
-                                quota_preferred_tier=quota_preferred_tier)
+                                quota_preferred_tier=quota_preferred_tier, review_outlook=review_outlook,
+                                verifiability=task_verifiability, change_risk=task_change_risk)
             decision["context_packet_reservation"] = 16384 + 256
             if window_pool is not None:
                 decision["pool_source"] = window_pool["pool_source"]
@@ -1913,7 +2000,13 @@ class CombinedTrustedHost:
             need, source = None, "task_admission"
             if not task_specific:
                 records = _cached(self, "_task_records_cache", lambda: task_token_records(self._task_store))
-                need, source = typical_need(records, binding, self._store.list_bindings_public())
+                # One memo per records snapshot: every binding's typical task is computed once,
+                # not once per binding checked (route previews were quadratic, round 12).
+                memo = getattr(self, "_typical_need_memo", None)
+                if memo is None or memo[0] is not records:
+                    memo = (records, {})
+                    self._typical_need_memo = memo
+                need, source = typical_need(records, binding, self._bindings_snapshot(), memo=memo[1])
             verdict = check(connection, {connection.get("executor_provider_id"): self._account_quota(connection)}, need)
             verdict = verdict | {"need_source": source} if verdict else None
             if verdict is None or verdict.get("decision") in {"ok", "warn"}:
@@ -2076,7 +2169,7 @@ class CombinedTrustedHost:
         Cached on the connection's change counter, so routing across every binding reads
         the task table once, and a new stall or success is seen by the next routing call.
         """
-        from .quota_guard import LIVENESS_LOOKBACK_SECONDS
+        from .quota_guard import PERSISTENT_FAULT_LOOKBACK_SECONDS
         conn = self._task_store._conn
         key = conn.total_changes
         cached = getattr(self, "_liveness_attempts_cache", None)
@@ -2084,7 +2177,7 @@ class CombinedTrustedHost:
             return cached[2]
         connections = {c["connection_id"]: c for c in self._store.list_connections_public()}
         upstreams = {b["binding_id"]: self._liveness_upstream(b, connections) for b in self._store.list_bindings_public()}
-        since = datetime.fromtimestamp(time.time() - LIVENESS_LOOKBACK_SECONDS,
+        since = datetime.fromtimestamp(time.time() - PERSISTENT_FAULT_LOOKBACK_SECONDS,
                                        timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         grouped: dict[str, list[dict[str, Any]]] = {}
         for row in conn.execute(
@@ -2135,7 +2228,7 @@ class CombinedTrustedHost:
         connections = {c["connection_id"] for c in self._store.list_connections_public()
                        if c.get("account_ref") == account} if account else set()
         connections.add(connection.get("connection_id"))
-        candidates = [b for b in self._store.list_bindings_public() if b["connection_id"] in connections]
+        candidates = [b for b in self._bindings_snapshot() if b["connection_id"] in connections]
         from .resource_allowances import gateway_connection
         namespace = _upstream_namespace(binding) if binding is not None and not account else ""
         if namespace and gateway_connection(connection):
@@ -2576,8 +2669,15 @@ class CombinedTrustedHost:
                 autonomy=self._autonomy_service,
                 github=RoutedLandingGitHubAdapter(self._control_store),
                 owner_decisions=self._landing_owner_decisions,
-                source_issue_closed=self._goal_service.stop_if_source_closed)
+                goals=self._goal_service,
+                source_issue_closed=self._goal_service.stop_if_source_closed,
+                require_conflict_source_open=self._goal_service.require_source_open_for_conflict_push)
             from .workspace_reclaim import configured_disk_guard
+            conflict_repairer = self._build_conflict_repairer(
+                workspace_root=workspace_root,
+                binding_resolver=binding_resolver,
+                landing_loop=landing,
+            )
             self._coordinator = UnattendedCoordinator(
                 store=self._task_store,
                 control_store=self._control_store,
@@ -2603,6 +2703,7 @@ class CombinedTrustedHost:
                 # Independent of REVERSE_AGENT_WORKSPACE_RECLAIM: works when reclaim is off.
                 disk_guard=configured_disk_guard(workspace_root),
                 usage_reconciler=self._reconcile_task_usage,
+                conflict_repairer=conflict_repairer,
             )
             self._pool_monitor = self._build_pool_monitor()
             if os.environ.get("REVERSE_AGENT_MULTI_ACCOUNT_ENABLED") == "1":
@@ -2782,6 +2883,7 @@ class CombinedTrustedHost:
 
 
 _CACHE_SECONDS = 60.0
+BINDINGS_SNAPSHOT_SECONDS = 5.0
 # Reserved keys in the mixed quota map. Provider keys stay the legacy summary;
 # these never equal a provider id, so per-account and displaced local evidence
 # cannot overwrite it or each other.
@@ -2860,11 +2962,11 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
-def _cached(owner: Any, attribute: str, compute: Any) -> Any:
+def _cached(owner: Any, attribute: str, compute: Any, seconds: float | None = None) -> Any:
     """Recompute an expensive read at most once a minute per host."""
     now = time.monotonic()
     cached = getattr(owner, attribute, None)
-    if cached is None or now - cached[0] > _CACHE_SECONDS:
+    if cached is None or now - cached[0] > (_CACHE_SECONDS if seconds is None else seconds):
         cached = (now, compute())
         setattr(owner, attribute, cached)
     return cached[1]

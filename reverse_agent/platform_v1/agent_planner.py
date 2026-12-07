@@ -446,7 +446,11 @@ class AgentPlanner:
         self._binding_model = binding_model
         self._repo_dir_for = repo_dir_for
         self._runner = runner
-        self._workspace_root = workspace_root or (Path(goal_service.store.db_path).absolute().parent / "task_workspaces")
+        from .run_store import memory_task_workspace_root
+        memory_root = memory_task_workspace_root(goal_service.store.db_path)
+        self._workspace_root = workspace_root or (
+            Path(memory_root) if memory_root
+            else Path(goal_service.store.db_path).absolute().parent / "task_workspaces")
         self._binding_context = binding_context
         self._jobs: dict[str, PlanJob] = {}
         self._lock = threading.Lock()
@@ -490,6 +494,7 @@ class AgentPlanner:
                     usage_status="confirmed_zero",
                 )
                 self._jobs[goal_id] = job
+            self._persist_planning_usage(job, goal, executor_kind="host_fast_path", binding_ref="deterministic")
             return self.status(goal_id)
         executor_kind, binding_ref = self._roster("planner")
         if executor_kind not in {"claude_code", "codex", "opencode"}:
@@ -523,6 +528,7 @@ class AgentPlanner:
 
     def _run(self, job: PlanJob, goal: Any, executor_kind: str, binding_ref: str,
              source: Path, base_commit: str) -> None:
+        attempt_id: int | None = None
         try:
             extra: dict[str, Any] = {}
             if executor_kind == "opencode" and self._binding_context is not None:
@@ -533,6 +539,9 @@ class AgentPlanner:
                     extra["lease_provider"] = lease_provider
             with repository_preparation.planner_worktree(
                     source, self._workspace_root, goal.id, goal.revision, base_commit) as (workspace, _):
+                # Persist an unknown attempt before calling the model so write/settlement
+                # failures never drop a paid planning call from lifecycle coverage.
+                attempt_id = self._begin_planning_usage(goal, executor_kind=executor_kind, binding_ref=binding_ref)
                 output = self._runner(
                     executor_kind=executor_kind, model_id=self._binding_model(binding_ref),
                     repo_dir=str(workspace),
@@ -562,7 +571,7 @@ class AgentPlanner:
         except ExecutorRuntimeError as exc:
             outcome, error = "FAILED", f"agent_planner_error:{_runtime_error_code(exc)}"
         except TaskStoreError as exc:
-            outcome, error = "FAILED", str(exc)[:200]
+            outcome, error = "FAILED", redact_secrets(str(exc))[:200]
         except Exception as exc:  # noqa: BLE001 - surface any planner failure as a finite code
             outcome, error = "FAILED", f"agent_planner_error:{type(exc).__name__}"
         transient = outcome == "FAILED" and is_transient_planner_error(error)
@@ -571,6 +580,71 @@ class AgentPlanner:
                         goal.id, binding_ref, error, transient)
         with self._lock:
             job.status, job.error, job.finished_at, job.transient = outcome, error, time.time(), transient
+        if attempt_id is not None:
+            self._finish_planning_usage(attempt_id, job, executor_kind=executor_kind)
+
+    def _begin_planning_usage(
+        self, goal: Any, *, executor_kind: str, binding_ref: str
+    ) -> int | None:
+        recorder = getattr(getattr(self._goals, "control_store", None), "record_planning_usage", None)
+        if not callable(recorder):
+            return None
+        try:
+            attempt_id = recorder(
+                goal.id,
+                goal_revision=int(getattr(goal, "revision", 1) or 1),
+                executor_kind=executor_kind,
+                binding_ref=binding_ref,
+                status="RUNNING",
+                usage_status="unknown",
+                usage=None,
+                error="",
+                wall_seconds=None,
+            )
+            return int(attempt_id) if attempt_id is not None else None
+        except Exception as exc:
+            raise TaskStoreError("planning_usage_persist_failed") from exc
+
+    def _finish_planning_usage(
+        self, attempt_id: int, job: PlanJob, *, executor_kind: str
+    ) -> None:
+        settler = getattr(getattr(self._goals, "control_store", None), "settle_planning_usage", None)
+        if not callable(settler):
+            return
+        usage_status = job.usage_status or ("observed_tokens" if job.usage is not None else "unknown")
+        wall = max(0.0, float(job.finished_at - job.started_at)) if job.finished_at >= job.started_at else None
+        try:
+            settler(
+                attempt_id,
+                executor_kind=executor_kind,
+                status=job.status,
+                usage_status=usage_status,
+                usage=job.usage,
+                error=job.error,
+                wall_seconds=wall,
+            )
+        except Exception as exc:  # noqa: BLE001 - pre-recorded RUNNING/unknown row preserves incomplete coverage
+            LOG.warning("failed to settle planning usage attempt=%s goal=%s: %s", attempt_id, job.goal_id, exc)
+
+    def _persist_planning_usage(
+        self, job: PlanJob, goal: Any, *, executor_kind: str, binding_ref: str
+    ) -> None:
+        recorder = getattr(getattr(self._goals, "control_store", None), "record_planning_usage", None)
+        if not callable(recorder):
+            return
+        usage_status = job.usage_status or ("observed_tokens" if job.usage is not None else "unknown")
+        wall = max(0.0, float(job.finished_at - job.started_at)) if job.finished_at >= job.started_at else None
+        recorder(
+            goal.id,
+            goal_revision=int(getattr(goal, "revision", 1) or 1),
+            executor_kind=executor_kind,
+            binding_ref=binding_ref,
+            status=job.status,
+            usage_status=usage_status,
+            usage=job.usage,
+            error=job.error,
+            wall_seconds=wall,
+        )
 
 
 def build_fast_path_plan(

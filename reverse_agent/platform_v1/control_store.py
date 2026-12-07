@@ -78,6 +78,10 @@ def _utc_now_ms() -> int:
     return int(time.time() * 1000)
 
 
+# Host-generated PR comments: a review verdict, or a resolution of earlier REJECTs.
+COMMENT_OPERATIONS = frozenset({"review_comment", "resolve_comment"})
+
+
 def _id(prefix: str) -> str:
     return f"{prefix}-{_utc_now_ms()}-{uuid.uuid4().hex[:12]}"
 
@@ -106,6 +110,69 @@ def reject_sensitive_keys(value: Any, *, path: str = "$") -> None:
     elif isinstance(value, (list, tuple)):
         for index, child in enumerate(value):
             reject_sensitive_keys(child, path=f"{path}[{index}]")
+
+
+def _nonneg_int(value: Any) -> int | None:
+    return value if type(value) is int and value >= 0 else None
+
+
+def _first_nonneg_int(mapping: Mapping[str, Any], *keys: str) -> int | None:
+    for key in keys:
+        val = _nonneg_int(mapping.get(key))
+        if val is not None:
+            return val
+    return None
+
+
+_ALLOWED_PLANNING_USAGE_KEYS = frozenset({
+    "input_tokens", "input_units",
+    "cached_input_tokens", "cache_read_units", "cache_read_tokens",
+    "cache_write_input_tokens", "cache_write_units", "cache_write_tokens",
+    "output_tokens", "output_units",
+    "reasoning_output_tokens", "reasoning_units", "reasoning_tokens",
+    "cost_micro_units",
+})
+
+
+def _sanitize_planning_error(error: Any) -> str:
+    """Keep only allowlisted error codes so untrusted planner text or secrets never enter durable storage."""
+    raw = str(error or "").strip()
+    if not raw:
+        return ""
+    if raw.startswith("agent_planner_error:"):
+        tail = raw.split(":", 1)[1].split(":", 1)[0]
+        code = re.sub(r"[^A-Za-z0-9_.-]", "", tail)[:80]
+        return f"agent_planner_error:{code}" if code else "agent_planner_error:unknown"
+    head = raw.split(":", 1)[0]
+    code = re.sub(r"[^A-Za-z0-9_.-]", "", head)[:80]
+    return code or "planning_failed"
+
+
+def _normalize_planning_usage(
+    executor_kind: str,
+    usage_status: str,
+    usage: Mapping[str, Any] | None,
+) -> tuple[int | None, int | None, int | None, int | None, int | None, int | None, str]:
+    if usage_status == "confirmed_zero":
+        return 0, 0, 0, 0, 0, 0, canonical_json({"input_tokens": 0, "output_tokens": 0})
+    if not isinstance(usage, Mapping):
+        return None, None, None, None, None, None, "{}"
+    sanitized = {
+        str(k): int(v)
+        for k, v in usage.items()
+        if isinstance(k, str) and k in _ALLOWED_PLANNING_USAGE_KEYS and type(v) is int and v >= 0
+    }
+    cached = _first_nonneg_int(usage, "cached_input_tokens", "cache_read_units", "cache_read_tokens")
+    in_raw = _first_nonneg_int(usage, "input_tokens", "input_units")
+    if executor_kind == "codex" and in_raw is not None and cached is not None:
+        in_u: int | None = max(in_raw - cached, 0)
+    else:
+        in_u = in_raw
+    cw_u = _first_nonneg_int(usage, "cache_write_input_tokens", "cache_write_units", "cache_write_tokens")
+    out_u = _first_nonneg_int(usage, "output_tokens", "output_units")
+    reas_u = _first_nonneg_int(usage, "reasoning_output_tokens", "reasoning_units", "reasoning_tokens")
+    cost_u = _first_nonneg_int(usage, "cost_micro_units")
+    return in_u, cached, cw_u, out_u, reas_u, cost_u, canonical_json(sanitized)
 
 
 @dataclass(frozen=True)
@@ -460,6 +527,7 @@ class PlatformControlStore:
                 );
                 """
             )
+            self._conn.execute("CREATE TABLE IF NOT EXISTS platform_conflict_repair_attempts (identity TEXT NOT NULL, authority TEXT NOT NULL, failure_reason TEXT NOT NULL DEFAULT '', rearmed_from TEXT NOT NULL DEFAULT '', PRIMARY KEY(identity, authority))")
             self._conn.execute("CREATE TABLE IF NOT EXISTS platform_quota_admissions (task_id TEXT PRIMARY KEY REFERENCES tasks(id), binding_ref TEXT NOT NULL, account_ref TEXT NOT NULL, evidence_json TEXT NOT NULL, need_json TEXT NOT NULL, small_task INTEGER NOT NULL, safety_buffer REAL NOT NULL, verdict_json TEXT NOT NULL DEFAULT '{}')")
             # Owner-approved standing window policies (Governance v2.1 D, #1310).
             self._conn.execute("CREATE TABLE IF NOT EXISTS platform_standing_windows (policy_id TEXT PRIMARY KEY, window_hours INTEGER NOT NULL, renew_until TEXT NOT NULL, status TEXT NOT NULL, stop_reason TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL)")
@@ -468,6 +536,33 @@ class PlatformControlStore:
             for statement in QUOTA_RESET_SCHEMA:
                 self._conn.execute(statement)
             self._conn.execute("CREATE TABLE IF NOT EXISTS platform_quota_calibrations (account_ref TEXT PRIMARY KEY, rates_json TEXT NOT NULL, evidence_json TEXT NOT NULL)")
+            self._conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS platform_goal_planning_usage (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    goal_id TEXT NOT NULL REFERENCES platform_goals(id),
+                    goal_revision INTEGER NOT NULL,
+                    executor_kind TEXT NOT NULL,
+                    binding_ref TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    usage_status TEXT NOT NULL,
+                    input_units INTEGER,
+                    cache_read_units INTEGER,
+                    cache_write_units INTEGER,
+                    output_units INTEGER,
+                    reasoning_units INTEGER,
+                    cost_micro_units INTEGER,
+                    usage_json TEXT NOT NULL DEFAULT '{}',
+                    error TEXT NOT NULL DEFAULT '',
+                    wall_seconds REAL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_platform_goal_planning_usage_goal "
+                "ON platform_goal_planning_usage(goal_id, id)"
+            )
             quota_columns = {r["name"] for r in self._conn.execute("PRAGMA table_info(platform_budget_reservations)")}
             for column, definition in (("account_ref", "TEXT NOT NULL DEFAULT ''"), ("binding_ref", "TEXT NOT NULL DEFAULT ''"), ("quota_windows_json", "TEXT NOT NULL DEFAULT '{}'"), ("quota_state", "TEXT NOT NULL DEFAULT 'UNKNOWN'"), ("settlement_json", "TEXT NOT NULL DEFAULT '{}'"), ("estimate_json", "TEXT NOT NULL DEFAULT '{}'")):
                 if column not in quota_columns:
@@ -621,12 +716,129 @@ class PlatformControlStore:
             ).fetchall()
         return tuple(dict(row) for row in rows)
 
+    # Parking reasons that are host failures by construction: a newer host authority may
+    # re-arm each of them once (#1887), as may any ``conflict_repair_host_failure:<class>``
+    # the resolver reports for a host/executor-class task failure (#1912).
+    _HOST_CONFLICT_REPAIR_REASONS = (
+        "conflict_repair_branch_unknown", "conflict_repair_repo_unavailable",
+        "conflict_repair_commits_unavailable", "conflict_repair_worktree_add_failed",
+        "conflict_repair_merge_failed_without_conflicts", "conflict_repair_resolver_exception",
+    )
+    _HOST_FAILURE_PREFIX = "conflict_repair_host_failure:"
+    _LEGACY_RESOLVER_FALSE = "conflict_repair_resolver_returned_false"
+
+    @staticmethod
+    def _host_failure_classes() -> tuple[str, ...]:
+        from .model_availability import HOST_RETRY_CLASSES
+        from .model_profiles import HOST_PLUMBING_CLASSES
+        from .conflict_repair import UNSETTLED_EXECUTION_CLASSES
+        # An attempt whose execution is unsettled stays held: re-arming it could start a
+        # second executor beside the first.
+        return tuple(sorted((HOST_PLUMBING_CLASSES | HOST_RETRY_CLASSES) - UNSETTLED_EXECUTION_CLASSES))
+
+    def _host_failure_reasons(self) -> tuple[str, ...]:
+        """Every re-armable ``conflict_repair_host_failure:<class>`` reason: the suffix must
+        be a current host failure class, so a persisted reason naming an unsettled class
+        (or anything else) is never re-armed."""
+        return tuple(self._HOST_FAILURE_PREFIX + name for name in self._host_failure_classes())
+
+    def _rearmable_host_reason(self, reason: str) -> bool:
+        return reason in self._HOST_CONFLICT_REPAIR_REASONS or reason in self._host_failure_reasons()
+
+    def _legacy_host_failure_sql(self, alias: str) -> tuple[str, tuple[str, ...]]:
+        """SQL for a landing parked before #1912 whose repair never failed on its merits.
+
+        Before #1912 the resolver collapsed every non-success into
+        ``conflict_repair_resolver_returned_false``. Such a landing is a host failure when its
+        latest repair task either never executed (still QUEUED: the resolver gave up during
+        host-side preparation) or FAILED with a host/executor class. A task that ran and
+        failed for any other reason stays a logical failure and is never re-armed.
+        """
+        classes = self._host_failure_classes()
+        marks = ",".join("?" * len(classes))
+        sql = (
+            f"({alias}.parking_reason='{self._LEGACY_RESOLVER_FALSE}' AND EXISTS ("
+            "SELECT 1 FROM tasks t WHERE t.id=(SELECT t2.id FROM tasks t2 "
+            f"WHERE t2.idempotency_key=('conflict-repair:'||{alias}.identity) "
+            f"OR t2.idempotency_key LIKE ('conflict-repair:'||{alias}.identity||':%') "
+            "ORDER BY t2.created_at DESC, t2.rowid DESC LIMIT 1) "
+            f"AND (t.status='QUEUED' OR (t.status='FAILED' AND lower(t.failure_classification) IN ({marks})))))"
+        )
+        return sql, classes
+
+    def rearm_host_conflict_repairs(self, window_id: str, authority: str) -> None:
+        """Scan a bounded batch of eligible failures in the active window."""
+        if not authority:
+            return
+        legacy_sql, legacy_args = self._legacy_host_failure_sql("s")
+        reasons = (*self._HOST_CONFLICT_REPAIR_REASONS, *self._host_failure_reasons())
+        host = ",".join("?" * len(reasons))
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT s.identity FROM platform_landing_state s JOIN platform_goals g ON g.id=s.goal_id "
+                "WHERE s.phase='BLOCKED' AND g.window_id=? AND ("
+                f"(s.parking_reason IN ({host}) "
+                "AND EXISTS (SELECT 1 FROM platform_conflict_repair_attempts a WHERE a.identity=s.identity "
+                "AND a.failure_reason=s.parking_reason AND a.authority<>?)) "
+                f"OR {legacy_sql}) "
+                "AND NOT EXISTS (SELECT 1 FROM platform_conflict_repair_attempts a "
+                "WHERE a.identity=s.identity AND a.authority=?) ORDER BY s.rowid LIMIT 10",
+                (window_id, *reasons, authority, *legacy_args, authority)).fetchall()
+        for row in rows:
+            self.prepare_conflict_repair(row["identity"], authority)
+
+    def prepare_conflict_repair(self, identity: str, authority: str) -> dict[str, Any]:
+        """Re-arm known host failures once per authority and preserve the reason."""
+        legacy_sql, legacy_args = self._legacy_host_failure_sql("s")
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                landing = self.get_landing(identity)
+                reason = landing["parking_reason"]
+                prior = self._conn.execute(
+                    "SELECT authority FROM platform_conflict_repair_attempts WHERE identity=? "
+                    "AND failure_reason=? AND authority<>? ORDER BY rowid DESC LIMIT 1",
+                    (identity, reason, authority)).fetchone()
+                if authority and landing["phase"] == "BLOCKED":
+                    rearmed_from = None
+                    if reason == "pull_request_merge_conflict":
+                        self._conn.execute(
+                            "INSERT OR IGNORE INTO platform_conflict_repair_attempts(identity,authority) VALUES (?,?)",
+                            (identity, authority))
+                    elif prior is not None and self._rearmable_host_reason(reason):
+                        rearmed_from = {"authority": prior["authority"], "reason": reason}
+                    elif reason == self._LEGACY_RESOLVER_FALSE and self._conn.execute(
+                            f"SELECT 1 FROM platform_landing_state s WHERE s.identity=? AND {legacy_sql}",
+                            (identity, *legacy_args)).fetchone() is not None:
+                        rearmed_from = {"authority": prior["authority"] if prior is not None else "",
+                                        "reason": reason, "legacy": True}
+                    if rearmed_from is not None:
+                        inserted = self._conn.execute(
+                            "INSERT OR IGNORE INTO platform_conflict_repair_attempts "
+                            "(identity,authority,rearmed_from) VALUES (?,?,?)",
+                            (identity, authority, json.dumps(rearmed_from)))
+                        if inserted.rowcount == 1:
+                            self._conn.execute(
+                                "UPDATE platform_landing_state SET parking_reason='pull_request_merge_conflict', "
+                                "next_attempt_ms=0 WHERE identity=? AND phase='BLOCKED' AND parking_reason=?",
+                                (identity, reason))
+                self._conn.commit()
+                return self.get_landing(identity)
+            except BaseException:
+                self._conn.rollback()
+                raise
+
     def count_conflict_repairs(self, goal_id: str, pr_number: int) -> int:
-        """Count completed or failed conflict-repair transitions for (goal_id, pr_number)."""
+        """Count completed conflict repairs (pushed and superseded) for (goal_id, pr_number).
+
+        A failed attempt parks only its own head and published nothing, so it must not
+        consume the round allowance of a later head of the same PR.
+        """
         with self._lock:
             row = self._conn.execute(
                 "SELECT COUNT(*) AS cnt FROM platform_landing_state "
-                "WHERE goal_id = ? AND pr_number = ? AND parking_reason LIKE 'conflict_repair_%'",
+                "WHERE goal_id = ? AND pr_number = ? AND phase = 'SUPERSEDED' "
+                "AND parking_reason = 'conflict_repair_superseded'",
                 (goal_id, int(pr_number)),
             ).fetchone()
         return int(row["cnt"]) if row else 0
@@ -649,6 +861,10 @@ class PlatformControlStore:
             )
             if cur.rowcount != 1:
                 raise TaskStoreError("landing_state_changed")
+            self._conn.execute(
+                "UPDATE platform_conflict_repair_attempts SET failure_reason=? WHERE identity=? "
+                "AND rowid=(SELECT MAX(rowid) FROM platform_conflict_repair_attempts WHERE identity=?)",
+                (parking_reason.strip(), identity, identity))
             return self.get_landing(identity)
 
     def complete_conflict_repair_landing(
@@ -686,10 +902,24 @@ class PlatformControlStore:
                 self._conn.execute("ROLLBACK")
                 raise
 
-    def claim_landing_operation(self, identity: str, operation: str, *, window_id: str) -> str | None:
+    def claim_landing_operation(self, identity: str, operation: str, *, window_id: str,
+                                conflict_intent: Mapping[str, str] | None = None) -> str | None:
         """Atomic cross-connection claim. Interrupted claims are never auto-replayed."""
-        if operation not in {"review_comment", "update_branch", "mark_ready", "verdict", "merge"}:
+        if operation not in {"review_comment", "resolve_comment", "update_branch", "mark_ready", "verdict", "merge",
+                             "conflict_push"}:
             raise TaskStoreError("unsupported_landing_operation")
+        conflict_push = operation == "conflict_push"
+        intent = dict(conflict_intent) if conflict_intent is not None else {}
+        if conflict_push or conflict_intent is not None:
+            hashes = ("head_sha", "main_sha", "new_head_sha", "tree_sha")
+            if (not conflict_push or set(intent) != {*hashes, "head_branch", "worktree"}
+                    or any(not isinstance(intent.get(k), str) or not re.fullmatch(r"[0-9a-f]{40}", intent[k])
+                           for k in hashes)
+                    or len({intent["head_sha"], intent["main_sha"], intent["new_head_sha"]}) != 3
+                    or not isinstance(intent["head_branch"], str) or not intent["head_branch"]
+                    or intent["head_branch"] in {"main", "master"}
+                    or not isinstance(intent["worktree"], str) or not os.path.isabs(intent["worktree"])):
+                raise TaskStoreError("conflict_push_intent_invalid")
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
@@ -700,20 +930,27 @@ class PlatformControlStore:
                 if (not self._window_current_locked(window_id)
                         or state["repository"] not in window.repositories
                         or not (OWNER_LANDING_CAPABILITY in window.capabilities
-                                or operation == "review_comment" and "open_draft_pr" in window.capabilities)
+                                or operation in COMMENT_OPERATIONS and "open_draft_pr" in window.capabilities)
                         or window.confirmation_mode == "DELEGATED_CONTROLLER"
                         or self.window_policy_binding(window_id)["policy_digest_sha256"]):
                     raise TaskStoreError("landing_window_denied")
                 if (self.is_owner_window(window) and window.capabilities == (OWNER_LANDING_CAPABILITY,)
-                        and operation in {"review_comment", "update_branch"}):
+                        and operation in {*COMMENT_OPERATIONS, "update_branch", "conflict_push"}):
                     raise TaskStoreError("landing_recovery_write_outside_scope")
-                if operation != "review_comment":
+                if operation not in COMMENT_OPERATIONS:
                     self.check_owner_landing_scope(window, state["goal_id"], identity=identity)
                 now = _utc_now_ms()
                 row = self._conn.execute(
                     "SELECT * FROM platform_landing_operations WHERE identity=? AND operation=?",
                     (identity, operation)).fetchone()
-                if state["phase"] in {"BLOCKED", "COMPLETE", "SUPERSEDED"} or state["next_attempt_ms"] > now or (row and (
+                if conflict_push:
+                    if (state["phase"] != "BLOCKED" or state["parking_reason"] != "pull_request_merge_conflict"
+                            or intent["head_sha"] != state["head_sha"]):
+                        raise TaskStoreError("conflict_push_state_changed")
+                elif state["phase"] in {"BLOCKED", "COMPLETE", "SUPERSEDED"}:
+                    self._conn.commit()
+                    return None
+                if state["next_attempt_ms"] > now or (row and (
                         row["status"] != "ABSENT" or row["next_attempt_ms"] > now)):
                     self._conn.commit()
                     return None
@@ -723,7 +960,7 @@ class PlatformControlStore:
                     "ON CONFLICT(identity,operation) DO UPDATE SET claim_id=excluded.claim_id, "
                     "window_id=excluded.window_id,status=excluded.status,next_attempt_ms=0",
                     (identity, operation, claim, window_id, "CLAIMED"))
-                self._landing_receipt(identity, operation, claim, window_id, "CLAIMED", {})
+                self._landing_receipt(identity, operation, claim, window_id, "CLAIMED", intent)
                 self._conn.commit()
                 return claim
             except BaseException:
@@ -736,6 +973,18 @@ class PlatformControlStore:
                 "SELECT * FROM platform_landing_operations WHERE identity=? AND operation=?",
                 (identity, operation)).fetchone()
             return dict(row) if row else None
+
+    def conflict_push_intent(self, identity: str, claim_id: str) -> dict[str, str]:
+        """Read the immutable parameters recorded before the matching push."""
+        with self._lock:
+            receipt = self._conn.execute(
+                "SELECT evidence_json FROM platform_landing_receipts "
+                "WHERE identity=? AND operation='conflict_push' AND claim_id=? AND outcome='CLAIMED'",
+                (identity, claim_id),
+            ).fetchone()
+        if receipt is None:
+            raise TaskStoreError("conflict_push_intent_missing")
+        return json.loads(receipt["evidence_json"])
 
     def pending_landing_operations(self, identity: str) -> tuple[str, ...]:
         with self._lock:
@@ -1118,7 +1367,7 @@ class PlatformControlStore:
                 "t.title, t.status, t.repository, t.orchestration_mode, t.failure_classification "
                 "FROM platform_goal_task_links l JOIN tasks t ON t.id = l.task_id "
                 "JOIN platform_goals g ON g.id = l.goal_id AND g.revision = l.goal_revision "
-                "WHERE l.goal_id = ? ORDER BY l.seq ASC",
+                "WHERE l.goal_id = ? AND l.plan_task_id NOT LIKE 'conflict-repair:%' ORDER BY l.seq ASC",
                 (goal_id,),
             ).fetchall()
             return tuple(
@@ -1137,6 +1386,7 @@ class PlatformControlStore:
                 "JOIN platform_goal_task_links l ON l.goal_id = g.id AND l.goal_revision = g.revision "
                 "JOIN tasks t ON t.id = l.task_id "
                 "WHERE g.window_id = ? AND g.status <> 'SUPERSEDED' AND t.status = 'READY_FOR_REVIEW' "
+                "AND l.plan_task_id NOT LIKE 'conflict-repair:%' "
                 "ORDER BY g.created_at ASC, l.seq ASC", (window_id,)).fetchall()
         return tuple(str(row["task_id"]) for row in rows)
 
@@ -1381,6 +1631,7 @@ class PlatformControlStore:
                 "JOIN tasks t ON t.id = l.task_id "
                 "LEFT JOIN platform_autonomous_windows w ON w.id = g.window_id "
                 "WHERE g.window_id = ? AND g.status = 'RUNNING' AND t.status IN ('QUEUED', 'INTERRUPTED', 'QUOTA_WAIT') "
+                "AND l.plan_task_id NOT LIKE 'conflict-repair:%' "
                 "AND NOT EXISTS ("
                 "SELECT 1 FROM json_each(l.dependencies_json) dependency "
                 "WHERE NOT EXISTS ("
@@ -1458,7 +1709,7 @@ class PlatformControlStore:
                 "AND k.goal_revision = platform_goals.revision) "
                 "AND NOT EXISTS (SELECT 1 FROM platform_goal_task_links AS k JOIN tasks AS t ON t.id = k.task_id "
                 "WHERE k.goal_id = platform_goals.id AND k.goal_revision = platform_goals.revision "
-                "AND t.status <> 'READY_FOR_REVIEW')",
+                "AND k.plan_task_id NOT LIKE 'conflict-repair:%' AND t.status <> 'READY_FOR_REVIEW')",
                 (_utc_now(), goal_id))
 
     def refresh_goal_status(self, goal_id: str) -> GoalRecord:
@@ -3864,3 +4115,104 @@ class PlatformControlStore:
             id=row["id"], title=row["title"], position=int(row["position"]),
             description=row["description"], created_at=row["created_at"], updated_at=row["updated_at"],
         )
+
+    def record_planning_usage(
+        self,
+        goal_id: str,
+        *,
+        goal_revision: int,
+        executor_kind: str,
+        binding_ref: str,
+        status: str,
+        usage_status: str,
+        usage: Mapping[str, Any] | None = None,
+        error: str = "",
+        wall_seconds: float | None = None,
+    ) -> int:
+        """Persist one Goal planning attempt and its observed or unknown usage (#1533/#1507)."""
+        in_u, cr_u, cw_u, out_u, reas_u, cost_u, usage_json = _normalize_planning_usage(
+            executor_kind, usage_status, usage
+        )
+        wall = float(wall_seconds) if isinstance(wall_seconds, (int, float)) and wall_seconds >= 0 else None
+        safe_error = _sanitize_planning_error(error)
+        with self._lock:
+            cur = self._conn.execute(
+                "INSERT INTO platform_goal_planning_usage ("
+                "goal_id, goal_revision, executor_kind, binding_ref, status, usage_status, "
+                "input_units, cache_read_units, cache_write_units, output_units, reasoning_units, "
+                "cost_micro_units, usage_json, error, wall_seconds, created_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    goal_id,
+                    int(goal_revision),
+                    executor_kind,
+                    binding_ref,
+                    status,
+                    usage_status,
+                    in_u,
+                    cr_u,
+                    cw_u,
+                    out_u,
+                    reas_u,
+                    cost_u,
+                    usage_json,
+                    safe_error,
+                    wall,
+                    _utc_now(),
+                ),
+            )
+            self._conn.commit()
+            return int(cur.lastrowid)
+
+    def settle_planning_usage(
+        self,
+        attempt_id: int,
+        *,
+        executor_kind: str,
+        status: str,
+        usage_status: str,
+        usage: Mapping[str, Any] | None = None,
+        error: str = "",
+        wall_seconds: float | None = None,
+    ) -> None:
+        """Update an already-persisted planning attempt row after execution completes or fails."""
+        in_u, cr_u, cw_u, out_u, reas_u, cost_u, usage_json = _normalize_planning_usage(
+            executor_kind, usage_status, usage
+        )
+        wall = float(wall_seconds) if isinstance(wall_seconds, (int, float)) and wall_seconds >= 0 else None
+        safe_error = _sanitize_planning_error(error)
+        with self._lock:
+            self._conn.execute(
+                "UPDATE platform_goal_planning_usage SET "
+                "status = ?, usage_status = ?, input_units = ?, cache_read_units = ?, "
+                "cache_write_units = ?, output_units = ?, reasoning_units = ?, "
+                "cost_micro_units = ?, usage_json = ?, error = ?, wall_seconds = ? "
+                "WHERE id = ?",
+                (
+                    status,
+                    usage_status,
+                    in_u,
+                    cr_u,
+                    cw_u,
+                    out_u,
+                    reas_u,
+                    cost_u,
+                    usage_json,
+                    safe_error,
+                    wall,
+                    int(attempt_id),
+                ),
+            )
+            self._conn.commit()
+
+    def list_goal_planning_usage(self, goal_id: str) -> tuple[dict[str, Any], ...]:
+        """Return persisted planning attempt rows for one Goal ordered chronologically."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, goal_id, goal_revision, executor_kind, binding_ref, status, usage_status, "
+                "input_units, cache_read_units, cache_write_units, output_units, reasoning_units, "
+                "cost_micro_units, usage_json, error, wall_seconds, created_at "
+                "FROM platform_goal_planning_usage WHERE goal_id = ? ORDER BY id ASC",
+                (goal_id,),
+            ).fetchall()
+            return tuple(dict(row) for row in rows)

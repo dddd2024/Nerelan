@@ -1234,15 +1234,16 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
       headers: { Accept: "application/json", "Content-Type": "application/json", ...init?.headers },
     });
     const text = await response.text();
-    let payload: T & { error?: string; error_class?: string; retryable?: boolean };
+    let payload: T & { code?: string; error?: string; error_class?: string; retryable?: boolean };
     try {
       payload = text ? JSON.parse(text) : {};
     } catch {
       throw new PlatformClientError(response.status, "invalid_response", "invalid_response", response.ok || response.status >= 500, diagnostics());
     }
     if (!response.ok) {
-      const code = typeof payload?.error === "string" && /^[A-Za-z0-9_.:-]{1,160}$/.test(payload.error)
-        ? payload.error : "platform_request_failed";
+      const code = [payload?.code, payload?.error].find(
+        (value): value is string => typeof value === "string" && /^[A-Za-z0-9_.:-]{1,160}$/.test(value),
+      ) ?? "platform_request_failed";
       const errorClass = typeof payload?.error_class === "string" && /^[a-z_]{1,64}$/.test(payload.error_class) ? payload.error_class : "";
       const retryable = typeof payload?.retryable === "boolean" ? payload.retryable : response.status >= 500;
       throw new PlatformClientError(response.status, code, errorClass, retryable, diagnostics());
@@ -1250,7 +1251,9 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     return payload;
   } catch (error) {
     if (error instanceof PlatformClientError) throw error;
-    const name = error instanceof Error || error instanceof DOMException ? error.name : "";
+    const cause = init?.signal?.aborted ? init.signal.reason : error;
+    const name = cause instanceof Error || cause instanceof DOMException ? cause.name : "";
+    if (init?.signal?.aborted && name !== "TimeoutError") throw new PlatformClientError(response?.status ?? 0, "aborted", "cancelled", false, diagnostics());
     if (name === "AbortError") throw new PlatformClientError(response?.status ?? 0, "aborted", "cancelled", false, diagnostics());
     if (name === "TimeoutError") throw new PlatformClientError(response?.status ?? 0, "timeout", "timeout", true, diagnostics());
     throw new PlatformClientError(response?.status ?? 0, "network_error", "network_error", true, diagnostics());
@@ -1412,9 +1415,9 @@ export async function retryGoalStep(goalId: string, planTaskId: string, revision
     });
 }
 
-export async function fetchGoalTimeline(goalId: string): Promise<PlatformGoalTimeline> {
+export async function fetchGoalTimeline(goalId: string, signal?: AbortSignal): Promise<PlatformGoalTimeline> {
   if (isMock()) return mockGoalTimeline(goalId);
-  return request<PlatformGoalTimeline>(`/api/goals/${encodeURIComponent(goalId)}/timeline`);
+  return request<PlatformGoalTimeline>(`/api/goals/${encodeURIComponent(goalId)}/timeline`, { signal });
 }
 
 /** Mock mode: the same shape the host builds, from the mock goal and its mock runs. */

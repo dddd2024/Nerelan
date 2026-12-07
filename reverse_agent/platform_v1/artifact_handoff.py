@@ -349,7 +349,7 @@ def recover_export_validation(store: Any, task_id: str, *, worktree: str | Path,
     return identity
 
 
-def load_input_binding(task: Any) -> dict[str, Any] | None:
+def load_input_binding(task: Any, *, include_merge: bool = True) -> dict[str, Any] | None:
     contract = load_handoff_contract(task)
     repair = _load_evidence(task, "ReviewRepair", task.execution_id)
     if contract is None or (contract["artifact_input"] is None and repair is None):
@@ -375,36 +375,130 @@ def load_input_binding(task: Any) -> dict[str, Any] | None:
                 or (binding["run_id"] and (type(binding["lease_epoch"]) is not int or binding["lease_epoch"] < 1))
                 or (not binding["run_id"] and binding["lease_epoch"] is not None)):
             raise ValueError
+        if include_merge:
+            from .conflict_review import project_merge_input
+            return project_merge_input(task, binding)
         return binding
     except (TypeError, ValueError, KeyError) as exc:
         raise TaskStoreError("artifact_input_binding_invalid") from exc
 
 
+def _restore_target_safe(path: Path) -> bool:
+    """The recorded worktree path, unresolved, may be recreated only where it says.
+
+    Nothing may exist at the path (not even a dangling link), and no ancestor may be a
+    link or junction that redirects the checkout elsewhere: the real path of the parent
+    must equal its recorded spelling.
+    """
+    if not path.is_absolute() or os.path.lexists(path):
+        return False
+    # The nearest existing ancestor (git creates missing ones) must not be redirected;
+    # a missing intermediate may not be a dangling link either.
+    ancestor = os.path.normpath(str(path.parent))
+    while not os.path.exists(ancestor):
+        if os.path.lexists(ancestor):
+            return False
+        parent = os.path.dirname(ancestor)
+        if parent == ancestor:
+            return False
+        ancestor = parent
+    try:
+        real = os.path.realpath(ancestor, strict=True)
+    except (OSError, ValueError):
+        return False
+    return os.path.normcase(real) == os.path.normcase(ancestor)
+
+
+def _restore_reclaimed_worktree(store: Any, producer: Any, proof: Mapping[str, Any], path: Path) -> Path:
+    """Recreate a reclaimed producer worktree from its verified accepted-artifact ref.
+
+    The ref commit holds the accepted tree on top of the proof head, so the checkout is
+    put back as it was accepted: HEAD at the proof head, the accepted output uncommitted.
+    Rebuildable caches (node_modules) are not restored; workspace preparation does that.
+    Nothing is created unless the ref matches the accepted binding and the proof; the
+    caller still runs the unchanged checkpoint-proof verification afterwards.
+    """
+    from .functional_validation import git_output
+    reclaimed = TaskStoreError("artifact_producer_worktree_reclaimed")
+    accepted = _load_evidence(producer, ACCEPTED_CATEGORY, producer.execution_id)
+    if (not isinstance(accepted, Mapping) or accepted.get("ref") != _retention_ref(producer)
+            or accepted.get("source_head") != proof.get("head") or accepted.get("tree") != proof.get("tree")
+            or accepted.get("run_id") != proof.get("run_id") or not _restore_target_safe(path)
+            or not all(isinstance(accepted.get(key), str) and re.fullmatch(r"[0-9a-f]{40}", accepted[key])
+                       for key in ("commit", "tree", "source_head"))):
+        raise reclaimed
+    try:
+        from .repository_workspace import resolve_repository_workspace
+        source = resolve_repository_workspace(producer.repository).repo_dir
+        verified = (git_output(source, "rev-parse", "--verify", accepted["ref"] + "^{commit}") == accepted["commit"]
+                    and git_output(source, "rev-parse", accepted["commit"] + "^{tree}") == accepted["tree"]
+                    and git_output(source, "rev-list", "--parents", "-n", "1", accepted["commit"]).split()
+                    == [accepted["commit"], accepted["source_head"]])
+    except Exception as exc:
+        raise reclaimed from exc
+    if not verified:
+        raise reclaimed
+
+    def run(*args: str, cwd: Path) -> bool:
+        try:
+            return subprocess.run(["git", "-C", str(cwd), "-c", f"core.hooksPath={os.devnull}", *args],
+                                  stdin=subprocess.DEVNULL, capture_output=True, timeout=300,
+                                  check=False).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    if not run("worktree", "add", "--detach", str(path), accepted["commit"], cwd=source):
+        raise reclaimed
+    try:
+        restored = (run("reset", "-q", "--mixed", accepted["source_head"], cwd=path)
+                    and git_output(path, "rev-parse", "HEAD") == accepted["source_head"])
+    except Exception:
+        restored = False
+    if not restored:
+        run("worktree", "remove", "--force", str(path), cwd=source)
+        raise reclaimed
+    return path.resolve(strict=True)
+
+
 def _producer_worktree(store: Any, producer: Any, proof: Mapping[str, Any]) -> Path:
+    path = None
     if proof["run_id"]:
         from .functional_validation import accepted_checkpoint_proof
         run = store._get_durable_run(proof["run_id"])
-        if run.task_id != producer.id or not accepted_checkpoint_proof(producer, run)["passed"]:
+        recorded = Path(run.worktree_path)
+        path = recorded.resolve()
+        if run.task_id != producer.id:
             raise TaskStoreError("artifact_producer_checkpoint_changed")
-        return Path(run.worktree_path).resolve(strict=True)
-    paths = set()
-    for event in producer.events:
-        if event.get("type") != "WORKSPACE_READY":
-            continue
-        metadata = event.get("metadata", {})
-        if isinstance(metadata, str):
-            metadata = json.loads(metadata)
-        if (isinstance(metadata, Mapping) and metadata.get("execution_id") == producer.execution_id
-                and isinstance(metadata.get("workspace"), str)):
-            paths.add(Path(metadata["workspace"]).resolve(strict=True))
-    if len(paths) != 1:
-        raise TaskStoreError("artifact_producer_worktree_ambiguous")
-    return next(iter(paths))
+        if not path.is_dir():
+            path = _restore_reclaimed_worktree(store, producer, proof, recorded)
+        if not accepted_checkpoint_proof(producer, run)["passed"]:
+            raise TaskStoreError("artifact_producer_checkpoint_changed")
+    else:
+        paths: dict[Path, Path] = {}
+        for event in producer.events:
+            if event.get("type") != "WORKSPACE_READY":
+                continue
+            metadata = event.get("metadata", {})
+            if isinstance(metadata, str):
+                metadata = json.loads(metadata)
+            if (isinstance(metadata, Mapping) and metadata.get("execution_id") == producer.execution_id
+                    and isinstance(metadata.get("workspace"), str)):
+                recorded = Path(metadata["workspace"])
+                paths[recorded.resolve()] = recorded
+        if len(paths) != 1:
+            raise TaskStoreError("artifact_producer_worktree_ambiguous")
+        path, recorded = next(iter(paths.items()))
+    if path.is_dir():
+        return path
+    return _restore_reclaimed_worktree(store, producer, proof, recorded)
 
 
 def bind_consumer_input(store: Any, task_id: str, *, lease: Any = None,
-                        allow_create: bool = True) -> dict[str, Any] | None:
+                        allow_create: bool = True, include_merge: bool = True,
+                        preview: bool = False) -> dict[str, Any] | None:
     """Observe the exact producer and bind one consumer input before dispatch."""
+    if preview and (include_merge or lease is not None):
+        raise TaskStoreError("artifact_preview_requires_original_input")
     from .control_store import PlatformControlStore
     from .functional_validation import functional_evidence, git_output
     task = store.get_task(task_id)
@@ -444,9 +538,9 @@ def bind_consumer_input(store: Any, task_id: str, *, lease: Any = None,
                 or type(binding["lease_epoch"]) is not int
                 or not 1 <= binding["lease_epoch"] <= lease.epoch):
             raise TaskStoreError("artifact_input_lease_changed")
-        if lease is None and allow_create and binding["run_id"]:
+        if lease is None and allow_create and not preview and binding["run_id"]:
             raise TaskStoreError("artifact_input_requires_run_lease")
-        if allow_create:
+        if allow_create and not preview:
             store._bind_artifact_evidence(task.id, category=INPUT_CATEGORY, label=task.execution_id,
                                          document=binding, lease=lease)
         return binding
@@ -509,12 +603,12 @@ def bind_consumer_input(store: Any, task_id: str, *, lease: Any = None,
     if previous is None and not allow_create:
         raise TaskStoreError("artifact_input_not_bound")
     if previous is not None:
-        previous = load_input_binding(task)
+        previous = load_input_binding(task, include_merge=False)
     run_id = lease.run_id if lease is not None else (previous["run_id"] if previous else "")
     epoch = previous["lease_epoch"] if previous else (lease.epoch if lease is not None else None)
     if lease is not None and (type(epoch) is not int or not 1 <= epoch <= lease.epoch):
         raise TaskStoreError("artifact_input_lease_changed")
-    if lease is None and allow_create and run_id:
+    if lease is None and allow_create and not preview and run_id:
         raise TaskStoreError("artifact_input_requires_run_lease")
     binding = {key: contract[key] for key in ("version", "task_id", "repository", "goal_id", "goal_revision",
         "goal_artifact_digest", "plan_task_id", "base_commit", "capability")}
@@ -522,9 +616,15 @@ def bind_consumer_input(store: Any, task_id: str, *, lease: Any = None,
                    producer=accepted, producer_digest=_digest(accepted))
     if previous is not None and binding != previous:
         raise TaskStoreError("artifact_input_binding_conflict")
-    if allow_create:
+    if allow_create and not preview:
         store._bind_artifact_evidence(task_id, category=INPUT_CATEGORY, label=task.execution_id,
                                      document=binding, lease=lease)
+    if include_merge:
+        from .conflict_review import CATEGORY, project_merge_input, verified_merge_review
+        proof = _load_evidence(task, CATEGORY, task.execution_id)
+        if proof is not None:
+            verified_merge_review(store, task_id, live_head=proof["commit"]["sha"])
+            return project_merge_input(task, binding)
     return binding
 
 

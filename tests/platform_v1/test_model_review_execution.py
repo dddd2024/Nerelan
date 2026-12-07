@@ -129,7 +129,6 @@ def test_accept_reviews_exact_retained_diff_and_persists_identities(review_setup
 
 @pytest.mark.parametrize("options,reason", [
     ({"response": REJECT}, "model_review_rejected"),
-    ({"response": "```json\n" + ACCEPT + "\n```"}, "model_review_invalid_output"),
     ({"response": '{"verdict":"ACCEPT","findings":[],"extra":true}'}, "model_review_invalid_output"),
     ({"supported": False}, "model_review_sandbox_unsupported"),
     ({"actual": ["alias/author:free"]}, "review_not_independent"),
@@ -189,6 +188,52 @@ def test_restart_reuses_only_persisted_accepted_review(review_setup, monkeypatch
 def test_strict_json_contract(raw):
     with pytest.raises(TaskStoreError, match="model_review_invalid_output"):
         model_review.parse_response(raw)
+
+
+@pytest.mark.parametrize("raw", [ACCEPT, REJECT])
+@pytest.mark.parametrize("tag,newline", [("json", "\n"), ("", "\n"), ("json", "\r\n")])
+def test_single_fenced_review_persists_raw_answer_and_unwrap_marker(review_setup, raw, tag, newline):
+    import hashlib
+    store, _, _, consumer, created, selected, _ = review_setup
+    wrapped = " \n```" + tag + newline + raw + newline + "```\n\t"
+    selected["response"] = wrapped
+    result = run_review(review_setup)
+    assert result.success == (raw == ACCEPT), result
+    if raw == REJECT:
+        assert result.failure_classification == "model_review_rejected"
+    record = json.loads(evidence(store, consumer)[0]["detail"])
+    assert record["answer_unwrapped"] == "fence"
+    assert record["response"] == wrapped
+    assert record["response_digest"] == hashlib.sha256(wrapped.encode()).hexdigest()
+    assert record["result"] == model_review.parse_response(raw)
+    task = store.get_task(consumer)
+    run = store._get_durable_run(record["run_id"])
+    assert model_review.verified_evidence(store, task, run, require_accept=False) == record
+    assert len(created) == 1
+
+
+@pytest.mark.parametrize("raw,reason", [
+    ("Here is the answer:\n```json\n" + ACCEPT + "\n```", "not_json"),
+    ("```json\n" + ACCEPT + "\n```\nNote", "fenced_json"),
+    (("```json\n" + ACCEPT + "\n```\n") * 2, "fenced_json"),
+    ("```python\n" + ACCEPT + "\n```", "fenced_json"),
+    ("```json\n" + ACCEPT, "fenced_json"),
+    ("````json\n" + ACCEPT + "\n````", "fenced_json"),
+    ("```json\n" + ACCEPT + "\n``` extra", "fenced_json"),
+])
+def test_invalid_fences_keep_existing_subreasons(raw, reason):
+    with pytest.raises(TaskStoreError, match="^model_review_invalid_output:" + reason + "$"):
+        model_review.parse_response(raw)
+
+
+@pytest.mark.parametrize("raw", [
+    '{"verdict":"ACCEPT","findings":[],"extra":true}',
+    '{"verdict":"REJECT","findings":[]}',
+    '{"verdict":"ACCEPT","verdict":"ACCEPT","findings":[]}',
+])
+def test_fenced_answers_still_require_strict_schema(raw):
+    with pytest.raises(TaskStoreError, match="model_review_invalid_output"):
+        model_review.parse_response("```json\n" + raw + "\n```")
 
 
 def test_native_review_support_requires_codex_read_only():

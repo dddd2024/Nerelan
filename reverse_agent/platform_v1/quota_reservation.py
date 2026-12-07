@@ -308,13 +308,20 @@ def effective_calibration(
         age_weight = 1.0
 
     # Robust per-window rate + outlier trimming when >= 3 samples exist.
+    # Each provider_delta_lower_bound sample is already a lower bound on true
+    # units-per-percent (external account spend can only pull samples down),
+    # so discarding high samples above 5x raw_med would strip uncontaminated runs.
     robust: dict[str, tuple[float, int]] = {}
     for window, rate in normalized.items():
         series = [float(x) for x in (raw_samples.get(window) or ()) if _number(x) and x > 0]
         if len(series) >= 3:
             raw_med = median(series)
-            filtered = [x for x in series if 0.2 * raw_med <= x <= 5.0 * raw_med]
-            chosen = filtered if filtered else series
+            if is_delta and max(series) > 5.0 * raw_med:
+                peak = max(series)
+                chosen = [x for x in series if x >= 0.2 * peak]
+            else:
+                filtered = [x for x in series if 0.2 * raw_med <= x <= 5.0 * raw_med]
+                chosen = filtered if filtered else series
             robust[window] = (median(chosen), len(chosen))
         elif series:
             robust[window] = (median(series), len(series))
@@ -621,6 +628,7 @@ def settlement(observations, estimate, *, usage_unknown, confirmed_zero=False):
 
 
 DELTA_SAMPLES = 5  # recent per-window samples whose median is the calibrated rate
+DELTA_MAX_OBSERVATION_GAP_SECONDS = 1800  # skip intervals with >30m silent gaps inviting external spend
 
 
 def delta_calibration(task_id, before, after, settlements):
@@ -651,7 +659,10 @@ def delta_calibration(task_id, before, after, settlements):
     created = quota_forecast.parse_time(row.get("created_at"))
     finished = quota_forecast.parse_time(row.get("reconciled_at"))
     units = (row.get("settlement") or {}).get("price_units")
-    if (row.get("state") == "ACTIVE" or created is None or finished is None or not start <= created < finished < end
+    if (row.get("state") == "ACTIVE" or created is None or finished is None
+            or not start <= created < finished < end
+            or (created - start) > DELTA_MAX_OBSERVATION_GAP_SECONDS
+            or (end - finished) > DELTA_MAX_OBSERVATION_GAP_SECONDS
             or not _number(units) or units <= 0):
         return {}
     for other in settlements:

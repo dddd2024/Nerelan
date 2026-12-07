@@ -626,3 +626,43 @@ def test_quota_reroute_never_returns_a_step_to_a_binding_it_stalled_on(monkeypat
     goals.task_resolver = _resolver(other, [])
     [moved] = goals.escalate_failed_tasks(goal.id)
     assert moved["to_binding"] == "glm-bind"
+
+
+def test_persistent_route_faults_across_days_cool_the_path_for_up_to_a_day():
+    hour = 60 * MIN
+    # Six route faults since the last success, spread over three days: the last one 6 h ago.
+    faults = [_stall(NOW - 6 * hour - i * 12 * hour) for i in range(6)]
+    hold = quota_guard.liveness_cooldown(faults, now=NOW)
+    assert hold["persistent_faults"] == 6 and hold["stalls"] == 2
+    assert hold["seconds"] == 15 * MIN * 2 ** 5 and hold["until"] == NOW + 2 * hour
+    # More faults grow it to the day cap, never beyond, and it still lapses.
+    many = [_stall(NOW - 6 * hour - i * 3 * hour) for i in range(12)]
+    assert quota_guard.liveness_cooldown(many, now=NOW)["seconds"] == quota_guard.PERSISTENT_FAULT_MAX_SECONDS
+    assert quota_guard.liveness_cooldown(many, now=NOW + 19 * hour) is None
+
+
+def test_a_persistent_streak_is_cleared_by_one_success_and_bounded_by_the_week():
+    hour = 60 * MIN
+    faults = [_stall(NOW - 6 * hour - i * 12 * hour) for i in range(6)]
+    assert quota_guard.liveness_cooldown([_ok(NOW - 7 * hour), *faults[1:]], now=NOW) is None or \
+        "persistent_faults" not in quota_guard.liveness_cooldown([_ok(NOW - 7 * hour), *faults[1:]], now=NOW)
+    week = quota_guard.PERSISTENT_FAULT_LOOKBACK_SECONDS
+    old = [_stall(NOW - week - i * hour) for i in range(1, 8)]
+    # Faults older than a week are history.
+    assert quota_guard.liveness_cooldown(old, now=NOW) is None
+
+
+def test_a_provider_refusing_the_model_is_a_route_fault():
+    refused = {"status": "FAILED", "failure_classification": "MODEL_UNAVAILABLE:model_not_supported", "at": NOW - MIN}
+    assert quota_guard.liveness_cooldown([refused], now=NOW)["stalls"] == 1
+    assert quota_guard.is_route_fault("MODEL_UNAVAILABLE:model_not_supported")
+    assert not quota_guard.is_route_fault("deterministic_validation_failure")
+
+
+def test_an_aging_burst_never_revives_an_expired_hold():
+    hour = 60 * MIN
+    # Eight faults within ten hours: the ordinary 2 h hold after the last one.
+    burst = [_stall(NOW - i * (10 * hour / 7)) for i in range(8)]
+    assert "persistent_faults" not in quota_guard.liveness_cooldown(burst, now=NOW)
+    for later in (13 * hour, 23 * hour, 25 * hour, 34 * hour):
+        assert quota_guard.liveness_cooldown(burst, now=NOW + later) is None

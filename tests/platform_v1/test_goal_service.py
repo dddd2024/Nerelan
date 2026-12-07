@@ -1259,6 +1259,28 @@ def test_goal_detail_preserves_existing_fields_besides_generated_at():
     assert "generated_at" in detail
 
 
+def test_failed_detail_forecast_does_not_poison_timeline_or_goal_state():
+    _, _, _, goals = _services()
+    goal = goals.create({"objective": "Forecast recovery", "idempotency_key": "forecast-recovery",
+                         "executor_kind": "deterministic_fixture", "orchestration_mode": "single"})
+    goals.plan(goal.id, expected_revision=1)
+    before = goals.timeline_snapshot(goal.id)
+
+    def unavailable_forecast(*args):
+        raise RuntimeError("synthetic forecast unavailable")
+
+    goals.quota_forecaster = unavailable_forecast
+    with pytest.raises(RuntimeError, match="synthetic forecast unavailable"):
+        goals.detail(goal.id)
+    after = goals.timeline_snapshot(goal.id)
+    assert after["id"] == before["id"]
+    assert after["status"] == before["status"]
+    assert after["revision"] == before["revision"]
+    assert after["quota_fit"] is None
+    goals.quota_forecaster = lambda *args: {"status": "UNKNOWN", "uncertain": True}
+    assert goals.detail(goal.id)["quota_fit"]["status"] == "UNKNOWN"
+
+
 def test_plan_markdown_compacts_bulky_nested_quota_fit_while_preserving_api_fit():
     import json
     _, _, _, goals = _services()
@@ -1357,3 +1379,248 @@ def test_compact_quota_fit_for_plan_omits_absent_status_in_deep_alternative():
         },
     })
     assert compact["alternative"]["alternative"] == {}
+
+
+@pytest.mark.parametrize("until", [None, 123.0])
+def test_review_outlook_records_quota_wait_even_without_reset(until):
+    from types import SimpleNamespace
+    store, control, _, service = _services()
+    tasks = [{"id": "implement", "title": "Edit", "instruction": "Edit", "kind": "code", "difficulty": 3},
+             {"id": "review", "title": "Review", "instruction": "Review", "kind": "review", "difficulty": 4,
+              "dependencies": ["implement"], "artifact_input": {"plan_task_id": "implement"}}]
+    goal = SimpleNamespace(tasks=tasks, id="not-launched", revision=1)
+    calls = []
+    def resolver(task, *, goal, review_outlook=None, **kwargs):
+        if task.kind == "review":
+            calls.append(kwargs)
+            return {"binding_ref": "reviewer", "quota_admission": {"decision": "quota_wait", "until": until}}
+        row = {"model_id": "author", "binding_id": "implementation", "executor_id": "opencode"}
+        return {"binding_ref": "implementation", "review_outlook": review_outlook(row)}
+    service.task_resolver = resolver
+    result = service._resolve_with_review(service._normalize_task(tasks[0], seq=0), goal=goal, _outlook_authors=lambda _: {})
+    assert result["binding_ref"] == "implementation"
+    assert result["review_outlook"] == {"state": "held", **({"until": until} if until is not None else {})}
+    assert calls[0]["author_models"] == ("author",)
+    assert calls[0]["probe_availability"] is False
+    store._conn.close()
+
+
+def test_review_outlook_reports_none_for_unreliable_unproven_quota_excluded_reviewer():
+    from types import SimpleNamespace
+    from reverse_agent.platform_v1 import capability_benchmarks as cb
+    from reverse_agent.platform_v1.model_router import ModelSelectionError, select_model
+    from reverse_agent.platform_v1.routing_capabilities import CapabilityTable
+    from tests.platform_v1.test_capability_benchmarks import five_models
+    from tests.platform_v1.test_model_router import _unreliable_profile, candidate
+
+    store, _, _, service = _services()
+    tasks = [{"id": "implement", "title": "Edit", "instruction": "Edit", "kind": "code", "difficulty": 3},
+             {"id": "review", "title": "Review", "instruction": "Review", "kind": "review", "difficulty": 3,
+              "dependencies": ["implement"], "artifact_input": {"plan_task_id": "implement"}}]
+    goal = SimpleNamespace(tasks=tasks, id="not-launched", revision=1)
+    table = CapabilityTable({"glm-5.3": {"tiers": {"code": 3, "review": 3}}})
+    table.benchmarks = cb.BenchmarkPriors(five_models(second_source=False))
+    quota = {"reason": "quota_capacity", "until": "2099-01-01T00:00:00Z"}
+    review_profiles = {"flaky-rev": _unreliable_profile(kind="review")}
+
+    def resolver(task, *, goal, review_outlook=None, **kwargs):
+        if task.kind == "review":
+            try:
+                return select_model(
+                    [candidate("flaky-rev", "m3", "free", quota=quota)],
+                    difficulty=3, kind="review", author_models=kwargs.get("author_models", ()),
+                    profiles=review_profiles, capability_table=table,
+                )
+            except ModelSelectionError as exc:
+                err = TaskStoreError(str(exc))
+                err.decision = exc.decision
+                raise err from exc
+        return {
+            "binding_ref": "impl",
+            "review_outlook": review_outlook({"model_id": "glm-5.3", "binding_id": "impl", "executor_id": "opencode"}),
+        }
+
+    service.task_resolver = resolver
+    result = service._resolve_with_review(service._normalize_task(tasks[0], seq=0), goal=goal, _outlook_authors=lambda _: {})
+    assert result["review_outlook"] == {"state": "none"}
+
+    review_profiles.clear()
+    held_result = service._resolve_with_review(service._normalize_task(tasks[0], seq=0), goal=goal, _outlook_authors=lambda _: {})
+    assert held_result["review_outlook"]["state"] == "held"
+    assert "until" in held_result["review_outlook"]
+    store._conn.close()
+
+
+def test_review_outlook_handles_mixed_iso_string_and_float_until_across_reviews():
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    store, control, _, service = _services()
+    tasks = [
+        {"id": "implement", "title": "Edit", "instruction": "Edit", "kind": "code", "difficulty": 3},
+        {"id": "review1", "title": "Review 1", "instruction": "Review", "kind": "review", "difficulty": 4,
+         "dependencies": ["implement"], "artifact_input": {"plan_task_id": "implement"}},
+        {"id": "review2", "title": "Review 2", "instruction": "Review", "kind": "review", "difficulty": 4,
+         "dependencies": ["implement"], "artifact_input": {"plan_task_id": "implement"}},
+    ]
+    goal = SimpleNamespace(tasks=tasks, id="not-launched", revision=1)
+    earlier_ts = 1_800_000_100.0
+    later_ts = 1_800_000_900.0
+    later_iso = datetime.fromtimestamp(later_ts, timezone.utc).isoformat().replace("+00:00", "Z")
+
+    def resolver(task, *, goal, review_outlook=None, **kwargs):
+        if task.id == "review1":
+            return {"binding_ref": "r1", "quota_admission": {"decision": "quota_wait", "until": later_iso}}
+        if task.id == "review2":
+            return {"binding_ref": "", "excluded_candidates": [
+                {"filter": "quota_capacity", "retry_at": earlier_ts},
+                {"filter": "weekly_pace", "quota_admission": {"until": later_iso}},
+            ]}
+        return {"binding_ref": "impl", "review_outlook": review_outlook({"model_id": "a", "binding_id": "impl", "executor_id": "opencode"})}
+
+    service.task_resolver = resolver
+    res = service._resolve_with_review(service._normalize_task(tasks[0], seq=0), goal=goal, _outlook_authors=lambda _: {})
+    assert res["review_outlook"] == {"state": "held", "until": later_ts}
+    store._conn.close()
+
+
+
+def test_implementation_reserves_only_ready_review_family_in_router_choice():
+    from types import SimpleNamespace
+    from test_model_router import candidate, choose
+    store, control, _, service = _services()
+    tasks = [{"id": "implement", "title": "Edit", "instruction": "Edit", "kind": "code", "difficulty": 4},
+             {"id": "review", "title": "Review", "instruction": "Review", "kind": "review", "difficulty": 4,
+              "dependencies": ["implement"], "artifact_input": {"plan_task_id": "implement"}}]
+    goal = SimpleNamespace(tasks=tasks, id="not-launched", revision=1)
+    pool = [candidate("b", "kimi-k3"), candidate("a", "deepseek-v4-pro", "subscription")]
+    table = {"kimi-k3": {"tiers": {"code": 4, "review": 4}},
+             "deepseek-v4-pro": {"tiers": {"code": 4, "review": 3}}}
+    def resolver(task, *, goal, review_outlook=None, **kwargs):
+        from reverse_agent.platform_v1.model_router import ModelSelectionError
+        try:
+            return choose(pool, difficulty=task.difficulty, kind=task.kind, capability_table=table,
+                          author_models=kwargs.get("author_models", ()), review_outlook=review_outlook,
+                          **({"profiles": {}} if task.kind == "review" else {}))
+        except ModelSelectionError as exc:
+            error = TaskStoreError(str(exc))
+            error.decision = exc.decision
+            raise error from exc
+    service.task_resolver = resolver
+    result = service._resolve_with_review(service._normalize_task(tasks[0], seq=0), goal=goal,
+                                          _outlook_authors=lambda _: {})
+    assert result["binding_ref"] == "a"
+    assert result["review_outlook"] == {"state": "ready"}
+    store._conn.close()
+
+
+def test_review_outlook_filters_authorship_kwargs_for_custom_resolvers():
+    from types import SimpleNamespace
+    store, control, _, service = _services()
+    tasks = [{"id": "implement", "title": "Edit", "instruction": "Edit", "kind": "code", "difficulty": 3},
+             {"id": "review", "title": "Review", "instruction": "Review", "kind": "review", "difficulty": 4,
+              "dependencies": ["implement"], "artifact_input": {"plan_task_id": "implement"}}]
+    goal = SimpleNamespace(tasks=tasks, id="not-launched", revision=1)
+    seen = []
+
+    def resolver(task, *, goal=None, review_outlook=None, author_models=(), author_executors=()):
+        if task.kind == "review":
+            seen.append((author_models, author_executors))
+            return {"binding_ref": "reviewer"}
+        row = {"model_id": "", "binding_id": "impl-b", "executor_id": "opencode"}
+        return {"binding_ref": "impl-b", "review_outlook": review_outlook(row)}
+
+    service.task_resolver = resolver
+    result = service._resolve_with_review(
+        service._normalize_task(tasks[0], seq=0),
+        goal=goal,
+        _outlook_authors=lambda _: {},
+    )
+    assert result["binding_ref"] == "impl-b"
+    assert result["review_outlook"] == {"state": "ready"}
+    assert seen == [(("",), ("opencode",))]
+    store._conn.close()
+
+
+def test_quota_reroute_allows_author_conflict_rebound_to_consume_no_budget(monkeypatch):
+    from test_agent_escalation import _review_goal, _author_on
+    from test_quota_hold_reroute import _hold
+    store, control, goals, goal, author, review = _review_goal(monkeypatch, "quota-after-rebind")
+    store._conn.execute("UPDATE tasks SET binding_ref=? WHERE id=?", ("rev-binding", review))
+    store._conn.commit()
+    _author_on(store, author, "trae-impl", "trae-cn/glm-5.3-max")
+    store.add_event(review, event_type="MODEL_SELECTED", title="Model selected", description="kimi-rev",
+                    metadata={"binding_ref": "kimi-rev", "model_id": "kimi-k3", "tier": 4,
+                              "reroute_reason": "review_author_conflict"})
+    store._conn.execute("UPDATE tasks SET binding_ref='kimi-rev' WHERE id=?", (review,))
+    store._conn.commit()
+    _hold(store, control, review, binding="kimi-rev", tier=4)
+    second = {"binding_ref": "deepseek-rev", "executor_kind": "opencode", "model_id": "deepseek-v4-pro",
+              "tier": 4, "reason": "cheapest_qualifying"}
+
+    def resolve(plan_task, *, goal, quota_held_binding="", probe_availability=False, **kwargs):
+        return dict(second)
+
+    goals.task_resolver = resolve
+    moved = goals.reroute_quota_held(goal.id)
+    quota_moves = [m for m in moved if m["reason"] == "quota_hold_reroute"]
+    assert len(quota_moves) == 1 and quota_moves[0]["to_binding"] == "deepseek-rev"
+    task = store.get_task(review)
+    assert (task.binding_ref, task.status) == ("deepseek-rev", "QUEUED")
+    latest = [e for e in store.get_events(review) if e.type == "MODEL_SELECTED"][-1]
+    assert latest.metadata["reroute_reason"] == "quota_hold"
+
+
+def test_flap_guard_still_blocks_second_quota_move_after_review_author_conflict(monkeypatch):
+    from test_agent_escalation import _review_goal, _author_on
+    store, control, goals, goal, author, review = _review_goal(monkeypatch, "flap-after-rebind")
+    store._conn.execute("UPDATE tasks SET binding_ref=? WHERE id=?", ("rev-binding", review))
+    store._conn.commit()
+    _author_on(store, author, "trae-impl", "trae-cn/glm-5.3-max")
+    store.add_event(review, event_type="MODEL_SELECTED", title="Model selected", description="kimi-rev",
+                    metadata={"binding_ref": "kimi-rev", "model_id": "kimi-k3", "tier": 4,
+                              "reroute_reason": "review_author_conflict"})
+    store._conn.execute("UPDATE tasks SET binding_ref='kimi-rev' WHERE id=?", (review,))
+    store._conn.commit()
+    store.add_event(review, event_type="MODEL_SELECTED", title="Model selected", description="deepseek-rev",
+                    metadata={"binding_ref": "deepseek-rev", "model_id": "deepseek-v4-pro", "tier": 4,
+                              "reroute_reason": "quota_hold"})
+    store._conn.execute("UPDATE tasks SET binding_ref='deepseek-rev' WHERE id=?", (review,))
+    store._conn.commit()
+    from test_quota_hold_reroute import _hold
+    _hold(store, control, review, binding="deepseek-rev", tier=4)
+
+    second = {"binding_ref": "yet-another", "executor_kind": "opencode", "model_id": "glm-5.3",
+              "tier": 4, "reason": "cheapest_qualifying"}
+    goals.task_resolver = lambda pt, **kw: dict(second)
+    assert goals.reroute_quota_held(goal.id) == ()
+    assert store.get_task(review).binding_ref == "deepseek-rev"
+
+
+def test_quota_reroute_never_chooses_author_model(monkeypatch):
+    from test_agent_escalation import _review_goal, _author_on
+    from test_quota_hold_reroute import _hold
+    store, control, goals, goal, author, review = _review_goal(monkeypatch, "author-model-excluded")
+    store._conn.execute("UPDATE tasks SET binding_ref=? WHERE id=?", ("rev-binding", review))
+    store._conn.commit()
+    _author_on(store, author, "trae-impl", "trae-cn/glm-5.3-max")
+    store.add_event(review, event_type="MODEL_SELECTED", title="Model selected", description="kimi-rev",
+                    metadata={"binding_ref": "kimi-rev", "model_id": "kimi-k3", "tier": 4,
+                              "reroute_reason": "review_author_conflict"})
+    store._conn.execute("UPDATE tasks SET binding_ref='kimi-rev' WHERE id=?", (review,))
+    store._conn.commit()
+    _hold(store, control, review, binding="kimi-rev", tier=4)
+
+    calls = []
+
+    def resolve(plan_task, *, goal, quota_held_binding="", probe_availability=False, **kwargs):
+        calls.append(kwargs.get("author_models", ()))
+        return {"binding_ref": "deepseek-rev", "executor_kind": "opencode", "model_id": "deepseek-v4-pro",
+                "tier": 4, "reason": "cheapest_qualifying"}
+
+    goals.task_resolver = resolve
+    moved = goals.reroute_quota_held(goal.id)
+    quota_moves = [m for m in moved if m["reason"] == "quota_hold_reroute"]
+    assert len(quota_moves) == 1
+    assert "trae-cn/glm-5.3-max" in calls[0]
+    assert store.get_task(review).binding_ref == "deepseek-rev"

@@ -67,11 +67,17 @@ class LiveLandingGitHubAdapter:
         return dict(merge_on_main=on_main,
                     repository=pr["base"]["repo"]["full_name"], base_branch=pr["base"]["ref"],
                     head_branch=str((pr.get("head") or {}).get("ref") or ""),
+                    head_repository=str((pr["head"].get("repo") or {}).get("full_name") or ""),
                     head_sha=pr["head"]["sha"], main_sha=main, draft=pr["draft"],
                     state=pr["state"].upper(), merged=pr["merged"], merge_commit=pr["merge_commit_sha"],
                     behind=comparison["behind_by"] > 0, body=pr.get("body") or "",
                     conflicting=conflicting,
                     changed_paths=sorted({p for f in files for p in (f["filename"], f.get("previous_filename", f["filename"]))}))
+
+    def observe_conflict_commit(self, state, sha):
+        commit = self._api(state, f"git/commits/{sha}")
+        return {"sha": commit["sha"], "tree": commit["tree"]["sha"],
+                "parents": [parent["sha"] for parent in commit["parents"]]}
 
     def observe_checks(self, state):
         pages = self._run(["gh", "api", "--paginate", "--slurp",
@@ -86,6 +92,66 @@ class LiveLandingGitHubAdapter:
                     conclusion=row["conclusion"], fresh=bool(row.get("completed_at")),
                     suite=(row.get("check_suite") or {}).get("id"))
         return {"checks": checks}
+
+    def observe_failed_check_summary(self, state, check_name):
+        """Return up to 20 bounded pytest FAILED lines from the matching Actions job log."""
+        checks = self.observe_checks(state).get("checks", {})
+        check = checks.get(check_name) or {}
+        suite_id = check.get("suite")
+        if not suite_id:
+            return ()
+        try:
+            runs = self._api(
+                state,
+                f"actions/runs?head_sha={state['head_sha']}&per_page=100",
+            ).get("workflow_runs", ())
+            run_id = next(
+                (
+                    run.get("id")
+                    for run in runs
+                    if run.get("head_sha") == state["head_sha"]
+                    and run.get("check_suite_id") == suite_id
+                    and run.get("id") is not None
+                ),
+                None,
+            )
+            if run_id is None:
+                return ()
+            jobs = self._api(
+                state,
+                f"actions/runs/{run_id}/jobs?per_page=100",
+            ).get("jobs", ())
+            job_id = next(
+                (
+                    job.get("id")
+                    for job in jobs
+                    if job.get("name") == check_name and job.get("id") is not None
+                ),
+                None,
+            )
+            if job_id is None:
+                return ()
+            log_text = self._run(
+                ["gh", "api", f"repos/{state['repository']}/actions/jobs/{job_id}/logs"],
+                json_output=False,
+            )
+        except (GitHubAdapterError, OSError, ValueError):
+            return ()
+        failed = []
+        for raw in str(log_text or "").splitlines():
+            # Actions logs often prepend a UTC timestamp before the pytest line.
+            idx = raw.find("FAILED ")
+            if idx == -1:
+                continue
+            prefix = raw[:idx].strip()
+            if prefix and not (len(prefix) >= 20 and prefix[4:5] == "-" and prefix.endswith("Z")):
+                continue
+            line = raw[idx:].strip()[:240]
+            if line not in failed:
+                failed.append(line)
+                if len(failed) >= 20:
+                    break
+        return tuple(failed)
 
     def observe_main(self, state, main_sha):
         """Whether main's own required checks stop merges, and which of their runs to rerun.
@@ -137,6 +203,38 @@ class LiveLandingGitHubAdapter:
         found = any(f"<!-- nerelan-operation:{claim_id} -->" in (c.get("body") or "") for c in comments)
         return dict(identity=state["identity"], operation="review_comment", claim_id=claim_id,
                     outcome="SUCCEEDED" if found else "UNKNOWN")
+
+    def observe_review_comments(self, state):
+        """Every review entry the landing gate reads, comments and submitted reviews alike.
+
+        Dismissed reviews are kept (flagged), because their REJECTs still block.
+        ``host`` marks entries written by the authenticated account this host posts as.
+        """
+        login = self._run(["gh", "api", "user"]).get("login") or ""
+        entries = []
+        for suffix, timestamp in (("comments", "created_at"), ("reviews", "submitted_at")):
+            kind = "issues" if suffix == "comments" else "pulls"
+            for row in self._pages(state, f"{kind}/{state['pr_number']}/{suffix}?per_page=100"):
+                review_state = (row.get("state") or "").upper()
+                if review_state == "PENDING":
+                    continue
+                author = (row.get("user") or {}).get("login", "")
+                entries.append(dict(body=row.get("body") or "", author=author,
+                                    association=row.get("author_association", ""),
+                                    created_at=row.get(timestamp) or "", dismissed=review_state == "DISMISSED",
+                                    host=suffix == "comments" and bool(login) and author == login))
+        return entries
+
+    def reconcile_resolve_comment(self, state, claim_id):
+        # Resolutions must stay plain text, so their marker is a plain final line.
+        # A missing comment is ABSENT, not UNKNOWN: the resolver re-verifies every
+        # condition before it posts again, and a duplicate resolution is harmless,
+        # while UNKNOWN would park the landing for good after a crash before posting.
+        marker = "Nerelan-Operation: " + claim_id
+        comments = self._pages(state, f"issues/{state['pr_number']}/comments?per_page=100")
+        found = any(marker in (c.get("body") or "").splitlines() for c in comments)
+        return dict(identity=state["identity"], operation="resolve_comment", claim_id=claim_id,
+                    outcome="SUCCEEDED" if found else "ABSENT")
 
     def post_review_comment(self, state, claim_id, body):
         self._run(["gh", "api", f"repos/{state['repository']}/issues/{state['pr_number']}/comments",
@@ -196,10 +294,13 @@ class LiveLandingGitHubAdapter:
 
 _READ_ONLY_LANDING_METHODS = frozenset({
     "observe_pr",
+    "observe_conflict_commit",
     "observe_checks",
     "observe_main",
     "reconcile_operation",
     "reconcile_review_comment",
+    "reconcile_resolve_comment",
+    "observe_review_comments",
     "ready_target_current",
 })
 
