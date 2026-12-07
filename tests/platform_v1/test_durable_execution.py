@@ -4405,3 +4405,69 @@ def test_stated_failure_reset_survives_fenced_persistence(tmp_path, monkeypatch,
     persisted = store.get_task(task.id)
     assert persisted.failure_reset_at == "2026-10-19T16:00:00Z"
     assert persisted.failure_at == "2026-10-19T11:00:00Z"
+
+
+@pytest.mark.parametrize("unconfirmed,expected", [
+    (True, "cleanup_unconfirmed"), (False, "executor_dispatch_failed")])
+def test_executor_exception_with_an_unconfirmed_stop_is_cleanup_uncertainty(tmp_path, unconfirmed, expected):
+    """An executor whose owned process could not be confirmed stopped must not look like a
+    plain dispatch failure: that class is replaceable, this one is held (#1912 review)."""
+    import subprocess
+    from reverse_agent.platform_v1.functional_validation import ProcessCleanupUnconfirmed
+    from reverse_agent.platform_v1.conflict_repair import is_host_failure_class
+    reset_crash_seam()
+    store = _make_store(tmp_path)
+    task = store.create_task(title="unconfirmed-stop", executor_kind="deterministic_fixture",
+                             orchestration_mode="single")
+
+    class StuckExecutor:
+        def __init__(self, **kwargs) -> None:
+            from reverse_agent.platform_v1.task_runtime import DeterministicFixtureExecutor
+            self._inner = DeterministicFixtureExecutor(**kwargs)
+
+        def execute(self, task_id, store, **kw):
+            try:
+                raise subprocess.TimeoutExpired("codex", 10)
+            except subprocess.TimeoutExpired as exc:
+                if unconfirmed:
+                    # As codex_executor re-raises _terminate's failure from its cleanup.
+                    raise ProcessCleanupUnconfirmed("process 1 not confirmed stopped") from exc
+                raise RuntimeError("launch failed") from None
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+    router = ExecutorRouter()
+    router.replace("deterministic_fixture", StuckExecutor)
+    service = DurableExecutionService(store=store, router=router, execution_authority_sha="test_authority",
+                                      planning_sha="test_planning")
+    outcome = service.execute_durable_single(task_id=task.id, workspace_root=str(tmp_path / "ws"),
+                                             lease_owner="w1")
+    assert not outcome.success and outcome.failure_classification == expected
+    after = store.get_task(task.id)
+    assert after.status == "FAILED" and after.failure_classification == expected
+    assert is_host_failure_class(expected) is (not unconfirmed)
+
+
+def test_terminate_reports_an_unconfirmed_stop():
+    from reverse_agent.platform_v1 import functional_validation as fv
+    import subprocess
+
+    class Proc:
+        pid = 1
+
+        def poll(self):
+            return None
+
+        def kill(self):
+            pass
+
+        def wait(self, timeout=None):
+            raise subprocess.TimeoutExpired("x", timeout)
+
+    class Job:
+        def close(self):
+            pass
+
+    with pytest.raises(fv.ProcessCleanupUnconfirmed):
+        fv._terminate(Proc(), Job())

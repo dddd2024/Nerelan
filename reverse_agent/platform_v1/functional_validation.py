@@ -694,6 +694,14 @@ class _WindowsJob:
             self.handle = None
 
 
+class ProcessCleanupUnconfirmed(subprocess.SubprocessError):
+    """An owned process could not be confirmed stopped: it may still be running.
+
+    Callers that turn this into a task failure classify it ``cleanup_unconfirmed`` so the
+    attempt is held rather than replaced by a sibling execution (#1912 review).
+    """
+
+
 def _terminate(proc: subprocess.Popen[bytes], job: _WindowsJob | None) -> None:
     if job is not None:
         job.close()
@@ -702,9 +710,12 @@ def _terminate(proc: subprocess.Popen[bytes], job: _WindowsJob | None) -> None:
             os.killpg(proc.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-    if proc.poll() is None:
-        proc.kill()
-    proc.wait(timeout=10)
+    try:
+        if proc.poll() is None:
+            proc.kill()
+        proc.wait(timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ProcessCleanupUnconfirmed(f"process {proc.pid} not confirmed stopped: {exc}") from exc
 
 
 def _evaluate_expected_red(check: Mapping[str, Any], observed: Mapping[str, Any]) -> dict[str, Any]:
