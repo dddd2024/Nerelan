@@ -78,6 +78,10 @@ def _utc_now_ms() -> int:
     return int(time.time() * 1000)
 
 
+# Host-generated PR comments: a review verdict, or a resolution of earlier REJECTs.
+COMMENT_OPERATIONS = frozenset({"review_comment", "resolve_comment"})
+
+
 def _id(prefix: str) -> str:
     return f"{prefix}-{_utc_now_ms()}-{uuid.uuid4().hex[:12]}"
 
@@ -901,7 +905,8 @@ class PlatformControlStore:
     def claim_landing_operation(self, identity: str, operation: str, *, window_id: str,
                                 conflict_intent: Mapping[str, str] | None = None) -> str | None:
         """Atomic cross-connection claim. Interrupted claims are never auto-replayed."""
-        if operation not in {"review_comment", "update_branch", "mark_ready", "verdict", "merge", "conflict_push"}:
+        if operation not in {"review_comment", "resolve_comment", "update_branch", "mark_ready", "verdict", "merge",
+                             "conflict_push"}:
             raise TaskStoreError("unsupported_landing_operation")
         conflict_push = operation == "conflict_push"
         intent = dict(conflict_intent) if conflict_intent is not None else {}
@@ -925,14 +930,14 @@ class PlatformControlStore:
                 if (not self._window_current_locked(window_id)
                         or state["repository"] not in window.repositories
                         or not (OWNER_LANDING_CAPABILITY in window.capabilities
-                                or operation == "review_comment" and "open_draft_pr" in window.capabilities)
+                                or operation in COMMENT_OPERATIONS and "open_draft_pr" in window.capabilities)
                         or window.confirmation_mode == "DELEGATED_CONTROLLER"
                         or self.window_policy_binding(window_id)["policy_digest_sha256"]):
                     raise TaskStoreError("landing_window_denied")
                 if (self.is_owner_window(window) and window.capabilities == (OWNER_LANDING_CAPABILITY,)
-                        and operation in {"review_comment", "update_branch", "conflict_push"}):
+                        and operation in {*COMMENT_OPERATIONS, "update_branch", "conflict_push"}):
                     raise TaskStoreError("landing_recovery_write_outside_scope")
-                if operation != "review_comment":
+                if operation not in COMMENT_OPERATIONS:
                     self.check_owner_landing_scope(window, state["goal_id"], identity=identity)
                 now = _utc_now_ms()
                 row = self._conn.execute(
