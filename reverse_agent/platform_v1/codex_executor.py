@@ -162,6 +162,12 @@ def codex_child_env(parent: Mapping[str, str]) -> dict[str, str]:
     return {k: v for k, v in parent.items() if k.casefold() in allowed}
 
 
+def _new_job():
+    """The Windows job object owning the CLI's process tree (None elsewhere)."""
+    from .functional_validation import _WindowsJob
+    return _WindowsJob() if os.name == "nt" else None
+
+
 def resolve_codex_cli(exe: str | None = None) -> str:
     candidate = exe or os.environ.get("REVERSE_AGENT_CODEX_EXE") or shutil.which("codex.exe" if os.name == "nt" else "codex")
     if not candidate:
@@ -931,10 +937,10 @@ class CodexExecutor:
         return code
 
     def _stream_once(self, prepared, prompt, parser, *, runtime_path=None):
-        from .functional_validation import ProcessCleanupUnconfirmed, _WindowsJob, _terminate
+        from .functional_validation import ProcessCleanupUnconfirmed, _terminate
         from .native_quota import QuotaBoundary
         environment = _task_temp_env(runtime_path or prepared.worktree, self._child_env())
-        job = _WindowsJob() if os.name == "nt" else None
+        job = _new_job()
         try:
             proc = self._process_factory(self._argv(prepared),
                 cwd=str(prepared.worktree), env=environment, stdin=subprocess.PIPE,

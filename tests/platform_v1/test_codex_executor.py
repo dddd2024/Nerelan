@@ -543,7 +543,6 @@ def test_an_author_event_names_the_host_locked_model_when_the_stream_names_none(
 
 def test_attach_failure_with_an_unconfirmed_stop_reports_cleanup_uncertainty(repository, tmp_path, monkeypatch):
     """#1912 review: the job-attach cleanup path must not leak a bare timeout."""
-    import os as real_os
     from reverse_agent.platform_v1 import codex_executor as module
     from reverse_agent.platform_v1 import functional_validation as fv
     repo, base = repository
@@ -567,14 +566,7 @@ def test_attach_failure_with_an_unconfirmed_stop_reports_cleanup_uncertainty(rep
         def wait(self, timeout=None):
             raise subprocess.TimeoutExpired("codex", timeout)
 
-    class NtOs:
-        name = "nt"
-
-        def __getattr__(self, attribute):
-            return getattr(real_os, attribute)
-
-    monkeypatch.setattr(fv, "_WindowsJob", FakeJob)
-    monkeypatch.setattr(module, "os", NtOs())
+    monkeypatch.setattr(module, "_new_job", FakeJob)
     for flag in ("CREATE_NEW_PROCESS_GROUP", "CREATE_NO_WINDOW"):
         monkeypatch.setattr(subprocess, flag, getattr(subprocess, flag, 0), raising=False)
     executor = CodexExecutor(model_id="gpt-5.4", repo_dir=str(repo), base_ref=base, codex_exe=sys.executable,
