@@ -1973,6 +1973,15 @@ class ResolveGitHub(CommentGitHub):
         return [landing_review.ReviewEntry(**{k: v for k, v in c.items() if k != "host"}) for c in self.thread]
 
 
+FINDING = {"path": "reverse_agent/x.py", "line": 3, "severity": "high",
+           "message": "Uses `eval` on <input>\n> quoted"}
+
+
+def _reviewed(shas):
+    """The findings handed to the fresh review, for each repaired head."""
+    return {sha: [FINDING] for sha in shas}
+
+
 def _host_verdict(loop, control, state, window_id, decision, sha):
     """Post a host verdict for an earlier landing head of the same PR, through real claims."""
     earlier = control.ensure_landing(repository=state["repository"], goal_id=state["goal_id"],
@@ -1991,7 +2000,7 @@ def resolve_loop(review_setup, monkeypatch, *, verified=True):
     loop.github = github
     monkeypatch.setattr(loop, "_verified_repair", lambda s: (
         {"task_id": review_setup[2], "checks": 2, "result_digest": "e" * 64,
-         "superseded": {"1" * 40, "2" * 40, "3" * 40, "4" * 40}} if verified else None))
+         "superseded": {"1" * 40, "2" * 40, "3" * 40, "4" * 40}, "reviewed_findings": _reviewed({"1" * 40, "2" * 40, "3" * 40, "4" * 40})} if verified else None))
     return control, goal, state, github, loop
 
 
@@ -2015,6 +2024,31 @@ def test_post_review_accept_resolves_host_reject_of_earlier_repair_head(review_s
     again = loop.resolve_prior_rejects(state["identity"], window_id=goal.window_id)
     assert again["status"] == "SUCCEEDED" and "posted" not in again
     assert len(_resolutions(github)) == 1
+
+
+def test_resolution_lists_each_finding_with_evidence_in_plain_text(review_setup, monkeypatch):
+    control, goal, state, github, loop = resolve_loop(review_setup, monkeypatch)
+    _host_verdict(loop, control, state, goal.window_id, "REJECT", "1" * 40)
+    loop.post_review(state["identity"], review_setup[3], window_id=goal.window_id)
+    resolution, = _resolutions(github)
+    body = resolution["body"]
+    assert "1. high at reverse_agent/x.py:3: Uses 'eval' on (input) ) quoted Evidence:" in body
+    # Model-written text can never void the resolution.
+    assert landing_review._plain_resolutions(body) == {"1" * 40}
+
+
+def test_reject_whose_findings_never_reached_the_fresh_review_stays_open(review_setup, monkeypatch):
+    """An older round of a repair chain: its findings were not given to the accepting review."""
+    control, goal, state, github, loop = resolve_loop(review_setup, monkeypatch)
+    monkeypatch.setattr(loop, "_verified_repair", lambda s: {
+        "task_id": "t", "checks": 1, "result_digest": "e" * 64, "superseded": {"1" * 40, "2" * 40},
+        "reviewed_findings": _reviewed({"2" * 40})})
+    _host_verdict(loop, control, state, goal.window_id, "REJECT", "1" * 40)
+    _host_verdict(loop, control, state, goal.window_id, "REJECT", "2" * 40)
+    loop.post_review(state["identity"], review_setup[3], window_id=goal.window_id)
+    resolution, = _resolutions(github)
+    assert landing_review._plain_resolutions(resolution["body"]) == {"2" * 40}
+    assert landing_review.unresolved_rejects(github.entries()) == ["1" * 40]
 
 
 def test_no_resolution_without_host_verified_repair(review_setup, monkeypatch):
@@ -2092,7 +2126,7 @@ def test_tick_resolves_unresolved_prior_reject_then_reassesses(tmp_path, monkeyp
     github = ResolveProgressGitHub()
     loop.github = github
     monkeypatch.setattr(loop, "_verified_repair", lambda s: (
-        {"task_id": "task-repair", "checks": 1, "result_digest": "e" * 64, "superseded": {"1" * 40}}
+        {"task_id": "task-repair", "checks": 1, "result_digest": "e" * 64, "superseded": {"1" * 40}, "reviewed_findings": _reviewed({"1" * 40})}
         if verified else None))
     _host_verdict(loop, store, state, window.id, "REJECT", "1" * 40)
     claim = loop.claim(state["identity"], "review_comment", window_id=window.id)
@@ -2149,7 +2183,7 @@ def test_dismissed_formal_review_reject_after_accept_blocks_resolution(review_se
 def test_reject_of_a_head_this_producer_did_not_repair_stays_open(review_setup, monkeypatch):
     control, goal, state, github, loop = resolve_loop(review_setup, monkeypatch)
     monkeypatch.setattr(loop, "_verified_repair", lambda s: {
-        "task_id": "t", "checks": 1, "result_digest": "e" * 64, "superseded": {"2" * 40}})
+        "task_id": "t", "checks": 1, "result_digest": "e" * 64, "superseded": {"2" * 40}, "reviewed_findings": _reviewed({"2" * 40})})
     _host_verdict(loop, control, state, goal.window_id, "REJECT", "1" * 40)
     loop.post_review(state["identity"], review_setup[3], window_id=goal.window_id)
     assert _resolutions(github) == []
@@ -2180,12 +2214,17 @@ def test_verified_repair_follows_only_review_repair_escalations(monkeypatch):
         task_store=SimpleNamespace(get_task=lambda task_id: tasks[task_id]),
         get_publication=lambda task_id: SimpleNamespace(pr_number=7, commit_sha=commits[task_id]))
     loop = LandingLoopController(control_store=store, autonomy=None, github=None)
-    monkeypatch.setattr(artifact_handoff, "_load_evidence",
-                        lambda task, category, execution_id: {"commit": commits[task.id]})
+    def evidence(task, category, execution_id):
+        if category == "ReviewRepair":
+            return {"producer": {"commit": "2" * 40}, "findings": [FINDING]} if task.id == "p2" else None
+        return {"commit": commits[task.id]}
+    monkeypatch.setattr(artifact_handoff, "_load_evidence", evidence)
     monkeypatch.setattr(functional, "functional_evidence", lambda task: {
         "verified": True, "status": "VERIFIED", "checks": [{}], "result_digest": "d"})
     found = loop._verified_repair({"goal_id": "g", "pr_number": 7, "head_sha": "3" * 40})
     assert found["task_id"] == "p2" and found["superseded"] == {"1" * 40, "2" * 40}
+    # Only the immediately repaired head's findings reached the fresh review.
+    assert found["reviewed_findings"] == {"2" * 40: [FINDING]}
     monkeypatch.setattr(functional, "functional_evidence", lambda task: {"verified": False})
     assert loop._verified_repair({"goal_id": "g", "pr_number": 7, "head_sha": "3" * 40}) is None
 
@@ -2215,7 +2254,7 @@ def test_tick_retries_transient_resolution_failures(tmp_path, monkeypatch, failu
     github = ResolveProgressGitHub()
     loop.github = github
     monkeypatch.setattr(loop, "_verified_repair", lambda s: {
-        "task_id": "task-repair", "checks": 1, "result_digest": "e" * 64, "superseded": {"1" * 40}})
+        "task_id": "task-repair", "checks": 1, "result_digest": "e" * 64, "superseded": {"1" * 40}, "reviewed_findings": _reviewed({"1" * 40})})
     _host_verdict(loop, store, state, window.id, "REJECT", "1" * 40)
     claim = loop.claim(state["identity"], "review_comment", window_id=window.id)
     github.post_review_comment(state, claim, f"<!-- nerelan-operation:{claim} -->\n"

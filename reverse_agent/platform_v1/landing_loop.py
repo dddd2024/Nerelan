@@ -24,6 +24,13 @@ R2_PATH_PATTERNS = (
 RESOLVE_MARKER = "Nerelan-Operation: "
 
 
+def _plain(text: str) -> str:
+    """One line of plain text the gate accepts: no backtick, tilde fence, angle bracket
+    or quote line, so model-written findings can never void the resolution."""
+    flat = " ".join(str(text).split())
+    return flat.replace("`", "'").replace("~~~", "-").replace("<", "(").replace(">", ")")
+
+
 def merge_confirmed(pr):
     """The PR's merge commit is on main (main may have moved past it since)."""
     return bool(pr.get("merged") and pr.get("merge_commit")
@@ -260,8 +267,19 @@ class LandingLoopController:
                     continue
                 if commit and commit != state["head_sha"]:
                     superseded.add(commit)
+            # The findings the fresh review of this head was given, keyed by the commit they
+            # were raised on: only the immediately repaired head (#1924 review). Findings of
+            # older rounds never reached that reviewer, so they cannot be shown resolved here.
+            repair_doc = artifacts._load_evidence(task, "ReviewRepair", task.execution_id)
+            reviewed: dict[str, list[dict[str, Any]]] = {}
+            if isinstance(repair_doc, dict) and isinstance(repair_doc.get("producer"), dict):
+                prior = str(repair_doc["producer"].get("commit") or "").lower()
+                findings = [f for f in repair_doc.get("findings") or () if isinstance(f, dict)]
+                if prior and prior != state["head_sha"] and findings:
+                    reviewed[prior] = findings
             return {"task_id": task.id, "checks": len(proof.get("checks") or ()),
-                    "result_digest": proof.get("result_digest", ""), "superseded": superseded}
+                    "result_digest": proof.get("result_digest", ""), "superseded": superseded,
+                    "reviewed_findings": reviewed}
         return None
 
     def _host_verdicts(self, state: dict[str, Any], comments: list[dict[str, Any]]) -> list[tuple[int, str, str, str]]:
@@ -311,7 +329,9 @@ class LandingLoopController:
         - no trusted REJECT of any commit was posted at or after that ACCEPT;
         - each resolved sha is the accepted commit of a task this producer repaired
           (model_review_repair escalations), was REJECTed by this host before that
-          ACCEPT, is still unresolved, and no other entry ever REJECTed it.
+          ACCEPT, is still unresolved, and no other entry ever REJECTed it;
+        - its blocking findings were the ones handed to the fresh review of this head,
+          and the comment lists each finding with the evidence that resolves it.
         Human REJECTs, and every sha a human also REJECTed, stay open.
         """
         # Every REJECT scan normalizes line endings exactly as the gate does (_lines).
@@ -348,7 +368,8 @@ class LandingLoopController:
         open_shas = set(unresolved_rejects(entries))
         shas = sorted({sha for _, at, decision, sha in verdicts
                        if decision == "REJECT" and sha != head and at < accepted_at and sha in open_shas
-                       and sha in repair["superseded"] and sha not in foreign})
+                       and sha in repair["superseded"] and sha not in foreign
+                       and repair.get("reviewed_findings", {}).get(sha)})
         if not shas or self._source_closed(state["goal_id"], fresh=True):
             return None
         claim_id = self.claim(identity, "resolve_comment", window_id=window_id)
@@ -363,6 +384,15 @@ class LandingLoopController:
                  "host's verdict on an earlier head that this producer repaired; the verified repair and "
                  "the fresh review supersede its blocking findings."]
         for sha in shas:
+            lines += ["", f"Findings of the REJECT of {sha}, each with its resolving evidence:"]
+            for number, finding in enumerate(repair["reviewed_findings"][sha], 1):
+                where = _plain(f"{finding.get('path', '')}:{finding.get('line', '')}")
+                lines.append(
+                    f"{number}. {_plain(str(finding.get('severity', '')))} at {where}: "
+                    f"{_plain(str(finding.get('message', '')))[:400]} Evidence: repaired in commit {head} "
+                    f"by task {repair['task_id']}; the fresh independent review received this finding "
+                    f"with the repair diff from {sha} and accepted {head}; functional checks passed "
+                    f"(result digest {repair['result_digest']}).")
             lines += ["", f"Nerelan-Resolved: REJECT {sha}"]
         lines += ["", RESOLVE_MARKER + claim_id]
         self._require_source_before_write(state, "resolve_comment", claim_id)
