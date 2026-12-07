@@ -191,6 +191,15 @@ class TestRequestFiles:
         watcher._worker.join(10)
         assert self.result(state, "aaaaaaab")["result"]["ok"] is True
 
+    @pytest.mark.parametrize("action", [[], {}, 3, None])
+    def test_a_malformed_action_does_not_block_the_background_watcher(self, setup, state, action):  # noqa: F811
+        self.put(state, "aaaaaaaa", {"action": action})
+        self.put(state, "bbbbbbbb", {"action": "status"})
+        watcher = SupervisorRequests(setup.host)
+        assert watcher.poll_once(background=True) == 2
+        assert self.result(state, "aaaaaaaa")["error"] == "supervisor_request_invalid"
+        assert self.result(state, "bbbbbbbb")["ok"] is True
+
     def test_a_request_cannot_carry_bounds(self, setup, state):  # noqa: F811
         a = setup.planned("a", "codex", "pinned")
         card = digest(setup, "day", a)

@@ -158,6 +158,10 @@ class SupervisorRequests:
             stop.set()
         if thread is not None:
             thread.join(timeout=5)
+        worker = self._worker
+        if worker is not None:
+            # A slow request already taken still writes its answer; wait briefly for it.
+            worker.join(timeout=5)
 
     def _run(self, stop: threading.Event) -> None:
         while not stop.wait(self._poll_seconds):
@@ -237,7 +241,8 @@ class SupervisorRequests:
                 payload = json.loads(raw.decode("utf-8-sig"))
             except (ValueError, UnicodeDecodeError) as exc:
                 raise TaskStoreError("supervisor_request_invalid") from exc
-            if not isinstance(payload, dict) or payload.get("action") not in _FIELDS:
+            if (not isinstance(payload, dict) or not isinstance(payload.get("action"), str)
+                    or payload["action"] not in _FIELDS):
                 raise TaskStoreError("supervisor_request_invalid")
             action = payload["action"]
             if set(payload) - _FIELDS[action]:
@@ -370,7 +375,8 @@ def _action(raw: bytes | None) -> Any:
         payload = json.loads(raw.decode("utf-8-sig")) if raw is not None else None
     except (ValueError, UnicodeDecodeError):
         return None
-    return payload.get("action") if isinstance(payload, dict) else None
+    action = payload.get("action") if isinstance(payload, dict) else None
+    return action if isinstance(action, str) else None
 
 
 def _ref(value: Any) -> bool:

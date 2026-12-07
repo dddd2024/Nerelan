@@ -73,6 +73,17 @@ class TestContinuousRun:
         assert [g.id for g in setup.host._control_store.list_window_goals(window.id)] != [second.id]
         assert setup.host._control_store.get_goal(second.id).window_id == ""
 
+    def test_append_refuses_a_moved_base(self, setup, monkeypatch):
+        self.start(setup, setup.planned("first", "codex", "pinned"))
+        second = setup.planned("second", "codex", "pinned")
+        admission = setup.host._owner_window_admission
+        report = admission.preflight([second.id], **self.APPEND)
+        assert report["ok"]
+        monkeypatch.setattr(owner_window, "repository_base", lambda _: "b" * 40)
+        with pytest.raises(TaskStoreError, match="owner_window_scope_changed"):
+            admission.admit_from_card([second.id], card_digest=report["card_digest"], **self.APPEND)
+        assert setup.host._control_store.get_goal(second.id).status == "PLANNED"
+
     def test_window_ending_between_confirmation_and_activation_refuses_the_append(self, setup):
         window = self.start(setup, setup.planned("first", "codex", "pinned"))
         second = setup.planned("second", "codex", "pinned")
@@ -123,6 +134,27 @@ class TestContinuousRun:
         assert report["ok"], report["checks"]
         assert len(report["preview"]) == 9
         assert elapsed < owner_window.CONFIRM_SECONDS / 10
+
+    def test_a_slow_routing_call_is_cut_off_at_the_preview_budget(self, setup, monkeypatch):
+        import threading
+        goals = [setup.planned(f"slow-{n}", "codex", "pinned") for n in range(2)]
+        admission = setup.host._owner_window_admission
+        release, calls = threading.Event(), []
+
+        def slow_route(goal, planned, **_kwargs):
+            calls.append(goal.id)
+            release.wait(10)
+            return [("codex", "pinned", "single")] * len(planned), {}
+        monkeypatch.setattr(setup.host._goal_service, "_route_tasks", slow_route)
+        scope = {"goals": [asdict(goal) for goal in goals], "approved_pool": [{"binding_ref": "pinned"}]}
+        started = time.monotonic()
+        lines = admission._route_preview(scope, budget_seconds=0.3)
+        assert time.monotonic() - started < 2
+        assert lines == [f"- {goal.id}: not previewed (time budget); routed at activation" for goal in goals]
+        assert calls == [goals[0].id]  # an overrunning preview is never stacked by another
+        release.set()
+        admission._preview_thread.join(10)
+        assert admission._route_preview(scope)[0].startswith(f"- {goals[0].id} T0: pinned")
 
     def test_route_preview_budget_skips_routing_but_not_the_static_refusal(self, setup):
         admission = setup.host._owner_window_admission
@@ -757,9 +789,13 @@ class TestAdmission:
         request = dict(hours=24, max_tasks=10, max_concurrent=1, max_retries=2, capabilities=ALL)
         report = admission.preflight([goal.id], **request)
         assert report["ok"]
-        monkeypatch.setattr(owner_window.OwnerWindowAdmission, "_pool", lambda self: ([], [], []))
-        with pytest.raises(TaskStoreError, match="owner_window_pinned_binding_outside_pool"):
+        # The pinned binding stays offered (sorted last); only the rest of the pool changed.
+        resolved = owner_window.OwnerWindowAdmission._pool
+        monkeypatch.setattr(owner_window.OwnerWindowAdmission, "_pool",
+                            lambda self: tuple(part[-1:] for part in resolved(self)))
+        with pytest.raises(TaskStoreError, match="owner_window_scope_changed"):
             admission.admit_from_card([goal.id], card_digest=report["card_digest"], **request)
+        assert setup.host._control_store.list_windows() == ()
 
     def test_a_pinned_binding_must_be_in_the_pool(self, setup, monkeypatch):
         a = setup.planned("a", "codex", "pinned")

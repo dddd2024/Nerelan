@@ -159,6 +159,7 @@ class OwnerWindowAdmission:
         self._host = host
         self._instance = secrets.token_hex(16)
         self._lock = threading.Lock()
+        self._preview_thread: threading.Thread | None = None
 
     # --- what the Owner is shown ---------------------------------------------
 
@@ -296,10 +297,11 @@ class OwnerWindowAdmission:
         A routed ``single``/``sequential_team`` Goal gets no binding at launch, so an Owner
         window cannot run it.
 
-        Bounded (#1881): the static refusal above is checked for every Goal, but once
-        ``budget_seconds`` have passed the remaining Goals are not routed here. They are
-        listed as unpreviewed; activation still routes each task inside its transaction
-        and refuses one that comes back unbound (``owner_window_task_unbound``).
+        Bounded (#1881): the static refusal above is checked for every Goal, but routing
+        runs only within ``budget_seconds`` in all (see ``_route_bounded``). A Goal whose
+        routing does not finish in time is listed as unpreviewed; activation still routes
+        each task inside its transaction and refuses one that comes back unbound
+        (``owner_window_task_unbound``).
         """
         goals = self._host._goal_service
         deadline = time.monotonic() + budget_seconds
@@ -314,16 +316,17 @@ class OwnerWindowAdmission:
                 problems.append(f"{snapshot['id']}:routed_{snapshot['orchestration_mode']}_goal_gets_no_binding"
                                 f"_use_agent_team_or_pin_a_binding")
                 continue
-            if time.monotonic() >= deadline:
-                lines.append(f"- {snapshot['id']}: not previewed (time budget); routed at activation")
-                continue
             goal = self._host._control_store.get_goal(snapshot["id"])
             planned = tuple(goals._normalize_task(raw, seq=seq) for seq, raw in enumerate(snapshot["tasks"]))
             try:
-                routes, decisions = goals._route_tasks(goal, planned, window_id="", probe_availability=False)
+                routed = self._route_bounded(goal, planned, deadline - time.monotonic())
             except TaskStoreError as exc:
                 problems.append(f"{snapshot['id']}:{exc}")
                 continue
+            if routed is None:
+                lines.append(f"- {snapshot['id']}: not previewed (time budget); routed at activation")
+                continue
+            routes, decisions = routed
             for seq, item in enumerate(planned):
                 binding = routes[seq][1]
                 decision = decisions.get(seq) or {}
@@ -342,6 +345,35 @@ class OwnerWindowAdmission:
         if problems:
             raise TaskStoreError("owner_window_task_unroutable:" + "; ".join(problems)[:2000])
         return lines
+
+    def _route_bounded(self, goal: Any, planned: Sequence[Any], seconds: float) -> Any:
+        """``GoalService._route_tasks`` for the preview, or None if it does not finish in time.
+
+        Routing runs on a worker thread the preview waits for at most ``seconds``. One
+        that overruns is left to finish on its own (routing creates nothing; like launch
+        it may refresh quota), and no further preview routing starts while it runs, so
+        at most one overrunning preview is ever in flight.
+        """
+        previous = self._preview_thread
+        if seconds <= 0 or (previous is not None and previous.is_alive()):
+            return None
+        outcome: dict[str, Any] = {}
+
+        def route() -> None:
+            try:
+                outcome["value"] = self._host._goal_service._route_tasks(
+                    goal, planned, window_id="", probe_availability=False)
+            except BaseException as exc:  # noqa: BLE001 - re-raised on the caller's thread
+                outcome["error"] = exc
+        worker = threading.Thread(target=route, name="owner-window-route-preview", daemon=True)
+        self._preview_thread = worker
+        worker.start()
+        worker.join(seconds)
+        if worker.is_alive():
+            return None
+        if "error" in outcome:
+            raise outcome["error"]
+        return outcome["value"]
 
     # --- activation -------------------------------------------------------------
 
