@@ -1378,18 +1378,22 @@ def test_executor_launch_failure_parks_as_host_failure_and_a_new_authority_runs_
     assert (tmp_path / "task-worktrees" / executions[0]).is_dir()
 
 
-def test_cleanup_uncertain_attempt_is_held_and_never_replaced(tmp_path: Path):
-    """An executor that could not confirm its process tree stopped must not get a sibling."""
+@pytest.mark.parametrize("unsettled", [
+    "cleanup_unconfirmed", "ambiguous_external_operation", "stream_budget_abort_unknown"])
+def test_unsettled_attempt_is_held_and_never_replaced(tmp_path: Path, unsettled: str):
+    """An attempt whose execution may still be live (process tree not confirmed stopped,
+    an existing external operation, an unconfirmed abort) must not get a sibling."""
     from reverse_agent.platform_v1.conflict_repair import is_host_failure_class
     from reverse_agent.platform_v1.model_profiles import HOST_PLUMBING_CLASSES
     from reverse_agent.platform_v1.model_availability import HOST_RETRY_CLASSES
-    assert "cleanup_unconfirmed" in HOST_PLUMBING_CLASSES | HOST_RETRY_CLASSES
-    assert not is_host_failure_class("cleanup_unconfirmed")
+    assert unsettled in HOST_PLUMBING_CLASSES | HOST_RETRY_CLASSES
+    assert not is_host_failure_class(unsettled)
+    assert unsettled not in PlatformControlStore._host_failure_classes()
     bare, repo, pr_head, main_sha, pr_branch = _make_conflicting_repo(tmp_path)
     control, blocked = _setup_conflict_landing(tmp_path, pr_head)
     identity, window_id = blocked["identity"], control.active_window().id
     executions: list[str] = []
-    durable = _ScriptedDurable(control.task_store, ["cleanup_unconfirmed", ""], executions)
+    durable = _ScriptedDurable(control.task_store, [unsettled, ""], executions)
     repairer = _durable_repairer(tmp_path, control, repo, bare, pr_branch, durable)
 
     first = repairer.repair_landing(blocked, main_sha=main_sha, pr_branch=pr_branch, push=False,

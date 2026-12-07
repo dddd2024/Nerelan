@@ -153,10 +153,14 @@ class ConflictRepairHostFailure(TaskStoreError):
         self.failure_classification = failure_classification
 
 
-# The executor could not confirm its process tree stopped. Neutral for model evaluation,
-# but never safe to replace: a fresh attempt could run beside the unresolved first one, so
-# the hold stays until cleanup is reconciled (as ordinary goal retries do).
+# Failures that leave the prior execution unsettled: the executor could not confirm its
+# process tree stopped, an external operation already exists and may still be running, or
+# a budget abort was sent without confirmation. They are neutral for model evaluation but
+# never safe to replace: a fresh attempt (with a new idempotency key) could run beside the
+# unresolved first one, so the hold stays until it is reconciled, as goal retries do.
 CLEANUP_UNCERTAIN_CLASS = "cleanup_unconfirmed"
+UNSETTLED_EXECUTION_CLASSES = frozenset({
+    CLEANUP_UNCERTAIN_CLASS, "ambiguous_external_operation", "stream_budget_abort_unknown"})
 
 
 def is_host_failure_class(failure_classification: str) -> bool:
@@ -164,7 +168,7 @@ def is_host_failure_class(failure_classification: str) -> bool:
     from .model_profiles import HOST_PLUMBING_CLASSES
     from .model_availability import HOST_RETRY_CLASSES
     name = str(failure_classification or "").strip().lower()
-    return (bool(name) and name != CLEANUP_UNCERTAIN_CLASS
+    return (bool(name) and name not in UNSETTLED_EXECUTION_CLASSES
             and (name in HOST_PLUMBING_CLASSES or name in HOST_RETRY_CLASSES))
 
 
