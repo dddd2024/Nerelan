@@ -2186,3 +2186,21 @@ def test_verified_repair_follows_only_review_repair_escalations(monkeypatch):
     assert found["task_id"] == "p2" and found["superseded"] == {"1" * 40, "2" * 40}
     monkeypatch.setattr(functional, "functional_evidence", lambda task: {"verified": False})
     assert loop._verified_repair({"goal_id": "g", "pr_number": 7, "head_sha": "3" * 40}) is None
+
+
+@pytest.mark.parametrize("after_accept", [False, True])
+def test_lone_cr_human_reject_is_seen_like_the_gate(review_setup, monkeypatch, after_accept):
+    control, goal, state, github, loop = resolve_loop(review_setup, monkeypatch)
+    _host_verdict(loop, control, state, goal.window_id, "REJECT", "1" * 40)
+    human = "Explanation\rNerelan-Review: REJECT " + "1" * 40
+    if after_accept:
+        github.fail_comments = True
+        loop.post_review(state["identity"], review_setup[3], window_id=goal.window_id)
+        github.fail_comments = False
+        github.add(human)
+        assert loop.resolve_prior_rejects(state["identity"], window_id=goal.window_id) is None
+    else:
+        github.add(human)
+        loop.post_review(state["identity"], review_setup[3], window_id=goal.window_id)
+    assert _resolutions(github) == []
+    assert landing_review.unresolved_rejects(github.entries()) == ["1" * 40]

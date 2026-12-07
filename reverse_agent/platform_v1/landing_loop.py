@@ -272,7 +272,7 @@ class LandingLoopController:
         claim this store reconciled as SUCCEEDED for a landing of the same goal and
         PR, and its verdict line names that landing's head.
         """
-        from reverse_agent.landing_review import TRUSTED_ASSOCIATIONS, VERDICT_RE
+        from reverse_agent.landing_review import TRUSTED_ASSOCIATIONS, VERDICT_RE, _lines
         rows = self.control_store._conn.execute(
             "SELECT l.head_sha, r.claim_id FROM platform_landing_state l JOIN platform_landing_receipts r "
             "ON r.identity = l.identity WHERE l.repository=? AND l.goal_id=? AND l.pr_number=? "
@@ -286,7 +286,7 @@ class LandingLoopController:
                     or comment.get("association") not in TRUSTED_ASSOCIATIONS or not comment.get("created_at")):
                 continue
             claims = [claim for claim in heads if f"<!-- nerelan-operation:{claim} -->" in body]
-            verdicts = VERDICT_RE.findall(body)
+            verdicts = VERDICT_RE.findall(_lines(body))
             if len(claims) != 1 or len(verdicts) != 1 or verdicts[0][1].lower() != heads[claims[0]]:
                 continue
             found.append((index, comment["created_at"], verdicts[0][0], verdicts[0][1].lower()))
@@ -307,7 +307,8 @@ class LandingLoopController:
           ACCEPT, is still unresolved, and no other entry ever REJECTed it.
         Human REJECTs, and every sha a human also REJECTed, stay open.
         """
-        from reverse_agent.landing_review import (TRUSTED_ASSOCIATIONS, VERDICT_RE, ReviewEntry,
+        # Every REJECT scan normalizes line endings exactly as the gate does (_lines).
+        from reverse_agent.landing_review import (TRUSTED_ASSOCIATIONS, VERDICT_RE, ReviewEntry, _lines,
                                                   evaluate_review, unresolved_rejects)
         state = self.control_store.get_landing(identity)
         head = state["head_sha"]
@@ -332,11 +333,11 @@ class LandingLoopController:
         accepted_at = max(accepts)
         # REJECT lines count from every trusted raw body, dismissed reviews included.
         if any(e.association in TRUSTED_ASSOCIATIONS and e.created_at and e.created_at >= accepted_at
-               and any(d == "REJECT" for d, _ in VERDICT_RE.findall(e.body)) for e in entries):
+               and any(d == "REJECT" for d, _ in VERDICT_RE.findall(_lines(e.body))) for e in entries):
             return None
         host_indexes = {index for index, *_ in verdicts}
         foreign = {sha.lower() for index, e in enumerate(entries) if index not in host_indexes
-                   for d, sha in VERDICT_RE.findall(e.body) if d == "REJECT"}
+                   for d, sha in VERDICT_RE.findall(_lines(e.body)) if d == "REJECT"}
         open_shas = set(unresolved_rejects(entries))
         shas = sorted({sha for _, at, decision, sha in verdicts
                        if decision == "REJECT" and sha != head and at < accepted_at and sha in open_shas
