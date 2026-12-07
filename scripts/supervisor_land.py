@@ -19,14 +19,15 @@ worktree at the exact head under DIR, writes ``issue.md`` from the PR's
 ``Closes #`` issue and ``prompt.md`` with the head, the merge-base and the
 diff command, and prints JSON with the paths.
 
-``post-verdict`` posts one comment: the operation marker, the body, then the
-verdict line. It refuses a body containing backticks, ``<`` or quote lines,
+``post-verdict`` refuses a sha that is not the PR's live head, then posts one
+comment: the operation marker, the body, then the verdict line. It refuses a body containing backticks, ``<`` or quote lines,
 as the gate's parser requires.
 
 ``post-resolution`` writes each ``Nerelan-Resolved: REJECT <sha>`` as its own
 paragraph.
 
-``land`` fetches the head and ``main``, marks a draft Ready, waits for checks,
+``land`` fetches the head and ``main``, marks a draft Ready, waits for the
+required checks only,
 reruns a failed ``landing-state-gate`` once if a newer verdict exists, gates on
 the parsed ``passed`` field of ``python -m reverse_agent.landing_review verdict``
 (never on grep), merges with ``--match-head-commit``, confirms ``main``
@@ -185,6 +186,11 @@ def post_comment(number: int, body: str) -> None:
 
 def post_verdict(number: int, head: str, verdict: str, operation: str, body_file: str) -> dict:
     head = check_sha(head)
+    # A verdict names one sha; a mistyped or stale one is accepted by GitHub and then
+    # silently ignored by the gate. Only the PR's live head may be judged here.
+    live = str(pull_request(number).get("headRefOid") or "").lower()
+    if live != head:
+        raise LandError(f"{head} is not the PR's live head {live or '(unknown)'}")
     if verdict not in {"ACCEPT", "REJECT"}:
         raise LandError(f"--verdict must be ACCEPT or REJECT, not {verdict!r}")
     operation = (operation or "").strip()
@@ -219,7 +225,10 @@ def wait_for_checks(number: int, head: str) -> None:
     while True:
         states = [(str(item.get("name", "")), str(item.get("state", "")).upper())
                   for item in checks(number)]
-        if states and all(state in {"SUCCESS", "SKIPPED", "NEUTRAL"} for _, state in states):
+        # The gate job appears only once the PR is Ready; until it is listed, the other
+        # required checks passing is not enough.
+        if (any(name == GATE for name, _ in states)
+                and all(state in {"SUCCESS", "SKIPPED", "NEUTRAL"} for _, state in states)):
             return
         failing = [name for name, state in states if state in {"FAILURE", "ERROR", "CANCELLED", "TIMED_OUT"}]
         if any(name != GATE for name in failing):
@@ -236,7 +245,9 @@ def wait_for_checks(number: int, head: str) -> None:
 
 
 def checks(number: int) -> list[dict]:
-    found = gh_json("pr", "checks", str(number),
+    # Only the ruleset's required checks gate a merge; a failing advisory check
+    # (repository-diagnostic) must not stop a landing the gate allows.
+    found = gh_json("pr", "checks", str(number), "--required",
                     "--json", "name,state,link,startedAt,completedAt",
                     ok_codes=(0, 1, 8))
     return [item for item in found if isinstance(item, dict)] if isinstance(found, list) else []
