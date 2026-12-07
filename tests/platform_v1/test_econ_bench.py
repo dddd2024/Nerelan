@@ -158,8 +158,54 @@ def test_verify_reverts_an_arm_conftest_and_uses_the_hidden_tests_from_git(tmp_p
     # The arm "solves" it by skipping every test from a conftest.py.
     (repo / "conftest.py").write_text("import pytest\n\ndef pytest_collection_modifyitems(items):\n"
                                       "    for item in items:\n        item.add_marker(pytest.mark.skip)\n")
+    with pytest.raises(SystemExit, match="null arm"):
+        bench.verify(task, "codex")
+    bench.prepare(task, "null")
+    assert bench.verify(task, "null")["hidden_pass"] is False
+    # An arm-written pytest.py may not replace the runner.
+    (repo / "pytest.py").write_text("import sys\nprint('1 passed in 0.01s')\nsys.exit(0)\n")
     result = bench.verify(task, "codex")
     assert result["infrastructure_reverted"] == ["conftest.py"]
     assert not (repo / "conftest.py").exists()
     assert result["hidden_pass"] is False and result["counts"]["failed"] == 1
     assert "test_new" in (repo / "tests" / "test_mod.py").read_text()
+
+
+def test_codex_turn_without_usage_makes_every_counter_unknown():
+    lines = [json.dumps({"type": "turn.completed", "usage": {"input_tokens": 100, "cached_input_tokens": 60,
+                                                             "output_tokens": 5, "reasoning_output_tokens": 1}}),
+             json.dumps({"type": "turn.completed"})]
+    parsed = bench.codex_usage(lines)
+    assert parsed["turns"] == 2
+    assert all(value is None for value in parsed["usage"].values())
+
+
+def test_hidden_pass_needs_a_baseline():
+    with pytest.raises(ValueError):
+        bench.hidden_passed(0, {"passed": 1, "failed": 0, "error": 0, "skipped": 0}, None)
+
+
+def test_a_non_discriminating_task_is_refused(tmp_path, monkeypatch):
+    monkeypatch.setattr(bench, "BENCH_HOME", tmp_path)
+    null = tmp_path / "runs" / "TX" / "null"
+    null.mkdir(parents=True)
+    (null / "verify.json").write_text(json.dumps({"hidden_pass": True, "counts": {
+        "passed": 3, "failed": 0, "error": 0, "skipped": 0}}))
+    arm = tmp_path / "runs" / "TX" / "codex" / "repo"
+    arm.mkdir(parents=True)
+    _git(arm, "init", "-q")
+    (arm / "a.txt").write_text("x")
+    _git(arm, "add", "-A")
+    _git(arm, "commit", "-qm", "base")
+    with pytest.raises(SystemExit, match="does not discriminate"):
+        bench.verify({"id": "TX", "merge": "0" * 40, "hidden_tests": []}, "codex")
+
+
+def test_report_never_reads_an_empty_audit_as_clean(tmp_path, monkeypatch):
+    monkeypatch.setattr(bench, "BENCH_HOME", tmp_path)
+    for arm, paths in (("codex", []), ("claude", ["c:\\elsewhere"])):
+        target = tmp_path / "runs" / "TX" / arm
+        target.mkdir(parents=True)
+        (target / "run.json").write_text(json.dumps({"task": "TX", "arm": arm, "outside_paths": paths}))
+    rows = {row["arm"]: row["contamination"] for row in bench.report()}
+    assert rows == {"codex": "unverified", "claude": "suspect"}

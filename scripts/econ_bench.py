@@ -113,17 +113,18 @@ def codex_usage(lines: Iterable[str]) -> dict[str, Any]:
             continue
         if not isinstance(event, dict) or event.get("type") != "turn.completed":
             continue
+        # Every completed turn counts; one without a usage object leaves all counters short.
+        turns += 1
         usage = event.get("usage")
         if not isinstance(usage, dict):
             continue
-        turns += 1
         for source, key in mapping.items():
             value = _int(usage.get(source))
             if value is not None:
                 totals[key] = (totals[key] or 0) + value
                 reported[key] += 1
     for key in USAGE_KEYS:
-        if reported[key] != turns:
+        if not turns or reported[key] != turns:
             totals[key] = None
     # Codex reports input including the cached part; keep uncached input separately.
     if totals["input_units"] is not None and totals["cache_read_units"] is not None:
@@ -149,8 +150,9 @@ _ABS_PATH = re.compile(r"(?i)(?:[a-z]:[\\/]|\\\\|(?<![\w.])/(?:[a-z]/|home/|user
 def outside_paths(stdout: str, repo: Path) -> list[str]:
     """Absolute paths an arm's commands or tool calls named outside its own repository.
 
-    Isolation is not enforced by an OS sandbox on this host; this audit makes every
-    such access visible in the row, and the report treats a non-empty list as suspect.
+    Isolation is not enforced by an OS sandbox on this host, and the audit is
+    incomplete: relative paths and code the arm runs through pytest are not seen. A
+    non-empty list marks the row suspect; an empty one proves nothing.
     """
     root = os.path.normcase(os.path.normpath(str(repo)))
     found = []
@@ -281,12 +283,27 @@ def pytest_counts(output: str) -> dict[str, int]:
     return counts
 
 
+# Run pytest from the benchmark interpreter's own installation: -E ignores PYTHON*
+# variables and -P keeps the working directory off sys.path, so an arm-written pytest.py,
+# _pytest/ or plugin module cannot replace the runner. The repository is appended
+# after pytest is imported, so its modules never shadow the runner or the stdlib.
+_TRUSTED_RUNNER = (
+    "import sys, pytest; root = sys.argv[1]; sys.path.append(root); "
+    "sys.exit(pytest.main(sys.argv[2:]))"
+)
+
+
+def trusted_pytest_command(repo: Path, tests: Iterable[str]) -> list[str]:
+    return [sys.executable, "-E", "-P", "-c", _TRUSTED_RUNNER, str(repo), *tests, "-q", "-p", "no:cacheprovider",
+            "--rootdir", str(repo)]
+
+
 def hidden_passed(returncode: int, counts: Mapping[str, int], baseline: Mapping[str, int] | None) -> bool:
     """All verifier tests ran and passed: nothing failed, and no more were skipped than on the base."""
     if returncode != 0 or counts["failed"] or counts["error"] or not counts["passed"]:
         return False
     if baseline is None:
-        return counts["skipped"] == 0
+        raise ValueError("no untouched-base baseline: verify the null arm first")
     expected = sum(baseline.get(key, 0) for key in ("passed", "failed", "error", "skipped"))
     return (counts["skipped"] <= baseline.get("skipped", 0)
             and counts["passed"] + counts["skipped"] == expected)
@@ -295,6 +312,17 @@ def hidden_passed(returncode: int, counts: Mapping[str, int], baseline: Mapping[
 def verify(task: Mapping[str, Any], arm: str) -> dict[str, Any]:
     target = arm_dir(task["id"], arm)
     repo = target / "repo"
+    # Refuse before touching the workspace: an arm is judged only against a base that
+    # demonstrably fails the same verifier.
+    baseline = None
+    if arm != "null":
+        null_file = arm_dir(task["id"], "null") / "verify.json"
+        if not null_file.exists():
+            raise SystemExit("verify the null arm of this task first")
+        null = json.loads(null_file.read_text(encoding="utf-8"))
+        if null.get("hidden_pass") is not False or not (null["counts"]["failed"] or null["counts"]["error"]):
+            raise SystemExit("task does not discriminate: the untouched base passes its verifier")
+        baseline = null["counts"]
     git("add", "-A", cwd=repo)
     diff_stat = git("diff", "--cached", "--shortstat", cwd=repo).decode().strip()
     changed = git("diff", "--cached", "--name-only", cwd=repo).decode().split()
@@ -311,14 +339,18 @@ def verify(task: Mapping[str, Any], arm: str) -> dict[str, Any]:
         (repo / rel).parent.mkdir(parents=True, exist_ok=True)
         (repo / rel).write_bytes(git("show", f"{task['merge']}:{rel}", cwd=ROOT))
     started = time.time()
-    proc = subprocess.run([sys.executable, "-m", "pytest", *task["hidden_tests"], "-q", "-p", "no:cacheprovider"],
-                          cwd=repo, capture_output=True, timeout=1800)
+    proc = subprocess.run(trusted_pytest_command(repo, task["hidden_tests"]), cwd=repo, capture_output=True,
+                          timeout=1800)
     output = proc.stdout.decode("utf-8", "replace")
-    (target / "verify.txt").write_text(output[-40000:], encoding="utf-8")
+    (target / "verify.txt").write_text(output[-40000:] + "\n--- stderr ---\n"
+                                       + proc.stderr.decode("utf-8", "replace")[-10000:], encoding="utf-8")
     counts = pytest_counts(output)
-    null_file = arm_dir(task["id"], "null") / "verify.json"
-    baseline = json.loads(null_file.read_text(encoding="utf-8"))["counts"] if null_file.exists() and arm != "null" else None
-    result = {"task": task["id"], "arm": arm, "hidden_pass": hidden_passed(proc.returncode, counts, baseline),
+    if arm == "null":
+        # The untouched base must fail the verifier, or the task does not discriminate.
+        passed: bool | None = proc.returncode == 0 and not counts["failed"] and not counts["error"]
+    else:
+        passed = hidden_passed(proc.returncode, counts, baseline)
+    result = {"task": task["id"], "arm": arm, "hidden_pass": passed,
               "counts": counts, "baseline_counts": baseline, "infrastructure_reverted": tampered,
               "verify_seconds": round(time.time() - started, 1),
               "diff_stat": diff_stat, "changed_files": changed,
@@ -341,6 +373,9 @@ def report() -> list[dict[str, Any]]:
         row = json.loads(run_file.read_text(encoding="utf-8"))
         verify_file = run_file.with_name("verify.json")
         row["verify"] = json.loads(verify_file.read_text(encoding="utf-8")) if verify_file.exists() else None
+        # No OS isolation: an arm can run arbitrary code through the test runner, so the
+        # audit can show contamination but never prove its absence.
+        row["contamination"] = "suspect" if row.get("outside_paths") else "unverified"
         rows.append(row)
     return rows
 
