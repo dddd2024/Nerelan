@@ -13,6 +13,9 @@ the launcher's client session and without a terminal:
     python -m reverse_agent.platform_v1.supervisor_requests --state-dir DIR admit \
         --preset day --goal G1 --goal G2
 
+With a continuous preset, ``--separate-run`` (on both) opens a run beside the active
+ones and ``--append-to-window W1`` names the run to join; neither joins a matching run.
+
 ``admit`` (#1893) is ``preflight`` and ``activate`` in one request: the host computes
 the scope and route preview once, digest-confirms it and admits. ``preflight`` stays
 for read-only inspection.
@@ -79,10 +82,10 @@ _ID = re.compile(r"[a-z0-9]{8,32}")
 _REQUEST, _RESULT = ".request.json", ".result.json"
 _FIELDS = {
     "draft": {"action", "text", "repository", "preset"},
-    "preflight": {"action", "goal_ids", "preset"},
-    "activate": {"action", "goal_ids", "preset", "card_digest", "requested_by"},
+    "preflight": {"action", "goal_ids", "preset", "separate_run", "append_to_window"},
+    "activate": {"action", "goal_ids", "preset", "card_digest", "requested_by", "separate_run", "append_to_window"},
     # #1893: one-request admission; the host computes scope and route preview once.
-    "admit": {"action", "goal_ids", "preset", "requested_by"},
+    "admit": {"action", "goal_ids", "preset", "requested_by", "separate_run", "append_to_window"},
     # Owner decision 2026-11-14: an external agent may also read state, stop a window
     # and retry a stopped step, as the Owner can in the client.
     "status": {"action", "goal_id"},
@@ -257,15 +260,17 @@ class SupervisorRequests:
                 result = self._host._quick_start().draft(text, repository, preset=preset)
             elif action == "preflight":
                 goal_ids = payload.get("goal_ids")
-                result = admission.preflight(goal_ids, **admission.supervisor_request(goal_ids, payload.get("preset")))
+                result = admission.preflight(goal_ids, **admission.supervisor_request(goal_ids, payload.get("preset")),
+                                             **_run_choice(payload))
             elif action == "activate":
                 result = window_to_dict(admission.admit_from_supervisor(
                     payload.get("goal_ids"), preset=payload.get("preset"),
-                    card_digest=payload.get("card_digest"), requested_by=payload.get("requested_by", "")))
+                    card_digest=payload.get("card_digest"), requested_by=payload.get("requested_by", ""),
+                    **_run_choice(payload)))
             elif action == "admit":
                 result = window_to_dict(admission.admit_once_from_supervisor(
                     payload.get("goal_ids"), preset=payload.get("preset"),
-                    requested_by=payload.get("requested_by", "")))
+                    requested_by=payload.get("requested_by", ""), **_run_choice(payload)))
             elif action == "status":
                 result = self._status(payload.get("goal_id", ""))
             elif action == "stop_window":
@@ -351,22 +356,31 @@ class SupervisorRequests:
         return result
 
     def _status(self, goal_id: Any) -> dict[str, Any]:
-        """Read-only: the active window and the recent Goals, or one Goal with its retry options."""
+        """Read-only: the active windows and the recent Goals, or one Goal with its retry options."""
         control = self._host._control_store
-        active = control.active_window()
+        active = [window_to_dict(window) for window in control.active_windows()]
+        windows = {"active_window": active[-1] if active else None, "active_windows": active}
         coordinator = getattr(self._host, "_coordinator", None)
         coord_status = coordinator.status() if coordinator is not None else None
         if goal_id:
             if not _ref(goal_id):
                 raise TaskStoreError("supervisor_request_invalid")
             goal = control.get_goal(goal_id)
-            return {"active_window": window_to_dict(active) if active else None,
+            return {**windows,
                     "coordinator": coord_status,
                     "goal": self._goal_summary(goal), "retry": self._host._goal_service.retry_options(goal.id)}
         goals = control.list_goals(limit=STATUS_GOALS)
-        return {"active_window": window_to_dict(active) if active else None,
+        return {**windows,
                 "coordinator": coord_status,
                 "goals": [self._goal_summary(goal) for goal in goals]}
+
+
+def _run_choice(payload: dict[str, Any]) -> dict[str, Any]:
+    """Which continuous run the Goals go to: a separate one, a named one, or (neither) the default."""
+    separate_run, append_to_window = payload.get("separate_run", False), payload.get("append_to_window", "")
+    if type(separate_run) is not bool or append_to_window != "" and not _ref(append_to_window):
+        raise TaskStoreError("supervisor_request_invalid")
+    return {"separate_run": separate_run, "append_to_window": append_to_window}
 
 
 def _action(raw: bytes | None) -> Any:
@@ -459,6 +473,9 @@ def main(argv: list[str] | None = None) -> int:
         sub = actions.add_parser(name)
         sub.add_argument("--preset", required=True)
         sub.add_argument("--goal", action="append", required=True, dest="goal_ids")
+        run = sub.add_mutually_exclusive_group()
+        run.add_argument("--separate-run", action="store_true")
+        run.add_argument("--append-to-window", default="")
         if name == "activate":
             sub.add_argument("--card-digest", required=True)
         if name in ("activate", "admit"):
@@ -483,7 +500,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if not args.state_dir:
         parser.error("--state-dir or REVERSE_AGENT_TASK_DB_DIR is required")
-    payload = {key: value for key, value in vars(args).items() if key not in {"state_dir", "wait", "grace"}}
+    payload = {key: value for key, value in vars(args).items() if key not in {"state_dir", "wait", "grace"}
+               and (value or key not in {"separate_run", "append_to_window"})}
     answer = submit(args.state_dir, payload, wait_seconds=args.wait, taken_grace_seconds=args.grace)
     _write_stdout(json.dumps(answer, ensure_ascii=False, indent=1) + "\n")
     return 0 if answer.get("ok") else 1

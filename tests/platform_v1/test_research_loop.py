@@ -28,8 +28,10 @@ class Goals:
         self.requests = []
         self.launches = []
         self.windows = [SimpleNamespace(id="window", status="ACTIVE", repositories=("owner/research",))]
-        self.control_store = SimpleNamespace(active_window=lambda: next(
-            (w for w in self.windows if w.status == "ACTIVE"), None))
+        self.control_store = SimpleNamespace(
+            active_window=lambda: next((w for w in reversed(self.windows) if w.status == "ACTIVE"), None),
+            active_windows=lambda: tuple(w for w in self.windows if w.status == "ACTIVE"),
+        )
 
     def create(self, payload):
         key = payload["idempotency_key"]
@@ -239,6 +241,22 @@ class ResearchLoopTests(unittest.TestCase):
         self.launch()
         self.assertEqual(self.state()["state"], "RUNNING")
         self.assertEqual(self.goals.windows[0].id, "existing")
+
+    def test_selects_matching_repository_across_active_windows(self):
+        launched_windows = []
+        original_launch = self.goals.launch
+
+        def record_launch(goal_id, **kwargs):
+            launched_windows.append(kwargs.get("window_id"))
+            return original_launch(goal_id, **kwargs)
+
+        self.goals.launch = record_launch
+        self.goals.windows = [
+            SimpleNamespace(id="research-win", status="ACTIVE", repositories=("owner/research",)),
+            SimpleNamespace(id="other-win", status="ACTIVE", repositories=("owner/other",)),
+        ]
+        self.launch()
+        self.assertEqual(launched_windows, ["research-win"])
 
     def test_conflict_continues(self):
         first = self.task("first", {"seed": "first\n"}, self.base)
