@@ -22,6 +22,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -126,10 +127,14 @@ def codex_usage(lines: Iterable[str]) -> dict[str, Any]:
     for key in USAGE_KEYS:
         if not turns or reported[key] != turns:
             totals[key] = None
-    # Codex reports input including the cached part; keep uncached input separately.
-    if totals["input_units"] is not None and totals["cache_read_units"] is not None:
-        totals["input_units"] -= totals["cache_read_units"]
-    return {"usage": totals, "turns": turns, "list_price_usd": None}
+    # Codex reports input including the cached part. Uncached input is known only when
+    # both totals are; the cache-inclusive figure is kept under its own name.
+    inclusive = totals["input_units"]
+    if inclusive is not None and totals["cache_read_units"] is not None:
+        totals["input_units"] = inclusive - totals["cache_read_units"]
+    else:
+        totals["input_units"] = None
+    return {"usage": totals, "input_inclusive_units": inclusive, "turns": turns, "list_price_usd": None}
 
 
 def claude_result(stdout: str) -> dict[str, Any]:
@@ -298,15 +303,45 @@ def trusted_pytest_command(repo: Path, tests: Iterable[str]) -> list[str]:
             "--rootdir", str(repo)]
 
 
-def hidden_passed(returncode: int, counts: Mapping[str, int], baseline: Mapping[str, int] | None) -> bool:
-    """All verifier tests ran and passed: nothing failed, and no more were skipped than on the base."""
+def hidden_passed(returncode: int, counts: Mapping[str, int], reference: Mapping[str, int] | None) -> bool:
+    """All verifier tests ran and passed: exactly as many passed as on the reference
+    solution, nothing failed, and no more were skipped than there."""
     if returncode != 0 or counts["failed"] or counts["error"] or not counts["passed"]:
         return False
-    if baseline is None:
-        raise ValueError("no untouched-base baseline: verify the null arm first")
-    expected = sum(baseline.get(key, 0) for key in ("passed", "failed", "error", "skipped"))
-    return (counts["skipped"] <= baseline.get("skipped", 0)
-            and counts["passed"] + counts["skipped"] == expected)
+    if reference is None:
+        raise ValueError("no reference inventory: the merged solution must be verified first")
+    return (counts["skipped"] <= reference.get("skipped", 0)
+            and counts["passed"] == reference.get("passed", 0))
+
+
+def reference_counts(task: Mapping[str, Any]) -> dict[str, int]:
+    """The verifier's test inventory, taken from the merged reference solution.
+
+    The untouched base cannot supply it: a verifier that imports a name the base lacks
+    fails at collection and reports one error in place of every test it holds.
+    """
+    target = BENCH_HOME / "reference" / task["id"]
+    cached = target / "reference.json"
+    if cached.exists():
+        return json.loads(cached.read_text(encoding="utf-8"))["counts"]
+    repo = target / "repo"
+    if repo.exists():
+        shutil.rmtree(repo)
+    repo.mkdir(parents=True)
+    archive = git("archive", "--format=tar", task["merge"], cwd=ROOT)
+    with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+        tar.extractall(repo, filter="data")
+    proc = subprocess.run(trusted_pytest_command(repo, task["hidden_tests"]), cwd=repo, capture_output=True,
+                          timeout=1800)
+    output = proc.stdout.decode("utf-8", "replace")
+    counts = pytest_counts(output)
+    shutil.rmtree(repo)
+    if proc.returncode != 0 or counts["failed"] or counts["error"] or not counts["passed"]:
+        (target / "reference.txt").write_text(output[-40000:], encoding="utf-8")
+        raise SystemExit(f"the reference solution of {task['id']} does not pass its own verifier")
+    cached.write_text(json.dumps({"task": task["id"], "merge": task["merge"], "counts": counts}, indent=2),
+                      encoding="utf-8")
+    return counts
 
 
 def verify(task: Mapping[str, Any], arm: str) -> dict[str, Any]:
@@ -322,7 +357,7 @@ def verify(task: Mapping[str, Any], arm: str) -> dict[str, Any]:
         null = json.loads(null_file.read_text(encoding="utf-8"))
         if null.get("hidden_pass") is not False or not (null["counts"]["failed"] or null["counts"]["error"]):
             raise SystemExit("task does not discriminate: the untouched base passes its verifier")
-        baseline = null["counts"]
+        baseline = reference_counts(task)
     git("add", "-A", cwd=repo)
     diff_stat = git("diff", "--cached", "--shortstat", cwd=repo).decode().strip()
     changed = git("diff", "--cached", "--name-only", cwd=repo).decode().split()
@@ -351,7 +386,7 @@ def verify(task: Mapping[str, Any], arm: str) -> dict[str, Any]:
     else:
         passed = hidden_passed(proc.returncode, counts, baseline)
     result = {"task": task["id"], "arm": arm, "hidden_pass": passed,
-              "counts": counts, "baseline_counts": baseline, "infrastructure_reverted": tampered,
+              "counts": counts, "reference_counts": baseline, "infrastructure_reverted": tampered,
               "verify_seconds": round(time.time() - started, 1),
               "diff_stat": diff_stat, "changed_files": changed,
               "touched_product": any(not path.startswith("tests/") for path in changed)}

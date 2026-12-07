@@ -71,10 +71,13 @@ def test_codex_usage_with_a_turn_missing_a_counter_makes_that_counter_unknown():
     lines = [json.dumps({"type": "turn.completed", "usage": {"input_tokens": 100, "cached_input_tokens": 60,
                                                              "output_tokens": 5}}),
              json.dumps({"type": "turn.completed", "usage": {"input_tokens": 100, "output_tokens": 5}})]
-    usage = bench.codex_usage(lines)["usage"]
+    parsed = bench.codex_usage(lines)
+    usage = parsed["usage"]
     assert usage["cache_read_units"] is None
-    # Cached input cannot be separated without a complete cached total.
-    assert usage["input_units"] == 200 and usage["output_units"] == 10
+    # Cached input cannot be separated without a complete cached total: uncached input is
+    # unknown, and the cache-inclusive total is kept under its own name.
+    assert usage["input_units"] is None and parsed["input_inclusive_units"] == 200
+    assert usage["output_units"] == 10
 
 
 def test_claude_stream_json_uses_the_final_result_event():
@@ -108,11 +111,11 @@ def test_null_and_host_arms_are_never_run_natively(monkeypatch):
 
 
 @pytest.mark.parametrize("returncode,counts,baseline,expected", [
-    (0, {"passed": 10, "failed": 0, "error": 0, "skipped": 0}, {"passed": 8, "failed": 2, "error": 0, "skipped": 0}, True),
+    (0, {"passed": 10, "failed": 0, "error": 0, "skipped": 0}, {"passed": 10, "failed": 0, "error": 0, "skipped": 0}, True),
     # An arm-side skip of verifier tests is not a pass.
-    (0, {"passed": 8, "failed": 0, "error": 0, "skipped": 2}, {"passed": 8, "failed": 2, "error": 0, "skipped": 0}, False),
+    (0, {"passed": 8, "failed": 0, "error": 0, "skipped": 2}, {"passed": 10, "failed": 0, "error": 0, "skipped": 0}, False),
     # Fewer tests ran than the verifier holds.
-    (0, {"passed": 8, "failed": 0, "error": 0, "skipped": 0}, {"passed": 8, "failed": 2, "error": 0, "skipped": 0}, False),
+    (0, {"passed": 8, "failed": 0, "error": 0, "skipped": 0}, {"passed": 10, "failed": 0, "error": 0, "skipped": 0}, False),
     (1, {"passed": 9, "failed": 1, "error": 0, "skipped": 0}, None, False),
     (0, {"passed": 0, "failed": 0, "error": 0, "skipped": 0}, None, False),
 ])
@@ -209,3 +212,44 @@ def test_report_never_reads_an_empty_audit_as_clean(tmp_path, monkeypatch):
         (target / "run.json").write_text(json.dumps({"task": "TX", "arm": arm, "outside_paths": paths}))
     rows = {row["arm"]: row["contamination"] for row in bench.report()}
     assert rows == {"codex": "unverified", "claude": "suspect"}
+
+
+def test_cache_unknown_leaves_uncached_input_unknown_and_keeps_the_inclusive_total():
+    lines = [json.dumps({"type": "turn.completed", "usage": {"input_tokens": 100, "output_tokens": 5}})]
+    parsed = bench.codex_usage(lines)
+    assert parsed["usage"]["input_units"] is None
+    assert parsed["input_inclusive_units"] == 100
+
+
+def test_inventory_comes_from_the_reference_when_the_base_cannot_collect(tmp_path, monkeypatch):
+    """A verifier importing a name the base lacks errors at collection on the base; a
+    correct arm must still pass against the reference solution's full inventory."""
+    source = tmp_path / "source"
+    (source / "tests").mkdir(parents=True)
+    _git(source, "init", "-q")
+    (source / "mod.py").write_text("def f():\n    return 1\n")
+    (source / "tests" / "test_mod.py").write_text("from mod import f\n\ndef test_old():\n    assert f() == 1\n")
+    _git(source, "add", "-A")
+    _git(source, "commit", "-q", "-m", "base")
+    solution = "def f():\n    return 1\n\ndef g():\n    return 2\n"
+    (source / "mod.py").write_text(solution)
+    (source / "tests" / "test_mod.py").write_text(
+        "from mod import f, g\n\ndef test_f():\n    assert f() == 1\n\n"
+        "def test_g():\n    assert g() == 2\n\ndef test_both():\n    assert f() + g() == 3\n")
+    _git(source, "commit", "-qam", "solution")
+    monkeypatch.setattr(bench, "ROOT", source)
+    monkeypatch.setattr(bench, "BENCH_HOME", tmp_path / "home")
+    task = {"id": "TY", "merge": _git(source, "rev-parse", "HEAD"), "statement": "x",
+            "visible_tests": ["tests/test_mod.py"], "hidden_tests": ["tests/test_mod.py"]}
+    bench.prepare(task, "null")
+    null = bench.verify(task, "null")
+    assert null["hidden_pass"] is False and null["counts"]["error"] == 1
+    repo = bench.prepare(task, "codex")
+    (repo / "mod.py").write_text(solution)
+    result = bench.verify(task, "codex")
+    assert result["reference_counts"]["passed"] == 3
+    assert result["hidden_pass"] is True
+    # A partial solution that passes fewer tests than the reference is not a pass.
+    partial = bench.prepare({**task, "id": "TY"}, "claude")
+    (partial / "mod.py").write_text("def f():\n    return 1\n\ndef g():\n    return 3\n")
+    assert bench.verify(task, "claude")["hidden_pass"] is False
