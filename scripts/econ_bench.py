@@ -42,6 +42,8 @@ ARMS = {
     "claude-opus": {"executor": "claude_code", "model": "opus"},
     # The untouched base: the hidden verifier must fail here, or the task does not discriminate.
     "null": {"executor": "none", "model": None},
+    # Nerelan arms: prepared and verified here, run through the production host (``record``).
+    "nerelan": {"executor": "host", "model": None},
 }
 
 
