@@ -22,7 +22,6 @@ import io
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import tarfile
@@ -86,12 +85,7 @@ def prepare(task: Mapping[str, Any], arm: str) -> Path:
     for args in (("init", "-q"), ("add", "-A"), ("-c", "user.name=bench", "-c", "user.email=bench@localhost",
                                                   "commit", "-q", "-m", "frozen base")):
         git(*args, cwd=repo)
-    hidden = BENCH_HOME / "hidden" / task["id"]
-    if not hidden.exists():
-        for rel in task["hidden_tests"]:
-            out = hidden / rel
-            out.parent.mkdir(parents=True, exist_ok=True)
-            out.write_bytes(git("show", f"{task['merge']}:{rel}", cwd=ROOT))
+    # The hidden verifier is never written to disk before the arm has finished (see verify).
     (target / "meta.json").write_text(json.dumps({"task": task["id"], "arm": arm, "base": base,
                                                   "prompt": task_prompt(task)}, indent=2), encoding="utf-8")
     return repo
@@ -102,8 +96,13 @@ def _int(value: Any) -> int | None:
 
 
 def codex_usage(lines: Iterable[str]) -> dict[str, Any]:
-    """Sum ``turn.completed`` usage from ``codex exec --json``; absent fields stay None."""
+    """Sum ``turn.completed`` usage from ``codex exec --json``.
+
+    A counter is known only if every turn reported it: one turn without a figure makes
+    the total UNKNOWN (None), never a partial sum that reads as a smaller real number.
+    """
     totals: dict[str, int | None] = {key: None for key in USAGE_KEYS}
+    reported = {key: 0 for key in USAGE_KEYS}
     turns = 0
     mapping = {"input_tokens": "input_units", "cached_input_tokens": "cache_read_units",
                "output_tokens": "output_units", "reasoning_output_tokens": "reasoning_units"}
@@ -122,10 +121,73 @@ def codex_usage(lines: Iterable[str]) -> dict[str, Any]:
             value = _int(usage.get(source))
             if value is not None:
                 totals[key] = (totals[key] or 0) + value
+                reported[key] += 1
+    for key in USAGE_KEYS:
+        if reported[key] != turns:
+            totals[key] = None
     # Codex reports input including the cached part; keep uncached input separately.
     if totals["input_units"] is not None and totals["cache_read_units"] is not None:
         totals["input_units"] -= totals["cache_read_units"]
     return {"usage": totals, "turns": turns, "list_price_usd": None}
+
+
+def claude_result(stdout: str) -> dict[str, Any]:
+    """The final ``result`` event of ``--output-format stream-json`` (or a single JSON document)."""
+    for line in reversed(stdout.splitlines()):
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and event.get("type") == "result":
+            return event
+    raise ValueError("no result event")
+
+
+_ABS_PATH = re.compile(r"(?i)(?:[a-z]:[\\/]|\\\\|(?<![\w.])/(?:[a-z]/|home/|users/|tmp/|etc/))[^\s\"'`]*")
+
+
+def outside_paths(stdout: str, repo: Path) -> list[str]:
+    """Absolute paths an arm's commands or tool calls named outside its own repository.
+
+    Isolation is not enforced by an OS sandbox on this host; this audit makes every
+    such access visible in the row, and the report treats a non-empty list as suspect.
+    """
+    root = os.path.normcase(os.path.normpath(str(repo)))
+    found = []
+    for line in stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        for match in _ABS_PATH.findall(chr(10).join(_strings(_tool_inputs(event)))):
+            path = os.path.normcase(os.path.normpath(match.rstrip(".,;:)]}")))
+            if not (path == root or path.startswith(root + os.sep)) and path not in found:
+                found.append(path)
+    return found
+
+
+def _strings(value: Any) -> list[str]:
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        return [text for item in value.values() for text in _strings(item)]
+    if isinstance(value, list):
+        return [text for item in value for text in _strings(item)]
+    return []
+
+
+def _tool_inputs(event: Any) -> list[Any]:
+    """Commands and tool inputs only (model prose and tool output are not access)."""
+    if not isinstance(event, dict):
+        return []
+    item = event.get("item")
+    if isinstance(item, dict) and item.get("type") == "command_execution":
+        return [item.get("command")]
+    message = event.get("message")
+    if event.get("type") == "assistant" and isinstance(message, dict):
+        return [block.get("input") for block in message.get("content") or []
+                if isinstance(block, dict) and block.get("type") == "tool_use"]
+    return []
 
 
 def claude_usage(document: Mapping[str, Any]) -> dict[str, Any]:
@@ -156,6 +218,9 @@ def quota_snapshot(executor: str) -> dict[str, Any] | None:
 
 def run(task: Mapping[str, Any], arm: str) -> dict[str, Any]:
     spec = ARMS[arm]
+    if spec["executor"] not in ("codex", "claude_code"):
+        raise SystemExit(f"arm {arm} has no native run: the null arm is never run and host arms run "
+                         "through the production host (record)")
     target = arm_dir(task["id"], arm)
     repo = target / "repo"
     prompt = task_prompt(task)
@@ -168,10 +233,12 @@ def run(task: Mapping[str, Any], arm: str) -> dict[str, Any]:
                    "-c", 'approval_policy="never"', "-c", 'model_provider="openai"',
                    *(["-c", 'windows.sandbox="elevated"'] if os.name == "nt" else []), "-"]
     else:
-        command = ["claude", "-p", "--output-format", "json", "--model", spec["model"],
+        # No general shell or interpreter: file tools (confined to the working directory
+        # in non-interactive mode), the test runner and read-only git.
+        command = ["claude", "-p", "--output-format", "stream-json", "--verbose", "--model", spec["model"],
                    "--no-session-persistence", "--permission-mode", "acceptEdits",
                    "--allowedTools", "Read", "Edit", "Write", "Glob", "Grep",
-                   "Bash(python -m pytest:*)", "Bash(python:*)", "Bash(git diff:*)", "Bash(git status:*)"]
+                   "Bash(python -m pytest:*)", "Bash(git diff:*)", "Bash(git status:*)"]
     try:
         proc = subprocess.run(command, cwd=repo, input=prompt.encode(), capture_output=True,
                               timeout=TIMEOUT_SECONDS)
@@ -187,25 +254,42 @@ def run(task: Mapping[str, Any], arm: str) -> dict[str, Any]:
         parsed = codex_usage(stdout.splitlines())
     else:
         try:
-            parsed = claude_usage(json.loads(stdout))
+            parsed = claude_usage(claude_result(stdout))
         except ValueError:
             parsed = {"usage": {key: None for key in USAGE_KEYS}, "turns": None, "list_price_usd": None}
     row = {"task": task["id"], "arm": arm, "executor": spec["executor"], "model": spec["model"],
            "exit_code": code, "timed_out": timed_out, "wall_seconds": round(wall, 1),
-           "quota_before": before, "quota_after": quota_snapshot(spec["executor"]), **parsed}
+           "quota_before": before, "quota_after": quota_snapshot(spec["executor"]),
+           "isolation": "not_enforced_audited", "outside_paths": outside_paths(stdout, repo), **parsed}
     (target / "run.json").write_text(json.dumps(row, indent=2), encoding="utf-8")
     return row
 
 
-_SUMMARY = re.compile(r"(\d+) (passed|failed|error|errors)")
+_SUMMARY = re.compile(r"(\d+) (passed|failed|errors|error|skipped|xfailed|xpassed|deselected)")
+# Files that change how pytest collects or runs tests. An arm may not bring its own.
+_TEST_INFRASTRUCTURE = re.compile(r"(^|/)(conftest\.py|pytest\.ini|pyproject\.toml|setup\.cfg|tox\.ini|"
+                                  r"sitecustomize\.py|usercustomize\.py|[^/]+\.pth)$")
 
 
 def pytest_counts(output: str) -> dict[str, int]:
-    counts = {"passed": 0, "failed": 0, "error": 0}
+    counts = {"passed": 0, "failed": 0, "error": 0, "skipped": 0}
     tail = output.strip().splitlines()[-1] if output.strip() else ""
     for number, word in _SUMMARY.findall(tail):
-        counts["error" if word.startswith("error") else word] += int(number)
+        key = "error" if word.startswith("error") else word
+        if key in counts:
+            counts[key] += int(number)
     return counts
+
+
+def hidden_passed(returncode: int, counts: Mapping[str, int], baseline: Mapping[str, int] | None) -> bool:
+    """All verifier tests ran and passed: nothing failed, and no more were skipped than on the base."""
+    if returncode != 0 or counts["failed"] or counts["error"] or not counts["passed"]:
+        return False
+    if baseline is None:
+        return counts["skipped"] == 0
+    expected = sum(baseline.get(key, 0) for key in ("passed", "failed", "error", "skipped"))
+    return (counts["skipped"] <= baseline.get("skipped", 0)
+            and counts["passed"] + counts["skipped"] == expected)
 
 
 def verify(task: Mapping[str, Any], arm: str) -> dict[str, Any]:
@@ -215,16 +299,28 @@ def verify(task: Mapping[str, Any], arm: str) -> dict[str, Any]:
     diff_stat = git("diff", "--cached", "--shortstat", cwd=repo).decode().strip()
     changed = git("diff", "--cached", "--name-only", cwd=repo).decode().split()
     (target / "arm.diff").write_bytes(git("diff", "--cached", cwd=repo))
-    hidden = BENCH_HOME / "hidden" / task["id"]
+    # Restore trusted test infrastructure: an arm's conftest.py or pytest config could
+    # skip or rewrite the verifier. Such changes are reverted and reported.
+    tampered = [path for path in changed if _TEST_INFRASTRUCTURE.search(path)]
+    for path in tampered:
+        try:
+            (repo / path).write_bytes(git("show", f"HEAD:{path}", cwd=repo))
+        except subprocess.CalledProcessError:
+            (repo / path).unlink(missing_ok=True)
     for rel in task["hidden_tests"]:
-        shutil.copyfile(hidden / rel, repo / rel)
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (repo / rel).write_bytes(git("show", f"{task['merge']}:{rel}", cwd=ROOT))
     started = time.time()
     proc = subprocess.run([sys.executable, "-m", "pytest", *task["hidden_tests"], "-q", "-p", "no:cacheprovider"],
                           cwd=repo, capture_output=True, timeout=1800)
     output = proc.stdout.decode("utf-8", "replace")
     (target / "verify.txt").write_text(output[-40000:], encoding="utf-8")
-    result = {"task": task["id"], "arm": arm, "hidden_pass": proc.returncode == 0,
-              "counts": pytest_counts(output), "verify_seconds": round(time.time() - started, 1),
+    counts = pytest_counts(output)
+    null_file = arm_dir(task["id"], "null") / "verify.json"
+    baseline = json.loads(null_file.read_text(encoding="utf-8"))["counts"] if null_file.exists() and arm != "null" else None
+    result = {"task": task["id"], "arm": arm, "hidden_pass": hidden_passed(proc.returncode, counts, baseline),
+              "counts": counts, "baseline_counts": baseline, "infrastructure_reverted": tampered,
+              "verify_seconds": round(time.time() - started, 1),
               "diff_stat": diff_stat, "changed_files": changed,
               "touched_product": any(not path.startswith("tests/") for path in changed)}
     (target / "verify.json").write_text(json.dumps(result, indent=2), encoding="utf-8")

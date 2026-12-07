@@ -1,6 +1,9 @@
 import importlib.util
 import json
+import os
 from pathlib import Path
+
+import pytest
 
 _SPEC = importlib.util.spec_from_file_location(
     "econ_bench", Path(__file__).resolve().parents[2] / "scripts" / "econ_bench.py")
@@ -20,7 +23,8 @@ def test_codex_usage_sums_turns_and_separates_cached_input():
     parsed = bench.codex_usage(lines)
     assert parsed["turns"] == 2
     assert parsed["usage"] == {"input_units": 500, "cache_read_units": 1000, "cache_write_units": None,
-                               "output_units": 70, "reasoning_units": 10}
+                               # Only one of the two turns reported reasoning: the total is UNKNOWN.
+                               "output_units": 70, "reasoning_units": None}
     assert parsed["list_price_usd"] is None
 
 
@@ -43,9 +47,10 @@ def test_claude_usage_maps_fields_and_keeps_missing_ones_unknown():
 
 
 def test_pytest_counts_reads_the_summary_line():
-    assert bench.pytest_counts("..F\n2 passed, 1 failed in 0.3s") == {"passed": 2, "failed": 1, "error": 0}
-    assert bench.pytest_counts("E\n1 error in 0.1s") == {"passed": 0, "failed": 0, "error": 1}
-    assert bench.pytest_counts("") == {"passed": 0, "failed": 0, "error": 0}
+    assert bench.pytest_counts("..F\n2 passed, 1 failed in 0.3s") == {"passed": 2, "failed": 1, "error": 0, "skipped": 0}
+    assert bench.pytest_counts("E\n1 error in 0.1s") == {"passed": 0, "failed": 0, "error": 1, "skipped": 0}
+    assert bench.pytest_counts("3 passed, 2 skipped, 1 deselected in 1s")["skipped"] == 2
+    assert bench.pytest_counts("") == {"passed": 0, "failed": 0, "error": 0, "skipped": 0}
 
 
 def test_prompt_names_visible_tests_and_forbids_commits():
@@ -60,3 +65,101 @@ def test_frozen_tasks_have_hidden_verifiers_and_merges():
     for task in tasks.values():
         assert len(task["merge"]) == 40 and task["hidden_tests"]
         assert all(path.startswith("tests/") for path in task["hidden_tests"])
+
+
+def test_codex_usage_with_a_turn_missing_a_counter_makes_that_counter_unknown():
+    lines = [json.dumps({"type": "turn.completed", "usage": {"input_tokens": 100, "cached_input_tokens": 60,
+                                                             "output_tokens": 5}}),
+             json.dumps({"type": "turn.completed", "usage": {"input_tokens": 100, "output_tokens": 5}})]
+    usage = bench.codex_usage(lines)["usage"]
+    assert usage["cache_read_units"] is None
+    # Cached input cannot be separated without a complete cached total.
+    assert usage["input_units"] == 200 and usage["output_units"] == 10
+
+
+def test_claude_stream_json_uses_the_final_result_event():
+    stdout = "\n".join([json.dumps({"type": "system"}), "garbage",
+                        json.dumps({"type": "result", "usage": {"input_tokens": 3}, "num_turns": 2})])
+    assert bench.claude_usage(bench.claude_result(stdout))["usage"]["input_units"] == 3
+    with pytest.raises(ValueError):
+        bench.claude_result(json.dumps({"type": "assistant"}))
+
+
+def test_outside_paths_reports_commands_and_tool_inputs_outside_the_repo(tmp_path):
+    repo = tmp_path / "repo"
+    inside = str(repo / "tests" / "a.py")
+    outside = str(tmp_path / "hidden" / "t.py")
+    events = [
+        {"type": "item.completed", "item": {"type": "command_execution",
+                                            "command": f"python -m pytest {inside} && type {outside}"}},
+        {"type": "assistant", "message": {"content": [{"type": "tool_use", "input": {"file_path": outside}}]}},
+        # Prose and tool output are not access.
+        {"type": "item.completed", "item": {"type": "agent_message", "text": str(tmp_path / "prose.txt")}},
+    ]
+    found = bench.outside_paths("\n".join(json.dumps(event) for event in events), repo)
+    assert found == [os.path.normcase(os.path.normpath(outside))]
+
+
+def test_null_and_host_arms_are_never_run_natively(monkeypatch):
+    monkeypatch.setattr(bench.subprocess, "run", lambda *a, **k: pytest.fail("no provider call"))
+    for arm in ("null", "nerelan"):
+        with pytest.raises(SystemExit):
+            bench.run({"id": "T", "statement": "x", "visible_tests": ["tests/a.py"]}, arm)
+
+
+@pytest.mark.parametrize("returncode,counts,baseline,expected", [
+    (0, {"passed": 10, "failed": 0, "error": 0, "skipped": 0}, {"passed": 8, "failed": 2, "error": 0, "skipped": 0}, True),
+    # An arm-side skip of verifier tests is not a pass.
+    (0, {"passed": 8, "failed": 0, "error": 0, "skipped": 2}, {"passed": 8, "failed": 2, "error": 0, "skipped": 0}, False),
+    # Fewer tests ran than the verifier holds.
+    (0, {"passed": 8, "failed": 0, "error": 0, "skipped": 0}, {"passed": 8, "failed": 2, "error": 0, "skipped": 0}, False),
+    (1, {"passed": 9, "failed": 1, "error": 0, "skipped": 0}, None, False),
+    (0, {"passed": 0, "failed": 0, "error": 0, "skipped": 0}, None, False),
+])
+def test_hidden_pass_requires_every_verifier_test_to_run_and_pass(returncode, counts, baseline, expected):
+    assert bench.hidden_passed(returncode, counts, baseline) is expected
+
+
+def test_test_infrastructure_paths_are_recognised():
+    for path in ("conftest.py", "tests/platform_v1/conftest.py", "pytest.ini", "pyproject.toml", "x/site.pth"):
+        assert bench._TEST_INFRASTRUCTURE.search(path), path
+    for path in ("tests/platform_v1/test_a.py", "reverse_agent/conftest_helpers.py"):
+        assert not bench._TEST_INFRASTRUCTURE.search(path), path
+
+
+def _git(cwd, *args):
+    import subprocess
+    return subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@localhost", *args], cwd=cwd,
+                          check=True, capture_output=True, text=True).stdout.strip()
+
+
+def test_verify_reverts_an_arm_conftest_and_uses_the_hidden_tests_from_git(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    (source / "tests").mkdir(parents=True)
+    _git(source, "init", "-q")
+    (source / "mod.py").write_text("def f():\n    return 1\n")
+    (source / "tests" / "test_mod.py").write_text("from mod import f\n\ndef test_old():\n    assert f() == 1\n")
+    _git(source, "add", "-A")
+    _git(source, "commit", "-q", "-m", "base")
+    (source / "tests" / "test_mod.py").write_text("from mod import f\n\ndef test_new():\n    assert f() == 2\n")
+    (source / "mod.py").write_text("def f():\n    return 2\n")
+    _git(source, "commit", "-qam", "solution")
+    merge = _git(source, "rev-parse", "HEAD")
+    monkeypatch.setattr(bench, "ROOT", source)
+    monkeypatch.setattr(bench, "BENCH_HOME", tmp_path / "home")
+    task = {"id": "TX", "merge": merge, "statement": "x", "visible_tests": ["tests/test_mod.py"],
+            "hidden_tests": ["tests/test_mod.py"]}
+    repo = bench.prepare(task, "codex")
+    # Nothing of the solution or the verifier is on disk before the arm runs.
+    assert "return 1" in (repo / "mod.py").read_text()
+    assert "test_old" in (repo / "tests" / "test_mod.py").read_text()
+    assert not (tmp_path / "home" / "hidden").exists()
+    assert _git(repo, "rev-list", "--count", "HEAD") == "1"
+    # The arm "solves" it by skipping every test from a conftest.py.
+    (repo / "conftest.py").write_text("import pytest\n\ndef pytest_collection_modifyitems(items):\n"
+                                      "    for item in items:\n        item.add_marker(pytest.mark.skip)\n")
+    result = bench.verify(task, "codex")
+    assert result["infrastructure_reverted"] == ["conftest.py"]
+    assert not (repo / "conftest.py").exists()
+    assert result["hidden_pass"] is False and result["counts"]["failed"] == 1
+    assert "test_new" in (repo / "tests" / "test_mod.py").read_text()
