@@ -452,6 +452,31 @@ class TestSupervisorControl:
         again = self.ask(setup, state, "s0000004", {"action": "stop_window", "window_id": window.id})
         assert again == {"ok": False, "action": "stop_window", "error": "window_not_active"}
 
+    def test_a_separate_run_opens_is_listed_and_stops_alone(self, setup, state):  # noqa: F811
+        a, b = setup.planned("a", "codex", "pinned"), setup.planned("b", "codex", "pinned")
+        windows = []
+        for number, (goal, choice) in enumerate(((a, {}), (b, {"separate_run": True}))):
+            request = {"preset": "continuous", "goal_ids": [goal.id], **choice}
+            report = self.ask(setup, state, f"p000000{number}", {"action": "preflight", **request})["result"]
+            assert report["ok"] is True, report["checks"]
+            answer = self.ask(setup, state, f"a000000{number}", {
+                "action": "activate", "card_digest": report["card_digest"], **request})
+            assert answer["ok"] is True, answer
+            windows.append(answer["result"]["id"])
+        status = self.ask(setup, state, "s0000010", {"action": "status"})["result"]
+        assert [window["id"] for window in status["active_windows"]] == windows and len(set(windows)) == 2
+        assert status["active_window"]["id"] == windows[-1]
+        stopped = self.ask(setup, state, "s0000011", {"action": "stop_window", "window_id": windows[1]})
+        assert stopped["result"]["status"] == "STOPPED"
+        assert setup.host._control_store.get_window(windows[0]).status == "ACTIVE"
+
+    @pytest.mark.parametrize("choice", [{"separate_run": "yes"}, {"append_to_window": "bad id"}, {"append_to_window": 3}])
+    def test_a_malformed_run_choice_is_refused(self, setup, state, choice):  # noqa: F811
+        a = setup.planned("a", "codex", "pinned")
+        answer = self.ask(setup, state, "s0000012", {
+            "action": "preflight", "preset": "continuous", "goal_ids": [a.id], **choice})
+        assert answer["error"] == "supervisor_request_invalid"
+
     def test_stop_window_is_off_with_the_switch(self, setup, state):  # noqa: F811
         window = self.activate(setup, state, setup.planned("a", "codex", "pinned"))
         watcher = SupervisorRequests(setup.host)
@@ -649,6 +674,27 @@ class TestAdmitRequest:
                                          "--goal", "g1", "--goal", "g2", "--requested-by", "sup"]) == 0
         assert calls == [{"action": "admit", "preset": "day", "goal_ids": ["g1", "g2"],
                           "requested_by": "sup"}]
+
+    def test_admit_accepts_separate_run_and_append_to_window(self, setup, state):  # noqa: F811
+        a = setup.planned("a", "codex", "pinned")
+        b = setup.planned("b", "codex", "pinned")
+        c = setup.planned("c", "codex", "pinned")
+        watcher = SupervisorRequests(setup.host)
+        self.put(state, "a5a5a5a5", {"action": "admit", "preset": "continuous", "goal_ids": [a.id]})
+        assert watcher.poll_once() == 1
+        first = self.result(state, "a5a5a5a5")
+        assert first["ok"] is True
+        self.put(state, "a6a6a6a6", {"action": "admit", "preset": "continuous", "goal_ids": [b.id],
+                                     "separate_run": True})
+        assert watcher.poll_once() == 1
+        second = self.result(state, "a6a6a6a6")
+        assert second["ok"] is True and second["result"]["id"] != first["result"]["id"]
+        self.put(state, "a7a7a7a7", {"action": "admit", "preset": "continuous", "goal_ids": [c.id],
+                                     "append_to_window": first["result"]["id"]})
+        assert watcher.poll_once() == 1
+        appended = self.result(state, "a7a7a7a7")
+        assert appended["ok"] is True and appended["result"]["id"] == first["result"]["id"]
+        assert setup.host._control_store.get_goal(c.id).window_id == first["result"]["id"]
 
 
 class TestSupervisorLand:
