@@ -727,7 +727,9 @@ class PlatformControlStore:
     def _host_failure_classes() -> tuple[str, ...]:
         from .model_availability import HOST_RETRY_CLASSES
         from .model_profiles import HOST_PLUMBING_CLASSES
-        return tuple(sorted(HOST_PLUMBING_CLASSES | HOST_RETRY_CLASSES))
+        from .conflict_repair import CLEANUP_UNCERTAIN_CLASS
+        # A cleanup-uncertain attempt stays held: re-arming it could start a second executor.
+        return tuple(sorted((HOST_PLUMBING_CLASSES | HOST_RETRY_CLASSES) - {CLEANUP_UNCERTAIN_CLASS}))
 
     def _legacy_host_failure_sql(self, alias: str) -> tuple[str, tuple[str, ...]]:
         """SQL for a landing parked before #1912 whose repair never failed on its merits.

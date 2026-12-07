@@ -153,12 +153,19 @@ class ConflictRepairHostFailure(TaskStoreError):
         self.failure_classification = failure_classification
 
 
+# The executor could not confirm its process tree stopped. Neutral for model evaluation,
+# but never safe to replace: a fresh attempt could run beside the unresolved first one, so
+# the hold stays until cleanup is reconciled (as ordinary goal retries do).
+CLEANUP_UNCERTAIN_CLASS = "cleanup_unconfirmed"
+
+
 def is_host_failure_class(failure_classification: str) -> bool:
     """True when a task failure class says nothing about the repair itself (#1912)."""
     from .model_profiles import HOST_PLUMBING_CLASSES
     from .model_availability import HOST_RETRY_CLASSES
     name = str(failure_classification or "").strip().lower()
-    return bool(name) and (name in HOST_PLUMBING_CLASSES or name in HOST_RETRY_CLASSES)
+    return (bool(name) and name != CLEANUP_UNCERTAIN_CLASS
+            and (name in HOST_PLUMBING_CLASSES or name in HOST_RETRY_CLASSES))
 
 
 class MergeConflictRepairer:
@@ -608,6 +615,7 @@ class DurableConflictResolver:
             "head_sha": head_sha, "main_sha": main_sha, "conflicted_files": list(conflicted_files),
         }
         from .artifact_handoff import _load_evidence
+        from .goal_service import _explicit_cleanup_uncertainty
         task = self.store.find_by_idempotency_key(attempt_key)
         if task is not None and task.status in {"RUNNING", "PREPARING_WORKSPACE"}:
             raise ConflictRepairPending("conflict_repair_attempt_in_progress")
@@ -620,7 +628,8 @@ class DurableConflictResolver:
             # A host-failed attempt is never re-run under its old key: once a newer host
             # authority re-arms the landing, a fresh attempt replaces it (#1912). Its
             # retained worktree is left in place as evidence.
-            if (task.status == "FAILED" and is_host_failure_class(task.failure_classification)) or (
+            if (task.status == "FAILED" and is_host_failure_class(task.failure_classification)
+                    and not _explicit_cleanup_uncertainty(task)) or (
                     not retained.exists() and task.status in {"READY_FOR_REVIEW", "INTERRUPTED"}) or (retained.exists() and (
                 _run_git(["rev-parse", "HEAD"], cwd=retained).stdout.strip() != head_sha
                 or _run_git(["rev-parse", "-q", "--verify", "MERGE_HEAD"], cwd=retained).stdout.strip() != main_sha

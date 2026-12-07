@@ -1378,6 +1378,34 @@ def test_executor_launch_failure_parks_as_host_failure_and_a_new_authority_runs_
     assert (tmp_path / "task-worktrees" / executions[0]).is_dir()
 
 
+def test_cleanup_uncertain_attempt_is_held_and_never_replaced(tmp_path: Path):
+    """An executor that could not confirm its process tree stopped must not get a sibling."""
+    from reverse_agent.platform_v1.conflict_repair import is_host_failure_class
+    from reverse_agent.platform_v1.model_profiles import HOST_PLUMBING_CLASSES
+    from reverse_agent.platform_v1.model_availability import HOST_RETRY_CLASSES
+    assert "cleanup_unconfirmed" in HOST_PLUMBING_CLASSES | HOST_RETRY_CLASSES
+    assert not is_host_failure_class("cleanup_unconfirmed")
+    bare, repo, pr_head, main_sha, pr_branch = _make_conflicting_repo(tmp_path)
+    control, blocked = _setup_conflict_landing(tmp_path, pr_head)
+    identity, window_id = blocked["identity"], control.active_window().id
+    executions: list[str] = []
+    durable = _ScriptedDurable(control.task_store, ["cleanup_unconfirmed", ""], executions)
+    repairer = _durable_repairer(tmp_path, control, repo, bare, pr_branch, durable)
+
+    first = repairer.repair_landing(blocked, main_sha=main_sha, pr_branch=pr_branch, push=False,
+                                    execution_authority_sha="old-host")
+    assert (first.status, first.reason) == ("FAILED", "conflict_repair_resolver_returned_false")
+    # Neither a newer authority's re-arm nor a direct retry replaces the uncertain attempt.
+    control.rearm_host_conflict_repairs(window_id, "new-host")
+    landing = control.get_landing(identity)
+    assert landing["parking_reason"] == "conflict_repair_resolver_returned_false"
+    again = repairer.repair_landing(dict(landing, parking_reason="pull_request_merge_conflict"),
+                                    main_sha=main_sha, pr_branch=pr_branch, push=False,
+                                    execution_authority_sha="new-host")
+    assert again.status in {"FAILED", "SKIPPED"}, again
+    assert len(executions) == 1
+
+
 def test_logical_failure_of_an_attempt_is_never_rearmed(tmp_path: Path):
     bare, repo, pr_head, main_sha, pr_branch = _make_conflicting_repo(tmp_path)
     control, blocked = _setup_conflict_landing(tmp_path, pr_head)
