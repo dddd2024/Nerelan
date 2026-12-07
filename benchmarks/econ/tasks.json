@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "note": "Frozen tasks for #1925 E1. Base = merge^1; hidden verifier = the PR's test files at the merge commit.",
+  "tasks": [
+    {
+      "id": "T1",
+      "source_issue": 1878,
+      "source_pr": 1888,
+      "merge": "c3bed74eff4fc4bd68b16e8eb28041e707c9b580",
+      "difficulty": "easy",
+      "kind": "parser",
+      "visible_tests": [
+        "tests/platform_v1/test_model_review_execution.py",
+        "tests/platform_v1/test_model_review_toolless.py"
+      ],
+      "hidden_tests": [
+        "tests/platform_v1/test_model_review_execution.py",
+        "tests/platform_v1/test_model_review_toolless.py"
+      ],
+      "statement": "[Review] Accept a review answer wrapped in exactly one json fence instead of discarding the attempt\n\n## Problem\n\nA model review whose JSON answer is wrapped in a single Markdown code fence is discarded as `model_review_invalid_output:fenced_json`. The whole review attempt is lost and has to be routed again.\n\nEvidence from the production TaskStore:\n- 2026-12-04 08:16Z: `claude-sonnet` reviewing #1871, task task-1796358195402-32b84382cb85. The retry went to Claude Opus, then by quota-hold reroute to Kimi via Codex, which ended with no reply.\n- 2026-12-03 13:28Z: `magpie-group-nerelan-kimi-k3-codex`.\n\n`reverse_agent/platform_v1/model_review.py` `_invalid_reason` already recognises the case: the text starts with a fence.\n\n## Change\n\nAccept exactly one outer fenced block: an opening fence line of three backticks with an optional `json` tag, then the JSON, then a closing fence line, with only whitespace before and after. Parse the inner text with the existing strict schema.\n\nEverything else stays strict:\n- text outside the fence,\n- two or more fenced blocks,\n- a fence with any other language tag,\n- a fence with no closing line,\n- any schema mismatch.\n\nRecord when an answer was unwrapped (for example `answer_unwrapped=fence`) in the review evidence, so the behaviour stays visible.\n\n## Acceptance\n\n- Tests in `tests/platform_v1/test_model_review_execution.py` or the existing review parser tests cover: a single fenced ACCEPT and REJECT are accepted; leading prose, a trailing note, two fences, a `python` fence and an unclosed fence are rejected with the same sub-reasons as today.\n- No change to verdict semantics, finding limits or `gate_decision`.\n\nScope: `reverse_agent/platform_v1/model_review.py` and its tests only.\n"
+    },
+    {
+      "id": "T2",
+      "source_issue": 1873,
+      "source_pr": 1875,
+      "merge": "be360eb142d5370a67d30392b5d5662f160331e3",
+      "difficulty": "medium",
+      "kind": "accounting",
+      "visible_tests": [
+        "tests/platform_v1/test_usage_ledger.py"
+      ],
+      "hidden_tests": [
+        "tests/platform_v1/test_usage_ledger.py"
+      ],
+      "statement": "[Usage] Ledger counts an unreported cache read as zero; separate cache UNKNOWN from a real zero-cache\n\n## Problem\n\n`usage_ledger.binding_token_totals` sums `tokens.get(key) or 0` for every counter, so a route that does not report cache reads (Trae CN via OpenCode, 16.3M input in the #1304 seven-day baseline) is counted as **zero cache**, indistinguishable from a route that reported 0 cached tokens. Only unknown cache *writes* are counted (`cache_write_unknown_tasks`). Any hit rate computed from these totals is biased down and attributes the gap to the wrong cause.\n\n## Expected\n\n- Per binding and per model: `cache_read_unknown_tasks` (tasks whose usage reported input but no cache-read field) beside `cache_write_unknown_tasks`.\n- A cache hit rate, where shown, uses only tasks with a known cache-read figure, and says how many input tokens were excluded as UNKNOWN.\n- No new store or second ledger; reuse the existing records and COUNTERS.\n\n## Acceptance\n\n- Focused test: one task reporting `cache_read=0`, one reporting no cache field, one reporting cache reads → zero vs UNKNOWN kept apart, hit rate computed over known tasks only.\n- Existing `tests/platform_v1/test_usage_ledger.py` passes.\n\nRelated: #1304 (cache baseline, comment 7380305460), #1527, #1267.\n"
+    },
+    {
+      "id": "T3",
+      "source_issue": 1900,
+      "source_pr": 1904,
+      "merge": "a2b4702a984c24b92d6fa2dc6081a4c5ac809b02",
+      "difficulty": "hard",
+      "kind": "routing-logic",
+      "visible_tests": [
+        "tests/platform_v1/test_capability_benchmarks.py",
+        "tests/platform_v1/test_model_router.py"
+      ],
+      "hidden_tests": [
+        "tests/platform_v1/test_capability_benchmarks.py",
+        "tests/platform_v1/test_model_router.py"
+      ],
+      "statement": "[Routing] A few attempts must not demote a high-confidence prior for good; thin samples stay re-evaluable\n\nPart of #1507 (items 1 and 2) and #1264. Phase 3, round 12.\n\n## Problem\n\n`routing_capabilities.tier_detail` turns each measured bucket with at least 3 attempts into `level` when the blended posterior reaches `DEMONSTRATED` (0.8), and into `level - 1` otherwise. A high-confidence benchmark prior counts as only `PSEUDO_COUNT = 3` observations, so a few attempts move it a long way:\n\n- `gpt-6.1-sol` has a high-confidence code prior of tier 5. At `code:3` it has 2 of 4 attempts, and one of the failures is a host dependency lock. `tier_detail` returns tier 2.\n- `claude-opus` at 13/17 also gets tier 2 at `code:3`; only an Owner override hides this.\n- A measured binding has `unproven = False`, so `select_model`'s bounded exploration never gives it another turn. A model demoted on a thin sample stays demoted.\n\n## Change (reuse `tier_detail`, `blend`, `PRIOR_GAP_MIN_ATTEMPTS`, the router's existing exploration; no new subsystem, no model or vendor names in code)\n\n1. **No large move on a thin sample.** When a bucket has fewer than `PRIOR_GAP_MIN_ATTEMPTS` attempts and a high-confidence prior exists, the bucket's tier is never more than one level below the prior's `expected_success`-implied tier at that difficulty, unless every attempt in the bucket failed (conclusive).\n2. **Confidence, not a point estimate.** Judge `good` by the posterior **and** the sample size: below `PRIOR_GAP_MIN_ATTEMPTS` attempts a shortfall marks the result `unproven = True` (re-evaluable) instead of a settled demotion. At or above it, keep today's rule.\n3. **Re-evaluation.** Because such a binding is now `unproven`, `select_model`'s existing exploration budget (free or expiring capacity only) can pick it again at that difficulty. Each new attempt updates the bucket as today. No permanent ban, no new budget.\n4. Owner overrides keep precedence exactly as today (`source = owner_override`).\n5. `tier_detail` reports the reason in a new `detail['thin_sample']` field (list of `kind:level` buckets) so `tier_report` can show it.\n\n## Acceptance\n\n- Test: no override, high-confidence prior tier 5, bucket `code:3` with 2 ok of 4 → tier ≥ 3 and `unproven` is True.\n- Test: same prior, bucket `code:3` with 0 ok of 4 → today's demotion stands (conclusive failure).\n- Test: bucket with ≥ `PRIOR_GAP_MIN_ATTEMPTS` attempts below `DEMONSTRATED` → today's `level - 1` result, `unproven` False.\n- Test: an Owner override still wins unchanged.\n- Test (router): a binding left `unproven` by a thin sample is chosen by exploration when `exploration_draw < exploration_budget` and it is free or expiring; it is not chosen as the ordinary pick over a proven qualifying binding.\n- Existing tests in the files below still pass; `git diff --check` is clean.\n\n## Scope\n\nOnly touch `reverse_agent/platform_v1/routing_capabilities.py`, `reverse_agent/platform_v1/capability_benchmarks.py`, `tests/platform_v1/test_capability_benchmarks.py`, `tests/platform_v1/test_model_router.py`.\n\n## Checks\n\n- tests/platform_v1/test_capability_benchmarks.py\n- tests/platform_v1/test_model_router.py\n"
+    }
+  ]
+}
