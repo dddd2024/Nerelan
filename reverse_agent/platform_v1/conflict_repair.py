@@ -141,6 +141,40 @@ class ConflictRepairPending(TaskStoreError):
     """An existing attempt must settle before another side effect is considered."""
 
 
+class ConflictRepairHostFailure(TaskStoreError):
+    """The repair attempt failed for a host/executor reason, not a model judgement (#1912).
+
+    The landing parks with ``conflict_repair_host_failure:<class>`` so that a newer
+    host authority can re-arm it once; a logical failure stays parked for good.
+    """
+
+    def __init__(self, failure_classification: str) -> None:
+        super().__init__(failure_classification)
+        self.failure_classification = failure_classification
+
+
+# Failures that leave the prior execution unsettled: the executor could not confirm its
+# process tree stopped, an external operation already exists and may still be running, or
+# a budget abort was sent without confirmation, or the OpenCode server path raised an
+# unexpected exception (which includes a failed server shutdown, so the process may still
+# run). They are neutral for model evaluation but
+# never safe to replace: a fresh attempt (with a new idempotency key) could run beside the
+# unresolved first one, so the hold stays until it is reconciled, as goal retries do.
+CLEANUP_UNCERTAIN_CLASS = "cleanup_unconfirmed"
+UNSETTLED_EXECUTION_CLASSES = frozenset({
+    CLEANUP_UNCERTAIN_CLASS, "ambiguous_external_operation", "stream_budget_abort_unknown",
+    "server_transport_internal_failure"})
+
+
+def is_host_failure_class(failure_classification: str) -> bool:
+    """True when a task failure class says nothing about the repair itself (#1912)."""
+    from .model_profiles import HOST_PLUMBING_CLASSES
+    from .model_availability import HOST_RETRY_CLASSES
+    name = str(failure_classification or "").strip().lower()
+    return (bool(name) and name not in UNSETTLED_EXECUTION_CLASSES
+            and (name in HOST_PLUMBING_CLASSES or name in HOST_RETRY_CLASSES))
+
+
 class MergeConflictRepairer:
     """Bounded conflict-resolution helper for BLOCKED/pull_request_merge_conflict landings."""
 
@@ -289,6 +323,10 @@ class MergeConflictRepairer:
                     ok = bool(self.resolver(wt_path, conflicted, context))
                 except ConflictRepairPending as exc:
                     return ConflictRepairResult("PENDING", str(exc), head_sha, conflicted_files=conflicted)
+                except ConflictRepairHostFailure as exc:
+                    reason = f"conflict_repair_host_failure:{exc.failure_classification}"
+                    self._mark_failed(identity, reason)
+                    return ConflictRepairResult("FAILED", reason, head_sha, conflicted_files=conflicted)
                 except Exception:
                     self._mark_failed(identity, "conflict_repair_resolver_exception")
                     return ConflictRepairResult(
@@ -541,7 +579,7 @@ class DurableConflictResolver:
     ) -> bool:
         try:
             return self._resolve_impl(wt_path, conflicted_files, context)
-        except ConflictRepairPending:
+        except (ConflictRepairPending, ConflictRepairHostFailure):
             raise
         except Exception:
             return False
@@ -584,6 +622,7 @@ class DurableConflictResolver:
             "head_sha": head_sha, "main_sha": main_sha, "conflicted_files": list(conflicted_files),
         }
         from .artifact_handoff import _load_evidence
+        from .goal_service import _explicit_cleanup_uncertainty
         task = self.store.find_by_idempotency_key(attempt_key)
         if task is not None and task.status in {"RUNNING", "PREPARING_WORKSPACE"}:
             raise ConflictRepairPending("conflict_repair_attempt_in_progress")
@@ -593,7 +632,12 @@ class DurableConflictResolver:
             task = self.store.find_by_idempotency_key(attempt_key)
         while task is not None and task.status not in {"RUNNING", "PREPARING_WORKSPACE"}:
             retained = self.workspace_root / task.id
-            if (not retained.exists() and task.status in {"READY_FOR_REVIEW", "INTERRUPTED"}) or (retained.exists() and (
+            # A host-failed attempt is never re-run under its old key: once a newer host
+            # authority re-arms the landing, a fresh attempt replaces it (#1912). Its
+            # retained worktree is left in place as evidence.
+            if (task.status == "FAILED" and is_host_failure_class(task.failure_classification)
+                    and not _explicit_cleanup_uncertainty(task)) or (
+                    not retained.exists() and task.status in {"READY_FOR_REVIEW", "INTERRUPTED"}) or (retained.exists() and (
                 _run_git(["rev-parse", "HEAD"], cwd=retained).stdout.strip() != head_sha
                 or _run_git(["rev-parse", "-q", "--verify", "MERGE_HEAD"], cwd=retained).stdout.strip() != main_sha
             )):
@@ -728,13 +772,16 @@ class DurableConflictResolver:
                 self.control_store, window_id=claim_window_id, task_id=task.id, owner="conflict-repair",
                 epoch=claim_epoch, lease_ms=self.claim_lease_ms, execute=execute,
             )
-            if (not getattr(outcome, "success", False)
-                    and getattr(outcome, "failure_classification", "") == "quota_paused"):
-                # A native quota pause kept a resumable checkpoint (QUOTA_WAIT): wait and
-                # resume it, never park the landing as a failed repair.
+            failure_classification = str(getattr(outcome, "failure_classification", "") or "")
+            if not getattr(outcome, "success", False) and failure_classification == "quota_paused":
                 raise ConflictRepairPending("conflict_repair_quota_wait")
-            if (not getattr(outcome, "success", False)
-                    or not self.control_store.renew_claim(
+            if not getattr(outcome, "success", False):
+                if not failure_classification:
+                    failure_classification = str(self.store.get_task(task.id).failure_classification or "")
+                if is_host_failure_class(failure_classification):
+                    raise ConflictRepairHostFailure(failure_classification.strip().lower())
+                return False
+            if (not self.control_store.renew_claim(
                         window_id=claim_window_id, task_id=task.id, owner="conflict-repair",
                         epoch=claim_epoch, lease_ms=self.claim_lease_ms,
                     )):
@@ -750,7 +797,7 @@ class DurableConflictResolver:
             self._write_resolutions(wt_path, files)
             succeeded = True
             return True
-        except ConflictRepairPending:
+        except (ConflictRepairPending, ConflictRepairHostFailure):
             raise
         except Exception:
             return False
