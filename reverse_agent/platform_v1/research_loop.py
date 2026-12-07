@@ -35,12 +35,14 @@ def load_campaign(path):
     config = json.loads(Path(path).read_text(encoding="utf-8"))
     if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,100}", config["campaign_id"]):
         raise ValueError("invalid campaign_id")
+    zero_allowed = {"max_rounds", "max_hours", "max_consecutive_failed_rounds"}
     for name, default in (("max_rounds", 12), ("max_hours", 72),
                           ("max_consecutive_failed_rounds", 2), ("poll_seconds", 30),
                           ("max_job_wait_hours", 24), ("max_resume_wait_minutes", 60)):
         value = config.setdefault(name, default)
-        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value < float("inf"):
-            raise ValueError(name + " must be positive and finite")
+        in_range = (0 <= value < float("inf")) if name in zero_allowed else (0 < value < float("inf"))
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not in_range:
+            raise ValueError(name + (" must be non-negative and finite" if name in zero_allowed else " must be positive and finite"))
         if name in {"max_rounds", "max_consecutive_failed_rounds"} and type(value) is not int:
             raise ValueError(name + " must be an integer")
     for name in ("objective", "repository", "state_dir", "executor_kind"):
@@ -51,6 +53,8 @@ def load_campaign(path):
         raise ValueError("binding_ref must be a string")
     if type(config.get("push", False)) is not bool:
         raise ValueError("push must be boolean")
+    if type(config.setdefault("allow_campaign_done", True)) is not bool:
+        raise ValueError("allow_campaign_done must be boolean")
     return config
 
 
@@ -184,8 +188,11 @@ class ResearchLoop:
             self._event(campaign, "RUNNING", "campaign started", self.state_path)
         if campaign["state"] in FINAL:
             return
-        stop = ("STOPPED" if (self.root / "STOP").exists() else
-                "EXPIRED" if self.clock() - campaign["started_at"] >= self.config["max_hours"] * 3600 else "")
+        expired = (
+            self.config["max_hours"] > 0
+            and self.clock() - campaign["started_at"] >= self.config["max_hours"] * 3600
+        )
+        stop = ("STOPPED" if (self.root / "STOP").exists() else "EXPIRED" if expired else "")
         if stop:
             self._record_stopped_round(campaign, stop)
             self._event(campaign, stop, "campaign bound reached", self.state_path)
@@ -193,9 +200,15 @@ class ResearchLoop:
         n = campaign["round"]
         path = self.root / "rounds" / f"{n}.json"
         if not path.exists():
-            if n > self.config["max_rounds"] or self._git(
-                    "cat-file", "-e", campaign["branch"] + ":CAMPAIGN_DONE.md", check=False).returncode == 0:
+            round_cap_hit = self.config["max_rounds"] > 0 and n > self.config["max_rounds"]
+            done_file_hit = (
+                self.config["allow_campaign_done"]
+                and self._git("cat-file", "-e", campaign["branch"] + ":CAMPAIGN_DONE.md", check=False).returncode == 0
+            )
+            if round_cap_hit or done_file_hit:
                 self._event(campaign, "COMPLETED", "round limit or CAMPAIGN_DONE.md", self.state_path)
+                return
+            if self.clock() < float(campaign.get("next_round_after", 0)):
                 return
             record = {"number": n, "history": [], "integrations": {}, "imports": {}, "jobs": []}
             previous = self.root / "rounds" / f"{n - 1}.json"
@@ -211,9 +224,17 @@ class ResearchLoop:
                 v.get("integrated") for v in record["integrations"].values())
             campaign["failed_rounds"] = campaign["failed_rounds"] + 1 if failed else 0
             campaign["round"] = n + 1
-            self._event(campaign, "PAUSED_FAILING" if campaign["failed_rounds"] >=
-                        self.config["max_consecutive_failed_rounds"] else "RUNNING",
-                        f"round {n} {state}", self.state_path)
+            max_failed = self.config["max_consecutive_failed_rounds"]
+            if max_failed == 0:
+                if failed:
+                    delay = min(60 * (2 ** min(campaign["failed_rounds"] - 1, 5)), 1800)
+                    campaign["next_round_after"] = self.clock() + delay
+                else:
+                    campaign.pop("next_round_after", None)
+                next_state = "RUNNING"
+            else:
+                next_state = "PAUSED_FAILING" if campaign["failed_rounds"] >= max_failed else "RUNNING"
+            self._event(campaign, next_state, f"round {n} {state}", self.state_path)
             return
         if state == "PLANNING":
             # Launch can commit in SQLite just before the phase file is replaced.
@@ -581,8 +602,13 @@ class ResearchLoop:
                 + self._job_request_guide(n)
                 + "All server research directories, experiment files and raw data MUST live under ~/wjc; "
                 "write outputs, temporary files and caches inside the broker job directory. "
-                "Write CAMPAIGN_DONE.md with justification when the objective is met or cannot be met. "
-                "Successful CLI execution is not functional or scientific acceptance.")
+                + (
+                    "Write CAMPAIGN_DONE.md with justification when the objective is met or cannot be met. "
+                    if self.config["allow_campaign_done"]
+                    else "This is a continuous multi-direction campaign: do not write CAMPAIGN_DONE.md to end the loop; "
+                         "if one direction fails or stalls, park it with exact evidence in RESEARCH_LOG.md and advance other eligible directions. "
+                )
+                + "Successful CLI execution is not functional or scientific acceptance.")
 
     def _checkout(self, campaign, record=None):
         self._self_heal(campaign)
@@ -893,12 +919,45 @@ class ResearchLoop:
         self._event(record, "RESULTS_IMPORTED", "broker evidence import finished", path)
 
 
+class MultiResearchLoop:
+    """Coordinate multiple ResearchLoop instances for distinct repositories."""
+
+    def __init__(self, loops):
+        self.loops = list(loops)
+        repos = [loop.config["repository"] for loop in self.loops]
+        if len(set(repos)) != len(repos):
+            raise ValueError("duplicate repository across configured research campaigns")
+        identities = [
+            (str(Path(loop.config["state_dir"]).resolve()), loop.config["campaign_id"])
+            for loop in self.loops
+        ]
+        if len(set(identities)) != len(identities):
+            raise ValueError("duplicate campaign state directory and campaign_id")
+
+    def start(self):
+        for loop in self.loops:
+            loop.start()
+
+    def stop(self):
+        for loop in reversed(self.loops):
+            loop.stop()
+
+    def tick(self):
+        for loop in self.loops:
+            loop.tick()
+
+
 def configured_loop(*, goal_service, planner, broker=None):
-    path = os.environ.get(ENV_CAMPAIGN, "").strip()
-    if not path:
+    raw = os.environ.get(ENV_CAMPAIGN, "")
+    paths = [item.strip() for item in raw.split(os.pathsep) if item.strip()]
+    if not paths:
         return None
-    return ResearchLoop(path, goal_service=goal_service, planner=planner,
-                        broker_root=broker.profile.local_root if broker else None)
+    broker_root = broker.profile.local_root if broker else None
+    loops = [
+        ResearchLoop(path, goal_service=goal_service, planner=planner, broker_root=broker_root)
+        for path in paths
+    ]
+    return loops[0] if len(loops) == 1 else MultiResearchLoop(loops)
 
 
 def main(argv=None):
