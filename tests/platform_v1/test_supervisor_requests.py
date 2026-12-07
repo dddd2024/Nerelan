@@ -161,6 +161,53 @@ class TestRequestFiles:
         assert watcher.poll_once() == 0  # the request file is gone: it cannot run twice
         assert len(setup.host._control_store.list_windows()) == 1
 
+    def test_status_is_answered_while_a_slow_preflight_runs(self, setup, state, monkeypatch):  # noqa: F811
+        # #1881: a preflight can take minutes on a large live pool; the watcher thread
+        # must keep answering status (and stop/retry) requests meanwhile.
+        import threading
+        a = setup.planned("a", "codex", "pinned")
+        admission = setup.host._owner_window_admission
+        entered, release = threading.Event(), threading.Event()
+        original = admission.preflight
+
+        def slow_preflight(goal_ids, **request):
+            entered.set()
+            assert release.wait(10)
+            return original(goal_ids, **request)
+        monkeypatch.setattr(admission, "preflight", slow_preflight)
+        watcher = SupervisorRequests(setup.host)
+        slow = self.put(state, "aaaaaaaa", {"action": "preflight", "preset": "trial", "goal_ids": [a.id]})
+        queued = self.put(state, "aaaaaaab", {"action": "preflight", "preset": "trial", "goal_ids": [a.id]})
+        self.put(state, "bbbbbbbb", {"action": "status"})
+        assert watcher.poll_once(background=True) == 1
+        assert entered.wait(10) and not slow.exists() and queued.exists()
+        assert self.result(state, "bbbbbbbb")["ok"] is True
+        assert not (state.parent / DIRECTORY / "aaaaaaaa.result.json").exists()
+        assert watcher.poll_once(background=True) == 0 and queued.exists()  # one slow request at a time
+        release.set()
+        watcher._worker.join(10)
+        assert self.result(state, "aaaaaaaa")["result"]["ok"] is True
+        assert watcher.poll_once(background=True) == 0 and not queued.exists()
+        watcher._worker.join(10)
+        assert self.result(state, "aaaaaaab")["result"]["ok"] is True
+
+    @pytest.mark.parametrize("action", [[], {}, 3, None])
+    def test_a_malformed_action_does_not_block_the_background_watcher(self, setup, state, action):  # noqa: F811
+        self.put(state, "aaaaaaaa", {"action": action})
+        self.put(state, "bbbbbbbb", {"action": "status"})
+        watcher = SupervisorRequests(setup.host)
+        assert watcher.poll_once(background=True) == 2
+        assert self.result(state, "aaaaaaaa")["error"] == "supervisor_request_invalid"
+        assert self.result(state, "bbbbbbbb")["ok"] is True
+
+    def test_deeply_nested_json_does_not_block_the_background_watcher(self, setup, state):  # noqa: F811
+        self.put(state, "aaaaaaaa", "[" * 20000 + "]" * 20000)
+        self.put(state, "bbbbbbbb", {"action": "status"})
+        watcher = SupervisorRequests(setup.host)
+        assert watcher.poll_once(background=True) == 2
+        assert self.result(state, "aaaaaaaa")["ok"] is False
+        assert self.result(state, "bbbbbbbb")["ok"] is True
+
     def test_a_request_cannot_carry_bounds(self, setup, state):  # noqa: F811
         a = setup.planned("a", "codex", "pinned")
         card = digest(setup, "day", a)
