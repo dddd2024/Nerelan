@@ -712,38 +712,68 @@ class PlatformControlStore:
             ).fetchall()
         return tuple(dict(row) for row in rows)
 
+    # Parking reasons that are host failures by construction: a newer host authority may
+    # re-arm each of them once (#1887), as may any ``conflict_repair_host_failure:<class>``
+    # the resolver reports for a host/executor-class task failure (#1912).
+    _HOST_CONFLICT_REPAIR_REASONS = (
+        "conflict_repair_branch_unknown", "conflict_repair_repo_unavailable",
+        "conflict_repair_commits_unavailable", "conflict_repair_worktree_add_failed",
+        "conflict_repair_merge_failed_without_conflicts", "conflict_repair_resolver_exception",
+    )
+    _HOST_FAILURE_PREFIX = "conflict_repair_host_failure:"
+    _LEGACY_RESOLVER_FALSE = "conflict_repair_resolver_returned_false"
+
+    @staticmethod
+    def _host_failure_classes() -> tuple[str, ...]:
+        from .model_availability import HOST_RETRY_CLASSES
+        from .model_profiles import HOST_PLUMBING_CLASSES
+        return tuple(sorted(HOST_PLUMBING_CLASSES | HOST_RETRY_CLASSES))
+
+    def _legacy_host_failure_sql(self, alias: str) -> tuple[str, tuple[str, ...]]:
+        """SQL for a landing parked before #1912 whose repair never failed on its merits.
+
+        Before #1912 the resolver collapsed every non-success into
+        ``conflict_repair_resolver_returned_false``. Such a landing is a host failure when its
+        latest repair task either never executed (still QUEUED: the resolver gave up during
+        host-side preparation) or FAILED with a host/executor class. A task that ran and
+        failed for any other reason stays a logical failure and is never re-armed.
+        """
+        classes = self._host_failure_classes()
+        marks = ",".join("?" * len(classes))
+        sql = (
+            f"({alias}.parking_reason='{self._LEGACY_RESOLVER_FALSE}' AND EXISTS ("
+            "SELECT 1 FROM tasks t WHERE t.id=(SELECT t2.id FROM tasks t2 "
+            f"WHERE t2.idempotency_key=('conflict-repair:'||{alias}.identity) "
+            f"OR t2.idempotency_key LIKE ('conflict-repair:'||{alias}.identity||':%') "
+            "ORDER BY t2.created_at DESC, t2.rowid DESC LIMIT 1) "
+            f"AND (t.status='QUEUED' OR (t.status='FAILED' AND lower(t.failure_classification) IN ({marks})))))"
+        )
+        return sql, classes
+
     def rearm_host_conflict_repairs(self, window_id: str, authority: str) -> None:
         """Scan a bounded batch of eligible failures in the active window."""
         if not authority:
             return
+        legacy_sql, legacy_args = self._legacy_host_failure_sql("s")
+        host = ",".join("?" * len(self._HOST_CONFLICT_REPAIR_REASONS))
         with self._lock:
             rows = self._conn.execute(
                 "SELECT s.identity FROM platform_landing_state s JOIN platform_goals g ON g.id=s.goal_id "
-                 "WHERE s.phase='BLOCKED' AND g.window_id=? AND (s.parking_reason IN ("
-
-                "'conflict_repair_branch_unknown','conflict_repair_repo_unavailable',"
-                "'conflict_repair_commits_unavailable','conflict_repair_worktree_add_failed',"
-                "'conflict_repair_merge_failed_without_conflicts','conflict_repair_resolver_exception',"
-                "'conflict_repair_host_failure') OR s.parking_reason LIKE 'conflict_repair_host_failure:%') "
-                "AND EXISTS (SELECT 1 FROM platform_conflict_repair_attempts a "
-                "WHERE a.identity=s.identity AND "
-                "(a.failure_reason=s.parking_reason OR "
-                "(s.parking_reason LIKE 'conflict_repair_host_failure:%' AND "
-                "a.failure_reason LIKE 'conflict_repair_host_failure:%')) AND a.authority<>?) "
+                "WHERE s.phase='BLOCKED' AND g.window_id=? AND ("
+                f"((s.parking_reason IN ({host}) OR s.parking_reason LIKE ?) "
+                "AND EXISTS (SELECT 1 FROM platform_conflict_repair_attempts a WHERE a.identity=s.identity "
+                "AND a.failure_reason=s.parking_reason AND a.authority<>?)) "
+                f"OR {legacy_sql}) "
                 "AND NOT EXISTS (SELECT 1 FROM platform_conflict_repair_attempts a "
                 "WHERE a.identity=s.identity AND a.authority=?) ORDER BY s.rowid LIMIT 10",
-                (window_id, authority, authority)).fetchall()
+                (window_id, *self._HOST_CONFLICT_REPAIR_REASONS, self._HOST_FAILURE_PREFIX + "%",
+                 authority, *legacy_args, authority)).fetchall()
         for row in rows:
             self.prepare_conflict_repair(row["identity"], authority)
 
     def prepare_conflict_repair(self, identity: str, authority: str) -> dict[str, Any]:
         """Re-arm known host failures once per authority and preserve the reason."""
-        host_failures = {
-            "conflict_repair_branch_unknown", "conflict_repair_repo_unavailable",
-            "conflict_repair_commits_unavailable", "conflict_repair_worktree_add_failed",
-            "conflict_repair_merge_failed_without_conflicts", "conflict_repair_resolver_exception",
-            "conflict_repair_host_failure",
-        }
+        legacy_sql, legacy_args = self._legacy_host_failure_sql("s")
         with self._lock:
             self._conn.execute("BEGIN IMMEDIATE")
             try:
@@ -754,17 +784,25 @@ class PlatformControlStore:
                     "AND failure_reason=? AND authority<>? ORDER BY rowid DESC LIMIT 1",
                     (identity, reason, authority)).fetchone()
                 if authority and landing["phase"] == "BLOCKED":
-                    if reason.startswith("conflict_repair_host_failure:"):
-                        host_failures.add(reason)
+                    rearmed_from = None
                     if reason == "pull_request_merge_conflict":
                         self._conn.execute(
                             "INSERT OR IGNORE INTO platform_conflict_repair_attempts(identity,authority) VALUES (?,?)",
                             (identity, authority))
-                    elif reason in host_failures and prior is not None:
+                    elif prior is not None and (
+                            reason in self._HOST_CONFLICT_REPAIR_REASONS
+                            or reason.startswith(self._HOST_FAILURE_PREFIX)):
+                        rearmed_from = {"authority": prior["authority"], "reason": reason}
+                    elif reason == self._LEGACY_RESOLVER_FALSE and self._conn.execute(
+                            f"SELECT 1 FROM platform_landing_state s WHERE s.identity=? AND {legacy_sql}",
+                            (identity, *legacy_args)).fetchone() is not None:
+                        rearmed_from = {"authority": prior["authority"] if prior is not None else "",
+                                        "reason": reason, "legacy": True}
+                    if rearmed_from is not None:
                         inserted = self._conn.execute(
                             "INSERT OR IGNORE INTO platform_conflict_repair_attempts "
                             "(identity,authority,rearmed_from) VALUES (?,?,?)",
-                            (identity, authority, json.dumps({"authority": prior["authority"], "reason": reason})))
+                            (identity, authority, json.dumps(rearmed_from)))
                         if inserted.rowcount == 1:
                             self._conn.execute(
                                 "UPDATE platform_landing_state SET parking_reason='pull_request_merge_conflict', "

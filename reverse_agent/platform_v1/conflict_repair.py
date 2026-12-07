@@ -13,7 +13,6 @@ import re
 import shutil
 import subprocess
 import uuid
-from datetime import datetime, timezone
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
@@ -140,6 +139,26 @@ ConflictResolver = Callable[[Path, tuple[str, ...], Mapping[str, Any]], bool]
 
 class ConflictRepairPending(TaskStoreError):
     """An existing attempt must settle before another side effect is considered."""
+
+
+class ConflictRepairHostFailure(TaskStoreError):
+    """The repair attempt failed for a host/executor reason, not a model judgement (#1912).
+
+    The landing parks with ``conflict_repair_host_failure:<class>`` so that a newer
+    host authority can re-arm it once; a logical failure stays parked for good.
+    """
+
+    def __init__(self, failure_classification: str) -> None:
+        super().__init__(failure_classification)
+        self.failure_classification = failure_classification
+
+
+def is_host_failure_class(failure_classification: str) -> bool:
+    """True when a task failure class says nothing about the repair itself (#1912)."""
+    from .model_profiles import HOST_PLUMBING_CLASSES
+    from .model_availability import HOST_RETRY_CLASSES
+    name = str(failure_classification or "").strip().lower()
+    return bool(name) and (name in HOST_PLUMBING_CLASSES or name in HOST_RETRY_CLASSES)
 
 
 class MergeConflictRepairer:
@@ -290,6 +309,10 @@ class MergeConflictRepairer:
                     ok = bool(self.resolver(wt_path, conflicted, context))
                 except ConflictRepairPending as exc:
                     return ConflictRepairResult("PENDING", str(exc), head_sha, conflicted_files=conflicted)
+                except ConflictRepairHostFailure as exc:
+                    reason = f"conflict_repair_host_failure:{exc.failure_classification}"
+                    self._mark_failed(identity, reason)
+                    return ConflictRepairResult("FAILED", reason, head_sha, conflicted_files=conflicted)
                 except Exception:
                     self._mark_failed(identity, "conflict_repair_resolver_exception")
                     return ConflictRepairResult(
@@ -542,7 +565,7 @@ class DurableConflictResolver:
     ) -> bool:
         try:
             return self._resolve_impl(wt_path, conflicted_files, context)
-        except ConflictRepairPending:
+        except (ConflictRepairPending, ConflictRepairHostFailure):
             raise
         except Exception:
             return False
@@ -594,7 +617,11 @@ class DurableConflictResolver:
             task = self.store.find_by_idempotency_key(attempt_key)
         while task is not None and task.status not in {"RUNNING", "PREPARING_WORKSPACE"}:
             retained = self.workspace_root / task.id
-            if (not retained.exists() and task.status in {"READY_FOR_REVIEW", "INTERRUPTED"}) or (retained.exists() and (
+            # A host-failed attempt is never re-run under its old key: once a newer host
+            # authority re-arms the landing, a fresh attempt replaces it (#1912). Its
+            # retained worktree is left in place as evidence.
+            if (task.status == "FAILED" and is_host_failure_class(task.failure_classification)) or (
+                    not retained.exists() and task.status in {"READY_FOR_REVIEW", "INTERRUPTED"}) or (retained.exists() and (
                 _run_git(["rev-parse", "HEAD"], cwd=retained).stdout.strip() != head_sha
                 or _run_git(["rev-parse", "-q", "--verify", "MERGE_HEAD"], cwd=retained).stdout.strip() != main_sha
             )):
@@ -733,14 +760,10 @@ class DurableConflictResolver:
             if not getattr(outcome, "success", False) and failure_classification == "quota_paused":
                 raise ConflictRepairPending("conflict_repair_quota_wait")
             if not getattr(outcome, "success", False):
-                task = self.store.get_task(task.id)
-                if failure_classification:
-                    self.store._conn.execute(
-                        "UPDATE tasks SET status='FAILED', failure_classification=?, updated_at=? WHERE id=?",
-                        (f"conflict_repair_host_failure:{failure_classification}",
-                         datetime.now(timezone.utc).isoformat(), task.id),
-                    )
-                    self.store._conn.commit()
+                if not failure_classification:
+                    failure_classification = str(self.store.get_task(task.id).failure_classification or "")
+                if is_host_failure_class(failure_classification):
+                    raise ConflictRepairHostFailure(failure_classification.strip().lower())
                 return False
             if (not self.control_store.renew_claim(
                         window_id=claim_window_id, task_id=task.id, owner="conflict-repair",
@@ -758,7 +781,7 @@ class DurableConflictResolver:
             self._write_resolutions(wt_path, files)
             succeeded = True
             return True
-        except ConflictRepairPending:
+        except (ConflictRepairPending, ConflictRepairHostFailure):
             raise
         except Exception:
             return False
