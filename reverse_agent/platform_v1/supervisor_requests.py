@@ -93,6 +93,10 @@ _FIELDS = {
     # #1597: settle one PENDING external operation evidence cannot settle, recording who and why.
     "reconcile_operation": {"action", "operation_id", "reason", "requested_by"},
 }
+# #1881: these can take minutes (route preview, admission). The watcher thread runs
+# them one at a time on a worker so status, stop and retry requests are not queued
+# behind them.
+SLOW_ACTIONS = frozenset({"draft", "preflight", "activate", "admit"})
 _REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 STATUS_GOALS = 20
 
@@ -119,6 +123,7 @@ class SupervisorRequests:
         self._stop: threading.Event | None = None
         self._thread: threading.Thread | None = None
         self._enabled_at_start: bool | None = None
+        self._worker: threading.Thread | None = None
 
     def directory(self) -> Path | None:
         state_path = getattr(self._host._store, "_state_path", None)
@@ -153,16 +158,25 @@ class SupervisorRequests:
             stop.set()
         if thread is not None:
             thread.join(timeout=5)
+        worker = self._worker
+        if worker is not None:
+            # A slow request already taken still writes its answer; wait briefly for it.
+            worker.join(timeout=5)
 
     def _run(self, stop: threading.Event) -> None:
         while not stop.wait(self._poll_seconds):
             try:
-                self.poll_once()
+                self.poll_once(background=True)
             except Exception:  # noqa: BLE001 - the watcher must outlive one bad poll
                 LOG.exception("supervisor request poll failed")
 
-    def poll_once(self) -> int:
-        """Answer the waiting requests; returns how many were answered."""
+    def poll_once(self, *, background: bool = False) -> int:
+        """Answer the waiting requests; returns how many were answered in this call.
+
+        With ``background`` (the watcher thread), a slow request is handed to one
+        worker thread and answered when it finishes; while that worker is busy the
+        next slow request stays in the directory for a later poll (#1881).
+        """
         directory = self.directory()
         if directory is None or not directory.is_dir():
             return 0
@@ -175,23 +189,34 @@ class SupervisorRequests:
                 if path.is_symlink() or not path.is_file():
                     continue
                 raw = path.read_bytes() if path.stat().st_size <= MAX_REQUEST_BYTES else None
+                slow = background and _ID.fullmatch(name) is not None and _action(raw) in SLOW_ACTIONS
+                if slow and self._worker is not None and self._worker.is_alive():
+                    continue  # one slow request at a time; this one waits in place
                 path.unlink()  # before acting: a request runs at most once
             except OSError:
                 continue
             taken += 1
             if not _ID.fullmatch(name):
                 continue
-            answer = self._answer(raw)
-            try:
-                _write_atomic(directory / f"{name}{_RESULT}", answer)
-                answered += 1
-            except OSError:
-                # The action may already have happened (a window may be active): say so in the log.
-                LOG.exception("supervisor request %s: result not written; outcome ok=%s action=%s",
-                              name, answer.get("ok"), answer.get("action"))
-        if answered:
-            self._prune(directory)
+            if slow:
+                self._worker = threading.Thread(target=self._respond, args=(directory, name, raw),
+                                                name="supervisor-requests-slow", daemon=True)
+                self._worker.start()
+                continue
+            answered += self._respond(directory, name, raw)
         return answered
+
+    def _respond(self, directory: Path, name: str, raw: bytes | None) -> int:
+        answer = self._answer(raw)
+        try:
+            _write_atomic(directory / f"{name}{_RESULT}", answer)
+        except OSError:
+            # The action may already have happened (a window may be active): say so in the log.
+            LOG.exception("supervisor request %s: result not written; outcome ok=%s action=%s",
+                          name, answer.get("ok"), answer.get("action"))
+            return 0
+        self._prune(directory)
+        return 1
 
     @staticmethod
     def _prune(directory: Path) -> None:
@@ -214,9 +239,10 @@ class SupervisorRequests:
                 raise TaskStoreError("supervisor_request_too_large")
             try:
                 payload = json.loads(raw.decode("utf-8-sig"))
-            except (ValueError, UnicodeDecodeError) as exc:
+            except (ValueError, UnicodeDecodeError, RecursionError) as exc:
                 raise TaskStoreError("supervisor_request_invalid") from exc
-            if not isinstance(payload, dict) or payload.get("action") not in _FIELDS:
+            if (not isinstance(payload, dict) or not isinstance(payload.get("action"), str)
+                    or payload["action"] not in _FIELDS):
                 raise TaskStoreError("supervisor_request_invalid")
             action = payload["action"]
             if set(payload) - _FIELDS[action]:
@@ -341,6 +367,16 @@ class SupervisorRequests:
         return {"active_window": window_to_dict(active) if active else None,
                 "coordinator": coord_status,
                 "goals": [self._goal_summary(goal) for goal in goals]}
+
+
+def _action(raw: bytes | None) -> Any:
+    """The request's action, or None when it cannot be read; ``_answer`` reports why."""
+    try:
+        payload = json.loads(raw.decode("utf-8-sig")) if raw is not None else None
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        return None
+    action = payload.get("action") if isinstance(payload, dict) else None
+    return action if isinstance(action, str) else None
 
 
 def _ref(value: Any) -> bool:
