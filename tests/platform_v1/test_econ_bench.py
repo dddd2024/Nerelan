@@ -253,3 +253,18 @@ def test_inventory_comes_from_the_reference_when_the_base_cannot_collect(tmp_pat
     partial = bench.prepare({**task, "id": "TY"}, "claude")
     (partial / "mod.py").write_text("def f():\n    return 1\n\ndef g():\n    return 3\n")
     assert bench.verify(task, "claude")["hidden_pass"] is False
+
+
+def test_a_cached_reference_inventory_is_reused_only_for_the_same_task(tmp_path, monkeypatch):
+    monkeypatch.setattr(bench, "BENCH_HOME", tmp_path)
+    target = tmp_path / "reference" / "TZ"
+    target.mkdir(parents=True)
+    (target / "reference.json").write_text(json.dumps({
+        "merge": "a" * 40, "hidden_tests": ["tests/a.py"],
+        "counts": {"passed": 5, "failed": 0, "error": 0, "skipped": 0}}))
+    assert bench.reference_counts({"id": "TZ", "merge": "a" * 40, "hidden_tests": ["tests/a.py"]})["passed"] == 5
+    monkeypatch.setattr(bench, "git", lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("recomputed")))
+    for changed in ({"merge": "b" * 40, "hidden_tests": ["tests/a.py"]},
+                    {"merge": "a" * 40, "hidden_tests": ["tests/a.py", "tests/b.py"]}):
+        with pytest.raises(RuntimeError, match="recomputed"):
+            bench.reference_counts({"id": "TZ", **changed})

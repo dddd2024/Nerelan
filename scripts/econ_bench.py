@@ -323,7 +323,10 @@ def reference_counts(task: Mapping[str, Any]) -> dict[str, int]:
     target = BENCH_HOME / "reference" / task["id"]
     cached = target / "reference.json"
     if cached.exists():
-        return json.loads(cached.read_text(encoding="utf-8"))["counts"]
+        stored = json.loads(cached.read_text(encoding="utf-8"))
+        # Reuse only an inventory of the same reference and the same verifier files.
+        if stored.get("merge") == task["merge"] and stored.get("hidden_tests") == list(task["hidden_tests"]):
+            return stored["counts"]
     repo = target / "repo"
     if repo.exists():
         shutil.rmtree(repo)
@@ -339,7 +342,8 @@ def reference_counts(task: Mapping[str, Any]) -> dict[str, int]:
     if proc.returncode != 0 or counts["failed"] or counts["error"] or not counts["passed"]:
         (target / "reference.txt").write_text(output[-40000:], encoding="utf-8")
         raise SystemExit(f"the reference solution of {task['id']} does not pass its own verifier")
-    cached.write_text(json.dumps({"task": task["id"], "merge": task["merge"], "counts": counts}, indent=2),
+    cached.write_text(json.dumps({"task": task["id"], "merge": task["merge"],
+                                  "hidden_tests": list(task["hidden_tests"]), "counts": counts}, indent=2),
                       encoding="utf-8")
     return counts
 
