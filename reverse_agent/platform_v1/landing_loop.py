@@ -616,8 +616,16 @@ class LandingLoopController:
             if not verdict.get("passed"):
                 reason = verdict.get("reason", "review_required")
                 if reason == "unresolved_prior_reject":
-                    posted = self._resolve_quietly(identity, window_id=window_id)
-                    if posted is not None and posted.get("posted") and posted.get("status") == "SUCCEEDED":
+                    # GitHub/transport errors propagate to the backoff below (WAITING),
+                    # so a transient failure before or after posting is retried rather
+                    # than parked; only a resolution that is not eligible blocks.
+                    try:
+                        posted = self.resolve_prior_rejects(identity, window_id=window_id)
+                    except (TaskStoreError, KeyError):
+                        posted = None
+                    if posted is not None and posted.get("status") != "SUCCEEDED":
+                        return finish("WAITING", "prior_reject_resolution_pending", delay=60000)
+                    if posted is not None and posted.get("posted"):
                         # Re-run the checker on the next tick; it stays authoritative.
                         return finish("WAITING", "prior_reject_resolution_posted", delay=0)
                 if "reject" in reason:

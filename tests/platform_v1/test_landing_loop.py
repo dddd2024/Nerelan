@@ -2204,3 +2204,46 @@ def test_lone_cr_human_reject_is_seen_like_the_gate(review_setup, monkeypatch, a
         loop.post_review(state["identity"], review_setup[3], window_id=goal.window_id)
     assert _resolutions(github) == []
     assert landing_review.unresolved_rejects(github.entries()) == ["1" * 40]
+
+
+@pytest.mark.parametrize("failure", ["before_post", "after_post"])
+def test_tick_retries_transient_resolution_failures(tmp_path, monkeypatch, failure):
+    from reverse_agent.platform_v1.github_adapter import GitHubAdapterError
+    store, window, state, _, loop, now = progress_loop(tmp_path, monkeypatch)
+    github = ResolveProgressGitHub()
+    loop.github = github
+    monkeypatch.setattr(loop, "_verified_repair", lambda s: {
+        "task_id": "task-repair", "checks": 1, "result_digest": "e" * 64, "superseded": {"1" * 40}})
+    _host_verdict(loop, store, state, window.id, "REJECT", "1" * 40)
+    claim = loop.claim(state["identity"], "review_comment", window_id=window.id)
+    github.post_review_comment(state, claim, f"<!-- nerelan-operation:{claim} -->\n"
+                               f"Nerelan-Review: ACCEPT {state['head_sha']}")
+    loop.reconcile(state["identity"], "review_comment", window_id=window.id)
+    failures = [1]
+    if failure == "before_post":
+        original = github.observe_review_comments
+        def flaky(state):
+            if failures:
+                failures.pop()
+                raise GitHubAdapterError("rate_limit")
+            return original(state)
+        github.observe_review_comments = flaky
+    else:
+        original = github.reconcile_resolve_comment
+        def flaky(state, claim_id):
+            if failures and any("Nerelan-Resolved" in c["body"] for c in github.thread):
+                failures.pop()
+                raise GitHubAdapterError("rate_limit")
+            return original(state, claim_id)
+        github.reconcile_resolve_comment = flaky
+    result = step(loop, state, window, now)
+    assert (result["phase"], result["parking_reason"]) == ("WAITING", "github_api_backoff")
+    assert len(_resolutions(github)) == (1 if failure == "after_post" else 0)
+    result = step(loop, state, window, now)
+    if failure == "before_post":
+        assert (result["phase"], result["parking_reason"]) == ("WAITING", "prior_reject_resolution_posted")
+        result = step(loop, state, window, now)
+    assert len(_resolutions(github)) == 1
+    assert landing_review.unresolved_rejects(github.entries()) == []
+    assert result["parking_reason"] != "unresolved_prior_reject"
+    assert ("mark_ready", store.landing_operation(state["identity"], "mark_ready")["claim_id"]) in github.calls
