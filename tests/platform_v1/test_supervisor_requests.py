@@ -200,6 +200,14 @@ class TestRequestFiles:
         assert self.result(state, "aaaaaaaa")["error"] == "supervisor_request_invalid"
         assert self.result(state, "bbbbbbbb")["ok"] is True
 
+    def test_deeply_nested_json_does_not_block_the_background_watcher(self, setup, state):  # noqa: F811
+        self.put(state, "aaaaaaaa", "[" * 20000 + "]" * 20000)
+        self.put(state, "bbbbbbbb", {"action": "status"})
+        watcher = SupervisorRequests(setup.host)
+        assert watcher.poll_once(background=True) == 2
+        assert self.result(state, "aaaaaaaa")["ok"] is False
+        assert self.result(state, "bbbbbbbb")["ok"] is True
+
     def test_a_request_cannot_carry_bounds(self, setup, state):  # noqa: F811
         a = setup.planned("a", "codex", "pinned")
         card = digest(setup, "day", a)

@@ -160,6 +160,7 @@ class OwnerWindowAdmission:
         self._instance = secrets.token_hex(16)
         self._lock = threading.Lock()
         self._preview_thread: threading.Thread | None = None
+        self._preview_lock = threading.Lock()
 
     # --- what the Owner is shown ---------------------------------------------
 
@@ -354,9 +355,6 @@ class OwnerWindowAdmission:
         it may refresh quota), and no further preview routing starts while it runs, so
         at most one overrunning preview is ever in flight.
         """
-        previous = self._preview_thread
-        if seconds <= 0 or (previous is not None and previous.is_alive()):
-            return None
         outcome: dict[str, Any] = {}
 
         def route() -> None:
@@ -366,8 +364,14 @@ class OwnerWindowAdmission:
             except BaseException as exc:  # noqa: BLE001 - re-raised on the caller's thread
                 outcome["error"] = exc
         worker = threading.Thread(target=route, name="owner-window-route-preview", daemon=True)
-        self._preview_thread = worker
-        worker.start()
+        # Reserve the single preview slot atomically: concurrent previews (two preflights,
+        # or a preflight beside an admission) can never both start a routing worker.
+        with self._preview_lock:
+            previous = self._preview_thread
+            if seconds <= 0 or (previous is not None and previous.is_alive()):
+                return None
+            self._preview_thread = worker
+            worker.start()
         worker.join(seconds)
         if worker.is_alive():
             return None

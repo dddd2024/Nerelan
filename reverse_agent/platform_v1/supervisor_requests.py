@@ -239,7 +239,7 @@ class SupervisorRequests:
                 raise TaskStoreError("supervisor_request_too_large")
             try:
                 payload = json.loads(raw.decode("utf-8-sig"))
-            except (ValueError, UnicodeDecodeError) as exc:
+            except (ValueError, UnicodeDecodeError, RecursionError) as exc:
                 raise TaskStoreError("supervisor_request_invalid") from exc
             if (not isinstance(payload, dict) or not isinstance(payload.get("action"), str)
                     or payload["action"] not in _FIELDS):
@@ -373,7 +373,7 @@ def _action(raw: bytes | None) -> Any:
     """The request's action, or None when it cannot be read; ``_answer`` reports why."""
     try:
         payload = json.loads(raw.decode("utf-8-sig")) if raw is not None else None
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, UnicodeDecodeError, RecursionError):
         return None
     action = payload.get("action") if isinstance(payload, dict) else None
     return action if isinstance(action, str) else None
