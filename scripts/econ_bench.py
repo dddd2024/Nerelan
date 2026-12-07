@@ -317,8 +317,20 @@ def preload_pytest_plugins() -> list[str]:
             entry.load()
         except Exception:  # a broken plugin fails the same way for every arm
             continue
-        loaded.append(entry.value)
+        loaded.append(entry.module)
     return loaded
+
+
+def trusted_pytest_args(plugins: Iterable[str], args: Iterable[str]) -> list[str]:
+    """pytest arguments that register exactly the preloaded trusted plugins.
+
+    Autoload is switched off by the caller, so entry-point metadata an arm writes into
+    its workspace (a ``*.dist-info/entry_points.txt``) is never discovered.
+    """
+    explicit: list[str] = []
+    for module in dict.fromkeys(plugins):
+        explicit += ["-p", module]
+    return [*explicit, *args]
 
 
 # Run pytest from the benchmark interpreter's own installation: -E ignores PYTHON*
@@ -328,10 +340,11 @@ def preload_pytest_plugins() -> list[str]:
 # preload_pytest_plugins and insert_workspace).
 _TRUSTED_RUNNER = (
     "import sys, site, pytest; sys.path.insert(0, sys.argv[1]); import econ_bench; sys.path.pop(0); "
-    "econ_bench.preload_pytest_plugins(); "
+    "import os; plugins = econ_bench.preload_pytest_plugins(); "
+    "os.environ['PYTEST_DISABLE_PLUGIN_AUTOLOAD'] = '1'; "
     "econ_bench.insert_workspace(sys.path, sys.argv[2], "
     "[*site.getsitepackages(), site.getusersitepackages()]); "
-    "sys.exit(pytest.main(sys.argv[3:]))"
+    "sys.exit(pytest.main(econ_bench.trusted_pytest_args(plugins, sys.argv[3:])))"
 )
 
 

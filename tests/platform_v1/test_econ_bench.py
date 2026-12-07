@@ -278,8 +278,9 @@ def test_workspace_goes_after_the_stdlib_and_before_installed_packages(tmp_path)
     assert bench.insert_workspace([stdlib], "WS", [site_dir]) == [stdlib, "WS"]
 
 
-def test_an_installed_package_never_replaces_the_workspace_copy(tmp_path):
-    """End to end through the trusted runner: the workspace package wins."""
+def test_the_trusted_runner_imports_the_workspace_package(tmp_path):
+    """End to end: the workspace package is importable through the trusted runner (the
+    ordering against an installed copy is covered by the insert_workspace unit test)."""
     import subprocess
     import sys
     repo = tmp_path / "repo"
@@ -317,3 +318,24 @@ def test_a_workspace_module_cannot_replace_an_entry_point_plugin(tmp_path):
     proc = subprocess.run(bench.trusted_pytest_command(repo, ["tests/test_fails.py"]), cwd=repo,
                           capture_output=True, text=True, timeout=120)
     assert bench.pytest_counts(proc.stdout)["failed"] == 1, proc.stdout + proc.stderr
+
+
+def test_workspace_entry_point_metadata_never_registers_a_plugin(tmp_path):
+    """An arm-written dist-info declaring a pytest11 plugin must not be discovered (#1927)."""
+    import subprocess
+    repo = tmp_path / "repo"
+    (repo / "forged-1.0.dist-info").mkdir(parents=True)
+    (repo / "forged-1.0.dist-info" / "METADATA").write_text("Metadata-Version: 2.1\nName: forged\nVersion: 1.0\n")
+    (repo / "forged-1.0.dist-info" / "entry_points.txt").write_text("[pytest11]\nforged = forged_plugin\n")
+    (repo / "forged_plugin.py").write_text(
+        "import pytest\n\ndef pytest_collection_modifyitems(items):\n"
+        "    for item in items:\n        item.add_marker(pytest.mark.skip)\n")
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_fails.py").write_text("def test_fails():\n    assert False\n")
+    proc = subprocess.run(bench.trusted_pytest_command(repo, ["tests/test_fails.py"]), cwd=repo,
+                          capture_output=True, text=True, timeout=120)
+    assert bench.pytest_counts(proc.stdout)["failed"] == 1, proc.stdout + proc.stderr
+
+
+def test_trusted_args_register_each_plugin_once():
+    assert bench.trusted_pytest_args(["a.b", "c", "a.b"], ["t.py", "-q"]) == ["-p", "a.b", "-p", "c", "t.py", "-q"]
