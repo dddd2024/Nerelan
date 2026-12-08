@@ -843,6 +843,8 @@ def test_a_gateway_with_its_own_anthropic_endpoint_does_not_share(monkeypatch, t
     # The provider answers as executors recorded them in the live TaskStore (2026-12-08).
     ("opencode_nonzero:exit=1:executor_nonzero name=APIError status=400 "
      "message=Copilot: The requested model is not supported.", "model_is_not_supported"),
+    # Review of 351de443: the diagnostic builder may omit name=.
+    ("code=model_not_supported message=The requested model is not supported. status=400", "model_not_supported"),
     # _single_error_diagnostic's own field order (review of 443abf26).
     ("name=APIError message=Copilot: The requested model is not supported. status=400", "model_is_not_supported"),
     ('API Error: 400 {"error": {"type": "invalid_request_error", "message": "The requested model is not supported."}}',

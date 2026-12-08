@@ -176,15 +176,15 @@ _REFUSAL_TOKENS = tuple(
 
 
 def _kv_provider_fields(line: str) -> list[str]:
-    """code/message/msg values of an opencode diagnostic line whose status is 4xx."""
+    """code/message/msg values of an opencode diagnostic line whose status= field is 4xx."""
     found = list(_KV_FIELD.finditer(line))
     fields: list[tuple[str, str]] = []
     for index, match in enumerate(found):
         stop = found[index + 1].start() if index + 1 < len(found) else len(line)
         fields.append((match.group(1), line[match.end():stop].strip()))
+    # ``_single_error_diagnostic`` may omit ``name``; its 4xx ``status=`` field marks the
+    # line as a provider answer whatever the field order.
     if not any(key == 'status' and re.fullmatch(r"4\d\d", value) for key, value in fields):
-        return []
-    if not any(key == 'name' for key, _ in fields):
         return []
     return [value for key, value in fields if key in {'code', 'message', 'msg'}]
 
