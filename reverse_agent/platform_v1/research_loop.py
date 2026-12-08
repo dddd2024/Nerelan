@@ -66,11 +66,12 @@ class ResearchLoop:
     """
 
     def __init__(self, campaign, *, goal_service, planner, broker_root=None,
-                 repo_dir=None, clock=time.time):
+                 repo_dir=None, clock=time.time, admit=None):
         self.config = load_campaign(campaign)
         self.repo = resolve_repository_workspace(
             self.config["repository"], source_dir=repo_dir).repo_dir
         self.goals, self.planner, self.clock = goal_service, planner, clock
+        self.admit = admit
         self.broker_root = Path(broker_root) if broker_root is not None else None
         self.root = Path(self.config["state_dir"]) / self.config["campaign_id"]
         self.root.mkdir(parents=True, exist_ok=True)
@@ -314,11 +315,19 @@ class ResearchLoop:
                 return
             for key in ("planner_wait_attempts", "planner_wait_seen", "planner_retry_after"):
                 record.pop(key, None)
-            if goal["status"] == "PLANNED":
-                self.goals.approve(goal["id"], expected_revision=goal["revision"])
+            is_owner_continuous = bool(
+                self.admit and getattr(window, "continuous", False)
+                and getattr(window, "confirmation_mode", "") in {"owner", "owner_confirmed"}
+            )
+            if is_owner_continuous and goal["status"] in {"PLANNED", "APPROVED"}:
+                self.admit(goal["id"], window.id)
                 goal = self.goals.detail(goal["id"])
-            if goal["status"] == "APPROVED":
-                self.goals.launch(goal["id"], expected_revision=goal["revision"], window_id=window.id)
+            else:
+                if goal["status"] == "PLANNED":
+                    self.goals.approve(goal["id"], expected_revision=goal["revision"])
+                    goal = self.goals.detail(goal["id"])
+                if goal["status"] == "APPROVED":
+                    self.goals.launch(goal["id"], expected_revision=goal["revision"], window_id=window.id)
             self._event(record, "LAUNCHED", "goal launch reconciled", path)
         elif state == "LAUNCHED":
             goal = self.goals.detail(record["goal_id"])
@@ -947,14 +956,14 @@ class MultiResearchLoop:
             loop.tick()
 
 
-def configured_loop(*, goal_service, planner, broker=None):
+def configured_loop(*, goal_service, planner, broker=None, admit=None):
     raw = os.environ.get(ENV_CAMPAIGN, "")
     paths = [item.strip() for item in raw.split(os.pathsep) if item.strip()]
     if not paths:
         return None
     broker_root = broker.profile.local_root if broker else None
     loops = [
-        ResearchLoop(path, goal_service=goal_service, planner=planner, broker_root=broker_root)
+        ResearchLoop(path, goal_service=goal_service, planner=planner, broker_root=broker_root, admit=admit)
         for path in paths
     ]
     return loops[0] if len(loops) == 1 else MultiResearchLoop(loops)

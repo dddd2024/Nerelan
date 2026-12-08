@@ -702,6 +702,26 @@ class CombinedTrustedHost:
         """Owner-confirmed window over exact Goals. Terminal entry only; never on a router."""
         return self._owner_window_admission.admit(request.pop("goal_ids"), **request)
 
+    def _admit_research_goal(self, goal_id: str, window_id: str) -> Any:
+        campaign_id = os.environ.get("REVERSE_AGENT_RESEARCH_CAMPAIGN", "")
+        if not campaign_id:
+            raise TaskStoreError("research_campaign_not_configured")
+        goal = self._control_store.get_goal(goal_id)
+        loop = self._research_loop
+        if goal.repository != loop.config["repository"]:
+            raise TaskStoreError("research_goal_repository_mismatch")
+        prefix = f"{campaign_id}-round-"
+        if not goal.idempotency_key.startswith(prefix) or not goal.idempotency_key[len(prefix):].isdigit():
+            raise TaskStoreError("research_goal_campaign_mismatch")
+        window = self._control_store.get_window(window_id)
+        if (window.status != "ACTIVE" or not window.continuous
+                or window.confirmation_mode != "owner" or goal.repository not in window.repositories):
+            raise TaskStoreError("research_window_not_admissible")
+        return self._owner_window_admission.admit(
+            [goal_id], hours=0, max_tasks=0, max_concurrent=window.max_concurrent_tasks,
+            max_retries=window.max_retries, capabilities=window.capabilities, continuous=True,
+            append_to_window=window.id, confirm=lambda *_args, **_kwargs: True)
+
     @property
     def store(self) -> ModelProfileStore:
         return self._store
@@ -2767,7 +2787,8 @@ class CombinedTrustedHost:
             from .research_loop import configured_loop
             self._research_loop = configured_loop(
                 goal_service=self._goal_service, planner=self._agent_planner(),
-                broker=self._remote_job_broker)
+                broker=self._remote_job_broker,
+                admit=self._admit_research_goal)
             if self._research_loop is not None:
                 self._research_loop.start()
             # Off unless REVERSE_AGENT_RADAR names a config. Read-only collection,
