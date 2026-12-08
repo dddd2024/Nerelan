@@ -55,7 +55,95 @@ _UNNAMED = frozenset({"free model", "free models", "model", "models", "free", "t
                       "usage", "balance", "plan", "subscription", "default", "all", "standard", "pro"})
 _PROMO_KEYWORDS = ("promo", "promotion", "限时免费", "free trial", "limited free", "limited-time free", "gift", "bonus credits")
 
-EMPTY: dict[str, Any] = {"models": {}, "credits": {}, "unattributed": [], "ambiguous": []}
+EMPTY: dict[str, Any] = {"models": {}, "credits": {}, "unattributed": [], "ambiguous": [], "catalog": {}}
+
+# What one model's use draws on (Owner 2026-12-08: an account's ordinary credits running
+# out does not make every model on it unusable). Every admission path asks
+# ``model_entitlement`` and ``gating_windows`` instead of reading account windows itself:
+# discovery, cost class, upstream exhaustion, probe holds and group membership.
+FREE_MODEL = "free_model"            # Magpie: free, or rate 0 (a promotion may be why)
+MODEL_ALLOWANCE = "model_allowance"  # its own window or promotion, with headroom
+ACCOUNT_CREDITS = "account_credits"  # rate > 0: the account's gating windows decide
+UNKNOWN_ENTITLEMENT = "unknown"      # Magpie states nothing about this model
+
+
+def _model_prices(models: Any) -> dict[str, dict[str, Any]]:
+    """``provider/model`` -> Magpie's ``free``/``rate``/``rate_was`` where it states any."""
+    prices: dict[str, dict[str, Any]] = {}
+    for item in models or ():
+        if not isinstance(item, Mapping) or not isinstance(item.get("model_id"), str):
+            continue
+        entry = {key: item.get(key) for key in ("free", "rate", "rate_was") if item.get(key) is not None}
+        if entry:
+            prices[item["model_id"].lower()] = entry
+    return prices
+
+
+def _promotion_for(model_id: str, allowances: Mapping[str, Any], *, now: float) -> Mapping[str, Any] | None:
+    """The provider promotion that covers this model and is still running, if any."""
+    provider = model_id.split("/", 1)[0].lower()
+    promo = (allowances.get("promotions") or {}).get(provider)
+    models = promo.get("models") if isinstance(promo, Mapping) else None
+    if not (isinstance(models, (list, tuple, set, frozenset)) and models):
+        return None
+    if not ("*" in models or f"{provider}/*" in models or model_id.lower() in models
+            or model_id.split("/", 1)[-1].lower() in models):
+        return None
+    free_until = promo.get("free_until")
+    return promo if free_until is None or free_until > now else None
+
+
+def model_entitlement(model_id: str, allowances: Mapping[str, Any] | None, *, now: float) -> dict[str, Any]:
+    """What using ``provider/model`` spends, from Magpie's catalog and quota windows.
+
+    ``kind`` is FREE_MODEL (no ordinary credits: Magpie says free or rate 0),
+    MODEL_ALLOWANCE (its own active window or promotion), ACCOUNT_CREDITS (rate > 0)
+    or UNKNOWN_ENTITLEMENT. ``promotion`` is True while a reduced rate or a promotion
+    window runs. Only the last two kinds are gated by the account's credit windows.
+    """
+    allowances = allowances or {}
+    key = model_id.lower()
+    price = (allowances.get("catalog") or {}).get(key) or {}
+    rate, rate_was = price.get("rate"), price.get("rate_was")
+    discounted = type(rate) in (int, float) and type(rate_was) in (int, float) and rate_was > rate
+    result: dict[str, Any] = {"model": key, "promotion": discounted}
+    result.update({name: price[name] for name in ("free", "rate", "rate_was") if name in price})
+    if price.get("free") is True or rate == 0:
+        return {**result, "kind": FREE_MODEL}
+    allowance = (allowances.get("models") or {}).get(key)
+    if allowance_active(allowance, now=now):
+        return {**result, "kind": MODEL_ALLOWANCE, "window": allowance.get("window"),
+                "promotion": discounted or bool(allowance.get("promotional"))}
+    promo = _promotion_for(key, allowances, now=now)
+    if promo is not None:
+        return {**result, "kind": MODEL_ALLOWANCE, "window": promo.get("window"), "promotion": True}
+    if type(rate) in (int, float):
+        return {**result, "kind": ACCOUNT_CREDITS}
+    return {**result, "kind": UNKNOWN_ENTITLEMENT}
+
+
+def account_windows_gate(entitlement: Mapping[str, Any]) -> bool:
+    """Whether the account's credit windows decide this model's use (not free, no own allowance)."""
+    return entitlement.get("kind") in {ACCOUNT_CREDITS, UNKNOWN_ENTITLEMENT}
+
+
+def own_windows(model_id: str, windows: Any, allowances: Mapping[str, Any] | None) -> list[Mapping[str, Any]]:
+    """The model's own quota windows: named after it, or its "<model> tokens" allowance."""
+    model = model_id.split("/", 1)[-1].casefold()
+    allowance = ((allowances or {}).get("models") or {}).get(model_id.lower()) or {}
+    names = {model, str(allowance.get("window") or "").casefold()} - {""}
+    return [w for w in windows or () if isinstance(w, Mapping) and str(w.get("name", "")).casefold() in names]
+
+
+def gating_windows(windows: Any) -> list[Mapping[str, Any]]:
+    """The windows that decide whether the account can serve.
+
+    Magpie marks informational windows ``aside`` (workbuddy's "Credits" beside its
+    gating "Total credits"); when it marks none, every window is taken as gating.
+    """
+    listed = [w for w in windows or () if isinstance(w, Mapping)]
+    gating = [w for w in listed if w.get("aside") is not True]
+    return gating or listed
 
 
 def _timestamp(value: Any) -> float | None:
@@ -82,7 +170,8 @@ def read_allowances(snapshot: Mapping[str, Any] | None, *, now: float) -> dict[s
     for account in snapshot.get("accounts") or ():
         if isinstance(account, Mapping) and isinstance(account.get("provider"), str) and account["provider"]:
             by_provider.setdefault(account["provider"].lower(), []).append(account)
-    result: dict[str, Any] = {"models": {}, "credits": {}, "unattributed": [], "ambiguous": []}
+    result: dict[str, Any] = {"models": {}, "credits": {}, "unattributed": [], "ambiguous": [],
+                              "catalog": _model_prices(snapshot.get("models"))}
     for provider, accounts in sorted(by_provider.items()):
         if len(accounts) != 1:
             # Disambiguate when exactly one account is FRESH and every other account
@@ -263,26 +352,21 @@ def effective_cost(binding: Mapping[str, Any], connection: Mapping[str, Any], ow
     daily = (allowances.get("daily_pools") or {}).get(provider)
     if daily and cost_class in {"free", "subscription"}:
         resources["daily_pool"] = {key: daily.get(key) for key in ("window", "remaining_percent", "resets_at", "limit")}
-    promo = (allowances.get("promotions") or {}).get(provider)
-    promo_models = promo.get("models") if isinstance(promo, Mapping) else None
-    promo_matches = bool(
-        isinstance(promo_models, (list, tuple, set, frozenset))
-        and promo_models
-        and (
-            "*" in promo_models
-            or f"{provider}/*" in promo_models
-            or effective_model_id.lower() in promo_models
-            or effective_model_id.split("/", 1)[1].lower() in promo_models
-        )
-    )
-    if promo and promo_matches:
-        free_until = promo.get("free_until")
-        if free_until is None or free_until > now:
-            resources["promotional_free"] = {key: promo.get(key) for key in ("window", "remaining_percent", "free_until")}
-            if (cost_class == "subscription" and provider not in paced
-                    and not explicit_cost_class(binding, connection, owner)):
-                resources["promotional_free"]["default_cost_class"] = cost_class
-                cost_class = "free"
+    promo = _promotion_for(effective_model_id, allowances, now=now)
+    if promo is not None:
+        resources["promotional_free"] = {key: promo.get(key) for key in ("window", "remaining_percent", "free_until")}
+        if (cost_class == "subscription" and provider not in paced
+                and not explicit_cost_class(binding, connection, owner)):
+            resources["promotional_free"]["default_cost_class"] = cost_class
+            cost_class = "free"
+    entitlement = model_entitlement(effective_model_id, allowances, now=now)
+    if entitlement["kind"] == FREE_MODEL:
+        # Magpie prices the model at nothing (free, or rate 0 during a promotion).
+        resources["free_model"] = {key: entitlement.get(key) for key in ("free", "rate", "rate_was", "promotion")
+                                   if key in entitlement}
+        if cost_class == "subscription" and provider not in paced and not explicit:
+            resources["free_model"]["default_cost_class"] = cost_class
+            cost_class = "free"
     return cost_class, resources
 
 

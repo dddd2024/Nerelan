@@ -19,6 +19,7 @@ import sys
 from typing import Any, Iterable, Mapping, Sequence
 
 from .model_router import _base_identity
+from .resource_allowances import gating_windows
 from .routing_inputs import DEFAULT_PAID_SUBSCRIPTIONS, GATEWAY_COST_CLASSES, read_overrides, routing_group_id
 
 _SAFE_SLUG = re.compile(r"[^a-z0-9._-]+")
@@ -54,6 +55,14 @@ def _parse_utc_timestamp(value: Any) -> datetime | None:
     except ValueError:
         return None
     return parsed.astimezone(timezone.utc) if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _spends_no_credits(item: Any) -> bool:
+    """Magpie's catalog says this model is free or costs rate 0 (raw or parsed entry)."""
+    if not isinstance(item, Mapping):
+        return False
+    rate = item.get("rate")
+    return item.get("free") is True or (type(rate) in (int, float) and rate == 0)
 
 
 def _is_unmetered_free_provider(provider: str) -> bool:
@@ -212,7 +221,8 @@ def _is_healthy_provider_accounts(
         exhausted_window = False
         numeric_windows = 0
         min_remaining: float | None = None
-        for w in windows:
+        # Only the windows Magpie says decide the account (not its "aside" ones).
+        for w in gating_windows(windows):
             if not isinstance(w, Mapping) or w.get("reset_passed"):
                 continue
             if w.get("unlimited") is True:
@@ -429,6 +439,10 @@ def plan_group_sync(
             )
             provider_scope[provider] = _provider_quota_scope(prov_accounts, now=ref_now)
         healthy, health_reason, _, health_class = provider_health[provider]
+        if not healthy and health_reason == "quota_exhausted" and _spends_no_credits(item):
+            # Magpie prices this model at nothing (free / rate 0): the provider's spent
+            # credits do not hold it (Owner 2026-12-08).
+            healthy = True
         if not healthy:
             entry = {"member": model_id, "reason": health_reason}
             excluded_unhealthy.append(entry)

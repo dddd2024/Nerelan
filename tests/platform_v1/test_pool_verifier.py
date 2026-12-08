@@ -275,7 +275,6 @@ def test_the_host_gate_holds_spent_accounts_but_not_stall_cooldowns():
     from reverse_agent.platform_v1.trusted_host import CombinedTrustedHost
     host = object.__new__(CombinedTrustedHost)
     for verdict, held in ((None, None), ({"decision": "ok"}, None),
-                          ({"decision": "switch", "reason": "observed_exhausted"}, "observed_exhausted"),
                           ({"decision": "switch", "reason": "limit_hit"}, "limit_hit"),
                           ({"decision": "switch", "reason": "account_quarantined"}, "account_quarantined"),
                           ({"decision": "switch", "reason": "limit_reached"}, "limit_reached"),
@@ -285,6 +284,13 @@ def test_the_host_gate_holds_spent_accounts_but_not_stall_cooldowns():
                           ({"decision": "switch", "reason": "almost_exhausted"}, None)):
         host._quota_check = lambda binding, verdict=verdict: verdict
         assert host._probe_quota_hold({"binding_id": "x"}) == held
+
+    # Owner 2026-12-08: a reading is an estimate; one probe per upstream per hour tests it.
+    host._quota_check = lambda binding: {"decision": "switch", "reason": "observed_exhausted", "provider": "trae-cn"}
+    assert host._probe_quota_hold({"binding_id": "x", "model_id": "trae-cn/a"}) is None
+    assert host._probe_quota_hold({"binding_id": "y", "model_id": "trae-cn/b"}) == "observed_exhausted"
+    host._reading_probe_at["trae-cn"] -= 3601
+    assert host._probe_quota_hold({"binding_id": "y", "model_id": "trae-cn/b"}) is None
 
     def broken(binding):
         raise RuntimeError("quota unreadable")

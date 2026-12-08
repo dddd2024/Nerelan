@@ -1,0 +1,253 @@
+"""Model entitlements across every admission path (Owner 2026-12-08).
+
+An account's ordinary credits running out does not make every model on it unusable:
+some models are free (Magpie ``free`` / ``rate`` 0), some run on a promotion, some
+have their own quota. This suite feeds raw Magpie answers through the real parsers
+and the host's own Magpie wiring, then asks each consumer of that evidence the same
+question, so a path that re-derives "exhausted" from account windows alone fails here:
+
+  discovery (parse_models / parse_quotas) -> read_allowances -> model_entitlement
+  -> upstream exhaustion (_gateway_upstream_exhausted) -> cost class (effective_cost)
+  -> availability probe gate (_probe_quota_hold) -> group membership (plan_group_sync)
+"""
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+import time
+
+import pytest
+
+from reverse_agent.model_access import magpie
+from reverse_agent.platform_v1 import resource_allowances as ra
+from reverse_agent.platform_v1.group_sync import plan_group_sync
+from reverse_agent.platform_v1.model_availability import AvailabilityCache
+from reverse_agent.platform_v1.trusted_host import CombinedTrustedHost
+
+GATEWAY = {"connection_id": "magpie", "base_url": "http://127.0.0.1:3425/v1", "auth_method": "none"}
+NOW = datetime.now(timezone.utc)
+
+
+def iso(hours: float) -> str:
+    return (NOW + timedelta(hours=hours)).isoformat()
+
+
+def account(provider, *windows, user=None):
+    return {"provider": provider, "kind": "subscription", "name": provider, "user": user or f"{provider}-user",
+            "plan": "standard", "readAt": NOW.isoformat(), "windows": list(windows)}
+
+
+def window(name, used, *, resets=None, aside=False, **extra):
+    entry = {"name": name, "used": used, "remaining": 100 - used, **extra}
+    if resets is not None:
+        entry["resetsAt"] = resets
+    if aside:
+        entry["aside"] = True
+    return entry
+
+
+def model(model_id, *, free=None, rate=None, rate_was=None):
+    entry = {"id": model_id, "object": "model", "owned_by": model_id.split("/")[0]}
+    if free is not None:
+        entry["free"] = free
+    if rate is not None:
+        entry["rate"] = rate
+    if rate_was is not None:
+        entry["rateWas"] = rate_was
+    return entry
+
+
+def host_from_magpie(monkeypatch, models, accounts, *, groups=None):
+    """A host whose Magpie evidence came through the production parsers and wiring."""
+    raw_models = {"object": "list", "data": models}
+    raw_quotas = {"object": "list", "data": accounts}
+    snapshot = {"status": "available", "version": "test", "models": magpie.parse_models(raw_models),
+                "accounts": magpie.parse_quotas(raw_quotas, NOW)}
+    monkeypatch.setattr(magpie, "magpie_enabled", lambda env: True)
+    monkeypatch.setattr(magpie, "fetch_magpie_snapshot", lambda *a, **k: snapshot)
+    host = object.__new__(CombinedTrustedHost)
+    host._should_refresh_magpie_quotas = lambda snapshot, now: False
+    host._observe_quota_resets = lambda snapshot: None
+    host._merge_magpie_quotas({})
+    host._subscription_quotas = lambda: {}
+    host._routing_groups = lambda: groups or {}
+    host._availability_cache = AvailabilityCache()
+    host._raw = (raw_models, snapshot)
+    return host
+
+
+def exhausted(host, model_id):
+    return CombinedTrustedHost._gateway_upstream_exhausted(host, {"binding_id": model_id, "model_id": model_id},
+                                                           GATEWAY)
+
+
+def members_planned(host):
+    raw_models, snapshot = host._raw
+    plan = plan_group_sync(raw_models, snapshot, min_providers=1)
+    planned = {m for group in plan["groups"].values() for m in group.get("members", ())}
+    excluded = {e["member"]: e["reason"] for e in plan["diff"]["removed_unhealthy"]}
+    return planned, excluded
+
+
+def probe_hold(host, model_id):
+    binding = {"binding_id": model_id, "model_id": model_id}
+    host._quota_check = lambda b: CombinedTrustedHost._gateway_upstream_exhausted(host, b, GATEWAY)
+    return CombinedTrustedHost._probe_quota_hold(host, binding)
+
+
+# ---- 1. Ordinary credits spent, free model still usable -------------------------------
+
+def test_spent_credits_hold_only_the_models_that_spend_them(monkeypatch):
+    host = host_from_magpie(monkeypatch, [
+        model("trae-cn/glm-5.3-max", free=False, rate=0.78),
+        model("trae-cn/flash-free", free=True, rate=0),
+        model("workbuddy/glm-5.3", free=False, rate=0.69),
+    ], [account("trae-cn", window("Credits", 100)), account("workbuddy", window("Total credits", 40))])
+    assert exhausted(host, "trae-cn/glm-5.3-max")["reason"] == "observed_exhausted"
+    assert exhausted(host, "trae-cn/flash-free") is None  # free: the spent credits are not its limit
+    planned, excluded = members_planned(host)
+    assert "trae-cn/flash-free" in planned
+    assert excluded.get("trae-cn/glm-5.3-max") == "quota_exhausted"
+
+
+def test_a_free_model_routes_as_free_and_its_reason_is_recorded(monkeypatch):
+    # Magpie's free flag, not a "-free" name (live: workbuddy-ai/deepseek-v4.1-flash, free, rate 0).
+    host = host_from_magpie(monkeypatch, [model("workbuddy/deepseek-v4.1-flash", free=True, rate=0),
+                                          model("workbuddy/glm-5.3", free=False, rate=0.69)],
+                            [account("workbuddy", window("Total credits", 99))])
+    allowances = host._magpie_allowances
+    free_class, resources = ra.effective_cost({"model_id": "workbuddy/deepseek-v4.1-flash"}, GATEWAY, {}, allowances,
+                                              now=time.time())
+    assert free_class == "free" and resources["free_model"]["default_cost_class"] == "subscription"
+    paid_class, _ = ra.effective_cost({"model_id": "workbuddy/glm-5.3"}, GATEWAY, {}, allowances, now=time.time())
+    assert paid_class == "subscription"
+
+
+# ---- 2. Promotion running and ended ------------------------------------------------------
+
+@pytest.mark.parametrize("rate,rate_was,kind,held", [
+    (0, 0.5, ra.FREE_MODEL, False),           # promotion at rate 0: nothing spent
+    (0.2, 0.4, ra.ACCOUNT_CREDITS, True),     # half-price promotion still spends credits
+    (0.5, None, ra.ACCOUNT_CREDITS, True),    # promotion over: back to the account's credits
+])
+def test_a_rate_promotion_counts_only_while_it_costs_nothing(monkeypatch, rate, rate_was, kind, held):
+    host = host_from_magpie(monkeypatch, [model("raccoon/sn-flash", free=rate == 0, rate=rate, rate_was=rate_was)],
+                            [account("raccoon", window("Credits", 100))])
+    entitlement = ra.model_entitlement("raccoon/sn-flash", host._magpie_allowances, now=time.time())
+    assert entitlement["kind"] == kind
+    assert entitlement["promotion"] is (rate_was is not None and rate_was > rate)
+    assert (exhausted(host, "raccoon/sn-flash") is not None) is held
+
+
+@pytest.mark.parametrize("free_until,held", [(iso(5), False), (iso(-1), True)])
+def test_a_promotion_window_frees_its_models_until_it_ends(monkeypatch, free_until, held):
+    host = host_from_magpie(monkeypatch, [model("zcode/glm-5.4", free=False, rate=1)], [account(
+        "zcode", window("Credits", 100),
+        window("Launch promo", 10, promotional=True, freeUntil=free_until, models=["glm-5.4"]))])
+    assert (exhausted(host, "zcode/glm-5.4") is not None) is held
+
+
+# ---- 3. A model's own quota spent while the account has room -----------------------------
+
+def test_a_models_own_window_decides_for_it_whatever_the_account_or_price_says(monkeypatch):
+    host = host_from_magpie(monkeypatch, [model("zcode/GLM-5.4", free=True, rate=0),
+                                          model("zcode/GLM-5.3-Flash", free=False, rate=0.1)],
+                            [account("zcode", window("GLM-5.4", 100, resets=iso(4), limit=3000000),
+                                     window("GLM-5.3-Flash", 20, resets=iso(4), limit=5000000))])
+    assert exhausted(host, "zcode/GLM-5.4")["window"] == "GLM-5.4"  # its own quota, though free of credits
+    assert exhausted(host, "zcode/GLM-5.3-Flash") is None
+
+
+# ---- 4. A group with some member accounts usable -----------------------------------------
+
+def test_a_group_serves_while_any_member_has_an_entitlement(monkeypatch):
+    groups = {"group/nerelan-glm-5-3": {"members": ["trae-cn/glm-5.3", "workbuddy/glm-5.3"]}}
+    models = [model("trae-cn/glm-5.3", free=False, rate=0.78), model("workbuddy/glm-5.3", free=False, rate=0.69)]
+    healthy = host_from_magpie(monkeypatch, models, [account("trae-cn", window("Credits", 100)),
+                                                     account("workbuddy", window("Total credits", 60))], groups=groups)
+    assert exhausted(healthy, "group/nerelan-glm-5-3") is None
+    spent = host_from_magpie(monkeypatch, models, [account("trae-cn", window("Credits", 100)),
+                                                   account("workbuddy", window("Total credits", 100))], groups=groups)
+    assert exhausted(spent, "group/nerelan-glm-5-3")["reason"] == "observed_exhausted"
+    free_member = host_from_magpie(monkeypatch, [model("trae-cn/glm-5.3", free=False, rate=0.78),
+                                                 model("workbuddy/glm-5.3", free=True, rate=0)],
+                                   [account("trae-cn", window("Credits", 100)),
+                                    account("workbuddy", window("Total credits", 100))], groups=groups)
+    assert exhausted(free_member, "group/nerelan-glm-5-3") is None
+
+
+# ---- Magpie's own window roles, unknown vs. exhausted, evidence beats estimate -----------
+
+def test_an_aside_window_never_decides_the_account(monkeypatch):
+    host = host_from_magpie(monkeypatch, [model("workbuddy/glm-5.3", free=False, rate=0.69)], [account(
+        "workbuddy", window("Credits", 100, aside=True), window("Total credits", 99.6))])
+    assert exhausted(host, "workbuddy/glm-5.3") is None
+    planned, excluded = members_planned(host)
+    assert "workbuddy/glm-5.3" in planned and "workbuddy/glm-5.3" not in excluded
+
+
+def test_unknown_entitlement_is_held_by_a_spent_gating_window_but_a_newer_answer_wins(monkeypatch):
+    host = host_from_magpie(monkeypatch, [model("trae-cn/mystery")], [account("trae-cn", window("Credits", 100))])
+    entitlement = ra.model_entitlement("trae-cn/mystery", host._magpie_allowances, now=time.time())
+    assert entitlement["kind"] == ra.UNKNOWN_ENTITLEMENT
+    assert exhausted(host, "trae-cn/mystery")["reason"] == "observed_exhausted"
+    binding = {"binding_id": "trae-cn/mystery", "model_id": "trae-cn/mystery"}
+    sibling = {"binding_id": "trae-cn/other", "model_id": "trae-cn/other", "connection_id": "magpie"}
+    host._bindings_snapshot = lambda: [{**binding, "connection_id": "magpie"}, sibling]
+    # The reading is account-wide: one verified answer from any of the account's bindings outranks it.
+    host._availability_cache.remember(sibling, GATEWAY, {"state": "AVAILABLE", "reason": "verified_request",
+                                                         "observed_at": time.time() - 60,
+                                                         "expires_at": time.time() + 3600})
+    assert exhausted(host, "trae-cn/mystery") is None
+    host._availability_cache.remember(sibling, GATEWAY, {"state": "AVAILABLE", "reason": "verified_request",
+                                                         "observed_at": time.time() - 7200,
+                                                         "expires_at": time.time() - 60})
+    assert exhausted(host, "trae-cn/mystery")["reason"] == "observed_exhausted"  # expired evidence
+
+
+def test_a_spent_reading_is_tested_by_one_probe_per_upstream_per_hour(monkeypatch):
+    host = host_from_magpie(monkeypatch, [model("trae-cn/a", free=False, rate=1), model("trae-cn/b", free=False, rate=1),
+                                          model("trae-cn/free", free=True, rate=0)],
+                            [account("trae-cn", window("Credits", 100))])
+    assert probe_hold(host, "trae-cn/free") is None             # free: never held by the reading
+    assert probe_hold(host, "trae-cn/a") is None                # the hourly test of the reading
+    assert probe_hold(host, "trae-cn/b") == "observed_exhausted"
+
+
+# ---- Contract: every admission path asks the shared entitlement API ---------------------
+# The gaps this suite closes came back because each new admission path (upstream
+# exhaustion #1533, group health #1664, the probe gate #1948) read account windows on its
+# own while only cost ranking knew about free models and allowances (#1471, #1847). A path
+# listed here that stops asking the shared API fails; a new path that judges an account's
+# quota for admission belongs on this list.
+
+ENTITLEMENT_CONSUMERS = {
+    "reverse_agent.platform_v1.trusted_host:CombinedTrustedHost._gateway_upstream_exhausted":
+        ("model_entitlement", "gating_windows", "own_windows"),
+    "reverse_agent.platform_v1.trusted_host:CombinedTrustedHost._probe_quota_hold":
+        ("READING_PROBE_INTERVAL_SECONDS",),
+    "reverse_agent.platform_v1.group_sync:_is_healthy_provider_accounts": ("gating_windows",),
+    "reverse_agent.platform_v1.group_sync:plan_group_sync": ("_spends_no_credits",),
+    "reverse_agent.platform_v1.resource_allowances:effective_cost": ("model_entitlement",),
+}
+
+
+@pytest.mark.parametrize("target,required", sorted(ENTITLEMENT_CONSUMERS.items()))
+def test_admission_paths_use_the_shared_entitlement_api(target, required):
+    import importlib
+    import inspect
+    module_name, _, qualname = target.partition(":")
+    obj = importlib.import_module(module_name)
+    for part in qualname.split("."):
+        obj = getattr(obj, part)
+    source = inspect.getsource(obj)
+    missing = [name for name in required if name not in source]
+    assert not missing, f"{target} no longer uses {missing}; route its quota judgement through resource_allowances"
+
+
+def test_magpie_parsers_keep_the_entitlement_fields():
+    """The evidence must survive discovery: dropped fields were how #1471's data went unused."""
+    models = magpie.parse_models({"object": "list", "data": [model("p/m", free=True, rate=0, rate_was=0.5)]})
+    assert {k: models[0][k] for k in ("free", "rate", "rate_was")} == {"free": True, "rate": 0.0, "rate_was": 0.5}
+    [parsed] = magpie.parse_quotas({"object": "list", "data": [account("p", window("Credits", 100, aside=True),
+                                                                        window("Total", 50))]}, NOW)
+    assert [w.get("aside") for w in parsed["windows"]] == [True, None]
