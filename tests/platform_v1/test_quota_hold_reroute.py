@@ -843,6 +843,10 @@ def test_a_gateway_with_its_own_anthropic_endpoint_does_not_share(monkeypatch, t
     # The provider answers as executors recorded them in the live TaskStore (2026-12-08).
     ("opencode_nonzero:exit=1:executor_nonzero name=APIError status=400 "
      "message=Copilot: The requested model is not supported.", "model_is_not_supported"),
+    # _single_error_diagnostic's own field order (review of 443abf26).
+    ("name=APIError message=Copilot: The requested model is not supported. status=400", "model_is_not_supported"),
+    ('API Error: 400 {"error": {"type": "invalid_request_error", "message": "The requested model is not supported."}}',
+     "model_is_not_supported"),
     ("opencode_nonzero:exit=1 name=APIError status=400 message=WorkBuddy AI: model [gpt-6.1-sol] "
      "is not allowed for user type [personal_free_user]", "not_allowed_for_user_type"),
     ("MODEL_UNAVAILABLE:model_not_supported: API Error: 400 Copilot: The requested model is not supported.",
@@ -852,6 +856,11 @@ def test_a_gateway_with_its_own_anthropic_endpoint_does_not_share(monkeypatch, t
     # Not a provider answer.
     ("status=404 path=/x model_not_found", None),
     ("AssertionError: expected model_not_found response (HTTP 404)", None),
+    # Review of 443abf26: prose after a status, and a marker outside the JSON error object.
+    ("Tool error: HTTP 404[Not Found] while checking expected model_not_found response", None),
+    ('Tool error: HTTP 404 {"error":"documentation page missing","expected":"model_not_found"}', None),
+    ("name=APIError message=model_not_found.json missing status=404", None),
+    ("name=APIError message=Copilot: The requested model is not supported. status=500", None),
 ])
 def test_model_refusal_error_reads_only_the_provider_answer(detail, marker):
     from reverse_agent.platform_v1.model_availability import model_refusal_error

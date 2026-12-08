@@ -156,43 +156,81 @@ MODEL_REFUSAL_MARKERS = ('model_not_supported', 'model is not supported', 'model
                          'not allowed for user type')
 
 
-# The upstream's own HTTP 4xx answer, in the shapes executors relay it (#1945):
+# The upstream's own HTTP 4xx answer, read field by field in the formats executors
+# record it (#1945); free text around a status is never searched:
+#   opencode     "name=APIError message=Copilot: The requested model is not supported. status=400"
+#                (``_single_error_diagnostic``: name/code/message/msg fields and status=, any order)
 #   Claude Code  "API Error: 400 Copilot: The requested model is not supported."
-#   opencode     "name=APIError status=400 message=Copilot: The requested model is ..."
+#                "API Error: 400 {"error": {"code": "model_not_supported", ...}}"
 #   Codex        "(HTTP 400, model_not_supported, request id ...)"
 #   any          "HTTP 404 {"error": {"code": "model_not_found", ...}}"
-# The marker must be that answer's own message, code or JSON body, on the status's
-# line; a marker elsewhere is text an agent printed (a fixture called
-# model_not_found.json, an assertion, a later line of a tool error).
-_PROVIDER_4XX = re.compile(r"(?:(?P<api>\bAPI Error:\s*)|\bHTTP\s*|\bstatus(?:_code)?\s*[=:]\s*)4\d\d\b",
-                           re.IGNORECASE)
-_PROVIDER_BODY = re.compile(r"\s*(?:message\s*=|\{)", re.IGNORECASE)
-_PROVIDER_CODE = re.compile(r"[\s,:;(\"']*")
+# In a JSON body only the error object's code, type and message count.
+_KV_FIELD = re.compile(r"(?:(?<=\s)|^)(name|code|message|msg|status)=")
+_CLAUDE_API_ERROR = re.compile(r"\bAPI Error:\s*4\d\d\b\s*(?P<body>.*)$")
+_CODEX_HTTP_CODE = re.compile(r"\(HTTP\s*4\d\d,\s*(?P<code>[A-Za-z0-9_.-]+)\s*[,)]")
+_JSON_AFTER_4XX = re.compile(r"\b(?:HTTP\s*|status(?:_code)?\s*[=:]\s*)4\d\d\b\s*(?P<body>\{.*)$", re.IGNORECASE)
 _REFUSAL_TOKENS = tuple(
     (marker.replace(' ', '_'), re.compile(r"(?<![\w./\-])(?:%s|%s)(?![\w-])(?!\.\w)"
                                           % (re.escape(marker), re.escape(marker.replace(' ', '_'))), re.IGNORECASE))
     for marker in MODEL_REFUSAL_MARKERS)
 
 
+def _kv_provider_fields(line: str) -> list[str]:
+    """code/message/msg values of an opencode diagnostic line whose status is 4xx."""
+    found = list(_KV_FIELD.finditer(line))
+    fields: list[tuple[str, str]] = []
+    for index, match in enumerate(found):
+        stop = found[index + 1].start() if index + 1 < len(found) else len(line)
+        fields.append((match.group(1), line[match.end():stop].strip()))
+    if not any(key == 'status' and re.fullmatch(r"4\d\d", value) for key, value in fields):
+        return []
+    if not any(key == 'name' for key, _ in fields):
+        return []
+    return [value for key, value in fields if key in {'code', 'message', 'msg'}]
+
+
+def _json_error_fields(body: str) -> list[str]:
+    """code/type/message of the error object in a JSON provider body."""
+    try:
+        payload, _ = json.JSONDecoder().raw_decode(body.strip())
+    except ValueError:
+        return []
+    if not isinstance(payload, dict):
+        return []
+    error = payload.get('error', payload)
+    if isinstance(error, str):
+        return [error]
+    if not isinstance(error, dict):
+        return []
+    return [str(error[key]) for key in ('code', 'type', 'message') if isinstance(error.get(key), str)]
+
+
+def _provider_answer_fields(line: str) -> list[str]:
+    fields = _kv_provider_fields(line)
+    claude = _CLAUDE_API_ERROR.search(line)
+    if claude:
+        body = claude.group('body')
+        fields += _json_error_fields(body) if body.lstrip().startswith('{') else [body]
+    fields += [match.group('code') for match in _CODEX_HTTP_CODE.finditer(line)]
+    for match in _JSON_AFTER_4XX.finditer(line):
+        fields += _json_error_fields(match.group('body'))
+    return fields
+
+
+MODEL_REFUSAL_CODES = frozenset(marker.replace(' ', '_') for marker in MODEL_REFUSAL_MARKERS)
+
+
 def model_refusal_error(value: str) -> str | None:
     """The marker of an upstream refusing the model itself, else None (#1945).
 
-    Only a model-naming marker inside a provider 4xx answer counts: the code right
-    after the status, the ``message=`` or JSON body that follows it, or the message
-    of a Claude Code ``API Error:`` line.
+    Only a model-naming marker in a field of a provider 4xx answer counts (see the
+    formats above); text an agent printed around a status never does.
     """
-    text = value or ''
-    for status in _PROVIDER_4XX.finditer(text):
-        line = text[status.end():].split('\n', 1)[0][:400]
-        code_at = _PROVIDER_CODE.match(line).end()
-        if status.group('api') or _PROVIDER_BODY.match(line):
-            scope = line
-        else:
-            scope = line[code_at:]
-        for marker, token in _REFUSAL_TOKENS:
-            found = token.search(scope)
-            if found and (scope is line or found.start() == 0):
-                return marker
+    for line in (value or '').splitlines():
+        for field in _provider_answer_fields(line):
+            for marker, token in _REFUSAL_TOKENS:
+                if token.search(field):
+                    return marker
     return None
 
 

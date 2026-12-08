@@ -90,7 +90,7 @@ def _provider_model_refusal(row: Mapping[str, Any]) -> str | None:
     counts only when its detail is a provider 4xx naming the model. A class the replay
     reads as success evidence never counts.
     """
-    from .model_availability import availability_error, model_refusal_error
+    from .model_availability import MODEL_REFUSAL_CODES, availability_error, model_refusal_error
     classification = row["failure_classification"] or ""
     if row["status"] not in {"FAILED", "BLOCKED"} or classification in _SUCCESS_EVIDENCE_CLASSES:
         return None
@@ -98,7 +98,7 @@ def _provider_model_refusal(row: Mapping[str, Any]) -> str | None:
         # Execution stores the classified marker either in the class or, for a bare
         # MODEL_UNAVAILABLE, as the row's detail (durable_execution's availability check).
         marker = availability_error(classification) or availability_error(row["failure_detail"] or "")
-        if marker and model_refusal_error("HTTP 400 " + marker):
+        if marker in MODEL_REFUSAL_CODES:
             return marker
         return None
     return model_refusal_error(row["failure_detail"] or "") if row["status"] == "FAILED" else None
