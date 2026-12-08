@@ -1835,6 +1835,60 @@ class TestSupervisorAdmit:
                 [a.id], preset="day", requested_by="test")
         untouched(setup, a)
 
+    RUN = dict(hours=0, max_tasks=0, max_concurrent=3, max_retries=2, capabilities=ALL, continuous=True)
+
+    def test_a_research_round_goal_joins_the_continuous_run_through_admission(self, setup, state):
+        # #1939: a bare launch into an Owner window is refused; the host's research
+        # admission appends the PLANNED round Goal with its own receipt.
+        first = setup.planned("seed", "codex", "pinned")
+        window = setup.host._owner_window_admission.admit_once_from_supervisor(
+            [first.id], preset="continuous", requested_by="test")
+        assert window.continuous
+        round_goal = setup.planned("round", "codex", "pinned")
+        with pytest.raises(TaskStoreError, match="owner_window_goal_not_confirmed"):
+            setup.host._goal_service.approve(round_goal.id, expected_revision=round_goal.revision)
+            approved = setup.host._control_store.get_goal(round_goal.id)
+            setup.host._goal_service.launch(round_goal.id, expected_revision=approved.revision,
+                                            window_id=window.id)
+        round_goal = setup.planned("round-2", "codex", "pinned")
+        joined = setup.host._admit_research_goal(round_goal.id, window.id)
+        assert joined.id == window.id
+        control = setup.host._control_store
+        assert control.get_goal(round_goal.id).status == "RUNNING"
+        assert control._owner_window_receipt_locked(window.id, round_goal.id)
+        evidence = json.loads(setup.db._conn.execute(
+            "SELECT evidence_json FROM platform_operation_receipts WHERE operation_type = ? AND subject_id = ?",
+            (OWNER_WINDOW_RECEIPT, round_goal.id)).fetchone()[0])
+        assert evidence["requested_by"] == "research_loop"
+        assert control.get_window(window.id).max_concurrent_tasks == window.max_concurrent_tasks
+
+    def test_research_admission_refuses_a_run_no_preset_describes(self, setup, state):
+        first = setup.planned("seed", "codex", "pinned")
+        window = admit(setup.host, (first.id,), **self.RUN)[0]
+        round_goal = setup.planned("round", "codex", "pinned")
+        with pytest.raises(TaskStoreError, match="research_window_settings_match_no_preset"):
+            setup.host._admit_research_goal(round_goal.id, window.id)
+        assert setup.host._control_store.get_goal(round_goal.id) == round_goal
+
+    def test_research_admission_never_opens_or_joins_a_bounded_window(self, setup, state):
+        first = setup.planned("seed", "codex", "pinned")
+        window = admit(setup.host, (first.id,))[0]
+        assert not window.continuous
+        round_goal = setup.planned("round", "codex", "pinned")
+        with pytest.raises(TaskStoreError, match="research_window_not_continuous"):
+            setup.host._admit_research_goal(round_goal.id, window.id)
+        assert setup.host._control_store.get_goal(round_goal.id) == round_goal
+
+    def test_research_admission_is_off_with_the_supervisor_switch(self, setup, state):
+        first = setup.planned("seed", "codex", "pinned")
+        window = setup.host._owner_window_admission.admit_once_from_supervisor(
+            [first.id], preset="continuous", requested_by="test")
+        round_goal = setup.planned("round", "codex", "pinned")
+        state.unlink()
+        with pytest.raises(TaskStoreError, match="owner_window_supervisor_activation_disabled"):
+            setup.host._admit_research_goal(round_goal.id, window.id)
+        assert setup.host._control_store.get_goal(round_goal.id) == round_goal
+
     @pytest.mark.parametrize("label", [5, {"a": 1}, None])
     def test_a_non_string_requester_is_refused(self, setup, state, label):
         a = setup.planned("a", "codex", "pinned")
