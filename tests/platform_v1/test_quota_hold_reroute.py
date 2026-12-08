@@ -785,8 +785,8 @@ def test_a_siblings_own_later_success_outranks_a_shared_refusal(monkeypatch, tmp
     ("codex_turn_failed", "Tool error: fixture model_not_found.json missing; HTTP 404 from documentation fetch"),
     ("codex_turn_failed", "HTTP 404 from documentation fetch of model_not_found.json"),
     # Review of 9548b88a: a marker on a later line, or later in prose, after an unrelated 4xx.
-    ("codex_turn_failed", "Tool error: HTTP 404 from documentation fetch
-AssertionError: expected model_not_found response"),
+    ("codex_turn_failed", "Tool error: HTTP 404 from documentation fetch\n"
+     "AssertionError: expected model_not_found response"),
     ("codex_turn_failed", "Tool error: HTTP 404 from documentation fetch; expected model_not_found response"),
 ])
 def test_text_that_is_not_a_provider_refusal_rests_nothing(monkeypatch, tmp_path, classification, detail):
