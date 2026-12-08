@@ -105,7 +105,9 @@ def model_entitlement(model_id: str, allowances: Mapping[str, Any] | None, *, no
     key = model_id.lower()
     price = (allowances.get("catalog") or {}).get(key) or {}
     rate, rate_was = price.get("rate"), price.get("rate_was")
-    discounted = type(rate) in (int, float) and type(rate_was) in (int, float) and rate_was > rate
+    rate = rate if type(rate) in (int, float) and rate >= 0 else None          # never a bool
+    rate_was = rate_was if type(rate_was) in (int, float) and rate_was >= 0 else None
+    discounted = rate is not None and rate_was is not None and rate_was > rate
     result: dict[str, Any] = {"model": key, "promotion": discounted}
     result.update({name: price[name] for name in ("free", "rate", "rate_was") if name in price})
     if price.get("free") is True or rate == 0:
@@ -144,6 +146,31 @@ def gating_windows(windows: Any) -> list[Mapping[str, Any]]:
     return [w for w in windows or () if isinstance(w, Mapping) and w.get("aside") is not True]
 
 
+def model_window_names(allowances: Mapping[str, Any] | None) -> set[str]:
+    """Names of windows that belong to one model (its allowance, or a catalog model's name)."""
+    allowances = allowances or {}
+    names = {str(entry.get("window") or "").casefold() for entry in (allowances.get("models") or {}).values()
+             if isinstance(entry, Mapping)}
+    names |= {str(key).split("/", 1)[-1].casefold() for key in (allowances.get("catalog") or {})}
+    return names - {""}
+
+
+def account_windows(windows: Any, allowances: Mapping[str, Any] | None) -> list[Mapping[str, Any]]:
+    """The account's own gating windows: neither ``aside`` nor any one model's quota.
+
+    Another model's own window is neither room nor a limit for this one (review of
+    b56a656d: "GLM-5.4 tokens" at 30 % must not admit a credit model whose account
+    credits are spent, nor a spent one exclude every model of the provider).
+    """
+    names = model_window_names(allowances)
+    return [w for w in gating_windows(windows) if str(w.get("name", "")).casefold() not in names]
+
+
+def own_window_spent(model_id: str, windows: Any, allowances: Mapping[str, Any] | None) -> bool:
+    own = own_windows(model_id, windows, allowances)
+    return bool(own) and all(_spent(w) for w in own)
+
+
 def _spent(window: Mapping[str, Any]) -> bool:
     used, remaining = _number(window.get("used_percent")), _number(window.get("remaining_percent"))
     return window.get("unlimited") is not True and ((used is not None and used >= 100)
@@ -159,8 +186,7 @@ def entitled_despite_account(model_id: str, windows: Any, allowances: Mapping[st
     """
     if account_windows_gate(model_entitlement(model_id, allowances, now=now)):
         return False
-    own = own_windows(model_id, windows, allowances)
-    return not (own and all(_spent(w) for w in own))
+    return not own_window_spent(model_id, windows, allowances)
 
 
 def _timestamp(value: Any) -> float | None:

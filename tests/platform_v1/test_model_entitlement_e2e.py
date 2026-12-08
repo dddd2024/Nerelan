@@ -155,6 +155,29 @@ def test_a_models_own_window_decides_for_it_whatever_the_account_or_price_says(m
                                      window("GLM-5.3-Flash", 20, resets=iso(4), limit=5000000))])
     assert exhausted(host, "zcode/GLM-5.4")["window"] == "GLM-5.4"  # its own quota, though free of credits
     assert exhausted(host, "zcode/GLM-5.3-Flash") is None
+    planned, excluded = members_planned(host)
+    assert excluded.get("zcode/GLM-5.4") == "quota_exhausted" and "zcode/GLM-5.3-Flash" in planned
+
+
+@pytest.mark.parametrize("total_used,other_used,credit_model_held", [
+    (100, 30, True),   # account credits spent; another model's own window with room is not room
+    (30, 100, False),  # another model's own window spent; the account still has credits
+])
+def test_another_models_window_is_neither_room_nor_limit(monkeypatch, total_used, other_used, credit_model_held):
+    """Review of b56a656d: every consumer agrees on a model without its own window."""
+    host = host_from_magpie(monkeypatch, [model("zcode/GLM-5.4", free=False, rate=1),
+                                          model("zcode/GLM-5.3-Flash", free=False, rate=0.1)],
+                            [account("zcode", window("Total credits", total_used),
+                                     window("GLM-5.4 tokens", other_used, resets=iso(4), limit=3000000))])
+    assert (exhausted(host, "zcode/GLM-5.3-Flash") is not None) is credit_model_held
+    planned, excluded = members_planned(host)
+    assert ("zcode/GLM-5.3-Flash" in planned) is not credit_model_held
+    assert ("zcode/GLM-5.4" in planned) is (other_used < 100)
+
+
+def test_a_boolean_rate_is_not_a_price():
+    allowances = {"catalog": {"p/m": {"rate": False}}}
+    assert ra.model_entitlement("p/m", allowances, now=time.time())["kind"] == ra.UNKNOWN_ENTITLEMENT
 
 
 # ---- 4. A group with some member accounts usable -----------------------------------------
@@ -262,11 +285,12 @@ def test_only_aside_windows_never_gate(monkeypatch):
 
 ENTITLEMENT_CONSUMERS = {
     "reverse_agent.platform_v1.trusted_host:CombinedTrustedHost._gateway_upstream_exhausted":
-        ("model_entitlement", "gating_windows", "own_windows"),
+        ("model_entitlement", "account_windows", "own_windows"),
     "reverse_agent.platform_v1.trusted_host:CombinedTrustedHost._probe_quota_hold":
         ("READING_PROBE_INTERVAL_SECONDS",),
-    "reverse_agent.platform_v1.group_sync:_is_healthy_provider_accounts": ("gating_windows",),
-    "reverse_agent.platform_v1.group_sync:plan_group_sync": ("entitled_despite_account", "read_allowances"),
+    "reverse_agent.platform_v1.group_sync:_is_healthy_provider_accounts": ("account_windows",),
+    "reverse_agent.platform_v1.group_sync:plan_group_sync": ("entitled_despite_account", "own_window_spent",
+                                                             "read_allowances"),
     "reverse_agent.platform_v1.resource_allowances:effective_cost": ("model_entitlement",),
 }
 

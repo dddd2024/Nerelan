@@ -1673,10 +1673,11 @@ class CombinedTrustedHost:
                 # resets) would hold it forever (Owner 2026-12-08).
                 upstream = str(verdict.get("provider") or binding.get("model_id") or "")
                 tested = self.__dict__.setdefault("_reading_probe_at", {})
-                now = time.time()
-                if now - tested.get(upstream, float("-inf")) >= READING_PROBE_INTERVAL_SECONDS:
-                    tested[upstream] = now
-                    return None
+                with self.__dict__.setdefault("_reading_probe_lock", threading.Lock()):
+                    now = time.time()
+                    if now - tested.get(upstream, float("-inf")) >= READING_PROBE_INTERVAL_SECONDS:
+                        tested[upstream] = now
+                        return None
                 return reason
             if reason in _PROBE_HOLD_REASONS:
                 return reason
@@ -2116,7 +2117,7 @@ class CombinedTrustedHost:
         ``GATEWAY_PACE_MAX_AGE_SECONDS``. Anything less certain returns None.
         """
         from .quota_guard import parse_time
-        from .resource_allowances import (account_windows_gate, gateway_connection, gating_windows,
+        from .resource_allowances import (account_windows, account_windows_gate, gateway_connection,
                                           model_entitlement, own_windows)
         from .routing_inputs import group_members, routing_group_id
         model_id = binding.get("model_id") if isinstance(binding.get("model_id"), str) else ""
@@ -2154,7 +2155,7 @@ class CombinedTrustedHost:
             if not relevant:
                 if not account_windows_gate(model_entitlement(member, allowances, now=now)):
                     return None
-                relevant = gating_windows(windows)
+                relevant = account_windows(windows, allowances)
             # A promotion window that has ended is neither room nor a limit any more.
             relevant = [w for w in relevant
                         if not (w.get("free_until") and (parse_time(w["free_until"]) or now) <= now)]
