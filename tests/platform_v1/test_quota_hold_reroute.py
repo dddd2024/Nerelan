@@ -491,6 +491,41 @@ def test_a_parked_budget_attempt_keeps_its_availability_evidence(monkeypatch, tm
         assert (result["state"], result["reason"]) == ("UNKNOWN", "unverified")
 
 
+def test_a_parked_attempt_replays_at_its_own_failure_time(monkeypatch, tmp_path):
+    """#1876 review: parking later must not let an old failure override a newer success."""
+    import time
+    from test_model_router import fixture_host
+    from reverse_agent.platform_v1.model_availability import AvailabilityCache
+    from reverse_agent.platform_v1.run_store import TaskStore
+    host = fixture_host(monkeypatch, tmp_path)
+    monkeypatch.delattr(host, "_routing_availability")
+    host._availability_cache = AvailabilityCache()
+    host._task_store = TaskStore(":memory:")
+    now = time.time()
+
+    def row(*, status, classification="", detail="", updated, failed=""):
+        task = host._task_store.create_task(title="attempt", binding_ref="cheap", executor_kind="opencode")
+        host._task_store._conn.execute(
+            "UPDATE tasks SET status=?, failure_classification=?, failure_detail=?, updated_at=?, failure_at=? "
+            "WHERE id=?", (status, classification, detail, _iso(updated), _iso(failed) if failed else "", task.id))
+        host._task_store._conn.commit()
+
+    parked = json.dumps({"reason": "routing_retry_budget_exhausted",
+                         "attempt_classification": "MODEL_UNAVAILABLE:model_not_supported"})
+    # The attempt failed at now-300, a newer task succeeded at now-120, the park landed at now-60.
+    row(status="BLOCKED", classification="routing_retry_budget_exhausted", detail=parked,
+        updated=now - 60, failed=now - 300)
+    row(status="COMPLETED", updated=now - 120)
+    binding = host._store.get_binding_public("cheap")
+    connection = host._store.get_connection_public(binding["connection_id"])
+    history = host._routing_availability_history()["cheap"]
+    assert [item["status"] for item in history] == ["BLOCKED", "COMPLETED"]  # oldest first
+    assert history[0]["updated_at"] == _iso(now - 300)
+    result = host._routing_availability(binding, connection, allow_paid=False, cost_class="free",
+                                        probe_allowed=False)
+    assert result["state"] == "AVAILABLE"
+
+
 def test_parking_keeps_the_attempt_class_for_the_next_route(monkeypatch, tmp_path):
     """#1871 end to end: a parked MODEL_UNAVAILABLE attempt still rests its binding."""
     import time

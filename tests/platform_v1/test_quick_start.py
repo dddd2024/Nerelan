@@ -40,7 +40,7 @@ class TestParse:
 
     @pytest.mark.parametrize("text, repository, code", [
         ("", REPO, "quick_start_text_invalid"),
-        ("x" * 2001, REPO, "quick_start_text_invalid"),
+        ("x" * (quick_start.MAX_ISSUE_BODY_CHARS + 1), REPO, "quick_start_text_invalid"),
         ("fix #1", "not a repo", "quick_start_repository_invalid"),
         ("https://github.com/other/repo/issues/1", REPO, "quick_start_issue_outside_repository"),
         (" ".join(f"#{n}" for n in range(1, 25)), REPO, "quick_start_too_many_issues"),
@@ -245,6 +245,43 @@ class TestUnpublishableDrafts:
         assert (first["publishes_draft_pr"], first["publication_blocked"]) == (True, "")
         assert (second["publishes_draft_pr"], second["publication_blocked"]) == (False, "no_functional_checks")
         assert result["warnings"] == [f"no_functional_checks:{second['id']}"]
+
+    def test_typed_text_gets_the_checks_it_names(self, setup):
+        """#1926: a request with no Issue (desktop box, local project) is planned from its own text."""
+        text = ("Make the store keep order. Run python -m pytest tests/platform_v1/test_goal_service.py "
+                "tests/platform_v1/test_missing.py -q.\nOnly touch `reverse_agent/model_access/store.py`.")
+        result = QuickStart(setup.host._goal_service, issue_reader=issues()[0],
+                            files=lambda repository: self.exists).draft(text, REPO)
+        drafted = result["goals"][0]
+        assert (drafted["publishes_draft_pr"], result["warnings"]) == (True, [])
+        goal = setup.host._control_store.get_goal(drafted["id"])
+        assert goal.objective == text
+        assert [task["id"] for task in goal.tasks] == ["implement", "review"]
+        targets = [check["targets"] for check in goal.tasks[0]["validation_checks"] if "targets" in check]
+        assert targets == [["tests/platform_v1/test_goal_service.py"]]  # the missing test is no check
+        assert goal.tasks[0]["allowed_paths"] == ["reverse_agent/model_access/store.py"]
+
+    @pytest.mark.parametrize("text", [
+        "Tidy the README install notes.",
+        "Run python -m pytest tests/platform_v1/test_missing.py -q",
+        "Add a test in tests/" + "...py for the store",
+    ])
+    def test_typed_text_without_a_real_test_still_warns(self, setup, text):
+        result = QuickStart(setup.host._goal_service, issue_reader=issues()[0],
+                            files=lambda repository: self.exists).draft(text, REPO)
+        assert result["warnings"] == [f"no_functional_checks:{result['goals'][0]['id']}"]
+
+    def test_a_long_local_spec_is_accepted(self):
+        assert parse("x" * 3000, REPO)["text"] == "x" * 3000
+        assert parse("x" * quick_start.MAX_ISSUE_BODY_CHARS, REPO)["issues"] == []
+
+    @pytest.mark.parametrize("placeholder", ["tests/" + "...py", "tests/../test_x.py", "tests/a/.../test_b.py"])
+    def test_a_dot_only_path_segment_is_never_a_check(self, placeholder):
+        """#1926: a placeholder copied from Issue text froze a target that can never exist."""
+        from reverse_agent.platform_v1.quick_start import checks_from_text
+        assert checks_from_text(f"Checks: {placeholder}") == []
+        assert checks_from_text(f"{placeholder} and tests/platform_v1/test_x.py")[0]["targets"] == [
+            "tests/platform_v1/test_x.py"]
 
     def test_preflight_warns_but_does_not_refuse(self, setup, monkeypatch):
         free = {"executor_kind": "opencode", "binding_ref": "free", "model_id": "token-sensenova/glm-test",
