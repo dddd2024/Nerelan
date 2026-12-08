@@ -157,22 +157,30 @@ MODEL_REFUSAL_MARKERS = ('model_not_supported', 'model is not supported', 'model
 
 
 # The upstream's own HTTP 4xx answer, as executors relay it: "API Error: 400 ...",
-# "(HTTP 400, model_not_supported, ...)", "status=404". A marker without it may be
-# any text an agent printed (a fixture called model_not_found.json, an assertion).
+# "(HTTP 400, model_not_supported, ...)", "status=404". The marker must follow it
+# inside that diagnostic and stand as its own token: elsewhere it may be any text an
+# agent printed (a fixture called model_not_found.json, an assertion, a tool error).
 _PROVIDER_4XX = re.compile(r"(?:\bAPI Error:\s*|\bHTTP\s*|\bstatus(?:_code)?\s*[=:]\s*)4\d\d\b", re.IGNORECASE)
+_REFUSAL_WINDOW = 400
+_REFUSAL_TOKENS = tuple(
+    (marker.replace(' ', '_'), re.compile(r"(?<![\w./\-])(?:%s|%s)(?![\w-])(?!\.\w)"
+                                          % (re.escape(marker), re.escape(marker.replace(' ', '_'))), re.IGNORECASE))
+    for marker in MODEL_REFUSAL_MARKERS)
 
 
 def model_refusal_error(value: str) -> str | None:
     """The marker of an upstream refusing the model itself, else None (#1945).
 
-    Only a model-naming marker inside a provider 4xx diagnostic counts.
+    Only a model-naming marker that follows a provider 4xx status, within the same
+    diagnostic, counts.
     """
     text = value or ''
-    if not _PROVIDER_4XX.search(text):
-        return None
-    text = text.lower()
-    return next((marker.replace(' ', '_') for marker in MODEL_REFUSAL_MARKERS
-                 if marker in text or marker.replace(' ', '_') in text), None)
+    for status in _PROVIDER_4XX.finditer(text):
+        diagnostic = text[status.end():status.end() + _REFUSAL_WINDOW]
+        for marker, token in _REFUSAL_TOKENS:
+            if token.search(diagnostic):
+                return marker
+    return None
 
 
 # A billing answer that says the account has no credits to spend is not a

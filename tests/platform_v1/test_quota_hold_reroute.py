@@ -781,6 +781,9 @@ def test_a_siblings_own_later_success_outranks_a_shared_refusal(monkeypatch, tmp
     # Review of 65e70c9c: the markers inside text that is not a provider answer.
     ("codex_turn_failed", "Tool error: fixture model_not_found.json does not exist"),
     ("deterministic_validation_failure", "AssertionError: expected model_not_found response (HTTP 404)"),
+    # Review of e0427ca6: an unrelated 4xx elsewhere in the same tool error.
+    ("codex_turn_failed", "Tool error: fixture model_not_found.json missing; HTTP 404 from documentation fetch"),
+    ("codex_turn_failed", "HTTP 404 from documentation fetch of model_not_found.json"),
 ])
 def test_text_that_is_not_a_provider_refusal_rests_nothing(monkeypatch, tmp_path, classification, detail):
     import time
@@ -805,3 +808,28 @@ def test_excluding_a_route_binding_excludes_its_agent_variants(tmp_path):
     assert bindings["magpie-group-y-claude_code"]["exclude"] is True
     assert "magpie-group-z-codex" not in bindings
     assert "magpie-group-x-codex-codex" not in bindings
+
+
+def test_a_bare_model_unavailable_row_is_shared_with_its_siblings(monkeypatch, tmp_path):
+    """Review of e0427ca6: execution stores MODEL_UNAVAILABLE with the marker as its detail."""
+    import time
+    host = _refusal_host(monkeypatch, tmp_path)
+    _attempt(host, "route", status="FAILED", classification="MODEL_UNAVAILABLE", detail="model_not_supported",
+             updated=time.time() - 30)
+    assert _availability(host, "route")["state"] == "UNAVAILABLE"
+    assert _availability(host, "route-codex")["state"] == "UNAVAILABLE"
+
+
+def test_a_gateway_with_its_own_anthropic_endpoint_does_not_share(monkeypatch, tmp_path):
+    """Review of e0427ca6: Claude Code uses anthropic_base_url, which may be another upstream."""
+    import time
+    host = _refusal_host(monkeypatch, tmp_path)
+    host._store.upsert_connection({"connection_id": "magpie", "name": "Magpie",
+                                   "base_url": "http://127.0.0.1:3425/v1", "auth_method": "api_key",
+                                   "api_key": "fixture-key", "enabled": True,
+                                   "executor_provider_id": "openai-compatible", "protocol_family": "openai",
+                                   "anthropic_base_url": "https://api.example.test/anthropic"})
+    _attempt(host, "route-codex", status="FAILED", classification="codex_turn_failed", detail=COPILOT_REFUSAL,
+             updated=time.time() - 30)
+    assert _availability(host, "route-codex")["state"] == "UNAVAILABLE"
+    assert _availability(host, "route")["state"] != "UNAVAILABLE"

@@ -94,8 +94,10 @@ def _provider_model_refusal(row: Mapping[str, Any]) -> str | None:
     classification = row["failure_classification"] or ""
     if row["status"] not in {"FAILED", "BLOCKED"} or classification in _SUCCESS_EVIDENCE_CLASSES:
         return None
-    if classification.startswith("MODEL_UNAVAILABLE:"):
-        marker = availability_error(classification)
+    if classification == "MODEL_UNAVAILABLE" or classification.startswith("MODEL_UNAVAILABLE:"):
+        # Execution stores the classified marker either in the class or, for a bare
+        # MODEL_UNAVAILABLE, as the row's detail (durable_execution's availability check).
+        marker = availability_error(classification) or availability_error(row["failure_detail"] or "")
         if marker and model_refusal_error("HTTP 400 " + marker):
             return marker
         return None
@@ -1525,10 +1527,15 @@ class CombinedTrustedHost:
         Codex binding of the same route. Only refusals that name the model are shared; a
         sibling's own later success still wins, because replay is in time order.
         """
+        from ..model_access.contracts import anthropic_endpoint
         from .resource_allowances import gateway_connection
         try:
             bindings = self._store.list_bindings_public()
-            gateways = {c["connection_id"] for c in self._store.list_connections_public() if gateway_connection(c)}
+            # Every endpoint an agent may use on the connection must be the gateway: a
+            # separate Anthropic URL (Claude Code's) is another upstream.
+            gateways = {c["connection_id"] for c in self._store.list_connections_public()
+                        if gateway_connection(c) and all(gateway_connection({"base_url": url})
+                                                         for url in (anthropic_endpoint(c),) if url)}
         except Exception:  # noqa: BLE001 - sharing is advisory; each binding keeps its own evidence
             return
         # Only a gateway forwards every agent's request for a model to the same upstream,
