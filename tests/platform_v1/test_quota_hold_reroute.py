@@ -460,9 +460,11 @@ def test_a_parked_budget_attempt_keeps_its_availability_evidence(monkeypatch, tm
     monkeypatch.delattr(host, "_routing_availability")
     host._availability_cache = AvailabilityCache()
     host._task_store = TaskStore(":memory:")
+    # Another model than "cheap": a model refusal is shared with bindings of the same
+    # route and model (#1945), which would confound "no evidence of their own".
     for binding_id in ("blocked", "other-block"):
         host._store.upsert_binding({"binding_id": binding_id, "name": binding_id, "executor_id": "opencode",
-                                    "connection_id": "free-api", "model_id": "flash-lite", "enabled": True})
+                                    "connection_id": "free-api", "model_id": "flash-lite-b", "enabled": True})
 
     def park(binding, *, classification="routing_retry_budget_exhausted", detail):
         task = host._task_store.create_task(title="parked", binding_ref=binding, executor_kind="opencode")
@@ -701,3 +703,97 @@ def test_an_aging_burst_never_revives_an_expired_hold():
     assert "persistent_faults" not in quota_guard.liveness_cooldown(burst, now=NOW)
     for later in (13 * hour, 23 * hour, 25 * hour, 34 * hour):
         assert quota_guard.liveness_cooldown(burst, now=NOW + later) is None
+
+
+def _refusal_host(monkeypatch, tmp_path):
+    from test_model_router import fixture_host
+    from reverse_agent.platform_v1.model_availability import AvailabilityCache
+    from reverse_agent.platform_v1.run_store import TaskStore
+    host = fixture_host(monkeypatch, tmp_path)
+    monkeypatch.delattr(host, "_routing_availability")
+    host._availability_cache = AvailabilityCache()
+    host._task_store = TaskStore(":memory:")
+    cheap = host._store.get_binding_public("cheap")
+    # A second binding of the same route and model (in prod: the same Magpie route driven
+    # through another agent harness); the availability cache keys each binding apart.
+    host._store.upsert_binding({"binding_id": "cheap-codex", "name": "Cheap again", "executor_id": cheap["executor_id"],
+                                "connection_id": cheap["connection_id"], "model_id": cheap["model_id"]})
+    return host
+
+
+def _attempt(host, binding_ref, *, status, classification="", detail="", updated):
+    task = host._task_store.create_task(title="attempt", binding_ref=binding_ref, executor_kind="opencode")
+    host._task_store._conn.execute(
+        "UPDATE tasks SET status=?, failure_classification=?, failure_detail=?, updated_at=? WHERE id=?",
+        (status, classification, detail, _iso(updated), task.id))
+    host._task_store._conn.commit()
+
+
+def _availability(host, binding_id):
+    binding = host._store.get_binding_public(binding_id)
+    connection = host._store.get_connection_public(binding["connection_id"])
+    return host._routing_availability(binding, connection, allow_paid=False, cost_class="free", probe_allowed=False)
+
+
+COPILOT_REFUSAL = ("codex_turn_failed: Terminal: stream disconnected before completion: Copilot: The requested "
+                   "model is not supported. (HTTP 400, model_not_supported, request id 00000-1)")
+
+
+def test_a_model_refusal_inside_another_failure_class_rests_the_binding(monkeypatch, tmp_path):
+    """#1945: codex_turn_failed carrying 'model is not supported' is the upstream refusing the model."""
+    import time
+    host = _refusal_host(monkeypatch, tmp_path)
+    _attempt(host, "cheap", status="FAILED", classification="codex_turn_failed", detail=COPILOT_REFUSAL,
+             updated=time.time() - 30)
+    result = _availability(host, "cheap")
+    assert (result["state"], result["reason"]) == ("UNAVAILABLE", "model_not_supported")
+
+
+def test_a_model_refusal_rests_every_binding_of_the_same_route_and_model(monkeypatch, tmp_path):
+    """#1945: the refusal belongs to (connection, model), not to the agent harness that saw it."""
+    import time
+    host = _refusal_host(monkeypatch, tmp_path)
+    _attempt(host, "cheap", status="FAILED", classification="MODEL_UNAVAILABLE:model_not_supported",
+             detail="API Error: 400 Copilot: The requested model is not supported.", updated=time.time() - 30)
+    result = _availability(host, "cheap-codex")
+    assert result["state"] == "UNAVAILABLE" and result["reason"] in {"model_not_supported", "model_is_not_supported"}
+    assert _availability(host, "mid")["state"] != "UNAVAILABLE"  # another model is untouched
+
+
+def test_a_siblings_own_later_success_outranks_a_shared_refusal(monkeypatch, tmp_path):
+    import time
+    host = _refusal_host(monkeypatch, tmp_path)
+    now = time.time()
+    _attempt(host, "cheap", status="FAILED", classification="codex_turn_failed", detail=COPILOT_REFUSAL,
+             updated=now - 120)
+    _attempt(host, "cheap-codex", status="COMPLETED", updated=now - 30)
+    assert _availability(host, "cheap-codex")["state"] == "AVAILABLE"
+
+
+def test_transient_failures_and_tool_errors_are_not_shared_or_read_as_refusals(monkeypatch, tmp_path):
+    import time
+    host = _refusal_host(monkeypatch, tmp_path)
+    now = time.time()
+    _attempt(host, "cheap", status="FAILED", classification="api_error_429", detail="429 rate limit",
+             updated=now - 60)
+    _attempt(host, "cheap", status="FAILED", classification="codex_turn_failed",
+             detail="codex_turn_failed: command not allowed by the sandbox policy", updated=now - 30)
+    assert _availability(host, "cheap")["state"] != "UNAVAILABLE"
+    assert _availability(host, "cheap-codex")["state"] != "UNAVAILABLE"
+
+
+def test_excluding_a_route_binding_excludes_its_agent_variants(tmp_path):
+    """#1945: group sync's <binding>-codex / -claude_code variants are the same route."""
+    from reverse_agent.platform_v1.routing_inputs import read_overrides
+    (tmp_path / "model_routing_overrides.json").write_text(json.dumps({"bindings": {
+        "magpie-group-x": {"exclude": True},
+        "magpie-group-y": {"exclude": True}, "magpie-group-y-codex": {"exclude": False},
+        "magpie-group-z": {"tiers": {"code": 2}},
+    }}), encoding="utf-8")
+    bindings = read_overrides(tmp_path / "model_setup_state.json")["bindings"]
+    assert bindings["magpie-group-x-codex"]["exclude"] is True
+    assert bindings["magpie-group-x-claude_code"]["exclude"] is True
+    assert bindings["magpie-group-y-codex"]["exclude"] is False  # the Owner's own entry wins
+    assert bindings["magpie-group-y-claude_code"]["exclude"] is True
+    assert "magpie-group-z-codex" not in bindings
+    assert "magpie-group-x-codex-codex" not in bindings

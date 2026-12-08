@@ -1491,7 +1491,47 @@ class CombinedTrustedHost:
                 row = {key: row[key] for key in row.keys()}
                 row["failure_classification"] = attempt
             result.setdefault(row["binding_ref"], []).append(row)
+        self._share_model_refusals(result)
         return result
+
+    def _share_model_refusals(self, history: dict[str, list[Any]]) -> None:
+        """Give each binding the model refusals its siblings on the same route received (#1945).
+
+        "Model not supported" is the upstream's answer for a (connection, model), whatever
+        agent harness sent the request, so a refusal seen through Claude Code also rests the
+        Codex binding of the same route. Only refusals that name the model are shared; a
+        sibling's own later success still wins, because replay is in time order.
+        """
+        from .model_availability import model_refusal_error
+        try:
+            bindings = self._store.list_bindings_public()
+        except Exception:  # noqa: BLE001 - sharing is advisory; each binding keeps its own evidence
+            return
+        route = {b.get("binding_id"): (b.get("model_id"), b.get("connection_id")) for b in bindings
+                 if b.get("binding_id") and b.get("model_id") and b.get("connection_id")}
+        members: dict[tuple[Any, Any], list[str]] = {}
+        for binding_id, key in route.items():
+            members.setdefault(key, []).append(binding_id)
+        shared: dict[str, list[Any]] = {}
+        for ref, rows in history.items():
+            siblings = [other for other in members.get(route.get(ref), ()) if other != ref]
+            if not siblings:
+                continue
+            for row in rows:
+                if row["status"] not in {"FAILED", "BLOCKED"}:
+                    continue
+                classification = row["failure_classification"] or ""
+                marker = model_refusal_error(f"{classification} {row['failure_detail'] or ''}")
+                if marker is None or not (row["status"] == "FAILED" or classification.startswith("MODEL_UNAVAILABLE")):
+                    continue
+                copy = {key: row[key] for key in row.keys()}
+                copy.update(binding_ref=None, status="FAILED", failure_classification=f"MODEL_UNAVAILABLE:{marker}")
+                for other in siblings:
+                    shared.setdefault(other, []).append({**copy, "binding_ref": other})
+        for other, rows in shared.items():
+            merged = history.setdefault(other, []) + rows
+            merged.sort(key=lambda item: str(item["updated_at"] or ""))
+            history[other] = merged
 
     def _availability_config_version(self, binding: Mapping[str, Any], connection: Mapping[str, Any]) -> str:
         """Stable hash of public routing/endpoint fields so config edits clear stale probe holds."""
@@ -1563,7 +1603,7 @@ class CombinedTrustedHost:
                               allow_paid: bool, cost_class: str, probe_allowed: bool = True,
                               history: Sequence[Any] | None = None, runnable: bool | None = None, readonly: bool = False) -> dict[str, Any]:
         from .model_availability import (AvailabilityCache, NO_CREDITS, NO_CREDITS_TTL_SECONDS,
-                                          no_credits_ttl,
+                                          no_credits_ttl, model_refusal_error,
                                           REVIEW_REFUSED_RE, REVIEW_REFUSED_TTL_SECONDS,
                                           no_credits_error, observation, native_owner_account)
         cache = getattr(self, "_availability_cache", None)
@@ -1599,6 +1639,10 @@ class CombinedTrustedHost:
                     reason=refused.group(1), ttl_seconds=REVIEW_REFUSED_TTL_SECONDS))
             elif classification == "MODEL_UNAVAILABLE" or classification.startswith("MODEL_UNAVAILABLE:"):
                 cache.remember(binding, connection, observation(now=at, error=row["failure_detail"] or classification))
+            # The upstream refused the model itself, though the executor named the failure
+            # otherwise (codex_turn_failed: "... model is not supported"; #1945).
+            elif row["status"] == "FAILED" and model_refusal_error(row["failure_detail"] or ""):
+                cache.remember(binding, connection, observation(now=at, error=row["failure_detail"]))
             # A billing refusal (402 "Insufficient credits", 429 "Credits exhausted")
             # is not a rate limit: the upstream stays unpaid until credits are
             # bought, so the binding is UNAVAILABLE for a week instead of being

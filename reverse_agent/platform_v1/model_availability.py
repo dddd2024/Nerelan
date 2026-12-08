@@ -149,6 +149,19 @@ def availability_error(value: str) -> str | None:
     return next((marker.replace(' ', '_') for marker in UNAVAILABLE_MARKERS if marker in text or marker.replace(' ', '_') in text), None)
 
 
+# Markers that name the model itself, so they can be read from any failure's detail,
+# whatever the executor called the failure (#1945). The broader markers above ("not
+# allowed", ...) also occur in ordinary agent tool errors and stay class-gated.
+MODEL_REFUSAL_MARKERS = ('model_not_supported', 'model is not supported', 'model_not_found',
+                         'not allowed for user type')
+
+
+def model_refusal_error(value: str) -> str | None:
+    text = (value or '').lower()
+    return next((marker.replace(' ', '_') for marker in MODEL_REFUSAL_MARKERS
+                 if marker in text or marker.replace(' ', '_') in text), None)
+
+
 # A billing answer that says the account has no credits to spend is not a
 # transient state: the upstream stays unpaid until somebody buys credits. The
 # binding is UNAVAILABLE for a week, so routing stops offering that upstream's
