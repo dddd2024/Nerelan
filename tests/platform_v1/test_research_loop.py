@@ -1344,6 +1344,103 @@ class ResearchLoopTests(unittest.TestCase):
             self.tick()
         self.assertEqual(self.round()["state"], "DONE")
 
+    def test_continuous_unbounded_campaign_ignores_caps_and_campaign_done(self):
+        (self.repo / "CAMPAIGN_DONE.md").write_text("stop early\n", encoding="utf-8")
+        self.git("add", "CAMPAIGN_DONE.md")
+        self.git("commit", "-m", "campaign done file present")
+        self.config.update(
+            max_rounds=0,
+            max_hours=0,
+            max_consecutive_failed_rounds=0,
+            allow_campaign_done=False,
+        )
+        write_json(self.file, self.config)
+        self.now += 1000 * 3600  # well beyond any legacy hour bound
+        self.launch()
+        self.assertNotIn("Write CAMPAIGN_DONE.md", self.goals.requests[0]["objective"])
+        self.assertIn("do not write CAMPAIGN_DONE.md", self.goals.requests[0]["objective"])
+        self.complete([self.task("t1", {"RESEARCH_LOG.md": "round 1 ok"})], status="COMPLETED")
+        for _ in range(5):
+            self.tick()
+        self.assertEqual(self.round(1)["state"], "DONE")
+        # Round 2 still starts even with max_rounds=0, elapsed > max_hours, and CAMPAIGN_DONE.md on branch.
+        for _ in range(2):
+            self.tick()
+        self.assertEqual(self.state()["state"], "RUNNING")
+        self.assertEqual(self.state()["round"], 2)
+        self.assertEqual(self.round(2)["state"], "PLANNING")
+
+    def test_unbounded_failed_rounds_apply_backoff_and_recover_without_pausing(self):
+        self.config.update(max_rounds=0, max_hours=0, max_consecutive_failed_rounds=0)
+        write_json(self.file, self.config)
+        self.planner.status = lambda gid: {"status": "FAILED", "error": "permanent_parse", "finished_at": 100.0}
+        for _ in range(4):
+            self.tick()
+        self.assertEqual(self.state()["state"], "RUNNING")
+        self.assertEqual(self.state()["failed_rounds"], 1)
+        self.assertEqual(self.state()["round"], 2)
+        # During the 60s failure backoff window, round 2 is not yet reserved.
+        self.now += 30
+        self.tick()
+        self.assertFalse((self.root / "state/campaign/rounds/2.json").exists())
+        # Once backoff expires, round 2 reserves cleanly; succeeding clears backoff.
+        self.now += 35
+        self.planner.status = lambda gid: {"status": "NONE"}
+        self.launch()
+        self.complete([self.task("t2", {"RESEARCH_LOG.md": "round 2 ok"})], 2, status="COMPLETED")
+        for _ in range(6):
+            self.tick()
+        self.assertEqual(self.round(2)["state"], "DONE")
+        self.assertEqual(self.state()["state"], "RUNNING")
+        self.assertEqual(self.state()["failed_rounds"], 0)
+        self.assertNotIn("next_round_after", self.state())
+
+    def test_configured_loop_supports_multi_campaign_and_rejects_duplicate_repos(self):
+        from reverse_agent.platform_v1.research_loop import ENV_CAMPAIGN, MultiResearchLoop
+
+        repo2 = self.root / "repo2"
+        repo2.mkdir()
+        for cmd in (
+            ("init", "-b", "main"),
+            ("config", "user.name", "Tests"),
+            ("config", "user.email", "tests@example.invalid"),
+            ("config", "commit.gpgsign", "false"),
+            ("remote", "add", "origin", "https://github.com/owner/other.git"),
+        ):
+            self.assertEqual(subprocess.run(["git", "-C", str(repo2), *cmd], capture_output=True).returncode, 0)
+        (repo2 / "seed").write_text("other\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo2), "add", "seed"], check=True)
+        subprocess.run(["git", "-C", str(repo2), "commit", "-m", "init"], check=True)
+
+        cfg2 = dict(self.config, campaign_id="campaign2", repository="owner/other",
+                    max_rounds=0, max_hours=0, max_consecutive_failed_rounds=0)
+        file2 = self.root / "campaign2.json"
+        write_json(file2, cfg2)
+        cfg_dup = dict(self.config, campaign_id="campaign_dup", repository="owner/research")
+        file_dup = self.root / "campaign_dup.json"
+        write_json(file_dup, cfg_dup)
+
+        ws1 = SimpleNamespace(repository="owner/research", repo_dir=self.repo)
+        ws2 = SimpleNamespace(repository="owner/other", repo_dir=repo2)
+        resolver = lambda repo, source_dir=None: ws1 if repo == "owner/research" else ws2
+        with patch.object(research_loop, "resolve_repository_workspace", side_effect=resolver):
+            with patch.dict(os.environ, {ENV_CAMPAIGN: os.pathsep.join([str(self.file), str(file2)])}):
+                multi = configured_loop(goal_service=self.goals, planner=self.planner)
+            self.assertIsInstance(multi, MultiResearchLoop)
+            self.assertEqual([loop.config["campaign_id"] for loop in multi.loops], ["campaign", "campaign2"])
+            with patch.dict(os.environ, {ENV_CAMPAIGN: os.pathsep.join([str(self.file), str(file_dup)])}):
+                with self.assertRaisesRegex(ValueError, "duplicate repository"):
+                    configured_loop(goal_service=self.goals, planner=self.planner)
+            # Same campaign_id, other repository and state directory: goal keys and broker
+            # job ids would collide, so the group is refused.
+            cfg_same_id = dict(cfg2, campaign_id=self.config["campaign_id"],
+                               state_dir=str(self.root / "other-state"))
+            file_same_id = self.root / "campaign_same_id.json"
+            write_json(file_same_id, cfg_same_id)
+            with patch.dict(os.environ, {ENV_CAMPAIGN: os.pathsep.join([str(self.file), str(file_same_id)])}):
+                with self.assertRaisesRegex(ValueError, "duplicate campaign_id"):
+                    configured_loop(goal_service=self.goals, planner=self.planner)
+
 
 if __name__ == "__main__":
     unittest.main()
