@@ -277,7 +277,12 @@ def test_the_host_gate_holds_spent_accounts_but_not_stall_cooldowns():
     for verdict, held in ((None, None), ({"decision": "ok"}, None),
                           ({"decision": "switch", "reason": "observed_exhausted"}, "observed_exhausted"),
                           ({"decision": "switch", "reason": "limit_hit"}, "limit_hit"),
-                          ({"decision": "switch", "reason": "liveness_cooldown"}, None)):
+                          ({"decision": "switch", "reason": "account_quarantined"}, "account_quarantined"),
+                          ({"decision": "switch", "reason": "limit_reached"}, "limit_reached"),
+                          ({"decision": "switch", "reason": "liveness_cooldown"}, None),
+                          # Review of 5e85b110: a whole-task forecast leaves room for a 4-token probe.
+                          ({"decision": "switch", "reason": "predicted_insufficient"}, None),
+                          ({"decision": "switch", "reason": "almost_exhausted"}, None)):
         host._quota_check = lambda binding, verdict=verdict: verdict
         assert host._probe_quota_hold({"binding_id": "x"}) == held
 
@@ -285,3 +290,17 @@ def test_the_host_gate_holds_spent_accounts_but_not_stall_cooldowns():
         raise RuntimeError("quota unreadable")
     host._quota_check = broken
     assert host._probe_quota_hold({"binding_id": "x"}) is None
+
+
+def test_a_held_binding_is_looked_at_again_after_the_hold_interval(tmp_path):
+    """Review of 5e85b110: a held probe sent nothing, so it does not wait a whole day."""
+    from reverse_agent.platform_v1.pool_verifier import HELD_RETRY_SECONDS
+    host = _Host(tmp_path, [_binding("a-free", "free/a")], overrides=_OVERRIDES)
+    held = {"on": True}
+    host._probe_quota_hold = lambda binding: "observed_exhausted" if held["on"] else None
+    verifier = PoolVerifier(host)
+    assert verifier.verify_once(now=1000.0) == "a-free" and host.probed == []
+    held["on"] = False
+    assert verifier.verify_once(now=1000.0 + HELD_RETRY_SECONDS - 1) is None
+    assert verifier.verify_once(now=1000.0 + HELD_RETRY_SECONDS + 1) == "a-free"
+    assert host.probed == ["a-free"]

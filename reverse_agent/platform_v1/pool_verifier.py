@@ -32,6 +32,7 @@ from typing import Any
 LOG = logging.getLogger(__name__)
 POLL_SECONDS = 60.0
 RETRY_SECONDS = 86400.0
+HELD_RETRY_SECONDS = 1800.0  # a probe the quota gate held sent nothing (#1948)
 _COST_RANK = {"free": 0, "subscription": 1, "paid_api": 2}
 
 
@@ -143,6 +144,9 @@ class PoolVerifier:
         result = cache.check(binding, connection, probe=probe, allow_probe=True, now=now,
                              config_version=config_version,
                              probe_gate=(lambda: gate(binding)) if gate is not None else None)
+        if str(result.get("reason") or "").startswith("probe_held:"):
+            # Nothing was sent: look again once the hold may have lifted, not a day later.
+            self._tried[binding_id] = now - RETRY_SECONDS + HELD_RETRY_SECONDS
         LOG.info("routing pool verification: %s is %s (%s)", binding_id, result.get("state"), result.get("reason"))
         return binding_id
 

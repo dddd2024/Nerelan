@@ -96,6 +96,11 @@ def _parked_attempt_classification(row: Mapping[str, Any]) -> str:
     return str(decision.get("attempt_classification") or "")
 
 
+# Quota readings that say the account has nothing left right now, so even a 4-token
+# availability probe would only collect another refusal (#1948).
+_PROBE_HOLD_REASONS = frozenset({"account_quarantined", "limit_hit", "observed_exhausted", "limit_reached"})
+
+
 class CombinedTrustedHost:
     """One-process host for Model Control + Task API + credential relay."""
 
@@ -1648,16 +1653,18 @@ class CombinedTrustedHost:
         A probe is a real request to the upstream. When the account already refused a
         run, Magpie reads it as used up, or it is quarantined, a probe only adds a 429
         to an account known to be spent (894 such probe failures in Magpie's log by
-        2026-12-08). A stall cooldown does not hold a probe: the 4-token check is how
-        recovery is observed. Unreadable quota never holds a probe.
+        2026-12-08). Only those hard readings hold a probe: a forecast that a whole
+        task would not fit (``predicted_insufficient``, ``almost_exhausted``) leaves
+        room for a 4-token check, and a stall cooldown is how recovery is observed.
+        Unreadable quota never holds a probe.
         """
         try:
             verdict = self._quota_check(binding)
         except Exception:  # noqa: BLE001 - the probe path keeps its old behaviour
             return None
         if isinstance(verdict, Mapping) and verdict.get("decision") == "switch":
-            reason = str(verdict.get("reason") or "quota")
-            if reason != "liveness_cooldown":
+            reason = str(verdict.get("reason") or "")
+            if reason in _PROBE_HOLD_REASONS:
                 return reason
         return None
 
