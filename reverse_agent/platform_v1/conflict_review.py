@@ -40,6 +40,35 @@ def project_merge_input(task, original):
             "conflict_merge": artifacts._digest(proof)}
 
 
+def _repair_key(key, identity):
+    """A repair attempt's key: the first one, or a re-armed one with a suffix."""
+    prefix = "conflict-repair:" + identity
+    return key == prefix or key.startswith(prefix + ":")
+
+
+def conflict_resolver(store, identity, intent):
+    """The repair task whose attempt this conflict push carried out (#1929).
+
+    A re-armed attempt has a suffixed key (``conflict-repair:<identity>:<suffix>``),
+    and the first, never-run attempt still holds the bare key. Match the attempt
+    evidence against the push intent; anything but exactly one match is None.
+    """
+    prefix = "conflict-repair:" + identity
+    rows = store._conn.execute(
+        "SELECT task_id FROM idempotency_keys WHERE key=? OR substr(key, 1, ?)=?",
+        (prefix, len(prefix) + 1, prefix + ":")).fetchall()
+    matches = []
+    for row in rows:
+        task = store.get_task(row["task_id"])
+        attempt = artifacts._load_evidence(task, "ConflictRepairAttempt", task.execution_id)
+        if (task.status == "READY_FOR_REVIEW" and attempt is not None
+                and attempt.get("landing_identity") == identity
+                and attempt.get("head_sha") == intent.get("head_sha")
+                and attempt.get("main_sha") == intent.get("main_sha")):
+            matches.append(task)
+    return matches[0] if len(matches) == 1 else None
+
+
 def _candidate(store, task, *, old_identity, claim_id, resolver_task_id, live_head):
     control = PlatformControlStore(store)
     contract = artifacts.load_handoff_contract(task)
@@ -107,9 +136,9 @@ def _candidate(store, task, *, old_identity, claim_id, resolver_task_id, live_he
             or len(resolver_links) != 1
             or resolver_links[0]["goal_id"] != contract["goal_id"]
             or resolver_links[0]["goal_revision"] != contract["goal_revision"]
-            or resolver_links[0]["plan_task_id"] != "conflict-repair:" + old_identity
-            or resolver.id != getattr(store.find_by_idempotency_key(
-                "conflict-repair:" + old_identity), "id", None)):
+            or not _repair_key(resolver_links[0]["plan_task_id"], old_identity)
+            or resolver.id != getattr(store.find_by_idempotency_key(resolver_links[0]["plan_task_id"]), "id", None)
+            or resolver.id != getattr(conflict_resolver(store, old_identity, intent), "id", None)):
         raise TaskStoreError("conflict_review_resolver_mismatch")
     if set(resolution) != set(attempt.get("conflicted_files", ())):
         raise TaskStoreError("conflict_review_resolution_mismatch")
@@ -260,7 +289,8 @@ def schedule_merge_review(goals, landing, parent, *, window_id):
     previous = store.get_task(links[plan.id]["task_id"])
     if previous.status in {"PREPARING_WORKSPACE", "RUNNING", "VALIDATING"} or goals._review_intent_hold(previous, plan):
         raise TaskStoreError("conflict_review_previous_attempt_pending")
-    resolver = store.find_by_idempotency_key("conflict-repair:" + parent["identity"])
+    resolver = conflict_resolver(store, parent["identity"],
+                                 control.conflict_push_intent(parent["identity"], parent["claim_id"]))
     if resolver is None:
         raise TaskStoreError("conflict_review_resolver_required")
     models = {row.model_id for row in store.list_usage_observations(resolver.id) if row.model_id}
