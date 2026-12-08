@@ -784,6 +784,10 @@ def test_a_siblings_own_later_success_outranks_a_shared_refusal(monkeypatch, tmp
     # Review of e0427ca6: an unrelated 4xx elsewhere in the same tool error.
     ("codex_turn_failed", "Tool error: fixture model_not_found.json missing; HTTP 404 from documentation fetch"),
     ("codex_turn_failed", "HTTP 404 from documentation fetch of model_not_found.json"),
+    # Review of 9548b88a: a marker on a later line, or later in prose, after an unrelated 4xx.
+    ("codex_turn_failed", "Tool error: HTTP 404 from documentation fetch
+AssertionError: expected model_not_found response"),
+    ("codex_turn_failed", "Tool error: HTTP 404 from documentation fetch; expected model_not_found response"),
 ])
 def test_text_that_is_not_a_provider_refusal_rests_nothing(monkeypatch, tmp_path, classification, detail):
     import time
@@ -833,3 +837,22 @@ def test_a_gateway_with_its_own_anthropic_endpoint_does_not_share(monkeypatch, t
              updated=time.time() - 30)
     assert _availability(host, "route-codex")["state"] == "UNAVAILABLE"
     assert _availability(host, "route")["state"] != "UNAVAILABLE"
+
+
+@pytest.mark.parametrize("detail,marker", [
+    # The provider answers as executors recorded them in the live TaskStore (2026-12-08).
+    ("opencode_nonzero:exit=1:executor_nonzero name=APIError status=400 "
+     "message=Copilot: The requested model is not supported.", "model_is_not_supported"),
+    ("opencode_nonzero:exit=1 name=APIError status=400 message=WorkBuddy AI: model [gpt-6.1-sol] "
+     "is not allowed for user type [personal_free_user]", "not_allowed_for_user_type"),
+    ("MODEL_UNAVAILABLE:model_not_supported: API Error: 400 Copilot: The requested model is not supported.",
+     "model_is_not_supported"),
+    (COPILOT_REFUSAL, "model_not_supported"),
+    ('HTTP 404 {"error": {"code": "model_not_found"}}', "model_not_found"),
+    # Not a provider answer.
+    ("status=404 path=/x model_not_found", None),
+    ("AssertionError: expected model_not_found response (HTTP 404)", None),
+])
+def test_model_refusal_error_reads_only_the_provider_answer(detail, marker):
+    from reverse_agent.platform_v1.model_availability import model_refusal_error
+    assert model_refusal_error(detail) == marker

@@ -156,12 +156,18 @@ MODEL_REFUSAL_MARKERS = ('model_not_supported', 'model is not supported', 'model
                          'not allowed for user type')
 
 
-# The upstream's own HTTP 4xx answer, as executors relay it: "API Error: 400 ...",
-# "(HTTP 400, model_not_supported, ...)", "status=404". The marker must follow it
-# inside that diagnostic and stand as its own token: elsewhere it may be any text an
-# agent printed (a fixture called model_not_found.json, an assertion, a tool error).
-_PROVIDER_4XX = re.compile(r"(?:\bAPI Error:\s*|\bHTTP\s*|\bstatus(?:_code)?\s*[=:]\s*)4\d\d\b", re.IGNORECASE)
-_REFUSAL_WINDOW = 400
+# The upstream's own HTTP 4xx answer, in the shapes executors relay it (#1945):
+#   Claude Code  "API Error: 400 Copilot: The requested model is not supported."
+#   opencode     "name=APIError status=400 message=Copilot: The requested model is ..."
+#   Codex        "(HTTP 400, model_not_supported, request id ...)"
+#   any          "HTTP 404 {"error": {"code": "model_not_found", ...}}"
+# The marker must be that answer's own message, code or JSON body, on the status's
+# line; a marker elsewhere is text an agent printed (a fixture called
+# model_not_found.json, an assertion, a later line of a tool error).
+_PROVIDER_4XX = re.compile(r"(?:(?P<api>\bAPI Error:\s*)|\bHTTP\s*|\bstatus(?:_code)?\s*[=:]\s*)4\d\d\b",
+                           re.IGNORECASE)
+_PROVIDER_BODY = re.compile(r"\s*(?:message\s*=|\{)", re.IGNORECASE)
+_PROVIDER_CODE = re.compile(r"[\s,:;(\"']*")
 _REFUSAL_TOKENS = tuple(
     (marker.replace(' ', '_'), re.compile(r"(?<![\w./\-])(?:%s|%s)(?![\w-])(?!\.\w)"
                                           % (re.escape(marker), re.escape(marker.replace(' ', '_'))), re.IGNORECASE))
@@ -171,14 +177,21 @@ _REFUSAL_TOKENS = tuple(
 def model_refusal_error(value: str) -> str | None:
     """The marker of an upstream refusing the model itself, else None (#1945).
 
-    Only a model-naming marker that follows a provider 4xx status, within the same
-    diagnostic, counts.
+    Only a model-naming marker inside a provider 4xx answer counts: the code right
+    after the status, the ``message=`` or JSON body that follows it, or the message
+    of a Claude Code ``API Error:`` line.
     """
     text = value or ''
     for status in _PROVIDER_4XX.finditer(text):
-        diagnostic = text[status.end():status.end() + _REFUSAL_WINDOW]
+        line = text[status.end():].split('\n', 1)[0][:400]
+        code_at = _PROVIDER_CODE.match(line).end()
+        if status.group('api') or _PROVIDER_BODY.match(line):
+            scope = line
+        else:
+            scope = line[code_at:]
         for marker, token in _REFUSAL_TOKENS:
-            if token.search(diagnostic):
+            found = token.search(scope)
+            if found and (scope is line or found.start() == 0):
                 return marker
     return None
 
