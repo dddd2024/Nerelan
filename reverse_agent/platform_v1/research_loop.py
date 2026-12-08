@@ -927,12 +927,12 @@ class MultiResearchLoop:
         repos = [loop.config["repository"] for loop in self.loops]
         if len(set(repos)) != len(repos):
             raise ValueError("duplicate repository across configured research campaigns")
-        identities = [
-            (str(Path(loop.config["state_dir"]).resolve()), loop.config["campaign_id"])
-            for loop in self.loops
-        ]
-        if len(set(identities)) != len(identities):
-            raise ValueError("duplicate campaign state directory and campaign_id")
+        # Goal idempotency keys and broker job ids derive from campaign_id alone, so two
+        # campaigns sharing it would collide even with distinct state directories.
+        ids = [loop.config["campaign_id"] for loop in self.loops]
+        prefixes = [loop._job_prefix(1) for loop in self.loops]
+        if len(set(ids)) != len(ids) or len(set(prefixes)) != len(prefixes):
+            raise ValueError("duplicate campaign_id or job prefix across configured research campaigns")
 
     def start(self):
         for loop in self.loops:

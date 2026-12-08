@@ -1431,6 +1431,15 @@ class ResearchLoopTests(unittest.TestCase):
             with patch.dict(os.environ, {ENV_CAMPAIGN: os.pathsep.join([str(self.file), str(file_dup)])}):
                 with self.assertRaisesRegex(ValueError, "duplicate repository"):
                     configured_loop(goal_service=self.goals, planner=self.planner)
+            # Same campaign_id, other repository and state directory: goal keys and broker
+            # job ids would collide, so the group is refused.
+            cfg_same_id = dict(cfg2, campaign_id=self.config["campaign_id"],
+                               state_dir=str(self.root / "other-state"))
+            file_same_id = self.root / "campaign_same_id.json"
+            write_json(file_same_id, cfg_same_id)
+            with patch.dict(os.environ, {ENV_CAMPAIGN: os.pathsep.join([str(self.file), str(file_same_id)])}):
+                with self.assertRaisesRegex(ValueError, "duplicate campaign_id"):
+                    configured_loop(goal_service=self.goals, planner=self.planner)
 
 
 if __name__ == "__main__":
