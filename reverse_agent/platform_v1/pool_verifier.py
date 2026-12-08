@@ -32,6 +32,7 @@ from typing import Any
 LOG = logging.getLogger(__name__)
 POLL_SECONDS = 60.0
 RETRY_SECONDS = 86400.0
+HELD_RETRY_SECONDS = 1800.0  # a probe the quota gate held sent nothing (#1948)
 _COST_RANK = {"free": 0, "subscription": 1, "paid_api": 2}
 
 
@@ -129,20 +130,30 @@ class PoolVerifier:
             tier = capability(binding["model_id"], profiles.get(binding_id, {}), "code", 3)[0]
             pending.append((_COST_RANK.get(cost_class, 2), -urgency(resources, now=now), -tier, binding_id,
                             binding, connection))
-        if not pending:
-            return None
-        *_, binding_id, binding, connection = min(pending, key=lambda item: item[:4])
         cache = host._availability_cache
-        if now < cache.next_probe:
-            return None  # the one-per-minute limit shared with selection-time probes
         probe = getattr(host, "_availability_probe", None) or host._probe_routing_binding
-        config_version = (host._availability_config_version(binding, connection)
-                          if hasattr(host, "_availability_config_version") else None)
-        self._tried[binding_id] = now
-        result = cache.check(binding, connection, probe=probe, allow_probe=True, now=now,
-                             config_version=config_version)
-        LOG.info("routing pool verification: %s is %s (%s)", binding_id, result.get("state"), result.get("reason"))
-        return binding_id
+        gate = getattr(host, "_probe_quota_hold", None)
+        looked = None
+        # A quota-held candidate sends nothing and does not spend the probe slot, so the
+        # same pass moves on to the next one; otherwise enough held bindings ranked first
+        # would starve every usable binding behind them (review of #1950).
+        for *_, binding_id, binding, connection in sorted(pending, key=lambda item: item[:4]):
+            if now < cache.next_probe:
+                return looked  # the one-per-minute limit shared with selection-time probes
+            config_version = (host._availability_config_version(binding, connection)
+                              if hasattr(host, "_availability_config_version") else None)
+            self._tried[binding_id] = now
+            result = cache.check(binding, connection, probe=probe, allow_probe=True, now=now,
+                                 config_version=config_version,
+                                 probe_gate=(lambda binding=binding: gate(binding)) if gate is not None else None)
+            LOG.info("routing pool verification: %s is %s (%s)", binding_id, result.get("state"),
+                     result.get("reason"))
+            looked = binding_id
+            if not str(result.get("reason") or "").startswith("probe_held:"):
+                return binding_id
+            # Nothing was sent: look again once the hold may have lifted, not a day later.
+            self._tried[binding_id] = now - RETRY_SECONDS + HELD_RETRY_SECONDS
+        return looked
 
     def clear_tried(self, binding_id: str | None = None) -> None:
         if binding_id is None:

@@ -16,9 +16,12 @@ import os
 from pathlib import Path
 import re
 import sys
+import time
 from typing import Any, Iterable, Mapping, Sequence
 
 from .model_router import _base_identity
+from .resource_allowances import (account_windows, entitled_despite_account, own_window_spent, own_windows,
+                                  read_allowances)
 from .routing_inputs import DEFAULT_PAID_SUBSCRIPTIONS, GATEWAY_COST_CLASSES, read_overrides, routing_group_id
 
 _SAFE_SLUG = re.compile(r"[^a-z0-9._-]+")
@@ -54,6 +57,23 @@ def _parse_utc_timestamp(value: Any) -> datetime | None:
     except ValueError:
         return None
     return parsed.astimezone(timezone.utc) if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
+def _window_room(window: Any) -> float | None:
+    """Remaining percent of one parsed quota window, else None."""
+    if not isinstance(window, Mapping):
+        return None
+    if window.get("unlimited") is True:
+        return 100.0
+    remaining, used = window.get("remaining_percent"), window.get("used_percent")
+    if type(remaining) in (int, float):
+        return float(remaining)
+    return 100.0 - float(used) if type(used) in (int, float) else None
+
+
+def _price(value: Any) -> float | None:
+    """A finite non-negative credit rate (never a bool), else None."""
+    return float(value) if type(value) in (int, float) and math.isfinite(value) and value >= 0 else None
 
 
 def _is_unmetered_free_provider(provider: str) -> bool:
@@ -166,6 +186,7 @@ def _is_healthy_provider_accounts(
     provider: str = "",
     verified_providers: set[str] | frozenset[str] = frozenset(),
     provider_telemetry: Mapping[str, float] | None = None,
+    entitlements: Mapping[str, Any] | None = None,
 ) -> tuple[bool, str, float | None, str]:
     """Fail-closed provider health separating unknown/unverified vs confirmed unavailable.
 
@@ -209,10 +230,16 @@ def _is_healthy_provider_accounts(
         if not windows and not unmetered_free:
             unknown_reasons.append("unknown_quota:empty_windows")
             continue
+        if windows and not account_windows(windows, entitlements):
+            # Only informational ("aside") or single-model windows: none decides the
+            # account; each model's own window is judged per model.
+            any_usable = True
+            continue
         exhausted_window = False
         numeric_windows = 0
         min_remaining: float | None = None
-        for w in windows:
+        # Only the account's own gating windows (not "aside", not one model's quota).
+        for w in account_windows(windows, entitlements):
             if not isinstance(w, Mapping) or w.get("reset_passed"):
                 continue
             if w.get("unlimited") is True:
@@ -367,6 +394,12 @@ def plan_group_sync(
     for item in raw_quotas:
         if isinstance(item, Mapping) and isinstance(item.get("provider"), str) and item["provider"].strip():
             by_provider_quotas[item["provider"].strip().lower()].append(item)
+    # The same per-model entitlement every admission path uses (Owner 2026-12-08).
+    entitlements = read_allowances({"status": "available", "accounts": raw_quotas, "models": [
+        {"model_id": str(m.get("id") or m.get("model_id") or ""),
+         "free": m.get("free") if isinstance(m.get("free"), bool) else None,
+         "rate": _price(m.get("rate")), "rate_was": _price(m.get("rateWas", m.get("rate_was")))}
+        for m in raw_models if isinstance(m, Mapping)]}, now=(now or datetime.now(timezone.utc)).timestamp())
 
     ref_now = (now or datetime.now(timezone.utc)).astimezone(timezone.utc)
     provider_health: dict[str, tuple[bool, str, float | None, str]] = {}
@@ -426,9 +459,21 @@ def plan_group_sync(
                 provider=provider,
                 verified_providers=verified_set,
                 provider_telemetry=provider_tel.get(provider),
+                entitlements=entitlements,
             )
             provider_scope[provider] = _provider_quota_scope(prov_accounts, now=ref_now)
         healthy, health_reason, _, health_class = provider_health[provider]
+        provider_accounts = [a for a in by_provider_quotas.get(provider, ()) if isinstance(a, Mapping)]
+        if (not healthy and health_reason == "quota_exhausted"
+                and any(entitled_despite_account(model_id, acct.get("windows"), entitlements, now=ref_now.timestamp())
+                        for acct in provider_accounts)):
+            # The model does not spend the provider's spent credits (free / rate 0, its own
+            # allowance or promotion) and its own quota has room (Owner 2026-12-08).
+            healthy = True
+        elif healthy and provider_accounts and all(own_window_spent(model_id, acct.get("windows"), entitlements)
+                                                   for acct in provider_accounts):
+            # The model's own quota is spent: it alone is held (review of b56a656d).
+            healthy, health_reason, health_class = False, "quota_exhausted", "confirmed_unavailable"
         if not healthy:
             entry = {"member": model_id, "reason": health_reason}
             excluded_unhealthy.append(entry)
@@ -459,6 +504,12 @@ def plan_group_sync(
             t = telemetry.get(member_id.lower(), {})
             prov = member_id.split("/", 1)[0].lower()
             _, _, headroom, _ = provider_health.get(prov, (False, "", None, ""))
+            # A member with its own quota window ranks by that window's room, not the account's.
+            own_room = [_window_room(w) for acct in by_provider_quotas.get(prov, ()) if isinstance(acct, Mapping)
+                        for w in own_windows(member_id, acct.get("windows"), entitlements)]
+            own_room = [room for room in own_room if room is not None]
+            if own_room:
+                headroom = min(own_room)
             _, expiry_left = provider_scope.get(prov, (None, None))
             sr = t.get("success_rate")
             rel_penalty = (1.0 - float(sr)) * 2.5 if isinstance(sr, (int, float)) else 0.35

@@ -126,6 +126,14 @@ def _parked_attempt_classification(row: Mapping[str, Any]) -> str:
     return str(decision.get("attempt_classification") or "")
 
 
+# Refusals the account itself gave (or its quarantine): even a 4-token availability
+# probe would only collect another refusal until they lift (#1948).
+_PROBE_HOLD_REASONS = frozenset({"account_quarantined", "limit_hit", "limit_reached"})
+# A FRESH reading of a spent account is tested by one probe per upstream per hour; a
+# still-valid verified answer from the account outranks the reading (Owner 2026-12-08).
+READING_PROBE_INTERVAL_SECONDS = 3600.0
+
+
 class CombinedTrustedHost:
     """One-process host for Model Control + Task API + credential relay."""
 
@@ -1702,7 +1710,8 @@ class CombinedTrustedHost:
                            allow_probe=probe_allowed and (probe is not None or live) and (cost_class != "paid_api" or allow_paid),
                            recovered_at=recovered_at,
                            credit_recovered_at=credit_recovered_at,
-                           config_version=config_version)
+                           config_version=config_version,
+                           probe_gate=lambda: self._probe_quota_hold(binding))
         if result.get("reason") in {"quota_recovered", "config_changed"} and not readonly:
             pool_verifier = getattr(self, "_pool_verifier", None)
             if pool_verifier is not None and hasattr(pool_verifier, "clear_tried"):
@@ -1720,6 +1729,39 @@ class CombinedTrustedHost:
                         and binding["executor_id"] not in {"codex", "claude_code"}):
                     return {"state": "READY", "reason": "external_session_ready"}
         return result
+
+    def _probe_quota_hold(self, binding: Mapping[str, Any]) -> str | None:
+        """Why an availability probe must not call this binding now, else None (#1948).
+
+        A probe is a real request to the upstream. When the account already refused a
+        run, Magpie reads it as used up, or it is quarantined, a probe only adds a 429
+        to an account known to be spent (894 such probe failures in Magpie's log by
+        2026-12-08). Only those hard readings hold a probe: a forecast that a whole
+        task would not fit (``predicted_insufficient``, ``almost_exhausted``) leaves
+        room for a 4-token check, and a stall cooldown is how recovery is observed.
+        Unreadable quota never holds a probe.
+        """
+        try:
+            verdict = self._quota_check(binding)
+        except Exception:  # noqa: BLE001 - the probe path keeps its old behaviour
+            return None
+        if isinstance(verdict, Mapping) and verdict.get("decision") == "switch":
+            reason = str(verdict.get("reason") or "")
+            if reason == "observed_exhausted":
+                # A reading is an estimate, not a refusal: let one probe per upstream per
+                # hour test it, or a reading that is wrong for this model (or never
+                # resets) would hold it forever (Owner 2026-12-08).
+                upstream = str(verdict.get("provider") or binding.get("model_id") or "")
+                tested = self.__dict__.setdefault("_reading_probe_at", {})
+                with self.__dict__.setdefault("_reading_probe_lock", threading.Lock()):
+                    now = time.time()
+                    if now - tested.get(upstream, float("-inf")) >= READING_PROBE_INTERVAL_SECONDS:
+                        tested[upstream] = now
+                        return None
+                return reason
+            if reason in _PROBE_HOLD_REASONS:
+                return reason
+        return None
 
     def _probe_routing_binding(self, binding: Mapping[str, Any]) -> Mapping[str, Any]:
         """One tiny request through the host relay's confined transport."""
@@ -2155,7 +2197,8 @@ class CombinedTrustedHost:
         ``GATEWAY_PACE_MAX_AGE_SECONDS``. Anything less certain returns None.
         """
         from .quota_guard import parse_time
-        from .resource_allowances import gateway_connection
+        from .resource_allowances import (account_windows, account_windows_gate, gateway_connection,
+                                          model_entitlement, own_windows)
         from .routing_inputs import group_members, routing_group_id
         model_id = binding.get("model_id") if isinstance(binding.get("model_id"), str) else ""
         if "/" not in model_id or not gateway_connection(connection):
@@ -2167,6 +2210,7 @@ class CombinedTrustedHost:
         if not members:
             return None
         self._subscription_quotas()
+        allowances = getattr(self, "_magpie_allowances", None) or {}
         readings = getattr(self, "_magpie_account_readings", {})
         accounts = {str(key).lower(): refs for key, refs in getattr(self, "_magpie_provider_accounts", {}).items()}
         now = time.time()
@@ -2183,9 +2227,26 @@ class CombinedTrustedHost:
             if observed is None or not 0 <= now - observed <= GATEWAY_PACE_MAX_AGE_SECONDS:
                 return None
             windows = [w for w in reading.get("windows") or () if isinstance(w, Mapping)]
-            relevant = [w for w in windows if str(w.get("name", "")).casefold() == model.casefold()] or windows
+            # The model's own window decides for it, whatever the account's credits say.
+            # Without one, the account's gating windows decide only for a model that spends
+            # them: a free model (Magpie: free / rate 0) or one with its own allowance or
+            # promotion keeps serving when ordinary credits run out (Owner 2026-12-08).
+            relevant = own_windows(member, windows, allowances)
+            if not relevant:
+                if not account_windows_gate(model_entitlement(member, allowances, now=now)):
+                    return None
+                relevant = account_windows(windows, allowances)
+            # A promotion window that has ended is neither room nor a limit any more.
+            relevant = [w for w in relevant
+                        if not (w.get("free_until") and (parse_time(w["free_until"]) or now) <= now)]
             # An unlimited window is room, never exhaustion; a promotion's own end is not a reset.
             if not relevant or any(w.get("unlimited") or w.get("free_until") for w in relevant):
+                return None
+            if CombinedTrustedHost._upstream_verified(self, member, connection, allowances, now=now):
+                # The account served a real request the reading says it cannot: what it
+                # answered beats what the reading estimates (trae-cn on 2026-12-08 read
+                # 100 % used while serving ~100 calls a day). A refusal still wins: a
+                # limit_hit hold is checked before this reading.
                 return None
             for window in relevant:
                 used = window.get("used_percent")
@@ -2199,6 +2260,43 @@ class CombinedTrustedHost:
         return {"decision": "switch", "reason": "observed_exhausted", "window": hit[0].get("name"),
                 "windows": sorted({str(w.get("name")) for w in hit}), "until": until,
                 "provider": members[0].split("/", 1)[0].lower(), "source": "magpie_gateway_reading"}
+
+    def _upstream_verified(self, member: str, connection: Mapping[str, Any], allowances: Mapping[str, Any], *,
+                           now: float) -> bool:
+        """A binding that spends ``member``'s account credits holds a valid verified answer.
+
+        Only evidence about the spent resource counts: a single-model binding of the same
+        provider on this gateway whose model is itself credit-spending (or unknown). A
+        free model's answer, or a routing group's (some member answered), says nothing
+        about the account's credits. A genuinely spent account is then tried at most
+        until its first refusal, which holds it through ``limit_hit``.
+        """
+        from .resource_allowances import account_windows_gate, model_entitlement
+        from .routing_inputs import routing_group_id
+        cache = getattr(self, "_availability_cache", None)
+        entries = getattr(cache, "entries", None)
+        snapshot = getattr(self, "_bindings_snapshot", None)
+        if not isinstance(entries, Mapping) or not callable(snapshot):
+            return False
+        provider = member.split("/", 1)[0].lower()
+        try:
+            siblings = [b for b in snapshot() if b.get("connection_id") == connection.get("connection_id")]
+        except Exception:  # noqa: BLE001 - no evidence is the safe answer
+            return False
+        for candidate in siblings:
+            model_id = str(candidate.get("model_id") or "")
+            if (model_id.split("/", 1)[0].lower() != provider or routing_group_id(model_id)
+                    or not account_windows_gate(model_entitlement(model_id, allowances, now=now))):
+                continue
+            try:
+                entry = entries.get(cache.key(candidate, connection)) or {}
+            except Exception:  # noqa: BLE001
+                continue
+            observed, expires = entry.get("observed_at"), entry.get("expires_at")
+            if (entry.get("state") == "AVAILABLE" and type(observed) in (int, float)
+                    and type(expires) in (int, float) and observed <= now < expires):
+                return True
+        return False
 
     def _account_quota_candidates(self, connection: Mapping[str, Any], quotas: Mapping[str, Any]) -> list[Mapping[str, Any]]:
         """Observations of this connection's own account.

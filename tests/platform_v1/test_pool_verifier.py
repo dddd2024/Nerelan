@@ -234,3 +234,98 @@ def test_an_unreadable_cache_entry_is_not_returned_forever(tmp_path):
     assert verifier.verify_once() == "a-free" and host.probed == []
     host._availability_cache.next_probe = 0
     assert verifier.verify_once() == "b-free" and host.probed == ["b-free"]
+
+
+def test_a_probe_never_calls_an_upstream_whose_quota_is_known_spent(tmp_path):
+    """#1948: the probe asks the quota gate first; a held upstream gets no request."""
+    bindings = [_binding("a-free", "free/a"), _binding("b-free", "free/b")]
+    host = _Host(tmp_path, bindings, overrides=_OVERRIDES)
+    host._probe_quota_hold = lambda binding: "observed_exhausted" if binding["binding_id"] == "a-free" else None
+    verifier = PoolVerifier(host)
+    # The held binding gets no request and did not spend the shared one-per-minute probe
+    # slot, so the same pass verifies the next candidate.
+    assert verifier.verify_once() == "b-free"
+    assert host.probed == ["b-free"]
+    connection = {"connection_id": "gateway", "auth_method": "none", "enabled": True}
+    assert host._availability_cache.check(bindings[0], connection)["state"] == "UNKNOWN"
+    assert verifier.verify_once() is None  # a-free waits out its hold, b-free is proven
+
+
+def test_many_held_bindings_do_not_starve_a_usable_one(tmp_path):
+    """Review of #1950: 30 held candidates ranked first, polled every 60 s, used to cycle forever."""
+    from reverse_agent.platform_v1.pool_verifier import HELD_RETRY_SECONDS
+    held_ids = [f"held-{i:02d}" for i in range(40)]
+    bindings = [_binding(b, "free/" + b) for b in held_ids] + [_binding("usable", "sub/c")]
+    overrides = {"models": dict({"free/" + b: {"cost_class": "free"} for b in held_ids},
+                                **{"sub/c": {"cost_class": "subscription"}})}
+    host = _Host(tmp_path, bindings, overrides=overrides)
+    host._probe_quota_hold = lambda binding: "limit_hit" if binding["binding_id"] != "usable" else None
+    verifier = PoolVerifier(host)
+    assert verifier.verify_once(now=1000.0) == "usable"
+    assert host.probed == ["usable"]
+    # Every held binding was looked at once and is due again only after the hold interval.
+    assert verifier.verify_once(now=1060.0) is None
+    host._availability_cache.next_probe = 0
+    assert verifier.verify_once(now=1000.0 + HELD_RETRY_SECONDS + 1) == "held-39"
+    assert host.probed == ["usable"]
+
+
+def test_the_cache_asks_the_gate_only_when_it_would_probe(tmp_path):
+    cache = AvailabilityCache()
+    binding = _binding("a-free", "free/a")
+    connection = {"connection_id": "gateway", "auth_method": "none", "enabled": True}
+    asked, calls = [], []
+
+    def gate():
+        asked.append(1)
+        return "limit_hit"
+
+    result = cache.check(binding, connection, probe=lambda b: calls.append(b) or {"ok": True},
+                         allow_probe=True, probe_gate=gate)
+    assert (result["state"], result["reason"]) == ("UNKNOWN", "probe_held:limit_hit")
+    assert calls == [] and cache.next_probe == 0
+    cache.check(binding, connection, probe=lambda b: {"ok": True}, allow_probe=False, probe_gate=gate)
+    assert len(asked) == 1  # no probe due, so the gate is not consulted
+    assert cache.check(binding, connection, probe=lambda b: {"ok": True}, allow_probe=True,
+                       probe_gate=lambda: None)["state"] == "AVAILABLE"
+
+
+def test_the_host_gate_holds_spent_accounts_but_not_stall_cooldowns():
+    from reverse_agent.platform_v1.trusted_host import CombinedTrustedHost
+    host = object.__new__(CombinedTrustedHost)
+    for verdict, held in ((None, None), ({"decision": "ok"}, None),
+                          ({"decision": "switch", "reason": "limit_hit"}, "limit_hit"),
+                          ({"decision": "switch", "reason": "account_quarantined"}, "account_quarantined"),
+                          ({"decision": "switch", "reason": "limit_reached"}, "limit_reached"),
+                          ({"decision": "switch", "reason": "liveness_cooldown"}, None),
+                          # Review of 5e85b110: a whole-task forecast leaves room for a 4-token probe.
+                          ({"decision": "switch", "reason": "predicted_insufficient"}, None),
+                          ({"decision": "switch", "reason": "almost_exhausted"}, None)):
+        host._quota_check = lambda binding, verdict=verdict: verdict
+        assert host._probe_quota_hold({"binding_id": "x"}) == held
+
+    # Owner 2026-12-08: a reading is an estimate; one probe per upstream per hour tests it.
+    host._quota_check = lambda binding: {"decision": "switch", "reason": "observed_exhausted", "provider": "trae-cn"}
+    assert host._probe_quota_hold({"binding_id": "x", "model_id": "trae-cn/a"}) is None
+    assert host._probe_quota_hold({"binding_id": "y", "model_id": "trae-cn/b"}) == "observed_exhausted"
+    host._reading_probe_at["trae-cn"] -= 3601
+    assert host._probe_quota_hold({"binding_id": "y", "model_id": "trae-cn/b"}) is None
+
+    def broken(binding):
+        raise RuntimeError("quota unreadable")
+    host._quota_check = broken
+    assert host._probe_quota_hold({"binding_id": "x"}) is None
+
+
+def test_a_held_binding_is_looked_at_again_after_the_hold_interval(tmp_path):
+    """Review of 5e85b110: a held probe sent nothing, so it does not wait a whole day."""
+    from reverse_agent.platform_v1.pool_verifier import HELD_RETRY_SECONDS
+    host = _Host(tmp_path, [_binding("a-free", "free/a")], overrides=_OVERRIDES)
+    held = {"on": True}
+    host._probe_quota_hold = lambda binding: "observed_exhausted" if held["on"] else None
+    verifier = PoolVerifier(host)
+    assert verifier.verify_once(now=1000.0) == "a-free" and host.probed == []
+    held["on"] = False
+    assert verifier.verify_once(now=1000.0 + HELD_RETRY_SECONDS - 1) is None
+    assert verifier.verify_once(now=1000.0 + HELD_RETRY_SECONDS + 1) == "a-free"
+    assert host.probed == ["a-free"]
