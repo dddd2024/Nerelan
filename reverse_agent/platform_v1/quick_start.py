@@ -31,8 +31,9 @@ from .control_store import OWNER_LANDING_CAPABILITY, OWNER_WINDOW_CAPABILITIES, 
 from .model_router import task_traits
 from .run_store import TaskStoreError
 
-MAX_TEXT_CHARS = 2_000
 MAX_ISSUE_BODY_CHARS = 12_000
+# A local project has no Issue to carry its spec, so typed text gets the same bound (#1926).
+MAX_TEXT_CHARS = MAX_ISSUE_BODY_CHARS
 CAPABILITIES = ("execute_task", "resume_task", "reconcile_task", "validate_task", "open_draft_pr")
 
 PRESETS: dict[str, dict[str, Any]] = {
@@ -151,9 +152,15 @@ def _covering_tests(source: str) -> list[str]:
     return list(dict.fromkeys(names))
 
 
+def _real_path(target: str) -> bool:
+    """A placeholder such as tests/ + three dots + .py, or a .. segment, is never a check (#1926)."""
+    parts = target.split("/")
+    return not any(set(part) <= {"."} for part in [*parts[:-1], parts[-1][:-len(".py")]])
+
+
 def checks_from_text(text: str, exists: Callable[[str], bool] | None = None) -> list[dict[str, Any]]:
     text = text or ""
-    targets = list(dict.fromkeys(_PYTEST_TARGET.findall(text)))[:MAX_TARGETS]
+    targets = list(dict.fromkeys(t for t in _PYTEST_TARGET.findall(text) if _real_path(t)))[:MAX_TARGETS]
     frontend = bool(_FRONTEND_TESTS.search(text))
     if not targets and not frontend and exists is not None:
         for source in dict.fromkeys(_PYTHON_SOURCE.findall(text)):
@@ -279,8 +286,9 @@ class QuickStart:
         chosen = preset or request["preset"]
         if chosen not in options:
             raise TaskStoreError("quick_start_preset_invalid")
-        exists = self._files(repository) if request["issues"] else None
-        specs = [self._issue_spec(repository, number, exists) for number in request["issues"]] or [self._text_spec(request["text"])]
+        exists = self._files(repository)
+        specs = ([self._issue_spec(repository, number, exists) for number in request["issues"]]
+                 or [self._text_spec(request["text"], exists)])
         goals = [self._planned(repository, spec) for spec in specs]
         tasks = sum(len(goal.tasks) for goal in goals)
         drafted = []
@@ -304,8 +312,17 @@ class QuickStart:
                 "checks": checks_from_text(body, exists), "allowed_paths": allowed_paths_from_text(body), "body": body}
 
     @staticmethod
-    def _text_spec(text: str) -> dict[str, str]:
-        return {"key": "text", "title": text.splitlines()[0][:200], "subject": "the request", "objective": text}
+    def _text_spec(text: str, exists: Callable[[str], bool] | None = None) -> dict[str, Any]:
+        """Typed text is the spec of a request with no Issue, e.g. a local project (#1926)."""
+        checks = checks_from_text(text, exists)
+        if exists is not None:
+            # Only a test that is really in the workspace is a check for a typed request.
+            for check in checks:
+                if "targets" in check:
+                    check["targets"] = [target for target in check["targets"] if exists(target)]
+            checks = [check for check in checks if check.get("targets", True)]
+        return {"key": "text", "title": text.splitlines()[0][:200], "subject": "the request", "objective": text,
+                "checks": checks, "allowed_paths": allowed_paths_from_text(text), "body": text}
 
     def _planned(self, repository: str, spec: Mapping[str, str]) -> Any:
         digest = hashlib.sha256(spec["objective"].encode("utf-8")).hexdigest()[:16]
