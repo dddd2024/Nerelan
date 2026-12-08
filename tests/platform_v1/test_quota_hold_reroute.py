@@ -392,7 +392,9 @@ def test_cooldown_reads_the_task_table_once_per_routing_pass(monkeypatch, tmp_pa
     finally:
         conn.set_trace_callback(None)
     assert len(queries) == 1
-    assert elapsed < .25, elapsed  # generous for shared CI; the one-query assertion is the guard
+    # The one-query assertion is the guard. The wall-clock bound only catches a
+    # pathological per-binding scan; 0.25 s failed twice on shared CI (0.27 s).
+    assert elapsed < 2.0, elapsed
     assert len(holds) == 170 and any(holds)
     plan = " ".join(str(r[-1]) for r in conn.execute(
         "EXPLAIN QUERY PLAN SELECT binding_ref FROM tasks WHERE updated_at >= 'x' "
