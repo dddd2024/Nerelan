@@ -427,6 +427,7 @@ def test_provider_rate_limit_reply_recognizes_prod_stall_wordings():
         "Trae CN: Your requests have exceeded the quota.",
         "AI_APICallError: upstream busy (HTTP 429, rate_limit_error)",
         "浣熊小浣: 系统检测到当前账号存在异常调用，模型调用功能已暂时受限。请稍后再试",
+        "429 使用量已超出频率限制，将在 2026-11-14 23:21:27 UTC+8 重置",
     ):
         assert provider_rate_limit_reply(text) is True, text
         assert no_credits_error(text) is None, text

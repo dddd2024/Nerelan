@@ -45,7 +45,7 @@ _PROVIDER_RATE_LIMIT_REPLY_RE = re.compile(
     # silently because none matched. Trae CN quota, the gateway's "(HTTP 429, ...)"
     # suffix, and a provider's temporary account restriction.
     r"|\(http\s+429\b|\brequests?\s+(?:have\s+|has\s+)?exceeded\s+(?:the\s+|your\s+)?quota\b"
-    r"|请求频率超限|频率超限|调用频率超限|并发(?:数)?超限|调用功能已暂时受限|账号存在异常调用",
+    r"|请求频率超限|频率超限|超出频率限制|调用频率超限|并发(?:数)?超限|调用功能已暂时受限|账号存在异常调用",
     re.IGNORECASE,
 )
 
