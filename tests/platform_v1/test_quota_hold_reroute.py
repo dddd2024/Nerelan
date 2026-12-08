@@ -701,3 +701,185 @@ def test_an_aging_burst_never_revives_an_expired_hold():
     assert "persistent_faults" not in quota_guard.liveness_cooldown(burst, now=NOW)
     for later in (13 * hour, 23 * hour, 25 * hour, 34 * hour):
         assert quota_guard.liveness_cooldown(burst, now=NOW + later) is None
+
+
+def _refusal_host(monkeypatch, tmp_path):
+    from test_model_router import fixture_host
+    from reverse_agent.platform_v1.model_availability import AvailabilityCache
+    from reverse_agent.platform_v1.run_store import TaskStore
+    monkeypatch.delenv("REVERSE_AGENT_MAGPIE_URL", raising=False)
+    host = fixture_host(monkeypatch, tmp_path)
+    monkeypatch.delattr(host, "_routing_availability")
+    host._availability_cache = AvailabilityCache()
+    host._task_store = TaskStore(":memory:")
+    # One Magpie gateway route driven through two agents, as group sync builds them.
+    host._store.upsert_connection({"connection_id": "magpie", "name": "Magpie",
+                                   "base_url": "http://127.0.0.1:3425/v1", "auth_method": "none", "enabled": True,
+                                   "executor_provider_id": "openai-compatible", "protocol_family": "openai"})
+    for binding_id, executor in (("route", "opencode"), ("route-codex", "codex")):
+        host._store.upsert_binding({"binding_id": binding_id, "name": binding_id, "executor_id": executor,
+                                    "connection_id": "magpie", "model_id": "group/nerelan-x", "enabled": True})
+    # A direct (non-gateway) connection with two bindings of one model: never shared.
+    cheap = host._store.get_binding_public("cheap")
+    host._store.upsert_binding({"binding_id": "cheap-again", "name": "cheap again", "executor_id": cheap["executor_id"],
+                                "connection_id": cheap["connection_id"], "model_id": cheap["model_id"]})
+    return host
+
+
+def _attempt(host, binding_ref, *, status, classification="", detail="", updated):
+    task = host._task_store.create_task(title="attempt", binding_ref=binding_ref, executor_kind="opencode")
+    host._task_store._conn.execute(
+        "UPDATE tasks SET status=?, failure_classification=?, failure_detail=?, updated_at=? WHERE id=?",
+        (status, classification, detail, _iso(updated), task.id))
+    host._task_store._conn.commit()
+
+
+def _availability(host, binding_id):
+    binding = host._store.get_binding_public(binding_id)
+    connection = host._store.get_connection_public(binding["connection_id"])
+    return host._routing_availability(binding, connection, allow_paid=False, cost_class="free", probe_allowed=False)
+
+
+COPILOT_REFUSAL = ("codex_turn_failed: Terminal: stream disconnected before completion: Copilot: The requested "
+                   "model is not supported. (HTTP 400, model_not_supported, request id 00000-1)")
+
+
+def test_a_model_refusal_inside_another_failure_class_rests_the_binding(monkeypatch, tmp_path):
+    """#1945: codex_turn_failed carrying a provider 400 'model is not supported' is a refusal."""
+    import time
+    host = _refusal_host(monkeypatch, tmp_path)
+    _attempt(host, "cheap", status="FAILED", classification="codex_turn_failed", detail=COPILOT_REFUSAL,
+             updated=time.time() - 30)
+    result = _availability(host, "cheap")
+    assert (result["state"], result["reason"]) == ("UNAVAILABLE", "model_not_supported")
+    assert _availability(host, "cheap-again")["state"] != "UNAVAILABLE"  # not a gateway: not shared
+
+
+def test_a_gateway_refusal_rests_the_routes_other_agent_bindings(monkeypatch, tmp_path):
+    """#1945: through one gateway route the refusal is the upstream's, whatever agent asked."""
+    import time
+    host = _refusal_host(monkeypatch, tmp_path)
+    _attempt(host, "route", status="FAILED", classification="MODEL_UNAVAILABLE:model_not_supported",
+             detail="API Error: 400 Copilot: The requested model is not supported.", updated=time.time() - 30)
+    assert _availability(host, "route-codex")["state"] == "UNAVAILABLE"
+    assert _availability(host, "cheap")["state"] != "UNAVAILABLE"  # another model and connection
+
+
+def test_a_siblings_own_later_success_outranks_a_shared_refusal(monkeypatch, tmp_path):
+    import time
+    host = _refusal_host(monkeypatch, tmp_path)
+    now = time.time()
+    _attempt(host, "route", status="FAILED", classification="codex_turn_failed", detail=COPILOT_REFUSAL,
+             updated=now - 120)
+    _attempt(host, "route-codex", status="COMPLETED", updated=now - 30)
+    assert _availability(host, "route-codex")["state"] == "AVAILABLE"
+
+
+@pytest.mark.parametrize("classification,detail", [
+    ("api_error_429", "429 rate limit"),
+    ("codex_turn_failed", "codex_turn_failed: command not allowed by the sandbox policy"),
+    # Review of 65e70c9c: the markers inside text that is not a provider answer.
+    ("codex_turn_failed", "Tool error: fixture model_not_found.json does not exist"),
+    ("deterministic_validation_failure", "AssertionError: expected model_not_found response (HTTP 404)"),
+    # Review of e0427ca6: an unrelated 4xx elsewhere in the same tool error.
+    ("codex_turn_failed", "Tool error: fixture model_not_found.json missing; HTTP 404 from documentation fetch"),
+    ("codex_turn_failed", "HTTP 404 from documentation fetch of model_not_found.json"),
+    # Review of 9548b88a: a marker on a later line, or later in prose, after an unrelated 4xx.
+    ("codex_turn_failed", "Tool error: HTTP 404 from documentation fetch\n"
+     "AssertionError: expected model_not_found response"),
+    ("codex_turn_failed", "Tool error: HTTP 404 from documentation fetch; expected model_not_found response"),
+])
+def test_text_that_is_not_a_provider_refusal_rests_nothing(monkeypatch, tmp_path, classification, detail):
+    import time
+    host = _refusal_host(monkeypatch, tmp_path)
+    _attempt(host, "route", status="FAILED", classification=classification, detail=detail, updated=time.time() - 30)
+    assert _availability(host, "route")["state"] != "UNAVAILABLE"
+    assert _availability(host, "route-codex")["state"] != "UNAVAILABLE"
+
+
+@pytest.mark.parametrize("classification", ["model_review_rejected", "model_review_invalid_output", "timeout"])
+def test_a_model_written_detail_quoting_a_refusal_rests_nothing(monkeypatch, tmp_path, classification):
+    """Review of 537d2124: a reviewer's findings quoting a refusal are not the provider's answer."""
+    import time
+    host = _refusal_host(monkeypatch, tmp_path)
+    detail = (classification + ':[{"line": 1663, "message": "A codex row recording `' + COPILOT_REFUSAL
+              + '` is not rested; also API Error: 400 The model is not supported."}]')
+    _attempt(host, "route", status="FAILED", classification=classification, detail=detail, updated=time.time() - 30)
+    assert _availability(host, "route")["state"] != "UNAVAILABLE"
+    assert _availability(host, "route-codex")["state"] != "UNAVAILABLE"
+
+
+def test_excluding_a_route_binding_excludes_its_agent_variants(tmp_path):
+    """#1945: group sync's <binding>-codex / -claude_code variants are the same route."""
+    from reverse_agent.platform_v1.routing_inputs import read_overrides
+    (tmp_path / "model_routing_overrides.json").write_text(json.dumps({"bindings": {
+        "magpie-group-x": {"exclude": True},
+        "magpie-group-y": {"exclude": True}, "magpie-group-y-codex": {"exclude": False},
+        "magpie-group-z": {"tiers": {"code": 2}},
+    }}), encoding="utf-8")
+    bindings = read_overrides(tmp_path / "model_setup_state.json")["bindings"]
+    assert bindings["magpie-group-x-codex"]["exclude"] is True
+    assert bindings["magpie-group-x-claude_code"]["exclude"] is True
+    assert bindings["magpie-group-y-codex"]["exclude"] is False  # the Owner's own entry wins
+    assert bindings["magpie-group-y-claude_code"]["exclude"] is True
+    assert "magpie-group-z-codex" not in bindings
+    assert "magpie-group-x-codex-codex" not in bindings
+
+
+def test_a_bare_model_unavailable_row_is_shared_with_its_siblings(monkeypatch, tmp_path):
+    """Review of e0427ca6: execution stores MODEL_UNAVAILABLE with the marker as its detail."""
+    import time
+    host = _refusal_host(monkeypatch, tmp_path)
+    _attempt(host, "route", status="FAILED", classification="MODEL_UNAVAILABLE", detail="model_not_supported",
+             updated=time.time() - 30)
+    assert _availability(host, "route")["state"] == "UNAVAILABLE"
+    assert _availability(host, "route-codex")["state"] == "UNAVAILABLE"
+
+
+def test_a_gateway_with_its_own_anthropic_endpoint_does_not_share(monkeypatch, tmp_path):
+    """Review of e0427ca6: Claude Code uses anthropic_base_url, which may be another upstream."""
+    import time
+    host = _refusal_host(monkeypatch, tmp_path)
+    host._store.upsert_connection({"connection_id": "magpie", "name": "Magpie",
+                                   "base_url": "http://127.0.0.1:3425/v1", "auth_method": "api_key",
+                                   "api_key": "fixture-key", "enabled": True,
+                                   "executor_provider_id": "openai-compatible", "protocol_family": "openai",
+                                   "anthropic_base_url": "https://api.example.test/anthropic"})
+    _attempt(host, "route-codex", status="FAILED", classification="codex_turn_failed", detail=COPILOT_REFUSAL,
+             updated=time.time() - 30)
+    assert _availability(host, "route-codex")["state"] == "UNAVAILABLE"
+    assert _availability(host, "route")["state"] != "UNAVAILABLE"
+
+
+@pytest.mark.parametrize("detail,marker", [
+    # The provider answers as executors recorded them in the live TaskStore (2026-12-08).
+    ("opencode_nonzero:exit=1:executor_nonzero name=APIError status=400 "
+     "message=Copilot: The requested model is not supported.", "model_is_not_supported"),
+    # Review of 351de443: the diagnostic builder may omit name=.
+    ("code=model_not_supported message=The requested model is not supported. status=400", "model_not_supported"),
+    # _single_error_diagnostic's own field order (review of 443abf26).
+    ("name=APIError message=Copilot: The requested model is not supported. status=400", "model_is_not_supported"),
+    ('API Error: 400 {"error": {"type": "invalid_request_error", "message": "The requested model is not supported."}}',
+     "model_is_not_supported"),
+    ("opencode_nonzero:exit=1 name=APIError status=400 message=WorkBuddy AI: model [gpt-6.1-sol] "
+     "is not allowed for user type [personal_free_user]", "not_allowed_for_user_type"),
+    ("MODEL_UNAVAILABLE:model_not_supported: API Error: 400 Copilot: The requested model is not supported.",
+     "model_is_not_supported"),
+    (COPILOT_REFUSAL, "model_not_supported"),
+    ('HTTP 404 {"error": {"code": "model_not_found"}}', "model_not_found"),
+    # Not a provider answer.
+    ("status=404 path=/x model_not_found", None),
+    ("AssertionError: expected model_not_found response (HTTP 404)", None),
+    # Codex's status-less relay of a provider error body (live row, 2026-12-02).
+    ('codex_turn_failed: Terminal: {"error":{"code":null,"message":"Copilot: The requested model is not '
+     'supported.","param":null,"type":"invalid_request_error"}}', "model_is_not_supported"),
+    ('Terminal: {"error":{"message":"model_not_found in fixture","type":"tool_error"}}', None),
+    # Review of 443abf26: prose after a status, and a marker outside the JSON error object.
+    ("Tool error: HTTP 404[Not Found] while checking expected model_not_found response", None),
+    ('Tool error: HTTP 404 {"error":"documentation page missing","expected":"model_not_found"}', None),
+    ("name=APIError message=model_not_found.json missing status=404", None),
+    ("name=APIError message=Copilot: The requested model is not supported. status=500", None),
+])
+def test_model_refusal_error_reads_only_the_provider_answer(detail, marker):
+    from reverse_agent.platform_v1.model_availability import model_refusal_error
+    assert model_refusal_error(detail) == marker
