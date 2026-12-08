@@ -416,7 +416,14 @@ class AvailabilityCache:
               recent_success: float | None = None,
               recovered_at: float | None = None,
               credit_recovered_at: float | None = None,
-              config_version: str | None = None) -> dict[str, Any]:
+              config_version: str | None = None,
+              probe_gate: Callable[[], str | None] | None = None) -> dict[str, Any]:
+        """Cached availability, probing an unverified binding when allowed.
+
+        ``probe_gate`` is asked only at the moment a probe would be sent; a reason it
+        returns (e.g. the upstream's quota is known to be spent) skips the probe
+        without spending the one-per-minute probe slot or recording a failure (#1948).
+        """
         now = time.time() if now is None else now
         with self.lock:
             cache_key = self.key(binding, connection)
@@ -453,6 +460,9 @@ class AvailabilityCache:
             owner_account = native_owner_account(binding, connection)
             if not allow_probe or owner_account or probe is None or now < self.next_probe:
                 return {'state': 'UNKNOWN', 'reason': invalidation_reason or 'unverified'}
+            held = probe_gate() if probe_gate is not None else None
+            if held:
+                return {'state': 'UNKNOWN', 'reason': 'probe_held:' + held}
             self.next_probe = now + 60
             try:
                 value = probe(binding)
