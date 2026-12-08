@@ -90,7 +90,8 @@ def _provider_model_refusal(row: Mapping[str, Any]) -> str | None:
     counts only when its detail is a provider 4xx naming the model. A class the replay
     reads as success evidence never counts.
     """
-    from .model_availability import MODEL_REFUSAL_CODES, availability_error, model_refusal_error
+    from .model_availability import (MODEL_REFUSAL_CODES, availability_error, executor_failure_detail,
+                                     model_refusal_error)
     classification = row["failure_classification"] or ""
     if row["status"] not in {"FAILED", "BLOCKED"} or classification in _SUCCESS_EVIDENCE_CLASSES:
         return None
@@ -101,7 +102,11 @@ def _provider_model_refusal(row: Mapping[str, Any]) -> str | None:
         if marker in MODEL_REFUSAL_CODES:
             return marker
         return None
-    return model_refusal_error(row["failure_detail"] or "") if row["status"] == "FAILED" else None
+    # Only an execution failure's detail is the provider's answer; a review's findings or a
+    # test's output may quote one (review of 537d2124).
+    if row["status"] != "FAILED" or not executor_failure_detail(classification):
+        return None
+    return model_refusal_error(row["failure_detail"] or "")
 
 
 def _parked_attempt_classification(row: Mapping[str, Any]) -> str:

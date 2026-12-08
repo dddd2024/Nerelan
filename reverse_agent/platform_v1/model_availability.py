@@ -125,6 +125,17 @@ _OVERLOAD_DETAIL_PREFIXES = (
 )
 
 
+def executor_failure_detail(classification: str) -> bool:
+    """The failure's detail is the executor's or provider's own text, not a model's.
+
+    Model-judging classes (model_review_rejected, deterministic_validation_failure,
+    MODEL_REFUSED, timeout, functional checks...) record what a model or a test wrote,
+    which may quote provider errors; their detail is never read as a provider answer.
+    """
+    classification = classification or ""
+    return classification in _OVERLOAD_DETAIL_CLASSES or classification.startswith(_OVERLOAD_DETAIL_PREFIXES)
+
+
 def transient_overload(classification: str, detail: str) -> bool:
     """Return True for explicit provider overload or allowlisted generic/host failures with overload detail.
 
@@ -169,6 +180,9 @@ _KV_FIELD = re.compile(r"(?:(?<=\s)|^)(name|code|message|msg|status)=")
 _CLAUDE_API_ERROR = re.compile(r"\bAPI Error:\s*4\d\d\b\s*(?P<body>.*)$")
 _CODEX_HTTP_CODE = re.compile(r"\(HTTP\s*4\d\d,\s*(?P<code>[A-Za-z0-9_.-]+)\s*[,)]")
 _JSON_AFTER_4XX = re.compile(r"\b(?:HTTP\s*|status(?:_code)?\s*[=:]\s*)4\d\d\b\s*(?P<body>\{.*)$", re.IGNORECASE)
+# Codex relays a provider error body without its status: "Terminal: {"error": {...,
+# "type": "invalid_request_error"}}". Only that error type counts as a 4xx answer.
+_CODEX_TERMINAL_JSON = re.compile(r"\bTerminal:\s*(?P<body>\{.*)$")
 _REFUSAL_TOKENS = tuple(
     (marker.replace(' ', '_'), re.compile(r"(?<![\w./\-])(?:%s|%s)(?![\w-])(?!\.\w)"
                                           % (re.escape(marker), re.escape(marker.replace(' ', '_'))), re.IGNORECASE))
@@ -214,6 +228,11 @@ def _provider_answer_fields(line: str) -> list[str]:
     fields += [match.group('code') for match in _CODEX_HTTP_CODE.finditer(line)]
     for match in _JSON_AFTER_4XX.finditer(line):
         fields += _json_error_fields(match.group('body'))
+    terminal = _CODEX_TERMINAL_JSON.search(line)
+    if terminal:
+        body = _json_error_fields(terminal.group('body'))
+        if 'invalid_request_error' in body:
+            fields += body
     return fields
 
 

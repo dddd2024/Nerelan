@@ -759,7 +759,8 @@ _ROUTE_VARIANT_SUFFIXES = ("-codex", "-claude_code")
 
 def _inherit_route_exclusions(bindings: dict[str, Any]) -> None:
     for ref, override in list(bindings.items()):
-        if override.get("exclude") is True and not ref.endswith(_ROUTE_VARIANT_SUFFIXES):
+        if (isinstance(ref, str) and isinstance(override, Mapping) and override.get("exclude") is True
+                and not ref.endswith(_ROUTE_VARIANT_SUFFIXES)):
             for suffix in _ROUTE_VARIANT_SUFFIXES:
                 bindings.setdefault(ref + suffix, {"exclude": True, "notes": f"excluded with {ref}"})
 

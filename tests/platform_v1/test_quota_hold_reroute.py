@@ -797,6 +797,18 @@ def test_text_that_is_not_a_provider_refusal_rests_nothing(monkeypatch, tmp_path
     assert _availability(host, "route-codex")["state"] != "UNAVAILABLE"
 
 
+@pytest.mark.parametrize("classification", ["model_review_rejected", "model_review_invalid_output", "timeout"])
+def test_a_model_written_detail_quoting_a_refusal_rests_nothing(monkeypatch, tmp_path, classification):
+    """Review of 537d2124: a reviewer's findings quoting a refusal are not the provider's answer."""
+    import time
+    host = _refusal_host(monkeypatch, tmp_path)
+    detail = (classification + ':[{"line": 1663, "message": "A codex row recording `' + COPILOT_REFUSAL
+              + '` is not rested; also API Error: 400 The model is not supported."}]')
+    _attempt(host, "route", status="FAILED", classification=classification, detail=detail, updated=time.time() - 30)
+    assert _availability(host, "route")["state"] != "UNAVAILABLE"
+    assert _availability(host, "route-codex")["state"] != "UNAVAILABLE"
+
+
 def test_excluding_a_route_binding_excludes_its_agent_variants(tmp_path):
     """#1945: group sync's <binding>-codex / -claude_code variants are the same route."""
     from reverse_agent.platform_v1.routing_inputs import read_overrides
@@ -858,6 +870,10 @@ def test_a_gateway_with_its_own_anthropic_endpoint_does_not_share(monkeypatch, t
     # Not a provider answer.
     ("status=404 path=/x model_not_found", None),
     ("AssertionError: expected model_not_found response (HTTP 404)", None),
+    # Codex's status-less relay of a provider error body (live row, 2026-12-02).
+    ('codex_turn_failed: Terminal: {"error":{"code":null,"message":"Copilot: The requested model is not '
+     'supported.","param":null,"type":"invalid_request_error"}}', "model_is_not_supported"),
+    ('Terminal: {"error":{"message":"model_not_found in fixture","type":"tool_error"}}', None),
     # Review of 443abf26: prose after a status, and a marker outside the JSON error object.
     ("Tool error: HTTP 404[Not Found] while checking expected model_not_found response", None),
     ('Tool error: HTTP 404 {"error":"documentation page missing","expected":"model_not_found"}', None),
