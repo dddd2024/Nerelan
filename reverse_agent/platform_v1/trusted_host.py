@@ -79,6 +79,29 @@ def _upstream_namespace(binding: Mapping[str, Any] | None) -> str:
     return upstream_namespace((binding or {}).get("model_id"))
 
 
+# Rows the availability replay reads as the binding working (see _routing_availability).
+_SUCCESS_EVIDENCE_CLASSES = frozenset({"MODEL_REFUSED", "deterministic_validation_failure"})
+
+
+def _provider_model_refusal(row: Mapping[str, Any]) -> str | None:
+    """The upstream's refusal of the model this attempt recorded, else None (#1945).
+
+    A ``MODEL_UNAVAILABLE:<marker>`` class says so already; any other failed attempt
+    counts only when its detail is a provider 4xx naming the model. A class the replay
+    reads as success evidence never counts.
+    """
+    from .model_availability import availability_error, model_refusal_error
+    classification = row["failure_classification"] or ""
+    if row["status"] not in {"FAILED", "BLOCKED"} or classification in _SUCCESS_EVIDENCE_CLASSES:
+        return None
+    if classification.startswith("MODEL_UNAVAILABLE:"):
+        marker = availability_error(classification)
+        if marker and model_refusal_error("HTTP 400 " + marker):
+            return marker
+        return None
+    return model_refusal_error(row["failure_detail"] or "") if row["status"] == "FAILED" else None
+
+
 def _parked_attempt_classification(row: Mapping[str, Any]) -> str:
     """The failed attempt's own class behind a routing-retry-budget park (#1871).
 
@@ -1502,13 +1525,17 @@ class CombinedTrustedHost:
         Codex binding of the same route. Only refusals that name the model are shared; a
         sibling's own later success still wins, because replay is in time order.
         """
-        from .model_availability import model_refusal_error
+        from .resource_allowances import gateway_connection
         try:
             bindings = self._store.list_bindings_public()
+            gateways = {c["connection_id"] for c in self._store.list_connections_public() if gateway_connection(c)}
         except Exception:  # noqa: BLE001 - sharing is advisory; each binding keeps its own evidence
             return
+        # Only a gateway forwards every agent's request for a model to the same upstream,
+        # so only there does one agent's refusal speak for the others; a direct connection
+        # may serve different endpoints (e.g. a separate Anthropic one) per executor.
         route = {b.get("binding_id"): (b.get("model_id"), b.get("connection_id")) for b in bindings
-                 if b.get("binding_id") and b.get("model_id") and b.get("connection_id")}
+                 if b.get("binding_id") and b.get("model_id") and b.get("connection_id") in gateways}
         members: dict[tuple[Any, Any], list[str]] = {}
         for binding_id, key in route.items():
             members.setdefault(key, []).append(binding_id)
@@ -1518,11 +1545,8 @@ class CombinedTrustedHost:
             if not siblings:
                 continue
             for row in rows:
-                if row["status"] not in {"FAILED", "BLOCKED"}:
-                    continue
-                classification = row["failure_classification"] or ""
-                marker = model_refusal_error(f"{classification} {row['failure_detail'] or ''}")
-                if marker is None or not (row["status"] == "FAILED" or classification.startswith("MODEL_UNAVAILABLE")):
+                marker = _provider_model_refusal(row)
+                if marker is None:
                     continue
                 copy = {key: row[key] for key in row.keys()}
                 copy.update(binding_ref=None, status="FAILED", failure_classification=f"MODEL_UNAVAILABLE:{marker}")
@@ -1603,7 +1627,7 @@ class CombinedTrustedHost:
                               allow_paid: bool, cost_class: str, probe_allowed: bool = True,
                               history: Sequence[Any] | None = None, runnable: bool | None = None, readonly: bool = False) -> dict[str, Any]:
         from .model_availability import (AvailabilityCache, NO_CREDITS, NO_CREDITS_TTL_SECONDS,
-                                          no_credits_ttl, model_refusal_error,
+                                          no_credits_ttl,
                                           REVIEW_REFUSED_RE, REVIEW_REFUSED_TTL_SECONDS,
                                           no_credits_error, observation, native_owner_account)
         cache = getattr(self, "_availability_cache", None)
@@ -1641,7 +1665,7 @@ class CombinedTrustedHost:
                 cache.remember(binding, connection, observation(now=at, error=row["failure_detail"] or classification))
             # The upstream refused the model itself, though the executor named the failure
             # otherwise (codex_turn_failed: "... model is not supported"; #1945).
-            elif row["status"] == "FAILED" and model_refusal_error(row["failure_detail"] or ""):
+            elif _provider_model_refusal(row):
                 cache.remember(binding, connection, observation(now=at, error=row["failure_detail"]))
             # A billing refusal (402 "Insufficient credits", 429 "Credits exhausted")
             # is not a rate limit: the upstream stays unpaid until credits are

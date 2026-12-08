@@ -460,11 +460,9 @@ def test_a_parked_budget_attempt_keeps_its_availability_evidence(monkeypatch, tm
     monkeypatch.delattr(host, "_routing_availability")
     host._availability_cache = AvailabilityCache()
     host._task_store = TaskStore(":memory:")
-    # Another model than "cheap": a model refusal is shared with bindings of the same
-    # route and model (#1945), which would confound "no evidence of their own".
     for binding_id in ("blocked", "other-block"):
         host._store.upsert_binding({"binding_id": binding_id, "name": binding_id, "executor_id": "opencode",
-                                    "connection_id": "free-api", "model_id": "flash-lite-b", "enabled": True})
+                                    "connection_id": "free-api", "model_id": "flash-lite", "enabled": True})
 
     def park(binding, *, classification="routing_retry_budget_exhausted", detail):
         task = host._task_store.create_task(title="parked", binding_ref=binding, executor_kind="opencode")
@@ -709,14 +707,21 @@ def _refusal_host(monkeypatch, tmp_path):
     from test_model_router import fixture_host
     from reverse_agent.platform_v1.model_availability import AvailabilityCache
     from reverse_agent.platform_v1.run_store import TaskStore
+    monkeypatch.delenv("REVERSE_AGENT_MAGPIE_URL", raising=False)
     host = fixture_host(monkeypatch, tmp_path)
     monkeypatch.delattr(host, "_routing_availability")
     host._availability_cache = AvailabilityCache()
     host._task_store = TaskStore(":memory:")
+    # One Magpie gateway route driven through two agents, as group sync builds them.
+    host._store.upsert_connection({"connection_id": "magpie", "name": "Magpie",
+                                   "base_url": "http://127.0.0.1:3425/v1", "auth_method": "none", "enabled": True,
+                                   "executor_provider_id": "openai-compatible", "protocol_family": "openai"})
+    for binding_id, executor in (("route", "opencode"), ("route-codex", "codex")):
+        host._store.upsert_binding({"binding_id": binding_id, "name": binding_id, "executor_id": executor,
+                                    "connection_id": "magpie", "model_id": "group/nerelan-x", "enabled": True})
+    # A direct (non-gateway) connection with two bindings of one model: never shared.
     cheap = host._store.get_binding_public("cheap")
-    # A second binding of the same route and model (in prod: the same Magpie route driven
-    # through another agent harness); the availability cache keys each binding apart.
-    host._store.upsert_binding({"binding_id": "cheap-codex", "name": "Cheap again", "executor_id": cheap["executor_id"],
+    host._store.upsert_binding({"binding_id": "cheap-again", "name": "cheap again", "executor_id": cheap["executor_id"],
                                 "connection_id": cheap["connection_id"], "model_id": cheap["model_id"]})
     return host
 
@@ -740,46 +745,49 @@ COPILOT_REFUSAL = ("codex_turn_failed: Terminal: stream disconnected before comp
 
 
 def test_a_model_refusal_inside_another_failure_class_rests_the_binding(monkeypatch, tmp_path):
-    """#1945: codex_turn_failed carrying 'model is not supported' is the upstream refusing the model."""
+    """#1945: codex_turn_failed carrying a provider 400 'model is not supported' is a refusal."""
     import time
     host = _refusal_host(monkeypatch, tmp_path)
     _attempt(host, "cheap", status="FAILED", classification="codex_turn_failed", detail=COPILOT_REFUSAL,
              updated=time.time() - 30)
     result = _availability(host, "cheap")
     assert (result["state"], result["reason"]) == ("UNAVAILABLE", "model_not_supported")
+    assert _availability(host, "cheap-again")["state"] != "UNAVAILABLE"  # not a gateway: not shared
 
 
-def test_a_model_refusal_rests_every_binding_of_the_same_route_and_model(monkeypatch, tmp_path):
-    """#1945: the refusal belongs to (connection, model), not to the agent harness that saw it."""
+def test_a_gateway_refusal_rests_the_routes_other_agent_bindings(monkeypatch, tmp_path):
+    """#1945: through one gateway route the refusal is the upstream's, whatever agent asked."""
     import time
     host = _refusal_host(monkeypatch, tmp_path)
-    _attempt(host, "cheap", status="FAILED", classification="MODEL_UNAVAILABLE:model_not_supported",
+    _attempt(host, "route", status="FAILED", classification="MODEL_UNAVAILABLE:model_not_supported",
              detail="API Error: 400 Copilot: The requested model is not supported.", updated=time.time() - 30)
-    result = _availability(host, "cheap-codex")
-    assert result["state"] == "UNAVAILABLE" and result["reason"] in {"model_not_supported", "model_is_not_supported"}
-    assert _availability(host, "mid")["state"] != "UNAVAILABLE"  # another model is untouched
+    assert _availability(host, "route-codex")["state"] == "UNAVAILABLE"
+    assert _availability(host, "cheap")["state"] != "UNAVAILABLE"  # another model and connection
 
 
 def test_a_siblings_own_later_success_outranks_a_shared_refusal(monkeypatch, tmp_path):
     import time
     host = _refusal_host(monkeypatch, tmp_path)
     now = time.time()
-    _attempt(host, "cheap", status="FAILED", classification="codex_turn_failed", detail=COPILOT_REFUSAL,
+    _attempt(host, "route", status="FAILED", classification="codex_turn_failed", detail=COPILOT_REFUSAL,
              updated=now - 120)
-    _attempt(host, "cheap-codex", status="COMPLETED", updated=now - 30)
-    assert _availability(host, "cheap-codex")["state"] == "AVAILABLE"
+    _attempt(host, "route-codex", status="COMPLETED", updated=now - 30)
+    assert _availability(host, "route-codex")["state"] == "AVAILABLE"
 
 
-def test_transient_failures_and_tool_errors_are_not_shared_or_read_as_refusals(monkeypatch, tmp_path):
+@pytest.mark.parametrize("classification,detail", [
+    ("api_error_429", "429 rate limit"),
+    ("codex_turn_failed", "codex_turn_failed: command not allowed by the sandbox policy"),
+    # Review of 65e70c9c: the markers inside text that is not a provider answer.
+    ("codex_turn_failed", "Tool error: fixture model_not_found.json does not exist"),
+    ("deterministic_validation_failure", "AssertionError: expected model_not_found response (HTTP 404)"),
+])
+def test_text_that_is_not_a_provider_refusal_rests_nothing(monkeypatch, tmp_path, classification, detail):
     import time
     host = _refusal_host(monkeypatch, tmp_path)
-    now = time.time()
-    _attempt(host, "cheap", status="FAILED", classification="api_error_429", detail="429 rate limit",
-             updated=now - 60)
-    _attempt(host, "cheap", status="FAILED", classification="codex_turn_failed",
-             detail="codex_turn_failed: command not allowed by the sandbox policy", updated=now - 30)
-    assert _availability(host, "cheap")["state"] != "UNAVAILABLE"
-    assert _availability(host, "cheap-codex")["state"] != "UNAVAILABLE"
+    _attempt(host, "route", status="FAILED", classification=classification, detail=detail, updated=time.time() - 30)
+    assert _availability(host, "route")["state"] != "UNAVAILABLE"
+    assert _availability(host, "route-codex")["state"] != "UNAVAILABLE"
 
 
 def test_excluding_a_route_binding_excludes_its_agent_variants(tmp_path):

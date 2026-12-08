@@ -156,8 +156,21 @@ MODEL_REFUSAL_MARKERS = ('model_not_supported', 'model is not supported', 'model
                          'not allowed for user type')
 
 
+# The upstream's own HTTP 4xx answer, as executors relay it: "API Error: 400 ...",
+# "(HTTP 400, model_not_supported, ...)", "status=404". A marker without it may be
+# any text an agent printed (a fixture called model_not_found.json, an assertion).
+_PROVIDER_4XX = re.compile(r"(?:\bAPI Error:\s*|\bHTTP\s*|\bstatus(?:_code)?\s*[=:]\s*)4\d\d\b", re.IGNORECASE)
+
+
 def model_refusal_error(value: str) -> str | None:
-    text = (value or '').lower()
+    """The marker of an upstream refusing the model itself, else None (#1945).
+
+    Only a model-naming marker inside a provider 4xx diagnostic counts.
+    """
+    text = value or ''
+    if not _PROVIDER_4XX.search(text):
+        return None
+    text = text.lower()
     return next((marker.replace(' ', '_') for marker in MODEL_REFUSAL_MARKERS
                  if marker in text or marker.replace(' ', '_') in text), None)
 
