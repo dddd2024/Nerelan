@@ -242,13 +242,32 @@ def test_a_probe_never_calls_an_upstream_whose_quota_is_known_spent(tmp_path):
     host = _Host(tmp_path, bindings, overrides=_OVERRIDES)
     host._probe_quota_hold = lambda binding: "observed_exhausted" if binding["binding_id"] == "a-free" else None
     verifier = PoolVerifier(host)
-    assert verifier.verify_once() == "a-free"
-    assert host.probed == []  # held: no request, and no failure recorded
-    connection = {"connection_id": "gateway", "auth_method": "none", "enabled": True}
-    assert host._availability_cache.check(bindings[0], connection)["state"] == "UNKNOWN"
-    # The held binding did not spend the shared one-per-minute probe slot.
+    # The held binding gets no request and did not spend the shared one-per-minute probe
+    # slot, so the same pass verifies the next candidate.
     assert verifier.verify_once() == "b-free"
     assert host.probed == ["b-free"]
+    connection = {"connection_id": "gateway", "auth_method": "none", "enabled": True}
+    assert host._availability_cache.check(bindings[0], connection)["state"] == "UNKNOWN"
+    assert verifier.verify_once() is None  # a-free waits out its hold, b-free is proven
+
+
+def test_many_held_bindings_do_not_starve_a_usable_one(tmp_path):
+    """Review of #1950: 30 held candidates ranked first, polled every 60 s, used to cycle forever."""
+    from reverse_agent.platform_v1.pool_verifier import HELD_RETRY_SECONDS
+    held_ids = [f"held-{i:02d}" for i in range(40)]
+    bindings = [_binding(b, "free/" + b) for b in held_ids] + [_binding("usable", "sub/c")]
+    overrides = {"models": dict({"free/" + b: {"cost_class": "free"} for b in held_ids},
+                                **{"sub/c": {"cost_class": "subscription"}})}
+    host = _Host(tmp_path, bindings, overrides=overrides)
+    host._probe_quota_hold = lambda binding: "limit_hit" if binding["binding_id"] != "usable" else None
+    verifier = PoolVerifier(host)
+    assert verifier.verify_once(now=1000.0) == "usable"
+    assert host.probed == ["usable"]
+    # Every held binding was looked at once and is due again only after the hold interval.
+    assert verifier.verify_once(now=1060.0) is None
+    host._availability_cache.next_probe = 0
+    assert verifier.verify_once(now=1000.0 + HELD_RETRY_SECONDS + 1) == "held-39"
+    assert host.probed == ["usable"]
 
 
 def test_the_cache_asks_the_gate_only_when_it_would_probe(tmp_path):
