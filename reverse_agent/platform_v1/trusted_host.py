@@ -79,6 +79,36 @@ def _upstream_namespace(binding: Mapping[str, Any] | None) -> str:
     return upstream_namespace((binding or {}).get("model_id"))
 
 
+# Rows the availability replay reads as the binding working (see _routing_availability).
+_SUCCESS_EVIDENCE_CLASSES = frozenset({"MODEL_REFUSED", "deterministic_validation_failure"})
+
+
+def _provider_model_refusal(row: Mapping[str, Any]) -> str | None:
+    """The upstream's refusal of the model this attempt recorded, else None (#1945).
+
+    A ``MODEL_UNAVAILABLE:<marker>`` class says so already; any other failed attempt
+    counts only when its detail is a provider 4xx naming the model. A class the replay
+    reads as success evidence never counts.
+    """
+    from .model_availability import (MODEL_REFUSAL_CODES, availability_error, executor_failure_detail,
+                                     model_refusal_error)
+    classification = row["failure_classification"] or ""
+    if row["status"] not in {"FAILED", "BLOCKED"} or classification in _SUCCESS_EVIDENCE_CLASSES:
+        return None
+    if classification == "MODEL_UNAVAILABLE" or classification.startswith("MODEL_UNAVAILABLE:"):
+        # Execution stores the classified marker either in the class or, for a bare
+        # MODEL_UNAVAILABLE, as the row's detail (durable_execution's availability check).
+        marker = availability_error(classification) or availability_error(row["failure_detail"] or "")
+        if marker in MODEL_REFUSAL_CODES:
+            return marker
+        return None
+    # Only an execution failure's detail is the provider's answer; a review's findings or a
+    # test's output may quote one (review of 537d2124).
+    if row["status"] != "FAILED" or not executor_failure_detail(classification):
+        return None
+    return model_refusal_error(row["failure_detail"] or "")
+
+
 def _parked_attempt_classification(row: Mapping[str, Any]) -> str:
     """The failed attempt's own class behind a routing-retry-budget park (#1871).
 
@@ -1499,7 +1529,53 @@ class CombinedTrustedHost:
                 row = {key: row[key] for key in row.keys()}
                 row["failure_classification"] = attempt
             result.setdefault(row["binding_ref"], []).append(row)
+        self._share_model_refusals(result)
         return result
+
+    def _share_model_refusals(self, history: dict[str, list[Any]]) -> None:
+        """Give each binding the model refusals its siblings on the same route received (#1945).
+
+        "Model not supported" is the upstream's answer for a (connection, model), whatever
+        agent harness sent the request, so a refusal seen through Claude Code also rests the
+        Codex binding of the same route. Only refusals that name the model are shared; a
+        sibling's own later success still wins, because replay is in time order.
+        """
+        from ..model_access.contracts import anthropic_endpoint
+        from .resource_allowances import gateway_connection
+        try:
+            bindings = self._store.list_bindings_public()
+            # Every endpoint an agent may use on the connection must be the gateway: a
+            # separate Anthropic URL (Claude Code's) is another upstream.
+            gateways = {c["connection_id"] for c in self._store.list_connections_public()
+                        if gateway_connection(c) and all(gateway_connection({"base_url": url})
+                                                         for url in (anthropic_endpoint(c),) if url)}
+        except Exception:  # noqa: BLE001 - sharing is advisory; each binding keeps its own evidence
+            return
+        # Only a gateway forwards every agent's request for a model to the same upstream,
+        # so only there does one agent's refusal speak for the others; a direct connection
+        # may serve different endpoints (e.g. a separate Anthropic one) per executor.
+        route = {b.get("binding_id"): (b.get("model_id"), b.get("connection_id")) for b in bindings
+                 if b.get("binding_id") and b.get("model_id") and b.get("connection_id") in gateways}
+        members: dict[tuple[Any, Any], list[str]] = {}
+        for binding_id, key in route.items():
+            members.setdefault(key, []).append(binding_id)
+        shared: dict[str, list[Any]] = {}
+        for ref, rows in history.items():
+            siblings = [other for other in members.get(route.get(ref), ()) if other != ref]
+            if not siblings:
+                continue
+            for row in rows:
+                marker = _provider_model_refusal(row)
+                if marker is None:
+                    continue
+                copy = {key: row[key] for key in row.keys()}
+                copy.update(binding_ref=None, status="FAILED", failure_classification=f"MODEL_UNAVAILABLE:{marker}")
+                for other in siblings:
+                    shared.setdefault(other, []).append({**copy, "binding_ref": other})
+        for other, rows in shared.items():
+            merged = history.setdefault(other, []) + rows
+            merged.sort(key=lambda item: str(item["updated_at"] or ""))
+            history[other] = merged
 
     def _availability_config_version(self, binding: Mapping[str, Any], connection: Mapping[str, Any]) -> str:
         """Stable hash of public routing/endpoint fields so config edits clear stale probe holds."""
@@ -1607,6 +1683,10 @@ class CombinedTrustedHost:
                     reason=refused.group(1), ttl_seconds=REVIEW_REFUSED_TTL_SECONDS))
             elif classification == "MODEL_UNAVAILABLE" or classification.startswith("MODEL_UNAVAILABLE:"):
                 cache.remember(binding, connection, observation(now=at, error=row["failure_detail"] or classification))
+            # The upstream refused the model itself, though the executor named the failure
+            # otherwise (codex_turn_failed: "... model is not supported"; #1945).
+            elif _provider_model_refusal(row):
+                cache.remember(binding, connection, observation(now=at, error=row["failure_detail"]))
             # A billing refusal (402 "Insufficient credits", 429 "Credits exhausted")
             # is not a rate limit: the upstream stays unpaid until credits are
             # bought, so the binding is UNAVAILABLE for a week instead of being
