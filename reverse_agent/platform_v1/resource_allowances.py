@@ -139,11 +139,28 @@ def gating_windows(windows: Any) -> list[Mapping[str, Any]]:
     """The windows that decide whether the account can serve.
 
     Magpie marks informational windows ``aside`` (workbuddy's "Credits" beside its
-    gating "Total credits"); when it marks none, every window is taken as gating.
+    gating "Total credits"); an aside window never gates, even when it is the only one.
     """
-    listed = [w for w in windows or () if isinstance(w, Mapping)]
-    gating = [w for w in listed if w.get("aside") is not True]
-    return gating or listed
+    return [w for w in windows or () if isinstance(w, Mapping) and w.get("aside") is not True]
+
+
+def _spent(window: Mapping[str, Any]) -> bool:
+    used, remaining = _number(window.get("used_percent")), _number(window.get("remaining_percent"))
+    return window.get("unlimited") is not True and ((used is not None and used >= 100)
+                                                    or (remaining is not None and remaining <= 0))
+
+
+def entitled_despite_account(model_id: str, windows: Any, allowances: Mapping[str, Any] | None, *,
+                             now: float) -> bool:
+    """The model can still serve although the account's credit windows are spent.
+
+    True for a model that does not spend those credits (free, rate 0, its own active
+    allowance or promotion) unless its own window is itself spent.
+    """
+    if account_windows_gate(model_entitlement(model_id, allowances, now=now)):
+        return False
+    own = own_windows(model_id, windows, allowances)
+    return not (own and all(_spent(w) for w in own))
 
 
 def _timestamp(value: Any) -> float | None:

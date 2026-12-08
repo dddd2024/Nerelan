@@ -2161,7 +2161,7 @@ class CombinedTrustedHost:
             # An unlimited window is room, never exhaustion; a promotion's own end is not a reset.
             if not relevant or any(w.get("unlimited") or w.get("free_until") for w in relevant):
                 return None
-            if CombinedTrustedHost._upstream_verified(self, member, binding, connection, now=now):
+            if CombinedTrustedHost._upstream_verified(self, member, connection, allowances, now=now):
                 # The account served a real request the reading says it cannot: what it
                 # answered beats what the reading estimates (trae-cn on 2026-12-08 read
                 # 100 % used while serving ~100 calls a day). A refusal still wins: a
@@ -2180,28 +2180,33 @@ class CombinedTrustedHost:
                 "windows": sorted({str(w.get("name")) for w in hit}), "until": until,
                 "provider": members[0].split("/", 1)[0].lower(), "source": "magpie_gateway_reading"}
 
-    def _upstream_verified(self, member: str, binding: Mapping[str, Any], connection: Mapping[str, Any], *,
+    def _upstream_verified(self, member: str, connection: Mapping[str, Any], allowances: Mapping[str, Any], *,
                            now: float) -> bool:
-        """A binding reaching ``member``'s upstream through this gateway holds a valid verified answer.
+        """A binding that spends ``member``'s account credits holds a valid verified answer.
 
-        The account reading is account-wide, so one verified answer from any of the
-        account's bindings (or from the binding itself, e.g. its routing group) speaks
-        for the account.
+        Only evidence about the spent resource counts: a single-model binding of the same
+        provider on this gateway whose model is itself credit-spending (or unknown). A
+        free model's answer, or a routing group's (some member answered), says nothing
+        about the account's credits. A genuinely spent account is then tried at most
+        until its first refusal, which holds it through ``limit_hit``.
         """
+        from .resource_allowances import account_windows_gate, model_entitlement
+        from .routing_inputs import routing_group_id
         cache = getattr(self, "_availability_cache", None)
         entries = getattr(cache, "entries", None)
-        if not isinstance(entries, Mapping):
+        snapshot = getattr(self, "_bindings_snapshot", None)
+        if not isinstance(entries, Mapping) or not callable(snapshot):
             return False
         provider = member.split("/", 1)[0].lower()
-        candidates = [binding]
-        snapshot = getattr(self, "_bindings_snapshot", None)
-        if callable(snapshot):
-            try:
-                candidates += [b for b in snapshot() if b.get("connection_id") == connection.get("connection_id")
-                               and str(b.get("model_id") or "").split("/", 1)[0].lower() == provider]
-            except Exception:  # noqa: BLE001 - no evidence is the safe answer
-                pass
-        for candidate in candidates:
+        try:
+            siblings = [b for b in snapshot() if b.get("connection_id") == connection.get("connection_id")]
+        except Exception:  # noqa: BLE001 - no evidence is the safe answer
+            return False
+        for candidate in siblings:
+            model_id = str(candidate.get("model_id") or "")
+            if (model_id.split("/", 1)[0].lower() != provider or routing_group_id(model_id)
+                    or not account_windows_gate(model_entitlement(model_id, allowances, now=now))):
+                continue
             try:
                 entry = entries.get(cache.key(candidate, connection)) or {}
             except Exception:  # noqa: BLE001

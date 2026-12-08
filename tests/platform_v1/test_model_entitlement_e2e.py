@@ -213,6 +213,46 @@ def test_a_spent_reading_is_tested_by_one_probe_per_upstream_per_hour(monkeypatc
     assert probe_hold(host, "trae-cn/b") == "observed_exhausted"
 
 
+
+# ---- Review of f9536c2d -------------------------------------------------------------------
+
+@pytest.mark.parametrize("extra_window,planned_expected", [
+    (window("deepseek-v4.1-flash tokens", 30, resets="2099-01-01T00:00:00+00:00"), True),   # own quota with room
+    (window("deepseek-v4.1-flash tokens", 100, resets="2099-01-01T00:00:00+00:00"), False), # own quota spent
+    (window("Launch promo", 10, promotional=True, freeUntil="2099-01-01T00:00:00+00:00",
+            models=["deepseek-v4.1-flash"]), True),                                          # running promotion
+])
+def test_group_planning_keeps_members_with_their_own_entitlement(monkeypatch, extra_window, planned_expected):
+    host = host_from_magpie(monkeypatch, [model("workbuddy/deepseek-v4.1-flash", free=False, rate=0.11)],
+                            [account("workbuddy", window("Total credits", 100), extra_window)])
+    planned, excluded = members_planned(host)
+    assert ("workbuddy/deepseek-v4.1-flash" in planned) is planned_expected
+    assert (exhausted(host, "workbuddy/deepseek-v4.1-flash") is None) is planned_expected
+
+
+@pytest.mark.parametrize("witness", ["trae-cn/free", "group/nerelan-x"])
+def test_an_answer_about_another_resource_never_readmits_a_spent_account(monkeypatch, witness):
+    """A free model's or a routing group's success says nothing about the account's credits."""
+    groups = {"group/nerelan-x": {"members": ["trae-cn/paid"]}}
+    host = host_from_magpie(monkeypatch, [model("trae-cn/paid", free=False, rate=1), model("trae-cn/free", free=True, rate=0)],
+                            [account("trae-cn", window("Credits", 100))], groups=groups)
+    witness_binding = {"binding_id": witness, "model_id": witness, "connection_id": "magpie"}
+    host._bindings_snapshot = lambda: [witness_binding]
+    host._availability_cache.remember(witness_binding, GATEWAY, {"state": "AVAILABLE", "reason": "verified_request",
+                                                                 "observed_at": time.time() - 60,
+                                                                 "expires_at": time.time() + 3600})
+    assert exhausted(host, "trae-cn/paid")["reason"] == "observed_exhausted"
+    assert exhausted(host, "group/nerelan-x")["reason"] == "observed_exhausted"
+
+
+def test_only_aside_windows_never_gate(monkeypatch):
+    host = host_from_magpie(monkeypatch, [model("workbuddy/glm-5.3", free=False, rate=0.69)],
+                            [account("workbuddy", window("Credits", 100, aside=True))])
+    assert exhausted(host, "workbuddy/glm-5.3") is None
+    planned, _ = members_planned(host)
+    assert "workbuddy/glm-5.3" in planned
+
+
 # ---- Contract: every admission path asks the shared entitlement API ---------------------
 # The gaps this suite closes came back because each new admission path (upstream
 # exhaustion #1533, group health #1664, the probe gate #1948) read account windows on its
@@ -226,7 +266,7 @@ ENTITLEMENT_CONSUMERS = {
     "reverse_agent.platform_v1.trusted_host:CombinedTrustedHost._probe_quota_hold":
         ("READING_PROBE_INTERVAL_SECONDS",),
     "reverse_agent.platform_v1.group_sync:_is_healthy_provider_accounts": ("gating_windows",),
-    "reverse_agent.platform_v1.group_sync:plan_group_sync": ("_spends_no_credits",),
+    "reverse_agent.platform_v1.group_sync:plan_group_sync": ("entitled_despite_account", "read_allowances"),
     "reverse_agent.platform_v1.resource_allowances:effective_cost": ("model_entitlement",),
 }
 
