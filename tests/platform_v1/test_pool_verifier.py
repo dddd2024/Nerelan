@@ -234,3 +234,54 @@ def test_an_unreadable_cache_entry_is_not_returned_forever(tmp_path):
     assert verifier.verify_once() == "a-free" and host.probed == []
     host._availability_cache.next_probe = 0
     assert verifier.verify_once() == "b-free" and host.probed == ["b-free"]
+
+
+def test_a_probe_never_calls_an_upstream_whose_quota_is_known_spent(tmp_path):
+    """#1948: the probe asks the quota gate first; a held upstream gets no request."""
+    bindings = [_binding("a-free", "free/a"), _binding("b-free", "free/b")]
+    host = _Host(tmp_path, bindings, overrides=_OVERRIDES)
+    host._probe_quota_hold = lambda binding: "observed_exhausted" if binding["binding_id"] == "a-free" else None
+    verifier = PoolVerifier(host)
+    assert verifier.verify_once() == "a-free"
+    assert host.probed == []  # held: no request, and no failure recorded
+    connection = {"connection_id": "gateway", "auth_method": "none", "enabled": True}
+    assert host._availability_cache.check(bindings[0], connection)["state"] == "UNKNOWN"
+    # The held binding did not spend the shared one-per-minute probe slot.
+    assert verifier.verify_once() == "b-free"
+    assert host.probed == ["b-free"]
+
+
+def test_the_cache_asks_the_gate_only_when_it_would_probe(tmp_path):
+    cache = AvailabilityCache()
+    binding = _binding("a-free", "free/a")
+    connection = {"connection_id": "gateway", "auth_method": "none", "enabled": True}
+    asked, calls = [], []
+
+    def gate():
+        asked.append(1)
+        return "limit_hit"
+
+    result = cache.check(binding, connection, probe=lambda b: calls.append(b) or {"ok": True},
+                         allow_probe=True, probe_gate=gate)
+    assert (result["state"], result["reason"]) == ("UNKNOWN", "probe_held:limit_hit")
+    assert calls == [] and cache.next_probe == 0
+    cache.check(binding, connection, probe=lambda b: {"ok": True}, allow_probe=False, probe_gate=gate)
+    assert len(asked) == 1  # no probe due, so the gate is not consulted
+    assert cache.check(binding, connection, probe=lambda b: {"ok": True}, allow_probe=True,
+                       probe_gate=lambda: None)["state"] == "AVAILABLE"
+
+
+def test_the_host_gate_holds_spent_accounts_but_not_stall_cooldowns():
+    from reverse_agent.platform_v1.trusted_host import CombinedTrustedHost
+    host = object.__new__(CombinedTrustedHost)
+    for verdict, held in ((None, None), ({"decision": "ok"}, None),
+                          ({"decision": "switch", "reason": "observed_exhausted"}, "observed_exhausted"),
+                          ({"decision": "switch", "reason": "limit_hit"}, "limit_hit"),
+                          ({"decision": "switch", "reason": "liveness_cooldown"}, None)):
+        host._quota_check = lambda binding, verdict=verdict: verdict
+        assert host._probe_quota_hold({"binding_id": "x"}) == held
+
+    def broken(binding):
+        raise RuntimeError("quota unreadable")
+    host._quota_check = broken
+    assert host._probe_quota_hold({"binding_id": "x"}) is None

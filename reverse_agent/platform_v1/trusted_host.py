@@ -1622,7 +1622,8 @@ class CombinedTrustedHost:
                            allow_probe=probe_allowed and (probe is not None or live) and (cost_class != "paid_api" or allow_paid),
                            recovered_at=recovered_at,
                            credit_recovered_at=credit_recovered_at,
-                           config_version=config_version)
+                           config_version=config_version,
+                           probe_gate=lambda: self._probe_quota_hold(binding))
         if result.get("reason") in {"quota_recovered", "config_changed"} and not readonly:
             pool_verifier = getattr(self, "_pool_verifier", None)
             if pool_verifier is not None and hasattr(pool_verifier, "clear_tried"):
@@ -1640,6 +1641,25 @@ class CombinedTrustedHost:
                         and binding["executor_id"] not in {"codex", "claude_code"}):
                     return {"state": "READY", "reason": "external_session_ready"}
         return result
+
+    def _probe_quota_hold(self, binding: Mapping[str, Any]) -> str | None:
+        """Why an availability probe must not call this binding now, else None (#1948).
+
+        A probe is a real request to the upstream. When the account already refused a
+        run, Magpie reads it as used up, or it is quarantined, a probe only adds a 429
+        to an account known to be spent (894 such probe failures in Magpie's log by
+        2026-12-08). A stall cooldown does not hold a probe: the 4-token check is how
+        recovery is observed. Unreadable quota never holds a probe.
+        """
+        try:
+            verdict = self._quota_check(binding)
+        except Exception:  # noqa: BLE001 - the probe path keeps its old behaviour
+            return None
+        if isinstance(verdict, Mapping) and verdict.get("decision") == "switch":
+            reason = str(verdict.get("reason") or "quota")
+            if reason != "liveness_cooldown":
+                return reason
+        return None
 
     def _probe_routing_binding(self, binding: Mapping[str, Any]) -> Mapping[str, Any]:
         """One tiny request through the host relay's confined transport."""

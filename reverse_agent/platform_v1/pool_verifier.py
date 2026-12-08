@@ -139,8 +139,10 @@ class PoolVerifier:
         config_version = (host._availability_config_version(binding, connection)
                           if hasattr(host, "_availability_config_version") else None)
         self._tried[binding_id] = now
+        gate = getattr(host, "_probe_quota_hold", None)
         result = cache.check(binding, connection, probe=probe, allow_probe=True, now=now,
-                             config_version=config_version)
+                             config_version=config_version,
+                             probe_gate=(lambda: gate(binding)) if gate is not None else None)
         LOG.info("routing pool verification: %s is %s (%s)", binding_id, result.get("state"), result.get("reason"))
         return binding_id
 
