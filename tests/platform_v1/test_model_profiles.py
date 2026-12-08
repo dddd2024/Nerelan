@@ -419,6 +419,21 @@ def test_provider_rate_limit_reply_recognizes_free_usage_limit_and_allowance():
     assert provider_rate_limit_reply("Internal server error 500") is False
 
 
+def test_provider_rate_limit_reply_recognizes_prod_stall_wordings():
+    # #1937: each wording sat behind a 35-minute "stall" because OpenCode retried it silently.
+    from reverse_agent.platform_v1.model_availability import no_credits_error, provider_rate_limit_reply
+    for text in (
+        "Trae CN: Trae CN: Your requests have exceeded the quota. (HTTP 429, rate_limit_error)",
+        "Trae CN: Your requests have exceeded the quota.",
+        "AI_APICallError: upstream busy (HTTP 429, rate_limit_error)",
+        "浣熊小浣: 系统检测到当前账号存在异常调用，模型调用功能已暂时受限。请稍后再试",
+    ):
+        assert provider_rate_limit_reply(text) is True, text
+        assert no_credits_error(text) is None, text
+    assert provider_rate_limit_reply("the quota file was exceeded by the test (HTTP 500)") is False
+    assert provider_rate_limit_reply("HTTP 4290 bytes") is False
+
+
 def test_server_budget_and_transport_classes_remain_non_agent_failures():
     from reverse_agent.platform_v1 import goal_service
     server_plumbing = (
