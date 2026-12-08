@@ -706,11 +706,16 @@ class CombinedTrustedHost:
         """A research round's Goal joins the Owner's continuous run over its repository (#1939).
 
         The same one-request admission a supervising agent asks for: Owner
-        settings must enable supervisor activation, the Goal must be PLANNED,
+        settings must enable supervisor activation (latched at host start and
+        still on), the Goal must be PLANNED,
         preflight runs, the window keeps its bounds, and the receipt names the
         research loop. Only an existing continuous run is joined; none is opened.
         """
         from .quick_start import presets, window_request
+        # The switch as latched at host start, as for a supervisor's request file: a
+        # later edit of the settings file cannot turn admission on without a restart.
+        if not self._supervisor_requests.enabled_at_start():
+            raise TaskStoreError("owner_window_supervisor_activation_disabled")
         window = self._control_store.get_window(window_id)
         if window.status != "ACTIVE" or not window.continuous:
             raise TaskStoreError("research_window_not_continuous")

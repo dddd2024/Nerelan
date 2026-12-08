@@ -145,6 +145,13 @@ class SupervisorRequests:
                 self._enabled_at_start = False
         return self._enabled_at_start
 
+    def enabled_at_start(self) -> bool:
+        """True only if the switch was on when this watcher latched it at host start.
+
+        Never latches by itself: a caller that runs before start() is refused.
+        """
+        return self._enabled_at_start is True
+
     def start(self) -> None:
         if self._thread is not None or self.directory() is None:
             return

@@ -1851,6 +1851,7 @@ class TestSupervisorAdmit:
             setup.host._goal_service.launch(round_goal.id, expected_revision=approved.revision,
                                             window_id=window.id)
         round_goal = setup.planned("round-2", "codex", "pinned")
+        setup.host._supervisor_requests._latched()
         joined = setup.host._admit_research_goal(round_goal.id, window.id)
         assert joined.id == window.id
         control = setup.host._control_store
@@ -1866,6 +1867,7 @@ class TestSupervisorAdmit:
         first = setup.planned("seed", "codex", "pinned")
         window = admit(setup.host, (first.id,), **self.RUN)[0]
         round_goal = setup.planned("round", "codex", "pinned")
+        setup.host._supervisor_requests._latched()
         with pytest.raises(TaskStoreError, match="research_window_settings_match_no_preset"):
             setup.host._admit_research_goal(round_goal.id, window.id)
         assert setup.host._control_store.get_goal(round_goal.id) == round_goal
@@ -1875,6 +1877,7 @@ class TestSupervisorAdmit:
         window = admit(setup.host, (first.id,))[0]
         assert not window.continuous
         round_goal = setup.planned("round", "codex", "pinned")
+        setup.host._supervisor_requests._latched()
         with pytest.raises(TaskStoreError, match="research_window_not_continuous"):
             setup.host._admit_research_goal(round_goal.id, window.id)
         assert setup.host._control_store.get_goal(round_goal.id) == round_goal
@@ -1884,7 +1887,24 @@ class TestSupervisorAdmit:
         window = setup.host._owner_window_admission.admit_once_from_supervisor(
             [first.id], preset="continuous", requested_by="test")
         round_goal = setup.planned("round", "codex", "pinned")
+        setup.host._supervisor_requests._latched()
         state.unlink()
+        with pytest.raises(TaskStoreError, match="owner_window_supervisor_activation_disabled"):
+            setup.host._admit_research_goal(round_goal.id, window.id)
+        assert setup.host._control_store.get_goal(round_goal.id) == round_goal
+
+    def test_research_admission_needs_the_switch_latched_at_host_start(self, setup, state):
+        # Review of 6620a5dc: switching supervisor activation on after host start must not
+        # enable research admission until a restart, exactly as for a request file.
+        first = setup.planned("seed", "codex", "pinned")
+        window = setup.host._owner_window_admission.admit_once_from_supervisor(
+            [first.id], preset="continuous", requested_by="test")
+        round_goal = setup.planned("round", "codex", "pinned")
+        with pytest.raises(TaskStoreError, match="owner_window_supervisor_activation_disabled"):
+            setup.host._admit_research_goal(round_goal.id, window.id)  # never latched (no start)
+        state.write_text(json.dumps({"supervisor_activation": False}), encoding="utf-8")
+        setup.host._supervisor_requests._latched()  # host start with the switch off
+        state.write_text(json.dumps({"supervisor_activation": True}), encoding="utf-8")
         with pytest.raises(TaskStoreError, match="owner_window_supervisor_activation_disabled"):
             setup.host._admit_research_goal(round_goal.id, window.id)
         assert setup.host._control_store.get_goal(round_goal.id) == round_goal
