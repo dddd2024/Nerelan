@@ -702,6 +702,40 @@ class CombinedTrustedHost:
         """Owner-confirmed window over exact Goals. Terminal entry only; never on a router."""
         return self._owner_window_admission.admit(request.pop("goal_ids"), **request)
 
+    def _admit_research_goal(self, goal_id: str, window_id: str) -> Any:
+        """A research round's Goal joins the Owner's continuous run over its repository (#1939).
+
+        The same one-request admission a supervising agent asks for: Owner
+        settings must enable supervisor activation (latched at host start and
+        still on), the Goal must be PLANNED,
+        preflight runs, the window keeps its bounds, and the receipt names the
+        research loop. Only an existing continuous run is joined; none is opened.
+        """
+        from .quick_start import presets, window_request
+        # The switch as latched at host start, as for a supervisor's request file: a
+        # later edit of the settings file cannot turn admission on without a restart.
+        if not self._supervisor_requests.enabled_at_start():
+            raise TaskStoreError("owner_window_supervisor_activation_disabled")
+        window = self._control_store.get_window(window_id)
+        if window.status != "ACTIVE" or not window.continuous:
+            raise TaskStoreError("research_window_not_continuous")
+        admission = self._owner_window_admission
+        # An append must match the run's own settings; take the preset that gives them.
+        settings = (window.max_concurrent_tasks, window.max_retries, tuple(window.capabilities),
+                    window.max_cost_micro_units)
+
+        def gives(values: dict[str, Any]) -> tuple[Any, ...]:
+            request = window_request(values, [], tasks=1)
+            return (request["max_concurrent"], request["max_retries"], tuple(request["capabilities"]),
+                    request["max_cost_micro_units"])
+
+        preset = next((name for name, values in presets(admission._state_dir()).items()
+                       if values.get("continuous") is True and gives(values) == settings), None)
+        if preset is None:
+            raise TaskStoreError("research_window_settings_match_no_preset")
+        return admission.admit_once_from_supervisor(
+            [goal_id], preset=preset, requested_by="research_loop", append_to_window=window_id)
+
     @property
     def store(self) -> ModelProfileStore:
         return self._store
@@ -2767,7 +2801,7 @@ class CombinedTrustedHost:
             from .research_loop import configured_loop
             self._research_loop = configured_loop(
                 goal_service=self._goal_service, planner=self._agent_planner(),
-                broker=self._remote_job_broker)
+                broker=self._remote_job_broker, admit=self._admit_research_goal)
             if self._research_loop is not None:
                 self._research_loop.start()
             # Off unless REVERSE_AGENT_RADAR names a config. Read-only collection,
