@@ -81,7 +81,8 @@ TAKEN_GRACE_SECONDS = 900.0
 _ID = re.compile(r"[a-z0-9]{8,32}")
 _REQUEST, _RESULT = ".request.json", ".result.json"
 _FIELDS = {
-    "draft": {"action", "text", "repository", "preset"},
+    # binding_ref (optional, Owner 2026-12-09): pin every task of the drafted Goals to one route.
+    "draft": {"action", "text", "repository", "preset", "binding_ref"},
     "preflight": {"action", "goal_ids", "preset", "separate_run", "append_to_window"},
     "activate": {"action", "goal_ids", "preset", "card_digest", "requested_by", "separate_run", "append_to_window"},
     # #1893: one-request admission; the host computes scope and route preview once.
@@ -261,10 +262,12 @@ class SupervisorRequests:
             if not self._latched() or not admission.supervisor_enabled():
                 raise TaskStoreError("owner_window_supervisor_activation_disabled")
             if action == "draft":
-                text, repository, preset = (payload.get(key, "") for key in ("text", "repository", "preset"))
-                if not all(isinstance(value, str) for value in (text, repository, preset)):
+                text, repository, preset, binding_ref = (payload.get(key, "") for key in
+                                                         ("text", "repository", "preset", "binding_ref"))
+                if not all(isinstance(value, str) for value in (text, repository, preset, binding_ref)):
                     raise TaskStoreError("supervisor_request_invalid")
-                result = self._host._quick_start().draft(text, repository, preset=preset)
+                result = self._host._quick_start().draft(text, repository, preset=preset,
+                                                         pin=self._pin(binding_ref) if binding_ref else None)
             elif action == "preflight":
                 goal_ids = payload.get("goal_ids")
                 result = admission.preflight(goal_ids, **admission.supervisor_request(goal_ids, payload.get("preset")),
@@ -361,6 +364,22 @@ class SupervisorRequests:
         if review_outlook:
             result["review_outlook"] = review_outlook
         return result
+
+    def _pin(self, binding_ref: str) -> tuple[str, str]:
+        """(executor_kind, binding_ref) for a pinned draft: an enabled binding of a task executor.
+
+        Admission still decides whether the route may run (runnable, quota, paid_api excluded).
+        """
+        if not _ref(binding_ref):
+            raise TaskStoreError("supervisor_request_invalid")
+        try:
+            binding = self._host._store.get_binding_public(binding_ref)
+        except (KeyError, ValueError) as exc:
+            raise TaskStoreError("supervisor_draft_binding_unknown") from exc
+        executor = str(binding.get("executor_id") or "")
+        if not binding.get("enabled", True) or executor not in {"opencode", "codex", "claude_code"}:
+            raise TaskStoreError("supervisor_draft_binding_not_usable")
+        return executor, binding_ref
 
     def _status(self, goal_id: Any) -> dict[str, Any]:
         """Read-only: the active windows and the recent Goals, or one Goal with its retry options."""
@@ -476,6 +495,8 @@ def main(argv: list[str] | None = None) -> int:
     draft.add_argument("--text", required=True)
     draft.add_argument("--repository", required=True)
     draft.add_argument("--preset", default="")
+    draft.add_argument("--binding", default="", dest="binding_ref",
+                       help="run every task of the drafted Goals on this one binding")
     for name in ("preflight", "activate", "admit"):
         sub = actions.add_parser(name)
         sub.add_argument("--preset", required=True)
