@@ -1204,7 +1204,11 @@ class CombinedTrustedHost:
         inherit_group_availability(candidates, owner.get("groups", {}), paced_providers)
         # Legacy labels only identify optional pins; unpinned tasks use the full pool.
         entry = self._store.get_agent_roster_public()["roles"].get(role, {})
-        pin = getattr(goal, "binding_ref", "") or (entry.get("binding_id", "") if entry.get("pin") else "")
+        # A Goal's pin names its authoring route; a review is never pinned to it, because the
+        # reviewer must differ from the author (Owner 2026-12-09, #1956).
+        reviewing = task.kind == "review" or task.agent_role == "reviewer"
+        goal_pin = "" if reviewing else getattr(goal, "binding_ref", "")
+        pin = goal_pin or (entry.get("binding_id", "") if entry.get("pin") else "")
         failed = by_id.get(failed_binding, {})
         tier = failed_tier if failed_tier is not None else (
             capability(served_model(failed.get("model_id", ""), owner.get("groups", {})), profiles.get(failed_binding, {}),
