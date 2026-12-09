@@ -628,6 +628,7 @@ def maybe_periodic_group_sync(
     env: Mapping[str, str] | None = None,
     magpie_runner: Any | None = None,
     planner: Any | None = None,
+    store: Any | None = None,
 ) -> tuple[bool, dict[str, Any] | None]:
     """Bounded periodic group sync for unattended hosts (#1664).
 
@@ -651,7 +652,7 @@ def maybe_periodic_group_sync(
     diff = plan.get("diff") if isinstance(plan, Mapping) else {}
     if not (diff.get("added") or diff.get("updated")):
         return True, {"applied_magpie_groups": [], "magpie_errors": [], "overrides_updated": [], "bindings_created": {}}
-    receipt = apply_group_sync(plan, state_path=Path(state_path), magpie_runner=magpie_runner)
+    receipt = apply_group_sync(plan, state_path=Path(state_path), magpie_runner=magpie_runner, store=store)
     return True, receipt
 
 
@@ -688,6 +689,7 @@ def apply_group_sync(
     magpie_runner: Any | None = None,
     sync_magpie: bool = True,
     sync_bindings: bool = True,
+    store: Any | None = None,
 ) -> dict[str, Any]:
     """Apply a planned group sync to Magpie, model_routing_overrides.json, and ModelAccessStore.
 
@@ -754,7 +756,9 @@ def apply_group_sync(
 
         active_group_ids = sorted(g for g in ov_groups if routing_group_id(g))
         if active_group_ids:
-            store = ModelProfileStore(state_path=Path(state_path))
+            # A running host passes its live store: a second store on the same file
+            # would bind behind the host's back and lose the bindings on its next save.
+            store = store if store is not None else ModelProfileStore(state_path=Path(state_path))
             conn_ids = {c["connection_id"] for c in store.list_connections_public()}
             if connection_id in conn_ids:
                 for executor in executors:

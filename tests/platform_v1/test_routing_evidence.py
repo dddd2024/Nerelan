@@ -471,7 +471,8 @@ def test_native_routes_from_real_readiness_without_history_or_probes(readiness_h
     assert 'native' in host._runnable_bindings()
     result = host._resolve_task_model(routing_task(difficulty))
     assert result['binding_ref'] == 'native'
-    assert result['tier_source'] == 'prior'  # readiness never fabricates capability
+    # Public benchmark priors or the default: readiness never fabricates a measured tier.
+    assert result['tier_source'] in {'prior', 'benchmark'}
     assert not host._availability_cache.entries  # nor a successful request
     row = host._store.get_binding_public('native')
     connection = host._store.get_connection_public('native')
@@ -561,7 +562,8 @@ def add_magpie(host):
     host._store.upsert_connection({'connection_id': 'magpie', 'name': 'Magpie', 'provider': 'openai-compatible',
         'base_url': 'https://example.invalid/v1', 'auth_method': 'none', 'enabled': True})
     host._store.upsert_binding({'binding_id': 'magpie', 'name': 'Magpie', 'executor_id': 'opencode',
-        'connection_id': 'magpie', 'model_id': 'copilot/gpt-4.1', 'enabled': True})
+        # A model with no benchmark family: these tests are about availability, not capability.
+        'connection_id': 'magpie', 'model_id': 'copilot/unbenchmarked-model', 'enabled': True})
     return host._store.get_binding_public('magpie'), host._store.get_connection_public('magpie')
 
 
@@ -574,7 +576,7 @@ def test_unknown_magpie_eligible_available_preferred_and_refusal_preserved(readi
     assert host._resolve_task_model(routing_task())['binding_ref'] == 'magpie'
     host._availability_cache.remember(row, connection, observation(now=time.time(), error='network timeout'))
     assert host._resolve_task_model(routing_task())['binding_ref'] == 'magpie'
-    add_ready_account(host)
+    add_ready_account(host, model='unbenchmarked-native')  # equal capability: availability decides
     assert host._resolve_task_model(routing_task())['binding_ref'] == 'native'
     host._availability_cache.remember(row, connection, observation(now=time.time(), success=True))
     assert host._resolve_task_model(routing_task())['binding_ref'] == 'magpie'

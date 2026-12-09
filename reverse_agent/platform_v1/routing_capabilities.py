@@ -27,6 +27,25 @@ class CapabilityTable(dict):
     benchmarks: Any = None
 
 
+def owner_entry(table: Mapping[str, Any] | None, model: str) -> Mapping[str, Any]:
+    """The Owner's tier entry for ``model``: exact id, the id without its namespace, then
+    the same with separators and case normalised (a group serves ``glm-5-3``, the table
+    says ``glm-5.3``)."""
+    if not table:
+        return {}
+    from .capability_benchmarks import spelling
+    bare = model.rsplit('/', 1)[-1]
+    found = table.get(model, table.get(bare))
+    if found is None:
+        # Like for like only: a namespaced key names that upstream's model, never another
+        # upstream's; a bare key names the model anywhere. Two spellings that both match
+        # are ambiguous and decide nothing.
+        matches = [entry for key, entry in table.items() if isinstance(key, str) and (
+            spelling(key) == spelling(model) or ('/' not in key and spelling(key) == spelling(bare)))]
+        found = matches[0] if len(matches) == 1 else None
+    return found if isinstance(found, Mapping) else {}
+
+
 def read_capability_table(state_path: Path | None) -> dict[str, Any]:
     if state_path is None:
         return {}
@@ -210,7 +229,7 @@ def tier_detail(model: str, profile: Mapping[str, Any], kind: str, difficulty: i
         if (prior is not None and all_below_target and not gaps
                 and not conclusive_failure and not high_success):
             detail['measured_off_target'] = [level for level, _, _, _, _ in measured]
-            entry = (table or {}).get(model, (table or {}).get(model.rsplit('/', 1)[-1], {}))
+            entry = owner_entry(table, model)
             tier = entry.get('tiers', {}).get(kind)
             if tier is not None:
                 return {**detail, 'tier': tier, 'unproven': False, 'source': 'owner_table'}
@@ -223,7 +242,7 @@ def tier_detail(model: str, profile: Mapping[str, Any], kind: str, difficulty: i
         unproven = all(f'{kind}:{level}' in thin_sample
                        for level, tier, _, _, _ in measured if tier == highest_measured)
         return {**detail, 'tier': highest_measured, 'unproven': unproven, 'source': source}
-    entry = (table or {}).get(model, (table or {}).get(model.rsplit('/', 1)[-1], {}))
+    entry = owner_entry(table, model)
     tier = entry.get('tiers', {}).get(kind)
     if tier is not None:
         return {**detail, 'tier': tier, 'unproven': False, 'source': 'owner_table'}

@@ -141,15 +141,41 @@ def read_snapshot(path: Path) -> dict[str, Any] | None:
         raise ValueError('invalid_capability_benchmarks') from exc
 
 
-def alias_index(snapshot: Mapping[str, Any]) -> dict[str, str]:
-    return {alias: family for family, entry in snapshot['families'].items()
-            for alias in (family, *entry['aliases'])}
+def spelling(model: str) -> str:
+    """One spelling for ids that differ only in separators: ``GLM-5.3`` = ``glm-5-3`` = ``glm_5_3``.
+
+    Routing groups declare dashed identities (``group_sync._base_identity``) while the
+    providers and the leaderboards use dots, so an exact lookup silently missed.
+    """
+    return re.sub(r'[._]+', '-', _identity(model))
+
+
+class AliasIndex(dict):
+    """alias -> family, plus ``spelled``: separator-normalised alias -> family."""
+    spelled: dict[str, str]
+
+
+def alias_index(snapshot: Mapping[str, Any]) -> AliasIndex:
+    index = AliasIndex((alias, family) for family, entry in snapshot['families'].items()
+                       for alias in (family, *entry['aliases']))
+    spelled: dict[str, set[str]] = {}
+    for alias, family in index.items():
+        spelled.setdefault(spelling(alias), set()).add(family)
+    # A spelling two families share stays unresolved rather than picking one.
+    index.spelled = {key: next(iter(families)) for key, families in spelled.items() if len(families) == 1}
+    return index
 
 
 def resolve_family(model: str, index: Mapping[str, str]) -> str | None:
-    """Exact id, then the id without its provider namespace. Never a substring."""
+    """Exact id, then the id without its provider namespace, then either one with its
+    separators normalised (see :func:`spelling`). Never a substring."""
     model = _identity(model)
-    return index.get(model) or index.get(model.rsplit('/', 1)[-1])
+    bare = model.rsplit('/', 1)[-1]
+    found = index.get(model) or index.get(bare)
+    if found:
+        return found
+    spelled = getattr(index, 'spelled', {})
+    return spelled.get(spelling(model)) or spelled.get(spelling(bare))
 
 
 def _percentile(value: float, values: Sequence[float]) -> float:
@@ -209,12 +235,31 @@ def compute_priors(snapshot: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
 
 
 class BenchmarkPriors:
-    """Resolved priors keyed by model id through the alias map."""
+    """Resolved priors keyed by model id through the alias map.
 
-    def __init__(self, snapshot: Mapping[str, Any]):
+    ``supplement`` (the packaged snapshot) only adds families the adopted snapshot does
+    not name; each family keeps the ranking and ``snapshot_id`` of the snapshot it came from.
+    """
+
+    def __init__(self, snapshot: Mapping[str, Any], supplement: Mapping[str, Any] | None = None):
         self.snapshot_id = snapshot['snapshot_id']
         self._index = alias_index(snapshot)
         self._priors = compute_priors(snapshot)
+        if supplement is not None:
+            extra = alias_index(supplement)
+            extra_priors = compute_priors(supplement)
+            added = set()
+            for family, entry in supplement['families'].items():
+                names = (family, *entry['aliases'])
+                if family in self._priors or any(resolve_family(name, self._index) for name in names):
+                    continue
+                added.add(family)
+                self._priors[family] = extra_priors.get(family, {})
+                for name in names:
+                    self._index.setdefault(_identity(name), family)
+            for key, family in extra.spelled.items():
+                if family in added and key not in self._index.spelled:
+                    self._index.spelled[key] = family
 
     def lookup(self, model: str, kind: str) -> dict[str, Any] | None:
         family = resolve_family(model, self._index)
@@ -225,11 +270,26 @@ class BenchmarkPriors:
         return resolve_family(model, self._index)
 
 
+PACKAGED_SNAPSHOT = Path(__file__).with_name('capability_benchmarks_snapshot.json')
+
+
 def read_benchmark_priors(state_path: Path | None) -> BenchmarkPriors | None:
+    """The run store's adopted snapshot, supplemented by the packaged one.
+
+    A run store adopted a snapshot once and kept it, so families shipped since
+    (``claude-sonnet-5-5``) never reached routing. The adopted snapshot stays
+    authoritative for every family it names; without one, the packaged snapshot applies.
+    """
     if state_path is None:
         return None
     snapshot = read_snapshot(Path(state_path).with_name(SNAPSHOT_FILE))
-    return None if snapshot is None else BenchmarkPriors(snapshot)
+    try:
+        packaged = read_snapshot(PACKAGED_SNAPSHOT)
+    except ValueError:
+        packaged = None
+    if snapshot is None:
+        return None if packaged is None else BenchmarkPriors(packaged)
+    return BenchmarkPriors(snapshot, packaged)
 
 
 def expected_success(tier: int, difficulty: int) -> float:
