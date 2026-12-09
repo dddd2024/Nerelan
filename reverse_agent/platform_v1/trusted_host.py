@@ -2455,6 +2455,15 @@ class CombinedTrustedHost:
             # gateway (2026-11-14: one 429 on workbuddy held all ~169 Magpie models for an
             # hour). Any other connection is one account, whatever its model ids look like.
             candidates = [b for b in candidates if _upstream_namespace(b) == namespace]
+            from .resource_allowances import account_windows_gate, model_entitlement
+            from .routing_inputs import routing_group_id
+            model_id = str(binding.get("model_id") or "")
+            if (not routing_group_id(model_id) and not account_windows_gate(
+                    model_entitlement(model_id, self._resource_allowances(), now=time.time()))):
+                # A free model, or one with its own allowance, does not spend the account's
+                # credits: another model's credit refusal on this upstream says nothing about
+                # it (#1950). Only its own refusals hold it.
+                candidates = [b for b in candidates if b.get("model_id") == model_id]
         bindings = [b["binding_id"] for b in candidates]
         if not bindings:
             return None
