@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "snapshot_id": "public-leaderboards@2026-10-20",
+  "snapshot_id": "public-leaderboards@2026-12-09",
   "families": {
     "deepseek-v4.1-flash": {
       "aliases": [
@@ -75,6 +75,14 @@
           "url": "https://www.vals.ai/benchmarks/terminal-bench-4",
           "retrieved_at": "2026-10-20",
           "variant": "deepseek/deepseek-v4-pro"
+        },
+        {
+          "benchmark": "deepswe",
+          "score": 63,
+          "source": "deepswe.datacurve.ai",
+          "url": "https://deepswe.datacurve.ai/",
+          "retrieved_at": "2026-12-09",
+          "variant": "deepseek-v4-pro [max] (DeepSWE v1.1, Pass@1, updated 2026-09-22)"
         }
       ]
     },
@@ -150,6 +158,14 @@
           "url": "https://www.tbench.ai/",
           "retrieved_at": "2026-10-20",
           "variant": "GLM-5.3 (Claude Code, max)"
+        },
+        {
+          "benchmark": "deepswe",
+          "score": 69,
+          "source": "deepswe.datacurve.ai",
+          "url": "https://deepswe.datacurve.ai/",
+          "retrieved_at": "2026-12-09",
+          "variant": "glm-5.3 [max] (DeepSWE v1.1, Pass@1, updated 2026-09-22)"
         }
       ]
     },
@@ -210,6 +226,14 @@
           "url": "https://artificialanalysis.ai/models/glm-5-2",
           "retrieved_at": "2026-10-20",
           "variant": "GLM-5.2 (Max)"
+        },
+        {
+          "benchmark": "deepswe",
+          "score": 44,
+          "source": "deepswe.datacurve.ai",
+          "url": "https://deepswe.datacurve.ai/",
+          "retrieved_at": "2026-12-09",
+          "variant": "glm-5.2 [max] (DeepSWE v1.1, Pass@1, updated 2026-09-22)"
         }
       ]
     },
@@ -275,6 +299,22 @@
           "url": "https://artificialanalysis.ai/models/kimi-k3",
           "retrieved_at": "2026-10-20",
           "variant": "Kimi K3 (Max)"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 23.03,
+          "source": "tbench.ai",
+          "url": "https://www.tbench.ai/",
+          "retrieved_at": "2026-12-09",
+          "variant": "Kimi K3 (Claude Code, max)"
+        },
+        {
+          "benchmark": "deepswe",
+          "score": 69,
+          "source": "deepswe.datacurve.ai",
+          "url": "https://deepswe.datacurve.ai/",
+          "retrieved_at": "2026-12-09",
+          "variant": "kimi-k3 [max] (DeepSWE v1.1, Pass@1, updated 2026-09-22)"
         }
       ]
     },
@@ -386,6 +426,14 @@
           "url": "https://artificialanalysis.ai/models/minimax-m3",
           "retrieved_at": "2026-10-20",
           "variant": "MiniMax-M3"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 7.58,
+          "source": "tbench.ai",
+          "url": "https://www.tbench.ai/",
+          "retrieved_at": "2026-12-09",
+          "variant": "MiniMax M3 (mini-swe-agent, none)"
         }
       ]
     },
@@ -528,6 +576,14 @@
           "url": "https://www.tbench.ai/",
           "retrieved_at": "2026-10-20",
           "variant": "GPT-5.6 Luna (Codex, max)"
+        },
+        {
+          "benchmark": "deepswe",
+          "score": 67,
+          "source": "deepswe.datacurve.ai",
+          "url": "https://deepswe.datacurve.ai/",
+          "retrieved_at": "2026-12-09",
+          "variant": "gpt-5.6-luna [max] (DeepSWE v1.1, Pass@1, updated 2026-09-22)"
         }
       ]
     },
@@ -642,9 +698,43 @@
     "claude-sonnet-5-5": {
       "aliases": [
         "claude-sonnet-5-5",
-        "sonnet"
+        "sonnet",
+        "claude-sonnet-5.5"
       ],
-      "scores": []
+      "scores": [
+        {
+          "benchmark": "terminal_bench",
+          "score": 64.141,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/terminal-bench-4",
+          "retrieved_at": "2026-12-09",
+          "variant": "anthropic/claude-sonnet-5-5"
+        },
+        {
+          "benchmark": "hle",
+          "score": 0.549582947173309,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/claude-sonnet-5-5",
+          "retrieved_at": "2026-12-09",
+          "variant": "Claude Sonnet 5.5 (Max, Default Fallback)"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 0.636363636363636,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/claude-sonnet-5-5",
+          "retrieved_at": "2026-12-09",
+          "variant": "Claude Sonnet 5.5 (Max, Default Fallback)"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 63.94,
+          "source": "tbench.ai",
+          "url": "https://www.tbench.ai/",
+          "retrieved_at": "2026-12-09",
+          "variant": "Sonnet 5.5 (Claude Code, max)"
+        }
+      ]
     },
     "mistral-medium-3.5": {
       "aliases": [
@@ -704,6 +794,1846 @@
         "agnes-3.0"
       ],
       "scores": []
+    },
+    "claude-opus-5-5": {
+      "aliases": [
+        "claude-opus-5-5",
+        "claude-opus-5.5",
+        "opus"
+      ],
+      "scores": [
+        {
+          "benchmark": "terminal_bench",
+          "score": 65.152,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/terminal-bench-4",
+          "retrieved_at": "2026-12-09",
+          "variant": "anthropic/claude-opus-5-5"
+        },
+        {
+          "benchmark": "hle",
+          "score": 0.613531047265987,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/claude-opus-5-5",
+          "retrieved_at": "2026-12-09",
+          "variant": "Claude Opus 5.5 (Max, Default Fallback)"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 0.595959595959596,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/claude-opus-5-5",
+          "retrieved_at": "2026-12-09",
+          "variant": "Claude Opus 5.5 (Max, Default Fallback)"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 65.76,
+          "source": "tbench.ai",
+          "url": "https://www.tbench.ai/",
+          "retrieved_at": "2026-12-09",
+          "variant": "Opus 5.5 (Claude Code, max)"
+        }
+      ]
+    },
+    "claude-haiku-5-5": {
+      "aliases": [
+        "claude-haiku-5-5",
+        "claude-haiku-5.5",
+        "haiku"
+      ],
+      "scores": [
+        {
+          "benchmark": "terminal_bench",
+          "score": 36.364,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/terminal-bench-4",
+          "retrieved_at": "2026-12-09",
+          "variant": "anthropic/claude-haiku-5-5"
+        },
+        {
+          "benchmark": "hle",
+          "score": 0.443929564411492,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/claude-haiku-5-5",
+          "retrieved_at": "2026-12-09",
+          "variant": "Claude Haiku 5.5 (Max)"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 0.328282828282828,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/claude-haiku-5-5",
+          "retrieved_at": "2026-12-09",
+          "variant": "Claude Haiku 5.5 (Max)"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 40.0,
+          "source": "tbench.ai",
+          "url": "https://www.tbench.ai/",
+          "retrieved_at": "2026-12-09",
+          "variant": "Haiku 5.5 (Claude Code, max)"
+        }
+      ]
+    },
+    "claude-haiku-4.5": {
+      "aliases": [
+        "claude-haiku-4.5",
+        "claude-haiku-4-5-20251001"
+      ],
+      "scores": [
+        {
+          "benchmark": "swe_bench_verified",
+          "score": 66.6,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/swebench",
+          "retrieved_at": "2026-12-09",
+          "variant": "anthropic/claude-haiku-4-5-20251001-thinking"
+        },
+        {
+          "benchmark": "gpqa_diamond",
+          "score": 72.222,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/gpqa",
+          "retrieved_at": "2026-12-09",
+          "variant": "anthropic/claude-haiku-4-5-20251001-thinking"
+        },
+        {
+          "benchmark": "livecodebench",
+          "score": 41.175,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/lcb",
+          "retrieved_at": "2026-12-09",
+          "variant": "anthropic/claude-haiku-4-5-20251001-thinking"
+        },
+        {
+          "benchmark": "aime",
+          "score": 82.708,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/aime",
+          "retrieved_at": "2026-12-09",
+          "variant": "anthropic/claude-haiku-4-5-20251001-thinking"
+        },
+        {
+          "benchmark": "gpqa_diamond",
+          "score": 0.646464646464646,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/claude-4-5-haiku",
+          "retrieved_at": "2026-12-09",
+          "variant": "Claude 4.5 Haiku (Non-reasoning)"
+        },
+        {
+          "benchmark": "hle",
+          "score": 0.0421686746987952,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/claude-4-5-haiku",
+          "retrieved_at": "2026-12-09",
+          "variant": "Claude 4.5 Haiku (Non-reasoning)"
+        },
+        {
+          "benchmark": "livecodebench",
+          "score": 0.511111111111111,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/claude-4-5-haiku",
+          "retrieved_at": "2026-12-09",
+          "variant": "Claude 4.5 Haiku (Non-reasoning)"
+        },
+        {
+          "benchmark": "aime",
+          "score": 0.39,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/claude-4-5-haiku",
+          "retrieved_at": "2026-12-09",
+          "variant": "Claude 4.5 Haiku (Non-reasoning)"
+        },
+        {
+          "benchmark": "swe_bench_verified",
+          "score": 66.6,
+          "source": "swebench.com",
+          "url": "https://www.swebench.com/",
+          "retrieved_at": "2026-12-09",
+          "variant": "Claude 4.5 Haiku (high), bash-only mini-SWE-agent"
+        }
+      ]
+    },
+    "gpt-6-sol": {
+      "aliases": [
+        "gpt-6-sol"
+      ],
+      "scores": [
+        {
+          "benchmark": "terminal_bench",
+          "score": 44.444,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/terminal-bench-4",
+          "retrieved_at": "2026-12-09",
+          "variant": "openai/gpt-6-sol"
+        },
+        {
+          "benchmark": "hle",
+          "score": 0.479147358665431,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/gpt-6-sol",
+          "retrieved_at": "2026-12-09",
+          "variant": "GPT-6 Sol (Max)"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 0.439393939393939,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/gpt-6-sol",
+          "retrieved_at": "2026-12-09",
+          "variant": "GPT-6 Sol (Max)"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 50.3,
+          "source": "tbench.ai",
+          "url": "https://www.tbench.ai/",
+          "retrieved_at": "2026-12-09",
+          "variant": "GPT-6 Sol (Codex, max)"
+        }
+      ]
+    },
+    "gpt-6-astra": {
+      "aliases": [
+        "gpt-6-astra"
+      ],
+      "scores": [
+        {
+          "benchmark": "terminal_bench",
+          "score": 59.596,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/terminal-bench-4",
+          "retrieved_at": "2026-12-09",
+          "variant": "openai/gpt-6-astra"
+        },
+        {
+          "benchmark": "gpqa_diamond",
+          "score": 0.960606060606061,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/gpt-6-astra",
+          "retrieved_at": "2026-12-09",
+          "variant": "GPT-6 Astra (Max)"
+        },
+        {
+          "benchmark": "hle",
+          "score": 0.546802594995366,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/gpt-6-astra",
+          "retrieved_at": "2026-12-09",
+          "variant": "GPT-6 Astra (Max)"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 0.590909090909091,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/gpt-6-astra",
+          "retrieved_at": "2026-12-09",
+          "variant": "GPT-6 Astra (Max)"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 60.3,
+          "source": "tbench.ai",
+          "url": "https://www.tbench.ai/",
+          "retrieved_at": "2026-12-09",
+          "variant": "GPT-6 Astra (Codex, max)"
+        },
+        {
+          "benchmark": "deepswe",
+          "score": 74,
+          "source": "deepswe.datacurve.ai",
+          "url": "https://deepswe.datacurve.ai/",
+          "retrieved_at": "2026-12-09",
+          "variant": "gpt-6-astra [xhigh] (DeepSWE v1.1, Pass@1, updated 2026-09-22)"
+        }
+      ]
+    },
+    "gpt-6-luna": {
+      "aliases": [
+        "gpt-6-luna"
+      ],
+      "scores": [
+        {
+          "benchmark": "terminal_bench",
+          "score": 13.636,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/terminal-bench-4",
+          "retrieved_at": "2026-12-09",
+          "variant": "openai/gpt-6-luna"
+        },
+        {
+          "benchmark": "hle",
+          "score": 0.385078776645042,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/gpt-6-luna",
+          "retrieved_at": "2026-12-09",
+          "variant": "GPT-6 Luna (Max)"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 0.126262626262626,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/gpt-6-luna",
+          "retrieved_at": "2026-12-09",
+          "variant": "GPT-6 Luna (Max)"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 15.15,
+          "source": "tbench.ai",
+          "url": "https://www.tbench.ai/",
+          "retrieved_at": "2026-12-09",
+          "variant": "GPT-6 Luna (Codex, max)"
+        }
+      ]
+    },
+    "gpt-6.1-terra": {
+      "aliases": [
+        "gpt-6.1-terra",
+        "gpt-6.1-terra:batch"
+      ],
+      "scores": [
+        {
+          "benchmark": "terminal_bench",
+          "score": 49.495,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/terminal-bench-4",
+          "retrieved_at": "2026-12-09",
+          "variant": "openai/gpt-6.1-terra"
+        },
+        {
+          "benchmark": "hle",
+          "score": 0.462465245597776,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/gpt-6-1-terra",
+          "retrieved_at": "2026-12-09",
+          "variant": "GPT-6.1 Terra (Max)"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 0.555555555555556,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/gpt-6-1-terra",
+          "retrieved_at": "2026-12-09",
+          "variant": "GPT-6.1 Terra (Max)"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 53.33,
+          "source": "tbench.ai",
+          "url": "https://www.tbench.ai/",
+          "retrieved_at": "2026-12-09",
+          "variant": "GPT-6.1 Terra (Codex, max)"
+        }
+      ]
+    },
+    "gpt-6.2-sol": {
+      "aliases": [
+        "gpt-6.2-sol"
+      ],
+      "scores": [
+        {
+          "benchmark": "terminal_bench",
+          "score": 60.606,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/terminal-bench-4",
+          "retrieved_at": "2026-12-09",
+          "variant": "openai/gpt-6.2-sol"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 0.601010101010101,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/gpt-6-2-sol",
+          "retrieved_at": "2026-12-09",
+          "variant": "GPT-6.2 Sol (Max)"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 61.52,
+          "source": "tbench.ai",
+          "url": "https://www.tbench.ai/",
+          "retrieved_at": "2026-12-09",
+          "variant": "GPT-6.2 Sol (Codex, max)"
+        }
+      ]
+    },
+    "gpt-6.2-astra": {
+      "aliases": [
+        "gpt-6.2-astra"
+      ],
+      "scores": [
+        {
+          "benchmark": "terminal_bench",
+          "score": 63.131,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/terminal-bench-4",
+          "retrieved_at": "2026-12-09",
+          "variant": "openai/gpt-6.2-astra"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 0.641414141414141,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/gpt-6-2-astra",
+          "retrieved_at": "2026-12-09",
+          "variant": "GPT-6.2 Astra (Max)"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 62.12,
+          "source": "tbench.ai",
+          "url": "https://www.tbench.ai/",
+          "retrieved_at": "2026-12-09",
+          "variant": "GPT-6.2 Astra (Codex, max)"
+        }
+      ]
+    },
+    "gpt-5.6-sol": {
+      "aliases": [
+        "gpt-5.6-sol"
+      ],
+      "scores": [
+        {
+          "benchmark": "swe_bench_verified",
+          "score": 96.2,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/swebench",
+          "retrieved_at": "2026-12-09",
+          "variant": "openai/gpt-5.6-sol"
+        },
+        {
+          "benchmark": "gpqa_diamond",
+          "score": 95.202,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/gpqa",
+          "retrieved_at": "2026-12-09",
+          "variant": "openai/gpt-5.6-sol"
+        },
+        {
+          "benchmark": "livecodebench",
+          "score": 82.604,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/lcb",
+          "retrieved_at": "2026-12-09",
+          "variant": "openai/gpt-5.6-sol"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 37.879,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/terminal-bench-4",
+          "retrieved_at": "2026-12-09",
+          "variant": "openai/gpt-5.6-sol"
+        },
+        {
+          "benchmark": "gpqa_diamond",
+          "score": 0.941414141414141,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/gpt-5-6-sol",
+          "retrieved_at": "2026-12-09",
+          "variant": "GPT-5.6 Sol (Max)"
+        },
+        {
+          "benchmark": "hle",
+          "score": 0.494902687673772,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/gpt-5-6-sol",
+          "retrieved_at": "2026-12-09",
+          "variant": "GPT-5.6 Sol (Max)"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 0.398989898989899,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/gpt-5-6-sol",
+          "retrieved_at": "2026-12-09",
+          "variant": "GPT-5.6 Sol (Max)"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 38.48,
+          "source": "tbench.ai",
+          "url": "https://www.tbench.ai/",
+          "retrieved_at": "2026-12-09",
+          "variant": "GPT-5.6 Sol (Codex, max)"
+        },
+        {
+          "benchmark": "deepswe",
+          "score": 73,
+          "source": "deepswe.datacurve.ai",
+          "url": "https://deepswe.datacurve.ai/",
+          "retrieved_at": "2026-12-09",
+          "variant": "gpt-5.6-sol [max] (DeepSWE v1.1, Pass@1, updated 2026-09-22)"
+        }
+      ]
+    },
+    "gpt-5.6-terra": {
+      "aliases": [
+        "gpt-5.6-terra"
+      ],
+      "scores": [
+        {
+          "benchmark": "swe_bench_verified",
+          "score": 95.4,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/swebench",
+          "retrieved_at": "2026-12-09",
+          "variant": "openai/gpt-5.6-terra"
+        },
+        {
+          "benchmark": "gpqa_diamond",
+          "score": 90.909,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/gpqa",
+          "retrieved_at": "2026-12-09",
+          "variant": "openai/gpt-5.6-terra"
+        },
+        {
+          "benchmark": "livecodebench",
+          "score": 85.93,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/lcb",
+          "retrieved_at": "2026-12-09",
+          "variant": "openai/gpt-5.6-terra"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 22.727,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/terminal-bench-4",
+          "retrieved_at": "2026-12-09",
+          "variant": "openai/gpt-5.6-terra"
+        },
+        {
+          "benchmark": "gpqa_diamond",
+          "score": 0.925252525252525,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/gpt-5-6-terra",
+          "retrieved_at": "2026-12-09",
+          "variant": "GPT-5.6 Terra (Max)"
+        },
+        {
+          "benchmark": "hle",
+          "score": 0.429101019462465,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/gpt-5-6-terra",
+          "retrieved_at": "2026-12-09",
+          "variant": "GPT-5.6 Terra (Max)"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 0.353535353535354,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/gpt-5-6-terra",
+          "retrieved_at": "2026-12-09",
+          "variant": "GPT-5.6 Terra (Max)"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 21.52,
+          "source": "tbench.ai",
+          "url": "https://www.tbench.ai/",
+          "retrieved_at": "2026-12-09",
+          "variant": "GPT-5.6 Terra (Codex, max)"
+        }
+      ]
+    },
+    "gemini-4-argon": {
+      "aliases": [
+        "gemini-4-argon"
+      ],
+      "scores": [
+        {
+          "benchmark": "terminal_bench",
+          "score": 57.576,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/terminal-bench-4",
+          "retrieved_at": "2026-12-09",
+          "variant": "google/gemini-4-argon"
+        },
+        {
+          "benchmark": "hle",
+          "score": 0.570898980537535,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/gemini-4-argon",
+          "retrieved_at": "2026-12-09",
+          "variant": "Gemini 4 Argon (High)"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 0.570707070707071,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/gemini-4-argon",
+          "retrieved_at": "2026-12-09",
+          "variant": "Gemini 4 Argon (High)"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 55.45,
+          "source": "tbench.ai",
+          "url": "https://www.tbench.ai/",
+          "retrieved_at": "2026-12-09",
+          "variant": "Gemini 4 Argon (Antigravity CLI, high)"
+        }
+      ]
+    },
+    "gemini-4-hydrogen": {
+      "aliases": [
+        "gemini-4-hydrogen"
+      ],
+      "scores": [
+        {
+          "benchmark": "terminal_bench",
+          "score": 54.04,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/terminal-bench-4",
+          "retrieved_at": "2026-12-09",
+          "variant": "google/gemini-4-hydrogen"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 0.535353535353535,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/gemini-4-hydrogen",
+          "retrieved_at": "2026-12-09",
+          "variant": "Gemini 4 Hydrogen (Xhigh)"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 56.36,
+          "source": "tbench.ai",
+          "url": "https://www.tbench.ai/",
+          "retrieved_at": "2026-12-09",
+          "variant": "Gemini 4 Hydrogen (Antigravity CLI, high)"
+        }
+      ]
+    },
+    "gemini-3.8-flash": {
+      "aliases": [
+        "gemini-3.8-flash"
+      ],
+      "scores": [
+        {
+          "benchmark": "swe_bench_verified",
+          "score": 80,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/swebench",
+          "retrieved_at": "2026-12-09",
+          "variant": "google/gemini-3.8-flash"
+        },
+        {
+          "benchmark": "gpqa_diamond",
+          "score": 94.444,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/gpqa",
+          "retrieved_at": "2026-12-09",
+          "variant": "google/gemini-3.8-flash"
+        },
+        {
+          "benchmark": "livecodebench",
+          "score": 89.484,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/lcb",
+          "retrieved_at": "2026-12-09",
+          "variant": "google/gemini-3.8-flash"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 19.697,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/terminal-bench-4",
+          "retrieved_at": "2026-12-09",
+          "variant": "google/gemini-3.8-flash"
+        },
+        {
+          "benchmark": "gpqa_diamond",
+          "score": 0.952525252525253,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/gemini-3-8-flash",
+          "retrieved_at": "2026-12-09",
+          "variant": "Gemini 3.8 Flash (High)"
+        },
+        {
+          "benchmark": "hle",
+          "score": 0.478220574606117,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/gemini-3-8-flash",
+          "retrieved_at": "2026-12-09",
+          "variant": "Gemini 3.8 Flash (High)"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 0.196969696969697,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/gemini-3-8-flash",
+          "retrieved_at": "2026-12-09",
+          "variant": "Gemini 3.8 Flash (High)"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 18.18,
+          "source": "tbench.ai",
+          "url": "https://www.tbench.ai/",
+          "retrieved_at": "2026-12-09",
+          "variant": "Gemini 3.8 Flash (mini-SWE-agent, high)"
+        },
+        {
+          "benchmark": "deepswe",
+          "score": 74,
+          "source": "deepswe.datacurve.ai",
+          "url": "https://deepswe.datacurve.ai/",
+          "retrieved_at": "2026-12-09",
+          "variant": "gemini-3.8-flash [high] (DeepSWE v1.1, Pass@1, updated 2026-09-22)"
+        }
+      ]
+    },
+    "grok-4.7": {
+      "aliases": [
+        "grok-4.7"
+      ],
+      "scores": [
+        {
+          "benchmark": "terminal_bench",
+          "score": 28.788,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/terminal-bench-4",
+          "retrieved_at": "2026-12-09",
+          "variant": "grok/grok-4.7"
+        },
+        {
+          "benchmark": "hle",
+          "score": 0.431417979610751,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/grok-4-7",
+          "retrieved_at": "2026-12-09",
+          "variant": "Grok 4.7 (Xhigh)"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 0.257575757575758,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/grok-4-7",
+          "retrieved_at": "2026-12-09",
+          "variant": "Grok 4.7 (Xhigh)"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 38.79,
+          "source": "tbench.ai",
+          "url": "https://www.tbench.ai/",
+          "retrieved_at": "2026-12-09",
+          "variant": "Grok 4.7 (Grok Build, xhigh)"
+        }
+      ]
+    },
+    "kimi-k3.1-pro": {
+      "aliases": [
+        "kimi-k3.1-pro",
+        "sn-kimi-k3-1-pro"
+      ],
+      "scores": [
+        {
+          "benchmark": "terminal_bench",
+          "score": 63.636,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/terminal-bench-4",
+          "retrieved_at": "2026-12-09",
+          "variant": "kimi/kimi-k3.1-pro"
+        },
+        {
+          "benchmark": "hle",
+          "score": 0.524559777571826,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/kimi-k3-1-pro",
+          "retrieved_at": "2026-12-09",
+          "variant": "Kimi K3.1 Pro"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 0.671717171717172,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/kimi-k3-1-pro",
+          "retrieved_at": "2026-12-09",
+          "variant": "Kimi K3.1 Pro"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 59.7,
+          "source": "tbench.ai",
+          "url": "https://www.tbench.ai/",
+          "retrieved_at": "2026-12-09",
+          "variant": "Kimi K3.1 Pro (Claude Code, max)"
+        }
+      ]
+    },
+    "minimax-m4": {
+      "aliases": [
+        "minimax-m4",
+        "sn-minimax-m4"
+      ],
+      "scores": [
+        {
+          "benchmark": "terminal_bench",
+          "score": 44.949,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/terminal-bench-4",
+          "retrieved_at": "2026-12-09",
+          "variant": "minimax/MiniMax-M4"
+        }
+      ]
+    },
+    "minimax-m3.1-flash": {
+      "aliases": [
+        "minimax-m3.1-flash"
+      ],
+      "scores": [
+        {
+          "benchmark": "terminal_bench",
+          "score": 25.253,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/terminal-bench-4",
+          "retrieved_at": "2026-12-09",
+          "variant": "minimax/MiniMax-M3.1-flash"
+        },
+        {
+          "benchmark": "hle",
+          "score": 0.479610750695088,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/minimax-m3-1-flash",
+          "retrieved_at": "2026-12-09",
+          "variant": "MiniMax-M3.1-Flash"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 0.257575757575758,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/minimax-m3-1-flash",
+          "retrieved_at": "2026-12-09",
+          "variant": "MiniMax-M3.1-Flash"
+        }
+      ]
+    },
+    "glm-5.4": {
+      "aliases": [
+        "glm-5.4"
+      ],
+      "scores": [
+        {
+          "benchmark": "terminal_bench",
+          "score": 41.919,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/terminal-bench-4",
+          "retrieved_at": "2026-12-09",
+          "variant": "zai/glm-5.4"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 44.24,
+          "source": "tbench.ai",
+          "url": "https://www.tbench.ai/",
+          "retrieved_at": "2026-12-09",
+          "variant": "GLM 5.4 (Claude Code, max)"
+        }
+      ]
+    },
+    "glm-5.3-flash": {
+      "aliases": [
+        "glm-5.3-flash",
+        "sn-glm-5-3-flash",
+        "glm-5.3-flash-max"
+      ],
+      "scores": [
+        {
+          "benchmark": "swe_bench_verified",
+          "score": 92,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/swebench",
+          "retrieved_at": "2026-12-09",
+          "variant": "zai/glm-5.3-flash"
+        },
+        {
+          "benchmark": "gpqa_diamond",
+          "score": 86.364,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/gpqa",
+          "retrieved_at": "2026-12-09",
+          "variant": "zai/glm-5.3-flash"
+        },
+        {
+          "benchmark": "livecodebench",
+          "score": 80.51,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/lcb",
+          "retrieved_at": "2026-12-09",
+          "variant": "zai/glm-5.3-flash"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 37.374,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/terminal-bench-4",
+          "retrieved_at": "2026-12-09",
+          "variant": "zai/glm-5.3-flash"
+        },
+        {
+          "benchmark": "gpqa_diamond",
+          "score": 0.912121212121212,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/glm-5-3-flash",
+          "retrieved_at": "2026-12-09",
+          "variant": "GLM-5.3-Flash (Max)"
+        },
+        {
+          "benchmark": "hle",
+          "score": 0.398517145505097,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/glm-5-3-flash",
+          "retrieved_at": "2026-12-09",
+          "variant": "GLM-5.3-Flash (Max)"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 0.328282828282828,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/glm-5-3-flash",
+          "retrieved_at": "2026-12-09",
+          "variant": "GLM-5.3-Flash (Max)"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 36.97,
+          "source": "tbench.ai",
+          "url": "https://www.tbench.ai/",
+          "retrieved_at": "2026-12-09",
+          "variant": "GLM-5.3-Flash (Claude Code, max)"
+        },
+        {
+          "benchmark": "deepswe",
+          "score": 63,
+          "source": "deepswe.datacurve.ai",
+          "url": "https://deepswe.datacurve.ai/",
+          "retrieved_at": "2026-12-09",
+          "variant": "glm-5.3-flash [max] (DeepSWE v1.1, Pass@1, updated 2026-09-22)"
+        }
+      ]
+    },
+    "glm-5.1": {
+      "aliases": [
+        "glm-5.1"
+      ],
+      "scores": [
+        {
+          "benchmark": "swe_bench_verified",
+          "score": 76.4,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/swebench",
+          "retrieved_at": "2026-12-09",
+          "variant": "zai/glm-5.1"
+        },
+        {
+          "benchmark": "gpqa_diamond",
+          "score": 84.518,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/gpqa",
+          "retrieved_at": "2026-12-09",
+          "variant": "zai/glm-5.1"
+        },
+        {
+          "benchmark": "livecodebench",
+          "score": 81.38,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/lcb",
+          "retrieved_at": "2026-12-09",
+          "variant": "zai/glm-5.1"
+        },
+        {
+          "benchmark": "aime",
+          "score": 91.875,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/aime",
+          "retrieved_at": "2026-12-09",
+          "variant": "zai/glm-5.1"
+        },
+        {
+          "benchmark": "gpqa_diamond",
+          "score": 0.867676767676768,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/glm-5-1",
+          "retrieved_at": "2026-12-09",
+          "variant": "GLM-5.1 (Reasoning)"
+        },
+        {
+          "benchmark": "hle",
+          "score": 0.300741427247451,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/glm-5-1",
+          "retrieved_at": "2026-12-09",
+          "variant": "GLM-5.1 (Reasoning)"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 0.0202020202020202,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/glm-5-1",
+          "retrieved_at": "2026-12-09",
+          "variant": "GLM-5.1 (Reasoning)"
+        }
+      ]
+    },
+    "glm-5": {
+      "aliases": [
+        "glm-5"
+      ],
+      "scores": [
+        {
+          "benchmark": "swe_bench_verified",
+          "score": 71.4,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/swebench",
+          "retrieved_at": "2026-12-09",
+          "variant": "zai/glm-5-thinking"
+        },
+        {
+          "benchmark": "gpqa_diamond",
+          "score": 83.333,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/gpqa",
+          "retrieved_at": "2026-12-09",
+          "variant": "zai/glm-5-thinking"
+        },
+        {
+          "benchmark": "livecodebench",
+          "score": 81.868,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/lcb",
+          "retrieved_at": "2026-12-09",
+          "variant": "zai/glm-5-thinking"
+        },
+        {
+          "benchmark": "aime",
+          "score": 91.667,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/aime",
+          "retrieved_at": "2026-12-09",
+          "variant": "zai/glm-5-thinking"
+        },
+        {
+          "benchmark": "gpqa_diamond",
+          "score": 0.82020202020202,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/glm-5",
+          "retrieved_at": "2026-12-09",
+          "variant": "GLM-5 (Reasoning)"
+        },
+        {
+          "benchmark": "hle",
+          "score": 0.292863762743281,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/glm-5",
+          "retrieved_at": "2026-12-09",
+          "variant": "GLM-5 (Reasoning)"
+        },
+        {
+          "benchmark": "swe_bench_verified",
+          "score": 72.8,
+          "source": "swebench.com",
+          "url": "https://www.swebench.com/",
+          "retrieved_at": "2026-12-09",
+          "variant": "GLM 5 (high), bash-only mini-SWE-agent"
+        }
+      ]
+    },
+    "glm-4.7": {
+      "aliases": [
+        "glm-4.7"
+      ],
+      "scores": [
+        {
+          "benchmark": "swe_bench_verified",
+          "score": 69.4,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/swebench",
+          "retrieved_at": "2026-12-09",
+          "variant": "zai/glm-4.7"
+        },
+        {
+          "benchmark": "gpqa_diamond",
+          "score": 80.05,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/gpqa",
+          "retrieved_at": "2026-12-09",
+          "variant": "zai/glm-4.7"
+        },
+        {
+          "benchmark": "livecodebench",
+          "score": 82.234,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/lcb",
+          "retrieved_at": "2026-12-09",
+          "variant": "zai/glm-4.7"
+        },
+        {
+          "benchmark": "aime",
+          "score": 93.333,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/aime",
+          "retrieved_at": "2026-12-09",
+          "variant": "zai/glm-4.7"
+        },
+        {
+          "benchmark": "gpqa_diamond",
+          "score": 0.858585858585858,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/glm-4-7",
+          "retrieved_at": "2026-12-09",
+          "variant": "GLM-4.7 (Reasoning)"
+        },
+        {
+          "benchmark": "hle",
+          "score": 0.27386468952734,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/glm-4-7",
+          "retrieved_at": "2026-12-09",
+          "variant": "GLM-4.7 (Reasoning)"
+        },
+        {
+          "benchmark": "livecodebench",
+          "score": 0.894179894179894,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/glm-4-7",
+          "retrieved_at": "2026-12-09",
+          "variant": "GLM-4.7 (Reasoning)"
+        },
+        {
+          "benchmark": "aime",
+          "score": 0.95,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/glm-4-7",
+          "retrieved_at": "2026-12-09",
+          "variant": "GLM-4.7 (Reasoning)"
+        }
+      ]
+    },
+    "glm-4.6": {
+      "aliases": [
+        "glm-4.6"
+      ],
+      "scores": [
+        {
+          "benchmark": "gpqa_diamond",
+          "score": 74.495,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/gpqa",
+          "retrieved_at": "2026-12-09",
+          "variant": "zai/glm-4.6"
+        },
+        {
+          "benchmark": "livecodebench",
+          "score": 81.036,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/lcb",
+          "retrieved_at": "2026-12-09",
+          "variant": "zai/glm-4.6"
+        },
+        {
+          "benchmark": "aime",
+          "score": 92.708,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/aime",
+          "retrieved_at": "2026-12-09",
+          "variant": "zai/glm-4.6"
+        },
+        {
+          "benchmark": "gpqa_diamond",
+          "score": 0.632323232323232,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/glm-4-6",
+          "retrieved_at": "2026-12-09",
+          "variant": "GLM-4.6 (Non-reasoning)"
+        },
+        {
+          "benchmark": "hle",
+          "score": 0.0546802594995366,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/glm-4-6",
+          "retrieved_at": "2026-12-09",
+          "variant": "GLM-4.6 (Non-reasoning)"
+        },
+        {
+          "benchmark": "livecodebench",
+          "score": 0.560846560846561,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/glm-4-6",
+          "retrieved_at": "2026-12-09",
+          "variant": "GLM-4.6 (Non-reasoning)"
+        },
+        {
+          "benchmark": "aime",
+          "score": 0.443333333333333,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/glm-4-6",
+          "retrieved_at": "2026-12-09",
+          "variant": "GLM-4.6 (Non-reasoning)"
+        },
+        {
+          "benchmark": "swe_bench_verified",
+          "score": 55.4,
+          "source": "swebench.com",
+          "url": "https://www.swebench.com/",
+          "retrieved_at": "2026-12-09",
+          "variant": "GLM 4.6 (T=1), bash-only mini-SWE-agent"
+        }
+      ]
+    },
+    "deepseek-v4-flash": {
+      "aliases": [
+        "deepseek-v4-flash",
+        "deepseek-v4-flash-max",
+        "deepseek-v4-flash-0731"
+      ],
+      "scores": [
+        {
+          "benchmark": "swe_bench_verified",
+          "score": 88.8,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/swebench",
+          "retrieved_at": "2026-12-09",
+          "variant": "deepseek/deepseek-v4-flash-0731"
+        },
+        {
+          "benchmark": "gpqa_diamond",
+          "score": 89.899,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/gpqa",
+          "retrieved_at": "2026-12-09",
+          "variant": "deepseek/deepseek-v4-flash-0731"
+        },
+        {
+          "benchmark": "livecodebench",
+          "score": 87.264,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/lcb",
+          "retrieved_at": "2026-12-09",
+          "variant": "deepseek/deepseek-v4-flash-0731"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 18.687,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/terminal-bench-4",
+          "retrieved_at": "2026-12-09",
+          "variant": "deepseek/deepseek-v4-flash-0731"
+        },
+        {
+          "benchmark": "gpqa_diamond",
+          "score": 0.908080808080808,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/deepseek-v4-flash",
+          "retrieved_at": "2026-12-09",
+          "variant": "DeepSeek V4 Flash 0731 (Max)"
+        },
+        {
+          "benchmark": "hle",
+          "score": 0.385542168674699,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/deepseek-v4-flash",
+          "retrieved_at": "2026-12-09",
+          "variant": "DeepSeek V4 Flash 0731 (Max)"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 0.121212121212121,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/deepseek-v4-flash",
+          "retrieved_at": "2026-12-09",
+          "variant": "DeepSeek V4 Flash 0731 (Max)"
+        },
+        {
+          "benchmark": "deepswe",
+          "score": 53,
+          "source": "deepswe.datacurve.ai",
+          "url": "https://deepswe.datacurve.ai/",
+          "retrieved_at": "2026-12-09",
+          "variant": "deepseek-v4-flash [max] (DeepSWE v1.1, Pass@1, updated 2026-09-22)"
+        }
+      ]
+    },
+    "deepseek-v4.1-flash-1017": {
+      "aliases": [
+        "deepseek-v4.1-flash-1017",
+        "sn-deepseek-v4-1-flash-1017"
+      ],
+      "scores": [
+        {
+          "benchmark": "terminal_bench",
+          "score": 31.818,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/terminal-bench-4",
+          "retrieved_at": "2026-12-09",
+          "variant": "deepseek/deepseek-v4.1-flash-1017"
+        },
+        {
+          "benchmark": "hle",
+          "score": 0.433271547729379,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/deepseek-v4-1-flash-1017",
+          "retrieved_at": "2026-12-09",
+          "variant": "DeepSeek V4.1 Flash 1017 (Max)"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 0.338383838383838,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/deepseek-v4-1-flash-1017",
+          "retrieved_at": "2026-12-09",
+          "variant": "DeepSeek V4.1 Flash 1017 (Max)"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 38.48,
+          "source": "tbench.ai",
+          "url": "https://www.tbench.ai/",
+          "retrieved_at": "2026-12-09",
+          "variant": "DeepSeek V4.1 Flash 1017 (Claude Code, max)"
+        }
+      ]
+    },
+    "qwen4-max": {
+      "aliases": [
+        "qwen4-max",
+        "sn-qwen4-max"
+      ],
+      "scores": [
+        {
+          "benchmark": "terminal_bench",
+          "score": 48.485,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/terminal-bench-4",
+          "retrieved_at": "2026-12-09",
+          "variant": "alibaba/qwen4-max"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 0.484848484848485,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/qwen4-max",
+          "retrieved_at": "2026-12-09",
+          "variant": "Qwen4 Max"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 45.15,
+          "source": "tbench.ai",
+          "url": "https://www.tbench.ai/",
+          "retrieved_at": "2026-12-09",
+          "variant": "Qwen4 Max (mini-swe-agent, xhigh)"
+        }
+      ]
+    },
+    "qwen3.8-27b": {
+      "aliases": [
+        "qwen3.8-27b"
+      ],
+      "scores": [
+        {
+          "benchmark": "swe_bench_verified",
+          "score": 86,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/swebench",
+          "retrieved_at": "2026-12-09",
+          "variant": "alibaba/qwen3.8-27b"
+        },
+        {
+          "benchmark": "gpqa_diamond",
+          "score": 88.889,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/gpqa",
+          "retrieved_at": "2026-12-09",
+          "variant": "alibaba/qwen3.8-27b"
+        },
+        {
+          "benchmark": "livecodebench",
+          "score": 83.996,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/lcb",
+          "retrieved_at": "2026-12-09",
+          "variant": "alibaba/qwen3.8-27b"
+        },
+        {
+          "benchmark": "gpqa_diamond",
+          "score": 0.905050505050505,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/qwen3-8-27b",
+          "retrieved_at": "2026-12-09",
+          "variant": "Qwen3.8 27B (Xhigh)"
+        },
+        {
+          "benchmark": "hle",
+          "score": 0.33920296570899,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/qwen3-8-27b",
+          "retrieved_at": "2026-12-09",
+          "variant": "Qwen3.8 27B (Xhigh)"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 0.0555555555555556,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/qwen3-8-27b",
+          "retrieved_at": "2026-12-09",
+          "variant": "Qwen3.8 27B (Xhigh)"
+        }
+      ]
+    },
+    "hy4": {
+      "aliases": [
+        "hy4",
+        "tencent-hy4",
+        "hy4std"
+      ],
+      "scores": [
+        {
+          "benchmark": "terminal_bench",
+          "score": 39.394,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/terminal-bench-4",
+          "retrieved_at": "2026-12-09",
+          "variant": "tencent/hy4"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 0.373737373737374,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/tencent-hy4",
+          "retrieved_at": "2026-12-09",
+          "variant": "Tencent Hy4"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 37.88,
+          "source": "tbench.ai",
+          "url": "https://www.tbench.ai/",
+          "retrieved_at": "2026-12-09",
+          "variant": "Hy4 (Claude Code, max)"
+        }
+      ]
+    },
+    "hy4-flash": {
+      "aliases": [
+        "hy4-flash",
+        "hy4flash",
+        "hy4flash-free",
+        "hy4-flash-free"
+      ],
+      "scores": [
+        {
+          "benchmark": "terminal_bench",
+          "score": 15.152,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/terminal-bench-4",
+          "retrieved_at": "2026-12-09",
+          "variant": "tencent/hy4-flash"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 0.171717171717172,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/tencent-hy4-flash",
+          "retrieved_at": "2026-12-09",
+          "variant": "Tencent Hy4 Flash"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 11.82,
+          "source": "tbench.ai",
+          "url": "https://www.tbench.ai/",
+          "retrieved_at": "2026-12-09",
+          "variant": "Hy4 Flash (mini-swe-agent, none)"
+        }
+      ]
+    },
+    "gpt-oss-120b": {
+      "aliases": [
+        "gpt-oss-120b"
+      ],
+      "scores": [
+        {
+          "benchmark": "swe_bench_verified",
+          "score": 33.6,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/swebench",
+          "retrieved_at": "2026-12-09",
+          "variant": "fireworks/gpt-oss-120b"
+        },
+        {
+          "benchmark": "gpqa_diamond",
+          "score": 78.536,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/gpqa",
+          "retrieved_at": "2026-12-09",
+          "variant": "fireworks/gpt-oss-120b"
+        },
+        {
+          "benchmark": "livecodebench",
+          "score": 83.234,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/lcb",
+          "retrieved_at": "2026-12-09",
+          "variant": "fireworks/gpt-oss-120b"
+        },
+        {
+          "benchmark": "aime",
+          "score": 92.598,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/aime",
+          "retrieved_at": "2026-12-09",
+          "variant": "fireworks/gpt-oss-120b"
+        },
+        {
+          "benchmark": "gpqa_diamond",
+          "score": 0.781818181818182,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/gpt-oss-120b",
+          "retrieved_at": "2026-12-09",
+          "variant": "gpt-oss-120b (High)"
+        },
+        {
+          "benchmark": "hle",
+          "score": 0.196014828544949,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/gpt-oss-120b",
+          "retrieved_at": "2026-12-09",
+          "variant": "gpt-oss-120b (High)"
+        },
+        {
+          "benchmark": "livecodebench",
+          "score": 0.878306878306878,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/gpt-oss-120b",
+          "retrieved_at": "2026-12-09",
+          "variant": "gpt-oss-120b (High)"
+        },
+        {
+          "benchmark": "aime",
+          "score": 0.934416666666667,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/gpt-oss-120b",
+          "retrieved_at": "2026-12-09",
+          "variant": "gpt-oss-120b (High)"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 0.0,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/gpt-oss-120b",
+          "retrieved_at": "2026-12-09",
+          "variant": "gpt-oss-120b (High)"
+        },
+        {
+          "benchmark": "swe_bench_verified",
+          "score": 26.0,
+          "source": "swebench.com",
+          "url": "https://www.swebench.com/",
+          "retrieved_at": "2026-12-09",
+          "variant": "gpt-oss-120b, bash-only mini-SWE-agent"
+        },
+        {
+          "benchmark": "aider_polyglot",
+          "score": 41.8,
+          "source": "aider.chat",
+          "url": "https://aider.chat/docs/leaderboards/",
+          "retrieved_at": "2026-12-09",
+          "variant": "gpt-oss-120b (high)"
+        }
+      ]
+    },
+    "gpt-oss-20b": {
+      "aliases": [
+        "gpt-oss-20b"
+      ],
+      "scores": [
+        {
+          "benchmark": "gpqa_diamond",
+          "score": 68.94,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/gpqa",
+          "retrieved_at": "2026-12-09",
+          "variant": "fireworks/gpt-oss-20b"
+        },
+        {
+          "benchmark": "livecodebench",
+          "score": 80.387,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/lcb",
+          "retrieved_at": "2026-12-09",
+          "variant": "fireworks/gpt-oss-20b"
+        },
+        {
+          "benchmark": "aime",
+          "score": 86.042,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/aime",
+          "retrieved_at": "2026-12-09",
+          "variant": "fireworks/gpt-oss-20b"
+        },
+        {
+          "benchmark": "gpqa_diamond",
+          "score": 0.687878787878788,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/gpt-oss-20b",
+          "retrieved_at": "2026-12-09",
+          "variant": "gpt-oss-20b (High)"
+        },
+        {
+          "benchmark": "hle",
+          "score": 0.10982391102873,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/gpt-oss-20b",
+          "retrieved_at": "2026-12-09",
+          "variant": "gpt-oss-20b (High)"
+        },
+        {
+          "benchmark": "livecodebench",
+          "score": 0.776719576719577,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/gpt-oss-20b",
+          "retrieved_at": "2026-12-09",
+          "variant": "gpt-oss-20b (High)"
+        },
+        {
+          "benchmark": "aime",
+          "score": 0.893333333333333,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/gpt-oss-20b",
+          "retrieved_at": "2026-12-09",
+          "variant": "gpt-oss-20b (High)"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 0.0,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/gpt-oss-20b",
+          "retrieved_at": "2026-12-09",
+          "variant": "gpt-oss-20b (High)"
+        }
+      ]
+    },
+    "mimo-v2.6-pro": {
+      "aliases": [
+        "mimo-v2.6-pro"
+      ],
+      "scores": [
+        {
+          "benchmark": "terminal_bench",
+          "score": 31.313,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/terminal-bench-4",
+          "retrieved_at": "2026-12-09",
+          "variant": "xiaomi/mimo-v2.6-pro"
+        },
+        {
+          "benchmark": "hle",
+          "score": 0.493512511584801,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/mimo-v2-6-pro",
+          "retrieved_at": "2026-12-09",
+          "variant": "MiMo-V2.6-Pro"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 0.348484848484849,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/mimo-v2-6-pro",
+          "retrieved_at": "2026-12-09",
+          "variant": "MiMo-V2.6-Pro"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 26.97,
+          "source": "tbench.ai",
+          "url": "https://www.tbench.ai/",
+          "retrieved_at": "2026-12-09",
+          "variant": "MiMo V2.6 Pro (mini-swe-agent, none)"
+        }
+      ]
+    },
+    "mimo-v2.6-flash": {
+      "aliases": [
+        "mimo-v2.6-flash",
+        "mimo-v2.6-flash-free"
+      ],
+      "scores": [
+        {
+          "benchmark": "terminal_bench",
+          "score": 24.242,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/terminal-bench-4",
+          "retrieved_at": "2026-12-09",
+          "variant": "xiaomi/mimo-v2.6-flash"
+        },
+        {
+          "benchmark": "hle",
+          "score": 0.350787766450417,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/mimo-v2-6-flash",
+          "retrieved_at": "2026-12-09",
+          "variant": "MiMo-V2.6-Flash"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 0.227272727272727,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/mimo-v2-6-flash",
+          "retrieved_at": "2026-12-09",
+          "variant": "MiMo-V2.6-Flash"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 16.06,
+          "source": "tbench.ai",
+          "url": "https://www.tbench.ai/",
+          "retrieved_at": "2026-12-09",
+          "variant": "MiMo V2.6 Flash (mini-swe-agent, none)"
+        }
+      ]
+    },
+    "muse-spark-open": {
+      "aliases": [
+        "muse-spark-open"
+      ],
+      "scores": [
+        {
+          "benchmark": "terminal_bench",
+          "score": 6.566,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/terminal-bench-4",
+          "retrieved_at": "2026-12-09",
+          "variant": "meta/muse-spark-open"
+        },
+        {
+          "benchmark": "gpqa_diamond",
+          "score": 0.88989898989899,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/muse-spark-open",
+          "retrieved_at": "2026-12-09",
+          "variant": "Muse Spark Open (Xhigh)"
+        },
+        {
+          "benchmark": "hle",
+          "score": 0.438832252085264,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/muse-spark-open",
+          "retrieved_at": "2026-12-09",
+          "variant": "Muse Spark Open (Xhigh)"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 0.0808080808080808,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/muse-spark-open",
+          "retrieved_at": "2026-12-09",
+          "variant": "Muse Spark Open (Xhigh)"
+        }
+      ]
+    },
+    "nemotron-3.5-super-vl": {
+      "aliases": [
+        "nemotron-3.5-super-vl",
+        "nemotron-3.5-super-vl-free"
+      ],
+      "scores": [
+        {
+          "benchmark": "terminal_bench",
+          "score": 0,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/terminal-bench-4",
+          "retrieved_at": "2026-12-09",
+          "variant": "baseten/nemotron-3.5-super-vl-120b-a12b"
+        },
+        {
+          "benchmark": "hle",
+          "score": 0.307228915662651,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/nemotron-3-5-super-vl",
+          "retrieved_at": "2026-12-09",
+          "variant": "Nemotron 3.5 Super VL"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 0.0,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/nemotron-3-5-super-vl",
+          "retrieved_at": "2026-12-09",
+          "variant": "Nemotron 3.5 Super VL"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 0.3,
+          "source": "tbench.ai",
+          "url": "https://www.tbench.ai/",
+          "retrieved_at": "2026-12-09",
+          "variant": "Nemotron 3.5 Super VL (mini-swe-agent, none)"
+        }
+      ]
+    },
+    "mercury-3": {
+      "aliases": [
+        "mercury-3"
+      ],
+      "scores": [
+        {
+          "benchmark": "terminal_bench",
+          "score": 3.03,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/terminal-bench-4",
+          "retrieved_at": "2026-12-09",
+          "variant": "inception/mercury-3"
+        }
+      ]
+    },
+    "beam-1.0": {
+      "aliases": [
+        "beam-1.0",
+        "beam-1.0-501b-a23b"
+      ],
+      "scores": [
+        {
+          "benchmark": "terminal_bench",
+          "score": 4.04,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/terminal-bench-4",
+          "retrieved_at": "2026-12-09",
+          "variant": "reflection/Beam-1.0"
+        },
+        {
+          "benchmark": "hle",
+          "score": 0.346617238183503,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/reflection-beam",
+          "retrieved_at": "2026-12-09",
+          "variant": "Beam 1.0"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 0.0303030303030303,
+          "source": "artificialanalysis.ai",
+          "url": "https://artificialanalysis.ai/models/reflection-beam",
+          "retrieved_at": "2026-12-09",
+          "variant": "Beam 1.0"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 6.36,
+          "source": "tbench.ai",
+          "url": "https://www.tbench.ai/",
+          "retrieved_at": "2026-12-09",
+          "variant": "Beam 1.0 (mini-swe-agent, none)"
+        }
+      ]
     }
   }
 }
