@@ -37,10 +37,12 @@ def owner_entry(table: Mapping[str, Any] | None, model: str) -> Mapping[str, Any
     bare = model.rsplit('/', 1)[-1]
     found = table.get(model, table.get(bare))
     if found is None:
-        wanted = {spelling(model), spelling(bare)}
-        found = next((entry for key, entry in table.items()
-                      if isinstance(key, str) and (spelling(key) in wanted
-                                                   or spelling(key.rsplit('/', 1)[-1]) in wanted)), None)
+        # Like for like only: a namespaced key names that upstream's model, never another
+        # upstream's; a bare key names the model anywhere. Two spellings that both match
+        # are ambiguous and decide nothing.
+        matches = [entry for key, entry in table.items() if isinstance(key, str) and (
+            spelling(key) == spelling(model) or ('/' not in key and spelling(key) == spelling(bare)))]
+        found = matches[0] if len(matches) == 1 else None
     return found if isinstance(found, Mapping) else {}
 
 

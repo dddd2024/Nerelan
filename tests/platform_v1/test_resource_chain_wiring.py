@@ -160,3 +160,12 @@ class TestHeldTasksSayWhy:
             coordinator._note_held(f"task-{n}", "QUOTA_WAIT:x")
         assert len(coordinator.__dict__["_held_reasons"]) <= UnattendedCoordinator.HELD_VIEW_LIMIT * 4
         assert len(coordinator._held_view()) == UnattendedCoordinator.HELD_VIEW_LIMIT
+
+
+def test_owner_entry_never_crosses_upstreams_and_ambiguity_decides_nothing():
+    from reverse_agent.platform_v1.routing_capabilities import owner_entry
+    table = {"trae-cn/glm-5.3": {"code": 2}}
+    assert owner_entry(table, "trae-cn/glm-5-3") == {"code": 2}
+    assert owner_entry(table, "workbuddy/glm-5.3") == {}  # another upstream's measurement
+    assert owner_entry({"glm-5.3": {"code": 4}}, "workbuddy/glm-5-3") == {"code": 4}
+    assert owner_entry({"glm-5.3": {"code": 4}, "glm_5_3": {"code": 1}}, "group/glm-5-3") == {}
