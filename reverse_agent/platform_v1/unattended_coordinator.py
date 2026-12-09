@@ -924,6 +924,7 @@ class UnattendedCoordinator:
                 input_payload={"task_id": task_id, "status": task.status},
                 record_receipt=not skip_initial_auth,
             ):
+                self._note_held(task_id, "authorization_denied")
                 continue
             if self._stop.is_set():
                 break
@@ -965,6 +966,7 @@ class UnattendedCoordinator:
                 )
             except TaskStoreError as exc:
                 self._settle_dispatch(task_id, False)
+                self._note_held(task_id, str(exc))
                 if str(exc) in {"window_wip_limit_reached", "aggregate_wip_limit_reached"}:
                     deferred_auth[task_id] = auth_key
                     break
@@ -1003,6 +1005,7 @@ class UnattendedCoordinator:
                 self._last_error = str(exc)
                 continue
             deferred_auth.pop(task_id, None)
+            self.__dict__.get("_held_reasons", {}).pop(task_id, None)
             self._settle_dispatch(task_id, True)
             yield task_id, epoch
 
@@ -1406,7 +1409,25 @@ class UnattendedCoordinator:
             "workspace_root": self.workspace_root,
             # Free space and, below the critical floor, the dispatch hold with its waiting tasks.
             "disk": self._disk_status(),
+            # Why each ready task is not dispatching: the last refusal per task (run feedback).
+            "held": self._held_view(),
         }
+
+    HELD_VIEW_LIMIT = 50
+
+    def _note_held(self, task_id: str, reason: str) -> None:
+        held = self.__dict__.setdefault("_held_reasons", {})
+        held[task_id] = {"reason": reason[:300], "at": time.time()}
+        if len(held) > self.HELD_VIEW_LIMIT * 4:
+            for stale in sorted(held, key=lambda key: held[key]["at"])[:len(held) - self.HELD_VIEW_LIMIT]:
+                held.pop(stale, None)
+
+    def _held_view(self) -> list[dict[str, Any]]:
+        held = dict(self.__dict__.get("_held_reasons", {}))
+        rows = sorted(held.items(), key=lambda item: -item[1]["at"])[:self.HELD_VIEW_LIMIT]
+        return [{"task_id": task_id, "reason": entry["reason"],
+                 "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(entry["at"]))}
+                for task_id, entry in rows]
 
     def idle_wait(self, dispatched: int) -> float:
         """How long to wait before the next poll.
@@ -1583,11 +1604,12 @@ class UnattendedCoordinator:
                     self._last_error = ""
 
     def _maybe_periodic_group_sync(self) -> None:
-        """Bounded periodic Magpie group sync when idle; never disrupts dispatch (#1664)."""
-        with self._lifecycle_lock:
-            busy = bool(self._batch_threads)
-        if busy:
-            return
+        """Bounded periodic Magpie group sync; never disrupts dispatch (#1664).
+
+        It runs while tasks run too: a continuous run is rarely idle, and waiting for idle
+        meant new Magpie models never became groups. Sync touches no running task: it
+        adds group members, rewrites the overrides atomically and adds bindings.
+        """
         db_dir = os.environ.get("REVERSE_AGENT_TASK_DB_DIR", "").strip()
         state_path = Path(db_dir) / "model_setup_state.json" if db_dir else None
         if state_path is None or not state_path.exists():
@@ -1601,6 +1623,7 @@ class UnattendedCoordinator:
                 cache_path=cache_path if cache_path.exists() else None,
                 last_run_monotonic=getattr(self, "_group_sync_at", None),
                 now_monotonic=now_m,
+                store=getattr(self, "binding_store", None),
             )
             if ran:
                 self._group_sync_at = now_m

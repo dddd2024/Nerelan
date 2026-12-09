@@ -2923,6 +2923,9 @@ class CombinedTrustedHost:
                 usage_reconciler=self._reconcile_task_usage,
                 conflict_repairer=conflict_repairer,
             )
+            # Group sync binds new routing groups in this host's own store, so they
+            # are routable at once and a later persist cannot drop them (#1664).
+            self._coordinator.binding_store = self._store
             self._pool_monitor = self._build_pool_monitor()
             if os.environ.get("REVERSE_AGENT_MULTI_ACCOUNT_ENABLED") == "1":
                 self._pool_monitor.start()
