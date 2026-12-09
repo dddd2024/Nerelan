@@ -561,7 +561,8 @@ def add_magpie(host):
     host._store.upsert_connection({'connection_id': 'magpie', 'name': 'Magpie', 'provider': 'openai-compatible',
         'base_url': 'https://example.invalid/v1', 'auth_method': 'none', 'enabled': True})
     host._store.upsert_binding({'binding_id': 'magpie', 'name': 'Magpie', 'executor_id': 'opencode',
-        'connection_id': 'magpie', 'model_id': 'copilot/gpt-4.1', 'enabled': True})
+        # A model with no benchmark family: these tests are about availability, not capability.
+        'connection_id': 'magpie', 'model_id': 'copilot/unbenchmarked-model', 'enabled': True})
     return host._store.get_binding_public('magpie'), host._store.get_connection_public('magpie')
 
 

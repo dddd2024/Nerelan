@@ -213,9 +213,11 @@ def test_router_records_sources_and_confidence(tmp_path):
     assert basis['confidence'] == 'high' and basis['snapshot_id'] == 'fixture@2026-10-19'
     assert all(s['evidence'] for s in basis['sources'])
     json.dumps(decision)
-    # Without an adopted snapshot routing is unchanged.
+    # Without an adopted snapshot the Owner table is empty and the packaged priors apply alone.
     (tmp_path / cb.SNAPSHOT_FILE).unlink()
     assert routing_capabilities.read_capability_table(state) == {}
+    packaged = cb.read_benchmark_priors(state)
+    assert packaged is not None and packaged.family('m5') is None and packaged.family('kimi-k3') == 'kimi-k3'
     (tmp_path / cb.SNAPSHOT_FILE).write_text('{"version": 2}', encoding='utf-8')
     with pytest.raises(ValueError, match='invalid_capability_benchmarks'):
         routing_capabilities.read_capability_table(state)
