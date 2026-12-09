@@ -348,16 +348,18 @@ SNAPSHOT = Path(cb.__file__).with_name('capability_benchmarks_snapshot.json')
 
 def test_reviewed_initial_snapshot_is_valid_and_cited():
     data = cb.read_snapshot(SNAPSHOT)
-    assert data['snapshot_id'] == 'public-leaderboards@2026-10-20'
+    assert data['snapshot_id'] == 'public-leaderboards@2026-12-09'
     seed = cb.seed_snapshot()
-    assert {f: e['aliases'] for f, e in data['families'].items()} == {f: e['aliases'] for f, e in seed['families'].items()}
+    # Every seed family keeps its aliases (refreshes only append aliases and families).
+    assert all(data['families'][f]['aliases'][:len(e['aliases'])] == e['aliases'] for f, e in seed['families'].items())
     rows = [r for e in data['families'].values() for r in e['scores']]
-    assert rows and all(r['url'].startswith('https://') and r['variant'] and r['retrieved_at'] == '2026-10-20' for r in rows)
+    assert rows and all(r['url'].startswith('https://') and r['variant']
+                        and r['retrieved_at'] in {'2026-10-20', '2026-12-09'} for r in rows)
     # Families without verified numbers stay needs_benchmark.
     assert {x['family'] for x in cb.needs_benchmark(list(cb.SEED_FAMILIES), data)} == {
-        'claude-opus', 'claude-sonnet', 'claude-sonnet-5-5', 'codestral', 'agnes-3.0'}
+        'claude-opus', 'claude-sonnet', 'codestral', 'agnes-3.0'}
     priors = cb.compute_priors(data)
-    assert priors['kimi-k3']['code']['confidence'] == 'high'
+    assert priors['gpt-6.1-sol']['code']['confidence'] == 'high'
     assert priors['doubao-seed-code']['code']['confidence'] == 'low'  # one source only
 
 
@@ -371,8 +373,11 @@ def test_reviewed_initial_snapshot_is_valid_and_cited():
     ('group/auto-gpt-6-1-sol', 'gpt-6.1-sol'), ('workbuddy/deepseek-v4-pro', 'deepseek-v4-pro'),
     ('trae-cn/Doubao-Seed-Code', 'doubao-seed-code'), ('minimax-code/MiniMax-M3', 'minimax-m3'),
     # Different (smaller or unverified) models must not inherit a family's prior.
-    ('trae-cn/glm-5.3-flash', None), ('workbuddy/glm-5.3-flash', None), ('workbuddy/kimi-k3-1', None),
-    ('workbuddy/minimax-m3.1-flash', None), ('trae-cn/DeepSeek-V4-Flash', None),
+    # 2026-12-09: smaller variants have their own scored families, never the larger model's.
+    ('trae-cn/glm-5.3-flash', 'glm-5.3-flash'), ('workbuddy/glm-5.3-flash', 'glm-5.3-flash'),
+    ('workbuddy/kimi-k3-1', None), ('workbuddy/minimax-m3.1-flash', 'minimax-m3.1-flash'),
+    ('trae-cn/DeepSeek-V4-Flash', 'deepseek-v4-flash'),
+    ('opus', 'claude-opus-5-5'), ('claude/claude-opus-5-5', 'claude-opus-5-5'),
     # 2026-11-17: the Magpie Claude Pro id and the native Claude Code alias are one family;
     # other Sonnet versions are other models.
     ('claude/claude-sonnet-5-5', 'claude-sonnet-5-5'), ('sonnet', 'claude-sonnet-5-5'),
@@ -433,7 +438,8 @@ def test_high_difficulty_measured_does_not_fallback_to_prior_when_target_missing
 def test_sonnet_5_5_ids_share_one_prior_once_scores_exist():
     import copy
     data = copy.deepcopy(cb.read_snapshot(SNAPSHOT))
-    # Shipped without scores: both ids keep the unproven fallback, not a guessed tier.
+    # Without scores, both ids keep the unproven fallback, not a guessed tier.
+    data['families']['claude-sonnet-5-5']['scores'] = []
     shipped = cb.BenchmarkPriors(data)
     for model in ('claude/claude-sonnet-5-5', 'sonnet'):
         assert routing_capabilities.tier_detail(model, {}, 'code', 3, benchmarks=shipped)['source'] == 'prior'
