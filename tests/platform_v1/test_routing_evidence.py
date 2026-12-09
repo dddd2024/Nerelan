@@ -677,6 +677,47 @@ def test_available_preference_includes_exploration_and_unknown_pin_is_eligible()
     assert select([unknown, available], pin='unknown')['binding_ref'] == 'unknown'
 
 
+def test_a_goal_pin_routes_its_authors_and_leaves_the_review_independent(monkeypatch, tmp_path):
+    # Owner 2026-12-09 (#1956): a sweep pins a Goal to one route; its review must still
+    # be routed to another model, or Owner-window admission finds the review unbound.
+    from tests.platform_v1.test_agent_team import _team, _window_payload
+    from reverse_agent.platform_v1 import model_review_transport
+    host = fixture_host(monkeypatch, tmp_path)
+    monkeypatch.delattr(host, '_routing_availability')
+    host._availability_probe = lambda row: pytest.fail('routing must not call a provider')
+    mid = host._store.get_binding_public('mid')
+    host._store.upsert_binding({**mid, 'binding_id': 'independent', 'name': 'Independent',
+                               'model_id': 'copilot/gemini-flash-lite'})
+    monkeypatch.setattr(model_review_transport, 'validate_connection', lambda resolution, lease_provider: None)
+    refs = {row['binding_id'] for row in host._store.list_bindings_public()}
+    monkeypatch.setattr(host, '_runnable_bindings', lambda: refs)
+    connections = {row['connection_id']: row for row in host._store.list_connections_public()}
+    import time
+    cache = host._availability_cache = AvailabilityCache()
+    for row in host._store.list_bindings_public():
+        cache.remember(row, connections[row['connection_id']], observation(now=time.time(), success=True))
+    store, control, autonomy, goals = _team(monkeypatch, {})
+    goals.task_resolver = host._resolve_task_model
+    goal = goals.create({'objective': 'Pinned sweep task', 'repository': 'dddd2024/Nerelan',
+        'idempotency_key': 'pinned-sweep', 'executor_kind': mid['executor_id'], 'binding_ref': 'mid',
+        'orchestration_mode': 'agent_team'})
+    checks = [{'profile_id': 'python_pytest', 'working_directory': '.'}]
+    goals.plan(goal.id, expected_revision=1, tasks=[
+        {'id': 'A', 'title': 'A', 'instruction': 'A', 'difficulty': 2, 'dependencies': [],
+         'validation_checks': checks},
+        {'id': 'R', 'title': 'R', 'instruction': 'R', 'difficulty': 2, 'dependencies': ['A'],
+         'validation_checks': checks, 'kind': 'review', 'artifact_input': {'plan_task_id': 'A'}}])
+    goals.approve(goal.id, expected_revision=1)
+    goals.launch(goal.id, expected_revision=1,
+                 window_id=autonomy.activate({**_window_payload(goal.repository), 'max_retries': 3}).id)
+    tasks = {row['plan_task_id']: store.get_task(row['task_id']) for row in control.list_goal_tasks(goal.id)}
+    assert tasks['A'].binding_ref == 'mid'
+    review = tasks['R'].binding_ref
+    assert review and review != 'mid'
+    assert (host._store.get_binding_public(review)['model_id']
+            != host._store.get_binding_public('mid')['model_id'])
+
+
 @pytest.mark.parametrize("independent", [False, True])
 def test_chain_review_real_availability_and_blocked_evidence(monkeypatch, tmp_path, independent):
     from tests.platform_v1.test_agent_team import _team, _window_payload
