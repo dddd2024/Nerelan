@@ -292,7 +292,43 @@ ENTITLEMENT_CONSUMERS = {
     "reverse_agent.platform_v1.group_sync:plan_group_sync": ("entitled_despite_account", "own_window_spent",
                                                              "read_allowances"),
     "reverse_agent.platform_v1.resource_allowances:effective_cost": ("model_entitlement",),
+    "reverse_agent.platform_v1.trusted_host:CombinedTrustedHost._limit_hit_until":
+        ("model_entitlement", "account_windows_gate"),
 }
+
+
+def test_a_credit_refusal_holds_only_the_models_that_spend_credits(monkeypatch):
+    """A refusal by one credit model on an upstream does not hold that upstream's free model."""
+    from reverse_agent.model_access.store import ModelProfileStore
+    from reverse_agent.platform_v1.run_store import TaskStore
+    host = host_from_magpie(monkeypatch, [
+        model("trae-cn/glm-5.3-max", free=False, rate=0.78),
+        model("trae-cn/glm-5.3", free=False, rate=0.5),
+        model("trae-cn/flash-free", free=True, rate=0),
+    ], [account("trae-cn", window("Credits", 40))])
+    store = ModelProfileStore()
+    store.upsert_connection({"connection_id": "magpie", "name": "Magpie", "provider": "openai_compatible",
+                             "base_url": GATEWAY["base_url"], "auth_method": "none", "enabled": True})
+    for model_id in ("trae-cn/glm-5.3-max", "trae-cn/glm-5.3", "trae-cn/flash-free"):
+        store.upsert_binding({"binding_id": model_id.replace("/", "-"), "name": model_id, "connection_id": "magpie",
+                              "executor_id": "opencode", "model_id": model_id, "enabled": True})
+    tasks = TaskStore(":memory:")
+    host._store, host._task_store = store, tasks
+    host._account_quota = lambda connection: {}
+    host._quota_reset_released = lambda binding, hit_at, stated: False
+    failed = tasks.create_task(title="t", repository="o/r", executor_kind="opencode",
+                               binding_ref="trae-cn-glm-5.3-max")
+    tasks._conn.execute("UPDATE tasks SET status = 'FAILED', failure_classification = ? WHERE id = ?",
+                        ("usage_limit", failed.id))
+    tasks._conn.commit()
+    connection = store.get_connection_public("magpie")
+
+    def held(model_id):
+        return CombinedTrustedHost._limit_hit_until(host, connection, store.get_binding_public(model_id.replace("/", "-")))
+
+    assert held("trae-cn/glm-5.3-max") is not None
+    assert held("trae-cn/glm-5.3") is not None  # spends the same refused credits
+    assert held("trae-cn/flash-free") is None  # free: another model's credit refusal is not its limit
 
 
 @pytest.mark.parametrize("target,required", sorted(ENTITLEMENT_CONSUMERS.items()))
