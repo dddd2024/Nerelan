@@ -2300,3 +2300,24 @@ def test_same_account_copy_of_a_host_reject_is_never_resolved(review_setup, monk
     resolution, = _resolutions(github)
     assert landing_review._plain_resolutions(resolution["body"]) == {"2" * 40}
     assert landing_review.unresolved_rejects(github.entries()) == ["1" * 40]
+
+
+@pytest.mark.parametrize("review_count", [0, 2])
+def test_automatic_landing_requires_one_planned_review_before_publication(review_count):
+    goal = SimpleNamespace(id="goal", window_id="window", revision=1, tasks=[
+        {"id": f"review-{i}", "kind": "review", "artifact_input": {"plan_task_id": "implement"}}
+        for i in range(review_count)
+    ])
+    links = [{"plan_task_id": "implement", "task_id": "task", "goal_revision": 1}]
+    links += [
+        {"plan_task_id": raw["id"], "task_id": raw["id"], "goal_revision": 1}
+        for raw in goal.tasks
+    ]
+    control = SimpleNamespace(task_store=object(), get_goal=lambda _: goal,
+        goal_id_for_task=lambda _: goal.id, list_goal_tasks=lambda _: links)
+    loop = LandingLoopController(control_store=control, autonomy=None, github=None)
+    publication = SimpleNamespace(publish_artifact=lambda *a, **kw: pytest.fail(
+        "invalid landing plan must not publish to the shared branch"))
+    with pytest.raises(TaskStoreError, match="landing_requires_one_planned_review"):
+        loop.publish_and_review("task", window_id="window", publication=publication,
+            goals=None, execution=None, workspace_root="")

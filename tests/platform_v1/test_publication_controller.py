@@ -249,3 +249,20 @@ def test_sync_round_limit_body_updates_existing_draft_pr(review_setup):
     # Second call with identical findings is a no-op (idempotent).
     assert publication.sync_round_limit_body(producer, goal_id=goal.id) is False
     assert len(edits) == 1
+
+
+@pytest.mark.parametrize(("stderr", "expected"), [
+    ("warning: " + "x" * 240 + "\n ! [rejected] older -> goal (non-fast-forward)\n"
+     "error: failed to push some refs", "! [rejected] older -> goal (non-fast-forward)"),
+    ("warning: helper unavailable\nfatal: repository not found", "fatal: repository not found"),
+    ("warning: helper unavailable\nlast diagnostic", "last diagnostic"),
+    ("", ""),
+])
+def test_publication_git_error_prefers_actionable_detail(tmp_path, stderr, expected):
+    controller = PublicationController(
+        store=None, control_store=None, autonomy=None,
+        runner=lambda *_: CommandResult(1, stderr=stderr),
+    )
+    with pytest.raises(TaskStoreError) as failure:
+        controller._git(tmp_path, "push", "origin")
+    assert str(failure.value) == f"git_command_failed:push:{expected}"

@@ -483,7 +483,13 @@ class PublicationController:
     def _git(self, workspace: Path, *args: str) -> CommandResult:
         result = self.runner(("git", *args), str(workspace))
         if result.returncode != 0:
-            raise TaskStoreError(f"git_command_failed:{args[0]}:{result.stderr.strip()[:200]}")
+            lines = [line.strip() for line in result.stderr.splitlines() if line.strip()]
+            rejected = next((line for line in reversed(lines)
+                if line.startswith(("! [rejected]", "! [remote rejected]", "! [remote failure]"))), None)
+            error = next((line for line in reversed(lines)
+                if line.startswith(("fatal:", "error:"))), None)
+            detail = rejected or error or (lines[-1] if lines else "")
+            raise TaskStoreError(f"git_command_failed:{args[0]}:{detail[:200]}")
         return result
 
     def _gh(self, workspace: Path, *args: str) -> CommandResult:
