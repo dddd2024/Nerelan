@@ -161,3 +161,42 @@ def test_mixed_timestamp_formats_replay_in_time_order(monkeypatch, tmp_path):
     conn.commit()
     rows = host._routing_availability_history()[BINDING]
     assert [r["status"] for r in rows] == ["FAILED", "COMPLETED"]
+
+
+def _stamp(row) -> float:
+    return datetime.fromisoformat(row["updated_at"].replace("Z", "+00:00")).timestamp()
+
+
+def test_stamps_never_lie_in_the_future_and_plans_use_their_start():
+    """Re-review of ef8581c9: wall_seconds includes preparation before created_at."""
+    conn = _conn()
+    now = time.time()
+    _attempt(conn, "FAILED", "executor_nonzero", now - 100, wall=50)
+    _attempt(conn, "FAILED", "executor_nonzero", now - 20, wall=600)
+    row, = _planner_history_rows(conn)[BINDING]
+    assert _stamp(row) <= time.time()
+    _attempt(conn, "PLANNED", "", now - 10, binding="other", wall=600)
+    ok, = _planner_history_rows(conn)["other"]
+    assert abs(_stamp(ok) - (now - 10)) < 1
+
+
+def test_routing_keeps_the_hold_when_the_estimated_end_is_ahead(monkeypatch, tmp_path):
+    host = _no_credits_host(monkeypatch, tmp_path)
+    conn = host._task_store._conn
+    _planning_table(conn)
+    now = time.time()
+    _attempt(conn, "FAILED", "executor_nonzero", now - 100, wall=10)
+    _attempt(conn, "FAILED", "executor_nonzero", now - 5, wall=900)
+    binding = host._store.get_binding_public(BINDING)
+    connection = host._store.get_connection_public("openrouter")
+    result = host._routing_availability(binding, connection, allow_paid=True, cost_class="paid_api")
+    assert (result["state"], result["reason"]) == ("UNAVAILABLE", PLANNER_REPEAT_REASON)
+
+
+def test_opencode_unprefixed_model_failures_count():
+    for code in ("MODEL_UNAVAILABLE", "auth_provider_route_failure", "model_provider_unavailable"):
+        conn = _conn()
+        now = time.time()
+        _attempt(conn, "FAILED", code, now - 200)
+        _attempt(conn, "FAILED", code, now - 100)
+        assert [r["failure_classification"] for r in _planner_history_rows(conn)[BINDING]] == [PLANNER_REPEAT_REASON]

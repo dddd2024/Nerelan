@@ -120,7 +120,8 @@ PLANNER_REPEAT_REASON = "planner_repeated_failure"
 # Planner failures that are the binding's own: the executor ran (or refused to run)
 # the chosen model. Plan-text, Goal and repository-preparation errors never count.
 _PLANNER_BINDING_PREFIXES = ("codex_", "claude_code_", "opencode_")
-_PLANNER_BINDING_CODES = frozenset({"executor_nonzero"})
+_PLANNER_BINDING_CODES = frozenset({"executor_nonzero", "MODEL_UNAVAILABLE", "auth_provider_route_failure",
+                                    "model_provider_unavailable"})
 PLANNER_HISTORY_ROWS = 500
 
 
@@ -149,7 +150,10 @@ def _planner_history_rows(conn: Any) -> dict[str, list[dict[str, Any]]]:
     verified request. Walking back from the newest attempt to the latest plan,
     PLANNER_REPEAT_FAILURES binding failures yield one failure row (class
     PLANNER_REPEAT_REASON); other failures (transient, plan text, Goal) neither
-    count nor break the run. Each attempt is stamped when it ended.
+    count nor break the run. ``created_at`` is written after workspace preparation
+    while ``wall_seconds`` includes it, so the end time is an over-estimate: a
+    plan is stamped at its start (it never outranks later evidence) and a failure
+    at its estimated end, never later than now.
     """
     try:
         rows = conn.execute(
@@ -159,13 +163,15 @@ def _planner_history_rows(conn: Any) -> dict[str, list[dict[str, Any]]]:
             (PLANNER_HISTORY_ROWS,)).fetchall()
     except sqlite3.Error:
         return {}
+    now = time.time()
     attempts: dict[str, list[tuple[str, str, float]]] = {}
     for row in rows:
         started = _iso_epoch(row["created_at"])
         if started is None:
             continue
-        ended = started + max(0.0, float(row["wall_seconds"] or 0.0))
-        attempts.setdefault(row["binding_ref"], []).append((row["status"], row["error"] or "", ended))
+        stamp = started if row["status"] == "PLANNED" else min(
+            now, started + max(0.0, float(row["wall_seconds"] or 0.0)))
+        attempts.setdefault(row["binding_ref"], []).append((row["status"], row["error"] or "", stamp))
     result: dict[str, list[dict[str, Any]]] = {}
     for binding_ref, items in attempts.items():
         items.sort(key=lambda item: item[2])
@@ -1656,7 +1662,7 @@ class CombinedTrustedHost:
                     shared.setdefault(other, []).append({**copy, "binding_ref": other})
         for other, rows in shared.items():
             merged = history.setdefault(other, []) + rows
-            merged.sort(key=lambda item: str(item["updated_at"] or ""))
+            merged.sort(key=lambda item: _iso_epoch(item["updated_at"]) or 0.0)
             history[other] = merged
 
     def _availability_config_version(self, binding: Mapping[str, Any], connection: Mapping[str, Any]) -> str:
