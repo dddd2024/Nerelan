@@ -27,13 +27,18 @@ def _planning_table(conn) -> None:
         "CREATE TABLE IF NOT EXISTS platform_goal_planning_usage (id INTEGER PRIMARY KEY AUTOINCREMENT, "
         "goal_id TEXT NOT NULL, goal_revision INTEGER NOT NULL DEFAULT 1, executor_kind TEXT NOT NULL DEFAULT '', "
         "binding_ref TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, usage_status TEXT NOT NULL DEFAULT 'unknown', "
-        "error TEXT NOT NULL DEFAULT '', wall_seconds REAL, created_at TEXT NOT NULL)")
+        "error TEXT NOT NULL DEFAULT '', wall_seconds REAL, created_at TEXT NOT NULL, "
+        "settled_at TEXT NOT NULL DEFAULT '')")
 
 
-def _attempt(conn, status: str, error: str, at: float, binding: str = BINDING, wall: float = 0.0) -> None:
+def _attempt(conn, status: str, error: str, at: float, binding: str = BINDING, wall: float = 0.0,
+             settled: float | None = None) -> None:
+    """One attempt that started at ``at`` and ended at ``settled`` (default: at + wall)."""
+    end = at + wall if settled is None else settled
     conn.execute(
-        "INSERT INTO platform_goal_planning_usage (goal_id, binding_ref, status, error, wall_seconds, created_at) "
-        "VALUES (?, ?, ?, ?, ?, ?)", (f"goal-{at}", binding, status, error, wall, _iso(at)))
+        "INSERT INTO platform_goal_planning_usage (goal_id, binding_ref, status, error, wall_seconds, created_at, "
+        "settled_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (f"goal-{at}", binding, status, error, wall, _iso(at), _iso(end) if end else ""))
     conn.commit()
 
 
@@ -87,14 +92,16 @@ def test_excluded_errors_neither_count_nor_break_the_run():
     assert [r["failure_classification"] for r in rows] == [PLANNER_REPEAT_REASON]
 
 
-def test_failure_is_stamped_when_the_attempt_ended():
+def test_each_attempt_is_stamped_when_it_ended_and_legacy_rows_at_their_start():
     conn = _conn()
     now = time.time()
     _attempt(conn, "FAILED", "executor_nonzero", now - 2000, wall=10)
     _attempt(conn, "FAILED", "executor_nonzero", now - 1000, wall=600)
     row, = _planner_history_rows(conn)[BINDING]
-    ended = datetime.fromisoformat(row["updated_at"].replace("Z", "+00:00")).timestamp()
-    assert abs(ended - (now - 400)) < 1
+    assert abs(_stamp(row) - (now - 400)) < 1
+    _attempt(conn, "PLANNED", "", now - 300, binding="legacy", settled=0)
+    legacy, = _planner_history_rows(conn)["legacy"]
+    assert abs(_stamp(legacy) - (now - 300)) < 1
 
 
 def test_only_the_newest_planning_rows_are_read(monkeypatch):
@@ -167,20 +174,37 @@ def _stamp(row) -> float:
     return datetime.fromisoformat(row["updated_at"].replace("Z", "+00:00")).timestamp()
 
 
-def test_stamps_are_fixed_and_a_future_end_is_not_evidence_yet():
-    """Re-reviews of ef8581c9/f24e1a92: wall_seconds includes preparation before created_at."""
-    conn = _conn()
+def test_a_plan_that_ends_after_a_cached_hold_releases_it(monkeypatch, tmp_path):
+    """Review of f6c246f7: a later plan must not be skipped as older than the cached hold."""
+    host = _no_credits_host(monkeypatch, tmp_path)
+    conn = host._task_store._conn
+    _planning_table(conn)
     now = time.time()
-    _attempt(conn, "FAILED", "executor_nonzero", now - 100, wall=50)
-    _attempt(conn, "FAILED", "executor_nonzero", now - 20, wall=600)
-    assert _planner_history_rows(conn) == {}  # second end is ahead: one failure is not a run
-    _attempt(conn, "FAILED", "executor_nonzero", now - 15, wall=1)
-    first = _planner_history_rows(conn)[BINDING]
-    assert first == _planner_history_rows(conn)[BINDING]  # same rows, same stamps on every read
-    assert abs(_stamp(first[0]) - (now - 14)) < 1
-    _attempt(conn, "PLANNED", "", now - 10, binding="other", wall=600)
-    ok, = _planner_history_rows(conn)["other"]
-    assert abs(_stamp(ok) - (now - 10)) < 1
+    _attempt(conn, "FAILED", "executor_nonzero", now - 200, wall=20)
+    _attempt(conn, "FAILED", "executor_nonzero", now - 150, wall=30)
+    binding = host._store.get_binding_public(BINDING)
+    connection = host._store.get_connection_public("openrouter")
+    assert host._routing_availability(binding, connection, allow_paid=True,
+                                      cost_class="paid_api")["state"] == "UNAVAILABLE"
+    _attempt(conn, "PLANNED", "", now - 125, wall=30)  # started before the hold was cached, ended after
+    assert host._routing_availability(binding, connection, allow_paid=True,
+                                      cost_class="paid_api")["state"] == "AVAILABLE"
+
+
+def test_the_control_store_records_when_each_attempt_ended():
+    from reverse_agent.platform_v1.control_store import PlatformControlStore
+    from reverse_agent.platform_v1.run_store import TaskStore
+    control = PlatformControlStore(TaskStore(":memory:"))
+    running = control.record_planning_usage("goal-x", goal_revision=1, executor_kind="opencode",
+                                            binding_ref=BINDING, status="RUNNING", usage_status="unknown")
+    done = control.record_planning_usage("goal-y", goal_revision=1, executor_kind="opencode",
+                                         binding_ref=BINDING, status="PLANNED", usage_status="unknown")
+    conn = control._conn if hasattr(control, "_conn") else control.store._conn
+    settled = dict(conn.execute("SELECT id, settled_at FROM platform_goal_planning_usage").fetchall())
+    assert settled[running] == "" and settled[done]
+    control.settle_planning_usage(running, executor_kind="opencode", status="FAILED", usage_status="unknown",
+                                  error="executor_nonzero", wall_seconds=10.0)
+    assert conn.execute("SELECT settled_at FROM platform_goal_planning_usage WHERE id=?", (running,)).fetchone()[0]
 
 
 def test_a_later_plan_resets_the_run_in_insertion_order():

@@ -150,28 +150,22 @@ def _planner_history_rows(conn: Any) -> dict[str, list[dict[str, Any]]]:
     verified request. Walking back from the newest attempt to the latest plan,
     PLANNER_REPEAT_FAILURES binding failures yield one failure row (class
     PLANNER_REPEAT_REASON); other failures (transient, plan text, Goal) neither
-    count nor break the run. The run follows insertion order (row id), never the
-    stamps. Stamps are fixed per row: ``created_at`` is written after workspace
-    preparation while ``wall_seconds`` includes it, so a plan is stamped at its
-    start (it never outranks later evidence) and a failure at its estimated end;
-    a failure whose estimated end is still ahead is not evidence yet.
+    count nor break the run. The run follows insertion order (row id). Each
+    attempt is stamped when it ended (``settled_at``); a row written before that
+    column existed uses its start, never an estimate.
     """
     try:
         rows = conn.execute(
-            "SELECT binding_ref, status, error, created_at, wall_seconds FROM "
-            "(SELECT * FROM platform_goal_planning_usage ORDER BY id DESC LIMIT ?) "
+            "SELECT * FROM (SELECT * FROM platform_goal_planning_usage ORDER BY id DESC LIMIT ?) "
             "WHERE binding_ref != '' AND status IN ('PLANNED', 'FAILED') ORDER BY id",
             (PLANNER_HISTORY_ROWS,)).fetchall()
     except sqlite3.Error:
         return {}
-    now = time.time()
     attempts: dict[str, list[tuple[str, str, float]]] = {}
     for row in rows:
-        started = _iso_epoch(row["created_at"])
-        if started is None:
-            continue
-        stamp = started if row["status"] == "PLANNED" else started + max(0.0, float(row["wall_seconds"] or 0.0))
-        if stamp > now:
+        stamp = _iso_epoch(row["settled_at"] if "settled_at" in row.keys() and row["settled_at"]
+                           else row["created_at"])
+        if stamp is None:
             continue
         attempts.setdefault(row["binding_ref"], []).append((row["status"], row["error"] or "", stamp))
     result: dict[str, list[dict[str, Any]]] = {}
