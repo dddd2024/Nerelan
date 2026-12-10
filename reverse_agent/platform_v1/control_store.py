@@ -566,6 +566,12 @@ class PlatformControlStore:
                 "CREATE INDEX IF NOT EXISTS idx_platform_goal_planning_usage_goal "
                 "ON platform_goal_planning_usage(goal_id, id)"
             )
+            # When the attempt ended (#1300): routing reads planner failures as
+            # availability evidence and needs their real time, not an estimate.
+            if "settled_at" not in {r["name"] for r in self._conn.execute(
+                    "PRAGMA table_info(platform_goal_planning_usage)")}:
+                self._conn.execute(
+                    "ALTER TABLE platform_goal_planning_usage ADD COLUMN settled_at TEXT NOT NULL DEFAULT ''")
             quota_columns = {r["name"] for r in self._conn.execute("PRAGMA table_info(platform_budget_reservations)")}
             for column, definition in (("account_ref", "TEXT NOT NULL DEFAULT ''"), ("binding_ref", "TEXT NOT NULL DEFAULT ''"), ("quota_windows_json", "TEXT NOT NULL DEFAULT '{}'"), ("quota_state", "TEXT NOT NULL DEFAULT 'UNKNOWN'"), ("settlement_json", "TEXT NOT NULL DEFAULT '{}'"), ("estimate_json", "TEXT NOT NULL DEFAULT '{}'")):
                 if column not in quota_columns:
@@ -4213,13 +4219,14 @@ class PlatformControlStore:
         )
         wall = float(wall_seconds) if isinstance(wall_seconds, (int, float)) and wall_seconds >= 0 else None
         safe_error = _sanitize_planning_error(error)
+        now = _utc_now()
         with self._lock:
             cur = self._conn.execute(
                 "INSERT INTO platform_goal_planning_usage ("
                 "goal_id, goal_revision, executor_kind, binding_ref, status, usage_status, "
                 "input_units, cache_read_units, cache_write_units, output_units, reasoning_units, "
-                "cost_micro_units, usage_json, error, wall_seconds, created_at"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "cost_micro_units, usage_json, error, wall_seconds, created_at, settled_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     goal_id,
                     int(goal_revision),
@@ -4236,7 +4243,8 @@ class PlatformControlStore:
                     usage_json,
                     safe_error,
                     wall,
-                    _utc_now(),
+                    now,
+                    "" if status == "RUNNING" else _utc_now_precise(),
                 ),
             )
             self._conn.commit()
@@ -4264,7 +4272,7 @@ class PlatformControlStore:
                 "UPDATE platform_goal_planning_usage SET "
                 "status = ?, usage_status = ?, input_units = ?, cache_read_units = ?, "
                 "cache_write_units = ?, output_units = ?, reasoning_units = ?, "
-                "cost_micro_units = ?, usage_json = ?, error = ?, wall_seconds = ? "
+                "cost_micro_units = ?, usage_json = ?, error = ?, wall_seconds = ?, settled_at = ? "
                 "WHERE id = ?",
                 (
                     status,
@@ -4278,6 +4286,7 @@ class PlatformControlStore:
                     usage_json,
                     safe_error,
                     wall,
+                    _utc_now_precise(),
                     int(attempt_id),
                 ),
             )

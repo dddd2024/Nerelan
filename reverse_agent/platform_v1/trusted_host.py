@@ -109,6 +109,81 @@ def _provider_model_refusal(row: Mapping[str, Any]) -> str | None:
     return model_refusal_error(row["failure_detail"] or "")
 
 
+# A planner binding that failed this many times in a row (no plan in between) for a
+# reason of its own is held UNAVAILABLE for PLANNER_REPEAT_TTL_SECONDS (#1300). One
+# failure may be bad luck; the planner otherwise re-picks the same cheapest binding
+# every round (2026-12-10: 15 rounds on a group member answering
+# ResourcePoolNoMatchingBinding). The hold expires, so the binding is tried again.
+PLANNER_REPEAT_FAILURES = 2
+PLANNER_REPEAT_TTL_SECONDS = 6 * 3600
+PLANNER_REPEAT_REASON = "planner_repeated_failure"
+# Planner failures that are the binding's own: the executor ran (or refused to run)
+# the chosen model. Plan-text, Goal and repository-preparation errors never count.
+_PLANNER_BINDING_PREFIXES = ("codex_", "claude_code_", "opencode_")
+_PLANNER_BINDING_CODES = frozenset({"executor_nonzero", "MODEL_UNAVAILABLE", "auth_provider_route_failure",
+                                    "model_provider_unavailable"})
+PLANNER_HISTORY_ROWS = 500
+
+
+def _planner_binding_failure(error: str) -> bool:
+    from .agent_planner import is_transient_planner_error
+    code = (error or "").removeprefix("agent_planner_error:").split(":", 1)[0]
+    return ((code in _PLANNER_BINDING_CODES or code.startswith(_PLANNER_BINDING_PREFIXES))
+            and not is_transient_planner_error(error))
+
+
+def _iso_epoch(value: Any) -> float | None:
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def _epoch_iso(value: float) -> str:
+    return datetime.fromtimestamp(value, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _planner_history_rows(conn: Any) -> dict[str, list[dict[str, Any]]]:
+    """Planner attempts as availability evidence, oldest first per binding (#1300).
+
+    Reads only the newest PLANNER_HISTORY_ROWS attempts. A plan counts as a
+    verified request. Walking back from the newest attempt to the latest plan,
+    PLANNER_REPEAT_FAILURES binding failures yield one failure row (class
+    PLANNER_REPEAT_REASON); other failures (transient, plan text, Goal) neither
+    count nor break the run. The run follows insertion order (row id). Each
+    attempt is stamped when it ended (``settled_at``); a row written before that
+    column existed uses its start, never an estimate.
+    """
+    try:
+        rows = conn.execute(
+            "SELECT * FROM (SELECT * FROM platform_goal_planning_usage ORDER BY id DESC LIMIT ?) "
+            "WHERE binding_ref != '' AND status IN ('PLANNED', 'FAILED') ORDER BY id",
+            (PLANNER_HISTORY_ROWS,)).fetchall()
+    except sqlite3.Error:
+        return {}
+    attempts: dict[str, list[tuple[str, str, float]]] = {}
+    for row in rows:
+        stamp = _iso_epoch(row["settled_at"] if "settled_at" in row.keys() and row["settled_at"]
+                           else row["created_at"])
+        if stamp is None:
+            continue
+        attempts.setdefault(row["binding_ref"], []).append((row["status"], row["error"] or "", stamp))
+    result: dict[str, list[dict[str, Any]]] = {}
+    for binding_ref, items in attempts.items():
+        out: list[dict[str, Any]] = []
+        last_ok = max((i for i, item in enumerate(items) if item[0] == "PLANNED"), default=-1)
+        if last_ok >= 0:
+            out.append({"binding_ref": binding_ref, "status": "COMPLETED", "failure_classification": "",
+                        "failure_detail": "", "updated_at": _epoch_iso(items[last_ok][2])})
+        streak = [item for item in items[last_ok + 1:] if _planner_binding_failure(item[1])]
+        if len(streak) >= PLANNER_REPEAT_FAILURES:
+            out.append({"binding_ref": binding_ref, "status": "FAILED", "failure_classification": PLANNER_REPEAT_REASON,
+                        "failure_detail": streak[-1][1][:200], "updated_at": _epoch_iso(streak[-1][2])})
+        if out:
+            result[binding_ref] = out
+    return result
+
+
 def _parked_attempt_classification(row: Mapping[str, Any]) -> str:
     """The failed attempt's own class behind a routing-retry-budget park (#1871).
 
@@ -1533,6 +1608,10 @@ class CombinedTrustedHost:
                 row = {key: row[key] for key in row.keys()}
                 row["failure_classification"] = attempt
             result.setdefault(row["binding_ref"], []).append(row)
+        # Planner attempts are evidence too (#1300); the replay reads rows oldest first.
+        for binding_ref, planner_rows in _planner_history_rows(store._conn).items():
+            merged = list(result.get(binding_ref, ())) + planner_rows
+            result[binding_ref] = sorted(merged, key=lambda item: _iso_epoch(item["updated_at"]) or 0.0)
         self._share_model_refusals(result)
         return result
 
@@ -1578,7 +1657,7 @@ class CombinedTrustedHost:
                     shared.setdefault(other, []).append({**copy, "binding_ref": other})
         for other, rows in shared.items():
             merged = history.setdefault(other, []) + rows
-            merged.sort(key=lambda item: str(item["updated_at"] or ""))
+            merged.sort(key=lambda item: _iso_epoch(item["updated_at"]) or 0.0)
             history[other] = merged
 
     def _availability_config_version(self, binding: Mapping[str, Any], connection: Mapping[str, Any]) -> str:
@@ -1681,6 +1760,9 @@ class CombinedTrustedHost:
             classification = row["failure_classification"] or ""
             if row["status"] in {"COMPLETED", "READY_FOR_REVIEW"} or classification in {"MODEL_REFUSED", "deterministic_validation_failure"}:
                 cache.remember(binding, connection, observation(now=at, success=True))
+            elif classification == PLANNER_REPEAT_REASON:
+                cache.remember(binding, connection, observation(now=at, state="UNAVAILABLE",
+                    reason=PLANNER_REPEAT_REASON, ttl_seconds=PLANNER_REPEAT_TTL_SECONDS))
             # Durable executors store "MODEL_UNAVAILABLE:<marker>"; the ordinary path stores the bare class.
             elif (refused := REVIEW_REFUSED_RE.search(f"{classification} {row['failure_detail'] or ''}")):
                 cache.remember(binding, connection, observation(now=at, state="UNAVAILABLE",
