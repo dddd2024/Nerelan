@@ -27,13 +27,13 @@ def _planning_table(conn) -> None:
         "CREATE TABLE IF NOT EXISTS platform_goal_planning_usage (id INTEGER PRIMARY KEY AUTOINCREMENT, "
         "goal_id TEXT NOT NULL, goal_revision INTEGER NOT NULL DEFAULT 1, executor_kind TEXT NOT NULL DEFAULT '', "
         "binding_ref TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, usage_status TEXT NOT NULL DEFAULT 'unknown', "
-        "error TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL)")
+        "error TEXT NOT NULL DEFAULT '', wall_seconds REAL, created_at TEXT NOT NULL)")
 
 
-def _attempt(conn, status: str, error: str, at: float, binding: str = BINDING) -> None:
+def _attempt(conn, status: str, error: str, at: float, binding: str = BINDING, wall: float = 0.0) -> None:
     conn.execute(
-        "INSERT INTO platform_goal_planning_usage (goal_id, binding_ref, status, error, created_at) "
-        "VALUES (?, ?, ?, ?, ?)", (f"goal-{at}", binding, status, error, _iso(at)))
+        "INSERT INTO platform_goal_planning_usage (goal_id, binding_ref, status, error, wall_seconds, created_at) "
+        "VALUES (?, ?, ?, ?, ?, ?)", (f"goal-{at}", binding, status, error, wall, _iso(at)))
     conn.commit()
 
 
@@ -51,7 +51,7 @@ def test_two_binding_failures_in_a_row_hold_the_planner_binding():
     _attempt(conn, "FAILED", "agent_planner_error:codex_model_id_invalid", now - 100)
     rows = _planner_history_rows(conn)[BINDING]
     assert [(r["status"], r["failure_classification"]) for r in rows] == [("FAILED", PLANNER_REPEAT_REASON)]
-    assert rows[0]["updated_at"] == _iso(now - 100)
+    assert abs(datetime.fromisoformat(rows[0]["updated_at"].replace("Z", "+00:00")).timestamp() - (now - 100)) < 1
 
 
 def test_one_failure_is_not_enough_and_a_plan_resets_the_run():
@@ -67,13 +67,46 @@ def test_one_failure_is_not_enough_and_a_plan_resets_the_run():
 def test_goal_and_plan_text_errors_and_transient_errors_never_count():
     conn = _conn()
     now = time.time()
-    _attempt(conn, "FAILED", "goal_changed_during_planning", now - 300)
-    _attempt(conn, "FAILED", "agent_plan_json_invalid", now - 200)
-    _attempt(conn, "FAILED", "agent_planner_error:executor_timeout", now - 100)
+    for i, error in enumerate(("goal_changed_during_planning", "agent_plan_json_invalid", "invalid_plan_task",
+                               "invalid_task_difficulty", "model_review_artifact_input_required",
+                               "agent_planner_error:planner_git_failed", "agent_planner_error:ExecutorRuntimeError",
+                               "agent_planner_error:executor_timeout")):
+        _attempt(conn, "FAILED", error, now - 900 + i)
     assert _planner_history_rows(conn) == {}
-    # A transient error inside the run breaks it: the streak must be the latest attempts.
-    _attempt(conn, "FAILED", "executor_nonzero", now - 50)
-    assert _planner_history_rows(conn) == {}
+
+
+def test_excluded_errors_neither_count_nor_break_the_run():
+    """Review of 271d1014: timeout, nonzero, nonzero must still hold the binding."""
+    conn = _conn()
+    now = time.time()
+    _attempt(conn, "FAILED", "agent_planner_error:executor_timeout", now - 300)
+    _attempt(conn, "FAILED", "executor_nonzero", now - 200)
+    _attempt(conn, "FAILED", "invalid_plan_task", now - 150)
+    _attempt(conn, "FAILED", "executor_nonzero", now - 100)
+    rows = _planner_history_rows(conn)[BINDING]
+    assert [r["failure_classification"] for r in rows] == [PLANNER_REPEAT_REASON]
+
+
+def test_failure_is_stamped_when_the_attempt_ended():
+    conn = _conn()
+    now = time.time()
+    _attempt(conn, "FAILED", "executor_nonzero", now - 2000, wall=10)
+    _attempt(conn, "FAILED", "executor_nonzero", now - 1000, wall=600)
+    row, = _planner_history_rows(conn)[BINDING]
+    ended = datetime.fromisoformat(row["updated_at"].replace("Z", "+00:00")).timestamp()
+    assert abs(ended - (now - 400)) < 1
+
+
+def test_only_the_newest_planning_rows_are_read(monkeypatch):
+    import reverse_agent.platform_v1.trusted_host as th
+    monkeypatch.setattr(th, "PLANNER_HISTORY_ROWS", 2)
+    conn = _conn()
+    now = time.time()
+    _attempt(conn, "FAILED", "executor_nonzero", now - 300)
+    _attempt(conn, "FAILED", "executor_nonzero", now - 200)
+    _attempt(conn, "PLANNED", "", now - 100, binding="other")
+    _attempt(conn, "PLANNED", "", now - 50, binding="other")
+    assert set(th._planner_history_rows(conn)) == {"other"}
 
 
 def test_missing_planning_table_yields_no_evidence():
@@ -113,3 +146,18 @@ def test_a_later_successful_task_on_the_binding_supersedes_the_planner_hold(monk
     connection = host._store.get_connection_public("openrouter")
     result = host._routing_availability(binding, connection, allow_paid=True, cost_class="paid_api")
     assert result["state"] == "AVAILABLE"
+
+
+def test_mixed_timestamp_formats_replay_in_time_order(monkeypatch, tmp_path):
+    """Review of 271d1014: a '+00:00' task row and a 'Z' planner row sort by time, not text."""
+    host = _no_credits_host(monkeypatch, tmp_path)
+    conn = host._task_store._conn
+    _planning_table(conn)
+    now = int(time.time()) - 60
+    _attempt(conn, "PLANNED", "", now)
+    task = host._task_store.create_task(title="t", executor_kind="opencode", binding_ref=BINDING)
+    conn.execute("UPDATE tasks SET status='FAILED', failure_classification='api_error_429', updated_at=? WHERE id=?",
+                 (datetime.fromtimestamp(now - 0.5, timezone.utc).isoformat(), task.id))
+    conn.commit()
+    rows = host._routing_availability_history()[BINDING]
+    assert [r["status"] for r in rows] == ["FAILED", "COMPLETED"]

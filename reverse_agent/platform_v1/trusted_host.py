@@ -117,44 +117,67 @@ def _provider_model_refusal(row: Mapping[str, Any]) -> str | None:
 PLANNER_REPEAT_FAILURES = 2
 PLANNER_REPEAT_TTL_SECONDS = 6 * 3600
 PLANNER_REPEAT_REASON = "planner_repeated_failure"
-# Planner errors about the Goal or the plan text, not the binding.
-_PLANNER_NOT_BINDING_PREFIXES = ("goal_", "agent_plan_", "artifact_input_", "unsupported_",
-                                 "agent_planner_requires_", "planner_base_invalid", "planner_git_")
+# Planner failures that are the binding's own: the executor ran (or refused to run)
+# the chosen model. Plan-text, Goal and repository-preparation errors never count.
+_PLANNER_BINDING_PREFIXES = ("codex_", "claude_code_", "opencode_")
+_PLANNER_BINDING_CODES = frozenset({"executor_nonzero"})
+PLANNER_HISTORY_ROWS = 500
 
 
 def _planner_binding_failure(error: str) -> bool:
     from .agent_planner import is_transient_planner_error
-    code = (error or "").removeprefix("agent_planner_error:")
-    return bool(code) and not code.startswith(_PLANNER_NOT_BINDING_PREFIXES) and not is_transient_planner_error(error)
+    code = (error or "").removeprefix("agent_planner_error:").split(":", 1)[0]
+    return ((code in _PLANNER_BINDING_CODES or code.startswith(_PLANNER_BINDING_PREFIXES))
+            and not is_transient_planner_error(error))
+
+
+def _iso_epoch(value: Any) -> float | None:
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def _epoch_iso(value: float) -> str:
+    return datetime.fromtimestamp(value, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
 
 def _planner_history_rows(conn: Any) -> dict[str, list[dict[str, Any]]]:
     """Planner attempts as availability evidence, oldest first per binding (#1300).
 
-    A plan counts as a verified request. Only a run of PLANNER_REPEAT_FAILURES
-    binding failures, the latest attempts with nothing successful after them,
-    yields a failure row (class PLANNER_REPEAT_REASON), stamped at the last one.
+    Reads only the newest PLANNER_HISTORY_ROWS attempts. A plan counts as a
+    verified request. Walking back from the newest attempt to the latest plan,
+    PLANNER_REPEAT_FAILURES binding failures yield one failure row (class
+    PLANNER_REPEAT_REASON); other failures (transient, plan text, Goal) neither
+    count nor break the run. Each attempt is stamped when it ended.
     """
     try:
         rows = conn.execute(
-            "SELECT binding_ref, status, error, created_at FROM platform_goal_planning_usage "
-            "WHERE binding_ref != '' AND status IN ('PLANNED', 'FAILED') ORDER BY created_at, id").fetchall()
+            "SELECT binding_ref, status, error, created_at, wall_seconds FROM "
+            "(SELECT * FROM platform_goal_planning_usage ORDER BY id DESC LIMIT ?) "
+            "WHERE binding_ref != '' AND status IN ('PLANNED', 'FAILED') ORDER BY id",
+            (PLANNER_HISTORY_ROWS,)).fetchall()
     except sqlite3.Error:
         return {}
-    attempts: dict[str, list[tuple[str, str, str]]] = {}
+    attempts: dict[str, list[tuple[str, str, float]]] = {}
     for row in rows:
-        attempts.setdefault(row["binding_ref"], []).append((row["status"], row["error"] or "", row["created_at"]))
+        started = _iso_epoch(row["created_at"])
+        if started is None:
+            continue
+        ended = started + max(0.0, float(row["wall_seconds"] or 0.0))
+        attempts.setdefault(row["binding_ref"], []).append((row["status"], row["error"] or "", ended))
     result: dict[str, list[dict[str, Any]]] = {}
     for binding_ref, items in attempts.items():
+        items.sort(key=lambda item: item[2])
         out: list[dict[str, Any]] = []
         last_ok = max((i for i, item in enumerate(items) if item[0] == "PLANNED"), default=-1)
         if last_ok >= 0:
             out.append({"binding_ref": binding_ref, "status": "COMPLETED", "failure_classification": "",
-                        "failure_detail": "", "updated_at": items[last_ok][2]})
-        streak = [item for item in items[last_ok + 1:] if item[0] == "FAILED" and _planner_binding_failure(item[1])]
-        if len(streak) >= PLANNER_REPEAT_FAILURES and len(streak) == len(items) - last_ok - 1:
+                        "failure_detail": "", "updated_at": _epoch_iso(items[last_ok][2])})
+        streak = [item for item in items[last_ok + 1:] if _planner_binding_failure(item[1])]
+        if len(streak) >= PLANNER_REPEAT_FAILURES:
             out.append({"binding_ref": binding_ref, "status": "FAILED", "failure_classification": PLANNER_REPEAT_REASON,
-                        "failure_detail": streak[-1][1][:200], "updated_at": streak[-1][2]})
+                        "failure_detail": streak[-1][1][:200], "updated_at": _epoch_iso(streak[-1][2])})
         if out:
             result[binding_ref] = out
     return result
@@ -1587,7 +1610,7 @@ class CombinedTrustedHost:
         # Planner attempts are evidence too (#1300); the replay reads rows oldest first.
         for binding_ref, planner_rows in _planner_history_rows(store._conn).items():
             merged = list(result.get(binding_ref, ())) + planner_rows
-            result[binding_ref] = sorted(merged, key=lambda item: item["updated_at"] or "")
+            result[binding_ref] = sorted(merged, key=lambda item: _iso_epoch(item["updated_at"]) or 0.0)
         self._share_model_refusals(result)
         return result
 
