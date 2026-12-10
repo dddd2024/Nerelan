@@ -7,25 +7,28 @@ import sys
 
 
 def main(launcher: Path) -> int:
-    launcher = launcher.resolve()
     cmd = Path(os.environ["SystemRoot"], "System32", "cmd.exe")
-    with launcher.with_name("driver.out.log").open("ab", buffering=0) as log:
-        try:
-            # The fixed filename is relative to cwd, so directory characters
-            # never enter cmd's command string.
-            result = subprocess.run(
-                [str(cmd), "/d", "/c", "start-driver.cmd"],
-                cwd=launcher.parent,
-                stdin=subprocess.DEVNULL,
-                stdout=log,
-                stderr=subprocess.STDOUT,
-                creationflags=subprocess.CREATE_NO_WINDOW,
-                check=False,
-            )
-        except OSError as exc:
-            log.write(f"Unable to start the native research launcher: {exc}\n".encode("utf-8"))
-            return 1
-    return result.returncode
+    try:
+        # A fixed relative path avoids both command-string path expansion and PATH lookup.
+        result = subprocess.run(
+            [str(cmd), "/d", "/c", r".\start-driver.cmd"],
+            cwd=launcher.parent,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+            check=False,
+        )
+        output, exit_code = result.stdout, result.returncode
+    except OSError as exc:
+        output, exit_code = f"Unable to start the native research launcher: {exc}\n".encode("utf-8"), 1
+
+    # The launcher owns the driver's redirection. Append launcher diagnostics
+    # after it exits, and keep the silent STOP path independent of the log.
+    if output:
+        with launcher.with_name("driver.out.log").open("ab") as log:
+            log.write(output)
+    return exit_code
 
 
 if __name__ == "__main__":
