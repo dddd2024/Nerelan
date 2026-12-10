@@ -377,6 +377,76 @@ class ResearchLoopTests(unittest.TestCase):
         self.assertEqual(self.state()["state"], "PAUSED_FAILING")
         self.assertEqual(len(self.goals.requests), 2)
 
+    def owner_window(self, admit_error=None):
+        """An Owner continuous run: bare launches are refused; rounds are admitted (#1939)."""
+        self.goals.windows = [SimpleNamespace(id="owner-run", status="ACTIVE", repositories=("owner/research",),
+                                              confirmation_mode="OWNER_WINDOW", continuous=True)]
+        admits = []
+
+        def refuse(goal_id, **kwargs):
+            raise AssertionError("bare launch into an owner window")
+
+        def admit(goal_id, window_id):
+            admits.append((goal_id, window_id))
+            if admit_error is not None and admit_error():
+                raise research_loop.TaskStoreError(admit_error())
+            self.goals.records[goal_id]["status"] = "RUNNING"
+
+        self.goals.launch = refuse
+        return admits, admit
+
+    def owner_loop(self, admit):
+        return ResearchLoop(self.file, goal_service=self.goals, planner=self.planner, broker_root=self.broker,
+                            repo_dir=self.repo, clock=lambda: self.now, admit=admit)
+
+    def test_owner_window_round_is_admitted_not_launched(self):
+        admits, admit = self.owner_window()
+        for _ in range(6):
+            self.owner_loop(admit).tick()
+        self.assertEqual(self.round(1)["state"], "LAUNCHED")
+        self.assertEqual(admits, [("campaign-round-1", "owner-run")])
+        self.assertEqual(self.goals.records["campaign-round-1"]["status"], "RUNNING")
+
+    def test_owner_window_admission_refusal_waits_and_retries(self):
+        refusal = ["owner_window_admit_preflight_failed:no_runnable_model"]
+        admits, admit = self.owner_window(admit_error=lambda: refusal[0] if refusal else None)
+        for _ in range(6):
+            self.owner_loop(admit).tick()
+        self.assertEqual(self.round(1)["state"], "PLANNING")
+        self.assertIn("waiting for owner window admission: owner_window_admit_preflight_failed",
+                      self.round(1)["history"][-1]["detail"])
+        self.assertEqual(len(admits), 1)  # paced, not retried every tick
+        self.now += research_loop.ADMIT_RETRY_SECONDS
+        refusal.clear()
+        self.owner_loop(admit).tick()
+        self.assertEqual(self.round(1)["state"], "LAUNCHED")
+        self.assertEqual(len(admits), 2)
+        self.assertEqual(self.state()["state"], "RUNNING")
+
+    def test_owner_window_without_host_admission_waits(self):
+        admits, _ = self.owner_window()
+        for _ in range(6):
+            self.owner_loop(None).tick()
+        self.assertEqual(self.round(1)["state"], "PLANNING")
+        self.assertIn("not a continuous run", self.round(1)["history"][-1]["detail"])
+        self.assertEqual(self.goals.records["campaign-round-1"]["status"], "PLANNED")
+
+    def test_goal_approved_outside_owner_admission_fails_only_its_round(self):
+        admits, admit = self.owner_window()
+        self.owner_loop(admit).tick()
+        self.owner_loop(admit).tick()
+        self.goals.records["campaign-round-1"]["status"] = "APPROVED"  # pre-#1939 approve-then-launch
+        for _ in range(6):
+            self.owner_loop(admit).tick()
+        self.assertEqual(self.round(1)["state"], "FAILED")
+        self.assertIn("approved outside owner window admission", self.round(1)["history"][-1]["detail"])
+        self.assertNotIn("campaign-round-1", [goal for goal, _ in admits])
+        self.now += 120
+        for _ in range(6):
+            self.owner_loop(admit).tick()
+        self.assertEqual(self.round(2)["state"], "LAUNCHED")
+        self.assertIn(("campaign-round-2", "owner-run"), admits)
+
     def test_interrupted_round_not_replayed(self):
         self.launch()
         self.complete([dict(task_id="interrupted", status="INTERRUPTED")], status="RUNNING")

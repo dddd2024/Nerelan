@@ -471,7 +471,8 @@ def test_native_routes_from_real_readiness_without_history_or_probes(readiness_h
     assert 'native' in host._runnable_bindings()
     result = host._resolve_task_model(routing_task(difficulty))
     assert result['binding_ref'] == 'native'
-    assert result['tier_source'] == 'prior'  # readiness never fabricates capability
+    # Public benchmark priors or the default: readiness never fabricates a measured tier.
+    assert result['tier_source'] in {'prior', 'benchmark'}
     assert not host._availability_cache.entries  # nor a successful request
     row = host._store.get_binding_public('native')
     connection = host._store.get_connection_public('native')
@@ -561,7 +562,8 @@ def add_magpie(host):
     host._store.upsert_connection({'connection_id': 'magpie', 'name': 'Magpie', 'provider': 'openai-compatible',
         'base_url': 'https://example.invalid/v1', 'auth_method': 'none', 'enabled': True})
     host._store.upsert_binding({'binding_id': 'magpie', 'name': 'Magpie', 'executor_id': 'opencode',
-        'connection_id': 'magpie', 'model_id': 'copilot/gpt-4.1', 'enabled': True})
+        # A model with no benchmark family: these tests are about availability, not capability.
+        'connection_id': 'magpie', 'model_id': 'copilot/unbenchmarked-model', 'enabled': True})
     return host._store.get_binding_public('magpie'), host._store.get_connection_public('magpie')
 
 
@@ -574,7 +576,7 @@ def test_unknown_magpie_eligible_available_preferred_and_refusal_preserved(readi
     assert host._resolve_task_model(routing_task())['binding_ref'] == 'magpie'
     host._availability_cache.remember(row, connection, observation(now=time.time(), error='network timeout'))
     assert host._resolve_task_model(routing_task())['binding_ref'] == 'magpie'
-    add_ready_account(host)
+    add_ready_account(host, model='unbenchmarked-native')  # equal capability: availability decides
     assert host._resolve_task_model(routing_task())['binding_ref'] == 'native'
     host._availability_cache.remember(row, connection, observation(now=time.time(), success=True))
     assert host._resolve_task_model(routing_task())['binding_ref'] == 'magpie'
@@ -673,6 +675,47 @@ def test_available_preference_includes_exploration_and_unknown_pin_is_eligible()
     available = candidate('available', 'available', cost='subscription')
     assert select([unknown, available], exploration_draw=0)['binding_ref'] == 'available'
     assert select([unknown, available], pin='unknown')['binding_ref'] == 'unknown'
+
+
+def test_a_goal_pin_routes_its_authors_and_leaves_the_review_independent(monkeypatch, tmp_path):
+    # Owner 2026-12-09 (#1956): a sweep pins a Goal to one route; its review must still
+    # be routed to another model, or Owner-window admission finds the review unbound.
+    from tests.platform_v1.test_agent_team import _team, _window_payload
+    from reverse_agent.platform_v1 import model_review_transport
+    host = fixture_host(monkeypatch, tmp_path)
+    monkeypatch.delattr(host, '_routing_availability')
+    host._availability_probe = lambda row: pytest.fail('routing must not call a provider')
+    mid = host._store.get_binding_public('mid')
+    host._store.upsert_binding({**mid, 'binding_id': 'independent', 'name': 'Independent',
+                               'model_id': 'copilot/gemini-flash-lite'})
+    monkeypatch.setattr(model_review_transport, 'validate_connection', lambda resolution, lease_provider: None)
+    refs = {row['binding_id'] for row in host._store.list_bindings_public()}
+    monkeypatch.setattr(host, '_runnable_bindings', lambda: refs)
+    connections = {row['connection_id']: row for row in host._store.list_connections_public()}
+    import time
+    cache = host._availability_cache = AvailabilityCache()
+    for row in host._store.list_bindings_public():
+        cache.remember(row, connections[row['connection_id']], observation(now=time.time(), success=True))
+    store, control, autonomy, goals = _team(monkeypatch, {})
+    goals.task_resolver = host._resolve_task_model
+    goal = goals.create({'objective': 'Pinned sweep task', 'repository': 'dddd2024/Nerelan',
+        'idempotency_key': 'pinned-sweep', 'executor_kind': mid['executor_id'], 'binding_ref': 'mid',
+        'orchestration_mode': 'agent_team'})
+    checks = [{'profile_id': 'python_pytest', 'working_directory': '.'}]
+    goals.plan(goal.id, expected_revision=1, tasks=[
+        {'id': 'A', 'title': 'A', 'instruction': 'A', 'difficulty': 2, 'dependencies': [],
+         'validation_checks': checks},
+        {'id': 'R', 'title': 'R', 'instruction': 'R', 'difficulty': 2, 'dependencies': ['A'],
+         'validation_checks': checks, 'kind': 'review', 'artifact_input': {'plan_task_id': 'A'}}])
+    goals.approve(goal.id, expected_revision=1)
+    goals.launch(goal.id, expected_revision=1,
+                 window_id=autonomy.activate({**_window_payload(goal.repository), 'max_retries': 3}).id)
+    tasks = {row['plan_task_id']: store.get_task(row['task_id']) for row in control.list_goal_tasks(goal.id)}
+    assert tasks['A'].binding_ref == 'mid'
+    review = tasks['R'].binding_ref
+    assert review and review != 'mid'
+    assert (host._store.get_binding_public(review)['model_id']
+            != host._store.get_binding_public('mid')['model_id'])
 
 
 @pytest.mark.parametrize("independent", [False, True])

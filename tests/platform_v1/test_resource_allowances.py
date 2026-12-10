@@ -95,7 +95,8 @@ class TestReading:
         stale = dict(WORKBUDDY, readAt=(NOW - timedelta(hours=1)).isoformat())
         assert ra.read_allowances(snapshot(stale), now=T)["models"] == {}
         assert ra.read_allowances({"status": "unavailable"}, now=T)["models"] == {}
-        assert ra.read_allowances(None, now=T) == {"models": {}, "credits": {}, "unattributed": [], "ambiguous": []}
+        assert ra.read_allowances(None, now=T) == {"models": {}, "credits": {}, "unattributed": [], "ambiguous": [],
+                                                  "catalog": {}}
 
 
 class TestEffectiveCost:

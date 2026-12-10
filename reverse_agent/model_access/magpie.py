@@ -92,6 +92,13 @@ def _number(value: Any, maximum: float = math.inf) -> int | float | None:
     return value
 
 
+def _rate(value: Any) -> float | None:
+    """A non-negative finite credit multiplier, else None."""
+    if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+        return None
+    return float(value)
+
+
 def parse_models(payload: Any) -> list[dict[str, Any]]:
     payload = _decode(payload)
     if not isinstance(payload, dict) or payload.get("object") != "list" or not isinstance(payload.get("data"), list):
@@ -121,6 +128,12 @@ def parse_models(payload: Any) -> list[dict[str, Any]]:
                 if isinstance(item.get("native_endpoints", []), list) else [],
             # A Magpie routing group or auto-router id, served by several member accounts.
             "is_group": model_id.startswith(("group/", "auto/")),
+            # The model's own price on its account (Owner 2026-12-08): ``free`` or a
+            # ``rate`` of 0 spends none of the account's ordinary credits; a ``rate_was``
+            # above ``rate`` is a running promotion. None when Magpie does not say.
+            "free": item.get("free") if isinstance(item.get("free"), bool) else None,
+            "rate": _rate(item.get("rate")),
+            "rate_was": _rate(item.get("rateWas")),
         })
     return result
 
@@ -226,6 +239,11 @@ def parse_quotas(payload: Any, now: datetime, max_age_seconds: float = 900) -> l
                 entry = dict(name=name, used_percent=used, remaining_percent=remaining,
                              resets_at=reset.isoformat() if reset else None,
                              unlimited=window.get("unlimited", False))
+                # Magpie marks a window "aside" when it is shown for information and does
+                # not decide whether the account can serve (workbuddy's "Credits" beside its
+                # gating "Total credits"). Kept so admission reads only gating windows.
+                if window.get("aside") is True:
+                    entry["aside"] = True
                 # Size, expiry and promotional scope of time-limited resources (#1471, #1533),
                 # kept only when Magpie states them; malformed fields invalidate the window.
                 if "promotional" in window:

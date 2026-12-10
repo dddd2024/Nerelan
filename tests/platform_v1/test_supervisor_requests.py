@@ -248,6 +248,35 @@ class TestRequestFiles:
         assert not request.exists()
         assert list((state.parent / DIRECTORY).glob("*.result.json")) == []
 
+    def test_a_draft_can_pin_every_task_to_one_binding(self, setup, state):  # noqa: F811
+        """Owner 2026-12-09: a supervisor may pin a drafted Goal to one route to exercise it."""
+        self.put(state, "pinaaaaa", {"action": "draft", "text": "do x", "repository": "owner/repo",
+                                     "binding_ref": "pinned"})
+        self.put(state, "pinbbbbb", {"action": "draft", "text": "do x", "repository": "owner/repo"})
+        assert SupervisorRequests(setup.host).poll_once() == 2
+        pinned, routed = (self.result(state, name) for name in ("pinaaaaa", "pinbbbbb"))
+        assert pinned["ok"] and routed["ok"], (pinned, routed)
+        goal = setup.host._control_store.get_goal(pinned["result"]["goals"][0]["id"])
+        other = setup.host._control_store.get_goal(routed["result"]["goals"][0]["id"])
+        assert (goal.executor_kind, goal.binding_ref) == ("codex", "pinned")
+        assert other.id != goal.id and other.binding_ref == ""  # same text, separate unpinned Goal
+        from reverse_agent.platform_v1.goal_service import PlannedTask
+        for task in goal.tasks:
+            plan = PlannedTask(task["id"], task["title"], task.get("description", ""))
+            assert setup.host._goal_service._task_route(goal, plan) == ("codex", "pinned", "single")
+
+    @pytest.mark.parametrize("binding_ref,error", [("no-such-binding", "supervisor_draft_binding_unknown"),
+                                                   ("bad name!", "supervisor_request_invalid"),
+                                                   ("off", "supervisor_draft_binding_not_usable")])
+    def test_a_draft_pin_must_name_a_usable_binding(self, setup, state, binding_ref, error):  # noqa: F811
+        setup.host._store.upsert_binding({"binding_id": "off", "name": "Off", "connection_id": "gateway",
+                                          "executor_id": "opencode", "model_id": "token-sensenova/off",
+                                          "enabled": False})
+        self.put(state, "pinccccc", {"action": "draft", "text": "do x", "repository": "owner/repo",
+                                     "binding_ref": binding_ref})
+        assert SupervisorRequests(setup.host).poll_once() == 1
+        assert self.result(state, "pinccccc")["error"] == error
+
     def test_no_directory_means_nothing_to_do(self, setup, state):  # noqa: F811
         assert SupervisorRequests(setup.host).poll_once() == 0
 

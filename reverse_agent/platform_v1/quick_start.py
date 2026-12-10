@@ -338,7 +338,13 @@ class QuickStart:
         """A local or directory project has no GitHub Issue, so #N stays plain text (#1936)."""
         return is_local_project(repository, state_dir=self._state_dir)
 
-    def draft(self, text: str, repository: str, *, preset: str = "") -> dict[str, Any]:
+    def draft(self, text: str, repository: str, *, preset: str = "",
+              pin: tuple[str, str] | None = None) -> dict[str, Any]:
+        """Draft Goals from text or Issue numbers.
+
+        ``pin`` is ``(executor_kind, binding_ref)``: every task of the drafted Goals then
+        runs on that one binding (``GoalService._task_route``), e.g. to exercise one route.
+        """
         request = parse(text, repository, local_project=self._local_project(repository))
         options = presets(self._state_dir)
         chosen = preset or request["preset"]
@@ -347,7 +353,7 @@ class QuickStart:
         exists = self._files(repository)
         specs = ([self._issue_spec(repository, number, exists) for number in request["issues"]]
                  or [self._text_spec(request["text"], exists)])
-        goals = [self._planned(repository, spec) for spec in specs]
+        goals = [self._planned(repository, spec, pin) for spec in specs]
         tasks = sum(len(goal.tasks) for goal in goals)
         drafted = []
         for goal in goals:
@@ -382,12 +388,16 @@ class QuickStart:
         return {"key": "text", "title": text.splitlines()[0][:200], "subject": "the request", "objective": text,
                 "checks": checks, "allowed_paths": allowed_paths_from_text(text), "body": text}
 
-    def _planned(self, repository: str, spec: Mapping[str, str]) -> Any:
-        digest = hashlib.sha256(spec["objective"].encode("utf-8")).hexdigest()[:16]
+    def _planned(self, repository: str, spec: Mapping[str, str], pin: tuple[str, str] | None = None) -> Any:
+        executor_kind, binding_ref = pin or ("opencode", "")
+        # A pinned draft is its own Goal; an unpinned one keeps its existing idempotency key.
+        keyed = spec["objective"] + ("|" + binding_ref if binding_ref else "")
+        digest = hashlib.sha256(keyed.encode("utf-8")).hexdigest()[:16]
         for attempt in range(1, 21):
             goal = self._goals.create({"title": spec["title"], "objective": spec["objective"], "repository": repository,
                                        "idempotency_key": f"quick-start:{repository}:{spec['key']}:{digest}:{attempt}",
-                                       "executor_kind": "opencode", "binding_ref": "", "orchestration_mode": "agent_team"})
+                                       "executor_kind": executor_kind, "binding_ref": binding_ref,
+                                       "orchestration_mode": "agent_team"})
             if goal.status in {"DRAFT", "PLANNED"} and not goal.window_id:
                 break
         else:

@@ -19,6 +19,8 @@ from .remote_jobs import JOB_ID, REQUEST_FIELDS, _atomic_json, _relative
 from .run_store import TaskStoreError
 
 ENV_CAMPAIGN = "REVERSE_AGENT_RESEARCH_CAMPAIGN"
+OWNER_WINDOW_MODE = "OWNER_WINDOW"  # control_store.OWNER_WINDOW_MODE
+ADMIT_RETRY_SECONDS = 300
 LOG = logging.getLogger(__name__)
 FINAL = {"STOPPED", "COMPLETED", "EXPIRED", "PAUSED_FAILING"}
 ROUND_FINAL = {"DONE", "FAILED", "INTERRUPTED"}
@@ -66,8 +68,11 @@ class ResearchLoop:
     """
 
     def __init__(self, campaign, *, goal_service, planner, broker_root=None,
-                 repo_dir=None, clock=time.time):
+                 repo_dir=None, clock=time.time, admit=None):
         self.config = load_campaign(campaign)
+        # Owner continuous runs launch only Goals admitted into them (#1939); the
+        # host supplies the admission, ``admit(goal_id, window_id)``.
+        self.admit = admit
         self.repo = resolve_repository_workspace(
             self.config["repository"], source_dir=repo_dir).repo_dir
         self.goals, self.planner, self.clock = goal_service, planner, clock
@@ -130,6 +135,41 @@ class ResearchLoop:
         due = [value for value in due if type(value) in (int, float) and 0 < value < 1e11]
         when = time.strftime("; earliest retry %Y-%m-%dT%H:%MZ", time.gmtime(min(due))) if due else ""
         return f"waiting for a model: {reason} ({', '.join(causes) or 'no candidates'}){when}"
+
+    def _owner_window_admit(self, record, goal, window, path):
+        """Join an Owner continuous run through its admission, never by a bare launch (#1939).
+
+        Returns True once the Goal is running there. A refusal is a wait, retried
+        every ADMIT_RETRY_SECONDS; only a Goal approved outside that admission,
+        which no Owner window will ever launch, ends the round.
+        """
+        if goal["status"] == "APPROVED":
+            record["goal_failed"] = True
+            self._event(record, "FAILED", "goal approved outside owner window admission; "
+                        "an owner window launches only goals it admits", path)
+            return False
+        if goal["status"] != "PLANNED":
+            return True
+        if self.clock() < float(record.get("admit_retry_after", 0)):
+            return False
+        reason = ""
+        if self.admit is None or not getattr(window, "continuous", False):
+            reason = "owner window is not a continuous run this host can admit into"
+        else:
+            try:
+                self.admit(goal["id"], window.id)
+            except TaskStoreError as exc:
+                reason = str(exc)
+        if not reason:
+            record.pop("admit_retry_after", None)
+            return True
+        record["admit_retry_after"] = self.clock() + ADMIT_RETRY_SECONDS
+        detail = f"waiting for owner window admission: {reason[:300]}"
+        if record["history"][-1]["detail"] != detail:
+            self._event(record, "PLANNING", detail, path)
+        else:
+            self._save(record, path)
+        return False
 
     def start(self):
         if self._thread is None:
@@ -314,7 +354,11 @@ class ResearchLoop:
                 return
             for key in ("planner_wait_attempts", "planner_wait_seen", "planner_retry_after"):
                 record.pop(key, None)
-            if goal["status"] == "PLANNED":
+            if getattr(window, "confirmation_mode", "") == OWNER_WINDOW_MODE:
+                if not self._owner_window_admit(record, goal, window, path):
+                    return
+                goal = self.goals.detail(goal["id"])
+            elif goal["status"] == "PLANNED":
                 self.goals.approve(goal["id"], expected_revision=goal["revision"])
                 goal = self.goals.detail(goal["id"])
             if goal["status"] == "APPROVED":
@@ -947,14 +991,14 @@ class MultiResearchLoop:
             loop.tick()
 
 
-def configured_loop(*, goal_service, planner, broker=None):
+def configured_loop(*, goal_service, planner, broker=None, admit=None):
     raw = os.environ.get(ENV_CAMPAIGN, "")
     paths = [item.strip() for item in raw.split(os.pathsep) if item.strip()]
     if not paths:
         return None
     broker_root = broker.profile.local_root if broker else None
     loops = [
-        ResearchLoop(path, goal_service=goal_service, planner=planner, broker_root=broker_root)
+        ResearchLoop(path, goal_service=goal_service, planner=planner, broker_root=broker_root, admit=admit)
         for path in paths
     ]
     return loops[0] if len(loops) == 1 else MultiResearchLoop(loops)

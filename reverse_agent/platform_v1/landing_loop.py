@@ -80,18 +80,28 @@ class LandingLoopController:
         goal = self.control_store.get_goal(goal_id)
         if goal.window_id != window_id:
             raise TaskStoreError("publication_window_mismatch")
+        def planned_review_task_id():
+            links = {row["plan_task_id"]: row for row in self.control_store.list_goal_tasks(goal_id)
+                     if row["goal_revision"] == goal.revision}
+            source = next((key for key, row in links.items() if row["task_id"] == task_id), None)
+            reviews = [raw for raw in goal.tasks if raw.get("kind") == "review"
+                       and raw.get("artifact_input") == {"plan_task_id": source}]
+            if source is None or len(reviews) != 1:
+                raise TaskStoreError("landing_requires_one_planned_review")
+            review_link = links.get(reviews[0]["id"])
+            if not review_link:
+                raise TaskStoreError("landing_review_task_unlinked")
+            return source, review_link["task_id"]
+
+        # Reject steps that cannot enter automatic review before they advance the
+        # shared PR branch. Repairs may relink the reviewer after publication.
+        source, review_task_id = planned_review_task_id()
         record = publication.publish_artifact(task_id, window_id=window_id, goal_id=goal_id)
         producer = store.get_task(task_id)
         if artifacts._load_evidence(producer, "ReviewRepair", producer.execution_id) is not None:
             goals._repair_rejected_reviews(goal_id)
-        links = {row["plan_task_id"]: row for row in self.control_store.list_goal_tasks(goal_id)
-                 if row["goal_revision"] == goal.revision}
-        source = next((key for key, row in links.items() if row["task_id"] == task_id), None)
-        reviews = [raw for raw in goal.tasks if raw.get("kind") == "review"
-                   and raw.get("artifact_input") == {"plan_task_id": source}]
-        if len(reviews) != 1:
-            raise TaskStoreError("landing_requires_one_planned_review")
-        review = store.get_task(links[reviews[0]["id"]]["task_id"])
+            source, review_task_id = planned_review_task_id()
+        review = store.get_task(review_task_id)
         if not artifacts.model_review_input(review):
             raise TaskStoreError("landing_requires_validate_only_review")
         accepted = artifacts._load_evidence(store.get_task(task_id), artifacts.ACCEPTED_CATEGORY,

@@ -41,7 +41,11 @@ _PROVIDER_RATE_LIMIT_REPLY_RE = re.compile(
     r"|status=429\b|\(429\b|\b(?:rpm|tpm)(?:/(?:rpm|tpm))? (?:exhausted|limit)"
     r"|\b(?:free\s+)?usage\s+limit\s+reached\b|\bout\s+of\s+its\s+allowance\b"
     r"|inference\s+exceeds\s+(?:tpm|rpm)(?:/(?:tpm|rpm))?\s+limit"
-    r"|请求频率超限|频率超限|调用频率超限|并发(?:数)?超限",
+    # Wordings seen behind 35-min "stalls" on prod (#1937): OpenCode retried them
+    # silently because none matched. Trae CN quota, the gateway's "(HTTP 429, ...)"
+    # suffix, and a provider's temporary account restriction.
+    r"|\(http\s+429\b|\brequests?\s+(?:have\s+|has\s+)?exceeded\s+(?:the\s+|your\s+)?quota\b"
+    r"|请求频率超限|频率超限|超出频率限制|调用频率超限|并发(?:数)?超限|调用功能已暂时受限|账号存在异常调用",
     re.IGNORECASE,
 )
 
@@ -121,6 +125,17 @@ _OVERLOAD_DETAIL_PREFIXES = (
 )
 
 
+def executor_failure_detail(classification: str) -> bool:
+    """The failure's detail is the executor's or provider's own text, not a model's.
+
+    Model-judging classes (model_review_rejected, deterministic_validation_failure,
+    MODEL_REFUSED, timeout, functional checks...) record what a model or a test wrote,
+    which may quote provider errors; their detail is never read as a provider answer.
+    """
+    classification = classification or ""
+    return classification in _OVERLOAD_DETAIL_CLASSES or classification.startswith(_OVERLOAD_DETAIL_PREFIXES)
+
+
 def transient_overload(classification: str, detail: str) -> bool:
     """Return True for explicit provider overload or allowlisted generic/host failures with overload detail.
 
@@ -143,6 +158,99 @@ def transient_overload(classification: str, detail: str) -> bool:
 def availability_error(value: str) -> str | None:
     text = (value or '').lower()
     return next((marker.replace(' ', '_') for marker in UNAVAILABLE_MARKERS if marker in text or marker.replace(' ', '_') in text), None)
+
+
+# Markers that name the model itself, so they can be read from any failure's detail,
+# whatever the executor called the failure (#1945). The broader markers above ("not
+# allowed", ...) also occur in ordinary agent tool errors and stay class-gated.
+MODEL_REFUSAL_MARKERS = ('model_not_supported', 'model is not supported', 'model_not_found',
+                         'not allowed for user type')
+
+
+# The upstream's own HTTP 4xx answer, read field by field in the formats executors
+# record it (#1945); free text around a status is never searched:
+#   opencode     "name=APIError message=Copilot: The requested model is not supported. status=400"
+#                (``_single_error_diagnostic``: name/code/message/msg fields and status=, any order)
+#   Claude Code  "API Error: 400 Copilot: The requested model is not supported."
+#                "API Error: 400 {"error": {"code": "model_not_supported", ...}}"
+#   Codex        "(HTTP 400, model_not_supported, request id ...)"
+#   any          "HTTP 404 {"error": {"code": "model_not_found", ...}}"
+# In a JSON body only the error object's code, type and message count.
+_KV_FIELD = re.compile(r"(?:(?<=\s)|^)(name|code|message|msg|status)=")
+_CLAUDE_API_ERROR = re.compile(r"\bAPI Error:\s*4\d\d\b\s*(?P<body>.*)$")
+_CODEX_HTTP_CODE = re.compile(r"\(HTTP\s*4\d\d,\s*(?P<code>[A-Za-z0-9_.-]+)\s*[,)]")
+_JSON_AFTER_4XX = re.compile(r"\b(?:HTTP\s*|status(?:_code)?\s*[=:]\s*)4\d\d\b\s*(?P<body>\{.*)$", re.IGNORECASE)
+# Codex relays a provider error body without its status: "Terminal: {"error": {...,
+# "type": "invalid_request_error"}}". Only that error type counts as a 4xx answer.
+_CODEX_TERMINAL_JSON = re.compile(r"\bTerminal:\s*(?P<body>\{.*)$")
+_REFUSAL_TOKENS = tuple(
+    (marker.replace(' ', '_'), re.compile(r"(?<![\w./\-])(?:%s|%s)(?![\w-])(?!\.\w)"
+                                          % (re.escape(marker), re.escape(marker.replace(' ', '_'))), re.IGNORECASE))
+    for marker in MODEL_REFUSAL_MARKERS)
+
+
+def _kv_provider_fields(line: str) -> list[str]:
+    """code/message/msg values of an opencode diagnostic line whose status= field is 4xx."""
+    found = list(_KV_FIELD.finditer(line))
+    fields: list[tuple[str, str]] = []
+    for index, match in enumerate(found):
+        stop = found[index + 1].start() if index + 1 < len(found) else len(line)
+        fields.append((match.group(1), line[match.end():stop].strip()))
+    # ``_single_error_diagnostic`` may omit ``name``; its 4xx ``status=`` field marks the
+    # line as a provider answer whatever the field order.
+    if not any(key == 'status' and re.fullmatch(r"4\d\d", value) for key, value in fields):
+        return []
+    return [value for key, value in fields if key in {'code', 'message', 'msg'}]
+
+
+def _json_error_fields(body: str) -> list[str]:
+    """code/type/message of the error object in a JSON provider body."""
+    try:
+        payload, _ = json.JSONDecoder().raw_decode(body.strip())
+    except ValueError:
+        return []
+    if not isinstance(payload, dict):
+        return []
+    error = payload.get('error', payload)
+    if isinstance(error, str):
+        return [error]
+    if not isinstance(error, dict):
+        return []
+    return [str(error[key]) for key in ('code', 'type', 'message') if isinstance(error.get(key), str)]
+
+
+def _provider_answer_fields(line: str) -> list[str]:
+    fields = _kv_provider_fields(line)
+    claude = _CLAUDE_API_ERROR.search(line)
+    if claude:
+        body = claude.group('body')
+        fields += _json_error_fields(body) if body.lstrip().startswith('{') else [body]
+    fields += [match.group('code') for match in _CODEX_HTTP_CODE.finditer(line)]
+    for match in _JSON_AFTER_4XX.finditer(line):
+        fields += _json_error_fields(match.group('body'))
+    terminal = _CODEX_TERMINAL_JSON.search(line)
+    if terminal:
+        body = _json_error_fields(terminal.group('body'))
+        if 'invalid_request_error' in body:
+            fields += body
+    return fields
+
+
+MODEL_REFUSAL_CODES = frozenset(marker.replace(' ', '_') for marker in MODEL_REFUSAL_MARKERS)
+
+
+def model_refusal_error(value: str) -> str | None:
+    """The marker of an upstream refusing the model itself, else None (#1945).
+
+    Only a model-naming marker in a field of a provider 4xx answer counts (see the
+    formats above); text an agent printed around a status never does.
+    """
+    for line in (value or '').splitlines():
+        for field in _provider_answer_fields(line):
+            for marker, token in _REFUSAL_TOKENS:
+                if token.search(field):
+                    return marker
+    return None
 
 
 # A billing answer that says the account has no credits to spend is not a
@@ -308,7 +416,14 @@ class AvailabilityCache:
               recent_success: float | None = None,
               recovered_at: float | None = None,
               credit_recovered_at: float | None = None,
-              config_version: str | None = None) -> dict[str, Any]:
+              config_version: str | None = None,
+              probe_gate: Callable[[], str | None] | None = None) -> dict[str, Any]:
+        """Cached availability, probing an unverified binding when allowed.
+
+        ``probe_gate`` is asked only at the moment a probe would be sent; a reason it
+        returns (e.g. the upstream's quota is known to be spent) skips the probe
+        without spending the one-per-minute probe slot or recording a failure (#1948).
+        """
         now = time.time() if now is None else now
         with self.lock:
             cache_key = self.key(binding, connection)
@@ -345,6 +460,9 @@ class AvailabilityCache:
             owner_account = native_owner_account(binding, connection)
             if not allow_probe or owner_account or probe is None or now < self.next_probe:
                 return {'state': 'UNKNOWN', 'reason': invalidation_reason or 'unverified'}
+            held = probe_gate() if probe_gate is not None else None
+            if held:
+                return {'state': 'UNKNOWN', 'reason': 'probe_held:' + held}
             self.next_probe = now + 60
             try:
                 value = probe(binding)

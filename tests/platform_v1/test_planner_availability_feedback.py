@@ -1,0 +1,243 @@
+"""Planner attempts feed model availability (#1300).
+
+2026-12-10 production: the research campaign's planner picked
+``magpie-group-nerelan-deepseek-v4-flash`` for 15 rounds in a row; every run
+failed in ~10 s (the group member answered ResourcePoolNoMatchingBinding), and
+nothing told routing, because availability was replayed from task rows only.
+"""
+from __future__ import annotations
+
+import sqlite3
+import time
+from datetime import datetime, timezone
+
+from reverse_agent.platform_v1.trusted_host import (
+    PLANNER_REPEAT_REASON, PLANNER_REPEAT_TTL_SECONDS, _planner_history_rows)
+from tests.platform_v1.test_provider_error_classification import _no_credits_host
+
+BINDING = "openrouter-paid"
+
+
+def _iso(ts: float) -> str:
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _planning_table(conn) -> None:
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS platform_goal_planning_usage (id INTEGER PRIMARY KEY AUTOINCREMENT, "
+        "goal_id TEXT NOT NULL, goal_revision INTEGER NOT NULL DEFAULT 1, executor_kind TEXT NOT NULL DEFAULT '', "
+        "binding_ref TEXT NOT NULL DEFAULT '', status TEXT NOT NULL, usage_status TEXT NOT NULL DEFAULT 'unknown', "
+        "error TEXT NOT NULL DEFAULT '', wall_seconds REAL, created_at TEXT NOT NULL, "
+        "settled_at TEXT NOT NULL DEFAULT '')")
+
+
+def _attempt(conn, status: str, error: str, at: float, binding: str = BINDING, wall: float = 0.0,
+             settled: float | None = None) -> None:
+    """One attempt that started at ``at`` and ended at ``settled`` (default: at + wall)."""
+    end = at + wall if settled is None else settled
+    conn.execute(
+        "INSERT INTO platform_goal_planning_usage (goal_id, binding_ref, status, error, wall_seconds, created_at, "
+        "settled_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (f"goal-{at}", binding, status, error, wall, _iso(at), _iso(end) if end else ""))
+    conn.commit()
+
+
+def _conn():
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    _planning_table(conn)
+    return conn
+
+
+def test_two_binding_failures_in_a_row_hold_the_planner_binding():
+    conn = _conn()
+    now = time.time()
+    _attempt(conn, "FAILED", "executor_nonzero", now - 2000)
+    _attempt(conn, "FAILED", "agent_planner_error:codex_model_id_invalid", now - 100)
+    rows = _planner_history_rows(conn)[BINDING]
+    assert [(r["status"], r["failure_classification"]) for r in rows] == [("FAILED", PLANNER_REPEAT_REASON)]
+    assert abs(datetime.fromisoformat(rows[0]["updated_at"].replace("Z", "+00:00")).timestamp() - (now - 100)) < 1
+
+
+def test_one_failure_is_not_enough_and_a_plan_resets_the_run():
+    conn = _conn()
+    now = time.time()
+    _attempt(conn, "FAILED", "executor_nonzero", now - 3000)
+    _attempt(conn, "PLANNED", "", now - 2000)
+    _attempt(conn, "FAILED", "executor_nonzero", now - 100)
+    rows = _planner_history_rows(conn)[BINDING]
+    assert [r["status"] for r in rows] == ["COMPLETED"]
+
+
+def test_goal_and_plan_text_errors_and_transient_errors_never_count():
+    conn = _conn()
+    now = time.time()
+    for i, error in enumerate(("goal_changed_during_planning", "agent_plan_json_invalid", "invalid_plan_task",
+                               "invalid_task_difficulty", "model_review_artifact_input_required",
+                               "agent_planner_error:planner_git_failed", "agent_planner_error:ExecutorRuntimeError",
+                               "agent_planner_error:executor_timeout")):
+        _attempt(conn, "FAILED", error, now - 900 + i)
+    assert _planner_history_rows(conn) == {}
+
+
+def test_excluded_errors_neither_count_nor_break_the_run():
+    """Review of 271d1014: timeout, nonzero, nonzero must still hold the binding."""
+    conn = _conn()
+    now = time.time()
+    _attempt(conn, "FAILED", "agent_planner_error:executor_timeout", now - 300)
+    _attempt(conn, "FAILED", "executor_nonzero", now - 200)
+    _attempt(conn, "FAILED", "invalid_plan_task", now - 150)
+    _attempt(conn, "FAILED", "executor_nonzero", now - 100)
+    rows = _planner_history_rows(conn)[BINDING]
+    assert [r["failure_classification"] for r in rows] == [PLANNER_REPEAT_REASON]
+
+
+def test_each_attempt_is_stamped_when_it_ended_and_legacy_rows_at_their_start():
+    conn = _conn()
+    now = time.time()
+    _attempt(conn, "FAILED", "executor_nonzero", now - 2000, wall=10)
+    _attempt(conn, "FAILED", "executor_nonzero", now - 1000, wall=600)
+    row, = _planner_history_rows(conn)[BINDING]
+    assert abs(_stamp(row) - (now - 400)) < 1
+    _attempt(conn, "PLANNED", "", now - 300, binding="legacy", settled=0)
+    legacy, = _planner_history_rows(conn)["legacy"]
+    assert abs(_stamp(legacy) - (now - 300)) < 1
+
+
+def test_only_the_newest_planning_rows_are_read(monkeypatch):
+    import reverse_agent.platform_v1.trusted_host as th
+    monkeypatch.setattr(th, "PLANNER_HISTORY_ROWS", 2)
+    conn = _conn()
+    now = time.time()
+    _attempt(conn, "FAILED", "executor_nonzero", now - 300)
+    _attempt(conn, "FAILED", "executor_nonzero", now - 200)
+    _attempt(conn, "PLANNED", "", now - 100, binding="other")
+    _attempt(conn, "PLANNED", "", now - 50, binding="other")
+    assert set(th._planner_history_rows(conn)) == {"other"}
+
+
+def test_missing_planning_table_yields_no_evidence():
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    assert _planner_history_rows(conn) == {}
+
+
+def test_routing_reads_the_planner_hold_as_bounded_unavailability(monkeypatch, tmp_path):
+    host = _no_credits_host(monkeypatch, tmp_path)
+    conn = host._task_store._conn
+    _planning_table(conn)
+    now = time.time()
+    _attempt(conn, "FAILED", "executor_nonzero", now - 1900)
+    _attempt(conn, "FAILED", "executor_nonzero", now - 10)
+    binding = host._store.get_binding_public(BINDING)
+    connection = host._store.get_connection_public("openrouter")
+    result = host._routing_availability(binding, connection, allow_paid=True, cost_class="paid_api")
+    assert result["state"] == "UNAVAILABLE"
+    assert result["reason"] == PLANNER_REPEAT_REASON
+    # Held, not excluded for good: the hold expires and the binding is offered again.
+    assert abs(result["expires_at"] - (now - 10 + PLANNER_REPEAT_TTL_SECONDS)) < 5
+
+
+def test_a_later_successful_task_on_the_binding_supersedes_the_planner_hold(monkeypatch, tmp_path):
+    host = _no_credits_host(monkeypatch, tmp_path)
+    conn = host._task_store._conn
+    _planning_table(conn)
+    now = time.time()
+    _attempt(conn, "FAILED", "executor_nonzero", now - 1900)
+    _attempt(conn, "FAILED", "executor_nonzero", now - 1000)
+    task = host._task_store.create_task(title="ok", executor_kind="opencode", binding_ref=BINDING)
+    conn.execute("UPDATE tasks SET status='COMPLETED', updated_at=? WHERE id=?",
+                 (datetime.fromtimestamp(now - 10, timezone.utc).isoformat(), task.id))
+    conn.commit()
+    binding = host._store.get_binding_public(BINDING)
+    connection = host._store.get_connection_public("openrouter")
+    result = host._routing_availability(binding, connection, allow_paid=True, cost_class="paid_api")
+    assert result["state"] == "AVAILABLE"
+
+
+def test_mixed_timestamp_formats_replay_in_time_order(monkeypatch, tmp_path):
+    """Review of 271d1014: a '+00:00' task row and a 'Z' planner row sort by time, not text."""
+    host = _no_credits_host(monkeypatch, tmp_path)
+    conn = host._task_store._conn
+    _planning_table(conn)
+    now = int(time.time()) - 60
+    _attempt(conn, "PLANNED", "", now)
+    task = host._task_store.create_task(title="t", executor_kind="opencode", binding_ref=BINDING)
+    conn.execute("UPDATE tasks SET status='FAILED', failure_classification='api_error_429', updated_at=? WHERE id=?",
+                 (datetime.fromtimestamp(now - 0.5, timezone.utc).isoformat(), task.id))
+    conn.commit()
+    rows = host._routing_availability_history()[BINDING]
+    assert [r["status"] for r in rows] == ["FAILED", "COMPLETED"]
+
+
+def _stamp(row) -> float:
+    return datetime.fromisoformat(row["updated_at"].replace("Z", "+00:00")).timestamp()
+
+
+def test_a_plan_that_ends_after_a_cached_hold_releases_it(monkeypatch, tmp_path):
+    """Review of f6c246f7: a later plan must not be skipped as older than the cached hold."""
+    host = _no_credits_host(monkeypatch, tmp_path)
+    conn = host._task_store._conn
+    _planning_table(conn)
+    now = time.time()
+    _attempt(conn, "FAILED", "executor_nonzero", now - 200, wall=20)
+    _attempt(conn, "FAILED", "executor_nonzero", now - 150, wall=30)
+    binding = host._store.get_binding_public(BINDING)
+    connection = host._store.get_connection_public("openrouter")
+    assert host._routing_availability(binding, connection, allow_paid=True,
+                                      cost_class="paid_api")["state"] == "UNAVAILABLE"
+    _attempt(conn, "PLANNED", "", now - 125, wall=30)  # started before the hold was cached, ended after
+    assert host._routing_availability(binding, connection, allow_paid=True,
+                                      cost_class="paid_api")["state"] == "AVAILABLE"
+
+
+def test_the_control_store_records_when_each_attempt_ended():
+    from reverse_agent.platform_v1.control_store import PlatformControlStore
+    from reverse_agent.platform_v1.run_store import TaskStore
+    control = PlatformControlStore(TaskStore(":memory:"))
+    running = control.record_planning_usage("goal-x", goal_revision=1, executor_kind="opencode",
+                                            binding_ref=BINDING, status="RUNNING", usage_status="unknown")
+    done = control.record_planning_usage("goal-y", goal_revision=1, executor_kind="opencode",
+                                         binding_ref=BINDING, status="PLANNED", usage_status="unknown")
+    conn = control._conn if hasattr(control, "_conn") else control.store._conn
+    settled = dict(conn.execute("SELECT id, settled_at FROM platform_goal_planning_usage").fetchall())
+    assert settled[running] == "" and settled[done]
+    control.settle_planning_usage(running, executor_kind="opencode", status="FAILED", usage_status="unknown",
+                                  error="executor_nonzero", wall_seconds=10.0)
+    assert conn.execute("SELECT settled_at FROM platform_goal_planning_usage WHERE id=?", (running,)).fetchone()[0]
+
+
+def test_a_later_plan_resets_the_run_in_insertion_order():
+    conn = _conn()
+    now = time.time()
+    _attempt(conn, "FAILED", "executor_nonzero", now - 300, wall=250)
+    _attempt(conn, "FAILED", "executor_nonzero", now - 280, wall=250)
+    _attempt(conn, "PLANNED", "", now - 270)
+    assert [r["status"] for r in _planner_history_rows(conn)[BINDING]] == ["COMPLETED"]
+
+
+def test_a_completed_task_after_the_failures_is_not_overridden(monkeypatch, tmp_path):
+    host = _no_credits_host(monkeypatch, tmp_path)
+    conn = host._task_store._conn
+    _planning_table(conn)
+    now = time.time()
+    _attempt(conn, "FAILED", "executor_nonzero", now - 400, wall=10)
+    _attempt(conn, "FAILED", "executor_nonzero", now - 300, wall=10)
+    task = host._task_store.create_task(title="ok", executor_kind="opencode", binding_ref=BINDING)
+    conn.execute("UPDATE tasks SET status='COMPLETED', updated_at=? WHERE id=?",
+                 (datetime.fromtimestamp(now - 60, timezone.utc).isoformat(), task.id))
+    conn.commit()
+    binding = host._store.get_binding_public(BINDING)
+    connection = host._store.get_connection_public("openrouter")
+    for _ in range(3):
+        assert host._routing_availability(binding, connection, allow_paid=True,
+                                          cost_class="paid_api")["state"] == "AVAILABLE"
+
+
+def test_opencode_unprefixed_model_failures_count():
+    for code in ("MODEL_UNAVAILABLE", "auth_provider_route_failure", "model_provider_unavailable"):
+        conn = _conn()
+        now = time.time()
+        _attempt(conn, "FAILED", code, now - 200)
+        _attempt(conn, "FAILED", code, now - 100)
+        assert [r["failure_classification"] for r in _planner_history_rows(conn)[BINDING]] == [PLANNER_REPEAT_REASON]

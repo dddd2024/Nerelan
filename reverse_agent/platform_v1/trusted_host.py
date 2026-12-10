@@ -79,6 +79,111 @@ def _upstream_namespace(binding: Mapping[str, Any] | None) -> str:
     return upstream_namespace((binding or {}).get("model_id"))
 
 
+# Rows the availability replay reads as the binding working (see _routing_availability).
+_SUCCESS_EVIDENCE_CLASSES = frozenset({"MODEL_REFUSED", "deterministic_validation_failure"})
+
+
+def _provider_model_refusal(row: Mapping[str, Any]) -> str | None:
+    """The upstream's refusal of the model this attempt recorded, else None (#1945).
+
+    A ``MODEL_UNAVAILABLE:<marker>`` class says so already; any other failed attempt
+    counts only when its detail is a provider 4xx naming the model. A class the replay
+    reads as success evidence never counts.
+    """
+    from .model_availability import (MODEL_REFUSAL_CODES, availability_error, executor_failure_detail,
+                                     model_refusal_error)
+    classification = row["failure_classification"] or ""
+    if row["status"] not in {"FAILED", "BLOCKED"} or classification in _SUCCESS_EVIDENCE_CLASSES:
+        return None
+    if classification == "MODEL_UNAVAILABLE" or classification.startswith("MODEL_UNAVAILABLE:"):
+        # Execution stores the classified marker either in the class or, for a bare
+        # MODEL_UNAVAILABLE, as the row's detail (durable_execution's availability check).
+        marker = availability_error(classification) or availability_error(row["failure_detail"] or "")
+        if marker in MODEL_REFUSAL_CODES:
+            return marker
+        return None
+    # Only an execution failure's detail is the provider's answer; a review's findings or a
+    # test's output may quote one (review of 537d2124).
+    if row["status"] != "FAILED" or not executor_failure_detail(classification):
+        return None
+    return model_refusal_error(row["failure_detail"] or "")
+
+
+# A planner binding that failed this many times in a row (no plan in between) for a
+# reason of its own is held UNAVAILABLE for PLANNER_REPEAT_TTL_SECONDS (#1300). One
+# failure may be bad luck; the planner otherwise re-picks the same cheapest binding
+# every round (2026-12-10: 15 rounds on a group member answering
+# ResourcePoolNoMatchingBinding). The hold expires, so the binding is tried again.
+PLANNER_REPEAT_FAILURES = 2
+PLANNER_REPEAT_TTL_SECONDS = 6 * 3600
+PLANNER_REPEAT_REASON = "planner_repeated_failure"
+# Planner failures that are the binding's own: the executor ran (or refused to run)
+# the chosen model. Plan-text, Goal and repository-preparation errors never count.
+_PLANNER_BINDING_PREFIXES = ("codex_", "claude_code_", "opencode_")
+_PLANNER_BINDING_CODES = frozenset({"executor_nonzero", "MODEL_UNAVAILABLE", "auth_provider_route_failure",
+                                    "model_provider_unavailable"})
+PLANNER_HISTORY_ROWS = 500
+
+
+def _planner_binding_failure(error: str) -> bool:
+    from .agent_planner import is_transient_planner_error
+    code = (error or "").removeprefix("agent_planner_error:").split(":", 1)[0]
+    return ((code in _PLANNER_BINDING_CODES or code.startswith(_PLANNER_BINDING_PREFIXES))
+            and not is_transient_planner_error(error))
+
+
+def _iso_epoch(value: Any) -> float | None:
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def _epoch_iso(value: float) -> str:
+    return datetime.fromtimestamp(value, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+
+
+def _planner_history_rows(conn: Any) -> dict[str, list[dict[str, Any]]]:
+    """Planner attempts as availability evidence, oldest first per binding (#1300).
+
+    Reads only the newest PLANNER_HISTORY_ROWS attempts. A plan counts as a
+    verified request. Walking back from the newest attempt to the latest plan,
+    PLANNER_REPEAT_FAILURES binding failures yield one failure row (class
+    PLANNER_REPEAT_REASON); other failures (transient, plan text, Goal) neither
+    count nor break the run. The run follows insertion order (row id). Each
+    attempt is stamped when it ended (``settled_at``); a row written before that
+    column existed uses its start, never an estimate.
+    """
+    try:
+        rows = conn.execute(
+            "SELECT * FROM (SELECT * FROM platform_goal_planning_usage ORDER BY id DESC LIMIT ?) "
+            "WHERE binding_ref != '' AND status IN ('PLANNED', 'FAILED') ORDER BY id",
+            (PLANNER_HISTORY_ROWS,)).fetchall()
+    except sqlite3.Error:
+        return {}
+    attempts: dict[str, list[tuple[str, str, float]]] = {}
+    for row in rows:
+        stamp = _iso_epoch(row["settled_at"] if "settled_at" in row.keys() and row["settled_at"]
+                           else row["created_at"])
+        if stamp is None:
+            continue
+        attempts.setdefault(row["binding_ref"], []).append((row["status"], row["error"] or "", stamp))
+    result: dict[str, list[dict[str, Any]]] = {}
+    for binding_ref, items in attempts.items():
+        out: list[dict[str, Any]] = []
+        last_ok = max((i for i, item in enumerate(items) if item[0] == "PLANNED"), default=-1)
+        if last_ok >= 0:
+            out.append({"binding_ref": binding_ref, "status": "COMPLETED", "failure_classification": "",
+                        "failure_detail": "", "updated_at": _epoch_iso(items[last_ok][2])})
+        streak = [item for item in items[last_ok + 1:] if _planner_binding_failure(item[1])]
+        if len(streak) >= PLANNER_REPEAT_FAILURES:
+            out.append({"binding_ref": binding_ref, "status": "FAILED", "failure_classification": PLANNER_REPEAT_REASON,
+                        "failure_detail": streak[-1][1][:200], "updated_at": _epoch_iso(streak[-1][2])})
+        if out:
+            result[binding_ref] = out
+    return result
+
+
 def _parked_attempt_classification(row: Mapping[str, Any]) -> str:
     """The failed attempt's own class behind a routing-retry-budget park (#1871).
 
@@ -94,6 +199,14 @@ def _parked_attempt_classification(row: Mapping[str, Any]) -> str:
     if not isinstance(decision, Mapping) or decision.get("reason") != "routing_retry_budget_exhausted":
         return ""
     return str(decision.get("attempt_classification") or "")
+
+
+# Refusals the account itself gave (or its quarantine): even a 4-token availability
+# probe would only collect another refusal until they lift (#1948).
+_PROBE_HOLD_REASONS = frozenset({"account_quarantined", "limit_hit", "limit_reached"})
+# A FRESH reading of a spent account is tested by one probe per upstream per hour; a
+# still-valid verified answer from the account outranks the reading (Owner 2026-12-08).
+READING_PROBE_INTERVAL_SECONDS = 3600.0
 
 
 class CombinedTrustedHost:
@@ -702,6 +815,40 @@ class CombinedTrustedHost:
         """Owner-confirmed window over exact Goals. Terminal entry only; never on a router."""
         return self._owner_window_admission.admit(request.pop("goal_ids"), **request)
 
+    def _admit_research_goal(self, goal_id: str, window_id: str) -> Any:
+        """A research round's Goal joins the Owner's continuous run over its repository (#1939).
+
+        The same one-request admission a supervising agent asks for: Owner
+        settings must enable supervisor activation (latched at host start and
+        still on), the Goal must be PLANNED,
+        preflight runs, the window keeps its bounds, and the receipt names the
+        research loop. Only an existing continuous run is joined; none is opened.
+        """
+        from .quick_start import presets, window_request
+        # The switch as latched at host start, as for a supervisor's request file: a
+        # later edit of the settings file cannot turn admission on without a restart.
+        if not self._supervisor_requests.enabled_at_start():
+            raise TaskStoreError("owner_window_supervisor_activation_disabled")
+        window = self._control_store.get_window(window_id)
+        if window.status != "ACTIVE" or not window.continuous:
+            raise TaskStoreError("research_window_not_continuous")
+        admission = self._owner_window_admission
+        # An append must match the run's own settings; take the preset that gives them.
+        settings = (window.max_concurrent_tasks, window.max_retries, tuple(window.capabilities),
+                    window.max_cost_micro_units)
+
+        def gives(values: dict[str, Any]) -> tuple[Any, ...]:
+            request = window_request(values, [], tasks=1)
+            return (request["max_concurrent"], request["max_retries"], tuple(request["capabilities"]),
+                    request["max_cost_micro_units"])
+
+        preset = next((name for name, values in presets(admission._state_dir()).items()
+                       if values.get("continuous") is True and gives(values) == settings), None)
+        if preset is None:
+            raise TaskStoreError("research_window_settings_match_no_preset")
+        return admission.admit_once_from_supervisor(
+            [goal_id], preset=preset, requested_by="research_loop", append_to_window=window_id)
+
     @property
     def store(self) -> ModelProfileStore:
         return self._store
@@ -1132,7 +1279,11 @@ class CombinedTrustedHost:
         inherit_group_availability(candidates, owner.get("groups", {}), paced_providers)
         # Legacy labels only identify optional pins; unpinned tasks use the full pool.
         entry = self._store.get_agent_roster_public()["roles"].get(role, {})
-        pin = getattr(goal, "binding_ref", "") or (entry.get("binding_id", "") if entry.get("pin") else "")
+        # A Goal's pin names its authoring route; a review is never pinned to it, because the
+        # reviewer must differ from the author (Owner 2026-12-09, #1956).
+        reviewing = task.kind == "review" or task.agent_role == "reviewer"
+        goal_pin = "" if reviewing else getattr(goal, "binding_ref", "")
+        pin = goal_pin or (entry.get("binding_id", "") if entry.get("pin") else "")
         failed = by_id.get(failed_binding, {})
         tier = failed_tier if failed_tier is not None else (
             capability(served_model(failed.get("model_id", ""), owner.get("groups", {})), profiles.get(failed_binding, {}),
@@ -1457,7 +1608,57 @@ class CombinedTrustedHost:
                 row = {key: row[key] for key in row.keys()}
                 row["failure_classification"] = attempt
             result.setdefault(row["binding_ref"], []).append(row)
+        # Planner attempts are evidence too (#1300); the replay reads rows oldest first.
+        for binding_ref, planner_rows in _planner_history_rows(store._conn).items():
+            merged = list(result.get(binding_ref, ())) + planner_rows
+            result[binding_ref] = sorted(merged, key=lambda item: _iso_epoch(item["updated_at"]) or 0.0)
+        self._share_model_refusals(result)
         return result
+
+    def _share_model_refusals(self, history: dict[str, list[Any]]) -> None:
+        """Give each binding the model refusals its siblings on the same route received (#1945).
+
+        "Model not supported" is the upstream's answer for a (connection, model), whatever
+        agent harness sent the request, so a refusal seen through Claude Code also rests the
+        Codex binding of the same route. Only refusals that name the model are shared; a
+        sibling's own later success still wins, because replay is in time order.
+        """
+        from ..model_access.contracts import anthropic_endpoint
+        from .resource_allowances import gateway_connection
+        try:
+            bindings = self._store.list_bindings_public()
+            # Every endpoint an agent may use on the connection must be the gateway: a
+            # separate Anthropic URL (Claude Code's) is another upstream.
+            gateways = {c["connection_id"] for c in self._store.list_connections_public()
+                        if gateway_connection(c) and all(gateway_connection({"base_url": url})
+                                                         for url in (anthropic_endpoint(c),) if url)}
+        except Exception:  # noqa: BLE001 - sharing is advisory; each binding keeps its own evidence
+            return
+        # Only a gateway forwards every agent's request for a model to the same upstream,
+        # so only there does one agent's refusal speak for the others; a direct connection
+        # may serve different endpoints (e.g. a separate Anthropic one) per executor.
+        route = {b.get("binding_id"): (b.get("model_id"), b.get("connection_id")) for b in bindings
+                 if b.get("binding_id") and b.get("model_id") and b.get("connection_id") in gateways}
+        members: dict[tuple[Any, Any], list[str]] = {}
+        for binding_id, key in route.items():
+            members.setdefault(key, []).append(binding_id)
+        shared: dict[str, list[Any]] = {}
+        for ref, rows in history.items():
+            siblings = [other for other in members.get(route.get(ref), ()) if other != ref]
+            if not siblings:
+                continue
+            for row in rows:
+                marker = _provider_model_refusal(row)
+                if marker is None:
+                    continue
+                copy = {key: row[key] for key in row.keys()}
+                copy.update(binding_ref=None, status="FAILED", failure_classification=f"MODEL_UNAVAILABLE:{marker}")
+                for other in siblings:
+                    shared.setdefault(other, []).append({**copy, "binding_ref": other})
+        for other, rows in shared.items():
+            merged = history.setdefault(other, []) + rows
+            merged.sort(key=lambda item: _iso_epoch(item["updated_at"]) or 0.0)
+            history[other] = merged
 
     def _availability_config_version(self, binding: Mapping[str, Any], connection: Mapping[str, Any]) -> str:
         """Stable hash of public routing/endpoint fields so config edits clear stale probe holds."""
@@ -1559,12 +1760,19 @@ class CombinedTrustedHost:
             classification = row["failure_classification"] or ""
             if row["status"] in {"COMPLETED", "READY_FOR_REVIEW"} or classification in {"MODEL_REFUSED", "deterministic_validation_failure"}:
                 cache.remember(binding, connection, observation(now=at, success=True))
+            elif classification == PLANNER_REPEAT_REASON:
+                cache.remember(binding, connection, observation(now=at, state="UNAVAILABLE",
+                    reason=PLANNER_REPEAT_REASON, ttl_seconds=PLANNER_REPEAT_TTL_SECONDS))
             # Durable executors store "MODEL_UNAVAILABLE:<marker>"; the ordinary path stores the bare class.
             elif (refused := REVIEW_REFUSED_RE.search(f"{classification} {row['failure_detail'] or ''}")):
                 cache.remember(binding, connection, observation(now=at, state="UNAVAILABLE",
                     reason=refused.group(1), ttl_seconds=REVIEW_REFUSED_TTL_SECONDS))
             elif classification == "MODEL_UNAVAILABLE" or classification.startswith("MODEL_UNAVAILABLE:"):
                 cache.remember(binding, connection, observation(now=at, error=row["failure_detail"] or classification))
+            # The upstream refused the model itself, though the executor named the failure
+            # otherwise (codex_turn_failed: "... model is not supported"; #1945).
+            elif _provider_model_refusal(row):
+                cache.remember(binding, connection, observation(now=at, error=row["failure_detail"]))
             # A billing refusal (402 "Insufficient credits", 429 "Credits exhausted")
             # is not a rate limit: the upstream stays unpaid until credits are
             # bought, so the binding is UNAVAILABLE for a week instead of being
@@ -1588,7 +1796,8 @@ class CombinedTrustedHost:
                            allow_probe=probe_allowed and (probe is not None or live) and (cost_class != "paid_api" or allow_paid),
                            recovered_at=recovered_at,
                            credit_recovered_at=credit_recovered_at,
-                           config_version=config_version)
+                           config_version=config_version,
+                           probe_gate=lambda: self._probe_quota_hold(binding))
         if result.get("reason") in {"quota_recovered", "config_changed"} and not readonly:
             pool_verifier = getattr(self, "_pool_verifier", None)
             if pool_verifier is not None and hasattr(pool_verifier, "clear_tried"):
@@ -1606,6 +1815,39 @@ class CombinedTrustedHost:
                         and binding["executor_id"] not in {"codex", "claude_code"}):
                     return {"state": "READY", "reason": "external_session_ready"}
         return result
+
+    def _probe_quota_hold(self, binding: Mapping[str, Any]) -> str | None:
+        """Why an availability probe must not call this binding now, else None (#1948).
+
+        A probe is a real request to the upstream. When the account already refused a
+        run, Magpie reads it as used up, or it is quarantined, a probe only adds a 429
+        to an account known to be spent (894 such probe failures in Magpie's log by
+        2026-12-08). Only those hard readings hold a probe: a forecast that a whole
+        task would not fit (``predicted_insufficient``, ``almost_exhausted``) leaves
+        room for a 4-token check, and a stall cooldown is how recovery is observed.
+        Unreadable quota never holds a probe.
+        """
+        try:
+            verdict = self._quota_check(binding)
+        except Exception:  # noqa: BLE001 - the probe path keeps its old behaviour
+            return None
+        if isinstance(verdict, Mapping) and verdict.get("decision") == "switch":
+            reason = str(verdict.get("reason") or "")
+            if reason == "observed_exhausted":
+                # A reading is an estimate, not a refusal: let one probe per upstream per
+                # hour test it, or a reading that is wrong for this model (or never
+                # resets) would hold it forever (Owner 2026-12-08).
+                upstream = str(verdict.get("provider") or binding.get("model_id") or "")
+                tested = self.__dict__.setdefault("_reading_probe_at", {})
+                with self.__dict__.setdefault("_reading_probe_lock", threading.Lock()):
+                    now = time.time()
+                    if now - tested.get(upstream, float("-inf")) >= READING_PROBE_INTERVAL_SECONDS:
+                        tested[upstream] = now
+                        return None
+                return reason
+            if reason in _PROBE_HOLD_REASONS:
+                return reason
+        return None
 
     def _probe_routing_binding(self, binding: Mapping[str, Any]) -> Mapping[str, Any]:
         """One tiny request through the host relay's confined transport."""
@@ -2041,7 +2283,8 @@ class CombinedTrustedHost:
         ``GATEWAY_PACE_MAX_AGE_SECONDS``. Anything less certain returns None.
         """
         from .quota_guard import parse_time
-        from .resource_allowances import gateway_connection
+        from .resource_allowances import (account_windows, account_windows_gate, gateway_connection,
+                                          model_entitlement, own_windows)
         from .routing_inputs import group_members, routing_group_id
         model_id = binding.get("model_id") if isinstance(binding.get("model_id"), str) else ""
         if "/" not in model_id or not gateway_connection(connection):
@@ -2053,6 +2296,7 @@ class CombinedTrustedHost:
         if not members:
             return None
         self._subscription_quotas()
+        allowances = getattr(self, "_magpie_allowances", None) or {}
         readings = getattr(self, "_magpie_account_readings", {})
         accounts = {str(key).lower(): refs for key, refs in getattr(self, "_magpie_provider_accounts", {}).items()}
         now = time.time()
@@ -2069,9 +2313,26 @@ class CombinedTrustedHost:
             if observed is None or not 0 <= now - observed <= GATEWAY_PACE_MAX_AGE_SECONDS:
                 return None
             windows = [w for w in reading.get("windows") or () if isinstance(w, Mapping)]
-            relevant = [w for w in windows if str(w.get("name", "")).casefold() == model.casefold()] or windows
+            # The model's own window decides for it, whatever the account's credits say.
+            # Without one, the account's gating windows decide only for a model that spends
+            # them: a free model (Magpie: free / rate 0) or one with its own allowance or
+            # promotion keeps serving when ordinary credits run out (Owner 2026-12-08).
+            relevant = own_windows(member, windows, allowances)
+            if not relevant:
+                if not account_windows_gate(model_entitlement(member, allowances, now=now)):
+                    return None
+                relevant = account_windows(windows, allowances)
+            # A promotion window that has ended is neither room nor a limit any more.
+            relevant = [w for w in relevant
+                        if not (w.get("free_until") and (parse_time(w["free_until"]) or now) <= now)]
             # An unlimited window is room, never exhaustion; a promotion's own end is not a reset.
             if not relevant or any(w.get("unlimited") or w.get("free_until") for w in relevant):
+                return None
+            if CombinedTrustedHost._upstream_verified(self, member, connection, allowances, now=now):
+                # The account served a real request the reading says it cannot: what it
+                # answered beats what the reading estimates (trae-cn on 2026-12-08 read
+                # 100 % used while serving ~100 calls a day). A refusal still wins: a
+                # limit_hit hold is checked before this reading.
                 return None
             for window in relevant:
                 used = window.get("used_percent")
@@ -2085,6 +2346,43 @@ class CombinedTrustedHost:
         return {"decision": "switch", "reason": "observed_exhausted", "window": hit[0].get("name"),
                 "windows": sorted({str(w.get("name")) for w in hit}), "until": until,
                 "provider": members[0].split("/", 1)[0].lower(), "source": "magpie_gateway_reading"}
+
+    def _upstream_verified(self, member: str, connection: Mapping[str, Any], allowances: Mapping[str, Any], *,
+                           now: float) -> bool:
+        """A binding that spends ``member``'s account credits holds a valid verified answer.
+
+        Only evidence about the spent resource counts: a single-model binding of the same
+        provider on this gateway whose model is itself credit-spending (or unknown). A
+        free model's answer, or a routing group's (some member answered), says nothing
+        about the account's credits. A genuinely spent account is then tried at most
+        until its first refusal, which holds it through ``limit_hit``.
+        """
+        from .resource_allowances import account_windows_gate, model_entitlement
+        from .routing_inputs import routing_group_id
+        cache = getattr(self, "_availability_cache", None)
+        entries = getattr(cache, "entries", None)
+        snapshot = getattr(self, "_bindings_snapshot", None)
+        if not isinstance(entries, Mapping) or not callable(snapshot):
+            return False
+        provider = member.split("/", 1)[0].lower()
+        try:
+            siblings = [b for b in snapshot() if b.get("connection_id") == connection.get("connection_id")]
+        except Exception:  # noqa: BLE001 - no evidence is the safe answer
+            return False
+        for candidate in siblings:
+            model_id = str(candidate.get("model_id") or "")
+            if (model_id.split("/", 1)[0].lower() != provider or routing_group_id(model_id)
+                    or not account_windows_gate(model_entitlement(model_id, allowances, now=now))):
+                continue
+            try:
+                entry = entries.get(cache.key(candidate, connection)) or {}
+            except Exception:  # noqa: BLE001
+                continue
+            observed, expires = entry.get("observed_at"), entry.get("expires_at")
+            if (entry.get("state") == "AVAILABLE" and type(observed) in (int, float)
+                    and type(expires) in (int, float) and observed <= now < expires):
+                return True
+        return False
 
     def _account_quota_candidates(self, connection: Mapping[str, Any], quotas: Mapping[str, Any]) -> list[Mapping[str, Any]]:
         """Observations of this connection's own account.
@@ -2243,6 +2541,15 @@ class CombinedTrustedHost:
             # gateway (2026-11-14: one 429 on workbuddy held all ~169 Magpie models for an
             # hour). Any other connection is one account, whatever its model ids look like.
             candidates = [b for b in candidates if _upstream_namespace(b) == namespace]
+            from .resource_allowances import account_windows_gate, model_entitlement
+            from .routing_inputs import routing_group_id
+            model_id = str(binding.get("model_id") or "")
+            if (not routing_group_id(model_id) and not account_windows_gate(
+                    model_entitlement(model_id, self._resource_allowances(), now=time.time()))):
+                # A free model, or one with its own allowance, does not spend the account's
+                # credits: another model's credit refusal on this upstream says nothing about
+                # it (#1950). Only its own refusals hold it.
+                candidates = [b for b in candidates if b.get("model_id") == model_id]
         bindings = [b["binding_id"] for b in candidates]
         if not bindings:
             return None
@@ -2711,6 +3018,9 @@ class CombinedTrustedHost:
                 usage_reconciler=self._reconcile_task_usage,
                 conflict_repairer=conflict_repairer,
             )
+            # Group sync binds new routing groups in this host's own store, so they
+            # are routable at once and a later persist cannot drop them (#1664).
+            self._coordinator.binding_store = self._store
             self._pool_monitor = self._build_pool_monitor()
             if os.environ.get("REVERSE_AGENT_MULTI_ACCOUNT_ENABLED") == "1":
                 self._pool_monitor.start()
@@ -2767,7 +3077,7 @@ class CombinedTrustedHost:
             from .research_loop import configured_loop
             self._research_loop = configured_loop(
                 goal_service=self._goal_service, planner=self._agent_planner(),
-                broker=self._remote_job_broker)
+                broker=self._remote_job_broker, admit=self._admit_research_goal)
             if self._research_loop is not None:
                 self._research_loop.start()
             # Off unless REVERSE_AGENT_RADAR names a config. Read-only collection,

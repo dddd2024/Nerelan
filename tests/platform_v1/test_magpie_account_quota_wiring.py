@@ -214,17 +214,20 @@ def test_stale_local_cli_fallback_stays_non_eligible(monkeypatch):
     assert reservation.admission(evidence, call["need"])["decision"] == "quota_wait"
 
 
+# Snapshots are built inside each test (lambda params): observation age is measured
+# against the real clock, and a reading built at collection time ages past the
+# 600 s admission freshness on a slow suite and then takes the aged-admission path.
 @pytest.mark.parametrize("snapshot", [
-    _snapshot(_account("synthetic-a", 10.0, state="STALE"), _account("synthetic-b", 10.0, state="UNKNOWN")),
-    {"status": "unavailable", "accounts": [], "reason": "request_failed"},
-    OSError("gateway down"),
-])
+    lambda: _snapshot(_account("synthetic-a", 10.0, state="STALE"), _account("synthetic-b", 10.0, state="UNKNOWN")),
+    lambda: {"status": "unavailable", "accounts": [], "reason": "request_failed"},
+    lambda: OSError("gateway down"),
+], ids=["stale_unknown", "unavailable", "fetch_error"])
 def test_stale_or_unavailable_gateway_contributes_no_account_evidence(monkeypatch, snapshot):
-    h = _host(monkeypatch, snapshot, account_ref="synthetic-a")
+    h = _host(monkeypatch, snapshot(), account_ref="synthetic-a")
     assert not any(k.startswith("magpie-account:") for k in h.host._subscription_quotas())
     _assert_unknown(_prepare(h), "synthetic-a")
     # The unbound native login still falls back to its genuine local observation.
-    unbound = _host(monkeypatch, snapshot, local=_local_codex())
+    unbound = _host(monkeypatch, snapshot(), local=_local_codex())
     assert _prepare(unbound)["evidence"]["source"] == "codex_session_log"
 
 
@@ -428,15 +431,16 @@ def _malformed(ref):
 
 
 @pytest.mark.parametrize("snapshot", [
-    {"status": "unavailable", "accounts": [], "reason": "request_failed"},
-    OSError("gateway down"),
-    _snapshot(_account("synthetic-a", 100.0), _account("synthetic-b", 100.0, state="STALE")),
-    _snapshot(_account("synthetic-a", 100.0), _account("synthetic-b", 100.0, state="UNKNOWN")),
-    _snapshot(_account("synthetic-a", 100.0), _account("synthetic-b", 10.0), _account("synthetic-b", 100.0)),
-    _snapshot(_account("synthetic-a", 100.0), _malformed("synthetic-b")),
+    lambda: {"status": "unavailable", "accounts": [], "reason": "request_failed"},
+    lambda: OSError("gateway down"),
+    lambda: _snapshot(_account("synthetic-a", 100.0), _account("synthetic-b", 100.0, state="STALE")),
+    lambda: _snapshot(_account("synthetic-a", 100.0), _account("synthetic-b", 100.0, state="UNKNOWN")),
+    lambda: _snapshot(_account("synthetic-a", 100.0), _account("synthetic-b", 10.0), _account("synthetic-b", 100.0)),
+    lambda: _snapshot(_account("synthetic-a", 100.0), _malformed("synthetic-b")),
 ], ids=["unavailable", "fetch_error", "stale", "unknown", "conflicting", "malformed"])
 def test_missing_or_untrusted_own_evidence_stays_unknown_and_never_borrows_a_summary(monkeypatch, snapshot):
-    h = _accounts_host(monkeypatch, snapshot, {"conn-b": "synthetic-b"})
+    # Built per test, see test_stale_or_unavailable_gateway_contributes_no_account_evidence.
+    h = _accounts_host(monkeypatch, snapshot(), {"conn-b": "synthetic-b"})
     assert "magpie-account:synthetic-b" not in h.host._subscription_quotas()
     assert _decision(h.host._quota_check(h.bindings["bind-conn-b"])) == ("ok", "quota_unknown")
     _fail(h, "bind-conn-b", reset_in=600)

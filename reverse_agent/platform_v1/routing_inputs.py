@@ -747,7 +747,22 @@ def read_overrides(state_path: Path | None) -> dict[str, Any]:
                 type(pace["reserve_release_hours"]) not in (int, float)
                 or not 0 <= pace["reserve_release_hours"] <= 72)):
         raise ValueError("invalid_model_routing_overrides")
+    _inherit_route_exclusions(data.get("bindings", {}))
     return data
+
+
+# Group sync drives one Magpie route through several agents as <binding>-codex and
+# <binding>-claude_code (group_sync._GROUP_SYNC_EXECUTORS). Excluding the route's binding
+# excludes those variants too, unless the Owner gave a variant its own entry (#1945).
+_ROUTE_VARIANT_SUFFIXES = ("-codex", "-claude_code")
+
+
+def _inherit_route_exclusions(bindings: dict[str, Any]) -> None:
+    for ref, override in list(bindings.items()):
+        if (isinstance(ref, str) and isinstance(override, Mapping) and override.get("exclude") is True
+                and not ref.endswith(_ROUTE_VARIANT_SUFFIXES)):
+            for suffix in _ROUTE_VARIANT_SUFFIXES:
+                bindings.setdefault(ref + suffix, {"exclude": True, "notes": f"excluded with {ref}"})
 
 
 def reset_decision(signal: Mapping[str, Any] | None, *, now: float, buffer: float = .03,
