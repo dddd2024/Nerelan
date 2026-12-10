@@ -150,10 +150,11 @@ def _planner_history_rows(conn: Any) -> dict[str, list[dict[str, Any]]]:
     verified request. Walking back from the newest attempt to the latest plan,
     PLANNER_REPEAT_FAILURES binding failures yield one failure row (class
     PLANNER_REPEAT_REASON); other failures (transient, plan text, Goal) neither
-    count nor break the run. ``created_at`` is written after workspace preparation
-    while ``wall_seconds`` includes it, so the end time is an over-estimate: a
-    plan is stamped at its start (it never outranks later evidence) and a failure
-    at its estimated end, never later than now.
+    count nor break the run. The run follows insertion order (row id), never the
+    stamps. Stamps are fixed per row: ``created_at`` is written after workspace
+    preparation while ``wall_seconds`` includes it, so a plan is stamped at its
+    start (it never outranks later evidence) and a failure at its estimated end;
+    a failure whose estimated end is still ahead is not evidence yet.
     """
     try:
         rows = conn.execute(
@@ -169,12 +170,12 @@ def _planner_history_rows(conn: Any) -> dict[str, list[dict[str, Any]]]:
         started = _iso_epoch(row["created_at"])
         if started is None:
             continue
-        stamp = started if row["status"] == "PLANNED" else min(
-            now, started + max(0.0, float(row["wall_seconds"] or 0.0)))
+        stamp = started if row["status"] == "PLANNED" else started + max(0.0, float(row["wall_seconds"] or 0.0))
+        if stamp > now:
+            continue
         attempts.setdefault(row["binding_ref"], []).append((row["status"], row["error"] or "", stamp))
     result: dict[str, list[dict[str, Any]]] = {}
     for binding_ref, items in attempts.items():
-        items.sort(key=lambda item: item[2])
         out: list[dict[str, Any]] = []
         last_ok = max((i for i, item in enumerate(items) if item[0] == "PLANNED"), default=-1)
         if last_ok >= 0:

@@ -167,30 +167,47 @@ def _stamp(row) -> float:
     return datetime.fromisoformat(row["updated_at"].replace("Z", "+00:00")).timestamp()
 
 
-def test_stamps_never_lie_in_the_future_and_plans_use_their_start():
-    """Re-review of ef8581c9: wall_seconds includes preparation before created_at."""
+def test_stamps_are_fixed_and_a_future_end_is_not_evidence_yet():
+    """Re-reviews of ef8581c9/f24e1a92: wall_seconds includes preparation before created_at."""
     conn = _conn()
     now = time.time()
     _attempt(conn, "FAILED", "executor_nonzero", now - 100, wall=50)
     _attempt(conn, "FAILED", "executor_nonzero", now - 20, wall=600)
-    row, = _planner_history_rows(conn)[BINDING]
-    assert _stamp(row) <= time.time()
+    assert _planner_history_rows(conn) == {}  # second end is ahead: one failure is not a run
+    _attempt(conn, "FAILED", "executor_nonzero", now - 15, wall=1)
+    first = _planner_history_rows(conn)[BINDING]
+    assert first == _planner_history_rows(conn)[BINDING]  # same rows, same stamps on every read
+    assert abs(_stamp(first[0]) - (now - 14)) < 1
     _attempt(conn, "PLANNED", "", now - 10, binding="other", wall=600)
     ok, = _planner_history_rows(conn)["other"]
     assert abs(_stamp(ok) - (now - 10)) < 1
 
 
-def test_routing_keeps_the_hold_when_the_estimated_end_is_ahead(monkeypatch, tmp_path):
+def test_a_later_plan_resets_the_run_in_insertion_order():
+    conn = _conn()
+    now = time.time()
+    _attempt(conn, "FAILED", "executor_nonzero", now - 300, wall=250)
+    _attempt(conn, "FAILED", "executor_nonzero", now - 280, wall=250)
+    _attempt(conn, "PLANNED", "", now - 270)
+    assert [r["status"] for r in _planner_history_rows(conn)[BINDING]] == ["COMPLETED"]
+
+
+def test_a_completed_task_after_the_failures_is_not_overridden(monkeypatch, tmp_path):
     host = _no_credits_host(monkeypatch, tmp_path)
     conn = host._task_store._conn
     _planning_table(conn)
     now = time.time()
-    _attempt(conn, "FAILED", "executor_nonzero", now - 100, wall=10)
-    _attempt(conn, "FAILED", "executor_nonzero", now - 5, wall=900)
+    _attempt(conn, "FAILED", "executor_nonzero", now - 400, wall=10)
+    _attempt(conn, "FAILED", "executor_nonzero", now - 300, wall=10)
+    task = host._task_store.create_task(title="ok", executor_kind="opencode", binding_ref=BINDING)
+    conn.execute("UPDATE tasks SET status='COMPLETED', updated_at=? WHERE id=?",
+                 (datetime.fromtimestamp(now - 60, timezone.utc).isoformat(), task.id))
+    conn.commit()
     binding = host._store.get_binding_public(BINDING)
     connection = host._store.get_connection_public("openrouter")
-    result = host._routing_availability(binding, connection, allow_paid=True, cost_class="paid_api")
-    assert (result["state"], result["reason"]) == ("UNAVAILABLE", PLANNER_REPEAT_REASON)
+    for _ in range(3):
+        assert host._routing_availability(binding, connection, allow_paid=True,
+                                          cost_class="paid_api")["state"] == "AVAILABLE"
 
 
 def test_opencode_unprefixed_model_failures_count():
