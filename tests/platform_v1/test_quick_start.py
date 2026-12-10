@@ -350,6 +350,86 @@ def test_planned_goal_tasks_carry_difficulty_signals_and_pass_validation():
     assert quick_start.task_traits(review) == (3, "review")
 
 
+class TestLocalProjectIssueNumbers:
+    """#1936: a bare #N in a local-project request is text, not a GitHub Issue to read."""
+
+    LOCAL = "local/econ-t1"
+    TEXT = ("Draft the Nerelan arm while reviewing #1871. "
+            "Run python -m pytest tests/platform_v1/test_goal_service.py -q.")
+
+    def exists(self, name):
+        return name in {"tests/platform_v1/test_goal_service.py"}
+
+    def test_a_local_project_drafts_from_its_own_text_and_reads_no_issue(self, setup):
+        reader, read = issues()
+        result = QuickStart(setup.host._goal_service, issue_reader=reader,
+                            files=lambda repository: self.exists).draft(self.TEXT, self.LOCAL)
+        assert read == []
+        assert len(result["goals"]) == 1
+        goal = setup.host._control_store.get_goal(result["goals"][0]["id"])
+        assert goal.objective == self.TEXT
+        assert [task["id"] for task in goal.tasks] == ["implement", "review"]
+        targets = [check["targets"] for check in goal.tasks[0]["validation_checks"] if "targets" in check]
+        assert targets == [["tests/platform_v1/test_goal_service.py"]]
+        assert result["goals"][0]["publishes_draft_pr"] is True and result["warnings"] == []
+
+    def test_the_same_text_for_a_github_repository_still_reads_the_issue(self, setup):
+        reader, read = issues()
+        result = QuickStart(setup.host._goal_service, issue_reader=reader,
+                            files=lambda repository: self.exists).draft(self.TEXT, "dddd2024/Nerelan")
+        assert read == [("dddd2024/Nerelan", 1871)]
+        goal = setup.host._control_store.get_goal(result["goals"][0]["id"])
+        assert goal.objective.startswith("Resolve https://github.com/dddd2024/Nerelan/issues/1871")
+
+    def test_an_issue_url_in_local_project_text_is_refused_as_outside_the_repository(self, setup):
+        reader, read = issues()
+        with pytest.raises(TaskStoreError, match="quick_start_issue_outside_repository"):
+            QuickStart(setup.host._goal_service, issue_reader=reader).draft(
+                "See https://github.com/dddd2024/Nerelan/issues/1936 for the context.", self.LOCAL)
+        assert read == []
+
+    def test_a_bare_number_stays_plain_text_for_a_local_project(self):
+        assert parse("reviewing #1871 now", self.LOCAL)["issues"] == []
+        assert parse("reviewing #1871 now", "dddd2024/Nerelan")["issues"] == [1871]
+
+    def test_a_registered_local_project_keeps_its_number_as_text(self, tmp_path):
+        registry = tmp_path / "project_workspaces.json"
+        registry.write_text(json.dumps({"version": 1, "projects": {
+            "local/econ-t1": {"repository": "local/econ-t1", "repo_dir": str(tmp_path),
+                              "mode": "local", "default_branch": "main", "validation_commands": []}}}),
+            encoding="utf-8")
+        assert quick_start.is_local_project("local/econ-t1", state_dir=tmp_path) is True
+        assert quick_start.registered_project_mode("local/econ-t1", state_dir=tmp_path) == "local"
+        assert parse("reviewing #1871 now", "local/econ-t1", local_project=True)["issues"] == []
+
+    def test_a_registered_github_project_reads_its_issue_numbers(self, tmp_path):
+        registry = tmp_path / "project_workspaces.json"
+        registry.write_text(json.dumps({"version": 1, "projects": {
+            "owner/repo": {"repository": "owner/repo", "repo_dir": str(tmp_path),
+                           "mode": "github", "default_branch": "main", "validation_commands": []}}}),
+            encoding="utf-8")
+        assert quick_start.is_local_project("owner/repo", state_dir=tmp_path) is False
+        assert parse("reviewing #1871 now", "owner/repo",
+                     local_project=quick_start.is_local_project("owner/repo", state_dir=tmp_path))["issues"] == [1871]
+
+    def test_a_registry_entry_wins_over_the_project_namespace(self, tmp_path):
+        registry = tmp_path / "project_workspaces.json"
+        registry.write_text(json.dumps({"version": 1, "projects": {
+            "local/mirror": {"repository": "local/mirror", "repo_dir": str(tmp_path),
+                             "mode": "github", "default_branch": "main", "validation_commands": []}}}),
+            encoding="utf-8")
+        assert quick_start.is_local_project("local/mirror", state_dir=tmp_path) is False
+
+    def test_a_directory_project_keeps_its_number_as_text(self, tmp_path):
+        registry = tmp_path / "project_workspaces.json"
+        registry.write_text(json.dumps({"version": 1, "projects": {
+            "dir/notes": {"repository": "dir/notes", "repo_dir": str(tmp_path),
+                          "mode": "directory", "default_branch": "directory", "validation_commands": []}}}),
+            encoding="utf-8")
+        assert quick_start.is_local_project("dir/notes", state_dir=tmp_path) is True
+        assert parse("reviewing #1871 now", "dir/notes")["issues"] == []
+
+
 def test_quick_start_draft_preserves_difficulty_signals_in_persisted_goal(setup):
     def reader(repository, number):
         return {
