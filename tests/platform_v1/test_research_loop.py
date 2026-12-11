@@ -551,6 +551,33 @@ class ResearchLoopTests(unittest.TestCase):
         self.assertEqual(original_detail("campaign-round-1")["status"], "PLANNED")
         self.assertEqual(admits, [("campaign-round-1", "owner-run")])
 
+    def test_owner_window_admission_approval_without_launch_persists_unconfirmed(self):
+        admits, _ = self.owner_window()
+
+        def approve_only(goal_id, window_id):
+            admits.append((goal_id, window_id))
+            self.goals.approve(goal_id, expected_revision=1)
+
+        def refuse_legacy_launch(goal_id, *, expected_revision, window_id):
+            admission = self.round(1)["admission"]
+            self.assertEqual((admission["goal_id"], admission["goal_revision"], admission["window_id"]),
+                             (goal_id, expected_revision, window_id))
+            self.assertEqual(admission["state"], "UNCONFIRMED")
+            raise TaskStoreError("owner_window_goal_not_confirmed")
+
+        with patch.object(self.goals, "launch", side_effect=refuse_legacy_launch) as launch:
+            with self.assertRaisesRegex(TaskStoreError, "owner_window_goal_not_confirmed"):
+                for _ in range(4):
+                    self.owner_loop(approve_only).tick()
+            launch.assert_called_once()
+        self.assertEqual(self.round(1)["state"], "PLANNING")
+        self.assertEqual(self.round(1)["admission"]["state"], "UNCONFIRMED")
+
+        self.owner_loop(approve_only).tick()
+        self.assertEqual(self.round(1)["state"], "FAILED")
+        self.assertEqual(self.round(1)["admission"]["state"], "UNCONFIRMED")
+        self.assertEqual(admits, [("campaign-round-1", "owner-run")])
+
     def test_restart_after_committed_owner_admission_reconciles_without_replay(self):
         admits, admit = self.owner_window()
 

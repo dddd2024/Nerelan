@@ -447,6 +447,7 @@ class ResearchLoop:
                 admission = record.get("admission", {})
                 if admission.get("state") == "RETURNED":
                     admission["state"] = "ADMITTED" if self._admission_confirmed(admission, goal) else "UNCONFIRMED"
+                    self._save(record, path)
             elif goal["status"] == "PLANNED":
                 self.goals.approve(goal["id"], expected_revision=goal["revision"])
                 goal = self.goals.detail(goal["id"])
