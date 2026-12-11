@@ -1465,9 +1465,22 @@ class ResearchLoopTests(unittest.TestCase):
             repository="owner/research", objective="Preserved local evidence",
             executor_kind="codex", binding_ref="binding", orchestration_mode="agent_team",
         )
-        newer = control.create_research_goal(
-            campaign_id="campaign", round_number=2, base_commit=self.base,
-            repository="owner/research", objective="Preserved local evidence",
+        with control.research_planning_dispatch_lock(older.id) as old_scope_ref:
+            self.assertEqual(old_scope_ref, "")
+            newer = control.create_research_goal(
+                campaign_id="campaign", round_number=2, base_commit=self.base,
+                repository="owner/research", objective="Preserved local evidence",
+                executor_kind="codex", binding_ref="binding",
+            )
+            with self.assertRaisesRegex(TaskStoreError, "research_dispatch_scope_changed"):
+                control.record_planning_usage(
+                    older.id, goal_revision=older.revision, executor_kind="codex",
+                    binding_ref="binding", status="RUNNING", usage_status="unknown", dispatch_lock_ref=old_scope_ref,
+                )
+        self.assertEqual(control.list_goal_planning_usage(older.id), ())
+        later_goal = control.create_research_goal(
+            campaign_id="campaign", round_number=3, base_commit=self.base,
+            repository="owner/research", objective="A distinct later plan",
             executor_kind="codex", binding_ref="binding",
         )
         unrelated = control.create_research_goal(
@@ -1529,6 +1542,9 @@ class ResearchLoopTests(unittest.TestCase):
         self.assertEqual((receipt["id"], receipt["status"], receipt["usage_status"]), (attempt, "RUNNING", "unknown"))
         worker.abandon_task_claim(window_id=window.id, task_id=late.id,
                                  owner="worker", epoch=next_epoch, reason="fixture released")
+        with control.research_planning_dispatch_lock(newer.id) as lock_ref:
+            with self.assertRaisesRegex(TaskStoreError, "research_planning_outcome_unconfirmed"):
+                control.record_planning_usage(newer.id, **planner, dispatch_lock_ref=lock_ref)
 
         child_code = """
 import os
@@ -1543,16 +1559,14 @@ with control.research_planning_dispatch_lock(sys.argv[2]) as lock_ref:
     os._exit(17)
 """
         owner = subprocess.run(
-            [sys.executable, "-c", child_code, store.db_path, newer.id],
+            [sys.executable, "-c", child_code, store.db_path, later_goal.id],
             cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True, timeout=15,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         self.assertEqual(owner.returncode, 17, owner.stderr)
         self.assertGreater(worker.claim_task(**claim)[0], next_epoch)
-        self.assertEqual(
-            [receipt["usage_status"] for receipt in worker.list_goal_planning_usage(newer.id)],
-            ["unknown", "unknown"],
-        )
+        receipt, = worker.list_goal_planning_usage(later_goal.id)
+        self.assertEqual((receipt["status"], receipt["usage_status"]), ("RUNNING", "unknown"))
 
     def test_stop_after_planning_reservation_prevents_runner(self):
         from reverse_agent.platform_v1.agent_planner import AgentPlanner
@@ -1567,14 +1581,22 @@ with control.research_planning_dispatch_lock(sys.argv[2]) as lock_ref:
             repository="owner/research", objective="Read already archived results",
             executor_kind="codex", binding_ref="binding",
         )
-        check = unittest.mock.Mock(side_effect=[True, True, False])
+        stopped = False
+
+        def binding_model(_):
+            nonlocal stopped
+            stopped = True
+            return "fixture"
+
         runner = unittest.mock.Mock(side_effect=AssertionError("model dispatched after STOP"))
         planner = AgentPlanner(
             goal_service=goals, roster_resolver=lambda _: ("codex", "binding"),
-            binding_model=lambda _: "fixture", repo_dir_for=lambda _: str(self.repo), runner=runner,
+            binding_model=binding_model, repo_dir_for=lambda _: str(self.repo), runner=runner,
         )
         with patch.dict(os.environ, {"REVERSE_AGENT_REPO_DIR": str(self.repo)}):
-            result = planner.start(goal.id, expected_revision=goal.revision, background=False, can_dispatch=check)
+            result = planner.start(
+                goal.id, expected_revision=goal.revision, background=False, can_dispatch=lambda: not stopped,
+            )
         self.assertEqual(result["error"], "research_campaign_dispatch_closed")
         runner.assert_not_called()
         receipts = control.list_goal_planning_usage(goal.id)

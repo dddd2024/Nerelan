@@ -407,7 +407,7 @@ _TRANSIENT_PLANNER_CODES = frozenset({
     "provider_quota_limit", "provider_overloaded", "network_provider_failure",
     "upstream_connection", "executor_stalled", "opencode_execution_timeout", "timeout",
     "magpie_unreachable", "model_control_unavailable", "executor_terminated",
-    "rate_limit", "transient_overload", "research_campaign_dispatch_busy",
+    "rate_limit", "transient_overload", "research_campaign_dispatch_busy", "research_dispatch_scope_changed",
 })
 _TRANSIENT_PLANNER_RE = re.compile(r"(?:429|502|503|529|rate[_ ]limit|quota|overload|timed?[_ ]?out|stalled)", re.IGNORECASE)
 
@@ -559,13 +559,12 @@ class AgentPlanner:
                 attempt_id = self._begin_planning_usage(
                     goal, executor_kind=executor_kind, binding_ref=binding_ref, dispatch_lock_ref=lock_ref,
                 )
+                model_id = self._binding_model(binding_ref)
+                prompt = build_planner_prompt(objective=goal.objective, repository=goal.repository)
                 if can_dispatch is not None and not can_dispatch():
                     raise TaskStoreError("research_campaign_dispatch_closed")
                 output = self._runner(
-                    executor_kind=executor_kind, model_id=self._binding_model(binding_ref),
-                    repo_dir=str(workspace),
-                    prompt=build_planner_prompt(objective=goal.objective, repository=goal.repository),
-                    **extra)
+                    executor_kind=executor_kind, model_id=model_id, repo_dir=str(workspace), prompt=prompt, **extra)
             if isinstance(output, PlannerOutput):
                 text, job.usage = output.text, output.usage
             else:
@@ -623,8 +622,10 @@ class AgentPlanner:
             )
             return int(attempt_id) if attempt_id is not None else None
         except Exception as exc:
-            if isinstance(exc, TaskStoreError) and str(exc) == "research_campaign_dispatch_busy":
-                raise
+            if isinstance(exc, TaskStoreError):
+                if str(exc) in {"research_campaign_dispatch_busy", "research_dispatch_scope_changed",
+                                "research_planning_outcome_unconfirmed"}:
+                    raise
             raise TaskStoreError("planning_usage_persist_failed") from exc
 
     def _finish_planning_usage(

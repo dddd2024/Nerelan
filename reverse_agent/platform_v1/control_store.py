@@ -4503,6 +4503,16 @@ class PlatformControlStore:
                         campaign_id=campaign_id, repository=repository, except_round=round_number,
                     ):
                         raise TaskStoreError("research_campaign_dispatch_busy")
+                    if self._conn.execute(
+                        "SELECT 1 FROM platform_goal_planning_usage WHERE goal_id = ? "
+                        "AND goal_revision = ? AND status = 'RUNNING' LIMIT 1",
+                        (goal_id, goal_revision),
+                    ).fetchone():
+                        raise TaskStoreError("research_planning_outcome_unconfirmed")
+                    if not dispatch_lock_ref:
+                        # A legacy goal may become associated with a trusted
+                        # campaign after preparing the call but before this write.
+                        raise TaskStoreError("research_dispatch_scope_changed")
                 cur = self._conn.execute(
                     "INSERT INTO platform_goal_planning_usage ("
                     "goal_id, goal_revision, executor_kind, binding_ref, status, usage_status, "
