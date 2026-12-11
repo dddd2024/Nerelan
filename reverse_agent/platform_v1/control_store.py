@@ -30,6 +30,7 @@ GOAL_STATES = frozenset(
 )
 WINDOW_STATES = frozenset({"ACTIVE", "COMPLETED", "EXPIRED", "STOPPED", "BLOCKED"})
 PUBLICATION_STATES = frozenset({"PENDING", "COMMIT_CREATED", "PUSHED", "COMPLETE", "FAILED"})
+ARCHIVED_PUBLICATION_GOAL_STATES = frozenset({"BLOCKED", "COMPLETED", "INVALIDATED", "SUPERSEDED"})
 INBOX_STATES = frozenset({"CAPTURED", "PROMOTED", "DISMISSED"})
 SENSITIVE_KEY_PARTS = ("secret", "token", "password", "authorization", "api_key", "apikey")
 SAFE_NUMERIC_CONTROL_FIELDS = frozenset(
@@ -3959,6 +3960,54 @@ class PlatformControlStore:
         result = self.get_publication(task_id)
         assert result is not None
         return result
+
+    def compare_and_set_publication(
+        self,
+        *,
+        task_id: str,
+        goal_id: str,
+        expected_goal_revision: int,
+        window_id: str,
+        expected_status: str,
+        expected_commit_sha: str,
+        expected_request_digest: str,
+        status: str,
+    ) -> bool:
+        """Move one publication receipt only while it still holds the expected state.
+
+        A reader that observed a receipt a moment ago must never overwrite a
+        publication that really happened in the meantime: the row moves only
+        while it still carries the status, commit and request digest the caller
+        read. The window and archived Goal are checked under the same writer
+        transaction so a concurrent stop or replan wins if it committed first.
+        """
+        if status not in PUBLICATION_STATES:
+            raise TaskStoreError(f"invalid_publication_status:{status}")
+        with self._lock:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                if not self._window_current_locked(window_id):
+                    raise TaskStoreError("publication_reconcile_no_active_window")
+                goal = self.get_goal(goal_id)
+                if goal.status not in ARCHIVED_PUBLICATION_GOAL_STATES:
+                    raise TaskStoreError("publication_reconcile_goal_not_archived")
+                if goal.revision != expected_goal_revision:
+                    raise TaskStoreError("publication_reconcile_goal_changed")
+                if self.get_window(window_id).continuous:
+                    if goal.window_id != window_id:
+                        raise TaskStoreError("publication_reconcile_denied_by_window")
+                    self.check_owner_window_goal(window_id, goal_id)
+                cursor = self._conn.execute(
+                    "UPDATE platform_publications SET status = ?, updated_at = ? "
+                    "WHERE task_id = ? AND status = ? AND commit_sha = ? AND request_digest = ?",
+                    (status, _utc_now(), task_id, expected_status, expected_commit_sha,
+                     expected_request_digest),
+                )
+                self._conn.commit()
+                return cursor.rowcount == 1
+            except BaseException:
+                self._conn.rollback()
+                raise
 
     def durable_workspace(self, task_id: str) -> Mapping[str, Any]:
         with self._lock:
