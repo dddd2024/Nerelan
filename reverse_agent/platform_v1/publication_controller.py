@@ -99,15 +99,20 @@ class PublicationController:
         self.source_issue_closed = source_issue_closed
 
     @staticmethod
-    def _require_github_project(repository: str) -> None:
+    def allows_github_landing(repository: str) -> bool:
+        """Restrict GitHub landing to GitHub projects and legacy unregistered projects."""
         registry = os.environ.get("REVERSE_AGENT_PROJECT_REGISTRY", "").strip()
         if not registry:
-            return
+            return True
         try:
             entry = load_project_workspaces(registry).get(normalize_repository_identity(repository))
         except (RepositoryWorkspaceError, ValueError) as exc:
             raise TaskStoreError("publication_project_registry_invalid") from exc
-        if entry is not None and entry.mode != "github":
+        return entry is None or entry.mode == "github"
+
+    @staticmethod
+    def _require_github_project(repository: str) -> None:
+        if not PublicationController.allows_github_landing(repository):
             raise TaskStoreError("github_landing_requires_github_repository")
 
     def _require_open_source(self, goal_id: str, *, fresh: bool = False) -> None:
