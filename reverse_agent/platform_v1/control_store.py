@@ -69,6 +69,26 @@ OWNER_WINDOW_CAPABILITIES = frozenset(
 TERMINAL_TASK_STATES = frozenset(
     {"READY_FOR_REVIEW", "READY_FOR_REVIEW_FIXTURE", "FAILED", "BLOCKED", "CANCELLED"}
 )
+_RESEARCH_CAMPAIGN_GOALS = """
+    WITH bound_scopes AS (
+        SELECT goal_id, campaign_id, repository, round_number FROM platform_research_goal_sources
+        UNION ALL
+        SELECT goal_id, campaign_id, repository, round_number FROM platform_research_goal_dispatch_scopes
+    ), campaign_goals AS (
+        SELECT b.goal_id AS id, b.round_number
+        FROM bound_scopes b JOIN platform_goals g ON g.id = b.goal_id
+        WHERE b.campaign_id = :campaign_id AND b.repository = :repository AND g.repository = b.repository
+        UNION ALL
+        SELECT g.id, CAST(substr(g.idempotency_key, length(:prefix) + 1) AS INTEGER)
+        FROM platform_goals g
+        WHERE g.repository = :repository AND g.orchestration_mode = 'agent_team'
+          AND g.idempotency_key GLOB :pattern
+          AND CAST(substr(g.idempotency_key, length(:prefix) + 1) AS INTEGER) > 0
+          AND g.idempotency_key = :prefix || CAST(substr(g.idempotency_key, length(:prefix) + 1) AS INTEGER)
+          AND g.title = :campaign_id || ' round ' || substr(g.idempotency_key, length(:prefix) + 1)
+          AND NOT EXISTS (SELECT 1 FROM bound_scopes b WHERE b.goal_id = g.id)
+    )
+"""
 
 
 def _utc_now() -> str:
@@ -1188,21 +1208,36 @@ class PlatformControlStore:
     ) -> None:
         """Bind a trusted campaign's legacy Goal without giving it a frozen local source."""
         with self._lock:
-            scope = (campaign_id, repository, round_number)
-            if (type(round_number) is not int or self._canonical_research_goal_key(goal_id) != scope
-                    or self.research_goal_source(goal_id) is not None):
-                raise TaskStoreError("research_goal_source_conflict")
-            self._conn.execute(
-                "INSERT OR IGNORE INTO platform_research_goal_dispatch_scopes "
-                "(goal_id, campaign_id, repository, round_number) VALUES (?, ?, ?, ?)",
-                (goal_id, *scope),
-            )
-            current = self._conn.execute(
-                "SELECT campaign_id, repository, round_number FROM platform_research_goal_dispatch_scopes "
-                "WHERE goal_id = ?", (goal_id,),
-            ).fetchone()
-            if current is None or tuple(current) != scope:
-                raise TaskStoreError("research_goal_source_conflict")
+            owns_transaction = not self._conn.in_transaction
+            if owns_transaction:
+                self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                scope = (campaign_id, repository, round_number)
+                current = self._legacy_dispatch_scope(goal_id)
+                candidate = current or self._canonical_research_goal_key(goal_id, require_agent_team=False)
+                if (type(round_number) is not int or candidate != scope
+                        or self.research_goal_source(goal_id) is not None):
+                    raise TaskStoreError("research_goal_source_conflict")
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO platform_research_goal_dispatch_scopes "
+                    "(goal_id, campaign_id, repository, round_number) VALUES (?, ?, ?, ?)",
+                    (goal_id, *scope),
+                )
+                if self._legacy_dispatch_scope(goal_id) != scope:
+                    raise TaskStoreError("research_goal_source_conflict")
+                if owns_transaction:
+                    self._conn.commit()
+            except BaseException:
+                if owns_transaction:
+                    self._conn.rollback()
+                raise
+
+    def _legacy_dispatch_scope(self, goal_id: str) -> tuple[str, str, int] | None:
+        current = self._conn.execute(
+            "SELECT campaign_id, repository, round_number FROM platform_research_goal_dispatch_scopes "
+            "WHERE goal_id = ?", (goal_id,),
+        ).fetchone()
+        return tuple(current) if current is not None else None
 
     def research_goal_source(self, goal_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -1227,23 +1262,12 @@ class PlatformControlStore:
         prefix = f"{campaign_id}-round-"
         with self._lock:
             row = self._conn.execute(
-                """
-                WITH campaign_goals AS (
-                    SELECT id, title, idempotency_key,
-                           CAST(substr(idempotency_key, length(:prefix) + 1) AS INTEGER) AS round_number
-                    FROM platform_goals
-                    WHERE repository = :repository AND orchestration_mode = 'agent_team'
-                      AND idempotency_key GLOB :pattern
-                ), earlier AS (
+                _RESEARCH_CAMPAIGN_GOALS + """
+                , earlier AS (
                     SELECT g.id, g.round_number FROM campaign_goals g
-                    LEFT JOIN platform_research_goal_sources s ON s.goal_id = g.id
                     WHERE g.round_number > 0
                       AND (:before_round IS NULL OR g.round_number < :before_round)
                       AND (:except_round IS NULL OR g.round_number <> :except_round)
-                      AND g.idempotency_key = :prefix || g.round_number
-                      AND g.title = :campaign_id || ' round ' || g.round_number
-                      AND (s.goal_id IS NULL OR (s.campaign_id = :campaign_id
-                           AND s.repository = :repository AND s.round_number = g.round_number))
                 ), owned_tasks AS (
                     SELECT g.id, g.round_number, l.task_id
                     FROM earlier g JOIN platform_goal_task_links l ON l.goal_id = g.id
@@ -1272,12 +1296,14 @@ class PlatformControlStore:
             ).fetchone()
         return dict(row) if row is not None else None
 
-    def _canonical_research_goal_key(self, goal_id: str) -> tuple[str, str, int] | None:
+    def _canonical_research_goal_key(
+        self, goal_id: str, *, require_agent_team: bool = True,
+    ) -> tuple[str, str, int] | None:
         goal = self._conn.execute(
-            "SELECT repository, title, idempotency_key FROM platform_goals "
-            "WHERE id = ? AND orchestration_mode = 'agent_team'", (goal_id,),
+            "SELECT repository, title, idempotency_key, orchestration_mode FROM platform_goals WHERE id = ?",
+            (goal_id,),
         ).fetchone()
-        if goal is None:
+        if goal is None or (require_agent_team and goal["orchestration_mode"] != "agent_team"):
             return None
         campaign_id, separator, number = str(goal["idempotency_key"]).rpartition("-round-")
         if (not separator or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,100}", campaign_id)
@@ -1291,6 +1317,9 @@ class PlatformControlStore:
         source = self.research_goal_source(goal_id)
         if source is not None:
             return str(source["campaign_id"]), str(source["repository"]), int(source["round_number"])
+        legacy_scope = self._legacy_dispatch_scope(goal_id)
+        if legacy_scope is not None:
+            return legacy_scope
         candidate = self._canonical_research_goal_key(goal_id)
         if candidate is None:
             return None
@@ -1319,7 +1348,7 @@ class PlatformControlStore:
         with self._lock:
             # Track local ownership before the first trusted frozen source is
             # written as well. The key alone does not impose scheduling holds.
-            candidate = self._canonical_research_goal_key(goal_id)
+            candidate = self._research_dispatch_scope(goal_id) or self._canonical_research_goal_key(goal_id)
         if candidate is None:
             yield ""
             return
@@ -1343,15 +1372,9 @@ class PlatformControlStore:
     def _research_planning_inflight(self, campaign_id: str, repository: str) -> bool:
         prefix = f"{campaign_id}-round-"
         rows = self._conn.execute(
-            """
-            SELECT p.dispatch_lock_ref FROM platform_goal_planning_usage p JOIN platform_goals g ON g.id = p.goal_id
-            LEFT JOIN platform_research_goal_sources s ON s.goal_id = g.id
-            WHERE p.status = 'RUNNING' AND g.repository = :repository AND g.orchestration_mode = 'agent_team'
-              AND (s.campaign_id = :campaign_id AND s.repository = :repository
-                   OR s.goal_id IS NULL AND g.idempotency_key GLOB :pattern
-                   AND CAST(substr(g.idempotency_key, length(:prefix) + 1) AS INTEGER) > 0
-                   AND g.title = :campaign_id || ' round ' || substr(g.idempotency_key, length(:prefix) + 1)
-                   AND g.idempotency_key = :prefix || CAST(substr(g.idempotency_key, length(:prefix) + 1) AS INTEGER))
+            _RESEARCH_CAMPAIGN_GOALS + """
+            SELECT p.dispatch_lock_ref FROM platform_goal_planning_usage p JOIN campaign_goals g ON g.id = p.goal_id
+            WHERE p.status = 'RUNNING'
             """,
             dict(campaign_id=campaign_id, repository=repository, prefix=prefix, pattern=prefix + "*"),
         ).fetchall()
@@ -1519,7 +1542,7 @@ class PlatformControlStore:
         with self._lock:
             current = self.get_goal(goal_id)
             if repository is not None and repository.strip() != current.repository:
-                if self.research_goal_source(goal_id) is not None:
+                if self.research_goal_source(goal_id) is not None or self._legacy_dispatch_scope(goal_id) is not None:
                     raise TaskStoreError("research_goal_source_conflict")
             configuring = any(value is not None for value in (repository, executor_kind, orchestration_mode, binding_ref))
             if current.revision != expected_revision:
@@ -1569,6 +1592,12 @@ class PlatformControlStore:
                 "(SELECT 1 FROM platform_goal_task_links WHERE goal_id = platform_goals.id)"
                 if configuring else ""
             )
+            moving_repository = configuration["repository"] != current.repository
+            if moving_repository:
+                guard += (
+                    " AND NOT EXISTS (SELECT 1 FROM platform_research_goal_sources WHERE goal_id = platform_goals.id)"
+                    " AND NOT EXISTS (SELECT 1 FROM platform_research_goal_dispatch_scopes WHERE goal_id = platform_goals.id)"
+                )
             cur = self._conn.execute(
                 "UPDATE platform_goals SET objective = ?, status = 'DRAFT', revision = revision + 1, "
                 "spec_markdown = '', plan_markdown = '', tasks_json = '[]', acceptance_json = '[]', "
@@ -1581,6 +1610,10 @@ class PlatformControlStore:
                  _utc_now(), goal_id, expected_revision),
             )
             if cur.rowcount != 1:
+                if moving_repository and (
+                    self.research_goal_source(goal_id) is not None or self._legacy_dispatch_scope(goal_id) is not None
+                ):
+                    raise TaskStoreError("research_goal_source_conflict")
                 raise TaskStoreError("goal_revision_mismatch")
             return self.get_goal(goal_id)
 
@@ -4560,7 +4593,7 @@ class PlatformControlStore:
             try:
                 scope = self._research_dispatch_scope(goal_id) if status == "RUNNING" else None
                 if dispatch_lock_ref and (
-                    status != "RUNNING" or self._canonical_research_goal_key(goal_id) is None
+                    status != "RUNNING" or (scope is None and self._canonical_research_goal_key(goal_id) is None)
                     or re.fullmatch(r"[0-9a-f]{32}", dispatch_lock_ref) is None
                     or not self._research_planning_lock_path(dispatch_lock_ref).is_file()
                     or not self._research_planning_lock_held(dispatch_lock_ref)

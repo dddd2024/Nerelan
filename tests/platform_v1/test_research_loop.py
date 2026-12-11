@@ -1707,6 +1707,15 @@ with control.research_planning_dispatch_lock(sys.argv[2]) as lock_ref:
         )
         self.assertIsNone(control.research_goal_source(initial.id))
         control.require_github_goal(initial.id)
+        initial = control.amend_goal(
+            initial.id, expected_revision=initial.revision, objective=initial.objective,
+            orchestration_mode="single",
+        )
+        self.assertEqual(control._research_dispatch_scope(initial.id), ("legacy-campaign", "owner/research", 1))
+        control.bind_legacy_research_dispatch(initial.id, "legacy-campaign", "owner/research", 1)
+        with self.assertRaisesRegex(TaskStoreError, "research_goal_source_conflict"):
+            control.amend_goal(initial.id, expected_revision=initial.revision, objective=initial.objective,
+                               repository="owner/other")
         for alias in (True, 1.0):
             with self.assertRaisesRegex(TaskStoreError, "research_goal_source_conflict"):
                 control.bind_legacy_research_dispatch(initial.id, "legacy-campaign", "owner/research", alias)
@@ -1728,14 +1737,15 @@ with control.research_planning_dispatch_lock(sys.argv[2]) as lock_ref:
             self.assertIsNone(control._research_dispatch_scope(ordinary.id))
         with control.research_planning_dispatch_lock(initial.id) as lock_ref:
             attempt = control.record_planning_usage(
-                initial.id, goal_revision=1, executor_kind="codex", binding_ref="binding",
+                initial.id, goal_revision=initial.revision, executor_kind="codex", binding_ref="binding",
                 status="RUNNING", usage_status="unknown", dispatch_lock_ref=lock_ref,
             )
             control.settle_planning_usage(attempt, executor_kind="codex", status="FAILED", usage_status="unknown")
 
         late = self.store_task(store, "queued later attempt")
         store._conn.execute(
-            "INSERT INTO platform_goal_task_links VALUES (?, 1, 'T001', ?, '[]', 0)", (initial.id, late.id),
+            "INSERT INTO platform_goal_task_links VALUES (?, ?, 'T001', ?, '[]', 0)",
+            (initial.id, initial.revision, late.id),
         )
         store.transition_to(late.id, "PREPARING_WORKSPACE")
         newer = control.create_research_goal(
@@ -1766,6 +1776,16 @@ with control.research_planning_dispatch_lock(sys.argv[2]) as lock_ref:
         self.assertIsNone(control.research_goal_source(record["goal_id"]))
         self.assertEqual(control._research_dispatch_scope(record["goal_id"]), ("campaign", "owner/research", 1))
         self.assertFalse(control.list_goal_planning_usage(record["goal_id"]))
+
+        historic = control.create_goal(
+            title="historic-campaign round 1", idempotency_key="historic-campaign-round-1",
+            repository="owner/research", objective="An older unchanged research round",
+            executor_kind="codex", binding_ref="fixture", orchestration_mode="single",
+        )
+        self.assertIsNone(control._research_dispatch_scope(historic.id))
+        control.bind_legacy_research_dispatch(historic.id, "historic-campaign", "owner/research", 1)
+        self.assertEqual(control._research_dispatch_scope(historic.id), ("historic-campaign", "owner/research", 1))
+        self.assertIsNone(control.research_goal_source(historic.id))
 
     def test_stop_during_goal_write_rolls_back_legacy_scope(self):
         from reverse_agent.platform_v1.control_store import PlatformControlStore
