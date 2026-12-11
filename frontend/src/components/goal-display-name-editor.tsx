@@ -31,7 +31,7 @@ export function GoalDisplayNameEditor({ goalId, original, name }: {
         <p className="mt-2 text-xs leading-relaxed text-ra-text-secondary">仅保存在这个浏览器，不改变任务内容。留空恢复默认标题。</p>
         <p className="mt-2 max-h-20 overflow-auto break-words text-xs text-ra-text-secondary">原始标题：{original}</p>
         <label htmlFor={inputId} className="mt-4 block text-sm">显示名</label>
-        <input id={inputId} autoFocus value={draft} onChange={(event) => { setDraft(event.target.value); setError(false); }}
+        <input id={inputId} value={draft} onChange={(event) => { setDraft(event.target.value); setError(false); }}
           maxLength={GOAL_DISPLAY_NAME_MAX} placeholder="例如：修复任务创建流程"
           className="mt-1 w-full rounded-md border border-ra-border bg-ra-workspace px-3 py-2 text-sm focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent" />
         {error && <p role="alert" className="mt-2 text-sm text-ra-status-error">这个浏览器无法保存显示名。</p>}
