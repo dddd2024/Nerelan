@@ -5,6 +5,8 @@ import json
 import os
 import time
 
+import pytest
+
 from reverse_agent.model_access.subscription_quota import claude_rate_limits, codex_rate_limits, read_codex_quota
 from reverse_agent.platform_v1.claude_protocol import ClaudeStreamJson
 from reverse_agent.platform_v1.run_store import TaskStore
@@ -120,6 +122,56 @@ def test_unreported_cache_reads_stay_unknown_beside_real_zero_and_the_hit_rate_u
     assert cached["cache_read_unknown_tasks"] == 0
     assert cached["cache_hit"] == {"tasks": 1, "input": 200, "cache_read": 4000, "cache_write": 100}
     assert cache_hit_rate(cached) == round(4000 / 4300, 6)
+
+
+@pytest.mark.parametrize("known_first", [True, False])
+@pytest.mark.parametrize("reported_reads", [0, 80])
+def test_partially_reported_cache_reads_keep_the_subtotal_but_exclude_the_task(known_first, reported_reads):
+    store = TaskStore(":memory:")
+    task = _task(store, "binding", "codex", completed={"models": ["fixture-model"]})
+    observations = [(20, reported_reads), (130, None)]
+    if not known_first:
+        observations.reverse()
+    for index, (input_units, cache_read_units) in enumerate(observations):
+        store.append_usage_observation(
+            task.id, observation_id=f"obs-{index}", execution_id=task.execution_id, role="executor",
+            model_id="fixture-model", provider_id="fixture", source_kind="native_summary",
+            source_id=f"summary-{index}", status="PARTIAL", input_units=input_units,
+            cache_read_units=cache_read_units, output_units=5,
+        )
+    _task(store, "binding", "codex", completed={
+        "models": ["fixture-model"],
+        "token_usage": {"input_tokens": 100, "cached_input_tokens": 60, "output_tokens": 5},
+    })
+
+    records = task_token_records(store)
+    partial = next(record for record in records if record["task_id"] == task.id)
+    assert partial["tokens"]["cache_read"] == reported_reads
+    totals = binding_token_totals(records)["binding"]
+    for entry in (totals, totals["models"]["fixture-model"]):
+        assert (entry["input"], entry["cache_read"]) == (190, 60 + reported_reads)
+        assert entry["cache_read_unknown_tasks"] == 1
+        assert entry["cache_read_unknown_input"] == 150
+        assert entry["cache_hit"] == {"tasks": 1, "input": 40, "cache_read": 60, "cache_write": 0}
+        assert cache_hit_rate(entry) == 0.6
+
+
+@pytest.mark.parametrize("kind", ["codex", "claude_code"])
+@pytest.mark.parametrize("reported_reads", [None, 0])
+def test_native_completion_fallback_distinguishes_missing_cache_reads_from_zero(kind, reported_reads):
+    store = TaskStore(":memory:")
+    usage = {"input_tokens": 25, "output_tokens": 5}
+    if reported_reads is not None:
+        usage["cached_input_tokens"] = reported_reads
+    _task(store, "binding", kind, completed={"token_usage": usage})
+
+    records = task_token_records(store)
+    assert records[0]["tokens"] == {
+        "input": 25, "cache_read": reported_reads, "cache_write": None, "output": 5, "reasoning": None,
+    }
+    totals = binding_token_totals(records)["binding"]
+    assert totals["cache_read_unknown_tasks"] == int(reported_reads is None)
+    assert cache_hit_rate(totals) == (None if reported_reads is None else 0.0)
 
 
 def test_claude_stream_keeps_rate_limits_cache_writes_models_and_cli_cost():
