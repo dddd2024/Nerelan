@@ -177,7 +177,7 @@ class ResearchLoop:
             finished_at = self.clock()
             admission.update(finished_at=finished_at, elapsed_seconds=max(0, finished_at - started_at))
         if not reason:
-            admission["state"] = "ADMITTED"
+            admission["state"] = "RETURNED"
             record.pop("admit_retry_after", None)
             self._save(record, path)
             return True
@@ -189,6 +189,17 @@ class ResearchLoop:
         else:
             self._save(record, path)
         return False
+
+    @staticmethod
+    def _admission_confirmed(admission, goal):
+        return (
+            goal["id"] == admission["goal_id"]
+            and goal["revision"] == admission["goal_revision"]
+            and goal.get("window_id") == admission["window_id"]
+            and goal["status"] in {"RUNNING", "BLOCKED", "COMPLETED"}
+            and any(link.get("task_id") and link.get("goal_revision") == goal["revision"]
+                    for link in goal.get("task_links", ()))
+        )
 
     def start(self):
         if self._thread is None:
@@ -325,10 +336,9 @@ class ResearchLoop:
             goal = self.goals.detail(record["goal_id"])
             if goal["status"] not in {"DRAFT", "PLANNED", "APPROVED"}:
                 admission = record.get("admission", {})
-                if admission.get("state") == "IN_PROGRESS" and admission.get("goal_id") == goal["id"]:
-                    # Recovery observes the linked Goal without a completion timestamp for the old call.
-                    exact = (admission.get("goal_revision") == goal["revision"]
-                             and admission.get("window_id") == goal.get("window_id"))
+                if admission.get("state") in {"IN_PROGRESS", "RETURNED"} and admission.get("goal_id") == goal["id"]:
+                    # Recovery observes the linked Goal. The old call may have left no finish time.
+                    exact = self._admission_confirmed(admission, goal)
                     admission.update(state="RECONCILED" if exact else "UNCONFIRMED", recovered_at=self.clock())
                 if campaign["state"] == "PAUSED_NO_WINDOW":
                     self._event(campaign, "RUNNING", "existing goal already launched", self.state_path)
@@ -434,12 +444,17 @@ class ResearchLoop:
                 if not self._owner_window_admit(record, goal, window, path):
                     return
                 goal = self.goals.detail(goal["id"])
+                admission = record.get("admission", {})
+                if admission.get("state") == "RETURNED":
+                    admission["state"] = "ADMITTED" if self._admission_confirmed(admission, goal) else "UNCONFIRMED"
             elif goal["status"] == "PLANNED":
                 self.goals.approve(goal["id"], expected_revision=goal["revision"])
                 goal = self.goals.detail(goal["id"])
             if goal["status"] == "APPROVED":
                 self.goals.launch(goal["id"], expected_revision=goal["revision"], window_id=window.id)
-            self._event(record, "LAUNCHED", "goal launch reconciled", path)
+            detail = ("owner window admission unconfirmed" if record.get("admission", {}).get("state") == "UNCONFIRMED"
+                      else "goal launch reconciled")
+            self._event(record, "LAUNCHED", detail, path)
         elif state == "LAUNCHED":
             goal = self.goals.detail(record["goal_id"])
             tasks = goal.get("task_links", [])

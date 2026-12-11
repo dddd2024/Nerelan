@@ -480,7 +480,10 @@ class ResearchLoopTests(unittest.TestCase):
             admits.append((goal_id, window_id))
             if admit_error is not None and admit_error():
                 raise research_loop.TaskStoreError(admit_error())
-            self.goals.records[goal_id].update(status="RUNNING", window_id=window_id)
+            goal = self.goals.records[goal_id]
+            goal.update(status="RUNNING", window_id=window_id, task_links=[{
+                "task_id": f"{goal_id}-fixture-task", "goal_revision": goal["revision"], "status": "QUEUED",
+            }])
 
         self.goals.launch = refuse
         return admits, admit
@@ -520,6 +523,32 @@ class ResearchLoopTests(unittest.TestCase):
         self.assertEqual(result["admission"]["state"], "ADMITTED")
         self.assertEqual(result["admission"]["finished_at"], self.now)
         self.assertEqual(result["admission"]["elapsed_seconds"], 127)
+        self.assertEqual(admits, [("campaign-round-1", "owner-run")])
+
+    def test_owner_window_admission_return_without_commit_is_unconfirmed(self):
+        admits, _ = self.owner_window()
+        original_detail = self.goals.detail
+        returned = []
+
+        def no_commit(goal_id, window_id):
+            admits.append((goal_id, window_id))
+            self.now += 127
+
+        def read_goal(goal_id):
+            if (self.round(1).get("admission") or {}).get("state") == "RETURNED":
+                returned.append(self.round(1)["admission"])
+            return original_detail(goal_id)
+
+        with patch.object(self.goals, "detail", side_effect=read_goal):
+            for _ in range(4):
+                self.owner_loop(no_commit).tick()
+        self.assertEqual(len(returned), 1)
+        self.assertEqual(returned[0]["finished_at"], self.now)
+        self.assertEqual(returned[0]["elapsed_seconds"], 127)
+        self.assertEqual(self.round(1)["admission"], {**returned[0], "state": "UNCONFIRMED"})
+        self.assertEqual(self.round(1)["state"], "LAUNCHED")
+        self.assertEqual(self.round(1)["history"][-1]["detail"], "owner window admission unconfirmed")
+        self.assertEqual(original_detail("campaign-round-1")["status"], "PLANNED")
         self.assertEqual(admits, [("campaign-round-1", "owner-run")])
 
     def test_restart_after_committed_owner_admission_reconciles_without_replay(self):
