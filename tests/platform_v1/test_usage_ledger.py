@@ -8,6 +8,7 @@ import time
 import pytest
 
 from reverse_agent.model_access.subscription_quota import claude_rate_limits, codex_rate_limits, read_codex_quota
+from reverse_agent.platform_v1 import quota_reservation, usage_ledger
 from reverse_agent.platform_v1.claude_protocol import ClaudeStreamJson
 from reverse_agent.platform_v1.run_store import TaskStore
 from reverse_agent.platform_v1.usage_ledger import (
@@ -33,6 +34,14 @@ def _task(store, binding, kind, status="READY_FOR_REVIEW", *, completed=None, ob
             "'OBSERVED', ?, ?, ?, ?, ?, '', '')", (f"u-{task.id}", task.id, f"src-{task.id}", *observation))
     store._conn.commit()
     return task
+
+
+def _observe(store, task, obs_id, kind, *, source_id=None, status="PARTIAL", execution_id=None, **metrics):
+    return store.append_usage_observation(
+        task.id, observation_id=obs_id, execution_id=execution_id or task.execution_id,
+        role="executor", model_id="fixture-model", provider_id="fixture",
+        source_kind=kind, source_id=source_id or obs_id, status=status, **metrics,
+    )
 
 
 def test_each_executor_lands_in_the_same_counters():
@@ -154,6 +163,88 @@ def test_partially_reported_cache_reads_keep_the_subtotal_but_exclude_the_task(k
         assert entry["cache_read_unknown_input"] == 150
         assert entry["cache_hit"] == {"tasks": 1, "input": 40, "cache_read": 60, "cache_write": 0}
         assert cache_hit_rate(entry) == 0.6
+
+
+@pytest.mark.parametrize("executor,omission", [
+    ("codex", {"kind": "timeout", "status": "UNKNOWN"}),
+    ("codex", {"kind": "native_summary", "input_units": 130}),
+    ("opencode", {"kind": "step_finish", "input_units": 130, "output_units": 5}),
+])
+def test_rows_excluded_from_subtotals_still_make_cache_reporting_incomplete(executor, omission, monkeypatch):
+    store = TaskStore(":memory:")
+    task = _task(store, "binding", executor, completed={"models": ["fixture-model"], "turn_count": 2})
+    kind = "native_summary" if executor == "codex" else "step_finish"
+    _observe(store, task, "known", kind, status="PARTIAL" if executor == "codex" else "OBSERVED",
+             input_units=20, output_units=5, reasoning_units=0, cache_read_units=80, cache_write_units=0)
+    _observe(store, task, "omission", **omission)
+
+    records = task_token_records(store)
+    totals = binding_token_totals(records)["binding"]
+    for entry in (totals, totals["models"]["fixture-model"]):
+        assert (entry["input"], entry["cache_read"], entry["output"]) == (20, 80, 5)
+        assert entry["cache_read_unknown_tasks"] == 1
+        assert entry["cache_read_unknown_input"] == 20
+        assert cache_hit_rate(entry) is None
+
+    monkeypatch.setattr(usage_ledger, "task_token_records", lambda _store, **kwargs: records)
+    estimated = usage_ledger.estimation_records(store)
+    need = quota_reservation.task_need(estimated, binding="binding", kind="code", difficulty="unknown",
+                                       model="gpt-6.1-sol", min_samples=1)
+    assert need["uncertain"] is True
+    assert need["tokens"]["cache_read"]["samples"] == 0
+    assert estimated[0]["tokens"]["cache_read"] is None
+    assert records[0]["tokens"]["cache_read"] == 80
+
+
+def test_reconciled_totals_supersede_local_evidence_only_for_the_same_execution():
+    store = TaskStore(":memory:")
+    task = _task(store, "binding", "codex")
+    _observe(store, task, "local", "native_summary",
+             input_units=20, output_units=5, cache_read_units=80)
+    _observe(store, task, "local-unknown", "timeout", status="UNKNOWN")
+    _observe(store, task, "reconciled", "magpie_measured", status="OBSERVED",
+             input_units=30, output_units=5, reasoning_units=0, cache_read_units=70, cache_write_units=0)
+
+    measured = binding_token_totals(task_token_records(store))["binding"]
+    assert (measured["input"], measured["cache_read"]) == (30, 70)
+    assert cache_hit_rate(measured) == 0.7
+
+    _observe(store, task, "other-missing", "timeout", execution_id="other-execution", status="UNKNOWN")
+    mixed = binding_token_totals(task_token_records(store))["binding"]
+    assert (mixed["input"], mixed["cache_read"]) == (30, 70)
+    assert mixed["cache_read_unknown_tasks"] == 1
+    assert cache_hit_rate(mixed) is None
+
+
+def test_partial_reconciliation_does_not_remove_known_local_subtotals():
+    store = TaskStore(":memory:")
+    task = _task(store, "binding", "codex")
+    _observe(store, task, "local", "native_summary", input_units=20, output_units=5, cache_read_units=80)
+    _observe(store, task, "incomplete", "magpie_measured", input_units=130, output_units=20)
+
+    record, = task_token_records(store)
+    assert record["cache_read_partial"] is True
+    assert (record["tokens"]["input"], record["tokens"]["cache_read"], record["tokens"]["output"]) == (20, 80, 5)
+    assert cache_hit_rate(binding_token_totals([record])["binding"]) is None
+
+
+def test_assistant_total_replaces_persisted_parts_for_its_message():
+    store = TaskStore(":memory:")
+    task = _task(store, "binding", "opencode")
+    counters = {"input_units": 20, "output_units": 5, "reasoning_units": 0,
+                "cache_read_units": 80, "cache_write_units": 0}
+    _observe(store, task, "part", "step_finish", source_id="message-a:part-1", status="OBSERVED", **counters)
+    _observe(store, task, "part-missing", "step_finish", source_id="message-a:part-2", status="UNKNOWN")
+    _observe(store, task, "message", "assistant_message", source_id="message-a", status="OBSERVED", **counters)
+
+    complete = binding_token_totals(task_token_records(store))["binding"]
+    assert (complete["input"], complete["cache_read"]) == (20, 80)
+    assert cache_hit_rate(complete) == 0.8
+
+    _observe(store, task, "other-missing", "step_finish", source_id="message-b:part-1", status="UNKNOWN")
+    mixed = binding_token_totals(task_token_records(store))["binding"]
+    assert (mixed["input"], mixed["cache_read"]) == (20, 80)
+    assert cache_hit_rate(mixed) is None
 
 
 @pytest.mark.parametrize("kind", ["codex", "claude_code"])

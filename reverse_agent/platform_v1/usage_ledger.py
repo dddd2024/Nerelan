@@ -119,6 +119,12 @@ def _native(usage: dict[str, Any], executor_kind: str) -> dict[str, int | None] 
             "output": output, "reasoning": None}
 
 
+def _has_task_subtotal(row: Any) -> bool:
+    return (row["input_units"] is not None and row["output_units"] is not None
+            and (row["status"] == "OBSERVED"
+                 or (row["status"] == "PARTIAL" and row["source_kind"] == "native_summary")))
+
+
 @_store_locked
 def task_token_records(store: Any, *, limit: int = 500) -> list[dict[str, Any]]:
     """Normalized token counters for the most recent ``limit`` finished, model-backed tasks."""
@@ -131,21 +137,37 @@ def task_token_records(store: Any, *, limit: int = 500) -> list[dict[str, Any]]:
     marks = ",".join("?" * len(ids))
     per_task: dict[str, dict[str, int | None]] = {}
     missing_cache_reads: set[str] = set()
-    for row in conn.execute(
-            "SELECT task_id, source_kind, input_units, cache_read_units, cache_write_units, "
+    rows = conn.execute(
+            "SELECT task_id, execution_id, role, source_kind, source_id, status, "
+            "input_units, cache_read_units, cache_write_units, "
             "output_units, reasoning_units FROM task_usage_observations "
-            "WHERE (status = 'OBSERVED' OR (status = 'PARTIAL' AND source_kind = 'native_summary')) "
-            "AND input_units IS NOT NULL AND output_units IS NOT NULL "
-            f"AND task_id IN ({marks})", ids):
+            f"WHERE task_id IN ({marks}) AND status IN ('OBSERVED', 'PARTIAL', 'UNKNOWN')", ids).fetchall()
+    # Only eligible replacement totals supersede a local subtotal. Incomplete
+    # projections can disclose missing reads without adding to that subtotal.
+    reconciled = {(r["task_id"], r["execution_id"]) for r in rows
+                  if r["source_kind"] == "magpie_measured" and _has_task_subtotal(r)}
+    messages = {(r["task_id"], r["execution_id"], r["role"], r["source_id"]) for r in rows
+                if r["source_kind"] == "assistant_message" and _has_task_subtotal(r)}
+    for row in rows:
         task_id = row["task_id"]
+        execution_id = row["execution_id"]
+        kind = row["source_kind"]
+        if kind != "magpie_measured" and (task_id, execution_id) in reconciled:
+            continue
+        if kind == "step_finish":
+            message, separator, _ = row["source_id"].rpartition(":")
+            if separator and (task_id, execution_id, row["role"], message) in messages:
+                continue
+        if row["cache_read_units"] is None:
+            missing_cache_reads.add(task_id)
+        if not _has_task_subtotal(row):
+            continue
         acc = per_task.setdefault(task_id, {
             "input": 0, "cache_read": None, "cache_write": None,
             "output": 0, "reasoning": None,
         })
         acc["input"] += int(row["input_units"])
-        if row["cache_read_units"] is None:
-            missing_cache_reads.add(task_id)
-        else:
+        if row["cache_read_units"] is not None:
             acc["cache_read"] = (acc["cache_read"] or 0) + int(row["cache_read_units"])
         if row["cache_write_units"] is not None:
             acc["cache_write"] = (acc["cache_write"] or 0) + int(row["cache_write_units"])
@@ -189,7 +211,11 @@ def task_token_records(store: Any, *, limit: int = 500) -> list[dict[str, Any]]:
 @_store_locked
 def estimation_records(store: Any, *, limit: int = 500) -> list[dict[str, Any]]:
     """Claim-level measured history without changing the task accounting projection."""
-    records = task_token_records(store, limit=limit)
+    records = [
+        {**record, "tokens": {**record["tokens"], "cache_read": None}}
+        if record.get("cache_read_partial") else record
+        for record in task_token_records(store, limit=limit)
+    ]
     conn = store._conn
     # Claim snapshots are the durable training boundary, including failed attempts.
     table = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='platform_budget_reservations'").fetchone()
