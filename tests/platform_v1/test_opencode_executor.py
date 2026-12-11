@@ -181,6 +181,7 @@ def test_server_executor_stream_usage_is_idempotent_and_secret_confined(
     tmp_path, monkeypatch
 ) -> None:
     import reverse_agent.platform_v1.opencode_executor as exec_mod
+    from reverse_agent.platform_v1.task_execution import TaskExecutionService
 
     _init_git_repo(tmp_path)
     store = TaskStore(":memory:")
@@ -188,6 +189,12 @@ def test_server_executor_stream_usage_is_idempotent_and_secret_confined(
         title="server transport", executor_kind="opencode", model_profile_ref="p/m"
     )
     events: list[dict[str, object]] = []
+    service = TaskExecutionService(store=store, router=ExecutorRouter())
+
+    def record_event(task_id, event):
+        events.append(event)
+        service._store_event_callback(task_id, event)
+
     message = {
         "id": "message-one",
         "sessionID": "session-one",
@@ -210,6 +217,15 @@ def test_server_executor_stream_usage_is_idempotent_and_secret_confined(
         assert not set(kwargs["child_env"].keys()) & set(_GuardedParentEnvironment.forbidden)
         assert kwargs["provider_id"] == "p"
         assert kwargs["model_id"] == "m"
+        kwargs["progress_observer"]("message.part.delta")
+        progress = [event for event in store.get_events(task.id) if event.type == "EXECUTOR_PROGRESS"]
+        assert len(progress) == 1
+        assert progress[0].description == "Observed session-bound OpenCode stream progress"
+        assert progress[0].metadata == {
+            "executor_kind": "opencode", "transport_kind": "server", "execution_id": "exec-server",
+            "role": "executor", "progress_kind": "stream", "stream_event": "message.part.delta",
+        }
+        assert not progress[0].raw_log
         assert kwargs["usage_observer"](message) is False
         assert kwargs["usage_observer"](message) is False
         return ServerTransportResult(
@@ -234,7 +250,7 @@ def test_server_executor_stream_usage_is_idempotent_and_secret_confined(
         execution_id="exec-server",
         cli_path="/fake/opencode",
         is_cmd=False,
-        event_callback=lambda _task_id, event: events.append(event),
+        event_callback=record_event,
         role_context=exec_mod.RoleContext(
             role="executor", task_id=task.id, workspace=tmp_path
         ),

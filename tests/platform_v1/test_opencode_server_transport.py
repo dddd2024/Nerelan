@@ -192,7 +192,8 @@ def _client(base_url: str) -> OpenCodeServerClient:
     )
 
 
-def _timed_role(monkeypatch, chunks, *, timeout=100, idle_timeout=5, abort_result=True, usage_observer=None):
+def _timed_role(monkeypatch, chunks, *, timeout=100, idle_timeout=5, abort_result=True,
+                usage_observer=None, progress_observer=None):
     """A fake clock and one-read response exercise the production SSE reader."""
     from types import SimpleNamespace
     import reverse_agent.platform_v1.opencode_server_transport as transport
@@ -236,7 +237,8 @@ def _timed_role(monkeypatch, chunks, *, timeout=100, idle_timeout=5, abort_resul
     monkeypatch.setattr(client, "abort", abort)
     def run():
         return client.run_role(directory=".", title="test", prompt="PROMPT_SENTINEL", provider_id="p",
-                               model_id="m", agent="", usage_observer=usage_observer or (lambda _: False))
+                               model_id="m", agent="", usage_observer=usage_observer or (lambda _: False),
+                               progress_observer=progress_observer)
     run.client = client
     return run, response, calls, clock
 
@@ -483,6 +485,31 @@ def test_session_progress_refreshes_idle_without_extending_total_deadline(monkey
     result = run()
     assert result.failure_classification == "server_role_deadline_exceeded" and clock[0] == 7
     assert len(calls) == 1 and stream.closed
+
+
+def test_session_progress_breadcrumbs_are_sparse_and_session_bound(monkeypatch):
+    delta = {"sessionID": "session-exact", "field": "text", "delta": "CONTENT_SENTINEL"}
+    tool = {"id": "tool", "sessionID": "session-exact", "type": "tool",
+            "state": {"status": "running", "input": "INPUT_SENTINEL"}}
+    first_tool = _event("message.part.updated", {"part": tool})
+    updated_tool = _event("message.part.updated", {"part": {**tool, "state": {"status": "completed"}}})
+    observed = []
+    run, stream, calls, clock = _timed_role(monkeypatch, [
+        (0, _event("server.connected")),
+        (1, b": keepalive\n\n"),
+        (1, _event("message.part.delta", {**delta, "sessionID": "foreign"})),
+        (1, _event("message.part.delta", {**delta, "delta": ""})),
+        (1, _event("message.part.delta", delta)),
+        (1, first_tool),
+        (60, _event("message.part.delta", {**delta, "sessionID": "foreign"})),
+        (1, first_tool),
+        (1, _event("message.updated", _usage_event()["properties"])),
+        (60, updated_tool),
+        (1, _event("session.idle", {"sessionID": "session-exact"})),
+    ], timeout=180, idle_timeout=90, progress_observer=lambda kind: observed.append((clock[0], kind)))
+    assert run().success
+    assert observed == [(4, "message.part.delta"), (67, "message.updated"), (127, "message.part.updated")]
+    assert stream.closed and calls == []
 
 
 def test_repeated_identical_tool_update_is_not_fresh_progress(monkeypatch):
