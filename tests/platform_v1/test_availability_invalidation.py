@@ -59,6 +59,9 @@ def test_group_no_matching_binding_holds_only_verified_gateway_route(monkeypatch
     failure = {"status": "FAILED", "failure_classification": classification,
                "failure_detail": detail, "updated_at": now}
     options = {"allow_paid": False, "cost_class": "subscription", "runnable": False, "probe_allowed": False}
+    generic_same_second = {"status": "READY_FOR_REVIEW", "failure_classification": "",
+                           "failure_detail": "", "updated_at": now}
+    assert host._routing_availability(group, connection, history=[generic_same_second], **options)["state"] == "AVAILABLE"
     held = host._routing_availability(group, connection, history=[failure], **options)
     assert (held["state"], held["reason"]) == ("UNAVAILABLE", "resource_pool_no_matching_binding")
 

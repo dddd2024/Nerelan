@@ -1773,9 +1773,12 @@ class CombinedTrustedHost:
             except (ValueError, TypeError):
                 continue
             entry = cache.entries.get(cache_key, {})
-            if at <= entry.get("observed_at", 0):
-                continue
             classification = row["failure_classification"] or ""
+            exact_pool_failure = row["status"] == "FAILED" and pool_failure and classification == pool_failure
+            observed_at = entry.get("observed_at", 0)
+            typed_tie = exact_pool_failure and at == observed_at and entry.get("reason") != reason_pool_no_match
+            if at <= observed_at and not typed_tie:
+                continue
             successful = row["status"] in {"COMPLETED", "READY_FOR_REVIEW"} or classification in _SUCCESS_EVIDENCE_CLASSES
             hold_at = max(typed_hold_at, entry.get("observed_at", 0)
                           if entry.get("reason") == reason_pool_no_match else 0)
@@ -1792,7 +1795,7 @@ class CombinedTrustedHost:
             elif classification == PLANNER_REPEAT_REASON:
                 cache.remember(binding, connection, observation(now=at, state="UNAVAILABLE",
                     reason=PLANNER_REPEAT_REASON, ttl_seconds=PLANNER_REPEAT_TTL_SECONDS))
-            elif row["status"] == "FAILED" and pool_failure and classification == pool_failure:
+            elif exact_pool_failure:
                 cache.remember(binding, connection, observation(
                     now=at, state="UNAVAILABLE", reason=reason_pool_no_match,
                     ttl_seconds=POOL_NO_MATCH_TTL_SECONDS))
