@@ -66,6 +66,46 @@ def test_invalid_input_cannot_enter_reviewable_plan(goals, producer, consumer, r
     assert store.count_tasks() == 0
 
 
+def reviewer(task_id, *, source, dependencies):
+    return {**plan_task(task_id, dependencies=dependencies, source={"plan_task_id": source}),
+            "kind": "review"}
+
+
+@pytest.mark.parametrize("review_dependencies, intermediary", [
+    (("producer", "consumer"), []),
+    (("producer", "after-consumer"), [plan_task("after-consumer", dependencies=["consumer"])]),
+])
+def test_plan_rejects_consumer_that_its_review_waits_for(goals, review_dependencies, intermediary):
+    store, control, service, goal = goals
+    tasks = [plan_task("producer"),
+             plan_task("consumer", dependencies=["producer"], source={"plan_task_id": "producer"}),
+             *intermediary, reviewer("review", source="producer", dependencies=review_dependencies)]
+    with pytest.raises(TaskStoreError, match="^artifact_input_review_dependency_cycle:consumer:review$"):
+        service.plan(goal.id, expected_revision=goal.revision, tasks=tasks)
+    assert control.get_goal(goal.id).status == "DRAFT"
+    assert store.count_tasks() == 0
+
+
+def test_plan_rejects_cycle_requiring_two_implied_review_edges(goals):
+    _, _, service, goal = goals
+    tasks = [plan_task("producer-a"), plan_task("producer-b"),
+             plan_task("consumer-a", dependencies=["producer-a"], source={"plan_task_id": "producer-a"}),
+             plan_task("consumer-b", dependencies=["producer-b"], source={"plan_task_id": "producer-b"}),
+             reviewer("review-a", source="producer-a", dependencies=["producer-a", "consumer-b"]),
+             reviewer("review-b", source="producer-b", dependencies=["producer-b", "consumer-a"])]
+    with pytest.raises(TaskStoreError, match="^artifact_input_review_dependency_cycle:consumer-b:review-b$"):
+        service.plan(goal.id, expected_revision=goal.revision, tasks=tasks)
+
+
+def test_plan_accepts_producer_review_consumer_chain(goals):
+    _, _, service, goal = goals
+    tasks = [plan_task("producer"), reviewer("review", source="producer", dependencies=["producer"]),
+             plan_task("consumer", dependencies=["producer", "review"], source={"plan_task_id": "producer"})]
+    planned = service.plan(goal.id, expected_revision=goal.revision, tasks=tasks).goal
+    assert planned.status == "PLANNED"
+    assert planned.tasks[-1]["dependencies"] == ["producer", "review"]
+
+
 def test_selected_input_survives_sqlite_reopen_and_appears_in_review(goals):
     store, _, service, goal = goals
     selected = service.plan(goal.id, expected_revision=goal.revision, tasks=[plan_task("A"),
