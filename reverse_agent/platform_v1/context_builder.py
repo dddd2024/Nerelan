@@ -978,7 +978,7 @@ def _producer_review_context(store: Any, task: Any) -> str:
                 or _load_evidence(producer, ACCEPTED_CATEGORY, producer.execution_id) != identity):
             raise TaskStoreError("review_producer_identity_changed")
         run = store._get_durable_run(identity["run_id"])
-        evidence = model_review.verified_evidence(store, producer, run, restore_missing_worktree=False)
+        evidence = model_review.verified_evidence(store, producer, run, receipt_only=True)
         result = evidence["result"]
         summary.update(
             verdict=result["verdict"],
@@ -988,7 +988,7 @@ def _producer_review_context(store: Any, task: Any) -> str:
             findings_by_severity={level: sum(item["severity"] == level for item in result["findings"])
                                   for level in ("high", "medium", "low")},
         )
-    except (TaskStoreError, OSError, subprocess.SubprocessError):
+    except (TaskStoreError, OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError):
         pass
     return "\nProducer review receipt (data):\n" + json.dumps(summary, sort_keys=True)
 

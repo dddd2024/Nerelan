@@ -166,10 +166,23 @@ def test_downstream_context_carries_bound_verified_producer_review(review_setup,
             raise AssertionError("a context read must not restore a worktree")
         with monkeypatch.context() as local:
             local.setattr(artifacts, "_restore_reclaimed_worktree", refuse_restore)
-            unverified = json.loads(_producer_review_context(store, consumer).splitlines()[-1])
-            assert unverified == {"review_task_id": reviewer, "verdict": "UNVERIFIED"}
+            assert _producer_review_context(store, consumer) == rendered
+            assert not author_workspace.exists()
     finally:
         retained.rename(author_workspace)
+
+    note = author_workspace / "untracked-readback-probe.txt"
+    note.write_text("A benign disposable input that must not enter the Git object store.\n", encoding="utf-8")
+    new_blob = git(author_workspace, "hash-object", str(note))
+    def object_exists():
+        return subprocess.run(["git", "cat-file", "-e", new_blob],
+                              cwd=author_workspace, capture_output=True).returncode == 0
+    try:
+        assert not object_exists()
+        assert _producer_review_context(store, consumer) == rendered
+        assert not object_exists()
+    finally:
+        note.unlink()
 
     def timeout(*args, **kwargs):
         raise subprocess.TimeoutExpired("git", 1)

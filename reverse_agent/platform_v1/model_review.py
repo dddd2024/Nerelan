@@ -485,14 +485,42 @@ def require_independent(actual_models, selected_model, authors, groups=None):
         raise TaskStoreError("review_not_independent")
 
 
-def verified_evidence(store, task, run, *, require_accept=True, restore_missing_worktree=True):
-    """Verify retained review evidence, optionally without restoring missing worktrees."""
-    if restore_missing_worktree:
-        binding = artifacts.bind_consumer_input(store, task.id, allow_create=False)
-    else:
-        binding = artifacts.bind_consumer_input(store, task.id, allow_create=False, restore_missing_worktree=False)
-    if not restore_missing_worktree and binding is not None and "conflict_merge" in binding:
+def _retained_receipt_input(store, task, run):
+    """Read an ordinary review's recorded binding and immutable Git objects for context."""
+    from .conflict_review import CATEGORY as conflict_category
+    from .functional_validation import git_output
+
+    if artifacts._load_evidence(task, conflict_category, task.execution_id) is not None:
         raise TaskStoreError("model_review_context_merge_proof_unavailable")
+    contract = artifacts.load_handoff_contract(task)
+    binding = artifacts.load_input_binding(task, include_merge=False)
+    if contract is None or binding is None:
+        raise TaskStoreError("model_review_evidence_required")
+    artifacts._current_goal(store, task, contract)
+    artifacts._matching_functional_contract(task, contract)
+    identity = binding["producer"]
+    source = store.get_task(identity["task_id"], event_limit=0)
+    source_contract = artifacts.load_handoff_contract(source)
+    if (source_contract is None or source.status != "READY_FOR_REVIEW"
+            or source.execution_id != identity["execution_id"]
+            or artifacts._load_evidence(source, artifacts.ACCEPTED_CATEGORY, source.execution_id) != identity):
+        raise TaskStoreError("artifact_producer_not_accepted")
+    artifacts._current_goal(store, source, source_contract)
+    artifacts._matching_functional_contract(source, source_contract)
+    workspace = Path(run.worktree_path)
+    expected_ref = f"refs/nerelan/accepted-artifacts/{source.id}/{source.execution_id}"
+    if (not workspace.is_dir() or identity["ref"] != expected_ref
+            or git_output(workspace, "rev-parse", "--verify", expected_ref) != identity["commit"]
+            or git_output(workspace, "rev-parse", f"{identity['commit']}^{{tree}}") != identity["tree"]
+            or git_output(workspace, "rev-parse", f"{identity['commit']}^") != identity["source_head"]):
+        raise TaskStoreError("artifact_retained_object_changed")
+    return binding
+
+
+def verified_evidence(store, task, run, *, require_accept=True, receipt_only=False):
+    """Verify retained review evidence for gates or a read-only context receipt."""
+    binding = (_retained_receipt_input(store, task, run) if receipt_only
+               else artifacts.bind_consumer_input(store, task.id, allow_create=False))
     _, _, authors = review_authors(store, task, binding)
     rows = [row for row in task.evidence_refs if row.get("category") == CATEGORY
             and row.get("label") == task.execution_id]
