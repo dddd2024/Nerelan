@@ -235,11 +235,17 @@ class OwnerWindowAdmission:
         workspace = resolve_repository_workspace(repository)
         if workspace.repository != repository:
             raise TaskStoreError("owner_window_repository_changed")
+        research_bases = {host._goal_service.research_source_base(goal) for goal in goals}
+        if len(research_bases) != 1:
+            raise TaskStoreError("research_goal_source_conflict")
+        source = research_bases.pop()
         pinned = {goal.binding_ref for goal in goals if goal.binding_ref}
         scope = {"goals": [asdict(goal) for goal in goals], "repository": repository,
-                 "workspace": str(workspace.repo_dir), "base_sha": repository_base(repository),
+                 "workspace": str(workspace.repo_dir), "base_sha": source or repository_base(repository),
                  "envelope": envelope, "paid_api": "excluded",
                  "host_instance": self._instance, "os_user": getpass.getuser()}
+        if source:
+            scope["research_local_only"] = True
         if appending:
             # #1881: an append routes from the running window's live pool (#1667), so its
             # scope binds the Goals, not the pool's moment-to-moment availability. The mode
@@ -265,6 +271,8 @@ class OwnerWindowAdmission:
         lines = ["Nerelan: activate an autonomous window over exactly these Goals", "",
                  f"Repository:     {scope['repository']}",
                  f"Workspace:      {scope['workspace']}  (base {scope['base_sha'][:12]})"]
+        if scope.get("research_local_only"):
+            lines.append("Publication:    local research archive only")
         if env.get("continuous"):
             if env.get("append_to_window"):
                 lines.append(f"Adds to run:    {env['append_to_window']}")
@@ -815,6 +823,8 @@ class OwnerWindowAdmission:
                                                      else live_pool(host._store)),
                                    "workspace": approved["workspace"], "base_sha": approved["base_sha"],
                                    "mechanism": _MECHANISMS[surface]}
+                if approved.get("research_local_only"):
+                    provenance_base["research_local_only"] = True
                 if surface == "supervisor":
                     provenance_base["requested_by"] = requested_by
                 for goal_snapshot in approved["goals"]:
