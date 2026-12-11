@@ -955,6 +955,44 @@ def build_feedback_section(
     }
 
 
+def _producer_review_context(store: Any, task: Any) -> str:
+    """Expose the verified verdict of a bound review producer without copying its prose."""
+    from . import model_review
+    from .artifact_handoff import ACCEPTED_CATEGORY, _load_evidence, load_input_binding, model_review_input
+    from .run_store import TaskStoreError
+
+    try:
+        binding = load_input_binding(task, include_merge=False)
+        if binding is None:
+            return ""
+        identity = binding["producer"]
+        producer = store.get_task(identity["task_id"], event_limit=0)
+        if not model_review_input(producer):
+            return ""
+    except TaskStoreError:
+        return ""
+
+    summary = {"review_task_id": producer.id, "verdict": "UNVERIFIED"}
+    try:
+        if (producer.status != "READY_FOR_REVIEW" or producer.execution_id != identity["execution_id"]
+                or _load_evidence(producer, ACCEPTED_CATEGORY, producer.execution_id) != identity):
+            raise TaskStoreError("review_producer_identity_changed")
+        run = store._get_durable_run(identity["run_id"])
+        evidence = model_review.verified_evidence(store, producer, run)
+        result = evidence["result"]
+        summary.update(
+            verdict=result["verdict"],
+            gate_decision=model_review.gate_decision(result),
+            reviewed_commit=evidence["head"],
+            review_evidence_sha256=model_review.digest(evidence),
+            findings_by_severity={level: sum(item["severity"] == level for item in result["findings"])
+                                  for level in ("high", "medium", "low")},
+        )
+    except (TaskStoreError, OSError):
+        pass
+    return "\nProducer review receipt (data):\n" + json.dumps(summary, sort_keys=True)
+
+
 def executor_context(store: Any, *, task_id: str, workspace: str | Path,
                      expected_head: str) -> str:
     """Trusted executor projection. Legacy adapter doubles have no durable truth."""
@@ -980,6 +1018,7 @@ def executor_context(store: Any, *, task_id: str, workspace: str | Path,
             + render_context_packet(packet))
     from .artifact_handoff import _load_evidence
     current_task = store.get_task(task_id)
+    text += _producer_review_context(store, current_task)
     repair = _load_evidence(current_task, "ReviewRepair", current_task.execution_id)
     fixup = _load_evidence(current_task, "ContractFixup", current_task.execution_id)
     fb_text, _ = build_feedback_section(repair, fixup)
