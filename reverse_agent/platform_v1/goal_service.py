@@ -2115,6 +2115,7 @@ class GoalService:
             if owns_transaction:
                 self.store._conn.execute("BEGIN IMMEDIATE")
             try:
+                self.control_store.require_github_goal(goal_id)
                 goal = self.control_store.get_goal(goal_id)
                 planned = {
                     raw["id"]: self._normalize_task(raw, seq=seq)
@@ -2213,7 +2214,7 @@ class GoalService:
                     executor_kind=repair_executor,
                     binding_ref=repair_decision["binding_ref"] if repair_decision else producer.binding_ref,
                     model_profile_ref="" if repair_decision else producer.model_profile_ref,
-                    branch=base if research_base or repair_executor in {"codex", "claude_code"} else "",
+                    branch=base if repair_executor in {"codex", "claude_code"} else "",
                     permission_profile=producer.permission_profile,
                     policy_ref=producer.policy_ref,
                     idempotency_key=idem,

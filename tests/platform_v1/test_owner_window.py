@@ -681,6 +681,7 @@ def test_research_source_admission_keeps_shared_window_but_blocks_publication(se
                                            goals=goals, execution=None, workspace_root=str(tmp_path)),
         lambda: landing._authorize({"goal_id": research.id}, window.id, "review_comment"),
         lambda: control.check_owner_landing_scope(window, research.id),
+        lambda: goals.request_failed_check_repair(research.id, check_name="baseline", head_sha=approved),
     )
     for check in checks:
         with pytest.raises(TaskStoreError, match="research_goal_local_only"):
