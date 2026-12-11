@@ -1099,14 +1099,16 @@ class RemoteJobBroker:
 
 class _BrokerLock:
     """OS-released advisory lock; a crashed host cannot strand a lock file."""
-    def __init__(self, path):
+    def __init__(self, path, *, create=True):
         self.path = path
+        self.create = create
 
     def __enter__(self):
-        self.stream = self.path.open("a+b")
+        self.stream = self.path.open("a+b" if self.create else "r+b")
         try:
             if os.name == "nt":
                 import msvcrt
+                self.stream.seek(0, os.SEEK_END)
                 if self.stream.tell() == 0:
                     self.stream.write(b"0")
                     self.stream.flush()
