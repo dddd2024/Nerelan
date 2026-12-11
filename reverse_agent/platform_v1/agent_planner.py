@@ -470,6 +470,10 @@ class AgentPlanner:
             raise TaskStoreError("goal_not_plannable")
         if goal.orchestration_mode != "agent_team":
             raise TaskStoreError("agent_planner_requires_agent_team_goal")
+        research_base = self._goals.research_source_base(goal)
+        if research_base and base_commit is not None and base_commit != research_base:
+            raise TaskStoreError("research_goal_source_conflict")
+        base_commit = research_base or base_commit
         fast_plan = build_fast_path_plan(goal, fast_path_spec=fast_path_spec)
         if fast_plan is not None:
             with self._lock:
