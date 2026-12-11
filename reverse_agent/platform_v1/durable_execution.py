@@ -491,6 +491,10 @@ class _DurableFencedCallback:
 
     def __call__(self, task_id: str, event: dict[str, Any]) -> None:
         try:
+            if isinstance(self._store, TaskStore) and self._store._handle_server_progress(
+                self._task_id, event, lease=(self._run_id, self._owner, self._epoch),
+            ):
+                return
             self._store._fenced_add_event(
                 self._run_id, self._task_id,
                 event_type=event.get("type", "EXECUTOR_FINISHED"),

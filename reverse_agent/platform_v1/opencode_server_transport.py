@@ -14,10 +14,12 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from queue import Full, Queue
 import re
 import secrets
 import socket
 import subprocess
+from threading import Lock, Thread
 import time
 from typing import Any, Callable, Mapping, Sequence
 from urllib.error import HTTPError, URLError
@@ -35,6 +37,9 @@ MAX_JSON_BYTES = 1_048_576
 MAX_SSE_EVENT_BYTES = 1_048_576
 _OVERSIZED_SSE_PREFIX_BYTES = 2048
 _PROGRESS_BREADCRUMB_INTERVAL_SECONDS = 60.0
+_PROGRESS_QUEUE: Queue[tuple[Callable[[str], None], str]] = Queue(maxsize=16)
+_PROGRESS_WORKER_LOCK = Lock()
+_progress_worker: Thread | None = None
 SERVER_USERNAME = "reverse-agent"
 _VERSION_RE = re.compile(r"^[A-Za-z0-9._+-]{1,64}$")
 _PROVIDER_ID_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]{0,127}$")
@@ -46,6 +51,31 @@ _SKIPPABLE_OVERSIZED_SSE_TYPES = frozenset({
     "message.part.delta",
     "session.diff",
 })
+
+
+def _run_progress_observers() -> None:
+    while True:
+        observer, kind = _PROGRESS_QUEUE.get()
+        try:
+            observer(kind)
+        except Exception:
+            pass
+        finally:
+            _PROGRESS_QUEUE.task_done()
+
+
+def _start_progress_observer_worker() -> bool:
+    """Keep one daemon for best-effort reporting, with no role waiting on it."""
+    global _progress_worker
+    with _PROGRESS_WORKER_LOCK:
+        if _progress_worker is None or not _progress_worker.is_alive():
+            worker = Thread(target=_run_progress_observers, daemon=True, name="opencode-server-progress")
+            try:
+                worker.start()
+            except RuntimeError:
+                return False
+            _progress_worker = worker
+    return True
 
 
 def _is_skippable_oversized_sse(prefix: bytes) -> bool:
@@ -717,6 +747,8 @@ class OpenCodeServerClient:
     ) -> ServerTransportResult:
         """Run one exact-session role and return only sanitized control facts."""
 
+        if progress_observer is not None and not _start_progress_observer_worker():
+            progress_observer = None
         deadline = time.monotonic() + self.timeout
         # Setup (health, stream open, server.connected, session, prompt) is bounded by the
         # idle window, never by the role budget: a continuous-window budget may be the 24 h
@@ -769,7 +801,10 @@ class OpenCodeServerClient:
                 progress_deadline = at + self.idle_timeout
                 if progress_observer is not None and at >= next_breadcrumb_at:
                     next_breadcrumb_at = at + _PROGRESS_BREADCRUMB_INTERVAL_SECONDS
-                    progress_observer(kind)
+                    try:
+                        _PROGRESS_QUEUE.put_nowait((progress_observer, kind))
+                    except Full:
+                        pass
 
             progress = _ProgressFilter()
             seen_messages: dict[str, str] = {}

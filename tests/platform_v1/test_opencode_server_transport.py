@@ -494,7 +494,14 @@ def test_session_progress_breadcrumbs_are_sparse_and_session_bound(monkeypatch):
     first_tool = _event("message.part.updated", {"part": tool})
     updated_tool = _event("message.part.updated", {"part": {**tool, "state": {"status": "completed"}}})
     observed = []
-    run, stream, calls, clock = _timed_role(monkeypatch, [
+    received = Event()
+
+    def observe(kind):
+        observed.append(kind)
+        if len(observed) == 3:
+            received.set()
+
+    run, stream, calls, _ = _timed_role(monkeypatch, [
         (0, _event("server.connected")),
         (1, b": keepalive\n\n"),
         (1, _event("message.part.delta", {**delta, "sessionID": "foreign"})),
@@ -506,10 +513,40 @@ def test_session_progress_breadcrumbs_are_sparse_and_session_bound(monkeypatch):
         (1, _event("message.updated", _usage_event()["properties"])),
         (60, updated_tool),
         (1, _event("session.idle", {"sessionID": "session-exact"})),
-    ], timeout=180, idle_timeout=90, progress_observer=lambda kind: observed.append((clock[0], kind)))
+    ], timeout=180, idle_timeout=90, progress_observer=observe)
     assert run().success
-    assert observed == [(4, "message.part.delta"), (67, "message.updated"), (127, "message.part.updated")]
+    assert received.wait(2)
+    assert observed == ["message.part.delta", "message.updated", "message.part.updated"]
     assert stream.closed and calls == []
+
+
+@pytest.mark.parametrize("waits", [False, True])
+def test_progress_observer_cannot_block_idle_or_fail_a_role(monkeypatch, waits):
+    started, release, finished = Event(), Event(), Event()
+
+    def observer(_):
+        started.set()
+        try:
+            if waits:
+                release.wait(5)
+            raise RuntimeError("diagnostic sink failed")
+        finally:
+            finished.set()
+
+    run, stream, calls, clock = _timed_role(monkeypatch, [
+        (0, _event("server.connected")),
+        (1, _event("message.part.delta", {"sessionID": "session-exact", "field": "text", "delta": "progress"})),
+        (1, _event("session.idle", {"sessionID": "session-exact"})),
+    ], progress_observer=observer)
+    try:
+        assert run().success and clock[0] == 2
+        assert stream.closed and calls == []
+        assert started.wait(2)
+        if waits:
+            assert not finished.is_set()
+    finally:
+        release.set()
+        assert finished.wait(2)
 
 
 def test_repeated_identical_tool_update_is_not_fresh_progress(monkeypatch):
