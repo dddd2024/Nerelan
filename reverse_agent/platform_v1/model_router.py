@@ -1071,35 +1071,29 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
     review_availability = (_review_availability([pinned] if pinned else reliable_pool,
         [row for row in excluded if not pin or row.get("binding_id") == pin], difficulty)
         if artifact_review else None)
-    outlooks = {}
+    selected_outlook = None
     if review_outlook is not None:
-        # Evaluate the eligible reliable pool before evidence truncation, retaining all
-        # implementation constraints and complete metadata for the chosen route.
-        for item in reliable_pool:
-            outlooks[item["binding_id"]] = review_outlook(item)
-        outlook_rank = {"ready": 2, "held": 1, "none": 0}
+        selected_outlook = review_outlook(chosen)
         if not pinned and reason != "exploration":
-            chosen_outlook = outlook_rank.get(outlooks.get(chosen["binding_id"], {}).get("state"), 0)
-            if chosen_outlook < 2:
-                alternatives = [
-                    item for item in reliable_pool
-                    if item["tier"] >= max(difficulty, stall_tier)
-                    and item["availability_rank"] <= chosen["availability_rank"]
-                    and item["liveness_rank"] <= chosen["liveness_rank"]
-                    and (item.get("quota_admission") or {}).get("decision") != "quota_wait"
-                    and outlook_rank.get(outlooks[item["binding_id"]].get("state"), 0) > chosen_outlook
-                ]
-                if alternatives:
-                    best_outlook = max(
-                        outlook_rank.get(outlooks[item["binding_id"]].get("state"), 0)
-                        for item in alternatives
-                    )
-                    chosen = next(
-                        item for item in alternatives
-                        if outlook_rank.get(outlooks[item["binding_id"]].get("state"), 0) == best_outlook
-                    )
-        if chosen["binding_id"] not in outlooks:
-            outlooks[chosen["binding_id"]] = review_outlook(chosen)
+            outlook_rank = {"ready": 2, "held": 1, "none": 0}
+            best_rank = outlook_rank.get(selected_outlook.get("state"), 0)
+            if best_rank < outlook_rank["ready"]:
+                original = chosen
+                # Respect the original implementation constraints and the pool's tie order.
+                # The first ready alternative ends the search: no later outlook can beat it.
+                for item in reliable_pool:
+                    if (item["binding_id"] == original["binding_id"]
+                            or item["tier"] < max(difficulty, stall_tier)
+                            or item["availability_rank"] > original["availability_rank"]
+                            or item["liveness_rank"] > original["liveness_rank"]
+                            or (item.get("quota_admission") or {}).get("decision") == "quota_wait"):
+                        continue
+                    outlook = review_outlook(item)
+                    rank = outlook_rank.get(outlook.get("state"), 0)
+                    if rank > best_rank:
+                        chosen, selected_outlook, best_rank = item, outlook, rank
+                        if best_rank == outlook_rank["ready"]:
+                            break
     if refused_models:
         reason = "refusal_redispatch"
     if failed_model and not pinned and reason != "underpowered" and not refused_models:
@@ -1142,7 +1136,7 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
             "model_id": chosen["model_id"], "executor_kind": chosen["executor_id"], "tier": chosen["tier"], "reason": reason,
             "underpowered": chosen["tier"] < difficulty, "candidates": evidence,
             **({"review_availability": review_availability} if review_availability else {}),
-            **({"review_outlook": outlooks[chosen["binding_id"]]} if outlooks else {}),
+            **({"review_outlook": selected_outlook} if review_outlook is not None else {}),
             "context_need": context_need, "needs": list(needs), "content_class": content,
             "excluded_candidates": excluded[:10], "excluded_summary": excluded_summary,
             "ranked_summary": {"count": len(ranked), "shown": len(top),
