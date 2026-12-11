@@ -44,6 +44,16 @@ describe("titles", () => {
     expect(goalTitle(goal({ title: "Inspect a repository", objective }))).toBe("Inspect a repository");
   });
 
+  it.each(["Tasks and responsibilities", "Taskforce handbook"])(
+    "does not treat the ordinary heading %s as a Task title",
+    (heading) => {
+      const title = "You are working in a Python repository (the current directory).";
+      const objective = `${title}\n\n## ${heading}\nVerify outputs.`;
+      expect(goalTitle(goal({ title, objective }))).toBe(title);
+      expect(goalTitle(goal({ title, objective: `${objective}\n## Task：最终验收` }))).toBe("最终验收");
+    },
+  );
+
   it("finds the issue from the objective or the title", () => {
     expect(issueRef(goal())).toEqual({ number: 1488, url: "https://github.com/dddd2024/Nerelan/issues/1488" });
     expect(issueRef(goal({ objective: "free text" }))?.number).toBe(1488);

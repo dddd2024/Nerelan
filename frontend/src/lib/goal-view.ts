@@ -29,7 +29,7 @@ function generatedGoalTitle(goal: Pick<PlatformGoal, "title"> & Partial<Pick<Pla
   // Some imported instructions begin with an English environment sentence.
   // Prefer their explicit Task heading to the boilerplate, without translating it.
   if (/^You are working in a .{1,70} repository \(the current directory\)\./i.test(title)) {
-    const heading = /(?:^|\n)#{2,4}[ \t]+Task[ \t]*[:：]?[ \t]*(\[[^\]\n]+\]|[^\n]+)(?:\n|$)/i.exec(goal.objective ?? "")?.[1].trim();
+    const heading = /(?:^|\n)#{2,4}[ \t]+Task(?=[ \t:：])[ \t]*[:：]?[ \t]*(\[[^\]\n]+\]|[^\n]+)(?:\n|$)/i.exec(goal.objective ?? "")?.[1].trim();
     if (heading && /[\p{L}\p{N}]/u.test(heading)) return cleanIssueTitle(displayTitle(heading, 400));
   }
 }
