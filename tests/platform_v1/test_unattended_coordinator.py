@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
+import json
 import threading
 import time
 from types import SimpleNamespace
@@ -10,11 +11,82 @@ from reverse_agent.platform_v1.autonomy import AutonomyService
 from reverse_agent.platform_v1.capability_registry import CapabilityRegistry
 from reverse_agent.platform_v1.control_store import PlatformControlStore
 from reverse_agent.platform_v1.goal_service import GoalService
+from reverse_agent.platform_v1.publication_controller import PublicationController
 from reverse_agent.platform_v1.run_store import TaskStore, TaskStoreError
 from reverse_agent.platform_v1.task_runtime import ExecutorResult, ExecutorRouter
 from reverse_agent.platform_v1.unattended_coordinator import UnattendedCoordinator
 
 from test_owner_window import admit, setup  # noqa: F401 - shared fixture (rootdir import mode)
+
+
+def test_publication_scan_skips_local_delivery_and_continues_to_github(tmp_path, monkeypatch):
+    from reverse_agent.platform_v1 import artifact_handoff as artifacts
+
+    repositories = {
+        "local": "example/local-repo",
+        "directory": "example/plain-directory",
+        "github": "example/github-repo",
+    }
+    registry = tmp_path / "project_workspaces.json"
+    registry.write_text(json.dumps({
+        repository: {"repo_dir": str(tmp_path / mode), "mode": mode}
+        for mode, repository in repositories.items()
+    }), encoding="utf-8")
+    monkeypatch.setenv("REVERSE_AGENT_PROJECT_REGISTRY", str(registry))
+    artifact = {"commit": "a" * 40}
+    digest = artifacts._digest(artifact)
+    evidence = {"category": artifacts.ACCEPTED_CATEGORY, "label": "execution",
+                "status": "BOUND", "value": digest, "raw_json_digest": digest,
+                "detail": json.dumps(artifact)}
+    tasks = {
+        mode: SimpleNamespace(id=mode, repository=repository, status="READY_FOR_REVIEW",
+                              execution_id="execution", evidence_refs=[evidence])
+        for mode, repository in repositories.items()
+    }
+    goal_repositories = dict(repositories)
+    window = SimpleNamespace(id="window")
+    attempted = []
+
+    def publish_and_review(task_id, **kwargs):
+        attempted.append(task_id)
+        if tasks[task_id].repository != goal_repositories[task_id]:
+            raise TaskStoreError("publication_goal_repository_mismatch")
+        PublicationController._require_github_project(tasks[task_id].repository)
+
+    coordinator = UnattendedCoordinator(
+        store=SimpleNamespace(get_task=tasks.__getitem__),
+        control_store=SimpleNamespace(
+            ready_window_tasks=lambda _window_id: tuple(tasks),
+            goal_id_for_task=lambda task_id: task_id,
+            get_goal=lambda goal_id: SimpleNamespace(
+                id=goal_id, repository=goal_repositories[goal_id], window_id=window.id),
+            landing_progress=lambda _goal_id: None,
+        ),
+        autonomy=None, router=ExecutorRouter(), workspace_root=tmp_path,
+        landing_loop=SimpleNamespace(publish_and_review=publish_and_review),
+        publication=object(), goals=object(),
+    )
+    assert coordinator._publish_ready(window) is True
+    assert attempted == ["github"]
+    assert coordinator._last_error == ""
+
+    del tasks["github"]
+    assert coordinator._publish_ready(window) is False
+    assert attempted == ["github"]
+    for task in tasks.values():
+        assert task.status == "READY_FOR_REVIEW"
+        assert task.evidence_refs == [evidence]
+
+    goal_repositories["local"] = repositories["github"]
+    assert coordinator._publish_ready(window) is False
+    assert attempted == ["github", "local"]
+    assert coordinator._last_error == "publication_goal_repository_mismatch"
+    goal_repositories["local"] = repositories["local"]
+
+    registry.write_text("{invalid", encoding="utf-8")
+    assert coordinator._publish_ready(window) is False
+    assert attempted == ["github", "local"]
+    assert coordinator._last_error == "publication_project_registry_invalid"
 
 
 def _ready_fixture(store: TaskStore, task_id: str):
