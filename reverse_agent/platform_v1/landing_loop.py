@@ -77,6 +77,7 @@ class LandingLoopController:
         """
         store = self.control_store.task_store
         goal_id = self.control_store.goal_id_for_task(task_id)
+        self.control_store.require_github_goal(goal_id)
         goal = self.control_store.get_goal(goal_id)
         if goal.window_id != window_id:
             raise TaskStoreError("publication_window_mismatch")
@@ -417,6 +418,7 @@ class LandingLoopController:
         *,
         record_receipt: bool = True,
     ) -> None:
+        self.control_store.require_github_goal(state["goal_id"])
         window = self.control_store.get_window(window_id)
         capability = ("open_draft_pr" if operation in {"review_comment", "resolve_comment"}
                       and "open_draft_pr" in window.capabilities
