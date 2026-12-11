@@ -1843,6 +1843,86 @@ class TestSupervisorAdmit:
         window = admission.admit_once_from_supervisor([a.id], preset="day", requested_by="test")
         assert window.status == "ACTIVE" and len(previews) == 1
 
+    @pytest.mark.parametrize("per_review_seconds", [60, 151])
+    def test_append_budget_is_not_spent_on_unneeded_reviewer_routes(
+        self, setup, state, monkeypatch, tmp_path, per_review_seconds,
+    ):
+        import subprocess
+
+        from test_model_router import candidate, choose
+
+        def git(*args):
+            return subprocess.check_output(["git", "-C", str(tmp_path), *args], text=True).strip()
+
+        git("init", "-b", "main")
+        git("-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
+            "-c", "commit.gpgSign=false", "commit", "--allow-empty", "-m", "approved local source")
+        approved = git("rev-parse", "HEAD")
+        host = setup.host
+        goals, control = host._goal_service, host._control_store
+        ordinary = setup.planned("ordinary", "codex", "pinned")
+        window, _ = admit(host, [ordinary.id], hours=0, max_tasks=0, continuous=True,
+                          max_concurrent=3, capabilities=WITH_LANDING)
+        research = control.create_research_goal(
+            campaign_id="local", round_number=1, repository=ordinary.repository, executor_kind="codex",
+            binding_ref="", objective="Preserve the collected archive", base_commit=approved,
+        )
+        tasks = [
+            {"id": "T001", "title": "Collect", "instruction": "Read the archive"},
+            {"id": "T002", "title": "Compare", "instruction": "Compare the records",
+             "kind": "analysis", "dependencies": ["T001"], "artifact_input": {"plan_task_id": "T001"}},
+            {"id": "T003", "title": "Write", "instruction": "Write the report",
+             "kind": "writing", "difficulty": 4, "dependencies": ["T002"], "artifact_input": {"plan_task_id": "T002"}},
+            {"id": "T004", "title": "Review", "instruction": "Verify the report",
+             "kind": "review", "capability": "validate_task", "dependencies": ["T003"], "artifact_input": {"plan_task_id": "T003"}},
+            {"id": "T005", "title": "Summarize", "instruction": "Summarize the outcome",
+             "kind": "writing", "dependencies": ["T004"], "artifact_input": {"plan_task_id": "T004"}},
+        ]
+        checks = [{"profile_id": "python_pytest", "working_directory": "."}]
+        research = goals.plan(
+            research.id, expected_revision=research.revision,
+            tasks=[{**task, "validation_checks": checks} for task in tasks],
+        ).goal
+        pool = [candidate("pinned", "kimi-k3", executor="codex")] + [
+            candidate(f"unused-{n}", "kimi-k3", executor="codex") for n in range(8)
+        ]
+        clock = [1000.]
+        in_transaction = []
+        monkeypatch.setattr(owner_window.time, "monotonic", lambda: clock[0])
+
+        def route(task, *, goal, probe_availability, review_outlook=None, **_):
+            assert probe_availability is False
+            if task.kind == "review":
+                if setup.db._conn.in_transaction:
+                    in_transaction.append(task.id)
+                    clock[0] += per_review_seconds
+                return {"binding_ref": "free", "executor_kind": "opencode", "model_id": "glm-5.3", "reason": "fixture"}
+            if review_outlook:
+                return choose(pool, kind=task.kind, difficulty=task.difficulty, review_outlook=review_outlook)
+            return {"binding_ref": "pinned", "executor_kind": "codex", "model_id": "kimi-k3", "reason": "fixture"}
+
+        monkeypatch.setattr(goals, "task_resolver", route)
+        def append():
+            return host._owner_window_admission.admit_once_from_supervisor(
+                [research.id], preset="continuous", requested_by="research_loop", append_to_window=window.id,
+            )
+
+        if per_review_seconds * 2 >= owner_window.CONFIRM_SECONDS:
+            with pytest.raises(TaskStoreError, match="owner_window_confirmation_expired"):
+                append()
+            assert control.get_goal(research.id).status == "PLANNED"
+            assert control.list_goal_tasks(research.id) == ()
+            assert setup.db._conn.execute(
+                "SELECT 1 FROM platform_operation_receipts WHERE subject_id=? AND operation_type=?",
+                (research.id, OWNER_WINDOW_RECEIPT),
+            ).fetchone() is None
+        else:
+            assert append().id == window.id
+            assert control.get_goal(research.id).status == "RUNNING"
+            assert len(control.list_goal_tasks(research.id)) == 5
+        assert in_transaction == ["T004", "T004"]
+        assert clock[0] == 1000 + 2 * per_review_seconds
+
     def test_a_changed_scope_is_refused_like_activate(self, setup, state, monkeypatch):
         a = setup.planned("a", "codex", "pinned")
         admission = setup.host._owner_window_admission
