@@ -29,6 +29,11 @@ describe("goalProgressLine", () => {
     expect(line.text).toMatch(/^已停下：.+（已试 2 次）$/);
   });
 
+  it("uses the interrupted task status when the host did not provide a failure class", () => {
+    expect(goalProgressLine({ status: "RUNNING", task_links: [link({ status: "INTERRUPTED" })] }))
+      .toEqual({ tone: "stopped", text: "已停下：执行中断" });
+  });
+
   it("treats a cancelled step as stopped, not queued", () => {
     expect(goalProgressLine({ status: "BLOCKED", task_links: [link({ status: "READY_FOR_REVIEW" }), link({ task_id: "t2", status: "CANCELLED" })] }))
       .toEqual({ tone: "stopped", text: "已停下：有一步被取消" });

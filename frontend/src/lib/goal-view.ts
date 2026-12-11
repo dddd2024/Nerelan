@@ -108,7 +108,7 @@ export function goalState(goal: Pick<PlatformGoal, "status" | "task_links">): Go
     const tries = (stopped.attempts?.length ?? 0) + 1;
     return {
       key: "stopped", group: "stopped", label: "已停下",
-      detail: `${failureText(stopped.failure).label}${tries > 1 ? `（已试 ${tries} 次）` : ""}`, tone: "stopped",
+      detail: `${failureText(stopped.failure, stopped.status).label}${tries > 1 ? `（已试 ${tries} 次）` : ""}`, tone: "stopped",
     };
   }
   if (links.length > 0 && links.every((link) => link.status === "CANCELLED")) {
