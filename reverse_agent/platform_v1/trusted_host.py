@@ -1776,10 +1776,14 @@ class CombinedTrustedHost:
             if at <= entry.get("observed_at", 0):
                 continue
             classification = row["failure_classification"] or ""
-            if row["status"] in {"COMPLETED", "READY_FOR_REVIEW"} or classification in {"MODEL_REFUSED", "deterministic_validation_failure"}:
-                hold_at = max(typed_hold_at, entry.get("observed_at", 0)
-                              if entry.get("reason") == reason_pool_no_match else 0)
-                if pool_failure and hold_at:
+            successful = row["status"] in {"COMPLETED", "READY_FOR_REVIEW"} or classification in _SUCCESS_EVIDENCE_CLASSES
+            hold_at = max(typed_hold_at, entry.get("observed_at", 0)
+                          if entry.get("reason") == reason_pool_no_match else 0)
+            protected_hold = pool_failure and hold_at and at < hold_at + POOL_NO_MATCH_TTL_SECONDS
+            if protected_hold and classification != pool_failure and not successful:
+                continue
+            if successful:
+                if protected_hold:
                     verified_at = self._codex_pool_success_at(row, pool_failure)
                     if verified_at is None or verified_at <= max(hold_at, entry.get("observed_at", 0)):
                         continue

@@ -81,8 +81,12 @@ def test_group_no_matching_binding_holds_only_verified_gateway_route(monkeypatch
 
     success = {"status": "READY_FOR_REVIEW", "failure_classification": "", "failure_detail": "",
                "updated_at": datetime.now(timezone.utc).isoformat()}
+    late_generic_failure = {**success, "status": "FAILED", "failure_classification": "network_provider_failure",
+                            "failure_detail": "Earlier route disconnected"}
+    assert host._routing_availability(group, connection, history=[late_generic_failure], **options)["state"] == "UNAVAILABLE"
     host._availability_cache = AvailabilityCache()
-    assert host._routing_availability(group, connection, history=[success, failure], **options)["state"] == "UNAVAILABLE"
+    assert host._routing_availability(group, connection, history=[late_generic_failure, success, failure],
+                                      **options)["state"] == "UNAVAILABLE"
     store = TaskStore(":memory:")
     try:
         host._task_store = store
