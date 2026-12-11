@@ -1167,6 +1167,55 @@ class PlatformControlStore:
             ).fetchone()
             return dict(row) if row is not None else None
 
+    def prior_research_work(
+        self, *, campaign_id: str, repository: str, before_round: int,
+    ) -> dict[str, Any] | None:
+        """Read one in-flight task owned by an earlier round, including replaced attempts."""
+        if before_round <= 1:
+            return None
+        prefix = f"{campaign_id}-round-"
+        with self._lock:
+            row = self._conn.execute(
+                """
+                WITH campaign_goals AS (
+                    SELECT id, idempotency_key,
+                           CAST(substr(idempotency_key, length(:prefix) + 1) AS INTEGER) AS round_number
+                    FROM platform_goals
+                    WHERE repository = :repository AND idempotency_key GLOB :pattern
+                ), earlier AS (
+                    SELECT g.id, g.round_number FROM campaign_goals g
+                    LEFT JOIN platform_research_goal_sources s ON s.goal_id = g.id
+                    WHERE g.round_number > 0 AND g.round_number < :before_round
+                      AND g.idempotency_key = :prefix || g.round_number
+                      AND (s.goal_id IS NULL OR (s.campaign_id = :campaign_id
+                           AND s.repository = :repository AND s.round_number = g.round_number))
+                ), owned_tasks AS (
+                    SELECT g.id, g.round_number, l.task_id
+                    FROM earlier g JOIN platform_goal_task_links l ON l.goal_id = g.id
+                    UNION
+                    SELECT g.id, g.round_number, e.from_task_id
+                    FROM earlier g JOIN platform_task_escalations e ON e.goal_id = g.id
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM platform_goal_task_links l WHERE l.task_id = e.from_task_id
+                    )
+                )
+                SELECT owned.round_number, owned.id AS goal_id, t.id AS task_id, t.status AS task_status,
+                       c.task_id IS NOT NULL AS active_claim, d.task_id IS NOT NULL AS active_lease
+                FROM owned_tasks owned JOIN tasks t ON t.id = owned.task_id
+                LEFT JOIN platform_coordinator_claims c ON c.task_id = t.id
+                    AND c.status = 'ACTIVE' AND c.expires_at_ms > :now
+                LEFT JOIN durable_runs d ON d.task_id = t.id
+                    AND d.lease_owner <> '' AND d.lease_expiry_ms > :now
+                WHERE t.repository = :repository
+                  AND (t.status IN ('PREPARING_WORKSPACE', 'RUNNING', 'RUNNING_FIXTURE', 'VALIDATING')
+                       OR c.task_id IS NOT NULL OR d.task_id IS NOT NULL)
+                ORDER BY owned.round_number, t.id LIMIT 1
+                """,
+                {"campaign_id": campaign_id, "repository": repository, "before_round": before_round,
+                 "prefix": prefix, "pattern": prefix + "*", "now": _utc_now_ms()},
+            ).fetchone()
+        return dict(row) if row is not None else None
+
     def require_github_goal(self, goal_id: str) -> None:
         if self.research_goal_source(goal_id) is not None:
             raise TaskStoreError("research_goal_local_only")

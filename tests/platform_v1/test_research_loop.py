@@ -34,6 +34,7 @@ class Goals:
             active_windows=lambda: tuple(w for w in self.windows if w.status == "ACTIVE"),
             get_goal=lambda goal_id: self.goal(goal_id),
             goal_id_for_task=lambda task_id: self.goal_of_task(task_id),
+            prior_research_work=lambda **_: None,
             list_goal_tasks=lambda goal_id: [
                 {**link, "goal_revision": link.get("goal_revision", self.records[goal_id]["revision"])}
                 for link in self.detail(goal_id).get("task_links", [])
@@ -1330,6 +1331,106 @@ class ResearchLoopTests(unittest.TestCase):
         self.assertEqual(self.round()["jobs"], [job])
         self.assertIn(job, self.round()["imports"])
         self.assertTrue((self.repo / f"results/{job}/outputs/value.txt").exists())
+
+    def test_late_retry_of_terminal_round_holds_reservation_and_planning(self):
+        from reverse_agent.platform_v1.control_store import PlatformControlStore
+
+        store = self.store_backed_goals()
+        control = PlatformControlStore(store)
+        self.goals.control_store.prior_research_work = control.prior_research_work
+        state_path = self.root / "state/campaign/state.json"
+        old_path = self.root / "state/campaign/rounds/1.json"
+        goal = control.create_goal(
+            title="Earlier round", objective="Verify saved evidence", repository="owner/research",
+            idempotency_key="campaign-round-1", executor_kind="codex", binding_ref="binding", orchestration_mode="agent_team",
+        )
+        old = self.store_task(store, "saved failed task", status="FAILED", classification="executor_failed")
+        retry = self.store_task(store, "late retry")
+        store.transition_to(retry.id, "PREPARING_WORKSPACE")
+        store.transition_to(retry.id, "RUNNING")
+        store._conn.execute(
+            "INSERT INTO platform_goal_task_links VALUES (?, 1, 'step', ?, '[]', 0)", (goal.id, retry.id),
+        )
+        write_json(state_path, {
+            "campaign_id": "campaign", "repository": "owner/research", "state": "RUNNING",
+            "started_at": self.now, "round": 3, "failed_rounds": 1, "branch": "main", "history": [],
+        })
+        write_json(old_path, {
+            "campaign_id": "campaign", "number": 1, "state": "FAILED", "goal_failed": True,
+            "goal_id": goal.id, "goal_revision": 1, "history": [], "integrations": {},
+            "tasks": [{"task_id": old.id, "plan_task_id": "step", "status": "FAILED", "goal_revision": 1}],
+        })
+        original_round = old_path.read_bytes()
+
+        # Similar campaign keys in this repository and exact keys in other projects do not hold us.
+        for repository, key in (("owner/research", "campaign-round-other-round-2"),
+                                ("owner/elsewhere", "campaign-round-2")):
+            unrelated = control.create_goal(
+                title="Unrelated", objective="Verify unrelated evidence", repository=repository,
+                idempotency_key=key, executor_kind="codex", binding_ref="binding", orchestration_mode="agent_team",
+            )
+            unrelated_task = store.create_task(title="unrelated task", repository=repository)
+            store.transition_to(unrelated_task.id, "PREPARING_WORKSPACE")
+            store.transition_to(unrelated_task.id, "RUNNING")
+            store._conn.execute(
+                "INSERT INTO platform_goal_task_links VALUES (?, 1, 'step', ?, '[]', 0)",
+                (unrelated.id, unrelated_task.id),
+            )
+
+        self.tick()
+        self.assertFalse((old_path.parent / "3.json").exists())
+        hold = self.state()["prior_round_hold"]
+        self.assertEqual((hold["round_number"], hold["goal_id"], hold["task_id"], hold["task_status"]),
+                         (1, goal.id, retry.id, "RUNNING"))
+        saved = state_path.read_bytes()
+        self.tick()
+        self.assertEqual(state_path.read_bytes(), saved)
+        self.assertEqual(self.planner.starts, [])
+        self.assertEqual(store.get_task(retry.id).status, "RUNNING")
+
+        # A currently leased claim keeps the hold even after the task exits.
+        store.transition_to(retry.id, "FAILED")
+        store._conn.execute(
+            "INSERT INTO platform_coordinator_claims VALUES (?, 'w', 'owner', 1, 4000000000000,"
+            " 'ACTIVE', 'now', 'now')", (retry.id,),
+        )
+        self.tick()
+        self.assertTrue(self.state()["prior_round_hold"]["active_claim"])
+        self.assertFalse((old_path.parent / "3.json").exists())
+        store._conn.execute(
+            "UPDATE platform_coordinator_claims SET expires_at_ms = 0 WHERE task_id = ?", (retry.id,),
+        )
+        self.tick()
+        self.assertNotIn("prior_round_hold", self.state())
+        self.assertEqual(self.round(3)["state"], "PLANNING")
+        self.assertEqual(self.planner.starts, [])
+
+        # An earlier attempt starts during the next round's planner status read.
+        replacement = self.store_task(store, "replacement")
+        successor = self.store_task(store, "queued successor")
+        store._conn.execute("UPDATE platform_goal_task_links SET task_id = ? WHERE goal_id = ?",
+                            (successor.id, goal.id))
+        store._conn.execute(
+            "INSERT INTO platform_task_escalations VALUES (?, 1, 'step', 1, ?, ?, "
+            "'executor', 'executor', 'retry', 'now')", (goal.id, replacement.id, successor.id),
+        )
+
+        def status_with_late_start(_):
+            store.transition_to(replacement.id, "PREPARING_WORKSPACE")
+            store.transition_to(replacement.id, "RUNNING")
+            return {"status": "NONE"}
+
+        with patch.object(self.planner, "status", status_with_late_start):
+            self.tick()
+        self.assertEqual(self.planner.starts, [])
+        self.assertEqual(self.state()["prior_round_hold"]["task_id"], replacement.id)
+        self.assertEqual(self.round(3)["state"], "PLANNING")
+        store.transition_to(replacement.id, "FAILED")
+        self.tick()
+        self.assertEqual(self.planner.starts, ["campaign-round-3"])
+        self.assertNotIn("prior_round_hold", self.state())
+        self.assertEqual(old_path.read_bytes(), original_round)
+        self.assertEqual(store.get_task(old.id).failure_classification, "executor_failed")
 
     def test_restart_after_terminal_failed_round_settles_the_queue(self):
         store = self.store_backed_goals()

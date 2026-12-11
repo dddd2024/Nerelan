@@ -271,6 +271,8 @@ class ResearchLoop:
                 return
             if self.clock() < float(campaign.get("next_round_after", 0)):
                 return
+            if self._prior_round_holds(campaign, n):
+                return
             record = {"number": n, "campaign_id": self.config["campaign_id"],
                       "history": [], "integrations": {}, "imports": {}, "jobs": []}
             previous = self.root / "rounds" / f"{n - 1}.json"
@@ -309,8 +311,11 @@ class ResearchLoop:
             # Its recovery must not require the old window still to be active.
             goal = self.goals.detail(record["goal_id"])
             if goal["status"] not in {"DRAFT", "PLANNED", "APPROVED"}:
+                previous_hold = campaign.pop("prior_round_hold", None)
                 if campaign["state"] == "PAUSED_NO_WINDOW":
                     self._event(campaign, "RUNNING", "existing goal already launched", self.state_path)
+                elif previous_hold is not None:
+                    self._save(campaign, self.state_path)
                 self._event(record, "LAUNCHED", "recovered existing goal launch", path)
                 return
         window = self.goals.control_store.active_window()
@@ -324,6 +329,8 @@ class ResearchLoop:
         if campaign["state"] == "PAUSED_NO_WINDOW" and window is not None:
             self._event(campaign, "RUNNING", "active window available", self.state_path)
         if state == "CREATING":
+            if self._prior_round_holds(campaign, n):
+                return
             request = {key: self.config[key] for key in ("repository", "executor_kind", "binding_ref")}
             request["objective"] = record["objective"]
             source = record.get("source_commit")
@@ -386,6 +393,8 @@ class ResearchLoop:
                         self._event(record, "FAILED", err, path)
                         return
                 if status["status"] != "RUNNING":
+                    if self._prior_round_holds(campaign, n):
+                        return
                     retried = status["status"] == "FAILED"
                     try:
                         self.planner.start(goal["id"], expected_revision=goal["revision"])
@@ -406,6 +415,8 @@ class ResearchLoop:
                         if retried:
                             record.pop("planner_wait_seen", None)
                             self._save(record, path)
+                return
+            if self._prior_round_holds(campaign, n):
                 return
             for key in ("planner_wait_attempts", "planner_wait_seen", "planner_retry_after"):
                 record.pop(key, None)
@@ -614,6 +625,20 @@ class ResearchLoop:
         if hours > 0 and self.clock() - campaign["started_at"] >= hours * 3600:
             return "EXPIRED"
         return ""
+
+    def _prior_round_holds(self, campaign, number):
+        """Pause only new work while an earlier round of this campaign still runs."""
+        hold = self.goals.control_store.prior_research_work(
+            campaign_id=self.config["campaign_id"], repository=self.config["repository"],
+            before_round=number,
+        )
+        if hold != campaign.get("prior_round_hold"):
+            if hold is None:
+                campaign.pop("prior_round_hold", None)
+            else:
+                campaign["prior_round_hold"] = hold
+            self._save(campaign, self.state_path)
+        return hold is not None
 
     def _settle_failed_rounds(self, campaign):
         """Settle every terminal failed round this campaign owns (#1964).
