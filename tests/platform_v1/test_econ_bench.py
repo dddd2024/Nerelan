@@ -105,9 +105,58 @@ def test_outside_paths_reports_commands_and_tool_inputs_outside_the_repo(tmp_pat
 
 def test_null_and_host_arms_are_never_run_natively(monkeypatch):
     monkeypatch.setattr(bench.subprocess, "run", lambda *a, **k: pytest.fail("no provider call"))
-    for arm in ("null", "nerelan"):
+    for arm in ("null", "nerelan", "nerelan-single", "nerelan-multi"):
         with pytest.raises(SystemExit):
             bench.run({"id": "T", "statement": "x", "visible_tests": ["tests/a.py"]}, arm)
+
+
+def test_host_receipt_import_keeps_arms_separate_and_preserves_existing_rows(tmp_path, monkeypatch):
+    monkeypatch.setattr(bench, "BENCH_HOME", tmp_path)
+    receipt = {"task": "T2", "status": "TIMED_OUT", "accepted_delivery": False, "actual_paid_cost_usd": None}
+    source = tmp_path / "receipt.json"
+    for arm, mode in (("nerelan-single", "single"), ("nerelan-multi", "agent_team")):
+        source.write_text(json.dumps({**receipt, "orchestration_mode": mode}), encoding="utf-8")
+        assert bench.main(["record", "--task", "T2", "--arm", arm, "--receipt", str(source)]) == 0
+    single = bench.arm_dir("T2", "nerelan-single") / "run.json"
+    original = single.read_bytes()
+    bench.record("T2", "nerelan-single", {**receipt, "orchestration_mode": "single"})
+    with pytest.raises(ValueError, match="Existing receipt differs"):
+        bench.record("T2", "nerelan-single", {**receipt, "status": "ACCEPT", "orchestration_mode": "single"})
+    with pytest.raises(ValueError, match="Existing receipt differs"):
+        bench.record("T2", "nerelan-single", {**receipt, "accepted_delivery": 0, "orchestration_mode": "single"})
+    with pytest.raises(ValueError, match="Receipt orchestration mode"):
+        bench.record("T2", "nerelan-multi", {**receipt, "orchestration_mode": "single"})
+    with pytest.raises(ValueError, match="Receipt orchestration mode"):
+        bench.record("T2", "nerelan-multi", receipt)
+    with pytest.raises(ValueError, match="Receipt must name"):
+        bench.record("T2", "nerelan-multi", {**receipt, "orchestration_mode": "agent_team", "task": "T1"})
+    with pytest.raises(ValueError, match="Receipt must name"):
+        bench.record("T2", "nerelan-multi", {"orchestration_mode": "agent_team"})
+    assert single.read_bytes() == original
+    rows = {row["arm"]: row for row in bench.report()}
+    assert rows["nerelan-single"]["orchestration_mode"] == "single"
+    assert rows["nerelan-multi"]["orchestration_mode"] == "agent_team"
+    assert all(row["actual_paid_cost_usd"] is None for row in rows.values())
+    assert all(row["verify"] is None for row in rows.values())
+
+
+def test_receipt_import_exposes_only_a_complete_row_even_if_publish_fails(tmp_path, monkeypatch):
+    monkeypatch.setattr(bench, "BENCH_HOME", tmp_path)
+    receipt = {"task": "T2", "orchestration_mode": "single", "status": "TIMED_OUT"}
+    destination = bench.arm_dir("T2", "nerelan-single") / "run.json"
+
+    def refuse_link(staged, path):
+        assert path == destination and not path.exists()
+        assert json.loads(staged.read_text(encoding="utf-8"))["status"] == "TIMED_OUT"
+        raise OSError("publication failed")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(bench.os, "link", refuse_link)
+        with pytest.raises(OSError, match="publication failed"):
+            bench.record("T2", "nerelan-single", receipt)
+    assert not list(destination.parent.iterdir())
+    bench.record("T2", "nerelan-single", receipt)
+    assert json.loads(destination.read_text(encoding="utf-8"))["status"] == "TIMED_OUT"
 
 
 @pytest.mark.parametrize("returncode,counts,baseline,expected", [
