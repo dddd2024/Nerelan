@@ -620,6 +620,8 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
                 or role == "planner" and candidate["executor_id"] not in {"codex", "claude_code", "opencode"}
                 or responses_only and candidate["executor_id"] == "claude_code"):
             reason = "executor_fitness"
+        elif role == "planner" and candidate.get("planner_transport_supported") is False:
+            reason = "planner_transport_unsupported"
         elif (override.get("exclude") or difficulty > override.get("max_difficulty", 5)
               or content in override.get("denied_content", ())
               or ("allowed_content" in override and content not in override["allowed_content"])):
