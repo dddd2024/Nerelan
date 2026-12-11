@@ -1382,6 +1382,7 @@ class GoalService:
         A pre-dispatch quota hold supplies no evidence of a capability failure.
         Each task can move once, so holds on both models cannot make it flap.
         """
+        research_base = self.research_source_base(goal)
         moved = []
         history = None
         for link in self.control_store.list_goal_tasks(goal.id):
@@ -1449,7 +1450,7 @@ class GoalService:
                 continue
             if not self.control_store.reroute_held_task(
                     task.id, expected_binding=task.binding_ref, binding_ref=decision["binding_ref"],
-                    executor_kind=decision["executor_kind"], branch=base if native and base else "",
+                    executor_kind=decision["executor_kind"], branch=base if research_base or native else "",
                     selection=dict(decision, reroute_reason="quota_hold", from_binding=task.binding_ref,
                                    held_tier=held_tier, required_tier=plan_task.difficulty, hold=hold)):
                 continue
@@ -1466,6 +1467,7 @@ class GoalService:
         retry. Any author change converges here, so no reroute path needs its own rule.
         """
         from .model_router import model_identity, store_groups
+        research_base = self.research_source_base(goal)
         moved = []
         groups = None
         for link in self.control_store.list_goal_tasks(goal.id):
@@ -1509,7 +1511,7 @@ class GoalService:
                 continue
             if not self.control_store.reroute_held_task(
                     task.id, expected_binding=task.binding_ref, binding_ref=decision["binding_ref"],
-                    executor_kind=decision["executor_kind"], branch=base if native else "",
+                    executor_kind=decision["executor_kind"], branch=base if research_base or native else "",
                     require_hold=False,
                     selection=dict(decision, reroute_reason="review_author_conflict", from_binding=task.binding_ref,
                                    author_models=list(authors.get("author_models", ())))):
@@ -1948,6 +1950,7 @@ class GoalService:
                 self.store._conn.execute("BEGIN IMMEDIATE")
             try:
                 goal = self.control_store.get_goal(goal_id)
+                research_base = self.research_source_base(goal)
                 active = self.store._conn.execute(
                     "SELECT 1 FROM platform_autonomous_windows WHERE id = ? AND status = 'ACTIVE' "
                     "AND julianday(starts_at) <= julianday('now') AND ((confirmation_mode='OWNER_WINDOW' AND expires_at='') OR julianday(expires_at)>julianday('now'))",
@@ -2000,7 +2003,7 @@ class GoalService:
                             fresh = self.store.create_task(title=self._execution_title(goal, review_plan), repository=goal.repository,
                                 executor_kind=executor, binding_ref=binding_ref,
                                 model_profile_ref="" if decision is not None else failed.model_profile_ref,
-                                branch=base if executor in {"codex", "claude_code"} else "",
+                                branch=base if research_base or executor in {"codex", "claude_code"} else "",
                                 permission_profile=failed.permission_profile, policy_ref=failed.policy_ref,
                                 idempotency_key=f"goal:{goal.id}:r{goal.revision}:{source_id}:review-round{len(rounds) + 1}:review")
                             if decision is not None:
@@ -2069,7 +2072,7 @@ class GoalService:
                         executor_kind=repair_executor,
                         binding_ref=repair_decision["binding_ref"] if repair_decision else producer.binding_ref,
                         model_profile_ref="" if repair_decision else producer.model_profile_ref,
-                        branch=base if repair_executor in {"codex", "claude_code"} else "",
+                        branch=base if research_base or repair_executor in {"codex", "claude_code"} else "",
                         permission_profile=producer.permission_profile, policy_ref=producer.policy_ref,
                         idempotency_key=f"goal:{goal.id}:r{goal.revision}:{source_id}:review-round{len(rounds) + 2}:repair")
                     if repair_decision is not None:
@@ -2210,7 +2213,7 @@ class GoalService:
                     executor_kind=repair_executor,
                     binding_ref=repair_decision["binding_ref"] if repair_decision else producer.binding_ref,
                     model_profile_ref="" if repair_decision else producer.model_profile_ref,
-                    branch=base if repair_executor in {"codex", "claude_code"} else "",
+                    branch=base if research_base or repair_executor in {"codex", "claude_code"} else "",
                     permission_profile=producer.permission_profile,
                     policy_ref=producer.policy_ref,
                     idempotency_key=idem,

@@ -1460,6 +1460,7 @@ class PlatformControlStore:
                 "JOIN platform_goal_task_links l ON l.goal_id = g.id AND l.goal_revision = g.revision "
                 "JOIN tasks t ON t.id = l.task_id "
                 "WHERE g.window_id = ? AND g.status <> 'SUPERSEDED' AND t.status = 'READY_FOR_REVIEW' "
+                "AND NOT EXISTS (SELECT 1 FROM platform_research_goal_sources s WHERE s.goal_id = g.id) "
                 "AND l.plan_task_id NOT LIKE 'conflict-repair:%' "
                 "ORDER BY g.created_at ASC, l.seq ASC", (window_id,)).fetchall()
         return tuple(str(row["task_id"]) for row in rows)

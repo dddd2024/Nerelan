@@ -234,9 +234,19 @@ class ResearchLoop:
             return
         stop = self._campaign_end(campaign)
         if not stop:
-            if self.config["freeze_local_source"] and not campaign.get("freeze_local_source"):
+            local_source = self.config["freeze_local_source"] or campaign.get("freeze_local_source", False)
+            source_hold = self._active_source_hold(campaign) if local_source else ""
+            if source_hold:
+                if campaign.get("local_source_hold") != source_hold:
+                    campaign["local_source_hold"] = source_hold
+                    self._event(campaign, campaign["state"], source_hold, self.state_path)
+                return
+            previous_hold = campaign.pop("local_source_hold", None)
+            if local_source and not campaign.get("freeze_local_source"):
                 # The same campaign may never push a branch containing its local-only history.
                 campaign["freeze_local_source"] = True
+                self._save(campaign, self.state_path)
+            elif previous_hold:
                 self._save(campaign, self.state_path)
             # Only a live campaign can settle the queued steps its failed rounds left behind.
             self._settle_failed_rounds(campaign)
@@ -340,10 +350,7 @@ class ResearchLoop:
                 return
             if record.get("source_commit"):
                 goal_id = record["goal_id"]
-                source = self.goals.control_store.research_goal_source(goal_id)
-                if not source or source != {
-                        "campaign_id": self.config["campaign_id"], "round_number": n,
-                        "repository": self.config["repository"], "base_commit": record["source_commit"]}:
+                if not self._round_source_matches(n, record):
                     self._event(record, "FAILED", "research_goal_source_conflict", path)
                     return
                 try:
@@ -576,6 +583,29 @@ class ResearchLoop:
             record["resource_waiting"] = causes
             self._event(record, "LAUNCHED", "waiting for resources: " + ", ".join(causes), path)
         return True
+
+    def _active_source_hold(self, campaign):
+        # An earlier Goal may already have inherited publication authority. Refuse
+        # the opt-in before resuming it rather than changing its historical scope.
+        number = campaign["round"]
+        path = self.root / "rounds" / f"{number}.json"
+        if not path.exists():
+            return ""
+        record = json.loads(path.read_text(encoding="utf-8"))
+        if record["state"] in ROUND_FINAL:
+            return ""
+        if not re.fullmatch(r"[0-9a-f]{40}", str(record.get("source_commit") or "")):
+            return "research_goal_source_unbound"
+        if record["state"] != "CREATING" and not self._round_source_matches(number, record):
+            return "research_goal_source_conflict"
+        return ""
+
+    def _round_source_matches(self, number, record):
+        goal_id = record.get("goal_id")
+        return bool(goal_id) and self.goals.control_store.research_goal_source(goal_id) == {
+            "campaign_id": self.config["campaign_id"], "round_number": number,
+            "repository": self.config["repository"], "base_commit": record["source_commit"],
+        }
 
     def _campaign_end(self, campaign):
         if (self.root / "STOP").exists():

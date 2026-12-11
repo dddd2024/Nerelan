@@ -661,6 +661,8 @@ def test_research_source_admission_keeps_shared_window_but_blocks_publication(se
     assert setup.db.get_task(task_id).branch == approved
     for status in ("PREPARING_WORKSPACE", "RUNNING", "VALIDATING", "READY_FOR_REVIEW"):
         setup.db.transition_to(task_id, status)
+        setup.db.transition_to(ordinary_task.id, status)
+    assert control.ready_window_tasks(window.id) == (ordinary_task.id,)
 
     def unexpected(*_args, **_kwargs):
         pytest.fail("a local-only Goal reached the GitHub runner or inherited authority")
