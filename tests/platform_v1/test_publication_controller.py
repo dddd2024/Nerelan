@@ -387,7 +387,8 @@ PUBLICATION_WINDOW_CAPABILITIES = ("execute_task", "validate_only", "open_draft_
 
 
 def pending_receipt_publisher(setup, monkeypatch, tmp_path, *, remote_head="artifact",
-                               contains=True, capabilities=PUBLICATION_WINDOW_CAPABILITIES):
+                               contains=True, capabilities=PUBLICATION_WINDOW_CAPABILITIES,
+                               goal_status="COMPLETED"):
     """A publisher whose fake remote goal branch may already carry the artifact.
 
     The fake remote refuses every push and every GitHub call: the receipt
@@ -395,7 +396,9 @@ def pending_receipt_publisher(setup, monkeypatch, tmp_path, *, remote_head="arti
     """
     store = setup[0]
     control = PlatformControlStore(store)
-    goal = control.get_goal(control.goal_id_for_task(setup[2]))
+    goal_id = control.goal_id_for_task(setup[2])
+    store._conn.execute("UPDATE platform_goals SET status = ? WHERE id = ?", (goal_status, goal_id))
+    goal = control.get_goal(goal_id)
     store._conn.execute("UPDATE platform_autonomous_windows SET capabilities_json = ?",
                         (json.dumps(list(capabilities)),))
     row = next(item for item in control.list_goal_tasks(goal.id) if item["plan_task_id"] == "A")
@@ -439,11 +442,12 @@ def pending_receipt_publisher(setup, monkeypatch, tmp_path, *, remote_head="arti
     return publication, control, goal, producer, artifact, seen
 
 
+@pytest.mark.parametrize("goal_status", ["BLOCKED", "COMPLETED", "SUPERSEDED"])
 def test_reconciliation_settles_a_pending_receipt_whose_artifact_already_landed(
-        review_setup, monkeypatch, tmp_path):
+        review_setup, monkeypatch, tmp_path, goal_status):
     """The archived receipt says PENDING; the remote goal branch carries the artifact."""
     publication, control, goal, producer, artifact, seen = pending_receipt_publisher(
-        review_setup, monkeypatch, tmp_path, remote_head=LATER_STEP_HEAD)
+        review_setup, monkeypatch, tmp_path, remote_head=LATER_STEP_HEAD, goal_status=goal_status)
     goal_before = control.get_goal(goal.id)
     task_before = control.task_store.get_task(producer.id)
     result = publication.reconcile_pending_publication(
@@ -542,6 +546,53 @@ def test_reconciliation_refuses_when_the_window_is_not_active(
         publication.reconcile_pending_publication(producer.id, goal_id=goal.id)
     assert control.get_publication(producer.id).status == "PENDING"
     assert seen["probes"] == []
+
+
+def test_reconciliation_preserves_receipt_when_owner_stops_during_probe(
+        review_setup, monkeypatch, tmp_path):
+    publication, control, goal, producer, _, seen = pending_receipt_publisher(
+        review_setup, monkeypatch, tmp_path, remote_head=LATER_STEP_HEAD)
+    before = control.get_publication(producer.id)
+    seen["on_probe"] = lambda: control.stop_window(goal.window_id, reason="owner stopped the window")
+
+    with pytest.raises(TaskStoreError, match="publication_reconcile_no_active_window"):
+        publication.reconcile_pending_publication(producer.id, goal_id=goal.id)
+
+    assert control.get_window(goal.window_id).status == "STOPPED"
+    assert control.get_publication(producer.id) == before
+
+
+def test_reconciliation_preserves_receipt_of_running_goal(review_setup, monkeypatch, tmp_path):
+    publication, control, goal, producer, _, seen = pending_receipt_publisher(
+        review_setup, monkeypatch, tmp_path, goal_status="RUNNING")
+    before = control.get_publication(producer.id)
+
+    result = publication.reconcile_pending_publication(producer.id, goal_id=goal.id)
+
+    assert result["outcome"] == "retained"
+    assert result["detail"] == "goal_not_archived"
+    assert control.get_publication(producer.id) == before
+    assert seen["probes"] == []
+
+
+@pytest.mark.parametrize(("change", "error"), [
+    ("status = 'RUNNING'", "publication_reconcile_goal_not_archived"),
+    ("revision = revision + 1", "publication_reconcile_goal_changed"),
+])
+def test_reconciliation_preserves_receipt_when_goal_changes_during_probe(
+        review_setup, monkeypatch, tmp_path, change, error):
+    publication, control, goal, producer, _, seen = pending_receipt_publisher(
+        review_setup, monkeypatch, tmp_path, goal_status="BLOCKED", remote_head=LATER_STEP_HEAD)
+    before = control.get_publication(producer.id)
+
+    def change_goal():
+        control._conn.execute(f"UPDATE platform_goals SET {change} WHERE id = ?", (goal.id,))
+
+    seen["on_probe"] = change_goal
+    with pytest.raises(TaskStoreError, match=error):
+        publication.reconcile_pending_publication(producer.id, goal_id=goal.id)
+
+    assert control.get_publication(producer.id) == before
 
 
 def test_reconciliation_keeps_a_receipt_that_is_not_the_goal_branch(

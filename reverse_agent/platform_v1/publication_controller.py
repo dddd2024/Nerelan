@@ -20,7 +20,9 @@ import subprocess
 from typing import Any, Callable, Mapping, Sequence
 
 from .autonomy import AutonomyService
-from .control_store import PlatformControlStore, PublicationRecord, sha256_json
+from .control_store import (
+    ARCHIVED_PUBLICATION_GOAL_STATES, PlatformControlStore, PublicationRecord, sha256_json,
+)
 from .repository_workspace import (
     RepositoryWorkspaceError,
     load_project_workspaces,
@@ -443,13 +445,15 @@ class PublicationController:
                 return {**report, "outcome": "already_settled",
                         "detail": "receipt_already_settled"}
             return {**report, "outcome": "retained", "detail": "receipt_not_pending"}
+        if goal.status not in ARCHIVED_PUBLICATION_GOAL_STATES:
+            return {**report, "outcome": "retained", "detail": "goal_not_archived"}
         artifact = self._retained_artifact(task, goal)
         if artifact is None:
             return {**report, "outcome": "retained", "detail": "artifact_ambiguous"}
         if artifact.get("commit") != record.commit_sha:
             return {**report, "outcome": "retained", "detail": "artifact_mismatch"}
-        self._require_publication_authority(goal, task_id, window_id=window_id,
-                                            requested_by=requested_by, reason=reason)
+        authorized_window = self._require_publication_authority(
+            goal, task_id, window_id=window_id, requested_by=requested_by, reason=reason)
         workspace = self._repository_workspace(goal.repository)
         verdict, head = self._remote_branch_ancestry(workspace, branch, record.commit_sha)
         report = {**report, "remote_head": head}
@@ -458,7 +462,9 @@ class PublicationController:
         if verdict == "no":
             return {**report, "outcome": "retained", "detail": "remote_divergent"}
         if not self.control_store.compare_and_set_publication(
-                task_id=task_id, expected_status="PENDING",
+                task_id=task_id, goal_id=goal.id, expected_goal_revision=goal.revision,
+                window_id=authorized_window,
+                expected_status="PENDING",
                 expected_commit_sha=record.commit_sha,
                 expected_request_digest=record.request_digest, status="PUSHED"):
             # A real publication moved the receipt while this observation was
@@ -483,7 +489,7 @@ class PublicationController:
         return artifact
 
     def _require_publication_authority(self, goal: Any, task_id: str, *, window_id: str,
-                                       requested_by: str, reason: str) -> None:
+                                       requested_by: str, reason: str) -> str:
         """The same window authority the receipt's own publication needed."""
         selected = str(window_id or goal.window_id or "").strip()
         if not selected:
@@ -501,6 +507,7 @@ class PublicationController:
                                "reconciliation": "pending_publication_receipt",
                                "requested_by": requested_by, "reason": reason}):
             raise TaskStoreError("publication_reconcile_denied_by_window")
+        return window.id
 
     @staticmethod
     def _repository_workspace(repository: str) -> Path:
