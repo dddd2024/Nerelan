@@ -800,6 +800,17 @@ class CodexExecutor:
         except (ExecutorRuntimeError, OSError) as exc:
             persist_unknown_usage()
             classification = str(exc) if isinstance(exc, ExecutorRuntimeError) else self._e("process_start_failed")
+            resolution = self._binding_resolution
+            if (self.KIND == "codex" and classification == "codex_turn_failed"
+                    and parser.turn.terminal_pool_no_match and resolution is not None and self.gateway_base):
+                from .model_availability import codex_pool_no_match_classification
+                classification = codex_pool_no_match_classification(
+                    binding_ref=resolution.binding_ref,
+                    model_id=self._model_id,
+                    connection_id=resolution.connection_id,
+                    base_url=self.gateway_base,
+                    auth_method=resolution.auth_method,
+                ) or classification
             detail = parser.turn.failure_detail
             error = classification if not detail else f"{classification}: {detail}"
             return ExecutorResult(False, -1, "", "", "", error=error,

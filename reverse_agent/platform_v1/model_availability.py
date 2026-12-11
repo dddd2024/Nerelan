@@ -241,10 +241,25 @@ MODEL_REFUSAL_CODES = frozenset(marker.replace(' ', '_') for marker in MODEL_REF
 _POOL_NO_MATCH = re.compile(r"\bResourcePoolNoMatchingBinding\b")
 
 
-def provider_pool_no_match(value: str) -> bool:
-    """Recognize a pool routing refusal in the provider's parsed answer fields."""
-    return any(_POOL_NO_MATCH.search(field)
-               for line in (value or "").splitlines() for field in _provider_answer_fields(line))
+def provider_terminal_pool_no_match(value: str) -> bool:
+    """Recognize a no-match refusal inside a structured terminal provider error."""
+    fields = _json_error_fields(value or "")
+    return "invalid_request_error" in fields and any(_POOL_NO_MATCH.search(field) for field in fields)
+
+
+def codex_pool_no_match_classification(
+    *, binding_ref: str, model_id: str, connection_id: str, base_url: str, auth_method: str,
+) -> str | None:
+    """Bind a refusal to one effective Codex Magpie route without exposing the connection data."""
+    from .resource_allowances import gateway_connection
+    from .routing_inputs import routing_group_id
+
+    group = routing_group_id(model_id)
+    if not (binding_ref and connection_id and group and gateway_connection({"base_url": base_url})):
+        return None
+    route = json.dumps([binding_ref, group, connection_id, base_url.rstrip("/"), auth_method],
+                       separators=(",", ":"))
+    return "codex_turn_failed:resource_pool_no_matching_binding:" + hashlib.sha256(route.encode()).hexdigest()
 
 
 def model_refusal_error(value: str) -> str | None:

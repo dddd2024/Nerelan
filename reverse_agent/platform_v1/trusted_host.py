@@ -1735,11 +1735,10 @@ class CombinedTrustedHost:
                               allow_paid: bool, cost_class: str, probe_allowed: bool = True,
                               history: Sequence[Any] | None = None, runnable: bool | None = None, readonly: bool = False) -> dict[str, Any]:
         from .model_availability import (AvailabilityCache, NO_CREDITS, NO_CREDITS_TTL_SECONDS,
-                                          POOL_NO_MATCH_TTL_SECONDS, executor_failure_detail, provider_pool_no_match,
+                                          POOL_NO_MATCH_TTL_SECONDS, codex_pool_no_match_classification,
                                           no_credits_ttl,
                                           REVIEW_REFUSED_RE, REVIEW_REFUSED_TTL_SECONDS,
                                           no_credits_error, observation, native_owner_account)
-        from .routing_inputs import routing_group_id
         cache = getattr(self, "_availability_cache", None)
         if cache is None:
             path = getattr(self._store, "_state_path", None)
@@ -1756,6 +1755,13 @@ class CombinedTrustedHost:
             probe_allowed = False
         if history is None:
             history = self._routing_availability_history().get(binding["binding_id"], ())
+        pool_failure = (
+            codex_pool_no_match_classification(
+                binding_ref=binding["binding_id"], model_id=binding.get("model_id", ""),
+                connection_id=connection.get("connection_id", ""), base_url=connection.get("base_url", ""),
+                auth_method=connection.get("auth_method", ""),
+            ) if binding.get("executor_id") == "codex" else None
+        )
         for row in history:
             try:
                 at = datetime.fromisoformat(row["updated_at"].replace("Z", "+00:00")).timestamp()
@@ -1770,9 +1776,7 @@ class CombinedTrustedHost:
             elif classification == PLANNER_REPEAT_REASON:
                 cache.remember(binding, connection, observation(now=at, state="UNAVAILABLE",
                     reason=PLANNER_REPEAT_REASON, ttl_seconds=PLANNER_REPEAT_TTL_SECONDS))
-            elif (row["status"] == "FAILED" and connection.get("connection_id") == "magpie"
-                  and routing_group_id(binding.get("model_id")) and executor_failure_detail(classification)
-                  and provider_pool_no_match(row["failure_detail"] or "")):
+            elif row["status"] == "FAILED" and pool_failure and classification == pool_failure:
                 cache.remember(binding, connection, observation(
                     now=at, state="UNAVAILABLE", reason="resource_pool_no_matching_binding",
                     ttl_seconds=POOL_NO_MATCH_TTL_SECONDS))

@@ -37,6 +37,7 @@ def _connection(base_url: str = "https://relay.example/v1", updated_at: str = "2
     }
 
 def test_group_no_matching_binding_holds_only_verified_gateway_route(monkeypatch):
+    from reverse_agent.platform_v1.model_availability import codex_pool_no_match_classification
     from reverse_agent.platform_v1.trusted_host import CombinedTrustedHost
 
     host = object.__new__(CombinedTrustedHost)
@@ -44,11 +45,18 @@ def test_group_no_matching_binding_holds_only_verified_gateway_route(monkeypatch
     monkeypatch.setattr(host, "_availability_invalidation", lambda *args, **kwargs: (None, None, None))
     now = datetime.now(timezone.utc).isoformat()
     detail = 'codex_turn_failed: Terminal: {"error":{"type":"invalid_request_error","message":"ResourcePoolNoMatchingBinding"}}'
-    failure = {"status": "FAILED", "failure_classification": "codex_turn_failed",
-               "failure_detail": detail, "updated_at": now}
     group = _binding(binding_id="codex:group", model_id="magpie/group/glm")
-    group.update(executor_id="codex", connection_id="magpie")
-    connection = {**_connection(), "connection_id": "magpie"}
+    group.update(executor_id="codex", connection_id="magpie-alias")
+    connection = {**_connection(base_url="http://127.0.0.1:3425/v1"), "connection_id": "magpie-alias",
+                  "auth_method": "none"}
+    monkeypatch.setenv("REVERSE_AGENT_MAGPIE_URL", "http://127.0.0.1:3425")
+    classification = codex_pool_no_match_classification(
+        binding_ref=group["binding_id"], model_id="group/glm", connection_id=connection["connection_id"],
+        base_url=connection["base_url"], auth_method=connection["auth_method"],
+    )
+    assert classification
+    failure = {"status": "FAILED", "failure_classification": classification,
+               "failure_detail": detail, "updated_at": now}
     options = {"allow_paid": False, "cost_class": "subscription", "runnable": False, "probe_allowed": False}
     held = host._routing_availability(group, connection, history=[failure], **options)
     assert (held["state"], held["reason"]) == ("UNAVAILABLE", "resource_pool_no_matching_binding")
@@ -58,8 +66,11 @@ def test_group_no_matching_binding_holds_only_verified_gateway_route(monkeypatch
     for other_binding, other_connection, evidence in (
         ({**group, "binding_id": "codex:other", "connection_id": "other"},
          {**connection, "connection_id": "other"}, failure),
+        ({**group, "model_id": "group/beta"}, connection, failure),
+        ({**group, "connection_id": "magpie"},
+         {**connection, "connection_id": "magpie", "base_url": "https://outside.example/v1"}, failure),
         ({**group, "binding_id": "codex:direct", "model_id": "magpie/minimax/model"}, connection, failure),
-        (sibling, connection, {**failure, "failure_detail": "agent printed ResourcePoolNoMatchingBinding"}),
+        (sibling, connection, {**failure, "failure_classification": "codex_turn_failed"}),
         (sibling, connection, {**failure, "failure_classification": "model_review_rejected"}),
     ):
         assert host._routing_availability(
