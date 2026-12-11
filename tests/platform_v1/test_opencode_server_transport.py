@@ -192,7 +192,8 @@ def _client(base_url: str) -> OpenCodeServerClient:
     )
 
 
-def _timed_role(monkeypatch, chunks, *, timeout=100, idle_timeout=5, abort_result=True, usage_observer=None):
+def _timed_role(monkeypatch, chunks, *, timeout=100, idle_timeout=5, abort_result=True,
+                usage_observer=None, progress_observer=None):
     """A fake clock and one-read response exercise the production SSE reader."""
     from types import SimpleNamespace
     import reverse_agent.platform_v1.opencode_server_transport as transport
@@ -236,7 +237,8 @@ def _timed_role(monkeypatch, chunks, *, timeout=100, idle_timeout=5, abort_resul
     monkeypatch.setattr(client, "abort", abort)
     def run():
         return client.run_role(directory=".", title="test", prompt="PROMPT_SENTINEL", provider_id="p",
-                               model_id="m", agent="", usage_observer=usage_observer or (lambda _: False))
+                               model_id="m", agent="", usage_observer=usage_observer or (lambda _: False),
+                               progress_observer=progress_observer)
     run.client = client
     return run, response, calls, clock
 
@@ -483,6 +485,133 @@ def test_session_progress_refreshes_idle_without_extending_total_deadline(monkey
     result = run()
     assert result.failure_classification == "server_role_deadline_exceeded" and clock[0] == 7
     assert len(calls) == 1 and stream.closed
+
+
+def test_session_progress_breadcrumbs_are_sparse_and_session_bound(monkeypatch):
+    delta = {"sessionID": "session-exact", "field": "text", "delta": "CONTENT_SENTINEL"}
+    tool = {"id": "tool", "sessionID": "session-exact", "type": "tool",
+            "state": {"status": "running", "input": "INPUT_SENTINEL"}}
+    first_tool = _event("message.part.updated", {"part": tool})
+    updated_tool = _event("message.part.updated", {"part": {**tool, "state": {"status": "completed"}}})
+    observed = []
+    received = Event()
+
+    def observe(kind, observed_at):
+        assert observed_at.endswith('Z')
+        observed.append(kind)
+        if len(observed) == 3:
+            received.set()
+
+    run, stream, calls, _ = _timed_role(monkeypatch, [
+        (0, _event("server.connected")),
+        (1, b": keepalive\n\n"),
+        (1, _event("message.part.delta", {**delta, "sessionID": "foreign"})),
+        (1, _event("message.part.delta", {**delta, "delta": ""})),
+        (1, _event("message.part.delta", delta)),
+        (1, first_tool),
+        (60, _event("message.part.delta", {**delta, "sessionID": "foreign"})),
+        (1, first_tool),
+        (1, _event("message.updated", _usage_event()["properties"])),
+        (60, updated_tool),
+        (1, _event("session.idle", {"sessionID": "session-exact"})),
+    ], timeout=180, idle_timeout=90, progress_observer=observe)
+    assert run().success
+    assert received.wait(2)
+    assert observed == ["message.part.delta", "message.updated", "message.part.updated"]
+    assert stream.closed and calls == []
+
+
+@pytest.mark.parametrize("waits", [False, True])
+def test_progress_observer_cannot_block_idle_or_fail_a_role(monkeypatch, waits):
+    started, release, finished = Event(), Event(), Event()
+
+    def observer(_, _observed_at):
+        started.set()
+        try:
+            if waits:
+                release.wait(5)
+            raise RuntimeError("diagnostic sink failed")
+        finally:
+            finished.set()
+
+    run, stream, calls, clock = _timed_role(monkeypatch, [
+        (0, _event("server.connected")),
+        (1, _event("message.part.delta", {"sessionID": "session-exact", "field": "text", "delta": "progress"})),
+        (1, _event("session.idle", {"sessionID": "session-exact"})),
+    ], progress_observer=observer)
+    try:
+        assert run().success and clock[0] == 2
+        assert stream.closed and calls == []
+        assert started.wait(2)
+        if waits:
+            assert not finished.is_set()
+    finally:
+        release.set()
+        assert finished.wait(2)
+
+
+@pytest.mark.parametrize("advances", [False, True])
+def test_deferred_server_breadcrumb_preserves_observation_time_and_durable_role(tmp_path, monkeypatch, advances):
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    import reverse_agent.platform_v1.opencode_server_transport as transport
+    from reverse_agent.platform_v1 import run_store
+    from reverse_agent.platform_v1.durable_execution import _DurableFencedCallback
+    from reverse_agent.platform_v1.run_read_model import _liveness
+
+    receive_time = datetime(2026, 1, 1, 0, 0, 0, 125000, tzinfo=timezone.utc)
+    check_time = receive_time.replace(minute=2)
+    monkeypatch.setattr(transport, "datetime", SimpleNamespace(now=lambda _: receive_time))
+    monkeypatch.setattr(run_store, "_utc_now", lambda: receive_time.isoformat())
+    store = run_store.TaskStore(str(tmp_path / "events.sqlite3"))
+    task = store.create_task(title="durable server", executor_kind="opencode", model_profile_ref="p/m")
+    lease = store._acquire_durable_lease(task_id=task.id, execution_id=task.execution_id, lease_owner="worker")
+    store._fenced_transition_to(lease.run_id, task.id, "RUNNING", lease.owner, lease.epoch)
+    store._set_role_attempt(lease.run_id, "executor", 1, lease.owner, lease.epoch)
+    store._conn.execute("UPDATE durable_runs SET heartbeat_at_ms = 0 WHERE run_id = ?", (lease.run_id,))
+    callback = _DurableFencedCallback(store, lease.run_id, task.id, lease.owner, lease.epoch)
+    persist = callback.bind_server_progress()
+    started, release, finished = Event(), Event(), Event()
+
+    def observer(kind, observed_at):
+        started.set()
+        try:
+            if release.wait(5):
+                persist(task.id, {
+                    "type": "EXECUTOR_PROGRESS", "title": "OpenCode Server", "description": "Stream progress",
+                    "observed_at": observed_at, "metadata": {
+                        "transport_kind": "server", "progress_kind": "stream",
+                        "execution_id": task.execution_id, "stream_event": kind,
+                    },
+                })
+        finally:
+            finished.set()
+
+    run, _, _, _ = _timed_role(monkeypatch, [
+        (0, _event("server.connected")),
+        (1, _event("message.part.delta", {"sessionID": "session-exact", "field": "text", "delta": "progress"})),
+        (1, _event("session.idle", {"sessionID": "session-exact"})),
+    ], progress_observer=observer)
+    def liveness():
+        events, _ = store.public_events(task.id)
+        durable = store.get_latest_durable_run_observation(task.id)
+        return _liveness(store.get_task(task.id), events, durable, check_time, stale_after=60)
+
+    try:
+        assert run().success and started.wait(2)
+        assert liveness()["state"] == "STALE"
+        if advances:
+            store._set_role_attempt(lease.run_id, "reviewer", 2, lease.owner, lease.epoch)
+        monkeypatch.setattr(run_store, "_utc_now", lambda: check_time.isoformat())
+        release.set()
+        assert finished.wait(2)
+        events = [e for e in store.get_events(task.id) if e.type == "EXECUTOR_PROGRESS"]
+        assert [e.timestamp for e in events] == ([] if advances else ["2026-01-01T00:00:00.125Z"])
+        assert (liveness()["state"], liveness()["seconds_since_activity"]) == ("STALE", 120)
+    finally:
+        release.set()
+        finished.wait(2)
+        store._conn.close()
 
 
 def test_repeated_identical_tool_update_is_not_fresh_progress(monkeypatch):

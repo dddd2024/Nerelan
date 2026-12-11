@@ -181,6 +181,7 @@ def test_server_executor_stream_usage_is_idempotent_and_secret_confined(
     tmp_path, monkeypatch
 ) -> None:
     import reverse_agent.platform_v1.opencode_executor as exec_mod
+    from reverse_agent.platform_v1.task_execution import TaskExecutionService
 
     _init_git_repo(tmp_path)
     store = TaskStore(":memory:")
@@ -188,6 +189,12 @@ def test_server_executor_stream_usage_is_idempotent_and_secret_confined(
         title="server transport", executor_kind="opencode", model_profile_ref="p/m"
     )
     events: list[dict[str, object]] = []
+    service = TaskExecutionService(store=store, router=ExecutorRouter())
+
+    def record_event(task_id, event):
+        events.append(event)
+        service._store_event_callback(task_id, event)
+
     message = {
         "id": "message-one",
         "sessionID": "session-one",
@@ -210,6 +217,16 @@ def test_server_executor_stream_usage_is_idempotent_and_secret_confined(
         assert not set(kwargs["child_env"].keys()) & set(_GuardedParentEnvironment.forbidden)
         assert kwargs["provider_id"] == "p"
         assert kwargs["model_id"] == "m"
+        kwargs["progress_observer"]("message.part.delta", "2026-01-01T00:00:00.125Z")
+        progress = [event for event in store.get_events(task.id) if event.type == "EXECUTOR_PROGRESS"]
+        assert len(progress) == 1
+        assert progress[0].timestamp == "2026-01-01T00:00:00.125Z"
+        assert progress[0].description == "Observed session-bound OpenCode stream progress"
+        assert progress[0].metadata == {
+            "executor_kind": "opencode", "transport_kind": "server", "execution_id": task.execution_id,
+            "role": "executor", "progress_kind": "stream", "stream_event": "message.part.delta",
+        }
+        assert not progress[0].raw_log
         assert kwargs["usage_observer"](message) is False
         assert kwargs["usage_observer"](message) is False
         return ServerTransportResult(
@@ -231,10 +248,10 @@ def test_server_executor_stream_usage_is_idempotent_and_secret_confined(
         store=store,
         worktree=tmp_path,
         base_sha="base",
-        execution_id="exec-server",
+        execution_id=task.execution_id,
         cli_path="/fake/opencode",
         is_cmd=False,
-        event_callback=lambda _task_id, event: events.append(event),
+        event_callback=record_event,
         role_context=exec_mod.RoleContext(
             role="executor", task_id=task.id, workspace=tmp_path
         ),
@@ -254,6 +271,73 @@ def test_server_executor_stream_usage_is_idempotent_and_secret_confined(
     )
     assert "SECRET_SENTINEL" not in serialized
     assert any(event["metadata"].get("transport_kind") == "server" for event in events)
+
+
+def test_server_progress_uses_fenced_event_writer_and_drops_when_busy(tmp_path):
+    from threading import Event, Thread
+    from reverse_agent.platform_v1.durable_execution import _DurableFencedCallback
+
+    store = TaskStore(str(tmp_path / "events.sqlite3"))
+    task = store.create_task(title="server progress", executor_kind="opencode", model_profile_ref="p/m")
+    lease = store._acquire_durable_lease(
+        task_id=task.id, execution_id=task.execution_id, lease_owner="worker",
+    )
+    current = _DurableFencedCallback(store, lease.run_id, task.id, lease.owner, lease.epoch).bind_server_progress()
+    stale = _DurableFencedCallback(store, lease.run_id, task.id, lease.owner, lease.epoch + 1).bind_server_progress()
+    event = {"type": "EXECUTOR_PROGRESS", "title": "OpenCode Server", "description": "Stream progress",
+             "observed_at": "2026-01-01T00:00:00.125Z",
+             "metadata": {"transport_kind": "server", "progress_kind": "stream",
+                          "execution_id": task.execution_id, "stream_event": "message.part.delta"}}
+
+    def run_callback(callback):
+        done = Event()
+
+        def write_event():
+            callback(task.id, event)
+            done.set()
+
+        worker = Thread(target=write_event, daemon=True)
+        worker.start()
+        assert done.wait(2)
+
+    def progress_count():
+        return sum(e.type == "EXECUTOR_PROGRESS" for e in store.get_events(task.id))
+
+    try:
+        store._conn.execute("UPDATE tasks SET updated_at = '2000-01-01T00:00:00Z' WHERE id = ?", (task.id,))
+        with store._lock:
+            run_callback(current)
+        assert progress_count() == 1
+        assert store.get_task(task.id).updated_at == "2000-01-01T00:00:00Z"
+
+        run_callback(stale)
+        wrong_execution = {**event, "metadata": {**event["metadata"], "execution_id": "previous-execution"}}
+        current(task.id, wrong_execution)
+        another = store.create_task(title="different task", executor_kind="opencode", model_profile_ref="p/m")
+        wrong_task = _DurableFencedCallback(
+            store, lease.run_id, another.id, lease.owner, lease.epoch,
+        ).bind_server_progress()
+        wrong_task(another.id, {**event, "metadata": {**event["metadata"], "execution_id": another.execution_id}})
+        assert progress_count() == 1
+        assert not any(e.type == "EXECUTOR_PROGRESS" for e in store.get_events(another.id))
+
+        store._conn.execute("BEGIN IMMEDIATE")
+        try:
+            run_callback(current)
+        finally:
+            store._conn.rollback()
+        assert progress_count() == 1
+
+        store._set_role_attempt(lease.run_id, "reviewer", 2, lease.owner, lease.epoch)
+        run_callback(current)
+        assert progress_count() == 1
+        reviewer = _DurableFencedCallback(
+            store, lease.run_id, task.id, lease.owner, lease.epoch,
+        ).bind_server_progress()
+        run_callback(reviewer)
+        assert progress_count() == 2
+    finally:
+        store._conn.close()
 
 
 def test_server_executor_reservation_threshold_returns_confirmed_abort(

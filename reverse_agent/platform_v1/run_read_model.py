@@ -38,7 +38,7 @@ BACKEND_STATUS_TO_FRONTEND_STATE: dict[str, str] = {
 ACTIVITY_CATEGORIES = frozenset({
     "PLAN", "READ", "SEARCH", "EDIT", "COMMAND", "TEST", "VERIFY",
     "AGENT_STARTED", "AGENT_WAITING", "AGENT_COMPLETED", "CHECKPOINT",
-    "RECOVERY", "BLOCKED", "OWNER_ACTION_REQUIRED", "PUBLICATION",
+    "RECOVERY", "BLOCKED", "OWNER_ACTION_REQUIRED", "PUBLICATION", "DIAGNOSTIC",
 })
 AGENT_ROLES = frozenset({
     "planner", "coder", "reviewer", "verifier", "executor", "test", "complete",
@@ -257,6 +257,8 @@ def _category_for_event(event_type: str, metadata: Mapping[str, Any]) -> str:
         return "BLOCKED"
     if event_type == "QUEUE_CANCELLED":
         return "CHECKPOINT"
+    if event_type == "EXECUTOR_PROGRESS" and metadata.get("progress_kind") == "stream":
+        return "DIAGNOSTIC"
     explicit = _safe_text(
         metadata.get("activity_kind", metadata.get("category", "")), limit=64
     ).upper()
@@ -327,6 +329,7 @@ def _activity_title(category: str) -> str:
         "AGENT_STARTED": "Agent started",
         "AGENT_WAITING": "Agent waiting",
         "AGENT_COMPLETED": "Agent completed",
+        "DIAGNOSTIC": "Observed stream activity",
         "CHECKPOINT": "Checkpoint accepted",
         "RECOVERY": "Recovery activity",
         "BLOCKED": "Run blocked",
