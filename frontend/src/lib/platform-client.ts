@@ -527,6 +527,7 @@ export type PlatformRunActivityCategory =
   | "AGENT_STARTED"
   | "AGENT_WAITING"
   | "AGENT_COMPLETED"
+  | "DIAGNOSTIC"
   | "CHECKPOINT"
   | "RECOVERY"
   | "BLOCKED"
