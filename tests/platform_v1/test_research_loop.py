@@ -480,7 +480,7 @@ class ResearchLoopTests(unittest.TestCase):
             admits.append((goal_id, window_id))
             if admit_error is not None and admit_error():
                 raise research_loop.TaskStoreError(admit_error())
-            self.goals.records[goal_id]["status"] = "RUNNING"
+            self.goals.records[goal_id].update(status="RUNNING", window_id=window_id)
 
         self.goals.launch = refuse
         return admits, admit
@@ -497,6 +497,55 @@ class ResearchLoopTests(unittest.TestCase):
         self.assertEqual(admits, [("campaign-round-1", "owner-run")])
         self.assertEqual(self.goals.records["campaign-round-1"]["status"], "RUNNING")
 
+    def test_owner_window_admission_is_visible_while_the_call_runs(self):
+        admits, admit = self.owner_window()
+
+        def slow_admission(goal_id, window_id):
+            with patch.object(builtins, "print") as printed:
+                self.assertEqual(main(["status", "--campaign", str(self.file), "--json"]), 0)
+            observed = json.loads(printed.call_args.args[0])["current_round"]
+            self.assertEqual(observed["state"], "PLANNING")
+            self.assertEqual(observed["history"][-1]["detail"], "owner window admission started")
+            self.assertEqual(observed["admission"], {
+                "state": "IN_PROGRESS", "goal_id": goal_id, "goal_revision": 1,
+                "window_id": window_id, "started_at": self.now,
+            })
+            self.now += 127
+            admit(goal_id, window_id)
+
+        for _ in range(6):
+            self.owner_loop(slow_admission).tick()
+        result = self.round(1)
+        self.assertEqual(result["state"], "LAUNCHED")
+        self.assertEqual(result["admission"]["state"], "ADMITTED")
+        self.assertEqual(result["admission"]["finished_at"], self.now)
+        self.assertEqual(result["admission"]["elapsed_seconds"], 127)
+        self.assertEqual(admits, [("campaign-round-1", "owner-run")])
+
+    def test_restart_after_committed_owner_admission_reconciles_without_replay(self):
+        admits, admit = self.owner_window()
+
+        def lose_reply(goal_id, window_id):
+            admit(goal_id, window_id)
+            raise SystemExit("host lost after admission committed")
+
+        with self.assertRaises(SystemExit):
+            for _ in range(6):
+                self.owner_loop(lose_reply).tick()
+        pending = self.round(1)
+        self.assertEqual(pending["state"], "PLANNING")
+        self.assertEqual(pending["admission"]["state"], "IN_PROGRESS")
+        self.goals.windows.clear()
+        self.now += 200
+        self.owner_loop(admit).tick()
+        recovered = self.round(1)
+        self.assertEqual(recovered["state"], "LAUNCHED")
+        self.assertEqual(recovered["admission"], {
+            **pending["admission"], "state": "RECONCILED", "recovered_at": self.now,
+        })
+        self.assertEqual(admits, [("campaign-round-1", "owner-run")])
+        self.assertEqual(self.planner.starts, ["campaign-round-1"])
+
     def test_owner_window_admission_refusal_waits_and_retries(self):
         refusal = ["owner_window_admit_preflight_failed:no_runnable_model"]
         admits, admit = self.owner_window(admit_error=lambda: refusal[0] if refusal else None)
@@ -506,11 +555,20 @@ class ResearchLoopTests(unittest.TestCase):
         self.assertIn("waiting for owner window admission: owner_window_admit_preflight_failed",
                       self.round(1)["history"][-1]["detail"])
         self.assertEqual(len(admits), 1)  # paced, not retried every tick
+        waiting = self.round(1)
+        self.assertEqual(waiting["admission"]["state"], "WAITING")
+        self.assertEqual(waiting["admission"]["reason"], refusal[0])
+        self.assertEqual(waiting["admission"]["finished_at"], self.now)
+        self.now += research_loop.ADMIT_RETRY_SECONDS
+        self.owner_loop(admit).tick()
+        self.assertEqual(self.round(1)["history"], waiting["history"])
+        self.assertEqual(self.round(1)["admission"]["started_at"], self.now)
+        self.assertEqual(len(admits), 2)
         self.now += research_loop.ADMIT_RETRY_SECONDS
         refusal.clear()
         self.owner_loop(admit).tick()
         self.assertEqual(self.round(1)["state"], "LAUNCHED")
-        self.assertEqual(len(admits), 2)
+        self.assertEqual(len(admits), 3)
         self.assertEqual(self.state()["state"], "RUNNING")
 
     def test_owner_window_without_host_admission_waits(self):
@@ -519,6 +577,8 @@ class ResearchLoopTests(unittest.TestCase):
             self.owner_loop(None).tick()
         self.assertEqual(self.round(1)["state"], "PLANNING")
         self.assertIn("not a continuous run", self.round(1)["history"][-1]["detail"])
+        self.assertEqual(self.round(1)["admission"]["state"], "WAITING")
+        self.assertNotIn("started_at", self.round(1)["admission"])
         self.assertEqual(self.goals.records["campaign-round-1"]["status"], "PLANNED")
 
     def test_goal_approved_outside_owner_admission_fails_only_its_round(self):

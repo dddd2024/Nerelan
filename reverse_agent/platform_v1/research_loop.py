@@ -156,19 +156,34 @@ class ResearchLoop:
             return True
         if self.clock() < float(record.get("admit_retry_after", 0)):
             return False
+        previous = record.get("admission", {})
+        admission = {"goal_id": goal["id"], "goal_revision": goal["revision"], "window_id": window.id}
+        record["admission"] = admission
         reason = ""
         if self.admit is None or not getattr(window, "continuous", False):
             reason = "owner window is not a continuous run this host can admit into"
         else:
+            started_at = self.clock()
+            admission.update(state="IN_PROGRESS", started_at=started_at)
+            # Keep only the current attempt's timing. Periodic retries do not grow history.
+            if "started_at" not in previous:
+                self._event(record, "PLANNING", "owner window admission started", path)
+            else:
+                self._save(record, path)
             try:
                 self.admit(goal["id"], window.id)
             except TaskStoreError as exc:
                 reason = str(exc)
+            finished_at = self.clock()
+            admission.update(finished_at=finished_at, elapsed_seconds=max(0, finished_at - started_at))
         if not reason:
+            admission["state"] = "ADMITTED"
             record.pop("admit_retry_after", None)
+            self._save(record, path)
             return True
+        admission.update(state="WAITING", reason=reason[:300])
         record["admit_retry_after"] = self.clock() + ADMIT_RETRY_SECONDS
-        detail = f"waiting for owner window admission: {reason[:300]}"
+        detail = f"waiting for owner window admission: {admission['reason']}"
         if record["history"][-1]["detail"] != detail:
             self._event(record, "PLANNING", detail, path)
         else:
@@ -309,6 +324,12 @@ class ResearchLoop:
             # Its recovery must not require the old window still to be active.
             goal = self.goals.detail(record["goal_id"])
             if goal["status"] not in {"DRAFT", "PLANNED", "APPROVED"}:
+                admission = record.get("admission", {})
+                if admission.get("state") == "IN_PROGRESS" and admission.get("goal_id") == goal["id"]:
+                    # Recovery observes the linked Goal without a completion timestamp for the old call.
+                    exact = (admission.get("goal_revision") == goal["revision"]
+                             and admission.get("window_id") == goal.get("window_id"))
+                    admission.update(state="RECONCILED" if exact else "UNCONFIRMED", recovered_at=self.clock())
                 if campaign["state"] == "PAUSED_NO_WINDOW":
                     self._event(campaign, "RUNNING", "existing goal already launched", self.state_path)
                 self._event(record, "LAUNCHED", "recovered existing goal launch", path)
