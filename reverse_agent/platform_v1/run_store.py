@@ -1972,6 +1972,16 @@ class TaskStore:
     # Durable run management (Level-1)
     # ------------------------------------------------------------------
 
+    def _research_lease_control(self):
+        if self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'platform_research_goal_sources'",
+        ).fetchone():
+            # Resolve the control store before BEGIN so older connections can
+            # initialize control schema without committing this lease write.
+            from .control_store import PlatformControlStore
+            return PlatformControlStore(self)
+        return None
+
     @_with_store_lock
     def _acquire_durable_lease(
         self,
@@ -2001,12 +2011,13 @@ class TaskStore:
         Two concurrent TaskStore connections racing on the same SQLite file
         are serialized at the SQLite level: only one wins.
         """
+        research_control = self._research_lease_control()
         cur = self._conn.cursor()
         try:
             cur.execute("BEGIN IMMEDIATE")
             task_row = cur.execute(
                 "SELECT id, status, execution_id, executor_kind, "
-                "orchestration_mode FROM tasks WHERE id = ?",
+                "orchestration_mode, repository FROM tasks WHERE id = ?",
                 (task_id,),
             ).fetchone()
             if task_row is None:
@@ -2042,6 +2053,8 @@ class TaskStore:
                     f"durable_claim_task_not_active:{task_id}:"
                     f"status={current_status}"
                 )
+            if research_control is not None:
+                research_control._require_research_worker_slot(task_id, task_row["repository"])
             existing = cur.execute(
                 "SELECT dr.run_id FROM durable_runs dr WHERE dr.task_id = ? "
                 "LIMIT 1",
@@ -2087,6 +2100,8 @@ class TaskStore:
             ).fetchone()
             return self._lease_handle_from_row(row)
         except TaskStoreError:
+            if self._conn.in_transaction:
+                cur.execute("ROLLBACK")
             raise
         except Exception as exc:
             try:
@@ -2975,12 +2990,13 @@ class TaskStore:
         Two concurrent TaskStore connections cannot produce the same epoch;
         only the first BEGIN IMMEDIATE holder wins.
         """
+        research_control = self._research_lease_control()
         cur = self._conn.cursor()
         try:
             cur.execute("BEGIN IMMEDIATE")
             row = cur.execute(
                 "SELECT dr.*, t.status as task_status, "
-                "t.orchestration_mode, t.executor_kind FROM durable_runs dr "
+                "t.orchestration_mode, t.executor_kind, t.repository FROM durable_runs dr "
                 "JOIN tasks t ON t.id = dr.task_id "
                 "WHERE dr.run_id = ?",
                 (run_id,),
@@ -2988,6 +3004,8 @@ class TaskStore:
             if row is None:
                 cur.execute("ROLLBACK")
                 raise TaskStoreError(f"durable_run_not_found:{run_id}")
+            if research_control is not None:
+                research_control._require_research_worker_slot(row["task_id"], row["repository"])
             paused = cur.execute("SELECT checkpoint_id FROM quota_partial_checkpoints WHERE run_id=? AND state='PAUSED'", (run_id,)).fetchall()
             if row["recovery_classification"] == "quota_wait":
                 raise TaskStoreError("quota_pause_requires_readmission")
