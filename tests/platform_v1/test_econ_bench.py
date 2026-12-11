@@ -105,9 +105,35 @@ def test_outside_paths_reports_commands_and_tool_inputs_outside_the_repo(tmp_pat
 
 def test_null_and_host_arms_are_never_run_natively(monkeypatch):
     monkeypatch.setattr(bench.subprocess, "run", lambda *a, **k: pytest.fail("no provider call"))
-    for arm in ("null", "nerelan"):
+    for arm in ("null", "nerelan", "nerelan-single", "nerelan-multi"):
         with pytest.raises(SystemExit):
             bench.run({"id": "T", "statement": "x", "visible_tests": ["tests/a.py"]}, arm)
+
+
+def test_host_receipt_import_keeps_arms_separate_and_preserves_existing_rows(tmp_path, monkeypatch):
+    monkeypatch.setattr(bench, "BENCH_HOME", tmp_path)
+    receipt = {"status": "TIMED_OUT", "actual_paid_cost_usd": None}
+    source = tmp_path / "receipt.json"
+    for arm, mode in (("nerelan-single", "single"), ("nerelan-multi", "agent_team")):
+        source.write_text(json.dumps({**receipt, "orchestration_mode": mode}), encoding="utf-8")
+        assert bench.main(["record", "--task", "T2", "--arm", arm, "--receipt", str(source)]) == 0
+    single = bench.arm_dir("T2", "nerelan-single") / "run.json"
+    original = single.read_bytes()
+    bench.record("T2", "nerelan-single", {**receipt, "orchestration_mode": "single"})
+    with pytest.raises(ValueError, match="Existing receipt differs"):
+        bench.record("T2", "nerelan-single", {"status": "ACCEPT", "orchestration_mode": "single"})
+    with pytest.raises(ValueError, match="Receipt orchestration mode"):
+        bench.record("T2", "nerelan-multi", {**receipt, "orchestration_mode": "single"})
+    with pytest.raises(ValueError, match="Receipt orchestration mode"):
+        bench.record("T2", "nerelan-multi", receipt)
+    with pytest.raises(ValueError, match="Receipt identity"):
+        bench.record("T2", "nerelan-multi", {**receipt, "orchestration_mode": "agent_team", "task": "T1"})
+    assert single.read_bytes() == original
+    rows = {row["arm"]: row for row in bench.report()}
+    assert rows["nerelan-single"]["orchestration_mode"] == "single"
+    assert rows["nerelan-multi"]["orchestration_mode"] == "agent_team"
+    assert all(row["actual_paid_cost_usd"] is None for row in rows.values())
+    assert all(row["verify"] is None for row in rows.values())
 
 
 @pytest.mark.parametrize("returncode,counts,baseline,expected", [

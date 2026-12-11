@@ -13,6 +13,8 @@ submitted through the production host and recorded into the same row shape with
     python scripts/econ_bench.py prepare --task T1 --arm codex
     python scripts/econ_bench.py run --task T1 --arm codex
     python scripts/econ_bench.py verify --task T1 --arm codex
+    python scripts/econ_bench.py prepare --task T2 --arm nerelan-single
+    python scripts/econ_bench.py record --task T2 --arm nerelan-single --receipt receipt.json
     python scripts/econ_bench.py report
 """
 from __future__ import annotations
@@ -42,8 +44,10 @@ ARMS = {
     "claude-opus": {"executor": "claude_code", "model": "opus"},
     # The untouched base: the hidden verifier must fail here, or the task does not discriminate.
     "null": {"executor": "none", "model": None},
-    # Nerelan arms: prepared and verified here, run through the production host (``record``).
+    # Preserve the historical undifferentiated arm while separating new host trials.
     "nerelan": {"executor": "host", "model": None},
+    "nerelan-single": {"executor": "host", "model": None, "orchestration_mode": "single"},
+    "nerelan-multi": {"executor": "host", "model": None, "orchestration_mode": "agent_team"},
 }
 
 
@@ -87,8 +91,11 @@ def prepare(task: Mapping[str, Any], arm: str) -> Path:
                                                   "commit", "-q", "-m", "frozen base")):
         git(*args, cwd=repo)
     # The hidden verifier is never written to disk before the arm has finished (see verify).
-    (target / "meta.json").write_text(json.dumps({"task": task["id"], "arm": arm, "base": base,
-                                                  "prompt": task_prompt(task)}, indent=2), encoding="utf-8")
+    metadata = {"task": task["id"], "arm": arm, "base": base, "prompt": task_prompt(task)}
+    mode = ARMS.get(arm, {}).get("orchestration_mode")
+    if mode is not None:
+        metadata["orchestration_mode"] = mode
+    (target / "meta.json").write_text(json.dumps(metadata, indent=2), encoding="utf-8")
     return repo
 
 
@@ -450,11 +457,29 @@ def verify(task: Mapping[str, Any], arm: str) -> dict[str, Any]:
 
 
 def record(task_id: str, arm: str, document: Mapping[str, Any]) -> None:
-    """Store a row produced elsewhere (the Nerelan arms) next to the native rows."""
+    """Import an external host receipt without changing historical rows."""
+    identity = {"task": task_id, "arm": arm}
+    mode = ARMS.get(arm, {}).get("orchestration_mode")
+    if mode is not None:
+        if document.get("orchestration_mode") != mode:
+            raise ValueError("Receipt orchestration mode does not match the selected arm")
+    if any(key in document and document[key] != expected for key, expected in identity.items()):
+        raise ValueError("Receipt identity does not match the selected task and arm")
+    row = {**document, **identity}
+    rendered = json.dumps(row, indent=2)
     target = arm_dir(task_id, arm)
     target.mkdir(parents=True, exist_ok=True)
-    (target / "run.json").write_text(json.dumps({"task": task_id, "arm": arm, **document}, indent=2),
-                                     encoding="utf-8")
+    path = target / "run.json"
+    try:
+        with path.open("x", encoding="utf-8") as out:
+            out.write(rendered)
+    except FileExistsError:
+        try:
+            if json.loads(path.read_text(encoding="utf-8")) == row:
+                return
+        except (OSError, ValueError):
+            pass
+        raise ValueError(f"Existing receipt differs at {path}") from None
 
 
 def report() -> list[dict[str, Any]]:
@@ -472,14 +497,26 @@ def report() -> list[dict[str, Any]]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("action", choices=["prepare", "run", "verify", "all", "report"])
+    parser.add_argument("action", choices=["prepare", "run", "verify", "all", "record", "report"])
     parser.add_argument("--task")
     parser.add_argument("--arm", choices=sorted(ARMS))
+    parser.add_argument("--receipt", type=Path)
     args = parser.parse_args(argv)
     if args.action == "report":
         print(json.dumps(report(), indent=2))
         return 0
     task = load_tasks()[args.task]
+    if args.action == "record":
+        if not args.receipt or not args.arm or ARMS[args.arm]["executor"] != "host":
+            parser.error("record requires a host arm and a JSON receipt")
+        try:
+            document = json.loads(args.receipt.read_text(encoding="utf-8-sig"))
+            if not isinstance(document, dict):
+                raise ValueError("Receipt must be a JSON object")
+            record(task["id"], args.arm, document)
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+        return 0
     if args.action in ("prepare", "all"):
         print(prepare(task, args.arm))
     if args.action in ("run", "all"):
