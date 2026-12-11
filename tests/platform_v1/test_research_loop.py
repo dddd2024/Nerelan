@@ -59,7 +59,7 @@ class Goals:
             raise TaskStoreError(f"goal_not_found:{goal_id}")
         return SimpleNamespace(id=goal_id, idempotency_key=record.get("idempotency_key", ""),
                                repository=record.get("repository", ""),
-                               revision=record.get("revision"))
+                               revision=record.get("revision"), status=record.get("status"))
 
     def goal_of_task(self, task_id):
         """The Goal that owns a step, as the control store reports it."""
@@ -107,6 +107,7 @@ class StoreBackedGoals(Goals):
         links = []
         for link in record.get("task_links", []):
             item = dict(link)
+            item.setdefault("plan_task_id", item["task_id"])
             try:
                 task = self.store.get_task(item["task_id"], event_limit=0)
             except TaskStoreError:
@@ -1367,7 +1368,8 @@ class ResearchLoopTests(unittest.TestCase):
         # An earlier round of this campaign failed and left its step queued.
         old = {"number": 7, "campaign_id": "campaign", "state": "FAILED", "goal_failed": True,
                "goal_revision": 1, "goal_id": "campaign-round-7",
-               "tasks": [{"task_id": queued.id, "status": "QUEUED", "goal_revision": 1}],
+               "tasks": [{"task_id": queued.id, "status": "QUEUED", "goal_revision": 1,
+                          "plan_task_id": queued.id}],
                "history": [], "integrations": {}, "imports": {}, "jobs": []}
         write_json(self.root / "state/campaign/rounds/7.json", old)
         self.tick()
@@ -1559,6 +1561,7 @@ class ResearchLoopTests(unittest.TestCase):
                                dependencies=(), seq=0)
         control.link_goal_task(goal.id, goal_revision=1, plan_task_id="review", task_id=review.id,
                                dependencies=("code",), seq=1)
+        control.refresh_goal_status(goal.id)
         self.goals.control_store = control
         record = {"campaign_id": "campaign", "number": 1, "goal_id": goal.id,
                   "goal_revision": 1, "state": "FAILED", "tasks": list(control.list_goal_tasks(goal.id))}
@@ -1579,6 +1582,63 @@ class ResearchLoopTests(unittest.TestCase):
         self.assertEqual(attempted, [review.id])
         self.assertEqual(store.get_task(review.id).status, "QUEUED")
         self.assertEqual(record["queue_settlement"]["preserved"][review.id]["reason"], "GOAL_SCOPE_CHANGED")
+
+    def test_current_task_under_a_different_plan_slot_is_not_cancelled(self):
+        store = self.store_backed_goals()
+        queued = self.store_task(store, "queued")
+        self.launch()
+        self.complete([{"task_id": queued.id, "plan_task_id": "live-slot", "goal_revision": 1}],
+                      status="BLOCKED")
+        self.tick()
+        record = self.round()
+        record["state"] = "FAILED"
+        record["tasks"][0]["plan_task_id"] = "recorded-but-absent-slot"
+        path = self.root / "state/campaign/rounds/1.json"
+        write_json(path, record)
+
+        self.tick()
+
+        self.assertEqual(store.get_task(queued.id).status, "QUEUED")
+        settlement = self.round()["queue_settlement"]
+        self.assertEqual(settlement["preserved"][queued.id]["reason"], "current_round_link_missing")
+
+    def test_restart_does_not_attribute_an_independent_queue_cancellation(self):
+        from reverse_agent.platform_v1.run_store import TaskStore
+
+        store = self.store_backed_goals()
+        second = TaskStore(store.db_path)
+        self.addCleanup(second._conn.close)
+        queued = self.store_task(store, "queued")
+        self.launch()
+        self.complete([{"task_id": queued.id, "plan_task_id": "code", "goal_revision": 1}],
+                      status="BLOCKED")
+        self.tick()
+        record = self.round()
+        record["state"] = "FAILED"
+        path = self.root / "state/campaign/rounds/1.json"
+        write_json(path, record)
+
+        def independent_cancellation(task_id, **kwargs):
+            self.assertEqual(second.cancel_queued_task(task_id).status, "APPLIED")
+            raise SystemExit("crash after the independent write")
+
+        with patch.object(store, "cancel_queued_task", side_effect=independent_cancellation):
+            with self.assertRaises(SystemExit):
+                self.tick()
+        key = ResearchLoop._settlement_key(1, "campaign-round-1", 1, queued.id)
+        ledger = json.loads((self.root / "state/campaign/queue_settlement.json").read_text())
+        self.assertTrue(ledger["tasks"][key]["operation_id"])
+        self.assertEqual(ledger["tasks"][key]["status"], "PENDING")
+        event = next(event for event in store.get_events(queued.id)
+                     if event.type == "QUEUE_CANCELLED")
+        self.assertEqual(event.metadata, {})
+
+        with patch.object(store, "cancel_queued_task", side_effect=AssertionError("unsafe retry")):
+            self.tick()
+
+        settlement = self.round()["queue_settlement"]
+        self.assertEqual(settlement["cancelled"], {})
+        self.assertEqual(settlement["preserved"][queued.id]["reason"], "queue_cancellation_not_attributed")
 
     def test_committed_cancellation_recovers_after_the_goal_revision_changes(self):
         store = self.store_backed_goals()
@@ -1602,6 +1662,11 @@ class ResearchLoopTests(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 self.tick()
         self.assertEqual(store.get_task(queued.id).status, "CANCELLED")
+        key = ResearchLoop._settlement_key(1, "campaign-round-1", 1, queued.id)
+        ledger = json.loads((self.root / "state/campaign/queue_settlement.json").read_text())
+        event = next(event for event in store.get_events(queued.id)
+                     if event.type == "QUEUE_CANCELLED")
+        self.assertEqual(event.metadata["operation_id"], ledger["tasks"][key]["operation_id"])
         self.assertNotIn("queue_settlement", self.round())
         self.goals.records["campaign-round-1"]["revision"] = 2
         with patch.object(store, "cancel_queued_task", side_effect=AssertionError("unsafe retry")):

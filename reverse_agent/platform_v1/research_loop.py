@@ -621,37 +621,40 @@ class ResearchLoop:
             # Verify Goal ownership with the same mutex the control and task stores use.
             return
         with lock:
-            current_ids = None
+            current_slots = None
             if self._round_owns_goal(record, round_number, goal_id, revision):
-                current_ids = self._settleable_task_ids(goal_id, revision, tasks)
+                current_slots = self._settleable_task_slots(goal_id, revision, tasks)
             self._settle_owned_failed_round(record, path, store, cancel, read, round_number,
-                                            goal_id, revision, tasks, current_ids)
+                                            goal_id, revision, tasks, current_slots)
 
-    def _settleable_task_ids(self, goal_id, revision, frozen_tasks):
+    def _settleable_task_slots(self, goal_id, revision, frozen_tasks):
         """A replacement attempt reopens the Goal's task graph, even at the same revision."""
         try:
             live = self.goals.control_store.list_goal_tasks(goal_id)
         except (TaskStoreError, LookupError):
             return None
-        slots = {row["plan_task_id"]: row.get("task_id") for row in frozen_tasks
-                 if isinstance(row, dict) and row.get("plan_task_id")
-                 and row.get("goal_revision") == revision}
+        recorded_links = [(row["plan_task_id"], row["task_id"]) for row in frozen_tasks
+                          if isinstance(row, dict) and row.get("plan_task_id")
+                          and row.get("task_id") and row.get("goal_revision") in (None, revision)]
+        slots = dict(recorded_links)
+        if len(slots) != len(recorded_links) or len(set(slots.values())) != len(recorded_links):
+            return None
         if any(row.get("goal_revision") != revision
                or (row.get("plan_task_id") in slots
                    and row.get("task_id") != slots[row["plan_task_id"]])
                for row in live):
             return None
-        return frozenset(row["task_id"] for row in live)
+        return {row["task_id"]: row["plan_task_id"] for row in live if row.get("plan_task_id")}
 
     def _settle_owned_failed_round(self, record, path, store, cancel, read, round_number,
-                                   goal_id, revision, tasks, current_ids):
+                                   goal_id, revision, tasks, current_slots):
         ledger = self._load_settlement_ledger()
         settled = ledger["tasks"]
         view = {"campaign_id": self.config["campaign_id"], "round": round_number,
                 "goal_id": goal_id, "goal_revision": revision,
                 "cancelled": {}, "preserved": {}, "unresolved": {}}
         existing = record.get("queue_settlement")
-        if current_ids is None and isinstance(existing, dict):
+        if current_slots is None and isinstance(existing, dict):
             for name in ("cancelled", "preserved", "unresolved"):
                 saved = existing.get(name)
                 if isinstance(saved, dict):
@@ -659,7 +662,7 @@ class ResearchLoop:
         def scope_matches():
             # Recheck the authoritative plan in the same SQLite write as cancellation.
             return (self._round_owns_goal(record, round_number, goal_id, revision)
-                    and self._settleable_task_ids(goal_id, revision, tasks) == current_ids)
+                    and self._settleable_task_slots(goal_id, revision, tasks) == current_slots)
 
         touched = False
         for link in tasks:
@@ -670,7 +673,7 @@ class ResearchLoop:
                 continue
             key = self._settlement_key(round_number, goal_id, revision, task_id)
             entry = settled.get(key)
-            if current_ids is None and not isinstance(entry, dict):
+            if current_slots is None and not isinstance(entry, dict):
                 continue  # A stale Goal can attest an earlier effect, but cannot start a cancellation.
             touched = True
             if not isinstance(entry, dict):
@@ -684,7 +687,9 @@ class ResearchLoop:
                     continue
             if isinstance(entry, dict) and entry.get("status") == "PENDING":
                 resolved = self._resolve_pending_step(store, entry)
-                if resolved is None and current_ids is not None and task_id in current_ids:
+                if (resolved is None and current_slots is not None
+                        and current_slots.get(task_id) == link.get("plan_task_id")
+                        and link.get("plan_task_id")):
                     # No cancellation event and the current slot is still eligible.
                     entry = None
                 else:
@@ -695,7 +700,7 @@ class ResearchLoop:
             if not isinstance(entry, dict):
                 entry = self._settle_step(store, cancel, read, ledger, settled,
                                           task_id, round_number, goal_id, revision, link, key,
-                                          current_ids, scope_matches)
+                                          current_slots, scope_matches)
             for bucket in ("cancelled", "preserved", "unresolved"):
                 view[bucket].pop(task_id, None)
             if entry.get("status") == "CANCELLED":
@@ -720,7 +725,7 @@ class ResearchLoop:
         return json.dumps((round_number, goal_id, revision, task_id), separators=(",", ":"))
 
     def _settle_step(self, store, cancel, read, ledger, settled, task_id,
-                     round_number, goal_id, revision, link, key, current_ids, scope_matches):
+                     round_number, goal_id, revision, link, key, current_slots, scope_matches):
         """Settle one never-started step, or say why the step stays queued."""
         identity = {"task_id": task_id, "round": round_number, "goal_id": goal_id,
                     "goal_revision": revision}
@@ -734,7 +739,8 @@ class ResearchLoop:
             # A step of another Goal is not this round's step.
             return {**identity, "status": "PRESERVED",
                     "reason": "other_goal:" + (owner or "unlinked")}
-        if task_id not in current_ids:
+        plan_task_id = link.get("plan_task_id")
+        if not plan_task_id or current_slots.get(task_id) != plan_task_id:
             return {**identity, "status": "PRESERVED", "reason": "current_round_link_missing"}
         state = self._never_started_state(read, task_id)
         if state != "QUEUED":
@@ -742,14 +748,20 @@ class ResearchLoop:
             return {**identity, "status": "PRESERVED", "reason": state}
         # Write the intent ahead of the cancellation: a host that dies between
         # the two finds what the TaskStore really did.
-        intent = {**identity, "status": "PENDING", "reason": ""}
+        operation_input = json.dumps(
+            (self.config["campaign_id"], round_number, goal_id, revision, plan_task_id, task_id),
+            separators=(",", ":"),
+        ).encode("utf-8")
+        operation_id = "research-queue-cancel:" + hashlib.sha256(operation_input).hexdigest()
+        intent = {**identity, "plan_task_id": plan_task_id, "operation_id": operation_id,
+                  "status": "PENDING", "reason": ""}
         settled[key] = intent
         if not self._save_settlement_ledger(ledger):
             del settled[key]
             # Without a durable intent the cancellation is not attempted.
             return {**identity, "status": "PRESERVED", "reason": "cancellation_not_durable"}
         try:
-            outcome = cancel(task_id, scope_check=scope_matches)
+            outcome = cancel(task_id, scope_check=scope_matches, operation_id=operation_id)
         except TaskStoreError as exc:
             # Post-commit readback can raise even when the queue change is durable.
             resolved = self._resolve_pending_step(store, intent)
@@ -760,8 +772,11 @@ class ResearchLoop:
             return resolved
         result = str(getattr(outcome, "status", "") or "")
         reason = str(getattr(outcome, "reason_code", "") or "")
-        if result in {"APPLIED", "ALREADY_APPLIED"}:
+        if result == "APPLIED":
             intent.update(status="CANCELLED", reason=reason or result)
+        elif result == "ALREADY_APPLIED":
+            resolved = self._resolve_pending_step(store, intent)
+            intent.update(resolved or {"reason": "queue_cancellation_evidence_unavailable"})
         else:
             # An ambiguous state preserves the task.
             intent.update(status="PRESERVED", reason=reason or result or "queue_cancel_unavailable")
@@ -776,10 +791,14 @@ class ResearchLoop:
         events = getattr(store, "get_events", None)
         if callable(events):
             try:
-                if any(str(getattr(event, "type", "")) == "QUEUE_CANCELLED"
-                       for event in events(task_id)):
-                    return {**entry, "status": "CANCELLED",
-                            "reason": str(entry.get("reason") or "QUEUED_UNCLAIMED")}
+                cancellation_events = [event for event in events(task_id)
+                                       if event.type == "QUEUE_CANCELLED"]
+                operation_id = entry.get("operation_id")
+                if operation_id and any(event.metadata.get("operation_id") == operation_id
+                                        for event in cancellation_events):
+                    return {**entry, "status": "CANCELLED", "reason": "QUEUED_UNCLAIMED"}
+                if cancellation_events:
+                    return {**entry, "status": "PRESERVED", "reason": "queue_cancellation_not_attributed"}
             except (TaskStoreError, LookupError):
                 return {**entry, "reason": "queue_cancellation_evidence_unavailable"}
         else:
@@ -847,7 +866,7 @@ class ResearchLoop:
         if recorded is not None and str(recorded) != self.config["campaign_id"]:
             return False
         goal = self._campaign_goal(goal_id)
-        if goal is None or goal.get("revision") != revision:
+        if goal is None or goal.get("revision") != revision or goal.get("status") != "BLOCKED":
             return False
         expected = f"{self.config['campaign_id']}-round-{round_number}"
         if str(goal.get("idempotency_key") or "") != expected:
@@ -868,7 +887,8 @@ class ResearchLoop:
             return {"id": str(getattr(goal, "id", "") or ""),
                     "idempotency_key": str(getattr(goal, "idempotency_key", "") or ""),
                     "repository": str(getattr(goal, "repository", "") or ""),
-                    "revision": getattr(goal, "revision", None)}
+                    "revision": getattr(goal, "revision", None),
+                    "status": getattr(goal, "status", None)}
         try:
             goal = self.goals.detail(goal_id)
         except (TaskStoreError, KeyError):
@@ -878,7 +898,7 @@ class ResearchLoop:
         return {"id": str(goal.get("id") or ""),
                 "idempotency_key": str(goal.get("idempotency_key") or ""),
                 "repository": str(goal.get("repository") or ""),
-                "revision": goal.get("revision")}
+                "revision": goal.get("revision"), "status": goal.get("status")}
 
     def _orphaned_jobs(self, n, record):
         """Broker runs with this round's prefix whose request was never integrated (#1320).

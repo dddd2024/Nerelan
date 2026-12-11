@@ -1070,12 +1070,14 @@ class TaskStore:
 
     def cancel_queued_task(
         self, task_id: str, *, scope_check: Callable[[], bool] | None = None,
+        operation_id: str = "",
     ) -> QueueCancelOutcome:
         """Atomically cancel only a never-claimed queued task.
 
         A trusted caller may provide a read-only scope check against the same
         store. It runs inside SQLite's writer transaction, so a different
-        connection cannot change Goal ownership after validation.
+        connection cannot change Goal ownership after validation. An optional
+        operation ID correlates the committed event with the caller's intent.
 
         All execution-history checks, the conditional status update, and the
         fixed semantic event share one SQLite ``BEGIN IMMEDIATE`` transaction.
@@ -1148,7 +1150,7 @@ class TaskStore:
                     title="Queued task cancelled",
                     description="Queued task cancellation completed",
                     raw_log="",
-                    metadata={},
+                    metadata={"operation_id": operation_id} if operation_id else {},
                 )
                 cur.execute("COMMIT")
                 return QueueCancelOutcome(
