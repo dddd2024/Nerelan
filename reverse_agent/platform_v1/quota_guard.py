@@ -29,10 +29,13 @@ def typical_task_units(records: Iterable[Mapping[str, Any]], binding_id: str, mo
     """Median list-price units of this binding's successful tasks that reported tokens."""
     values = []
     for record in records:
-        if record.get("binding_ref") != binding_id or not record.get("ok") or not record.get("tokens"):
+        tokens = record.get("tokens")
+        if record.get("binding_ref") != binding_id or not record.get("ok") or not tokens:
+            continue
+        if record.get("cache_read_partial") or ("cache_read" in tokens and tokens["cache_read"] is None):
             continue
         model = record["models"][0] if len(record.get("models") or ()) == 1 else model_id
-        usd = equivalent_cost(model, record["tokens"]).get("usd")
+        usd = equivalent_cost(model, tokens).get("usd")
         if usd:
             values.append(usd)
     return round(median(values), 4) if values else None
