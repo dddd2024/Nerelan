@@ -1396,6 +1396,26 @@ class ResearchLoopTests(unittest.TestCase):
         self.assertFalse((self.repo / "draft.md").exists())
         self.assertEqual((self.repo / "report.md").read_text(), "corrected draft\n")
 
+    def test_legacy_frozen_repair_still_needs_re_review_after_restart(self):
+        self.launch()
+        repair = self.task("repair-awaiting-review", {"draft.md": "waiting for review\n"})
+        repair["plan_task_id"] = "T001"
+        rejected = {"plan_task_id": "T002", "task_id": "rejected-review", "status": "FAILED"}
+        self.complete([repair, rejected], status="BLOCKED")
+        self.tick()
+        legacy = self.round()
+        self.assertEqual(legacy["state"], "GOAL_DONE")
+        del legacy["goal_status_at_snapshot"]
+        write_json(self.root / "state/campaign/rounds/1.json", legacy)
+
+        self.complete([repair, rejected], status="RUNNING")
+        self.tick()
+        result = self.round()
+        self.assertEqual(result["state"], "LAUNCHED")
+        self.assertEqual(result["superseded_task_snapshots"][0]["tasks"], legacy["tasks"])
+        self.assertEqual(self.git("rev-parse", "main"), self.base)
+        self.assertFalse((self.repo / "draft.md").exists())
+
     def test_terminal_failed_round_settles_its_never_started_queued_steps(self):
         store = self.store_backed_goals()
         job = "campaign-r1-experiment"
