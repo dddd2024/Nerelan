@@ -1602,6 +1602,56 @@ class ResearchLoopTests(unittest.TestCase):
         settlement = self.round()["queue_settlement"]
         self.assertEqual(settlement["preserved"][queued.id]["reason"], "current_round_link_missing")
 
+    def test_stopping_or_stopped_campaign_never_settles_historical_steps(self):
+        store = self.store_backed_goals()
+        queued = self.store_task(store, "historical queued")
+        self.launch()
+        self.complete([{"task_id": queued.id, "plan_task_id": "code", "goal_revision": 1}],
+                      status="BLOCKED")
+        self.tick()
+        record = self.round()
+        record["state"] = "FAILED"
+        root = self.root / "state/campaign"
+        path = root / "rounds/1.json"
+        write_json(path, record)
+        campaign = self.state()
+        campaign["round"] = 2
+        write_json(root / "state.json", campaign)
+        (root / "STOP").touch()
+        original = path.read_bytes()
+
+        for _ in range(2):
+            self.tick()
+            self.assertEqual(self.state()["state"], "STOPPED")
+            self.assertEqual(path.read_bytes(), original)
+            self.assertEqual(store.get_task(queued.id).status, "QUEUED")
+            self.assertNotIn("QUEUE_CANCELLED", [e.type for e in store.get_events(queued.id)])
+            self.assertFalse((root / "queue_settlement.json").exists())
+
+    def test_stop_arriving_before_queue_transaction_preserves_the_task(self):
+        store = self.store_backed_goals()
+        queued = self.store_task(store, "queued")
+        self.launch()
+        self.complete([{"task_id": queued.id, "plan_task_id": "code", "goal_revision": 1}],
+                      status="BLOCKED")
+        self.tick()
+        record = self.round()
+        record["state"] = "FAILED"
+        root = self.root / "state/campaign"
+        path = root / "rounds/1.json"
+        write_json(path, record)
+        cancel = store.cancel_queued_task
+
+        def stop_before_write(task_id, **kwargs):
+            (root / "STOP").touch()
+            return cancel(task_id, **kwargs)
+
+        with patch.object(store, "cancel_queued_task", side_effect=stop_before_write):
+            self.tick()
+
+        self.assertEqual(store.get_task(queued.id).status, "QUEUED")
+        self.assertNotIn("QUEUE_CANCELLED", [e.type for e in store.get_events(queued.id)])
+
     def test_restart_does_not_attribute_an_independent_queue_cancellation(self):
         from reverse_agent.platform_v1.run_store import TaskStore
 

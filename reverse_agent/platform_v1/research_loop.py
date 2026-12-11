@@ -226,9 +226,6 @@ class ResearchLoop:
                         "started_at": self.clock(), "round": 1, "failed_rounds": 0, "branch": branch,
                         "history": []}
             self._event(campaign, "RUNNING", "campaign started", self.state_path)
-        # A campaign that already failed rounds still owns the steps those
-        # rounds left queued: settling them starts no work (#1964).
-        self._settle_failed_rounds()
         if campaign["state"] in FINAL:
             return
         expired = (
@@ -240,6 +237,8 @@ class ResearchLoop:
             self._record_stopped_round(campaign, stop)
             self._event(campaign, stop, "campaign bound reached", self.state_path)
             return
+        # Only a live campaign can settle the queued steps its failed rounds left behind.
+        self._settle_failed_rounds()
         n = campaign["round"]
         path = self.root / "rounds" / f"{n}.json"
         if not path.exists():
@@ -263,8 +262,6 @@ class ResearchLoop:
             record = json.loads(path.read_text(encoding="utf-8"))
         state = record["state"]
         if state in ROUND_FINAL:
-            # A restarted host settles the failed round's never-started steps.
-            self._settle_failed_round_queue(record, path)
             # Campaign update and round completion are separate atomic files.
             failed = record.get("goal_failed", False) or not any(
                 v.get("integrated") for v in record["integrations"].values())
@@ -598,7 +595,7 @@ class ResearchLoop:
         back from the TaskStore, so a host that dies between the two still
         reports exactly what the store did.
         """
-        if record.get("state") != "FAILED":
+        if record.get("state") != "FAILED" or self._stop.is_set() or (self.root / "STOP").exists():
             return
         round_number = record.get("number")
         goal_id = str(record.get("goal_id") or "")
@@ -661,7 +658,8 @@ class ResearchLoop:
                     view[name].update(saved)
         def scope_matches():
             # Recheck the authoritative plan in the same SQLite write as cancellation.
-            return (self._round_owns_goal(record, round_number, goal_id, revision)
+            return (not self._stop.is_set() and not (self.root / "STOP").exists()
+                    and self._round_owns_goal(record, round_number, goal_id, revision)
                     and self._settleable_task_slots(goal_id, revision, tasks) == current_slots)
 
         touched = False
