@@ -1095,6 +1095,7 @@ class CombinedTrustedHost:
             weekly_pace_config,
         )
         from .routing_capabilities import read_capability_table
+        from .subscription_gateway import is_native_route
         try:
             owner = read_overrides(getattr(self._store, "_state_path", None))
             capability_table = read_capability_table(getattr(self._store, "_state_path", None))
@@ -1249,6 +1250,10 @@ class CombinedTrustedHost:
                                    binding, owner, observed_multipliers=observed_multipliers
                                ),
                                "cost_class": cost_class, "resources": resources}
+            if role == "planner" and binding["executor_id"] in {"codex", "claude_code"}:
+                # The native planner runs a managed session. Only OpenCode's
+                # planner currently receives gateway or lease binding context.
+                candidate["planner_transport_supported"] = is_native_route(binding["executor_id"], connection)
             # Evaluate the same pure hard filters before spending a probe. A
             # catalog entry excluded by scope, quota or calibration costs no call.
             task_verifiability = str(getattr(task, "verifiability", "") or "")
