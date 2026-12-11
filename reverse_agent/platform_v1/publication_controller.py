@@ -355,9 +355,21 @@ class PublicationController:
             body += "\n" + "\n".join(decisions)
         body += findings_md
         self._require_open_source(goal_id, fresh=True)
-        save("PENDING")
-        self._git(workspace, "push", "origin", artifact["commit"] + ":refs/heads/" + branch)
-        save("PUSHED")
+        if self._remote_branch_contains(workspace, branch, artifact["commit"]):
+            # The goal branch already carries this artifact; a later step of the
+            # same goal may have advanced it (#1955). Pushing it again is a
+            # non-fast-forward that git rejects on every coordinator tick.
+            save("PUSHED")
+        else:
+            save("PENDING")
+            try:
+                self._git(workspace, "push", "origin",
+                          artifact["commit"] + ":refs/heads/" + branch)
+            except TaskStoreError:
+                # The branch may have advanced between the probe and the push.
+                if not self._remote_branch_contains(workspace, branch, artifact["commit"]):
+                    raise
+            save("PUSHED")
         pr = self._find_or_create_draft_pr(workspace=workspace, repository=goal.repository,
             branch=branch, base_branch=base_branch, title="Nerelan validated artifact",
             body=body, before_create=lambda: self._require_open_source(goal_id, fresh=True),
@@ -491,6 +503,51 @@ class PublicationController:
             detail = rejected or error or (lines[-1] if lines else "")
             raise TaskStoreError(f"git_command_failed:{args[0]}:{detail[:200]}")
         return result
+
+    def _remote_branch_head(self, workspace: Path, branch: str) -> str:
+        """Read the remote goal branch head without changing any local ref."""
+        result = self.runner(("git", "ls-remote", "origin", "refs/heads/" + branch),
+                             str(workspace))
+        if result.returncode != 0:
+            return ""
+        for line in result.stdout.splitlines():
+            parts = line.split()
+            if len(parts) >= 2 and parts[1] == "refs/heads/" + branch:
+                return parts[0]
+        return ""
+
+    def _ancestry_verdict(self, workspace: Path, ancestor: str, descendant: str) -> str:
+        """Whether ``ancestor`` is contained in ``descendant``: yes, no or unknown."""
+        result = self.runner(("git", "merge-base", "--is-ancestor", ancestor, descendant),
+                             str(workspace))
+        if result.returncode == 0:
+            return "yes"
+        if result.returncode == 1:
+            return "no"
+        return "unknown"
+
+    def _remote_branch_contains(self, workspace: Path, branch: str, commit: str) -> bool:
+        """Whether the remote goal branch already carries ``commit``.
+
+        A later step of the same goal advances the shared goal branch, so an
+        earlier artifact is already an ancestor of the remote head (#1955).
+        Pushing it again is a non-fast-forward that git rejects on every
+        coordinator tick.
+        """
+        head = self._remote_branch_head(workspace, branch)
+        if not head:
+            return False
+        if head == commit:
+            return True
+        verdict = self._ancestry_verdict(workspace, commit, head)
+        if verdict != "unknown":
+            return verdict == "yes"
+        # The remote head may not exist in this clone yet.
+        fetched = self.runner(("git", "fetch", "--no-tags", "origin", branch),
+                              str(workspace))
+        if fetched.returncode != 0:
+            return False
+        return self._ancestry_verdict(workspace, commit, head) == "yes"
 
     def _gh(self, workspace: Path, *args: str) -> CommandResult:
         result = self.runner(("gh", *args), str(workspace))
