@@ -374,9 +374,13 @@ class ResearchLoop:
                 try:
                     goal = self.goals.control_store.create_research_goal(
                         campaign_id=self.config["campaign_id"], round_number=n,
-                        base_commit=(source or "") if local_source else source, **request,
+                        base_commit=(source or "") if local_source else source,
+                        can_reserve=lambda: not self._stop.is_set() and not self._campaign_end(campaign),
+                        **request,
                     )
                 except TaskStoreError as exc:
+                    if str(exc) in {"research_campaign_dispatch_busy", "research_campaign_dispatch_closed"}:
+                        return
                     if str(exc) not in {"research_goal_source_invalid", "research_goal_source_conflict",
                                         "goal_idempotency_key_reused_with_different_request"}:
                         raise
@@ -483,7 +487,17 @@ class ResearchLoop:
                 self.goals.approve(goal["id"], expected_revision=goal["revision"])
                 goal = self.goals.detail(goal["id"])
             if goal["status"] == "APPROVED":
-                self.goals.launch(goal["id"], expected_revision=goal["revision"], window_id=window.id)
+                if self._stop.is_set() or self._campaign_end(campaign):
+                    return
+                try:
+                    self.goals.launch(
+                        goal["id"], expected_revision=goal["revision"], window_id=window.id,
+                        can_launch=lambda: not self._stop.is_set() and not self._campaign_end(campaign),
+                    )
+                except TaskStoreError as exc:
+                    if str(exc) in {"research_campaign_dispatch_busy", "research_campaign_dispatch_closed"}:
+                        return
+                    raise
             detail = ("owner window admission unconfirmed" if record.get("admission", {}).get("state") == "UNCONFIRMED"
                       else "goal launch reconciled")
             self._event(record, "LAUNCHED", detail, path)

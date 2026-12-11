@@ -1531,7 +1531,7 @@ class ResearchLoopTests(unittest.TestCase):
         self.addCleanup(worker_store._conn.close)
         worker = PlatformControlStore(worker_store)
         older = control.create_goal(
-            title="Legacy source", idempotency_key="campaign-round-1",
+            title="campaign round 1", idempotency_key="campaign-round-1",
             repository="owner/research", objective="Preserved local evidence",
             executor_kind="codex", binding_ref="binding", orchestration_mode="agent_team",
         )
@@ -1597,6 +1597,15 @@ class ResearchLoopTests(unittest.TestCase):
             campaign_id="campaign", repository="owner/research", before_round=2,
         ))
         epoch, _ = worker.claim_task(**claim)
+        with self.assertRaisesRegex(TaskStoreError, "research_campaign_dispatch_busy"):
+            control.create_research_goal(
+                campaign_id="campaign", round_number=4, base_commit=self.base,
+                repository="owner/research", objective="Should wait for the earlier claim",
+                executor_kind="codex", binding_ref="binding", can_reserve=lambda: True,
+            )
+        self.assertFalse(store._conn.execute(
+            "SELECT 1 FROM platform_goals WHERE idempotency_key = 'campaign-round-4'",
+        ).fetchone())
         with self.assertRaisesRegex(TaskStoreError, "research_campaign_dispatch_busy"):
             control.record_planning_usage(newer.id, **planner)
         self.assertEqual(control.list_goal_planning_usage(newer.id), ())
@@ -1698,6 +1707,31 @@ with control.research_planning_dispatch_lock(sys.argv[2]) as lock_ref:
         )
         self.assertIsNone(control.research_goal_source(initial.id))
         control.require_github_goal(initial.id)
+        for alias in (True, 1.0):
+            with self.assertRaisesRegex(TaskStoreError, "research_goal_source_conflict"):
+                control.bind_legacy_research_dispatch(initial.id, "legacy-campaign", "owner/research", alias)
+        for mode, title, number in (
+            ("single", "legacy-campaign round 99", 99),
+            ("agent_team", "Ordinary project iteration", 98),
+        ):
+            ordinary = control.create_goal(
+                title=title, idempotency_key=f"legacy-campaign-round-{number}",
+                repository="owner/research", objective="Ordinary work in the same repository",
+                executor_kind="codex", binding_ref="binding", orchestration_mode=mode,
+            )
+            ordinary_task = self.store_task(store, title)
+            store._conn.execute(
+                "INSERT INTO platform_goal_task_links VALUES (?, 1, 'T001', ?, '[]', 0)",
+                (ordinary.id, ordinary_task.id),
+            )
+            store.transition_to(ordinary_task.id, "PREPARING_WORKSPACE")
+            self.assertIsNone(control._research_dispatch_scope(ordinary.id))
+        with control.research_planning_dispatch_lock(initial.id) as lock_ref:
+            attempt = control.record_planning_usage(
+                initial.id, goal_revision=1, executor_kind="codex", binding_ref="binding",
+                status="RUNNING", usage_status="unknown", dispatch_lock_ref=lock_ref,
+            )
+            control.settle_planning_usage(attempt, executor_kind="codex", status="FAILED", usage_status="unknown")
 
         late = self.store_task(store, "queued later attempt")
         store._conn.execute(
@@ -1733,6 +1767,56 @@ with control.research_planning_dispatch_lock(sys.argv[2]) as lock_ref:
         self.assertEqual(control._research_dispatch_scope(record["goal_id"]), ("campaign", "owner/research", 1))
         self.assertFalse(control.list_goal_planning_usage(record["goal_id"]))
 
+    def test_stop_during_goal_write_rolls_back_legacy_scope(self):
+        from reverse_agent.platform_v1.control_store import PlatformControlStore
+
+        store = self.store_backed_goals()
+        control = PlatformControlStore(store)
+        permitted = iter((True, False))
+        with self.assertRaisesRegex(TaskStoreError, "research_campaign_dispatch_closed"):
+            control.create_research_goal(
+                campaign_id="campaign", round_number=1, base_commit=None,
+                repository="owner/research", objective="Read archived evidence",
+                executor_kind="codex", binding_ref="binding", can_reserve=lambda: next(permitted),
+            )
+        self.assertFalse(control.list_goals())
+        self.assertFalse(store._conn.execute("SELECT 1 FROM platform_research_goal_dispatch_scopes").fetchone())
+
+    def test_stop_during_legacy_launch_rolls_back_created_tasks(self):
+        from reverse_agent.platform_v1.autonomy import AutonomyService
+        from reverse_agent.platform_v1.capability_registry import CapabilityRegistry
+        from reverse_agent.platform_v1.control_store import PlatformControlStore
+        from reverse_agent.platform_v1.goal_service import GoalService
+
+        store = self.store_backed_goals()
+        control = PlatformControlStore(store)
+        goals = GoalService(store=store, control_store=control,
+                            roster_resolver=lambda _: ("opencode", "fixture-binding"))
+        goal = control.create_research_goal(
+            campaign_id="campaign", round_number=1, base_commit=None,
+            repository="owner/research", objective="Read archived evidence",
+            executor_kind="opencode", binding_ref="fixture-binding",
+        )
+        goals.plan(goal.id, expected_revision=1, tasks=[
+            {"id": "T001", "title": "Describe evidence", "instruction": "Summarize stored data"},
+        ])
+        goals.approve(goal.id, expected_revision=1)
+        now = datetime.now(timezone.utc)
+        window = AutonomyService(control_store=control, capabilities=CapabilityRegistry()).activate({
+            "policy_id": "research", "policy_revision": 1, "owner_identity": "fixture",
+            "starts_at": (now - timedelta(seconds=5)).isoformat(),
+            "expires_at": (now + timedelta(hours=1)).isoformat(), "repositories": ["owner/research"],
+            "capabilities": ["execute_task", "validate_task"], "max_concurrent_tasks": 1,
+            "max_tasks": 2, "max_retries": 0, "confirmation": "ACTIVATE",
+        })
+        permitted = iter((True, False))
+        with patch.dict(os.environ, {"REVERSE_AGENT_REPO_DIR": str(self.repo)}), \
+                self.assertRaisesRegex(TaskStoreError, "research_campaign_dispatch_closed"):
+            goals.launch(goal.id, expected_revision=1, window_id=window.id, can_launch=lambda: next(permitted))
+        self.assertEqual(control.get_goal(goal.id).status, "APPROVED")
+        self.assertFalse(control.list_goal_tasks(goal.id))
+        self.assertFalse(store._conn.execute("SELECT 1 FROM tasks").fetchone())
+
     def test_late_retry_of_terminal_round_holds_reservation_and_planning(self):
         from reverse_agent.platform_v1.control_store import PlatformControlStore
 
@@ -1742,7 +1826,7 @@ with control.research_planning_dispatch_lock(sys.argv[2]) as lock_ref:
         state_path = self.root / "state/campaign/state.json"
         old_path = self.root / "state/campaign/rounds/1.json"
         goal = control.create_goal(
-            title="Earlier round", objective="Verify saved evidence", repository="owner/research",
+            title="campaign round 1", objective="Verify saved evidence", repository="owner/research",
             idempotency_key="campaign-round-1", executor_kind="codex", binding_ref="binding", orchestration_mode="agent_team",
         )
         old = self.store_task(store, "saved failed task", status="FAILED", classification="executor_failed")
