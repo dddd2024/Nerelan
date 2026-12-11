@@ -473,14 +473,11 @@ class UnattendedCoordinator:
 
     def _planned_review(self, goal: Any, task: Any) -> Any:
         """The current attempt of the one planned review of ``task``, or None."""
-        links = {row["plan_task_id"]: row for row in self.control_store.list_goal_tasks(goal.id)
-                 if int(row["goal_revision"]) == goal.revision}
-        source = next((key for key, row in links.items() if row["task_id"] == task.id), None)
-        reviews = [raw for raw in goal.tasks if raw.get("kind") == "review"
-                   and raw.get("artifact_input") == {"plan_task_id": source}] if source else []
-        link = links.get(reviews[0]["id"]) if len(reviews) == 1 else None
+        from .landing_loop import planned_review_binding
+
         try:
-            return self.store.get_task(link["task_id"]) if link else None
+            _, review_task_id = planned_review_binding(self.control_store, goal, task.id)
+            return self.store.get_task(review_task_id)
         except (TaskStoreError, KeyError):
             return None
 
@@ -659,6 +656,7 @@ class UnattendedCoordinator:
         if window is not None and self.publication is not None and self.goals is not None:
             from . import artifact_handoff as artifacts
             from .github_adapter import GitHubAdapterError
+            from .landing_loop import PlannedReviewLinkError, planned_review_binding
             from .publication_controller import PublicationController
             for task_id in self.control_store.ready_window_tasks(window.id):
                 task = self.store.get_task(task_id)
@@ -687,6 +685,13 @@ class UnattendedCoordinator:
                             and not self._republishes_rejected_head(goal, task, accepted, landing)
                             and not self._republishes_uncommented_blocked_head(goal, task, accepted, landing)):
                         continue
+                    if task.repository == goal.repository:
+                        try:
+                            planned_review_binding(self.control_store, goal, task.id)
+                        except PlannedReviewLinkError as exc:
+                            self._note_held(task.id, str(exc))
+                            continue
+                        self.__dict__.get("_held_reasons", {}).pop(task.id, None)
                     self.landing_loop.publish_and_review(task.id, window_id=window.id,
                         publication=self.publication, goals=self.goals,
                         execution=self._durable_service(), workspace_root=self.workspace_root)

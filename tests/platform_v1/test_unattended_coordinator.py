@@ -59,7 +59,13 @@ def test_publication_scan_skips_local_delivery_and_continues_to_github(tmp_path,
             ready_window_tasks=lambda _window_id: tuple(tasks),
             goal_id_for_task=lambda task_id: task_id,
             get_goal=lambda goal_id: SimpleNamespace(
-                id=goal_id, repository=goal_repositories[goal_id], window_id=window.id),
+                id=goal_id, repository=goal_repositories[goal_id], window_id=window.id, revision=1,
+                tasks=[{"id": "review", "kind": "review", "artifact_input": {"plan_task_id": "implement"}}],
+            ),
+            list_goal_tasks=lambda goal_id: [
+                {"goal_revision": 1, "plan_task_id": "implement", "task_id": goal_id},
+                {"goal_revision": 1, "plan_task_id": "review", "task_id": f"{goal_id}-review"},
+            ],
             landing_progress=lambda _goal_id: None,
         ),
         autonomy=None, router=ExecutorRouter(), workspace_root=tmp_path,
@@ -87,6 +93,83 @@ def test_publication_scan_skips_local_delivery_and_continues_to_github(tmp_path,
     assert coordinator._publish_ready(window) is False
     assert attempted == ["github", "local"]
     assert coordinator._last_error == "publication_project_registry_invalid"
+
+
+def test_publication_scan_holds_bound_tasks_without_one_linked_planned_review(tmp_path, monkeypatch):
+    from reverse_agent.platform_v1 import artifact_handoff as artifacts
+    from reverse_agent.platform_v1.landing_loop import LandingLoopController
+
+    monkeypatch.delenv("REVERSE_AGENT_PROJECT_REGISTRY", raising=False)
+    repository = "example/github-repo"
+    window = SimpleNamespace(id="window")
+    artifact = {"commit": "a" * 40}
+    digest = artifacts._digest(artifact)
+    evidence = {"category": artifacts.ACCEPTED_CATEGORY, "label": "execution",
+                "status": "BOUND", "value": digest, "raw_json_digest": digest,
+                "detail": json.dumps(artifact)}
+    tasks = {
+        task_id: SimpleNamespace(id=task_id, repository=repository, status="READY_FOR_REVIEW",
+                                 execution_id="execution", evidence_refs=[evidence])
+        for task_id in ("missing", "duplicate", "unlinked", "historical", "valid")
+    }
+
+    def reviewer(slot):
+        return {"id": slot, "kind": "review", "artifact_input": {"plan_task_id": "source"}}
+
+    planned = {
+        "missing": [{"id": "consumer", "kind": "analysis", "artifact_input": {"plan_task_id": "source"}}],
+        "duplicate": [reviewer("one"), reviewer("two")],
+        "unlinked": [reviewer("review")],
+        "historical": [],
+        "valid": [reviewer("review")],
+    }
+    links = {
+        task_id: [{"goal_revision": 1, "plan_task_id": "source", "task_id": task_id}]
+        for task_id in tasks
+    }
+    links["valid"].append({"goal_revision": 1, "plan_task_id": "review", "task_id": "valid-review"})
+    store = SimpleNamespace(get_task=tasks.__getitem__)
+    control = SimpleNamespace(
+        task_store=store,
+        ready_window_tasks=lambda _window_id: tuple(tasks),
+        goal_id_for_task=lambda task_id: task_id,
+        get_goal=lambda goal_id: SimpleNamespace(id=goal_id, repository=repository, window_id=window.id,
+                                                  revision=1, tasks=planned[goal_id]),
+        list_goal_tasks=links.__getitem__,
+        require_github_goal=lambda _goal_id: None,
+        landing_progress=lambda goal_id: (
+            {"head_sha": artifact["commit"], "phase": "BLOCKED", "parking_reason": "historical"}
+            if goal_id == "historical" else None
+        ),
+    )
+    landing = LandingLoopController(control_store=control, autonomy=None, github=None)
+    real_publish = landing.publish_and_review
+    attempted = []
+
+    def publish(task_id, **kwargs):
+        attempted.append(task_id)
+        if task_id in {"missing", "duplicate"} or (task_id == "unlinked" and len(links[task_id]) == 1):
+            return real_publish(task_id, **kwargs)
+
+    monkeypatch.setattr(landing, "publish_and_review", publish)
+    coordinator = UnattendedCoordinator(
+        store=store, control_store=control, autonomy=None, router=ExecutorRouter(),
+        workspace_root=tmp_path, landing_loop=landing, publication=object(), goals=object(),
+    )
+    assert coordinator._publish_ready(window) is True
+    assert coordinator._publish_ready(window) is True
+    assert attempted == ["valid", "valid"]
+    assert {entry["task_id"]: entry["reason"] for entry in coordinator._held_view()} == {
+        "missing": "landing_requires_one_planned_review",
+        "duplicate": "landing_requires_one_planned_review",
+        "unlinked": "landing_review_task_unlinked",
+    }
+    assert coordinator._last_error == ""
+    links["unlinked"].append({"goal_revision": 1, "plan_task_id": "review", "task_id": "new-review"})
+    assert coordinator._publish_ready(window) is True
+    assert attempted[-1] == "unlinked"
+    assert "unlinked" not in {row["task_id"] for row in coordinator._held_view()}
+    assert all(task.status == "READY_FOR_REVIEW" and task.evidence_refs == [evidence] for task in tasks.values())
 
 
 def _ready_fixture(store: TaskStore, task_id: str):
