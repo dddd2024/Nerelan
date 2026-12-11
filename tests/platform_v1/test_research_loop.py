@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -1447,6 +1448,139 @@ class ResearchLoopTests(unittest.TestCase):
         self.assertEqual(self.round()["jobs"], [job])
         self.assertIn(job, self.round()["imports"])
         self.assertTrue((self.repo / f"results/{job}/outputs/value.txt").exists())
+
+    def test_planner_and_earlier_worker_share_a_cross_connection_dispatch_boundary(self):
+        from reverse_agent.platform_v1.autonomy import AutonomyService
+        from reverse_agent.platform_v1.capability_registry import CapabilityRegistry
+        from reverse_agent.platform_v1.control_store import PlatformControlStore
+        from reverse_agent.platform_v1.run_store import TaskStore
+
+        store = self.store_backed_goals()
+        control = PlatformControlStore(store)
+        worker_store = TaskStore(store.db_path)
+        self.addCleanup(worker_store._conn.close)
+        worker = PlatformControlStore(worker_store)
+        older = control.create_goal(
+            title="Legacy source", idempotency_key="campaign-round-1",
+            repository="owner/research", objective="Preserved local evidence",
+            executor_kind="codex", binding_ref="binding", orchestration_mode="agent_team",
+        )
+        newer = control.create_research_goal(
+            campaign_id="campaign", round_number=2, base_commit=self.base,
+            repository="owner/research", objective="Preserved local evidence",
+            executor_kind="codex", binding_ref="binding",
+        )
+        unrelated = control.create_research_goal(
+            campaign_id="other-campaign", round_number=1, base_commit=self.base,
+            repository="owner/research", objective="Separate research evidence",
+            executor_kind="codex", binding_ref="binding",
+        )
+        late = self.store_task(store, "late previous-round retry")
+        other_task = self.store_task(store, "separate campaign worker")
+        for goal, task in ((older, late), (unrelated, other_task)):
+            store._conn.execute(
+                "INSERT INTO platform_goal_task_links VALUES (?, 1, 'T001', ?, '[]', 0)",
+                (goal.id, task.id),
+            )
+        now = datetime.now(timezone.utc)
+        window = AutonomyService(control_store=control, capabilities=CapabilityRegistry()).activate({
+            "policy_id": "research", "policy_revision": 1, "owner_identity": "fixture",
+            "starts_at": (now - timedelta(seconds=5)).isoformat(),
+            "expires_at": (now + timedelta(hours=1)).isoformat(), "repositories": ["owner/research"],
+            "capabilities": ["execute_task", "validate_task"], "max_concurrent_tasks": 2,
+            "max_tasks": 10, "max_retries": 2, "confirmation": "ACTIVATE",
+        })
+        claim = dict(window_id=window.id, task_id=late.id, owner="worker", lease_ms=60_000)
+        planner = dict(
+            goal_revision=newer.revision, executor_kind="codex", binding_ref="binding",
+            status="RUNNING", usage_status="unknown",
+        )
+
+        # The loop's earlier read is clear, but a second connection wins before
+        # the real planner would persist its dispatch receipt.
+        self.assertIsNone(control.prior_research_work(
+            campaign_id="campaign", repository="owner/research", before_round=2,
+        ))
+        epoch, _ = worker.claim_task(**claim)
+        with self.assertRaisesRegex(TaskStoreError, "research_campaign_dispatch_busy"):
+            control.record_planning_usage(newer.id, **planner)
+        self.assertEqual(control.list_goal_planning_usage(newer.id), ())
+        worker.abandon_task_claim(window_id=window.id, task_id=late.id,
+                                 owner="worker", epoch=epoch, reason="fixture released")
+
+        # Now the planner wins. The other connection must not claim the old
+        # retry while that durable planning attempt remains live.
+        with control.research_planning_dispatch_lock(newer.id) as lock_ref:
+            attempt = control.record_planning_usage(newer.id, **planner, dispatch_lock_ref=lock_ref)
+            with self.assertRaisesRegex(TaskStoreError, "research_campaign_dispatch_busy"):
+                worker.claim_task(**claim)
+            with self.assertRaisesRegex(TaskStoreError, "research_campaign_dispatch_busy"):
+                worker_store._acquire_durable_lease(
+                    task_id=late.id, execution_id=late.execution_id, lease_owner="direct-worker",
+                )
+            self.assertEqual(worker_store.get_task(late.id).status, "QUEUED")
+            self.assertEqual(worker.claim_task(**{**claim, "task_id": other_task.id})[0], 1)
+
+        # Simulate loss of the local planner before usage settlement. The OS
+        # releases its writer authority without inventing a provider receipt.
+        next_epoch, _ = worker.claim_task(**claim)
+        self.assertGreater(next_epoch, epoch)
+        receipt, = worker.list_goal_planning_usage(newer.id)
+        self.assertEqual((receipt["id"], receipt["status"], receipt["usage_status"]), (attempt, "RUNNING", "unknown"))
+        worker.abandon_task_claim(window_id=window.id, task_id=late.id,
+                                 owner="worker", epoch=next_epoch, reason="fixture released")
+
+        child_code = """
+import os
+import sys
+from reverse_agent.platform_v1.control_store import PlatformControlStore
+from reverse_agent.platform_v1.run_store import TaskStore
+control = PlatformControlStore(TaskStore(sys.argv[1]))
+with control.research_planning_dispatch_lock(sys.argv[2]) as lock_ref:
+    control.record_planning_usage(sys.argv[2], goal_revision=1, executor_kind="codex",
+                                  binding_ref="binding", status="RUNNING", usage_status="unknown",
+                                  dispatch_lock_ref=lock_ref)
+    os._exit(17)
+"""
+        owner = subprocess.run(
+            [sys.executable, "-c", child_code, store.db_path, newer.id],
+            cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True, timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        self.assertEqual(owner.returncode, 17, owner.stderr)
+        self.assertGreater(worker.claim_task(**claim)[0], next_epoch)
+        self.assertEqual(
+            [receipt["usage_status"] for receipt in worker.list_goal_planning_usage(newer.id)],
+            ["unknown", "unknown"],
+        )
+
+    def test_stop_after_planning_reservation_prevents_runner(self):
+        from reverse_agent.platform_v1.agent_planner import AgentPlanner
+        from reverse_agent.platform_v1.control_store import PlatformControlStore
+        from reverse_agent.platform_v1.goal_service import GoalService
+
+        store = self.store_backed_goals()
+        control = PlatformControlStore(store)
+        goals = GoalService(store=store, control_store=control)
+        goal = control.create_research_goal(
+            campaign_id="campaign", round_number=2, base_commit=self.base,
+            repository="owner/research", objective="Read already archived results",
+            executor_kind="codex", binding_ref="binding",
+        )
+        check = unittest.mock.Mock(side_effect=[True, True, False])
+        runner = unittest.mock.Mock(side_effect=AssertionError("model dispatched after STOP"))
+        planner = AgentPlanner(
+            goal_service=goals, roster_resolver=lambda _: ("codex", "binding"),
+            binding_model=lambda _: "fixture", repo_dir_for=lambda _: str(self.repo), runner=runner,
+        )
+        with patch.dict(os.environ, {"REVERSE_AGENT_REPO_DIR": str(self.repo)}):
+            result = planner.start(goal.id, expected_revision=goal.revision, background=False, can_dispatch=check)
+        self.assertEqual(result["error"], "research_campaign_dispatch_closed")
+        runner.assert_not_called()
+        receipts = control.list_goal_planning_usage(goal.id)
+        self.assertEqual(len(receipts), 1)
+        self.assertEqual(receipts[0]["status"], "FAILED")
+        self.assertEqual(control.get_goal(goal.id).status, "DRAFT")
 
     def test_late_retry_of_terminal_round_holds_reservation_and_planning(self):
         from reverse_agent.platform_v1.control_store import PlatformControlStore

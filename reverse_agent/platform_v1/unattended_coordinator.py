@@ -993,7 +993,7 @@ class UnattendedCoordinator:
                     deferred_auth[task_id] = auth_key
                     # The other attempt class still has its own allowance.
                     continue
-                if str(exc) == "task_already_claimed":
+                if str(exc) in {"task_already_claimed", "research_campaign_dispatch_busy"}:
                     deferred_auth[task_id] = auth_key
                     continue
                 if str(exc).startswith("QUOTA_WAIT"):

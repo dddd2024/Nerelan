@@ -16,6 +16,7 @@ import logging
 import re
 import threading
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -406,7 +407,7 @@ _TRANSIENT_PLANNER_CODES = frozenset({
     "provider_quota_limit", "provider_overloaded", "network_provider_failure",
     "upstream_connection", "executor_stalled", "opencode_execution_timeout", "timeout",
     "magpie_unreachable", "model_control_unavailable", "executor_terminated",
-    "rate_limit", "transient_overload",
+    "rate_limit", "transient_overload", "research_campaign_dispatch_busy",
 })
 _TRANSIENT_PLANNER_RE = re.compile(r"(?:429|502|503|529|rate[_ ]limit|quota|overload|timed?[_ ]?out|stalled)", re.IGNORECASE)
 
@@ -462,7 +463,10 @@ class AgentPlanner:
 
     def start(self, goal_id: str, *, expected_revision: int, background: bool = True,
               base_commit: str | None = None,
-              fast_path_spec: Mapping[str, Any] | None = None) -> dict[str, Any]:
+              fast_path_spec: Mapping[str, Any] | None = None,
+              can_dispatch: Callable[[], bool] | None = None) -> dict[str, Any]:
+        if can_dispatch is not None and not can_dispatch():
+            raise TaskStoreError("research_campaign_dispatch_closed")
         goal = self._goals.control_store.get_goal(goal_id)
         if goal.revision != expected_revision:
             raise TaskStoreError("goal_revision_mismatch")
@@ -523,7 +527,9 @@ class AgentPlanner:
             with self._lock:
                 job.status, job.error, job.finished_at = "FAILED", f"agent_planner_error:{code}", time.time()
             return self.status(goal_id)
-        work = lambda: self._run(job, goal, executor_kind, binding_ref, source, pinned)  # noqa: E731
+        def work():
+            with ExitStack() as dispatch_stack:
+                self._run(job, goal, executor_kind, binding_ref, source, pinned, can_dispatch, dispatch_stack)
         if background:
             threading.Thread(target=work, name=f"agent-plan-{goal_id}", daemon=True).start()
         else:
@@ -531,7 +537,8 @@ class AgentPlanner:
         return self.status(goal_id)
 
     def _run(self, job: PlanJob, goal: Any, executor_kind: str, binding_ref: str,
-             source: Path, base_commit: str) -> None:
+             source: Path, base_commit: str, can_dispatch: Callable[[], bool] | None,
+             dispatch_stack: ExitStack) -> None:
         attempt_id: int | None = None
         try:
             extra: dict[str, Any] = {}
@@ -543,9 +550,17 @@ class AgentPlanner:
                     extra["lease_provider"] = lease_provider
             with repository_preparation.planner_worktree(
                     source, self._workspace_root, goal.id, goal.revision, base_commit) as (workspace, _):
+                if can_dispatch is not None and not can_dispatch():
+                    raise TaskStoreError("research_campaign_dispatch_closed")
+                dispatch_lock = getattr(self._goals.control_store, "research_planning_dispatch_lock", None)
+                lock_ref = dispatch_stack.enter_context(dispatch_lock(goal.id)) if callable(dispatch_lock) else ""
                 # Persist an unknown attempt before calling the model so write/settlement
                 # failures never drop a paid planning call from lifecycle coverage.
-                attempt_id = self._begin_planning_usage(goal, executor_kind=executor_kind, binding_ref=binding_ref)
+                attempt_id = self._begin_planning_usage(
+                    goal, executor_kind=executor_kind, binding_ref=binding_ref, dispatch_lock_ref=lock_ref,
+                )
+                if can_dispatch is not None and not can_dispatch():
+                    raise TaskStoreError("research_campaign_dispatch_closed")
                 output = self._runner(
                     executor_kind=executor_kind, model_id=self._binding_model(binding_ref),
                     repo_dir=str(workspace),
@@ -588,7 +603,7 @@ class AgentPlanner:
             self._finish_planning_usage(attempt_id, job, executor_kind=executor_kind)
 
     def _begin_planning_usage(
-        self, goal: Any, *, executor_kind: str, binding_ref: str
+        self, goal: Any, *, executor_kind: str, binding_ref: str, dispatch_lock_ref: str
     ) -> int | None:
         recorder = getattr(getattr(self._goals, "control_store", None), "record_planning_usage", None)
         if not callable(recorder):
@@ -604,9 +619,12 @@ class AgentPlanner:
                 usage=None,
                 error="",
                 wall_seconds=None,
+                **({"dispatch_lock_ref": dispatch_lock_ref} if dispatch_lock_ref else {}),
             )
             return int(attempt_id) if attempt_id is not None else None
         except Exception as exc:
+            if isinstance(exc, TaskStoreError) and str(exc) == "research_campaign_dispatch_busy":
+                raise
             raise TaskStoreError("planning_usage_persist_failed") from exc
 
     def _finish_planning_usage(

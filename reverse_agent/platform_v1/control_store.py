@@ -14,12 +14,14 @@ import re
 import sqlite3
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import base64
+from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
-from .run_store import TERMINAL_STATUSES, TaskStore, TaskStoreError
+from .run_store import TERMINAL_STATUSES, TaskStore, TaskStoreError, memory_task_workspace_root
 from .history_pagination import decode_cursor, encode_cursor, page_limit
 from .repository_workspace import normalize_github_origin, normalize_repository_identity
 from .usage_ledger import cost_equivalent_units, task_feedback_metrics
@@ -576,10 +578,12 @@ class PlatformControlStore:
             )
             # When the attempt ended (#1300): routing reads planner failures as
             # availability evidence and needs their real time, not an estimate.
-            if "settled_at" not in {r["name"] for r in self._conn.execute(
-                    "PRAGMA table_info(platform_goal_planning_usage)")}:
-                self._conn.execute(
-                    "ALTER TABLE platform_goal_planning_usage ADD COLUMN settled_at TEXT NOT NULL DEFAULT ''")
+            planning_columns = {r["name"] for r in self._conn.execute(
+                "PRAGMA table_info(platform_goal_planning_usage)")}
+            for column in ("settled_at", "dispatch_lock_ref"):
+                if column not in planning_columns:
+                    self._conn.execute(
+                        f"ALTER TABLE platform_goal_planning_usage ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
             quota_columns = {r["name"] for r in self._conn.execute("PRAGMA table_info(platform_budget_reservations)")}
             for column, definition in (("account_ref", "TEXT NOT NULL DEFAULT ''"), ("binding_ref", "TEXT NOT NULL DEFAULT ''"), ("quota_windows_json", "TEXT NOT NULL DEFAULT '{}'"), ("quota_state", "TEXT NOT NULL DEFAULT 'UNKNOWN'"), ("settlement_json", "TEXT NOT NULL DEFAULT '{}'"), ("estimate_json", "TEXT NOT NULL DEFAULT '{}'")):
                 if column not in quota_columns:
@@ -1173,6 +1177,12 @@ class PlatformControlStore:
         """Read one in-flight task owned by an earlier round, including replaced attempts."""
         if before_round <= 1:
             return None
+        return self._active_research_work(campaign_id=campaign_id, repository=repository, before_round=before_round)
+
+    def _active_research_work(
+        self, *, campaign_id: str, repository: str,
+        before_round: int | None = None, except_round: int | None = None,
+    ) -> dict[str, Any] | None:
         prefix = f"{campaign_id}-round-"
         with self._lock:
             row = self._conn.execute(
@@ -1185,7 +1195,9 @@ class PlatformControlStore:
                 ), earlier AS (
                     SELECT g.id, g.round_number FROM campaign_goals g
                     LEFT JOIN platform_research_goal_sources s ON s.goal_id = g.id
-                    WHERE g.round_number > 0 AND g.round_number < :before_round
+                    WHERE g.round_number > 0
+                      AND (:before_round IS NULL OR g.round_number < :before_round)
+                      AND (:except_round IS NULL OR g.round_number <> :except_round)
                       AND g.idempotency_key = :prefix || g.round_number
                       AND (s.goal_id IS NULL OR (s.campaign_id = :campaign_id
                            AND s.repository = :repository AND s.round_number = g.round_number))
@@ -1212,9 +1224,102 @@ class PlatformControlStore:
                 ORDER BY owned.round_number, t.id LIMIT 1
                 """,
                 {"campaign_id": campaign_id, "repository": repository, "before_round": before_round,
+                 "except_round": except_round,
                  "prefix": prefix, "pattern": prefix + "*", "now": _utc_now_ms()},
             ).fetchone()
         return dict(row) if row is not None else None
+
+    def _research_dispatch_scope(self, goal_id: str) -> tuple[str, str, int] | None:
+        source = self.research_goal_source(goal_id)
+        if source is not None:
+            return str(source["campaign_id"]), str(source["repository"]), int(source["round_number"])
+        goal = self._conn.execute(
+            "SELECT repository, idempotency_key FROM platform_goals WHERE id = ?", (goal_id,),
+        ).fetchone()
+        if goal is None:
+            return None
+        campaign_id, separator, number = str(goal["idempotency_key"]).rpartition("-round-")
+        if not separator or not re.fullmatch(r"[1-9][0-9]{0,17}", number):
+            return None
+        repository = str(goal["repository"])
+        # Legacy round Goals have the canonical key but no frozen source.
+        # Only treat the key as a campaign identity when the host has bound one.
+        if self._conn.execute(
+            "SELECT 1 FROM platform_research_goal_sources WHERE campaign_id = ? AND repository = ? LIMIT 1",
+            (campaign_id, repository),
+        ).fetchone():
+            return campaign_id, repository, int(number)
+        return None
+
+    def _research_planning_lock_path(self, lock_ref: str) -> Path:
+        memory_dir = memory_task_workspace_root(self.task_store.db_path)
+        state_dir = Path(memory_dir) if memory_dir else Path(self.task_store.db_path).resolve().parent
+        return state_dir / "research-planning-locks" / (lock_ref + ".lock")
+
+    @contextmanager
+    def research_planning_dispatch_lock(self, goal_id: str):
+        """Hold ownership for one local planner invocation until it can no longer save a plan."""
+        from .remote_jobs import _BrokerLock
+
+        with self._lock:
+            research_scope = self._research_dispatch_scope(goal_id)
+        if research_scope is None:
+            yield ""
+            return
+        lock_ref = uuid.uuid4().hex
+        path = self._research_planning_lock_path(lock_ref)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with _BrokerLock(path):
+            yield lock_ref
+
+    def _research_planning_lock_held(self, lock_ref: str) -> bool:
+        from .remote_jobs import _BrokerLock
+
+        if not isinstance(lock_ref, str) or re.fullmatch(r"[0-9a-f]{32}", lock_ref) is None:
+            return True  # A legacy or invalid receipt gives no local cleanup proof.
+        try:
+            with _BrokerLock(self._research_planning_lock_path(lock_ref), create=False):
+                return False
+        except OSError:
+            return True  # A busy, missing or inaccessible ownership record fails closed.
+
+    def _research_planning_inflight(self, campaign_id: str, repository: str) -> bool:
+        prefix = f"{campaign_id}-round-"
+        rows = self._conn.execute(
+            """
+            SELECT p.dispatch_lock_ref FROM platform_goal_planning_usage p JOIN platform_goals g ON g.id = p.goal_id
+            LEFT JOIN platform_research_goal_sources s ON s.goal_id = g.id
+            WHERE p.status = 'RUNNING' AND g.repository = :repository
+              AND (s.campaign_id = :campaign_id AND s.repository = :repository
+                   OR s.goal_id IS NULL AND g.idempotency_key GLOB :pattern
+                   AND CAST(substr(g.idempotency_key, length(:prefix) + 1) AS INTEGER) > 0
+                   AND g.idempotency_key = :prefix || CAST(substr(g.idempotency_key, length(:prefix) + 1) AS INTEGER))
+            """,
+            dict(campaign_id=campaign_id, repository=repository, prefix=prefix, pattern=prefix + "*"),
+        ).fetchall()
+        return any(self._research_planning_lock_held(row["dispatch_lock_ref"]) for row in rows)
+
+    def _require_research_worker_slot(self, task_id: str, repository: str) -> None:
+        """Called inside the writer transaction that acquires the worker's claim."""
+        if not self._conn.execute(
+            "SELECT 1 FROM platform_research_goal_sources WHERE repository = ? LIMIT 1", (repository,),
+        ).fetchone():
+            return
+        goals = self._conn.execute(
+            "SELECT goal_id FROM platform_goal_task_links WHERE task_id = ? "
+            "UNION SELECT goal_id FROM platform_task_escalations WHERE from_task_id = ? "
+            "AND NOT EXISTS (SELECT 1 FROM platform_goal_task_links WHERE task_id = ?)",
+            (task_id, task_id, task_id),
+        ).fetchall()
+        for (goal_id,) in goals:
+            scope = self._research_dispatch_scope(goal_id)
+            if scope is None or scope[1] != repository:
+                continue
+            campaign_id, repository, round_number = scope
+            if self._research_planning_inflight(campaign_id, repository) or self._active_research_work(
+                campaign_id=campaign_id, repository=repository, except_round=round_number,
+            ):
+                raise TaskStoreError("research_campaign_dispatch_busy")
 
     def require_github_goal(self, goal_id: str) -> None:
         if self.research_goal_source(goal_id) is not None:
@@ -3162,7 +3267,7 @@ class PlatformControlStore:
                         "AND expires_at_ms > ?", (now_ms,)).fetchone()["c"]
                     if int(running) >= self.aggregate_concurrency(live_runs):
                         raise TaskStoreError("aggregate_wip_limit_reached")
-            task = cur.execute("SELECT status, binding_ref FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            task = cur.execute("SELECT status, binding_ref, repository FROM tasks WHERE id = ?", (task_id,)).fetchone()
             if task is None:
                 raise TaskStoreError("task_not_claimable")
             if expected_binding is not None and task["binding_ref"] != expected_binding:
@@ -3181,6 +3286,7 @@ class PlatformControlStore:
                     raise TaskStoreError("invalid_feedback_identity") from None
             if task["status"] not in {"QUEUED", "INTERRUPTED", "QUOTA_WAIT"}:
                 raise TaskStoreError("task_not_claimable")
+            self._require_research_worker_slot(task_id, task["repository"])
             existing = cur.execute(
                 "SELECT * FROM platform_coordinator_claims WHERE task_id = ?", (task_id,)
             ).fetchone()
@@ -4370,6 +4476,7 @@ class PlatformControlStore:
         usage: Mapping[str, Any] | None = None,
         error: str = "",
         wall_seconds: float | None = None,
+        dispatch_lock_ref: str = "",
     ) -> int:
         """Persist one Goal planning attempt and its observed or unknown usage (#1533/#1507)."""
         in_u, cr_u, cw_u, out_u, reas_u, cost_u, usage_json = _normalize_planning_usage(
@@ -4379,34 +4486,57 @@ class PlatformControlStore:
         safe_error = _sanitize_planning_error(error)
         now = _utc_now()
         with self._lock:
-            cur = self._conn.execute(
-                "INSERT INTO platform_goal_planning_usage ("
-                "goal_id, goal_revision, executor_kind, binding_ref, status, usage_status, "
-                "input_units, cache_read_units, cache_write_units, output_units, reasoning_units, "
-                "cost_micro_units, usage_json, error, wall_seconds, created_at, settled_at"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    goal_id,
-                    int(goal_revision),
-                    executor_kind,
-                    binding_ref,
-                    status,
-                    usage_status,
-                    in_u,
-                    cr_u,
-                    cw_u,
-                    out_u,
-                    reas_u,
-                    cost_u,
-                    usage_json,
-                    safe_error,
-                    wall,
-                    now,
-                    "" if status == "RUNNING" else _utc_now_precise(),
-                ),
-            )
-            self._conn.commit()
-            return int(cur.lastrowid)
+            owns_transaction = not self._conn.in_transaction
+            if status == "RUNNING" and owns_transaction:
+                self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                scope = self._research_dispatch_scope(goal_id) if status == "RUNNING" else None
+                if dispatch_lock_ref and (
+                    scope is None or re.fullmatch(r"[0-9a-f]{32}", dispatch_lock_ref) is None
+                    or not self._research_planning_lock_path(dispatch_lock_ref).is_file()
+                    or not self._research_planning_lock_held(dispatch_lock_ref)
+                ):
+                    raise TaskStoreError("research_planning_lock_unverified")
+                if scope is not None:
+                    campaign_id, repository, round_number = scope
+                    if self._research_planning_inflight(campaign_id, repository) or self._active_research_work(
+                        campaign_id=campaign_id, repository=repository, except_round=round_number,
+                    ):
+                        raise TaskStoreError("research_campaign_dispatch_busy")
+                cur = self._conn.execute(
+                    "INSERT INTO platform_goal_planning_usage ("
+                    "goal_id, goal_revision, executor_kind, binding_ref, status, usage_status, "
+                    "input_units, cache_read_units, cache_write_units, output_units, reasoning_units, "
+                    "cost_micro_units, usage_json, error, wall_seconds, created_at, settled_at, dispatch_lock_ref"
+                    ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        goal_id,
+                        int(goal_revision),
+                        executor_kind,
+                        binding_ref,
+                        status,
+                        usage_status,
+                        in_u,
+                        cr_u,
+                        cw_u,
+                        out_u,
+                        reas_u,
+                        cost_u,
+                        usage_json,
+                        safe_error,
+                        wall,
+                        now,
+                        "" if status == "RUNNING" else _utc_now_precise(),
+                        dispatch_lock_ref,
+                    ),
+                )
+                if owns_transaction:
+                    self._conn.commit()
+                return int(cur.lastrowid)
+            except BaseException:
+                if owns_transaction:
+                    self._conn.rollback()
+                raise
 
     def settle_planning_usage(
         self,

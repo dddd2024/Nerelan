@@ -428,8 +428,13 @@ class ResearchLoop:
                         return
                     retried = status["status"] == "FAILED"
                     try:
-                        self.planner.start(goal["id"], expected_revision=goal["revision"])
+                        self.planner.start(
+                            goal["id"], expected_revision=goal["revision"],
+                            can_dispatch=lambda: not self._stop.is_set() and not self._campaign_end(campaign),
+                        )
                     except TaskStoreError as exc:
+                        if str(exc) == "research_campaign_dispatch_closed":
+                            return
                         decision = getattr(exc, "decision", None)
                         if not isinstance(decision, dict):
                             if str(exc) in {"no_runnable_model", "pinned_model_unavailable", "model_control_unavailable"}:
@@ -448,6 +453,8 @@ class ResearchLoop:
                             self._save(record, path)
                 return
             if self._prior_round_holds(campaign, n):
+                return
+            if self._stop.is_set() or self._campaign_end(campaign):
                 return
             for key in ("planner_wait_attempts", "planner_wait_seen", "planner_retry_after"):
                 record.pop(key, None)
