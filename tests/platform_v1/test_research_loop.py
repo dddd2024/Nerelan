@@ -52,6 +52,9 @@ class Goals:
     def detail(self, goal_id):
         return dict(self.records[goal_id])
 
+    def timeline_snapshot(self, goal_id):
+        return self.detail(goal_id)
+
     def goal(self, goal_id):
         """The Goal behind a round, as the control store reports it."""
         record = self.records.get(goal_id)
@@ -1345,6 +1348,73 @@ class ResearchLoopTests(unittest.TestCase):
         for _ in range(5):
             self.tick()
         self.assertEqual(self.round()["state"], "FAILED")
+
+    def test_uses_timeline_for_launched_round_instead_of_quota_forecast(self):
+        self.launch()
+        goal_id = "campaign-round-1"
+        live = self.goals.detail(goal_id)
+        response = {**live, "status": "RUNNING", "task_links": [
+            {"plan_task_id": "T001", "task_id": "active-repair", "status": "QUEUED"},
+            {"plan_task_id": "T002", "task_id": "rejected-review", "status": "FAILED"},
+        ]}
+        for repair_status in ("QUEUED", "READY_FOR_REVIEW"):
+            with self.subTest(repair_status=repair_status):
+                response["task_links"][0]["status"] = repair_status
+                with patch.object(self.goals, "detail", side_effect=AssertionError("quota forecast in round poll")), \
+                        patch.object(self.goals, "timeline_snapshot", return_value=response):
+                    self.tick()
+                self.assertEqual(self.round()["state"], "LAUNCHED")
+                self.assertNotIn("tasks", self.round())
+
+    def test_replaced_attempt_reopens_frozen_round_before_any_integration(self):
+        self.launch()
+        draft = self.task("task-before-repair", {"draft.md": "rejected first draft\n"})
+        draft["plan_task_id"] = "T001"
+        rejected = {"plan_task_id": "T002", "task_id": "rejected-review", "status": "FAILED"}
+        self.complete([draft, rejected], status="BLOCKED")
+        self.tick()
+        frozen = self.round()
+        self.assertEqual(frozen["state"], "GOAL_DONE")
+
+        repair = {"plan_task_id": "T001", "task_id": "active-repair", "status": "QUEUED"}
+        self.complete([repair, rejected], status="RUNNING")
+        self.tick()
+        result = self.round()
+        self.assertEqual(result["state"], "LAUNCHED")
+        self.assertEqual(result["superseded_task_snapshots"][0]["tasks"], frozen["tasks"])
+        self.assertEqual(result["integrations"], {})
+        self.assertEqual(self.git("rev-parse", "main"), self.base)
+        self.assertFalse((self.repo / "draft.md").exists())
+
+        corrected = self.task("task-after-repair", {"report.md": "corrected draft\n"})
+        corrected["plan_task_id"] = "T001"
+        self.complete([corrected], status="COMPLETED")
+        self.tick()
+        self.tick()
+        self.assertEqual(self.round()["state"], "INTEGRATED")
+        self.assertIn(corrected["task_id"], self.round()["integrations"])
+        self.assertFalse((self.repo / "draft.md").exists())
+        self.assertEqual((self.repo / "report.md").read_text(), "corrected draft\n")
+
+    def test_legacy_frozen_repair_still_needs_re_review_after_restart(self):
+        self.launch()
+        repair = self.task("repair-awaiting-review", {"draft.md": "waiting for review\n"})
+        repair["plan_task_id"] = "T001"
+        rejected = {"plan_task_id": "T002", "task_id": "rejected-review", "status": "FAILED"}
+        self.complete([repair, rejected], status="BLOCKED")
+        self.tick()
+        legacy = self.round()
+        self.assertEqual(legacy["state"], "GOAL_DONE")
+        del legacy["goal_status_at_snapshot"]
+        write_json(self.root / "state/campaign/rounds/1.json", legacy)
+
+        self.complete([repair, rejected], status="RUNNING")
+        self.tick()
+        result = self.round()
+        self.assertEqual(result["state"], "LAUNCHED")
+        self.assertEqual(result["superseded_task_snapshots"][0]["tasks"], legacy["tasks"])
+        self.assertEqual(self.git("rev-parse", "main"), self.base)
+        self.assertFalse((self.repo / "draft.md").exists())
 
     def test_terminal_failed_round_settles_its_never_started_queued_steps(self):
         store = self.store_backed_goals()
