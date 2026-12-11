@@ -1578,7 +1578,7 @@ class ResearchLoopTests(unittest.TestCase):
             return cancel(task_id, **kwargs)
 
         with patch.object(store, "cancel_queued_task", side_effect=replace_before_cancel):
-            self.loop()._settle_failed_round_queue(record, path)
+            self.loop()._settle_failed_round_queue({"started_at": self.now}, record, path)
         self.assertEqual(attempted, [review.id])
         self.assertEqual(store.get_task(review.id).status, "QUEUED")
         self.assertEqual(record["queue_settlement"]["preserved"][review.id]["reason"], "GOAL_SCOPE_CHANGED")
@@ -1649,6 +1649,34 @@ class ResearchLoopTests(unittest.TestCase):
         with patch.object(store, "cancel_queued_task", side_effect=stop_before_write):
             self.tick()
 
+        self.assertEqual(store.get_task(queued.id).status, "QUEUED")
+        self.assertNotIn("QUEUE_CANCELLED", [e.type for e in store.get_events(queued.id)])
+
+    def test_campaign_expiring_before_queue_transaction_preserves_the_task(self):
+        self.config["max_hours"] = 1
+        write_json(self.file, self.config)
+        store = self.store_backed_goals()
+        queued = self.store_task(store, "queued")
+        self.launch()
+        self.complete([{"task_id": queued.id, "plan_task_id": "code", "goal_revision": 1}],
+                      status="BLOCKED")
+        self.tick()
+        record = self.round()
+        record["state"] = "FAILED"
+        write_json(self.root / "state/campaign/rounds/1.json", record)
+        deadline = self.state()["started_at"] + 3600
+        self.now = deadline - 0.01
+        cancel = store.cancel_queued_task
+
+        def expire_before_write(task_id, **kwargs):
+            self.now = deadline
+            return cancel(task_id, **kwargs)
+
+        with patch.object(store, "cancel_queued_task", side_effect=expire_before_write) as checked:
+            self.tick()
+
+        checked.assert_called_once()
+        self.assertEqual(self.state()["state"], "EXPIRED")
         self.assertEqual(store.get_task(queued.id).status, "QUEUED")
         self.assertNotIn("QUEUE_CANCELLED", [e.type for e in store.get_events(queued.id)])
 

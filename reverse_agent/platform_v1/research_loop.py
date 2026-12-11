@@ -228,17 +228,17 @@ class ResearchLoop:
             self._event(campaign, "RUNNING", "campaign started", self.state_path)
         if campaign["state"] in FINAL:
             return
-        expired = (
-            self.config["max_hours"] > 0
-            and self.clock() - campaign["started_at"] >= self.config["max_hours"] * 3600
-        )
-        stop = ("STOPPED" if (self.root / "STOP").exists() else "EXPIRED" if expired else "")
+        stop = self._campaign_end(campaign)
+        if not stop:
+            # Only a live campaign can settle the queued steps its failed rounds left behind.
+            self._settle_failed_rounds(campaign)
+            stop = self._campaign_end(campaign)
+        if self._stop.is_set():
+            return
         if stop:
             self._record_stopped_round(campaign, stop)
             self._event(campaign, stop, "campaign bound reached", self.state_path)
             return
-        # Only a live campaign can settle the queued steps its failed rounds left behind.
-        self._settle_failed_rounds()
         n = campaign["round"]
         path = self.root / "rounds" / f"{n}.json"
         if not path.exists():
@@ -474,7 +474,7 @@ class ResearchLoop:
             outcome = ("INTERRUPTED" if record.get("interrupted") else
                        "FAILED" if record.get("goal_failed") else "DONE")
             self._event(record, outcome, "round finished", path)
-            self._settle_failed_round_queue(record, path)
+            self._settle_failed_round_queue(campaign, record, path)
 
     def _awaiting_resume(self, record, tasks, window, path):
         """An INTERRUPTED task the coordinator can still resume keeps its round open (#1320).
@@ -531,7 +531,15 @@ class ResearchLoop:
             self._event(record, "LAUNCHED", "waiting for resources: " + ", ".join(causes), path)
         return True
 
-    def _settle_failed_rounds(self):
+    def _campaign_end(self, campaign):
+        if (self.root / "STOP").exists():
+            return "STOPPED"
+        hours = self.config["max_hours"]
+        if hours > 0 and self.clock() - campaign["started_at"] >= hours * 3600:
+            return "EXPIRED"
+        return ""
+
+    def _settle_failed_rounds(self, campaign):
         """Settle every terminal failed round this campaign owns (#1964).
 
         A campaign keeps the rounds it already finished, and a failed round
@@ -552,7 +560,7 @@ class ResearchLoop:
             if str(record.get("number")) != path.stem:
                 # A record that does not match its round file settles nothing.
                 continue
-            self._settle_failed_round_queue(record, path)
+            self._settle_failed_round_queue(campaign, record, path)
 
     @staticmethod
     def _round_goal_revision(record, tasks):
@@ -576,7 +584,7 @@ class ResearchLoop:
             return "not_queued:" + (status or "unknown")
         return "QUEUED"
 
-    def _settle_failed_round_queue(self, record, path):
+    def _settle_failed_round_queue(self, campaign, record, path):
         """Settle the steps a terminal failed round leaves queued, never started (#1964).
 
         A failed round keeps its Goal, and the Goal keeps its steps: they are
@@ -595,7 +603,7 @@ class ResearchLoop:
         back from the TaskStore, so a host that dies between the two still
         reports exactly what the store did.
         """
-        if record.get("state") != "FAILED" or self._stop.is_set() or (self.root / "STOP").exists():
+        if record.get("state") != "FAILED" or self._stop.is_set() or self._campaign_end(campaign):
             return
         round_number = record.get("number")
         goal_id = str(record.get("goal_id") or "")
@@ -622,7 +630,7 @@ class ResearchLoop:
             if self._round_owns_goal(record, round_number, goal_id, revision):
                 current_slots = self._settleable_task_slots(goal_id, revision, tasks)
             self._settle_owned_failed_round(record, path, store, cancel, read, round_number,
-                                            goal_id, revision, tasks, current_slots)
+                                            goal_id, revision, tasks, current_slots, campaign)
 
     def _settleable_task_slots(self, goal_id, revision, frozen_tasks):
         """A replacement attempt reopens the Goal's task graph, even at the same revision."""
@@ -644,7 +652,7 @@ class ResearchLoop:
         return {row["task_id"]: row["plan_task_id"] for row in live if row.get("plan_task_id")}
 
     def _settle_owned_failed_round(self, record, path, store, cancel, read, round_number,
-                                   goal_id, revision, tasks, current_slots):
+                                   goal_id, revision, tasks, current_slots, campaign):
         ledger = self._load_settlement_ledger()
         settled = ledger["tasks"]
         view = {"campaign_id": self.config["campaign_id"], "round": round_number,
@@ -658,9 +666,9 @@ class ResearchLoop:
                     view[name].update(saved)
         def scope_matches():
             # Recheck the authoritative plan in the same SQLite write as cancellation.
-            return (not self._stop.is_set() and not (self.root / "STOP").exists()
-                    and self._round_owns_goal(record, round_number, goal_id, revision)
-                    and self._settleable_task_slots(goal_id, revision, tasks) == current_slots)
+            return (self._round_owns_goal(record, round_number, goal_id, revision)
+                    and self._settleable_task_slots(goal_id, revision, tasks) == current_slots
+                    and not self._stop.is_set() and not self._campaign_end(campaign))
 
         touched = False
         for link in tasks:
