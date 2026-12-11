@@ -53,15 +53,19 @@ class Reviewer(LocalImplementation):
 @pytest.fixture
 def review_setup(goal_checks, tmp_path, request, monkeypatch):
     root, base, store, control, goals, goal, window = goal_checks
-    mode = getattr(request, "param", "single")
+    selection = getattr(request, "param", "single")
+    mode = "single" if selection == "review_handoff" else selection
     if mode != goal.orchestration_mode:
         goal = goals.amend(goal.id, expected_revision=goal.revision, objective=goal.objective, orchestration_mode=mode)
-    planned = goals.plan(goal.id, expected_revision=goal.revision, tasks=[planned_check("A"),
+    tasks = [planned_check("A"),
         {**planned_check("B"), "kind": "review", "agent_role": "reviewer", "dependencies": ["A"],
-         "artifact_input": {"plan_task_id": "A"}}]).goal
+         "artifact_input": {"plan_task_id": "A"}}]
+    if selection == "review_handoff":
+        tasks.append({**planned_check("C"), "dependencies": ["B"], "artifact_input": {"plan_task_id": "B"}})
+    planned = goals.plan(goal.id, expected_revision=goal.revision, tasks=tasks).goal
     goals.approve(goal.id, expected_revision=planned.revision)
     goals.launch(goal.id, expected_revision=planned.revision, window_id=window.id)
-    producer, consumer = [link["task_id"] for link in control.list_goal_tasks(goal.id)]
+    producer, consumer = [link["task_id"] for link in control.list_goal_tasks(goal.id)][:2]
     router = ExecutorRouter()
     implementation = LocalImplementation(root, base, "value = 2\n")
     router.replace("opencode", lambda **kwargs: implementation)
@@ -125,6 +129,76 @@ def test_accept_reviews_exact_retained_diff_and_persists_identities(review_setup
     assert record["request_id"] == "fixture-request" and record["response_digest"]
     assert durable(store, router).resume_single(consumer).success
     assert len(created) == 1
+
+
+@pytest.mark.parametrize("review_setup", ["review_handoff"], indirect=True)
+def test_downstream_context_carries_bound_verified_producer_review(review_setup, monkeypatch, tmp_path):
+    import subprocess
+    from reverse_agent.platform_v1 import artifact_handoff as artifacts
+    from reverse_agent.platform_v1.context_builder import _producer_review_context
+    from reverse_agent.platform_v1.control_store import PlatformControlStore
+
+    store, _, author, reviewer, _, _, _ = review_setup
+    assert run_review(review_setup).success
+    goal_id = PlatformControlStore(store).goal_id_for_task(reviewer)
+    links = {link["plan_task_id"]: link["task_id"] for link in PlatformControlStore(store).list_goal_tasks(goal_id)}
+    assert _producer_review_context(store, store.get_task(links["A"])) == ""
+    artifacts.bind_consumer_input(store, links["C"])
+    consumer = store.get_task(links["C"])
+    recorded = json.loads(evidence(store, reviewer)[0]["detail"])
+    rendered = _producer_review_context(store, consumer)
+    assert "Producer review receipt" in rendered
+    assert json.loads(rendered.splitlines()[-1]) == {
+        "review_task_id": reviewer, "verdict": "ACCEPT", "gate_decision": "ACCEPT",
+        "reviewed_commit": recorded["head"],
+        "review_evidence_sha256": evidence(store, reviewer)[0]["value"],
+        "findings_by_severity": {"high": 0, "low": 0, "medium": 0},
+    }
+
+    def refuse_live_workspace_read(*args, **kwargs):
+        raise AssertionError("receipt projection must not refresh the review worktree")
+    with monkeypatch.context() as local:
+        local.setattr(model_review, "workspace_identity", refuse_live_workspace_read)
+        assert _producer_review_context(store, consumer) == rendered
+
+    author_workspace = next(
+        Path(event.metadata["workspace"]) for event in store.get_events(author) if event.type == "WORKSPACE_READY"
+    )
+    assert author_workspace.resolve().is_relative_to(tmp_path.resolve())
+    retained = author_workspace.with_name(author_workspace.name + "-hold")
+    author_workspace.rename(retained)
+    try:
+        def refuse_restore(*args, **kwargs):
+            raise AssertionError("a context read must not restore a worktree")
+        with monkeypatch.context() as local:
+            local.setattr(artifacts, "_restore_reclaimed_worktree", refuse_restore)
+            assert _producer_review_context(store, consumer) == rendered
+            assert not author_workspace.exists()
+    finally:
+        retained.rename(author_workspace)
+
+    note = author_workspace / "untracked-readback-probe.txt"
+    note.write_text("A benign disposable input that must not enter the Git object store.\n", encoding="utf-8")
+    new_blob = git(author_workspace, "hash-object", str(note))
+    def object_exists():
+        return subprocess.run(["git", "cat-file", "-e", new_blob],
+                              cwd=author_workspace, capture_output=True).returncode == 0
+    try:
+        assert not object_exists()
+        assert _producer_review_context(store, consumer) == rendered
+        assert not object_exists()
+    finally:
+        note.unlink()
+
+    def timeout(*args, **kwargs):
+        raise subprocess.TimeoutExpired("git", 1)
+    with monkeypatch.context() as local:
+        local.setattr(model_review, "verified_evidence", timeout)
+        assert json.loads(_producer_review_context(store, consumer).splitlines()[-1])["verdict"] == "UNVERIFIED"
+
+    store._conn.execute("DELETE FROM task_evidence WHERE task_id = ? AND category = 'ModelReview'", (reviewer,))
+    unverified = json.loads(_producer_review_context(store, consumer).splitlines()[-1])
+    assert unverified == {"review_task_id": reviewer, "verdict": "UNVERIFIED"}
 
 
 @pytest.mark.parametrize("options,reason", [
