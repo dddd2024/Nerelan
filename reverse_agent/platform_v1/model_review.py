@@ -569,7 +569,7 @@ def verified_evidence(store, task, run, *, require_accept=True, receipt_only=Fal
                             model_router.store_groups(store))
         if require_accept and gate_decision(evidence["result"]) != "ACCEPT":
             raise TaskStoreError("model_review_rejected")
-        if workspace_identity(Path(run.worktree_path)) != evidence["workspace_identity"]:
+        if not receipt_only and workspace_identity(Path(run.worktree_path)) != evidence["workspace_identity"]:
             raise TaskStoreError("model_review_input_mutation")
         return evidence
     except (KeyError, TypeError, ValueError) as exc:

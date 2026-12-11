@@ -155,6 +155,12 @@ def test_downstream_context_carries_bound_verified_producer_review(review_setup,
         "findings_by_severity": {"high": 0, "low": 0, "medium": 0},
     }
 
+    def refuse_live_workspace_read(*args, **kwargs):
+        raise AssertionError("receipt projection must not refresh the review worktree")
+    with monkeypatch.context() as local:
+        local.setattr(model_review, "workspace_identity", refuse_live_workspace_read)
+        assert _producer_review_context(store, consumer) == rendered
+
     author_workspace = next(
         Path(event.metadata["workspace"]) for event in store.get_events(author) if event.type == "WORKSPACE_READY"
     )
