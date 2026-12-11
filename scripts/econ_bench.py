@@ -28,6 +28,7 @@ import shutil
 import subprocess
 import sys
 import tarfile
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Iterable, Mapping
@@ -461,6 +462,8 @@ def record(task_id: str, arm: str, document: Mapping[str, Any]) -> None:
     identity = {"task": task_id, "arm": arm}
     mode = ARMS.get(arm, {}).get("orchestration_mode")
     if mode is not None:
+        if document.get("task") != task_id:
+            raise ValueError("Receipt must name the selected task")
         if document.get("orchestration_mode") != mode:
             raise ValueError("Receipt orchestration mode does not match the selected arm")
     if any(key in document and document[key] != expected for key, expected in identity.items()):
@@ -470,9 +473,19 @@ def record(task_id: str, arm: str, document: Mapping[str, Any]) -> None:
     target = arm_dir(task_id, arm)
     target.mkdir(parents=True, exist_ok=True)
     path = target / "run.json"
+    staged = None
     try:
-        with path.open("x", encoding="utf-8") as out:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", prefix=".receipt-", suffix=".tmp",
+            dir=target, delete=False,
+        ) as out:
+            staged = Path(out.name)
             out.write(rendered)
+            out.flush()
+            os.fsync(out.fileno())
+        # A reader can see only a complete receipt. The link also makes two
+        # concurrent imports contend without replacing either author's record.
+        os.link(staged, path)
     except FileExistsError:
         try:
             if json.loads(path.read_text(encoding="utf-8")) == row:
@@ -480,6 +493,9 @@ def record(task_id: str, arm: str, document: Mapping[str, Any]) -> None:
         except (OSError, ValueError):
             pass
         raise ValueError(f"Existing receipt differs at {path}") from None
+    finally:
+        if staged is not None:
+            staged.unlink(missing_ok=True)
 
 
 def report() -> list[dict[str, Any]]:
