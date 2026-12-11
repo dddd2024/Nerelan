@@ -106,6 +106,20 @@ describe("goalThread", () => {
     expect((content[4] as { data: { text: string } }).data.text).toContain("codex/gpt-6.1-sol");
   });
 
+  it("shows a stream observation as a note without turning it into a tool result", () => {
+    const g = goal([{ task_id: "a1", plan_task_id: "T001", status: "RUNNING", title: "Implement" }]);
+    const t = timeline([{ plan_task_id: "T001", title: "Implement", status: "RUNNING", attempts: [
+      attempt(1, "a1", "RUNNING", {
+        events: [event("obs", "DIAGNOSTIC", { progress_kind: "stream", description: "Observed stream activity" })],
+        tool_actions: 2,
+      }),
+    ] }]);
+    const content = parts(goalThread(g, t).messages[1]);
+    expect(content.map((part) => part.type)).toEqual(["data-attempt", "data-note", "data-note"]);
+    expect(content[1]).toMatchObject({ data: { text: "Observed stream activity" } });
+    expect((content[2] as { data: { text: string } }).data.text).toContain("调用了 2 次工具");
+  });
+
   it("keeps an older run's narration as text when no live speech was recorded", () => {
     const g = goal([{ task_id: "a1", plan_task_id: "T001", status: "READY_FOR_REVIEW", title: "Implement" }]);
     const t = timeline([{ plan_task_id: "T001", title: "Implement", status: "READY_FOR_REVIEW", attempts: [attempt(1, "a1", "READY_FOR_REVIEW", {

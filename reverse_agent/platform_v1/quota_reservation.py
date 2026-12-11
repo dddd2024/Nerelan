@@ -138,20 +138,24 @@ def task_need(records: Iterable[Mapping[str, Any]], *, binding: str, kind: str,
     Cold starts move cached input into uncached input and add context-loading cost.
     When ``cold_turn_split=True`` and ``turn_count > 1``, only the cold first turn
     (``1 / turn_count`` of ``cache_read``) is promoted to uncached input while
-    intra-session warm turns stay in ``cache_read``. Missing timestamps conservatively
-    count as cold. History never crosses bindings.
+    intra-session warm turns stay in ``cache_read``. The split uses samples with
+    complete cache reads. Missing timestamps conservatively count as cold.
+    History never crosses bindings.
     """
     if min_samples < 1 or cold_gap < 0 or cold_input < 0:
         raise ValueError("invalid estimation policy")
     now = clock()
     rows = [r for r in records if r.get("binding_ref") == binding and r.get("kind") == kind
             and r.get("difficulty") == difficulty and (r.get("ok") or r.get("measured")) and r.get("tokens")]
+    cache_read_rows = [r for r in rows if not r.get("cache_read_partial")
+                       and _number(r["tokens"].get("cache_read"))]
     times = [at for r in rows if (at := quota_forecast.parse_time(r.get("observed_at"))) is not None
              and at <= now]
     cold = not times or now - max(times) >= cold_gap
     estimates = {}
     for counter in DEFAULT_PRIOR:
-        values = sorted(float(v) for r in rows
+        counter_rows = cache_read_rows if counter == "cache_read" else rows
+        values = sorted(float(v) for r in counter_rows
                         if _number(v := (r.get("turn_count") if counter == "turn_count"
                                          else r["tokens"].get(counter))))
         floor = prior[counter]
@@ -163,20 +167,20 @@ def task_need(records: Iterable[Mapping[str, Any]], *, binding: str, kind: str,
             "samples": len(values),
         }
     cold_miss_fraction = 1.0 if cold else 0.0
-    if cold and cold_turn_split and rows:
+    if cold and cold_turn_split and cache_read_rows:
         def _row_frac(row: Mapping[str, Any]) -> float:
             tc = row.get("turn_count")
             return (1.0 / max(1.0, float(tc))) if (_number(tc) and tc > 1) else 1.0
 
-        row_fracs = sorted(_row_frac(r) for r in rows)
+        row_fracs = sorted(_row_frac(r) for r in cache_read_rows)
         cold_miss_fraction = median(row_fracs)
         adj_in_vals: list[float] = []
         adj_cr_vals: list[float] = []
         sample_costs: list[float] = []
-        for r in rows:
+        for r in cache_read_rows:
             tok = r["tokens"]
             r_in = float(tok["input"]) if _number(tok.get("input")) else None
-            r_cr = float(tok["cache_read"]) if _number(tok.get("cache_read")) else 0.0
+            r_cr = float(tok["cache_read"])
             frac = _row_frac(r)
             shifted = r_cr * frac
             if r_in is not None:
@@ -195,6 +199,7 @@ def task_need(records: Iterable[Mapping[str, Any]], *, binding: str, kind: str,
             if _number(eq):
                 sample_costs.append(float(eq))
 
+        estimates["input"]["samples"] = len(adj_in_vals)
         if adj_in_vals:
             s_in = sorted(adj_in_vals)
             estimates["input"]["median"] = (
@@ -215,7 +220,7 @@ def task_need(records: Iterable[Mapping[str, Any]], *, binding: str, kind: str,
             q: pricing.equivalent_cost(model, {k: v[q] for k, v in estimates.items() if k != "turn_count"}).get("usd")
             for q in ("median", "p80")
         }
-        if sample_costs and len(rows) >= min_samples:
+        if len(sample_costs) >= min_samples:
             s_cost = sorted(sample_costs)
             units = {
                 "median": median(s_cost),

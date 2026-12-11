@@ -2538,6 +2538,27 @@ class OpenCodeExecutor:
                     })
                 return threshold
 
+            bind_progress = getattr(event_callback, "bind_server_progress", None)
+            progress_callback = event_callback
+            if callable(bind_progress):
+                try:
+                    progress_callback = bind_progress()
+                except Exception:
+                    progress_callback = None
+
+            def _observe_progress(kind: str, observed_at: str) -> None:
+                _emit(progress_callback, task_id, {
+                    "type": "EXECUTOR_PROGRESS",
+                    "title": "OpenCode Server",
+                    "description": "Observed session-bound OpenCode stream progress",
+                    "observed_at": observed_at,
+                    "metadata": {
+                        "executor_kind": "opencode", "transport_kind": "server",
+                        "execution_id": execution_id, "role": role,
+                        "progress_kind": "stream", "stream_event": kind,
+                    },
+                })
+
             _emit(event_callback, task_id, {
                 "type": "EXECUTOR_RUNNING",
                 "title": "OpenCode Server started",
@@ -2566,6 +2587,7 @@ class OpenCodeExecutor:
                 model_id=provider_model_id,
                 agent="",
                 usage_observer=_observe_usage,
+                progress_observer=_observe_progress if progress_callback is not None else None,
             )
         except OpenCodeServerTransportError as exc:
             classification = str(exc)
