@@ -88,6 +88,8 @@ function attemptParts(step: PlatformTimelineStep, attempt: PlatformTimelineAttem
         parts.push({ type: "text", text });
         said.add(text);
       }
+    } else if (event.category === "DIAGNOSTIC") {
+      parts.push({ type: "data-note", id: event.id, data: { text: eventDetail(event) || event.title } });
     } else if (TOOL_CATEGORIES.has(String(event.category)) || event.type === "EXECUTOR_PROGRESS") {
       const args: ToolArgs = { category: String(event.category), detail: eventDetail(event) || event.title };
       parts.push({ type: "tool-call", toolCallId: event.id, toolName: String(event.category).toLowerCase(), args, result: "done" });
@@ -99,7 +101,8 @@ function attemptParts(step: PlatformTimelineStep, attempt: PlatformTimelineAttem
     parts.splice(1, 0, ...attempt.narration.map((item): Part => ({ type: "text", text: cleanSpeech(item.text) })));
   }
   // Runs from before live progress kept only a tool count.
-  const legacyTools = !attempt.events.some((event) => event.type === "EXECUTOR_PROGRESS") ? attempt.tool_actions ?? 0 : 0;
+  const hasLiveProgress = attempt.events.some((event) => event.type === "EXECUTOR_PROGRESS" && event.category !== "DIAGNOSTIC");
+  const legacyTools = hasLiveProgress ? 0 : attempt.tool_actions ?? 0;
   if (legacyTools > 0) {
     parts.push({ type: "data-note", id: `${attempt.task_id}-legacy`, data: { text: `调用了 ${legacyTools} 次工具（这次运行没有记录每次调用的明细）` } });
   }

@@ -128,6 +128,11 @@ def test_progress_events_say_when_the_agent_is_speaking():
                               "metadata": {"progress_kind": "tool", "activity_kind": "READ"}}, task=None)
     other = _event_projection({"type": "EXECUTOR_FINISHED", "title": "x", "metadata": {"progress_kind": "text"}}, task=None)
     assert (speaking["progress_kind"], tool["progress_kind"], other["progress_kind"]) == ("text", "tool", "")
+    stream = _event_projection({"type": "EXECUTOR_PROGRESS", "title": "OpenCode Server",
+                                "timestamp": "2026-01-01T00:00:00.125Z",
+                                "metadata": {"progress_kind": "stream", "role": "executor"}}, task=None)
+    assert (stream["category"], stream["status"], stream["stage"]) == ("DIAGNOSTIC", "UNKNOWN", "UNKNOWN")
+    assert stream["timestamp"] == "2026-01-01T00:00:00.125Z"
 
 
 def test_prose_keeps_ordinary_words_and_masks_secrets():
