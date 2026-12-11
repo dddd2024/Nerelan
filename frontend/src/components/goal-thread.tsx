@@ -4,11 +4,10 @@
  * - a centred column: the Owner's request, then each agent attempt as an
  *   assistant turn with its words as prose and its tool calls folded into one
  *   row ("运行 3 条命令、读取 2 个文件") that expands;
- * - a docked composer that starts a new goal (a running agent cannot receive
- *   follow-up messages, so it does not pretend to);
+ * - a read-only execution thread; new requests start from the New Goal action;
  * - a side panel (Codex) with the steps, what changed and the checks.
  */
-import { createContext, useContext, useMemo, useState, type PropsWithChildren, type ReactNode } from "react";
+import { createContext, useContext, useMemo, useState, type PropsWithChildren } from "react";
 import {
   AssistantRuntimeProvider,
   MessagePrimitive,
@@ -356,11 +355,9 @@ function LandingStatus({ landing }: { landing: NonNullable<PlatformGoalTimeline[
   );
 }
 
-export function GoalThread({ goal, timeline, composer }: {
+export function GoalThread({ goal, timeline }: {
   goal: PlatformGoal;
   timeline?: PlatformGoalTimeline;
-  /** The new-goal composer (it needs repository and mode, which only the goal composer collects). */
-  composer?: ReactNode;
 }) {
   const thread = useMemo(() => goalThread(goal, timeline), [goal, timeline]);
   const roles = useMemo(() => {
@@ -394,7 +391,6 @@ export function GoalThread({ goal, timeline, composer }: {
               <span className="sr-only">回到最新</span>
             </ThreadPrimitive.ScrollToBottom>
           </ThreadPrimitive.Viewport>
-          {composer && <div className="mx-auto w-full max-w-[760px] shrink-0 px-4 pb-4 sm:px-6">{composer}</div>}
         </ThreadPrimitive.Root>
         <GoalPanel goal={goal} steps={thread.steps} roles={roles} />
       </div>
