@@ -172,6 +172,101 @@ def test_publication_scan_holds_bound_tasks_without_one_linked_planned_review(tm
     assert all(task.status == "READY_FOR_REVIEW" and task.evidence_refs == [evidence] for task in tasks.values())
 
 
+@pytest.mark.parametrize("change", ["repair", "replan", "revision_race", "unlink_race", "unexpected"])
+def test_publication_holds_follow_current_review_scope(tmp_path, monkeypatch, request, change):
+    from reverse_agent.platform_v1.artifact_handoff import ACCEPTED_CATEGORY
+    from reverse_agent.platform_v1.landing_loop import LandingLoopController, planned_review_binding
+
+    monkeypatch.delenv("REVERSE_AGENT_PROJECT_REGISTRY", raising=False)
+    store = TaskStore(str(tmp_path / "tasks.sqlite3"))
+    request.addfinalizer(store._conn.close)
+    control = PlatformControlStore(store)
+    authority = AutonomyService(control_store=control, capabilities=CapabilityRegistry())
+    now = datetime.now(timezone.utc)
+    repository = "example/github-repo"
+    window = authority.activate({
+        "policy_id": "test-publication-hold", "policy_revision": 1, "owner_identity": "test",
+        "starts_at": (now - timedelta(seconds=1)).isoformat(),
+        "expires_at": (now + timedelta(hours=1)).isoformat(),
+        "repositories": [repository], "capabilities": ["execute_task"],
+        "max_concurrent_tasks": 1, "max_tasks": 1, "max_retries": 0, "confirmation": "ACTIVATE",
+    })
+    goal = control.create_goal(
+        title="Review fixture", objective="Check saved evidence", repository=repository,
+        idempotency_key="test-publication-hold", executor_kind="codex", binding_ref="fixture",
+        orchestration_mode="agent_team",
+    )
+
+    def save_plan(revision, version):
+        return control.save_goal_plan(
+            goal.id, expected_revision=revision, spec_markdown="Review spec",
+            plan_markdown=f"Plan {version}", acceptance_criteria=["Check evidence"],
+            tasks=[{"id": "source", "kind": "code"},
+                   {"id": "review", "kind": "review", "artifact_input": {"plan_task_id": "source"}}],
+        )
+
+    def link(task_id, revision, slot):
+        control.link_goal_task(goal.id, goal_revision=revision, plan_task_id=slot, task_id=task_id,
+                               dependencies=("source",) if slot == "review" else (), seq=0 if slot == "source" else 1)
+
+    save_plan(1, 1)
+    old_review = store.create_task(title="Old reviewer", repository=repository)
+    link(old_review.id, 1, "review")
+    revision = save_plan(1, 2).revision
+    store._conn.execute("UPDATE platform_goals SET window_id = ? WHERE id = ?", (window.id, goal.id))
+    source = store.create_task(title="Source", repository=repository, executor_kind="codex", binding_ref="fixture")
+    for status in ("PREPARING_WORKSPACE", "RUNNING", "VALIDATING", "READY_FOR_REVIEW"):
+        store.transition_to(source.id, status)
+    link(source.id, revision, "source")
+    store._bind_artifact_evidence(source.id, category=ACCEPTED_CATEGORY, label=source.execution_id,
+                                  document={"commit": "a" * 40})
+
+    def must_not_publish(*args, **kwargs):
+        pytest.fail("a blocked publication candidate reached the publisher")
+
+    landing = LandingLoopController(control_store=control, autonomy=authority, github=None)
+    coordinator = UnattendedCoordinator(
+        store=store, control_store=control, autonomy=authority, router=ExecutorRouter(),
+        workspace_root=tmp_path, landing_loop=landing, goals=object(),
+        publication=SimpleNamespace(publish_artifact=must_not_publish),
+    )
+
+    def holds():
+        return {row["task_id"]: row["reason"] for row in coordinator.status()["held"]}
+
+    assert coordinator._publish_ready(window) is False
+    assert holds() == {source.id: "landing_review_task_unlinked"}
+    if change == "replan":
+        save_plan(revision, 3)
+    else:
+        current_review = store.create_task(title="Current reviewer", repository=repository)
+        link(current_review.id, revision, "review")
+        assert planned_review_binding(control, control.get_goal(goal.id), source.id) == ("source", current_review.id)
+        if change == "repair":
+            control.ensure_landing(repository=repository, goal_id=goal.id, pr_number=1, head_sha="a" * 40,
+                                   review_round=1)
+        else:
+            real_publish = landing.publish_and_review
+
+            def changed_before_publish(task_id, **kwargs):
+                if change == "revision_race":
+                    save_plan(revision, 3)
+                if change == "unlink_race":
+                    store._conn.execute("DELETE FROM platform_goal_task_links WHERE task_id = ?", (current_review.id,))
+                if change == "unexpected":
+                    raise TaskStoreError("unexpected_publication_error")
+                return real_publish(task_id, **kwargs)
+
+            monkeypatch.setattr(landing, "publish_and_review", changed_before_publish)
+
+    if change in {"repair", "replan"}:
+        assert holds() == {}
+    assert coordinator._publish_ready(window) is False
+    assert holds() == ({source.id: "landing_review_task_unlinked"} if change == "unlink_race" else {})
+    assert coordinator.status()["last_error"] == ("unexpected_publication_error" if change == "unexpected" else "")
+    assert store.get_task(source.id).status == "READY_FOR_REVIEW"
+
+
 def _ready_fixture(store: TaskStore, task_id: str):
     store.transition_to(task_id, "PREPARING_WORKSPACE")
     store.transition_to(task_id, "RUNNING_FIXTURE")
