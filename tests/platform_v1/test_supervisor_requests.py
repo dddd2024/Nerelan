@@ -191,6 +191,36 @@ class TestRequestFiles:
         watcher._worker.join(10)
         assert self.result(state, "aaaaaaab")["result"]["ok"] is True
 
+    def test_status_remains_responsive_during_publication_reconciliation(
+        self, setup, state, monkeypatch,  # noqa: F811
+    ):
+        import threading
+
+        entered, release = threading.Event(), threading.Event()
+
+        def reconcile(task_id, **request):
+            entered.set()
+            if not release.wait(5):
+                raise AssertionError("watcher was blocked by reconciliation")
+            return {"outcome": "reconciled", "status": "PUSHED"}
+
+        monkeypatch.setattr(setup.host, "_publication_controller",
+                            SimpleNamespace(reconcile_pending_publication=reconcile), raising=False)
+        watcher = SupervisorRequests(setup.host)
+        self.put(state, "aaaaaaaa", {
+            "action": "reconcile_publication", "task_id": "task-1", "reason": "archived",
+        })
+        self.put(state, "bbbbbbbb", {"action": "status"})
+        try:
+            assert watcher.poll_once(background=True) == 1
+            assert entered.wait(5)
+            assert self.result(state, "bbbbbbbb")["ok"] is True
+            assert not (state.parent / DIRECTORY / "aaaaaaaa.result.json").exists()
+        finally:
+            release.set()
+            watcher.stop()
+        assert self.result(state, "aaaaaaaa")["result"]["status"] == "PUSHED"
+
     @pytest.mark.parametrize("action", [[], {}, 3, None])
     def test_a_malformed_action_does_not_block_the_background_watcher(self, setup, state, action):  # noqa: F811
         self.put(state, "aaaaaaaa", {"action": action})

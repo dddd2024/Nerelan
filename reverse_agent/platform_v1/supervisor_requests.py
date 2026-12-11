@@ -110,7 +110,7 @@ _FIELDS = {
 # #1881: these can take minutes (route preview, admission). The watcher thread runs
 # them one at a time on a worker so status, stop and retry requests are not queued
 # behind them.
-SLOW_ACTIONS = frozenset({"draft", "preflight", "activate", "admit"})
+SLOW_ACTIONS = frozenset({"draft", "preflight", "activate", "admit", "reconcile_publication"})
 _REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 STATUS_GOALS = 20
 
