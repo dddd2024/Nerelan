@@ -12,14 +12,14 @@ from reverse_agent.platform_v1.publication_controller import CommandResult, Publ
 from reverse_agent.platform_v1.run_store import TaskStoreError
 from reverse_agent.platform_v1.task_runtime import ExecutorRouter
 from reverse_agent.platform_v1.unattended_coordinator import UnattendedCoordinator
-from test_chaos_liveness import BY_NAME, _finish, bed
+from test_chaos_liveness import BY_NAME, Bed, _finish, bed
 
 REPOSITORY = "dddd2024/Nerelan"
 NUMBER = 1525
 URL = f"https://github.com/{REPOSITORY}/issues/{NUMBER}"
 
 
-def _plan(bed):
+def _plan(bed, *, tasks=None):
     objective = f"Resolve {URL}\n\n# Billing refusal"
     digest = hashlib.sha256(objective.encode()).hexdigest()[:16]
     goal = bed.goals.create({
@@ -27,9 +27,9 @@ def _plan(bed):
         "orchestration_mode": "agent_team",
         "idempotency_key": f"quick-start:{REPOSITORY}:issue-{NUMBER}:{digest}:1",
     })
-    bed.goals.plan(goal.id, expected_revision=1, tasks=[
-        {"id": "T001", "title": "Implement", "instruction": "Fix the issue", "agent_role": "coder"},
-    ])
+    if tasks is None:
+        tasks = [{"id": "T001", "title": "Implement", "instruction": "Fix the issue", "agent_role": "coder"}]
+    bed.goals.plan(goal.id, expected_revision=1, tasks=tasks)
     return bed.goals.approve(goal.id, expected_revision=1)
 
 
@@ -137,13 +137,28 @@ def test_escalation_observes_issue_closure_before_routing(bed):
 
 
 @pytest.mark.parametrize("already_stopped", [False, True])
-def test_closed_source_does_not_starve_later_ready_goals(bed, monkeypatch, tmp_path, already_stopped):
-    closed = _plan(bed)
+def test_closed_source_does_not_starve_later_ready_goals(monkeypatch, tmp_path, already_stopped):
+    bed = Bed(monkeypatch, capabilities=("execute_task", "validate_task"))
+    checks = [{"profile_id": "python_pytest", "working_directory": "."}]
+    tasks = [
+        {"id": "source", "title": "Source", "instruction": "Implement", "validation_checks": checks},
+        {"id": "review", "title": "Review", "instruction": "Review", "kind": "review",
+         "capability": "validate_task", "dependencies": ["source"], "validation_checks": checks,
+         "artifact_input": {"plan_task_id": "source"}},
+    ]
+    closed = _plan(bed, tasks=tasks)
     bed.goals.launch(closed.id, expected_revision=1, window_id=bed.window.id)
-    open_id = bed.add_goal("later", [], steps=1)
+    later = bed.goals.create({
+        "objective": "Check the later work", "repository": REPOSITORY, "executor_kind": "opencode",
+        "orchestration_mode": "agent_team", "idempotency_key": "later-publication",
+    })
+    open_id = later.id
+    bed.goals.plan(open_id, expected_revision=1, tasks=tasks)
+    bed.goals.approve(open_id, expected_revision=1)
+    bed.goals.launch(open_id, expected_revision=1, window_id=bed.window.id)
     for goal_id in (closed.id, open_id):
-        [link] = bed.control.list_goal_tasks(goal_id)
-        _finish(bed.store, bed.store.get_task(link["task_id"]), "READY_FOR_REVIEW", "")
+        source = next(link for link in bed.control.list_goal_tasks(goal_id) if link["plan_task_id"] == "source")
+        _finish(bed.store, bed.store.get_task(source["task_id"]), "READY_FOR_REVIEW", "")
     bed.store._conn.commit()
     bed.goals.source_issues = GoalSourceIssues(lambda *_: _issue("CLOSED"))
     if already_stopped:

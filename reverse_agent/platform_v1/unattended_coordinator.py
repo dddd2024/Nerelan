@@ -473,14 +473,11 @@ class UnattendedCoordinator:
 
     def _planned_review(self, goal: Any, task: Any) -> Any:
         """The current attempt of the one planned review of ``task``, or None."""
-        links = {row["plan_task_id"]: row for row in self.control_store.list_goal_tasks(goal.id)
-                 if int(row["goal_revision"]) == goal.revision}
-        source = next((key for key, row in links.items() if row["task_id"] == task.id), None)
-        reviews = [raw for raw in goal.tasks if raw.get("kind") == "review"
-                   and raw.get("artifact_input") == {"plan_task_id": source}] if source else []
-        link = links.get(reviews[0]["id"]) if len(reviews) == 1 else None
+        from .landing_loop import planned_review_binding
+
         try:
-            return self.store.get_task(link["task_id"]) if link else None
+            _, review_task_id = planned_review_binding(self.control_store, goal, task.id)
+            return self.store.get_task(review_task_id)
         except (TaskStoreError, KeyError):
             return None
 
@@ -659,6 +656,7 @@ class UnattendedCoordinator:
         if window is not None and self.publication is not None and self.goals is not None:
             from . import artifact_handoff as artifacts
             from .github_adapter import GitHubAdapterError
+            from .landing_loop import PlannedReviewLinkError, planned_review_binding
             from .publication_controller import PublicationController
             for task_id in self.control_store.ready_window_tasks(window.id):
                 task = self.store.get_task(task_id)
@@ -687,9 +685,15 @@ class UnattendedCoordinator:
                             and not self._republishes_rejected_head(goal, task, accepted, landing)
                             and not self._republishes_uncommented_blocked_head(goal, task, accepted, landing)):
                         continue
+                    if task.repository == goal.repository:
+                        planned_review_binding(self.control_store, goal, task.id)
                     self.landing_loop.publish_and_review(task.id, window_id=window.id,
                         publication=self.publication, goals=self.goals,
                         execution=self._durable_service(), workspace_root=self.workspace_root)
+                except PlannedReviewLinkError as exc:
+                    # The direct gate can also observe a link change after the scan.
+                    self._note_held(task.id, str(exc), publication_window_id=window.id)
+                    continue
                 except TaskStoreError as exc:
                     if str(exc) == "goal_source_issue_closed":
                         # A fresh check can supersede this goal after the scan.
@@ -1418,24 +1422,52 @@ class UnattendedCoordinator:
             # Free space and, below the critical floor, the dispatch hold with its waiting tasks.
             "disk": self._disk_status(),
             # Why each ready task is not dispatching: the last refusal per task (run feedback).
-            "held": self._held_view(),
+            "held": self._held_view(active_window_ids=set(active)),
         }
 
     HELD_VIEW_LIMIT = 50
 
-    def _note_held(self, task_id: str, reason: str) -> None:
+    def _note_held(self, task_id: str, reason: str, *, publication_window_id: str = "") -> None:
         held = self.__dict__.setdefault("_held_reasons", {})
-        held[task_id] = {"reason": reason[:300], "at": time.time()}
+        held[task_id] = {"reason": reason[:300], "at": time.time(), "publication_window_id": publication_window_id}
         if len(held) > self.HELD_VIEW_LIMIT * 4:
             for stale in sorted(held, key=lambda key: held[key]["at"])[:len(held) - self.HELD_VIEW_LIMIT]:
                 held.pop(stale, None)
 
-    def _held_view(self) -> list[dict[str, Any]]:
+    def _held_view(self, *, active_window_ids: set[str] | None = None) -> list[dict[str, Any]]:
+        from .landing_loop import PlannedReviewLinkError, planned_review_binding
+
         held = dict(self.__dict__.get("_held_reasons", {}))
-        rows = sorted(held.items(), key=lambda item: -item[1]["at"])[:self.HELD_VIEW_LIMIT]
-        return [{"task_id": task_id, "reason": entry["reason"],
-                 "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(entry["at"]))}
-                for task_id, entry in rows]
+        ready_by_window: dict[str, set[str]] = {}
+        view = []
+        for task_id, entry in sorted(held.items(), key=lambda item: -item[1]["at"]):
+            reason = entry["reason"]
+            window_id = entry.get("publication_window_id")
+            if window_id:
+                if active_window_ids is not None and window_id not in active_window_ids:
+                    continue
+                if window_id not in ready_by_window:
+                    ready_by_window[window_id] = set(self.control_store.ready_window_tasks(window_id))
+                if task_id not in ready_by_window[window_id]:
+                    continue
+                try:
+                    goal = self.control_store.get_goal(self.control_store.goal_id_for_task(task_id))
+                    if goal.window_id != window_id:
+                        continue
+                    planned_review_binding(self.control_store, goal, task_id)
+                except PlannedReviewLinkError as exc:
+                    reason = str(exc)
+                except TaskStoreError as exc:
+                    if str(exc).startswith(("goal_link_not_found:", "goal_not_found:")):
+                        continue
+                    # A failed read is no new evidence about the earlier refusal.
+                else:
+                    continue
+            view.append({"task_id": task_id, "reason": reason,
+                         "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(entry["at"]))})
+            if len(view) >= self.HELD_VIEW_LIMIT:
+                break
+        return view
 
     def idle_wait(self, dispatched: int) -> float:
         """How long to wait before the next poll.
