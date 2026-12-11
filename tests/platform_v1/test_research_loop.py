@@ -1352,6 +1352,13 @@ class ResearchLoopTests(unittest.TestCase):
             self.tick()
         self.assertEqual(self.round()["state"], "FAILED")
 
+    def test_round_launch_reads_timeline_without_rebuilding_quota_forecast(self):
+        read_snapshot = self.goals.detail
+        with patch.object(self.goals, "detail", side_effect=AssertionError("quota forecast in launch polling")), \
+                patch.object(self.goals, "timeline_snapshot", side_effect=read_snapshot):
+            self.launch()
+        self.assertEqual(self.goals.launches, ["campaign-round-1"])
+
     def test_uses_timeline_for_launched_round_instead_of_quota_forecast(self):
         self.launch()
         goal_id = "campaign-round-1"
