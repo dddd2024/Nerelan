@@ -388,11 +388,15 @@ export function GoalThread({ goal, timeline, composer }: {
                 components={{ UserMessage, AssistantMessage, SystemMessage }}
               />
             </div>
-            <ThreadPrimitive.ScrollToBottom
-              className="absolute bottom-3 left-1/2 inline-flex h-8 w-8 -translate-x-1/2 items-center justify-center rounded-full border border-ra-border bg-ra-base text-ra-text-secondary shadow-sm hover:text-ra-text disabled:invisible">
-              <ArrowDown className="h-4 w-4" aria-hidden="true" />
-              <span className="sr-only">回到最新</span>
-            </ThreadPrimitive.ScrollToBottom>
+            {/* Keep the control inside assistant-ui's viewport context, but
+                anchored to what the reader can see rather than the transcript. */}
+            <div className="pointer-events-none sticky bottom-3 z-10 h-0">
+              <ThreadPrimitive.ScrollToBottom
+                className="pointer-events-auto absolute bottom-0 left-1/2 inline-flex h-11 w-11 -translate-x-1/2 items-center justify-center rounded-full border border-ra-border bg-ra-base text-ra-text-secondary shadow-sm hover:text-ra-text focus-visible:outline focus-visible:outline-2 focus-visible:outline-ra-accent disabled:invisible">
+                <ArrowDown className="h-4 w-4" aria-hidden="true" />
+                <span className="sr-only">回到最新</span>
+              </ThreadPrimitive.ScrollToBottom>
+            </div>
           </ThreadPrimitive.Viewport>
           {composer && <div className="mx-auto w-full max-w-[760px] shrink-0 px-4 pb-4 sm:px-6">{composer}</div>}
         </ThreadPrimitive.Root>
