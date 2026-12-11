@@ -1229,26 +1229,33 @@ class PlatformControlStore:
             ).fetchone()
         return dict(row) if row is not None else None
 
-    def _research_dispatch_scope(self, goal_id: str) -> tuple[str, str, int] | None:
-        source = self.research_goal_source(goal_id)
-        if source is not None:
-            return str(source["campaign_id"]), str(source["repository"]), int(source["round_number"])
+    def _canonical_research_goal_key(self, goal_id: str) -> tuple[str, str, int] | None:
         goal = self._conn.execute(
             "SELECT repository, idempotency_key FROM platform_goals WHERE id = ?", (goal_id,),
         ).fetchone()
         if goal is None:
             return None
         campaign_id, separator, number = str(goal["idempotency_key"]).rpartition("-round-")
-        if not separator or not re.fullmatch(r"[1-9][0-9]{0,17}", number):
+        if (not separator or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,100}", campaign_id)
+                or not re.fullmatch(r"[1-9][0-9]{0,17}", number)):
             return None
-        repository = str(goal["repository"])
+        return campaign_id, str(goal["repository"]), int(number)
+
+    def _research_dispatch_scope(self, goal_id: str) -> tuple[str, str, int] | None:
+        source = self.research_goal_source(goal_id)
+        if source is not None:
+            return str(source["campaign_id"]), str(source["repository"]), int(source["round_number"])
+        candidate = self._canonical_research_goal_key(goal_id)
+        if candidate is None:
+            return None
+        campaign_id, repository, _ = candidate
         # Legacy round Goals have the canonical key but no frozen source.
         # Only treat the key as a campaign identity when the host has bound one.
         if self._conn.execute(
             "SELECT 1 FROM platform_research_goal_sources WHERE campaign_id = ? AND repository = ? LIMIT 1",
             (campaign_id, repository),
         ).fetchone():
-            return campaign_id, repository, int(number)
+            return candidate
         return None
 
     def _research_planning_lock_path(self, lock_ref: str) -> Path:
@@ -1262,8 +1269,10 @@ class PlatformControlStore:
         from .remote_jobs import _BrokerLock
 
         with self._lock:
-            research_scope = self._research_dispatch_scope(goal_id)
-        if research_scope is None:
+            # Track local ownership before the first trusted frozen source is
+            # written as well. The key alone does not impose scheduling holds.
+            candidate = self._canonical_research_goal_key(goal_id)
+        if candidate is None:
             yield ""
             return
         lock_ref = uuid.uuid4().hex
@@ -4492,7 +4501,8 @@ class PlatformControlStore:
             try:
                 scope = self._research_dispatch_scope(goal_id) if status == "RUNNING" else None
                 if dispatch_lock_ref and (
-                    scope is None or re.fullmatch(r"[0-9a-f]{32}", dispatch_lock_ref) is None
+                    status != "RUNNING" or self._canonical_research_goal_key(goal_id) is None
+                    or re.fullmatch(r"[0-9a-f]{32}", dispatch_lock_ref) is None
                     or not self._research_planning_lock_path(dispatch_lock_ref).is_file()
                     or not self._research_planning_lock_held(dispatch_lock_ref)
                 ):

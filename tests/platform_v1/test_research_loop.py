@@ -1536,18 +1536,30 @@ class ResearchLoopTests(unittest.TestCase):
             executor_kind="codex", binding_ref="binding", orchestration_mode="agent_team",
         )
         with control.research_planning_dispatch_lock(older.id) as old_scope_ref:
-            self.assertEqual(old_scope_ref, "")
+            self.assertTrue(old_scope_ref)
+            older_attempt = control.record_planning_usage(
+                older.id, goal_revision=older.revision, executor_kind="codex",
+                binding_ref="binding", status="RUNNING", usage_status="unknown", dispatch_lock_ref=old_scope_ref,
+            )
             newer = control.create_research_goal(
                 campaign_id="campaign", round_number=2, base_commit=self.base,
                 repository="owner/research", objective="Preserved local evidence",
                 executor_kind="codex", binding_ref="binding",
             )
-            with self.assertRaisesRegex(TaskStoreError, "research_dispatch_scope_changed"):
-                control.record_planning_usage(
-                    older.id, goal_revision=older.revision, executor_kind="codex",
-                    binding_ref="binding", status="RUNNING", usage_status="unknown", dispatch_lock_ref=old_scope_ref,
-                )
-        self.assertEqual(control.list_goal_planning_usage(older.id), ())
+            with control.research_planning_dispatch_lock(newer.id) as new_scope_ref:
+                with self.assertRaisesRegex(TaskStoreError, "research_campaign_dispatch_busy"):
+                    control.record_planning_usage(
+                        newer.id, goal_revision=newer.revision, executor_kind="codex",
+                        binding_ref="binding", status="RUNNING", usage_status="unknown",
+                        dispatch_lock_ref=new_scope_ref,
+                    )
+        old_attempt, = control.list_goal_planning_usage(older.id)
+        self.assertEqual((old_attempt["id"], old_attempt["status"]), (older_attempt, "RUNNING"))
+        with self.assertRaisesRegex(TaskStoreError, "research_dispatch_scope_changed"):
+            control.record_planning_usage(
+                newer.id, goal_revision=newer.revision, executor_kind="codex",
+                binding_ref="binding", status="RUNNING", usage_status="unknown",
+            )
         later_goal = control.create_research_goal(
             campaign_id="campaign", round_number=3, base_commit=self.base,
             repository="owner/research", objective="A distinct later plan",
