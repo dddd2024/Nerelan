@@ -226,6 +226,9 @@ class ResearchLoop:
                         "started_at": self.clock(), "round": 1, "failed_rounds": 0, "branch": branch,
                         "history": []}
             self._event(campaign, "RUNNING", "campaign started", self.state_path)
+        # A campaign that already failed rounds still owns the steps those
+        # rounds left queued: settling them starts no work (#1964).
+        self._settle_failed_rounds()
         if campaign["state"] in FINAL:
             return
         expired = (
@@ -250,7 +253,8 @@ class ResearchLoop:
                 return
             if self.clock() < float(campaign.get("next_round_after", 0)):
                 return
-            record = {"number": n, "history": [], "integrations": {}, "imports": {}, "jobs": []}
+            record = {"number": n, "campaign_id": self.config["campaign_id"],
+                      "history": [], "integrations": {}, "imports": {}, "jobs": []}
             previous = self.root / "rounds" / f"{n - 1}.json"
             interrupted = previous.exists() and json.loads(previous.read_text(encoding="utf-8"))["state"] == "INTERRUPTED"
             record["objective"] = self._objective(n, interrupted)
@@ -259,6 +263,8 @@ class ResearchLoop:
             record = json.loads(path.read_text(encoding="utf-8"))
         state = record["state"]
         if state in ROUND_FINAL:
+            # A restarted host settles the failed round's never-started steps.
+            self._settle_failed_round_queue(record, path)
             # Campaign update and round completion are separate atomic files.
             failed = record.get("goal_failed", False) or not any(
                 v.get("integrated") for v in record["integrations"].values())
@@ -380,6 +386,13 @@ class ResearchLoop:
             if goal["status"] == "BLOCKED" and self._awaiting_resource(record, tasks, window, path):
                 return
             record["tasks"] = [dict(t) for t in tasks]
+            # The round owns exactly these steps, at this Goal revision (#1964).
+            record["goal_revision"] = goal.get("revision")
+            for task in record["tasks"]:
+                # The exact round identity travels with the step it froze (#1964).
+                task["round"] = n
+                task["round_goal_id"] = record["goal_id"]
+                task["round_goal_revision"] = record["goal_revision"]
             for task in record["tasks"]:
                 if task["status"] in {"READY_FOR_REVIEW", "READY_FOR_REVIEW_FIXTURE"}:
                     try:
@@ -464,6 +477,7 @@ class ResearchLoop:
             outcome = ("INTERRUPTED" if record.get("interrupted") else
                        "FAILED" if record.get("goal_failed") else "DONE")
             self._event(record, outcome, "round finished", path)
+            self._settle_failed_round_queue(record, path)
 
     def _awaiting_resume(self, record, tasks, window, path):
         """An INTERRUPTED task the coordinator can still resume keeps its round open (#1320).
@@ -519,6 +533,328 @@ class ResearchLoop:
             record["resource_waiting"] = causes
             self._event(record, "LAUNCHED", "waiting for resources: " + ", ".join(causes), path)
         return True
+
+    def _settle_failed_rounds(self):
+        """Settle every terminal failed round this campaign owns (#1964).
+
+        A campaign keeps the rounds it already finished, and a failed round
+        keeps its queued steps.  Each round settles only the steps it recorded
+        itself, and only when the Goal behind it belongs to this campaign, so
+        a stale or unrelated round file settles nothing.
+        """
+        rounds = self.root / "rounds"
+        if not rounds.is_dir():
+            return
+        for path in sorted(rounds.glob("*.json")):
+            try:
+                record = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(record, dict) or record.get("state") != "FAILED":
+                continue
+            if str(record.get("number")) != path.stem:
+                # A record that does not match its round file settles nothing.
+                continue
+            self._settle_failed_round_queue(record, path)
+
+    @staticmethod
+    def _round_goal_revision(record, tasks):
+        """The Goal revision this round's steps belong to, or None when unknown."""
+        revision = record.get("goal_revision")
+        if revision is not None:
+            return revision
+        revisions = {link.get("goal_revision") for link in tasks
+                     if isinstance(link, dict) and link.get("goal_revision") is not None}
+        return revisions.pop() if len(revisions) == 1 else None
+
+    @staticmethod
+    def _never_started_state(read, task_id):
+        """The TaskStore's own answer: only a QUEUED task is a never-started step."""
+        try:
+            task = read(task_id, event_limit=0)
+        except TaskStoreError:
+            return "task_not_found"
+        status = str(getattr(task, "status", "") or "")
+        if status != "QUEUED":
+            return "not_queued:" + (status or "unknown")
+        return "QUEUED"
+
+    def _settle_failed_round_queue(self, record, path):
+        """Settle the steps a terminal failed round leaves queued, never started (#1964).
+
+        A failed round keeps its Goal, and the Goal keeps its steps: they are
+        durable history that must stay attributable to it.  A step that never
+        started would nevertheless wait in the queue forever, so it is
+        cancelled through the TaskStore queue-only contract, which leaves
+        attempts, usage, receipts and artifacts alone.
+
+        Only the steps this round itself recorded are settled, and only at this
+        round's Goal revision: a step of another Goal, another revision or a
+        later attempt is never touched.  The TaskStore owns the task's truth,
+        not the frozen link status, so a held, unfinished or ambiguous step is
+        preserved.
+
+        The intent is written ahead of the cancellation and the outcome is read
+        back from the TaskStore, so a host that dies between the two still
+        reports exactly what the store did.
+        """
+        if record.get("state") != "FAILED":
+            return
+        round_number = record.get("number")
+        goal_id = str(record.get("goal_id") or "")
+        tasks = record.get("tasks")
+        if not goal_id or not isinstance(tasks, list) or not tasks:
+            # The round never froze step evidence: there is nothing to settle.
+            return
+        revision = self._round_goal_revision(record, tasks)
+        if revision is None:
+            # The round's Goal revision is unknown: every step stays as it is.
+            return
+        if not self._round_owns_goal(record, round_number, goal_id, revision):
+            # A round this campaign does not own settles nothing.
+            return
+        store = getattr(self.goals, "store", None)
+        cancel = getattr(store, "cancel_queued_task", None)
+        read = getattr(store, "get_task", None)
+        lock = getattr(store, "_lock", None)
+        if not callable(cancel) or not callable(read) or lock is None:
+            # Verify Goal ownership with the same mutex the control and task stores use.
+            return
+        with lock:
+            if (self._round_owns_goal(record, round_number, goal_id, revision)
+                    and self._still_settleable(goal_id, revision, tasks)):
+                self._settle_owned_failed_round(record, path, store, cancel, read, round_number,
+                                                goal_id, revision, tasks)
+
+    def _still_settleable(self, goal_id, revision, frozen_tasks):
+        """A replacement attempt reopens the Goal's task graph, even at the same revision."""
+        try:
+            live = self.goals.control_store.list_goal_tasks(goal_id)
+        except (TaskStoreError, LookupError):
+            return False
+        slots = {row["plan_task_id"]: row.get("task_id") for row in frozen_tasks
+                 if isinstance(row, dict) and row.get("plan_task_id")
+                 and row.get("goal_revision") == revision}
+        return all(row.get("goal_revision") == revision
+                   and (row.get("plan_task_id") not in slots
+                        or row.get("task_id") == slots[row["plan_task_id"]])
+                   for row in live)
+
+    def _settle_owned_failed_round(self, record, path, store, cancel, read, round_number,
+                                   goal_id, revision, tasks):
+        ledger = self._load_settlement_ledger()
+        settled = ledger["tasks"]
+        view = {"campaign_id": self.config["campaign_id"], "round": round_number,
+                "goal_id": goal_id, "goal_revision": revision,
+                "cancelled": {}, "preserved": {}, "unresolved": {}}
+        for link in tasks:
+            if not isinstance(link, dict):
+                continue
+            task_id = str(link.get("task_id") or "")
+            if not task_id:
+                continue
+            key = self._settlement_key(round_number, goal_id, revision, task_id)
+            entry = settled.get(key)
+            if not isinstance(entry, dict):
+                prior = next((row for row in settled.values()
+                              if isinstance(row, dict) and row.get("task_id") == task_id
+                              and row.get("status") in {"PENDING", "CANCELLED"}), None)
+                if prior is not None:
+                    view["preserved"][task_id] = self._settlement_view(
+                        round_number, goal_id, revision,
+                        "settled_by_round:%s" % prior.get("round"))
+                    continue
+            if isinstance(entry, dict) and entry.get("status") == "PENDING":
+                resolved = self._resolve_pending_step(store, entry)
+                if resolved is None:
+                    # The cancellation never happened: the step is still queued.
+                    entry = None
+                else:
+                    settled[key] = resolved
+                    entry = resolved
+                    self._save_settlement_ledger(ledger)
+            if not isinstance(entry, dict):
+                entry = self._settle_step(store, cancel, read, ledger, settled,
+                                          task_id, round_number, goal_id, revision, link, key)
+            if entry.get("status") == "CANCELLED":
+                view["cancelled"][task_id] = self._settlement_view(
+                    round_number, goal_id, revision, entry.get("reason"))
+            elif entry.get("status") == "PENDING":
+                view["unresolved"][task_id] = self._settlement_view(
+                    round_number, goal_id, revision, entry.get("reason"))
+            else:
+                view["preserved"][task_id] = self._settlement_view(
+                    round_number, goal_id, revision, entry.get("reason"))
+        if record.get("queue_settlement") != view:
+            record["queue_settlement"] = view
+            try:
+                self._save(record, path)
+            except OSError:
+                # The ledger keeps the truth: the next tick rebuilds this view.
+                LOG.warning("research round settlement not recorded in %s", path)
+
+    @staticmethod
+    def _settlement_key(round_number, goal_id, revision, task_id):
+        return json.dumps((round_number, goal_id, revision, task_id), separators=(",", ":"))
+
+    def _settle_step(self, store, cancel, read, ledger, settled, task_id,
+                     round_number, goal_id, revision, link, key):
+        """Settle one never-started step, or say why the step stays queued."""
+        identity = {"task_id": task_id, "round": round_number, "goal_id": goal_id,
+                    "goal_revision": revision}
+        link_revision = link.get("goal_revision")
+        if link_revision is not None and link_revision != revision:
+            # A step of another Goal revision is not this round's step.
+            return {**identity, "status": "PRESERVED",
+                    "reason": "other_goal_revision:" + str(link_revision)}
+        owner = self._step_owner_goal(task_id)
+        if owner != goal_id:
+            # A step of another Goal is not this round's step.
+            return {**identity, "status": "PRESERVED",
+                    "reason": "other_goal:" + (owner or "unlinked")}
+        state = self._never_started_state(read, task_id)
+        if state != "QUEUED":
+            # A held, unfinished or unknown step is not a never-started step.
+            return {**identity, "status": "PRESERVED", "reason": state}
+        # Write the intent ahead of the cancellation: a host that dies between
+        # the two finds what the TaskStore really did.
+        intent = {**identity, "status": "PENDING", "reason": ""}
+        settled[key] = intent
+        if not self._save_settlement_ledger(ledger):
+            del settled[key]
+            # Without a durable intent the cancellation is not attempted.
+            return {**identity, "status": "PRESERVED", "reason": "cancellation_not_durable"}
+        try:
+            outcome = cancel(task_id)
+        except TaskStoreError as exc:
+            # Post-commit readback can raise even when the queue change is durable.
+            resolved = self._resolve_pending_step(store, intent)
+            if resolved is None:
+                resolved = {**intent, "status": "PRESERVED", "reason": "queue_cancel_failed:" + str(exc)}
+            settled[key] = resolved
+            self._save_settlement_ledger(ledger)
+            return resolved
+        result = str(getattr(outcome, "status", "") or "")
+        reason = str(getattr(outcome, "reason_code", "") or "")
+        if result in {"APPLIED", "ALREADY_APPLIED"}:
+            intent.update(status="CANCELLED", reason=reason or result)
+        else:
+            # An ambiguous state preserves the task.
+            intent.update(status="PRESERVED", reason=reason or result or "queue_cancel_unavailable")
+        self._save_settlement_ledger(ledger)
+        return intent
+
+    def _resolve_pending_step(self, store, entry):
+        """The TaskStore's own truth about a cancellation this host may have made."""
+        task_id = str(entry.get("task_id") or "")
+        if not task_id:
+            return None
+        events = getattr(store, "get_events", None)
+        if callable(events):
+            try:
+                if any(str(getattr(event, "type", "")) == "QUEUE_CANCELLED"
+                       for event in events(task_id)):
+                    return {**entry, "status": "CANCELLED",
+                            "reason": str(entry.get("reason") or "QUEUED_UNCLAIMED")}
+            except (TaskStoreError, LookupError):
+                return {**entry, "reason": "queue_cancellation_evidence_unavailable"}
+        else:
+            return {**entry, "reason": "queue_cancellation_evidence_unavailable"}
+        try:
+            task = store.get_task(task_id, event_limit=0)
+        except (TaskStoreError, LookupError):
+            return {**entry, "reason": "queue_cancellation_task_unavailable"}
+        status = str(getattr(task, "status", "") or "")
+        if status == "CANCELLED":
+            return {**entry, "reason": "queue_cancellation_event_missing"}
+        if status != "QUEUED":
+            return {**entry, "status": "PRESERVED", "reason": "not_queued:" + (status or "unknown")}
+        # The cancellation never happened: the step is still queued.
+        return None
+
+    @staticmethod
+    def _settlement_view(round_number, goal_id, revision, reason):
+        """One settled step, attributed to the exact round that settled it."""
+        return {"round": round_number, "goal_id": goal_id, "goal_revision": revision,
+                "reason": str(reason or "")}
+
+    def _step_owner_goal(self, task_id):
+        """The Goal that owns a step, or "" when the ownership cannot be shown."""
+        control = getattr(self.goals, "control_store", None)
+        owner = getattr(control, "goal_id_for_task", None)
+        if not callable(owner):
+            return ""
+        try:
+            return str(owner(task_id) or "")
+        except TaskStoreError:
+            return ""
+
+    def _settlement_ledger_path(self):
+        return self.root / "queue_settlement.json"
+
+    def _load_settlement_ledger(self):
+        """The campaign's ledger: which round settled which step, and how."""
+        try:
+            data = json.loads(self._settlement_ledger_path().read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = {}
+        if not isinstance(data, dict):
+            data = {}
+        tasks = data.get("tasks")
+        if not isinstance(tasks, dict):
+            tasks = {}
+        return {"campaign_id": self.config["campaign_id"], "tasks": tasks}
+
+    def _save_settlement_ledger(self, ledger):
+        """Persist the ledger; a failed write leaves no durable intent behind."""
+        try:
+            self._save(ledger, self._settlement_ledger_path())
+        except (OSError, TypeError, ValueError):
+            return False
+        return True
+
+    def _round_owns_goal(self, record, round_number, goal_id, revision):
+        """Only a Goal this campaign created for this round may be settled.
+
+        A stale or unrelated round file must never cancel a step it does not
+        own, so the Goal behind the round is checked against the campaign.
+        """
+        recorded = record.get("campaign_id")
+        if recorded is not None and str(recorded) != self.config["campaign_id"]:
+            return False
+        goal = self._campaign_goal(goal_id)
+        if goal is None or goal.get("revision") != revision:
+            return False
+        expected = f"{self.config['campaign_id']}-round-{round_number}"
+        if str(goal.get("idempotency_key") or "") != expected:
+            return False
+        if str(goal.get("repository") or "") != self.config["repository"]:
+            return False
+        return True
+
+    def _campaign_goal(self, goal_id):
+        """The Goal record behind a round, or None when it cannot be read."""
+        control = getattr(self.goals, "control_store", None)
+        getter = getattr(control, "get_goal", None)
+        if callable(getter):
+            try:
+                goal = getter(goal_id)
+            except TaskStoreError:
+                return None
+            return {"id": str(getattr(goal, "id", "") or ""),
+                    "idempotency_key": str(getattr(goal, "idempotency_key", "") or ""),
+                    "repository": str(getattr(goal, "repository", "") or ""),
+                    "revision": getattr(goal, "revision", None)}
+        try:
+            goal = self.goals.detail(goal_id)
+        except (TaskStoreError, KeyError):
+            return None
+        if not isinstance(goal, dict):
+            return None
+        return {"id": str(goal.get("id") or ""),
+                "idempotency_key": str(goal.get("idempotency_key") or ""),
+                "repository": str(goal.get("repository") or ""),
+                "revision": goal.get("revision")}
 
     def _orphaned_jobs(self, n, record):
         """Broker runs with this round's prefix whose request was never integrated (#1320).
