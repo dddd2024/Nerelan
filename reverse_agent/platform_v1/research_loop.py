@@ -125,7 +125,7 @@ class ResearchLoop:
         if record["state"] in ROUND_FINAL:
             return
         goal_id = record.get("goal_id")
-        running = goal_id and self.goals.detail(goal_id)["status"] in {
+        running = goal_id and self.goals.timeline_snapshot(goal_id)["status"] in {
             "DRAFT", "PLANNED", "APPROVED", "RUNNING"}
         detail = f"campaign {stop.lower()} while goal still running" if running else f"campaign {stop.lower()}"
         record.setdefault("history", []).append(
@@ -335,7 +335,7 @@ class ResearchLoop:
         if state == "PLANNING":
             # Launch can commit in SQLite just before the phase file is replaced.
             # Its recovery must not require the old window still to be active.
-            goal = self.goals.detail(record["goal_id"])
+            goal = self.goals.timeline_snapshot(record["goal_id"])
             if goal["status"] not in {"DRAFT", "PLANNED", "APPROVED"}:
                 admission = record.get("admission", {})
                 if admission.get("state") in {"IN_PROGRESS", "RETURNED"} and admission.get("goal_id") == goal["id"]:
@@ -391,7 +391,7 @@ class ResearchLoop:
                 except TaskStoreError as exc:
                     self._event(record, "FAILED", str(exc), path)
                     return
-            goal = self.goals.detail(record["goal_id"])
+            goal = self.goals.timeline_snapshot(record["goal_id"])
             if goal["status"] == "DRAFT":
                 status = self.planner.status(goal["id"])
                 if status["status"] == "FAILED":
@@ -445,14 +445,14 @@ class ResearchLoop:
             if getattr(window, "confirmation_mode", "") == OWNER_WINDOW_MODE:
                 if not self._owner_window_admit(record, goal, window, path):
                     return
-                goal = self.goals.detail(goal["id"])
+                goal = self.goals.timeline_snapshot(goal["id"])
                 admission = record.get("admission", {})
                 if admission.get("state") == "RETURNED":
                     admission["state"] = "ADMITTED" if self._admission_confirmed(admission, goal) else "UNCONFIRMED"
                     self._save(record, path)
             elif goal["status"] == "PLANNED":
                 self.goals.approve(goal["id"], expected_revision=goal["revision"])
-                goal = self.goals.detail(goal["id"])
+                goal = self.goals.timeline_snapshot(goal["id"])
             if goal["status"] == "APPROVED":
                 self.goals.launch(goal["id"], expected_revision=goal["revision"], window_id=window.id)
             detail = ("owner window admission unconfirmed" if record.get("admission", {}).get("state") == "UNCONFIRMED"
@@ -1054,7 +1054,7 @@ class ResearchLoop:
                     "revision": getattr(goal, "revision", None),
                     "status": getattr(goal, "status", None)}
         try:
-            goal = self.goals.detail(goal_id)
+            goal = self.goals.timeline_snapshot(goal_id)
         except (TaskStoreError, KeyError):
             return None
         if not isinstance(goal, dict):
