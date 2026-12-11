@@ -1519,6 +1519,97 @@ class ResearchLoopTests(unittest.TestCase):
         self.assertEqual(store.get_task(queued.id).status, "QUEUED")
         self.assertNotIn("queue_settlement", self.round())
 
+    def test_same_goal_historical_link_is_not_a_current_slot(self):
+        store = self.store_backed_goals()
+        current = self.store_task(store, "current")
+        historical = self.store_task(store, "historical")
+        self.launch()
+        self.complete([{"task_id": current.id, "plan_task_id": "code", "goal_revision": 1}],
+                      status="BLOCKED")
+        self.tick()
+        record = self.round()
+        record["state"] = "FAILED"
+        record["goal_failed"] = True
+        record["tasks"].append({"task_id": historical.id, "status": "QUEUED"})
+        write_json(self.root / "state/campaign/rounds/1.json", record)
+        # Historical link lookup can report the same Goal even when its current plan no longer has the task.
+        self.goals.control_store.goal_id_for_task = lambda _task_id: "campaign-round-1"
+        self.tick()
+        settlement = self.round()["queue_settlement"]
+        self.assertEqual(store.get_task(current.id).status, "CANCELLED")
+        self.assertEqual(store.get_task(historical.id).status, "QUEUED")
+        self.assertEqual(settlement["preserved"][historical.id]["reason"], "current_round_link_missing")
+
+    def test_second_connection_replacement_is_detected_inside_cancellation(self):
+        from reverse_agent.platform_v1.control_store import PlatformControlStore
+        from reverse_agent.platform_v1.run_store import TaskStore
+
+        store = self.store_backed_goals()
+        control = PlatformControlStore(store)
+        second = TaskStore(store.db_path)
+        self.addCleanup(second._conn.close)
+        concurrent = PlatformControlStore(second)
+        goal = control.create_goal(title="campaign round 1", objective="Research",
+                                   repository="owner/research", idempotency_key="campaign-round-1")
+        producer = self.store_task(store, "failed", classification="executor_failed",
+                                   detail="failed research step")
+        review = self.store_task(store, "queued review")
+        replacement = self.store_task(store, "replacement")
+        control.link_goal_task(goal.id, goal_revision=1, plan_task_id="code", task_id=producer.id,
+                               dependencies=(), seq=0)
+        control.link_goal_task(goal.id, goal_revision=1, plan_task_id="review", task_id=review.id,
+                               dependencies=("code",), seq=1)
+        self.goals.control_store = control
+        record = {"campaign_id": "campaign", "number": 1, "goal_id": goal.id,
+                  "goal_revision": 1, "state": "FAILED", "tasks": list(control.list_goal_tasks(goal.id))}
+        path = self.root / "state/campaign/rounds/1.json"
+        write_json(path, record)
+        cancel = store.cancel_queued_task
+        attempted = []
+
+        def replace_before_cancel(task_id, **kwargs):
+            attempted.append(task_id)
+            concurrent.escalate_goal_task(goal.id, goal_revision=1, plan_task_id="code",
+                                          from_task_id=producer.id, to_task_id=replacement.id,
+                                          from_role="developer", to_role="developer", reason="test race")
+            return cancel(task_id, **kwargs)
+
+        with patch.object(store, "cancel_queued_task", side_effect=replace_before_cancel):
+            self.loop()._settle_failed_round_queue(record, path)
+        self.assertEqual(attempted, [review.id])
+        self.assertEqual(store.get_task(review.id).status, "QUEUED")
+        self.assertEqual(record["queue_settlement"]["preserved"][review.id]["reason"], "GOAL_SCOPE_CHANGED")
+
+    def test_committed_cancellation_recovers_after_the_goal_revision_changes(self):
+        store = self.store_backed_goals()
+        queued = self.store_task(store, "queued")
+        self.launch()
+        self.complete([{"task_id": queued.id, "plan_task_id": "code", "goal_revision": 1}],
+                      status="BLOCKED")
+        self.tick()
+        record = self.round()
+        record["state"] = "FAILED"
+        record["goal_failed"] = True
+        round_path = self.root / "state/campaign/rounds/1.json"
+        write_json(round_path, record)
+        original = store.cancel_queued_task
+
+        def crash_after_commit(task_id, **kwargs):
+            original(task_id, **kwargs)
+            raise SystemExit("after durable cancellation")
+
+        with patch.object(store, "cancel_queued_task", side_effect=crash_after_commit):
+            with self.assertRaises(SystemExit):
+                self.tick()
+        self.assertEqual(store.get_task(queued.id).status, "CANCELLED")
+        self.assertNotIn("queue_settlement", self.round())
+        self.goals.records["campaign-round-1"]["revision"] = 2
+        with patch.object(store, "cancel_queued_task", side_effect=AssertionError("unsafe retry")):
+            self.tick()
+        settlement = self.round()["queue_settlement"]
+        self.assertIn(queued.id, settlement["cancelled"])
+        self.assertEqual(settlement["goal_revision"], 1)
+
     def test_taskstore_exception_after_cancel_commit_is_reconciled_from_the_event(self):
         store = self.store_backed_goals()
         queued = self.store_task(store, "queued")
@@ -1531,8 +1622,8 @@ class ResearchLoopTests(unittest.TestCase):
         write_json(self.root / "state/campaign/rounds/1.json", record)
         cancel = store.cancel_queued_task
 
-        def fail_after_commit(task_id):
-            cancel(task_id)
+        def fail_after_commit(task_id, **kwargs):
+            cancel(task_id, **kwargs)
             raise TaskStoreError("readback failed after commit")
 
         with patch.object(store, "cancel_queued_task", side_effect=fail_after_commit):
