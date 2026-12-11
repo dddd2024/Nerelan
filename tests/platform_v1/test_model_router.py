@@ -415,6 +415,47 @@ def test_host_goal_pin_and_roster_pin_and_optional_planner(monkeypatch, tmp_path
     assert reloaded.get_agent_roster_public()["roles"]["coder"]["pin"] is True
 
 
+@pytest.mark.parametrize("native_executor", ["claude_code", "codex"])
+def test_host_skips_gateway_native_planner_without_probing_or_holding_it(
+        monkeypatch, tmp_path, native_executor):
+    host = fixture_host(monkeypatch, tmp_path)
+    host._store.upsert_connection({
+        "connection_id": "local-gateway", "name": "Local gateway", "provider": "openai-compatible",
+        "base_url": "http://127.0.0.1:3425/v1", "auth_method": "none",
+    })
+    host._store.upsert_binding({
+        "binding_id": "gateway-planner", "name": "Gateway planner", "executor_id": native_executor,
+        "connection_id": "local-gateway", "model_id": "group/kimi-k3",
+    })
+    (tmp_path / "model_routing_overrides.json").write_text(json.dumps({
+        "groups": {"group/kimi-k3": {"identity": "kimi-k3", "members": ["fixture/kimi-k3"]}},
+    }))
+    host._store.refresh_executor_availability(
+        lambda: {executor: f"fixture/{executor}.cmd" for executor in ("opencode", "claude_code", "codex")})
+    monkeypatch.setattr(host, "_runnable_bindings", lambda: {"gateway-planner", "strong"})
+    monkeypatch.setattr(host, "_routing_paid_allowed", lambda *args: True)
+    monkeypatch.setattr(host, "_routing_probe_window_allowed", lambda goal: True)
+    probe_flags = {}
+
+    def observe_availability(binding, connection, *, probe_allowed, **kwargs):
+        probe_flags[binding["binding_id"]] = probe_allowed
+        return {"state": "AVAILABLE", "reason": "fixture"}
+
+    monkeypatch.setattr(host, "_routing_availability", observe_availability)
+    planner = PlannedTask("planner", "Plan", "Plan", agent_role="planner",
+                          difficulty=4, kind="research_design")
+    decision = host._resolve_task_model(planner)
+    assert decision["binding_ref"] == "strong"
+    assert {row["binding_id"]: row["filter"] for row in decision["excluded_candidates"]}[
+        "gateway-planner"] == "planner_transport_unsupported"
+    assert probe_flags["gateway-planner"] is False
+    assert host._resolve_agent_role("planner") == ("claude_code", "strong")
+
+    execution = PlannedTask("T001", "Edit", "Edit", agent_role="coder", difficulty=2)
+    assert host._resolve_task_model(
+        execution, goal=SimpleNamespace(binding_ref="gateway-planner"))["binding_ref"] == "gateway-planner"
+
+
 def test_review_resolves_author_before_selection_even_in_reordered_plan(monkeypatch, tmp_path):
     from tests.platform_v1.test_agent_team import _team, _window_payload
     host = fixture_host(monkeypatch, tmp_path)
