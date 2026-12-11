@@ -469,7 +469,7 @@ def record(task_id: str, arm: str, document: Mapping[str, Any]) -> None:
     if any(key in document and document[key] != expected for key, expected in identity.items()):
         raise ValueError("Receipt identity does not match the selected task and arm")
     row = {**document, **identity}
-    rendered = json.dumps(row, indent=2)
+    rendered = json.dumps(row, indent=2, sort_keys=True, allow_nan=False)
     target = arm_dir(task_id, arm)
     target.mkdir(parents=True, exist_ok=True)
     path = target / "run.json"
@@ -488,7 +488,8 @@ def record(task_id: str, arm: str, document: Mapping[str, Any]) -> None:
         os.link(staged, path)
     except FileExistsError:
         try:
-            if json.loads(path.read_text(encoding="utf-8")) == row:
+            existing = json.loads(path.read_text(encoding="utf-8"))
+            if json.dumps(existing, indent=2, sort_keys=True, allow_nan=False) == rendered:
                 return
         except (OSError, ValueError):
             pass
