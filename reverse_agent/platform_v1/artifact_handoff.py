@@ -460,7 +460,9 @@ def _restore_reclaimed_worktree(store: Any, producer: Any, proof: Mapping[str, A
     return path.resolve(strict=True)
 
 
-def _producer_worktree(store: Any, producer: Any, proof: Mapping[str, Any]) -> Path:
+def _producer_worktree(
+    store: Any, producer: Any, proof: Mapping[str, Any], *, restore_missing_worktree: bool = True,
+) -> Path:
     path = None
     if proof["run_id"]:
         from .functional_validation import accepted_checkpoint_proof
@@ -470,6 +472,8 @@ def _producer_worktree(store: Any, producer: Any, proof: Mapping[str, Any]) -> P
         if run.task_id != producer.id:
             raise TaskStoreError("artifact_producer_checkpoint_changed")
         if not path.is_dir():
+            if not restore_missing_worktree:
+                raise TaskStoreError("artifact_producer_worktree_unavailable")
             path = _restore_reclaimed_worktree(store, producer, proof, recorded)
         if not accepted_checkpoint_proof(producer, run)["passed"]:
             raise TaskStoreError("artifact_producer_checkpoint_changed")
@@ -490,12 +494,14 @@ def _producer_worktree(store: Any, producer: Any, proof: Mapping[str, Any]) -> P
         path, recorded = next(iter(paths.items()))
     if path.is_dir():
         return path
+    if not restore_missing_worktree:
+        raise TaskStoreError("artifact_producer_worktree_unavailable")
     return _restore_reclaimed_worktree(store, producer, proof, recorded)
 
 
 def bind_consumer_input(store: Any, task_id: str, *, lease: Any = None,
                         allow_create: bool = True, include_merge: bool = True,
-                        preview: bool = False) -> dict[str, Any] | None:
+                        preview: bool = False, restore_missing_worktree: bool = True) -> dict[str, Any] | None:
     """Observe the exact producer and bind one consumer input before dispatch."""
     if preview and (include_merge or lease is not None):
         raise TaskStoreError("artifact_preview_requires_original_input")
@@ -516,7 +522,7 @@ def bind_consumer_input(store: Any, task_id: str, *, lease: Any = None,
         proof = functional_evidence(source)
         if proof.get("verified") is not True:
             raise TaskStoreError("artifact_repair_source_unverified")
-        root = _producer_worktree(store, source, proof)
+        root = _producer_worktree(store, source, proof, restore_missing_worktree=restore_missing_worktree)
         _verify_proof_workspace(source, proof, root)
         from .functional_validation import git_output
         retained = repair["producer"]
@@ -592,7 +598,7 @@ def bind_consumer_input(store: Any, task_id: str, *, lease: Any = None,
     if (set(accepted) != {*expected, "commit"} or any(accepted[key] != value for key, value in expected.items())
             or not isinstance(accepted["commit"], str) or not re.fullmatch(r"[0-9a-f]{40}", accepted["commit"])):
         raise TaskStoreError("artifact_producer_binding_changed")
-    root = _producer_worktree(store, producer, proof)
+    root = _producer_worktree(store, producer, proof, restore_missing_worktree=restore_missing_worktree)
     _verify_proof_workspace(producer, proof, root)
     if (git_output(root, "rev-parse", "--verify", accepted["ref"]) != accepted["commit"]
             or git_output(root, "rev-parse", f"{accepted['commit']}^{{tree}}") != accepted["tree"]

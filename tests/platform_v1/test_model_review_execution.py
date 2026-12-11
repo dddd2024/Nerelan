@@ -132,17 +132,18 @@ def test_accept_reviews_exact_retained_diff_and_persists_identities(review_setup
 
 
 @pytest.mark.parametrize("review_setup", ["review_handoff"], indirect=True)
-def test_downstream_context_carries_bound_verified_producer_review(review_setup):
-    from reverse_agent.platform_v1.artifact_handoff import bind_consumer_input
+def test_downstream_context_carries_bound_verified_producer_review(review_setup, monkeypatch, tmp_path):
+    import subprocess
+    from reverse_agent.platform_v1 import artifact_handoff as artifacts
     from reverse_agent.platform_v1.context_builder import _producer_review_context
     from reverse_agent.platform_v1.control_store import PlatformControlStore
 
-    store, _, _, reviewer, _, _, _ = review_setup
+    store, _, author, reviewer, _, _, _ = review_setup
     assert run_review(review_setup).success
     goal_id = PlatformControlStore(store).goal_id_for_task(reviewer)
     links = {link["plan_task_id"]: link["task_id"] for link in PlatformControlStore(store).list_goal_tasks(goal_id)}
     assert _producer_review_context(store, store.get_task(links["A"])) == ""
-    bind_consumer_input(store, links["C"])
+    artifacts.bind_consumer_input(store, links["C"])
     consumer = store.get_task(links["C"])
     recorded = json.loads(evidence(store, reviewer)[0]["detail"])
     rendered = _producer_review_context(store, consumer)
@@ -153,6 +154,28 @@ def test_downstream_context_carries_bound_verified_producer_review(review_setup)
         "review_evidence_sha256": evidence(store, reviewer)[0]["value"],
         "findings_by_severity": {"high": 0, "low": 0, "medium": 0},
     }
+
+    author_workspace = next(
+        Path(event.metadata["workspace"]) for event in store.get_events(author) if event.type == "WORKSPACE_READY"
+    )
+    assert author_workspace.resolve().is_relative_to(tmp_path.resolve())
+    retained = author_workspace.with_name(author_workspace.name + "-hold")
+    author_workspace.rename(retained)
+    try:
+        def refuse_restore(*args, **kwargs):
+            raise AssertionError("a context read must not restore a worktree")
+        with monkeypatch.context() as local:
+            local.setattr(artifacts, "_restore_reclaimed_worktree", refuse_restore)
+            unverified = json.loads(_producer_review_context(store, consumer).splitlines()[-1])
+            assert unverified == {"review_task_id": reviewer, "verdict": "UNVERIFIED"}
+    finally:
+        retained.rename(author_workspace)
+
+    def timeout(*args, **kwargs):
+        raise subprocess.TimeoutExpired("git", 1)
+    with monkeypatch.context() as local:
+        local.setattr(model_review, "verified_evidence", timeout)
+        assert json.loads(_producer_review_context(store, consumer).splitlines()[-1])["verdict"] == "UNVERIFIED"
 
     store._conn.execute("DELETE FROM task_evidence WHERE task_id = ? AND category = 'ModelReview'", (reviewer,))
     unverified = json.loads(_producer_review_context(store, consumer).splitlines()[-1])

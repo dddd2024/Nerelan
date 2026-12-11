@@ -485,9 +485,14 @@ def require_independent(actual_models, selected_model, authors, groups=None):
         raise TaskStoreError("review_not_independent")
 
 
-def verified_evidence(store, task, run, *, require_accept=True):
-    """Read-only verification for terminal shortcuts and host validation."""
-    binding = artifacts.bind_consumer_input(store, task.id, allow_create=False)
+def verified_evidence(store, task, run, *, require_accept=True, restore_missing_worktree=True):
+    """Verify retained review evidence, optionally without restoring missing worktrees."""
+    if restore_missing_worktree:
+        binding = artifacts.bind_consumer_input(store, task.id, allow_create=False)
+    else:
+        binding = artifacts.bind_consumer_input(store, task.id, allow_create=False, restore_missing_worktree=False)
+    if not restore_missing_worktree and binding is not None and "conflict_merge" in binding:
+        raise TaskStoreError("model_review_context_merge_proof_unavailable")
     _, _, authors = review_authors(store, task, binding)
     rows = [row for row in task.evidence_refs if row.get("category") == CATEGORY
             and row.get("label") == task.execution_id]
