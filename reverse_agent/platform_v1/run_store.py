@@ -25,7 +25,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import wraps
 from threading import RLock
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from .history_pagination import decode_cursor, encode_cursor, page_limit
 from .usage_ledger import cost_equivalent_units
@@ -1068,8 +1068,16 @@ class TaskStore:
                 "reason_code": reason,
             }
 
-    def cancel_queued_task(self, task_id: str) -> QueueCancelOutcome:
+    def cancel_queued_task(
+        self, task_id: str, *, scope_check: Callable[[], bool] | None = None,
+        operation_id: str = "",
+    ) -> QueueCancelOutcome:
         """Atomically cancel only a never-claimed queued task.
+
+        A trusted caller may provide a read-only scope check against the same
+        store. It runs inside SQLite's writer transaction, so a different
+        connection cannot change Goal ownership after validation. An optional
+        operation ID correlates the committed event with the caller's intent.
 
         All execution-history checks, the conditional status update, and the
         fixed semantic event share one SQLite ``BEGIN IMMEDIATE`` transaction.
@@ -1088,7 +1096,8 @@ class TaskStore:
                     cur.execute("ROLLBACK")
                     raise TaskStoreError(f"task_not_found:{task_id}")
                 status = str(row["status"])
-                reason = self._queue_cancel_reason_locked(task_id, status)
+                reason = ("GOAL_SCOPE_CHANGED" if scope_check is not None and not scope_check()
+                          else self._queue_cancel_reason_locked(task_id, status))
                 if reason == "ALREADY_CANCELLED":
                     cur.execute("COMMIT")
                     return QueueCancelOutcome(
@@ -1141,7 +1150,7 @@ class TaskStore:
                     title="Queued task cancelled",
                     description="Queued task cancellation completed",
                     raw_log="",
-                    metadata={},
+                    metadata={"operation_id": operation_id} if operation_id else {},
                 )
                 cur.execute("COMMIT")
                 return QueueCancelOutcome(
