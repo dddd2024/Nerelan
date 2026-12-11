@@ -659,6 +659,7 @@ class UnattendedCoordinator:
         if window is not None and self.publication is not None and self.goals is not None:
             from . import artifact_handoff as artifacts
             from .github_adapter import GitHubAdapterError
+            from .publication_controller import PublicationController
             for task_id in self.control_store.ready_window_tasks(window.id):
                 task = self.store.get_task(task_id)
                 if task.status != "READY_FOR_REVIEW":
@@ -667,9 +668,16 @@ class UnattendedCoordinator:
                 if not accepted:
                     continue
                 goal = self.control_store.get_goal(self.control_store.goal_id_for_task(task.id))
-                landing = self.control_store.landing_progress(goal.id)
                 if goal.window_id != window.id:
                     continue
+                try:
+                    if (task.repository == goal.repository
+                            and not PublicationController.allows_github_landing(goal.repository)):
+                        continue
+                except TaskStoreError as exc:
+                    self._last_error = str(exc)
+                    continue
+                landing = self.control_store.landing_progress(goal.id)
                 if self._refresh_disk_hold():
                     # publish_and_review may claim and run a review (a repaired step
                     # relinks a fresh one), so even reviewed work waits for space.
