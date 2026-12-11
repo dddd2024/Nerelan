@@ -611,6 +611,81 @@ def admit(host, goal_ids, *, confirm=None, **overrides):
     return host._owner_admit_window(goal_ids=goal_ids, **request), shown
 
 
+def test_research_source_admission_keeps_shared_window_but_blocks_publication(setup, tmp_path):
+    import subprocess
+
+    from reverse_agent.platform_v1.landing_loop import LandingLoopController
+    from reverse_agent.platform_v1.publication_controller import PublicationController
+
+    def git(*args):
+        return subprocess.check_output(["git", "-C", str(tmp_path), *args], text=True).strip()
+
+    git("init", "-b", "main")
+    git("-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
+        "-c", "commit.gpgSign=false", "commit", "--allow-empty", "-m", "approved local source")
+    approved = git("rev-parse", "HEAD")
+    host = setup.host
+    goals, control = host._goal_service, host._control_store
+    ordinary = setup.planned("github", "codex", "pinned")
+    window, _ = admit(host, [ordinary.id], hours=0, max_tasks=0, continuous=True,
+                      max_concurrent=3, capabilities=WITH_LANDING)
+    research = control.create_research_goal(
+        campaign_id="local", round_number=1, repository=ordinary.repository, executor_kind="codex",
+        binding_ref="pinned", objective="Preserve the collected archive", base_commit=approved,
+    )
+    research = goals.plan(research.id, expected_revision=research.revision, tasks=[{
+        "id": "T001", "title": "Document", "instruction": "Document the archive",
+    }]).goal
+    report = host._owner_window_admission.preflight(
+        [research.id], hours=0, max_tasks=0, continuous=True, max_concurrent=3,
+        max_retries=2, capabilities=WITH_LANDING, append_to_window=window.id,
+    )
+    assert report["ok"], report["checks"]
+    assert report["scope"]["base_sha"] == approved
+    attached, _ = admit(host, [research.id], hours=0, max_tasks=0, continuous=True,
+                        max_concurrent=3, capabilities=WITH_LANDING, append_to_window=window.id)
+    assert attached.id == window.id
+    assert set(attached.capabilities) == set(WITH_LANDING)
+    evidence = setup.db._conn.execute(
+        "SELECT evidence_json FROM platform_operation_receipts WHERE operation_type = ? AND subject_id = ?",
+        (OWNER_WINDOW_RECEIPT, research.id),
+    ).fetchone()
+    receipt = json.loads(evidence["evidence_json"])
+    assert receipt["base_sha"] == approved and receipt["research_local_only"] is True
+    ordinary_task = setup.db.get_task(control.list_goal_tasks(ordinary.id)[0]["task_id"])
+    assert ordinary_task.branch == "a" * 40
+    control.require_github_goal(ordinary.id)
+    control.check_owner_landing_scope(window, ordinary.id)
+
+    task_id = control.list_goal_tasks(research.id)[0]["task_id"]
+    assert setup.db.get_task(task_id).branch == approved
+    for status in ("PREPARING_WORKSPACE", "RUNNING", "VALIDATING", "READY_FOR_REVIEW"):
+        setup.db.transition_to(task_id, status)
+
+    def unexpected(*_args, **_kwargs):
+        pytest.fail("a local-only Goal reached the GitHub runner or inherited authority")
+
+    autonomy = SimpleNamespace(authorize=unexpected)
+    publication = PublicationController(store=setup.db, control_store=control,
+                                        autonomy=autonomy, runner=unexpected)
+    landing = LandingLoopController(control_store=control, autonomy=autonomy,
+                                    github=SimpleNamespace(observe_pr=unexpected))
+    checks = (
+        lambda: publication.publish(task_id, window_id=window.id, base_branch="main", allowed_paths=["archive.txt"]),
+        lambda: publication.publish_artifact(task_id, window_id=window.id, goal_id=research.id),
+        lambda: publication.reconcile_pending_publication(task_id, window_id=window.id),
+        lambda: publication.sync_round_limit_body(task_id, goal_id=research.id),
+        lambda: landing.publish_and_review(task_id, window_id=window.id, publication=publication,
+                                           goals=goals, execution=None, workspace_root=str(tmp_path)),
+        lambda: landing._authorize({"goal_id": research.id}, window.id, "review_comment"),
+        lambda: control.check_owner_landing_scope(window, research.id),
+    )
+    for check in checks:
+        with pytest.raises(TaskStoreError, match="research_goal_local_only"):
+            check()
+    assert control.get_publication(task_id) is None
+
+
 def untouched(s, *goals):
     control = s.host._control_store
     assert control.list_windows() == ()

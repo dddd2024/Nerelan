@@ -384,6 +384,13 @@ class PlatformControlStore:
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS platform_research_goal_sources (
+                    goal_id TEXT PRIMARY KEY REFERENCES platform_goals(id),
+                    campaign_id TEXT NOT NULL,
+                    round_number INTEGER NOT NULL,
+                    repository TEXT NOT NULL,
+                    base_commit TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS platform_goal_task_links (
                     goal_id TEXT NOT NULL REFERENCES platform_goals(id),
                     goal_revision INTEGER NOT NULL,
@@ -1116,6 +1123,54 @@ class PlatformControlStore:
             )
             return self.get_goal(goal_id)
 
+    def create_research_goal(
+        self, *, campaign_id: str, round_number: int, base_commit: str, objective: str,
+        repository: str, executor_kind: str, binding_ref: str,
+    ) -> GoalRecord:
+        """Create an immutable local-only Goal and its source in one writer transaction."""
+        if (not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,100}", campaign_id)
+                or type(round_number) is not int or round_number < 1
+                or not re.fullmatch(r"[0-9a-f]{40}", base_commit)):
+            raise TaskStoreError("research_goal_source_invalid")
+        key = f"{campaign_id}-round-{round_number}"
+        source = {"campaign_id": campaign_id, "round_number": round_number,
+                  "repository": repository, "base_commit": base_commit}
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                existing = self._conn.execute(
+                    "SELECT id FROM platform_goals WHERE idempotency_key = ?", (key,),
+                ).fetchone()
+                goal = self.create_goal(
+                    title=f"{campaign_id} round {round_number}", objective=objective,
+                    repository=repository, idempotency_key=key, executor_kind=executor_kind,
+                    orchestration_mode="agent_team", binding_ref=binding_ref,
+                )
+                if existing is None:
+                    self._conn.execute(
+                        "INSERT INTO platform_research_goal_sources VALUES (?, ?, ?, ?, ?)",
+                        (goal.id, campaign_id, round_number, repository, base_commit),
+                    )
+                elif self.research_goal_source(goal.id) != source:
+                    raise TaskStoreError("research_goal_source_conflict")
+                self._conn.execute("COMMIT")
+                return goal
+            except BaseException:
+                self._conn.execute("ROLLBACK")
+                raise
+
+    def research_goal_source(self, goal_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT campaign_id, round_number, repository, base_commit "
+                "FROM platform_research_goal_sources WHERE goal_id = ?", (goal_id,),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def require_github_goal(self, goal_id: str) -> None:
+        if self.research_goal_source(goal_id) is not None:
+            raise TaskStoreError("research_goal_local_only")
+
     def get_goal(self, goal_id: str) -> GoalRecord:
         with self._lock:
             row = self._conn.execute(
@@ -1241,6 +1296,9 @@ class PlatformControlStore:
             raise TaskStoreError("goal_configuration_invalid")
         with self._lock:
             current = self.get_goal(goal_id)
+            if repository is not None and repository.strip() != current.repository:
+                if self.research_goal_source(goal_id) is not None:
+                    raise TaskStoreError("research_goal_source_conflict")
             configuring = any(value is not None for value in (repository, executor_kind, orchestration_mode, binding_ref))
             if current.revision != expected_revision:
                 raise TaskStoreError("goal_revision_mismatch")
@@ -1450,6 +1508,7 @@ class PlatformControlStore:
 
     def check_owner_landing_scope(self, window: AutonomousWindowRecord, goal_id: str, *, identity: str = "") -> None:
         """Owner Window landing must match a confirmed Goal scope (or continuous landing window)."""
+        self.require_github_goal(goal_id)
         if not self.is_owner_window(window):
             return  # Trusted internal landing policies retain their existing path.
         with self._lock:

@@ -1853,6 +1853,30 @@ class ResearchLoopTests(unittest.TestCase):
         self.assertEqual(self.round()["state"], "RESULTS_IMPORTED")
         self.assertEqual(self.git("status", "--porcelain"), "")
 
+    def test_local_source_push_denial_survives_a_config_restart(self):
+        self.launch()
+        self.config["freeze_local_source"] = True
+        write_json(self.file, self.config)
+        self.tick()
+        self.assertTrue(self.state()["freeze_local_source"])
+        self.config.update(freeze_local_source=False, push=True)
+        write_json(self.file, self.config)
+
+        self.complete([self.task("task", {"RESEARCH_LOG.md": "round 1"})])
+        for _ in range(4):
+            self.tick()
+        loop = self.loop()
+        original = loop._git
+
+        def refuse_push(*args, **kwargs):
+            self.assertNotEqual(args[0], "push")
+            return original(*args, **kwargs)
+
+        with patch.object(loop, "_git", side_effect=refuse_push):
+            loop.tick()
+        self.assertEqual(self.round()["state"], "DONE")
+        self.assertNotIn("push_attempted", self.round())
+
     def test_dirty_repository_preserved(self):
         self.launch()
         self.complete([self.task("task", {"research": "new evidence"})])
@@ -1967,6 +1991,110 @@ class ResearchLoopTests(unittest.TestCase):
         self.assertEqual(goal.status, "RUNNING")
         self.assertEqual(goal.idempotency_key, "campaign-round-1")
         self.assertEqual(len(control.list_goal_tasks(goal.id)), 1)
+
+    def test_local_source_is_frozen_across_loop_restart_planning_and_retry(self):
+        from reverse_agent.platform_v1.agent_planner import AgentPlanner
+        from reverse_agent.platform_v1.autonomy import AutonomyService
+        from reverse_agent.platform_v1.capability_registry import CapabilityRegistry
+        from reverse_agent.platform_v1.control_store import PlatformControlStore
+        from reverse_agent.platform_v1.functional_validation import load_contract
+        from reverse_agent.platform_v1.goal_service import GoalService
+        from reverse_agent.platform_v1.repository_preparation import prepare_linked_worktree
+        from reverse_agent.platform_v1.run_store import TaskStore
+
+        self.config["freeze_local_source"] = True
+        write_json(self.file, self.config)
+        self.git("update-ref", "refs/remotes/origin/main", self.base)
+        marker = self.repo / "archive.txt"
+        marker.write_text("already collected\n")
+        self.git("add", "archive.txt")
+        self.git("commit", "-m", "approved local archive")
+        approved = self.git("rev-parse", "HEAD")
+        store = TaskStore(str(self.root / "goal-source.sqlite"))
+        self.addCleanup(store._conn.close)
+        control = PlatformControlStore(store)
+        self.goals = GoalService(store=store, control_store=control,
+                                 roster_resolver=lambda role: ("codex", "binding"))
+        now = datetime.now(timezone.utc)
+        AutonomyService(control_store=control, capabilities=CapabilityRegistry()).activate({
+            "policy_id": "research", "policy_revision": 1, "owner_identity": "fixture",
+            "starts_at": (now - timedelta(seconds=5)).isoformat(),
+            "expires_at": (now + timedelta(hours=1)).isoformat(), "repositories": ["owner/research"],
+            "capabilities": ["execute_task", "validate_task"], "max_concurrent_tasks": 2,
+            "max_tasks": 10, "max_retries": 1, "confirmation": "ACTIVATE",
+        })
+        observed = []
+
+        def runner(*, repo_dir, **_kwargs):
+            observed.append(subprocess.check_output(["git", "-C", repo_dir, "rev-parse", "HEAD"], text=True).strip())
+            self.assertEqual((Path(repo_dir) / "archive.txt").read_text(), "already collected\n")
+            return json.dumps({"acceptance_criteria": ["Document the existing archive"], "tasks": [{
+                "id": "T001", "title": "Document the archive", "instruction": "Use existing evidence",
+                "validation_checks": [{"profile_id": "python_pytest", "working_directory": "."}],
+                "allowed_paths": ["docs/**"],
+            }]})
+
+        self.planner = AgentPlanner(
+            goal_service=self.goals, roster_resolver=lambda role: ("codex", "binding"),
+            binding_model=lambda ref: "fixture", repo_dir_for=lambda repository: str(self.repo),
+            runner=runner, workspace_root=self.root / "planner",
+        )
+        start = self.planner.start
+        with patch.dict(os.environ, {"REVERSE_AGENT_REPO_DIR": str(self.repo)}), patch.object(
+                self.planner, "start", side_effect=lambda *a, **kw: start(*a, **kw, background=False)):
+            self.tick()
+            self.assertEqual(self.round()["source_commit"], approved)
+            marker.write_text("later working baseline\n")
+            self.git("commit", "-am", "later branch tip")
+            for _ in range(3):
+                self.tick()
+            goal = control.get_goal(self.round()["goal_id"])
+            self.assertEqual(goal.status, "RUNNING")
+            first = store.get_task(control.list_goal_tasks(goal.id)[0]["task_id"])
+            self.assertEqual(first.branch, approved)
+            self.assertEqual(load_contract(first)["base_commit"], approved)
+            self.assertEqual(observed, [approved])
+            self.assertEqual(self.git("rev-parse", "refs/remotes/origin/main"), self.base)
+            store.classify_failure(first.id, classification="executor_failed", detail="fixture")
+            self.goals.roster_resolver = lambda role: ("opencode", "another-binding")
+            result = self.goals.owner_retry(goal.id, "T001", expected_revision=goal.revision)
+            second = store.get_task(result["to_task_id"])
+            self.assertEqual(second.branch, approved)
+            self.assertEqual(load_contract(second)["base_commit"], approved)
+            worktree, base = prepare_linked_worktree(second.id, self.root / "execution", None,
+                repo_dir_value=str(self.repo), base_ref=second.branch)
+            self.assertEqual(base, approved)
+            self.assertEqual((worktree / "archive.txt").read_text(), "already collected\n")
+            self.assertEqual(store.get_task(first.id).status, "FAILED")
+            store.classify_failure(second.id, classification="executor_failed", detail="fixture")
+            with patch("reverse_agent.platform_v1.goal_service.git_output",
+                       side_effect=TaskStoreError("functional_git_observation_failed")), patch.object(
+                    self.goals, "roster_resolver", side_effect=AssertionError("retry routing before source check")):
+                with self.assertRaisesRegex(TaskStoreError, "research_goal_source_unavailable"):
+                    self.goals.owner_retry(goal.id, "T001", expected_revision=goal.revision)
+            self.assertEqual(control.list_goal_tasks(goal.id)[0]["task_id"], second.id)
+
+    def test_missing_local_source_blocks_before_planner_selection(self):
+        from reverse_agent.platform_v1.agent_planner import AgentPlanner
+        from reverse_agent.platform_v1.control_store import PlatformControlStore
+        from reverse_agent.platform_v1.goal_service import GoalService
+        from reverse_agent.platform_v1.run_store import TaskStore
+
+        store = TaskStore(str(self.root / "missing-source.sqlite"))
+        self.addCleanup(store._conn.close)
+        control = PlatformControlStore(store)
+        goal = control.create_research_goal(
+            campaign_id="campaign", round_number=1, base_commit="a" * 40,
+            repository="owner/research", objective="Existing evidence", executor_kind="codex", binding_ref="binding",
+        )
+        goals = GoalService(store=store, control_store=control)
+        with patch.dict(os.environ, {"REVERSE_AGENT_REPO_DIR": str(self.repo)}), patch(
+                "reverse_agent.platform_v1.agent_planner.build_fast_path_plan",
+                side_effect=AssertionError("preparation must precede any planner selection")):
+            planner = AgentPlanner(goal_service=goals, roster_resolver=None, binding_model=None, repo_dir_for=None)
+            with self.assertRaisesRegex(TaskStoreError, "research_goal_source_unavailable"):
+                planner.start(goal.id, expected_revision=goal.revision)
+        self.assertEqual(control.list_goal_tasks(goal.id), ())
 
     def test_host_lifecycle_uses_fakes_without_sockets_or_providers(self):
         from reverse_agent.platform_v1 import trusted_host

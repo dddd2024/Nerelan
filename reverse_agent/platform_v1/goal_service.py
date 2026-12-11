@@ -30,7 +30,8 @@ from .repository_workspace import (
 )
 from .run_store import ORPHANED_PREPARATION, TaskStore, TaskStoreError, _utc_now, pre_dispatch_interruption
 from .functional_validation import (
-    freeze_contract, functional_evidence, load_contract, normalize_allowed_paths, normalize_checks, repository_base,
+    freeze_contract, functional_evidence, git_output, load_contract, normalize_allowed_paths, normalize_checks,
+    repository_base,
 )
 from .quota_guard import LIMIT_HIT
 from .model_router import task_traits
@@ -745,6 +746,22 @@ class GoalService:
         outcome = self.control_store.rebind_goal_to_window(goal_id, window_id=window_id)
         return {**outcome, "goal": self.detail(goal_id)}
 
+    def research_source_base(self, goal: GoalRecord) -> str:
+        source = self.control_store.research_goal_source(goal.id)
+        if source is None:
+            return ""
+        if source["repository"] != goal.repository:
+            raise TaskStoreError("research_goal_source_conflict")
+        commit = source["base_commit"]
+        try:
+            root = resolve_repository_workspace(goal.repository).repo_dir
+            resolved = git_output(root, "rev-parse", "--verify", f"{commit}^{{commit}}")
+        except (RepositoryWorkspaceError, TaskStoreError, OSError, subprocess.SubprocessError) as exc:
+            raise TaskStoreError("research_goal_source_unavailable") from exc
+        if resolved != commit:
+            raise TaskStoreError("research_goal_source_unavailable")
+        return commit
+
     def _launch(self, goal_id: str, *, expected_revision: int, window_id: str,
                 probe_availability: bool = True, _owner_window_admission: bool = False) -> GoalRecord:
         goal = self.control_store.get_goal(goal_id)
@@ -796,6 +813,7 @@ class GoalService:
             if item.validation_command_id:
                 # A standalone check needs the retired delegated policy authority (#1575).
                 raise TaskStoreError("unsupported_standalone_validation_command")
+        research_base = self.research_source_base(goal)
         routes, decisions = self._route_tasks(goal, planned_tasks, window_id=window_id,
                                               probe_availability=probe_availability)
         if any(kind in {"opencode", "codex", "claude_code"} for kind, _, _ in routes):
@@ -806,10 +824,13 @@ class GoalService:
                     str(exc)
                 )
 
-        functional_base = repository_base(goal.repository) if any(
-            kind in {"codex", "claude_code"} for kind, _, _ in routes) or any(
-            raw.get("validation_checks") for raw in goal.tasks
-        ) or any((decision or {}).get(_INITIAL_WAIT) for decision in decisions.values()) else ""
+        functional_base = research_base
+        if not functional_base and (
+            any(kind in {"codex", "claude_code"} for kind, _, _ in routes)
+            or any(raw.get("validation_checks") for raw in goal.tasks)
+            or any((decision or {}).get(_INITIAL_WAIT) for decision in decisions.values())
+        ):
+            functional_base = repository_base(goal.repository)
         for seq, raw in enumerate(goal.tasks):
             plan_task = self._normalize_task(raw, seq=seq)
             executor_kind, binding_ref, orchestration_mode = routes[seq]
@@ -821,12 +842,13 @@ class GoalService:
                         "goal_artifact_digest": goal.artifact_digest, "plan_task_id": plan_task.id}
                 else:
                     decision.pop(_INITIAL_WAIT)
+            pinned_branch = research_base or executor_kind in {"codex", "claude_code"} or (decision or {}).get(_INITIAL_WAIT)
             task = self.store.create_task(
                 title=self._execution_title(goal, plan_task),
                 repository=goal.repository,
                 executor_kind=executor_kind,
                 binding_ref=binding_ref,
-                branch=functional_base if executor_kind in {"codex", "claude_code"} or (decision or {}).get(_INITIAL_WAIT) else "",
+                branch=functional_base if pinned_branch else "",
                 permission_profile="AUTONOMOUS_WINDOW",
                 policy_ref=window.policy_id,
                 idempotency_key=f"goal:{goal.id}:r{goal.revision}:{plan_task.id}",
@@ -2261,6 +2283,8 @@ class GoalService:
         earliest_delay: float | None = None
         if self.stop_if_source_closed(goal_id):
             return ()
+        goal = self.control_store.get_goal(goal_id)
+        research_base = self.research_source_base(goal)
         repairs = self._repair_rejected_reviews(goal_id)
         goal = self.control_store.get_goal(goal_id)
         if (goal.orchestration_mode != "agent_team" or not goal.window_id
@@ -2614,7 +2638,7 @@ class GoalService:
             task = self.store.create_task(
                 title=self._execution_title(goal, plan_task), repository=goal.repository,
                 executor_kind=executor_kind, binding_ref=binding_ref,
-                branch=base if native or miss or overloaded or retained is not None else "",
+                branch=base if research_base or native or miss or overloaded or retained is not None else "",
                 permission_profile="AUTONOMOUS_WINDOW", policy_ref=window.policy_id,
                 idempotency_key=f"goal:{goal.id}:r{goal.revision}:{plan_task.id}:e{step}",
                 orchestration_mode="single",
@@ -2897,6 +2921,7 @@ class GoalService:
             raise TaskStoreError("goal_revision_conflict")
         if goal.orchestration_mode != "agent_team":
             raise TaskStoreError("owner_retry_not_agent_team")  # only planned steps have attempts to retry
+        research_base = self.research_source_base(goal)
         if not goal.window_id:
             raise TaskStoreError("owner_retry_no_active_window")
         window = self.control_store.get_window(goal.window_id)
@@ -3015,7 +3040,7 @@ class GoalService:
                 task = self.store.create_task(
                     title=self._execution_title(goal, plan_task), repository=goal.repository,
                     executor_kind=executor_kind, binding_ref=binding_ref,
-                    branch=base if (native or retained is not None) else "",
+                    branch=base if research_base or native or retained is not None else "",
                     permission_profile="AUTONOMOUS_WINDOW", policy_ref=window.policy_id,
                     idempotency_key=f"goal:{goal.id}:r{goal.revision}:{plan_task.id}:e{step}",
                     orchestration_mode="single",
@@ -3126,13 +3151,23 @@ class GoalService:
             return None
         return snapshot
 
-    @staticmethod
-    def _approved_base(failed: Any) -> str:
+    def _approved_base(self, failed: Any) -> str:
         """The base the Goal's launch froze for this task, never the repository's current HEAD."""
         bases = {contract["base_commit"] for contract in (load_contract(failed), load_handoff_contract(failed))
                  if contract is not None}
         if failed.executor_kind in {"codex", "claude_code"} and re.fullmatch(r"[0-9a-f]{40}", failed.branch or ""):
             bases.add(failed.branch)
+        try:
+            goal_id = self.control_store.goal_id_for_task(failed.id)
+        except TaskStoreError as exc:
+            if str(exc) != f"goal_link_not_found:{failed.id}":
+                raise
+        else:
+            source = self.control_store.research_goal_source(goal_id)
+            if source is not None:
+                bases.add(self.research_source_base(self.control_store.get_goal(goal_id)))
+                if failed.branch:
+                    bases.add(failed.branch)
         if len(bases) > 1:
             raise TaskStoreError("escalation_base_ambiguous")
         return next(iter(bases), "")
