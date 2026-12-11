@@ -457,15 +457,19 @@ class ResearchLoop:
                       else "goal launch reconciled")
             self._event(record, "LAUNCHED", detail, path)
         elif state == "LAUNCHED":
-            goal = self.goals.detail(record["goal_id"])
+            goal = self.goals.timeline_snapshot(record["goal_id"])
             tasks = goal.get("task_links", [])
             terminal = {"READY_FOR_REVIEW", "READY_FOR_REVIEW_FIXTURE", "FAILED", "BLOCKED", "CANCELLED", "INTERRUPTED"}
             # GoalService reports BLOCKED as soon as one task fails. Let any
             # already-running siblings finish before freezing their commits.
-            if any(t["status"] in {"PREPARING_WORKSPACE", "RUNNING", "RUNNING_FIXTURE", "VALIDATING"} for t in tasks):
+            statuses = {task["status"] for task in tasks}
+            if statuses & {"PREPARING_WORKSPACE", "RUNNING", "RUNNING_FIXTURE", "VALIDATING"}:
                 return
             goal_terminal = goal["status"] in {"COMPLETED", "FAILED", "BLOCKED", "CANCELLED", "INTERRUPTED"}
-            if not goal_terminal and (not tasks or not all(t["status"] in terminal for t in tasks)):
+            # GoalService keeps RUNNING through a rejected review's repair and
+            # re-review, even when the repaired author has already validated.
+            if not goal_terminal and (
+                    not statuses or statuses - terminal or statuses & {"FAILED", "BLOCKED", "CANCELLED"}):
                 return
             if not goal_terminal and self._awaiting_resume(record, tasks, window, path):
                 return
@@ -487,9 +491,19 @@ class ResearchLoop:
                         task["commit_sha"] = ""
                         task["commit_error"] = str(exc)
             record["interrupted"] = goal["status"] == "INTERRUPTED" or any(t["status"] == "INTERRUPTED" for t in tasks)
+            record["goal_status_at_snapshot"] = goal["status"]
             record["goal_failed"] = goal["status"] != "COMPLETED"
             self._event(record, "GOAL_DONE", "terminal task evidence captured", path)
         elif state == "GOAL_DONE":
+            if not record["integrations"] and not record.get("merging"):
+                goal = self.goals.timeline_snapshot(record["goal_id"])
+                if self._terminal_snapshot_changed(record, goal):
+                    snapshot_fields = ("goal_revision", "goal_status_at_snapshot", "goal_failed", "interrupted", "tasks")
+                    record.setdefault("superseded_task_snapshots", []).append({
+                        key: record.pop(key) for key in snapshot_fields if key in record
+                    })
+                    self._event(record, "LAUNCHED", "Goal task evidence changed before integration", path)
+                    return
             self._integrate(campaign, record, path)
         elif state == "INTEGRATED":
             orphaned = self._orphaned_jobs(n, record)
@@ -565,6 +579,17 @@ class ResearchLoop:
                        "FAILED" if record.get("goal_failed") else "DONE")
             self._event(record, outcome, "round finished", path)
             self._settle_failed_round_queue(campaign, record, path)
+
+    @staticmethod
+    def _terminal_snapshot_changed(record, goal):
+        def task_states(tasks):
+            return {(task.get("plan_task_id"), task["task_id"], task["status"]) for task in tasks}
+        return (
+            record.get("goal_revision") != goal.get("revision")
+            or record.get("goal_status_at_snapshot", goal["status"]) != goal["status"]
+            or record.get("goal_failed") != (goal["status"] != "COMPLETED")
+            or task_states(record["tasks"]) != task_states(goal.get("task_links", []))
+        )
 
     def _awaiting_resume(self, record, tasks, window, path):
         """An INTERRUPTED task the coordinator can still resume keeps its round open (#1320).
