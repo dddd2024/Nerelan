@@ -37,7 +37,8 @@ class Disk:
 
 
 class Host:
-    def __init__(self, tmp_path, disk, *, concurrent=3, landing_loop=None, publication=None):
+    def __init__(self, tmp_path, disk, *, concurrent=3, landing_loop=None, publication=None,
+                 capabilities=("execute_task",)):
         self.tmp_path, self.disk = tmp_path, disk
         self.store = TaskStore(":memory:")
         self.control = PlatformControlStore(self.store)
@@ -48,20 +49,23 @@ class Host:
             "policy_id": "disk-window", "policy_revision": 1, "owner_identity": "owner",
             "starts_at": (now - timedelta(seconds=2)).isoformat(),
             "expires_at": (now + timedelta(hours=1)).isoformat(),
-            "repositories": ["dddd2024/Nerelan"], "capabilities": ["execute_task"],
+            "repositories": ["dddd2024/Nerelan"], "capabilities": list(capabilities),
             "max_concurrent_tasks": concurrent, "max_tasks": 100, "max_retries": 0,
             "confirmation": "ACTIVATE"})
         self.ran: list[str] = []
         self.guard = workspace_reclaim.DispatchDiskGuard(tmp_path, disk_usage=disk)
         self.execute = self.finish
 
-    def goal(self, name, count=1, chain=False):
+    def goal(self, name, count=1, chain=False, *, planned_tasks=None):
         goal = self.goals.create({
             "objective": name, "repository": "dddd2024/Nerelan", "idempotency_key": "disk-" + name,
             "executor_kind": "deterministic_fixture", "orchestration_mode": "single"})
-        self.goals.plan(goal.id, expected_revision=1, tasks=[
-            {"id": f"T{i:03d}", "title": name, "instruction": name,
-             **({"dependencies": [f"T{i - 1:03d}"]} if chain and i else {})} for i in range(count)])
+        if planned_tasks is None:
+            planned_tasks = [
+                {"id": f"T{i:03d}", "title": name, "instruction": name,
+                 **({"dependencies": [f"T{i - 1:03d}"]} if chain and i else {})} for i in range(count)
+            ]
+        self.goals.plan(goal.id, expected_revision=1, tasks=planned_tasks)
         self.goals.approve(goal.id, expected_revision=1)
         self.goals.launch(goal.id, expected_revision=1, window_id=self.window.id)
         return goal.id, [row["task_id"] for row in self.control.list_goal_tasks(goal.id)]
@@ -240,10 +244,18 @@ def test_broken_guard_never_stops_dispatch(tmp_path):
 
 
 def test_landing_starts_no_review_but_gated_merges_continue(tmp_path, monkeypatch):
-    from reverse_agent.platform_v1 import artifact_handoff
+    from reverse_agent.platform_v1 import artifact_handoff, goal_service
+
     published, ticked = [], []
-    host = Host(tmp_path, Disk(1.0))
-    _, [task_id] = host.goal("landing")
+    host = Host(tmp_path, Disk(1.0), capabilities=("execute_task", "validate_task"))
+    monkeypatch.setattr(goal_service, "repository_base", lambda _: "a" * 40)
+    checks = [{"profile_id": "python_pytest", "working_directory": "."}]
+    _, [task_id, reviewer] = host.goal("landing", planned_tasks=[
+        {"id": "source", "title": "Source", "instruction": "Implement", "validation_checks": checks},
+        {"id": "review", "title": "Review", "instruction": "Review", "kind": "review",
+         "capability": "validate_task", "dependencies": ["source"], "validation_checks": checks,
+         "artifact_input": {"plan_task_id": "source"}},
+    ])
     _, [queued] = host.goal("queued")
     host.store._conn.execute("UPDATE tasks SET status='READY_FOR_REVIEW' WHERE id=?", (task_id,))
     host.store._conn.commit()
@@ -262,8 +274,9 @@ def test_landing_starts_no_review_but_gated_merges_continue(tmp_path, monkeypatc
     host.disk.free_gb = 50
     coordinator.tick()
     assert published == [task_id]
-    assert host.ran == [] and host.store.get_task(queued).status == "QUEUED"
-    assert coordinator.status()["disk"]["waiting_task_ids"] == [queued]
+    assert host.ran == []
+    assert host.store.get_task(queued).status == host.store.get_task(reviewer).status == "QUEUED"
+    assert set(coordinator.status()["disk"]["waiting_task_ids"]) == {reviewer, queued}
 
 
 def test_space_lost_between_claims_holds_the_rest(tmp_path):
