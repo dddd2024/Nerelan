@@ -1237,7 +1237,7 @@ class PlatformControlStore:
             return None
         campaign_id, separator, number = str(goal["idempotency_key"]).rpartition("-round-")
         if (not separator or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,100}", campaign_id)
-                or not re.fullmatch(r"[1-9][0-9]{0,17}", number)):
+                or not re.fullmatch(r"[1-9][0-9]{0,18}", number) or int(number) > (1 << 63) - 1):
             return None
         return campaign_id, str(goal["repository"]), int(number)
 

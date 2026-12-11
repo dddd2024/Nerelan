@@ -1561,7 +1561,7 @@ class ResearchLoopTests(unittest.TestCase):
                 binding_ref="binding", status="RUNNING", usage_status="unknown",
             )
         later_goal = control.create_research_goal(
-            campaign_id="campaign", round_number=3, base_commit=self.base,
+            campaign_id="campaign", round_number=(1 << 63) - 1, base_commit=self.base,
             repository="owner/research", objective="A distinct later plan",
             executor_kind="codex", binding_ref="binding",
         )
