@@ -254,10 +254,10 @@ def codex_pool_no_match_classification(
     from .resource_allowances import gateway_connection
     from .routing_inputs import routing_group_id
 
-    group = routing_group_id(model_id)
-    if not (binding_ref and connection_id and group and gateway_connection({"base_url": base_url})):
+    if not (binding_ref and connection_id and routing_group_id(model_id)
+            and gateway_connection({"base_url": base_url})):
         return None
-    route = json.dumps([binding_ref, group, connection_id, base_url.rstrip("/"), auth_method],
+    route = json.dumps([binding_ref, model_id, connection_id, base_url.rstrip("/"), auth_method],
                        separators=(",", ":"))
     return "codex_turn_failed:resource_pool_no_matching_binding:" + hashlib.sha256(route.encode()).hexdigest()
 

@@ -1597,7 +1597,7 @@ class CombinedTrustedHost:
         # Otherwise an old failure parked later would override a newer success.
         rows = store._conn.execute(
             "SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY binding_ref "
-            "ORDER BY updated_at DESC, rid DESC) AS recency FROM (SELECT rowid AS rid, binding_ref, status, "
+            "ORDER BY updated_at DESC, rid DESC) AS recency FROM (SELECT rowid AS rid, id AS task_id, execution_id, binding_ref, status, "
             "failure_classification, failure_detail, CASE WHEN status = 'BLOCKED' AND failure_classification = "
             "'routing_retry_budget_exhausted' THEN COALESCE(NULLIF(failure_at, ''), updated_at) "
             "ELSE updated_at END AS updated_at FROM tasks)) "
@@ -1762,23 +1762,35 @@ class CombinedTrustedHost:
                 auth_method=connection.get("auth_method", ""),
             ) if binding.get("executor_id") == "codex" else None
         )
+        reason_pool_no_match = "resource_pool_no_matching_binding"
+        cache_key = cache.key(binding, connection)
+        typed_hold_at = max((_iso_epoch(row["updated_at"]) or 0.0 for row in history
+                             if pool_failure and row["failure_classification"] == pool_failure
+                             and row["status"] == "FAILED"), default=0.0)
         for row in history:
             try:
                 at = datetime.fromisoformat(row["updated_at"].replace("Z", "+00:00")).timestamp()
             except (ValueError, TypeError):
                 continue
-            entry = cache.entries.get(cache.key(binding, connection), {})
+            entry = cache.entries.get(cache_key, {})
             if at <= entry.get("observed_at", 0):
                 continue
             classification = row["failure_classification"] or ""
             if row["status"] in {"COMPLETED", "READY_FOR_REVIEW"} or classification in {"MODEL_REFUSED", "deterministic_validation_failure"}:
+                hold_at = max(typed_hold_at, entry.get("observed_at", 0)
+                              if entry.get("reason") == reason_pool_no_match else 0)
+                if pool_failure and hold_at:
+                    verified_at = self._codex_pool_success_at(row, pool_failure)
+                    if verified_at is None or verified_at <= max(hold_at, entry.get("observed_at", 0)):
+                        continue
+                    at = verified_at
                 cache.remember(binding, connection, observation(now=at, success=True))
             elif classification == PLANNER_REPEAT_REASON:
                 cache.remember(binding, connection, observation(now=at, state="UNAVAILABLE",
                     reason=PLANNER_REPEAT_REASON, ttl_seconds=PLANNER_REPEAT_TTL_SECONDS))
             elif row["status"] == "FAILED" and pool_failure and classification == pool_failure:
                 cache.remember(binding, connection, observation(
-                    now=at, state="UNAVAILABLE", reason="resource_pool_no_matching_binding",
+                    now=at, state="UNAVAILABLE", reason=reason_pool_no_match,
                     ttl_seconds=POOL_NO_MATCH_TTL_SECONDS))
             # Durable executors store "MODEL_UNAVAILABLE:<marker>"; the ordinary path stores the bare class.
             elif (refused := REVIEW_REFUSED_RE.search(f"{classification} {row['failure_detail'] or ''}")):
@@ -1832,6 +1844,25 @@ class CombinedTrustedHost:
                         and binding["executor_id"] not in {"codex", "claude_code"}):
                     return {"state": "READY", "reason": "external_session_ready"}
         return result
+
+    def _codex_pool_success_at(self, row: Mapping[str, Any], pool_route: str) -> float | None:
+        store = getattr(self, "_task_store", None)
+        if store is None or not {"task_id", "execution_id"} <= set(row.keys()):
+            return None
+        event = store._conn.execute(
+            "SELECT timestamp, metadata FROM task_events WHERE task_id = ? AND type = 'EXECUTOR_COMPLETED' "
+            "ORDER BY seq DESC LIMIT 1", (row["task_id"],),
+        ).fetchone()
+        if event is None:
+            return None
+        try:
+            fields = json.loads(event["metadata"])
+        except (TypeError, ValueError):
+            return None
+        if (isinstance(fields, dict) and fields.get("executor_kind") == "codex"
+                and fields.get("execution_id") == row["execution_id"] and fields.get("codex_pool_route") == pool_route):
+            return _iso_epoch(event["timestamp"])
+        return None
 
     def _probe_quota_hold(self, binding: Mapping[str, Any]) -> str | None:
         """Why an availability probe must not call this binding now, else None (#1948).

@@ -781,6 +781,18 @@ class CodexExecutor:
                 **(metrics if len(models) == 1 else {}),
             } for model in models])
             return counters
+        resolution = self._binding_resolution
+        pool_route = None
+        if self.KIND == "codex" and resolution is not None and self.gateway_base:
+            from .model_availability import codex_pool_no_match_classification
+            pool_route = codex_pool_no_match_classification(
+                binding_ref=resolution.binding_ref,
+                model_id=self._model_id,
+                connection_id=resolution.connection_id,
+                base_url=self.gateway_base,
+                auth_method=resolution.auth_method,
+            )
+
         try:
             code = self._stream(prepared, prompt, parser)
             if isinstance(code, dict) and "checkpoint_id" in code:
@@ -800,17 +812,8 @@ class CodexExecutor:
         except (ExecutorRuntimeError, OSError) as exc:
             persist_unknown_usage()
             classification = str(exc) if isinstance(exc, ExecutorRuntimeError) else self._e("process_start_failed")
-            resolution = self._binding_resolution
-            if (self.KIND == "codex" and classification == "codex_turn_failed"
-                    and parser.turn.terminal_pool_no_match and resolution is not None and self.gateway_base):
-                from .model_availability import codex_pool_no_match_classification
-                classification = codex_pool_no_match_classification(
-                    binding_ref=resolution.binding_ref,
-                    model_id=self._model_id,
-                    connection_id=resolution.connection_id,
-                    base_url=self.gateway_base,
-                    auth_method=resolution.auth_method,
-                ) or classification
+            if pool_route and classification == "codex_turn_failed" and parser.turn.terminal_pool_no_match:
+                classification = pool_route
             detail = parser.turn.failure_detail
             error = classification if not detail else f"{classification}: {detail}"
             return ExecutorResult(False, -1, "", "", "", error=error,
@@ -833,6 +836,7 @@ class CodexExecutor:
             "description": public_text(turn.final_text), "metadata": {"executor_kind": self.KIND,
                 "final_text": turn.final_text, "usage_status": "observed_tokens" if completed_usage is not None else "unknown",
                 "token_usage": completed_usage, "cost_status": "unknown", "process_exit_code": code,
+                **({"codex_pool_route": pool_route, "execution_id": prepared.execution_id} if pool_route else {}),
                 **({"prior_session_usage_deducted": True} if usage_deducted else {}),
                 **({"cumulative_usage_underflow": True} if usage_underflow else {}),
                 # The agent's own session id is the only key that can join this
