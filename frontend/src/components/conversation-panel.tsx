@@ -25,6 +25,8 @@ import { recentGoals } from "@/components/sidebar";
 import { goalProgressLine } from "@/lib/goal-progress-line";
 import type { PlatformGoal } from "@/lib/platform-client";
 import { cn } from "@/lib/cn";
+import { useGoalDisplayNames } from "@/lib/goal-display-names";
+import { goalTitle } from "@/lib/goal-view";
 import { displayTitle } from "@/lib/display-title";
 import { runStateStyle } from "@/lib/format";
 import { readAppearance, setAppearance } from "@/lib/theme";
@@ -62,8 +64,8 @@ function searchableTaskText(task: Task) {
     .toLocaleLowerCase();
 }
 
-function searchableGoalText(goal: PlatformGoal) {
-  return [goal.title, goal.objective, goal.repository].join(" ").toLocaleLowerCase();
+function searchableGoalText(goal: PlatformGoal, name?: string) {
+  return [name, goalTitle(goal, 300), goal.title, goal.objective, goal.repository].join(" ").toLocaleLowerCase();
 }
 
 function taskMeta(task: Task) {
@@ -85,6 +87,7 @@ function resolvedDark() {
 export function ConversationPanel({ open, onClose, onNewTask }: ConversationPanelProps) {
   const { data: tasks, isLoading, isError } = useTasks();
   const { data: goals } = useGoals();
+  const names = useGoalDisplayNames();
   const location = useLocation();
   const navigate = useNavigate();
   const inputRef = useRef<HTMLInputElement>(null);
@@ -117,8 +120,8 @@ export function ConversationPanel({ open, onClose, onNewTask }: ConversationPane
   const filteredGoals = useMemo(() => {
     const source = recentGoals(goals ?? [], Number.MAX_SAFE_INTEGER);
     if (!normalized) return source.slice(0, 5);
-    return source.filter((goal) => searchableGoalText(goal).includes(normalized)).slice(0, 8);
-  }, [goals, normalized]);
+    return source.filter((goal) => searchableGoalText(goal, names.get(goal.id)).includes(normalized)).slice(0, 8);
+  }, [goals, normalized, names]);
 
   const commands = useMemo<PaletteCommand[]>(() => {
     const dark = open && resolvedDark();
@@ -238,7 +241,7 @@ export function ConversationPanel({ open, onClose, onNewTask }: ConversationPane
                     onSelect={() => handleGoalClick(goal.id)}
                     className="flex min-h-[42px] w-full cursor-pointer flex-col justify-center rounded-md px-2.5 py-1.5 text-left text-ra-text-secondary"
                   >
-                    <span className="w-full truncate text-[13px] font-medium leading-5">{displayTitle(goal.title)}</span>
+                    <span className="w-full truncate text-[13px] font-medium leading-5">{goalTitle(goal, 80, names.get(goal.id))}</span>
                     <span className="block w-full truncate text-[11px] leading-4 text-ra-text-tertiary">{goalProgressLine(goal).text}</span>
                   </Command.Item>
                 ))}

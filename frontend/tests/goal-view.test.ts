@@ -33,6 +33,17 @@ describe("titles", () => {
     expect(goalTitle(goal({ title: "完善无人值守多 Agent 平台" }))).toBe("完善无人值守多 Agent 平台");
   });
 
+  it("localizes only recognizable generated titles and preserves ordinary source text", () => {
+    expect(goalTitle(goal({ title: "jev-demo-rounds round 2" }))).toBe("JEV 科研第 2 轮 · demo-rounds");
+    expect(goalTitle(goal({ title: "Competitive radar triage abc123" }))).toBe("开源项目情报筛选 · abc123");
+    expect(goalTitle(goal({ title: "Fix empty state for saved drafts" }))).toBe("Fix empty state for saved drafts");
+    const title = "You are working in a Python repository (the current directory). ## Task [Review a change]";
+    const objective = "You are working in a Python repository (the current directory).\n\n## Task [Review a change]\nVerify outputs.";
+    expect(goalTitle(goal({ title, objective }))).toBe("Review a change");
+    expect(goalTitle(goal({ title, objective }), 80, "核对报告格式")).toBe("核对报告格式");
+    expect(goalTitle(goal({ title: "Inspect a repository", objective }))).toBe("Inspect a repository");
+  });
+
   it("finds the issue from the objective or the title", () => {
     expect(issueRef(goal())).toEqual({ number: 1488, url: "https://github.com/dddd2024/Nerelan/issues/1488" });
     expect(issueRef(goal({ objective: "free text" }))?.number).toBe(1488);
