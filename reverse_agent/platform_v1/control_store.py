@@ -393,6 +393,14 @@ class PlatformControlStore:
                     repository TEXT NOT NULL,
                     base_commit TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS platform_research_goal_dispatch_scopes (
+                    goal_id TEXT PRIMARY KEY REFERENCES platform_goals(id),
+                    campaign_id TEXT NOT NULL,
+                    round_number INTEGER NOT NULL,
+                    repository TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_platform_research_dispatch_repository
+                    ON platform_research_goal_dispatch_scopes(repository, campaign_id);
                 CREATE TABLE IF NOT EXISTS platform_goal_task_links (
                     goal_id TEXT NOT NULL REFERENCES platform_goals(id),
                     goal_revision INTEGER NOT NULL,
@@ -1128,13 +1136,14 @@ class PlatformControlStore:
             return self.get_goal(goal_id)
 
     def create_research_goal(
-        self, *, campaign_id: str, round_number: int, base_commit: str, objective: str,
+        self, *, campaign_id: str, round_number: int, base_commit: str | None, objective: str,
         repository: str, executor_kind: str, binding_ref: str,
     ) -> GoalRecord:
-        """Create an immutable local-only Goal and its source in one writer transaction."""
-        if (not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,100}", campaign_id)
-                or type(round_number) is not int or round_number < 1
-                or not re.fullmatch(r"[0-9a-f]{40}", base_commit)):
+        """Create the Goal and its trusted campaign binding in one writer transaction."""
+        if (not isinstance(campaign_id, str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,100}", campaign_id)
+                or type(round_number) is not int or not 1 <= round_number <= (1 << 63) - 1
+                or (base_commit is not None and (
+                    not isinstance(base_commit, str) or not re.fullmatch(r"[0-9a-f]{40}", base_commit)))):
             raise TaskStoreError("research_goal_source_invalid")
         key = f"{campaign_id}-round-{round_number}"
         source = {"campaign_id": campaign_id, "round_number": round_number,
@@ -1150,7 +1159,9 @@ class PlatformControlStore:
                     repository=repository, idempotency_key=key, executor_kind=executor_kind,
                     orchestration_mode="agent_team", binding_ref=binding_ref,
                 )
-                if existing is None:
+                if base_commit is None:
+                    self.bind_legacy_research_dispatch(goal.id, campaign_id, repository, round_number)
+                elif existing is None:
                     self._conn.execute(
                         "INSERT INTO platform_research_goal_sources VALUES (?, ?, ?, ?, ?)",
                         (goal.id, campaign_id, round_number, repository, base_commit),
@@ -1162,6 +1173,26 @@ class PlatformControlStore:
             except BaseException:
                 self._conn.execute("ROLLBACK")
                 raise
+
+    def bind_legacy_research_dispatch(
+        self, goal_id: str, campaign_id: str, repository: str, round_number: int,
+    ) -> None:
+        """Bind a trusted campaign's legacy Goal without giving it a frozen local source."""
+        with self._lock:
+            scope = (campaign_id, repository, round_number)
+            if self._canonical_research_goal_key(goal_id) != scope or self.research_goal_source(goal_id) is not None:
+                raise TaskStoreError("research_goal_source_conflict")
+            self._conn.execute(
+                "INSERT OR IGNORE INTO platform_research_goal_dispatch_scopes "
+                "(goal_id, campaign_id, repository, round_number) VALUES (?, ?, ?, ?)",
+                (goal_id, *scope),
+            )
+            current = self._conn.execute(
+                "SELECT campaign_id, repository, round_number FROM platform_research_goal_dispatch_scopes "
+                "WHERE goal_id = ?", (goal_id,),
+            ).fetchone()
+            if current is None or tuple(current) != scope:
+                raise TaskStoreError("research_goal_source_conflict")
 
     def research_goal_source(self, goal_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -1249,11 +1280,13 @@ class PlatformControlStore:
         if candidate is None:
             return None
         campaign_id, repository, _ = candidate
-        # Legacy round Goals have the canonical key but no frozen source.
-        # Only treat the key as a campaign identity when the host has bound one.
+        # Historic Goals may have only the canonical key. A trusted bound
+        # round in this repository identifies which campaign owns those keys.
         if self._conn.execute(
-            "SELECT 1 FROM platform_research_goal_sources WHERE campaign_id = ? AND repository = ? LIMIT 1",
-            (campaign_id, repository),
+            "SELECT 1 FROM platform_research_goal_sources WHERE campaign_id = ? AND repository = ? "
+            "UNION ALL SELECT 1 FROM platform_research_goal_dispatch_scopes "
+            "WHERE campaign_id = ? AND repository = ? LIMIT 1",
+            (campaign_id, repository, campaign_id, repository),
         ).fetchone():
             return candidate
         return None
@@ -1311,7 +1344,9 @@ class PlatformControlStore:
     def _require_research_worker_slot(self, task_id: str, repository: str) -> None:
         """Called inside the writer transaction that acquires the worker's claim."""
         if not self._conn.execute(
-            "SELECT 1 FROM platform_research_goal_sources WHERE repository = ? LIMIT 1", (repository,),
+            "SELECT 1 FROM platform_research_goal_sources WHERE repository = ? "
+            "UNION ALL SELECT 1 FROM platform_research_goal_dispatch_scopes WHERE repository = ? LIMIT 1",
+            (repository, repository),
         ).fetchone():
             return
         goals = self._conn.execute(

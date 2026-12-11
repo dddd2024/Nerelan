@@ -1686,6 +1686,53 @@ with control.research_planning_dispatch_lock(sys.argv[2]) as lock_ref:
         self.assertEqual(receipts[0]["status"], "FAILED")
         self.assertEqual(control.get_goal(goal.id).status, "DRAFT")
 
+    def test_legacy_only_campaign_has_dispatch_scope_without_local_only_authority(self):
+        from reverse_agent.platform_v1.control_store import PlatformControlStore
+
+        store = self.store_backed_goals()
+        control = PlatformControlStore(store)
+        initial = control.create_research_goal(
+            campaign_id="legacy-campaign", round_number=1, base_commit=None,
+            repository="owner/research", objective="Existing local evidence",
+            executor_kind="codex", binding_ref="binding",
+        )
+        self.assertIsNone(control.research_goal_source(initial.id))
+        control.require_github_goal(initial.id)
+
+        late = self.store_task(store, "queued later attempt")
+        store._conn.execute(
+            "INSERT INTO platform_goal_task_links VALUES (?, 1, 'T001', ?, '[]', 0)", (initial.id, late.id),
+        )
+        store.transition_to(late.id, "PREPARING_WORKSPACE")
+        newer = control.create_research_goal(
+            campaign_id="legacy-campaign", round_number=2, base_commit=None,
+            repository="owner/research", objective="A separate later plan",
+            executor_kind="codex", binding_ref="binding",
+        )
+        with control.research_planning_dispatch_lock(newer.id) as lock_ref:
+            with self.assertRaisesRegex(TaskStoreError, "research_campaign_dispatch_busy"):
+                control.record_planning_usage(
+                    newer.id, goal_revision=1, executor_kind="codex", binding_ref="binding",
+                    status="RUNNING", usage_status="unknown", dispatch_lock_ref=lock_ref,
+                )
+        self.assertEqual(control.list_goal_planning_usage(newer.id), ())
+
+    def test_normal_legacy_round_creation_registers_dispatch_scope(self):
+        from reverse_agent.platform_v1.control_store import PlatformControlStore
+        from reverse_agent.platform_v1.goal_service import GoalService
+
+        store = self.store_backed_goals()
+        control = PlatformControlStore(store)
+        self.goals = GoalService(store=store, control_store=control)
+        window = SimpleNamespace(id="window", status="ACTIVE", repositories=("owner/research",))
+        with patch.object(control, "active_window", return_value=window):
+            self.tick()
+        record = self.round()
+        self.assertEqual(record["state"], "PLANNING")
+        self.assertIsNone(control.research_goal_source(record["goal_id"]))
+        self.assertEqual(control._research_dispatch_scope(record["goal_id"]), ("campaign", "owner/research", 1))
+        self.assertFalse(control.list_goal_planning_usage(record["goal_id"]))
+
     def test_late_retry_of_terminal_round_holds_reservation_and_planning(self):
         from reverse_agent.platform_v1.control_store import PlatformControlStore
 

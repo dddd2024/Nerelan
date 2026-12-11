@@ -364,14 +364,17 @@ class ResearchLoop:
         if state == "CREATING":
             if self._prior_round_holds(campaign, n):
                 return
+            if self._stop.is_set() or self._campaign_end(campaign):
+                return
             request = {key: self.config[key] for key in ("repository", "executor_kind", "binding_ref")}
             request["objective"] = record["objective"]
             source = record.get("source_commit")
-            if source is not None or local_source:
+            if source is not None or local_source or callable(
+                    getattr(self.goals.control_store, "create_research_goal", None)):
                 try:
                     goal = self.goals.control_store.create_research_goal(
                         campaign_id=self.config["campaign_id"], round_number=n,
-                        base_commit=source or "", **request,
+                        base_commit=(source or "") if local_source else source, **request,
                     )
                 except TaskStoreError as exc:
                     if str(exc) not in {"research_goal_source_invalid", "research_goal_source_conflict",
@@ -398,6 +401,14 @@ class ResearchLoop:
                 except TaskStoreError as exc:
                     self._event(record, "FAILED", str(exc), path)
                     return
+            else:
+                bind_dispatch = getattr(self.goals.control_store, "bind_legacy_research_dispatch", None)
+                if callable(bind_dispatch):
+                    try:
+                        bind_dispatch(record["goal_id"], self.config["campaign_id"], self.config["repository"], n)
+                    except TaskStoreError as exc:
+                        self._event(record, "FAILED", str(exc), path)
+                        return
             goal = self.goals.detail(record["goal_id"])
             if goal["status"] == "DRAFT":
                 status = self.planner.status(goal["id"])
