@@ -726,7 +726,10 @@ class GoalService:
             orchestration_mode=orchestration_mode, binding_ref=binding_ref,
         )
 
-    def launch(self, goal_id: str, *, expected_revision: int, window_id: str) -> GoalRecord:
+    def launch(
+        self, goal_id: str, *, expected_revision: int, window_id: str,
+        can_launch: Callable[[], bool] | None = None,
+    ) -> GoalRecord:
         if self.stop_if_source_closed(goal_id, fresh=True):
             raise TaskStoreError("goal_source_issue_closed")
         # Serialize the approved snapshot with all materialization writes, including
@@ -734,7 +737,13 @@ class GoalService:
         with self.store._lock:
             self.store._conn.execute("BEGIN IMMEDIATE")
             try:
+                if can_launch is not None:
+                    if not can_launch():
+                        raise TaskStoreError("research_campaign_dispatch_closed")
+                    self.control_store._require_research_launch_slot(goal_id)
                 goal = self._launch(goal_id, expected_revision=expected_revision, window_id=window_id)
+                if can_launch is not None and not can_launch():
+                    raise TaskStoreError("research_campaign_dispatch_closed")
                 self.store._conn.execute("COMMIT")
                 return goal
             except BaseException:
