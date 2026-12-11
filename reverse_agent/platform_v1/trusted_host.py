@@ -1735,9 +1735,11 @@ class CombinedTrustedHost:
                               allow_paid: bool, cost_class: str, probe_allowed: bool = True,
                               history: Sequence[Any] | None = None, runnable: bool | None = None, readonly: bool = False) -> dict[str, Any]:
         from .model_availability import (AvailabilityCache, NO_CREDITS, NO_CREDITS_TTL_SECONDS,
+                                          POOL_NO_MATCH_TTL_SECONDS, executor_failure_detail, provider_pool_no_match,
                                           no_credits_ttl,
                                           REVIEW_REFUSED_RE, REVIEW_REFUSED_TTL_SECONDS,
                                           no_credits_error, observation, native_owner_account)
+        from .routing_inputs import routing_group_id
         cache = getattr(self, "_availability_cache", None)
         if cache is None:
             path = getattr(self._store, "_state_path", None)
@@ -1768,6 +1770,12 @@ class CombinedTrustedHost:
             elif classification == PLANNER_REPEAT_REASON:
                 cache.remember(binding, connection, observation(now=at, state="UNAVAILABLE",
                     reason=PLANNER_REPEAT_REASON, ttl_seconds=PLANNER_REPEAT_TTL_SECONDS))
+            elif (row["status"] == "FAILED" and connection.get("connection_id") == "magpie"
+                  and routing_group_id(binding.get("model_id")) and executor_failure_detail(classification)
+                  and provider_pool_no_match(row["failure_detail"] or "")):
+                cache.remember(binding, connection, observation(
+                    now=at, state="UNAVAILABLE", reason="resource_pool_no_matching_binding",
+                    ttl_seconds=POOL_NO_MATCH_TTL_SECONDS))
             # Durable executors store "MODEL_UNAVAILABLE:<marker>"; the ordinary path stores the bare class.
             elif (refused := REVIEW_REFUSED_RE.search(f"{classification} {row['failure_detail'] or ''}")):
                 cache.remember(binding, connection, observation(now=at, state="UNAVAILABLE",

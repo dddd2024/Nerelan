@@ -17,6 +17,7 @@ UNAVAILABLE_MARKERS = ('model_not_supported', 'model is not supported', 'not all
 # request can be refused for its own sake, so the binding rests for an hour, not a day.
 REVIEW_REFUSED_RE = re.compile(r"MODEL_UNAVAILABLE:(review_http_4\d\d)")
 REVIEW_REFUSED_TTL_SECONDS = 3600
+POOL_NO_MATCH_TTL_SECONDS = 1800
 
 
 def native_owner_account(binding: Mapping[str, Any], connection: Mapping[str, Any]) -> bool:
@@ -237,6 +238,13 @@ def _provider_answer_fields(line: str) -> list[str]:
 
 
 MODEL_REFUSAL_CODES = frozenset(marker.replace(' ', '_') for marker in MODEL_REFUSAL_MARKERS)
+_POOL_NO_MATCH = re.compile(r"\bResourcePoolNoMatchingBinding\b")
+
+
+def provider_pool_no_match(value: str) -> bool:
+    """Recognize a pool routing refusal in the provider's parsed answer fields."""
+    return any(_POOL_NO_MATCH.search(field)
+               for line in (value or "").splitlines() for field in _provider_answer_fields(line))
 
 
 def model_refusal_error(value: str) -> str | None:

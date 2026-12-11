@@ -36,6 +36,40 @@ def _connection(base_url: str = "https://relay.example/v1", updated_at: str = "2
         "updated_at": updated_at,
     }
 
+def test_group_no_matching_binding_holds_only_verified_gateway_route(monkeypatch):
+    from reverse_agent.platform_v1.trusted_host import CombinedTrustedHost
+
+    host = object.__new__(CombinedTrustedHost)
+    host._availability_cache = AvailabilityCache()
+    monkeypatch.setattr(host, "_availability_invalidation", lambda *args, **kwargs: (None, None, None))
+    now = datetime.now(timezone.utc).isoformat()
+    detail = 'codex_turn_failed: Terminal: {"error":{"type":"invalid_request_error","message":"ResourcePoolNoMatchingBinding"}}'
+    failure = {"status": "FAILED", "failure_classification": "codex_turn_failed",
+               "failure_detail": detail, "updated_at": now}
+    group = _binding(binding_id="codex:group", model_id="magpie/group/glm")
+    group.update(executor_id="codex", connection_id="magpie")
+    connection = {**_connection(), "connection_id": "magpie"}
+    options = {"allow_paid": False, "cost_class": "subscription", "runnable": False, "probe_allowed": False}
+    held = host._routing_availability(group, connection, history=[failure], **options)
+    assert (held["state"], held["reason"]) == ("UNAVAILABLE", "resource_pool_no_matching_binding")
+
+    sibling = {**group, "binding_id": "opencode:group", "executor_id": "opencode"}
+    assert host._routing_availability(sibling, connection, history=[], **options)["state"] == "UNKNOWN"
+    for other_binding, other_connection, evidence in (
+        ({**group, "binding_id": "codex:other", "connection_id": "other"},
+         {**connection, "connection_id": "other"}, failure),
+        ({**group, "binding_id": "codex:direct", "model_id": "magpie/minimax/model"}, connection, failure),
+        (sibling, connection, {**failure, "failure_detail": "agent printed ResourcePoolNoMatchingBinding"}),
+        (sibling, connection, {**failure, "failure_classification": "model_review_rejected"}),
+    ):
+        assert host._routing_availability(
+            other_binding, other_connection, history=[evidence], **options,
+        )["state"] == "UNKNOWN"
+
+    success = {"status": "READY_FOR_REVIEW", "failure_classification": "", "failure_detail": "",
+               "updated_at": datetime.now(timezone.utc).isoformat()}
+    assert host._routing_availability(group, connection, history=[success], **options)["state"] == "AVAILABLE"
+
 
 def test_availability_cache_clears_no_credits_only_on_credit_recovery():
     cache = AvailabilityCache()
