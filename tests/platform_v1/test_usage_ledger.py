@@ -8,7 +8,7 @@ import time
 import pytest
 
 from reverse_agent.model_access.subscription_quota import claude_rate_limits, codex_rate_limits, read_codex_quota
-from reverse_agent.platform_v1 import quota_reservation, usage_ledger
+from reverse_agent.platform_v1 import quota_guard, quota_reservation, usage_ledger
 from reverse_agent.platform_v1.claude_protocol import ClaudeStreamJson
 from reverse_agent.platform_v1.run_store import TaskStore
 from reverse_agent.platform_v1.usage_ledger import (
@@ -226,6 +226,63 @@ def test_partial_reconciliation_does_not_remove_known_local_subtotals():
     assert record["cache_read_partial"] is True
     assert (record["tokens"]["input"], record["tokens"]["cache_read"], record["tokens"]["output"]) == (20, 80, 5)
     assert cache_hit_rate(binding_token_totals([record])["binding"]) is None
+
+
+@pytest.fixture
+def cold_quota_history():
+    store = TaskStore(":memory:")
+    model = "gpt-5.4"
+    completed = {"models": [model], "turn_count": 4}
+    complete = _task(store, "binding", "codex", completed=completed)
+    _observe(store, complete, "complete", "native_summary", input_units=20_000,
+             output_units=5_000, cache_read_units=40_000)
+    mixed = _task(store, "binding", "codex", completed=completed)
+    _observe(store, mixed, "mixed-known", "native_summary", input_units=20_000,
+             output_units=5_000, cache_read_units=0)
+    _observe(store, mixed, "mixed-unknown", "native_summary", input_units=20_000, output_units=5_000)
+    return store, complete.id, mixed.id, model
+
+
+def test_native_cold_quota_excludes_incomplete_cache_samples(cold_quota_history):
+    store, complete_id, mixed_id, model = cold_quota_history
+
+    def cold_need(records, *, min_samples=1):
+        return quota_reservation.task_need(
+            records, binding="binding", kind="code", difficulty="unknown", model=model,
+            min_samples=min_samples, cold_turn_split=True, clock=lambda: 2_000_000_000.0,
+        )
+
+    estimates = usage_ledger.estimation_records(store)
+    complete_need = cold_need([record for record in estimates if record["task_id"] == complete_id])
+    assert complete_need["cold_start"]
+    assert complete_need["tokens"]["cache_read"] == {"median": 30_000, "p80": 30_000, "samples": 1}
+    combined = cold_need(estimates)
+    assert combined["tokens"]["cache_read"] == complete_need["tokens"]["cache_read"]
+    assert combined["tokens"]["input"] == complete_need["tokens"]["input"]
+    assert combined["units"] == complete_need["units"]
+    assert cold_need(estimates, min_samples=2)["uncertain"] is True
+
+    partial_only = cold_need([record for record in estimates if record["task_id"] == mixed_id])
+    assert partial_only["tokens"]["cache_read"]["samples"] == 0
+    assert partial_only["tokens"]["input"]["median"] == 64_000
+    assert partial_only["uncertain"] is True
+
+
+def test_legacy_quota_uses_only_complete_cache_samples_from_the_ledger(cold_quota_history):
+    store, complete_id, mixed_id, model = cold_quota_history
+    reported = task_token_records(store)
+    complete = next(record for record in reported if record["task_id"] == complete_id)
+    partial = next(record for record in reported if record["task_id"] == mixed_id)
+    assert partial["cache_read_partial"] is True and partial["tokens"]["cache_read"] == 0
+    complete_typical = quota_guard.typical_task_units([complete], "binding", model)
+    assert complete_typical is not None
+    assert quota_guard.typical_task_units(reported, "binding", model) == complete_typical
+    assert quota_guard.typical_task_units([partial], "binding", model) is None
+
+    zero = _task(store, "zero", "codex", completed={"models": [model], "turn_count": 4})
+    _observe(store, zero, "zero", "native_summary",
+             input_units=20_000, output_units=5_000, cache_read_units=0)
+    assert quota_guard.typical_task_units(task_token_records(store), "zero", model) is not None
 
 
 def test_assistant_total_replaces_persisted_parts_for_its_message():
