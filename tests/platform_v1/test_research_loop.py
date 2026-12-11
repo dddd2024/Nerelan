@@ -563,11 +563,12 @@ class ResearchLoopTests(unittest.TestCase):
             admits.append((goal_id, window_id))
             self.goals.approve(goal_id, expected_revision=1)
 
-        def refuse_legacy_launch(goal_id, *, expected_revision, window_id):
+        def refuse_legacy_launch(goal_id, *, expected_revision, window_id, can_launch):
             admission = self.round(1)["admission"]
             self.assertEqual((admission["goal_id"], admission["goal_revision"], admission["window_id"]),
                              (goal_id, expected_revision, window_id))
             self.assertEqual(admission["state"], "UNCONFIRMED")
+            self.assertTrue(can_launch())
             raise TaskStoreError("owner_window_goal_not_confirmed")
 
         with patch.object(self.goals, "launch", side_effect=refuse_legacy_launch) as launch:
