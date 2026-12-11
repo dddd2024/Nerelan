@@ -1288,6 +1288,7 @@ class TaskStore:
         event: Mapping[str, Any],
         *,
         lease: tuple[str, str, int] | None = None,
+        role_scope: tuple[str, int, str] | None = None,
     ) -> bool:
         """Handle an optional stream breadcrumb without occupying the normal store lock."""
         if event.get("type") != "EXECUTOR_PROGRESS":
@@ -1296,6 +1297,9 @@ class TaskStore:
         if (not isinstance(metadata, Mapping) or metadata.get("transport_kind") != "server"
                 or metadata.get("progress_kind") != "stream"):
             return False
+        observed_at = event.get("observed_at")
+        if not isinstance(observed_at, str) or not observed_at:
+            return True
 
         def persist(connection: Any) -> None:
             cur = connection.cursor()
@@ -1304,7 +1308,8 @@ class TaskStore:
                 execution_id = metadata.get("execution_id")
                 if lease is not None:
                     run = self._fenced_validate_lease(cur, *lease)
-                    if run["task_id"] != task_id or run["execution_id"] != execution_id:
+                    current_scope = (run["current_role"], run["role_attempt"], run["accepted_checkpoint"])
+                    if run["task_id"] != task_id or run["execution_id"] != execution_id or current_scope != role_scope:
                         raise TaskStoreError("executor_progress_identity_mismatch")
                 task = cur.execute("SELECT execution_id, status FROM tasks WHERE id = ?", (task_id,)).fetchone()
                 if (task is not None and task["execution_id"] == execution_id
@@ -1312,6 +1317,7 @@ class TaskStore:
                     self._insert_task_event(
                         cur, task_id=task_id, event_type="EXECUTOR_PROGRESS",
                         title=event["title"], description=event["description"], metadata=metadata,
+                        observed_at=observed_at,
                     )
                 connection.commit()
             except BaseException:
@@ -1453,8 +1459,9 @@ class TaskStore:
         description: str,
         raw_log: str = "",
         metadata: Mapping[str, Any] | None = None,
+        observed_at: str | None = None,
     ) -> TaskEvent:
-        now = _utc_now()
+        now = observed_at or _utc_now()
         event_id = f"event-{task_id}-{_short_uuid()}"
         writer.execute(
             "INSERT INTO task_events "
@@ -4080,7 +4087,8 @@ class TaskStore:
         Raises TaskStoreError on mismatch (caller must ROLLBACK).
         """
         row = cur.execute(
-            "SELECT lease_owner, lease_epoch, task_id, execution_id FROM durable_runs WHERE run_id = ?",
+            "SELECT lease_owner, lease_epoch, task_id, execution_id, current_role, role_attempt, "
+            "accepted_checkpoint FROM durable_runs WHERE run_id = ?",
             (run_id,),
         ).fetchone()
         if row is None:

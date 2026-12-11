@@ -469,12 +469,7 @@ class _DurableFencedExecutorStore:
 
 
 class _DurableFencedCallback:
-    """Event callback that forwards to durable ExecutionService fenced APIs.
-
-    Captures executor events and queues them for durable acceptance via
-    _fenced_add_event. This prevents the executor from writing non-fenced
-    task events directly through the store.
-    """
+    """Persist executor events and bind deferred server diagnostics to their role."""
     def __init__(
         self,
         store: TaskStore,
@@ -482,19 +477,44 @@ class _DurableFencedCallback:
         task_id: str,
         owner: str,
         epoch: int,
+        *,
+        forward: Callable[[str, dict[str, Any]], None] | None = None,
     ) -> None:
         self._store = store
         self._run_id = run_id
         self._task_id = task_id
         self._owner = owner
         self._epoch = epoch
+        self._forward = forward
+
+    def bind_server_progress(self) -> Callable[[str, dict[str, Any]], None] | None:
+        # Capture the current authoritative role before dispatch. A busy store can skip diagnostics.
+        if not isinstance(self._store, TaskStore) or not self._store._lock.acquire(blocking=False):
+            return None
+        try:
+            run = self._store._get_durable_run(self._run_id)
+            role_scope = (run.current_role, run.role_attempt, run.accepted_checkpoint)
+        except (TaskStoreError, sqlite3.Error):
+            return None
+        finally:
+            self._store._lock.release()
+
+        def persist(task_id: str, event: dict[str, Any]) -> None:
+            if task_id != self._task_id:
+                return
+            try:
+                self._store._handle_server_progress(
+                    task_id, event, lease=(self._run_id, self._owner, self._epoch), role_scope=role_scope,
+                )
+            except (TaskStoreError, sqlite3.Error):
+                pass
+        return persist
 
     def __call__(self, task_id: str, event: dict[str, Any]) -> None:
+        if self._forward is not None:
+            self._forward(task_id, event)
+            return
         try:
-            if isinstance(self._store, TaskStore) and self._store._handle_server_progress(
-                self._task_id, event, lease=(self._run_id, self._owner, self._epoch),
-            ):
-                return
             self._store._fenced_add_event(
                 self._run_id, self._task_id,
                 event_type=event.get("type", "EXECUTOR_FINISHED"),
@@ -2305,6 +2325,7 @@ class DurableExecutionService:
                 baseline=baseline_product,
                 plan_digest=plan_digest,
                 role_attempt=run_role_attempt,
+                lease=lease,
                 coder_product_snapshot=coder_product_snapshot,
                 checkpointer=_production_saver,
                 graph_config=_graph_config,
@@ -2685,6 +2706,7 @@ class DurableExecutionService:
         baseline: tuple[dict[str, Any], ...],
         plan_digest: str,
         role_attempt: int,
+        lease: LeaseHandle,
         coder_product_snapshot: tuple[dict[str, Any], ...] | None = None,
         checkpointer: Any | None = None,
         graph_config: dict[str, Any] | None = None,
@@ -2736,7 +2758,10 @@ class DurableExecutionService:
                 result = executor.execute_role_prepared(
                     prep_for_executor, self.store,
                     role_context=role_context,
-                    event_callback=self._execution_service._store_event_callback,
+                    event_callback=_DurableFencedCallback(
+                        self.store, lease.run_id, task_id, lease.owner, lease.epoch,
+                        forward=self._execution_service._store_event_callback,
+                    ),
                 )
             except Exception as exc:
                 role_results.append({
@@ -4266,6 +4291,7 @@ class DurableExecutionService:
                 baseline=baseline_product,
                 plan_digest=plan_digest,
                 role_attempt=role_attempt,
+                lease=lease,
                 coder_product_snapshot=coder_product_snapshot,
                 checkpointer=_resume_saver,
                 graph_config=_graph_config,

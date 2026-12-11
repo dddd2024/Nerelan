@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import base64
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import hashlib
 import json
 import os
@@ -37,7 +38,7 @@ MAX_JSON_BYTES = 1_048_576
 MAX_SSE_EVENT_BYTES = 1_048_576
 _OVERSIZED_SSE_PREFIX_BYTES = 2048
 _PROGRESS_BREADCRUMB_INTERVAL_SECONDS = 60.0
-_PROGRESS_QUEUE: Queue[tuple[Callable[[str], None], str]] = Queue(maxsize=16)
+_PROGRESS_QUEUE: Queue[tuple[Callable[[str, str], None], str, str]] = Queue(maxsize=16)
 _PROGRESS_WORKER_LOCK = Lock()
 _progress_worker: Thread | None = None
 SERVER_USERNAME = "reverse-agent"
@@ -55,9 +56,9 @@ _SKIPPABLE_OVERSIZED_SSE_TYPES = frozenset({
 
 def _run_progress_observers() -> None:
     while True:
-        observer, kind = _PROGRESS_QUEUE.get()
+        observer, kind, observed_at = _PROGRESS_QUEUE.get()
         try:
-            observer(kind)
+            observer(kind, observed_at)
         except Exception:
             pass
         finally:
@@ -741,7 +742,7 @@ class OpenCodeServerClient:
         model_id: str,
         agent: str,
         usage_observer: Callable[[Mapping[str, Any]], bool],
-        progress_observer: Callable[[str], None] | None = None,
+        progress_observer: Callable[[str, str], None] | None = None,
         resume_session_id: str = "",
         fork_resume: bool = True,
     ) -> ServerTransportResult:
@@ -801,8 +802,9 @@ class OpenCodeServerClient:
                 progress_deadline = at + self.idle_timeout
                 if progress_observer is not None and at >= next_breadcrumb_at:
                     next_breadcrumb_at = at + _PROGRESS_BREADCRUMB_INTERVAL_SECONDS
+                    observed_at = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
                     try:
-                        _PROGRESS_QUEUE.put_nowait((progress_observer, kind))
+                        _PROGRESS_QUEUE.put_nowait((progress_observer, kind, observed_at))
                     except Full:
                         pass
 
@@ -1287,7 +1289,7 @@ def run_managed_server_role(
     model_id: str,
     agent: str,
     usage_observer: Callable[[Mapping[str, Any]], bool],
-    progress_observer: Callable[[str], None] | None = None,
+    progress_observer: Callable[[str, str], None] | None = None,
 ) -> ServerTransportResult:
     """Start, use, and stop exactly one authenticated loopback server child."""
 
