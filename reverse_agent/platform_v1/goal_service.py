@@ -3503,9 +3503,15 @@ class GoalService:
                          if "security_simulation" in task.needs else "")
         from .functional_validation import validation_guidance
         guidance = validation_guidance(task.validation_checks)
-        validation = ("\n\nyour tests must be in exactly these files: " + ", ".join(guidance["targets"])
-                      if guidance["targets"] else "")
         paths = getattr(task, "allowed_paths", ())
+        targets = ", ".join(guidance["targets"])
+        validation = ""
+        if targets:
+            if paths:
+                validation = (f"\n\nRun the approved validation using {targets}. "
+                              "Leave validation files outside the approved write paths unchanged.")
+            else:
+                validation = f"\n\nyour tests must be in exactly these files: {targets}"
         scope = "\n\nModify only the approved paths " + ", ".join(paths) + "." if paths else ""
         return f"[{goal.title}] {task.id} {task.title}{authorization}\n\n{task.instruction}{validation}{scope}"
 

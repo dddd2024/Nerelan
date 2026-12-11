@@ -21,6 +21,27 @@ def _services():
     return store, control, autonomy, GoalService(store=store, control_store=control)
 
 
+@pytest.mark.parametrize("paths", [[], ["docs/report.md"], ["docs/report.md", "tests/**"]])
+def test_execution_guidance_distinguishes_validators_from_approved_writes(paths):
+    _, _, _, goals = _services()
+    goal = goals.create({"objective": "Revise the evidence report", "idempotency_key": "write-scope-guidance"})
+    task = goals._normalize_task({
+        "id": "T001", "title": "Update the report", "instruction": "Verify the revised evidence",
+        "capability": "execute_task", "allowed_paths": paths,
+        "validation_checks": [{"profile_id": "python_pytest", "working_directory": ".",
+                               "targets": ["tests/test_report.py"]}],
+    }, seq=0)
+    title = goals._execution_title(goal, task)
+    if paths:
+        assert "Run the approved validation using tests/test_report.py." in title
+        assert "Leave validation files outside the approved write paths unchanged." in title
+        assert "your tests must be in exactly these files" not in title
+        assert "Modify only the approved paths " + ", ".join(paths) in title
+    else:
+        assert "your tests must be in exactly these files: tests/test_report.py" in title
+        assert "approved write paths" not in title
+
+
 def test_goal_with_standalone_host_check_never_materializes():
     store, _, autonomy, goals = _services()
     window = autonomy.activate(_window_payload())
