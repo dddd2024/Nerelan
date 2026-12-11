@@ -55,6 +55,10 @@ def load_campaign(path):
         raise ValueError("binding_ref must be a string")
     if type(config.get("push", False)) is not bool:
         raise ValueError("push must be boolean")
+    if type(config.setdefault("freeze_local_source", False)) is not bool:
+        raise ValueError("freeze_local_source must be boolean")
+    if config["freeze_local_source"] and config.get("push", False):
+        raise ValueError("frozen local research source requires push=false")
     if type(config.setdefault("allow_campaign_done", True)) is not bool:
         raise ValueError("allow_campaign_done must be boolean")
     return config
@@ -230,6 +234,20 @@ class ResearchLoop:
             return
         stop = self._campaign_end(campaign)
         if not stop:
+            local_source = self.config["freeze_local_source"] or campaign.get("freeze_local_source", False)
+            source_hold = self._active_source_hold(campaign) if local_source else ""
+            if source_hold:
+                if campaign.get("local_source_hold") != source_hold:
+                    campaign["local_source_hold"] = source_hold
+                    self._event(campaign, campaign["state"], source_hold, self.state_path)
+                return
+            previous_hold = campaign.pop("local_source_hold", None)
+            if local_source and not campaign.get("freeze_local_source"):
+                # The same campaign may never push a branch containing its local-only history.
+                campaign["freeze_local_source"] = True
+                self._save(campaign, self.state_path)
+            elif previous_hold:
+                self._save(campaign, self.state_path)
             # Only a live campaign can settle the queued steps its failed rounds left behind.
             self._settle_failed_rounds(campaign)
             stop = self._campaign_end(campaign)
@@ -239,6 +257,7 @@ class ResearchLoop:
             self._record_stopped_round(campaign, stop)
             self._event(campaign, stop, "campaign bound reached", self.state_path)
             return
+        local_source = campaign.get("freeze_local_source", False)
         n = campaign["round"]
         path = self.root / "rounds" / f"{n}.json"
         if not path.exists():
@@ -257,6 +276,12 @@ class ResearchLoop:
             previous = self.root / "rounds" / f"{n - 1}.json"
             interrupted = previous.exists() and json.loads(previous.read_text(encoding="utf-8"))["state"] == "INTERRUPTED"
             record["objective"] = self._objective(n, interrupted)
+            if local_source:
+                source = self._git("rev-parse", "--verify", f"refs/heads/{campaign['branch']}^{{commit}}", check=False)
+                if source.returncode or not re.fullmatch(r"[0-9a-f]{40}", source.stdout.strip()):
+                    self._event(record, "FAILED", "research_goal_source_unavailable", path)
+                    return
+                record["source_commit"] = source.stdout.strip()
             self._event(record, "CREATING", "round reserved", path)
         else:
             record = json.loads(path.read_text(encoding="utf-8"))
@@ -299,13 +324,40 @@ class ResearchLoop:
         if campaign["state"] == "PAUSED_NO_WINDOW" and window is not None:
             self._event(campaign, "RUNNING", "active window available", self.state_path)
         if state == "CREATING":
-            goal = self.goals.create({**{k: self.config[k] for k in
-                ("repository", "executor_kind", "binding_ref")}, "objective": record["objective"],
-                "title": f"{self.config['campaign_id']} round {n}", "orchestration_mode": "agent_team",
-                "idempotency_key": f"{self.config['campaign_id']}-round-{n}"})
+            request = {key: self.config[key] for key in ("repository", "executor_kind", "binding_ref")}
+            request["objective"] = record["objective"]
+            source = record.get("source_commit")
+            if source is not None or local_source:
+                try:
+                    goal = self.goals.control_store.create_research_goal(
+                        campaign_id=self.config["campaign_id"], round_number=n,
+                        base_commit=source or "", **request,
+                    )
+                except TaskStoreError as exc:
+                    if str(exc) not in {"research_goal_source_invalid", "research_goal_source_conflict",
+                                        "goal_idempotency_key_reused_with_different_request"}:
+                        raise
+                    self._event(record, "FAILED", str(exc), path)
+                    return
+            else:
+                goal = self.goals.create({**request, "title": f"{self.config['campaign_id']} round {n}",
+                    "orchestration_mode": "agent_team", "idempotency_key": f"{self.config['campaign_id']}-round-{n}"})
             record["goal_id"] = goal.id
             self._event(record, "PLANNING", "goal created or recovered", path)
         elif state == "PLANNING":
+            if local_source and not record.get("source_commit"):
+                self._event(record, "FAILED", "research_goal_source_unbound", path)
+                return
+            if record.get("source_commit"):
+                goal_id = record["goal_id"]
+                if not self._round_source_matches(n, record):
+                    self._event(record, "FAILED", "research_goal_source_conflict", path)
+                    return
+                try:
+                    self.goals.research_source_base(self.goals.control_store.get_goal(goal_id))
+                except TaskStoreError as exc:
+                    self._event(record, "FAILED", str(exc), path)
+                    return
             goal = self.goals.detail(record["goal_id"])
             if goal["status"] == "DRAFT":
                 status = self.planner.status(goal["id"])
@@ -462,7 +514,8 @@ class ResearchLoop:
             elif all(ready.values()):
                 self._import(campaign, record, path)
         elif state == "RESULTS_IMPORTED":
-            if self.config.get("push") and not record.get("push_attempted"):
+            if (self.config.get("push") and not local_source
+                    and not record.get("source_commit") and not record.get("push_attempted")):
                 record["push_attempted"] = True
                 record["push"] = {"detail": "attempt reserved; outcome unknown until recorded"}
                 self._save(record, path)  # At most one attempt, even after a crash.
@@ -530,6 +583,29 @@ class ResearchLoop:
             record["resource_waiting"] = causes
             self._event(record, "LAUNCHED", "waiting for resources: " + ", ".join(causes), path)
         return True
+
+    def _active_source_hold(self, campaign):
+        # An earlier Goal may already have inherited publication authority. Refuse
+        # the opt-in before resuming it rather than changing its historical scope.
+        number = campaign["round"]
+        path = self.root / "rounds" / f"{number}.json"
+        if not path.exists():
+            return ""
+        record = json.loads(path.read_text(encoding="utf-8"))
+        if record["state"] in ROUND_FINAL:
+            return ""
+        if not re.fullmatch(r"[0-9a-f]{40}", str(record.get("source_commit") or "")):
+            return "research_goal_source_unbound"
+        if record["state"] != "CREATING" and not self._round_source_matches(number, record):
+            return "research_goal_source_conflict"
+        return ""
+
+    def _round_source_matches(self, number, record):
+        goal_id = record.get("goal_id")
+        return bool(goal_id) and self.goals.control_store.research_goal_source(goal_id) == {
+            "campaign_id": self.config["campaign_id"], "round_number": number,
+            "repository": self.config["repository"], "base_commit": record["source_commit"],
+        }
 
     def _campaign_end(self, campaign):
         if (self.root / "STOP").exists():

@@ -116,6 +116,7 @@ class PublicationController:
             raise TaskStoreError("github_landing_requires_github_repository")
 
     def _require_open_source(self, goal_id: str, *, fresh: bool = False) -> None:
+        self.control_store.require_github_goal(goal_id)
         if (self.control_store.get_goal(goal_id).status == "SUPERSEDED"
                 or (self.source_issue_closed is not None
                     and self.source_issue_closed(goal_id, fresh=fresh))):
@@ -427,6 +428,7 @@ class PublicationController:
                 raise TaskStoreError("publication_reconcile_goal_mismatch")
         goal = self.control_store.get_goal(
             goal_id or self.control_store.goal_id_for_task(task_id))
+        self.control_store.require_github_goal(goal.id)
         if task.repository != goal.repository:
             raise TaskStoreError("publication_reconcile_repository_mismatch")
         self._require_github_project(goal.repository)
@@ -525,6 +527,7 @@ class PublicationController:
 
     def sync_round_limit_body(self, task_id: str, *, goal_id: str) -> bool:
         """Append or refresh round-limit findings on an already-published Draft PR."""
+        self.control_store.require_github_goal(goal_id)
         findings_md = _round_limit_findings_markdown(self.store, self.control_store, goal_id)
         if not findings_md:
             return False
