@@ -24,6 +24,8 @@ ADMIT_RETRY_SECONDS = 300
 LOG = logging.getLogger(__name__)
 FINAL = {"STOPPED", "COMPLETED", "EXPIRED", "PAUSED_FAILING"}
 ROUND_FINAL = {"DONE", "FAILED", "INTERRUPTED"}
+BLOCKED_TASK_STATES = {"FAILED", "BLOCKED", "CANCELLED"}
+INTEGRABLE_TASK_STATES = {"READY_FOR_REVIEW", "READY_FOR_REVIEW_FIXTURE"}
 RESULTS_ATTRIBUTES = b"* -text\n"  # imported evidence is never end-of-line converted
 COMMIT_IDENTITY = {
     "GIT_AUTHOR_NAME": "Nerelan research",
@@ -457,15 +459,19 @@ class ResearchLoop:
                       else "goal launch reconciled")
             self._event(record, "LAUNCHED", detail, path)
         elif state == "LAUNCHED":
-            goal = self.goals.detail(record["goal_id"])
+            goal = self.goals.timeline_snapshot(record["goal_id"])
             tasks = goal.get("task_links", [])
             terminal = {"READY_FOR_REVIEW", "READY_FOR_REVIEW_FIXTURE", "FAILED", "BLOCKED", "CANCELLED", "INTERRUPTED"}
             # GoalService reports BLOCKED as soon as one task fails. Let any
             # already-running siblings finish before freezing their commits.
-            if any(t["status"] in {"PREPARING_WORKSPACE", "RUNNING", "RUNNING_FIXTURE", "VALIDATING"} for t in tasks):
+            statuses = {task["status"] for task in tasks}
+            if statuses & {"PREPARING_WORKSPACE", "RUNNING", "RUNNING_FIXTURE", "VALIDATING"}:
                 return
             goal_terminal = goal["status"] in {"COMPLETED", "FAILED", "BLOCKED", "CANCELLED", "INTERRUPTED"}
-            if not goal_terminal and (not tasks or not all(t["status"] in terminal for t in tasks)):
+            # GoalService keeps RUNNING through a rejected review's repair and
+            # re-review, even when the repaired author has already validated.
+            if not goal_terminal and (
+                    not statuses or statuses - terminal or statuses & BLOCKED_TASK_STATES):
                 return
             if not goal_terminal and self._awaiting_resume(record, tasks, window, path):
                 return
@@ -480,16 +486,26 @@ class ResearchLoop:
                 task["round_goal_id"] = record["goal_id"]
                 task["round_goal_revision"] = record["goal_revision"]
             for task in record["tasks"]:
-                if task["status"] in {"READY_FOR_REVIEW", "READY_FOR_REVIEW_FIXTURE"}:
+                if task["status"] in INTEGRABLE_TASK_STATES:
                     try:
                         task["commit_sha"] = self._task_commit(task)
                     except (OSError, ValueError, TaskStoreError, subprocess.TimeoutExpired) as exc:
                         task["commit_sha"] = ""
                         task["commit_error"] = str(exc)
             record["interrupted"] = goal["status"] == "INTERRUPTED" or any(t["status"] == "INTERRUPTED" for t in tasks)
+            record["goal_status_at_snapshot"] = goal["status"]
             record["goal_failed"] = goal["status"] != "COMPLETED"
             self._event(record, "GOAL_DONE", "terminal task evidence captured", path)
         elif state == "GOAL_DONE":
+            if not record["integrations"] and not record.get("merging"):
+                goal = self.goals.timeline_snapshot(record["goal_id"])
+                if self._terminal_snapshot_changed(record, goal):
+                    snapshot_fields = ("goal_revision", "goal_status_at_snapshot", "goal_failed", "interrupted", "tasks")
+                    record.setdefault("superseded_task_snapshots", []).append({
+                        key: record.pop(key) for key in snapshot_fields if key in record
+                    })
+                    self._event(record, "LAUNCHED", "Goal task evidence changed before integration", path)
+                    return
             self._integrate(campaign, record, path)
         elif state == "INTEGRATED":
             orphaned = self._orphaned_jobs(n, record)
@@ -565,6 +581,35 @@ class ResearchLoop:
                        "FAILED" if record.get("goal_failed") else "DONE")
             self._event(record, outcome, "round finished", path)
             self._settle_failed_round_queue(campaign, record, path)
+
+    @staticmethod
+    def _terminal_snapshot_changed(record, goal):
+        def slot(task):
+            return task.get("plan_task_id") or task["task_id"]
+        current = {slot(task): task for task in goal.get("task_links", [])}
+        # Legacy files may have frozen an apparently terminal task set
+        # even though its Goal was still waiting for a fresh review.
+        if (goal["status"] == "RUNNING"
+                and any(task["status"] in BLOCKED_TASK_STATES for task in current.values())):
+            return True
+        if (record.get("goal_revision") != goal.get("revision")
+                or record.get("goal_status_at_snapshot", goal["status"]) != goal["status"]
+                or record.get("goal_failed") != (goal["status"] != "COMPLETED")):
+            return True
+        # Preserve the recorded scope of a failed round. An added slot or a
+        # queued sibling that starts later was never an integration candidate.
+        for frozen in record["tasks"]:
+            task = current.get(slot(frozen))
+            integrable = frozen["status"] in INTEGRABLE_TASK_STATES
+            if task is None:
+                if integrable:
+                    return True
+                continue
+            if task["task_id"] != frozen["task_id"]:
+                return True
+            if integrable and task["status"] not in INTEGRABLE_TASK_STATES:
+                return True
+        return False
 
     def _awaiting_resume(self, record, tasks, window, path):
         """An INTERRUPTED task the coordinator can still resume keeps its round open (#1320).
@@ -1297,7 +1342,7 @@ class ResearchLoop:
             if self._stop.is_set():
                 return
             task_id = task["task_id"]
-            if task_id in record["integrations"] or task["status"] not in {"READY_FOR_REVIEW", "READY_FOR_REVIEW_FIXTURE"}:
+            if task_id in record["integrations"] or task["status"] not in INTEGRABLE_TASK_STATES:
                 continue
             sha = self._task_commit(task)
             if not re.fullmatch(r"[0-9a-f]{40}", sha):
