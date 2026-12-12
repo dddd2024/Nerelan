@@ -19,6 +19,7 @@ import math
 import re
 from collections import Counter
 from datetime import date
+from decimal import Decimal
 from html.parser import HTMLParser
 from pathlib import Path
 from statistics import median
@@ -397,9 +398,12 @@ def _release_percentage(cell: str) -> float | None:
     if cell.casefold() in {'', '—', '–', '-', 'n/a'} or re.fullmatch(r'\$\s*\d+(?:,\d{3})*(?:\.\d+)?', cell):
         return None
     match = re.fullmatch(r'(\d{1,3}(?:\.\d+)?)\s*%', cell)
-    if not match or not 0 <= float(match[1]) <= 100:
+    if not match:
         raise ValueError('invalid_benchmark_payload')
-    return float(match[1])
+    percentage = Decimal(match[1])
+    if not 0 <= percentage <= 100:
+        raise ValueError('invalid_benchmark_payload')
+    return float(percentage)
 
 
 def _parse_release_table(text: str, spec: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -484,25 +488,29 @@ def fetch_source(spec: Mapping[str, Any], *, opener: Callable[..., Any] | None =
     return body
 
 
+def _source_scores(snapshot: Mapping[str, Any], source: str) -> Iterable[Mapping[str, Any]]:
+    return (row for family in snapshot['families'].values() for row in family['scores']
+            if row['source'] == source)
+
+
+def _require_fresh_source(rows: Iterable[Mapping[str, Any]], observed_at: date) -> None:
+    if any(date.fromisoformat(row['retrieved_at']) > observed_at for row in rows):
+        raise ValueError('stale_benchmark_source')
+
+
 def _validate_release_refresh(snapshot: Mapping[str, Any], spec: Mapping[str, Any], retrieved_at: str) -> None:
     _validate_spec(spec)
     if not isinstance(retrieved_at, str) or not _DATE.fullmatch(retrieved_at):
         raise ValueError('invalid_benchmark_retrieved_at')
-    observed_at = date.fromisoformat(retrieved_at)
+    prior = list(_source_scores(snapshot, spec['source']))
+    _require_fresh_source(prior, date.fromisoformat(retrieved_at))
     labels = {benchmark: label for label, benchmark in spec['score_fields'].items()}
-    for family in snapshot['families'].values():
-        for row in family['scores']:
-            if row['source'] != spec['source']:
-                continue
-            if date.fromisoformat(row['retrieved_at']) > observed_at:
-                raise ValueError('stale_benchmark_source')
-            if row['benchmark'] in labels:
-                label = labels[row['benchmark']]
-                if row['url'] != spec['url'] or not row.get('variant', '').endswith(
-                    f' ({label}, provider release table)'
-                ):
-                    # Ranking keys are benchmark and source, not freeform variant text.
-                    raise ValueError('incompatible_benchmark_comparison')
+    for row in prior:
+        label = labels.get(row['benchmark'])
+        if label is not None and (row['url'] != spec['url'] or not row.get('variant', '').endswith(
+                f' ({label}, provider release table)')):
+            # Ranking keys are benchmark and source, not freeform variant text.
+            raise ValueError('incompatible_benchmark_comparison')
 
 
 def build_candidate(current: Mapping[str, Any], spec: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
@@ -582,6 +590,18 @@ def adopt_candidate(state_dir: Path, confirm: str) -> dict[str, Any]:
     return {'adopted': confirm, 'snapshot_id': candidate['snapshot_id']}
 
 
+def _stage_source_import(state_dir: Path, spec: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
+                         retrieved_at: str) -> dict[str, Any]:
+    current = read_snapshot(state_dir / SNAPSHOT_FILE) or seed_snapshot()
+    candidate, unmatched = build_candidate(current, spec, rows, retrieved_at=retrieved_at,
+                                           snapshot_id=f"{spec['source']}@{retrieved_at}")
+    if spec['format'] == 'openai_release_table':
+        staged = read_snapshot(state_dir / CANDIDATE_FILE)
+        if staged is not None:
+            _require_fresh_source(_source_scores(staged, spec['source']), date.fromisoformat(retrieved_at))
+    return {**stage_candidate(state_dir, candidate), 'unmatched_models': unmatched}
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description='Benchmark capability snapshot (Owner command)')
     sub = parser.add_subparsers(dest='command', required=True)
@@ -605,11 +625,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             spec = json.loads(args.spec.read_text(encoding='utf-8'))
             payload = args.fixture.read_bytes() if args.fixture else fetch_source(spec)
-            current = read_snapshot(args.state_dir / SNAPSHOT_FILE) or seed_snapshot()
-            candidate, unmatched = build_candidate(current, spec, parse_source(payload, spec),
-                                                   retrieved_at=args.retrieved_at,
-                                                   snapshot_id=f"{spec['source']}@{args.retrieved_at}")
-            result = {**stage_candidate(args.state_dir, candidate), 'unmatched_models': unmatched}
+            rows = parse_source(payload, spec)
+            if spec['format'] == 'openai_release_table':
+                from .remote_jobs import _BrokerLock
+                # An older concurrent release import cannot pass the check before
+                # a newer one writes and then overwrite the newer candidate.
+                with _BrokerLock(args.state_dir / (CANDIDATE_FILE + '.lock')):
+                    result = _stage_source_import(args.state_dir, spec, rows, args.retrieved_at)
+            else:
+                result = _stage_source_import(args.state_dir, spec, rows, args.retrieved_at)
     except (OSError, ValueError) as exc:
         print(json.dumps({'error': str(exc) if isinstance(exc, ValueError) else 'io_error'}))
         return 2

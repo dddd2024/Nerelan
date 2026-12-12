@@ -303,7 +303,9 @@ def _adopted_release_fixture():
     return candidate
 
 
-@pytest.mark.parametrize('change', ['above_range', 'bad_text', 'colspan', 'rowspan', 'unclosed', 'old', 'different_version'])
+@pytest.mark.parametrize('change', [
+    'above_range', 'rounded_over_limit', 'bad_text', 'colspan', 'rowspan', 'unclosed', 'old', 'different_version',
+])
 def test_invalid_official_import_leaves_adopted_and_prior_candidate_unchanged(tmp_path, capsys, change):
     snapshot = cb.SNAPSHOT_FILE
     candidate = cb.CANDIDATE_FILE
@@ -316,6 +318,8 @@ def test_invalid_official_import_leaves_adopted_and_prior_candidate_unchanged(tm
     error = 'invalid_benchmark_payload'
     if change == 'above_range':
         payload = _release_comparison('101%<br>$14.30')
+    elif change == 'rounded_over_limit':
+        payload = _release_comparison('100.0000000000000000001%<br>$14.30')
     elif change == 'bad_text':
         payload = _release_comparison('65.8%%<br>$14.30')
     elif change == 'colspan':
@@ -339,6 +343,31 @@ def test_invalid_official_import_leaves_adopted_and_prior_candidate_unchanged(tm
     assert json.loads(capsys.readouterr().out) == {'error': error}
     for name in (snapshot, candidate):
         assert (tmp_path / name).read_bytes() == baseline
+
+
+def test_official_import_cannot_replace_newer_staged_observations(tmp_path, capsys):
+    adopted = _adopted_release_fixture()
+    adopted_bytes = json.dumps(adopted, sort_keys=True).encode()
+    (tmp_path / cb.SNAPSHOT_FILE).write_bytes(adopted_bytes)
+    (tmp_path / 'release.json').write_text(json.dumps(RELEASE_SPEC), encoding='utf-8')
+    source_path = tmp_path / 'release.html'
+    candidate_path = tmp_path / cb.CANDIDATE_FILE
+    args = ['import', '--state-dir', str(tmp_path), '--spec', str(tmp_path / 'release.json'),
+            '--fixture', str(source_path)]
+
+    source_path.write_text(_release_comparison('72.0%'), encoding='utf-8')
+    assert cb.main([*args, '--retrieved-at', '2026-12-14']) == 0
+    capsys.readouterr()
+    newer = candidate_path.read_bytes()
+    source_path.write_text(_release_comparison('64.0%'), encoding='utf-8')
+    assert cb.main([*args, '--retrieved-at', '2026-12-13']) == 2
+    assert json.loads(capsys.readouterr().out) == {'error': 'stale_benchmark_source'}
+    assert candidate_path.read_bytes() == newer
+
+    source_path.write_text(_release_comparison('100.0000000000000000000%'), encoding='utf-8')
+    assert cb.main([*args, '--retrieved-at', '2026-12-15']) == 0
+    assert cb.read_snapshot(candidate_path)['families']['claude-opus-5.5']['scores'][0]['score'] == 100
+    assert (tmp_path / cb.SNAPSHOT_FILE).read_bytes() == adopted_bytes
 
 
 def test_official_import_preserves_older_scores_for_unreported_cells():
