@@ -8,12 +8,29 @@ writes, no environment dumps, and no credentials.
 Windows subprocess output is captured as bytes and decoded as strict UTF-8.
 Locale-dependent ANSI/GBK decoding is never used. Invalid UTF-8 is converted
 into a finite non-success outcome so no partial context is emitted.
+
+The opt-in --landing-receipt readout selects one local, completed native
+landing. It prints activity for the existing supervisor and performs no
+network read or write. Pass an already processed key via --seen-merge-key.
+
+For explicit session recovery, --unseen-landings TASKSTORE compares up to
+16 COMPLETE states in descending insertion order with trusted full observed
+--landing-receipt JSON files supplied via repeated --previous-landing PATH.
+Retain the single-receipt output for each processed event. Missing reports
+can cause repeats. A matching anchor only proves continuity of that receipt.
+A truncated result leaves older states UNKNOWN. No timestamp is a cursor.
 """
 
 from __future__ import annotations
 
 import argparse
+from contextlib import closing
+from datetime import datetime, timedelta
+import hashlib
 import json
+from pathlib import Path
+import re
+import sqlite3
 import subprocess
 import sys
 from typing import Any, Callable, Mapping, Sequence
@@ -31,6 +48,8 @@ PAGE_SIZE = 100
 MAX_TOTAL_ISSUES = 500
 MAX_TOTAL_CHECK_RUNS = 500
 DECODE_ERROR_EXIT_CODE = -2
+MAX_LANDING_RECEIPT = 8192
+MAX_SESSION_LANDINGS = 16
 
 CommandRunner = Callable[[Sequence[str], float], "CommandOutcome"]
 
@@ -689,10 +708,155 @@ def _gh_check_runs(
     return items
 
 
-def _is_full_sha(value: str) -> bool:
-    return len(value) == 40 and all(
-        character in "0123456789abcdef" for character in value
-    )
+def _is_full_sha(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value) is not None
+
+
+def _landing_key(parts: Sequence[Any]) -> str:
+    raw = json.dumps(parts, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()
+
+
+def read_landing_event(
+    database: Path, repository: str, identity: str, *, seen_merge_keys: Sequence[str] = (),
+) -> dict[str, Any]:
+    """Project one trusted native landing receipt into a read-only merge event."""
+    if (not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository)
+            or any(not re.fullmatch(r"[0-9a-f]{64}", key) for key in (identity, *seen_merge_keys))):
+        raise ContextError("invalid_landing_receipt_selector")
+    try:
+        with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
+            db.row_factory = sqlite3.Row
+            return _landing_event(db, repository, identity, seen_merge_keys)
+    except (OSError, sqlite3.Error, ValueError):
+        raise ContextError("landing_receipt_read_failed") from None
+
+
+def _landing_event(
+    db: sqlite3.Connection, repository: str, identity: str, seen_merge_keys: Sequence[str] = (),
+) -> dict[str, Any]:
+    rows = db.execute(
+        """
+        SELECT s.repository, s.goal_id, s.pr_number, s.head_sha, s.review_round,
+               r.id, r.claim_id, r.window_id, r.created_at,
+               CASE WHEN length(r.evidence_json) <= ? THEN r.evidence_json END AS evidence
+        FROM platform_landing_state s
+        JOIN platform_landing_operations o ON o.identity=s.identity AND o.operation='merge'
+        JOIN platform_landing_receipts r ON r.identity=o.identity AND r.operation=o.operation
+           AND r.claim_id=o.claim_id AND r.window_id=o.window_id
+        WHERE s.identity=? AND s.repository=? AND s.phase='COMPLETE'
+          AND o.status='SUCCEEDED' AND r.outcome='SUCCEEDED'
+        LIMIT 2
+        """,
+        (MAX_LANDING_RECEIPT, identity, repository),
+    ).fetchall()
+    if not rows:
+        return {"status": "not_ready"}
+    if len(rows) != 1:
+        raise ContextError("ambiguous_landing_merge_receipt")
+    row = rows[0]
+    try:
+        pr_number, review_round, head = row["pr_number"], row["review_round"], row["head_sha"]
+        if (type(pr_number) is not int or pr_number < 1 or type(review_round) is not int or review_round < 1
+                or not all(isinstance(row[field], str) and row[field].strip()
+                           for field in ("claim_id", "window_id", "goal_id", "head_sha", "created_at"))
+                or not _is_full_sha(head)
+                or _landing_key((repository, row["goal_id"], pr_number, head, review_round)) != identity):
+            raise ValueError
+        evidence = json.loads(row["evidence"])
+        if (not isinstance(evidence, dict) or evidence.get("identity") != identity
+                or evidence.get("claim_id") != row["claim_id"] or evidence.get("operation") != "merge"
+                or evidence.get("outcome") != "SUCCEEDED"):
+            raise ValueError
+        merge, observed_main = evidence["merge_commit"], evidence["main_sha"]
+        if not _is_full_sha(merge) or not _is_full_sha(observed_main):
+            raise ValueError
+        created_at = row["created_at"]
+        if datetime.fromisoformat(created_at.replace("Z", "+00:00")).utcoffset() != timedelta(0):
+            raise ValueError
+    except (TypeError, KeyError, ValueError, RecursionError):
+        raise ContextError("invalid_landing_merge_receipt") from None
+
+    key = _landing_key((repository.casefold(), pr_number, head, merge))
+    if key in seen_merge_keys:
+        return {"status": "already_seen", "merge_key": key}
+    source = {"ref": f"taskstore:landing-receipt:{row['id']}", "observed_at": created_at}
+    return {
+        "status": "observed",
+        "merge_key": key,
+        "event": {"kind": "merge", "source": source},
+        "activity": {"description": f"Governed PR #{pr_number} merge confirmed on main.", "source": source},
+        "landing": {
+            "repository": repository, "pr_number": pr_number, "head_sha": head,
+            "merge_commit": merge, "observed_main_sha": observed_main, "landing_identity": identity,
+            "goal_id": row["goal_id"], "review_round": review_round, "receipt_id": row["id"],
+            "claim_id": row["claim_id"], "window_id": row["window_id"],
+        },
+    }
+
+
+def unseen_landings(database: Path, repository: str, previous: Sequence[Path]) -> dict[str, Any]:
+    """Return a bounded difference from explicit evidence in one read-only snapshot."""
+    def unknown(reason: str) -> dict[str, Any]:
+        return {"status": "UNKNOWN", "reason": reason, "events": [], "truncated": None}
+
+    def unique_fields(items: list[tuple[str, Any]]) -> dict[str, Any]:
+        fields = dict(items)
+        if len(fields) != len(items):
+            raise ValueError("ambiguous_previous_landing")
+        return fields
+
+    if not 1 <= len(previous) <= MAX_SESSION_LANDINGS:
+        return unknown("previous_landings_required_or_over_limit")
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
+        return unknown("invalid_repository")
+    try:
+        anchors = []
+        for path in previous:
+            if not path.is_file():
+                return unknown("previous_landing_unavailable")
+            with path.open("rb") as stream:
+                raw = stream.read(4 * MAX_LANDING_RECEIPT + 1)
+            if len(raw) > 4 * MAX_LANDING_RECEIPT:
+                return unknown("previous_landing_too_large")
+            prior = json.loads(raw, object_pairs_hook=unique_fields)
+            identity = prior["landing"]["landing_identity"]
+            if prior["status"] != "observed" or not re.fullmatch(r"[0-9a-f]{64}", identity):
+                return unknown("invalid_previous_landing")
+            anchors.append((identity, prior))
+
+        with closing(sqlite3.connect(database.resolve().as_uri() + "?mode=ro", uri=True, timeout=2)) as db:
+            db.row_factory = sqlite3.Row
+            # The existing receipt join can scan history. Bound total SQLite work
+            # across anchors and candidates as well as the number of results.
+            budget = iter(range(2000))
+            db.set_progress_handler(lambda: next(budget, None) is None, 1000)
+            db.execute("BEGIN")
+            seen = set()
+            for identity, prior in anchors:
+                current = _landing_event(db, repository, identity)
+                # Match the full canonical projection, including merge SHA, claim,
+                # window and receipt ID. A direction report or bare key cannot do this.
+                if json.dumps(current, sort_keys=True) != json.dumps(prior, sort_keys=True):
+                    return unknown("previous_landing_mismatch")
+                seen.add(current["merge_key"])
+            rows = db.execute(
+                "SELECT identity FROM platform_landing_state WHERE repository=? AND phase='COMPLETE' "
+                "ORDER BY rowid DESC LIMIT ?", (repository, MAX_SESSION_LANDINGS + 1),
+            ).fetchall()
+            events = []
+            for row in rows[:MAX_SESSION_LANDINGS]:
+                current = _landing_event(db, repository, row["identity"])
+                if current["status"] != "observed":
+                    return unknown("incomplete_landing_evidence")
+                if current["merge_key"] not in seen:
+                    events.append(current)
+                    seen.add(current["merge_key"])
+            truncated = len(rows) > MAX_SESSION_LANDINGS
+            return {"status": "relative_to_supplied", "events": events, "truncated": truncated,
+                    "older_states": "UNKNOWN" if truncated else "none"}
+    except (OSError, sqlite3.Error, ContextError, ValueError, KeyError, TypeError, RecursionError):
+        return unknown("landing_evidence_unavailable")
 
 
 def _git_recent_commits(
@@ -740,14 +904,37 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--goal-issue", type=int, default=90)
     parser.add_argument("--active-pr", type=int, default=None)
     parser.add_argument("--output")
+    parser.add_argument("--landing-receipt", nargs=2, metavar=("TASKSTORE", "IDENTITY"),
+                        help="read one completed native merge from a local TaskStore and print only its event")
+    parser.add_argument("--seen-merge-key", action="append", default=[],
+                        help="omit a landing event already processed under this merge key")
+    parser.add_argument("--unseen-landings", type=Path, metavar="TASKSTORE",
+                        help="compare a bounded COMPLETE snapshot against supplied native receipt outputs")
+    parser.add_argument("--previous-landing", type=Path, action="append", default=[], metavar="PATH",
+                        help="trusted observed --landing-receipt JSON for this TaskStore (repeat up to 16)")
     args = parser.parse_args(argv)
+    if args.unseen_landings and (args.output or args.active_pr is not None or args.landing_receipt):
+        parser.error("--unseen-landings cannot be combined with --output, --active-pr or --landing-receipt")
+    if args.previous_landing and not args.unseen_landings:
+        parser.error("--previous-landing requires --unseen-landings")
+    if args.landing_receipt and (args.output or args.active_pr is not None):
+        parser.error("--landing-receipt prints a local event and cannot be combined with --output or --active-pr")
+    if args.seen_merge_key and not args.landing_receipt:
+        parser.error("--seen-merge-key requires --landing-receipt")
 
     try:
-        context = collect_context(
-            args.repository,
-            goal_issue=args.goal_issue,
-            active_pr=args.active_pr,
-        )
+        if args.unseen_landings:
+            context = unseen_landings(args.unseen_landings, args.repository, args.previous_landing)
+        elif args.landing_receipt:
+            database, identity = args.landing_receipt
+            context = read_landing_event(Path(database), args.repository, identity,
+                                         seen_merge_keys=args.seen_merge_key)
+        else:
+            context = collect_context(
+                args.repository,
+                goal_issue=args.goal_issue,
+                active_pr=args.active_pr,
+            )
     except ContextError as exc:
         print(
             json.dumps(

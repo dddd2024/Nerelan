@@ -24,6 +24,7 @@ only bindings that run through the Magpie gateway are matched.
 from __future__ import annotations
 
 from datetime import datetime
+import math
 import os
 import re
 from typing import Any, Mapping
@@ -43,6 +44,7 @@ PLAN_EXPIRY_URGENCY_BONUS = .45
 DAILY_POOL_URGENCY_BONUS = .20
 PROMO_BASE_BONUS = .08
 PROMO_URGENCY_BONUS = .25
+CREDIT_RATE_EVIDENCE_SECONDS = 900
 
 _MODEL_TOKENS = re.compile(
     r"\s*(?P<model>[A-Za-z0-9][A-Za-z0-9 ._:-]{0,120}?)\s+tokens(?:\s*\((?:est\.?|estimated)\))?\s*", re.I)
@@ -232,6 +234,16 @@ def read_allowances(snapshot: Mapping[str, Any] | None, *, now: float) -> dict[s
             account = accounts[0]
         if account.get("state") != "FRESH":
             continue
+        # The published rates are provider-wide. A positive reduction can only
+        # inform a concrete account's estimate when the gateway has one account.
+        account_ref = account.get("account_ref")
+        observed_at = _timestamp(account.get("observed_at"))
+        if (len(accounts) == 1 and isinstance(account_ref, str) and account_ref
+                and observed_at is not None and observed_at <= now < observed_at + CREDIT_RATE_EVIDENCE_SECONDS):
+            result.setdefault("credit_rate_accounts", {})[provider] = {
+                "account_ref": account_ref,
+                "evidence_valid_until": observed_at + CREDIT_RATE_EVIDENCE_SECONDS,
+            }
         plan_until = _timestamp(account.get("plan_until"))
         if plan_until is not None and plan_until > now and str(account.get("renew") or "").lower() == "off":
             plan_expiries = result.setdefault("plan_expiries", {})
@@ -410,6 +422,17 @@ def effective_cost(binding: Mapping[str, Any], connection: Mapping[str, Any], ow
         if cost_class == "subscription" and provider not in paced and not explicit:
             resources["free_model"]["default_cost_class"] = cost_class
             cost_class = "free"
+    if (cost_class in {"subscription", "paid_api"} and model_id == effective_model_id
+            and not model_id.lower().startswith(("group/", "auto/"))
+            and provider not in paced and entitlement["kind"] == ACCOUNT_CREDITS):
+        account = (allowances.get("credit_rate_accounts") or {}).get(provider) or {}
+        rate, normal_rate = entitlement.get("rate"), entitlement.get("rate_was")
+        if (now < account.get("evidence_valid_until", 0)
+                and type(rate) in (int, float) and type(normal_rate) in (int, float)
+                and math.isfinite(normal_rate) and 0 < rate < normal_rate):
+            resources["credit_rate_offer"] = {
+                **account, "current_rate": rate, "normal_rate": normal_rate,
+            }
     return cost_class, resources
 
 

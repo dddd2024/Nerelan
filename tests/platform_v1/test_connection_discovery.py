@@ -1,11 +1,15 @@
 """One Connection, every model: discovery and bulk binding (provider-free)."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
+import sys
+import time
 from typing import Any
 
 import pytest
 
+from reverse_agent.model_access.contracts import NATIVE_CODEX_CATALOG_BLOCKED
 from reverse_agent.model_access.service import discover_connection_models
 from reverse_agent.model_access.store import ModelProfileStore
 
@@ -63,6 +67,459 @@ def test_unknown_or_disabled_connection():
     assert discover_connection_models(store=store, connection_id="nope", live_enabled=True)["status"] == "not_found"
     store.upsert_connection(_connection(enabled=False))
     assert discover_connection_models(store=store, connection_id="sense-api", live_enabled=True)["status"] == "disabled"
+
+
+def test_codex_discovery_uses_live_catalog_without_binding_or_claiming_availability():
+    store = ModelProfileStore()
+    account = store.upsert_connection({
+        "connection_id": "chatgpt-account", "name": "Codex", "provider": "codex",
+        "base_url": "https://example.invalid", "auth_method": "external_cli_session", "enabled": True,
+    })
+    assert account["executor_provider_id"] == "codex"
+    before = store.list_bindings_public()
+    seen = []
+
+    def listing():
+        seen.append(True)
+        return ["gpt-6.3-astra"]
+
+    disabled = discover_connection_models(store=store, connection_id="chatgpt-account", live_enabled=False,
+                                          native_codex_listing=listing)
+    assert disabled["status"] == "live_probe_disabled"
+    assert seen == []
+    live = discover_connection_models(store=store, connection_id="chatgpt-account", live_enabled=True,
+                                      native_codex_listing=listing)
+    assert seen == [True]
+    assert live["models"] == ["gpt-6.3-astra"]
+    assert store._routing_catalogs["chatgpt-account"]["models"] == live["models"]
+    assert store.list_bindings_public() == before
+
+
+def test_unavailable_native_catalog_does_not_replace_a_known_observation():
+    store = ModelProfileStore()
+    store.upsert_connection({
+        "connection_id": "chatgpt-account", "name": "Codex", "provider": "codex",
+        "base_url": "https://example.invalid", "auth_method": "external_cli_session", "enabled": True,
+    })
+    store.record_model_catalog("chatgpt-account", ["gpt-6.2-astra"], {})
+    result = discover_connection_models(store=store, connection_id="chatgpt-account", live_enabled=True,
+                                        native_codex_listing=lambda: None)
+    assert result["status"] == "native_catalog_unavailable"
+    assert store._routing_catalogs["chatgpt-account"]["models"] == ["gpt-6.2-astra"]
+
+
+@pytest.mark.parametrize("change", ["second_connection", "changed_identity"])
+def test_codex_catalog_ignores_membership_or_identity_changes_during_listing(change):
+    store = ModelProfileStore()
+    connection = {
+        "connection_id": "chatgpt-account", "name": "Codex", "provider": "codex",
+        "base_url": "https://example.invalid", "auth_method": "external_cli_session",
+        "enabled": True, "account_ref": "codex-first",
+    }
+    store.upsert_connection(connection)
+    store.record_model_catalog(connection["connection_id"], ["gpt-6.2-astra"], {})
+    update = {"connection_id": "other-codex"} if change == "second_connection" else {"account_ref": "codex-other"}
+    with ThreadPoolExecutor(max_workers=1) as writer:
+        def listing():
+            # The model store must stay writable while the CLI is running.
+            writer.submit(store.upsert_connection, {**connection, **update}).result(timeout=3)
+            return ["gpt-6.3-astra"]
+
+        result = discover_connection_models(store=store, connection_id=connection["connection_id"],
+                                            live_enabled=True, native_codex_listing=listing)
+    assert result["status"] == "native_account_ambiguous"
+    assert store._routing_catalogs[connection["connection_id"]]["models"] == ["gpt-6.2-astra"]
+
+
+@pytest.mark.parametrize("change", ["same", "second_connection", "changed_identity", "repurposed"])
+def test_saved_native_catalog_auto_binds_only_for_the_same_sole_account_after_reopen(tmp_path, change):
+    from reverse_agent.platform_v1.trusted_host import CombinedTrustedHost
+
+    state_path = tmp_path / "model-state.json"
+    store = ModelProfileStore(state_path=state_path)
+    connection = {"connection_id": "chatgpt-account", "name": "Codex", "provider": "codex",
+                  "base_url": "https://example.invalid", "auth_method": "external_cli_session",
+                  "enabled": True, "account_ref": "codex-first"}
+    store.upsert_connection(connection)
+    result = discover_connection_models(store=store, connection_id=connection["connection_id"],
+                                        live_enabled=True, native_codex_listing=lambda: ["gpt-6.3-astra"])
+    assert result["status"] == "discovered"
+    assert not store.list_bindings_public()
+    if change == "repurposed":
+        store.upsert_connection({**connection, "provider": "openai-compatible", "auth_method": "none"})
+    else:
+        approved = {"binding_id": "approved", "name": "Approved", "executor_id": "codex",
+                    "connection_id": connection["connection_id"], "model_id": "gpt-6.2-astra", "enabled": True}
+        store.upsert_binding(approved)
+        if change == "second_connection":
+            store.upsert_connection({**connection, "connection_id": "other-codex"})
+        if change == "changed_identity":
+            store.upsert_connection({**connection, "account_ref": "codex-other"})
+
+    host = object.__new__(CombinedTrustedHost)
+    host._store = ModelProfileStore(state_path=state_path)
+    host._routing_bind_discovered()
+    if change == "same":
+        [astra] = [row for row in host._store.list_bindings_public() if row["model_id"] == "gpt-6.3-astra"]
+        assert (astra["executor_id"], astra["connection_id"], astra["enabled"]) == (
+            "codex", connection["connection_id"], True,
+        )
+        host._routing_bind_discovered()
+        assert len(host._store.list_bindings_public()) == 2
+    else:
+        assert all(row["model_id"] != "gpt-6.3-astra" for row in host._store.list_bindings_public())
+        assert "gpt-6.3-astra" not in host._routing_model_metadata()
+    if change != "repurposed":
+        assert host._store.get_binding_public("approved")["enabled"] is True
+    if change == "changed_identity":
+        fresh = discover_connection_models(store=host._store, connection_id=connection["connection_id"],
+                                           live_enabled=True, native_codex_listing=lambda: ["gpt-6.2-sol"])
+        assert fresh["status"] == "discovered"
+        host._routing_bind_discovered()
+        assert {row["model_id"] for row in host._store.list_bindings_public()} == {"gpt-6.2-astra", "gpt-6.2-sol"}
+
+
+@pytest.mark.parametrize("transition", ["unchanged", "repurposed", "deleted"])
+def test_legacy_native_catalog_never_auto_binds_even_if_the_id_is_reused(tmp_path, transition):
+    from reverse_agent.platform_v1.trusted_host import CombinedTrustedHost
+
+    state_path = tmp_path / "model-state.json"
+    store = ModelProfileStore(state_path=state_path)
+    connection = {"connection_id": "chatgpt-account", "name": "Codex", "provider": "codex",
+                  "base_url": "https://example.invalid", "auth_method": "external_cli_session"}
+    store.upsert_connection(connection)
+    state_path.with_name("model_catalog_observations.json").write_text(json.dumps({
+        "chatgpt-account": {"status": "discovered", "models": ["gpt-6.3-astra"], "metadata": {}},
+    }), encoding="utf-8")
+    store = ModelProfileStore(state_path=state_path)
+    if transition != "unchanged":
+        if transition == "deleted":
+            store.delete_connection("chatgpt-account")
+            store = ModelProfileStore(state_path=state_path)
+        store.upsert_connection({**connection, "provider": "openai-compatible", "auth_method": "none"})
+    host = object.__new__(CombinedTrustedHost)
+    host._store = ModelProfileStore(state_path=state_path)
+    host._routing_bind_discovered()
+    assert host._store.list_bindings_public() == []
+
+
+def test_native_catalog_consumption_locks_connection_authority_through_binding(monkeypatch):
+    import threading
+
+    store = ModelProfileStore()
+    connection = {"connection_id": "chatgpt-account", "name": "Codex", "provider": "codex",
+                  "base_url": "https://example.invalid", "auth_method": "external_cli_session",
+                  "account_ref": "codex-first"}
+    store.upsert_connection(connection)
+    result = discover_connection_models(store=store, connection_id="chatgpt-account", live_enabled=True,
+                                        native_codex_listing=lambda: ["gpt-6.3-astra"])
+    assert result["status"] == "discovered"
+    bind = store.bind_connection_models
+    writer_reached = threading.Event()
+    writer_done = threading.Event()
+
+    def remap():
+        writer_reached.set()
+        store.upsert_connection({**connection, "account_ref": "codex-other"})
+        writer_done.set()
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        def bind_during_remap(connection_id, models, executor_id, **kwargs):
+            if kwargs.get("_native_codex_catalog_binding"):
+                executor.submit(remap)
+                assert writer_reached.wait(2)
+                assert not writer_done.wait(.05)
+                assert store.get_connection_public(connection_id)["account_ref"] == "codex-first"
+            return bind(connection_id, models, executor_id, **kwargs)
+
+        monkeypatch.setattr(store, "bind_connection_models", bind_during_remap)
+        store.bind_discovered_catalog("chatgpt-account")
+        assert writer_done.wait(2)
+    [created] = store.list_bindings_public()
+    assert created["model_id"] == "gpt-6.3-astra" and created["enabled"]
+    assert created["dispatch_block"] == NATIVE_CODEX_CATALOG_BLOCKED
+
+
+@pytest.mark.parametrize("change", ["remap", "second_member", "remap_back"])
+def test_auto_codex_binding_needs_fresh_account_catalog_after_authority_changes(tmp_path, change):
+    from reverse_agent.platform_v1.binding_resolver import BindingResolutionError, BindingResolver
+    from reverse_agent.platform_v1.owner_window import OwnerWindowAdmission, _store_transport, resolve_pool
+    from reverse_agent.platform_v1.trusted_host import CombinedTrustedHost
+
+    path = tmp_path / "model-state.json"
+    connection = {"connection_id": "native", "name": "Native", "provider": "codex",
+                  "base_url": "https://example.invalid", "auth_method": "external_cli_session",
+                  "account_ref": "account-first"}
+    approved = {"binding_id": "approved", "name": "Approved", "executor_id": "codex",
+                "connection_id": "native", "model_id": "gpt-6.2-sol", "enabled": True}
+    host = object.__new__(CombinedTrustedHost)
+    host._store = ModelProfileStore(state_path=path)
+    host._store.upsert_connection(connection)
+    host._store.upsert_binding(approved)
+
+    def discover(*models):
+        result = discover_connection_models(store=host._store, connection_id="native", live_enabled=True,
+                                            native_codex_listing=lambda: list(models))
+        assert result["status"] == "discovered"
+        host._routing_bind_discovered()
+
+    def reopen():
+        host._store = ModelProfileStore(state_path=path, executor_detector=lambda: {"codex": "fixture-codex"})
+        host._store.set_native_readiness("codex", "managed_login_ready")
+
+    def assert_routes(expected):
+        pool, _, skipped = resolve_pool(host._store, {})
+        assert {route["binding_ref"] for route in pool} == expected
+        assert set(OwnerWindowAdmission(host)._window_bindings()) == expected
+        if auto_id not in expected:
+            assert f"{auto_id} ({NATIVE_CODEX_CATALOG_BLOCKED})" in skipped
+            resolver = BindingResolver(transport=_store_transport(host._store))
+            with pytest.raises(BindingResolutionError, match=NATIVE_CODEX_CATALOG_BLOCKED):
+                resolver.resolve(auto_id, task_executor="codex")
+            with pytest.raises(BindingResolutionError, match=NATIVE_CODEX_CATALOG_BLOCKED):
+                host._store.resolve_execution_snapshot(auto_id)
+
+    discover("gpt-6.3-astra", "gpt-6.2-sol")
+    auto_id, = (entry["binding_id"] for entry in host._store.list_bindings_public()
+                if entry["model_id"] == "gpt-6.3-astra")
+    reopen()
+    assert_routes({"approved", auto_id})
+    if change == "second_member":
+        host._store.upsert_connection({**connection, "connection_id": "second", "account_ref": "account-second"})
+        reopen()
+        assert_routes({"approved"})
+        host._store.delete_connection("second")
+    else:
+        host._store.upsert_connection({**connection, "account_ref": "account-second"})
+        reopen()
+        assert_routes({"approved"})
+        if change == "remap_back":
+            host._store.upsert_connection(connection)
+    reopen()
+    host._routing_bind_discovered()
+    assert_routes({"approved"})
+    discover("gpt-6.2-sol")
+    assert_routes({"approved"})
+    discover("gpt-6.3-astra")
+    reopen()
+    old_id = auto_id
+    auto_id, = (entry["binding_id"] for entry in host._store.list_bindings_public()
+                if entry["model_id"] == "gpt-6.3-astra")
+    assert auto_id != old_id
+    with pytest.raises(BindingResolutionError, match="binding_not_found"):
+        BindingResolver(transport=_store_transport(host._store)).resolve(old_id, task_executor="codex")
+    assert_routes({"approved", auto_id})
+    assert len(host._store.list_bindings_public()) == 2
+    assert "native_codex_catalog_authority" not in host._store.get_binding_public("approved")
+
+
+@pytest.mark.parametrize("source", ["cache", "history"])
+def test_native_availability_follows_only_the_listed_generation(tmp_path, source):
+    import sqlite3
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from reverse_agent.platform_v1.model_availability import AvailabilityCache
+    from reverse_agent.platform_v1.trusted_host import CombinedTrustedHost
+
+    host = object.__new__(CombinedTrustedHost)
+    db = sqlite3.connect(":memory:")
+    db.row_factory = sqlite3.Row
+    db.execute("CREATE TABLE tasks(id, execution_id, binding_ref, status, failure_classification, "
+               "failure_detail, failure_at, updated_at)")
+    host._task_store = SimpleNamespace(_conn=db)
+    path = tmp_path / "profiles.json"
+    connection = {"connection_id": "native", "name": "Native", "provider": "codex",
+                  "base_url": "https://example.invalid", "auth_method": "external_cli_session"}
+    model = "gpt-6.3-astra"
+
+    def reopen_and_list():
+        host._store = ModelProfileStore(state_path=path)
+        host._availability_cache = AvailabilityCache(tmp_path / "cache.json" if source == "cache" else None)
+        discover_connection_models(store=host._store, connection_id="native", live_enabled=True,
+                                   native_codex_listing=lambda: [model])
+        host._routing_bind_discovered()
+        return next(b for b in host._store.list_bindings_public() if b["model_id"] == model)
+
+    def availability(binding, *, replay=True):
+        return host._routing_availability(binding, host._store.get_connection_public("native"),
+                                          allow_paid=False, cost_class="subscription", probe_allowed=False,
+                                          runnable=False, history=None if replay else ())
+
+    def complete(binding):
+        stamp = datetime.now(timezone.utc)
+        db.execute("INSERT INTO tasks VALUES (?, '', ?, 'COMPLETED', '', '', '', ?)",
+                   (stamp.isoformat(), binding["binding_id"], stamp.isoformat()))
+        result = availability(binding)
+        assert (result["state"], result["reason"], result["observed_at"]) == (
+            "AVAILABLE", "verified_request", stamp.timestamp())
+        return result
+
+    host._store = ModelProfileStore(state_path=path)
+    host._store.upsert_connection({**connection, "account_ref": "first"})
+    first = reopen_and_list()
+    evidence = complete(first)
+    host._store.upsert_connection({**connection, "account_ref": "first", "name": "Renamed"})
+    same = reopen_and_list()
+    assert same["binding_id"] == first["binding_id"]
+    assert availability(same, replay=source == "history") == evidence
+
+    old_history = host._routing_availability_history()[first["binding_id"]]
+    host._store.upsert_connection({**connection, "account_ref": "second"})
+    assert availability(first)["state"] == "UNKNOWN"
+    assert availability(host._store.get_binding_public(first["binding_id"]))["state"] == "UNKNOWN"
+    second = reopen_and_list()
+    result = availability(second, replay=source == "history")
+    assert (result["state"], result["reason"]) == ("UNKNOWN", "unverified")
+    assert second["binding_id"] != first["binding_id"]
+    assert host._routing_availability(
+        second, host._store.get_connection_public("native"), allow_paid=False, cost_class="subscription",
+        probe_allowed=False, runnable=False, history=old_history,
+    )["state"] == "UNKNOWN"
+    evidence = complete(second)
+    assert availability(reopen_and_list(), replay=source == "history") == evidence
+    host._store.upsert_binding({**second, "enabled": False})
+    host._store.upsert_connection({**connection, "account_ref": "first"})
+    returned = reopen_and_list()
+    assert returned["binding_id"] not in {first["binding_id"], second["binding_id"]}
+    assert not returned["enabled"]
+    assert availability(returned)["state"] == "UNKNOWN"
+    db.close()
+
+
+def test_auto_codex_binding_resolution_rechecks_scope_after_connection_read():
+    from reverse_agent.platform_v1.binding_resolver import BindingResolutionError, BindingResolver
+    from reverse_agent.platform_v1.owner_window import _store_transport
+
+    store = ModelProfileStore(executor_detector=lambda: {"codex": "fixture-codex"})
+    store.set_native_readiness("codex", "managed_login_ready")
+    connection = {"connection_id": "native", "name": "Native", "provider": "codex",
+                  "base_url": "https://example.invalid", "auth_method": "external_cli_session",
+                  "account_ref": "account-first"}
+    store.upsert_connection(connection)
+
+    def list_for_current_account():
+        result = discover_connection_models(store=store, connection_id="native", live_enabled=True,
+                                            native_codex_listing=lambda: ["gpt-6.3-astra"])
+        assert result["status"] == "discovered"
+        store.bind_discovered_catalog("native")
+
+    list_for_current_account()
+    [binding] = store.list_bindings_public()
+    transport = _store_transport(store)
+    reads = []
+
+    def remap_during_resolution(url, timeout, limit):
+        reads.append(url)
+        if "/api/connections/" in url:
+            store.upsert_connection({**connection, "account_ref": "account-second"})
+            list_for_current_account()
+        return transport(url, timeout, limit)
+
+    resolver = BindingResolver(transport=remap_during_resolution)
+    with pytest.raises(BindingResolutionError, match="binding_not_found"):
+        resolver.resolve(binding["binding_id"], task_executor="codex")
+    assert sum("/api/bindings/" in url for url in reads) == 2
+    [fresh] = store.list_bindings_public()
+    assert fresh["binding_id"] != binding["binding_id"]
+    assert BindingResolver(transport=transport).resolve(
+        fresh["binding_id"], task_executor="codex",
+    ).model_id == "gpt-6.3-astra"
+
+
+def test_codex_catalog_poll_reuses_routing_observation(monkeypatch, tmp_path):
+    from reverse_agent.model_access import codex_catalog
+    from reverse_agent.platform_v1.run_store import TaskStore
+    from reverse_agent.platform_v1.trusted_host import CombinedTrustedHost
+
+    store = ModelProfileStore()
+    store.upsert_connection({
+        "connection_id": "chatgpt-account", "name": "Codex", "provider": "codex",
+        "base_url": "https://example.invalid", "auth_method": "external_cli_session", "enabled": True,
+    })
+    store.set_native_readiness("codex", "managed_login_ready")
+    seen = []
+
+    def listing(*, timeout):
+        seen.append(timeout)
+        return ["gpt-6.3-astra"]
+
+    task_store = TaskStore(db_path=str(tmp_path / "tasks.sqlite3"))
+    host = CombinedTrustedHost(store=store, task_store=task_store)
+    monkeypatch.setattr(codex_catalog, "list_chatgpt_models", listing)
+    monkeypatch.delenv("REVERSE_AGENT_CODEX_ENABLED", raising=False)
+    monkeypatch.delenv("REVERSE_AGENT_MODEL_CONTROL_LIVE", raising=False)
+    host._refresh_native_codex_catalog()
+    assert seen == []
+    monkeypatch.setenv("REVERSE_AGENT_CODEX_ENABLED", "1")
+    host._refresh_native_codex_catalog()
+    host._refresh_native_codex_catalog()
+    assert seen == [8]
+    host._routing_bind_discovered()
+    assert any(b["model_id"] == "gpt-6.3-astra" and b["executor_id"] == "codex"
+               for b in store.list_bindings_public())
+    task_store._conn.close()
+
+
+@pytest.mark.parametrize("account_type,expected", [("chatgpt", ["gpt-6.3-astra", "gpt-6.2-sol"]), ("apiKey", None)])
+def test_codex_catalog_uses_read_only_app_server_protocol(monkeypatch, tmp_path, account_type, expected):
+    from reverse_agent.model_access import codex_catalog
+
+    (tmp_path / "app-server").write_text(f"""
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg["method"]
+    if method == "initialized":
+        continue
+    params = msg.get("params") or {{}}
+    if method == "initialize":
+        result = {{}}
+    elif method == "account/read" and params == {{"refreshToken": False}}:
+        result = {{"account": {{"type": {account_type!r}}}}}
+    elif method == "model/list" and {account_type!r} == "chatgpt":
+        assert params["includeHidden"] is False
+        if "cursor" not in params:
+            result = {{"data": [{{"model": "gpt-6.3-astra"}}, {{"model": "hidden", "hidden": True}}],
+                       "nextCursor": "next"}}
+        else:
+            assert params["cursor"] == "next"
+            result = {{"data": [{{"model": "gpt-6.2-sol"}}, {{"model": "bad model"}}]}}
+    else:
+        raise SystemExit("unexpected method")
+    print(json.dumps({{"id": msg["id"], "result": result}}), flush=True)
+""", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(codex_catalog, "resolve_codex_cli", lambda exe: sys.executable)
+    assert codex_catalog.list_chatgpt_models() == expected
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows Job Object regression")
+def test_codex_catalog_timeout_reaps_a_descendant_holding_stdout(monkeypatch, tmp_path):
+    from reverse_agent.model_access import codex_catalog
+
+    child = "from pathlib import Path; import time; Path('child-started').touch(); time.sleep(7)"
+    (tmp_path / "app-server").write_text(
+        "import subprocess, sys, time\n"
+        f"subprocess.Popen([sys.executable, '-c', {child!r}], stdin=subprocess.DEVNULL, close_fds=False)\n"
+        "time.sleep(10)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(codex_catalog, "resolve_codex_cli", lambda exe: sys.executable)
+    stop = codex_catalog.stop_and_confirm
+    confirmed = []
+
+    def record_cleanup(proc, job):
+        assert job is not None
+        confirmed.append(stop(proc, job))
+        return confirmed[-1]
+
+    monkeypatch.setattr(codex_catalog, "stop_and_confirm", record_cleanup)
+    started = time.monotonic()
+    assert codex_catalog.list_chatgpt_models(timeout=2) is None
+    assert (tmp_path / "child-started").exists()
+    assert confirmed == [True]
+    assert time.monotonic() - started < 5
 
 
 def test_bind_all_creates_once_and_reuses_existing():
@@ -155,3 +612,42 @@ def test_a_new_anthropic_endpoint_cannot_reuse_the_stored_key():
     store.upsert_connection({**without_key, "connection_id": "sense", "base_url": "https://token.sensenova.cn/v1",
                              "name": "Renamed"})
     assert store.get_connection_public("sense")["anthropic_base_url"] == "https://token.sensenova.cn"
+
+
+def test_collection_create_serializes_duplicate_ids_and_preserves_existing_bindings(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from reverse_agent.model_access.service import _ModelControlHandler
+
+    path = tmp_path / "profiles.json"
+    store = ModelProfileStore(state_path=path)
+    cid = "openai-compatible-example.invalid-team-a"
+    barrier = Barrier(2)
+
+    def request(endpoint, *, compete=False, edit=False):
+        handler = _ModelControlHandler.__new__(_ModelControlHandler)
+        handler.store = store
+        handler.headers = {}
+        handler.path = "/api/connections" + (f"/{cid}" if edit else "")
+        handler._read_json = lambda: dict(connection_id=cid, name="Demo", provider="openai-compatible",
+                                          base_url=f"https://example.invalid/{endpoint}", auth_method="none")
+        responses = []
+        handler._send_json = lambda status, body: responses.append((status, body))
+        if compete:
+            barrier.wait(timeout=5)
+        (handler.do_PUT if edit else handler.do_POST)()
+        return responses[0]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda endpoint: request(endpoint, compete=True), ["team-a", "team/a"]))
+    assert sorted(status for status, _ in results) == [201, 409]
+    original, = (body for status, body in results if status == 201)
+    store.bind_connection_models(cid, ["demo"], "opencode")
+    bindings = store.list_bindings_public()
+    assert len(bindings) == 1
+    assert request("another") == (409, {"error": "connection_id_already_exists"})
+    reopened = ModelProfileStore(state_path=path)
+    assert reopened.get_connection_public(cid) == original
+    assert reopened.list_bindings_public() == bindings
+    assert request("edited", edit=True)[0] == 200
+    assert store.get_connection_public(cid)["base_url"] == "https://example.invalid/edited"

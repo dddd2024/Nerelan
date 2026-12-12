@@ -46,7 +46,7 @@ class BindingResolutionError(ExecutorRuntimeError):
     """Finite, sanitized failure raised before OpenCode process launch."""
 
 
-from ..model_access.contracts import NATIVE_CLI_PROVIDER_FOR_EXECUTOR, NATIVE_CLI_PROVIDERS
+from ..model_access.contracts import NATIVE_CLI_PROVIDER_FOR_EXECUTOR, NATIVE_CLI_PROVIDERS, NATIVE_CODEX_CATALOG_BLOCKED
 
 @dataclass(frozen=True, slots=True)
 class OpenCodeBindingResolution:
@@ -127,6 +127,8 @@ class BindingResolver:
         # with the Owner's settings; one that reports none is judged by the defaults.
         from .subscription_gateway import BLOCKED, block_cause
         verdict = binding.get("dispatch_block")
+        if verdict == NATIVE_CODEX_CATALOG_BLOCKED:
+            raise BindingResolutionError(NATIVE_CODEX_CATALOG_BLOCKED)
         if verdict or not isinstance(verdict, str) and block_cause(
                 binding.get("model_id"), connection, executor_id, {}):
             raise BindingResolutionError(BLOCKED)
@@ -206,6 +208,16 @@ class BindingResolver:
             raise BindingResolutionError("auth_method_unsupported")
         else:
             relay_required = False
+
+        if "native_codex_catalog_authority" in binding:
+            # The connection and executor reads may straddle a remap. Check
+            # the same scoped listing on the binding after those reads.
+            current = self._get_object("binding", "/api/bindings", binding_id)
+            identity_fields = ("binding_id", "connection_id", "executor_id", "model_id", "native_codex_catalog_authority")
+            if (not binding["native_codex_catalog_authority"] or current.get("dispatch_block") != ""
+                    or current.get("enabled") is not True
+                    or any(current.get(field) != binding.get(field) for field in identity_fields)):
+                raise BindingResolutionError(NATIVE_CODEX_CATALOG_BLOCKED)
 
         resolution_type = CodexBindingResolution if task_executor in NATIVE_CLI_PROVIDER_FOR_EXECUTOR else OpenCodeBindingResolution
         return resolution_type(
