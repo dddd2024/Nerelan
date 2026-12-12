@@ -256,9 +256,13 @@ def stated_time(text: str, posted: datetime) -> datetime | None:
 
 
 _ANNOUNCEMENT_GROUP = timedelta(hours=12)
-_RESET_TIME_SUBJECT = re.compile(r"^\s*(?:(?:the|global|codex|weekly)\s+)*reset\b", re.I)
+_RESET_TIME_CLAUSE = re.compile(
+    r"^\s*(?:(?:the|global|codex|weekly)\s+)*reset\s+"
+    r"(?:(?:will\s+)?(?:lands?|arrives?|happens?|occurs?|starts?|takes? place)|is(?:\s+scheduled)?)\s+",
+    re.I,
+)
 _LANDED_FOOTNOTE = re.compile(
-    r"(?:^|[.!]\s+)(?:the\s+)?(?:(?:global|codex|weekly)\s+)*reset\s+(?:has\s+)?landed[.!]?"
+    r"(?:^|[.!]\s+|\r?\n)[ \t]*(?:the\s+)?(?:(?:global|codex|weekly)\s+)*reset\s+(?:has\s+)?landed[.!]?"
     r"(?:\s+https://t\.co/[A-Za-z0-9]+)*\s*$", re.I)
 
 
@@ -269,13 +273,13 @@ def _original_reset_time(text: str, posted: datetime) -> datetime | None:
     times: set[datetime] = set()
     for line in text.splitlines():
         for sentence in _SENTENCE_END.split(line):
-            if not _RESET_TIME_SUBJECT.match(sentence):
+            clause = _RESET_TIME_CLAUSE.match(sentence)
+            if clause is None:
                 continue
-            clocks = sum(len(pattern.findall(sentence)) for pattern in (_MIDNIGHT, _CLOCK, _EOD, _RELATIVE))
-            if clocks > 1:
-                return None
-            if clocks == 1 and (when := stated_time(sentence, posted)) is not None:
-                times.add(when)
+            deadline = sentence[clause.end():].rstrip().rstrip(".! ")
+            if any(pattern.fullmatch(deadline) for pattern in (_MIDNIGHT, _CLOCK, _EOD, _RELATIVE)):
+                if (when := stated_time(deadline, posted)) is not None:
+                    times.add(when)
     return next(iter(times)) if len(times) == 1 else None
 
 

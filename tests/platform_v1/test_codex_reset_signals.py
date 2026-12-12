@@ -77,6 +77,12 @@ def test_full_original_supplies_reset_time_after_curated_anchor_verification():
      "2026-12-12T21:00:18Z", True),
     ("Global Codex reset.", "Reset lands by 8pm PST and the release starts at 9pm PST.",
      "2026-12-12T21:00:18Z", True),
+    ("Global Codex reset.", "Global Codex reset is next and the launch stream starts at 9pm PST.",
+     "2026-12-12T21:00:18Z", True),
+    ("Global Codex reset.", "Reset details will be shared at 9pm PST.",
+     "2026-12-12T21:00:18Z", True),
+    ("Global Codex reset.", "The Codex reset is scheduled at 8pm PST.",
+     "2026-12-12T04:00:00Z", False),
 ])
 def test_original_uses_only_an_unambiguous_reset_deadline(summary, text, deadline, assumed):
     from reverse_agent.model_access.codex_reset_signals import routing_signal
@@ -95,14 +101,15 @@ def test_original_uses_only_an_unambiguous_reset_deadline(summary, text, deadlin
     assert signal["assumed"] is assumed
 
 
-def test_mirror_label_does_not_turn_completion_only_post_into_new_reset_timer():
+@pytest.mark.parametrize("greeting", ["Happy GPT-6.3 Astra day. ", "Happy GPT-6.3 Astra day\n"])
+def test_mirror_label_does_not_turn_completion_only_post_into_new_reset_timer(greeting):
     from reverse_agent.model_access.codex_reset_signals import routing_signal
 
     announced = datetime(2026, 12, 11, 21, 0, 18, tzinfo=timezone.utc)
     deadline = "2026-12-12T04:00:00Z"
     now = datetime(2026, 12, 12, 4, 12, tzinfo=timezone.utc)
     first = item(1, "Announcing 3x usage. Reset lands by 8pm PST.", when=announced)
-    done = item(2, "Happy GPT-6.3 Astra day. Reset landed. https://t.co/Example", when=now)
+    done = item(2, greeting + "Reset landed. https://t.co/Example", when=now)
     common = {"type": "reset", "scope": "global", "preview": False, "confidence": "medium",
               "announcement_state": "announced"}
     payload = {**feed(first, done, at=now), "events": [
