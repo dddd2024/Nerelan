@@ -894,6 +894,93 @@ def test_server_session_error_escalates_while_local_session_missing_stays_blocke
     assert control.get_goal(goal.id).status == "BLOCKED"
 
 
+def _replace_attempt_for_no_change(case, previous_reason, previous_detail):
+    from reverse_agent.platform_v1.functional_validation import freeze_contract
+
+    _, base, store, control, service, goal, _, first = case
+    second = store.create_task(title=first.title, repository=first.repository,
+                               executor_kind=first.executor_kind, binding_ref="session-fault")
+    current_goal = control.get_goal(goal.id)
+    plan_task = service._normalize_task(current_goal.tasks[0], seq=0)
+    freeze_contract(store, second, goal=current_goal, plan_task=plan_task, base_commit=base)
+    store._conn.execute(
+        "UPDATE tasks SET status='FAILED', failure_classification='deterministic_validation_failure', "
+        "failure_detail=? WHERE id=?", (previous_detail, first.id),
+    )
+    store._conn.commit()
+    control.escalate_goal_task(goal.id, goal_revision=goal.revision, plan_task_id="T001",
+                               from_task_id=first.id, to_task_id=second.id,
+                               from_role="coder", to_role="coder", reason=previous_reason)
+    return second
+
+
+@pytest.mark.parametrize("previous_reason, previous_detail, avoid_prior", [
+    ("failed:deterministic_validation_failure", "functional_implementation_missing", True),
+    ("failed:deterministic_validation_failure", "artifact_consumer_implementation_missing", True),
+    ("owner_retry", "functional_implementation_missing", True),
+    ("failed:deterministic_validation_failure", "artifact_path_outside_allowlist", False),
+    ("model_review_repair:verified-review", "functional_implementation_missing", False),
+])
+def test_session_reroute_prefers_an_alternative_to_unchanged_prior_attempts(
+    case, previous_reason, previous_detail, avoid_prior,
+):
+    _, _, store, _, service, goal, _, first = case
+    second = _replace_attempt_for_no_change(case, previous_reason, previous_detail)
+    store._conn.execute(
+        "UPDATE tasks SET status='FAILED', failure_classification='server_session_error', "
+        "failure_detail='opencode_server:server_session_error' WHERE id=?", (second.id,),
+    )
+    store._conn.commit()
+    calls = []
+    service.task_resolver = _stall_resolver(calls, OTHER_BINDING)
+
+    [step] = service.escalate_failed_tasks(goal.id)
+    assert step["reason"] == "failed:server_session_error"
+    expected = (second.binding_ref, first.binding_ref) if avoid_prior else (second.binding_ref,)
+    assert calls == [{"failed_binding": "", "avoid_bindings": expected}]
+    assert store.get_task(step["to_task_id"]).binding_ref == OTHER_BINDING["binding_ref"]
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_stall_reroute_respects_soft_no_change_avoidance(case, fallback):
+    root, _, store, _, service, goal, _, first = case
+    current = _replace_attempt_for_no_change(case, "owner_retry", "functional_implementation_missing")
+    _fail_stalled(store, current, root)
+    calls = []
+
+    def pick(task, *, goal, avoid_bindings, probe_availability=True, stall_floor_bindings=None, **kwargs):
+        calls.append((tuple(avoid_bindings), probe_availability, stall_floor_bindings))
+        if len(calls) == 1 and fallback:
+            return dict(OTHER_BINDING, binding_ref=current.binding_ref, liveness={"fallback": True})
+        if fallback:
+            return dict(OTHER_BINDING, binding_ref=first.binding_ref, liveness={"fallback": False})
+        return dict(OTHER_BINDING)
+
+    service.task_resolver = pick
+    [step] = service.escalate_failed_tasks(goal.id)
+    assert step["reason"] == f"{goal_service_module.HOST_RETRY_REASON}:{STALLED}:rerouted"
+    expected = [((current.binding_ref, first.binding_ref), True, (current.binding_ref,))]
+    if fallback:
+        expected.append(((current.binding_ref,), False, None))
+    assert calls == expected
+    assert store.get_task(step["to_task_id"]).binding_ref == (first.binding_ref if fallback else "other-upstream")
+
+
+def test_stall_reroute_preserves_review_lineage_selection_error(case, monkeypatch):
+    _, _, _, control, service, goal, _, task = case
+    actual = control.get_goal(goal.id)
+    plan = service._normalize_task(actual.tasks[0], seq=0)
+
+    def unavailable_author(*args):
+        raise TaskStoreError("review_not_independent")
+
+    service.task_resolver = _stall_resolver([], OTHER_BINDING)
+    monkeypatch.setattr(service, "_review_authors", unavailable_author)
+    assert service._stall_reroute(plan, actual, {plan.id: plan}, task, []) == (
+        None, "selection_failed:review_not_independent",
+    )
+
+
 def test_server_session_error_is_host_cause_and_retains_tree_across_reroute(case, tmp_path):
     import subprocess
     from reverse_agent.platform_v1 import goal_service as gs
