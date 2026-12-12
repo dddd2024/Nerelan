@@ -1406,6 +1406,85 @@ class ResearchLoopTests(unittest.TestCase):
         self.assertFalse((self.repo / "draft.md").exists())
         self.assertEqual((self.repo / "report.md").read_text(), "corrected draft\n")
 
+    def launch_frozen(self):
+        sources = {}
+
+        def reserve(*, campaign_id, round_number, base_commit, can_reserve, **request):
+            self.assertTrue(can_reserve())
+            goal = self.goals.create({**request, "idempotency_key": f"{campaign_id}-round-{round_number}"})
+            sources[goal.id] = {"campaign_id": campaign_id, "round_number": round_number,
+                                "repository": request["repository"], "base_commit": base_commit}
+            return goal
+
+        self.goals.control_store.create_research_goal = reserve
+        self.goals.control_store.research_goal_source = sources.get
+        self.goals.research_source_base = lambda goal: sources[goal.id]["base_commit"]
+        self.config["freeze_local_source"] = True
+        write_json(self.file, self.config)
+        self.launch()
+
+    def test_replacement_after_empty_integration_reopens_frozen_round(self):
+        self.launch_frozen()
+        self.complete([{"plan_task_id": "T001", "task_id": "failed-first", "status": "FAILED"}], status="BLOCKED")
+        for _ in range(3):
+            self.tick()
+        frozen = self.round()
+        self.assertEqual(frozen["state"], "WAITING_JOBS")
+        self.assertEqual(frozen["integrations"], {})
+        self.assertEqual(frozen["request_commit"], self.base)
+
+        recovered = self.task("replacement-after-empty-merge", {"report.md": "corrected report\n"})
+        recovered["plan_task_id"] = "T001"
+        self.complete([recovered])
+        self.tick()
+        result = self.round()
+        self.assertEqual(result["state"], "LAUNCHED")
+        self.assertEqual(result["superseded_task_snapshots"][0]["tasks"], frozen["tasks"])
+        self.assertEqual(result["superseded_task_snapshots"][0]["phase"], "WAITING_JOBS")
+        self.assertNotIn("request_commit", result)
+        self.assertEqual(self.state()["round"], 1)
+        self.assertEqual(self.git("rev-parse", "main"), self.base)
+
+        for _ in range(5):
+            self.tick()
+        self.assertEqual(self.round()["state"], "DONE")
+        self.assertIn(recovered["task_id"], self.round()["integrations"])
+        self.assertEqual((self.repo / "report.md").read_text(), "corrected report\n")
+        self.assertEqual(self.goals.launches, ["campaign-round-1"])
+
+    def test_late_replacement_preserves_applied_integration(self):
+        self.launch_frozen()
+        published = self.task("first-work", {"report.md": "retained report\n"})
+        published["plan_task_id"] = "T001"
+        failure = {"plan_task_id": "T002", "task_id": "failed-other", "status": "FAILED"}
+        self.complete([published, failure], status="BLOCKED")
+        self.tick()
+        self.tick()
+        integrated = self.round()
+        self.assertEqual(integrated["state"], "INTEGRATED")
+        self.assertTrue(integrated["integrations"][published["task_id"]]["integrated"])
+
+        retry = {"plan_task_id": "T002", "task_id": "retry-other", "status": "QUEUED"}
+        self.complete([published, retry], status="RUNNING")
+        self.tick()
+        self.assertEqual(self.round()["state"], "WAITING_JOBS")
+        self.assertEqual(self.round()["integrations"], integrated["integrations"])
+        self.assertEqual(self.git("rev-parse", "main"), integrated["request_commit"])
+
+    def test_late_replacement_preserves_unbound_broker_receipt(self):
+        self.launch_frozen()
+        self.complete([{"plan_task_id": "T001", "task_id": "failed-first", "status": "FAILED"}], status="BLOCKED")
+        self.tick()
+        self.tick()
+        self.assertEqual(self.round()["state"], "INTEGRATED")
+        job = "campaign-r1-orphan"
+        self.receipt(job)
+        self.complete([{"plan_task_id": "T001", "task_id": "late-retry", "status": "QUEUED"}], status="RUNNING")
+        self.tick()
+        self.assertEqual(self.round()["state"], "WAITING_JOBS")
+        self.assertEqual(self.round()["orphaned_jobs"], [job])
+        self.assertEqual(self.git("rev-parse", "main"), self.base)
+
     def test_legacy_frozen_repair_still_needs_re_review_after_restart(self):
         self.launch()
         repair = self.task("repair-awaiting-review", {"draft.md": "waiting for review\n"})
