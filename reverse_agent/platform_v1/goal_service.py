@@ -1385,10 +1385,11 @@ class GoalService:
                  if event.type == "MODEL_SELECTED" and event.metadata.get("binding_ref") == attempt.binding_ref]
         tiers = [tier for tier in tiers if type(tier) is int and 1 <= tier <= 5]
         floor = max(tiers) if tiers else None
-        review_args = self._review_authors(plan_task, goal, planned)
         try:
+            review_args = self._review_authors(plan_task, goal, planned)
+            floor_args = {"stall_floor_bindings": tuple(avoided)} if no_change else {}
             decision = self._resolve_with_review(plan_task, goal=goal, avoid_bindings=tuple(avoided + no_change),
-                                                 stall_tier=floor, **review_args)
+                                                 stall_tier=floor, **review_args, **floor_args)
             if no_change and (decision.get("liveness") or {}).get("fallback"):
                 # Restore the original stall preference when soft avoidance left
                 # only fallback candidates. This pass cannot trigger a probe.

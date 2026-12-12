@@ -948,8 +948,8 @@ def test_stall_reroute_respects_soft_no_change_avoidance(case, fallback):
     _fail_stalled(store, current, root)
     calls = []
 
-    def pick(task, *, goal, avoid_bindings, probe_availability=True, **kwargs):
-        calls.append((tuple(avoid_bindings), probe_availability))
+    def pick(task, *, goal, avoid_bindings, probe_availability=True, stall_floor_bindings=None, **kwargs):
+        calls.append((tuple(avoid_bindings), probe_availability, stall_floor_bindings))
         if len(calls) == 1 and fallback:
             return dict(OTHER_BINDING, binding_ref=current.binding_ref, liveness={"fallback": True})
         if fallback:
@@ -959,11 +959,26 @@ def test_stall_reroute_respects_soft_no_change_avoidance(case, fallback):
     service.task_resolver = pick
     [step] = service.escalate_failed_tasks(goal.id)
     assert step["reason"] == f"{goal_service_module.HOST_RETRY_REASON}:{STALLED}:rerouted"
-    expected = [((current.binding_ref, first.binding_ref), True)]
+    expected = [((current.binding_ref, first.binding_ref), True, (current.binding_ref,))]
     if fallback:
-        expected.append(((current.binding_ref,), False))
+        expected.append(((current.binding_ref,), False, None))
     assert calls == expected
     assert store.get_task(step["to_task_id"]).binding_ref == (first.binding_ref if fallback else "other-upstream")
+
+
+def test_stall_reroute_preserves_review_lineage_selection_error(case, monkeypatch):
+    _, _, _, control, service, goal, _, task = case
+    actual = control.get_goal(goal.id)
+    plan = service._normalize_task(actual.tasks[0], seq=0)
+
+    def unavailable_author(*args):
+        raise TaskStoreError("review_not_independent")
+
+    service.task_resolver = _stall_resolver([], OTHER_BINDING)
+    monkeypatch.setattr(service, "_review_authors", unavailable_author)
+    assert service._stall_reroute(plan, actual, {plan.id: plan}, task, []) == (
+        None, "selection_failed:review_not_independent",
+    )
 
 
 def test_server_session_error_is_host_cause_and_retains_tree_across_reroute(case, tmp_path):
