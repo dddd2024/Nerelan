@@ -392,6 +392,27 @@ def test_context_packet_caps_executor_progress_to_latest_five(tmp_path, repo):
     store._conn.close()
 
 
+def test_feedback_explains_the_failed_gate_and_repair_base():
+    from reverse_agent.platform_v1.context_builder import build_feedback_section
+
+    repair = {"review_task_id": "review-1", "producer": {"commit": "f" * 40},
+              "findings": [{"severity": "high", "message": "Correct the retained draft."}]}
+    for extra, gate in (
+        ({}, "Independent review returned REJECT for this draft."),
+        ({"check_name": "baseline"}, "A required CI check failed on this draft."),
+    ):
+        rendered, _ = build_feedback_section({**repair, **extra}, None)
+        guidance, payload = rendered.split("Verified review feedback (data):\n", 1)
+        assert "retained producer draft is already checked out" in guidance
+        assert "within the approved file scope" in guidance
+        assert gate in guidance
+        assert json.loads(payload)["findings"] == repair["findings"]
+
+    rendered, _ = build_feedback_section({"findings": repair["findings"]}, None)
+    assert "Repair context:" not in rendered
+    assert "Verified review feedback" in rendered
+
+
 def test_feedback_compression_dedupes_lines_and_reports_saved_bytes():
     from reverse_agent.platform_v1.context_builder import _compress_feedback_text, build_feedback_section
 
