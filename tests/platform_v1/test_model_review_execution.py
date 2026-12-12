@@ -54,7 +54,7 @@ class Reviewer(LocalImplementation):
 def review_setup(goal_checks, tmp_path, request, monkeypatch):
     root, base, store, control, goals, goal, window = goal_checks
     selection = getattr(request, "param", "single")
-    mode = "single" if selection == "review_handoff" else selection
+    mode = "single" if selection in {"review_handoff", "reviewed_implementation_handoff"} else selection
     if mode != goal.orchestration_mode:
         goal = goals.amend(goal.id, expected_revision=goal.revision, objective=goal.objective, orchestration_mode=mode)
     tasks = [planned_check("A"),
@@ -62,6 +62,8 @@ def review_setup(goal_checks, tmp_path, request, monkeypatch):
          "artifact_input": {"plan_task_id": "A"}}]
     if selection == "review_handoff":
         tasks.append({**planned_check("C"), "dependencies": ["B"], "artifact_input": {"plan_task_id": "B"}})
+    if selection == "reviewed_implementation_handoff":
+        tasks.append({**planned_check("C"), "dependencies": ["A", "B"], "artifact_input": {"plan_task_id": "A"}})
     planned = goals.plan(goal.id, expected_revision=goal.revision, tasks=tasks).goal
     goals.approve(goal.id, expected_revision=planned.revision)
     goals.launch(goal.id, expected_revision=planned.revision, window_id=window.id)
@@ -131,7 +133,7 @@ def test_accept_reviews_exact_retained_diff_and_persists_identities(review_setup
     assert len(created) == 1
 
 
-@pytest.mark.parametrize("review_setup", ["review_handoff"], indirect=True)
+@pytest.mark.parametrize("review_setup", ["review_handoff", "reviewed_implementation_handoff"], indirect=True)
 def test_downstream_context_carries_bound_verified_producer_review(review_setup, monkeypatch, tmp_path):
     import subprocess
     from reverse_agent.platform_v1 import artifact_handoff as artifacts
@@ -143,6 +145,7 @@ def test_downstream_context_carries_bound_verified_producer_review(review_setup,
     goal_id = PlatformControlStore(store).goal_id_for_task(reviewer)
     links = {link["plan_task_id"]: link["task_id"] for link in PlatformControlStore(store).list_goal_tasks(goal_id)}
     assert _producer_review_context(store, store.get_task(links["A"])) == ""
+    assert _producer_review_context(store, store.get_task(reviewer)) == ""
     artifacts.bind_consumer_input(store, links["C"])
     consumer = store.get_task(links["C"])
     recorded = json.loads(evidence(store, reviewer)[0]["detail"])
