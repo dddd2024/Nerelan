@@ -812,7 +812,8 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
         catalog_rate_preference = 0.0
         if offer_ratio is not None and mult_source in {"unknown", "default"}:
             cost_after_existing_bonuses = max(0.0, cost - resource_urgency - free_channel_fit_bonus)
-            catalog_rate_preference = min(cost_after_existing_bonuses, -0.4 * math.log2(max(0.5, offer_ratio)))
+            catalog_rate_preference = min(cost_after_existing_bonuses / 2,
+                                          -0.4 * math.log2(max(0.5, offer_ratio)))
         success = bucket.get("success_rate")
         reliability_penalty = measured_reliability_penalty(bucket)
         adjusted = (cost + tool_penalty + refusal_penalty + latency_penalty + throughput_penalty + availability_penalty

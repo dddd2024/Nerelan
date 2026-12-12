@@ -212,6 +212,10 @@ class TestRouting:
         scored = next(c["score_breakdown"] for c in decision["candidates"] if c["binding_id"] == "a-discount")
         assert scored["credit_cost_uncertainty_penalty"] == .15
         assert 0 < scored["catalog_rate_preference"] <= 1 - scored["resource_urgency"]
+        default = dict(paid)
+        default.pop("credit_multiplier_info")
+        decision = choose([free, default], difficulty=3, kind="code", now=T)
+        assert decision["binding_ref"] == "z-free"
 
     def test_offer_requires_single_fresh_account_and_exact_gateway_model(self):
         model = "raccoon/glm-5.3"
