@@ -236,6 +236,27 @@ def stated_time(text: str, posted: datetime) -> datetime | None:
 
 
 _ANNOUNCEMENT_GROUP = timedelta(hours=12)
+_RESET_TIME_SUBJECT = re.compile(r"^\s*(?:(?:the|global|codex|weekly)\s+)*reset\b", re.I)
+_LANDED_FOOTNOTE = re.compile(
+    r"(?:^|[.!]\s+)(?:the\s+)?(?:(?:global|codex|weekly)\s+)*reset\s+(?:has\s+)?landed[.!]?"
+    r"(?:\s+https://t\.co/[A-Za-z0-9]+)*\s*$", re.I)
+
+
+def _original_reset_time(text: str, posted: datetime) -> datetime | None:
+    """Read an exact deadline in a plain sentence whose subject is the reset."""
+    if not plain_statement(text):
+        return None
+    times: set[datetime] = set()
+    for line in text.splitlines():
+        for sentence in _SENTENCE_END.split(line):
+            if not _RESET_TIME_SUBJECT.match(sentence):
+                continue
+            clocks = sum(len(pattern.findall(sentence)) for pattern in (_MIDNIGHT, _CLOCK, _EOD, _RELATIVE))
+            if clocks > 1:
+                return None
+            if clocks == 1 and (when := stated_time(sentence, posted)) is not None:
+                times.add(when)
+    return next(iter(times)) if len(times) == 1 else None
 
 
 def _site_announcements(events: object, now: datetime,
@@ -273,6 +294,11 @@ def _site_announcements(events: object, now: datetime,
                 or not isinstance(url, str) or not isinstance(summary, str) or len(summary) > 8000
                 or summary.rstrip().endswith("?")):
             continue
+        landed = _LANDED_FOOTNOTE.search(summary)
+        if landed and not _RESET.search(summary[:landed.start()]):
+            # The mirror can put a completion-only post in its future-event
+            # lane. It cannot start a new timer or refresh quota by itself.
+            continue
         identity = url.rsplit("/", 1)[-1]
         if not _POST_ID.fullmatch(identity) or url != f"https://x.com/thsottiaux/status/{identity}":
             continue
@@ -303,19 +329,22 @@ def _site_announcements(events: object, now: datetime,
     group = sorted(item for item in found if newest - item[0] <= _ANNOUNCEMENT_GROUP)
     start = group[0][0]
     anchors = {identity for _, identity, _, _ in group}
-    # The mirror's curated summary can end before the deadline. Reuse the
-    # validated original only after the matching post passed the anchor gate.
+    texts = [(posted, text) for posted, _, text, _ in group]
+    # Fill a missing deadline from the original only after the anchor gate.
+    # An explicit curated time takes precedence over broader post text.
     originals = {identity: text for _, identity, text, _, _ in posts if identity in anchors}
-    texts = [
-        (posted, original if (original := originals.get(identity)) and plain_statement(original) else text)
+    original_times = [
+        _original_reset_time(originals[identity], posted)
         for posted, identity, text, _ in group
+        if identity in originals and stated_time(text, posted) is None
     ]
     # A reply's time counts only when the reply is a plain statement ("Lands by
     # midnight PST."), never a guess ("maybe by 10am PT?").
     texts += [(posted, text) for posted, _, text, _, thread in posts
               if thread & anchors and start <= posted <= start + _ANNOUNCEMENT_GROUP
               and plain_statement(text)]
-    stated = sorted(t for t in (stated_time(text, posted) for posted, text in texts) if t and t > newest)
+    statement_times = [stated_time(text, posted) for posted, text in texts]
+    stated = sorted(t for t in [*statement_times, *original_times] if t and t > newest)
     if not stated and any(announces_today(text) for _, text in texts):
         # "today is a reset" with no time: today in Pacific time, where Tibo posts from.
         stated = [_next_at(start, _PACIFIC, 0, 0)]
