@@ -7,6 +7,7 @@ import json
 import math
 import os
 from pathlib import Path
+import threading
 import time
 from typing import TYPE_CHECKING, Mapping
 
@@ -88,8 +89,23 @@ def _read_arm_deadline(control_dir: Path, setup_digest: str) -> ArmDeadline | No
     return ArmDeadline(started, expires)
 
 
+# One isolated worker owns one arm. All its review threads must use the
+# original permit. A process with only copied files cannot establish a start.
+_worker_deadline: _WorkerArmDeadline | None = None
+_arm_lock = threading.Lock()
+
+
 def arm_before_dispatch(control_dir: Path | None = None) -> ArmDeadline:
     """Claim the one measured deadline from within the trusted isolated worker."""
+    global _worker_deadline
+    with _arm_lock:
+        if _worker_deadline is not None:
+            raise FileExistsError("benchmark_arm_already_armed")
+        _worker_deadline = _claim_deadline(control_dir)
+        return _worker_deadline
+
+
+def _claim_deadline(control_dir: Path | None) -> _WorkerArmDeadline:
     owner_control = os.environ.get(CONTROL_FILE_ENV)
     setup_digest = os.environ.get(SETUP_DIGEST_ENV)
     if owner_control is None or not setup_digest:
@@ -119,15 +135,13 @@ def remaining_arm_seconds() -> float | None:
     """None for ordinary hosts, and no allowance for an invalid or unarmed host."""
     control = os.environ.get(CONTROL_FILE_ENV)
     setup_digest = os.environ.get(SETUP_DIGEST_ENV)
-    if control is None and setup_digest is None:
-        return None
-    if control is None or not setup_digest:
+    deadline = _worker_deadline
+    if deadline is None:
+        return None if control is None and setup_digest is None else 0.0
+    if (control != str(deadline.control_dir) or setup_digest != deadline.setup_digest
+            or not deadline.can_dispatch()):
         return 0.0
-    directory = Path(control)
-    if not directory.is_absolute():
-        return 0.0
-    deadline = _read_arm_deadline(directory, setup_digest)
-    return max(0.0, deadline.expires_at - time.monotonic()) if deadline is not None else 0.0
+    return max(0.0, deadline.expires_at - time.monotonic())
 
 
 def run_owned_arm(

@@ -11,7 +11,7 @@ from test_goal_functional_checks import goal_checks
 from test_model_review_execution import review_setup, evidence, ACCEPT, REJECT
 from test_functional_execution import durable, LocalBinding
 from reverse_agent.platform_v1 import model_review, model_review_transport as transport
-from reverse_agent.platform_v1.benchmark_arm import CONTROL_FILE_ENV, SETUP_DIGEST_ENV
+from reverse_agent.platform_v1.benchmark_arm import CONTROL_FILE_ENV, SETUP_DIGEST_ENV, arm_before_dispatch
 from reverse_agent.platform_v1.run_store import TaskStoreError
 
 
@@ -162,9 +162,9 @@ def test_benchmark_refuses_unarmed_and_expired_reviews_before_request(tmp_path, 
         transport.review("prompt", gateway(), None)
     now = time.monotonic()
     _pin_review_setup(tmp_path, monkeypatch, created_at=now - 20, setup_expires_at=now + 1, arm_seconds=9)
-    (tmp_path / "first_dispatch.json").write_text(json.dumps({
-        "first_dispatch": now - 10, "expires_at": now - 1,
-    }), encoding="utf-8")
+    monkeypatch.setattr("reverse_agent.platform_v1.benchmark_arm._worker_deadline", None)
+    deadline = arm_before_dispatch()
+    monkeypatch.setattr(time, "monotonic", lambda: deadline.expires_at)
     with pytest.raises(TaskStoreError, match="benchmark_arm_deadline_expired"):
         transport.review("prompt", gateway(), None)
 
@@ -176,6 +176,8 @@ def test_benchmark_refuses_marker_outside_the_configured_setup(tmp_path, monkeyp
     now = time.monotonic()
     arm_seconds = 1 if marker_problem == "duration_mismatch" else 60
     _pin_review_setup(tmp_path, monkeypatch, created_at=now - 2, setup_expires_at=now + 4, arm_seconds=arm_seconds)
+    monkeypatch.setattr("reverse_agent.platform_v1.benchmark_arm._worker_deadline", None)
+    now = arm_before_dispatch().first_dispatch
     if marker_problem == "missing_setup":
         (tmp_path / "setup.json").unlink()
     marker = json.dumps({"first_dispatch": now, "expires_at": now + 60})
@@ -204,9 +206,8 @@ def test_benchmark_review_uses_the_same_remaining_time_for_relay_and_request(tmp
     monkeypatch.setenv(CONTROL_FILE_ENV, str(tmp_path))
     now = time.monotonic()
     _pin_review_setup(tmp_path, monkeypatch, created_at=now - 1, setup_expires_at=now + 5, arm_seconds=10)
-    (tmp_path / "first_dispatch.json").write_text(json.dumps({
-        "first_dispatch": now, "expires_at": now + 10,
-    }), encoding="utf-8")
+    monkeypatch.setattr("reverse_agent.platform_v1.benchmark_arm._worker_deadline", None)
+    arm_before_dispatch()
     seen = []
 
     class Response:

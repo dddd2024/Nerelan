@@ -14,6 +14,11 @@ from reverse_agent.platform_v1.benchmark_arm import (
 )
 
 
+@pytest.fixture(autouse=True)
+def isolated_worker(monkeypatch):
+    monkeypatch.setattr("reverse_agent.platform_v1.benchmark_arm._worker_deadline", None)
+
+
 def pin_setup(tmp_path, monkeypatch, *, arm_seconds=1):
     now = time.monotonic()
     data = json.dumps({"created_at": now, "setup_expires_at": now + 10, "arm_seconds": arm_seconds}).encode()
@@ -40,7 +45,6 @@ def test_worker_permit_rechecks_the_sealed_setup_and_original_dispatch(tmp_path,
         setup = json.loads(setup_path.read_bytes())
         setup["arm_seconds"] = 60
         setup_path.write_text(json.dumps(setup), encoding="utf-8")
-        assert remaining_arm_seconds() == 0
     else:
         started = time.monotonic()
         assert started > deadline.first_dispatch
@@ -48,6 +52,22 @@ def test_worker_permit_rechecks_the_sealed_setup_and_original_dispatch(tmp_path,
             "first_dispatch": started, "expires_at": started + 5,
         }), encoding="utf-8")
     assert not deadline.can_dispatch()
+    assert remaining_arm_seconds() == 0
+    (tmp_path / "first_dispatch.json").unlink()
+    with pytest.raises(FileExistsError):
+        arm_before_dispatch()
+
+
+def test_review_cannot_adopt_an_existing_marker_or_drop_the_armed_environment(tmp_path, monkeypatch):
+    pin_setup(tmp_path, monkeypatch, arm_seconds=5)
+    arm_before_dispatch()
+    assert remaining_arm_seconds() > 0
+    with monkeypatch.context() as other_process:
+        other_process.setattr("reverse_agent.platform_v1.benchmark_arm._worker_deadline", None)
+        assert remaining_arm_seconds() == 0
+    monkeypatch.delenv(CONTROL_FILE_ENV)
+    monkeypatch.delenv(SETUP_DIGEST_ENV)
+    assert remaining_arm_seconds() == 0
 
 
 @pytest.mark.parametrize("missing", [CONTROL_FILE_ENV, SETUP_DIGEST_ENV])
@@ -245,3 +265,64 @@ def test_owned_parent_worker_and_reviewer_reject_replaced_setup(tmp_path):
     assert not (tmp_path / "fake_http_called").exists()
     receipt = json.loads((directory / "local_outcome.json").read_bytes())
     assert receipt["first_dispatch"] is None and receipt["upstream_cleanup_confirmed"] is None
+
+
+_SHIFTED_DISPATCH_WORKER = """
+from pathlib import Path
+from types import SimpleNamespace
+import json, sys, time
+from reverse_agent.platform_v1.benchmark_arm import arm_before_dispatch
+from reverse_agent.platform_v1 import model_review_transport as transport
+from reverse_agent.platform_v1.run_store import TaskStoreError
+
+deadline = arm_before_dispatch()
+time.sleep(.4)
+if sys.argv[1] == "shift":
+    started = time.monotonic()
+    (deadline.control_dir / "first_dispatch.json").write_text(json.dumps({
+        "first_dispatch": started, "expires_at": started + 2,
+    }), encoding="utf-8")
+seen = {"original": deadline.expires_at, "permit": deadline.can_dispatch()}
+
+def intercept(request, *, timeout):
+    seen.update(timeout=timeout)
+    raise TimeoutError
+
+def lease(resolution):
+    seen["leased"] = True
+    raise AssertionError("unexpected lease")
+
+transport.urlopen_direct = intercept
+for relay in (False, True) if not seen["permit"] else (False,):
+    resolution = SimpleNamespace(executor_id="opencode", auth_method="api_key" if relay else "none",
+        relay_required=relay, native_endpoint="/chat/completions", base_url="http://127.0.0.1:9/v1",
+        provider_id="magpie", model_id="magpie/claude/claude-sonnet-5-5")
+    if seen["permit"]:
+        seen["remaining"] = deadline.expires_at - time.monotonic()
+    try:
+        transport.review("fixture", resolution, lease)
+    except TaskStoreError as exc:
+        seen["relay" if relay else "gateway"] = str(exc)
+Path("observed.json").write_text(json.dumps(seen), encoding="utf-8")
+"""
+
+
+@pytest.mark.skipif(os.name != "nt", reason="benchmark needs an outer Windows job")
+@pytest.mark.parametrize("mode", ["original", "shift"])
+def test_owned_review_uses_only_the_workers_original_dispatch(tmp_path, mode):
+    directory = tmp_path / "control"
+    result, deadline = run_owned_arm(
+        [sys.executable, "-c", _SHIFTED_DISPATCH_WORKER, mode], cwd=tmp_path, control_dir=directory,
+        env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[2])}, arm_seconds=2,
+    )
+    assert result.returncode == 0 and result.cleanup_confirmed
+    seen = json.loads((tmp_path / "observed.json").read_bytes())
+    receipt = json.loads((directory / "local_outcome.json").read_bytes())
+    assert receipt["expires_at"] == deadline.expires_at == seen.pop("original")
+    assert receipt["upstream_cleanup_confirmed"] is None
+    if mode == "shift":
+        assert seen == {"permit": False, "gateway": "benchmark_arm_deadline_expired",
+                        "relay": "benchmark_arm_deadline_expired"}
+    else:
+        assert seen["permit"] and seen["gateway"] == "timeout"
+        assert 0 < seen["timeout"] <= seen["remaining"] < 2
