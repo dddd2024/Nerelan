@@ -1150,6 +1150,7 @@ def durable_context_metadata(context: str, base_sha: str) -> dict[str, Any]:
 
 _VERIFIED_LESSON_STATES = frozenset({"WIRED", "ENFORCED", "MEASURED"})
 _VERIFIED_LESSONS_RELPATH = Path("docs") / "experience" / "verified-lessons.json"
+_WRITE_SCOPE_FAILURE = "functional_observation_failed:artifact_path_outside_allowlist"
 
 
 def load_verified_lessons(repo_root: Path | str) -> tuple[dict[str, Any], ...]:
@@ -1236,6 +1237,23 @@ def select_verified_lessons(
     return tuple(matched)
 
 
+def _observed_write_scope_failure(store: Any, task_id: str, classification: str, detail: str) -> bool:
+    """Match only the failed host check bound to this execution."""
+    if classification != "deterministic_validation_failure" or detail != _WRITE_SCOPE_FAILURE:
+        return False
+    getter = getattr(store, "get_task", None)
+    if not callable(getter):
+        return False
+    from .functional_validation import functional_evidence
+    from .run_store import TaskStoreError
+
+    try:
+        proof = functional_evidence(getter(task_id, event_limit=0))
+    except TaskStoreError:
+        return False
+    return proof["status"] == "FAILED" and proof.get("reason") == _WRITE_SCOPE_FAILURE and proof.get("checks") == []
+
+
 def _retry_failure_context(
     store: Any, task: Any, repair: Any, fixup: Any
 ) -> tuple[bool, tuple[str, ...]]:
@@ -1243,13 +1261,18 @@ def _retry_failure_context(
     failure_classes: list[str] = []
     seen_classes: set[str] = set()
 
-    def _add_class(value: Any) -> None:
+    def _add_class(value: Any, *, host_observation: bool = False) -> None:
         text = str(value or "").strip()
+        if text.lower() == _WRITE_SCOPE_FAILURE and not host_observation:
+            return
         if text and text not in seen_classes:
             seen_classes.add(text)
             failure_classes.append(text)
 
-    _add_class(getattr(task, "failure_classification", ""))
+    classification = getattr(task, "failure_classification", "")
+    _add_class(classification)
+    if _observed_write_scope_failure(store, task.id, classification, getattr(task, "failure_detail", "")):
+        _add_class(_WRITE_SCOPE_FAILURE, host_observation=True)
     had_prior_failure = bool(repair is not None or fixup is not None or failure_classes)
 
     for ev in store.get_events(task.id):
@@ -1292,12 +1315,14 @@ def _retry_failure_context(
             for pid in dict.fromkeys(prior_ids):
                 rows = _query(
                     store,
-                    "SELECT status, failure_classification FROM tasks WHERE id = ?",
+                    "SELECT status, failure_classification, failure_detail FROM tasks WHERE id = ?",
                     (pid,),
                 )
                 if rows:
                     p_status, p_fc = str(rows[0][0] or ""), str(rows[0][1] or "")
                     _add_class(p_fc)
+                    if _observed_write_scope_failure(store, pid, p_fc, rows[0][2]):
+                        _add_class(_WRITE_SCOPE_FAILURE, host_observation=True)
                     if p_status in {"FAILED", "BLOCKED", "INTERRUPTED"} or p_fc:
                         had_prior_failure = True
     return had_prior_failure, tuple(failure_classes)
@@ -1359,7 +1384,7 @@ def lesson_effectiveness_report(store: Any, *, repo_root: Path | str | None = No
         total_cost_micro_units = 0
         scoped_failures = scope_by_id.get(lid, frozenset())
         for tid in task_ids:
-            t_rows = _query(store, "SELECT status, failure_classification FROM tasks WHERE id = ?", (tid,))
+            t_rows = _query(store, "SELECT status, failure_classification, failure_detail FROM tasks WHERE id = ?", (tid,))
             if t_rows:
                 status, fc = str(t_rows[0][0] or ""), str(t_rows[0][1] or "").strip().lower()
                 if status in _resolved_statuses:
@@ -1367,7 +1392,10 @@ def lesson_effectiveness_report(store: Any, *, repo_root: Path | str | None = No
                 if status in {"COMPLETED", "READY_FOR_REVIEW", "READY_FOR_REVIEW_FIXTURE"}:
                     succeeded_count += 1
                 elif status in _resolved_statuses and scoped_failures:
-                    if fc in scoped_failures:
+                    if (fc != _WRITE_SCOPE_FAILURE and fc in scoped_failures) or (
+                        _WRITE_SCOPE_FAILURE in scoped_failures
+                        and _observed_write_scope_failure(store, tid, fc, t_rows[0][2])
+                    ):
                         recurrence_count += 1
                 elif status in {"FAILED", "BLOCKED"} and fc:
                     recurrence_count += 1
