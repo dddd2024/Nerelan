@@ -25,7 +25,7 @@ export interface AttemptHeader {
   attempts: number;
   agent: string;
   startedAt?: string;
-  state: "running" | "done" | "stopped" | "queued" | "retried";
+  state: "running" | "done" | "stopped" | "queued" | "waiting" | "retried";
   live?: string;
 }
 
@@ -58,6 +58,7 @@ function speech(event: PlatformRunActivityEvent): boolean {
 }
 
 function attemptState(attempt: PlatformTimelineAttempt): AttemptHeader["state"] {
+  if (attempt.status === "QUOTA_WAIT") return "waiting";
   if (hostRetried(attempt.retry_reason)) return "retried";
   const state = statusFor(attempt.status);
   if (state === "running") return "running";

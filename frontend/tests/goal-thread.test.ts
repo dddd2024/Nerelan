@@ -42,6 +42,24 @@ describe("goalThread", () => {
     expect(view.messages.map((m) => m.role)).toEqual(["user", "system", "assistant"]);
   });
 
+  it("keeps a quota-paused attempt in history without marking it as running", () => {
+    const rows = [
+      { task_id: "paused", plan_task_id: "T001", status: "QUOTA_WAIT", title: "Read" },
+      { task_id: "active", plan_task_id: "T002", status: "RUNNING", title: "Write" },
+      { task_id: "queued", plan_task_id: "T003", status: "QUEUED", title: "Verify" },
+    ];
+    const view = goalThread(goal(rows), timeline(rows.map((row, index) => ({
+      plan_task_id: row.plan_task_id, title: row.title, status: row.status,
+      attempts: [attempt(1, row.task_id, row.status, {
+        started_at: ["2026-11-01T09:00:00Z", "2026-11-01T10:00:00Z", "2026-11-01T08:00:00Z"][index],
+      })],
+    }))));
+    expect(view.messages.slice(1).map((m) => m.id)).toEqual(["paused", "active", "queued"]);
+    expect(dataPart<AttemptHeader>(view.messages[1], "attempt")?.state).toBe("waiting");
+    expect(view.messages[1].status?.type).toBe("complete");
+    expect(dataPart<AttemptHeader>(view.messages[3], "attempt")?.state).toBe("queued");
+  });
+
   it("opens with the Owner's request, then attempts by start time across steps, unstarted last", () => {
     const g = goal([
       { task_id: "impl-2", plan_task_id: "T001", status: "READY_FOR_REVIEW", title: "Implement" },
