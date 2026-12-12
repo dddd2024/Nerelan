@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -8,18 +9,54 @@ import time
 
 import pytest
 
-from reverse_agent.platform_v1.benchmark_arm import arm_before_dispatch, run_owned_arm
+from reverse_agent.platform_v1.benchmark_arm import (
+    CONTROL_FILE_ENV, SETUP_DIGEST_ENV, arm_before_dispatch, remaining_arm_seconds, run_owned_arm,
+)
 
 
-def test_benchmark_deadline_is_single_and_never_renewed(tmp_path):
+def pin_setup(tmp_path, monkeypatch, *, arm_seconds=1):
     now = time.monotonic()
-    (tmp_path / "setup.json").write_text(json.dumps({
-        "created_at": now, "setup_expires_at": now + 10, "arm_seconds": 1,
-    }), encoding="utf-8")
+    data = json.dumps({"created_at": now, "setup_expires_at": now + 10, "arm_seconds": arm_seconds}).encode()
+    monkeypatch.setenv(CONTROL_FILE_ENV, str(tmp_path))
+    monkeypatch.setenv(SETUP_DIGEST_ENV, hashlib.sha256(data).hexdigest())
+    (tmp_path / "setup.json").write_bytes(data)
+
+
+def test_benchmark_deadline_is_single_and_never_renewed(tmp_path, monkeypatch):
+    pin_setup(tmp_path, monkeypatch)
     deadline = arm_before_dispatch(tmp_path)
     assert deadline.can_dispatch() and deadline.expires_at - deadline.first_dispatch == 1
     with pytest.raises(FileExistsError):
         arm_before_dispatch(tmp_path)
+
+
+@pytest.mark.parametrize("change", ["setup", "marker"])
+def test_worker_permit_rechecks_the_sealed_setup_and_original_dispatch(tmp_path, monkeypatch, change):
+    pin_setup(tmp_path, monkeypatch, arm_seconds=5)
+    deadline = arm_before_dispatch()
+    assert deadline.can_dispatch()
+    if change == "setup":
+        setup_path = tmp_path / "setup.json"
+        setup = json.loads(setup_path.read_bytes())
+        setup["arm_seconds"] = 60
+        setup_path.write_text(json.dumps(setup), encoding="utf-8")
+        assert remaining_arm_seconds() == 0
+    else:
+        started = time.monotonic()
+        assert started > deadline.first_dispatch
+        (tmp_path / "first_dispatch.json").write_text(json.dumps({
+            "first_dispatch": started, "expires_at": started + 5,
+        }), encoding="utf-8")
+    assert not deadline.can_dispatch()
+
+
+@pytest.mark.parametrize("missing", [CONTROL_FILE_ENV, SETUP_DIGEST_ENV])
+def test_worker_requires_inherited_setup_identity(tmp_path, monkeypatch, missing):
+    pin_setup(tmp_path, monkeypatch)
+    monkeypatch.delenv(missing)
+    with pytest.raises(ValueError, match="invalid_benchmark_arm_setup"):
+        arm_before_dispatch(tmp_path)
+    assert not (tmp_path / "first_dispatch.json").exists()
 
 
 _PLANNER_WORKER = """
@@ -74,7 +111,8 @@ def test_owned_deadline_covers_actual_file_backed_agent_planner(tmp_path, block)
         outcome, deadline = run_owned_arm(
             [sys.executable, "-c", _PLANNER_WORKER, "block" if block else "finish"],
             cwd=tmp_path, control_dir=tmp_path / "control",
-            env={**os.environ, "PYTHONPATH": roots}, arm_seconds=2, setup_seconds=20,
+            env={**os.environ, "PYTHONPATH": roots, SETUP_DIGEST_ENV: "not-the-parent-setup"},
+            arm_seconds=2, setup_seconds=20,
         )
         assert deadline and outcome.cleanup_confirmed and outcome.timed_out is block
         assert separate.poll() is None
@@ -130,6 +168,8 @@ def test_ownership_error_preserves_armed_deadline_with_no_cleanup_claim(tmp_path
     control = tmp_path / "control"
 
     def fail_after_arming(*args, **kwargs):
+        monkeypatch.setenv(CONTROL_FILE_ENV, kwargs["env"][CONTROL_FILE_ENV])
+        monkeypatch.setenv(SETUP_DIGEST_ENV, kwargs["env"][SETUP_DIGEST_ENV])
         deadline = arm_before_dispatch(control)
         assert kwargs["armed_deadline"]() == deadline.expires_at
         raise error
@@ -145,3 +185,63 @@ def test_ownership_error_preserves_armed_deadline_with_no_cleanup_claim(tmp_path
         "local_cleanup_confirmed": None, "upstream_cleanup_confirmed": None,
         "failure_kind": "launch_or_supervision_error",
     }
+
+
+
+_SETUP_REPLACEMENT_WORKER = """
+from pathlib import Path
+from types import SimpleNamespace
+import json, os, time
+from reverse_agent.platform_v1.benchmark_arm import CONTROL_FILE_ENV, arm_before_dispatch, remaining_arm_seconds
+from reverse_agent.platform_v1 import model_review_transport as transport
+from reverse_agent.platform_v1.run_store import TaskStoreError
+
+control = Path(os.environ[CONTROL_FILE_ENV])
+setup_path = control / "setup.json"
+setup = json.loads(setup_path.read_bytes())
+assert setup["arm_seconds"] == 1
+setup["arm_seconds"] = 60
+setup_path.write_text(json.dumps(setup), encoding="utf-8")
+try:
+    arm_before_dispatch()
+except ValueError as error:
+    assert str(error) == "invalid_benchmark_arm_setup"
+else:
+    raise AssertionError("worker armed an altered setup")
+
+started = time.monotonic()
+(control / "first_dispatch.json").write_text(json.dumps({
+    "first_dispatch": started, "expires_at": started + 60,
+}), encoding="utf-8")
+assert remaining_arm_seconds() == 0
+resolution = SimpleNamespace(executor_id="opencode", auth_method="none", relay_required=False,
+    native_endpoint="/chat/completions", base_url="http://127.0.0.1:9/v1",
+    provider_id="magpie", model_id="magpie/claude/claude-sonnet-5-5")
+
+def unexpected_http(*args, **kwargs):
+    Path("fake_http_called").touch()
+    raise AssertionError("review reached outbound boundary")
+
+transport.urlopen_direct = unexpected_http
+try:
+    transport.review("fixture", resolution, None)
+except TaskStoreError as error:
+    assert str(error) == "benchmark_arm_deadline_expired"
+else:
+    raise AssertionError("review accepted altered setup")
+Path("altered_setup_denied").touch()
+"""
+
+
+@pytest.mark.skipif(os.name != "nt", reason="benchmark needs an outer Windows job")
+def test_owned_parent_worker_and_reviewer_reject_replaced_setup(tmp_path):
+    directory = tmp_path / "control"
+    result, deadline = run_owned_arm(
+        [sys.executable, "-c", _SETUP_REPLACEMENT_WORKER], cwd=tmp_path, control_dir=directory,
+        env={**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[2])}, arm_seconds=1,
+    )
+    assert result.returncode == 0 and result.cleanup_confirmed
+    assert deadline is None and (tmp_path / "altered_setup_denied").is_file()
+    assert not (tmp_path / "fake_http_called").exists()
+    receipt = json.loads((directory / "local_outcome.json").read_bytes())
+    assert receipt["first_dispatch"] is None and receipt["upstream_cleanup_confirmed"] is None

@@ -1,4 +1,5 @@
 """Provider-free relay review tests with real retained artifacts and durable state."""
+import hashlib
 import json
 import time
 from dataclasses import replace
@@ -10,7 +11,7 @@ from test_goal_functional_checks import goal_checks
 from test_model_review_execution import review_setup, evidence, ACCEPT, REJECT
 from test_functional_execution import durable, LocalBinding
 from reverse_agent.platform_v1 import model_review, model_review_transport as transport
-from reverse_agent.platform_v1.benchmark_arm import CONTROL_FILE_ENV
+from reverse_agent.platform_v1.benchmark_arm import CONTROL_FILE_ENV, SETUP_DIGEST_ENV
 from reverse_agent.platform_v1.run_store import TaskStoreError
 
 
@@ -148,15 +149,19 @@ def gateway_reply(**changes):
     return payload
 
 
+def _pin_review_setup(tmp_path, monkeypatch, **setup):
+    data = json.dumps(setup).encode()
+    (tmp_path / "setup.json").write_bytes(data)
+    monkeypatch.setenv(SETUP_DIGEST_ENV, hashlib.sha256(data).hexdigest())
+
+
 def test_benchmark_refuses_unarmed_and_expired_reviews_before_request(tmp_path, monkeypatch):
     monkeypatch.setenv(CONTROL_FILE_ENV, str(tmp_path))
     monkeypatch.setattr(transport, "urlopen_direct", lambda *args, **kw: pytest.fail("review request was sent"))
     with pytest.raises(TaskStoreError, match="benchmark_arm_deadline_expired"):
         transport.review("prompt", gateway(), None)
     now = time.monotonic()
-    (tmp_path / "setup.json").write_text(json.dumps({
-        "created_at": now - 20, "setup_expires_at": now + 1, "arm_seconds": 9,
-    }), encoding="utf-8")
+    _pin_review_setup(tmp_path, monkeypatch, created_at=now - 20, setup_expires_at=now + 1, arm_seconds=9)
     (tmp_path / "first_dispatch.json").write_text(json.dumps({
         "first_dispatch": now - 10, "expires_at": now - 1,
     }), encoding="utf-8")
@@ -169,10 +174,10 @@ def test_benchmark_refuses_marker_outside_the_configured_setup(tmp_path, monkeyp
     monkeypatch.setenv(CONTROL_FILE_ENV, str(tmp_path))
     monkeypatch.setattr(transport, "urlopen_direct", lambda *args, **kw: pytest.fail("review request was sent"))
     now = time.monotonic()
-    if marker_problem != "missing_setup":
-        (tmp_path / "setup.json").write_text(json.dumps({
-            "created_at": now - 2, "setup_expires_at": now + 4, "arm_seconds": 1 if marker_problem == "duration_mismatch" else 60,
-        }), encoding="utf-8")
+    arm_seconds = 1 if marker_problem == "duration_mismatch" else 60
+    _pin_review_setup(tmp_path, monkeypatch, created_at=now - 2, setup_expires_at=now + 4, arm_seconds=arm_seconds)
+    if marker_problem == "missing_setup":
+        (tmp_path / "setup.json").unlink()
     marker = json.dumps({"first_dispatch": now, "expires_at": now + 60})
     (tmp_path / "first_dispatch.json").write_text(
         marker + (" " * 4096 if marker_problem == "oversized" else ""), encoding="utf-8",
@@ -181,12 +186,24 @@ def test_benchmark_refuses_marker_outside_the_configured_setup(tmp_path, monkeyp
         transport.review("prompt", gateway(), None)
 
 
+@pytest.mark.parametrize("missing", [CONTROL_FILE_ENV, SETUP_DIGEST_ENV])
+def test_benchmark_review_requires_complete_inherited_authority(tmp_path, monkeypatch, missing):
+    now = time.monotonic()
+    monkeypatch.setenv(CONTROL_FILE_ENV, str(tmp_path))
+    _pin_review_setup(tmp_path, monkeypatch, created_at=now - 1, setup_expires_at=now + 1, arm_seconds=10)
+    (tmp_path / "first_dispatch.json").write_text(json.dumps({
+        "first_dispatch": now, "expires_at": now + 10,
+    }), encoding="utf-8")
+    monkeypatch.delenv(missing)
+    monkeypatch.setattr(transport, "urlopen_direct", lambda *args, **kwargs: pytest.fail("review request was sent"))
+    with pytest.raises(TaskStoreError, match="benchmark_arm_deadline_expired"):
+        transport.review("prompt", gateway(), None)
+
+
 def test_benchmark_review_uses_the_same_remaining_time_for_relay_and_request(tmp_path, monkeypatch):
     monkeypatch.setenv(CONTROL_FILE_ENV, str(tmp_path))
     now = time.monotonic()
-    (tmp_path / "setup.json").write_text(json.dumps({
-        "created_at": now - 1, "setup_expires_at": now + 5, "arm_seconds": 10,
-    }), encoding="utf-8")
+    _pin_review_setup(tmp_path, monkeypatch, created_at=now - 1, setup_expires_at=now + 5, arm_seconds=10)
     (tmp_path / "first_dispatch.json").write_text(json.dumps({
         "first_dispatch": now, "expires_at": now + 10,
     }), encoding="utf-8")

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import hashlib
 import json
 import math
 import os
@@ -15,6 +16,7 @@ if TYPE_CHECKING:
 BENCHMARK_ARM_SECONDS = 45 * 60
 BOOTSTRAP_SECONDS = 300
 CONTROL_FILE_ENV = "REVERSE_AGENT_BENCHMARK_CONTROL"
+SETUP_DIGEST_ENV = "REVERSE_AGENT_BENCHMARK_SETUP_SHA256"
 _CONTROL_FILE_LIMIT = 4096
 
 
@@ -28,17 +30,27 @@ class ArmDeadline:
 
 
 @dataclass(frozen=True)
+class _WorkerArmDeadline(ArmDeadline):
+    control_dir: Path
+    setup_digest: str
+
+    def can_dispatch(self) -> bool:
+        recorded = _read_arm_deadline(self.control_dir, self.setup_digest)
+        return recorded == ArmDeadline(self.first_dispatch, self.expires_at) and super().can_dispatch()
+
+
+@dataclass(frozen=True)
 class _ArmSetup:
     created_at: float
     setup_expires_at: float
     arm_seconds: float
 
 
-def _read_clock_values(path: Path, *fields: str) -> tuple[float, ...] | None:
+def _read_clock_values(path: Path, *fields: str, digest: str | None = None) -> tuple[float, ...] | None:
     try:
         with path.open("rb") as stream:
             raw = stream.read(_CONTROL_FILE_LIMIT + 1)
-        if len(raw) > _CONTROL_FILE_LIMIT:
+        if len(raw) > _CONTROL_FILE_LIMIT or (digest is not None and hashlib.sha256(raw).hexdigest() != digest):
             return None
         payload = json.loads(raw)
         if not isinstance(payload, dict) or payload.keys() != set(fields):
@@ -51,8 +63,9 @@ def _read_clock_values(path: Path, *fields: str) -> tuple[float, ...] | None:
         return None
 
 
-def _read_setup(control_dir: Path) -> _ArmSetup | None:
-    values = _read_clock_values(control_dir / "setup.json", "created_at", "setup_expires_at", "arm_seconds")
+def _read_setup(control_dir: Path, setup_digest: str) -> _ArmSetup | None:
+    values = _read_clock_values(control_dir / "setup.json", "created_at", "setup_expires_at", "arm_seconds",
+                                digest=setup_digest)
     if values is None:
         return None
     created, setup_expires, duration = values
@@ -61,9 +74,9 @@ def _read_setup(control_dir: Path) -> _ArmSetup | None:
     return _ArmSetup(created, setup_expires, duration)
 
 
-def _read_arm_deadline(control_dir: Path, *, expected_setup: _ArmSetup | None = None) -> ArmDeadline | None:
-    setup = _read_setup(control_dir)
-    if setup is None or (expected_setup is not None and setup != expected_setup):
+def _read_arm_deadline(control_dir: Path, setup_digest: str) -> ArmDeadline | None:
+    setup = _read_setup(control_dir, setup_digest)
+    if setup is None:
         return None
     values = _read_clock_values(control_dir / "first_dispatch.json", "first_dispatch", "expires_at")
     if values is None:
@@ -77,8 +90,14 @@ def _read_arm_deadline(control_dir: Path, *, expected_setup: _ArmSetup | None = 
 
 def arm_before_dispatch(control_dir: Path | None = None) -> ArmDeadline:
     """Claim the one measured deadline from within the trusted isolated worker."""
-    control_dir = control_dir if control_dir is not None else Path(os.environ[CONTROL_FILE_ENV])
-    setup = _read_setup(control_dir)
+    owner_control = os.environ.get(CONTROL_FILE_ENV)
+    setup_digest = os.environ.get(SETUP_DIGEST_ENV)
+    if owner_control is None or not setup_digest:
+        raise ValueError("invalid_benchmark_arm_setup")
+    directory = Path(owner_control)
+    if not directory.is_absolute() or (control_dir is not None and control_dir.resolve() != directory.resolve()):
+        raise ValueError("invalid_benchmark_arm_setup")
+    setup = _read_setup(directory, setup_digest)
     if setup is None:
         raise ValueError("invalid_benchmark_arm_setup")
     started = time.monotonic()
@@ -86,25 +105,28 @@ def arm_before_dispatch(control_dir: Path | None = None) -> ArmDeadline:
         raise TimeoutError("benchmark_arm_setup_expired")
     deadline = ArmDeadline(started, started + setup.arm_seconds)
     # Exclusive creation means a second planner/executor cannot restart time.
-    with (control_dir / "first_dispatch.json").open("x", encoding="utf-8") as stream:
+    with (directory / "first_dispatch.json").open("x", encoding="utf-8") as stream:
         json.dump(asdict(deadline), stream)
-    recorded = _read_arm_deadline(control_dir, expected_setup=setup)
+    recorded = _read_arm_deadline(directory, setup_digest)
     if recorded != deadline:
         raise ValueError("invalid_benchmark_arm_deadline")
     if not deadline.can_dispatch():
         raise TimeoutError("benchmark_arm_deadline_expired")
-    return deadline
+    return _WorkerArmDeadline(deadline.first_dispatch, deadline.expires_at, directory, setup_digest)
 
 
 def remaining_arm_seconds() -> float | None:
     """None for ordinary hosts, and no allowance for an invalid or unarmed host."""
     control = os.environ.get(CONTROL_FILE_ENV)
-    if control is None:
+    setup_digest = os.environ.get(SETUP_DIGEST_ENV)
+    if control is None and setup_digest is None:
         return None
+    if control is None or not setup_digest:
+        return 0.0
     directory = Path(control)
     if not directory.is_absolute():
         return 0.0
-    deadline = _read_arm_deadline(directory)
+    deadline = _read_arm_deadline(directory, setup_digest)
     return max(0.0, deadline.expires_at - time.monotonic()) if deadline is not None else 0.0
 
 
@@ -133,13 +155,15 @@ def run_owned_arm(
     control_dir.mkdir(exist_ok=False)
     created = time.monotonic()
     setup = _ArmSetup(created, created + setup_seconds, arm_seconds)
-    (control_dir / "setup.json").write_text(json.dumps(asdict(setup)), encoding="utf-8")
+    setup_bytes = json.dumps(asdict(setup)).encode("utf-8")
+    setup_digest = hashlib.sha256(setup_bytes).hexdigest()
+    (control_dir / "setup.json").write_bytes(setup_bytes)
     arm: ArmDeadline | None = None
 
     def read_deadline() -> float | None:
         nonlocal arm
         if arm is None:
-            arm = _read_arm_deadline(control_dir, expected_setup=setup)
+            arm = _read_arm_deadline(control_dir, setup_digest)
         return None if arm is None else arm.expires_at
 
     def write_outcome(result: OwnedCliProcessResult | None) -> None:
@@ -160,7 +184,7 @@ def run_owned_arm(
 
     try:
         result = _run_owned_cli_process(
-            argv, cwd=str(cwd), env={**env, CONTROL_FILE_ENV: str(control_dir)},
+            argv, cwd=str(cwd), env={**env, CONTROL_FILE_ENV: str(control_dir), SETUP_DIGEST_ENV: setup_digest},
             timeout=max(0, setup.setup_expires_at - time.monotonic()), stall_seconds=None,
             poll_seconds=.05, armed_deadline=read_deadline,
         )
