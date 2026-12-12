@@ -1,8 +1,10 @@
 """One Connection, every model: discovery and bulk binding (provider-free)."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import sys
+import time
 from typing import Any
 
 import pytest
@@ -105,6 +107,29 @@ def test_unavailable_native_catalog_does_not_replace_a_known_observation():
     assert store._routing_catalogs["chatgpt-account"]["models"] == ["gpt-6.2-astra"]
 
 
+@pytest.mark.parametrize("change", ["second_connection", "changed_identity"])
+def test_codex_catalog_ignores_membership_or_identity_changes_during_listing(change):
+    store = ModelProfileStore()
+    connection = {
+        "connection_id": "chatgpt-account", "name": "Codex", "provider": "codex",
+        "base_url": "https://example.invalid", "auth_method": "external_cli_session",
+        "enabled": True, "account_ref": "codex-first",
+    }
+    store.upsert_connection(connection)
+    store.record_model_catalog(connection["connection_id"], ["gpt-6.2-astra"], {})
+    update = {"connection_id": "other-codex"} if change == "second_connection" else {"account_ref": "codex-other"}
+    with ThreadPoolExecutor(max_workers=1) as writer:
+        def listing():
+            # The model store must stay writable while the CLI is running.
+            writer.submit(store.upsert_connection, {**connection, **update}).result(timeout=3)
+            return ["gpt-6.3-astra"]
+
+        result = discover_connection_models(store=store, connection_id=connection["connection_id"],
+                                            live_enabled=True, native_codex_listing=listing)
+    assert result["status"] == "native_account_ambiguous"
+    assert store._routing_catalogs[connection["connection_id"]]["models"] == ["gpt-6.2-astra"]
+
+
 def test_codex_catalog_poll_reuses_routing_observation(monkeypatch, tmp_path):
     from reverse_agent.model_access import codex_catalog
     from reverse_agent.platform_v1.run_store import TaskStore
@@ -170,6 +195,35 @@ for line in sys.stdin:
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(codex_catalog, "resolve_codex_cli", lambda exe: sys.executable)
     assert codex_catalog.list_chatgpt_models() == expected
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows Job Object regression")
+def test_codex_catalog_timeout_reaps_a_descendant_holding_stdout(monkeypatch, tmp_path):
+    from reverse_agent.model_access import codex_catalog
+
+    child = "from pathlib import Path; import time; Path('child-started').touch(); time.sleep(7)"
+    (tmp_path / "app-server").write_text(
+        "import subprocess, sys, time\n"
+        f"subprocess.Popen([sys.executable, '-c', {child!r}], stdin=subprocess.DEVNULL, close_fds=False)\n"
+        "time.sleep(10)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(codex_catalog, "resolve_codex_cli", lambda exe: sys.executable)
+    stop = codex_catalog.stop_and_confirm
+    confirmed = []
+
+    def record_cleanup(proc, job):
+        assert job is not None
+        confirmed.append(stop(proc, job))
+        return confirmed[-1]
+
+    monkeypatch.setattr(codex_catalog, "stop_and_confirm", record_cleanup)
+    started = time.monotonic()
+    assert codex_catalog.list_chatgpt_models(timeout=2) is None
+    assert (tmp_path / "child-started").exists()
+    assert confirmed == [True]
+    assert time.monotonic() - started < 5
 
 
 def test_bind_all_creates_once_and_reuses_existing():

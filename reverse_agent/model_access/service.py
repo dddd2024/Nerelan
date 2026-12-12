@@ -298,19 +298,18 @@ def discover_connection_models(
     if connection.executor_provider_id == "codex" and connection.auth_method == "external_cli_session":
         if not live_enabled:
             return _discovery("live_probe_disabled", "Live model listing requires REVERSE_AGENT_MODEL_CONTROL_LIVE=1")
-        # One installed CLI session cannot distinguish two connection records.
-        native_connections = [
-            item for item in store.list_connections_public()
-            if item.get("enabled") and item.get("executor_provider_id") == "codex"
-            and item.get("auth_method") == "external_cli_session"
-        ]
-        if len(native_connections) != 1:
-            return _discovery("native_account_ambiguous", "Codex account discovery requires one managed connection")
+        if not _matches_managed_codex_connection(store, connection):
+            return _ambiguous_codex_account()
         from .codex_catalog import list_chatgpt_models
         listed = native_codex_listing() if native_codex_listing is not None else list_chatgpt_models(timeout=timeout)
         if listed is None:
             return _discovery("native_catalog_unavailable", "Codex ChatGPT account did not return a model catalog")
-        model_ids = listed
+        # The CLI read may take seconds. Recheck the exact same account under
+        # the model store's lock, and keep that lock through catalog publication.
+        with store._lock:
+            if not _matches_managed_codex_connection(store, connection):
+                return _ambiguous_codex_account()
+            return _record_discovery(store, connection_id, listed, {})
     elif connection.executor_provider_id in NATIVE_MODEL_CATALOG:
         model_ids = list(NATIVE_MODEL_CATALOG[connection.executor_provider_id])
     elif connection.auth_method in {"api_key", "none"}:
@@ -346,6 +345,25 @@ def discover_connection_models(
                     metadata[value] = parsed[0]
     else:
         return _discovery("unsupported_auth_method", "Listing models is not supported for this connection")
+    return _record_discovery(store, connection_id, model_ids, metadata)
+
+
+def _matches_managed_codex_connection(store: ModelProfileStore, connection: Connection) -> bool:
+    # The one installed CLI session cannot distinguish two connection records.
+    native = [
+        item for item in store.list_connections_public()
+        if item.get("enabled") and item.get("executor_provider_id") == "codex"
+        and item.get("auth_method") == "external_cli_session"
+    ]
+    return len(native) == 1 and Connection.from_mapping(native[0]) == connection
+
+
+def _ambiguous_codex_account() -> dict[str, Any]:
+    return _discovery("native_account_ambiguous", "Codex account discovery requires the same sole managed connection")
+
+
+def _record_discovery(store: ModelProfileStore, connection_id: str,
+                      model_ids: list[str], metadata: Mapping[str, Any]) -> dict[str, Any]:
     bound: dict[str, list[dict[str, str]]] = {}
     for binding in store.list_bindings_public():
         if binding.get("connection_id") == connection_id:
