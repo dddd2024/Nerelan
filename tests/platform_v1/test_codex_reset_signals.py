@@ -114,6 +114,45 @@ def test_mirror_label_does_not_turn_completion_only_post_into_new_reset_timer():
     assert routing_signal(report, now=now)["state"] == "UNKNOWN"
 
 
+def test_market_offers_are_discovered_without_affecting_reset_signals():
+    from reverse_agent.model_access.codex_reset_signals import routing_signal
+
+    usage = item(1, "We are launching GPT-6.3 Astra with 3X the usage on paid plans.")
+    paid = item(2, "Fast mode at no extra charge through Dec 31 for Business.")
+    forged = {**item(3, "70% off API prices"), "url": "https://x.com/other/status/" + post_id(3)}
+    legacy = item(4, "15% off API prices through Friday")
+    archived = {**legacy, "source": "live", "announced_at": legacy["at"]}
+    hidden = item(5, "GPT-6.4 Astra has 2.5x more usage.")
+    report = parse_feed({**feed(usage, forged), "events": [archived],
+                         "radar_context": [usage, paid, hidden]}, now=NOW)
+    assert len(report.offer_leads) == 4
+    by_post = {row.source_url: row for row in report.offer_leads}
+    assert by_post[usage["url"]].models_mentioned == ("gpt-6.3-astra",)
+    assert by_post[usage["url"]].announced_usage_multiple == 3
+    assert by_post[hidden["url"]].announced_usage_multiple == 2.5
+    assert by_post[paid["url"]].kind == by_post[legacy["url"]].kind == "price_or_credit_change"
+    assert all(row.verification == "unverified" for row in by_post.values())
+    assert routing_signal(report, now=NOW)["state"] == "UNKNOWN"
+
+
+def test_offer_only_poll_ages_out_without_enabling_quota_reset():
+    from reverse_agent.model_access.codex_reset_signals import CodexResetSignalReader
+
+    report = parse_feed(feed(
+        item(1, "We have reset limits for all Codex users", explicit=True),
+        item(2, "GPT-6.3 Astra has 3x the usage on paid plans"),
+    ), now=NOW)
+    assert report.events[0].action == "REFRESH_QUOTA"
+    now = [NOW.timestamp()]
+    reader = CodexResetSignalReader(include_resets=False, fetch=lambda: report, clock=lambda: now[0],
+                                    poll_seconds=7200)
+    reader._refresh()
+    assert reader()["state"] == "UNKNOWN"
+    assert reader()["offer_leads"][0]["announced_usage_multiple"] == 3
+    now[0] += 3600
+    assert "offer_leads" not in reader()
+
+
 def test_completed_global_codex_reset_only_requests_real_quota_refresh():
     result = parse_feed(feed(item(2, "We have reset limits for all Codex users",
                                   explicit=True)), now=NOW)
