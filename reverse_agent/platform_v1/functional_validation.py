@@ -24,7 +24,7 @@ import xml.etree.ElementTree as ET
 from typing import Any, Mapping, Sequence
 
 from reverse_agent.executor_neutral.core import _snapshot_workspace, SnapshotIndirectionError
-from .repository_workspace import resolve_repository_workspace
+from .repository_workspace import git_identity_environment, resolve_repository_workspace
 from .run_store import TaskStoreError
 from .required_review_artifact import validate_required_artifacts
 
@@ -454,10 +454,10 @@ def _missing_targets(checks: Any, root: Path) -> list[str]:
     return missing
 
 
-def git_output(root: Path, *args: str, missing_ref_ok: bool = False) -> str:
+def git_output(root: Path, *args: str, missing_ref_ok: bool = False, env: Mapping[str, str] | None = None) -> str:
     result = subprocess.run(["git", "-C", str(root), *args], stdin=subprocess.DEVNULL,
                             capture_output=True, text=True, encoding="utf-8", errors="replace",
-                            timeout=15, check=False)
+                            timeout=15, check=False, env=env)
     if missing_ref_ok and result.returncode == 1 and not result.stdout:
         return ""
     if result.returncode or len(result.stdout) > 16384:
@@ -468,15 +468,16 @@ def git_output(root: Path, *args: str, missing_ref_ok: bool = False) -> str:
 def repository_base(repository: str) -> str:
     """Freeze the configured base ref, locally fetched main, or HEAD in an unfetched checkout."""
     binding = resolve_repository_workspace(repository)
+    env = git_identity_environment()
     base_ref = os.environ.get("REVERSE_AGENT_BASE_REF", "").strip()
     if base_ref:
         if base_ref.startswith("-") or any(ch.isspace() for ch in base_ref):
             raise TaskStoreError("functional_base_invalid")
-        head = git_output(binding.repo_dir, "rev-parse", "--verify", f"{base_ref}^{{commit}}")
+        head = git_output(binding.repo_dir, "rev-parse", "--verify", f"{base_ref}^{{commit}}", env=env)
     else:
         head = (git_output(binding.repo_dir, "rev-parse", "--verify", "--quiet",
-                           "refs/remotes/origin/main^{commit}", missing_ref_ok=True)
-                or git_output(binding.repo_dir, "rev-parse", "HEAD"))
+                           "refs/remotes/origin/main^{commit}", missing_ref_ok=True, env=env)
+                or git_output(binding.repo_dir, "rev-parse", "HEAD", env=env))
     if not _SHA40.fullmatch(head):
         raise TaskStoreError("functional_base_invalid")
     return head
