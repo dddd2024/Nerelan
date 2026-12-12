@@ -10,7 +10,7 @@ import json
 import os
 import re
 from time import perf_counter
-from typing import Any
+from typing import Any, Callable
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, unquote, urlsplit
 from urllib.request import Request
@@ -22,7 +22,7 @@ from .contracts import Connection, ModelProfile, ProbeResult
 from .magpie import fetch_magpie_snapshot, magpie_enabled
 from .os_vault import VaultUnavailableError
 from .resources import RESOURCE_VIEW_MODES, _read_external, build_resource_view
-from .store import ModelProfileStore
+from .store import ConnectionAlreadyExists, ModelProfileStore
 
 ProbeTransport = Callable[[str, dict[str, str], float], tuple[int, bytes]]
 _MAX_BODY_BYTES = 1_048_576
@@ -278,12 +278,14 @@ def discover_connection_models(
     live_enabled: bool,
     transport: ProbeTransport | None = None,
     timeout: float = 10.0,
+    native_codex_listing: Callable[[], list[str] | None] | None = None,
 ) -> dict[str, Any]:
     """List every model a saved Connection can reach, and which are already bound.
 
     API-key and keyless connections read the provider's OpenAI-compatible ``/models``
     listing server-side (the secret never leaves the host; no inference, no quota).
-    Account CLIs use their fixed alias catalog. Nothing is bound here.
+    Native Codex reads its managed account catalog. Other account CLIs use
+    their fixed alias catalog. Nothing is bound here.
     """
     try:
         connection = Connection.from_mapping(store.get_connection_public(connection_id))
@@ -293,7 +295,23 @@ def discover_connection_models(
         return _discovery("disabled", "Connection is disabled")
     model_ids: list[str] = []
     metadata = {}
-    if connection.executor_provider_id in NATIVE_MODEL_CATALOG:
+    if connection.executor_provider_id == "codex" and connection.auth_method == "external_cli_session":
+        if not live_enabled:
+            return _discovery("live_probe_disabled", "Live model listing requires REVERSE_AGENT_MODEL_CONTROL_LIVE=1")
+        authority = store.native_codex_catalog_authority(connection)
+        if authority is None:
+            return _ambiguous_codex_account()
+        from .codex_catalog import list_chatgpt_models
+        listed = native_codex_listing() if native_codex_listing is not None else list_chatgpt_models(timeout=timeout)
+        if listed is None:
+            return _discovery("native_catalog_unavailable", "Codex ChatGPT account did not return a model catalog")
+        # The CLI read may take seconds. Recheck the exact same account under
+        # the model store's lock, and keep that lock through catalog publication.
+        with store._lock:
+            if store.native_codex_catalog_authority(connection) != authority:
+                return _ambiguous_codex_account()
+            return _record_discovery(store, connection_id, listed, {}, native_codex_authority=authority)
+    elif connection.executor_provider_id in NATIVE_MODEL_CATALOG:
         model_ids = list(NATIVE_MODEL_CATALOG[connection.executor_provider_id])
     elif connection.auth_method in {"api_key", "none"}:
         headers = {"Accept": "application/json"}
@@ -328,13 +346,24 @@ def discover_connection_models(
                     metadata[value] = parsed[0]
     else:
         return _discovery("unsupported_auth_method", "Listing models is not supported for this connection")
+    return _record_discovery(store, connection_id, model_ids, metadata)
+
+
+def _ambiguous_codex_account() -> dict[str, Any]:
+    return _discovery("native_account_ambiguous", "Codex account discovery requires the same sole managed connection")
+
+
+def _record_discovery(store: ModelProfileStore, connection_id: str,
+                      model_ids: list[str], metadata: Mapping[str, Any], *,
+                      native_codex_authority: str | None = None) -> dict[str, Any]:
     bound: dict[str, list[dict[str, str]]] = {}
     for binding in store.list_bindings_public():
         if binding.get("connection_id") == connection_id:
             bound.setdefault(binding.get("model_id", ""), []).append(
                 {"binding_id": binding.get("binding_id", ""), "executor_id": binding.get("executor_id", "")})
-    store.record_model_catalog(connection_id, model_ids, metadata)
-    return {**_discovery("discovered", f"{len(model_ids)} models available", ok=True), "models": model_ids,
+    store.record_model_catalog(connection_id, model_ids, metadata, native_codex_authority=native_codex_authority)
+    message = f"{len(model_ids)} models listed" if native_codex_authority else f"{len(model_ids)} models available"
+    return {**_discovery("discovered", message, ok=True), "models": model_ids,
             "bound": {model_id: bound[model_id] for model_id in model_ids if model_id in bound}}
 
 
@@ -351,7 +380,7 @@ class _ModelControlHandler(BaseHTTPRequestHandler):
     )
     account_auth: AccountAuthManager | None = None
     usage_profiles: Callable[[], Mapping[str, Mapping[str, Any]]] = staticmethod(lambda: {})
-    token_usage: Callable[[], Mapping[str, Any]] = staticmethod(lambda: {})
+    token_usage: Callable[[], Mapping[str, Any]] | None = None
     subscription_quotas: Callable[[], Mapping[str, Any]] = staticmethod(lambda: {})
     quota_guard_log: Callable[[], list[Any]] = staticmethod(lambda: [])
     claude_reset_status: Callable[[], Mapping[str, Any]] = staticmethod(lambda: {"enabled": False, "provider": "claude-code", "status": "UNKNOWN"})
@@ -510,6 +539,17 @@ class _ModelControlHandler(BaseHTTPRequestHandler):
             return
         try:
             segments = self._segments()
+            if segments == ["api", "connections"]:
+                try:
+                    created = self.store.upsert_connection(self._read_json(), create_only=True)
+                except ConnectionAlreadyExists as error:
+                    self._send_json(HTTPStatus.CONFLICT, {"error": str(error)})
+                    return
+                connection_id = created["connection_id"]
+                if _external_session_truth_changed(None, created):
+                    self.external_session_refresh(True, connection_id)
+                self._send_json(HTTPStatus.CREATED, self.store.get_connection_public(connection_id))
+                return
             if (len(segments) == 4 and segments[:2] == ["api", "connections"]
                     and segments[3] in {"link-magpie-account", "unlink-magpie-account"}):
                 payload = self._read_json()
@@ -759,7 +799,7 @@ def _handler_factory(
     )
     ConfiguredHandler.account_auth = account_auth
     ConfiguredHandler.usage_profiles = staticmethod(usage_profiles or (lambda: {}))
-    ConfiguredHandler.token_usage = staticmethod(token_usage or (lambda: {}))
+    ConfiguredHandler.token_usage = staticmethod(token_usage) if token_usage is not None else None
     ConfiguredHandler.subscription_quotas = staticmethod(subscription_quotas or (lambda: {}))
     ConfiguredHandler.quota_guard_log = staticmethod(quota_guard_log or (lambda: []))
     ConfiguredHandler.claude_reset_status = staticmethod(claude_reset_status or (lambda: {"provider": "claude-code", "enabled": False, "status": "UNKNOWN"}))

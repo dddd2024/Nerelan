@@ -1550,6 +1550,7 @@ def _run_owned_cli_process(
     encoding: str = "utf-8",
     stall_seconds: Any = "env",
     poll_seconds: float = 5.0,
+    armed_deadline: Callable[[], float | None] | None = None,
 ) -> OwnedCliProcessResult:
     """Launch the CLI as an owned process tree and return its bounded output.
 
@@ -1668,13 +1669,22 @@ def _run_owned_cli_process(
 
         timed_out = False
         deadline = time.monotonic() + float(timeout)
+        deadline_latched = False
         while True:
+            # An isolated benchmark host may need to finish setup before its
+            # first dispatch starts the measured arm. Latch its deadline once.
+            if armed_deadline is not None and not deadline_latched:
+                armed = armed_deadline()
+                if armed is not None:
+                    deadline, deadline_latched = armed, True
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 timed_out = True
                 break
             try:
-                proc.wait(timeout=min(remaining, poll_seconds) if stall_seconds else remaining)
+                proc.wait(timeout=min(remaining, poll_seconds)
+                          if stall_seconds or (armed_deadline is not None and not deadline_latched)
+                          else remaining)
                 break
             except subprocess.TimeoutExpired:
                 pass

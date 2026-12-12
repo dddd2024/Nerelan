@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 
+from reverse_agent.platform_v1.control_store import PlatformControlStore
 from reverse_agent.platform_v1.cost_report import build_cost_report
 from reverse_agent.platform_v1.magpie_usage_ingest import parse_usage_csv
 from reverse_agent.platform_v1.run_store import TaskStore
@@ -108,6 +109,7 @@ def test_report_states_its_caveats_and_provenance():
     assert "subscription run bills 0" in caveats
     assert "carries null, never 0" in caveats
     assert "time-window" in caveats
+    assert report["goal_planning_coverage"]["available"] is False
 
 
 # --- comparison snapshots (the experiment harness) ------------------------------
@@ -119,6 +121,97 @@ from reverse_agent.platform_v1.cost_report import (  # noqa: E402
 
 def _report_for(store, rows):
     return build_cost_report(store, rows, coverage_window=(1793782800, 1793784000))
+
+
+def _goal(control, title):
+    return control.create_goal(title=title, objective=title, repository="o/r", idempotency_key=title)
+
+
+def test_planner_only_failure_coverage_retains_attempts_before_task_creation():
+    store = TaskStore(":memory:")
+    control = PlatformControlStore(store)
+    r31 = _goal(control, "Round 31")
+    r32 = _goal(control, "Round 32")
+    _goal(control, "Unrelated draft")
+    for goal, input_units, output_units, wall_seconds, error in (
+        (r31, 86_579, 11_642, 119.17457795143127, "plan_path_scope_requires_functional_execution"),
+        (r32, 72_750, 8_777, 89.02173638343811, "artifact_input_not_dependency"),
+    ):
+        control.record_planning_usage(
+            goal.id, goal_revision=goal.revision, executor_kind="codex", binding_ref="p",
+            status="FAILED", usage_status="observed_tokens", error=error,
+            usage={"input_tokens": input_units, "output_tokens": output_units}, wall_seconds=wall_seconds,
+        )
+
+    report = build_cost_report(store, [], limit=2)
+    planning = report["goal_planning_coverage"]
+    failures = planning["planner_only_failures"]
+    assert report["decision_ready"] is False
+    assert report["window"]["attempts"] == 0
+    assert planning["available"] is True
+    assert planning["completed_goals"] == planning["other_goals"] == []
+    assert [entry["goal_id"] for entry in failures] == [r32.id, r31.id]
+    assert all(entry["goal_status"] == "DRAFT" and not entry["has_task_links"] for entry in failures)
+    assert sum(entry["measures"]["input_units"]["total"] for entry in failures) == 159_329
+    assert sum(entry["measures"]["output_units"]["total"] for entry in failures) == 20_419
+    for entry in failures:
+        assert entry["planning_receipts"] == entry["failed_receipts"] == 1
+        for field in ("cache_read_units", "cache_write_units", "cost_micro_units"):
+            assert entry["measures"][field] == {
+                "known_receipts": 0, "unknown_receipts": 1, "total": None, "observed_subtotal": None,
+            }
+    assert snapshot_document(report, label="planning-failures")["goal_planning_coverage"] == planning
+    latest = build_cost_report(store, [], limit=1)["goal_planning_coverage"]
+    assert [entry["goal_id"] for entry in latest["planner_only_failures"]] == [r32.id]
+
+
+def test_completed_goal_planning_coverage_distinguishes_absent_partial_and_zero():
+    store = TaskStore(":memory:")
+    control = PlatformControlStore(store)
+    complete = _goal(control, "Completed after planning")
+    no_receipts = _goal(control, "Completed with no planning receipt")
+    pending = _goal(control, "Awaiting planner settlement")
+    retry = _goal(control, "Retried planner")
+    task_id = _seed(store, title="Implementation", status="READY_FOR_REVIEW", created=T_START, updated=T_END_OK)
+    store._conn.execute("UPDATE platform_goals SET status='COMPLETED' WHERE id IN (?, ?)",
+                        (complete.id, no_receipts.id))
+    store._conn.execute("UPDATE platform_goals SET revision=2 WHERE id=?", (complete.id,))
+    store._conn.execute("INSERT INTO platform_goal_task_links VALUES (?, 2, 'T001', ?, '[]', 1)",
+                        (complete.id, task_id))
+    store._conn.commit()
+
+    for goal, rev, status, usage_status, usage in (
+        (complete, 1, "FAILED", "observed_tokens", {"input_tokens": 800, "output_tokens": 100}),
+        (complete, 2, "PLANNED", "confirmed_zero", {}),
+        (complete, 2, "FAILED", "unknown", None),
+        (pending, 1, "RUNNING", "unknown", None),
+        (retry, 1, "FAILED", "unknown", None),
+        (retry, 1, "PLANNED", "confirmed_zero", {}),
+    ):
+        control.record_planning_usage(
+            goal.id, goal_revision=rev, executor_kind="codex", binding_ref="p",
+            status=status, usage_status=usage_status, usage=usage,
+        )
+
+    report = build_cost_report(store, [])
+    assert report["window"]["attempts"] == 1
+    planning = report["goal_planning_coverage"]
+    assert planning["planner_only_failures"] == []
+    absent, partial = planning["completed_goals"]
+    assert absent["goal_id"] == no_receipts.id and absent["planning_receipts"] == 0
+    assert absent["measures"]["input_units"]["total"] is None
+    assert partial["goal_id"] == complete.id and partial["has_task_links"]
+    assert partial["receipt_revisions"] == [1, 2]
+    assert partial["planning_receipts"] == 3 and partial["confirmed_zero_receipts"] == 1
+    assert partial["measures"]["input_units"] == {
+        "known_receipts": 2, "unknown_receipts": 1, "total": None, "observed_subtotal": 800,
+    }
+    assert partial["measures"]["cost_micro_units"] == {
+        "known_receipts": 1, "unknown_receipts": 2, "total": None, "observed_subtotal": 0,
+    }
+    retried, unsettled = planning["other_goals"]
+    assert retried["goal_id"] == retry.id and retried["failed_receipts"] == 1
+    assert unsettled["goal_id"] == pending.id and unsettled["unsettled_receipts"] == 1
 
 
 def test_snapshot_roundtrips_and_compare_writes_nothing(tmp_path):

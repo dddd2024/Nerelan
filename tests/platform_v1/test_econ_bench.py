@@ -110,6 +110,52 @@ def test_null_and_host_arms_are_never_run_natively(monkeypatch):
             bench.run({"id": "T", "statement": "x", "visible_tests": ["tests/a.py"]}, arm)
 
 
+@pytest.mark.parametrize("arm", ["codex", "claude", "claude-opus"])
+@pytest.mark.parametrize("entry", ["direct", "run", "all"])
+def test_protected_native_launch_stops_before_preparation_quota_or_process(tmp_path, monkeypatch, arm, entry):
+    monkeypatch.setattr(bench, "BENCH_HOME", tmp_path)
+    task = bench.load_tasks()["T2"]
+    target = bench.arm_dir("T2", arm)
+    if entry != "all":
+        (target / "repo").mkdir(parents=True)
+        metadata = {"task": "T2", "arm": arm, "base": "0" * 40, "prompt": bench.task_prompt(task)}
+        if entry == "run":
+            metadata.update(arm="other", prompt="wrong prompt")
+        (target / "meta.json").write_text(json.dumps(metadata), encoding="utf-8")
+        (target / "run.json").write_bytes(b'{"accepted_delivery":false}')
+    before = {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()}
+    monkeypatch.setattr(bench, "quota_snapshot", lambda *_: pytest.fail("quota read"))
+    monkeypatch.setattr(bench.subprocess, "run", lambda *a, **k: pytest.fail("process started"))
+    with pytest.raises(SystemExit, match="benchmark_native_protected_launcher_unavailable"):
+        if entry == "direct":
+            bench.run(task, arm)
+        else:
+            bench.main([entry, "--task", "T2", "--arm", arm])
+    assert {p: p.read_bytes() for p in tmp_path.rglob("*") if p.is_file()} == before
+    if entry == "all":
+        assert not target.exists()
+    else:
+        assert bench.report()[0]["accepted_delivery"] is False
+
+
+@pytest.mark.parametrize("arm", ["codex", "claude"])
+def test_legacy_native_run_still_uses_the_selected_cli(tmp_path, monkeypatch, arm):
+    monkeypatch.setattr(bench, "BENCH_HOME", tmp_path)
+    target = bench.arm_dir("T1", arm)
+    (target / "repo").mkdir(parents=True)
+    calls = []
+
+    def execute(argv, **kwargs):
+        calls.append((argv[0], kwargs["cwd"]))
+        return bench.subprocess.CompletedProcess(argv, 0, stdout=b"{}", stderr=b"")
+
+    monkeypatch.setattr(bench, "quota_snapshot", lambda *_: None)
+    monkeypatch.setattr(bench.subprocess, "run", execute)
+    assert bench.main(["run", "--task", "T1", "--arm", arm]) == 0
+    assert calls == [(arm, target / "repo")]
+    assert json.loads((target / "run.json").read_bytes())["exit_code"] == 0
+
+
 def test_host_receipt_import_keeps_arms_separate_and_preserves_existing_rows(tmp_path, monkeypatch):
     monkeypatch.setattr(bench, "BENCH_HOME", tmp_path)
     receipt = {"task": "T2", "status": "TIMED_OUT", "accepted_delivery": False, "actual_paid_cost_usd": None}
