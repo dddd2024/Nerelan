@@ -685,8 +685,12 @@ class GoalService:
         expected_artifact_digest: str | None = None,
         can_dispatch: Callable[[], bool] | None = None,
     ) -> GoalPlan:
-        if can_dispatch is not None and not can_dispatch():
-            raise TaskStoreError("research_campaign_dispatch_closed")
+        if can_dispatch is not None:
+            with self.store._lock:
+                if self.store._conn.in_transaction:
+                    raise TaskStoreError("guarded_planning_transaction_nested")
+            if not can_dispatch():
+                raise TaskStoreError("research_campaign_dispatch_closed")
         goal = self.control_store.get_goal(goal_id)
         if goal.revision != expected_revision:
             raise TaskStoreError("goal_revision_mismatch")
@@ -714,21 +718,18 @@ class GoalService:
             # together at the writer boundary, including any wait for SQLite.
             with self.store._lock:
                 conn = self.store._conn
-                nested = conn.in_transaction
-                conn.execute("SAVEPOINT guarded_goal_plan" if nested else "BEGIN IMMEDIATE")
+                if conn.in_transaction:
+                    raise TaskStoreError("guarded_planning_transaction_nested")
+                conn.execute("BEGIN IMMEDIATE")
                 try:
                     if not can_dispatch():
                         raise TaskStoreError("research_campaign_dispatch_closed")
                     saved = self.control_store.save_goal_plan(goal_id, **plan_changes)
                     if not can_dispatch():
                         raise TaskStoreError("research_campaign_dispatch_closed")
-                    conn.execute("RELEASE guarded_goal_plan" if nested else "COMMIT")
+                    conn.execute("COMMIT")
                 except BaseException:
-                    if nested:
-                        conn.execute("ROLLBACK TO guarded_goal_plan")
-                        conn.execute("RELEASE guarded_goal_plan")
-                    else:
-                        conn.execute("ROLLBACK")
+                    conn.execute("ROLLBACK")
                     raise
         return GoalPlan(
             goal=saved,

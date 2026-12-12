@@ -472,8 +472,15 @@ class AgentPlanner:
               base_commit: str | None = None,
               fast_path_spec: Mapping[str, Any] | None = None,
               can_dispatch: Callable[[], bool] | None = None) -> dict[str, Any]:
-        if can_dispatch is not None and not can_dispatch():
-            raise TaskStoreError("research_campaign_dispatch_closed")
+        if can_dispatch is not None:
+            # Planning records usage separately. A guarded invocation cannot
+            # start inside a caller transaction it does not own.
+            store = self._goals.store
+            with store._lock:
+                if store._conn.in_transaction:
+                    raise TaskStoreError("guarded_planning_transaction_nested")
+            if not can_dispatch():
+                raise TaskStoreError("research_campaign_dispatch_closed")
         goal = self._goals.control_store.get_goal(goal_id)
         if goal.revision != expected_revision:
             raise TaskStoreError("goal_revision_mismatch")

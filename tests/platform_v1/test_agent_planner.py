@@ -191,6 +191,56 @@ def test_planner_cutoff_keeps_usage_without_publishing_the_plan(tmp_path, monkey
             assert (usage["usage_status"], usage["input_units"], usage["output_units"]) == ("unknown", None, None)
 
 
+@pytest.mark.parametrize("guarded", [True, False])
+def test_only_unguarded_goal_plan_can_use_a_caller_transaction(tmp_path, guarded):
+    path = str(tmp_path / "tasks.sqlite3")
+    goals, goal = _goals(path)
+    conn = goals.store._conn
+    with closing(conn), closing(TaskStore(path)._conn) as observer:
+        def visible_status():
+            return observer.execute("SELECT status FROM platform_goals WHERE id = ?", (goal.id,)).fetchone()[0]
+
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            if guarded:
+                with pytest.raises(TaskStoreError, match="guarded_planning_transaction_nested"):
+                    goals.plan(goal.id, expected_revision=1, tasks=PLAN["tasks"], can_dispatch=lambda: True)
+            else:
+                goals.plan(goal.id, expected_revision=1, tasks=PLAN["tasks"])
+            assert visible_status() == "DRAFT"
+            conn.execute("COMMIT")
+        finally:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+        assert visible_status() == ("DRAFT" if guarded else "PLANNED")
+
+
+def test_guarded_foreground_planner_leaves_caller_transaction_intact(tmp_path):
+    path = str(tmp_path / "tasks.sqlite3")
+    goals, goal = _goals(path)
+    planner, calls = _planner(tmp_path, goals, lambda **_: json.dumps(PLAN))
+    conn = goals.store._conn
+    with closing(conn), closing(TaskStore(path)._conn) as observer:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            caller_task = goals.store.create_task(title="Caller's pending write")
+            rejected = ""
+            try:
+                planner.start(goal.id, expected_revision=1, background=False, can_dispatch=lambda: True)
+            except TaskStoreError as exc:
+                rejected = str(exc)
+            assert conn.in_transaction
+            assert not observer.execute("SELECT id FROM tasks WHERE id = ?", (caller_task.id,)).fetchone()
+            assert rejected == "guarded_planning_transaction_nested"
+            assert not calls
+            assert not goals.control_store.list_goal_planning_usage(goal.id)
+        finally:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+        assert observer.execute("SELECT status FROM platform_goals WHERE id = ?", (goal.id,)).fetchone()[0] == "DRAFT"
+        assert not observer.execute("SELECT id FROM tasks WHERE id = ?", (caller_task.id,)).fetchone()
+
+
 def test_planner_failures_are_finite_and_leave_the_goal_unplanned(tmp_path):
     goals, goal = _goals()
     planner, _ = _planner(tmp_path, goals, lambda **_: "I could not decide")
