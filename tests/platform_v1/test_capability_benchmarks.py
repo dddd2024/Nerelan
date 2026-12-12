@@ -244,6 +244,38 @@ PAYLOAD = json.dumps({'rows': [
 ]}).encode()
 
 
+def test_openai_release_table_reads_percentages_and_ignores_cost(tmp_path):
+    spec = dict(source='OpenAI Astra release comparison',
+                url='https://openai.com/index/introducing-gpt-6-3-astra/',
+                format='openai_release_table', model_field='Benchmark',
+                score_fields={'Terminal-Bench 4.1': 'terminal_bench'})
+    payload = """
+    <table><tr><th>Benchmark</th><th>GPT-6.3 Astra</th><th>Claude Opus 5.5</th><th>Other</th></tr>
+    <tr><th>Terminal-Bench 4.1<br><small>Agentic coding</small></th>
+        <td><strong>67.3%</strong><br><em>$4.40</em></td>
+        <td>65.8%<br><em>$14.30</em></td><td>$5.5</td></tr>
+    <tr><th>Unconfigured track</th><td>10%</td><td>20%</td><td>30%</td></tr>
+    </table>"""
+    rows = cb.parse_source(payload, spec)
+    assert [(row['model'], row['benchmark'], row['score']) for row in rows] == [
+        ('GPT-6.3 Astra', 'terminal_bench', 67.3), ('Claude Opus 5.5', 'terminal_bench', 65.8),
+    ]
+    assert all('Terminal-Bench 4.1' in row['variant'] for row in rows)
+    fresh = cb.seed_snapshot()
+    fresh['families']['gpt-6.3-astra'] = {'aliases': ['gpt-6.3 astra'], 'scores': []}
+    candidate, unmatched = cb.build_candidate(fresh, spec, rows, retrieved_at='2026-12-12',
+                                               snapshot_id='official-release@2026-12-12')
+    assert unmatched == ['Claude Opus 5.5']
+    cb.stage_candidate(tmp_path, candidate)
+    assert not (tmp_path / cb.SNAPSHOT_FILE).exists()
+    assert candidate['families']['gpt-6.3-astra']['scores'][0]['url'] == spec['url']
+    for altered in (payload + payload, payload.replace('Terminal-Bench 4.1', 'Terminal-Bench 4.2')):
+        with pytest.raises(ValueError, match='invalid_benchmark_payload'):
+            cb.parse_source(altered, spec)
+    with pytest.raises(ValueError, match='invalid_benchmark_source'):
+        cb.parse_source(payload, dict(spec, url='https://example.test/index/introducing-gpt-6-3-astra/'))
+
+
 def test_importer_parses_recorded_fixture_and_stages_diff(tmp_path):
     rows = cb.parse_source(PAYLOAD, SPEC)
     assert {(r['model'], r['benchmark']) for r in rows} == {

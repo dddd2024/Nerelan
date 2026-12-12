@@ -19,6 +19,7 @@ import math
 import re
 from collections import Counter
 from datetime import date
+from html.parser import HTMLParser
 from pathlib import Path
 from statistics import median
 from typing import Any, Callable, Iterable, Mapping, Sequence
@@ -322,7 +323,7 @@ def needs_benchmark(model_ids: Iterable[str], snapshot: Mapping[str, Any] | None
 def _validate_spec(spec: Mapping[str, Any]) -> None:
     url = urlsplit(spec.get('url', '')) if isinstance(spec.get('url'), str) else None
     if (url is None or url.scheme != 'https' or not url.hostname or url.username is not None
-            or url.password is not None or spec.get('format') not in {'json_rows', 'csv'}
+            or url.password is not None or spec.get('format') not in {'json_rows', 'csv', 'openai_release_table'}
             or not isinstance(spec.get('source'), str) or not spec['source']
             or not isinstance(spec.get('model_field'), str)
             or not isinstance(spec.get('score_fields'), dict) or not spec['score_fields']
@@ -331,12 +332,84 @@ def _validate_spec(spec: Mapping[str, Any]) -> None:
             or not isinstance(spec.get('rows_field', 'rows'), str)
             or 'headers' in spec):
         raise ValueError('invalid_benchmark_source')
+    if spec['format'] == 'openai_release_table' and (
+        url.netloc != 'openai.com' or url.query or url.fragment
+        or not re.fullmatch(r'/index/[a-z0-9-]+/?', url.path) or not spec['model_field']
+    ):
+        raise ValueError('invalid_benchmark_source')
+
+
+class _ReleaseTables(HTMLParser):
+    """First line of each table cell; subsequent lines often carry price or labels."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.tables: list[list[list[str]]] = []
+        self.table: list[list[str]] | None = None
+        self.row: list[str] | None = None
+        self.cell: list[str] | None = None
+
+    def handle_starttag(self, tag: str, attrs: Any) -> None:
+        if tag == 'table':
+            self.table = []
+        elif tag == 'tr' and self.table is not None:
+            self.row = []
+        elif tag in {'th', 'td'} and self.row is not None:
+            self.cell = []
+        elif tag == 'br' and self.cell is not None:
+            self.cell.append('\n')
+
+    def handle_data(self, data: str) -> None:
+        if self.cell is not None:
+            self.cell.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in {'th', 'td'} and self.cell is not None and self.row is not None:
+            first_line = ''.join(self.cell).strip().partition('\n')[0].strip()
+            self.row.append(first_line)
+            self.cell = None
+        elif tag == 'tr' and self.row is not None and self.table is not None:
+            self.table.append(self.row)
+            self.row = None
+        elif tag == 'table' and self.table is not None:
+            self.tables.append(self.table)
+            self.table = None
+            self.row = None
+            self.cell = None
+
+
+def _parse_release_table(text: str, spec: Mapping[str, Any]) -> list[dict[str, Any]]:
+    parser = _ReleaseTables()
+    parser.feed(text)
+    tables = [table for table in parser.tables
+              if table and len(table[0]) > 1 and table[0][0] == spec['model_field']]
+    if len(tables) != 1:
+        raise ValueError('invalid_benchmark_payload')
+    header, *rows = tables[0]
+    allowed = spec['score_fields']
+    selected = [row for row in rows if row and row[0] in allowed]
+    if sorted(row[0] for row in selected) != sorted(allowed) or len(set(header[1:])) != len(header[1:]):
+        raise ValueError('invalid_benchmark_payload')
+    result = []
+    for label, *values in selected:
+        if len(values) != len(header) - 1:
+            raise ValueError('invalid_benchmark_payload')
+        for model, cell in zip(header[1:], values):
+            match = re.fullmatch(r'(\d{1,3}(?:\.\d+)?)\s*%', cell)
+            if model and match and 0 <= float(match[1]) <= 100:
+                result.append({'model': model, 'benchmark': allowed[label], 'score': float(match[1]),
+                               'variant': f'{model} ({label}, provider release table)'})
+    if not result:
+        raise ValueError('invalid_benchmark_payload')
+    return result
 
 
 def parse_source(payload: bytes | str, spec: Mapping[str, Any]) -> list[dict[str, Any]]:
     """Parse a machine-readable leaderboard (recorded fixture or fetched bytes)."""
     _validate_spec(spec)
     text = payload.decode('utf-8') if isinstance(payload, bytes) else payload
+    if spec['format'] == 'openai_release_table':
+        return _parse_release_table(text, spec)
     if spec['format'] == 'json_rows':
         data = json.loads(text)
         rows = data.get(spec.get('rows_field', 'rows')) if isinstance(data, dict) else data
@@ -367,7 +440,10 @@ def fetch_source(spec: Mapping[str, Any], *, opener: Callable[..., Any] | None =
     """One bounded, credential-free GET through ``http_safe`` (no redirects)."""
     _validate_spec(spec)
     from reverse_agent.model_access import http_safe
-    request = Request(spec['url'], headers={'Accept': 'application/json, text/csv'}, method='GET')
+    headers = {'Accept': 'application/json, text/csv'}
+    if spec['format'] == 'openai_release_table':
+        headers = {'Accept': 'text/html', 'User-Agent': 'Nerelan/1.0'}
+    request = Request(spec['url'], headers=headers, method='GET')
     with (opener or http_safe.urlopen)(request, timeout=timeout) as response:
         status = response.getcode()
         if status is not None and not 200 <= status < 300:
