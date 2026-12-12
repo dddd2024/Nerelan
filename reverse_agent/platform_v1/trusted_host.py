@@ -34,7 +34,7 @@ import time
 from typing import Any, Mapping
 
 from ..model_access.exclusive_server import ExclusiveThreadingHTTPServer
-from ..model_access.contracts import NATIVE_CLI_PROVIDERS, ExecutionSnapshot
+from ..model_access.contracts import NATIVE_CLI_PROVIDERS, NATIVE_CODEX_CATALOG_BLOCKED, ExecutionSnapshot
 from ..model_access.credential_relay import (
     CredentialRelayManager,
     ExecutionLease,
@@ -402,6 +402,10 @@ class CombinedTrustedHost:
     def _pool_snapshot(self) -> "Mapping[str, Any] | None":
         """Magpie snapshot for the pool view, or ``None`` when Magpie is not in use."""
         from ..model_access.magpie import fetch_magpie_snapshot, magpie_enabled
+        try:
+            self._refresh_native_codex_catalog()
+        except (OSError, ValueError):
+            logging.getLogger(__name__).warning("native_codex_catalog_observation_failed")
         settings = self._store.get_magpie()
         if not (settings.get("enabled") or magpie_enabled(os.environ)):
             return None
@@ -409,6 +413,23 @@ class CombinedTrustedHost:
             os.environ.get("REVERSE_AGENT_MAGPIE_URL", settings.get("base_url") or "http://127.0.0.1:3425"))
         self._observe_quota_resets(snapshot)
         return snapshot
+
+    def _refresh_native_codex_catalog(self) -> None:
+        """Refresh the managed CLI model list from the existing periodic pool poll."""
+        if os.environ.get("REVERSE_AGENT_CODEX_ENABLED") != "1":
+            return
+        now = time.monotonic()
+        with self._auth_refresh_condition:
+            if now - getattr(self, "_native_codex_catalog_checked_at", -float("inf")) < 900:
+                return
+            self._native_codex_catalog_checked_at = now
+        from ..model_access.service import discover_connection_models
+        connections = [c for c in self._store.list_connections_public()
+                       if c.get("enabled") and c.get("executor_provider_id") == "codex"
+                       and c.get("auth_method") == "external_cli_session"]
+        if len(connections) == 1:
+            discover_connection_models(store=self._store, connection_id=connections[0]["connection_id"],
+                                       live_enabled=True, timeout=8)
 
     def _observe_quota_resets(self, snapshot: Any) -> None:
         """Record resets the account readings show and re-evaluate held work at once.
@@ -1566,16 +1587,13 @@ class CombinedTrustedHost:
         """Use sanitized, host-observed listings from every connection.
 
         Listing is not availability. This hook never discovers keys or performs
-        inference. Existing bindings (including disabled ones) are preserved.
+        inference. Explicit refs and disabled state are preserved. Automatic
+        native refs are scoped to the generation that listed the model.
         """
-        catalogs = getattr(self._store, "_routing_catalogs", {}) | getattr(self, "_routing_connection_catalogs", {})
+        supplemental = getattr(self, "_routing_connection_catalogs", {})
         for connection in self._store.list_connections_public():
-            snapshot = catalogs.get(connection["connection_id"], {})
-            if not connection.get("enabled") or snapshot.get("status") != "discovered":
-                continue
-            models = snapshot.get("models", [])
-            if models:
-                self._store.bind_connection_models(connection["connection_id"], models, "auto")
+            connection_id = connection["connection_id"]
+            self._store.bind_discovered_catalog(connection_id, supplemental.get(connection_id))
 
     def _routing_probe_window_allowed(self, goal: Any) -> bool:
         if getattr(self, "_availability_probe", None) is not None:
@@ -1746,6 +1764,13 @@ class CombinedTrustedHost:
                                           no_credits_ttl,
                                           REVIEW_REFUSED_RE, REVIEW_REFUSED_TTL_SECONDS,
                                           no_credits_error, observation, native_owner_account)
+        if "native_codex_catalog_authority" in binding:
+            # A saved binding can outlive its listing, or be replaced during selection.
+            if not self._store.native_codex_evidence_matches(binding, connection):
+                return {"state": "UNKNOWN", "reason": "unverified"}
+            if history is not None:
+                history = [row for row in history if "binding_ref" in row.keys()
+                           and row["binding_ref"] == binding["binding_id"]]
         cache = getattr(self, "_availability_cache", None)
         if cache is None:
             path = getattr(self._store, "_state_path", None)
@@ -1984,8 +2009,7 @@ class CombinedTrustedHost:
         """Consume an already-observed Magpie snapshot, never fetch during routing."""
         snapshot = getattr(self, "_routing_magpie_snapshot", {})
         result = {m["model_id"]: m for m in snapshot.get("models", ()) if isinstance(m, Mapping) and m.get("model_id")}
-        for catalog in getattr(self._store, "_routing_catalogs", {}).values():
-            result.update(catalog.get("metadata", {}))
+        result.update(self._store.routing_catalog_metadata())
         return result
 
     def _routing_context_tokens(self, task: Any, goal: Any) -> int:
@@ -2014,9 +2038,9 @@ class CombinedTrustedHost:
             raise TaskStoreError(f"executor_unavailable:{executor_id}")
         executor_id, binding_id = self._quota_guarded(role, executor_id, binding_id, roster["roles"],
                                                       standins=roster.get("standins", {}).get(role, ()))
-        if self._store.get_binding_public(binding_id).get("dispatch_block"):
+        if block := self._store.get_binding_public(binding_id).get("dispatch_block"):
             from .subscription_gateway import BLOCKED
-            raise TaskStoreError(BLOCKED)
+            raise TaskStoreError(block if block == NATIVE_CODEX_CATALOG_BLOCKED else BLOCKED)
         return executor_id, binding_id
 
     def _forecast_evidence(self):
@@ -2903,9 +2927,9 @@ class CombinedTrustedHost:
                 binding_info = host._store.get_binding_public(binding_ref)
                 if not host._store.magpie_connection_runnable(binding_info["connection_id"]):
                     raise BindingResolutionError("magpie_unreachable")
-                if binding_info.get("dispatch_block"):
+                if block := binding_info.get("dispatch_block"):
                     from .subscription_gateway import BLOCKED
-                    raise BindingResolutionError(BLOCKED)
+                    raise BindingResolutionError(block if block == NATIVE_CODEX_CATALOG_BLOCKED else BLOCKED)
                 host._routing_refresh_quota_for_signal()
                 snapshot = host._store.resolve_execution_snapshot(binding_ref)
                 reservation = (host._task_store.active_quota_reservation(task_id)
