@@ -569,37 +569,57 @@ def digest(snapshot: Mapping[str, Any]) -> str:
     return hashlib.sha256(json.dumps(snapshot, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
+def _candidate_state_lock(state_dir: Path):
+    from .remote_jobs import _BrokerLock
+    return _BrokerLock(state_dir / (CANDIDATE_FILE + '.lock'))
+
+
+def _publish_snapshot(path: Path, snapshot: Mapping[str, Any]) -> None:
+    from ..model_access.store import _write_atomic
+    _write_atomic((json.dumps(snapshot, indent=2, sort_keys=True) + '\n').encode('utf-8'), path)
+
+
+def _stage_candidate_locked(state_dir: Path, candidate: Mapping[str, Any]) -> dict[str, Any]:
+    validate_snapshot(dict(candidate))
+    result = {'digest': digest(candidate), 'changes': diff_snapshots(read_snapshot(state_dir / SNAPSHOT_FILE), candidate)}
+    _publish_snapshot(state_dir / CANDIDATE_FILE, candidate)
+    return result
+
+
 def stage_candidate(state_dir: Path, candidate: Mapping[str, Any]) -> dict[str, Any]:
     """Write the candidate beside the state and return the diff to show the Owner."""
-    validate_snapshot(dict(candidate))
     state_dir = Path(state_dir)
-    (state_dir / CANDIDATE_FILE).write_text(json.dumps(candidate, indent=2, sort_keys=True) + '\n', encoding='utf-8')
-    return {'digest': digest(candidate), 'changes': diff_snapshots(read_snapshot(state_dir / SNAPSHOT_FILE), candidate)}
+    with _candidate_state_lock(state_dir):
+        return _stage_candidate_locked(state_dir, candidate)
 
 
 def adopt_candidate(state_dir: Path, confirm: str) -> dict[str, Any]:
     """Promote the staged candidate only when the Owner confirms its exact digest."""
     state_dir = Path(state_dir)
-    candidate = read_snapshot(state_dir / CANDIDATE_FILE)
-    if candidate is None:
-        raise ValueError('no_candidate')
-    if digest(candidate) != confirm:
-        raise ValueError('candidate_digest_mismatch')
-    (state_dir / SNAPSHOT_FILE).write_text(json.dumps(candidate, indent=2, sort_keys=True) + '\n', encoding='utf-8')
-    (state_dir / CANDIDATE_FILE).unlink()
-    return {'adopted': confirm, 'snapshot_id': candidate['snapshot_id']}
+    with _candidate_state_lock(state_dir):
+        staged = state_dir / CANDIDATE_FILE
+        candidate = read_snapshot(staged)
+        if candidate is None:
+            raise ValueError('no_candidate')
+        if digest(candidate) != confirm:
+            raise ValueError('candidate_digest_mismatch')
+        _publish_snapshot(state_dir / SNAPSHOT_FILE, candidate)
+        staged.unlink()
+        return {'adopted': confirm, 'snapshot_id': candidate['snapshot_id']}
 
 
 def _stage_source_import(state_dir: Path, spec: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
                          retrieved_at: str) -> dict[str, Any]:
-    current = read_snapshot(state_dir / SNAPSHOT_FILE) or seed_snapshot()
-    candidate, unmatched = build_candidate(current, spec, rows, retrieved_at=retrieved_at,
-                                           snapshot_id=f"{spec['source']}@{retrieved_at}")
-    if spec['format'] == 'openai_release_table':
-        staged = read_snapshot(state_dir / CANDIDATE_FILE)
-        if staged is not None:
-            _require_fresh_source(_source_scores(staged, spec['source']), date.fromisoformat(retrieved_at))
-    return {**stage_candidate(state_dir, candidate), 'unmatched_models': unmatched}
+    with _candidate_state_lock(state_dir):
+        # Adoption must not move a candidate between these two freshness reads.
+        current = read_snapshot(state_dir / SNAPSHOT_FILE) or seed_snapshot()
+        candidate, unmatched = build_candidate(current, spec, rows, retrieved_at=retrieved_at,
+                                               snapshot_id=f"{spec['source']}@{retrieved_at}")
+        if spec['format'] == 'openai_release_table':
+            staged = read_snapshot(state_dir / CANDIDATE_FILE)
+            if staged is not None:
+                _require_fresh_source(_source_scores(staged, spec['source']), date.fromisoformat(retrieved_at))
+        return {**_stage_candidate_locked(state_dir, candidate), 'unmatched_models': unmatched}
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -625,15 +645,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             spec = json.loads(args.spec.read_text(encoding='utf-8'))
             payload = args.fixture.read_bytes() if args.fixture else fetch_source(spec)
-            rows = parse_source(payload, spec)
-            if spec['format'] == 'openai_release_table':
-                from .remote_jobs import _BrokerLock
-                # An older concurrent release import cannot pass the check before
-                # a newer one writes and then overwrite the newer candidate.
-                with _BrokerLock(args.state_dir / (CANDIDATE_FILE + '.lock')):
-                    result = _stage_source_import(args.state_dir, spec, rows, args.retrieved_at)
-            else:
-                result = _stage_source_import(args.state_dir, spec, rows, args.retrieved_at)
+            result = _stage_source_import(args.state_dir, spec, parse_source(payload, spec), args.retrieved_at)
     except (OSError, ValueError) as exc:
         print(json.dumps({'error': str(exc) if isinstance(exc, ValueError) else 'io_error'}))
         return 2

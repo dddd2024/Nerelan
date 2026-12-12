@@ -292,12 +292,12 @@ def _release_comparison(opus='65.8%<br>$14.30', *, label='Terminal-Bench 4.1'):
     """
 
 
-def _adopted_release_fixture():
+def _adopted_release_fixture(retrieved_at='2026-12-12'):
     seed = cb.seed_snapshot()
     for model in ('gpt-6.3 astra', 'claude opus 5.5', 'claude fable 5.2', 'gemini 4 neon'):
         seed['families'][model.replace(' ', '-')] = {'aliases': [model], 'scores': []}
     rows = cb.parse_source(_release_comparison(), RELEASE_SPEC)
-    candidate, unmatched = cb.build_candidate(seed, RELEASE_SPEC, rows, retrieved_at='2026-12-12',
+    candidate, unmatched = cb.build_candidate(seed, RELEASE_SPEC, rows, retrieved_at=retrieved_at,
                                                snapshot_id='release-baseline')
     assert not unmatched
     return candidate
@@ -368,6 +368,66 @@ def test_official_import_cannot_replace_newer_staged_observations(tmp_path, caps
     assert cb.main([*args, '--retrieved-at', '2026-12-15']) == 0
     assert cb.read_snapshot(candidate_path)['families']['claude-opus-5.5']['scores'][0]['score'] == 100
     assert (tmp_path / cb.SNAPSHOT_FILE).read_bytes() == adopted_bytes
+
+
+def test_official_import_and_candidate_commands_share_publication_lock(tmp_path, monkeypatch, capsys):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    original = _adopted_release_fixture('2026-12-10')
+    adopted = tmp_path / cb.SNAPSHOT_FILE
+    adopted.write_text(json.dumps(original), encoding='utf-8')
+    original_bytes = adopted.read_bytes()
+    newer, _ = cb.build_candidate(
+        original, RELEASE_SPEC, cb.parse_source(_release_comparison('72.0%'), RELEASE_SPEC),
+        retrieved_at='2026-12-12', snapshot_id='confirmed-newer',
+    )
+    digest = cb.stage_candidate(tmp_path, newer)['digest']
+    staged = tmp_path / cb.CANDIDATE_FILE
+    newer_bytes = staged.read_bytes()
+    manifest = tmp_path / 'release.json'
+    manifest.write_text(json.dumps(RELEASE_SPEC), encoding='utf-8')
+    source = tmp_path / 'release.html'
+    source.write_text(_release_comparison('64.0%'), encoding='utf-8')
+    reviewed = tmp_path / 'reviewed.json'
+    reviewed.write_text(json.dumps(original), encoding='utf-8')
+    import_args = ['import', '--state-dir', str(tmp_path), '--spec', str(manifest), '--fixture', str(source),
+                   '--retrieved-at', '2026-12-11']
+    adopt_args = ['adopt', '--state-dir', str(tmp_path), '--confirm', digest]
+    stage_args = ['stage', '--state-dir', str(tmp_path), '--snapshot', str(reviewed)]
+
+    entered, release = Event(), Event()
+    build = cb.build_candidate
+
+    def pause_after_adopted_read(current, spec, rows, **kwargs):
+        assert current == original
+        entered.set()
+        assert release.wait(5)
+        return build(current, spec, rows, **kwargs)
+
+    monkeypatch.setattr(cb, 'build_candidate', pause_after_adopted_read)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending_import = pool.submit(cb.main, import_args)
+        try:
+            assert entered.wait(5)
+            for command in (adopt_args, stage_args):
+                assert cb.main(command) == 2
+                assert json.loads(capsys.readouterr().out) == {'error': 'io_error'}
+                assert adopted.read_bytes() == original_bytes
+                assert staged.read_bytes() == newer_bytes
+        finally:
+            release.set()
+        assert pending_import.result(timeout=5) == 2
+    assert json.loads(capsys.readouterr().out) == {'error': 'stale_benchmark_source'}
+    assert staged.read_bytes() == newer_bytes
+    monkeypatch.setattr(cb, 'build_candidate', build)
+
+    assert cb.main(adopt_args) == 0
+    assert json.loads(capsys.readouterr().out)['adopted'] == digest
+    assert cb.read_snapshot(adopted) == newer and not staged.exists()
+    assert cb.main(import_args) == 2
+    assert json.loads(capsys.readouterr().out) == {'error': 'stale_benchmark_source'}
+    assert not staged.exists()
 
 
 def test_official_import_preserves_older_scores_for_unreported_cells():
