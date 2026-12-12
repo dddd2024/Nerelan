@@ -7,9 +7,10 @@ import math
 import os
 from pathlib import Path
 import time
-from typing import Mapping
+from typing import TYPE_CHECKING, Mapping
 
-from .opencode_executor import OwnedCliProcessResult, _run_owned_cli_process
+if TYPE_CHECKING:
+    from .opencode_executor import OwnedCliProcessResult
 
 BENCHMARK_ARM_SECONDS = 45 * 60
 BOOTSTRAP_SECONDS = 300
@@ -41,6 +42,27 @@ def arm_before_dispatch(control_dir: Path | None = None) -> ArmDeadline:
     return deadline
 
 
+def remaining_arm_seconds() -> float | None:
+    """None for ordinary hosts, and no allowance for an invalid or unarmed host."""
+    control = os.environ.get(CONTROL_FILE_ENV)
+    if control is None:
+        return None
+    directory = Path(control)
+    if not directory.is_absolute():
+        return 0.0
+    try:
+        with (directory / "first_dispatch.json").open("rb") as stream:
+            value = json.loads(stream.read(4096))
+        start, cutoff = value["first_dispatch"], value["expires_at"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return 0.0
+    now = time.monotonic()
+    if (type(start) not in (float, int) or type(cutoff) not in (float, int)
+            or not start <= now < cutoff or cutoff - start > BENCHMARK_ARM_SECONDS):
+        return 0.0
+    return cutoff - now
+
+
 def run_owned_arm(
     argv: list[str],
     *,
@@ -55,6 +77,8 @@ def run_owned_arm(
     The caller supplies the trusted worker program. Account isolation and remote
     request settlement are separate from a confirmed empty local process tree.
     """
+    from .opencode_executor import _run_owned_cli_process
+
     if os.name != "nt":
         raise RuntimeError("benchmark_arm_requires_windows_job")
     if (not math.isfinite(arm_seconds) or not 0 < arm_seconds <= BENCHMARK_ARM_SECONDS

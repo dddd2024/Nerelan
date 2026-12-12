@@ -1,5 +1,6 @@
 """Provider-free relay review tests with real retained artifacts and durable state."""
 import json
+import time
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -9,6 +10,7 @@ from test_goal_functional_checks import goal_checks
 from test_model_review_execution import review_setup, evidence, ACCEPT, REJECT
 from test_functional_execution import durable, LocalBinding
 from reverse_agent.platform_v1 import model_review, model_review_transport as transport
+from reverse_agent.platform_v1.benchmark_arm import CONTROL_FILE_ENV
 from reverse_agent.platform_v1.run_store import TaskStoreError
 
 
@@ -144,6 +146,53 @@ def gateway_reply(**changes):
         "finish_reason": "stop", "message": {"role": "assistant", "content": ACCEPT}}]}
     payload.update(changes)
     return payload
+
+
+def test_benchmark_refuses_unarmed_and_expired_reviews_before_request(tmp_path, monkeypatch):
+    monkeypatch.setenv(CONTROL_FILE_ENV, str(tmp_path))
+    monkeypatch.setattr(transport, "urlopen_direct", lambda *args, **kw: pytest.fail("review request was sent"))
+    with pytest.raises(TaskStoreError, match="benchmark_arm_deadline_expired"):
+        transport.review("prompt", gateway(), None)
+    now = time.monotonic()
+    (tmp_path / "first_dispatch.json").write_text(json.dumps({
+        "first_dispatch": now - 10, "expires_at": now - 1,
+    }), encoding="utf-8")
+    with pytest.raises(TaskStoreError, match="benchmark_arm_deadline_expired"):
+        transport.review("prompt", gateway(), None)
+
+
+def test_benchmark_review_uses_the_same_remaining_time_for_relay_and_request(tmp_path, monkeypatch):
+    monkeypatch.setenv(CONTROL_FILE_ENV, str(tmp_path))
+    now = time.monotonic()
+    (tmp_path / "first_dispatch.json").write_text(json.dumps({
+        "first_dispatch": now, "expires_at": now + 10,
+    }), encoding="utf-8")
+    seen = []
+
+    class Response:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self, limit):
+            return json.dumps(gateway_reply()).encode()
+
+    def connect(request, *, timeout):
+        seen.append(timeout)
+        return Response()
+
+    lease = SimpleNamespace(
+        model_id="reverse-agent-relay/claude/claude-sonnet-5-5", lease_id="fixture",
+        relay_url="http://127.0.0.1:1234/v1", bind_execution_deadline=seen.append,
+        release=lambda: seen.append("released"),
+    )
+    monkeypatch.setattr(transport, "urlopen_direct", connect)
+    result = transport.review("prompt", gateway(auth_method="api_key", relay_required=True), lambda r: lease)
+    assert result["request_id"] == "request-1"
+    assert 0 < seen[1] <= seen[0] <= 10
+    assert seen[2] == "released"
 
 
 def test_gateway_review_sends_the_gateways_own_model_id_and_no_credential(monkeypatch):
