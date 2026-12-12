@@ -34,7 +34,7 @@ import time
 from typing import Any, Mapping
 
 from ..model_access.exclusive_server import ExclusiveThreadingHTTPServer
-from ..model_access.contracts import NATIVE_CLI_PROVIDERS, ExecutionSnapshot
+from ..model_access.contracts import NATIVE_CLI_PROVIDERS, NATIVE_CODEX_CATALOG_BLOCKED, ExecutionSnapshot
 from ..model_access.credential_relay import (
     CredentialRelayManager,
     ExecutionLease,
@@ -402,6 +402,10 @@ class CombinedTrustedHost:
     def _pool_snapshot(self) -> "Mapping[str, Any] | None":
         """Magpie snapshot for the pool view, or ``None`` when Magpie is not in use."""
         from ..model_access.magpie import fetch_magpie_snapshot, magpie_enabled
+        try:
+            self._refresh_native_codex_catalog()
+        except (OSError, ValueError):
+            logging.getLogger(__name__).warning("native_codex_catalog_observation_failed")
         settings = self._store.get_magpie()
         if not (settings.get("enabled") or magpie_enabled(os.environ)):
             return None
@@ -409,6 +413,23 @@ class CombinedTrustedHost:
             os.environ.get("REVERSE_AGENT_MAGPIE_URL", settings.get("base_url") or "http://127.0.0.1:3425"))
         self._observe_quota_resets(snapshot)
         return snapshot
+
+    def _refresh_native_codex_catalog(self) -> None:
+        """Refresh the managed CLI model list from the existing periodic pool poll."""
+        if os.environ.get("REVERSE_AGENT_CODEX_ENABLED") != "1":
+            return
+        now = time.monotonic()
+        with self._auth_refresh_condition:
+            if now - getattr(self, "_native_codex_catalog_checked_at", -float("inf")) < 900:
+                return
+            self._native_codex_catalog_checked_at = now
+        from ..model_access.service import discover_connection_models
+        connections = [c for c in self._store.list_connections_public()
+                       if c.get("enabled") and c.get("executor_provider_id") == "codex"
+                       and c.get("auth_method") == "external_cli_session"]
+        if len(connections) == 1:
+            discover_connection_models(store=self._store, connection_id=connections[0]["connection_id"],
+                                       live_enabled=True, timeout=8)
 
     def _observe_quota_resets(self, snapshot: Any) -> None:
         """Record resets the account readings show and re-evaluate held work at once.
@@ -1000,6 +1021,7 @@ class CombinedTrustedHost:
         return AgentPlanner(
             goal_service=self._goal_service,
             roster_resolver=self._resolve_agent_role,
+            planner_for_goal=self._resolve_planner_for_goal,
             binding_model=lambda binding_ref: self._store.get_binding_public(binding_ref)["model_id"],
             repo_dir_for=lambda repository: str(resolve_repository_workspace(repository).repo_dir),
             workspace_root=self._task_workspace_root(),
@@ -1075,7 +1097,8 @@ class CombinedTrustedHost:
                             probe_availability: bool = True, avoid_bindings: Sequence[str] = (),
                             stall_tier: int | None = None, quota_held_binding: str = "",
                             quota_preferred_tier: int = 0, review_outlook: Any = None,
-                            stall_floor_bindings: Sequence[str] | None = None) -> dict[str, Any]:
+                            stall_floor_bindings: Sequence[str] | None = None,
+                            planner_refusals: Mapping[str, float] | None = None) -> dict[str, Any]:
         """Route across the entire runnable catalog, including discovered connections."""
         if (task.kind == "review" or task.agent_role == "reviewer") and task.artifact_input is None:
             raise TaskStoreError("model_review_artifact_input_required")
@@ -1148,6 +1171,8 @@ class CombinedTrustedHost:
         from .resource_allowances import effective_cost
         allowances = self._resource_allowances(refresh=not forecast)
         allowance_now = time.time()
+        if planner_refusals:
+            quota_held_binding = next(iter(planner_refusals))
         pool_limits = effective_pool_limits(owner)
         in_flight_by_upstream = None if forecast else self._in_flight_by_upstream(
             by_id, connections, exclude_task_id=getattr(task, "id", None), pool_limits=pool_limits,
@@ -1158,8 +1183,16 @@ class CombinedTrustedHost:
         account_inputs = {}
         records = None
         for binding in bindings:
-            throughput_estimate = throughput.estimate(binding["binding_id"], task.kind, task.difficulty)
             connection = connections.get(binding["connection_id"], {})
+            if planner_refusals and (binding["binding_id"] in planner_refusals or any(
+                    self._shares_spent_planner_account(
+                        by_id[ref], connections.get(by_id[ref]["connection_id"], {}),
+                        binding, connection, owner.get("groups", {}), hit)
+                    for ref, hit in planner_refusals.items() if ref in by_id)):
+                # Keep the quota retry floor, but omit the refused route before
+                # model-identity matching: another provider may serve the same model.
+                continue
+            throughput_estimate = throughput.estimate(binding["binding_id"], task.kind, task.difficulty)
             native = connection.get("auth_method") == "external_cli_session"
             # Magpie's time-limited allowances and expiring credits (#1471) adjust the class.
             cost_class, resources = effective_cost(binding, connection, owner, allowances, now=allowance_now)
@@ -1285,6 +1318,11 @@ class CombinedTrustedHost:
                 runnable=binding["binding_id"] in runnable)
             candidates.append(candidate)
         inherit_group_availability(candidates, owner.get("groups", {}), paced_providers)
+        if planner_refusals:
+            # A cached unverified route or a cooling upstream is not a ready replacement.
+            candidates = [c for c in candidates if c["availability"].get("state") in {"AVAILABLE", "READY"}
+                          and (c.get("quota") or {}).get("reason") != "liveness_cooldown"
+                          and (c.get("quota") or {}).get("decision") != "error"]
         # Legacy labels only identify optional pins; unpinned tasks use the full pool.
         entry = self._store.get_agent_roster_public()["roles"].get(role, {})
         # A Goal's pin names its authoring route; a review is never pinned to it, because the
@@ -1566,16 +1604,13 @@ class CombinedTrustedHost:
         """Use sanitized, host-observed listings from every connection.
 
         Listing is not availability. This hook never discovers keys or performs
-        inference. Existing bindings (including disabled ones) are preserved.
+        inference. Explicit refs and disabled state are preserved. Automatic
+        native refs are scoped to the generation that listed the model.
         """
-        catalogs = getattr(self._store, "_routing_catalogs", {}) | getattr(self, "_routing_connection_catalogs", {})
+        supplemental = getattr(self, "_routing_connection_catalogs", {})
         for connection in self._store.list_connections_public():
-            snapshot = catalogs.get(connection["connection_id"], {})
-            if not connection.get("enabled") or snapshot.get("status") != "discovered":
-                continue
-            models = snapshot.get("models", [])
-            if models:
-                self._store.bind_connection_models(connection["connection_id"], models, "auto")
+            connection_id = connection["connection_id"]
+            self._store.bind_discovered_catalog(connection_id, supplemental.get(connection_id))
 
     def _routing_probe_window_allowed(self, goal: Any) -> bool:
         if getattr(self, "_availability_probe", None) is not None:
@@ -1746,6 +1781,13 @@ class CombinedTrustedHost:
                                           no_credits_ttl,
                                           REVIEW_REFUSED_RE, REVIEW_REFUSED_TTL_SECONDS,
                                           no_credits_error, observation, native_owner_account)
+        if "native_codex_catalog_authority" in binding:
+            # A saved binding can outlive its listing, or be replaced during selection.
+            if not self._store.native_codex_evidence_matches(binding, connection):
+                return {"state": "UNKNOWN", "reason": "unverified"}
+            if history is not None:
+                history = [row for row in history if "binding_ref" in row.keys()
+                           and row["binding_ref"] == binding["binding_id"]]
         cache = getattr(self, "_availability_cache", None)
         if cache is None:
             path = getattr(self._store, "_state_path", None)
@@ -1984,8 +2026,7 @@ class CombinedTrustedHost:
         """Consume an already-observed Magpie snapshot, never fetch during routing."""
         snapshot = getattr(self, "_routing_magpie_snapshot", {})
         result = {m["model_id"]: m for m in snapshot.get("models", ()) if isinstance(m, Mapping) and m.get("model_id")}
-        for catalog in getattr(self._store, "_routing_catalogs", {}).values():
-            result.update(catalog.get("metadata", {}))
+        result.update(self._store.routing_catalog_metadata())
         return result
 
     def _routing_context_tokens(self, task: Any, goal: Any) -> int:
@@ -1997,6 +2038,74 @@ class CombinedTrustedHost:
         prompt = " ".join(str(getattr(value, field, "") or "") for value, field in
                           ((task, "instruction"), (task, "title"), (goal, "title")))
         return 16384 + 256 + 512 + len(prompt.encode("utf-8"))
+
+    def _resolve_planner_for_goal(self, goal: Any) -> tuple[str, str]:
+        """A settled refusal belongs to this planning retry, not general task history."""
+        from .goal_service import PlannedTask
+        from .quota_guard import LIMIT_HIT_HOLD_SECONDS
+        with self._task_store._lock:
+            rows = self._task_store._conn.execute(
+                "SELECT binding_ref, status, error, settled_at FROM platform_goal_planning_usage "
+                "WHERE goal_id=? AND goal_revision=? AND status IN ('FAILED','PLANNED') "
+                "AND settled_at<>'' ORDER BY id DESC LIMIT ?",
+                (goal.id, goal.revision, PLANNER_HISTORY_ROWS)).fetchall()
+        refused: dict[str, float] = {}
+        now = time.time()
+        for row in rows:
+            if row["status"] == "PLANNED":
+                break
+            if row["error"] not in {"quota_exhausted", "agent_planner_error:quota_exhausted"}:
+                continue
+            hit_at = _iso_epoch(row["settled_at"])
+            ref = row["binding_ref"]
+            if (ref and ref not in refused and hit_at is not None
+                    and 0 <= now - hit_at < LIMIT_HIT_HOLD_SECONDS and not self._quota_reset_released(ref, hit_at)):
+                refused[ref] = hit_at
+        if not refused:
+            return self._resolve_agent_role("planner")
+        # Keep the normal planner's unprivileged resolution. The Goal identifies
+        # the attempt only and grants no paid admission or new probing authority.
+        task = PlannedTask("planner", "Plan", "Plan", agent_role="planner", difficulty=4, kind="research_design")
+        decision = self._resolve_task_model(task, planner_refusals=refused)
+        return decision["executor_kind"], decision["binding_ref"]
+
+    def _shares_spent_planner_account(
+        self, held: Mapping[str, Any], held_connection: Mapping[str, Any],
+        binding: Mapping[str, Any], connection: Mapping[str, Any], groups: Mapping[str, Any], hit_at: float,
+    ) -> bool:
+        """Only extend a planner refusal to a corroborated sole gateway upstream."""
+        from urllib.parse import urlsplit
+        from ..model_access.contracts import keyless_gateway_base
+        from .resource_allowances import gateway_connection
+        from .routing_inputs import group_members, routing_group_id, upstream_namespace
+        if not gateway_connection(held_connection) or not gateway_connection(connection):
+            return False
+        if held["connection_id"] != binding["connection_id"]:
+            # gateway_connection checks the configured loopback port. Across
+            # IDs require the same keyless service path and account scope too.
+            left, right = keyless_gateway_base(held_connection), keyless_gateway_base(connection)
+            if not left or not right or held_connection.get("account_ref") != connection.get("account_ref"):
+                return False
+            a, b = urlsplit(left), urlsplit(right)
+            if (a.scheme, a.path) != (b.scheme, b.path):
+                return False
+
+        def providers(route: Mapping[str, Any]) -> set[str]:
+            model = route["model_id"]
+            members = group_members(model, groups) if routing_group_id(model) else (model,)
+            return {upstream_namespace(member) for member in members}
+
+        failed = providers(held)
+        if len(failed) != 1 or "" in failed or providers(binding) != failed:
+            return False
+        if connection.get("account_ref"):
+            refs = getattr(self, "_magpie_provider_accounts", {}).get(next(iter(failed)), ())
+            if tuple(refs) != (connection["account_ref"],):
+                return False
+        # The same provider name alone is insufficient. Check each model's
+        # actual entitlement, account uniqueness, freshness and reset window.
+        return bool(self._gateway_upstream_exhausted(held, held_connection, verified_after=hit_at)
+                    and self._gateway_upstream_exhausted(binding, connection, verified_after=hit_at))
 
     def _resolve_agent_role(self, role: str) -> tuple[str, str]:
         """Legacy role resolution; planning also uses the task-aware candidate pool."""
@@ -2014,9 +2123,9 @@ class CombinedTrustedHost:
             raise TaskStoreError(f"executor_unavailable:{executor_id}")
         executor_id, binding_id = self._quota_guarded(role, executor_id, binding_id, roster["roles"],
                                                       standins=roster.get("standins", {}).get(role, ()))
-        if self._store.get_binding_public(binding_id).get("dispatch_block"):
+        if block := self._store.get_binding_public(binding_id).get("dispatch_block"):
             from .subscription_gateway import BLOCKED
-            raise TaskStoreError(BLOCKED)
+            raise TaskStoreError(block if block == NATIVE_CODEX_CATALOG_BLOCKED else BLOCKED)
         return executor_id, binding_id
 
     def _forecast_evidence(self):
@@ -2333,7 +2442,8 @@ class CombinedTrustedHost:
             return {"decision": "error", "reason": "quota_check_failed"}
 
     def _gateway_upstream_exhausted(self, binding: Mapping[str, Any],
-                                    connection: Mapping[str, Any]) -> dict[str, Any] | None:
+                                    connection: Mapping[str, Any], *,
+                                    verified_after: float | None = None) -> dict[str, Any] | None:
         """A Magpie gateway binding whose own upstream account Magpie reads as used up (#1533).
 
         Native logins get this from ``quota_guard.check``; a gateway binding had no such
@@ -2357,7 +2467,8 @@ class CombinedTrustedHost:
             members = [model_id]
         if not members:
             return None
-        self._subscription_quotas()
+        if verified_after is None:  # Planner retries already read the pool once for this selection.
+            self._subscription_quotas()
         allowances = getattr(self, "_magpie_allowances", None) or {}
         readings = getattr(self, "_magpie_account_readings", {})
         accounts = {str(key).lower(): refs for key, refs in getattr(self, "_magpie_provider_accounts", {}).items()}
@@ -2390,7 +2501,7 @@ class CombinedTrustedHost:
             # An unlimited window is room, never exhaustion; a promotion's own end is not a reset.
             if not relevant or any(w.get("unlimited") or w.get("free_until") for w in relevant):
                 return None
-            if CombinedTrustedHost._upstream_verified(self, member, connection, allowances, now=now):
+            if CombinedTrustedHost._upstream_verified(self, member, connection, allowances, now=now, after=verified_after):
                 # The account served a real request the reading says it cannot: what it
                 # answered beats what the reading estimates (trae-cn on 2026-12-08 read
                 # 100 % used while serving ~100 calls a day). A refusal still wins: a
@@ -2410,7 +2521,7 @@ class CombinedTrustedHost:
                 "provider": members[0].split("/", 1)[0].lower(), "source": "magpie_gateway_reading"}
 
     def _upstream_verified(self, member: str, connection: Mapping[str, Any], allowances: Mapping[str, Any], *,
-                           now: float) -> bool:
+                           now: float, after: float | None = None) -> bool:
         """A binding that spends ``member``'s account credits holds a valid verified answer.
 
         Only evidence about the spent resource counts: a single-model binding of the same
@@ -2442,7 +2553,8 @@ class CombinedTrustedHost:
                 continue
             observed, expires = entry.get("observed_at"), entry.get("expires_at")
             if (entry.get("state") == "AVAILABLE" and type(observed) in (int, float)
-                    and type(expires) in (int, float) and observed <= now < expires):
+                    and type(expires) in (int, float) and observed <= now < expires
+                    and (after is None or observed > after)):
                 return True
         return False
 
@@ -2903,9 +3015,9 @@ class CombinedTrustedHost:
                 binding_info = host._store.get_binding_public(binding_ref)
                 if not host._store.magpie_connection_runnable(binding_info["connection_id"]):
                     raise BindingResolutionError("magpie_unreachable")
-                if binding_info.get("dispatch_block"):
+                if block := binding_info.get("dispatch_block"):
                     from .subscription_gateway import BLOCKED
-                    raise BindingResolutionError(BLOCKED)
+                    raise BindingResolutionError(block if block == NATIVE_CODEX_CATALOG_BLOCKED else BLOCKED)
                 host._routing_refresh_quota_for_signal()
                 snapshot = host._store.resolve_execution_snapshot(binding_ref)
                 reservation = (host._task_store.active_quota_reservation(task_id)

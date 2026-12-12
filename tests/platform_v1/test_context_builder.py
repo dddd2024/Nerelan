@@ -540,7 +540,7 @@ def test_lesson_effectiveness_report_measures_recurrence_success_and_cost(tmp_pa
     _write_verified_lessons(repo)
     store = TaskStore(str(tmp_path / "eff.db"))
     try:
-        # eol-guard: 3 presentations -> 2 COMPLETED, 1 non-matching failure => keep
+        # Legacy completion is distinct from readiness and independent acceptance.
         for seq, (status, fc, tokens, cost) in enumerate([
             ("COMPLETED", "", 1000, 200),
             ("READY_FOR_REVIEW", "", 1200, 250),
@@ -593,7 +593,9 @@ def test_lesson_effectiveness_report_measures_recurrence_success_and_cost(tmp_pa
         assert report["total_presentations"] == 7
         eol = report["lessons"]["eol-guard"]
         assert eol["presented_count"] == 3
-        assert eol["succeeded_count"] == 2
+        assert eol["succeeded_count"] == eol["ready_for_review_count"] == 1
+        assert eol["success_rate"] == 0.3333
+        assert eol["independently_accepted_count"] is None
         assert eol["recurrence_count"] == 0
         assert eol["usage_coverage"] == "observed"
         assert eol["cost_coverage"] == "observed"
@@ -601,7 +603,7 @@ def test_lesson_effectiveness_report_measures_recurrence_success_and_cost(tmp_pa
         assert eol["cost_equivalent_tokens"] == 3300
         assert eol["avg_tokens"] == 1100.0
         assert eol["cost_micro_units"] == 600
-        assert eol["recommendation"] == "keep"
+        assert eol["recommendation"] == "insufficient_data"
 
         noisy = report["lessons"]["stale-or-noisy"]
         assert noisy["presented_count"] == 3
@@ -614,6 +616,39 @@ def test_lesson_effectiveness_report_measures_recurrence_success_and_cost(tmp_pa
         thin = report["lessons"]["thin-sample"]
         assert thin["recommendation"] == "insufficient_data"
         assert thin["usage_coverage"] == "unknown" and thin["total_tokens"] is None
+    finally:
+        store._conn.close()
+
+
+@pytest.mark.parametrize("status", ["READY_FOR_REVIEW", "READY_FOR_REVIEW_FIXTURE", "COMPLETED"])
+def test_lesson_presentations_alone_cannot_establish_benefit(tmp_path, repo, status):
+    from reverse_agent.platform_v1.context_builder import lesson_effectiveness_report
+
+    _write_verified_lessons(repo)
+    store = TaskStore(str(tmp_path / "unpaired.db"))
+    try:
+        # #1726 T0 had three ready tasks, one recurrence and no usage receipts.
+        for seq in range(4):
+            task = store.create_task(title=f"unpaired-{seq}", repository=REPO)
+            store.add_event(task.id, event_type="EXECUTOR_RUNNING", title="Context rebuilt",
+                            metadata={"presented_lesson_ids": ["stale-or-noisy"]})
+            store._conn.execute(
+                "UPDATE tasks SET status = ?, failure_classification = ? WHERE id = ?",
+                (status if seq else "FAILED", "" if seq else "check_timeout", task.id),
+            )
+        store._conn.commit()
+
+        result = lesson_effectiveness_report(store, repo_root=repo)["lessons"]["stale-or-noisy"]
+        assert result["presented_count"] == result["resolved_count"] == 4
+        assert result["recurrence_count"] == 1 and result["recurrence_rate"] == 0.25
+        assert result["ready_for_review_count"] == (3 if status == "READY_FOR_REVIEW" else 0)
+        assert result["ready_for_review_fixture_count"] == (3 if status == "READY_FOR_REVIEW_FIXTURE" else 0)
+        assert result["succeeded_count"] == (3 if status == "COMPLETED" else 0)
+        assert result["success_rate"] == (0.75 if status == "COMPLETED" else 0.0)
+        assert result["independently_accepted_count"] is None
+        assert result["usage_coverage"] == result["cost_coverage"] == "unknown"
+        assert result["cost_micro_units"] is None
+        assert result["recommendation"] == "insufficient_data"
     finally:
         store._conn.close()
 

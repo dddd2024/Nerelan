@@ -683,7 +683,14 @@ class GoalService:
         acceptance_criteria: Sequence[str] = (),
         tasks: Sequence[Mapping[str, Any]] = (),
         expected_artifact_digest: str | None = None,
+        can_dispatch: Callable[[], bool] | None = None,
     ) -> GoalPlan:
+        if can_dispatch is not None:
+            with self.store._lock:
+                if self.store._conn.in_transaction:
+                    raise TaskStoreError("guarded_planning_transaction_nested")
+            if not can_dispatch():
+                raise TaskStoreError("research_campaign_dispatch_closed")
         goal = self.control_store.get_goal(goal_id)
         if goal.revision != expected_revision:
             raise TaskStoreError("goal_revision_mismatch")
@@ -696,15 +703,34 @@ class GoalService:
         spec = self._render_spec(goal, criteria)
         fit = self._quota_fit(goal, planned)
         plan = self._render_plan(goal, planned, fit)
-        saved = self.control_store.save_goal_plan(
-            goal_id,
-            expected_revision=expected_revision,
-            spec_markdown=spec,
-            plan_markdown=plan,
-            tasks=tuple(_plan_task_dict(item) for item in planned),
-            acceptance_criteria=criteria,
-            expected_artifact_digest=expected_artifact_digest,
-        )
+        plan_changes = {
+            "expected_revision": expected_revision,
+            "spec_markdown": spec,
+            "plan_markdown": plan,
+            "tasks": tuple(_plan_task_dict(item) for item in planned),
+            "acceptance_criteria": criteria,
+            "expected_artifact_digest": expected_artifact_digest,
+        }
+        if can_dispatch is None:
+            saved = self.control_store.save_goal_plan(goal_id, **plan_changes)
+        else:
+            # Preparation can take time. Keep authorization and publication
+            # together at the writer boundary, including any wait for SQLite.
+            with self.store._lock:
+                conn = self.store._conn
+                if conn.in_transaction:
+                    raise TaskStoreError("guarded_planning_transaction_nested")
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    if not can_dispatch():
+                        raise TaskStoreError("research_campaign_dispatch_closed")
+                    saved = self.control_store.save_goal_plan(goal_id, **plan_changes)
+                    if not can_dispatch():
+                        raise TaskStoreError("research_campaign_dispatch_closed")
+                    conn.execute("COMMIT")
+                except BaseException:
+                    conn.execute("ROLLBACK")
+                    raise
         return GoalPlan(
             goal=saved,
             planner="spec-kit-compatible/deterministic",

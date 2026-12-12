@@ -338,6 +338,10 @@ class PlatformControlStore:
         self.task_store = task_store
         self._conn = task_store._conn
         self._lock = task_store._lock
+        # The host's API and research planners share this control store. This
+        # counts local owners only, never unresolved usage rows from an old host.
+        self._planning_paused = False
+        self._inflight_planners = 0
         # Reconstructing a read view must not executescript/commit a caller's
         # admission transaction. Each TaskStore connection initializes once.
         with self._lock:
@@ -1334,6 +1338,28 @@ class PlatformControlStore:
         ).fetchone():
             return candidate
         return None
+
+    def set_planning_paused(self, paused: bool) -> None:
+        with self._lock:
+            self._planning_paused = paused
+
+    def planning_dispatch_status(self) -> dict[str, Any]:
+        with self._lock:
+            return {"planning_paused": self._planning_paused,
+                    "inflight_planner_count": self._inflight_planners}
+
+    @contextmanager
+    def planning_admission(self):
+        """Serialize new planner starts with maintenance, without cancelling admitted work."""
+        with self._lock:
+            if self._planning_paused:
+                raise TaskStoreError("planning_dispatch_paused")
+            self._inflight_planners += 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._inflight_planners -= 1
 
     def _research_planning_lock_path(self, lock_ref: str) -> Path:
         memory_dir = memory_task_workspace_root(self.task_store.db_path)
