@@ -448,9 +448,11 @@ class AgentPlanner:
                  binding_model: Callable[[str], str], repo_dir_for: Callable[[str], str],
                  runner: Callable[..., Any] = run_planner_cli,
                  workspace_root: str | Path | None = None,
-                 binding_context: Callable[[str], tuple[Any, Any]] | None = None) -> None:
+                 binding_context: Callable[[str], tuple[Any, Any]] | None = None,
+                 planner_for_goal: Callable[[Any], tuple[str, str]] | None = None) -> None:
         self._goals = goal_service
         self._roster = roster_resolver
+        self._planner_for_goal = planner_for_goal
         self._binding_model = binding_model
         self._repo_dir_for = repo_dir_for
         self._runner = runner
@@ -527,7 +529,8 @@ class AgentPlanner:
                 self._jobs[goal_id] = job
             self._persist_planning_usage(job, goal, executor_kind="host_fast_path", binding_ref="deterministic")
             return self.status(goal_id)
-        executor_kind, binding_ref = self._roster("planner")
+        executor_kind, binding_ref = (self._planner_for_goal(goal) if self._planner_for_goal is not None
+                                      else self._roster("planner"))
         if executor_kind not in {"claude_code", "codex", "opencode"}:
             raise TaskStoreError("agent_planner_requires_native_executor")
         with self._lock:
