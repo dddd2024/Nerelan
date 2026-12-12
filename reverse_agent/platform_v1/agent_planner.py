@@ -472,6 +472,14 @@ class AgentPlanner:
               base_commit: str | None = None,
               fast_path_spec: Mapping[str, Any] | None = None,
               can_dispatch: Callable[[], bool] | None = None) -> dict[str, Any]:
+        with ExitStack() as admission:
+            admission.enter_context(self._goals.control_store.planning_admission())
+            return self._start(goal_id, expected_revision, background, base_commit,
+                               fast_path_spec, can_dispatch, admission)
+
+    def _start(self, goal_id: str, expected_revision: int, background: bool, base_commit: str | None,
+               fast_path_spec: Mapping[str, Any] | None, can_dispatch: Callable[[], bool] | None,
+               admission: ExitStack) -> dict[str, Any]:
         if can_dispatch is not None:
             # Planning records usage separately. A guarded invocation cannot
             # start inside a caller transaction it does not own.
@@ -542,11 +550,24 @@ class AgentPlanner:
             with self._lock:
                 job.status, job.error, job.finished_at = "FAILED", f"agent_planner_error:{code}", time.time()
             return self.status(goal_id)
+        # Keep the reservation through settlement and release of the research
+        # dispatch lock, even after the background start call returns.
         def work():
-            with ExitStack() as dispatch_stack:
-                self._run(job, goal, executor_kind, binding_ref, source, pinned, can_dispatch, dispatch_stack)
+            with worker_stack:
+                self._run(job, goal, executor_kind, binding_ref, source, pinned, can_dispatch, worker_stack)
+
+        worker_stack = admission.pop_all()
         if background:
-            threading.Thread(target=work, name=f"agent-plan-{goal_id}", daemon=True).start()
+            try:
+                threading.Thread(target=work, name=f"agent-plan-{goal_id}", daemon=True).start()
+            except BaseException:
+                with self._lock:
+                    if current is None:
+                        self._jobs.pop(goal_id, None)
+                    else:
+                        self._jobs[goal_id] = current
+                worker_stack.close()
+                raise
         else:
             work()
         return self.status(goal_id)

@@ -3015,6 +3015,17 @@ with control.research_planning_dispatch_lock(sys.argv[2]) as lock_ref:
             self.assertIs(factory.call_args.kwargs["broker"], broker)
         self.assertEqual(events, ["broker start", "loop start", "loop stop", "broker stop"])
 
+    def test_maintenance_pause_waits_without_consuming_a_planner_retry(self):
+        self.tick()
+        before = self.round()
+        with patch.object(self.planner, "start", side_effect=TaskStoreError("planning_dispatch_paused")) as start:
+            self.tick()
+            start.assert_called_once()
+        self.assertEqual(self.round(), before)
+        self.assertEqual(self.state()["failed_rounds"], 0)
+        self.tick()
+        self.assertEqual(self.planner.starts, [before["goal_id"]])
+
     def test_transient_planner_failure_waits_without_paused_failing(self):
         calls = []
         plan_status = {"status": "FAILED", "error": "agent_planner_error:model_control_unavailable",
