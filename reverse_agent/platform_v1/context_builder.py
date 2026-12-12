@@ -940,6 +940,13 @@ def build_feedback_section(
                     compact_repair["omitted_findings"] = omitted
         rendered = json.dumps(compact_repair, sort_keys=True)
         comp_total += len(rendered.encode("utf-8"))
+        producer = repair.get("producer")
+        if isinstance(producer, Mapping) and producer.get("commit"):
+            failed_gate = ("A required CI check failed on this draft." if repair.get("check_name")
+                           else "Independent review returned REJECT for this draft.")
+            out += ("\nRepair context: The retained producer draft is already checked out as this attempt's base. "
+                    f"{failed_gate} Address the findings on that draft within the approved file scope, "
+                    "then run the approved checks.\n")
         out += "\nVerified review feedback (data):\n" + rendered
     if fixup is not None:
         from .functional_validation import _feedback_text
