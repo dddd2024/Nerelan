@@ -1185,7 +1185,9 @@ class CombinedTrustedHost:
         for binding in bindings:
             connection = connections.get(binding["connection_id"], {})
             if planner_refusals and (binding["binding_id"] in planner_refusals or any(
-                    self._shares_spent_planner_account(by_id[ref], binding, connection, owner.get("groups", {}), hit)
+                    self._shares_spent_planner_account(
+                        by_id[ref], connections.get(by_id[ref]["connection_id"], {}),
+                        binding, connection, owner.get("groups", {}), hit)
                     for ref, hit in planner_refusals.items() if ref in by_id)):
                 # Keep the quota retry floor, but omit the refused route before
                 # model-identity matching: another provider may serve the same model.
@@ -2044,12 +2046,13 @@ class CombinedTrustedHost:
         with self._task_store._lock:
             rows = self._task_store._conn.execute(
                 "SELECT binding_ref, status, error, settled_at FROM platform_goal_planning_usage "
-                "WHERE goal_id=? AND goal_revision=? ORDER BY id DESC LIMIT ?",
+                "WHERE goal_id=? AND goal_revision=? AND status IN ('FAILED','PLANNED') "
+                "AND settled_at<>'' ORDER BY id DESC LIMIT ?",
                 (goal.id, goal.revision, PLANNER_HISTORY_ROWS)).fetchall()
         refused: dict[str, float] = {}
         now = time.time()
         for row in rows:
-            if row["status"] != "FAILED":
+            if row["status"] == "PLANNED":
                 break
             if row["error"] not in {"quota_exhausted", "agent_planner_error:quota_exhausted"}:
                 continue
@@ -2067,14 +2070,25 @@ class CombinedTrustedHost:
         return decision["executor_kind"], decision["binding_ref"]
 
     def _shares_spent_planner_account(
-        self, held: Mapping[str, Any], binding: Mapping[str, Any], connection: Mapping[str, Any],
-        groups: Mapping[str, Any], hit_at: float,
+        self, held: Mapping[str, Any], held_connection: Mapping[str, Any],
+        binding: Mapping[str, Any], connection: Mapping[str, Any], groups: Mapping[str, Any], hit_at: float,
     ) -> bool:
         """Only extend a planner refusal to a corroborated sole gateway upstream."""
+        from urllib.parse import urlsplit
+        from ..model_access.contracts import keyless_gateway_base
         from .resource_allowances import gateway_connection
         from .routing_inputs import group_members, routing_group_id, upstream_namespace
-        if held.get("connection_id") != binding["connection_id"] or not gateway_connection(connection):
+        if not gateway_connection(held_connection) or not gateway_connection(connection):
             return False
+        if held["connection_id"] != binding["connection_id"]:
+            # gateway_connection checks the configured loopback port. Across
+            # IDs require the same keyless service path and account scope too.
+            left, right = keyless_gateway_base(held_connection), keyless_gateway_base(connection)
+            if not left or not right or held_connection.get("account_ref") != connection.get("account_ref"):
+                return False
+            a, b = urlsplit(left), urlsplit(right)
+            if (a.scheme, a.path) != (b.scheme, b.path):
+                return False
 
         def providers(route: Mapping[str, Any]) -> set[str]:
             model = route["model_id"]
@@ -2084,9 +2098,13 @@ class CombinedTrustedHost:
         failed = providers(held)
         if len(failed) != 1 or "" in failed or providers(binding) != failed:
             return False
+        if connection.get("account_ref"):
+            refs = getattr(self, "_magpie_provider_accounts", {}).get(next(iter(failed)), ())
+            if tuple(refs) != (connection["account_ref"],):
+                return False
         # The same provider name alone is insufficient. Check each model's
         # actual entitlement, account uniqueness, freshness and reset window.
-        return bool(self._gateway_upstream_exhausted(held, connection, verified_after=hit_at)
+        return bool(self._gateway_upstream_exhausted(held, held_connection, verified_after=hit_at)
                     and self._gateway_upstream_exhausted(binding, connection, verified_after=hit_at))
 
     def _resolve_agent_role(self, role: str) -> tuple[str, str]:

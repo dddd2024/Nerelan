@@ -366,9 +366,20 @@ def test_planner_refusal_scopes_only_to_a_confirmed_exhausted_account(monkeypatc
         connection = host._store.get_connection_public("gateway")
 
         def shares():
-            return host._shares_spent_planner_account(held, sibling, connection, groups, time.time() - 90)
+            return host._shares_spent_planner_account(held, connection, sibling, connection, groups, time.time() - 90)
 
         assert shares()
+
+        def alias_shares(**changes):
+            alias = dict(connection, connection_id="alias")
+            alias.update(changes)
+            return host._shares_spent_planner_account(
+                held, connection, dict(sibling, connection_id="alias"), alias, groups, time.time() - 90)
+
+        assert alias_shares(base_url="http://localhost:3425/v1/")
+        assert not alias_shares(base_url="http://localhost:3425/other")
+        assert not alias_shares(auth_method="api_key")
+        assert not alias_shares(account_ref="different")
         window["used_percent"] = 92
         assert not shares()
         window["used_percent"] = 100
@@ -376,15 +387,18 @@ def test_planner_refusal_scopes_only_to_a_confirmed_exhausted_account(monkeypatc
         assert not shares()
         reading["state"] = "FRESH"
         host._magpie_provider_accounts["minimax-code"].append("another")
+        assert not alias_shares()
         assert not shares()
         host._magpie_provider_accounts["minimax-code"].pop()
         groups["group/m3-flash"]["members"].append("second/MiniMax-M3.1-Flash")
+        assert not alias_shares()
         assert not shares()
         groups["group/m3-flash"]["members"].pop()
         host._availability_cache.remember(held, connection, {
             "state": "AVAILABLE", "reason": "verified_request", "observed_at": time.time() - 30,
             "expires_at": time.time() + 300})
         assert not shares()
+        assert not alias_shares()
     finally:
         host._task_store._conn.close()
 
@@ -446,5 +460,63 @@ def test_host_planner_retries_same_draft_from_persisted_quota_evidence(monkeypat
         assert [(r["goal_revision"], r["binding_ref"], r["status"]) for r in usage] == [
             (1, "m3", "FAILED"), (1, "glm", "PLANNED")]
         assert not goals.control_store.list_goal_tasks(goal.id)
+    finally:
+        goals.store._conn.close()
+
+
+@pytest.mark.parametrize("case", ["alias", "unsettled"])
+def test_real_planner_waits_across_keyless_alias_or_unsettled_attempt(monkeypatch, tmp_path, case):
+    from test_agent_planner import _goals, _planner
+    from reverse_agent.platform_v1.run_store import TaskStoreError
+
+    host, _, _ = _quota_retry_host(monkeypatch, tmp_path)
+    host._task_store._conn.close()
+    goals, goal = _goals(str(tmp_path / "retry.sqlite3"))
+    host._goal_service, host._control_store, host._task_store = goals, goals.control_store, goals.store
+    host.model_control_url = ""
+    monkeypatch.setenv("REVERSE_AGENT_TASK_WORKSPACE_ROOT", str(tmp_path / "workspaces"))
+    for name in ("_runnable_bindings", "_quota_check", "_routing_availability"):
+        monkeypatch.delattr(host, name)
+    for row in host._store.list_bindings_public():
+        if row["binding_id"] not in {"m3", "sibling"}:
+            host._store.upsert_binding({**row, "enabled": False})
+    if case == "alias":
+        host._store.upsert_connection({"connection_id": "alias", "name": "Alias", "provider": "openai-compatible",
+                                       "base_url": "http://127.0.0.1:3425/v1", "auth_method": "none"})
+        host._store.upsert_binding({"binding_id": "zz-alias-m3", "name": "Alias", "executor_id": "opencode",
+                                    "connection_id": "alias", "model_id": "minimax-code/MiniMax-M3"})
+        path = tmp_path / "model_routing_overrides.json"
+        policy = json.loads(path.read_text())
+        policy["bindings"]["zz-alias-m3"] = policy["bindings"]["m3"]
+        path.write_text(json.dumps(policy))
+    now = time.time()
+    for binding in host._store.list_bindings_public():
+        if binding["enabled"]:
+            host._availability_cache.remember(binding, host._store.get_connection_public(binding["connection_id"]),
+                {"state": "AVAILABLE", "reason": "verified_request", "observed_at": now - 1800,
+                 "expires_at": now + 3600})
+
+    def refuse(**kwargs):
+        raise TaskStoreError("quota_exhausted")
+
+    fixture, calls = _planner(tmp_path, goals, refuse)
+
+    def start():
+        planner = host._agent_planner()
+        planner._repo_dir_for, planner._runner = fixture._repo_dir_for, fixture._runner
+        return planner.start(goal.id, expected_revision=1, background=False)
+
+    try:
+        assert start()["planner"]["binding_ref"] == "m3"
+        host._magpie_account_readings["fixture"]["observed_at"] = datetime.now(timezone.utc).isoformat()
+        if case == "unsettled":
+            goals.control_store.record_planning_usage(goal.id, goal_revision=1, executor_kind="opencode",
+                                                     binding_ref="other", status="RUNNING", usage_status="unknown")
+        before = goals.control_store.list_goal_planning_usage(goal.id)
+        with pytest.raises(TaskStoreError, match="no_runnable_model"):
+            start()
+        assert len(calls) == 1
+        assert goals.control_store.list_goal_planning_usage(goal.id) == before
+        assert goals.control_store.get_goal(goal.id).status == "DRAFT"
     finally:
         goals.store._conn.close()
