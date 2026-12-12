@@ -1589,14 +1589,10 @@ class CombinedTrustedHost:
         Listing is not availability. This hook never discovers keys or performs
         inference. Existing bindings (including disabled ones) are preserved.
         """
-        catalogs = getattr(self._store, "_routing_catalogs", {}) | getattr(self, "_routing_connection_catalogs", {})
+        supplemental = getattr(self, "_routing_connection_catalogs", {})
         for connection in self._store.list_connections_public():
-            snapshot = catalogs.get(connection["connection_id"], {})
-            if not connection.get("enabled") or snapshot.get("status") != "discovered":
-                continue
-            models = snapshot.get("models", [])
-            if models:
-                self._store.bind_connection_models(connection["connection_id"], models, "auto")
+            connection_id = connection["connection_id"]
+            self._store.bind_discovered_catalog(connection_id, supplemental.get(connection_id))
 
     def _routing_probe_window_allowed(self, goal: Any) -> bool:
         if getattr(self, "_availability_probe", None) is not None:
@@ -2005,8 +2001,7 @@ class CombinedTrustedHost:
         """Consume an already-observed Magpie snapshot, never fetch during routing."""
         snapshot = getattr(self, "_routing_magpie_snapshot", {})
         result = {m["model_id"]: m for m in snapshot.get("models", ()) if isinstance(m, Mapping) and m.get("model_id")}
-        for catalog in getattr(self._store, "_routing_catalogs", {}).values():
-            result.update(catalog.get("metadata", {}))
+        result.update(self._store.routing_catalog_metadata())
         return result
 
     def _routing_context_tokens(self, task: Any, goal: Any) -> int:

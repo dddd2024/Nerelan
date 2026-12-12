@@ -130,6 +130,114 @@ def test_codex_catalog_ignores_membership_or_identity_changes_during_listing(cha
     assert store._routing_catalogs[connection["connection_id"]]["models"] == ["gpt-6.2-astra"]
 
 
+@pytest.mark.parametrize("change", ["same", "second_connection", "changed_identity", "repurposed"])
+def test_saved_native_catalog_auto_binds_only_for_the_same_sole_account_after_reopen(tmp_path, change):
+    from reverse_agent.platform_v1.trusted_host import CombinedTrustedHost
+
+    state_path = tmp_path / "model-state.json"
+    store = ModelProfileStore(state_path=state_path)
+    connection = {"connection_id": "chatgpt-account", "name": "Codex", "provider": "codex",
+                  "base_url": "https://example.invalid", "auth_method": "external_cli_session",
+                  "enabled": True, "account_ref": "codex-first"}
+    store.upsert_connection(connection)
+    result = discover_connection_models(store=store, connection_id=connection["connection_id"],
+                                        live_enabled=True, native_codex_listing=lambda: ["gpt-6.3-astra"])
+    assert result["status"] == "discovered"
+    assert not store.list_bindings_public()
+    if change == "repurposed":
+        store.upsert_connection({**connection, "provider": "openai-compatible", "auth_method": "none"})
+    else:
+        approved = {"binding_id": "approved", "name": "Approved", "executor_id": "codex",
+                    "connection_id": connection["connection_id"], "model_id": "gpt-6.2-astra", "enabled": True}
+        store.upsert_binding(approved)
+        if change == "second_connection":
+            store.upsert_connection({**connection, "connection_id": "other-codex"})
+        if change == "changed_identity":
+            store.upsert_connection({**connection, "account_ref": "codex-other"})
+
+    host = object.__new__(CombinedTrustedHost)
+    host._store = ModelProfileStore(state_path=state_path)
+    host._routing_bind_discovered()
+    if change == "same":
+        [astra] = [row for row in host._store.list_bindings_public() if row["model_id"] == "gpt-6.3-astra"]
+        assert (astra["executor_id"], astra["connection_id"], astra["enabled"]) == (
+            "codex", connection["connection_id"], True,
+        )
+        host._routing_bind_discovered()
+        assert len(host._store.list_bindings_public()) == 2
+    else:
+        assert all(row["model_id"] != "gpt-6.3-astra" for row in host._store.list_bindings_public())
+        assert "gpt-6.3-astra" not in host._routing_model_metadata()
+    if change != "repurposed":
+        assert host._store.get_binding_public("approved")["enabled"] is True
+    if change == "changed_identity":
+        fresh = discover_connection_models(store=host._store, connection_id=connection["connection_id"],
+                                           live_enabled=True, native_codex_listing=lambda: ["gpt-6.2-sol"])
+        assert fresh["status"] == "discovered"
+        host._routing_bind_discovered()
+        assert {row["model_id"] for row in host._store.list_bindings_public()} == {"gpt-6.2-astra", "gpt-6.2-sol"}
+
+
+@pytest.mark.parametrize("transition", ["unchanged", "repurposed", "deleted"])
+def test_legacy_native_catalog_never_auto_binds_even_if_the_id_is_reused(tmp_path, transition):
+    from reverse_agent.platform_v1.trusted_host import CombinedTrustedHost
+
+    state_path = tmp_path / "model-state.json"
+    store = ModelProfileStore(state_path=state_path)
+    connection = {"connection_id": "chatgpt-account", "name": "Codex", "provider": "codex",
+                  "base_url": "https://example.invalid", "auth_method": "external_cli_session"}
+    store.upsert_connection(connection)
+    state_path.with_name("model_catalog_observations.json").write_text(json.dumps({
+        "chatgpt-account": {"status": "discovered", "models": ["gpt-6.3-astra"], "metadata": {}},
+    }), encoding="utf-8")
+    store = ModelProfileStore(state_path=state_path)
+    if transition != "unchanged":
+        if transition == "deleted":
+            store.delete_connection("chatgpt-account")
+            store = ModelProfileStore(state_path=state_path)
+        store.upsert_connection({**connection, "provider": "openai-compatible", "auth_method": "none"})
+    host = object.__new__(CombinedTrustedHost)
+    host._store = ModelProfileStore(state_path=state_path)
+    host._routing_bind_discovered()
+    assert host._store.list_bindings_public() == []
+
+
+def test_native_catalog_consumption_locks_connection_authority_through_binding(monkeypatch):
+    import threading
+
+    store = ModelProfileStore()
+    connection = {"connection_id": "chatgpt-account", "name": "Codex", "provider": "codex",
+                  "base_url": "https://example.invalid", "auth_method": "external_cli_session",
+                  "account_ref": "codex-first"}
+    store.upsert_connection(connection)
+    result = discover_connection_models(store=store, connection_id="chatgpt-account", live_enabled=True,
+                                        native_codex_listing=lambda: ["gpt-6.3-astra"])
+    assert result["status"] == "discovered"
+    bind = store.bind_connection_models
+    writer_reached = threading.Event()
+    writer_done = threading.Event()
+
+    def remap():
+        writer_reached.set()
+        store.upsert_connection({**connection, "account_ref": "codex-other"})
+        writer_done.set()
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        def bind_during_remap(connection_id, models, executor_id):
+            if executor_id == "auto":
+                executor.submit(remap)
+                assert writer_reached.wait(2)
+                assert not writer_done.wait(.05)
+                assert store.get_connection_public(connection_id)["account_ref"] == "codex-first"
+            return bind(connection_id, models, executor_id)
+
+        monkeypatch.setattr(store, "bind_connection_models", bind_during_remap)
+        store.bind_discovered_catalog("chatgpt-account")
+        assert writer_done.wait(2)
+    [created] = store.list_bindings_public()
+    assert created["model_id"] == "gpt-6.3-astra" and created["enabled"]
+
+
 def test_codex_catalog_poll_reuses_routing_observation(monkeypatch, tmp_path):
     from reverse_agent.model_access import codex_catalog
     from reverse_agent.platform_v1.run_store import TaskStore

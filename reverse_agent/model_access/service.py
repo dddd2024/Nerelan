@@ -298,7 +298,8 @@ def discover_connection_models(
     if connection.executor_provider_id == "codex" and connection.auth_method == "external_cli_session":
         if not live_enabled:
             return _discovery("live_probe_disabled", "Live model listing requires REVERSE_AGENT_MODEL_CONTROL_LIVE=1")
-        if not _matches_managed_codex_connection(store, connection):
+        authority = store.native_codex_catalog_authority(connection)
+        if authority is None:
             return _ambiguous_codex_account()
         from .codex_catalog import list_chatgpt_models
         listed = native_codex_listing() if native_codex_listing is not None else list_chatgpt_models(timeout=timeout)
@@ -307,9 +308,9 @@ def discover_connection_models(
         # The CLI read may take seconds. Recheck the exact same account under
         # the model store's lock, and keep that lock through catalog publication.
         with store._lock:
-            if not _matches_managed_codex_connection(store, connection):
+            if store.native_codex_catalog_authority(connection) != authority:
                 return _ambiguous_codex_account()
-            return _record_discovery(store, connection_id, listed, {})
+            return _record_discovery(store, connection_id, listed, {}, native_codex_authority=authority)
     elif connection.executor_provider_id in NATIVE_MODEL_CATALOG:
         model_ids = list(NATIVE_MODEL_CATALOG[connection.executor_provider_id])
     elif connection.auth_method in {"api_key", "none"}:
@@ -348,29 +349,21 @@ def discover_connection_models(
     return _record_discovery(store, connection_id, model_ids, metadata)
 
 
-def _matches_managed_codex_connection(store: ModelProfileStore, connection: Connection) -> bool:
-    # The one installed CLI session cannot distinguish two connection records.
-    native = [
-        item for item in store.list_connections_public()
-        if item.get("enabled") and item.get("executor_provider_id") == "codex"
-        and item.get("auth_method") == "external_cli_session"
-    ]
-    return len(native) == 1 and Connection.from_mapping(native[0]) == connection
-
-
 def _ambiguous_codex_account() -> dict[str, Any]:
     return _discovery("native_account_ambiguous", "Codex account discovery requires the same sole managed connection")
 
 
 def _record_discovery(store: ModelProfileStore, connection_id: str,
-                      model_ids: list[str], metadata: Mapping[str, Any]) -> dict[str, Any]:
+                      model_ids: list[str], metadata: Mapping[str, Any], *,
+                      native_codex_authority: str | None = None) -> dict[str, Any]:
     bound: dict[str, list[dict[str, str]]] = {}
     for binding in store.list_bindings_public():
         if binding.get("connection_id") == connection_id:
             bound.setdefault(binding.get("model_id", ""), []).append(
                 {"binding_id": binding.get("binding_id", ""), "executor_id": binding.get("executor_id", "")})
-    store.record_model_catalog(connection_id, model_ids, metadata)
-    return {**_discovery("discovered", f"{len(model_ids)} models available", ok=True), "models": model_ids,
+    store.record_model_catalog(connection_id, model_ids, metadata, native_codex_authority=native_codex_authority)
+    message = f"{len(model_ids)} models listed" if native_codex_authority else f"{len(model_ids)} models available"
+    return {**_discovery("discovered", message, ok=True), "models": model_ids,
             "bound": {model_id: bound[model_id] for model_id in model_ids if model_id in bound}}
 
 

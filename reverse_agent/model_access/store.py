@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 import errno
+import hashlib
 import json
 import os
 import re
@@ -448,7 +449,11 @@ class ModelProfileStore:
                 if isinstance(catalogs, dict):
                     for connection_id, catalog in catalogs.items():
                         if isinstance(catalog, dict) and connection_id in self._connections:
-                            self.record_model_catalog(connection_id, catalog.get("models", []), catalog.get("metadata", {}), persist=False)
+                            authority = catalog.get("native_codex_authority") or ""
+                            self.record_model_catalog(
+                                connection_id, catalog.get("models", []), catalog.get("metadata", {}), persist=False,
+                                native_codex_authority=(authority if "native_codex_authority" in catalog else None),
+                            )
             except (OSError, ValueError, TypeError):
                 self._routing_catalogs = {}
 
@@ -457,7 +462,22 @@ class ModelProfileStore:
         if executor_detector is not None:
             self.refresh_executor_availability(executor_detector)
 
-    def record_model_catalog(self, connection_id: str, models: list[str], metadata: Mapping[str, Any], *, persist: bool = True) -> None:
+    def native_codex_catalog_authority(self, expected: Connection) -> str | None:
+        """Bind a listing to the same sole managed Codex connection."""
+        with self._lock:
+            self._ensure_connection_binding_ready()
+            members = tuple(stored.connection for stored in self._connections.values()
+                            if _managed_codex_connection(stored.connection) and stored.connection.enabled)
+            if members != (expected,):
+                return None
+            authority = asdict(expected)
+            del authority["name"]
+            return hashlib.sha256(json.dumps(authority, sort_keys=True).encode("utf-8")).hexdigest()
+
+    def record_model_catalog(
+        self, connection_id: str, models: list[str], metadata: Mapping[str, Any], *, persist: bool = True,
+        native_codex_authority: str | None = None,
+    ) -> None:
         """Save sanitized listing observations, never entitlement or credentials."""
         from .magpie import parse_models
         if not isinstance(models, list) or len(models) > 300 or any(not isinstance(m, str) or not m or len(m) > 200 for m in models):
@@ -472,12 +492,63 @@ class ModelProfileStore:
                 if parsed:
                     normalized[model] = parsed[0]
         with self._lock:
-            if connection_id not in self._connections:
+            stored = self._connections.get(connection_id)
+            if stored is None:
                 raise ValueError("routing_catalog_unknown_connection")
-            self._routing_catalogs[connection_id] = {"status": "discovered", "models": list(dict.fromkeys(models)), "metadata": normalized}
-            if persist and self._state_path:
-                _write_atomic(json.dumps(self._routing_catalogs, allow_nan=False).encode("utf-8"),
-                              self._state_path.with_name("model_catalog_observations.json"))
+            entry = {"status": "discovered", "models": list(dict.fromkeys(models)), "metadata": normalized}
+            if native_codex_authority is not None or _managed_codex_connection(stored.connection):
+                # An older native listing has no proof of account ownership.
+                entry["native_codex_authority"] = (
+                    native_codex_authority if isinstance(native_codex_authority, str)
+                    and re.fullmatch(r"[0-9a-f]{64}", native_codex_authority) else ""
+                )
+            self._routing_catalogs[connection_id] = entry
+            if persist:
+                self._persist_routing_catalogs()
+
+    def _persist_routing_catalogs(self) -> None:
+        if self._state_path is not None:
+            _write_atomic(json.dumps(self._routing_catalogs, allow_nan=False).encode("utf-8"),
+                          self._state_path.with_name("model_catalog_observations.json"))
+
+    def _retain_legacy_native_catalog_scope(self, connection: Connection) -> None:
+        # Persist the unproven marker before removing native connection metadata.
+        # Otherwise a later generic connection with the same ID could load the
+        # old, untagged listing from disk as its own after a restart.
+        catalog = self._routing_catalogs.get(connection.connection_id)
+        if _managed_codex_connection(connection) and catalog and catalog.get("native_codex_authority") == "":
+            self._persist_routing_catalogs()
+
+    def _routing_catalog_locked(
+        self, connection_id: str, supplemental: Mapping[str, Any] | None = None,
+    ) -> Mapping[str, Any]:
+        stored = self._connections.get(connection_id)
+        catalog = self._routing_catalogs.get(connection_id, {})
+        if stored is not None and _managed_codex_connection(stored.connection):
+            # Supplemental, legacy and mismatched observations cannot supply
+            # bindings or metadata for this account.
+            authority = self.native_codex_catalog_authority(stored.connection)
+            return catalog if authority and catalog.get("native_codex_authority") == authority else {}
+        catalog = supplemental if supplemental is not None else catalog
+        return {} if "native_codex_authority" in catalog else catalog
+
+    def bind_discovered_catalog(self, connection_id: str, supplemental: Mapping[str, Any] | None = None) -> None:
+        """Consume a listing under the same lock as connection and binding writes."""
+        with self._lock:
+            self._ensure_connection_binding_ready()
+            stored = self._connections.get(connection_id)
+            if stored is None or not stored.connection.enabled:
+                return
+            catalog = self._routing_catalog_locked(connection_id, supplemental)
+            if catalog.get("status") == "discovered" and catalog.get("models"):
+                self.bind_connection_models(connection_id, catalog["models"], "auto")
+
+    def routing_catalog_metadata(self) -> dict[str, Any]:
+        with self._lock:
+            metadata: dict[str, Any] = {}
+            for connection_id in self._routing_catalogs:
+                metadata.update(self._routing_catalog_locked(connection_id).get("metadata", {}))
+            return metadata
 
     def _connection_secret_status(self, stored: _StoredConnection) -> str:
         """Compute the live public secret status for one Connection.
@@ -844,6 +915,8 @@ class ModelProfileStore:
             native = NATIVE_CLI_PROVIDERS.get(connection.executor_provider_id)
             if native is not None:
                 stored.external_session_status = "available" if self._executors[native[2]].operational else "missing"
+            if existing is not None and not _managed_codex_connection(connection):
+                self._retain_legacy_native_catalog_scope(existing.connection)
             self._connections[connection.connection_id] = stored
             self._commit_connection_transaction(
                 snap_conns=snap_conns,
@@ -894,6 +967,7 @@ class ModelProfileStore:
             snap_conns = dict(self._connections)
             snap_bindings = dict(self._bindings)
             old_vault_secret = self._vault_secret_snapshot(stored.credential_ref)
+            self._retain_legacy_native_catalog_scope(stored.connection)
             del self._connections[connection_id]
             self._commit_connection_transaction(
                 snap_conns=snap_conns,
@@ -1103,7 +1177,7 @@ class ModelProfileStore:
         with self._lock:
             result = binding.to_public_dict()
             result["dispatch_block"] = self._dispatch_block(binding, owner)
-            metadata = getattr(self, "_routing_catalogs", {}).get(binding.connection_id, {}).get("metadata", {}).get(binding.model_id, {})
+            metadata = self._routing_catalog_locked(binding.connection_id).get("metadata", {}).get(binding.model_id, {})
             result["native_endpoint"] = "/responses" if metadata.get("native_endpoints") and all(
                 endpoint in {"/responses", "/v1/responses", "responses"} for endpoint in metadata["native_endpoints"]) else "/chat/completions"
             return result
@@ -1722,6 +1796,10 @@ def _reject_derived_external_status(payload: Mapping[str, Any]) -> None:
         raise ValueError("external_session_status is a runtime value and is not accepted")
     if "externalSessionStatus" in payload:
         raise ValueError("externalSessionStatus is a runtime value and is not accepted")
+
+
+def _managed_codex_connection(connection: Connection) -> bool:
+    return connection.executor_provider_id == "codex" and connection.auth_method == "external_cli_session"
 
 
 def _authority_fields_changed(
