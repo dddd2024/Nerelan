@@ -6,9 +6,12 @@ task text, the same visible test paths and the same timeout. The PR's own test
 files at the merge commit are the hidden verifier: no arm sees them, and they are
 copied over the workspace only after the arm has finished.
 
-Arms run here are the native ones (``codex``, ``claude``). The Nerelan arms are
-submitted through the production host and recorded into the same row shape with
-``record``. Usage that a CLI does not report stays ``None``, never 0.
+Arms run here are the native ones (``codex``, ``claude``). The Nerelan arms require
+an authorized isolated host and enter the same row shape through ``record``.
+Native T2 run and all are unavailable until a qualified protected launcher can
+verify the frozen input and enforce evaluator isolation. Preparation, verification
+and historical reporting remain available separately.
+Usage that a CLI does not report stays ``None``, never 0.
 
     python scripts/econ_bench.py prepare --task T1 --arm codex
     python scripts/econ_bench.py run --task T1 --arm codex
@@ -231,11 +234,23 @@ def quota_snapshot(executor: str) -> dict[str, Any] | None:
         return {"error": type(exc).__name__}
 
 
+def _require_native_launcher(task: Mapping[str, Any], arm: str) -> None:
+    # #1987: the task identity, not editable workspace metadata, selects protection.
+    # The legacy CLI cannot attest the prepared arm/base/tree/prompt or enforce
+    # evaluator isolation. Refuse before even reading the account's quota.
+    if task["id"].casefold() == "t2" and ARMS[arm]["executor"] in ("codex", "claude_code"):
+        raise SystemExit(
+            "benchmark_native_protected_launcher_unavailable: T2 requires a qualified launcher "
+            "for frozen input verification and evaluator isolation. No native run was started."
+        )
+
+
 def run(task: Mapping[str, Any], arm: str) -> dict[str, Any]:
     spec = ARMS[arm]
     if spec["executor"] not in ("codex", "claude_code"):
         raise SystemExit(f"arm {arm} has no native run: the null arm is never run and host arms run "
-                         "through the production host (record)")
+                         "through an authorized isolated host (record)")
+    _require_native_launcher(task, arm)
     target = arm_dir(task["id"], arm)
     repo = target / "repo"
     prompt = task_prompt(task)
@@ -534,6 +549,8 @@ def main(argv: list[str] | None = None) -> int:
         except (OSError, ValueError) as exc:
             parser.error(str(exc))
         return 0
+    if args.action == "all":
+        _require_native_launcher(task, args.arm)  # Before prepare creates a workspace or runs Git.
     if args.action in ("prepare", "all"):
         print(prepare(task, args.arm))
     if args.action in ("run", "all"):

@@ -10,6 +10,7 @@ from typing import Any, Collection, Mapping, Sequence
 import math
 from types import SimpleNamespace
 
+from ..model_access.contracts import NATIVE_CODEX_CATALOG_BLOCKED
 from . import model_review_transport
 from .run_store import TaskStoreError
 
@@ -526,10 +527,11 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
                       "eta_seconds": candidate.get("eta_seconds"),
                       "executor_timeout_seconds": (executor_timeouts or {}).get(candidate["executor_id"])}
         eta, timeout = throughput["eta_seconds"], throughput["executor_timeout_seconds"]
-        if candidate.get("dispatch_block"):
-            # A paid subscription behind a gateway (#1743): above every pin and preference.
+        if block := candidate.get("dispatch_block"):
+            # Dispatch vetoes precede every pin and preference.
+            veto = NATIVE_CODEX_CATALOG_BLOCKED if block == NATIVE_CODEX_CATALOG_BLOCKED else "paid_subscription_gateway"
             excluded.append({"binding_id": candidate["binding_id"], "model_id": candidate.get("model_id"),
-                             "filter": "paid_subscription_gateway", "cause": candidate["dispatch_block"]})
+                             "filter": veto, "cause": block})
             continue
         if window_pool is not None and candidate["binding_id"] not in window_pool:
             excluded.append({"binding_id": candidate["binding_id"], "model_id": candidate.get("model_id"),
