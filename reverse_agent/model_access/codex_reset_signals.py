@@ -716,10 +716,15 @@ class CodexResetSignalReader:
         now = datetime.fromtimestamp(self._clock(), timezone.utc)
         signal = (routing_signal(observation, now=now, within=self._within)
                   if self._include_resets else {"state": "UNKNOWN", "reason": "reset_watch_disabled"})
-        if observation.status == "FRESH" and observation.checked_at:
-            checked = _parse_time(observation.checked_at)
-            if -MAX_CLOCK_SKEW <= now - checked <= MAX_FEED_AGE:
-                signal["offer_leads"] = [asdict(item) for item in observation.offer_leads]
+        if observation.status in {"FRESH", "STALE"} and observation.checked_at:
+            age = now - _parse_time(observation.checked_at)
+            if age >= -MAX_CLOCK_SKEW:
+                signal["offer_checked_at"] = observation.checked_at
+                if observation.status == "STALE" or age > MAX_FEED_AGE:
+                    signal["offer_status"] = "STALE"
+                else:
+                    signal["offer_status"] = "FRESH"
+                    signal["offer_leads"] = [asdict(item) for item in observation.offer_leads]
         return signal
 
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib.util
+from datetime import datetime, timezone
 import json
 from pathlib import Path
 import sys
@@ -500,6 +501,84 @@ class TestSupervisorControl:
         assert answer["result"]["goal"]["id"] == a.id
         assert answer["result"]["retry"]["reason"] == "owner_retry_not_agent_team"
         assert answer["result"]["active_window"] is None
+
+    def test_status_reads_only_cached_public_offer_evidence(self, setup, state, monkeypatch):  # noqa: F811
+        from test_multi_account_pool_monitor import monitor
+
+        now = [1_800_000_000.0]
+        checked_at = datetime.fromtimestamp(now[0], timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        signal = {"state": "UNKNOWN"}
+        reads = []
+
+        def read_watcher():
+            reads.append(True)
+            return signal
+
+        pool = monitor(reset_signal=read_watcher, clock=lambda: now[0])
+        setup.host._pool_monitor = pool
+
+        def watch(name):
+            response = self.ask(setup, state, name, {"action": "status"})
+            assert response["ok"]
+            return response["result"]["codex_offer_watch"]
+
+        assert watch("o0000001") == {"state": "UNKNOWN", "checked_at": None, "leads": []}
+        assert reads == []
+        signal.update(offer_status="FRESH", offer_checked_at=checked_at, offer_leads=[])
+        pool.refresh()
+        assert watch("o0000002") == {"state": "FRESH", "checked_at": checked_at, "leads": []}
+
+        public = {"source_url": "https://x.com/thsottiaux/status/2131494304573215049",
+                  "published_at": checked_at, "models_mentioned": ["gpt-6.3-astra"], "kind": "usage_multiplier"}
+        poisoned = {**public, "source_url": public["source_url"] + "?private=would-leak"}
+        signal["offer_leads"] = [poisoned, {**public, "excerpt": "discard", "account_ref": "discard",
+                                           "announced_usage_multiple": 3}] + [public] * 25
+        pool.refresh()
+        monkeypatch.setattr(pool, "refresh", lambda: pytest.fail("status must not refresh the pool"))
+        monkeypatch.setattr(pool, "_reset_signal", lambda: pytest.fail("status must not call the watcher"))
+        assert watch("o0000003") == {"state": "FRESH", "checked_at": checked_at, "leads": [public] * 19}
+        with pool._lock:
+            assert watch("o0000006") == {"state": "UNKNOWN", "checked_at": None, "leads": []}
+        now[0] += 3601
+        assert watch("o0000004") == {"state": "STALE", "checked_at": checked_at, "leads": []}
+        assert reads == [True, True]
+        state.write_text('{"supervisor_activation": false}', encoding="utf-8")
+        denied = self.ask(setup, state, "o0000005", {"action": "status"})
+        assert denied["ok"] is False and denied["error"] == "owner_window_supervisor_activation_disabled"
+
+    def test_status_keeps_stale_offer_source_across_pool_and_reader_refresh(self, setup, state):  # noqa: F811
+        from reverse_agent.model_access.codex_reset_signals import CodexResetSignalReader, parse_feed
+        from test_codex_reset_signals import NOW, feed, item
+        from test_multi_account_pool_monitor import monitor
+
+        now = [NOW.timestamp()]
+        payload = feed(item(1, "GPT-6.3 Astra has 3x the usage on paid plans"))
+        reader = CodexResetSignalReader(
+            include_resets=False, poll_seconds=7200, clock=lambda: now[0],
+            fetch=lambda: parse_feed(payload, now=datetime.fromtimestamp(now[0], timezone.utc)),
+        )
+        reader._refresh()
+        pool = monitor(reset_signal=reader, clock=lambda: now[0])
+        setup.host._pool_monitor = pool
+        pool.refresh()
+
+        def watch(name):
+            answer = self.ask(setup, state, name, {"action": "status"})
+            assert answer["ok"]
+            return answer["result"]["codex_offer_watch"]
+
+        checked_at = payload["fetched_at"]
+        fresh = watch("o0000010")
+        assert (fresh["state"], fresh["checked_at"]) == ("FRESH", checked_at)
+        assert len(fresh["leads"]) == 1
+        now[0] += 3601
+        stale = {"state": "STALE", "checked_at": checked_at, "leads": []}
+        assert watch("o0000011") == stale
+        assert pool.refresh()["codex_offer_leads"] == []  # Reader still holds the original observation.
+        assert watch("o0000012") == stale
+        reader._refresh()  # The same feed now parses as stale.
+        assert pool.refresh()["codex_offer_leads"] == []
+        assert watch("o0000013") == stale
 
     def test_stop_window_stops_it_once_and_says_who_asked(self, setup, state):  # noqa: F811
         window = self.activate(setup, state, setup.planned("a", "codex", "pinned"))
