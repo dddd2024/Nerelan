@@ -477,8 +477,10 @@ def magpie_quota_windows(snapshot: Mapping[str, Any], *, now: float | None = Non
         if isinstance(ref, str) and ref:
             evidence["account_ref"] = ref
             if (key == "codex" and account.get("kind") == "subscription"
+                    and account.get("account_identified") is True
                     and _codex_weekly_only(account.get("plan"), windows)):
                 evidence["quota_window_policy"] = CODEX_PRO_WEEKLY_ONLY
+                evidence["account_identified"] = True
         result[key] = evidence
     return result
 

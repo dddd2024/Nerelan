@@ -487,7 +487,11 @@ def admission(evidence, need, outstanding=(), *, now=None, freshness=600,
     provider_reported = (selected.get("source") in {"magpie", "official", "cli", "claude_rate_limit_event"}
                          or selected.get("provenance") == "OFFICIAL_VIA_CLI")
     uncertain = not selected["fresh"]
-    weekly_only = (selected["fresh"] and provider_reported and set(windows) == {"weekly"}
+    policy_source = (selected.get("source"), selected.get("provenance"))
+    verified_pro_plan = (policy_source == ("codex_session_log", "OFFICIAL_VIA_CLI") or (
+        policy_source == ("magpie", "EXTERNAL_MAGPIE") and selected.get("account_identified") is True
+    ))
+    weekly_only = (selected["fresh"] and verified_pro_plan and set(windows) == {"weekly"}
                    and selected.get("quota_window_policy") == CODEX_PRO_WEEKLY_ONLY)
     for name in ("weekly",) if weekly_only else ("five_hour", "weekly"):
         window = windows.get(name, {})
