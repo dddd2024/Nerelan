@@ -118,7 +118,7 @@ function attemptParts(step: PlatformTimelineStep, attempt: PlatformTimelineAttem
   // The agent's final answer is prose like the rest of its turn.
   if (attempt.summary) parts.push({ type: "text", text: cleanSpeech(attempt.summary) });
   if (STOPPED.has(attempt.status) && !hostRetried(attempt.retry_reason)) {
-    const reason = failureText(attempt.failure);
+    const reason = failureText(attempt.failure, attempt.status);
     const stop: AttemptStop = {
       ...reason, planTaskId: step.plan_task_id, checks: checkSummary(reason.detail),
       superseded: attempt.index < step.attempts.length,

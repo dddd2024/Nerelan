@@ -33,6 +33,27 @@ function timeline(steps: PlatformGoalTimeline["steps"]): PlatformGoalTimeline {
 }
 
 describe("goalThread", () => {
+  it("preserves a real interruption and its recorded evidence instead of guessing execution failure", () => {
+    const failure = { classification: "", message: "Durable run interrupted: lease expired", detail: "" };
+    const g = goal([{ task_id: "a", plan_task_id: "T001", status: "INTERRUPTED", title: "Implement", failure }]);
+    const snapshot = timeline([{ plan_task_id: "T001", title: "Implement", status: "INTERRUPTED",
+      attempts: [attempt(1, "a", "INTERRUPTED", { failure })] }]);
+    for (const t of [undefined, snapshot]) {
+      const stop = dataPart<AttemptStop>(goalThread(g, t).messages[1], "stop");
+      expect(stop).toMatchObject({
+        label: "执行中断",
+        nextStep: "查看执行记录，确认任务停在哪一步。",
+        detail: failure.message,
+      });
+    }
+  });
+
+  it("still shows a generic failure for a FAILED attempt without a failure class", () => {
+    const failure = { classification: "", message: "", detail: "" };
+    const g = goal([{ task_id: "a", plan_task_id: "T001", status: "FAILED", title: "Implement", failure }]);
+    expect(dataPart<AttemptStop>(goalThread(g).messages[1], "stop")?.label).toBe("执行失败");
+  });
+
   it("places quota resets in the conversation by time", () => {
     const view = goalThread(goal([{ task_id: "a", plan_task_id: "T001", status: "RUNNING", title: "Implement" }]),
       { ...timeline([{ plan_task_id: "T001", title: "Implement", status: "RUNNING",
