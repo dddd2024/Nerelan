@@ -41,6 +41,28 @@ def test_announcement_is_advisory():
     assert event.source_url.endswith(post_id(1))
 
 
+def test_full_original_supplies_reset_time_after_curated_anchor_verification():
+    from reverse_agent.model_access.codex_reset_signals import routing_signal
+
+    posted = datetime(2026, 12, 11, 21, 0, 18, tzinfo=timezone.utc)
+    expected = datetime(2026, 12, 12, 4, tzinfo=timezone.utc)
+    first = expected - timedelta(minutes=3)
+    source = item(1, "Fun fact, 3X usage for GPT-6.3 Astra. Reset lands by 8pm PST.", when=posted)
+    payload = feed(source, item(2, "Reset lands by 5pm PST", when=posted), at=first)
+    payload["events"] = [{
+        "type": "reset", "scope": "global", "preview": False, "confidence": "medium",
+        "url": source["url"], "summary": "Fun fact, 3X usage for GPT-6.3 Astra.",
+        "announced_at": source["at"], "announcement_state": "none",
+        "source": "live", "reset_verification_status": "pending",
+    }]
+    assert routing_signal(parse_feed(payload, now=first), now=first)["state"] == "UNKNOWN"
+    payload["signal"] = {"active": True, "kind": "signal", "tweet_id": source["id"]}
+    signal = routing_signal(parse_feed(payload, now=first), now=first)
+    assert signal["expected_reset_at"] == "2026-12-12T04:00:00Z"
+    assert signal["assumed"] is False
+    assert routing_signal(parse_feed(payload, now=expected), now=expected)["state"] == "UNKNOWN"
+
+
 def test_completed_global_codex_reset_only_requests_real_quota_refresh():
     result = parse_feed(feed(item(2, "We have reset limits for all Codex users",
                                   explicit=True)), now=NOW)

@@ -303,7 +303,13 @@ def _site_announcements(events: object, now: datetime,
     group = sorted(item for item in found if newest - item[0] <= _ANNOUNCEMENT_GROUP)
     start = group[0][0]
     anchors = {identity for _, identity, _, _ in group}
-    texts = [(posted, text) for posted, _, text, _ in group]
+    # The mirror's curated summary can end before the deadline. Reuse the
+    # validated original only after the matching post passed the anchor gate.
+    originals = {identity: text for _, identity, text, _, _ in posts if identity in anchors}
+    texts = [
+        (posted, original if (original := originals.get(identity)) and plain_statement(original) else text)
+        for posted, identity, text, _ in group
+    ]
     # A reply's time counts only when the reply is a plain statement ("Lands by
     # midnight PST."), never a guess ("maybe by 10am PT?").
     texts += [(posted, text) for posted, _, text, _, thread in posts
