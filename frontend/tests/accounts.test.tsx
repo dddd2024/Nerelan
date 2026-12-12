@@ -38,7 +38,7 @@ describe("Accounts page", () => {
 
   it("shows unverified offer leads without claiming account entitlement or a price", async () => {
     const source = "https://x.com/thsottiaux/status/2131467464085262744";
-    mount(pool({ codex_offer_leads: [
+    mount(pool({ codex_offer_status: "FRESH", codex_offer_checked_at: "2026-12-12T01:02:00Z", codex_offer_leads: [
       { source_url: source, published_at: "2026-12-12T01:00:00Z", kind: "usage_multiplier",
         models_mentioned: ["gpt-6.3-astra"], announced_usage_multiple: 3, verification: "unverified" },
       { source_url: source.replace(/4$/, "5"), published_at: "2026-12-11T01:00:00Z", kind: "price_or_credit_change",
@@ -54,6 +54,16 @@ describe("Accounts page", () => {
     expect(section.queryByText("hidden-control")).not.toBeInTheDocument();
     expect(section.getAllByRole("link", { name: "原公告" })).toHaveLength(2);
     expect(section.getAllByRole("link", { name: "原公告" })[0]).toHaveAttribute("href", source);
+    expect(screen.queryByTestId("pool-codex-reset")).not.toBeInTheDocument();
+  });
+
+  it.each(["STALE", "UNKNOWN", undefined] as const)("hides retained leads with source status %s", async (state) => {
+    mount(pool({ codex_offer_status: state, codex_offer_checked_at: "2026-12-12T01:02:00Z", codex_offer_leads: [
+      { source_url: "https://x.com/thsottiaux/status/2131467464085262744", published_at: "2026-12-12T01:00:00Z",
+        kind: "usage_multiplier", models_mentioned: ["gpt-6.3-astra"], announced_usage_multiple: 3, verification: "unverified" },
+    ] }));
+    await screen.findByTestId("pool-dispatchable");
+    expect(screen.queryByRole("region", { name: "Codex 公告线索" })).not.toBeInTheDocument();
     expect(screen.queryByTestId("pool-codex-reset")).not.toBeInTheDocument();
   });
 

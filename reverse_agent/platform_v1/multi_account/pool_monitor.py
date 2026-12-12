@@ -386,33 +386,49 @@ class PoolMonitor:
         if not self._lock.acquire(blocking=False):
             return unknown
         try:
-            if self._view is None or self._offer_source is None:
-                return unknown
-            offer_status, checked_at = self._offer_source
-            checked = _offer_timestamp(checked_at)
-            if checked is None:
-                return unknown
-            age = datetime.fromtimestamp(self._clock(), timezone.utc) - checked
-            if age < -MAX_CLOCK_SKEW:
-                return unknown
-            if offer_status == "STALE" or age > MAX_FEED_AGE:
-                return {"state": "STALE", "checked_at": checked_at, "leads": []}
-            cached = self._view["codex_offer_leads"]
-            leads = [item for lead in cached[:_PUBLIC_OFFER_LIMIT] if (item := _public_offer(lead)) is not None]
-            state = "UNKNOWN" if cached and not leads else "FRESH"
-            return {"state": state, "checked_at": checked_at, "leads": leads}
+            return self._cached_public_offer_watch_locked()
         finally:
             self._lock.release()
+
+    def _cached_public_offer_watch_locked(self) -> dict[str, Any]:
+        unknown = {"state": "UNKNOWN", "checked_at": None, "leads": []}
+        if self._view is None or self._offer_source is None:
+            return unknown
+        offer_status, checked_at = self._offer_source
+        checked = _offer_timestamp(checked_at)
+        if checked is None:
+            return unknown
+        age = datetime.fromtimestamp(self._clock(), timezone.utc) - checked
+        if age < -MAX_CLOCK_SKEW:
+            return unknown
+        if offer_status == "STALE" or age > MAX_FEED_AGE:
+            return {"state": "STALE", "checked_at": checked_at, "leads": []}
+        cached = self._view["codex_offer_leads"]
+        leads = [item for lead in cached[:_PUBLIC_OFFER_LIMIT] if (item := _public_offer(lead)) is not None]
+        state = "UNKNOWN" if cached and not leads else "FRESH"
+        return {"state": state, "checked_at": checked_at, "leads": leads}
+
+    def _accounts_view_locked(self) -> dict[str, Any]:
+        # Monitor liveness and source freshness differ. Project the same source
+        # as Supervisor under the same lock, retaining the Accounts lead fields.
+        assert self._view is not None
+        watch = self._cached_public_offer_watch_locked()
+        leads = []
+        if watch["state"] == "FRESH":
+            leads = [lead for lead in self._view["codex_offer_leads"][:_PUBLIC_OFFER_LIMIT]
+                     if lead.get("verification") == "unverified" and _public_offer(lead) is not None]
+        return {**self._view, "codex_offer_leads": leads, "codex_offer_status": watch["state"],
+                "codex_offer_checked_at": watch["checked_at"]}
 
     def view(self) -> dict[str, Any]:
         """Cached view; refreshed here only when no monitor thread keeps it fresh."""
         with self._lock:
-            cached, age = self._view, self._clock() - self._view_at
-        if cached is not None and age < self._config.alert_interval_seconds:
-            return cached
-        if cached is not None and self._thread is not None:
-            return cached
-        return self.refresh()
+            if self._view is not None and (self._thread is not None
+                                          or self._clock() - self._view_at < self._config.alert_interval_seconds):
+                return self._accounts_view_locked()
+        self.refresh()
+        with self._lock:
+            return self._accounts_view_locked()
 
     def _run(self) -> None:
         # Wait first: the host is still starting its coordinator at thread start.

@@ -78,7 +78,10 @@ function AlertRow({ alert }: { alert: PoolAlert }) {
 }
 
 function CodexOfferLeads({ leads }: { leads: CodexOfferLead[] }) {
+  if (!Array.isArray(leads)) return null;
   const recent = leads.filter((lead) =>
+    lead?.verification === "unverified" && Array.isArray(lead.models_mentioned)
+    && lead.models_mentioned.every((model) => typeof model === "string") &&
     /^https:\/\/x\.com\/thsottiaux\/status\/[0-9]{10,25}$/.test(lead.source_url)
     && Number.isFinite(Date.parse(lead.published_at))
     && (lead.kind === "usage_multiplier" || lead.kind === "price_or_credit_change")
@@ -310,7 +313,9 @@ export function AccountsPage() {
               </p>
             ) : null}
 
-            <CodexOfferLeads leads={pool.codex_offer_leads ?? []} />
+            {!query.isError && pool.codex_offer_status === "FRESH"
+              && Number.isFinite(Date.parse(pool.codex_offer_checked_at ?? ""))
+              ? <CodexOfferLeads leads={pool.codex_offer_leads ?? []} /> : null}
 
             {pool.quota_resets && pool.quota_resets.length > 0 ? (
               <section aria-label="最近的额度重置" data-testid="pool-quota-resets"

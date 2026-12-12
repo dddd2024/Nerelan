@@ -451,6 +451,8 @@ export interface CodexOfferLead {
 
 export interface AccountPool {
   codex_offer_leads?: CodexOfferLead[];
+  codex_offer_status?: "FRESH" | "STALE" | "UNKNOWN";
+  codex_offer_checked_at?: string | null;
   source: string;
   observed_at?: number;
   monitoring: boolean;
