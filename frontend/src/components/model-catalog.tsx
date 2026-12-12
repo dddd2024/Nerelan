@@ -18,9 +18,7 @@ function costText(cost: ResourceOverview["equivalentCost"]): string {
  * executor, the model id, whether the route is usable now, the host's own
  * outcome observation and the usage it recorded.
  *
- * It deliberately shows no tier or ability rating. The calibrated per-kind
- * table (#1248) does not exist yet, so the evidence column says `prior/unproven`
- * with the sample size instead of a score derived from a model name.
+ * Show sample counts, without treating raw outcomes as calibrated tiers.
  */
 export function ModelCatalog() {
   const query = useResources();
@@ -39,7 +37,7 @@ export function ModelCatalog() {
           </h2>
           <p className="mt-1 max-w-2xl text-xs leading-5 text-ra-text-secondary">
             下面是主机当前可以派发的模型，以及它自己观测到的执行结果。
-            按任务类型、难度、上下文、工具使用和拒绝率的校准分级还没有落地（#1248），
+            这里仅列出原始执行结果，不能据此推断不同任务类型的能力分级，
             所以这里不显示任何能力评分。
           </p>
         </div>

@@ -303,7 +303,9 @@ function ResourceCard({ resource }: { resource: Resource }) {
       </header>
       <QuotaBlock quota={resource.quota} />
       <MagpieAccountLink resource={resource} />
-      {resource.tasksWithTokens > 0 ? (
+      {resource.tasksWithTokens === null ? (
+        <p className="text-xs text-ra-text-tertiary">本地计量数据不可用，用量未知。</p>
+      ) : resource.tasksWithTokens > 0 ? (
         <div className="flex flex-col gap-1">
           <TokenLine tokens={resource.tokens} />
           <p className="text-xs text-ra-text-tertiary">来自 Nerelan 的 {resource.tasksWithTokens} 个任务</p>
@@ -633,7 +635,9 @@ function LegacyContent({ overview }: { overview: ResourceOverview }) {
   return (
     <>
       <p className="mt-3 text-sm text-ra-text" data-testid="resource-summary">
-        合计 {compact.format(totalTokens(overview.tokens))} tokens · 等价成本 {costText(overview.equivalentCost)}
+        {overview.resources.length > 0 && overview.resources.every((item) => item.tasksWithTokens !== null)
+          ? <>合计 {compact.format(totalTokens(overview.tokens))} tokens</>
+          : "合计用量未知"} · 等价成本 {costText(overview.equivalentCost)}
         {priceAsOf && (
           <span className="text-xs text-ra-text-tertiary">（价格来源 models.dev，{priceAsOf}）</span>
         )}

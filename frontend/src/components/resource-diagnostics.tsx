@@ -70,9 +70,19 @@ interface ResourceDiagnosticsProps {
  * It says which backend answered, what state every source is in, and when the
  * reading was taken. It never prints a zero where the host reported unknown.
  */
+function modelControlOrigin() {
+  try {
+    const endpoint = import.meta.env.VITE_MODEL_CONTROL_API_BASE || DEFAULT_MODEL_CONTROL_API_BASE;
+    return new URL(endpoint, window.location.href).origin;
+  } catch {
+    return "未知";
+  }
+}
+
 export function ResourceDiagnostics({ overview }: ResourceDiagnosticsProps) {
   const status = usePlatformStatus();
-  const diagnostics = deriveUsageDiagnostics(overview, DEFAULT_MODEL_CONTROL_API_BASE, {
+  const diagnostics = deriveUsageDiagnostics(overview, modelControlOrigin(), {
+    service: status.data?.service,
     instance: status.data?.instance,
   });
 
@@ -90,8 +100,7 @@ export function ResourceDiagnostics({ overview }: ResourceDiagnosticsProps) {
           className="text-[11px] text-ra-text-tertiary"
           data-testid="diagnostics-origin"
         >
-          {diagnostics.origin.service} · {diagnostics.origin.instanceId} ·{" "}
-          {diagnostics.origin.apiBase}
+          Model Control · {diagnostics.origin.apiBase} · 任务服务 · {diagnostics.origin.service} · {diagnostics.origin.instanceId}
         </p>
       </header>
       <ul className="mt-2 flex flex-col">

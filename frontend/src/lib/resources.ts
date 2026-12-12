@@ -85,7 +85,7 @@ export interface ResourceBinding {
 /**
  * The host's own outcome observation for one binding: how often it was
  * tried and how often it completed. This is a raw outcome count, not a
- * per-kind capability tier; the calibrated table (#1248) is still open.
+ * per-kind capability tier.
  */
 export interface BindingObservation {
   attempts: number;
@@ -109,7 +109,7 @@ export interface Resource {
   executors: { executorId: string; ready: boolean }[];
   bindings: ResourceBinding[];
   tokens: TokenCounters;
-  tasksWithTokens: number;
+  tasksWithTokens: number | null;
   equivalentCost: EquivalentCost | null;
   quota: Quota;
   /** Whether the host's outcome observation source could be read at all. */
@@ -545,13 +545,16 @@ export function normalizeResourceOverview(payload: unknown): ResourceOverview {
         };
       }),
       tokens: tokens(usage),
-      tasksWithTokens: asCount(usage.tasks_with_tokens),
+      tasksWithTokens: (usage.status === "available" ||
+        (usage.status === undefined && asRecord(r.observed_usage).status !== "unavailable")) &&
+        typeof usage.tasks_with_tokens === "number" && Number.isSafeInteger(usage.tasks_with_tokens) &&
+        usage.tasks_with_tokens >= 0 ? usage.tasks_with_tokens : null,
       equivalentCost: cost(r.equivalent_cost),
       quota: quota(r.quota),
       observationStatus:
-        asString(asRecord(r.observed_usage).status) === "unavailable"
-          ? "unavailable"
-          : "available",
+        asString(asRecord(r.observed_usage).status) === "available"
+          ? "available"
+          : "unavailable",
       observationWindowTasks: asCount(asRecord(r.observed_usage).window_tasks),
     };
   });

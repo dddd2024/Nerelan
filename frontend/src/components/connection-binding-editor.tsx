@@ -226,7 +226,9 @@ export function ConnectionBindingEditor({
       await onConnectionSave(parsed.data);
     } catch (cause) {
       setConnError(
-        cause instanceof Error ? cause.message : "保存连接失败",
+        cause instanceof Error && cause.message === "connection_id_already_exists"
+          ? "连接 ID 已存在。请选择其他 ID，或返回列表编辑已有连接。"
+          : cause instanceof Error ? cause.message : "保存连接失败",
       );
       return;
     }

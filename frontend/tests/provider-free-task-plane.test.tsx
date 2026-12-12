@@ -1,7 +1,7 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { screen, fireEvent, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { renderWithProviders, selectManualRouting } from "./test-utils";
+import { renderWithProviders } from "./test-utils";
 import { TaskCard } from "@/components/task-card";
 import { TaskInbox } from "@/components/task-inbox";
 import { ActivityStream } from "@/components/activity-stream";
@@ -597,8 +597,6 @@ describe("provider-free idempotency transport", () => {
       <NewTaskComposerWrapper submit={mockSubmit} />,
     );
 
-    selectManualRouting();
-
     fireEvent.change(screen.getByTestId("task-title-input"), {
       target: { value: "idempotency test" },
     });
@@ -640,8 +638,6 @@ describe("provider-free idempotency transport", () => {
     renderWithProviders(
       <NewTaskComposerWrapper submit={mockSubmit} />,
     );
-
-    selectManualRouting();
 
     fireEvent.change(screen.getByTestId("task-title-input"), {
       target: { value: "fixture mode" },

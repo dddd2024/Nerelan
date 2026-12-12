@@ -14,7 +14,7 @@ import {
   getDefaultModelControlClient,
   resetDefaultModelControlClientForTests,
 } from "@/lib/model-control-client";
-import { renderWithProviders, selectManualRouting } from "./test-utils";
+import { renderWithProviders } from "./test-utils";
 
 const DUMMY_SECRET = "issue181-dummy-secret-value";
 
@@ -51,14 +51,58 @@ describe("settings Connection + Binding flow", () => {
     expect(screen.getByText("默认代码绑定")).toBeInTheDocument();
   });
 
+  it("creates only new IDs in resource settings and keeps edits explicit", async () => {
+    const client = getDefaultModelControlClient();
+    const save = vi.spyOn(client, "upsertConnection");
+    const user = userEvent.setup();
+    renderWithProviders(<SettingsPage section="resources" />);
+    await screen.findByTestId("connection-item-coding-connection");
+    await user.click(screen.getByRole("button", { name: "新建连接" }));
+    const submit = () => user.click(screen.getByRole("button", { name: "保存连接" }));
+    const url = screen.getByLabelText("Base URL");
+    fireEvent.change(url, { target: { value: "https://example.invalid/team-a" } });
+    await submit();
+    await screen.findByText("连接已保存");
+    const id = "litellm-proxy-example.invalid-team-a";
+    expect(save).toHaveBeenLastCalledWith(expect.objectContaining({ connectionId: id }), true);
+    await user.click(screen.getByRole("button", { name: "新建连接" }));
+    fireEvent.change(screen.getByLabelText("Base URL"), { target: { value: "https://example.invalid/team/a" } });
+    await submit();
+    await screen.findByText(/连接 ID 已存在/);
+    fireEvent.change(screen.getByLabelText("连接 ID"), { target: { value: "coding-connection" } });
+    await submit();
+    expect(save).toHaveBeenLastCalledWith(expect.objectContaining({ connectionId: "coding-connection" }), true);
+    expect((await client.listConnections()).find((item) => item.connectionId === id)?.baseUrl)
+      .toBe("https://example.invalid/team-a");
+    await user.click(screen.getByTestId("connection-item-" + id));
+    fireEvent.change(screen.getByLabelText("连接名称"), { target: { value: "Renamed" } });
+    await submit();
+    expect(save).toHaveBeenLastCalledWith(expect.objectContaining({ connectionId: id, name: "Renamed" }), false);
+  });
+
+  it("uses collection POST for creation and never retries a conflict as an upsert", async () => {
+    const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      Response.json({ error: "connection_id_already_exists" }, { status: 409 }));
+    try {
+      const client = createHttpModelControlClient();
+      const input = { connectionId: "demo", name: "Demo", provider: "openai-compatible",
+        authMethod: "none", enabled: true, baseUrl: "https://example.invalid" } as const;
+      await expect(client.upsertConnection(input, true)).rejects.toThrow("connection_id_already_exists");
+      expect(fetch).toHaveBeenCalledTimes(1);
+      expect(fetch).toHaveBeenCalledWith(expect.stringMatching(/\/api\/connections$/), expect.objectContaining({ method: "POST" }));
+      await expect(client.upsertConnection(input)).rejects.toThrow("connection_id_already_exists");
+      expect(fetch).toHaveBeenLastCalledWith(expect.stringMatching(/\/api\/connections\/demo$/), expect.objectContaining({ method: "PUT" }));
+    } finally {
+      fetch.mockRestore();
+    }
+  });
+
   it("raw API key is never rendered in the settings surface", async () => {
     const user = userEvent.setup();
 
     renderWithProviders(<SettingsPage />);
 
-    expect(
-      await screen.findByTestId("connection-item-coding-connection"),
-    ).toBeInTheDocument();
+    expect(await screen.findByTestId("connection-item-coding-connection")).toBeInTheDocument();
 
     await user.click(screen.getByText("新建连接"));
     await user.type(screen.getByLabelText("连接 ID"), "raw-key-test");
@@ -211,8 +255,6 @@ describe("OpenCode Binding selection in NewTaskComposer", () => {
       <NewTaskComposerWrapper submit={mockSubmit} />,
     );
 
-    selectManualRouting();
-
     fireEvent.change(screen.getByTestId("task-title-input"), {
       target: { value: "opencode binding task" },
     });
@@ -259,8 +301,6 @@ describe("OpenCode Binding selection in NewTaskComposer", () => {
       <NewTaskComposerWrapper submit={mockSubmit} />,
     );
 
-    selectManualRouting();
-
     fireEvent.change(screen.getByTestId("task-title-input"), {
       target: { value: "no binding title" },
     });
@@ -286,8 +326,6 @@ describe("OpenCode Binding selection in NewTaskComposer", () => {
     renderWithProviders(
       <NewTaskComposerWrapper submit={mockSubmit} />,
     );
-
-    selectManualRouting();
 
     fireEvent.change(screen.getByTestId("task-title-input"), {
       target: { value: "fixture task" },

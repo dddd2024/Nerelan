@@ -205,7 +205,15 @@ describe("the overall reading", () => {
     expect(overallQuotaDiagnostic(view, NOW).state).toBe("UNKNOWN");
   });
 
-  it("does not turn a missing measurement into a zero", () => {
+  it.each([undefined, {}, { status: "unavailable", tasks_with_tokens: 0 }, { tasks_with_tokens: -1 }])(
+    "keeps missing or invalid metering unknown (%j)", (token_usage) => {
+      const view = overview({ resources: [resource({ token_usage })] });
+      expect(overallUsageDiagnostic(view)).toMatchObject({ state: "UNKNOWN", tokens: null });
+      expect(connectionUsageDiagnostic(view.resources[0])).toMatchObject({ state: "UNKNOWN", tokens: null });
+    },
+  );
+
+  it("reports a measured zero only for an explicit empty counter", () => {
     const view = overview({
       resources: [resource({ token_usage: { tasks_with_tokens: 0, input: 0, output: 0 } })],
     });
@@ -222,7 +230,7 @@ describe("the backend origin", () => {
     const origin = backendOrigin(view, "http://127.0.0.1:8765/api", {
       id: "workspace-1",
       kind: "workspace",
-    });
+    }, "reverse-agent-platform-v2");
 
     expect(origin.service).toBe("reverse-agent-platform-v2");
     expect(origin.instanceId).toBe("workspace-1");

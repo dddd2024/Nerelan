@@ -1,13 +1,11 @@
 # Frontend/backend compatibility inventory (#1269)
 
-Inventory version: **2026-12-11.v1**
+Inventory version: **2026-12-12.v2** (updated draft, connection and usage contracts)
 Baseline head inspected: `4259f97cf9bf2d29b7470356f055d20586cebb6e` (`main`)
 Scope: the Owner-visible surfaces of the Windows desktop client on `main`, compared
 against the host that actually answers them.
 
-This inventory is **source-read evidence**, not a runtime capture. Every row was
-checked by reading the frontend module and the backend module that serves it on
-the baseline head above. Rows whose behaviour could only be proven by running a
+This inventory is **source-read evidence**, not a runtime capture. The original baseline predates the proposed changes. The rows below describe the candidate where indicated. Rows whose behaviour could only be proven by running a
 host are marked `not independently tested` and say why.
 
 ## How to read the columns
@@ -45,32 +43,25 @@ their approval, and the task's execution sequence puts it in P0-1.
 
 | Source path | API path | Actual flow | UI representation | Screenshot discrepancy | Owner impact | Corrective task | Independently tested contract |
 |---|---|---|---|---|---|---|---|
-| `frontend/src/components/goal-composer.tsx` | `POST /api/goals` then `/plan` then `/approve` then `/launch` | `orchestration_mode: "agent_team"` with `binding_ref: ""`; the planner splits the Goal and `model_router.select_model` picks a binding **per step** (`reverse_agent/platform_v1/goal_service.py:1105`, `reverse_agent/platform_v1/model_router.py:440`), recording `MODEL_SELECTED` with the real binding | Goal composer offers "自动（按任务选择 Agent 和模型）" | none observed | The routed path existed but was not the obvious default | #1269 (kept, made the reference path) | `frontend/tests/goal-start-recovery.test.ts` and the goal start pipeline tests |
-| `frontend/src/components/new-task-composer.tsx` | `POST /api/tasks` (single) or `POST /api/goals` (auto) | `POST /api/tasks` accepts only `executor_kind` in `{deterministic_fixture, opencode, codex, claude_code}` and dispatches on one **pinned** `binding_ref`; it never consults the router (`reverse_agent/platform_v1/task_service.py:1353-1390`) | Previously: fixed executor radio first, OpenCode binding required, `bg-black/80` overlay | **Yes** — the modal led with a fixed executor and demanded a binding | The Owner was told to pick a model the host can route by itself | #1269 (this change) | `frontend/tests/new-task-composer-routing.test.tsx` (auto default, advanced pin, agent-team body), `frontend/tests/task-routing.test.ts` |
-| `frontend/src/lib/task-routing.ts` | — | Pure contract: the automatic path and the pinned path are different types so the UI cannot label a pinned Task "automatic" | — | — | Prevents a future relabel of a pinned task as "auto" | #1269 | `frontend/tests/task-routing.test.ts` |
-| `frontend/src/hooks/use-auto-route.ts` | `POST /api/goals` (via `startGoal`) | Reuses the Owner-approved start pipeline, including the window activation; `operationId` is the submit idempotency key | Automatic submit starts a Goal, not a Task | — | Keeps the Owner's approval and execution authority on the routed path | #1269 | `frontend/tests/new-task-composer-routing.test.tsx` asserts the `POST /api/goals` body |
+| `frontend/src/routes/home.tsx`, `components/goal-composer.tsx`, `lib/goal-start-operation.ts` | `POST /api/goals` | Home calls `useCreateGoalDraft` and sends an unpinned `agent_team` draft by default. A retry of an unchanged draft retains its operation ID. | 创建并审阅目标 opens the draft for review. Advanced options allow explicit selection. | The fixed executor modal in the older screenshot is absent from this route. | The Owner can review before launch. | #1269 preserves the existing entry and excludes the unmounted duplicate start path. | `frontend/tests/home-draft-retry.test.tsx` exercises Home with simulated HTTP responses. |
+| `frontend/src/components/new-task-composer.tsx` | Legacy pinned Task submission callback | No production route mounts this component. | Component fixtures only | Legacy workflow | It supplies no evidence of a routed task. | Keep the existing single-task compatibility contract. | `frontend/tests/model-task-composer.test.tsx` |
 
-### Not done here
-
-`POST /api/tasks` itself still cannot route by task traits. Only the agent-team
-Goal path can. That is a **backend** capability gap; the issue text forbids
-relabelling the single-task endpoint as "auto", so the frontend routes to the
-Goal path instead of pretending the Task endpoint routes.
+The draft test never approves or launches work. A persisted `MODEL_SELECTED` from a
+real routed execution and desktop shortcut acceptance remain unverified.
 
 ## 2. Task lifecycle, permissions and edit
 
 | Source path | API path | Actual flow | UI representation | Screenshot discrepancy | Owner impact | Corrective task | Independently tested contract |
 |---|---|---|---|---|---|---|---|
-| `frontend/src/components/permission-selector.tsx`, `frontend/src/lib/profile-mapper.ts` | `permission_profile` and `policy_ref` on `POST /api/tasks` and `POST /api/goals` | The host stores the permission profile and the serialized policy; the policy is authority, the profile is a request | Permission selector inside the composer, `AuthorizationSummary` below it | none observed | none | — | `frontend/tests/policy-serialization.test.ts`, `frontend/tests/agent-policy-editor.test.tsx` |
+| `frontend/src/routes/home.tsx`, `frontend/src/routes/approvals.tsx` | `POST /api/goals` | The draft carries no per-task permission selector or custom policy. Existing host approval and window checks govern launch. | Review the draft before execution. | The older modal describes a different Task path. | No implied activation on draft submit. | Preserve approval flow. | `frontend/tests/goal-draft-operation.test.ts` |
 | `frontend/src/components/task-detail.tsx`, `frontend/src/routes/approvals.tsx` | `GET /api/tasks/{id}`, `GET /api/goals/{id}` | Read-only run read model | Approvals and task detail pages | none observed | none | — | `frontend/tests/approvals.test.tsx`, `frontend/tests/task-first-lifecycle-states.test.tsx` |
-| `frontend/src/components/task-project.ts` | `repository` field on `POST /api/tasks` | The host defaults an empty repository to `dddd2024/reverse-agent` (`task_service.py:1366-1367`) | Repository picker in the composer, fail-closed when empty | none observed | A silent default repository can send work to the wrong place | #1269 (the composer requires a repository on both paths) | `frontend/tests/repository-selection.test.tsx` |
 ## 3. Settings: connections, accounts and authentication
 
 | Source path | API path | Actual flow | UI representation | Screenshot discrepancy | Owner impact | Corrective task | Independently tested contract |
 |---|---|---|---|---|---|---|---|
-| `frontend/src/routes/settings.tsx` (`section="resources"`), `frontend/src/components/connection-binding-editor.tsx` | `GET`/`PUT` `http://127.0.0.1:8765/api/connections...` (Model Control) | Connection id, name, provider, base URL, auth method and credential reference live on the host; the API key only travels to the model control service and is never stored in the browser | "新建连接" form; the id and name were typed by hand | **Yes** — the Owner had to hand-enter a binding id, executor and model id | Setup looked like a developer task rather than a resource setup | #1269 (auto-fill from provider and base URL, `frontend/src/lib/connection-identity.ts`) | `frontend/tests/connection-identity.test.ts`, `frontend/tests/connection-binding-flow.test.tsx` |
+| `frontend/src/routes/settings.tsx` (`section="resources"`), `frontend/src/components/connection-binding-editor.tsx` | `POST /api/connections` for creation and `PUT /api/connections/{id}` for explicit edits (Model Control) | Creation checks ID uniqueness under the store lock and returns 409 on collision. No fallback to PUT is allowed. The API key only travels to the model control service and is never stored in the browser | "新建连接" form; the id and name were typed by hand | **Yes** — the Owner had to hand-enter a binding id, executor and model id | Setup looked like a developer task rather than a resource setup | #1269 (auto-fill from provider and base URL, `frontend/src/lib/connection-identity.ts`) | `frontend/tests/connection-identity.test.ts`, `frontend/tests/connection-binding-flow.test.tsx` |
 | `frontend/src/components/connection-binding-editor.tsx` | `GET`/`POST` `.../api/connections/{id}/account-auth`, `/account-auth/start`, `/account-auth/callback`, `/account-auth/cancel`, `/account-auth/logout` | Account login is host-owned; the browser only forwards a transient code | ChatGPT and Claude login block in the connection editor | none observed | none | — | `frontend/tests/connection-binding-flow.test.tsx`, `frontend/tests/accounts.test.tsx` |
-| `frontend/src/routes/settings.tsx` (`section="models"`) | `GET http://127.0.0.1:8765/api/bindings...` | The host still stores Binding as the execution reference (binding id, model id, executor id, connection id) | **Read-only catalog**; hand-editing moved to "高级配置" | **Yes** — "新建绑定" was in the ordinary flow | The Owner expected resources to be managed automatically, not bound by hand | #1269 (Binding type kept; editor hidden behind advanced compatibility) | `frontend/tests/settings-sections.test.tsx` |
+| `frontend/src/routes/settings.tsx` (`section="models"`) | `GET /api/resources` | The host still stores Binding as the execution reference (binding id, model id, executor id, connection id) | **Read-only catalog**; hand-editing moved to "高级配置" | **Yes** — "新建绑定" was in the ordinary flow | The Owner expected resources to be managed automatically, not bound by hand | #1269 (Binding type kept; editor hidden behind advanced compatibility) | `frontend/tests/settings-sections.test.tsx` |
 
 ### Not done here
 
@@ -97,13 +88,13 @@ invented. Cost stays an estimate from the host's price table, labelled as such.
 
 | Source path | API path | Actual flow | UI representation | Screenshot discrepancy | Owner impact | Corrective task | Independently tested contract |
 |---|---|---|---|---|---|---|---|
-| `frontend/src/components/model-catalog.tsx`, `frontend/src/lib/capability-presentation.ts` | `GET http://127.0.0.1:8765/api/resources` (binding `observed`) | The host observes raw outcomes per binding (attempts, ok, failed, timeouts, rate-limited); the *calibrated* per-kind table (#1248) does not exist yet | Each model with its evidence label and sample size: 未验证 / 先验（未验证） / 已观测 | **Yes** — legacy model internal and name-based ratings still showed | The Owner was shown ability ratings the host never measured | #1269 (no tier or ability claim; `exactModelEntry` refuses substring matches) | `frontend/tests/capability-presentation.test.ts` |
-| `reverse_agent/platform_v1/model_router.py` | — | `select_model` scores on availability, quota, cost, success and speed; `prior_only_unproven` is a truthful outcome | Not surfaced as a rating | none observed | none | #1248 (still open: the measured, Owner-editable calibration table) | — |
+| `frontend/src/components/model-catalog.tsx`, `frontend/src/lib/capability-presentation.ts` | `GET http://127.0.0.1:8765/api/resources` (binding `observed`) | The host observes raw outcomes per binding (attempts, ok, failed, timeouts, rate-limited); raw binding totals do not establish a calibrated per-kind rating | Each model with its evidence label and sample size: 未验证 / 先验（未验证） / 已观测 | **Yes** — legacy model internal and name-based ratings still showed | The Owner was shown ability ratings the host never measured | #1269 (no tier or ability claim; `exactModelEntry` refuses substring matches) | `frontend/tests/capability-presentation.test.ts` |
+| `reverse_agent/platform_v1/model_router.py` | — | `select_model` scores on availability, quota, cost, success and speed; `prior_only_unproven` is a truthful outcome | Not surfaced as a rating | none observed | none | See #1248 for routing history | — |
 
 ### Not done here
 
-`#1248` is still open. The catalog deliberately shows **no** tier, and says so
-in the UI, so the calibration is not faked ahead of its implementation.
+The catalog deliberately shows **no** tier, and says so
+in the UI. The closed #1248 issue alone does not establish a calibrated rating for each row.
 ## 6. Queue and agent team
 
 | Source path | API path | Actual flow | UI representation | Screenshot discrepancy | Owner impact | Corrective task | Independently tested contract |
@@ -142,7 +133,7 @@ in the UI, so the calibration is not faked ahead of its implementation.
 | What was verified | How |
 |---|---|
 | Frontend module behaviour | The `frontend` Vitest suite; see the change report for the exact command and result. |
-| Backend behaviour | **Source read only.** No backend test was executed in this run. |
+| Backend behaviour | The follow-up runs local handler and resource tests with synthetic data. |
 | Live host behaviour | **Not verified.** No host process was started and the Owner's Windows instance was not touched. |
-| Independent review | **Not performed.** The authoring agent cannot supply its own verdict. |
-| End-to-end `MODEL_SELECTED` with a real binding | **Not performed.** The frontend test asserts the `POST /api/goals` body that makes the host route; the host-side selection was not exercised against a live Model Control. |
+| Independent review | The earlier head was rejected. The revised head requires fresh independent review. |
+| End-to-end `MODEL_SELECTED` with a real binding | **Not performed.** The frontend test asserts the unpinned `POST /api/goals` draft body; the host-side selection was not exercised against a live Model Control. |

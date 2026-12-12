@@ -148,7 +148,7 @@ export function SettingsPage({ section = "all" }: { section?: SettingsSection })
     setStatus(null);
     setError(null);
     try {
-      const saved = await connectionsMutation.mutateAsync(input);
+      const saved = await connectionsMutation.mutateAsync({ input, createOnly: creating });
       setCreating(false);
       setSelectedConnId(saved.connectionId);
       setConnProbeResult(null);

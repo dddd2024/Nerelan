@@ -5,9 +5,7 @@
  * on model names. Two rules follow from the host's own contract and are
  * enforced here:
  *
- * 1. A tier or ability claim may only come from a *measurement*. Until the
- *    calibrated per-kind table (#1248) exists, the UI shows the host's raw
- *    outcome counts and labels them `prior/unproven`. It never derives a tier
+ * 1. The catalog shows outcome counts and sample sizes. It never derives a tier
  *    from a model-name substring.
  * 2. A model is identified by its exact id (optionally without its provider
  *    namespace). `exactModelEntry` refuses every fuzzy match, so a table for

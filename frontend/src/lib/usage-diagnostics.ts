@@ -141,6 +141,14 @@ export function connectionUsageDiagnostic(
       action: "在「AI 资源与账号」里补上凭据或登录对应账号。",
     };
   }
+  if (resource.tasksWithTokens === null) {
+    return {
+      ...base,
+      state: "UNKNOWN",
+      detail: "本地计量来源没有返回有效的任务数，用量未知。",
+      action: "检查本地计量来源后刷新。",
+    };
+  }
   const tokens = tokenTotal(resource.tokens);
   const cost = resource.equivalentCost;
   const hasCost = cost !== null && cost.usd !== null;
@@ -343,14 +351,13 @@ export function magpieDiagnostic(
 export function overallUsageDiagnostic(
   overview: ResourceOverview,
 ): SourceDiagnostic {
-  const connections = overview.resources.map((resource) =>
-    connectionUsageDiagnostic(resource),
-  );
-  const tokens = tokenTotal(overview.tokens);
+  const enabled = overview.resources.filter((resource) => resource.enabled);
+  const incomplete = overview.resources.some((resource) => resource.tasksWithTokens === null);
+  const tokens = incomplete || !overview.resources.length ? null : tokenTotal(overview.tokens);
   const cost = overview.equivalentCost;
   const hasCost = cost !== null && cost.usd !== null;
   const metered = overview.resources.reduce(
-    (sum, resource) => sum + resource.tasksWithTokens,
+    (sum, resource) => sum + (resource.tasksWithTokens ?? 0),
     0,
   );
   const base = {
@@ -370,13 +377,22 @@ export function overallUsageDiagnostic(
       action: "在「AI 资源与账号」里添加一个连接。",
     };
   }
-  if (connections.some((entry) => entry.state === "DISABLED")) {
-    const disabled = connections.filter((entry) => entry.state === "DISABLED").length;
+  if (!enabled.length && metered === 0) {
     return {
       ...base,
       state: "DISABLED",
-      detail: `有 ${disabled} 个连接已停用，它们的用量不在统计里。`,
+      detail: "所有连接均已停用。",
       action: "在「AI 资源与账号」里启用停用的连接。",
+    };
+  }
+  if (incomplete) {
+    return {
+      ...base,
+      state: "UNKNOWN",
+      detail: metered > 0
+        ? "已计量至少 " + metered + " 个任务，部分连接的用量未知。"
+        : "缺少完整的本地计量记录，总用量未知。",
+      action: "检查本地计量来源后刷新。",
     };
   }
   if (metered === 0) {
@@ -475,11 +491,12 @@ export function backendOrigin(
   overview: ResourceOverview,
   apiBase: string,
   instance?: { id?: string; kind?: string },
+  service?: string,
 ): BackendOrigin {
   return {
-    service: "reverse-agent-platform-v2",
+    service: service ?? "unknown",
     instanceId: instance?.id ?? "unknown",
-    instanceKind: instance?.kind ?? "workspace",
+    instanceKind: instance?.kind ?? "unknown",
     apiBase,
     externalVersion: overview.magpieView?.version ?? null,
   };
@@ -489,7 +506,7 @@ export function backendOrigin(
 export function deriveUsageDiagnostics(
   overview: ResourceOverview,
   apiBase: string,
-  options: { now?: number; instance?: { id?: string; kind?: string } } = {},
+  options: { now?: number; service?: string; instance?: { id?: string; kind?: string } } = {},
 ): UsageDiagnostics {
   const now = options.now ?? Date.now();
   const magpie = overview.magpieView
@@ -505,7 +522,7 @@ export function deriveUsageDiagnostics(
       )
     : magpieDiagnostic(overview.externalSources?.magpie, now);
   return {
-    origin: backendOrigin(overview, apiBase, options.instance),
+    origin: backendOrigin(overview, apiBase, options.instance, options.service),
     usage: overallUsageDiagnostic(overview),
     quota: overallQuotaDiagnostic(overview, now),
     magpie,

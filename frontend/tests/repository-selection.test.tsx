@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { NewTaskComposer } from "@/components/new-task-composer";
 import { resetDefaultModelControlClientForTests } from "@/lib/model-control-client";
-import { renderWithProviders, selectManualRouting } from "./test-utils";
+import { renderWithProviders } from "./test-utils";
 
 const FAKE_REPOS = [
   {
@@ -73,8 +73,6 @@ describe("repository selection for real-executor tasks", () => {
       <ComposerMount submit={mockSubmit} queryClient={makeQueryClientWithRepos(FAKE_REPOS)} />,
     );
 
-    selectManualRouting();
-
     fireEvent.change(screen.getByTestId("task-title-input"), {
       target: { value: "real opencode task with repo" },
     });
@@ -116,8 +114,6 @@ describe("repository selection for real-executor tasks", () => {
     renderWithProviders(
       <ComposerMount submit={mockSubmit} queryClient={qc} />,
     );
-
-    selectManualRouting();
 
     fireEvent.change(screen.getByTestId("task-title-input"), {
       target: { value: "no repo task" },
@@ -172,8 +168,6 @@ describe("repository selection for real-executor tasks", () => {
       <ComposerMount submit={mockSubmit} queryClient={qc} />,
     );
 
-    selectManualRouting();
-
     fireEvent.change(screen.getByTestId("task-title-input"), {
       target: { value: "fixture task" },
     });
@@ -219,8 +213,6 @@ describe("repository selection for real-executor tasks", () => {
       </QueryClientProvider>,
     );
 
-    selectManualRouting();
-
     await waitFor(() => {
       expect(qc.getQueryState(["repositories"])?.data).toBeDefined();
     }, { timeout: 3000 });
@@ -258,8 +250,6 @@ describe("repository selection for real-executor tasks", () => {
   it("existing Binding semantics remain intact (repository is separate from binding)", async () => {
     const mockSubmit = vi.fn();
     renderWithProviders(<ComposerMount submit={mockSubmit} />);
-
-    selectManualRouting();
 
     fireEvent.change(screen.getByTestId("task-title-input"), {
       target: { value: "separate concerns" },

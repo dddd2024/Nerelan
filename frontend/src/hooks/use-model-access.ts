@@ -95,8 +95,8 @@ export function useConnections() {
 export function useUpsertConnection() {
   const queryClient = useQueryClient();
   const client = getDefaultModelControlClient();
-  return useMutation<Connection, Error, ConnectionInput>({
-    mutationFn: (input) => client.upsertConnection(input),
+  return useMutation<Connection, Error, { input: ConnectionInput; createOnly: boolean }>({
+    mutationFn: ({ input, createOnly }) => client.upsertConnection(input, createOnly),
     onSuccess: async () => {
       replaceConnections(queryClient, await client.listConnections());
     },
@@ -124,12 +124,11 @@ export function useExecutors() {
   });
 }
 
-export function useBindings({ enabled = true }: { enabled?: boolean } = {}) {
+export function useBindings() {
   const client = getDefaultModelControlClient();
   return useQuery<Binding[]>({
     queryKey: BINDINGS_QUERY_KEY,
     queryFn: () => client.listBindings(),
-    enabled,
     staleTime: 30_000,
     retry: false,
   });

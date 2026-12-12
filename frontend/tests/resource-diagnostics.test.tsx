@@ -1,5 +1,5 @@
 import { screen } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { ResourceDiagnostics } from "@/components/resource-diagnostics";
 import { ModelCatalog } from "@/components/model-catalog";
 import { normalizeResourceOverview } from "@/lib/resources";
@@ -42,13 +42,16 @@ const RESOURCE_PAYLOAD = {
 };
 
 describe("the usage diagnostics view", () => {
-  it("names the backend origin the reading came from", () => {
+  afterEach(() => { vi.unstubAllEnvs(); });
+
+  it("names the configured Model Control origin separately from the Task service", () => {
+    vi.stubEnv("VITE_MODEL_CONTROL_API_BASE", "http://127.0.0.1:8865/api");
     const overview = normalizeResourceOverview(RESOURCE_PAYLOAD);
     renderWithProviders(<ResourceDiagnostics overview={overview} />);
 
     expect(screen.getByTestId("resource-diagnostics")).toBeInTheDocument();
     expect(screen.getByTestId("diagnostics-origin")).toHaveTextContent(
-      "reverse-agent-platform-v2",
+      "Model Control · http://127.0.0.1:8865",
     );
   });
 
