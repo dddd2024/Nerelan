@@ -1843,6 +1843,54 @@ class TestSupervisorAdmit:
         window = admission.admit_once_from_supervisor([a.id], preset="day", requested_by="test")
         assert window.status == "ACTIVE" and len(previews) == 1
 
+    @pytest.mark.parametrize("scoped", [False, True])
+    def test_research_scope_is_checked_in_the_exact_prepared_admission(self, setup, state, monkeypatch, scoped):
+        service = setup.host._goal_service
+        goal = service.create({"objective": "Write one local report", "repository": "owner/repo",
+                               "executor_kind": "codex", "binding_ref": "pinned", "idempotency_key": "scope-test",
+                               "orchestration_mode": "single"})
+        step = {"id": "T001", "title": "Write report", "instruction": "Write report.md only",
+                "validation_checks": [{"profile_id": "python_pytest", "working_directory": "."}]}
+        if scoped:
+            step["allowed_paths"] = ["report.md"]
+        planned = service.plan(goal.id, expected_revision=goal.revision, tasks=[step]).goal
+        admission = setup.host._owner_window_admission
+        if scoped:
+            admitted = admission.admit_once_from_supervisor([planned.id], preset="day", require_output_scope=True)
+            assert admitted.status == "ACTIVE"
+            assert len(setup.host._control_store.list_goal_tasks(planned.id)) == 1
+        else:
+            def preview_unexpected(_scope):
+                pytest.fail("unscoped plan reached route preview")
+            monkeypatch.setattr(admission, "_route_preview", preview_unexpected)
+            with pytest.raises(TaskStoreError, match="research_execution_path_scope_required:.*:T001"):
+                admission.admit_once_from_supervisor([planned.id], preset="day", require_output_scope=True)
+            assert not setup.host._control_store.list_goal_tasks(planned.id)
+            assert setup.host._control_store.get_goal(planned.id).status == "PLANNED"
+
+    def test_research_scope_rejects_plan_drift_during_route_preview(self, setup, state, monkeypatch):
+        service = setup.host._goal_service
+        goal = service.create({"objective": "Write one local report", "repository": "owner/repo",
+                               "executor_kind": "codex", "binding_ref": "pinned", "idempotency_key": "scope-race",
+                               "orchestration_mode": "single"})
+        step = {"id": "T001", "title": "Write report", "instruction": "Write report.md only",
+                "validation_checks": [{"profile_id": "python_pytest", "working_directory": "."}]}
+        scoped = {**step, "allowed_paths": ["report.md"]}
+        planned = service.plan(goal.id, expected_revision=goal.revision, tasks=[scoped]).goal
+        admission = setup.host._owner_window_admission
+        original = admission._route_preview
+
+        def replace_plan_during_preview(scope):
+            service.plan(planned.id, expected_revision=planned.revision,
+                         expected_artifact_digest=planned.artifact_digest, tasks=[step])
+            return original(scope)
+
+        monkeypatch.setattr(admission, "_route_preview", replace_plan_during_preview)
+        with pytest.raises(TaskStoreError, match="owner_window_scope_changed"):
+            admission.admit_once_from_supervisor([planned.id], preset="day", require_output_scope=True)
+        assert not setup.host._control_store.list_goal_tasks(planned.id)
+        assert setup.host._control_store.get_goal(planned.id).status == "PLANNED"
+
     @pytest.mark.parametrize("per_review_seconds", [60, 151])
     def test_append_budget_is_not_spent_on_unneeded_reviewer_routes(
         self, setup, state, monkeypatch, tmp_path, per_review_seconds,

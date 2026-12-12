@@ -815,7 +815,7 @@ class CombinedTrustedHost:
         """Owner-confirmed window over exact Goals. Terminal entry only; never on a router."""
         return self._owner_window_admission.admit(request.pop("goal_ids"), **request)
 
-    def _admit_research_goal(self, goal_id: str, window_id: str) -> Any:
+    def _admit_research_goal(self, goal_id: str, window_id: str, *, require_output_scope: bool = False) -> Any:
         """A research round's Goal joins the Owner's continuous run over its repository (#1939).
 
         The same one-request admission a supervising agent asks for: Owner
@@ -846,8 +846,9 @@ class CombinedTrustedHost:
                        if values.get("continuous") is True and gives(values) == settings), None)
         if preset is None:
             raise TaskStoreError("research_window_settings_match_no_preset")
+        scope_options = {"require_output_scope": True} if require_output_scope else {}
         return admission.admit_once_from_supervisor(
-            [goal_id], preset=preset, requested_by="research_loop", append_to_window=window_id)
+            [goal_id], preset=preset, requested_by="research_loop", append_to_window=window_id, **scope_options)
 
     @property
     def store(self) -> ModelProfileStore:

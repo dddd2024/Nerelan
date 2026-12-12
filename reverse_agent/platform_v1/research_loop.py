@@ -64,6 +64,8 @@ def load_campaign(path):
         raise ValueError("frozen local research source requires push=false")
     if type(config.setdefault("allow_campaign_done", True)) is not bool:
         raise ValueError("allow_campaign_done must be boolean")
+    if type(config.setdefault("require_owner_output_scope", False)) is not bool:
+        raise ValueError("require_owner_output_scope must be boolean")
     return config
 
 
@@ -173,12 +175,18 @@ class ResearchLoop:
                 self._event(record, "PLANNING", "owner window admission started", path)
             else:
                 self._save(record, path)
+            scope_options = {"require_output_scope": True} if self.config["require_owner_output_scope"] else {}
             try:
-                self.admit(goal["id"], window.id)
+                self.admit(goal["id"], window.id, **scope_options)
             except TaskStoreError as exc:
                 reason = str(exc)
             finished_at = self.clock()
             admission.update(finished_at=finished_at, elapsed_seconds=max(0, finished_at - started_at))
+            if reason.startswith("research_execution_path_scope_required:"):
+                admission.update(state="REFUSED", reason=reason)
+                record["goal_failed"] = True
+                self._event(record, "FAILED", reason, path)
+                return False
         if not reason:
             admission["state"] = "RETURNED"
             record.pop("admit_retry_after", None)
@@ -357,12 +365,19 @@ class ResearchLoop:
                 self._event(record, "LAUNCHED", "recovered existing goal launch", path)
                 return
         window = self.goals.control_store.active_window()
-        if window is not None and self.config["repository"] not in window.repositories:
+        def accepts_research(other):
+            return (self.config["repository"] in other.repositories
+                    and (not self.config["require_owner_output_scope"]
+                         or getattr(other, "confirmation_mode", "") == OWNER_WINDOW_MODE))
+
+        if window is not None and not accepts_research(window):
             window = next((other for other in self.goals.control_store.active_windows()
-                           if self.config["repository"] in other.repositories), None)
+                           if accepts_research(other)), None)
         if state in {"CREATING", "PLANNING"} and window is None:
             if campaign["state"] != "PAUSED_NO_WINDOW":
-                self._event(campaign, "PAUSED_NO_WINDOW", "no active research window", self.state_path)
+                detail = ("no active Owner research window for required output scope"
+                          if self.config["require_owner_output_scope"] else "no active research window")
+                self._event(campaign, "PAUSED_NO_WINDOW", detail, self.state_path)
             return
         if campaign["state"] == "PAUSED_NO_WINDOW" and window is not None:
             self._event(campaign, "RUNNING", "active window available", self.state_path)
