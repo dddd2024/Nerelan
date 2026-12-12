@@ -167,6 +167,29 @@ def test_official_cli_weekly_only_pro_does_not_invent_a_short_window():
         assert reservation.admission(dict(quota, account_ref="local"), quota_need(80), now=1000)["decision"] == decision
 
 
+@pytest.mark.parametrize("weekly_key, other_reading, blocking", [
+    ("primary", {}, []),
+    ("primary", {"secondary": None}, []),
+    ("primary", {"secondary": "unavailable"}, ["five_hour"]),
+    ("primary", {"secondary": 300}, ["five_hour"]),
+    ("primary", {"secondary": []}, ["five_hour"]),
+    ("secondary", {"primary": False}, ["five_hour"]),
+])
+def test_native_weekly_only_requires_absence_of_the_other_window(weekly_key, other_reading, blocking):
+    from reverse_agent.platform_v1.trusted_host import CombinedTrustedHost
+
+    limits = {"plan_type": "pro", **other_reading,
+              weekly_key: {"window_minutes": 10080, "used_percent": 10, "resets_at": 3600}}
+    quota = subscription_quota.codex_rate_limits({"rate_limits": limits}, "1970-01-01T00:16:40Z", now=1000)
+    assert [window["window"] for window in quota["windows"]] == ["weekly"]
+    host = object.__new__(CombinedTrustedHost)
+    connection = {"connection_id": "local-codex", "executor_provider_id": "codex",
+                  "auth_method": "external_cli_session"}
+    [evidence] = host._account_quota_candidates(connection, {"codex": quota})
+    assert reservation.admission(evidence, quota_need(5), now=1000)["blocking_windows"] == blocking
+    assert ("quota_window_policy" in evidence) == (not blocking)
+
+
 def test_weekly_buffer_and_october_19_replay():
     assert reservation.admission(quota_evidence(weekly=90), quota_need(), now=1000)["blocking_windows"] == ["weekly"]
     replay = reservation.admission(quota_evidence(used=90), quota_need(5), now=1000)

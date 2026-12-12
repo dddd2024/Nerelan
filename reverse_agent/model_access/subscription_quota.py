@@ -73,9 +73,9 @@ def codex_rate_limits(event: Mapping[str, Any], observed_at: str | None, *, now:
     limits = event.get("rate_limits")
     if not isinstance(limits, Mapping):
         return unknown("no_rate_limits_reported")
+    reported = (limits.get("primary"), limits.get("secondary"))
     windows = []
-    for key in ("primary", "secondary"):
-        window = limits.get(key)
+    for window in reported:
         if isinstance(window, Mapping):
             windows.append(_window(_window_name(window.get("window_minutes")), used_percent=window.get("used_percent"),
                                    resets_at=window.get("resets_at"), minutes=window.get("window_minutes"), now=now))
@@ -83,7 +83,8 @@ def codex_rate_limits(event: Mapping[str, Any], observed_at: str | None, *, now:
                               "observed_at": observed_at, "windows": windows}
     if isinstance(limits.get("plan_type"), str):
         result["plan"] = limits["plan_type"][:40]
-        if _codex_weekly_only(result["plan"], windows):
+        if (all(window is None or isinstance(window, Mapping) for window in reported)
+                and _codex_weekly_only(result["plan"], windows)):
             result["quota_window_policy"] = CODEX_PRO_WEEKLY_ONLY
     credits = limits.get("credits")
     if isinstance(credits, Mapping):
