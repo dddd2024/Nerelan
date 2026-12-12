@@ -9,6 +9,7 @@ from typing import Any
 
 import pytest
 
+from reverse_agent.model_access.contracts import NATIVE_CODEX_CATALOG_BLOCKED
 from reverse_agent.model_access.service import discover_connection_models
 from reverse_agent.model_access.store import ModelProfileStore
 
@@ -223,19 +224,125 @@ def test_native_catalog_consumption_locks_connection_authority_through_binding(m
         writer_done.set()
 
     with ThreadPoolExecutor(max_workers=1) as executor:
-        def bind_during_remap(connection_id, models, executor_id):
-            if executor_id == "auto":
+        def bind_during_remap(connection_id, models, executor_id, **kwargs):
+            if kwargs.get("_native_codex_catalog_binding"):
                 executor.submit(remap)
                 assert writer_reached.wait(2)
                 assert not writer_done.wait(.05)
                 assert store.get_connection_public(connection_id)["account_ref"] == "codex-first"
-            return bind(connection_id, models, executor_id)
+            return bind(connection_id, models, executor_id, **kwargs)
 
         monkeypatch.setattr(store, "bind_connection_models", bind_during_remap)
         store.bind_discovered_catalog("chatgpt-account")
         assert writer_done.wait(2)
     [created] = store.list_bindings_public()
     assert created["model_id"] == "gpt-6.3-astra" and created["enabled"]
+    assert created["dispatch_block"] == NATIVE_CODEX_CATALOG_BLOCKED
+
+
+@pytest.mark.parametrize("change", ["remap", "second_member", "remap_back"])
+def test_auto_codex_binding_needs_fresh_account_catalog_after_authority_changes(tmp_path, change):
+    from reverse_agent.platform_v1.binding_resolver import BindingResolutionError, BindingResolver
+    from reverse_agent.platform_v1.owner_window import OwnerWindowAdmission, _store_transport, resolve_pool
+    from reverse_agent.platform_v1.trusted_host import CombinedTrustedHost
+
+    path = tmp_path / "model-state.json"
+    connection = {"connection_id": "native", "name": "Native", "provider": "codex",
+                  "base_url": "https://example.invalid", "auth_method": "external_cli_session",
+                  "account_ref": "account-first"}
+    approved = {"binding_id": "approved", "name": "Approved", "executor_id": "codex",
+                "connection_id": "native", "model_id": "gpt-6.2-sol", "enabled": True}
+    host = object.__new__(CombinedTrustedHost)
+    host._store = ModelProfileStore(state_path=path)
+    host._store.upsert_connection(connection)
+    host._store.upsert_binding(approved)
+
+    def discover(*models):
+        result = discover_connection_models(store=host._store, connection_id="native", live_enabled=True,
+                                            native_codex_listing=lambda: list(models))
+        assert result["status"] == "discovered"
+        host._routing_bind_discovered()
+
+    def reopen():
+        host._store = ModelProfileStore(state_path=path, executor_detector=lambda: {"codex": "fixture-codex"})
+        host._store.set_native_readiness("codex", "managed_login_ready")
+
+    def assert_routes(expected):
+        pool, _, skipped = resolve_pool(host._store, {})
+        assert {route["binding_ref"] for route in pool} == expected
+        assert set(OwnerWindowAdmission(host)._window_bindings()) == expected
+        if auto_id not in expected:
+            assert f"{auto_id} ({NATIVE_CODEX_CATALOG_BLOCKED})" in skipped
+            resolver = BindingResolver(transport=_store_transport(host._store))
+            with pytest.raises(BindingResolutionError, match=NATIVE_CODEX_CATALOG_BLOCKED):
+                resolver.resolve(auto_id, task_executor="codex")
+            with pytest.raises(BindingResolutionError, match=NATIVE_CODEX_CATALOG_BLOCKED):
+                host._store.resolve_execution_snapshot(auto_id)
+
+    discover("gpt-6.3-astra", "gpt-6.2-sol")
+    auto_id, = (entry["binding_id"] for entry in host._store.list_bindings_public()
+                if entry["model_id"] == "gpt-6.3-astra")
+    reopen()
+    assert_routes({"approved", auto_id})
+    if change == "second_member":
+        host._store.upsert_connection({**connection, "connection_id": "second", "account_ref": "account-second"})
+        reopen()
+        assert_routes({"approved"})
+        host._store.delete_connection("second")
+    else:
+        host._store.upsert_connection({**connection, "account_ref": "account-second"})
+        reopen()
+        assert_routes({"approved"})
+        if change == "remap_back":
+            host._store.upsert_connection(connection)
+    reopen()
+    host._routing_bind_discovered()
+    assert_routes({"approved"})
+    discover("gpt-6.2-sol")
+    assert_routes({"approved"})
+    discover("gpt-6.3-astra")
+    reopen()
+    assert_routes({"approved", auto_id})
+    assert len(host._store.list_bindings_public()) == 2
+    assert "native_codex_catalog_authority" not in host._store.get_binding_public("approved")
+
+
+def test_auto_codex_binding_resolution_rechecks_scope_after_connection_read():
+    from reverse_agent.platform_v1.binding_resolver import BindingResolutionError, BindingResolver
+    from reverse_agent.platform_v1.owner_window import _store_transport
+
+    store = ModelProfileStore(executor_detector=lambda: {"codex": "fixture-codex"})
+    store.set_native_readiness("codex", "managed_login_ready")
+    connection = {"connection_id": "native", "name": "Native", "provider": "codex",
+                  "base_url": "https://example.invalid", "auth_method": "external_cli_session",
+                  "account_ref": "account-first"}
+    store.upsert_connection(connection)
+
+    def list_for_current_account():
+        result = discover_connection_models(store=store, connection_id="native", live_enabled=True,
+                                            native_codex_listing=lambda: ["gpt-6.3-astra"])
+        assert result["status"] == "discovered"
+        store.bind_discovered_catalog("native")
+
+    list_for_current_account()
+    [binding] = store.list_bindings_public()
+    transport = _store_transport(store)
+    reads = []
+
+    def remap_during_resolution(url, timeout, limit):
+        reads.append(url)
+        if "/api/connections/" in url:
+            store.upsert_connection({**connection, "account_ref": "account-second"})
+            list_for_current_account()
+        return transport(url, timeout, limit)
+
+    resolver = BindingResolver(transport=remap_during_resolution)
+    with pytest.raises(BindingResolutionError, match=NATIVE_CODEX_CATALOG_BLOCKED):
+        resolver.resolve(binding["binding_id"], task_executor="codex")
+    assert sum("/api/bindings/" in url for url in reads) == 2
+    assert BindingResolver(transport=transport).resolve(
+        binding["binding_id"], task_executor="codex",
+    ).model_id == "gpt-6.3-astra"
 
 
 def test_codex_catalog_poll_reuses_routing_observation(monkeypatch, tmp_path):

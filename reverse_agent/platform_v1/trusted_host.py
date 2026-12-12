@@ -34,7 +34,7 @@ import time
 from typing import Any, Mapping
 
 from ..model_access.exclusive_server import ExclusiveThreadingHTTPServer
-from ..model_access.contracts import NATIVE_CLI_PROVIDERS, ExecutionSnapshot
+from ..model_access.contracts import NATIVE_CLI_PROVIDERS, NATIVE_CODEX_CATALOG_BLOCKED, ExecutionSnapshot
 from ..model_access.credential_relay import (
     CredentialRelayManager,
     ExecutionLease,
@@ -2030,9 +2030,9 @@ class CombinedTrustedHost:
             raise TaskStoreError(f"executor_unavailable:{executor_id}")
         executor_id, binding_id = self._quota_guarded(role, executor_id, binding_id, roster["roles"],
                                                       standins=roster.get("standins", {}).get(role, ()))
-        if self._store.get_binding_public(binding_id).get("dispatch_block"):
+        if block := self._store.get_binding_public(binding_id).get("dispatch_block"):
             from .subscription_gateway import BLOCKED
-            raise TaskStoreError(BLOCKED)
+            raise TaskStoreError(block if block == NATIVE_CODEX_CATALOG_BLOCKED else BLOCKED)
         return executor_id, binding_id
 
     def _forecast_evidence(self):
@@ -2919,9 +2919,9 @@ class CombinedTrustedHost:
                 binding_info = host._store.get_binding_public(binding_ref)
                 if not host._store.magpie_connection_runnable(binding_info["connection_id"]):
                     raise BindingResolutionError("magpie_unreachable")
-                if binding_info.get("dispatch_block"):
+                if block := binding_info.get("dispatch_block"):
                     from .subscription_gateway import BLOCKED
-                    raise BindingResolutionError(BLOCKED)
+                    raise BindingResolutionError(block if block == NATIVE_CODEX_CATALOG_BLOCKED else BLOCKED)
                 host._routing_refresh_quota_for_signal()
                 snapshot = host._store.resolve_execution_snapshot(binding_ref)
                 reservation = (host._task_store.active_quota_reservation(task_id)

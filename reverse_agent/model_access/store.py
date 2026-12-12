@@ -17,6 +17,7 @@ from .contracts import (
     AGENT_ROLES,
     NATIVE_CLI_PROVIDER_FOR_EXECUTOR,
     NATIVE_CLI_PROVIDERS,
+    NATIVE_CODEX_CATALOG_BLOCKED,
     Binding,
     Connection,
     ExecutionSnapshot,
@@ -105,6 +106,7 @@ _BINDING_SAFE_FIELDS = frozenset({
     "connection_id",
     "model_id",
     "enabled",
+    "native_codex_catalog_binding",
 })
 
 
@@ -429,6 +431,7 @@ class ModelProfileStore:
         }
         self._bindings: dict[str, Binding] = {}
         self._routing_catalogs: dict[str, Any] = {}
+        self._native_codex_catalog_generation = 0
         self._agent_roster: dict[str, str] = {}
         self._agent_pins: set[str] = set()
         self._agent_policy: dict[str, Any] = {}
@@ -470,8 +473,8 @@ class ModelProfileStore:
                             if _managed_codex_connection(stored.connection) and stored.connection.enabled)
             if members != (expected,):
                 return None
-            authority = asdict(expected)
-            del authority["name"]
+            authority = {**_native_codex_catalog_identity(expected),
+                         "generation": self._native_codex_catalog_generation}
             return hashlib.sha256(json.dumps(authority, sort_keys=True).encode("utf-8")).hexdigest()
 
     def record_model_catalog(
@@ -541,7 +544,11 @@ class ModelProfileStore:
                 return
             catalog = self._routing_catalog_locked(connection_id, supplemental)
             if catalog.get("status") == "discovered" and catalog.get("models"):
-                self.bind_connection_models(connection_id, catalog["models"], "auto")
+                if _managed_codex_connection(stored.connection):
+                    self.bind_connection_models(connection_id, catalog["models"], "codex",
+                                                _native_codex_catalog_binding=True)
+                else:
+                    self.bind_connection_models(connection_id, catalog["models"], "auto")
 
     def routing_catalog_metadata(self) -> dict[str, Any]:
         with self._lock:
@@ -648,6 +655,11 @@ class ModelProfileStore:
         new_item_written = False
         persist_attempted = False
         state_written = False
+        generation = self._native_codex_catalog_generation
+        if _native_codex_catalog_members(snap_conns) != _native_codex_catalog_members(self._connections):
+            # An intervening authority change invalidates the old observation
+            # even if the same member becomes sole again before the next poll.
+            self._native_codex_catalog_generation += 1
         try:
             if self._vault is not None and write_ref and write_secret is not None:
                 self._vault.store(write_ref, write_secret)
@@ -661,6 +673,7 @@ class ModelProfileStore:
         except Exception as exc:
             if isinstance(exc, _PostReplaceDurabilityUncertainError):
                 self._handle_post_replace_uncertainty(exc)
+            self._native_codex_catalog_generation = generation
             self._rollback_conn_binding(snap_conns, snap_bindings)
             rollback_errors: list[str] = []
 
@@ -1028,6 +1041,9 @@ class ModelProfileStore:
             conn = stored_conn.connection
             # Every lease, probe and review starts here: refuse before any secret is read.
             blocked = self._dispatch_block(binding)
+            if blocked == NATIVE_CODEX_CATALOG_BLOCKED:
+                from ..platform_v1.binding_resolver import BindingResolutionError
+                raise BindingResolutionError(blocked)
             if blocked:
                 from ..platform_v1.subscription_gateway import PaidSubscriptionGatewayError
                 raise PaidSubscriptionGatewayError(blocked)
@@ -1153,8 +1169,14 @@ class ModelProfileStore:
             owner = owner_settings(self._state_path)  # read once for the whole listing
             return [self._binding_public(binding, owner) for binding in self._bindings.values()]
 
-    def _dispatch_block(self, binding: Binding, owner: Any = ...) -> str:
-        """Why this binding may not be dispatched (a paid subscription behind a gateway), or ""."""
+    def _dispatch_block(self, binding: Binding, owner: Any = ..., *,
+                        catalog: Mapping[str, Any] | None = None) -> str:
+        """Return the binding's current dispatch veto, if any."""
+        if binding.native_codex_catalog_binding:
+            if catalog is None:
+                catalog = self._routing_catalog_locked(binding.connection_id)
+            if not _native_codex_binding_authority(binding, catalog):
+                return NATIVE_CODEX_CATALOG_BLOCKED
         from ..platform_v1.subscription_gateway import block_cause, owner_settings
         stored = self._connections.get(binding.connection_id)
         if stored is None:
@@ -1176,13 +1198,16 @@ class ModelProfileStore:
     def _binding_public(self, binding: Binding, owner: Any = ...) -> dict[str, Any]:
         with self._lock:
             result = binding.to_public_dict()
-            result["dispatch_block"] = self._dispatch_block(binding, owner)
-            metadata = self._routing_catalog_locked(binding.connection_id).get("metadata", {}).get(binding.model_id, {})
+            catalog = self._routing_catalog_locked(binding.connection_id)
+            result["dispatch_block"] = self._dispatch_block(binding, owner, catalog=catalog)
+            if binding.native_codex_catalog_binding:
+                result["native_codex_catalog_authority"] = _native_codex_binding_authority(binding, catalog)
+            metadata = catalog.get("metadata", {}).get(binding.model_id, {})
             result["native_endpoint"] = "/responses" if metadata.get("native_endpoints") and all(
                 endpoint in {"/responses", "/v1/responses", "responses"} for endpoint in metadata["native_endpoints"]) else "/chat/completions"
             return result
 
-    def upsert_binding(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+    def upsert_binding(self, payload: Mapping[str, Any], *, _native_codex_catalog_binding: bool = False) -> dict[str, Any]:
         binding = Binding.from_mapping(payload)
         with self._lock:
             self._ensure_connection_binding_ready()
@@ -1223,6 +1248,9 @@ class ModelProfileStore:
                 raise ValueError(f"{NATIVE_CLI_PROVIDERS[connection_provider][2]}_connection_requires_native_executor")
             snap_conns = dict(self._connections)
             snap_bindings = dict(self._bindings)
+            previous = self._bindings.get(binding.binding_id)
+            if _native_codex_catalog_binding or (previous is not None and previous.native_codex_catalog_binding):
+                binding = replace(binding, native_codex_catalog_binding=True)
             self._bindings[binding.binding_id] = binding
             result = binding.to_public_dict()
             if self._state_path is not None:
@@ -1232,7 +1260,8 @@ class ModelProfileStore:
                 )
             return result
 
-    def bind_connection_models(self, connection_id: str, model_ids: Any, executor_id: Any) -> dict[str, Any]:
+    def bind_connection_models(self, connection_id: str, model_ids: Any, executor_id: Any, *,
+                               _native_codex_catalog_binding: bool = False) -> dict[str, Any]:
         """Bind many models of one Connection to one executor in a single step.
 
         Existing (connection, model, executor) bindings are reused, never duplicated or
@@ -1268,7 +1297,8 @@ class ModelProfileStore:
             suffix = "" if executor_id == "opencode" else f" · {executor_id}"
             self.upsert_binding({"binding_id": binding_id, "name": f"{name} · {model_id}{suffix}"[:120],
                                  "connection_id": connection_id, "executor_id": executor_id,
-                                 "model_id": model_id, "enabled": True})
+                                 "model_id": model_id, "enabled": True},
+                                _native_codex_catalog_binding=_native_codex_catalog_binding)
             taken.add(binding_id)
             created.append(binding_id)
         return {"created": created, "reused": reused}
@@ -1579,7 +1609,8 @@ class ModelProfileStore:
                 raise StoreError(
                     f"unknown field(s) in persisted binding: {sorted(extra)}"
                 )
-            binding = Binding.from_mapping(dict(entry))
+            binding = replace(Binding.from_mapping(entry),
+                              native_codex_catalog_binding=entry.get("native_codex_catalog_binding", False))
             if binding.binding_id in binding_by_id:
                 raise StoreError(
                     f"duplicate binding_id in state: {binding.binding_id}"
@@ -1596,6 +1627,7 @@ class ModelProfileStore:
             binding_by_id[binding.binding_id] = binding
 
         self._magpie = magpie
+        self._native_codex_catalog_generation = data.get("native_codex_catalog_generation", 0)
         self._connections.clear()
         self._connections.update(conn_by_id)
         self._bindings.clear()
@@ -1613,6 +1645,9 @@ class ModelProfileStore:
             raise StoreError(f"unsupported schema_version: {schema_version}")
         if schema_version not in {_LEGACY_STATE_SCHEMA_VERSION, _STATE_SCHEMA_VERSION}:
             raise StoreError(f"unsupported schema_version: {schema_version}")
+        generation = data.get("native_codex_catalog_generation", 0)
+        if type(generation) is not int or generation < 0:
+            raise StoreError("invalid native Codex catalog generation")
         connections = data.get("connections", [])
         bindings = data.get("bindings", [])
         if not isinstance(connections, list):
@@ -1682,19 +1717,28 @@ class ModelProfileStore:
             enabled = item.get("enabled", True)
             if not isinstance(enabled, bool):
                 raise StoreError("binding.enabled must be a boolean")
+            if type(item.get("native_codex_catalog_binding", False)) is not bool:
+                raise StoreError("invalid native Codex catalog binding provenance")
         return data
 
     def _build_state_doc(self) -> bytes:
         connections = [
             stored.sanitized_dict() for stored in self._connections.values()
         ]
-        bindings = [b.to_public_dict() for b in self._bindings.values()]
+        bindings = []
+        for binding in self._bindings.values():
+            entry = binding.to_public_dict()
+            if binding.native_codex_catalog_binding:
+                entry["native_codex_catalog_binding"] = True
+            bindings.append(entry)
         doc = {
             "schema_version": _STATE_SCHEMA_VERSION,
             "magpie": self._magpie,
             "connections": connections,
             "bindings": bindings,
         }
+        if self._native_codex_catalog_generation:
+            doc["native_codex_catalog_generation"] = self._native_codex_catalog_generation
         return json.dumps(doc, sort_keys=True, separators=(",", ":")).encode(
             "utf-8"
         )
@@ -1800,6 +1844,23 @@ def _reject_derived_external_status(payload: Mapping[str, Any]) -> None:
 
 def _managed_codex_connection(connection: Connection) -> bool:
     return connection.executor_provider_id == "codex" and connection.auth_method == "external_cli_session"
+
+
+def _native_codex_catalog_identity(connection: Connection) -> dict[str, Any]:
+    identity = asdict(connection)
+    del identity["name"]
+    return identity
+
+
+def _native_codex_catalog_members(connections: Mapping[str, _StoredConnection]) -> dict[str, Any]:
+    return {key: _native_codex_catalog_identity(item.connection) for key, item in connections.items()
+            if _managed_codex_connection(item.connection) and item.connection.enabled}
+
+
+def _native_codex_binding_authority(binding: Binding, catalog: Mapping[str, Any]) -> str:
+    if binding.executor_id == "codex" and binding.model_id in catalog.get("models", ()):
+        return str(catalog.get("native_codex_authority") or "")
+    return ""
 
 
 def _authority_fields_changed(
