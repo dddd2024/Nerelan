@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import hashlib
 import json
 import logging
@@ -316,6 +317,10 @@ class ResearchLoop:
         else:
             record = json.loads(path.read_text(encoding="utf-8"))
         state = record["state"]
+        if self._defer_stale_snapshot(campaign, record, path, local_source=local_source):
+            return
+        if self._stop.is_set() or self._campaign_end(campaign):
+            return
         if state in ROUND_FINAL:
             # Campaign update and round completion are separate atomic files.
             failed = record.get("goal_failed", False) or not any(
@@ -540,15 +545,6 @@ class ResearchLoop:
             record["goal_failed"] = goal["status"] != "COMPLETED"
             self._event(record, "GOAL_DONE", "terminal task evidence captured", path)
         elif state == "GOAL_DONE":
-            if not record["integrations"] and not record.get("merging"):
-                goal = self.goals.timeline_snapshot(record["goal_id"])
-                if self._terminal_snapshot_changed(record, goal):
-                    snapshot_fields = ("goal_revision", "goal_status_at_snapshot", "goal_failed", "interrupted", "tasks")
-                    record.setdefault("superseded_task_snapshots", []).append({
-                        key: record.pop(key) for key in snapshot_fields if key in record
-                    })
-                    self._event(record, "LAUNCHED", "Goal task evidence changed before integration", path)
-                    return
             self._integrate(campaign, record, path)
         elif state == "INTEGRATED":
             orphaned = self._orphaned_jobs(n, record)
@@ -624,6 +620,58 @@ class ResearchLoop:
                        "FAILED" if record.get("goal_failed") else "DONE")
             self._event(record, outcome, "round finished", path)
             self._settle_failed_round_queue(campaign, record, path)
+
+    def _defer_stale_snapshot(self, campaign, record, path, *, local_source):
+        """Prevent the captured phase from advancing when its snapshot is stale."""
+        phase = record["state"]
+        before_integration = phase == "GOAL_DONE"
+        if not before_integration and phase not in {"INTEGRATED", "WAITING_JOBS", "RESULTS_IMPORTED", "FAILED"}:
+            return False
+        if record.get("integrations") != {} or record.get("merging"):
+            return False
+        snapshot_fields = ("goal_revision", "goal_status_at_snapshot", "goal_failed", "interrupted", "tasks")
+        if not before_integration:
+            # A failed frozen local round can pass these phases with no branch,
+            # broker, or publication effects. Keep every effect-bearing round
+            # and every already advanced campaign cursor on its original path.
+            source = record.get("source_commit")
+            if not (local_source and source and record.get("goal_failed") and record.get("tasks")
+                    and record.get("request_commit") == source and record.get("import_base", source) == source
+                    and not any(record.get(name) for name in (
+                        "merge_sha", "jobs", "imports", "orphaned_jobs", "push_attempted", "push",
+                        "research_log_updated", "queue_settlement"))
+                    and self._round_source_matches(record["number"], record)):
+                return False
+            snapshot_fields += ("request_commit", "research_log_present", "waiting_since",
+                                "job_states", "import_base", "import_pending")
+        goal = self.goals.timeline_snapshot(record["goal_id"])
+        if not self._terminal_snapshot_changed(record, goal):
+            return False
+        with ExitStack() as custody:
+            if not before_integration and self.broker_root is not None:
+                from .remote_jobs import _BrokerLock
+                try:
+                    custody.enter_context(_BrokerLock(self.broker_root / ".broker.lock"))
+                except OSError:
+                    return True  # Broker owns receipt custody; recheck on the next tick.
+                if self._orphaned_jobs(record["number"], record):
+                    return False
+            # Observe local Git last. The broker lock covers receipts, and
+            # neither this observation nor reopening writes to Git.
+            if not before_integration and (
+                self._git("branch", "--show-current").stdout.strip() != campaign["branch"]
+                or self._git("rev-parse", "HEAD").stdout.strip() != source
+            ):
+                return False
+            if self._stop.is_set() or self._campaign_end(campaign):
+                return True
+            snapshot = {key: record.pop(key) for key in snapshot_fields if key in record}
+            snapshot["phase"] = phase
+            record.setdefault("superseded_task_snapshots", []).append(snapshot)
+            detail = ("Goal task evidence changed before integration" if before_integration
+                      else "Goal task evidence changed after empty integration")
+            self._event(record, "LAUNCHED", detail, path)
+            return True
 
     @staticmethod
     def _terminal_snapshot_changed(record, goal):
