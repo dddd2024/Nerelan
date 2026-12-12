@@ -65,6 +65,7 @@ def _initial_resource_wait(decision: Mapping[str, Any]) -> dict[str, Any] | None
 from .artifact_handoff import (
     ACCEPTED_CATEGORY, _load_evidence, freeze_handoff_contract, load_handoff_contract, model_review_input,
     normalize_input, publication_blocker, published_plan_tasks, validate_plan_inputs,
+    validate_review_dependency_cycles,
 )
 from .model_review import ABANDONED_NO_REPLY
 
@@ -691,6 +692,7 @@ class GoalService:
         reject_sensitive_keys({"acceptance_criteria": list(acceptance_criteria), "tasks": list(tasks)})
         criteria = tuple(self._clean_lines(acceptance_criteria)) or self._derive_acceptance(goal.objective)
         planned = self._normalize_tasks(tasks) if tasks else self._derive_tasks(goal, criteria)
+        validate_review_dependency_cycles(planned)
         spec = self._render_spec(goal, criteria)
         fit = self._quota_fit(goal, planned)
         plan = self._render_plan(goal, planned, fit)
