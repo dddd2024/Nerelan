@@ -6,9 +6,9 @@ task text, the same visible test paths and the same timeout. The PR's own test
 files at the merge commit are the hidden verifier: no arm sees them, and they are
 copied over the workspace only after the arm has finished.
 
-Arms run here are the native ones (``codex``, ``claude``). The Nerelan arms are
-submitted through the production host and recorded into the same row shape with
-``record``. Usage that a CLI does not report stays ``None``, never 0.
+Arms run here are the native ones (``codex``, ``claude``). The Nerelan arms require
+an authorized isolated host and enter the same row shape through ``record``.
+Usage that a CLI does not report stays ``None``, never 0.
 
     python scripts/econ_bench.py prepare --task T1 --arm codex
     python scripts/econ_bench.py run --task T1 --arm codex
@@ -235,7 +235,7 @@ def run(task: Mapping[str, Any], arm: str) -> dict[str, Any]:
     spec = ARMS[arm]
     if spec["executor"] not in ("codex", "claude_code"):
         raise SystemExit(f"arm {arm} has no native run: the null arm is never run and host arms run "
-                         "through the production host (record)")
+                         "through an authorized isolated host (record)")
     target = arm_dir(task["id"], arm)
     repo = target / "repo"
     prompt = task_prompt(task)
