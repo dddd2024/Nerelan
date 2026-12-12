@@ -64,8 +64,14 @@ export function goalReadRetryDelay(attempt: number): number {
   return Math.min(30_000, Math.round(5_000 * 2 ** Math.min(attempt, 3) * (1 + Math.random() * 0.2)));
 }
 
+// TanStack Query reschedules polling when this number changes. Keep it stable
+// across renders; only the one-shot request retry delay should use jitter.
+function goalErrorRefetchInterval(failures: number): number {
+  return Math.min(30_000, 5_000 * 2 ** Math.min(Math.max(0, failures - 1), 3));
+}
+
 export function goalRefetchInterval(status: string | undefined, failures = 0): number | false {
-  if (failures > 0) return goalReadRetryDelay(failures - 1);
+  if (failures > 0) return goalErrorRefetchInterval(failures);
   if (status === "RUNNING") return 2_500;
   return status && GOAL_FINISHED.has(status) ? false : 10_000;
 }
@@ -106,7 +112,7 @@ export function useGoalTimeline(goalId: string | undefined) {
     retryDelay: goalReadRetryDelay,
     refetchInterval: (query) => {
       if (query.state.error instanceof PlatformClientError && !query.state.error.retryable) return false;
-      if (query.state.error) return goalReadRetryDelay(Math.max(0, query.state.fetchFailureCount - 1));
+      if (query.state.error) return goalErrorRefetchInterval(query.state.fetchFailureCount);
       const data = query.state.data as PlatformGoalTimeline | undefined;
       const live = data?.steps.some((step) => step.attempts.some((attempt) => LIVE_ATTEMPT.has(attempt.status)));
       if (live || data?.goal.status === "RUNNING") return 3_000;
