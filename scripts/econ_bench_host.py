@@ -12,7 +12,9 @@ import time
 from typing import Any, Callable, Mapping
 
 from reverse_agent.platform_v1.cost_quality_benchmark import BenchmarkContract
-from scripts.econ_bench import ARMS, TIMEOUT_SECONDS, git, task_prompt
+from reverse_agent.platform_v1.functional_validation import git_output, repository_base
+from reverse_agent.platform_v1.repository_workspace import git_identity_environment, resolve_repository_workspace
+from scripts.econ_bench import ARMS, TIMEOUT_SECONDS, task_prompt
 
 
 _HOST_ARMS = {
@@ -29,6 +31,7 @@ class PreparedHostArm:
     repository: str
     source: Path
     source_head: str
+    source_tree: str
     state_dir: Path
     prompt: str
     comparison: BenchmarkContract
@@ -67,17 +70,14 @@ def prepare_isolated_host_arm(
             or metadata.get("orchestration_mode", mode) != mode or metadata.get("base") != contract.base_commit
             or metadata.get("prompt") != prompt or sha256(prompt.encode()).hexdigest() != contract.requirements_digest):
         raise ValueError("benchmark_host_input_changed")
-    if git("rev-parse", "HEAD^{tree}", cwd=source).decode().strip() != comparison["prepared_tree"] or git(
-        "status", "--porcelain", "--untracked-files=all", cwd=source
-    ):
-        raise ValueError("benchmark_host_source_changed")
-    head = git("rev-parse", "HEAD", cwd=source).decode().strip()
-    branch = git("symbolic-ref", "--short", "HEAD", cwd=source).decode().strip()
+    tree = comparison["prepared_tree"]
+    head = _frozen_head(source, tree)
+    branch = git_output(source, "symbolic-ref", "--short", "HEAD", env=git_identity_environment())
     repository = f"local/e1-{task['id'].lower()}-{arm}"
     state_dir.mkdir(parents=True, exist_ok=False)
     registry = {repository: {"repo_dir": str(source), "mode": "local", "default_branch": branch}}
     (state_dir / "project_workspaces.json").write_text(json.dumps(registry), encoding="utf-8")
-    return PreparedHostArm(task["id"], arm, mode, repository, source, head, state_dir, prompt, contract)
+    return PreparedHostArm(task["id"], arm, mode, repository, source, head, tree, state_dir, prompt, contract)
 
 
 def run_host_arm_fixture(
@@ -152,13 +152,24 @@ class _OfflineOwnerHost:
         pass
 
 
-def _require_frozen_source(arm: PreparedHostArm) -> None:
-    from reverse_agent.platform_v1.functional_validation import repository_base
-    from reverse_agent.platform_v1.repository_workspace import resolve_repository_workspace
+def _frozen_head(source: Path, expected_tree: str) -> str:
+    env = git_identity_environment()
+    head = git_output(source, "rev-parse", "--verify", "HEAD^{commit}", env=env)
+    if (git_output(source, "rev-parse", "--verify", f"{head}^{{tree}}", env=env) != expected_tree
+            or git_output(source, "-c", "core.fsmonitor=false", "status", "--porcelain", "--untracked-files=all", env=env)):
+        raise ValueError("benchmark_host_source_changed")
+    return head
 
+
+def _require_frozen_source(arm: PreparedHostArm) -> None:
+    # The planner's worktree subprocesses inherit the isolated worker's
+    # environment. Refuse a worker that has not disabled Git redirection.
+    env = git_identity_environment()
+    guards = ("GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL", "GIT_NO_REPLACE_OBJECTS")
+    if os.environ.keys() - env.keys() or any(os.environ.get(key) != env[key] for key in guards):
+        raise ValueError("benchmark_host_git_environment_required")
     if (resolve_repository_workspace(arm.repository).repo_dir.resolve() != arm.source
-            or git("rev-parse", "HEAD", cwd=arm.source).decode().strip() != arm.source_head
-            or git("status", "--porcelain", "--untracked-files=all", cwd=arm.source)):
+            or _frozen_head(arm.source, arm.source_tree) != arm.source_head):
         raise ValueError("benchmark_host_source_changed")
     # Admission and materialization both resolve the configured base. A literal
     # commit in this isolated worker avoids moving HEAD or origin tracking refs.
@@ -208,7 +219,13 @@ def _run_fixture(
         return deadline is None or deadline.can_dispatch()
 
     def confirm_before_cutoff(*args, **kwargs) -> bool:
-        return allowed() and confirm(*args, **kwargs) and allowed()
+        if not allowed():
+            return False
+        _require_frozen_source(arm)
+        if not confirm(*args, **kwargs):
+            return False
+        _require_frozen_source(arm)
+        return allowed()
 
     if not allowed():
         return {"goal_id": goal.id, "status": "DEADLINE_EXPIRED", "phase": "admission", "window_id": None}
