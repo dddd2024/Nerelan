@@ -34,6 +34,11 @@ _logger = logging.getLogger(__name__)
 
 TaskExecutor = Callable[[str], Any]
 DEFAULT_CLAIM_LEASE_MS = 15 * 60 * 1000
+_DISPATCH_PERMIT_DENIED = "dispatch_permit_denied"
+
+
+class _ExecutorDispatchRefused(Exception):
+    """The worker could not hand its claim to the executor."""
 
 
 def execute_with_claim_heartbeat(control_store: PlatformControlStore, *, window_id: str,
@@ -137,6 +142,7 @@ class UnattendedCoordinator:
     # The window each running task was claimed in, and the one served last (#1552).
     _active_task_windows: Mapping[str, str] = {}
     _last_served_window: str = ""
+    dispatch_permit: Callable[[], bool] | None = None
 
     def __init__(
         self,
@@ -167,7 +173,11 @@ class UnattendedCoordinator:
         conflict_repairer: Any | None = None,
         disk_guard: Any | None = None,
         usage_reconciler: Callable[[Any], Any] | None = None,
+        dispatch_permit: Callable[[], bool] | None = None,
     ) -> None:
+        # Local, non-blocking permit for an isolated run. It limits fresh
+        # dispatch and does not cancel an executor that has already launched.
+        self.dispatch_permit = dispatch_permit
         # check() -> {"hold": bool, ...}; on hold no task is started (nearly full disk).
         self.disk_guard = disk_guard
         # Optional positive-identity usage reconciler invoked before claim finalization (#1531).
@@ -736,8 +746,16 @@ class UnattendedCoordinator:
             self._last_error = str(exc) if isinstance(exc, TaskStoreError) else f"conflict_review_error:{type(exc).__name__}"
             return False
 
+    def _dispatch_allowed(self) -> bool:
+        if self.dispatch_permit is None:
+            return True
+        try:
+            return self.dispatch_permit() is True
+        except Exception:  # noqa: BLE001 - an unavailable permit cannot authorize dispatch
+            return False
+
     def _tick_impl(self, *, background: bool) -> int:
-        if self._stop.is_set():
+        if self._stop.is_set() or not self._dispatch_allowed():
             return 0
         self._ticks += 1
         if self._stop.is_set():
@@ -893,7 +911,7 @@ class UnattendedCoordinator:
             if entry[0][2] == window.id and stale_id not in runnable_set:
                 hold_recheck.pop(stale_id, None)
         for task_id in runnable_ids:
-            if self._stop.is_set():
+            if self._stop.is_set() or not self._dispatch_allowed():
                 break
             if retained_after_denial is not None and task_id not in retained_after_denial:
                 continue
@@ -905,6 +923,8 @@ class UnattendedCoordinator:
             task = self.store.get_task(task_id)
             if self._stop.is_set():
                 break
+            if self.dispatch_permit is not None and task.status != "QUEUED":
+                continue  # the bounded caller owns only fresh steps
             if self._refresh_disk_hold():  # a landing review or an earlier claim took time
                 # Before any receipt, quota check, claim or retry: a held task
                 # keeps its exact state and is seen again on the next tick.
@@ -975,9 +995,12 @@ class UnattendedCoordinator:
                     expected_binding=task.binding_ref,
                     **({"feedback_identity": feedback_identity} if feedback_identity is not None else {}),
                     **({"skip_quota_admission": True} if zero_dispatch_resume else {}),
+                    **({"dispatch_permit": self._dispatch_allowed} if self.dispatch_permit is not None else {}),
                 )
             except TaskStoreError as exc:
                 self._settle_dispatch(task_id, False)
+                if str(exc) == _DISPATCH_PERMIT_DENIED:
+                    break
                 self._note_held(task_id, str(exc))
                 if str(exc) in {"window_wip_limit_reached", "aggregate_wip_limit_reached"}:
                     deferred_auth[task_id] = auth_key
@@ -1018,7 +1041,8 @@ class UnattendedCoordinator:
                 continue
             deferred_auth.pop(task_id, None)
             self.__dict__.get("_held_reasons", {}).pop(task_id, None)
-            self._settle_dispatch(task_id, True)
+            if self.dispatch_permit is None:
+                self._settle_dispatch(task_id, True)
             yield task_id, epoch
 
     def _begin_dispatch(self, *, background: bool = False) -> bool:
@@ -1057,6 +1081,8 @@ class UnattendedCoordinator:
         with self._lifecycle_lock:
             if self._stop.is_set():
                 reason = "coordinator_stop_requested_before_dispatch"
+            elif not self._dispatch_allowed():
+                reason = _DISPATCH_PERMIT_DENIED
             else:
                 self._batch_threads[thread] = len(claimed)
                 self._active_task_windows = {
@@ -1096,13 +1122,16 @@ class UnattendedCoordinator:
         failures: list[str] = []
         for task_id, epoch in claimed.items():
             try:
-                self.control_store.abandon_task_claim(
-                    window_id=window_id,
-                    task_id=task_id,
-                    owner=self.owner,
-                    epoch=epoch,
-                    reason=reason,
-                )
+                if self.dispatch_permit is not None:
+                    self._release_unstarted_claim(window_id, task_id, epoch, reason=reason)
+                else:
+                    self.control_store.abandon_task_claim(
+                        window_id=window_id,
+                        task_id=task_id,
+                        owner=self.owner,
+                        epoch=epoch,
+                        reason=reason,
+                    )
             except TaskStoreError as exc:
                 failures.append(f"{task_id}:{type(exc).__name__}")
         self._refresh_claimed_goals(tuple(claimed))
@@ -1116,6 +1145,12 @@ class UnattendedCoordinator:
             "reasons": [reason],
             "cleanup_failures": failures,
         }
+
+    def _release_unstarted_claim(self, window_id: str, task_id: str, epoch: int, *, reason: str) -> None:
+        self._settle_dispatch(task_id, False)
+        self.control_store.release_unstarted_task_claim(
+            window_id=window_id, task_id=task_id, owner=self.owner, epoch=epoch, reason=reason,
+        )
 
     def _execute_with_claim_renewal(self, window_id: str, task_id: str, epoch: int) -> Any:
         self._claim_local.claim = (window_id, task_id, epoch)
@@ -1141,6 +1176,10 @@ class UnattendedCoordinator:
         per-task claim, reservation, durable lease and checkpoint recovery
         protocol intact; there is deliberately no aggregate batch database.
         """
+        if not self._dispatch_allowed():
+            self._abandon_claimed_before_dispatch(window_id=window_id, claimed=claimed,
+                                                  reason=_DISPATCH_PERMIT_DENIED)
+            return 0
 
         def execute_assignment(
             assignment: WorkerAssignment,
@@ -1202,6 +1241,24 @@ class UnattendedCoordinator:
                     failure_classification=final.failure_classification,
                     failure_detail=final.failure_detail,
                     reasons=("claim_completed",),
+                )
+            except _ExecutorDispatchRefused as exc:
+                reason = str(exc)
+                if reason == _DISPATCH_PERMIT_DENIED:
+                    try:
+                        self._release_unstarted_claim(window_id, task_id, epoch, reason=reason)
+                    except TaskStoreError as cleanup:
+                        reason = str(cleanup)
+                    else:
+                        return WorkerExecutionResult(
+                            worker_id=assignment.worker_id, task_id=task_id, execution_id="",
+                            success=False, validation_exit_code=-1, reasons=(_DISPATCH_PERMIT_DENIED,),
+                        )
+                return WorkerExecutionResult(
+                    worker_id=assignment.worker_id, task_id=task_id, execution_id="",
+                    success=False, validation_exit_code=-1,
+                    failure_classification="claim_dispatch_unconfirmed", failure_detail=reason,
+                    reasons=("claim_dispatch_unconfirmed",),
                 )
             except Exception as exc:
                 detail = _failure_detail(exc)
@@ -1276,25 +1333,26 @@ class UnattendedCoordinator:
             for result in worker_results
         )
         self._executions += completed
+        skipped = [result for result in worker_results
+                   if _DISPATCH_PERMIT_DENIED in (result.get("reasons") or ())]
+        failures = [result for result in worker_results if not result.get("success") and result not in skipped]
         self._last_batch = {
             "accepted": bool(team_result.get("accepted", False)),
-            "size": len(worker_results),
+            "size": len(worker_results) - len(skipped),
             "task_ids": [str(result.get("task_id", "")) for result in worker_results],
-            "reasons": list(team_result.get("reasons") or []),
+            "reasons": ([_DISPATCH_PERMIT_DENIED] if skipped and not failures
+                        else list(team_result.get("reasons") or [])),
             "failures": [
                 {
                     "task_id": str(result.get("task_id", "")),
                     "classification": str(result.get("failure_classification", "")),
                     "detail": str(result.get("failure_detail", ""))[:220],
                 }
-                for result in worker_results
-                if not bool(result.get("success"))
+                for result in failures
             ],
+            **({"skipped_task_ids": [str(result.get("task_id", "")) for result in skipped]} if skipped else {}),
         }
-        failed = next(
-            (result for result in worker_results if not bool(result.get("success"))),
-            None,
-        )
+        failed = failures[0] if failures else None
         if failed is not None and not self._last_error.startswith("goal_escalation_failed:"):
             # Never mask an escalation error raised while refreshing this batch's goals.
             self._last_error = f"task_unsuccessful:{failed.get('task_id', '')}"
@@ -1358,7 +1416,7 @@ class UnattendedCoordinator:
                 self.control_store.refresh_goal_status(goal_id)
             except TaskStoreError as exc:
                 self._last_error = f"goal_refresh_failed:{type(exc).__name__}"
-            if self.goal_escalator is not None:
+            if self.goal_escalator is not None and self._dispatch_allowed():
                 try:
                     self.goal_escalator(goal_id)
                 except Exception as exc:  # noqa: BLE001 - escalation must never break the loop
@@ -1671,8 +1729,27 @@ class UnattendedCoordinator:
             self._group_sync_at = now_m
             self._last_error = f"group_sync_failed:{type(exc).__name__}"
 
+    def _begin_executor_dispatch(self, task_id: str) -> None:
+        if self.dispatch_permit is None:
+            return
+        claim = getattr(self._claim_local, "claim", None)
+        if claim is None or claim[1] != task_id:
+            raise _ExecutorDispatchRefused("coordinator_claim_fenced")
+        window_id, _, epoch = claim
+        try:
+            self.control_store.begin_permitted_task_dispatch(
+                window_id=window_id, task_id=task_id, owner=self.owner, epoch=epoch,
+                dispatch_permit=self._dispatch_allowed,
+            )
+        except TaskStoreError as exc:
+            raise _ExecutorDispatchRefused(str(exc)) from exc
+        except sqlite3.Error as exc:
+            raise _ExecutorDispatchRefused("dispatch_claim_store_unavailable") from exc
+        self._settle_dispatch(task_id, True)
+
     def _execute_task(self, task_id: str) -> Any:
         if self.task_executor is not None:
+            self._begin_executor_dispatch(task_id)
             return self.task_executor(task_id)
         task = self.store.get_task(task_id)
         durable_identity_available = bool(
@@ -1681,6 +1758,7 @@ class UnattendedCoordinator:
         if task.executor_kind == "deterministic_fixture" and not durable_identity_available:
             if task.status != "QUEUED":
                 raise TaskStoreError(f"fixture_task_not_queued:{task.status}")
+            self._begin_executor_dispatch(task_id)
             return TaskExecutionService(store=self.store, router=self.router).execute(
                 task_id, workspace_root=self.workspace_root
             )
@@ -1692,11 +1770,13 @@ class UnattendedCoordinator:
                     input_payload={"task_id": task_id, "status": task.status}):
                 raise TaskStoreError("quota_resume_authority_revoked")
             self.control_store.check_strict_task_admission(window_id, task_id)
+            self._begin_executor_dispatch(task_id)
             if task.orchestration_mode == "single":
                 return self._resume_interrupted_durable(
                     task_id, lambda tid: durable.resume_single(task_id=tid, lease_owner=self.owner))
             return self._resume_interrupted_durable(
                 task_id, lambda tid: durable.resume_sequential_team(task_id=tid, lease_owner=self.owner))
+        self._begin_executor_dispatch(task_id)
         if task.orchestration_mode == "single":
             return durable.execute_durable_single(
                 task_id=task_id, workspace_root=self.workspace_root, lease_owner=self.owner

@@ -3302,7 +3302,9 @@ class PlatformControlStore:
         feedback_identity: Mapping[str, str] | None = None,
         expected_binding: str | None = None,
         skip_quota_admission: bool = False,
+        dispatch_permit: Callable[[], bool] | None = None,
     ) -> tuple[int, AutonomousWindowRecord]:
+        """Admit work; an optional fresh-task permit must be local and non-blocking."""
         with self._lock:
             return self._claim_task_locked(
                 window_id=window_id,
@@ -3312,7 +3314,23 @@ class PlatformControlStore:
                 feedback_identity=feedback_identity,
                 expected_binding=expected_binding,
                 skip_quota_admission=skip_quota_admission,
+                dispatch_permit=dispatch_permit,
             )
+
+    @staticmethod
+    def _unstarted_permit_marker(owner: str, epoch: int) -> str:
+        return canonical_json({"fresh_permit_claim": {"owner": owner, "epoch": epoch}})
+
+    @staticmethod
+    def _has_prior_dispatch(cur: sqlite3.Cursor, task_id: str) -> bool:
+        return cur.execute(
+            "SELECT 1 FROM durable_runs WHERE task_id = ? "
+            "UNION ALL SELECT 1 FROM task_usage_observations WHERE task_id = ? "
+            "UNION ALL SELECT 1 FROM task_events WHERE task_id = ? "
+            "AND type IN ('EXECUTOR_RUNNING', 'EXECUTOR_PROGRESS', 'EXECUTOR_COMPLETED', 'EXECUTOR_FINISHED') "
+            "LIMIT 1",
+            (task_id, task_id, task_id),
+        ).fetchone() is not None
 
     def _claim_task_locked(
         self,
@@ -3324,11 +3342,14 @@ class PlatformControlStore:
         feedback_identity: Mapping[str, str] | None = None,
         expected_binding: str | None = None,
         skip_quota_admission: bool = False,
+        dispatch_permit: Callable[[], bool] | None = None,
     ) -> tuple[int, AutonomousWindowRecord]:
         now_ms = _utc_now_ms()
         cur = self._conn.cursor()
         try:
             cur.execute("BEGIN IMMEDIATE")
+            if dispatch_permit is not None and dispatch_permit() is not True:
+                raise TaskStoreError("dispatch_permit_denied")
             window = cur.execute(
                 "SELECT * FROM platform_autonomous_windows WHERE id = ?", (window_id,)
             ).fetchone()
@@ -3408,6 +3429,12 @@ class PlatformControlStore:
                 "ORDER BY claim_epoch DESC LIMIT 1",
                 (task_id, window_id),
             ).fetchone()
+            if dispatch_permit is not None and (
+                task["status"] != "QUEUED" or self._has_prior_dispatch(cur, task_id)
+                or cur.execute("SELECT 1 FROM platform_budget_reservations "
+                               "WHERE task_id = ? AND state = 'ACTIVE'", (task_id,)).fetchone()
+            ):
+                raise TaskStoreError("dispatch_permit_requires_fresh_task")
             quota_input = cur.execute("SELECT * FROM platform_quota_admissions WHERE task_id=?", (task_id,)).fetchone()
             quota_verdict = None
             if quota_input is not None:
@@ -3538,6 +3565,14 @@ class PlatformControlStore:
                     "UPDATE platform_autonomous_windows SET tasks_started = tasks_started + 1, updated_at = ? WHERE id = ?",
                     (_utc_now(), window_id),
                 )
+            if dispatch_permit is not None:
+                cur.execute(
+                    "UPDATE platform_budget_reservations SET settlement_json = ? "
+                    "WHERE task_id = ? AND claim_epoch = ? AND window_id = ?",
+                    (self._unstarted_permit_marker(owner, epoch), task_id, epoch, window_id),
+                )
+                if dispatch_permit() is not True:
+                    raise TaskStoreError("dispatch_permit_denied")
             cur.execute("COMMIT")
             return epoch, self.get_window(window_id)
         except TaskStoreError:
@@ -3594,6 +3629,52 @@ class PlatformControlStore:
             count_completion=False,
             receipt_reason="coordinator_execution_failed",
             receipt_result=reason[:220],
+        )
+
+    def begin_permitted_task_dispatch(
+        self, *, window_id: str, task_id: str, owner: str, epoch: int,
+        dispatch_permit: Callable[[], bool],
+    ) -> None:
+        """Consume the exact claim's right to release before handing it to the executor."""
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute("BEGIN IMMEDIATE")
+            try:
+                if not self._window_current_locked(window_id):
+                    raise TaskStoreError("dispatch_permit_denied")
+                if self._has_prior_dispatch(cur, task_id) or cur.execute(
+                    "SELECT 1 FROM tasks WHERE id = ? AND status = 'QUEUED'", (task_id,),
+                ).fetchone() is None:
+                    raise TaskStoreError("coordinator_claim_dispatch_unconfirmed")
+                consumed = cur.execute(
+                    "UPDATE platform_budget_reservations SET settlement_json = '{}' "
+                    "WHERE task_id = ? AND claim_epoch = ? AND window_id = ? AND state = 'ACTIVE' "
+                    "AND settlement_json = ? AND EXISTS ("
+                    "SELECT 1 FROM platform_coordinator_claims c WHERE c.task_id = ? "
+                    "AND c.window_id = ? AND c.owner = ? AND c.epoch = ? AND c.status = 'ACTIVE' "
+                    "AND c.expires_at_ms > ?)",
+                    (task_id, epoch, window_id, self._unstarted_permit_marker(owner, epoch),
+                     task_id, window_id, owner, epoch, _utc_now_ms()),
+                )
+                if consumed.rowcount != 1:
+                    raise TaskStoreError("coordinator_claim_fenced")
+                if dispatch_permit() is not True:
+                    raise TaskStoreError("dispatch_permit_denied")
+                cur.execute("COMMIT")
+            except BaseException:
+                if self._conn.in_transaction:
+                    cur.execute("ROLLBACK")
+                raise
+
+    def release_unstarted_task_claim(
+        self, *, window_id: str, task_id: str, owner: str, epoch: int,
+        reason: str = "dispatch_not_started",
+    ) -> None:
+        """Release a fresh claim the owning coordinator never passed to an executor."""
+        self._finalize_task_claim(
+            window_id=window_id, task_id=task_id, owner=owner, epoch=epoch,
+            claim_status="RETIRED", count_completion=False, unstarted=True,
+            receipt_reason="coordinator_claim_released", receipt_result=reason[:220],
         )
 
     def complete_task_claim(
@@ -3666,6 +3747,7 @@ class PlatformControlStore:
         in_transaction: bool = False,
         quota_usage_before: Sequence[str] | None = None,
         attempt_elapsed_seconds: float | None = None,
+        unstarted: bool = False,
     ) -> str:
         """Fence a claim and reconcile its reservation exactly once.
 
@@ -3673,7 +3755,7 @@ class PlatformControlStore:
         receipt. It cannot create usage, change a budget or bypass the fence.
         """
 
-        if claim_status not in {"COMPLETE", "FAILED"}:
+        if claim_status not in ({"RETIRED"} if unstarted else {"COMPLETE", "FAILED"}):
             raise TaskStoreError("invalid_coordinator_claim_terminal")
         with self._lock:
             cur = self._conn.cursor()
@@ -3709,10 +3791,16 @@ class PlatformControlStore:
                     (window_id,),
                 ).fetchone()
                 task = cur.execute(
-                    "SELECT executor_kind, execution_id, failure_classification, failure_detail FROM tasks WHERE id = ?", (task_id,)
+                    "SELECT status, executor_kind, execution_id, failure_classification, failure_detail "
+                    "FROM tasks WHERE id = ?", (task_id,)
                 ).fetchone()
                 if window is None or task is None:
                     raise TaskStoreError("budget_reconciliation_subject_missing")
+                if unstarted:
+                    if (task["status"] != "QUEUED" or int(window["tasks_started"]) < 1
+                            or reservation["settlement_json"] != self._unstarted_permit_marker(owner, epoch)
+                            or self._has_prior_dispatch(cur, task_id)):
+                        raise TaskStoreError("coordinator_claim_dispatch_unconfirmed")
                 all_observations = cur.execute(
                     "SELECT observation.* FROM task_usage_observations AS observation "
                     "LEFT JOIN platform_usage_charges AS charge "
@@ -3764,7 +3852,7 @@ class PlatformControlStore:
                 partial_count = sum(1 for o in observations if o["status"] == "PARTIAL")
                 has_partial = partial_count > 0
                 from .real_settlement import is_confirmed_pre_dispatch_zero
-                pre_dispatch_zero = not observations and is_confirmed_pre_dispatch_zero(cur, task_id, task)
+                pre_dispatch_zero = not observations and (unstarted or is_confirmed_pre_dispatch_zero(cur, task_id, task))
                 if not observations and task["executor_kind"] != "deterministic_fixture" and not pre_dispatch_zero:
                     usage_unknown = True
                     unknown_count = 1
@@ -3863,6 +3951,8 @@ class PlatformControlStore:
                 ]
                 if count_completion:
                     assignments.append("tasks_completed = tasks_completed + 1")
+                if unstarted:
+                    assignments.append("tasks_started = tasks_started - 1")
                 # Owner decision 2026-11-09: in an Owner window a free model's usage does not
                 # count toward the Owner's token or cost cap (only Claude and Codex are paid).
                 # The observation and the reservation state stay as recorded; only the window
@@ -3944,7 +4034,7 @@ class PlatformControlStore:
                     capability="execute_task",
                     repository=self.task_store.get_task(task_id).repository,
                     subject_id=task_id,
-                    decision="allowed",
+                    decision="denied" if unstarted else "allowed",
                     reason=receipt_reason,
                     input_payload={"task_id": task_id, "claim_epoch": epoch},
                     result=f"{receipt_result}:{reservation_state}",
