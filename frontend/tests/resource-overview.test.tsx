@@ -100,6 +100,28 @@ describe("resource overview", () => {
     expect(screen.queryByRole("button", { name: "取消关联" })).toBeNull();
   });
 
+  it("preserves missing usage in the rendered summary and card", async () => {
+    vi.spyOn(getDefaultModelControlClient(), "getResources").mockResolvedValue(normalizeResourceOverview({
+      resources: [{ ...PAYLOAD.resources[0], token_usage: undefined, observed_usage: { status: "unavailable" } }],
+    }));
+    renderWithProviders(<ResourceOverview />);
+    expect(await screen.findByTestId("resource-summary")).toHaveTextContent("合计用量未知");
+    expect(screen.getByTestId("resource-chatgpt-account")).toHaveTextContent("用量未知");
+    expect(screen.getByTestId("diagnostic-usage-total")).toHaveAttribute("data-state", "UNKNOWN");
+    expect(screen.getByTestId("diagnostic-usage-chatgpt-account")).toHaveAttribute("data-state", "UNKNOWN");
+  });
+
+  it("keeps metered tasks visible alongside disabled connections", async () => {
+    vi.spyOn(getDefaultModelControlClient(), "getResources").mockResolvedValue(normalizeResourceOverview({
+      ...PAYLOAD,
+      resources: [PAYLOAD.resources[0], { ...PAYLOAD.resources[1], enabled: false,
+        token_usage: { tasks_with_tokens: 0, input: 0, output: 0 } }],
+    }));
+    renderWithProviders(<ResourceOverview />);
+    expect(await screen.findByTestId("diagnostic-usage-total")).toHaveAttribute("data-state", "OBSERVED");
+    expect(screen.getByTestId("diagnostic-usage-sense")).toHaveAttribute("data-state", "DISABLED");
+  });
+
   it("normalizes the API without inventing numbers", () => {
     const overview = normalizeResourceOverview({
       resources: [{ connection_id: "x", quota: { state: "OBSERVED", windows: [{ window: "weekly", used_percent: 140 }] },

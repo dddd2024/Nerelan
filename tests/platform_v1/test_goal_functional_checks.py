@@ -13,7 +13,8 @@ from reverse_agent.platform_v1.run_store import TaskStore, TaskStoreError
 
 
 @pytest.fixture
-def goal_checks(tmp_path, monkeypatch):
+def goal_checks(tmp_path, monkeypatch, request):
+    repository = getattr(request, "param", "owner/functional")
     root = tmp_path / "source"
     root.mkdir()
     def git(*args):
@@ -26,7 +27,7 @@ def goal_checks(tmp_path, monkeypatch):
     git("config", "--local", "core.autocrlf", "true")
     git("config", "user.name", "Functional acceptance")
     git("config", "user.email", "fixture@example.invalid")
-    git("remote", "add", "origin", "https://github.com/owner/functional.git")
+    git("remote", "add", "origin", f"https://github.com/{repository}.git")
     (root / "app.py").write_text("value = 1\n", encoding="utf-8")
     (root / "test_app.py").write_text("from app import value\ndef test_requested():\n    assert value == 2\n", encoding="utf-8")
     (root / ".gitignore").write_text("__pycache__/\n.pytest_cache/\n", encoding="utf-8")
@@ -36,7 +37,7 @@ def goal_checks(tmp_path, monkeypatch):
     store = TaskStore(str(tmp_path / "tasks.sqlite3"))
     control = PlatformControlStore(store)
     service = GoalService(store=store, control_store=control)
-    goal = service.create({"objective": "Implement value two", "repository": "owner/functional",
+    goal = service.create({"objective": "Implement value two", "repository": repository,
                            "idempotency_key": "functional", "executor_kind": "opencode", "orchestration_mode": "single",
                            "binding_ref": "local-test-binding"})
     now = datetime.now(timezone.utc)
