@@ -7,9 +7,13 @@ nothing told routing, because availability was replayed from task rows only.
 """
 from __future__ import annotations
 
+import json
 import sqlite3
 import time
 from datetime import datetime, timezone
+from types import SimpleNamespace
+
+import pytest
 
 from reverse_agent.platform_v1.trusted_host import (
     PLANNER_REPEAT_REASON, PLANNER_REPEAT_TTL_SECONDS, _planner_history_rows)
@@ -241,3 +245,165 @@ def test_opencode_unprefixed_model_failures_count():
         _attempt(conn, "FAILED", code, now - 200)
         _attempt(conn, "FAILED", code, now - 100)
         assert [r["failure_classification"] for r in _planner_history_rows(conn)[BINDING]] == [PLANNER_REPEAT_REASON]
+
+
+def _quota_retry_host(monkeypatch, tmp_path):
+    from test_model_router import fixture_host
+    from reverse_agent.platform_v1.run_store import TaskStore
+    from reverse_agent.platform_v1.model_availability import AvailabilityCache
+
+    host = fixture_host(monkeypatch, tmp_path)
+    host._task_store = TaskStore(db_path=str(tmp_path / "tasks.sqlite3"))
+    _planning_table(host._task_store._conn)
+    host._store.upsert_connection({"connection_id": "gateway", "name": "Gateway", "provider": "openai-compatible",
+                                   "base_url": "http://127.0.0.1:3425/v1", "auth_method": "none"})
+    routes = {"m3": "minimax-code/MiniMax-M3", "sibling": "group/m3-flash",
+              "glm": "group/glm", "other": "second/MiniMax-M3", "weak": "other/small",
+              "paid": "other/paid"}
+    for ref, model in routes.items():
+        host._store.upsert_binding({"binding_id": ref, "name": ref, "executor_id": "opencode",
+                                    "connection_id": "gateway", "model_id": model})
+    overrides = {ref: {"cost_class": cost, "tiers": {"research_design": 4}}
+                 for ref, cost in (("m3", "free"), ("sibling", "free"), ("glm", "subscription"),
+                                   ("other", "subscription"), ("paid", "paid_api"))}
+    overrides["weak"] = {"cost_class": "free"}
+    policy = {"bindings": overrides, "groups": {
+        "group/m3-flash": {"identity": "m3-flash", "members": ["minimax-code/MiniMax-M3.1-Flash"]},
+        "group/glm": {"identity": "glm-5.3", "members": ["trae-cn/glm-5.3"]}}}
+    (tmp_path / "model_routing_overrides.json").write_text(json.dumps(policy))
+    host._store.refresh_executor_availability(lambda: {"opencode": "fixture/opencode"})
+    now = time.time()
+    host._magpie_provider_accounts = {"minimax-code": ["fixture"]}
+    host._magpie_account_readings = {"fixture": {
+        "provider": "minimax-code", "account_ref": "fixture", "state": "FRESH", "observed_at": _iso(now - 60),
+        "windows": [{"name": "Credits", "used_percent": 100}]}}
+    host._availability_cache = AvailabilityCache()
+    binding = host._store.get_binding_public("m3")
+    connection = host._store.get_connection_public("gateway")
+    host._availability_cache.remember(binding, connection, {
+        "state": "AVAILABLE", "reason": "verified_request", "observed_at": now - 1800, "expires_at": now + 3600})
+    runnable = {"m3", "sibling", "glm", "weak", "paid"}
+    monkeypatch.setattr(host, "_runnable_bindings", lambda: runnable)
+    goal = SimpleNamespace(id="goal-retry", revision=1)
+    conn = host._task_store._conn
+    conn.execute("INSERT INTO platform_goal_planning_usage "
+                 "(goal_id, goal_revision, executor_kind, binding_ref, status, error, created_at, settled_at) "
+                 "VALUES (?, 1, 'opencode', 'm3', 'FAILED', 'quota_exhausted', ?, ?)",
+                 (goal.id, _iso(now - 400), _iso(now - 90)))
+    conn.commit()
+    return host, goal, runnable
+
+
+def test_planner_quota_retry_reroutes_at_required_tier_or_waits(monkeypatch, tmp_path):
+    from reverse_agent.platform_v1.run_store import TaskStoreError
+    import random
+
+    host, goal, runnable = _quota_retry_host(monkeypatch, tmp_path)
+    try:
+        assert host._resolve_agent_role("planner") == ("opencode", "m3")
+        monkeypatch.setattr(random, "random", lambda: 0.)
+        assert host._resolve_planner_for_goal(goal) == ("opencode", "glm")
+        runnable.remove("glm")
+        with pytest.raises(TaskStoreError, match="no_runnable_model"):
+            host._resolve_planner_for_goal(goal)
+        runnable.add("other")  # Same model name on a different upstream can still serve.
+        assert host._resolve_planner_for_goal(goal) == ("opencode", "other")
+        host._store.put_agent_roster({"roles": {"planner": {"binding_id": "m3", "pin": True}}})
+        with pytest.raises(TaskStoreError, match="pinned_model_unavailable"):
+            host._resolve_planner_for_goal(goal)
+    finally:
+        host._task_store._conn.close()
+
+
+def test_planner_quota_retry_uses_only_the_same_revision_and_a_live_settlement(monkeypatch, tmp_path):
+    host, goal, _ = _quota_retry_host(monkeypatch, tmp_path)
+    db = host._task_store._conn
+    try:
+        assert host._resolve_planner_for_goal(SimpleNamespace(id="other", revision=1))[1] == "m3"
+        assert host._resolve_planner_for_goal(SimpleNamespace(id=goal.id, revision=2))[1] == "m3"
+        now = time.time()
+        for status, error, stamp in [
+            ("FAILED", "quota_exhausted", ""), ("FAILED", "quota_exhausted", _iso(now - 3601)),
+            ("FAILED", "quota_exhausted", _iso(now + 60)), ("RUNNING", "quota_exhausted", _iso(now)),
+            ("PLANNED", "", _iso(now)), ("FAILED", "timeout", _iso(now)),
+            ("FAILED", "quota_exhausted:host_refusal", _iso(now)),
+        ]:
+            db.execute("UPDATE platform_goal_planning_usage SET status=?, error=?, settled_at=?",
+                       (status, error, stamp))
+            assert host._resolve_planner_for_goal(goal)[1] == "m3"
+        db.execute("UPDATE platform_goal_planning_usage SET error='quota_exhausted', settled_at=?", (_iso(now - 90),))
+        monkeypatch.setattr(host, "_quota_reset_released", lambda ref, when: ref == "m3")
+        assert host._resolve_planner_for_goal(goal)[1] == "m3"
+    finally:
+        db.close()
+
+
+def test_successive_quota_refusals_do_not_ping_pong_or_survive_a_successful_plan(monkeypatch, tmp_path):
+    from reverse_agent.platform_v1.run_store import TaskStoreError
+    host, goal, _ = _quota_retry_host(monkeypatch, tmp_path)
+    db = host._task_store._conn
+    try:
+        stamp = _iso(time.time() - 30)
+        db.execute("INSERT INTO platform_goal_planning_usage "
+                   "(goal_id, binding_ref, status, error, created_at, settled_at) "
+                   "VALUES (?, 'glm', 'FAILED', 'quota_exhausted', ?, ?)", (goal.id, stamp, stamp))
+        with pytest.raises(TaskStoreError, match="no_runnable_model"):
+            host._resolve_planner_for_goal(goal)
+        db.execute("UPDATE platform_goal_planning_usage SET status='PLANNED',error='' WHERE binding_ref='glm'")
+        assert host._resolve_planner_for_goal(goal)[1] == "m3"
+    finally:
+        db.close()
+
+
+def test_planner_refusal_scopes_only_to_a_confirmed_exhausted_account(monkeypatch, tmp_path):
+    host, _, _ = _quota_retry_host(monkeypatch, tmp_path)
+    try:
+        reading = host._magpie_account_readings["fixture"]
+        window = reading["windows"][0]
+        groups = host._routing_groups()
+        held = host._store.get_binding_public("m3")
+        sibling = host._store.get_binding_public("sibling")
+        connection = host._store.get_connection_public("gateway")
+
+        def shares():
+            return host._shares_spent_planner_account(held, sibling, connection, groups, time.time() - 90)
+
+        assert shares()
+        window["used_percent"] = 92
+        assert not shares()
+        window["used_percent"] = 100
+        reading["state"] = "STALE"
+        assert not shares()
+        reading["state"] = "FRESH"
+        host._magpie_provider_accounts["minimax-code"].append("another")
+        assert not shares()
+        host._magpie_provider_accounts["minimax-code"].pop()
+        groups["group/m3-flash"]["members"].append("second/MiniMax-M3.1-Flash")
+        assert not shares()
+        groups["group/m3-flash"]["members"].pop()
+        host._availability_cache.remember(held, connection, {
+            "state": "AVAILABLE", "reason": "verified_request", "observed_at": time.time() - 30,
+            "expires_at": time.time() + 300})
+        assert not shares()
+    finally:
+        host._task_store._conn.close()
+
+
+@pytest.mark.parametrize("block", ["cooling", "unknown", "unavailable", "owner_excluded"])
+def test_exhausted_planner_waits_without_a_ready_allowed_alternative(monkeypatch, tmp_path, block):
+    from reverse_agent.platform_v1.run_store import TaskStoreError
+    host, goal, _ = _quota_retry_host(monkeypatch, tmp_path)
+    try:
+        if block == "cooling":
+            monkeypatch.setattr(host, "_quota_check", lambda *a, **k: {"reason": "liveness_cooldown"})
+        elif block == "owner_excluded":
+            path = tmp_path / "model_routing_overrides.json"
+            policy = json.loads(path.read_text())
+            policy["bindings"]["glm"]["exclude"] = True
+            path.write_text(json.dumps(policy))
+        else:
+            monkeypatch.setattr(host, "_routing_availability", lambda *a, **k: {"state": block.upper()})
+        with pytest.raises(TaskStoreError, match="no_runnable_model"):
+            host._resolve_planner_for_goal(goal)
+    finally:
+        host._task_store._conn.close()

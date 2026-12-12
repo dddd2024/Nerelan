@@ -1096,7 +1096,8 @@ class CombinedTrustedHost:
                             probe_availability: bool = True, avoid_bindings: Sequence[str] = (),
                             stall_tier: int | None = None, quota_held_binding: str = "",
                             quota_preferred_tier: int = 0, review_outlook: Any = None,
-                            stall_floor_bindings: Sequence[str] | None = None) -> dict[str, Any]:
+                            stall_floor_bindings: Sequence[str] | None = None,
+                            planner_refusals: Mapping[str, float] | None = None) -> dict[str, Any]:
         """Route across the entire runnable catalog, including discovered connections."""
         if (task.kind == "review" or task.agent_role == "reviewer") and task.artifact_input is None:
             raise TaskStoreError("model_review_artifact_input_required")
@@ -1169,6 +1170,8 @@ class CombinedTrustedHost:
         from .resource_allowances import effective_cost
         allowances = self._resource_allowances(refresh=not forecast)
         allowance_now = time.time()
+        if planner_refusals:
+            quota_held_binding = next(iter(planner_refusals))
         pool_limits = effective_pool_limits(owner)
         in_flight_by_upstream = None if forecast else self._in_flight_by_upstream(
             by_id, connections, exclude_task_id=getattr(task, "id", None), pool_limits=pool_limits,
@@ -1179,8 +1182,14 @@ class CombinedTrustedHost:
         account_inputs = {}
         records = None
         for binding in bindings:
-            throughput_estimate = throughput.estimate(binding["binding_id"], task.kind, task.difficulty)
             connection = connections.get(binding["connection_id"], {})
+            if planner_refusals and (binding["binding_id"] in planner_refusals or any(
+                    self._shares_spent_planner_account(by_id[ref], binding, connection, owner.get("groups", {}), hit)
+                    for ref, hit in planner_refusals.items() if ref in by_id)):
+                # Keep the quota retry floor, but omit the refused route before
+                # model-identity matching: another provider may serve the same model.
+                continue
+            throughput_estimate = throughput.estimate(binding["binding_id"], task.kind, task.difficulty)
             native = connection.get("auth_method") == "external_cli_session"
             # Magpie's time-limited allowances and expiring credits (#1471) adjust the class.
             cost_class, resources = effective_cost(binding, connection, owner, allowances, now=allowance_now)
@@ -1306,6 +1315,11 @@ class CombinedTrustedHost:
                 runnable=binding["binding_id"] in runnable)
             candidates.append(candidate)
         inherit_group_availability(candidates, owner.get("groups", {}), paced_providers)
+        if planner_refusals:
+            # A cached unverified route or a cooling upstream is not a ready replacement.
+            candidates = [c for c in candidates if c["availability"].get("state") in {"AVAILABLE", "READY"}
+                          and (c.get("quota") or {}).get("reason") != "liveness_cooldown"
+                          and (c.get("quota") or {}).get("decision") != "error"]
         # Legacy labels only identify optional pins; unpinned tasks use the full pool.
         entry = self._store.get_agent_roster_public()["roles"].get(role, {})
         # A Goal's pin names its authoring route; a review is never pinned to it, because the
@@ -2022,6 +2036,58 @@ class CombinedTrustedHost:
                           ((task, "instruction"), (task, "title"), (goal, "title")))
         return 16384 + 256 + 512 + len(prompt.encode("utf-8"))
 
+    def _resolve_planner_for_goal(self, goal: Any) -> tuple[str, str]:
+        """A settled refusal belongs to this planning retry, not general task history."""
+        from .goal_service import PlannedTask
+        from .quota_guard import LIMIT_HIT_HOLD_SECONDS
+        with self._task_store._lock:
+            rows = self._task_store._conn.execute(
+                "SELECT binding_ref, status, error, settled_at FROM platform_goal_planning_usage "
+                "WHERE goal_id=? AND goal_revision=? ORDER BY id DESC LIMIT ?",
+                (goal.id, goal.revision, PLANNER_HISTORY_ROWS)).fetchall()
+        refused: dict[str, float] = {}
+        now = time.time()
+        for row in rows:
+            if row["status"] != "FAILED":
+                break
+            if row["error"] not in {"quota_exhausted", "agent_planner_error:quota_exhausted"}:
+                continue
+            hit_at = _iso_epoch(row["settled_at"])
+            ref = row["binding_ref"]
+            if (ref and ref not in refused and hit_at is not None
+                    and 0 <= now - hit_at < LIMIT_HIT_HOLD_SECONDS and not self._quota_reset_released(ref, hit_at)):
+                refused[ref] = hit_at
+        if not refused:
+            return self._resolve_agent_role("planner")
+        # Keep the normal planner's unprivileged resolution. The Goal identifies
+        # the attempt only and grants no paid admission or new probing authority.
+        task = PlannedTask("planner", "Plan", "Plan", agent_role="planner", difficulty=4, kind="research_design")
+        decision = self._resolve_task_model(task, planner_refusals=refused)
+        return decision["executor_kind"], decision["binding_ref"]
+
+    def _shares_spent_planner_account(
+        self, held: Mapping[str, Any], binding: Mapping[str, Any], connection: Mapping[str, Any],
+        groups: Mapping[str, Any], hit_at: float,
+    ) -> bool:
+        """Only extend a planner refusal to a corroborated sole gateway upstream."""
+        from .resource_allowances import gateway_connection
+        from .routing_inputs import group_members, routing_group_id, upstream_namespace
+        if held.get("connection_id") != binding["connection_id"] or not gateway_connection(connection):
+            return False
+
+        def providers(route: Mapping[str, Any]) -> set[str]:
+            model = route["model_id"]
+            members = group_members(model, groups) if routing_group_id(model) else (model,)
+            return {upstream_namespace(member) for member in members}
+
+        failed = providers(held)
+        if len(failed) != 1 or "" in failed or providers(binding) != failed:
+            return False
+        # The same provider name alone is insufficient. Check each model's
+        # actual entitlement, account uniqueness, freshness and reset window.
+        return bool(self._gateway_upstream_exhausted(held, connection, verified_after=hit_at)
+                    and self._gateway_upstream_exhausted(binding, connection, verified_after=hit_at))
+
     def _resolve_agent_role(self, role: str) -> tuple[str, str]:
         """Legacy role resolution; planning also uses the task-aware candidate pool."""
         if role == "planner":
@@ -2357,7 +2423,8 @@ class CombinedTrustedHost:
             return {"decision": "error", "reason": "quota_check_failed"}
 
     def _gateway_upstream_exhausted(self, binding: Mapping[str, Any],
-                                    connection: Mapping[str, Any]) -> dict[str, Any] | None:
+                                    connection: Mapping[str, Any], *,
+                                    verified_after: float | None = None) -> dict[str, Any] | None:
         """A Magpie gateway binding whose own upstream account Magpie reads as used up (#1533).
 
         Native logins get this from ``quota_guard.check``; a gateway binding had no such
@@ -2381,7 +2448,8 @@ class CombinedTrustedHost:
             members = [model_id]
         if not members:
             return None
-        self._subscription_quotas()
+        if verified_after is None:  # Planner retries already read the pool once for this selection.
+            self._subscription_quotas()
         allowances = getattr(self, "_magpie_allowances", None) or {}
         readings = getattr(self, "_magpie_account_readings", {})
         accounts = {str(key).lower(): refs for key, refs in getattr(self, "_magpie_provider_accounts", {}).items()}
@@ -2414,7 +2482,7 @@ class CombinedTrustedHost:
             # An unlimited window is room, never exhaustion; a promotion's own end is not a reset.
             if not relevant or any(w.get("unlimited") or w.get("free_until") for w in relevant):
                 return None
-            if CombinedTrustedHost._upstream_verified(self, member, connection, allowances, now=now):
+            if CombinedTrustedHost._upstream_verified(self, member, connection, allowances, now=now, after=verified_after):
                 # The account served a real request the reading says it cannot: what it
                 # answered beats what the reading estimates (trae-cn on 2026-12-08 read
                 # 100 % used while serving ~100 calls a day). A refusal still wins: a
@@ -2434,7 +2502,7 @@ class CombinedTrustedHost:
                 "provider": members[0].split("/", 1)[0].lower(), "source": "magpie_gateway_reading"}
 
     def _upstream_verified(self, member: str, connection: Mapping[str, Any], allowances: Mapping[str, Any], *,
-                           now: float) -> bool:
+                           now: float, after: float | None = None) -> bool:
         """A binding that spends ``member``'s account credits holds a valid verified answer.
 
         Only evidence about the spent resource counts: a single-model binding of the same
@@ -2466,7 +2534,8 @@ class CombinedTrustedHost:
                 continue
             observed, expires = entry.get("observed_at"), entry.get("expires_at")
             if (entry.get("state") == "AVAILABLE" and type(observed) in (int, float)
-                    and type(expires) in (int, float) and observed <= now < expires):
+                    and type(expires) in (int, float) and observed <= now < expires
+                    and (after is None or observed > after)):
                 return True
         return False
 
