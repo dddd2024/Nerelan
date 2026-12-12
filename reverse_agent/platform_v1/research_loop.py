@@ -455,7 +455,7 @@ class ResearchLoop:
                             can_dispatch=lambda: not self._stop.is_set() and not self._campaign_end(campaign),
                         )
                     except TaskStoreError as exc:
-                        if str(exc) == "research_campaign_dispatch_closed":
+                        if str(exc) in {"research_campaign_dispatch_closed", "planning_dispatch_paused"}:
                             return
                         decision = getattr(exc, "decision", None)
                         if not isinstance(decision, dict):
