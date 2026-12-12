@@ -498,6 +498,7 @@ class AgentPlanner:
                     expected_artifact_digest=goal.artifact_digest,
                     tasks=fast_plan["tasks"],
                     acceptance_criteria=fast_plan["acceptance_criteria"],
+                    can_dispatch=can_dispatch,
                 )
                 job = PlanJob(
                     goal_id,
@@ -591,7 +592,7 @@ class AgentPlanner:
                 raise TaskStoreError("goal_changed_during_planning")
             self._goals.plan(goal.id, expected_revision=goal.revision, tasks=plan["tasks"],
                              acceptance_criteria=plan["acceptance_criteria"],
-                             expected_artifact_digest=goal.artifact_digest)
+                             expected_artifact_digest=goal.artifact_digest, can_dispatch=can_dispatch)
             outcome, error = "PLANNED", ""
         except ExecutorRuntimeError as exc:
             outcome, error = "FAILED", f"agent_planner_error:{_runtime_error_code(exc)}"

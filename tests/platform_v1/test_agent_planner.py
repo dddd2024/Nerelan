@@ -1,4 +1,5 @@
 """Planner agent: decomposition into role-tagged tasks (zero model calls)."""
+from contextlib import closing
 import json
 from pathlib import Path
 import subprocess
@@ -7,7 +8,7 @@ import sys
 import pytest
 
 from reverse_agent.platform_v1.agent_planner import (
-    AgentPlanner, build_planner_prompt, extract_plan, run_planner_cli,
+    AgentPlanner, PlannerOutput, build_planner_prompt, extract_plan, run_planner_cli,
 )
 from reverse_agent.platform_v1.claude_executor import ClaudeCodeExecutor
 from reverse_agent.platform_v1.control_store import PlatformControlStore
@@ -94,8 +95,8 @@ def test_extract_plan_rejects_bad_output(text, error):
         extract_plan(text)
 
 
-def _goals():
-    store = TaskStore(":memory:")
+def _goals(db_path=":memory:"):
+    store = TaskStore(db_path)
     control = PlatformControlStore(store)
     goals = GoalService(store=store, control_store=control)
     goal = goals.create({"objective": "Add a status page", "repository": "dddd2024/Nerelan",
@@ -143,6 +144,51 @@ def test_planner_job_saves_role_tagged_plan_without_launching(tmp_path):
     assert saved.status == "PLANNED"
     assert [task.get("agent_role") for task in saved.tasks] == ["complex", "coder", "simple"]
     assert goals.control_store.list_goal_tasks(goal.id) == () or len(goals.control_store.list_goal_tasks(goal.id)) == 0
+
+
+@pytest.mark.parametrize("cutoff", ["runner_return", "plan_commit"])
+def test_planner_cutoff_keeps_usage_without_publishing_the_plan(tmp_path, monkeypatch, cutoff):
+    path = str(tmp_path / "tasks.sqlite3")
+    goals, goal = _goals(path)
+    authorized = True
+
+    def run(**_):
+        nonlocal authorized
+        if cutoff == "runner_return":
+            authorized = False
+        usage = {"input_tokens": 7, "output_tokens": 3} if cutoff == "runner_return" else None
+        return PlannerOutput(json.dumps(PLAN), usage)
+
+    with closing(goals.store._conn), closing(TaskStore(path)._conn) as observer:
+        if cutoff == "plan_commit":
+            save = goals.control_store.save_goal_plan
+
+            def revoke_after_write(*args, **kwargs):
+                nonlocal authorized
+                result = save(*args, **kwargs)
+                assert result.status == "PLANNED"
+                committed = observer.execute(
+                    "SELECT status FROM platform_goals WHERE id = ?", (goal.id,),
+                ).fetchone()[0]
+                assert committed == "DRAFT"
+                authorized = False
+                return result
+
+            monkeypatch.setattr(goals.control_store, "save_goal_plan", revoke_after_write)
+        planner, calls = _planner(tmp_path, goals, run)
+        status = planner.start(goal.id, expected_revision=1, background=False, can_dispatch=lambda: authorized)
+        assert (status["status"], status["error"]) == ("FAILED", "research_campaign_dispatch_closed")
+        stored = goals.control_store.get_goal(goal.id)
+        assert stored.status == "DRAFT" and not stored.artifact_digest and not stored.tasks
+        with pytest.raises(TaskStoreError, match="research_campaign_dispatch_closed"):
+            planner.start(goal.id, expected_revision=1, background=False, can_dispatch=lambda: authorized)
+        assert len(calls) == 1
+        usage, = goals.control_store.list_goal_planning_usage(goal.id)
+        assert usage["status"] == "FAILED" and usage["cost_micro_units"] is None
+        if cutoff == "runner_return":
+            assert (usage["usage_status"], usage["input_units"], usage["output_units"]) == ("observed_tokens", 7, 3)
+        else:
+            assert (usage["usage_status"], usage["input_units"], usage["output_units"]) == ("unknown", None, None)
 
 
 def test_planner_failures_are_finite_and_leave_the_goal_unplanned(tmp_path):
