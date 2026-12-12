@@ -268,7 +268,8 @@ _LANDED_FOOTNOTE = re.compile(
 
 def _original_reset_time(text: str, posted: datetime) -> datetime | None:
     """Read an exact deadline in a plain sentence whose subject is the reset."""
-    if not plain_statement(text):
+    # The clock clause stands alone. A separate day qualifier may change its date.
+    if not plain_statement(text) or _TOMORROW.search(text):
         return None
     times: set[datetime] = set()
     for line in text.splitlines():

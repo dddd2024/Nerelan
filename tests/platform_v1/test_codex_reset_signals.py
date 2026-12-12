@@ -83,6 +83,10 @@ def test_full_original_supplies_reset_time_after_curated_anchor_verification():
      "2026-12-12T21:00:18Z", True),
     ("Global Codex reset.", "The Codex reset is scheduled at 8pm PST.",
      "2026-12-12T04:00:00Z", False),
+    ("Global Codex reset.", "Reset lands by EOD.",
+     "2026-12-12T07:59:00Z", False),
+    ("Global Codex reset.", "Tomorrow, we reset again. Reset lands by EOD.",
+     "2026-12-12T21:00:18Z", True),
 ])
 def test_original_uses_only_an_unambiguous_reset_deadline(summary, text, deadline, assumed):
     from reverse_agent.model_access.codex_reset_signals import routing_signal
