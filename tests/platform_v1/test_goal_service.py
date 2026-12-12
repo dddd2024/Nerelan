@@ -894,15 +894,7 @@ def test_server_session_error_escalates_while_local_session_missing_stays_blocke
     assert control.get_goal(goal.id).status == "BLOCKED"
 
 
-@pytest.mark.parametrize("previous_reason, previous_detail, avoid_prior", [
-    ("failed:deterministic_validation_failure", "functional_implementation_missing", True),
-    ("failed:deterministic_validation_failure", "artifact_consumer_implementation_missing", True),
-    ("failed:deterministic_validation_failure", "artifact_path_outside_allowlist", False),
-    ("model_review_repair:verified-review", "functional_implementation_missing", False),
-])
-def test_session_reroute_prefers_an_alternative_to_unchanged_prior_attempts(
-    case, previous_reason, previous_detail, avoid_prior,
-):
+def _replace_attempt_for_no_change(case, previous_reason, previous_detail):
     from reverse_agent.platform_v1.functional_validation import freeze_contract
 
     _, base, store, control, service, goal, _, first = case
@@ -919,6 +911,21 @@ def test_session_reroute_prefers_an_alternative_to_unchanged_prior_attempts(
     control.escalate_goal_task(goal.id, goal_revision=goal.revision, plan_task_id="T001",
                                from_task_id=first.id, to_task_id=second.id,
                                from_role="coder", to_role="coder", reason=previous_reason)
+    return second
+
+
+@pytest.mark.parametrize("previous_reason, previous_detail, avoid_prior", [
+    ("failed:deterministic_validation_failure", "functional_implementation_missing", True),
+    ("failed:deterministic_validation_failure", "artifact_consumer_implementation_missing", True),
+    ("owner_retry", "functional_implementation_missing", True),
+    ("failed:deterministic_validation_failure", "artifact_path_outside_allowlist", False),
+    ("model_review_repair:verified-review", "functional_implementation_missing", False),
+])
+def test_session_reroute_prefers_an_alternative_to_unchanged_prior_attempts(
+    case, previous_reason, previous_detail, avoid_prior,
+):
+    _, _, store, _, service, goal, _, first = case
+    second = _replace_attempt_for_no_change(case, previous_reason, previous_detail)
     store._conn.execute(
         "UPDATE tasks SET status='FAILED', failure_classification='server_session_error', "
         "failure_detail='opencode_server:server_session_error' WHERE id=?", (second.id,),
@@ -932,6 +939,31 @@ def test_session_reroute_prefers_an_alternative_to_unchanged_prior_attempts(
     expected = (second.binding_ref, first.binding_ref) if avoid_prior else (second.binding_ref,)
     assert calls == [{"failed_binding": "", "avoid_bindings": expected}]
     assert store.get_task(step["to_task_id"]).binding_ref == OTHER_BINDING["binding_ref"]
+
+
+@pytest.mark.parametrize("fallback", [False, True])
+def test_stall_reroute_respects_soft_no_change_avoidance(case, fallback):
+    root, _, store, _, service, goal, _, first = case
+    current = _replace_attempt_for_no_change(case, "owner_retry", "functional_implementation_missing")
+    _fail_stalled(store, current, root)
+    calls = []
+
+    def pick(task, *, goal, avoid_bindings, probe_availability=True, **kwargs):
+        calls.append((tuple(avoid_bindings), probe_availability))
+        if len(calls) == 1 and fallback:
+            return dict(OTHER_BINDING, binding_ref=current.binding_ref, liveness={"fallback": True})
+        if fallback:
+            return dict(OTHER_BINDING, binding_ref=first.binding_ref, liveness={"fallback": False})
+        return dict(OTHER_BINDING)
+
+    service.task_resolver = pick
+    [step] = service.escalate_failed_tasks(goal.id)
+    assert step["reason"] == f"{goal_service_module.HOST_RETRY_REASON}:{STALLED}:rerouted"
+    expected = [((current.binding_ref, first.binding_ref), True)]
+    if fallback:
+        expected.append(((current.binding_ref,), False))
+    assert calls == expected
+    assert store.get_task(step["to_task_id"]).binding_ref == (first.binding_ref if fallback else "other-upstream")
 
 
 def test_server_session_error_is_host_cause_and_retains_tree_across_reroute(case, tmp_path):

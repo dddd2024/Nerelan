@@ -1350,6 +1350,20 @@ class GoalService:
                 stalled.append(attempt.binding_ref)
         return stalled, attempts
 
+    @staticmethod
+    def _no_change_step_bindings(plan_task_id: str, revision: int, history: Sequence[Mapping[str, Any]],
+                                 attempts: Sequence[Any]) -> tuple[str, ...]:
+        """Prefer other bindings after an unchanged output for the current input."""
+        current = [row for row in history if row["plan_task_id"] == plan_task_id and row["goal_revision"] == revision]
+        # Review repair and refresh supply new input to the step.
+        boundary = max((row["step"] for row in current if row["reason"].startswith(REVIEW_LOOP_REASONS)), default=0)
+        sources = {row["from_task_id"] for row in current if row["step"] > boundary}
+        return tuple(dict.fromkeys(
+            attempt.binding_ref for attempt in attempts
+            if attempt.id in sources and attempt.binding_ref and attempt.failure_classification == "deterministic_validation_failure"
+            and attempt.failure_detail in {"functional_implementation_missing", "artifact_consumer_implementation_missing"}
+        ))
+
     def _stall_reroute(self, plan_task: PlannedTask, goal: Any, planned: Mapping[str, PlannedTask],
                        failed: Any, history: Sequence[Mapping[str, Any]]) -> tuple[dict[str, Any] | None, str]:
         """Another eligible binding for a stalled step, or None with the reason (#1596).
@@ -1362,6 +1376,8 @@ class GoalService:
             return None, "no_router"
         stalled, earlier = self._stalled_step_bindings(plan_task.id, history)
         avoided = [failed.binding_ref] + [ref for ref in stalled if ref != failed.binding_ref]
+        no_change = [ref for ref in self._no_change_step_bindings(plan_task.id, goal.revision, history, earlier)
+                     if ref not in avoided]
         attempts = [failed] + earlier
         # The floor is the strongest tier this step was routed at: a stall never undoes an
         # escalation or moves the retained tree to a weaker model (#1596 review).
@@ -1369,9 +1385,15 @@ class GoalService:
                  if event.type == "MODEL_SELECTED" and event.metadata.get("binding_ref") == attempt.binding_ref]
         tiers = [tier for tier in tiers if type(tier) is int and 1 <= tier <= 5]
         floor = max(tiers) if tiers else None
+        review_args = self._review_authors(plan_task, goal, planned)
         try:
-            decision = self._resolve_with_review(plan_task, goal=goal, avoid_bindings=tuple(avoided),
-                                          stall_tier=floor, **self._review_authors(plan_task, goal, planned))
+            decision = self._resolve_with_review(plan_task, goal=goal, avoid_bindings=tuple(avoided + no_change),
+                                                 stall_tier=floor, **review_args)
+            if no_change and (decision.get("liveness") or {}).get("fallback"):
+                # Restore the original stall preference when soft avoidance left
+                # only fallback candidates. This pass cannot trigger a probe.
+                decision = self._resolve_with_review(plan_task, goal=goal, avoid_bindings=tuple(avoided),
+                                                     stall_tier=floor, probe_availability=False, **review_args)
         except TaskStoreError as exc:
             return None, f"selection_failed:{exc}"
         if not decision.get("binding_ref") or decision["binding_ref"] in avoided:
@@ -2551,22 +2573,9 @@ class GoalService:
                 if type(failed_tier) is not int or not 1 <= failed_tier <= 5:
                     failed_tier = None
                 refused_models = []
-                no_change_bindings = []
-                current_revision = [row for row in previous if row["goal_revision"] == goal.revision]
-                # New review feedback gives the next attempt a different input.
-                review_boundary = max((row["step"] for row in current_revision
-                                       if row["reason"].startswith(REVIEW_LOOP_REASONS)), default=0)
-                no_change_attempts = {row["from_task_id"] for row in current_revision
-                                      if row["step"] > review_boundary
-                                      and row["reason"].startswith("failed:deterministic_validation_failure")}
                 attempt_ids = [row["from_task_id"] for row in previous] + [failed.id]
                 for attempt_id in attempt_ids:
                     attempt = self.store.get_task(attempt_id)
-                    if (attempt_id in no_change_attempts and attempt.binding_ref
-                            and attempt.failure_classification == "deterministic_validation_failure"
-                            and attempt.failure_detail in {"functional_implementation_missing",
-                                                           "artifact_consumer_implementation_missing"}):
-                        no_change_bindings.append(attempt.binding_ref)
                     events = self.store.get_events(attempt_id)
                     if attempt.failure_classification != "MODEL_REFUSED" and not any(e.type == "MODEL_REFUSED" for e in events):
                         continue
@@ -2584,9 +2593,10 @@ class GoalService:
                 channel_fault = kind != "model" and not (refusal or refused_models or unavailable or no_reply)
                 avoid = {}
                 if channel_fault:
-                    stalled_refs, _ = self._stalled_step_bindings(plan_task.id, history)
+                    stalled_refs, earlier = self._stalled_step_bindings(plan_task.id, history)
+                    no_change = self._no_change_step_bindings(plan_task.id, goal.revision, history, earlier)
                     avoid = {"avoid_bindings": tuple(dict.fromkeys([
-                        failed.binding_ref, *stalled_refs, *no_change_bindings,
+                        failed.binding_ref, *stalled_refs, *no_change,
                     ])), "stall_tier": plan_task.difficulty}
                 try:
                     retry_args = {"refused_models": refused_models} if refused_models else {}
