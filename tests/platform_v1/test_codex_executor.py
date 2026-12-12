@@ -372,6 +372,53 @@ def test_shared_executor_preserves_structured_failure_reset(tmp_path, monkeypatc
     store._conn.close()
 
 
+def test_codex_gateway_terminal_pool_refusal_keeps_executed_route(tmp_path, monkeypatch):
+    from reverse_agent.platform_v1.model_availability import codex_pool_no_match_classification
+    from reverse_agent.platform_v1.run_store import TaskStore
+
+    monkeypatch.setenv("REVERSE_AGENT_MAGPIE_URL", "http://127.0.0.1:3425")
+    resolution = SimpleNamespace(
+        binding_ref="codex:group", connection_id="local-gateway", executor_id="codex",
+        provider_id="codex", model_id="group/glm", auth_method="none",
+        relay_required=False, base_url="http://127.0.0.1:3425/v1", gateway_mode=True,
+    )
+    executor = CodexExecutor(binding_resolution=resolution, repo_dir=str(tmp_path), base_ref="a" * 40)
+    monkeypatch.setattr(executor, "_verify_workspace", lambda *args: None)
+    monkeypatch.setattr(executor, "_child_env", lambda: {"CODEX_HOME": str(tmp_path)})
+
+    def stream_without_provider(prepared, prompt, parser):
+        terminal = json.dumps({"error": {"type": "invalid_request_error", "message": "ResourcePoolNoMatchingBinding"}})
+        events = (
+            {"type": "thread.started", "thread_id": "fixture-thread"},
+            {"type": "turn.started"},
+            {"type": "turn.failed", "error": {"message": terminal}},
+        )
+        parser.feed("".join(json.dumps(event) + "\n" for event in events).encode())
+        return 1
+
+    monkeypatch.setattr(executor, "_stream", stream_without_provider)
+    store = TaskStore(str(tmp_path / "tasks.db"))
+    try:
+        task = store.create_task(title="Study the saved evidence", executor_kind="codex", binding_ref=resolution.binding_ref)
+        workspace = tmp_path / task.id
+        workspace.mkdir()
+        prepared = SimpleNamespace(
+            executor_kind="codex", worktree=workspace, base_sha="a" * 40, execution_id=task.execution_id,
+        )
+        result = executor.execute_role_prepared(prepared, store,
+            role_context=RoleContext("executor", task.id, workspace))
+        expected = codex_pool_no_match_classification(
+            binding_ref=resolution.binding_ref, model_id=resolution.model_id,
+            connection_id=resolution.connection_id, base_url=resolution.base_url,
+            auth_method=resolution.auth_method,
+        )
+        assert expected and result.failure_classification == expected
+        store.classify_failure(task.id, classification=result.failure_classification, detail=result.error)
+        assert store.get_task(task.id).failure_classification == expected
+    finally:
+        store._conn.close()
+
+
 # --- end-to-end: executor session id -> task -> attributed cost ------------------
 #
 # Lives here because it needs the real subprocess fixture above. Everything after
