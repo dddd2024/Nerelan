@@ -22,8 +22,11 @@ Read-only: no dispatch, no model call, no write except the optional usage cache.
 from __future__ import annotations
 
 import json
+import math
 import time
+from itertools import groupby
 from pathlib import Path
+from sqlite3 import Row
 from typing import Any, Mapping, Optional
 
 from .magpie_usage_ingest import (
@@ -59,6 +62,97 @@ def _list_price_runs(store: Any, attempts: list[Mapping[str, Any]]) -> list[dict
     return runs
 
 
+_PLANNING_MEASURES = (
+    "input_units", "output_units", "cache_read_units", "cache_write_units",
+    "reasoning_units", "cost_micro_units", "wall_seconds",
+)
+
+
+def _planning_measure(receipts: list[Row], field: str) -> dict[str, Any]:
+    values = [value for row in receipts
+              if type(value := row[field]) in (int, float) and value >= 0 and math.isfinite(value)]
+    subtotal = sum(values) if values else None
+    return {
+        "observed_subtotal": subtotal,
+        "known_receipts": len(values),
+        "unknown_receipts": len(receipts) - len(values),
+        "total": subtotal if len(values) == len(receipts) else None,
+    }
+
+
+def _goal_planning_coverage(store: Any, *, limit: int) -> dict[str, Any]:
+    """Read planning separately from execution attribution and policy feedback."""
+    goal_limit = max(0, limit)
+    coverage: dict[str, Any] = {
+        "source": "task_store_goal_planning_receipts",
+        "scope": "most_recent_created_goals_with_planning_receipts_or_completed_status",
+        "goal_limit": goal_limit,
+        "completed_goals": [],
+        "planner_only_failures": [],
+        "other_goals": [],
+        "notes": [
+            "Completion is the host Goal status. Independent acceptance and whole-workflow cost are not measured here.",
+            "Planner-only failure means the latest receipt failed for the current revision and there are no task links.",
+            "Planning totals cover persisted receipts across revisions. Missing receipts or measurements are unknown.",
+            "Planning cost_micro_units are the stored counter. Cash, subscription quota and list-price costs are not inferred.",
+        ],
+    }
+    with store._lock:
+        tables = store._conn.execute(
+            "SELECT count(*) FROM sqlite_master WHERE type = 'table' "
+            "AND name IN ('platform_goals', 'platform_goal_planning_usage', 'platform_goal_task_links')"
+        ).fetchone()[0]
+        coverage["available"] = tables == 3
+        if not coverage["available"]:
+            return coverage
+        rows = store._conn.execute(
+            """
+            WITH recent_goals AS (
+                SELECT g.rowid AS goal_order, g.id AS goal_id, g.revision, g.status AS goal_status,
+                       EXISTS (SELECT 1 FROM platform_goal_task_links l WHERE l.goal_id = g.id) AS has_task_links
+                FROM platform_goals g
+                WHERE g.status = 'COMPLETED'
+                   OR EXISTS (SELECT 1 FROM platform_goal_planning_usage p WHERE p.goal_id = g.id)
+                ORDER BY g.rowid DESC
+                LIMIT ?
+            )
+            SELECT g.*, p.id AS receipt_id, p.goal_revision AS receipt_revision,
+                   p.status AS receipt_status, p.usage_status, p.input_units, p.output_units,
+                   p.cache_read_units, p.cache_write_units, p.reasoning_units, p.cost_micro_units, p.wall_seconds
+            FROM recent_goals g
+            LEFT JOIN platform_goal_planning_usage p ON p.goal_id = g.goal_id
+            ORDER BY g.goal_order DESC, p.id
+            """,
+            (goal_limit,),
+        ).fetchall()
+    for goal_id, group in groupby(rows, key=lambda row: row["goal_id"]):
+        goal_rows = list(group)
+        goal = goal_rows[0]
+        receipts = [row for row in goal_rows if row["receipt_id"] is not None]
+        latest = receipts[-1] if receipts else None
+        entry = {
+            "goal_id": goal_id,
+            "goal_revision": goal["revision"],
+            "goal_status": goal["goal_status"],
+            "has_task_links": bool(goal["has_task_links"]),
+            "planning_receipts": len(receipts),
+            "failed_receipts": sum(row["receipt_status"] == "FAILED" for row in receipts),
+            "unsettled_receipts": sum(row["receipt_status"] == "RUNNING" for row in receipts),
+            "confirmed_zero_receipts": sum(row["usage_status"] == "confirmed_zero" for row in receipts),
+            "receipt_revisions": sorted({row["receipt_revision"] for row in receipts}),
+            "measures": {field: _planning_measure(receipts, field) for field in _PLANNING_MEASURES},
+        }
+        if goal["goal_status"] == "COMPLETED":
+            cohort = "completed_goals"
+        elif (latest is not None and latest["receipt_revision"] == goal["revision"]
+              and latest["receipt_status"] == "FAILED" and not goal["has_task_links"]):
+            cohort = "planner_only_failures"
+        else:
+            cohort = "other_goals"
+        coverage[cohort].append(entry)
+    return coverage
+
+
 def build_cost_report(store: Any, rows: list[Mapping[str, Any]], *,
                       limit: int = 200,
                       coverage_window: Optional[tuple[float, float]] = None) -> dict[str, Any]:
@@ -75,6 +169,7 @@ def build_cost_report(store: Any, rows: list[Mapping[str, Any]], *,
         "acceptance_basis": "task_execution_status_not_independent_review",
         "window": {"attempts": len(attempts), "requests": len(rows)},
         "attribution": correlated["summary"],
+        "goal_planning_coverage": _goal_planning_coverage(store, limit=limit),
         "legacy": {
             "metric": "cost_per_accepted (accepted runs only)",
             "per_mode": legacy,
@@ -129,6 +224,7 @@ def snapshot_document(report: Mapping[str, Any], *, label: str) -> dict[str, Any
         "generated_at": report.get("generated_at"),
         "window": dict(report.get("window") or {}),
         "attribution": dict(report.get("attribution") or {}),
+        "goal_planning_coverage": report.get("goal_planning_coverage"),
         "legacy": report.get("legacy"),
         "all_in": report.get("all_in"),
         "caveats": list(report.get("caveats") or []),
@@ -299,7 +395,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         description="Compare the accepted-only cost metric with all-in costs per basis (read-only).")
     parser.add_argument("--last", default="6h", help="Magpie usage window such as 2h, 90m, 7d")
     parser.add_argument("--from-cache", action="store_true", help="skip the CLI and reuse the cache")
-    parser.add_argument("--limit", type=int, default=200, help="how many recent tasks to consider")
+    parser.add_argument("--limit", type=int, default=200, help="how many recent tasks and Goals to consider per readout")
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--save", type=Path, help="write a labelled snapshot for later comparison")
     parser.add_argument("--label", default="", help="snapshot label, e.g. local-routing-7d")
@@ -343,6 +439,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     print(f"attempts={report['window']['attempts']} requests={report['window']['requests']} "
           f"attributed={attribution['attributed']} ambiguous={attribution['ambiguous']} "
           f"overlap={attribution['overlap']}")
+    planning = report["goal_planning_coverage"]
+    if planning["available"]:
+        print(f"goal planning coverage: completed={len(planning['completed_goals'])} "
+              f"planner_only_failures={len(planning['planner_only_failures'])} "
+              f"other={len(planning['other_goals'])} (--json for receipt coverage)")
+    else:
+        print("goal planning coverage: UNKNOWN")
     print(f"{'basis':<12}{'mode':<12}{'runs':>6}{'accepted':>9}{'per_accepted':>14}")
     for name, block in report["all_in"].items():
         for mode, entry in block["per_mode"].items():
