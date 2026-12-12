@@ -773,11 +773,25 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
         else:
             raw_mult = candidate.get("credit_multiplier", override.get("credit_multiplier", 1.0))
             mult_source = "configured" if ("credit_multiplier" in candidate or "credit_multiplier" in override) else "default"
+        # Use the provider's current-to-normal credit ratio instead of a
+        # historical multiplier of unknown tariff. Explicit Owner values win.
+        offer = (candidate.get("resources") or {}).get("credit_rate_offer")
+        offer_ratio = None
+        if cost_class in {"subscription", "paid_api"} and mult_source != "configured" and isinstance(offer, Mapping):
+            rate, normal_rate, valid_until = (offer.get(key) for key in
+                                            ("current_rate", "normal_rate", "evidence_valid_until"))
+            if (all(type(value) in (int, float) and math.isfinite(value)
+                    for value in (rate, normal_rate, valid_until))
+                    and 0 < rate < normal_rate and now < valid_until):
+                offer_ratio = rate / normal_rate
+                mult_source = "magpie_current_to_normal"
         credit_cost_penalty = (
             round(min(1.5, max(0.0, math.log2(float(raw_mult)) * 0.4)), 4)
             if type(raw_mult) in (int, float) and math.isfinite(raw_mult) and float(raw_mult) > 1.0
             else 0.0
         )
+        if offer_ratio is not None:
+            credit_cost_penalty = round(0.4 * math.log2(max(0.5, offer_ratio)), 4)
         credit_cost_uncertainty_penalty = (
             0.15
             if (mult_source == "unknown" and cost_class == "subscription" and not candidate.get("paced_provider"))
@@ -814,6 +828,8 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
                      "latency_penalty": latency_penalty, "reset_adjustment": cost - base_cost,
                      "throughput_penalty": throughput_penalty, "throughput": throughput,
                      "quota_pressure": 1. - headroom if observed_headroom is not None else None, "quota_penalty": quota_penalty}
+        if offer_ratio is not None:
+            breakdown["catalog_credit_rate_ratio"] = offer_ratio
         if pace_penalty > 0:
             breakdown["pace_cause"] = "ahead_of_pace"
             pace_retry, _ = weekly_pace_decision(candidate, now=now, pace=weekly_pace)
