@@ -191,8 +191,11 @@ def parse_quotas(payload: Any, now: datetime, max_age_seconds: float = 900) -> l
         if isinstance(raw_renew, str) and raw_renew.strip().lower() in ("on", "off"):
             account["renew"] = raw_renew.strip().lower()
         if provider:
-            identity = json.dumps([provider, user if isinstance(user, str) else None], ensure_ascii=True)
+            identified = isinstance(user, str) and bool(user.strip())
+            identity = json.dumps([provider, user if identified else None], ensure_ascii=True)
             account["account_ref"] = hashlib.sha256(identity.encode()).hexdigest()[:12]
+            if identified:
+                account["account_identified"] = True
         dates = [_date(raw[key]) for key in ("readAt", "asOf") if key in raw]
         if dates and all(dates):
             account["observed_at"] = min(dates).isoformat()
