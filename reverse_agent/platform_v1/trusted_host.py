@@ -1073,7 +1073,8 @@ class CombinedTrustedHost:
                             refused_models: Sequence[str] = (), forecast: bool = False, quota_evidence: Mapping[str, Any] | None = None,
                             probe_availability: bool = True, avoid_bindings: Sequence[str] = (),
                             stall_tier: int | None = None, quota_held_binding: str = "",
-                            quota_preferred_tier: int = 0, review_outlook: Any = None) -> dict[str, Any]:
+                            quota_preferred_tier: int = 0, review_outlook: Any = None,
+                            stall_floor_bindings: Sequence[str] | None = None) -> dict[str, Any]:
         """Route across the entire runnable catalog, including discovered connections."""
         if (task.kind == "review" or task.agent_role == "reviewer") and task.artifact_input is None:
             raise TaskStoreError("model_review_artifact_input_required")
@@ -1294,13 +1295,14 @@ class CombinedTrustedHost:
         tier = failed_tier if failed_tier is not None else (
             capability(served_model(failed.get("model_id", ""), owner.get("groups", {})), profiles.get(failed_binding, {}),
                        task.kind, task.difficulty)[0] if failed_binding else 0)
-        if avoid_bindings and (type(stall_tier) is not int or not 1 <= stall_tier <= 5):
+        floor_bindings = avoid_bindings if stall_floor_bindings is None else stall_floor_bindings
+        if floor_bindings and (type(stall_tier) is not int or not 1 <= stall_tier <= 5):
             # No recorded tier for the stalled attempt: its binding's own measured tier is the floor.
             from .routing_capabilities import tier_detail
             stall_tier = max((tier_detail(served_model(by_id[ref]["model_id"], owner.get("groups", {})),
                                           profiles.get(ref, {}), task.kind, task.difficulty,
                                           capability_table, owner.get("bindings", {}).get(ref, {}))["tier"]
-                              for ref in avoid_bindings if ref in by_id), default=0)
+                              for ref in floor_bindings if ref in by_id), default=0)
         feedback = None
         if os.environ.get("REVERSE_AGENT_MULTI_ACCOUNT_ENABLED") == "1":
             from .multi_account.dispatch import routing_feedback_snapshot
