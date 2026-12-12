@@ -24,11 +24,11 @@ def native_landing(tmp_path):
         store._conn.close()
 
 
-def _settle_merge(window, identity, github, loop):
+def _settle_merge(window, identity, github, loop, **evidence):
     claim = loop.claim(identity, "merge", window_id=window.id)
     assert claim
     github.outcome = "SUCCEEDED"
-    github.overrides = {"merge_commit": MERGE, "main_sha": OBSERVED_MAIN}
+    github.overrides = {"merge_commit": MERGE, "main_sha": OBSERVED_MAIN, **evidence}
     assert loop.reconcile(identity, "merge", window_id=window.id)["status"] == "SUCCEEDED"
     return claim
 
@@ -228,3 +228,22 @@ def test_unseen_landings_expose_truncation(native_landing, monkeypatch):
     result = sc.unseen_landings(path, REPO, [prior])
     assert result["truncated"] and result["older_states"] == "UNKNOWN"
     assert [event["landing"]["pr_number"] for event in result["events"]] == [4, 3]
+
+
+@pytest.mark.parametrize("field", ["merge_commit", "main_sha"])
+@pytest.mark.parametrize("invalid", [["a"] * 40, "A" * 40, "a" * 39, "g" * 40])
+def test_invalid_merge_sha_discards_the_entire_session(native_landing, tmp_path, field, invalid):
+    path, store, window, state, github, loop = native_landing
+    anchor = _merge_round(native_landing, 1)
+    prior = tmp_path / "prior.json"
+    prior.write_text(json.dumps(sc.read_landing_event(path, REPO, anchor)), encoding="utf-8")
+
+    identity = state["identity"]
+    _settle_merge(window, identity, github, loop, **{field: invalid})
+    store.finish_landing_tick(identity, "COMPLETE", "", 0)
+    _merge_round(native_landing, 2)  # Valid candidate scanned before the malformed receipt.
+
+    result = sc.unseen_landings(path, REPO, [prior])
+    assert result["status"] == "UNKNOWN" and result["events"] == []
+    with pytest.raises(sc.ContextError, match="invalid_landing_merge_receipt"):
+        sc.read_landing_event(path, REPO, identity)

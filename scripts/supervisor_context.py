@@ -708,10 +708,8 @@ def _gh_check_runs(
     return items
 
 
-def _is_full_sha(value: str) -> bool:
-    return len(value) == 40 and all(
-        character in "0123456789abcdef" for character in value
-    )
+def _is_full_sha(value: object) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{40}", value) is not None
 
 
 def _landing_key(parts: Sequence[Any]) -> str:
