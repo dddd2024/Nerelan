@@ -27,6 +27,9 @@ _TAIL_BYTES = 2 * 1024 * 1024
 _MAX_FILES = 12
 _MAX_AGE_SECONDS = 8 * 24 * 3600
 _CLAUDE_WINDOWS = {"five_hour": "five_hour", "seven_day": "weekly"}
+_CODEX_PRO_PLANS = {"pro", "prolite"}
+_WEEK_WINDOW_NAMES = {"weekly", "7 days", "7d", "week"}
+CODEX_PRO_WEEKLY_ONLY = "codex_pro_weekly_only"
 
 
 def _iso(epoch: float | int | None) -> str | None:
@@ -57,6 +60,13 @@ def unknown(reason: str) -> dict[str, Any]:
     return {"state": "UNKNOWN", "provenance": "UNAVAILABLE", "reason": reason, "windows": []}
 
 
+def _codex_weekly_only(plan: Any, windows: list[dict[str, Any]]) -> bool:
+    # See https://learn.chatgpt.com/docs/pricing#included-usage. A reported
+    # short window or a different plan takes precedence over this rule.
+    return (isinstance(plan, str) and plan.casefold() in _CODEX_PRO_PLANS
+            and len(windows) == 1 and windows[0].get("window") in _WEEK_WINDOW_NAMES)
+
+
 def codex_rate_limits(event: Mapping[str, Any], observed_at: str | None, *, now: float | None = None) -> dict[str, Any]:
     """Normalize one Codex ``token_count`` payload's ``rate_limits``."""
     now = time.time() if now is None else now
@@ -73,6 +83,8 @@ def codex_rate_limits(event: Mapping[str, Any], observed_at: str | None, *, now:
                               "observed_at": observed_at, "windows": windows}
     if isinstance(limits.get("plan_type"), str):
         result["plan"] = limits["plan_type"][:40]
+        if _codex_weekly_only(result["plan"], windows):
+            result["quota_window_policy"] = CODEX_PRO_WEEKLY_ONLY
     credits = limits.get("credits")
     if isinstance(credits, Mapping):
         result["credits"] = {k: credits[k] for k in ("has_credits", "unlimited") if isinstance(credits.get(k), bool)}
@@ -464,6 +476,9 @@ def magpie_quota_windows(snapshot: Mapping[str, Any], *, now: float | None = Non
         ref = account.get("account_ref")
         if isinstance(ref, str) and ref:
             evidence["account_ref"] = ref
+            if (key == "codex" and account.get("kind") == "subscription"
+                    and _codex_weekly_only(account.get("plan"), windows)):
+                evidence["quota_window_policy"] = CODEX_PRO_WEEKLY_ONLY
         result[key] = evidence
     return result
 
