@@ -23,6 +23,10 @@ PLAN = {"tasks": [
 
 def test_prompt_names_roles_and_demands_json():
     prompt = build_planner_prompt(objective="Add a status page", repository="dddd2024/Nerelan")
+    assert "structured ModelReview verdict through the host and creates no repository files" in prompt
+    assert "declare the reviewer in dependencies and set artifact_input" in prompt
+    assert "either the reviewer output or the reviewed implementation" in prompt
+    assert "Include the selected artifact producer in dependencies as well" in prompt
     for token in ("Add a status page", "dddd2024/Nerelan", "simple", "complex", '"tasks"', "difficulty"):
         assert token in prompt
 
