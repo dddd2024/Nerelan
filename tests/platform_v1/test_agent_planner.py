@@ -131,6 +131,29 @@ def _planner(tmp_path, goals, runner, roster=("claude_code", "claude-opus")):
                         workspace_root=tmp_path / "workspaces"), calls
 
 
+def test_maintenance_admission_released_after_worker_start_failure(tmp_path, monkeypatch):
+    import threading
+
+    goals, goal = _goals(str(tmp_path / "tasks.sqlite3"))
+    with closing(goals.store._conn):
+        planner, calls = _planner(tmp_path, goals, lambda **_: json.dumps(PLAN))
+        start = threading.Thread.start
+
+        def fail_launch(thread):
+            if thread.name.startswith("agent-plan-"):
+                raise RuntimeError("worker_start_failed")
+            start(thread)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(threading.Thread, "start", fail_launch)
+            with pytest.raises(RuntimeError, match="worker_start_failed"):
+                planner.start(goal.id, expected_revision=1)
+        assert not calls and not goals.control_store.list_goal_planning_usage(goal.id)
+        assert goals.control_store.planning_dispatch_status()["inflight_planner_count"] == 0
+        assert planner.start(goal.id, expected_revision=1, background=False)["status"] == "PLANNED"
+        assert len(calls) == 1
+
+
 def test_planner_job_saves_role_tagged_plan_without_launching(tmp_path):
     goals, goal = _goals()
     planner, calls = _planner(tmp_path, goals, lambda **_: json.dumps(PLAN))

@@ -724,7 +724,88 @@ class TestFollowUps:
         assert list(tmp_path.glob("*.tmp")) == []
         assert not target.exists()
 
-    def test_pause_and_resume_dispatch_control_coordinator_without_stopping_window(self, setup, state):  # noqa: F811
+    @pytest.mark.parametrize("planner_first", [False, True])
+    def test_pause_serializes_planner_admission_through_settlement(
+        self, setup, state, tmp_path, monkeypatch, planner_first,
+    ):
+        from concurrent.futures import ThreadPoolExecutor
+        import threading
+        from reverse_agent.platform_v1.goal_service import GoalService
+        from test_agent_planner import _planner
+
+        control = setup.host._control_store
+        goals = GoalService(store=setup.db, control_store=control)
+        goal = control.create_research_goal(campaign_id="maintenance", round_number=45,
+            repository="owner/repo", objective="Document results", executor_kind="codex",
+            binding_ref="pinned", base_commit=None)
+        plan = json.dumps({"tasks": [{"id": "T1", "title": "Results", "instruction": "Document results"}],
+                           "acceptance_criteria": ["Evidence recorded"]})
+        planner, calls = _planner(tmp_path, goals, lambda **_: plan)
+        sibling, other_calls = _planner(tmp_path, goals, lambda **_: plan)
+        entered, release = threading.Event(), threading.Event()
+        workers = []
+        settle = control.settle_planning_usage
+
+        def before_settle(*args, **kwargs):
+            workers.append(threading.current_thread())
+            entered.set()
+            assert release.wait(10)
+            settle(*args, **kwargs)
+
+        def stop(*, timeout):
+            if not planner_first:
+                entered.set()
+                assert release.wait(10)
+
+        lifecycle = ["STOPPED"]
+        setup.host._coordinator = SimpleNamespace(
+            stop=stop, start=lambda: lifecycle.__setitem__(0, "RUNNING"),
+            status=lambda: {"lifecycle": lifecycle[0], "inflight_task_count": 0},
+        )
+        ask = TestSupervisorControl().ask
+        # Preserve an older unknown row. It cannot establish live worker ownership.
+        old = setup.planned("older", "codex", "pinned")
+        control.record_planning_usage(old.id, goal_revision=1, executor_kind="codex",
+            binding_ref="pinned", status="RUNNING", usage_status="unknown")
+        historical = control.list_goal_planning_usage(old.id)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            try:
+                if planner_first:
+                    monkeypatch.setattr(control, "settle_planning_usage", before_settle)
+                    planner.start(goal.id, expected_revision=1, can_dispatch=lambda: True)
+                    assert entered.wait(10)
+                pause = pool.submit(ask, setup, state, "a0000001", {"action": "pause_dispatch"})
+                if planner_first:
+                    result = pause.result(timeout=10)["result"]
+                    assert result["planning_paused"] and result["inflight_planner_count"] == 1
+                    assert result["lifecycle"] == "DRAINING"
+                    current = ask(setup, state, "a0000004", {"action": "status"})["result"]["coordinator"]
+                    assert current == result
+                    assert control.list_goal_planning_usage(goal.id)[0]["status"] == "RUNNING"
+                else:
+                    assert entered.wait(10)  # Pause won, even before coordinator.stop returned.
+                with pytest.raises(TaskStoreError, match="planning_dispatch_paused"):
+                    sibling.start(goal.id, expected_revision=1, background=False)
+                assert not other_calls
+            finally:
+                release.set()
+                for worker in workers:
+                    worker.join(timeout=10)
+                    assert not worker.is_alive()
+            assert pause.result(timeout=10)["ok"]
+        status = ask(setup, state, "a0000002", {"action": "status"})["result"]["coordinator"]
+        assert status["lifecycle"] == "STOPPED" and status["planning_paused"]
+        assert status["inflight_planner_count"] == 0
+        resumed = ask(setup, state, "a0000003", {"action": "resume_dispatch"})["result"]
+        assert not resumed["planning_paused"]
+        if not planner_first:
+            assert not control.list_goal_planning_usage(goal.id)
+            planner.start(goal.id, expected_revision=1, background=False, can_dispatch=lambda: True)
+        assert len(calls) == 1
+        assert control.list_goal_planning_usage(goal.id)[0]["status"] == "PLANNED"
+        assert control.list_goal_planning_usage(old.id) == historical
+
+    def test_pause_and_resume_dispatch_control_coordinator_without_stopping_window(self, setup, state, monkeypatch):
         from types import SimpleNamespace
         window = TestSupervisorControl().activate(setup, state, setup.planned("a", "codex", "pinned"))
         events = []
@@ -751,6 +832,11 @@ class TestFollowUps:
 
         status_ans = ctrl.ask(setup, state, "s0000011", {"action": "status"})
         assert status_ans["ok"] is True and status_ans["result"]["coordinator"]["lifecycle"] == "DRAINING"
+
+        with monkeypatch.context() as patch:
+            patch.setattr(setup.host._coordinator, "start", lambda: None)  # Still draining.
+            pending = ctrl.ask(setup, state, "s0000014", {"action": "resume_dispatch"})
+            assert pending["result"]["planning_paused"] is True
 
         resumed = ctrl.ask(setup, state, "s0000012", {"action": "resume_dispatch"})
         assert resumed["ok"] is True and resumed["result"]["lifecycle"] == "RUNNING"
