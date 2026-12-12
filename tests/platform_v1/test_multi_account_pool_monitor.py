@@ -282,6 +282,19 @@ class TestDiagnosticProjection:
 
 
 class TestPoolMonitor:
+    def test_offer_leads_are_visible_even_without_a_reset_signal(self):
+        reads = []
+        lead = {"kind": "usage_multiplier", "verification": "unverified"}
+
+        def read_signal():
+            reads.append(True)
+            return {"state": "UNKNOWN", "offer_leads": [lead]}
+
+        view = monitor(reset_signal=read_signal).refresh()
+        assert reads == [True]
+        assert view["codex_reset"] is None
+        assert view["codex_offer_leads"] == [lead]
+
     def test_joins_perception_cooldowns_scores_and_policy(self):
         item = Cooldown("a", until=NOW + 60, kind="account_abnormal", streak=1, tier="quarantine")
         view = monitor(
@@ -571,10 +584,10 @@ class TestHostLifecycle:
             def server_close(self):
                 pass
 
-        monkeypatch.setattr(host_module, "ThreadingHTTPServer", Server)
         monkeypatch.setattr(relay_module, "run_credential_relay_server", lambda **kw: Server())
         task_store = TaskStore(db_path=str(tmp_path / "tasks.sqlite3"))
         host = host_module.CombinedTrustedHost(store=ModelProfileStore(), task_store=task_store,
+                                               model_control_port=0, task_api_port=0,
                                                auth_list_probe=lambda: {})
         return host, task_store
 

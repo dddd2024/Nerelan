@@ -249,7 +249,9 @@ class CombinedTrustedHost:
         if auth_refresh_ttl_seconds < 0:
             raise ValueError("auth_refresh_ttl_seconds must be non-negative")
         self._landing_owner_decisions = landing_owner_decisions or (lambda state: ())
-        if reset_signal_reader is None and os.environ.get("REVERSE_AGENT_CODEX_RESET_WATCH") == "1":
+        reset_watch = os.environ.get("REVERSE_AGENT_CODEX_RESET_WATCH") == "1"
+        offer_watch = os.environ.get("REVERSE_AGENT_CODEX_OFFER_WATCH") == "1"
+        if reset_signal_reader is None and (reset_watch or offer_watch):
             from ..model_access.codex_reset_signals import CodexResetSignalReader
             raw = os.environ.get("REVERSE_AGENT_CODEX_RESET_WITHIN_HOURS", "24")
             try:
@@ -261,7 +263,7 @@ class CombinedTrustedHost:
                 logging.getLogger(__name__).warning(
                     "REVERSE_AGENT_CODEX_RESET_WITHIN_HOURS=%r is not 1-72 hours; using 24", raw)
                 hours = 24.0
-            reset_signal_reader = CodexResetSignalReader(within=timedelta(hours=hours))
+            reset_signal_reader = CodexResetSignalReader(within=timedelta(hours=hours), include_resets=reset_watch)
         self._reset_signal_reader = reset_signal_reader
         self._availability_probe = availability_probe
         task_store = task_store or _make_task_store(task_db_path)
@@ -1072,7 +1074,8 @@ class CombinedTrustedHost:
                             refused_models: Sequence[str] = (), forecast: bool = False, quota_evidence: Mapping[str, Any] | None = None,
                             probe_availability: bool = True, avoid_bindings: Sequence[str] = (),
                             stall_tier: int | None = None, quota_held_binding: str = "",
-                            quota_preferred_tier: int = 0, review_outlook: Any = None) -> dict[str, Any]:
+                            quota_preferred_tier: int = 0, review_outlook: Any = None,
+                            stall_floor_bindings: Sequence[str] | None = None) -> dict[str, Any]:
         """Route across the entire runnable catalog, including discovered connections."""
         if (task.kind == "review" or task.agent_role == "reviewer") and task.artifact_input is None:
             raise TaskStoreError("model_review_artifact_input_required")
@@ -1293,13 +1296,14 @@ class CombinedTrustedHost:
         tier = failed_tier if failed_tier is not None else (
             capability(served_model(failed.get("model_id", ""), owner.get("groups", {})), profiles.get(failed_binding, {}),
                        task.kind, task.difficulty)[0] if failed_binding else 0)
-        if avoid_bindings and (type(stall_tier) is not int or not 1 <= stall_tier <= 5):
+        floor_bindings = avoid_bindings if stall_floor_bindings is None else stall_floor_bindings
+        if floor_bindings and (type(stall_tier) is not int or not 1 <= stall_tier <= 5):
             # No recorded tier for the stalled attempt: its binding's own measured tier is the floor.
             from .routing_capabilities import tier_detail
             stall_tier = max((tier_detail(served_model(by_id[ref]["model_id"], owner.get("groups", {})),
                                           profiles.get(ref, {}), task.kind, task.difficulty,
                                           capability_table, owner.get("bindings", {}).get(ref, {}))["tier"]
-                              for ref in avoid_bindings if ref in by_id), default=0)
+                              for ref in floor_bindings if ref in by_id), default=0)
         feedback = None
         if os.environ.get("REVERSE_AGENT_MULTI_ACCOUNT_ENABLED") == "1":
             from .multi_account.dispatch import routing_feedback_snapshot
@@ -1592,14 +1596,17 @@ class CombinedTrustedHost:
         store = getattr(self, "_task_store", None)
         if store is None:
             return {}
-        # A budget park stamps updated_at at parking time; the parked attempt was
-        # observed at its own failure_at, so order and replay it at that time.
-        # Otherwise an old failure parked later would override a newer success.
+        # Parking or replacing an attempt can touch updated_at after a terminal
+        # refusal. Replay budget parks and typed route holds at the original
+        # failure time, so bookkeeping cannot extend them or reorder evidence.
         rows = store._conn.execute(
             "SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY binding_ref "
             "ORDER BY updated_at DESC, rid DESC) AS recency FROM (SELECT rowid AS rid, id AS task_id, execution_id, binding_ref, status, "
-            "failure_classification, failure_detail, CASE WHEN status = 'BLOCKED' AND failure_classification = "
-            "'routing_retry_budget_exhausted' THEN COALESCE(NULLIF(failure_at, ''), updated_at) "
+            "failure_classification, failure_detail, CASE WHEN "
+            "(status = 'BLOCKED' AND failure_classification = 'routing_retry_budget_exhausted') "
+            "OR (status = 'FAILED' AND failure_classification GLOB "
+            "'codex_turn_failed:resource_pool_no_matching_binding:*') "
+            "THEN COALESCE(NULLIF(failure_at, ''), updated_at) "
             "ELSE updated_at END AS updated_at FROM tasks)) "
             "WHERE recency <= 20 ORDER BY binding_ref, recency DESC").fetchall()
         result: dict[str, list[Any]] = {}

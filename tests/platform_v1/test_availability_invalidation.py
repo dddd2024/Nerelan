@@ -112,6 +112,46 @@ def test_group_no_matching_binding_holds_only_verified_gateway_route(monkeypatch
         store._conn.close()
 
 
+def test_routing_history_does_not_extend_a_typed_pool_hold_when_the_attempt_is_touched(monkeypatch):
+    from reverse_agent.platform_v1.model_availability import codex_pool_no_match_classification
+    from reverse_agent.platform_v1.run_store import TaskStore
+    from reverse_agent.platform_v1.trusted_host import CombinedTrustedHost
+
+    monkeypatch.setenv("REVERSE_AGENT_MAGPIE_URL", "http://127.0.0.1:3425")
+    group = {**_binding(binding_id="codex:group", model_id="group/glm"), "executor_id": "codex",
+             "connection_id": "magpie-alias"}
+    conn = {**_connection(base_url="http://127.0.0.1:3425/v1"), "connection_id": "magpie-alias",
+            "auth_method": "none"}
+    failure = codex_pool_no_match_classification(
+        binding_ref=group["binding_id"], model_id=group["model_id"], connection_id=conn["connection_id"],
+        base_url=conn["base_url"], auth_method=conn["auth_method"],
+    )
+    assert failure
+    failed_at = (datetime.now(timezone.utc) - timedelta(seconds=60)).replace(microsecond=0)
+    updated_at = failed_at + timedelta(seconds=32)
+    store = TaskStore(":memory:")
+    try:
+        task = store.create_task(title="Read-only route hold fixture", executor_kind="codex",
+                                 binding_ref=group["binding_id"])
+        store._conn.execute("UPDATE tasks SET status='FAILED', failure_classification=?, failure_at=?, "
+                            "updated_at=? WHERE id=?", (failure, failed_at.isoformat(), updated_at.isoformat(), task.id))
+        store._conn.commit()
+        host = object.__new__(CombinedTrustedHost)
+        host._task_store = store
+        host._availability_cache = AvailabilityCache()
+        monkeypatch.setattr(host, "_availability_invalidation", lambda *args, **kwargs: (None, None, None))
+        assert host._routing_availability_history()[group["binding_id"]][0]["updated_at"] == failed_at.isoformat()
+        held = host._routing_availability(group, conn, allow_paid=False, cost_class="subscription",
+                                          runnable=False, probe_allowed=False)
+        assert held["reason"] == "resource_pool_no_matching_binding"
+        assert held["observed_at"] == failed_at.timestamp()
+        assert held["expires_at"] == failed_at.timestamp() + 1800
+        later = host._availability_cache.check(group, conn, allow_probe=False, now=failed_at.timestamp() + 1801)
+        assert later["state"] != "UNAVAILABLE"
+    finally:
+        store._conn.close()
+
+
 def test_availability_cache_clears_no_credits_only_on_credit_recovery():
     cache = AvailabilityCache()
     b, c = _binding(), _connection()

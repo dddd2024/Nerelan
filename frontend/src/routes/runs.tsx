@@ -617,8 +617,17 @@ function RunDetail({ run, open }: { run: PlatformAgentRun; open: boolean }) {
 }
 
 function RunDetailContent({ run }: { run: PlatformAgentRunDetail }) {
-  const events = run.activity ?? run.events ?? [];
-  const activityTotal = run.activity_total ?? run.event_count ?? run.events?.length ?? events.length;
+  const [activityExpanded, setActivityExpanded] = useState(false);
+  const recentEvents = run.activity ?? run.events ?? [];
+  const availableEvents = run.events ?? [];
+  const canExpandActivity = availableEvents.length > recentEvents.length;
+  const showAvailableActivity = canExpandActivity && activityExpanded;
+  const events = showAvailableActivity ? availableEvents : recentEvents;
+  const activityTotal = Math.max(run.activity_total ?? run.event_count ?? 0, recentEvents.length, availableEvents.length);
+  const activityListId = `run-activity-list-${run.task_id}`;
+  const activityCount = activityTotal > events.length
+    ? `${showAvailableActivity ? "已显示" : "最近"} ${events.length} / 共 ${activityTotal} 条`
+    : `${events.length} 条结构化活动`;
   const changedFiles = run.changed_files ?? [];
   const agents = run.agents ?? [];
   const currentAgent = run.current_agent ?? eventAgent(run.current_activity);
@@ -642,9 +651,33 @@ function RunDetailContent({ run }: { run: PlatformAgentRunDetail }) {
       </section>
 
       <section aria-labelledby={`run-activity-heading-${run.task_id}`} data-testid={`run-activity-section-${run.task_id}`}>
-        <div className="flex items-center justify-between gap-3"><h3 id={`run-activity-heading-${run.task_id}`} className="text-xs font-semibold text-ra-text-tertiary">执行活动</h3><span className="text-xs text-ra-text-tertiary">{activityTotal > events.length ? `最近 ${events.length} / 共 ${activityTotal} 条` : `${events.length} 条结构化活动`}</span></div>
-        {activityTotal > events.length ? <p className="ra-measure mt-2 text-xs text-ra-text-tertiary">为保持详情清晰，仅显示最近 {events.length} 条结构化活动。</p> : null}
-        {events.length > 0 ? <ol className="mt-2" aria-label="运行活动时间线">{events.map((event) => <ActivityRow key={event.id} event={event} />)}</ol> : <p data-testid={`run-activity-empty-${run.task_id}`} className="mt-3 rounded-xl border border-dashed border-ra-border py-6 text-center text-xs text-ra-text-tertiary">暂无结构化活动。</p>}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 id={`run-activity-heading-${run.task_id}`} className="text-xs font-semibold text-ra-text-tertiary">执行活动</h3>
+          <span className="text-xs text-ra-text-tertiary">{activityCount}</span>
+        </div>
+        {canExpandActivity ? (
+          <button
+            type="button"
+            aria-expanded={showAvailableActivity}
+            aria-controls={activityListId}
+            onClick={() => setActivityExpanded((expanded) => !expanded)}
+            className="mt-1 min-h-7 rounded px-1 text-xs font-medium text-ra-accent hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent"
+          >
+            {showAvailableActivity ? "收起较早活动" : "显示较早活动"}
+          </button>
+        ) : null}
+        {activityTotal > events.length && (!canExpandActivity || showAvailableActivity) ? (
+          <p className="ra-measure mt-2 text-xs text-ra-text-tertiary">
+            {showAvailableActivity ? "更早的活动未包含在本次运行详情中。" : `为保持详情清晰，仅显示最近 ${events.length} 条结构化活动。`}
+          </p>
+        ) : null}
+        {events.length > 0 || canExpandActivity ? (
+          <ol id={activityListId} className="mt-2" aria-label="运行活动时间线">
+            {events.map((event) => <ActivityRow key={event.id} event={event} />)}
+          </ol>
+        ) : (
+          <p data-testid={`run-activity-empty-${run.task_id}`} className="mt-3 rounded-xl border border-dashed border-ra-border py-6 text-center text-xs text-ra-text-tertiary">暂无结构化活动。</p>
+        )}
       </section>
 
       <section aria-labelledby={`run-files-heading-${run.task_id}`} data-testid={`run-files-section-${run.task_id}`}>
