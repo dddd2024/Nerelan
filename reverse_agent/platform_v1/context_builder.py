@@ -1349,7 +1349,12 @@ def _lesson_report_repository(repo_root: Path | str, repositories: set[str]) -> 
 
 
 def lesson_effectiveness_report(store: Any, *, repo_root: Path | str | None = None) -> dict[str, Any]:
-    """Summarize lesson presentations, with repository scope when a workspace is supplied."""
+    """Summarize presentations, optionally scoped to one repository.
+
+    Resolved includes terminal review readiness. The legacy success fields count
+    only explicit COMPLETED statuses. Task-level presentation IDs do not bind a
+    specific execution and artifact to an independent review or a paired control.
+    """
     from .usage_ledger import cost_equivalent_units
 
     event_rows = _query(
@@ -1399,6 +1404,8 @@ def lesson_effectiveness_report(store: Any, *, repo_root: Path | str | None = No
         total_presentations += presented_count
         resolved_count = 0
         succeeded_count = 0
+        ready_for_review_count = 0
+        ready_for_review_fixture_count = 0
         recurrence_count = 0
         observed_usage_count = 0
         unknown_usage_count = 0
@@ -1416,8 +1423,12 @@ def lesson_effectiveness_report(store: Any, *, repo_root: Path | str | None = No
                 status, fc = str(t_rows[0][0] or ""), str(t_rows[0][1] or "").strip().lower()
                 if status in _resolved_statuses:
                     resolved_count += 1
-                if status in {"COMPLETED", "READY_FOR_REVIEW", "READY_FOR_REVIEW_FIXTURE"}:
+                if status == "COMPLETED":
                     succeeded_count += 1
+                elif status == "READY_FOR_REVIEW":
+                    ready_for_review_count += 1
+                elif status == "READY_FOR_REVIEW_FIXTURE":
+                    ready_for_review_fixture_count += 1
                 elif status in _resolved_statuses and scoped_failures:
                     if fc != _WRITE_SCOPE_FAILURE and fc in scoped_failures:
                         recurrence_count += 1
@@ -1504,15 +1515,17 @@ def lesson_effectiveness_report(store: Any, *, repo_root: Path | str | None = No
         cost_equivalent_tokens = cost_equivalent_sum if observed_equiv_count > 0 else None
         avg_tokens = round(total_tokens_sum / observed_usage_count, 2) if observed_usage_count > 0 else None
         cost_micro_units = total_cost_micro_units if observed_cost_count > 0 else None
-        if resolved_count < 3 or recurrence_rate is None:
-            recommendation = "insufficient_data"
-        elif recurrence_rate >= 0.5 or success_rate < 0.34:
+        # Recurrence can flag a lesson for inspection. Presented tasks alone
+        # cannot establish a benefit, even if every task completed.
+        recommendation = "insufficient_data"
+        if resolved_count >= 3 and recurrence_rate is not None and recurrence_rate >= 0.5:
             recommendation = "prune_candidate"
-        else:
-            recommendation = "keep"
         lessons_summary[lid] = {
             "presented_count": presented_count,
             "resolved_count": resolved_count,
+            "ready_for_review_count": ready_for_review_count,
+            "ready_for_review_fixture_count": ready_for_review_fixture_count,
+            "independently_accepted_count": None,
             "succeeded_count": succeeded_count,
             "success_rate": success_rate,
             "recurrence_count": recurrence_count if recurrence_known else None,
