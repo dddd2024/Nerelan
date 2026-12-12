@@ -411,17 +411,19 @@ class SupervisorRequests:
         windows = {"active_window": active[-1] if active else None, "active_windows": active}
         coordinator = getattr(self._host, "_coordinator", None)
         coord_status = coordinator.status() if coordinator is not None else None
+        monitor = getattr(self._host, "_pool_monitor", None)
+        read_offer_watch = getattr(monitor, "cached_public_offer_watch", None)
+        offer_watch = (read_offer_watch() if callable(read_offer_watch)
+                       else {"state": "UNKNOWN", "checked_at": None, "leads": []})
+        runtime = {"coordinator": coord_status, "codex_offer_watch": offer_watch}
         if goal_id:
             if not _ref(goal_id):
                 raise TaskStoreError("supervisor_request_invalid")
             goal = control.get_goal(goal_id)
-            return {**windows,
-                    "coordinator": coord_status,
+            return {**windows, **runtime,
                     "goal": self._goal_summary(goal), "retry": self._host._goal_service.retry_options(goal.id)}
         goals = control.list_goals(limit=STATUS_GOALS)
-        return {**windows,
-                "coordinator": coord_status,
-                "goals": [self._goal_summary(goal) for goal in goals]}
+        return {**windows, **runtime, "goals": [self._goal_summary(goal) for goal in goals]}
 
 
 def _run_choice(payload: dict[str, Any]) -> dict[str, Any]:

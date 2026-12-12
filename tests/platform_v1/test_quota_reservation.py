@@ -1,3 +1,5 @@
+from datetime import datetime, timezone
+
 from reverse_agent.platform_v1 import quota_reservation as reservation
 from reverse_agent.model_access import subscription_quota
 import pytest
@@ -101,6 +103,91 @@ def quota_evidence(used=20, weekly=20, now=1000):
 
 def quota_need(value=40):
     return {"windows": {name: {"p80": value} for name in ("five_hour", "weekly")}}
+
+
+def test_magpie_codex_pro_weekly_only_admission_uses_exact_account_and_fresh_plan():
+    weekly = {"name": "7 days", "used_percent": 0, "resets_at": "1970-01-01T02:00:00Z"}
+    pro = {"provider": "codex", "plan": "prolite", "kind": "subscription", "state": "FRESH",
+           "observed_at": "1970-01-01T00:16:40Z", "account_ref": "pro",
+           "account_identified": True, "windows": [weekly]}
+    planned = dict(pro, plan="plus", account_ref="plus")
+    reported_short = dict(pro, account_ref="reported-short", windows=[
+        weekly, {"name": "5 hours", "used_percent": 100, "resets_at": "1970-01-01T01:00:00Z"}])
+    generic = dict(pro, provider="claude", account_ref="claude")
+    accounts = subscription_quota.magpie_account_quotas(
+        {"status": "available", "accounts": [pro, planned, reported_short, generic]}, now=1000)
+    assert reservation.admission(accounts["pro"], quota_need(90), now=1000)["decision"] == "ok"
+    assert reservation.admission(accounts["pro"], quota_need(91), now=1000)["blocking_windows"] == ["weekly"]
+    assert "five_hour" in reservation.admission(accounts["pro"], quota_need(5), now=1601)["blocking_windows"]
+    for ref in ("plus", "reported-short", "claude"):
+        assert "five_hour" in reservation.admission(accounts[ref], quota_need(5), now=1000)["blocking_windows"]
+
+
+@pytest.mark.parametrize("identity", [{}, {"user": ""}, {"user": "  "}, {"user": "fixture-user"}])
+def test_magpie_weekly_only_requires_parser_identity_through_host_admission(identity):
+    from reverse_agent.model_access.magpie import parse_quotas
+    from reverse_agent.model_access.store import ModelProfileStore
+    from reverse_agent.platform_v1.quota_resets import unidentified
+    from reverse_agent.platform_v1.trusted_host import CombinedTrustedHost
+
+    raw = {"provider": "codex", "kind": "subscription", "plan": "proLite", **identity,
+           "readAt": "1970-01-01T00:16:40Z",
+           "windows": [{"name": "7 days", "used": 1, "remaining": 99, "resetsAt": "1970-01-01T02:00:00Z"}]}
+    accounts = parse_quotas({"object": "list", "data": [raw]}, datetime.fromtimestamp(1000, timezone.utc))
+    snapshot = {"status": "available", "accounts": accounts}
+    ref = accounts[0]["account_ref"]
+    identified = bool(identity.get("user", "").strip())
+    store = ModelProfileStore()
+    store.upsert_connection({"connection_id": "local-codex", "name": "Fixture Codex", "provider": "codex",
+                             "base_url": "https://example.invalid", "auth_method": "external_cli_session",
+                             "enabled": True})
+    linked = store.set_native_account_link("local-codex", ref, snapshot)
+    quota = subscription_quota.magpie_account_quotas(snapshot, now=1000)[ref]
+    host = object.__new__(CombinedTrustedHost)
+    [evidence] = host._account_quota_candidates(linked, {"magpie-account:" + ref: quota})
+    result = reservation.admission(evidence, quota_need(5), now=1000)
+    assert result["decision"] == ("ok" if identified else "quota_wait")
+    assert unidentified("codex", ref) is not identified
+    assert evidence.get("quota_window_policy") == (subscription_quota.CODEX_PRO_WEEKLY_ONLY if identified else None)
+
+    if identified:
+        assert "user" not in accounts[0] and "user" not in evidence
+        older = {key: value for key, value in evidence.items() if key != "account_identified"}
+        assert "five_hour" in reservation.admission(older, quota_need(5), now=1000)["blocking_windows"]
+        unknown_source = dict(evidence, source="official")
+        assert "five_hour" in reservation.admission(unknown_source, quota_need(5), now=1000)["blocking_windows"]
+
+
+def test_official_cli_weekly_only_pro_does_not_invent_a_short_window():
+    limits = {"primary": {"window_minutes": 10080, "used_percent": 10, "resets_at": 3600},
+              "secondary": None, "plan_type": "pro"}
+    for plan, decision in (("pro", "ok"), ("prolite", "ok"), ("plus", "quota_wait"), ("unknown", "quota_wait")):
+        quota = subscription_quota.codex_rate_limits({"rate_limits": dict(limits, plan_type=plan)},
+                                                      "1970-01-01T00:16:40Z", now=1000)
+        assert reservation.admission(dict(quota, account_ref="local"), quota_need(80), now=1000)["decision"] == decision
+
+
+@pytest.mark.parametrize("weekly_key, other_reading, blocking", [
+    ("primary", {}, []),
+    ("primary", {"secondary": None}, []),
+    ("primary", {"secondary": "unavailable"}, ["five_hour"]),
+    ("primary", {"secondary": 300}, ["five_hour"]),
+    ("primary", {"secondary": []}, ["five_hour"]),
+    ("secondary", {"primary": False}, ["five_hour"]),
+])
+def test_native_weekly_only_requires_absence_of_the_other_window(weekly_key, other_reading, blocking):
+    from reverse_agent.platform_v1.trusted_host import CombinedTrustedHost
+
+    limits = {"plan_type": "pro", **other_reading,
+              weekly_key: {"window_minutes": 10080, "used_percent": 10, "resets_at": 3600}}
+    quota = subscription_quota.codex_rate_limits({"rate_limits": limits}, "1970-01-01T00:16:40Z", now=1000)
+    assert [window["window"] for window in quota["windows"]] == ["weekly"]
+    host = object.__new__(CombinedTrustedHost)
+    connection = {"connection_id": "local-codex", "executor_provider_id": "codex",
+                  "auth_method": "external_cli_session"}
+    [evidence] = host._account_quota_candidates(connection, {"codex": quota})
+    assert reservation.admission(evidence, quota_need(5), now=1000)["blocking_windows"] == blocking
+    assert ("quota_window_policy" in evidence) == (not blocking)
 
 
 def test_weekly_buffer_and_october_19_replay():
