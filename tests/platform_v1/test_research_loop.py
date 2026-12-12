@@ -1538,6 +1538,32 @@ class ResearchLoopTests(unittest.TestCase):
             loop.tick()
         self.assertEqual(self.round()["state"], "LAUNCHED")
 
+    def test_late_replacement_preserves_source_that_moves_during_receipt_observation(self):
+        self.launch_frozen()
+        self.complete([{"plan_task_id": "T001", "task_id": "failed-first", "status": "FAILED"}], status="BLOCKED")
+        self.tick()
+        self.tick()
+        old = self.round()
+        self.assertEqual(old["state"], "INTEGRATED")
+        self.complete([{"plan_task_id": "T001", "task_id": "late-retry", "status": "QUEUED"}], status="RUNNING")
+        loop = self.loop()
+        lookup = loop._orphaned_jobs
+
+        def move_source_while_observing_receipts(number, round_record):
+            if self.git("rev-parse", "HEAD") == self.base:
+                (self.repo / "owner.md").write_text("independent owner change\n")
+                self.git("add", "--", "owner.md")
+                self.git("commit", "-m", "owner updated canonical source")
+            return lookup(number, round_record)
+
+        with patch.object(loop, "_orphaned_jobs", side_effect=move_source_while_observing_receipts):
+            loop.tick()
+        self.assertEqual(self.round()["state"], "WAITING_JOBS")
+        self.assertEqual(self.round()["tasks"], old["tasks"])
+        self.assertNotIn("superseded_task_snapshots", self.round())
+        self.assertNotEqual(self.git("rev-parse", "HEAD"), self.base)
+        self.assertTrue((self.repo / "owner.md").exists())
+
     def test_legacy_frozen_repair_still_needs_re_review_after_restart(self):
         self.launch()
         repair = self.task("repair-awaiting-review", {"draft.md": "waiting for review\n"})

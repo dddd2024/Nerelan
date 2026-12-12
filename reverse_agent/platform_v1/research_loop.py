@@ -647,11 +647,6 @@ class ResearchLoop:
         goal = self.goals.timeline_snapshot(record["goal_id"])
         if not self._terminal_snapshot_changed(record, goal):
             return False
-        if not before_integration and (
-            self._git("rev-parse", "HEAD").stdout.strip() != source
-            or self._git("branch", "--show-current").stdout.strip() != campaign["branch"]
-        ):
-            return False
         with ExitStack() as custody:
             if not before_integration and self.broker_root is not None:
                 from .remote_jobs import _BrokerLock
@@ -661,6 +656,13 @@ class ResearchLoop:
                     return True  # Broker owns receipt custody; recheck on the next tick.
                 if self._orphaned_jobs(record["number"], record):
                     return False
+            # Observe local Git last. The broker lock covers receipts, and
+            # neither this observation nor reopening writes to Git.
+            if not before_integration and (
+                self._git("branch", "--show-current").stdout.strip() != campaign["branch"]
+                or self._git("rev-parse", "HEAD").stdout.strip() != source
+            ):
+                return False
             if self._stop.is_set() or self._campaign_end(campaign):
                 return True
             snapshot = {key: record.pop(key) for key in snapshot_fields if key in record}
