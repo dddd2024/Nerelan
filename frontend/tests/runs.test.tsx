@@ -259,6 +259,59 @@ describe("Agent Runs page", () => {
     expect(screen.queryByTestId("run-detail-task-demo-2")).not.toBeInTheDocument();
   });
 
+  it("expands the linked run's already fetched activity in order without extra requests", async () => {
+    vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "true");
+    const taskId = "task-retained-history";
+    const events = Array.from({ length: 100 }, (_, index) => ({
+      id: `history-${index}`,
+      task_id: taskId,
+      category: "PROGRESS",
+      timestamp: "2026-08-22T06:00:00.000Z",
+      title: `已记录事件 ${index}`,
+      description: "",
+    }));
+    const run = {
+      ...httpRun(taskId),
+      status: "READY_FOR_REVIEW",
+      state: "READY_FOR_REVIEW",
+      activity: events.slice(-5),
+      activity_total: 247,
+    };
+    const api = vi.fn(async (input: RequestInfo | URL) =>
+      jsonResponse(String(input).endsWith(`/api/runs/${taskId}`)
+        ? { ...run, events, event_count: 247, events_truncated: true }
+        : { runs: [run] }),
+    );
+    vi.stubGlobal("fetch", api);
+    const user = userEvent.setup();
+    renderWithProviders(<RunsPage />, { initialEntries: [`/runs?task=${taskId}`] });
+
+    const toggle = await screen.findByRole("button", { name: "显示较早活动" });
+    const list = screen.getByRole("list", { name: "运行活动时间线" });
+    expect(toggle).toHaveAttribute("aria-controls", list.id);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(within(list).getAllByRole("listitem")).toHaveLength(5);
+    expect(screen.getByText("最近 5 / 共 247 条")).toBeInTheDocument();
+    const callsBeforeExpansion = api.mock.calls.length;
+
+    toggle.focus();
+    await user.keyboard("{Enter}");
+
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(toggle).toHaveFocus();
+    expect(within(list).getAllByRole("listitem").map((row) => row.dataset.testid))
+      .toEqual(events.map((event) => `run-activity-${event.id}`));
+    expect(screen.getByText("已显示 100 / 共 247 条")).toBeInTheDocument();
+    expect(screen.getByText("更早的活动未包含在本次运行详情中。")).toBeInTheDocument();
+
+    await user.keyboard("{Enter}");
+
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(toggle).toHaveFocus();
+    expect(within(list).getAllByRole("listitem")).toHaveLength(5);
+    expect(api).toHaveBeenCalledTimes(callsBeforeExpansion);
+  });
+
   it("renders the finite cancel contract and keeps unsupported controls disabled", async () => {
     const user = userEvent.setup();
     renderWithProviders(<RunsPage />);
