@@ -400,6 +400,10 @@ class CombinedTrustedHost:
     def _pool_snapshot(self) -> "Mapping[str, Any] | None":
         """Magpie snapshot for the pool view, or ``None`` when Magpie is not in use."""
         from ..model_access.magpie import fetch_magpie_snapshot, magpie_enabled
+        try:
+            self._refresh_native_codex_catalog()
+        except (OSError, ValueError):
+            logging.getLogger(__name__).warning("native_codex_catalog_observation_failed")
         settings = self._store.get_magpie()
         if not (settings.get("enabled") or magpie_enabled(os.environ)):
             return None
@@ -407,6 +411,24 @@ class CombinedTrustedHost:
             os.environ.get("REVERSE_AGENT_MAGPIE_URL", settings.get("base_url") or "http://127.0.0.1:3425"))
         self._observe_quota_resets(snapshot)
         return snapshot
+
+    def _refresh_native_codex_catalog(self) -> None:
+        """Refresh the managed CLI model list from the existing periodic pool poll."""
+        if (os.environ.get("REVERSE_AGENT_MODEL_CONTROL_LIVE") != "1"
+                or os.environ.get("REVERSE_AGENT_CODEX_ENABLED") != "1"):
+            return
+        now = time.monotonic()
+        with self._auth_refresh_condition:
+            if now - getattr(self, "_native_codex_catalog_checked_at", -float("inf")) < 900:
+                return
+            self._native_codex_catalog_checked_at = now
+        from ..model_access.service import discover_connection_models
+        connections = [c for c in self._store.list_connections_public()
+                       if c.get("enabled") and c.get("executor_provider_id") == "codex"
+                       and c.get("auth_method") == "external_cli_session"]
+        if len(connections) == 1:
+            discover_connection_models(store=self._store, connection_id=connections[0]["connection_id"],
+                                       live_enabled=True, timeout=8)
 
     def _observe_quota_resets(self, snapshot: Any) -> None:
         """Record resets the account readings show and re-evaluate held work at once.

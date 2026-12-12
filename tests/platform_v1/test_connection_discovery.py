@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from typing import Any
 
 import pytest
@@ -63,6 +64,109 @@ def test_unknown_or_disabled_connection():
     assert discover_connection_models(store=store, connection_id="nope", live_enabled=True)["status"] == "not_found"
     store.upsert_connection(_connection(enabled=False))
     assert discover_connection_models(store=store, connection_id="sense-api", live_enabled=True)["status"] == "disabled"
+
+
+def test_codex_discovery_uses_live_catalog_without_binding_or_claiming_availability():
+    store = ModelProfileStore()
+    account = store.upsert_connection({
+        "connection_id": "chatgpt-account", "name": "Codex", "provider": "codex",
+        "base_url": "https://example.invalid", "auth_method": "external_cli_session", "enabled": True,
+    })
+    assert account["executor_provider_id"] == "codex"
+    before = store.list_bindings_public()
+    seen = []
+
+    def listing():
+        seen.append(True)
+        return ["gpt-6.3-astra"]
+
+    disabled = discover_connection_models(store=store, connection_id="chatgpt-account", live_enabled=False,
+                                          native_codex_listing=listing)
+    assert disabled["status"] == "live_probe_disabled"
+    assert seen == []
+    live = discover_connection_models(store=store, connection_id="chatgpt-account", live_enabled=True,
+                                      native_codex_listing=listing)
+    assert seen == [True]
+    assert live["models"] == ["gpt-6.3-astra"]
+    assert store._routing_catalogs["chatgpt-account"]["models"] == live["models"]
+    assert store.list_bindings_public() == before
+
+
+def test_unavailable_native_catalog_does_not_replace_a_known_observation():
+    store = ModelProfileStore()
+    store.upsert_connection({
+        "connection_id": "chatgpt-account", "name": "Codex", "provider": "codex",
+        "base_url": "https://example.invalid", "auth_method": "external_cli_session", "enabled": True,
+    })
+    store.record_model_catalog("chatgpt-account", ["gpt-6.2-astra"], {})
+    result = discover_connection_models(store=store, connection_id="chatgpt-account", live_enabled=True,
+                                        native_codex_listing=lambda: None)
+    assert result["status"] == "native_catalog_unavailable"
+    assert store._routing_catalogs["chatgpt-account"]["models"] == ["gpt-6.2-astra"]
+
+
+def test_codex_catalog_poll_reuses_routing_observation(monkeypatch, tmp_path):
+    from reverse_agent.model_access import codex_catalog
+    from reverse_agent.platform_v1.run_store import TaskStore
+    from reverse_agent.platform_v1.trusted_host import CombinedTrustedHost
+
+    store = ModelProfileStore()
+    store.upsert_connection({
+        "connection_id": "chatgpt-account", "name": "Codex", "provider": "codex",
+        "base_url": "https://example.invalid", "auth_method": "external_cli_session", "enabled": True,
+    })
+    store.set_native_readiness("codex", "managed_login_ready")
+    seen = []
+
+    def listing(*, timeout):
+        seen.append(timeout)
+        return ["gpt-6.3-astra"]
+
+    task_store = TaskStore(db_path=str(tmp_path / "tasks.sqlite3"))
+    host = CombinedTrustedHost(store=store, task_store=task_store)
+    monkeypatch.setattr(codex_catalog, "list_chatgpt_models", listing)
+    monkeypatch.setenv("REVERSE_AGENT_CODEX_ENABLED", "1")
+    monkeypatch.setenv("REVERSE_AGENT_MODEL_CONTROL_LIVE", "1")
+    host._refresh_native_codex_catalog()
+    host._refresh_native_codex_catalog()
+    assert seen == [8]
+    host._routing_bind_discovered()
+    assert any(b["model_id"] == "gpt-6.3-astra" and b["executor_id"] == "codex"
+               for b in store.list_bindings_public())
+    task_store._conn.close()
+
+
+@pytest.mark.parametrize("account_type,expected", [("chatgpt", ["gpt-6.3-astra", "gpt-6.2-sol"]), ("apiKey", None)])
+def test_codex_catalog_uses_read_only_app_server_protocol(monkeypatch, tmp_path, account_type, expected):
+    from reverse_agent.model_access import codex_catalog
+
+    (tmp_path / "app-server").write_text(f"""
+import json, sys
+for line in sys.stdin:
+    msg = json.loads(line)
+    method = msg["method"]
+    if method == "initialized":
+        continue
+    params = msg.get("params") or {{}}
+    if method == "initialize":
+        result = {{}}
+    elif method == "account/read" and params == {{"refreshToken": False}}:
+        result = {{"account": {{"type": {account_type!r}}}}}
+    elif method == "model/list" and {account_type!r} == "chatgpt":
+        assert params["includeHidden"] is False
+        if "cursor" not in params:
+            result = {{"data": [{{"model": "gpt-6.3-astra"}}, {{"model": "hidden", "hidden": True}}],
+                       "nextCursor": "next"}}
+        else:
+            assert params["cursor"] == "next"
+            result = {{"data": [{{"model": "gpt-6.2-sol"}}, {{"model": "bad model"}}]}}
+    else:
+        raise SystemExit("unexpected method")
+    print(json.dumps({{"id": msg["id"], "result": result}}), flush=True)
+""", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(codex_catalog, "resolve_codex_cli", lambda exe: sys.executable)
+    assert codex_catalog.list_chatgpt_models() == expected
 
 
 def test_bind_all_creates_once_and_reuses_existing():

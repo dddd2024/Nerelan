@@ -10,7 +10,7 @@ import json
 import os
 import re
 from time import perf_counter
-from typing import Any
+from typing import Any, Callable
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, unquote, urlsplit
 from urllib.request import Request
@@ -278,12 +278,14 @@ def discover_connection_models(
     live_enabled: bool,
     transport: ProbeTransport | None = None,
     timeout: float = 10.0,
+    native_codex_listing: Callable[[], list[str] | None] | None = None,
 ) -> dict[str, Any]:
     """List every model a saved Connection can reach, and which are already bound.
 
     API-key and keyless connections read the provider's OpenAI-compatible ``/models``
     listing server-side (the secret never leaves the host; no inference, no quota).
-    Account CLIs use their fixed alias catalog. Nothing is bound here.
+    Native Codex reads its managed account catalog. Other account CLIs use
+    their fixed alias catalog. Nothing is bound here.
     """
     try:
         connection = Connection.from_mapping(store.get_connection_public(connection_id))
@@ -293,7 +295,23 @@ def discover_connection_models(
         return _discovery("disabled", "Connection is disabled")
     model_ids: list[str] = []
     metadata = {}
-    if connection.executor_provider_id in NATIVE_MODEL_CATALOG:
+    if connection.executor_provider_id == "codex" and connection.auth_method == "external_cli_session":
+        if not live_enabled:
+            return _discovery("live_probe_disabled", "Live model listing requires REVERSE_AGENT_MODEL_CONTROL_LIVE=1")
+        # One installed CLI session cannot distinguish two connection records.
+        native_connections = [
+            item for item in store.list_connections_public()
+            if item.get("enabled") and item.get("executor_provider_id") == "codex"
+            and item.get("auth_method") == "external_cli_session"
+        ]
+        if len(native_connections) != 1:
+            return _discovery("native_account_ambiguous", "Codex account discovery requires one managed connection")
+        from .codex_catalog import list_chatgpt_models
+        listed = native_codex_listing() if native_codex_listing is not None else list_chatgpt_models(timeout=timeout)
+        if listed is None:
+            return _discovery("native_catalog_unavailable", "Codex ChatGPT account did not return a model catalog")
+        model_ids = listed
+    elif connection.executor_provider_id in NATIVE_MODEL_CATALOG:
         model_ids = list(NATIVE_MODEL_CATALOG[connection.executor_provider_id])
     elif connection.auth_method in {"api_key", "none"}:
         headers = {"Accept": "application/json"}
