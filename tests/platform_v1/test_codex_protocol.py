@@ -324,6 +324,25 @@ def test_error_event_then_usage_limit_turn_failed_classifies():
     assert result.failure_classification == "codex_usage_limit"
 
 
+def test_pool_refusal_uses_the_structured_terminal_cause_only():
+    refusal = '{"error":{"type":"invalid_request_error","message":"ResourcePoolNoMatchingBinding"}}'
+    terminal = {"type": "turn.failed", "error": {"message": refusal}}
+    parser = CodexJsonl()
+    parser.feed(wire(*START, terminal))
+    assert parser.finish().terminal_pool_no_match
+
+    parser = CodexJsonl()
+    parser.feed(wire(
+        *START, {"type": "error", "error": {"message": refusal}},
+        {"type": "turn.failed", "error": {"message": "Local process stopped"}},
+    ))
+    assert not parser.finish().terminal_pool_no_match
+
+    parser = CodexJsonl()
+    parser.feed(wire(*START, {"type": "turn.failed", "error": {"message": "Model wrote ResourcePoolNoMatchingBinding"}}))
+    assert not parser.finish().terminal_pool_no_match
+
+
 def test_generic_error_stays_turn_failed_but_keeps_detail():
     seen = []
     parser = CodexJsonl(seen.append)
