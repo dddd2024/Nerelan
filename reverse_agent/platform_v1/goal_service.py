@@ -30,7 +30,8 @@ from .repository_workspace import (
 )
 from .run_store import ORPHANED_PREPARATION, TaskStore, TaskStoreError, _utc_now, pre_dispatch_interruption
 from .functional_validation import (
-    freeze_contract, functional_evidence, load_contract, normalize_allowed_paths, normalize_checks, repository_base,
+    freeze_contract, functional_evidence, git_output, load_contract, normalize_allowed_paths, normalize_checks,
+    repository_base,
 )
 from .quota_guard import LIMIT_HIT
 from .model_router import task_traits
@@ -64,6 +65,7 @@ def _initial_resource_wait(decision: Mapping[str, Any]) -> dict[str, Any] | None
 from .artifact_handoff import (
     ACCEPTED_CATEGORY, _load_evidence, freeze_handoff_contract, load_handoff_contract, model_review_input,
     normalize_input, publication_blocker, published_plan_tasks, validate_plan_inputs,
+    validate_review_dependency_cycles,
 )
 from .model_review import ABANDONED_NO_REPLY
 
@@ -681,7 +683,14 @@ class GoalService:
         acceptance_criteria: Sequence[str] = (),
         tasks: Sequence[Mapping[str, Any]] = (),
         expected_artifact_digest: str | None = None,
+        can_dispatch: Callable[[], bool] | None = None,
     ) -> GoalPlan:
+        if can_dispatch is not None:
+            with self.store._lock:
+                if self.store._conn.in_transaction:
+                    raise TaskStoreError("guarded_planning_transaction_nested")
+            if not can_dispatch():
+                raise TaskStoreError("research_campaign_dispatch_closed")
         goal = self.control_store.get_goal(goal_id)
         if goal.revision != expected_revision:
             raise TaskStoreError("goal_revision_mismatch")
@@ -690,18 +699,38 @@ class GoalService:
         reject_sensitive_keys({"acceptance_criteria": list(acceptance_criteria), "tasks": list(tasks)})
         criteria = tuple(self._clean_lines(acceptance_criteria)) or self._derive_acceptance(goal.objective)
         planned = self._normalize_tasks(tasks) if tasks else self._derive_tasks(goal, criteria)
+        validate_review_dependency_cycles(planned)
         spec = self._render_spec(goal, criteria)
         fit = self._quota_fit(goal, planned)
         plan = self._render_plan(goal, planned, fit)
-        saved = self.control_store.save_goal_plan(
-            goal_id,
-            expected_revision=expected_revision,
-            spec_markdown=spec,
-            plan_markdown=plan,
-            tasks=tuple(_plan_task_dict(item) for item in planned),
-            acceptance_criteria=criteria,
-            expected_artifact_digest=expected_artifact_digest,
-        )
+        plan_changes = {
+            "expected_revision": expected_revision,
+            "spec_markdown": spec,
+            "plan_markdown": plan,
+            "tasks": tuple(_plan_task_dict(item) for item in planned),
+            "acceptance_criteria": criteria,
+            "expected_artifact_digest": expected_artifact_digest,
+        }
+        if can_dispatch is None:
+            saved = self.control_store.save_goal_plan(goal_id, **plan_changes)
+        else:
+            # Preparation can take time. Keep authorization and publication
+            # together at the writer boundary, including any wait for SQLite.
+            with self.store._lock:
+                conn = self.store._conn
+                if conn.in_transaction:
+                    raise TaskStoreError("guarded_planning_transaction_nested")
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    if not can_dispatch():
+                        raise TaskStoreError("research_campaign_dispatch_closed")
+                    saved = self.control_store.save_goal_plan(goal_id, **plan_changes)
+                    if not can_dispatch():
+                        raise TaskStoreError("research_campaign_dispatch_closed")
+                    conn.execute("COMMIT")
+                except BaseException:
+                    conn.execute("ROLLBACK")
+                    raise
         return GoalPlan(
             goal=saved,
             planner="spec-kit-compatible/deterministic",
@@ -725,7 +754,10 @@ class GoalService:
             orchestration_mode=orchestration_mode, binding_ref=binding_ref,
         )
 
-    def launch(self, goal_id: str, *, expected_revision: int, window_id: str) -> GoalRecord:
+    def launch(
+        self, goal_id: str, *, expected_revision: int, window_id: str,
+        can_launch: Callable[[], bool] | None = None,
+    ) -> GoalRecord:
         if self.stop_if_source_closed(goal_id, fresh=True):
             raise TaskStoreError("goal_source_issue_closed")
         # Serialize the approved snapshot with all materialization writes, including
@@ -733,7 +765,13 @@ class GoalService:
         with self.store._lock:
             self.store._conn.execute("BEGIN IMMEDIATE")
             try:
+                if can_launch is not None:
+                    if not can_launch():
+                        raise TaskStoreError("research_campaign_dispatch_closed")
+                    self.control_store._require_research_launch_slot(goal_id)
                 goal = self._launch(goal_id, expected_revision=expected_revision, window_id=window_id)
+                if can_launch is not None and not can_launch():
+                    raise TaskStoreError("research_campaign_dispatch_closed")
                 self.store._conn.execute("COMMIT")
                 return goal
             except BaseException:
@@ -744,6 +782,22 @@ class GoalService:
         """Explicit Owner rebind of a stranded Goal to a new active window (#1277)."""
         outcome = self.control_store.rebind_goal_to_window(goal_id, window_id=window_id)
         return {**outcome, "goal": self.detail(goal_id)}
+
+    def research_source_base(self, goal: GoalRecord) -> str:
+        source = self.control_store.research_goal_source(goal.id)
+        if source is None:
+            return ""
+        if source["repository"] != goal.repository:
+            raise TaskStoreError("research_goal_source_conflict")
+        commit = source["base_commit"]
+        try:
+            root = resolve_repository_workspace(goal.repository).repo_dir
+            resolved = git_output(root, "rev-parse", "--verify", f"{commit}^{{commit}}")
+        except (RepositoryWorkspaceError, TaskStoreError, OSError, subprocess.SubprocessError) as exc:
+            raise TaskStoreError("research_goal_source_unavailable") from exc
+        if resolved != commit:
+            raise TaskStoreError("research_goal_source_unavailable")
+        return commit
 
     def _launch(self, goal_id: str, *, expected_revision: int, window_id: str,
                 probe_availability: bool = True, _owner_window_admission: bool = False) -> GoalRecord:
@@ -796,6 +850,7 @@ class GoalService:
             if item.validation_command_id:
                 # A standalone check needs the retired delegated policy authority (#1575).
                 raise TaskStoreError("unsupported_standalone_validation_command")
+        research_base = self.research_source_base(goal)
         routes, decisions = self._route_tasks(goal, planned_tasks, window_id=window_id,
                                               probe_availability=probe_availability)
         if any(kind in {"opencode", "codex", "claude_code"} for kind, _, _ in routes):
@@ -806,10 +861,13 @@ class GoalService:
                     str(exc)
                 )
 
-        functional_base = repository_base(goal.repository) if any(
-            kind in {"codex", "claude_code"} for kind, _, _ in routes) or any(
-            raw.get("validation_checks") for raw in goal.tasks
-        ) or any((decision or {}).get(_INITIAL_WAIT) for decision in decisions.values()) else ""
+        functional_base = research_base
+        if not functional_base and (
+            any(kind in {"codex", "claude_code"} for kind, _, _ in routes)
+            or any(raw.get("validation_checks") for raw in goal.tasks)
+            or any((decision or {}).get(_INITIAL_WAIT) for decision in decisions.values())
+        ):
+            functional_base = repository_base(goal.repository)
         for seq, raw in enumerate(goal.tasks):
             plan_task = self._normalize_task(raw, seq=seq)
             executor_kind, binding_ref, orchestration_mode = routes[seq]
@@ -821,12 +879,13 @@ class GoalService:
                         "goal_artifact_digest": goal.artifact_digest, "plan_task_id": plan_task.id}
                 else:
                     decision.pop(_INITIAL_WAIT)
+            pinned_branch = research_base or executor_kind in {"codex", "claude_code"} or (decision or {}).get(_INITIAL_WAIT)
             task = self.store.create_task(
                 title=self._execution_title(goal, plan_task),
                 repository=goal.repository,
                 executor_kind=executor_kind,
                 binding_ref=binding_ref,
-                branch=functional_base if executor_kind in {"codex", "claude_code"} or (decision or {}).get(_INITIAL_WAIT) else "",
+                branch=functional_base if pinned_branch else "",
                 permission_profile="AUTONOMOUS_WINDOW",
                 policy_ref=window.policy_id,
                 idempotency_key=f"goal:{goal.id}:r{goal.revision}:{plan_task.id}",
@@ -1317,6 +1376,20 @@ class GoalService:
                 stalled.append(attempt.binding_ref)
         return stalled, attempts
 
+    @staticmethod
+    def _no_change_step_bindings(plan_task_id: str, revision: int, history: Sequence[Mapping[str, Any]],
+                                 attempts: Sequence[Any]) -> tuple[str, ...]:
+        """Prefer other bindings after an unchanged output for the current input."""
+        current = [row for row in history if row["plan_task_id"] == plan_task_id and row["goal_revision"] == revision]
+        # Review repair and refresh supply new input to the step.
+        boundary = max((row["step"] for row in current if row["reason"].startswith(REVIEW_LOOP_REASONS)), default=0)
+        sources = {row["from_task_id"] for row in current if row["step"] > boundary}
+        return tuple(dict.fromkeys(
+            attempt.binding_ref for attempt in attempts
+            if attempt.id in sources and attempt.binding_ref and attempt.failure_classification == "deterministic_validation_failure"
+            and attempt.failure_detail in {"functional_implementation_missing", "artifact_consumer_implementation_missing"}
+        ))
+
     def _stall_reroute(self, plan_task: PlannedTask, goal: Any, planned: Mapping[str, PlannedTask],
                        failed: Any, history: Sequence[Mapping[str, Any]]) -> tuple[dict[str, Any] | None, str]:
         """Another eligible binding for a stalled step, or None with the reason (#1596).
@@ -1329,6 +1402,8 @@ class GoalService:
             return None, "no_router"
         stalled, earlier = self._stalled_step_bindings(plan_task.id, history)
         avoided = [failed.binding_ref] + [ref for ref in stalled if ref != failed.binding_ref]
+        no_change = [ref for ref in self._no_change_step_bindings(plan_task.id, goal.revision, history, earlier)
+                     if ref not in avoided]
         attempts = [failed] + earlier
         # The floor is the strongest tier this step was routed at: a stall never undoes an
         # escalation or moves the retained tree to a weaker model (#1596 review).
@@ -1337,8 +1412,15 @@ class GoalService:
         tiers = [tier for tier in tiers if type(tier) is int and 1 <= tier <= 5]
         floor = max(tiers) if tiers else None
         try:
-            decision = self._resolve_with_review(plan_task, goal=goal, avoid_bindings=tuple(avoided),
-                                          stall_tier=floor, **self._review_authors(plan_task, goal, planned))
+            review_args = self._review_authors(plan_task, goal, planned)
+            floor_args = {"stall_floor_bindings": tuple(avoided)} if no_change else {}
+            decision = self._resolve_with_review(plan_task, goal=goal, avoid_bindings=tuple(avoided + no_change),
+                                                 stall_tier=floor, **review_args, **floor_args)
+            if no_change and (decision.get("liveness") or {}).get("fallback"):
+                # Restore the original stall preference when soft avoidance left
+                # only fallback candidates. This pass cannot trigger a probe.
+                decision = self._resolve_with_review(plan_task, goal=goal, avoid_bindings=tuple(avoided),
+                                                     stall_tier=floor, probe_availability=False, **review_args)
         except TaskStoreError as exc:
             return None, f"selection_failed:{exc}"
         if not decision.get("binding_ref") or decision["binding_ref"] in avoided:
@@ -1360,6 +1442,7 @@ class GoalService:
         A pre-dispatch quota hold supplies no evidence of a capability failure.
         Each task can move once, so holds on both models cannot make it flap.
         """
+        research_base = self.research_source_base(goal)
         moved = []
         history = None
         for link in self.control_store.list_goal_tasks(goal.id):
@@ -1427,7 +1510,7 @@ class GoalService:
                 continue
             if not self.control_store.reroute_held_task(
                     task.id, expected_binding=task.binding_ref, binding_ref=decision["binding_ref"],
-                    executor_kind=decision["executor_kind"], branch=base if native and base else "",
+                    executor_kind=decision["executor_kind"], branch=base if research_base or native else "",
                     selection=dict(decision, reroute_reason="quota_hold", from_binding=task.binding_ref,
                                    held_tier=held_tier, required_tier=plan_task.difficulty, hold=hold)):
                 continue
@@ -1444,6 +1527,7 @@ class GoalService:
         retry. Any author change converges here, so no reroute path needs its own rule.
         """
         from .model_router import model_identity, store_groups
+        research_base = self.research_source_base(goal)
         moved = []
         groups = None
         for link in self.control_store.list_goal_tasks(goal.id):
@@ -1487,7 +1571,7 @@ class GoalService:
                 continue
             if not self.control_store.reroute_held_task(
                     task.id, expected_binding=task.binding_ref, binding_ref=decision["binding_ref"],
-                    executor_kind=decision["executor_kind"], branch=base if native else "",
+                    executor_kind=decision["executor_kind"], branch=base if research_base or native else "",
                     require_hold=False,
                     selection=dict(decision, reroute_reason="review_author_conflict", from_binding=task.binding_ref,
                                    author_models=list(authors.get("author_models", ())))):
@@ -1926,6 +2010,7 @@ class GoalService:
                 self.store._conn.execute("BEGIN IMMEDIATE")
             try:
                 goal = self.control_store.get_goal(goal_id)
+                research_base = self.research_source_base(goal)
                 active = self.store._conn.execute(
                     "SELECT 1 FROM platform_autonomous_windows WHERE id = ? AND status = 'ACTIVE' "
                     "AND julianday(starts_at) <= julianday('now') AND ((confirmation_mode='OWNER_WINDOW' AND expires_at='') OR julianday(expires_at)>julianday('now'))",
@@ -1978,7 +2063,7 @@ class GoalService:
                             fresh = self.store.create_task(title=self._execution_title(goal, review_plan), repository=goal.repository,
                                 executor_kind=executor, binding_ref=binding_ref,
                                 model_profile_ref="" if decision is not None else failed.model_profile_ref,
-                                branch=base if executor in {"codex", "claude_code"} else "",
+                                branch=base if research_base or executor in {"codex", "claude_code"} else "",
                                 permission_profile=failed.permission_profile, policy_ref=failed.policy_ref,
                                 idempotency_key=f"goal:{goal.id}:r{goal.revision}:{source_id}:review-round{len(rounds) + 1}:review")
                             if decision is not None:
@@ -2047,7 +2132,7 @@ class GoalService:
                         executor_kind=repair_executor,
                         binding_ref=repair_decision["binding_ref"] if repair_decision else producer.binding_ref,
                         model_profile_ref="" if repair_decision else producer.model_profile_ref,
-                        branch=base if repair_executor in {"codex", "claude_code"} else "",
+                        branch=base if research_base or repair_executor in {"codex", "claude_code"} else "",
                         permission_profile=producer.permission_profile, policy_ref=producer.policy_ref,
                         idempotency_key=f"goal:{goal.id}:r{goal.revision}:{source_id}:review-round{len(rounds) + 2}:repair")
                     if repair_decision is not None:
@@ -2090,6 +2175,7 @@ class GoalService:
             if owns_transaction:
                 self.store._conn.execute("BEGIN IMMEDIATE")
             try:
+                self.control_store.require_github_goal(goal_id)
                 goal = self.control_store.get_goal(goal_id)
                 planned = {
                     raw["id"]: self._normalize_task(raw, seq=seq)
@@ -2261,6 +2347,8 @@ class GoalService:
         earliest_delay: float | None = None
         if self.stop_if_source_closed(goal_id):
             return ()
+        goal = self.control_store.get_goal(goal_id)
+        research_base = self.research_source_base(goal)
         repairs = self._repair_rejected_reviews(goal_id)
         goal = self.control_store.get_goal(goal_id)
         if (goal.orchestration_mode != "agent_team" or not goal.window_id
@@ -2532,9 +2620,11 @@ class GoalService:
                 channel_fault = kind != "model" and not (refusal or refused_models or unavailable or no_reply)
                 avoid = {}
                 if channel_fault:
-                    stalled_refs, _ = self._stalled_step_bindings(plan_task.id, history)
-                    avoid = {"avoid_bindings": tuple(dict.fromkeys([failed.binding_ref, *stalled_refs])),
-                             "stall_tier": plan_task.difficulty}
+                    stalled_refs, earlier = self._stalled_step_bindings(plan_task.id, history)
+                    no_change = self._no_change_step_bindings(plan_task.id, goal.revision, history, earlier)
+                    avoid = {"avoid_bindings": tuple(dict.fromkeys([
+                        failed.binding_ref, *stalled_refs, *no_change,
+                    ])), "stall_tier": plan_task.difficulty}
                 try:
                     retry_args = {"refused_models": refused_models} if refused_models else {}
                     retry_args.update(self._review_authors(plan_task, goal, planned))
@@ -2614,7 +2704,7 @@ class GoalService:
             task = self.store.create_task(
                 title=self._execution_title(goal, plan_task), repository=goal.repository,
                 executor_kind=executor_kind, binding_ref=binding_ref,
-                branch=base if native or miss or overloaded or retained is not None else "",
+                branch=base if research_base or native or miss or overloaded or retained is not None else "",
                 permission_profile="AUTONOMOUS_WINDOW", policy_ref=window.policy_id,
                 idempotency_key=f"goal:{goal.id}:r{goal.revision}:{plan_task.id}:e{step}",
                 orchestration_mode="single",
@@ -2897,6 +2987,7 @@ class GoalService:
             raise TaskStoreError("goal_revision_conflict")
         if goal.orchestration_mode != "agent_team":
             raise TaskStoreError("owner_retry_not_agent_team")  # only planned steps have attempts to retry
+        research_base = self.research_source_base(goal)
         if not goal.window_id:
             raise TaskStoreError("owner_retry_no_active_window")
         window = self.control_store.get_window(goal.window_id)
@@ -3015,7 +3106,7 @@ class GoalService:
                 task = self.store.create_task(
                     title=self._execution_title(goal, plan_task), repository=goal.repository,
                     executor_kind=executor_kind, binding_ref=binding_ref,
-                    branch=base if (native or retained is not None) else "",
+                    branch=base if research_base or native or retained is not None else "",
                     permission_profile="AUTONOMOUS_WINDOW", policy_ref=window.policy_id,
                     idempotency_key=f"goal:{goal.id}:r{goal.revision}:{plan_task.id}:e{step}",
                     orchestration_mode="single",
@@ -3126,13 +3217,23 @@ class GoalService:
             return None
         return snapshot
 
-    @staticmethod
-    def _approved_base(failed: Any) -> str:
+    def _approved_base(self, failed: Any) -> str:
         """The base the Goal's launch froze for this task, never the repository's current HEAD."""
         bases = {contract["base_commit"] for contract in (load_contract(failed), load_handoff_contract(failed))
                  if contract is not None}
         if failed.executor_kind in {"codex", "claude_code"} and re.fullmatch(r"[0-9a-f]{40}", failed.branch or ""):
             bases.add(failed.branch)
+        try:
+            goal_id = self.control_store.goal_id_for_task(failed.id)
+        except TaskStoreError as exc:
+            if str(exc) != f"goal_link_not_found:{failed.id}":
+                raise
+        else:
+            source = self.control_store.research_goal_source(goal_id)
+            if source is not None:
+                bases.add(self.research_source_base(self.control_store.get_goal(goal_id)))
+                if failed.branch:
+                    bases.add(failed.branch)
         if len(bases) > 1:
             raise TaskStoreError("escalation_base_ambiguous")
         return next(iter(bases), "")
@@ -3455,9 +3556,15 @@ class GoalService:
                          if "security_simulation" in task.needs else "")
         from .functional_validation import validation_guidance
         guidance = validation_guidance(task.validation_checks)
-        validation = ("\n\nyour tests must be in exactly these files: " + ", ".join(guidance["targets"])
-                      if guidance["targets"] else "")
         paths = getattr(task, "allowed_paths", ())
+        targets = ", ".join(guidance["targets"])
+        validation = ""
+        if targets:
+            if paths:
+                validation = (f"\n\nRun the approved validation using {targets}. "
+                              "Leave validation files outside the approved write paths unchanged.")
+            else:
+                validation = f"\n\nyour tests must be in exactly these files: {targets}"
         scope = "\n\nModify only the approved paths " + ", ".join(paths) + "." if paths else ""
         return f"[{goal.title}] {task.id} {task.title}{authorization}\n\n{task.instruction}{validation}{scope}"
 

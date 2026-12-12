@@ -1252,13 +1252,47 @@ def test_review_outlook_selects_complete_qualifying_route(options):
     def outlook(row):
         seen.append(row["binding_id"])
         return {"state": "ready" if row["binding_id"] == "a" else "held", "until": 123}
+    original = choose(pool, difficulty=4, **options)["binding_ref"]
     result = choose(pool, difficulty=4, review_outlook=outlook, **options)
     assert result["binding_ref"] == "a"
-    assert set(seen) == {"a", "b"}
+    assert seen == (["a"] if original == "a" else ["b", "a"])
     assert result["review_outlook"]["state"] == "ready"
     assert result["score_breakdown"] == next(row["score_breakdown"] for row in result["candidates"]
                                               if row["binding_id"] == "a")
     assert result["model_id"] == "deepseek-v4-pro"
+
+
+@pytest.mark.parametrize("pin", ["", "b"])
+def test_review_outlook_does_not_check_alternatives_when_the_winner_is_ready(pin):
+    pool = [candidate("a", "kimi-k3"), candidate("b", "deepseek-v4-pro", "subscription"),
+            candidate("c", "opus", "subscription")]
+    winner = choose(pool, difficulty=4, pin=pin)["binding_ref"]
+    seen = []
+
+    def outlook(row):
+        seen.append(row["binding_id"])
+        return {"state": "ready"}
+
+    result = choose(pool, difficulty=4, pin=pin, review_outlook=outlook)
+    assert result["binding_ref"] == winner
+    assert result["review_outlook"] == {"state": "ready"}
+    assert seen == [winner]
+
+
+def test_review_outlook_stops_at_first_ready_qualifying_alternative():
+    pool = [candidate("a-none", "kimi-k3")] + [
+        candidate(ref, "kimi-k3", "subscription") for ref in ("b-held", "c-ready", "d-ready")
+    ]
+    seen = []
+
+    def outlook(row):
+        seen.append(row["binding_id"])
+        return {"state": row["binding_id"].split("-")[1]}
+
+    result = choose(pool, difficulty=4, review_outlook=outlook)
+    assert result["binding_ref"] == "c-ready"
+    assert result["review_outlook"] == {"state": "ready"}
+    assert seen == ["a-none", "b-held", "c-ready"]
 
 
 def test_review_outlook_never_weakens_implementation_and_does_not_block():

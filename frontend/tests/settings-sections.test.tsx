@@ -4,6 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { Route, Routes } from "react-router";
 import { renderWithProviders } from "./test-utils";
 import { SettingsPage } from "@/routes/settings";
+import { normalizeResourceOverview } from "@/lib/resources";
 import { SettingsHubPage, SettingsAppearancePage, SettingsUsagePage } from "@/routes/settings-sections";
 import { getDefaultModelControlClient, resetDefaultModelControlClientForTests } from "@/lib/model-control-client";
 
@@ -65,15 +66,43 @@ describe("modular settings navigation", () => {
     expect(screen.getByRole("link", { name: "模型与路由" })).toHaveAttribute("href", "/settings/models");
   });
 
-  it("model page owns bindings and does not infer the executed model", async () => {
+  it("distinguishes unavailable, unmetered, partial and measured zero in the models section", async () => {
+    const zero = { input: 0, output: 0, cache_read: 0, cache_write: 0 };
+    const cases = [
+      ["offline", "unavailable", null, "计量来源不可用 · Token 未知"],
+      ["failed", "available", { ...zero, tasks: 1, tasks_with_tokens: 0 }, "已计量任务 0 / 1 · Token 未知"],
+      ["partial", "available", { ...zero, tasks: 3, tasks_with_tokens: 1, input: 42 }, "已计量任务 1 / 3 · Token 42（部分）"],
+      ["zero", "available", { ...zero, tasks: 1, tasks_with_tokens: 1 }, "已计量任务 1 / 1 · Token 0"],
+      ["missing", "available", { tasks: 1, tasks_with_tokens: 1 }, "已计量任务 1 / 1 · Token 未知"],
+      ["legacy", "available", { ...zero, tasks: 1 }, "已计量任务 未知 · Token 未知"],
+    ] as const;
+    const overview = normalizeResourceOverview({
+      resources: cases.map(([id, status, tokens]) => ({
+        connection_id: id, enabled: true,
+        token_usage: { status, tasks_with_tokens: tokens && "tasks_with_tokens" in tokens ? tokens.tasks_with_tokens : 0 },
+        bindings: [{ binding_id: id, executor_id: "opencode", model_id: "demo", tokens }],
+      })),
+    });
+    vi.spyOn(getDefaultModelControlClient(), "getResources").mockResolvedValue(overview);
     renderWithProviders(<SettingsPage section="models" />);
-    expect(await screen.findByTestId("binding-item-coding-binding")).toBeInTheDocument();
+    for (const [id, , , expected] of cases) {
+      expect(await screen.findByTestId("catalog-binding-" + id)).toHaveTextContent(expected);
+    }
+  });
+
+  it("model page is a read-only dispatchable catalog and does not infer the executed model", async () => {
+    renderWithProviders(<SettingsPage section="models" />);
+    expect(await screen.findByTestId("model-catalog")).toBeInTheDocument();
+    expect(await screen.findByTestId("catalog-binding-coding-binding")).toBeInTheDocument();
     expect(screen.getByRole("heading", { name: "模型与路由", level: 1 })).toBeInTheDocument();
     expect(screen.queryByTestId("connection-item-coding-connection")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("settings-model-access-layout")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("binding-item-coding-binding")).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /新建连接/ })).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: /新建绑定/ })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /新建绑定/ })).not.toBeInTheDocument();
     expect(screen.queryByRole("region", { name: "Magpie" })).not.toBeInTheDocument();
     expect(screen.getByTestId("settings-section-note")).toHaveTextContent("以运行记录为准");
+    expect(screen.getByRole("link", { name: "高级：编辑绑定" })).toHaveAttribute("href", "/settings/advanced");
   });
 
   it("advanced page keeps every legacy connection and binding entry reachable", async () => {

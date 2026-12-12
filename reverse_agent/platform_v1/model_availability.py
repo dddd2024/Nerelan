@@ -17,6 +17,7 @@ UNAVAILABLE_MARKERS = ('model_not_supported', 'model is not supported', 'not all
 # request can be refused for its own sake, so the binding rests for an hour, not a day.
 REVIEW_REFUSED_RE = re.compile(r"MODEL_UNAVAILABLE:(review_http_4\d\d)")
 REVIEW_REFUSED_TTL_SECONDS = 3600
+POOL_NO_MATCH_TTL_SECONDS = 1800
 
 
 def native_owner_account(binding: Mapping[str, Any], connection: Mapping[str, Any]) -> bool:
@@ -237,6 +238,28 @@ def _provider_answer_fields(line: str) -> list[str]:
 
 
 MODEL_REFUSAL_CODES = frozenset(marker.replace(' ', '_') for marker in MODEL_REFUSAL_MARKERS)
+_POOL_NO_MATCH = re.compile(r"\bResourcePoolNoMatchingBinding\b")
+
+
+def provider_terminal_pool_no_match(value: str) -> bool:
+    """Recognize a no-match refusal inside a structured terminal provider error."""
+    fields = _json_error_fields(value or "")
+    return "invalid_request_error" in fields and any(_POOL_NO_MATCH.search(field) for field in fields)
+
+
+def codex_pool_no_match_classification(
+    *, binding_ref: str, model_id: str, connection_id: str, base_url: str, auth_method: str,
+) -> str | None:
+    """Bind a refusal to one effective Codex Magpie route without exposing the connection data."""
+    from .resource_allowances import gateway_connection
+    from .routing_inputs import routing_group_id
+
+    if not (binding_ref and connection_id and routing_group_id(model_id)
+            and gateway_connection({"base_url": base_url})):
+        return None
+    route = json.dumps([binding_ref, model_id, connection_id, base_url.rstrip("/"), auth_method],
+                       separators=(",", ":"))
+    return "codex_turn_failed:resource_pool_no_matching_binding:" + hashlib.sha256(route.encode()).hexdigest()
 
 
 def model_refusal_error(value: str) -> str | None:

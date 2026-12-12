@@ -146,7 +146,7 @@ def _resolver(plan_task, *, goal, avoid_bindings=(), failed_binding="", **kwargs
 
 
 class Bed:
-    def __init__(self, monkeypatch):
+    def __init__(self, monkeypatch, *, capabilities=("execute_task",)):
         monkeypatch.setattr(goal_service_module, "resolve_repository_workspace", lambda repository: object())
         monkeypatch.setattr(goal_service_module, "repository_base", lambda repository: BASE)
         self.store = TaskStore(":memory:")
@@ -160,7 +160,7 @@ class Bed:
         self.window = self.autonomy.activate({
             "policy_id": "owner-window-chaos", "policy_revision": 1, "owner_identity": "owner@example",
             "starts_at": (now - timedelta(seconds=5)).isoformat(), "expires_at": (now + timedelta(hours=1)).isoformat(),
-            "repositories": ["dddd2024/Nerelan"], "capabilities": ["execute_task"],
+            "repositories": ["dddd2024/Nerelan"], "capabilities": list(capabilities),
             "max_concurrent_tasks": 3, "max_tasks": 100, "max_retries": MAX_RETRIES, "confirmation": "ACTIVATE"})
         self.scripts: dict[str, list[Fault]] = {}
         self.model_failures: dict[str, int] = {}

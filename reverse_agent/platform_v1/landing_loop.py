@@ -37,6 +37,25 @@ def merge_confirmed(pr):
                 and pr.get("merge_on_main", pr["main_sha"] == pr["merge_commit"]))
 
 
+class PlannedReviewLinkError(TaskStoreError):
+    """The producer cannot enter the automatic review flow at this revision."""
+
+
+def planned_review_binding(control_store: PlatformControlStore, goal: Any, task_id: str) -> tuple[str, str]:
+    """Return the producer slot and its one linked, explicitly planned reviewer."""
+    links = {row["plan_task_id"]: row for row in control_store.list_goal_tasks(goal.id)
+             if row["goal_revision"] == goal.revision}
+    source = next((key for key, row in links.items() if row["task_id"] == task_id), None)
+    reviews = [raw for raw in goal.tasks if raw.get("kind") == "review"
+               and raw.get("artifact_input") == {"plan_task_id": source}]
+    if source is None or len(reviews) != 1:
+        raise PlannedReviewLinkError("landing_requires_one_planned_review")
+    review_link = links.get(reviews[0]["id"])
+    if not review_link:
+        raise PlannedReviewLinkError("landing_review_task_unlinked")
+    return source, review_link["task_id"]
+
+
 class LandingLoopController:
     def __init__(self, *, control_store: PlatformControlStore,
                  autonomy: AutonomyService, github: LandingGitHubAdapter, owner_decisions=None,
@@ -77,30 +96,18 @@ class LandingLoopController:
         """
         store = self.control_store.task_store
         goal_id = self.control_store.goal_id_for_task(task_id)
+        self.control_store.require_github_goal(goal_id)
         goal = self.control_store.get_goal(goal_id)
         if goal.window_id != window_id:
             raise TaskStoreError("publication_window_mismatch")
-        def planned_review_task_id():
-            links = {row["plan_task_id"]: row for row in self.control_store.list_goal_tasks(goal_id)
-                     if row["goal_revision"] == goal.revision}
-            source = next((key for key, row in links.items() if row["task_id"] == task_id), None)
-            reviews = [raw for raw in goal.tasks if raw.get("kind") == "review"
-                       and raw.get("artifact_input") == {"plan_task_id": source}]
-            if source is None or len(reviews) != 1:
-                raise TaskStoreError("landing_requires_one_planned_review")
-            review_link = links.get(reviews[0]["id"])
-            if not review_link:
-                raise TaskStoreError("landing_review_task_unlinked")
-            return source, review_link["task_id"]
-
         # Reject steps that cannot enter automatic review before they advance the
         # shared PR branch. Repairs may relink the reviewer after publication.
-        source, review_task_id = planned_review_task_id()
+        source, review_task_id = planned_review_binding(self.control_store, goal, task_id)
         record = publication.publish_artifact(task_id, window_id=window_id, goal_id=goal_id)
         producer = store.get_task(task_id)
         if artifacts._load_evidence(producer, "ReviewRepair", producer.execution_id) is not None:
             goals._repair_rejected_reviews(goal_id)
-            source, review_task_id = planned_review_task_id()
+            source, review_task_id = planned_review_binding(self.control_store, goal, task_id)
         review = store.get_task(review_task_id)
         if not artifacts.model_review_input(review):
             raise TaskStoreError("landing_requires_validate_only_review")
@@ -417,6 +424,7 @@ class LandingLoopController:
         *,
         record_receipt: bool = True,
     ) -> None:
+        self.control_store.require_github_goal(state["goal_id"])
         window = self.control_store.get_window(window_id)
         capability = ("open_draft_pr" if operation in {"review_comment", "resolve_comment"}
                       and "open_draft_pr" in window.capabilities

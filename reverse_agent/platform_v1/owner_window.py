@@ -41,6 +41,7 @@ import time
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
+from ..model_access.contracts import NATIVE_CODEX_CATALOG_BLOCKED
 from .binding_resolver import BindingResolver
 from .control_store import (
     OWNER_LANDING_CAPABILITY,
@@ -123,7 +124,7 @@ def resolve_pool(model_store: Any, owner: Mapping[str, Any]
             resolution = resolver.resolve(binding["binding_id"], task_executor=binding["executor_id"])
         except Exception as exc:  # noqa: BLE001 - an unusable binding is simply not offered
             from .subscription_gateway import BLOCKED
-            why = BLOCKED if str(exc) == BLOCKED else type(exc).__name__
+            why = str(exc) if str(exc) in {BLOCKED, NATIVE_CODEX_CATALOG_BLOCKED} else type(exc).__name__
             skipped.append(f"{binding['binding_id']} ({why})")
             continue
         entry = {"binding_ref": resolution.binding_ref, "model_id": resolution.model_id,
@@ -173,9 +174,8 @@ class OwnerWindowAdmission:
     def _window_bindings(self) -> dict[str, dict[str, Any]]:
         """Bindings a continuous window's live pool may contain, read cheaply (#1881).
 
-        Enabled, not paid API and not Owner-excluded: the static membership a pinned
-        Goal must satisfy when it is appended. No resolution, session or availability
-        state, so it does not move every few minutes the way the live pool does.
+        Check the static membership a pinned Goal must satisfy when appended,
+        including account-scoped catalogs. This read does not probe availability.
         """
         from .routing_inputs import binding_cost_class, read_overrides
         store = self._host._store
@@ -186,6 +186,7 @@ class OwnerWindowAdmission:
         return {binding["binding_id"]: {"binding_ref": binding["binding_id"], "model_id": binding.get("model_id", "?")}
                 for binding in store.list_bindings_public()
                 if binding.get("enabled") and binding["binding_id"] not in excluded
+                and binding.get("dispatch_block") != NATIVE_CODEX_CATALOG_BLOCKED
                 and binding_cost_class(binding, connections.get(binding.get("connection_id"), {}), owner) != "paid_api"}
 
     def _append_target(self, envelope: Mapping[str, Any]) -> Any:
@@ -235,11 +236,17 @@ class OwnerWindowAdmission:
         workspace = resolve_repository_workspace(repository)
         if workspace.repository != repository:
             raise TaskStoreError("owner_window_repository_changed")
+        research_bases = {host._goal_service.research_source_base(goal) for goal in goals}
+        if len(research_bases) != 1:
+            raise TaskStoreError("research_goal_source_conflict")
+        source = research_bases.pop()
         pinned = {goal.binding_ref for goal in goals if goal.binding_ref}
         scope = {"goals": [asdict(goal) for goal in goals], "repository": repository,
-                 "workspace": str(workspace.repo_dir), "base_sha": repository_base(repository),
+                 "workspace": str(workspace.repo_dir), "base_sha": source or repository_base(repository),
                  "envelope": envelope, "paid_api": "excluded",
                  "host_instance": self._instance, "os_user": getpass.getuser()}
+        if source:
+            scope["research_local_only"] = True
         if appending:
             # #1881: an append routes from the running window's live pool (#1667), so its
             # scope binds the Goals, not the pool's moment-to-moment availability. The mode
@@ -265,6 +272,8 @@ class OwnerWindowAdmission:
         lines = ["Nerelan: activate an autonomous window over exactly these Goals", "",
                  f"Repository:     {scope['repository']}",
                  f"Workspace:      {scope['workspace']}  (base {scope['base_sha'][:12]})"]
+        if scope.get("research_local_only"):
+            lines.append("Publication:    local research archive only")
         if env.get("continuous"):
             if env.get("append_to_window"):
                 lines.append(f"Adds to run:    {env['append_to_window']}")
@@ -815,6 +824,8 @@ class OwnerWindowAdmission:
                                                      else live_pool(host._store)),
                                    "workspace": approved["workspace"], "base_sha": approved["base_sha"],
                                    "mechanism": _MECHANISMS[surface]}
+                if approved.get("research_local_only"):
+                    provenance_base["research_local_only"] = True
                 if surface == "supervisor":
                     provenance_base["requested_by"] = requested_by
                 for goal_snapshot in approved["goals"]:
