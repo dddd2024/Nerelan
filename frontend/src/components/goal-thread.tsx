@@ -148,7 +148,7 @@ function NotePart(props: DataMessagePartProps) {
   return (
     <p className="my-1 text-xs text-ra-text-tertiary">
       {data.text}
-      {data.taskId && <Link to={`/runs?task=${encodeURIComponent(data.taskId)}`} className="ml-1 text-ra-accent hover:underline">查看完整运行</Link>}
+      {data.taskId && <Link to={`/runs?task=${encodeURIComponent(data.taskId)}`} className="ml-1 text-ra-accent hover:underline">查看本次运行详情</Link>}
     </p>
   );
 }
@@ -320,7 +320,7 @@ function GoalPanel({ goal, steps, roles }: { goal: PlatformGoal; steps: Platform
       )}
       <Link to={`/runs?goal=${encodeURIComponent(goal.id)}`}
         className="mt-6 inline-block text-xs text-ra-text-tertiary underline-offset-2 hover:text-ra-text hover:underline">
-        查看完整运行记录
+        查看运行记录
       </Link>
     </aside>
   );
