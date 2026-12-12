@@ -36,6 +36,33 @@ describe("Accounts page", () => {
     expect(screen.getByText("数据来自 Magpie")).toBeInTheDocument();
   });
 
+  it("shows unverified offer leads without claiming account entitlement or a price", async () => {
+    const source = "https://x.com/thsottiaux/status/2131467464085262744";
+    mount(pool({ codex_offer_leads: [
+      { source_url: source, published_at: "2026-12-12T01:00:00Z", kind: "usage_multiplier",
+        models_mentioned: ["gpt-6.3-astra"], announced_usage_multiple: 3, verification: "unverified" },
+      { source_url: source.replace(/4$/, "5"), published_at: "2026-12-11T01:00:00Z", kind: "price_or_credit_change",
+        models_mentioned: [], announced_usage_multiple: null, verification: "unverified" },
+      { source_url: "https://example.com/not-the-source", published_at: "2026-12-11T01:00:00Z", kind: "price_or_credit_change",
+        models_mentioned: ["hidden-control"], announced_usage_multiple: null, verification: "unverified" },
+    ] }));
+    const section = within(await screen.findByRole("region", { name: "Codex 公告线索" }));
+    expect(section.getByText("公告提到 3 倍订阅用量")).toBeVisible();
+    expect(section.getByText("gpt-6.3-astra")).toBeVisible();
+    expect(section.getByText("价格或点数变动线索")).toBeVisible();
+    expect(section.getByText(/尚未核实当前账户是否适用/)).toBeVisible();
+    expect(section.queryByText("hidden-control")).not.toBeInTheDocument();
+    expect(section.getAllByRole("link", { name: "原公告" })).toHaveLength(2);
+    expect(section.getAllByRole("link", { name: "原公告" })[0]).toHaveAttribute("href", source);
+    expect(screen.queryByTestId("pool-codex-reset")).not.toBeInTheDocument();
+  });
+
+  it("omits the offer section if an older host does not return leads", async () => {
+    mount(pool());
+    await screen.findByTestId("pool-dispatchable");
+    expect(screen.queryByRole("region", { name: "Codex 公告线索" })).not.toBeInTheDocument();
+  });
+
   it("lists quota resets seen in the accounts' own readings", async () => {
     mount(pool({ quota_resets: [{ account_ref: "a", provider: "antigravity-bridge", window: "Gemini · 7 days", kind: "early",
       used_before: 83.93, used_after: 0, observed_at: "2026-11-24T03:51:08Z",

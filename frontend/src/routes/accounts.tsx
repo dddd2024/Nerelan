@@ -4,7 +4,7 @@ import { ErrorState } from "@/components/error-state";
 import { LoadingState } from "@/components/loading-state";
 import { PageHeader } from "@/components/page-header";
 import { useAccountPool } from "@/hooks/use-platform";
-import type { AccountHealth, AccountPool, PoolAccount, PoolAlert, PoolBudget, PoolPolicy } from "@/lib/platform-client";
+import type { AccountHealth, AccountPool, CodexOfferLead, PoolAccount, PoolAlert, PoolBudget, PoolPolicy } from "@/lib/platform-client";
 import { cn } from "@/lib/cn";
 
 const HEALTH: Record<AccountHealth, { label: string; dot: string; text: string }> = {
@@ -74,6 +74,45 @@ function AlertRow({ alert }: { alert: PoolAlert }) {
       />
       <span className="min-w-0 flex-1 text-ra-text">{alert.detail}</span>
     </li>
+  );
+}
+
+function CodexOfferLeads({ leads }: { leads: CodexOfferLead[] }) {
+  const recent = leads.filter((lead) =>
+    /^https:\/\/x\.com\/thsottiaux\/status\/[0-9]{10,25}$/.test(lead.source_url)
+    && Number.isFinite(Date.parse(lead.published_at))
+    && (lead.kind === "usage_multiplier" || lead.kind === "price_or_credit_change")
+  ).slice(0, 5);
+  if (!recent.length) return null;
+  return (
+    <section aria-labelledby="codex-offer-heading" className="rounded-lg border border-ra-border px-3.5 py-2.5 text-sm">
+      <h2 id="codex-offer-heading" className="font-medium text-ra-text">Codex 公告线索</h2>
+      <p className="mt-1 text-xs text-ra-text-secondary">尚未核实当前账户是否适用。不会据此调整额度、价格或任务派发。</p>
+      <ul className="mt-2 divide-y divide-ra-border">
+        {recent.map((lead) => {
+          const multiple = lead.announced_usage_multiple;
+          const label = lead.kind === "usage_multiplier"
+            ? (typeof multiple === "number" && Number.isFinite(multiple) && multiple > 0
+              ? `公告提到 ${multiple} 倍订阅用量`
+              : "订阅用量线索")
+            : "价格或点数变动线索";
+          return (
+            <li key={lead.source_url} className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 py-2 text-ra-text">
+              <div className="min-w-0">
+                <span>{label}</span>
+                {lead.models_mentioned.length ? (
+                  <span className="ml-2 break-words text-xs text-ra-text-secondary">{lead.models_mentioned.join("、")}</span>
+                ) : null}
+              </div>
+              <span className="flex flex-wrap items-baseline gap-x-2 text-xs text-ra-text-secondary">
+                <time dateTime={lead.published_at}>{new Date(lead.published_at).toLocaleString("zh-CN")}</time>
+                <a href={lead.source_url} target="_blank" rel="noreferrer" className="text-ra-accent hover:underline">原公告</a>
+              </span>
+            </li>
+          );
+        })}
+      </ul>
+    </section>
   );
 }
 
@@ -270,6 +309,8 @@ export function AccountsPage() {
                 ) : null}
               </p>
             ) : null}
+
+            <CodexOfferLeads leads={pool.codex_offer_leads ?? []} />
 
             {pool.quota_resets && pool.quota_resets.length > 0 ? (
               <section aria-label="最近的额度重置" data-testid="pool-quota-resets"

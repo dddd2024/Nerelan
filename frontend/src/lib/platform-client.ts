@@ -440,7 +440,17 @@ export interface PoolPolicy {
   effective?: { reliability_weight: number; cost_weight: number; latency_weight: number };
 }
 
+export interface CodexOfferLead {
+  source_url: string;
+  published_at: string;
+  kind: "usage_multiplier" | "price_or_credit_change";
+  models_mentioned: string[];
+  announced_usage_multiple: number | null;
+  verification: "unverified";
+}
+
 export interface AccountPool {
+  codex_offer_leads?: CodexOfferLead[];
   source: string;
   observed_at?: number;
   monitoring: boolean;
