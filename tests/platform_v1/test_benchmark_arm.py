@@ -107,3 +107,41 @@ def test_bootstrap_timeout_preserves_an_unarmed_attempt(tmp_path):
     with pytest.raises(FileExistsError):
         run_owned_arm([sys.executable, "-c", "raise AssertionError('already exists')"],
                       cwd=tmp_path, control_dir=control, env=os.environ)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="benchmark needs an outer Windows job")
+def test_failed_worker_start_preserves_terminal_attempt_receipt(tmp_path):
+    control = tmp_path / "control"
+    with pytest.raises(FileNotFoundError):
+        run_owned_arm([str(tmp_path / "missing-worker.exe")], cwd=tmp_path, control_dir=control, env=os.environ)
+    receipt = json.loads((control / "local_outcome.json").read_bytes())
+    assert receipt == {
+        "first_dispatch": None, "expires_at": None, "returncode": None, "timed_out": None,
+        "local_cleanup_confirmed": None, "upstream_cleanup_confirmed": None,
+        "failure_kind": "launch_or_supervision_error",
+    }
+
+
+@pytest.mark.skipif(os.name != "nt", reason="benchmark needs an outer Windows job")
+def test_ownership_error_preserves_armed_deadline_with_no_cleanup_claim(tmp_path, monkeypatch):
+    from reverse_agent.platform_v1 import opencode_executor
+
+    error = opencode_executor.OwnedCliCleanupUnconfirmedError("fixture_supervision_error")
+    control = tmp_path / "control"
+
+    def fail_after_arming(*args, **kwargs):
+        deadline = arm_before_dispatch(control)
+        assert kwargs["armed_deadline"]() == deadline.expires_at
+        raise error
+
+    monkeypatch.setattr(opencode_executor, "_run_owned_cli_process", fail_after_arming)
+    with pytest.raises(opencode_executor.OwnedCliCleanupUnconfirmedError) as raised:
+        run_owned_arm(["unused-fixture"], cwd=tmp_path, control_dir=control, env=os.environ)
+    assert raised.value is error
+    receipt = json.loads((control / "local_outcome.json").read_bytes())
+    armed = json.loads((control / "first_dispatch.json").read_bytes())
+    assert receipt == {
+        **armed, "returncode": None, "timed_out": None,
+        "local_cleanup_confirmed": None, "upstream_cleanup_confirmed": None,
+        "failure_kind": "launch_or_supervision_error",
+    }

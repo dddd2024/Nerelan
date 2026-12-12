@@ -154,6 +154,9 @@ def test_benchmark_refuses_unarmed_and_expired_reviews_before_request(tmp_path, 
     with pytest.raises(TaskStoreError, match="benchmark_arm_deadline_expired"):
         transport.review("prompt", gateway(), None)
     now = time.monotonic()
+    (tmp_path / "setup.json").write_text(json.dumps({
+        "created_at": now - 20, "setup_expires_at": now + 1, "arm_seconds": 9,
+    }), encoding="utf-8")
     (tmp_path / "first_dispatch.json").write_text(json.dumps({
         "first_dispatch": now - 10, "expires_at": now - 1,
     }), encoding="utf-8")
@@ -161,9 +164,29 @@ def test_benchmark_refuses_unarmed_and_expired_reviews_before_request(tmp_path, 
         transport.review("prompt", gateway(), None)
 
 
+@pytest.mark.parametrize("marker_problem", ["missing_setup", "duration_mismatch", "oversized"])
+def test_benchmark_refuses_marker_outside_the_configured_setup(tmp_path, monkeypatch, marker_problem):
+    monkeypatch.setenv(CONTROL_FILE_ENV, str(tmp_path))
+    monkeypatch.setattr(transport, "urlopen_direct", lambda *args, **kw: pytest.fail("review request was sent"))
+    now = time.monotonic()
+    if marker_problem != "missing_setup":
+        (tmp_path / "setup.json").write_text(json.dumps({
+            "created_at": now - 2, "setup_expires_at": now + 4, "arm_seconds": 1 if marker_problem == "duration_mismatch" else 60,
+        }), encoding="utf-8")
+    marker = json.dumps({"first_dispatch": now, "expires_at": now + 60})
+    (tmp_path / "first_dispatch.json").write_text(
+        marker + (" " * 4096 if marker_problem == "oversized" else ""), encoding="utf-8",
+    )
+    with pytest.raises(TaskStoreError, match="benchmark_arm_deadline_expired"):
+        transport.review("prompt", gateway(), None)
+
+
 def test_benchmark_review_uses_the_same_remaining_time_for_relay_and_request(tmp_path, monkeypatch):
     monkeypatch.setenv(CONTROL_FILE_ENV, str(tmp_path))
     now = time.monotonic()
+    (tmp_path / "setup.json").write_text(json.dumps({
+        "created_at": now - 1, "setup_expires_at": now + 5, "arm_seconds": 10,
+    }), encoding="utf-8")
     (tmp_path / "first_dispatch.json").write_text(json.dumps({
         "first_dispatch": now, "expires_at": now + 10,
     }), encoding="utf-8")

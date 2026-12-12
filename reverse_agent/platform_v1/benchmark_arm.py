@@ -1,7 +1,7 @@
 """One owned local process tree and one measured deadline per benchmark arm."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import json
 import math
 import os
@@ -15,6 +15,7 @@ if TYPE_CHECKING:
 BENCHMARK_ARM_SECONDS = 45 * 60
 BOOTSTRAP_SECONDS = 300
 CONTROL_FILE_ENV = "REVERSE_AGENT_BENCHMARK_CONTROL"
+_CONTROL_FILE_LIMIT = 4096
 
 
 @dataclass(frozen=True)
@@ -26,17 +27,70 @@ class ArmDeadline:
         return time.monotonic() < self.expires_at
 
 
+@dataclass(frozen=True)
+class _ArmSetup:
+    created_at: float
+    setup_expires_at: float
+    arm_seconds: float
+
+
+def _read_clock_values(path: Path, *fields: str) -> tuple[float, ...] | None:
+    try:
+        with path.open("rb") as stream:
+            raw = stream.read(_CONTROL_FILE_LIMIT + 1)
+        if len(raw) > _CONTROL_FILE_LIMIT:
+            return None
+        payload = json.loads(raw)
+        if not isinstance(payload, dict) or payload.keys() != set(fields):
+            return None
+        values = tuple(payload[field] for field in fields)
+        if any(type(value) not in (int, float) or not math.isfinite(value) for value in values):
+            return None
+        return values
+    except (OSError, ValueError, OverflowError, RecursionError):
+        return None
+
+
+def _read_setup(control_dir: Path) -> _ArmSetup | None:
+    values = _read_clock_values(control_dir / "setup.json", "created_at", "setup_expires_at", "arm_seconds")
+    if values is None:
+        return None
+    created, setup_expires, duration = values
+    if not 0 <= created < setup_expires or not 0 < duration <= BENCHMARK_ARM_SECONDS:
+        return None
+    return _ArmSetup(created, setup_expires, duration)
+
+
+def _read_arm_deadline(control_dir: Path, *, expected_setup: _ArmSetup | None = None) -> ArmDeadline | None:
+    setup = _read_setup(control_dir)
+    if setup is None or (expected_setup is not None and setup != expected_setup):
+        return None
+    values = _read_clock_values(control_dir / "first_dispatch.json", "first_dispatch", "expires_at")
+    if values is None:
+        return None
+    started, expires = values
+    if (not setup.created_at <= started < setup.setup_expires_at or started > time.monotonic()
+            or expires <= started or expires != started + setup.arm_seconds):
+        return None
+    return ArmDeadline(started, expires)
+
+
 def arm_before_dispatch(control_dir: Path | None = None) -> ArmDeadline:
     """Claim the one measured deadline from within the trusted isolated worker."""
     control_dir = control_dir if control_dir is not None else Path(os.environ[CONTROL_FILE_ENV])
-    config = json.loads((control_dir / "setup.json").read_bytes())
+    setup = _read_setup(control_dir)
+    if setup is None:
+        raise ValueError("invalid_benchmark_arm_setup")
     started = time.monotonic()
-    if not config["created_at"] <= started < config["setup_expires_at"]:
+    if not setup.created_at <= started < setup.setup_expires_at:
         raise TimeoutError("benchmark_arm_setup_expired")
-    deadline = ArmDeadline(started, started + config["arm_seconds"])
+    deadline = ArmDeadline(started, started + setup.arm_seconds)
     # Exclusive creation means a second planner/executor cannot restart time.
     with (control_dir / "first_dispatch.json").open("x", encoding="utf-8") as stream:
-        json.dump({"first_dispatch": deadline.first_dispatch, "expires_at": deadline.expires_at}, stream)
+        json.dump(asdict(deadline), stream)
+    recorded = _read_arm_deadline(control_dir, expected_setup=setup)
+    if recorded != deadline:
+        raise ValueError("invalid_benchmark_arm_deadline")
     if not deadline.can_dispatch():
         raise TimeoutError("benchmark_arm_deadline_expired")
     return deadline
@@ -50,17 +104,8 @@ def remaining_arm_seconds() -> float | None:
     directory = Path(control)
     if not directory.is_absolute():
         return 0.0
-    try:
-        with (directory / "first_dispatch.json").open("rb") as stream:
-            value = json.loads(stream.read(4096))
-        start, cutoff = value["first_dispatch"], value["expires_at"]
-    except (OSError, ValueError, KeyError, TypeError):
-        return 0.0
-    now = time.monotonic()
-    if (type(start) not in (float, int) or type(cutoff) not in (float, int)
-            or not start <= now < cutoff or cutoff - start > BENCHMARK_ARM_SECONDS):
-        return 0.0
-    return cutoff - now
+    deadline = _read_arm_deadline(directory)
+    return max(0.0, deadline.expires_at - time.monotonic()) if deadline is not None else 0.0
 
 
 def run_owned_arm(
@@ -87,44 +132,43 @@ def run_owned_arm(
     control_dir = control_dir.resolve()
     control_dir.mkdir(exist_ok=False)
     created = time.monotonic()
-    setup_expires = created + setup_seconds
-    (control_dir / "setup.json").write_text(json.dumps({
-        "created_at": created, "setup_expires_at": setup_expires, "arm_seconds": arm_seconds,
-    }), encoding="utf-8")
-    marker = control_dir / "first_dispatch.json"
+    setup = _ArmSetup(created, created + setup_seconds, arm_seconds)
+    (control_dir / "setup.json").write_text(json.dumps(asdict(setup)), encoding="utf-8")
     arm: ArmDeadline | None = None
 
     def read_deadline() -> float | None:
         nonlocal arm
-        try:
-            with marker.open("rb") as stream:
-                value = json.loads(stream.read(4096))
-            started, expires = value["first_dispatch"], value["expires_at"]
-        except (OSError, ValueError, TypeError, KeyError):
-            return None
-        if (type(started) not in (float, int) or type(expires) not in (float, int)
-                or not created <= started < setup_expires
-                or started > time.monotonic()
-                or expires != started + arm_seconds):
-            return None
-        arm = ArmDeadline(started, expires)
-        return expires
+        if arm is None:
+            arm = _read_arm_deadline(control_dir, expected_setup=setup)
+        return None if arm is None else arm.expires_at
 
-    result = _run_owned_cli_process(
-        argv, cwd=str(cwd), env={**env, CONTROL_FILE_ENV: str(control_dir)},
-        timeout=max(0, setup_expires - time.monotonic()), stall_seconds=None,
-        poll_seconds=.05, armed_deadline=read_deadline,
-    )
-    # A small fast worker may finish between the last poll and process exit.
-    if arm is None:
+    def write_outcome(result: OwnedCliProcessResult | None) -> None:
+        # A small fast worker may finish between the last poll and process exit.
         read_deadline()
-    with (control_dir / "local_outcome.json").open("x", encoding="utf-8") as stream:
-        json.dump({
+        receipt = {
             "first_dispatch": None if arm is None else arm.first_dispatch,
             "expires_at": None if arm is None else arm.expires_at,
-            "returncode": result.returncode,
-            "timed_out": result.timed_out,
-            "local_cleanup_confirmed": result.cleanup_confirmed,
+            "returncode": None if result is None else result.returncode,
+            "timed_out": None if result is None else result.timed_out,
+            "local_cleanup_confirmed": None if result is None else result.cleanup_confirmed,
             "upstream_cleanup_confirmed": None,
-        }, stream)
+        }
+        if result is None:
+            receipt["failure_kind"] = "launch_or_supervision_error"
+        with (control_dir / "local_outcome.json").open("x", encoding="utf-8") as stream:
+            json.dump(receipt, stream)
+
+    try:
+        result = _run_owned_cli_process(
+            argv, cwd=str(cwd), env={**env, CONTROL_FILE_ENV: str(control_dir)},
+            timeout=max(0, setup.setup_expires_at - time.monotonic()), stall_seconds=None,
+            poll_seconds=.05, armed_deadline=read_deadline,
+        )
+    except BaseException as exc:
+        try:
+            write_outcome(None)
+        except OSError:
+            exc.add_note("benchmark_arm_outcome_receipt_not_saved")
+        raise
+    write_outcome(result)
     return result, arm
