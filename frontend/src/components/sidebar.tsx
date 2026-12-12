@@ -1,3 +1,4 @@
+import { useGoalDisplayNames } from "@/lib/goal-display-names";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Link, NavLink, useLocation, useNavigate } from "react-router";
 import {
@@ -182,6 +183,7 @@ export function Sidebar({
   onConversationPanelClose,
   conversationPanelOpen,
 }: SidebarProps) {
+  const names = useGoalDisplayNames();
   const [collapsed, setCollapsed] = useState(savedCollapsed);
   const location = useLocation();
   const navigate = useNavigate();
@@ -349,7 +351,7 @@ export function Sidebar({
                       ? "bg-ra-tertiary text-ra-text"
                       : "text-ra-text-secondary hover:bg-ra-tertiary hover:text-ra-text",
                   )}
-                  title={`${goalTitle(goal, 300)} · ${goalState(goal).label}`}
+                  title={`${goalTitle(goal, 300, names.get(goal.id))} · ${goalState(goal).label}`}
                 >
                   <span
                     className={cn(
@@ -359,7 +361,7 @@ export function Sidebar({
                     )}
                     aria-hidden="true"
                   />
-                  <span className="min-w-0 flex-1 truncate">{goalTitle(goal)}</span>
+                  <span className="min-w-0 flex-1 truncate">{goalTitle(goal, 80, names.get(goal.id))}</span>
                 </Link>
                 </div>
               );

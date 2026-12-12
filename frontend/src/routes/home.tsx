@@ -1,3 +1,5 @@
+import { useGoalDisplayNames } from "@/lib/goal-display-names";
+import { GoalDisplayNameEditor } from "@/components/goal-display-name-editor";
 import { ArrowLeft, ExternalLink } from "lucide-react";
 import { useMemo } from "react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
@@ -73,6 +75,7 @@ function coordinatorNotice(code: string): string {
 }
 
 export function HomePage() {
+  const names = useGoalDisplayNames();
   const statusQuery = usePlatformStatus();
   const goalsQuery = useGoals();
   const startGoal = useCreateGoalDraft();
@@ -199,8 +202,8 @@ export function HomePage() {
                 >
                   <span aria-hidden="true" className={cn("h-2 w-2 shrink-0 rounded-full", GOAL_TONE_DOT[state.tone])} />
                   <span className="min-w-0 flex-1">
-                    <span className="block truncate text-sm text-ra-text" title={goalTitle(goal, 300)}>
-                      {goalTitle(goal)}
+                    <span className="block truncate text-sm text-ra-text" title={goalTitle(goal, 300, names.get(goal.id))}>
+                      {goalTitle(goal, 80, names.get(goal.id))}
                     </span>
                     <span data-testid={`goal-progress-line-${goal.id}`} className={cn("block truncate text-xs", GOAL_TONE_TEXT[state.tone])}>
                       {state.label}{state.detail ? `：${state.detail}` : ""}
@@ -238,8 +241,8 @@ export function HomePage() {
           <ArrowLeft className="h-4 w-4" aria-hidden="true" />
         </Link>
         <div className="min-w-0 flex-1">
-          <h1 className="truncate text-[15px] font-semibold leading-6 text-ra-text" title={detailGoal ? goalTitle(detailGoal, 300) : undefined}>
-            {detailGoal ? goalTitle(detailGoal, 120) : "目标"}
+          <h1 className="truncate text-[15px] font-semibold leading-6 text-ra-text" title={detailGoal ? goalTitle(detailGoal, 300, names.get(detailGoal.id)) : undefined}>
+            {detailGoal ? goalTitle(detailGoal, 120, names.get(detailGoal.id)) : "目标"}
           </h1>
           {detailGoal ? (
             <p className="flex min-w-0 items-center gap-2 truncate text-xs text-ra-text-tertiary">
@@ -272,6 +275,7 @@ export function HomePage() {
               {windowLine(activeWindow)}
             </span>
           ) : null}
+          {detailGoal && <GoalDisplayNameEditor key={detailGoal.id} goalId={detailGoal.id} original={detailGoal.title} name={names.get(detailGoal.id)} />}
           {coordinatorStatus}
         </div>
       </header>
