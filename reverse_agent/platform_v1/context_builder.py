@@ -1150,6 +1150,7 @@ def durable_context_metadata(context: str, base_sha: str) -> dict[str, Any]:
 
 _VERIFIED_LESSON_STATES = frozenset({"WIRED", "ENFORCED", "MEASURED"})
 _VERIFIED_LESSONS_RELPATH = Path("docs") / "experience" / "verified-lessons.json"
+_WRITE_SCOPE_LESSON = "validation-targets-outside-write-scope"
 _WRITE_SCOPE_FAILURE = "functional_observation_failed:artifact_path_outside_allowlist"
 
 
@@ -1190,6 +1191,8 @@ def load_verified_lessons(repo_root: Path | str) -> tuple[dict[str, Any], ...]:
                 for f in (item.get("scope_failures") or ())
                 if isinstance(f, str) and f.strip()
             )
+            if lid == _WRITE_SCOPE_LESSON and (scope_paths or scope_failures != (_WRITE_SCOPE_FAILURE,)):
+                continue
             valid.append({
                 "id": lid,
                 "status": str(item.get("status")).upper(),
@@ -1328,21 +1331,44 @@ def _retry_failure_context(
     return had_prior_failure, tuple(failure_classes)
 
 
+def _lesson_report_repository(repo_root: Path | str, repositories: set[str]) -> str | None:
+    """Resolve an unambiguous repository for a scoped report."""
+    try:
+        root = Path(repo_root).resolve(strict=True)
+        _check_toplevel(root)
+    except (ContextBuilderError, OSError, RuntimeError, ValueError):
+        return None
+    matches = set()
+    for repository in repositories:
+        try:
+            _check_origin(root, repository)
+        except ContextBuilderError:
+            continue
+        matches.add(repository.casefold())
+    return next(iter(matches)) if len(matches) == 1 else None
+
+
 def lesson_effectiveness_report(store: Any, *, repo_root: Path | str | None = None) -> dict[str, Any]:
-    """Summarize recurrence rate, success rate, and normalized usage/cost per presented lesson (#1726)."""
+    """Summarize lesson presentations, with repository scope when a workspace is supplied."""
     from .usage_ledger import cost_equivalent_units
 
-    scope_by_id: dict[str, frozenset[str]] = {}
+    event_rows = _query(
+        store,
+        "SELECT e.task_id, e.metadata, t.repository FROM task_events e "
+        "LEFT JOIN tasks t ON t.id = e.task_id WHERE e.metadata LIKE '%presented_lesson_ids%'",
+    )
+    # Persisted IDs for this reserved lesson always mean the same verified host result.
+    scope_by_id = {_WRITE_SCOPE_LESSON: frozenset({_WRITE_SCOPE_FAILURE})}
     if repo_root is not None:
+        repository = _lesson_report_repository(repo_root, {row[2] for row in event_rows if row[2]})
+        if repository is None:
+            return {"total_presentations": 0, "lessons": {}}
+        event_rows = [row for row in event_rows if (row[2] or "").casefold() == repository]
         for item in load_verified_lessons(repo_root):
             scope_by_id[str(item["id"])] = frozenset(item.get("scope_failures") or ())
 
     presentations: dict[str, set[str]] = {}
-    event_rows = _query(
-        store,
-        "SELECT task_id, metadata FROM task_events WHERE metadata LIKE '%presented_lesson_ids%'",
-    )
-    for task_id, raw_meta in event_rows:
+    for task_id, raw_meta, _ in event_rows:
         try:
             meta = json.loads(raw_meta) if isinstance(raw_meta, str) else {}
         except ValueError:
@@ -1383,6 +1409,7 @@ def lesson_effectiveness_report(store: Any, *, repo_root: Path | str | None = No
         unknown_cost_count = 0
         total_cost_micro_units = 0
         scoped_failures = scope_by_id.get(lid, frozenset())
+        recurrence_known = bool(scoped_failures)
         for tid in task_ids:
             t_rows = _query(store, "SELECT status, failure_classification, failure_detail FROM tasks WHERE id = ?", (tid,))
             if t_rows:
@@ -1392,13 +1419,14 @@ def lesson_effectiveness_report(store: Any, *, repo_root: Path | str | None = No
                 if status in {"COMPLETED", "READY_FOR_REVIEW", "READY_FOR_REVIEW_FIXTURE"}:
                     succeeded_count += 1
                 elif status in _resolved_statuses and scoped_failures:
-                    if (fc != _WRITE_SCOPE_FAILURE and fc in scoped_failures) or (
-                        _WRITE_SCOPE_FAILURE in scoped_failures
-                        and _observed_write_scope_failure(store, tid, fc, t_rows[0][2])
-                    ):
+                    if fc != _WRITE_SCOPE_FAILURE and fc in scoped_failures:
                         recurrence_count += 1
-                elif status in {"FAILED", "BLOCKED"} and fc:
-                    recurrence_count += 1
+                    elif _WRITE_SCOPE_FAILURE in scoped_failures:
+                        detail = t_rows[0][2]
+                        if _observed_write_scope_failure(store, tid, fc, detail):
+                            recurrence_count += 1
+                        elif fc == _WRITE_SCOPE_FAILURE or detail == _WRITE_SCOPE_FAILURE:
+                            recurrence_known = False
             if not has_usage:
                 unknown_usage_count += 1
                 unknown_cost_count += 1
@@ -1459,7 +1487,9 @@ def lesson_effectiveness_report(store: Any, *, repo_root: Path | str | None = No
                 unknown_cost_count += 1
 
         success_rate = round(succeeded_count / resolved_count, 4) if resolved_count else 0.0
-        recurrence_rate = round(recurrence_count / resolved_count, 4) if resolved_count else 0.0
+        recurrence_rate = None
+        if recurrence_known:
+            recurrence_rate = round(recurrence_count / resolved_count, 4) if resolved_count else 0.0
         usage_coverage = (
             "observed" if unknown_usage_count == 0 and observed_usage_count > 0
             else "partial" if observed_usage_count > 0
@@ -1474,7 +1504,7 @@ def lesson_effectiveness_report(store: Any, *, repo_root: Path | str | None = No
         cost_equivalent_tokens = cost_equivalent_sum if observed_equiv_count > 0 else None
         avg_tokens = round(total_tokens_sum / observed_usage_count, 2) if observed_usage_count > 0 else None
         cost_micro_units = total_cost_micro_units if observed_cost_count > 0 else None
-        if resolved_count < 3:
+        if resolved_count < 3 or recurrence_rate is None:
             recommendation = "insufficient_data"
         elif recurrence_rate >= 0.5 or success_rate < 0.34:
             recommendation = "prune_candidate"
@@ -1485,7 +1515,7 @@ def lesson_effectiveness_report(store: Any, *, repo_root: Path | str | None = No
             "resolved_count": resolved_count,
             "succeeded_count": succeeded_count,
             "success_rate": success_rate,
-            "recurrence_count": recurrence_count,
+            "recurrence_count": recurrence_count if recurrence_known else None,
             "recurrence_rate": recurrence_rate,
             "observed_usage_count": observed_usage_count,
             "unknown_usage_count": unknown_usage_count,

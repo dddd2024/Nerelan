@@ -125,6 +125,7 @@ def test_producer_cannot_modify_paths_outside_frozen_plan(goal_checks, tmp_path)
 
 @pytest.mark.parametrize(("scenario", "goal_checks"), [
     ("scoped_edit", "owner/functional"),
+    ("scope_then_check", "owner/functional"),
     ("generic_failure", "owner/functional"),
     ("unrelated_checkout", "owner/unrelated"),
 ], indirect=["goal_checks"])
@@ -178,7 +179,7 @@ def test_retry_lesson_requires_bound_scope_failure_and_repo_registry(goal_checks
                               reason="failed:deterministic_validation_failure")
     ctx = executor_context(store, task_id=retry.id, workspace=root, expected_head=base)
     lesson = "validation-targets-outside-write-scope"
-    if scenario == "scoped_edit":
+    if scenario in {"scoped_edit", "scope_then_check"}:
         assert presented_lesson_ids(ctx) == (lesson,)
         metadata = durable_context_metadata(ctx, base)
         store.add_event(retry.id, event_type="EXECUTOR_RUNNING", title="Durable context rebuilt", metadata=metadata)
@@ -191,17 +192,30 @@ def test_retry_lesson_requires_bound_scope_failure_and_repo_registry(goal_checks
                         metadata={"failure_classification": proof["reason"].upper()})
         assert presented_lesson_ids(executor_context(store, task_id=retry.id, workspace=root, expected_head=base)) == ()
 
-        # A repeat host failure counts as recurrence even though its coarse class is generic.
+        # Exercise both a genuine recurrence and a different failure after presentation.
         from reverse_agent.platform_v1.functional_validation import freeze_contract
 
         planned = control.get_goal(goal.id)
         freeze_contract(store, retry, goal=planned, plan_task=goals._normalize_task(planned.tasks[0], seq=0),
                         base_commit=base)
+        if scenario == "scope_then_check":
+            router.replace("opencode", lambda **kwargs: LocalImplementation(root, base, "value = 3\\n"))
         assert not durable(store, router).execute_durable_single(
             retry.id, workspace_root=str(tmp_path / "repeat-scope-worktrees"),
         ).success
-        metrics = lesson_effectiveness_report(store, repo_root=root)["lessons"][lesson]
-        assert metrics["presented_count"] == metrics["resolved_count"] == metrics["recurrence_count"] == 1
+        expected_reason = "functional_check_failed" if scenario == "scope_then_check" else proof["reason"]
+        assert functional_evidence(store.get_task(retry.id))["reason"] == expected_reason
+        for options in ({}, {"repo_root": root}):
+            metrics = lesson_effectiveness_report(store, **options)["lessons"][lesson]
+            assert metrics["presented_count"] == metrics["resolved_count"] == 1
+            assert metrics["recurrence_count"] == int(scenario == "scoped_edit")
+
+        unrelated = tmp_path / "unrelated-report-root"
+        unrelated.mkdir()
+        subprocess.run(["git", "-C", str(unrelated), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(unrelated), "remote", "add", "origin",
+                        "https://github.com/owner/another.git"], check=True)
+        assert lesson_effectiveness_report(store, repo_root=unrelated) == {"total_presentations": 0, "lessons": {}}
     else:
         assert presented_lesson_ids(ctx) == ()
 
