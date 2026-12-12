@@ -155,3 +155,42 @@ def test_a_new_anthropic_endpoint_cannot_reuse_the_stored_key():
     store.upsert_connection({**without_key, "connection_id": "sense", "base_url": "https://token.sensenova.cn/v1",
                              "name": "Renamed"})
     assert store.get_connection_public("sense")["anthropic_base_url"] == "https://token.sensenova.cn"
+
+
+def test_collection_create_serializes_duplicate_ids_and_preserves_existing_bindings(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from reverse_agent.model_access.service import _ModelControlHandler
+
+    path = tmp_path / "profiles.json"
+    store = ModelProfileStore(state_path=path)
+    cid = "openai-compatible-example.invalid-team-a"
+    barrier = Barrier(2)
+
+    def request(endpoint, *, compete=False, edit=False):
+        handler = _ModelControlHandler.__new__(_ModelControlHandler)
+        handler.store = store
+        handler.headers = {}
+        handler.path = "/api/connections" + (f"/{cid}" if edit else "")
+        handler._read_json = lambda: dict(connection_id=cid, name="Demo", provider="openai-compatible",
+                                          base_url=f"https://example.invalid/{endpoint}", auth_method="none")
+        responses = []
+        handler._send_json = lambda status, body: responses.append((status, body))
+        if compete:
+            barrier.wait(timeout=5)
+        (handler.do_PUT if edit else handler.do_POST)()
+        return responses[0]
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda endpoint: request(endpoint, compete=True), ["team-a", "team/a"]))
+    assert sorted(status for status, _ in results) == [201, 409]
+    original, = (body for status, body in results if status == 201)
+    store.bind_connection_models(cid, ["demo"], "opencode")
+    bindings = store.list_bindings_public()
+    assert len(bindings) == 1
+    assert request("another") == (409, {"error": "connection_id_already_exists"})
+    reopened = ModelProfileStore(state_path=path)
+    assert reopened.get_connection_public(cid) == original
+    assert reopened.list_bindings_public() == bindings
+    assert request("edited", edit=True)[0] == 200
+    assert store.get_connection_public(cid)["base_url"] == "https://example.invalid/edited"
