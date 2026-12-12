@@ -131,13 +131,11 @@ export function HomePage() {
     </>
   );
 
-  const composer = (dock: boolean) => (
+  const composer = (
     <section data-testid="goal-composer-section">
       <GoalComposer
         busy={startGoal.isPending}
-        compact={dock}
-        focusKey={dock ? undefined : newGoalRequest}
-        placeholder={dock ? "另起一个新目标…" : undefined}
+        focusKey={newGoalRequest}
         onSubmit={async (input) => {
           const goal = await startGoal.mutateAsync(input);
           setSelectedId(goal.id);
@@ -170,7 +168,7 @@ export function HomePage() {
           </header>
 
           {notices}
-          {composer(false)}
+          {composer}
 
           <section
             data-testid="recent-goals-section"
@@ -277,7 +275,7 @@ export function HomePage() {
       </header>
 
       {detailGoal ? (
-        // The goal as an agent conversation: thread, docked composer and side panel.
+        // The active goal is a read-only conversation with an evidence side panel.
         <section data-testid="current-execution-section" aria-label="当前执行" className="flex min-h-0 flex-1 flex-col">
           <div data-testid="active-goal-stream" className="flex min-h-0 flex-1 flex-col">
             <div className="mx-auto w-full max-w-[760px] px-4 sm:px-6 empty:hidden">
@@ -285,7 +283,7 @@ export function HomePage() {
               <ReadFeedback query={detailQuery} label="目标详情" />
               <ReadFeedback query={timelineQuery} label="执行过程" />
             </div>
-            <GoalThread goal={detailGoal} timeline={timelineQuery.data} composer={composer(true)} />
+            <GoalThread goal={detailGoal} timeline={timelineQuery.data} />
           </div>
         </section>
       ) : (

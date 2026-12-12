@@ -12,7 +12,7 @@ test.describe("home workspace", () => {
     await expect(appPage.getByTestId("active-goal-header")).toHaveCount(0);
   });
 
-  test("shows a selected Goal as a thread with a docked composer", async ({ appPage }) => {
+  test("shows a selected Goal as a read-only execution thread", async ({ appPage }) => {
     await open(appPage, "/?goal=goal-demo-platform");
     await settle(appPage);
     await expect(appPage.getByTestId("active-goal-header")).toBeVisible();
@@ -23,10 +23,8 @@ test.describe("home workspace", () => {
     await expect(appPage.getByTestId("active-goal-stream")).toBeVisible();
     await expect(appPage.getByTestId("goal-thread")).toBeVisible();
     await expect(appPage.getByTestId("thread-user-message")).toBeVisible();
-    // A compact composer docks under the thread to start another goal.
-    const composer = appPage.getByTestId("goal-composer-section");
-    await expect(composer).toBeVisible();
-    await expect(composer.getByLabel("描述最终目标")).toHaveAttribute("placeholder", "另起一个新目标…");
+    await expect(appPage.getByTestId("goal-composer-section")).toHaveCount(0);
+    await expect(appPage.getByLabel("描述最终目标")).toHaveCount(0);
     await expect(appPage.getByTestId("autonomy-status")).toContainText(/执行窗口：.*\/12 个任务/);
     await expect(appPage.getByTestId("coordinator-status")).toContainText("协调器在线");
     await expect(appPage.getByText(/能力$/)).toHaveCount(0);
@@ -55,7 +53,14 @@ test.describe("home workspace", () => {
       await appPage.getByTestId("mobile-new-goal-button").click();
     }
     await expect(appPage.getByRole("heading", { name: /^(早上|下午|晚上)好，今天做点什么？$/ })).toBeVisible();
-    await expect(appPage.getByTestId("goal-composer-section").locator("textarea")).toBeFocused();
+    const composer = appPage.getByTestId("goal-composer-section").locator("textarea");
+    await expect(composer).toBeFocused();
+    await composer.fill("还没提交的新目标");
+    await appPage.goBack();
+    await expect(appPage.getByTestId("goal-thread")).toBeVisible();
+    await expect(appPage.getByTestId("goal-composer-section")).toHaveCount(0);
+    await appPage.goForward();
+    await expect(composer).toHaveValue("还没提交的新目标");
   });
 
   test("an unknown address says so", async ({ appPage }) => {
