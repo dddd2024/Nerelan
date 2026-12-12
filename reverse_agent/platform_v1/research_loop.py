@@ -365,12 +365,19 @@ class ResearchLoop:
                 self._event(record, "LAUNCHED", "recovered existing goal launch", path)
                 return
         window = self.goals.control_store.active_window()
-        if window is not None and self.config["repository"] not in window.repositories:
+        def accepts_research(other):
+            return (self.config["repository"] in other.repositories
+                    and (not self.config["require_owner_output_scope"]
+                         or getattr(other, "confirmation_mode", "") == OWNER_WINDOW_MODE))
+
+        if window is not None and not accepts_research(window):
             window = next((other for other in self.goals.control_store.active_windows()
-                           if self.config["repository"] in other.repositories), None)
+                           if accepts_research(other)), None)
         if state in {"CREATING", "PLANNING"} and window is None:
             if campaign["state"] != "PAUSED_NO_WINDOW":
-                self._event(campaign, "PAUSED_NO_WINDOW", "no active research window", self.state_path)
+                detail = ("no active Owner research window for required output scope"
+                          if self.config["require_owner_output_scope"] else "no active research window")
+                self._event(campaign, "PAUSED_NO_WINDOW", detail, self.state_path)
             return
         if campaign["state"] == "PAUSED_NO_WINDOW" and window is not None:
             self._event(campaign, "RUNNING", "active window available", self.state_path)

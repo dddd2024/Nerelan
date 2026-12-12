@@ -505,6 +505,33 @@ class ResearchLoopTests(unittest.TestCase):
         self.assertEqual(admits, [("campaign-round-1", "owner-run")])
         self.assertEqual(self.goals.records["campaign-round-1"]["status"], "RUNNING")
 
+    def test_required_scope_holds_legacy_window_and_resumes_on_owner_window(self):
+        # Recover a persisted plan with only a legacy confirmation window available.
+        for _ in range(2):
+            self.tick()
+        goal = self.goals.records["campaign-round-1"]
+        self.assertEqual(goal["status"], "PLANNED")
+        self.config["require_owner_output_scope"] = True
+        write_json(self.file, self.config)
+        legacy = self.goals.windows[0]
+        for _ in range(3):
+            self.tick()
+        self.assertEqual(self.state()["state"], "PAUSED_NO_WINDOW")
+        self.assertIn("required output scope", self.state()["history"][-1]["detail"])
+        self.assertEqual(goal["status"], "PLANNED")
+        self.assertEqual(goal["task_links"], [])
+
+        admits, admit = self.owner_window()
+        self.goals.windows.insert(0, legacy)
+
+        def scoped_admit(goal_id, window_id, *, require_output_scope):
+            self.assertTrue(require_output_scope)
+            admit(goal_id, window_id)
+
+        self.owner_loop(scoped_admit).tick()
+        self.assertEqual(admits, [("campaign-round-1", "owner-run")])
+        self.assertEqual(self.round(1)["state"], "LAUNCHED")
+
     def test_owner_scope_refusal_ends_round_before_admission_retries(self):
         self.config["require_owner_output_scope"] = True
         write_json(self.file, self.config)
