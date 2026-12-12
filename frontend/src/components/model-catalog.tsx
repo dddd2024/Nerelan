@@ -1,10 +1,19 @@
 import { Link } from "react-router";
 import { useResources } from "@/hooks/use-model-access";
 import { classifyEvidence } from "@/lib/capability-presentation";
-import { totalTokens, type ResourceOverview } from "@/lib/resources";
+import { totalTokens, type ResourceBinding, type ResourceOverview } from "@/lib/resources";
 import { cn } from "@/lib/cn";
 
 const compact = new Intl.NumberFormat("zh-CN", { notation: "compact", maximumFractionDigits: 1 });
+
+function meteringText(binding: ResourceBinding, available: boolean): string {
+  if (!available) return "计量来源不可用 · Token 未知";
+  const { tasks, tasksWithTokens, tokens } = binding;
+  if (tasks === null || tasksWithTokens === null) return "已计量任务 未知 · Token 未知";
+  const coverage = "已计量任务 " + tasksWithTokens + " / " + tasks;
+  if (!tokens) return coverage + " · Token 未知";
+  return coverage + " · Token " + compact.format(totalTokens(tokens)) + (tasksWithTokens < tasks ? "（部分）" : "");
+}
 
 function costText(cost: ResourceOverview["equivalentCost"]): string {
   if (!cost || cost.usd === null || cost.state === "UNKNOWN") return "未知";
@@ -115,8 +124,7 @@ export function ModelCatalog() {
                         {evidence.detail}
                       </p>
                       <p className="mt-0.5 text-xs text-ra-text-tertiary">
-                        已计量任务 {binding.tasks} · Token{" "}
-                        {binding.tokens ? compact.format(totalTokens(binding.tokens)) : "未知"} · 成本{" "}
+                        {meteringText(binding, resource.tasksWithTokens !== null)} · 成本{" "}
                         {costText(binding.equivalentCost)}
                       </p>
                     </li>

@@ -75,7 +75,9 @@ export interface ResourceBinding {
   modelId: string;
   executorId: string;
   usable: boolean;
-  tasks: number;
+  /** Finished tasks include attempts without any reported counters. */
+  tasks: number | null;
+  tasksWithTokens: number | null;
   tokens: TokenCounters | null;
   equivalentCost: EquivalentCost | null;
   /** The host's own outcome observation for this binding, when it has one. */
@@ -247,6 +249,8 @@ type Raw = Record<string, unknown>;
 
 const asRecord = (value: unknown): Raw => (value && typeof value === "object" ? (value as Raw) : {});
 const asNumber = (value: unknown): number | null => (typeof value === "number" && Number.isFinite(value) ? value : null);
+const knownCount = (value: unknown): number | null =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : null;
 const asCount = (value: unknown): number => {
   const n = asNumber(value);
   return n !== null && n >= 0 ? n : 0;
@@ -510,6 +514,9 @@ export function normalizeResourceOverview(payload: unknown): ResourceOverview {
     const r = asRecord(item);
     const credential = asRecord(r.credential);
     const usage = asRecord(r.token_usage);
+    const meterAvailable = usage.status === "available" ||
+      (usage.status === undefined && asRecord(r.observed_usage).status !== "unavailable");
+    const resourceMetered = meterAvailable ? knownCount(usage.tasks_with_tokens) : null;
     const suggestion = asRecord(r.magpie_link_suggestion);
     const suggestedRef = asString(suggestion.account_ref);
     const kind = credential.kind === "api_key" || credential.kind === "subscription" ? credential.kind : "none";
@@ -533,22 +540,26 @@ export function normalizeResourceOverview(payload: unknown): ResourceOverview {
       bindings: (Array.isArray(r.bindings) ? r.bindings : []).map((b): ResourceBinding => {
         const row = asRecord(b);
         const binding = asRecord(row.tokens);
+        const tasks = knownCount(binding.tasks);
+        const metered = knownCount(binding.tasks_with_tokens);
+        const tasksWithTokens = resourceMetered !== null && tasks !== null &&
+          metered !== null && metered <= tasks ? metered : null;
+        const countersReported = [binding.input, binding.output, binding.cache_read, binding.cache_write]
+          .every((value) => knownCount(value) !== null);
         return {
           bindingId: asString(row.binding_id) ?? "",
           modelId: asString(row.model_id) ?? "",
           executorId: asString(row.executor_id) ?? "",
           usable: row.usable === true,
-          tasks: asCount(binding.tasks),
-          tokens: row.tokens && typeof row.tokens === "object" ? tokens(row.tokens) : null,
+          tasks,
+          tasksWithTokens,
+          tokens: tasksWithTokens && countersReported ? tokens(row.tokens) : null,
           equivalentCost: cost(row.equivalent_cost),
           observed: observation(row.observed),
         };
       }),
       tokens: tokens(usage),
-      tasksWithTokens: (usage.status === "available" ||
-        (usage.status === undefined && asRecord(r.observed_usage).status !== "unavailable")) &&
-        typeof usage.tasks_with_tokens === "number" && Number.isSafeInteger(usage.tasks_with_tokens) &&
-        usage.tasks_with_tokens >= 0 ? usage.tasks_with_tokens : null,
+      tasksWithTokens: resourceMetered,
       equivalentCost: cost(r.equivalent_cost),
       quota: quota(r.quota),
       observationStatus:
