@@ -302,9 +302,88 @@ def test_auto_codex_binding_needs_fresh_account_catalog_after_authority_changes(
     assert_routes({"approved"})
     discover("gpt-6.3-astra")
     reopen()
+    old_id = auto_id
+    auto_id, = (entry["binding_id"] for entry in host._store.list_bindings_public()
+                if entry["model_id"] == "gpt-6.3-astra")
+    assert auto_id != old_id
+    with pytest.raises(BindingResolutionError, match="binding_not_found"):
+        BindingResolver(transport=_store_transport(host._store)).resolve(old_id, task_executor="codex")
     assert_routes({"approved", auto_id})
     assert len(host._store.list_bindings_public()) == 2
     assert "native_codex_catalog_authority" not in host._store.get_binding_public("approved")
+
+
+@pytest.mark.parametrize("source", ["cache", "history"])
+def test_native_availability_follows_only_the_listed_generation(tmp_path, source):
+    import sqlite3
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+    from reverse_agent.platform_v1.model_availability import AvailabilityCache
+    from reverse_agent.platform_v1.trusted_host import CombinedTrustedHost
+
+    host = object.__new__(CombinedTrustedHost)
+    db = sqlite3.connect(":memory:")
+    db.row_factory = sqlite3.Row
+    db.execute("CREATE TABLE tasks(id, execution_id, binding_ref, status, failure_classification, "
+               "failure_detail, failure_at, updated_at)")
+    host._task_store = SimpleNamespace(_conn=db)
+    path = tmp_path / "profiles.json"
+    connection = {"connection_id": "native", "name": "Native", "provider": "codex",
+                  "base_url": "https://example.invalid", "auth_method": "external_cli_session"}
+    model = "gpt-6.3-astra"
+
+    def reopen_and_list():
+        host._store = ModelProfileStore(state_path=path)
+        host._availability_cache = AvailabilityCache(tmp_path / "cache.json" if source == "cache" else None)
+        discover_connection_models(store=host._store, connection_id="native", live_enabled=True,
+                                   native_codex_listing=lambda: [model])
+        host._routing_bind_discovered()
+        return next(b for b in host._store.list_bindings_public() if b["model_id"] == model)
+
+    def availability(binding, *, replay=True):
+        return host._routing_availability(binding, host._store.get_connection_public("native"),
+                                          allow_paid=False, cost_class="subscription", probe_allowed=False,
+                                          runnable=False, history=None if replay else ())
+
+    def complete(binding):
+        stamp = datetime.now(timezone.utc)
+        db.execute("INSERT INTO tasks VALUES (?, '', ?, 'COMPLETED', '', '', '', ?)",
+                   (stamp.isoformat(), binding["binding_id"], stamp.isoformat()))
+        result = availability(binding)
+        assert (result["state"], result["reason"], result["observed_at"]) == (
+            "AVAILABLE", "verified_request", stamp.timestamp())
+        return result
+
+    host._store = ModelProfileStore(state_path=path)
+    host._store.upsert_connection({**connection, "account_ref": "first"})
+    first = reopen_and_list()
+    evidence = complete(first)
+    host._store.upsert_connection({**connection, "account_ref": "first", "name": "Renamed"})
+    same = reopen_and_list()
+    assert same["binding_id"] == first["binding_id"]
+    assert availability(same, replay=source == "history") == evidence
+
+    old_history = host._routing_availability_history()[first["binding_id"]]
+    host._store.upsert_connection({**connection, "account_ref": "second"})
+    assert availability(first)["state"] == "UNKNOWN"
+    assert availability(host._store.get_binding_public(first["binding_id"]))["state"] == "UNKNOWN"
+    second = reopen_and_list()
+    result = availability(second, replay=source == "history")
+    assert (result["state"], result["reason"]) == ("UNKNOWN", "unverified")
+    assert second["binding_id"] != first["binding_id"]
+    assert host._routing_availability(
+        second, host._store.get_connection_public("native"), allow_paid=False, cost_class="subscription",
+        probe_allowed=False, runnable=False, history=old_history,
+    )["state"] == "UNKNOWN"
+    evidence = complete(second)
+    assert availability(reopen_and_list(), replay=source == "history") == evidence
+    host._store.upsert_binding({**second, "enabled": False})
+    host._store.upsert_connection({**connection, "account_ref": "first"})
+    returned = reopen_and_list()
+    assert returned["binding_id"] not in {first["binding_id"], second["binding_id"]}
+    assert not returned["enabled"]
+    assert availability(returned)["state"] == "UNKNOWN"
+    db.close()
 
 
 def test_auto_codex_binding_resolution_rechecks_scope_after_connection_read():
@@ -337,11 +416,13 @@ def test_auto_codex_binding_resolution_rechecks_scope_after_connection_read():
         return transport(url, timeout, limit)
 
     resolver = BindingResolver(transport=remap_during_resolution)
-    with pytest.raises(BindingResolutionError, match=NATIVE_CODEX_CATALOG_BLOCKED):
+    with pytest.raises(BindingResolutionError, match="binding_not_found"):
         resolver.resolve(binding["binding_id"], task_executor="codex")
     assert sum("/api/bindings/" in url for url in reads) == 2
+    [fresh] = store.list_bindings_public()
+    assert fresh["binding_id"] != binding["binding_id"]
     assert BindingResolver(transport=transport).resolve(
-        binding["binding_id"], task_executor="codex",
+        fresh["binding_id"], task_executor="codex",
     ).model_id == "gpt-6.3-astra"
 
 

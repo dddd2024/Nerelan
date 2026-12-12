@@ -1587,7 +1587,8 @@ class CombinedTrustedHost:
         """Use sanitized, host-observed listings from every connection.
 
         Listing is not availability. This hook never discovers keys or performs
-        inference. Existing bindings (including disabled ones) are preserved.
+        inference. Explicit refs and disabled state are preserved. Automatic
+        native refs are scoped to the generation that listed the model.
         """
         supplemental = getattr(self, "_routing_connection_catalogs", {})
         for connection in self._store.list_connections_public():
@@ -1763,6 +1764,13 @@ class CombinedTrustedHost:
                                           no_credits_ttl,
                                           REVIEW_REFUSED_RE, REVIEW_REFUSED_TTL_SECONDS,
                                           no_credits_error, observation, native_owner_account)
+        if "native_codex_catalog_authority" in binding:
+            # A saved binding can outlive its listing, or be replaced during selection.
+            if not self._store.native_codex_evidence_matches(binding, connection):
+                return {"state": "UNKNOWN", "reason": "unverified"}
+            if history is not None:
+                history = [row for row in history if "binding_ref" in row.keys()
+                           and row["binding_ref"] == binding["binding_id"]]
         cache = getattr(self, "_availability_cache", None)
         if cache is None:
             path = getattr(self._store, "_state_path", None)

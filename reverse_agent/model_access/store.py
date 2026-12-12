@@ -545,10 +545,42 @@ class ModelProfileStore:
             catalog = self._routing_catalog_locked(connection_id, supplemental)
             if catalog.get("status") == "discovered" and catalog.get("models"):
                 if _managed_codex_connection(stored.connection):
+                    self._refresh_native_binding_refs(connection_id, catalog)
                     self.bind_connection_models(connection_id, catalog["models"], "codex",
                                                 _native_codex_catalog_binding=True)
                 else:
                     self.bind_connection_models(connection_id, catalog["models"], "auto")
+
+    def _refresh_native_binding_refs(self, connection_id: str, catalog: Mapping[str, Any]) -> None:
+        """Rotate only re-listed automatic routes. Old grants and tasks retain their old refs."""
+        previous = dict(self._bindings)
+        for ref, binding in previous.items():
+            if (not binding.native_codex_catalog_binding or binding.connection_id != connection_id
+                    or binding.executor_id != "codex" or binding.model_id not in catalog["models"]):
+                continue
+            current = _native_codex_binding_ref(catalog, binding.model_id)
+            if current in self._bindings:
+                continue  # Already current, or occupied. Never overwrite an approved binding.
+            del self._bindings[ref]
+            self._bindings[current] = replace(binding, binding_id=current)
+        if self._state_path is not None and self._bindings != previous:
+            connections = dict(self._connections)
+            self._persist_with_rollback(connections, previous,
+                                        lambda: self._rollback_conn_binding(connections, previous))
+
+    def native_codex_evidence_matches(self, binding: Mapping[str, Any], connection: Mapping[str, Any]) -> bool:
+        """Check a routing snapshot against one current account and listing under the store lock."""
+        with self._lock:
+            self._ensure_connection_binding_ready()
+            current = self._bindings.get(binding["binding_id"])
+            stored = self._connections.get(binding["connection_id"])
+            authority = binding.get("native_codex_catalog_authority")
+            return bool(authority and current and current.native_codex_catalog_binding and stored
+                        and current.connection_id == connection.get("connection_id") == binding["connection_id"]
+                        and current.model_id == binding.get("model_id")
+                        and stored.connection.account_ref == connection.get("account_ref")
+                        and _native_codex_binding_authority(
+                            current, self._routing_catalog_locked(current.connection_id)) == authority)
 
     def routing_catalog_metadata(self) -> dict[str, Any]:
         with self._lock:
@@ -1283,17 +1315,24 @@ class ModelProfileStore:
             existing = {(b.model_id, b.executor_id): b.binding_id for b in self._bindings.values()
                         if b.connection_id == connection_id}
             taken = set(self._bindings)
+            if _native_codex_catalog_binding:
+                catalog = self._routing_catalog_locked(connection_id)
         created, reused = [], []
         for model_id in dict.fromkeys(item.strip() for item in model_ids):
             if (model_id, executor_id) in existing:
                 reused.append(existing[(model_id, executor_id)])
                 continue
-            # Name the executor too when it is not the default, so pairings stay readable.
-            label = f"{connection_id}-{model_id}" + ("" if executor_id == "opencode" else f"-{executor_id}")
-            stem = re.sub(r"[^a-z0-9._-]+", "-", label.lower()).strip("-.")[:72] or "binding"
-            binding_id, suffix = stem, 2
-            while binding_id in taken:
-                binding_id, suffix = f"{stem[:68]}-{suffix}", suffix + 1
+            if _native_codex_catalog_binding:
+                binding_id = _native_codex_binding_ref(catalog, model_id)
+                if binding_id in taken:
+                    continue
+            else:
+                # Name the executor too when it is not the default, so pairings stay readable.
+                label = f"{connection_id}-{model_id}" + ("" if executor_id == "opencode" else f"-{executor_id}")
+                stem = re.sub(r"[^a-z0-9._-]+", "-", label.lower()).strip("-.")[:72] or "binding"
+                binding_id, suffix = stem, 2
+                while binding_id in taken:
+                    binding_id, suffix = f"{stem[:68]}-{suffix}", suffix + 1
             suffix = "" if executor_id == "opencode" else f" · {executor_id}"
             self.upsert_binding({"binding_id": binding_id, "name": f"{name} · {model_id}{suffix}"[:120],
                                  "connection_id": connection_id, "executor_id": executor_id,
@@ -1857,9 +1896,18 @@ def _native_codex_catalog_members(connections: Mapping[str, _StoredConnection]) 
             if _managed_codex_connection(item.connection) and item.connection.enabled}
 
 
+def _native_codex_binding_ref(catalog: Mapping[str, Any], model_id: str) -> str:
+    # Both task/planner history and the availability cache carry the binding ref.
+    # Include the persisted account generation so delayed completions cannot cross a remap.
+    scope = json.dumps([catalog["native_codex_authority"], model_id]).encode()
+    return "codex-auto-" + hashlib.sha256(scope).hexdigest()
+
+
 def _native_codex_binding_authority(binding: Binding, catalog: Mapping[str, Any]) -> str:
-    if binding.executor_id == "codex" and binding.model_id in catalog.get("models", ()):
-        return str(catalog.get("native_codex_authority") or "")
+    if (binding.executor_id == "codex" and binding.model_id in catalog.get("models", ())
+            and catalog.get("native_codex_authority")
+            and binding.binding_id == _native_codex_binding_ref(catalog, binding.model_id)):
+        return catalog["native_codex_authority"]
     return ""
 
 
