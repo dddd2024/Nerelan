@@ -177,7 +177,7 @@ class PoolMonitor:
         self._lock = threading.Lock()
         self._view: Optional[dict[str, Any]] = None
         self._view_at = 0.0
-        self._offer_checked_at: str | None = None
+        self._offer_source: tuple[str, str] | None = None
         self._progress: Optional[tuple[int, float]] = None
         self._last_refresh: Optional[float] = None
         self._last_statuses: list[AccountStatus] = []
@@ -229,7 +229,9 @@ class PoolMonitor:
         scores, routing, policy = self._last_ledger
         return scores, routing, policy, fresh
 
-    def _codex_public_observations(self) -> tuple[Optional[dict[str, Any]], list[dict[str, Any]], str | None]:
+    def _codex_public_observations(
+        self,
+    ) -> tuple[Optional[dict[str, Any]], list[dict[str, Any]], tuple[str, str] | None]:
         """Use one read of the watcher for the reset and public offer views."""
         try:
             signal = self._reset_signal() or {}
@@ -237,15 +239,20 @@ class PoolMonitor:
             return None, [], None
         if not isinstance(signal, Mapping):
             return None, [], None
-        leads = signal.get("offer_leads")
+        offer_status = signal.get("offer_status")
+        leads = signal.get("offer_leads") if offer_status != "STALE" else None
         offers = [dict(lead) for lead in leads if isinstance(lead, Mapping)] if isinstance(leads, list) else []
         checked = signal.get("offer_checked_at")
-        covered = isinstance(leads, list) and (not leads or bool(offers))
-        checked_at = checked if covered and _offer_timestamp(checked) is not None else None
+        offer_source = None
+        if _offer_timestamp(checked) is not None:
+            if offer_status == "STALE":
+                offer_source = ("STALE", checked)
+            elif offer_status == "FRESH" and isinstance(leads, list) and (not leads or offers):
+                offer_source = ("FRESH", checked)
         if signal.get("state") not in {"PLAN_ONLY", "REFRESH_QUOTA"}:
-            return None, offers, checked_at
+            return None, offers, offer_source
         return {key: signal.get(key) for key in
-                ("state", "expected_reset_at", "source_url", "assumed", "announced_at")}, offers, checked_at
+                ("state", "expected_reset_at", "source_url", "assumed", "announced_at")}, offers, offer_source
 
     def _recent_resets(self) -> list[dict[str, Any]]:
         """Resets seen in account readings, newest first."""
@@ -293,7 +300,7 @@ class PoolMonitor:
             pace = self._weekly_pace()
         except Exception:  # noqa: BLE001 - a bad Owner file must not blank the view
             pace = None
-        codex_reset, codex_offer_leads, offer_checked_at = self._codex_public_observations()
+        codex_reset, codex_offer_leads, offer_source = self._codex_public_observations()
         resets = self._recent_resets()
         drain_since = None
         drain_expected_at = None
@@ -355,7 +362,7 @@ class PoolMonitor:
                 "monitoring": self._thread is not None,
             }
             self._view, self._view_at = view, now
-            self._offer_checked_at = offer_checked_at
+            self._offer_source = offer_source
         return view
 
     def _refresh_health_audit(self, now: float) -> Optional[dict[str, Any]]:
@@ -379,14 +386,16 @@ class PoolMonitor:
         if not self._lock.acquire(blocking=False):
             return unknown
         try:
-            checked_at = self._offer_checked_at
+            if self._view is None or self._offer_source is None:
+                return unknown
+            offer_status, checked_at = self._offer_source
             checked = _offer_timestamp(checked_at)
-            if self._view is None or checked is None:
+            if checked is None:
                 return unknown
             age = datetime.fromtimestamp(self._clock(), timezone.utc) - checked
             if age < -MAX_CLOCK_SKEW:
                 return unknown
-            if age > MAX_FEED_AGE:
+            if offer_status == "STALE" or age > MAX_FEED_AGE:
                 return {"state": "STALE", "checked_at": checked_at, "leads": []}
             cached = self._view["codex_offer_leads"]
             leads = [item for lead in cached[:_PUBLIC_OFFER_LIMIT] if (item := _public_offer(lead)) is not None]

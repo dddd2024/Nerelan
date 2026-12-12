@@ -524,7 +524,7 @@ class TestSupervisorControl:
 
         assert watch("o0000001") == {"state": "UNKNOWN", "checked_at": None, "leads": []}
         assert reads == []
-        signal.update(offer_checked_at=checked_at, offer_leads=[])
+        signal.update(offer_status="FRESH", offer_checked_at=checked_at, offer_leads=[])
         pool.refresh()
         assert watch("o0000002") == {"state": "FRESH", "checked_at": checked_at, "leads": []}
 
@@ -545,6 +545,40 @@ class TestSupervisorControl:
         state.write_text('{"supervisor_activation": false}', encoding="utf-8")
         denied = self.ask(setup, state, "o0000005", {"action": "status"})
         assert denied["ok"] is False and denied["error"] == "owner_window_supervisor_activation_disabled"
+
+    def test_status_keeps_stale_offer_source_across_pool_and_reader_refresh(self, setup, state):  # noqa: F811
+        from reverse_agent.model_access.codex_reset_signals import CodexResetSignalReader, parse_feed
+        from test_codex_reset_signals import NOW, feed, item
+        from test_multi_account_pool_monitor import monitor
+
+        now = [NOW.timestamp()]
+        payload = feed(item(1, "GPT-6.3 Astra has 3x the usage on paid plans"))
+        reader = CodexResetSignalReader(
+            include_resets=False, poll_seconds=7200, clock=lambda: now[0],
+            fetch=lambda: parse_feed(payload, now=datetime.fromtimestamp(now[0], timezone.utc)),
+        )
+        reader._refresh()
+        pool = monitor(reset_signal=reader, clock=lambda: now[0])
+        setup.host._pool_monitor = pool
+        pool.refresh()
+
+        def watch(name):
+            answer = self.ask(setup, state, name, {"action": "status"})
+            assert answer["ok"]
+            return answer["result"]["codex_offer_watch"]
+
+        checked_at = payload["fetched_at"]
+        fresh = watch("o0000010")
+        assert (fresh["state"], fresh["checked_at"]) == ("FRESH", checked_at)
+        assert len(fresh["leads"]) == 1
+        now[0] += 3601
+        stale = {"state": "STALE", "checked_at": checked_at, "leads": []}
+        assert watch("o0000011") == stale
+        assert pool.refresh()["codex_offer_leads"] == []  # Reader still holds the original observation.
+        assert watch("o0000012") == stale
+        reader._refresh()  # The same feed now parses as stale.
+        assert pool.refresh()["codex_offer_leads"] == []
+        assert watch("o0000013") == stale
 
     def test_stop_window_stops_it_once_and_says_who_asked(self, setup, state):  # noqa: F811
         window = self.activate(setup, state, setup.planned("a", "codex", "pinned"))
