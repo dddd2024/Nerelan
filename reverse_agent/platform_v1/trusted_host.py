@@ -1592,14 +1592,17 @@ class CombinedTrustedHost:
         store = getattr(self, "_task_store", None)
         if store is None:
             return {}
-        # A budget park stamps updated_at at parking time; the parked attempt was
-        # observed at its own failure_at, so order and replay it at that time.
-        # Otherwise an old failure parked later would override a newer success.
+        # Parking or replacing an attempt can touch updated_at after a terminal
+        # refusal. Replay budget parks and typed route holds at the original
+        # failure time, so bookkeeping cannot extend them or reorder evidence.
         rows = store._conn.execute(
             "SELECT * FROM (SELECT *, ROW_NUMBER() OVER (PARTITION BY binding_ref "
             "ORDER BY updated_at DESC, rid DESC) AS recency FROM (SELECT rowid AS rid, id AS task_id, execution_id, binding_ref, status, "
-            "failure_classification, failure_detail, CASE WHEN status = 'BLOCKED' AND failure_classification = "
-            "'routing_retry_budget_exhausted' THEN COALESCE(NULLIF(failure_at, ''), updated_at) "
+            "failure_classification, failure_detail, CASE WHEN "
+            "(status = 'BLOCKED' AND failure_classification = 'routing_retry_budget_exhausted') "
+            "OR (status = 'FAILED' AND failure_classification GLOB "
+            "'codex_turn_failed:resource_pool_no_matching_binding:*') "
+            "THEN COALESCE(NULLIF(failure_at, ''), updated_at) "
             "ELSE updated_at END AS updated_at FROM tasks)) "
             "WHERE recency <= 20 ORDER BY binding_ref, recency DESC").fetchall()
         result: dict[str, list[Any]] = {}
