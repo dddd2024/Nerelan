@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import hashlib
 import json
 import logging
@@ -316,7 +317,9 @@ class ResearchLoop:
         else:
             record = json.loads(path.read_text(encoding="utf-8"))
         state = record["state"]
-        if self._reopen_changed_snapshot(campaign, record, path, local_source=local_source):
+        if self._defer_stale_snapshot(campaign, record, path, local_source=local_source):
+            return
+        if self._stop.is_set() or self._campaign_end(campaign):
             return
         if state in ROUND_FINAL:
             # Campaign update and round completion are separate atomic files.
@@ -618,7 +621,8 @@ class ResearchLoop:
             self._event(record, outcome, "round finished", path)
             self._settle_failed_round_queue(campaign, record, path)
 
-    def _reopen_changed_snapshot(self, campaign, record, path, *, local_source):
+    def _defer_stale_snapshot(self, campaign, record, path, *, local_source):
+        """Prevent the captured phase from advancing when its snapshot is stale."""
         phase = record["state"]
         before_integration = phase == "GOAL_DONE"
         if not before_integration and phase not in {"INTEGRATED", "WAITING_JOBS", "RESULTS_IMPORTED", "FAILED"}:
@@ -646,18 +650,26 @@ class ResearchLoop:
         if not before_integration and (
             self._git("rev-parse", "HEAD").stdout.strip() != source
             or self._git("branch", "--show-current").stdout.strip() != campaign["branch"]
-            or self._orphaned_jobs(record["number"], record)
         ):
             return False
-        if self._stop.is_set() or self._campaign_end(campaign):
-            return False
-        snapshot = {key: record.pop(key) for key in snapshot_fields if key in record}
-        snapshot["phase"] = phase
-        record.setdefault("superseded_task_snapshots", []).append(snapshot)
-        detail = ("Goal task evidence changed before integration" if before_integration
-                  else "Goal task evidence changed after empty integration")
-        self._event(record, "LAUNCHED", detail, path)
-        return True
+        with ExitStack() as custody:
+            if not before_integration and self.broker_root is not None:
+                from .remote_jobs import _BrokerLock
+                try:
+                    custody.enter_context(_BrokerLock(self.broker_root / ".broker.lock"))
+                except OSError:
+                    return True  # Broker owns receipt custody; recheck on the next tick.
+                if self._orphaned_jobs(record["number"], record):
+                    return False
+            if self._stop.is_set() or self._campaign_end(campaign):
+                return True
+            snapshot = {key: record.pop(key) for key in snapshot_fields if key in record}
+            snapshot["phase"] = phase
+            record.setdefault("superseded_task_snapshots", []).append(snapshot)
+            detail = ("Goal task evidence changed before integration" if before_integration
+                      else "Goal task evidence changed after empty integration")
+            self._event(record, "LAUNCHED", detail, path)
+            return True
 
     @staticmethod
     def _terminal_snapshot_changed(record, goal):

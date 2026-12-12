@@ -1406,6 +1406,30 @@ class ResearchLoopTests(unittest.TestCase):
         self.assertFalse((self.repo / "draft.md").exists())
         self.assertEqual((self.repo / "report.md").read_text(), "corrected draft\n")
 
+    def test_stop_during_stale_snapshot_read_does_not_integrate_the_old_draft(self):
+        self.launch()
+        draft = self.task("draft-before-stop", {"draft.md": "stale draft\n"})
+        draft["plan_task_id"] = "T001"
+        self.complete([draft, {"plan_task_id": "T002", "task_id": "review-failure", "status": "FAILED"}],
+                      status="BLOCKED")
+        self.tick()
+        self.assertEqual(self.round()["state"], "GOAL_DONE")
+        self.complete([{"plan_task_id": "T001", "task_id": "replacement", "status": "QUEUED"}],
+                      status="RUNNING")
+        read_snapshot = self.goals.timeline_snapshot
+
+        def stop_during_snapshot(goal_id):
+            (self.root / "state/campaign/STOP").write_text("stopped during snapshot\n")
+            return read_snapshot(goal_id)
+
+        with patch.object(self.goals, "timeline_snapshot", side_effect=stop_during_snapshot):
+            self.tick()
+        self.assertEqual(self.round()["state"], "GOAL_DONE")
+        self.assertEqual(self.git("rev-parse", "main"), self.base)
+        self.assertFalse((self.repo / "draft.md").exists())
+        self.tick()
+        self.assertEqual(self.state()["state"], "STOPPED")
+
     def launch_frozen(self):
         sources = {}
 
@@ -1419,6 +1443,7 @@ class ResearchLoopTests(unittest.TestCase):
         self.goals.control_store.create_research_goal = reserve
         self.goals.control_store.research_goal_source = sources.get
         self.goals.research_source_base = lambda goal: sources[goal.id]["base_commit"]
+        self.broker.mkdir(exist_ok=True)
         self.config["freeze_local_source"] = True
         write_json(self.file, self.config)
         self.launch()
@@ -1484,6 +1509,34 @@ class ResearchLoopTests(unittest.TestCase):
         self.assertEqual(self.round()["state"], "WAITING_JOBS")
         self.assertEqual(self.round()["orphaned_jobs"], [job])
         self.assertEqual(self.git("rev-parse", "main"), self.base)
+
+    def test_late_replacement_waits_for_broker_custody_and_holds_it_through_reopen(self):
+        from reverse_agent.platform_v1.remote_jobs import _BrokerLock
+
+        self.launch_frozen()
+        self.complete([{"plan_task_id": "T001", "task_id": "failed-first", "status": "FAILED"}], status="BLOCKED")
+        for _ in range(3):
+            self.tick()
+        self.assertEqual(self.round()["state"], "WAITING_JOBS")
+        self.complete([{"plan_task_id": "T001", "task_id": "late-retry", "status": "QUEUED"}], status="RUNNING")
+        lock = self.broker / ".broker.lock"
+        with _BrokerLock(lock):
+            self.tick()
+        self.assertEqual(self.round()["state"], "WAITING_JOBS")
+
+        loop = self.loop()
+        event = loop._event
+
+        def verify_lock_at_write(record, phase, detail, path):
+            self.assertEqual(phase, "LAUNCHED")
+            with self.assertRaises(OSError):
+                with _BrokerLock(lock):
+                    self.fail("A competing broker acquired receipt custody during reopen")
+            return event(record, phase, detail, path)
+
+        with patch.object(loop, "_event", side_effect=verify_lock_at_write):
+            loop.tick()
+        self.assertEqual(self.round()["state"], "LAUNCHED")
 
     def test_legacy_frozen_repair_still_needs_re_review_after_restart(self):
         self.launch()
