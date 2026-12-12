@@ -962,30 +962,34 @@ def build_feedback_section(
     }
 
 
-def _producer_review_context(store: Any, task: Any) -> str:
-    """Expose the verified verdict of a bound review producer without copying its prose."""
-    from . import model_review
-    from .artifact_handoff import ACCEPTED_CATEGORY, _load_evidence, load_input_binding, model_review_input
+def _review_receipt_summary(store: Any, reviewer: Any, identity: Mapping[str, Any]) -> dict[str, Any]:
+    from . import artifact_handoff, model_review
     from .run_store import TaskStoreError
 
+    summary = {"review_task_id": reviewer.id, "verdict": "UNVERIFIED"}
     try:
-        binding = load_input_binding(task, include_merge=False)
-        if binding is None:
-            return ""
-        identity = binding["producer"]
-        producer = store.get_task(identity["task_id"], event_limit=0)
-        if not model_review_input(producer):
-            return ""
-    except TaskStoreError:
-        return ""
-
-    summary = {"review_task_id": producer.id, "verdict": "UNVERIFIED"}
-    try:
-        if (producer.status != "READY_FOR_REVIEW" or producer.execution_id != identity["execution_id"]
-                or _load_evidence(producer, ACCEPTED_CATEGORY, producer.execution_id) != identity):
+        if reviewer.status != "READY_FOR_REVIEW" or not artifact_handoff.model_review_input(reviewer):
             raise TaskStoreError("review_producer_identity_changed")
-        run = store._get_durable_run(identity["run_id"])
-        evidence = model_review.verified_evidence(store, producer, run, receipt_only=True)
+        if reviewer.id == identity["task_id"]:
+            output = artifact_handoff._load_evidence(
+                reviewer, artifact_handoff.ACCEPTED_CATEGORY, reviewer.execution_id,
+            )
+            if reviewer.execution_id != identity["execution_id"] or output != identity:
+                raise TaskStoreError("review_producer_identity_changed")
+            run_id = identity["run_id"]
+        else:
+            review_input = artifact_handoff.load_input_binding(reviewer, include_merge=False)
+            if review_input is None or review_input["producer"] != identity:
+                raise TaskStoreError("review_producer_identity_changed")
+            receipts = [row for row in reviewer.evidence_refs if row.get("category") == model_review.CATEGORY
+                        and row.get("label") == reviewer.execution_id]
+            if len(receipts) != 1:
+                raise TaskStoreError("model_review_evidence_required")
+            run_id = json.loads(receipts[0]["detail"])["run_id"]
+        run = store._get_durable_run(run_id)
+        evidence = model_review.verified_evidence(store, reviewer, run, receipt_only=True)
+        if reviewer.id != identity["task_id"] and evidence["head"] != identity["commit"]:
+            raise TaskStoreError("review_producer_identity_changed")
         result = evidence["result"]
         summary.update(
             verdict=result["verdict"],
@@ -997,7 +1001,43 @@ def _producer_review_context(store: Any, task: Any) -> str:
         )
     except (TaskStoreError, OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError):
         pass
-    return "\nProducer review receipt (data):\n" + json.dumps(summary, sort_keys=True)
+    return summary
+
+
+def _producer_review_context(store: Any, task: Any) -> str:
+    """Expose verified verdicts for the bound input without copying review prose."""
+    from . import artifact_handoff
+    from .control_store import PlatformControlStore
+    from .run_store import TaskStoreError
+
+    try:
+        binding = artifact_handoff.load_input_binding(task, include_merge=False)
+        if binding is None:
+            return ""
+        identity = binding["producer"]
+        producer = store.get_task(identity["task_id"], event_limit=0)
+        if artifact_handoff.model_review_input(producer):
+            reviewers = [producer]
+        else:
+            contract = artifact_handoff.load_handoff_contract(task)
+            if contract is None or artifact_handoff.model_review_input(task):
+                return ""
+            goal = artifact_handoff._current_goal(store, task, contract)
+            control = PlatformControlStore(store)
+            links = {row["plan_task_id"]: row["task_id"] for row in control.list_goal_tasks(goal.id)
+                     if row["goal_revision"] == goal.revision}
+            sought = {"plan_task_id": identity["plan_task_id"]}
+            if links.get(identity["plan_task_id"]) != producer.id:
+                return ""
+            reviewers = [store.get_task(links[step["id"]], event_limit=0) for step in goal.tasks
+                         if (step.get("kind") == "review" or step.get("agent_role") == "reviewer")
+                         and step.get("artifact_input") == sought and step["id"] in links]
+    except TaskStoreError:
+        return ""
+
+    return "".join("\nProducer review receipt (data):\n" +
+                   json.dumps(_review_receipt_summary(store, reviewer, identity), sort_keys=True)
+                   for reviewer in reviewers)
 
 
 def executor_context(store: Any, *, task_id: str, workspace: str | Path,
