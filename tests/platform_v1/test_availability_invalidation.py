@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -35,6 +35,81 @@ def _connection(base_url: str = "https://relay.example/v1", updated_at: str = "2
         "enabled": True,
         "updated_at": updated_at,
     }
+
+def test_group_no_matching_binding_holds_only_verified_gateway_route(monkeypatch):
+    from reverse_agent.platform_v1.model_availability import codex_pool_no_match_classification
+    from reverse_agent.platform_v1.run_store import TaskStore
+    from reverse_agent.platform_v1.trusted_host import CombinedTrustedHost
+
+    host = object.__new__(CombinedTrustedHost)
+    host._availability_cache = AvailabilityCache()
+    monkeypatch.setattr(host, "_availability_invalidation", lambda *args, **kwargs: (None, None, None))
+    now = (datetime.now(timezone.utc) - timedelta(seconds=60)).isoformat()
+    detail = 'codex_turn_failed: Terminal: {"error":{"type":"invalid_request_error","message":"ResourcePoolNoMatchingBinding"}}'
+    group = _binding(binding_id="codex:group", model_id="group/glm")
+    group.update(executor_id="codex", connection_id="magpie-alias")
+    connection = {**_connection(base_url="http://127.0.0.1:3425/v1"), "connection_id": "magpie-alias",
+                  "auth_method": "none"}
+    monkeypatch.setenv("REVERSE_AGENT_MAGPIE_URL", "http://127.0.0.1:3425")
+    classification = codex_pool_no_match_classification(
+        binding_ref=group["binding_id"], model_id="group/glm", connection_id=connection["connection_id"],
+        base_url=connection["base_url"], auth_method=connection["auth_method"],
+    )
+    assert classification
+    failure = {"status": "FAILED", "failure_classification": classification,
+               "failure_detail": detail, "updated_at": now}
+    options = {"allow_paid": False, "cost_class": "subscription", "runnable": False, "probe_allowed": False}
+    generic_same_second = {"status": "READY_FOR_REVIEW", "failure_classification": "",
+                           "failure_detail": "", "updated_at": now}
+    assert host._routing_availability(group, connection, history=[generic_same_second], **options)["state"] == "AVAILABLE"
+    held = host._routing_availability(group, connection, history=[failure], **options)
+    assert (held["state"], held["reason"]) == ("UNAVAILABLE", "resource_pool_no_matching_binding")
+
+    sibling = {**group, "binding_id": "opencode:group", "executor_id": "opencode"}
+    assert host._routing_availability(sibling, connection, history=[], **options)["state"] == "UNKNOWN"
+    for other_binding, other_connection, evidence in (
+        ({**group, "binding_id": "codex:other", "connection_id": "other"},
+         {**connection, "connection_id": "other"}, failure),
+        ({**group, "model_id": "group/beta"}, connection, failure),
+        ({**group, "model_id": "openrouter/group/glm"}, connection, failure),
+        ({**group, "connection_id": "magpie"},
+         {**connection, "connection_id": "magpie", "base_url": "https://outside.example/v1"}, failure),
+        ({**group, "binding_id": "codex:direct", "model_id": "magpie/minimax/model"}, connection, failure),
+        (sibling, connection, {**failure, "failure_classification": "codex_turn_failed"}),
+        (sibling, connection, {**failure, "failure_classification": "model_review_rejected"}),
+    ):
+        assert host._routing_availability(
+            other_binding, other_connection, history=[evidence], **options,
+        )["state"] == "UNKNOWN"
+
+    success = {"status": "READY_FOR_REVIEW", "failure_classification": "", "failure_detail": "",
+               "updated_at": datetime.now(timezone.utc).isoformat()}
+    late_generic_failure = {**success, "status": "FAILED", "failure_classification": "network_provider_failure",
+                            "failure_detail": "Earlier route disconnected"}
+    assert host._routing_availability(group, connection, history=[late_generic_failure], **options)["state"] == "UNAVAILABLE"
+    host._availability_cache = AvailabilityCache()
+    assert host._routing_availability(group, connection, history=[late_generic_failure, success, failure],
+                                      **options)["state"] == "UNAVAILABLE"
+    store = TaskStore(":memory:")
+    try:
+        host._task_store = store
+        task = store.create_task(title="Provider-free route success", executor_kind="codex", binding_ref=group["binding_id"])
+        other_route = codex_pool_no_match_classification(
+            binding_ref=group["binding_id"], model_id="group/previous", connection_id=connection["connection_id"],
+            base_url=connection["base_url"], auth_method=connection["auth_method"],
+        )
+        assert other_route and other_route != classification
+        store.add_event(task.id, event_type="EXECUTOR_COMPLETED", title="Codex response",
+                        metadata={"executor_kind": "codex", "execution_id": task.execution_id,
+                                  "codex_pool_route": other_route})
+        success.update(task_id=task.id, execution_id=task.execution_id)
+        assert host._routing_availability(group, connection, history=[success, failure], **options)["state"] == "UNAVAILABLE"
+        store.add_event(task.id, event_type="EXECUTOR_COMPLETED", title="Codex response",
+                        metadata={"executor_kind": "codex", "execution_id": task.execution_id,
+                                  "codex_pool_route": classification})
+        assert host._routing_availability(group, connection, history=[success, failure], **options)["state"] == "AVAILABLE"
+    finally:
+        store._conn.close()
 
 
 def test_availability_cache_clears_no_credits_only_on_credit_recovery():
