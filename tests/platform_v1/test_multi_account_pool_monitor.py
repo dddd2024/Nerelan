@@ -450,6 +450,44 @@ class TestPoolMonitor:
         runtime["coordinator"]["ticks"] = 6
         assert pool.refresh()["alerts"]["active"] == []
 
+    def test_accounts_rechecks_offer_source_even_if_monitor_has_not_polled(self, monkeypatch):
+        from reverse_agent.model_access.codex_reset_signals import CodexResetSignalReader, parse_feed
+        from reverse_agent.platform_v1.task_service import _TaskHandler
+        from test_codex_reset_signals import NOW, feed, item
+
+        clock = [NOW.timestamp()]
+        payload = feed(item(1, "GPT-6.3 Astra has 3x the usage on paid plans"), at=NOW)
+        reader = CodexResetSignalReader(include_resets=False, poll_seconds=7200, clock=lambda: clock[0],
+                                        fetch=lambda: parse_feed(payload, now=NOW))
+        reader._refresh()
+        pool = monitor(reset_signal=reader, clock=lambda: clock[0])
+        handler = SimpleNamespace(pool_monitor=pool)
+        original = pool.refresh()
+        monkeypatch.setattr(pool, "_thread", object())  # A stalled monitor retains the last view.
+        monkeypatch.setattr(pool, "refresh", lambda: pytest.fail("unexpected refresh"))
+        monkeypatch.setattr(pool, "_reset_signal", lambda: pytest.fail("unexpected watcher read"))
+        for age, expected, count in [(3600, "FRESH", 1), (3601, "STALE", 0)]:
+            clock[0] = NOW.timestamp() + age
+            response = _TaskHandler._platform_accounts_response(handler)
+            watch = pool.cached_public_offer_watch()
+            assert len(response["codex_offer_leads"]) == count
+            assert response["codex_offer_status"] == watch["state"] == expected
+            assert response["codex_offer_checked_at"] == watch["checked_at"] == payload["fetched_at"]
+            assert response["accounts"] == original["accounts"]
+            assert response["codex_reset"] == original["codex_reset"] is None
+            assert response["quota_resets"] == original["quota_resets"]
+        assert len(original["codex_offer_leads"]) == 1
+
+    def test_accounts_suppress_leads_without_source_freshness(self):
+        pool = monitor(reset_signal=lambda: {"state": "UNKNOWN", "offer_leads": [
+            {"source_url": "https://x.com/thsottiaux/status/2131494304573215049",
+             "published_at": "2026-12-11T21:00:18Z", "kind": "usage_multiplier",
+             "verification": "unverified", "models_mentioned": ["gpt-6.3-astra"]}]})
+        view = pool.view()
+        assert view["codex_offer_leads"] == []
+        assert view["codex_offer_status"] == "UNKNOWN"
+        assert view["codex_offer_checked_at"] is None
+
     def test_view_uses_the_cache_inside_the_interval(self):
         calls = []
         pool = monitor(stored_statuses=lambda: calls.append(1) or [status()])
