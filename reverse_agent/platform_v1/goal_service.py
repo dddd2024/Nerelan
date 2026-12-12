@@ -2551,9 +2551,22 @@ class GoalService:
                 if type(failed_tier) is not int or not 1 <= failed_tier <= 5:
                     failed_tier = None
                 refused_models = []
+                no_change_bindings = []
+                current_revision = [row for row in previous if row["goal_revision"] == goal.revision]
+                # New review feedback gives the next attempt a different input.
+                review_boundary = max((row["step"] for row in current_revision
+                                       if row["reason"].startswith(REVIEW_LOOP_REASONS)), default=0)
+                no_change_attempts = {row["from_task_id"] for row in current_revision
+                                      if row["step"] > review_boundary
+                                      and row["reason"].startswith("failed:deterministic_validation_failure")}
                 attempt_ids = [row["from_task_id"] for row in previous] + [failed.id]
                 for attempt_id in attempt_ids:
                     attempt = self.store.get_task(attempt_id)
+                    if (attempt_id in no_change_attempts and attempt.binding_ref
+                            and attempt.failure_classification == "deterministic_validation_failure"
+                            and attempt.failure_detail in {"functional_implementation_missing",
+                                                           "artifact_consumer_implementation_missing"}):
+                        no_change_bindings.append(attempt.binding_ref)
                     events = self.store.get_events(attempt_id)
                     if attempt.failure_classification != "MODEL_REFUSED" and not any(e.type == "MODEL_REFUSED" for e in events):
                         continue
@@ -2572,8 +2585,9 @@ class GoalService:
                 avoid = {}
                 if channel_fault:
                     stalled_refs, _ = self._stalled_step_bindings(plan_task.id, history)
-                    avoid = {"avoid_bindings": tuple(dict.fromkeys([failed.binding_ref, *stalled_refs])),
-                             "stall_tier": plan_task.difficulty}
+                    avoid = {"avoid_bindings": tuple(dict.fromkeys([
+                        failed.binding_ref, *stalled_refs, *no_change_bindings,
+                    ])), "stall_tier": plan_task.difficulty}
                 try:
                     retry_args = {"refused_models": refused_models} if refused_models else {}
                     retry_args.update(self._review_authors(plan_task, goal, planned))
