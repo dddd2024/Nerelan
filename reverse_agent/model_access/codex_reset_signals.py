@@ -680,6 +680,7 @@ class CodexResetSignalReader:
             checked = _parse_time(observation.checked_at)
             if -MAX_CLOCK_SKEW <= now - checked <= MAX_FEED_AGE:
                 signal["offer_leads"] = [asdict(item) for item in observation.offer_leads]
+                signal["offer_checked_at"] = observation.checked_at
         return signal
 
 

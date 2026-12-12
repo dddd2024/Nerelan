@@ -74,10 +74,13 @@ def test_offer_only_poll_ages_out_without_enabling_quota_reset():
     reader = CodexResetSignalReader(include_resets=False, fetch=lambda: report, clock=lambda: now[0],
                                     poll_seconds=7200)
     reader._refresh()
-    assert reader()["state"] == "UNKNOWN"
-    assert reader()["offer_leads"][0]["announced_usage_multiple"] == 3
+    signal = reader()
+    assert signal["state"] == "UNKNOWN"
+    assert signal["offer_leads"][0]["announced_usage_multiple"] == 3
+    assert signal["offer_checked_at"] == report.checked_at
     now[0] += 3600
-    assert "offer_leads" not in reader()
+    signal = reader()
+    assert "offer_leads" not in signal and "offer_checked_at" not in signal
 
 
 def test_completed_global_codex_reset_only_requests_real_quota_refresh():
