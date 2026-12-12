@@ -276,6 +276,94 @@ def test_openai_release_table_reads_percentages_and_ignores_cost(tmp_path):
         cb.parse_source(payload, dict(spec, url='https://example.test/index/introducing-gpt-6-3-astra/'))
 
 
+RELEASE_SPEC = {
+    'source': 'OpenAI Astra release comparison', 'url': 'https://openai.com/index/introducing-gpt-6-3-astra/',
+    'format': 'openai_release_table', 'model_field': 'Benchmark',
+    'score_fields': {'Terminal-Bench 4.1': 'terminal_bench'},
+}
+
+
+def _release_comparison(opus='65.8%<br>$14.30', *, label='Terminal-Bench 4.1'):
+    return f"""
+    <table><tr><th>Benchmark</th><th>GPT-6.3 Astra</th><th>Claude Opus 5.5</th>
+        <th>Claude Fable 5.2</th><th>Gemini 4 Neon</th></tr>
+    <tr><th>{label}<br>Agentic coding</th><td><strong>67.3%</strong><br>$4.40</td>
+        <td>{opus}</td><td>65.8%</td><td>61.2%</td></tr></table>
+    """
+
+
+def _adopted_release_fixture():
+    seed = cb.seed_snapshot()
+    for model in ('gpt-6.3 astra', 'claude opus 5.5', 'claude fable 5.2', 'gemini 4 neon'):
+        seed['families'][model.replace(' ', '-')] = {'aliases': [model], 'scores': []}
+    rows = cb.parse_source(_release_comparison(), RELEASE_SPEC)
+    candidate, unmatched = cb.build_candidate(seed, RELEASE_SPEC, rows, retrieved_at='2026-12-12',
+                                               snapshot_id='release-baseline')
+    assert not unmatched
+    return candidate
+
+
+@pytest.mark.parametrize('change', ['above_range', 'bad_text', 'colspan', 'rowspan', 'unclosed', 'old', 'different_version'])
+def test_invalid_official_import_leaves_adopted_and_prior_candidate_unchanged(tmp_path, capsys, change):
+    snapshot = cb.SNAPSHOT_FILE
+    candidate = cb.CANDIDATE_FILE
+    baseline = json.dumps(_adopted_release_fixture(), sort_keys=True).encode()
+    for name in (snapshot, candidate):
+        (tmp_path / name).write_bytes(baseline)
+    payload = _release_comparison()
+    spec = RELEASE_SPEC.copy()
+    date = '2026-12-13'
+    error = 'invalid_benchmark_payload'
+    if change == 'above_range':
+        payload = _release_comparison('101%<br>$14.30')
+    elif change == 'bad_text':
+        payload = _release_comparison('65.8%%<br>$14.30')
+    elif change == 'colspan':
+        payload = payload.replace('<th>Claude Opus', '<th colspan="2">Claude Opus')
+    elif change == 'rowspan':
+        payload = payload.replace('<td>65.8%', '<td rowspan="2">65.8%')
+    elif change == 'unclosed':
+        payload = payload.replace('</table>', '')
+    elif change == 'old':
+        date, error = '2026-12-11', 'stale_benchmark_source'
+    else:
+        spec['score_fields'] = {'Terminal-Bench 5.0': 'terminal_bench'}
+        payload = _release_comparison(label='Terminal-Bench 5.0')
+        error = 'incompatible_benchmark_comparison'
+    spec_path = tmp_path / 'release.json'
+    source_path = tmp_path / 'release.html'
+    spec_path.write_text(json.dumps(spec), encoding='utf-8')
+    source_path.write_text(payload, encoding='utf-8')
+    assert cb.main(['import', '--state-dir', str(tmp_path), '--spec', str(spec_path), '--fixture', str(source_path),
+                    '--retrieved-at', date]) == 2
+    assert json.loads(capsys.readouterr().out) == {'error': error}
+    for name in (snapshot, candidate):
+        assert (tmp_path / name).read_bytes() == baseline
+
+
+def test_official_import_preserves_older_scores_for_unreported_cells():
+    current = _adopted_release_fixture()
+    rows = cb.parse_source(_release_comparison('—'), RELEASE_SPEC)
+    refreshed, unmatched = cb.build_candidate(current, RELEASE_SPEC, rows, retrieved_at='2026-12-13',
+                                               snapshot_id='release-refresh')
+    assert not unmatched
+    assert refreshed['families']['claude-opus-5.5']['scores'] == current['families']['claude-opus-5.5']['scores']
+    assert refreshed['families']['gpt-6.3-astra']['scores'][0]['retrieved_at'] == '2026-12-13'
+
+
+def test_official_spec_cannot_map_two_versions_into_one_comparison():
+    spec = {**RELEASE_SPEC, 'score_fields': {'Terminal-Bench 4.1': 'terminal_bench',
+                                           'Terminal-Bench 5.0': 'terminal_bench'}}
+    with pytest.raises(ValueError, match='invalid_benchmark_source'):
+        cb.parse_source(_release_comparison(), spec)
+
+
+def test_official_extractor_rejects_a_row_without_a_single_reported_percentage():
+    payload = _release_comparison().replace('67.3%', '—').replace('65.8%', 'N/A').replace('61.2%', '')
+    with pytest.raises(ValueError, match='invalid_benchmark_payload'):
+        cb.parse_source(payload, RELEASE_SPEC)
+
+
 def test_importer_parses_recorded_fixture_and_stages_diff(tmp_path):
     rows = cb.parse_source(PAYLOAD, SPEC)
     assert {(r['model'], r['benchmark']) for r in rows} == {

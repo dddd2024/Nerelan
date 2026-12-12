@@ -327,7 +327,8 @@ def _validate_spec(spec: Mapping[str, Any]) -> None:
             or not isinstance(spec.get('source'), str) or not spec['source']
             or not isinstance(spec.get('model_field'), str)
             or not isinstance(spec.get('score_fields'), dict) or not spec['score_fields']
-            or any(not isinstance(k, str) or v not in BENCHMARK_KINDS for k, v in spec['score_fields'].items())
+            or any(not isinstance(k, str) or not isinstance(v, str) or v not in BENCHMARK_KINDS
+                   for k, v in spec['score_fields'].items())
             or not isinstance(spec.get('variant_field', ''), str)
             or not isinstance(spec.get('rows_field', 'rows'), str)
             or 'headers' in spec):
@@ -335,74 +336,103 @@ def _validate_spec(spec: Mapping[str, Any]) -> None:
     if spec['format'] == 'openai_release_table' and (
         url.netloc != 'openai.com' or url.query or url.fragment
         or not re.fullmatch(r'/index/[a-z0-9-]+/?', url.path) or not spec['model_field']
+        or len(set(spec['score_fields'].values())) != len(spec['score_fields'])
     ):
         raise ValueError('invalid_benchmark_source')
 
 
 class _ReleaseTables(HTMLParser):
-    """First line of each table cell; subsequent lines often carry price or labels."""
+    """Read the first cell line and track ambiguous table structure."""
 
     def __init__(self) -> None:
         super().__init__()
-        self.tables: list[list[list[str]]] = []
+        self.tables: list[tuple[list[list[str]], bool]] = []
         self.table: list[list[str]] | None = None
         self.row: list[str] | None = None
         self.cell: list[str] | None = None
+        self.depth = 0
+        self.ambiguous = False
 
     def handle_starttag(self, tag: str, attrs: Any) -> None:
         if tag == 'table':
-            self.table = []
-        elif tag == 'tr' and self.table is not None:
-            self.row = []
-        elif tag in {'th', 'td'} and self.row is not None:
-            self.cell = []
-        elif tag == 'br' and self.cell is not None:
-            self.cell.append('\n')
+            if self.depth == 0:
+                self.table = []
+                self.ambiguous = False
+            else:
+                self.ambiguous = True
+            self.depth += 1
+        elif self.depth == 1:
+            if tag == 'tr':
+                self.ambiguous |= self.row is not None
+                self.row = []
+            elif tag in {'th', 'td'} and self.row is not None:
+                self.ambiguous |= self.cell is not None or any(
+                    name in {'colspan', 'rowspan'} and value != '1' for name, value in attrs
+                )
+                self.cell = []
+            elif tag == 'br' and self.cell is not None:
+                self.cell.append('\n')
 
     def handle_data(self, data: str) -> None:
-        if self.cell is not None:
+        if self.depth == 1 and self.cell is not None:
             self.cell.append(data)
 
     def handle_endtag(self, tag: str) -> None:
-        if tag in {'th', 'td'} and self.cell is not None and self.row is not None:
-            first_line = ''.join(self.cell).strip().partition('\n')[0].strip()
-            self.row.append(first_line)
-            self.cell = None
-        elif tag == 'tr' and self.row is not None and self.table is not None:
-            self.table.append(self.row)
-            self.row = None
-        elif tag == 'table' and self.table is not None:
-            self.tables.append(self.table)
-            self.table = None
-            self.row = None
-            self.cell = None
+        if tag == 'table' and self.depth:
+            self.depth -= 1
+            if self.depth == 0 and self.table is not None:
+                self.tables.append((self.table, self.ambiguous or self.row is not None or self.cell is not None))
+                self.table = self.row = self.cell = None
+        elif self.depth == 1:
+            if tag in {'th', 'td'} and self.cell is not None and self.row is not None:
+                self.row.append(''.join(self.cell).strip().partition('\n')[0].strip())
+                self.cell = None
+            elif tag == 'tr' and self.row is not None and self.table is not None:
+                self.ambiguous |= self.cell is not None
+                self.table.append(self.row)
+                self.row = self.cell = None
+
+
+def _release_percentage(cell: str) -> float | None:
+    if cell.casefold() in {'', '—', '–', '-', 'n/a'} or re.fullmatch(r'\$\s*\d+(?:,\d{3})*(?:\.\d+)?', cell):
+        return None
+    match = re.fullmatch(r'(\d{1,3}(?:\.\d+)?)\s*%', cell)
+    if not match or not 0 <= float(match[1]) <= 100:
+        raise ValueError('invalid_benchmark_payload')
+    return float(match[1])
 
 
 def _parse_release_table(text: str, spec: Mapping[str, Any]) -> list[dict[str, Any]]:
     parser = _ReleaseTables()
     parser.feed(text)
-    tables = [table for table in parser.tables
-              if table and len(table[0]) > 1 and table[0][0] == spec['model_field']]
-    if len(tables) != 1:
+    parser.close()
+    tables = parser.tables
+    if parser.table is not None:
+        tables = [*tables, (parser.table, True)]  # an unclosed comparison is not evidence
+    matches = [(table, ambiguous) for table, ambiguous in tables
+               if table and table[0] and table[0][0] == spec['model_field']]
+    if len(matches) != 1 or matches[0][1]:
         raise ValueError('invalid_benchmark_payload')
-    header, *rows = tables[0]
+    header, *rows = matches[0][0]
+    models = header[1:]
     allowed = spec['score_fields']
     selected = [row for row in rows if row and row[0] in allowed]
-    if sorted(row[0] for row in selected) != sorted(allowed) or len(set(header[1:])) != len(header[1:]):
+    if (not models or not all(models) or len({model.casefold() for model in models}) != len(models)
+            or sorted(row[0] for row in selected) != sorted(allowed)):
         raise ValueError('invalid_benchmark_payload')
     result = []
     for label, *values in selected:
-        if len(values) != len(header) - 1:
+        if len(values) != len(models):
             raise ValueError('invalid_benchmark_payload')
-        for model, cell in zip(header[1:], values):
-            match = re.fullmatch(r'(\d{1,3}(?:\.\d+)?)\s*%', cell)
-            if model and match and 0 <= float(match[1]) <= 100:
-                result.append({'model': model, 'benchmark': allowed[label], 'score': float(match[1]),
-                               'variant': f'{model} ({label}, provider release table)'})
-    if not result:
-        raise ValueError('invalid_benchmark_payload')
+        scores = [_release_percentage(cell) for cell in values]
+        if all(score is None for score in scores):
+            raise ValueError('invalid_benchmark_payload')
+        result.extend(
+            {'model': model, 'benchmark': allowed[label], 'score': score,
+             'variant': f'{model} ({label}, provider release table)'}
+            for model, score in zip(models, scores) if score is not None
+        )
     return result
-
 
 def parse_source(payload: bytes | str, spec: Mapping[str, Any]) -> list[dict[str, Any]]:
     """Parse a machine-readable leaderboard (recorded fixture or fetched bytes)."""
@@ -454,10 +484,34 @@ def fetch_source(spec: Mapping[str, Any], *, opener: Callable[..., Any] | None =
     return body
 
 
+def _validate_release_refresh(snapshot: Mapping[str, Any], spec: Mapping[str, Any], retrieved_at: str) -> None:
+    _validate_spec(spec)
+    if not isinstance(retrieved_at, str) or not _DATE.fullmatch(retrieved_at):
+        raise ValueError('invalid_benchmark_retrieved_at')
+    observed_at = date.fromisoformat(retrieved_at)
+    labels = {benchmark: label for label, benchmark in spec['score_fields'].items()}
+    for family in snapshot['families'].values():
+        for row in family['scores']:
+            if row['source'] != spec['source']:
+                continue
+            if date.fromisoformat(row['retrieved_at']) > observed_at:
+                raise ValueError('stale_benchmark_source')
+            if row['benchmark'] in labels:
+                label = labels[row['benchmark']]
+                if row['url'] != spec['url'] or not row.get('variant', '').endswith(
+                    f' ({label}, provider release table)'
+                ):
+                    # Ranking keys are benchmark and source, not freeform variant text.
+                    raise ValueError('incompatible_benchmark_comparison')
+
+
 def build_candidate(current: Mapping[str, Any], spec: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
                     *, retrieved_at: str, snapshot_id: str) -> tuple[dict[str, Any], list[str]]:
     """Replace this source's scores for matched families; report unmatched names."""
     candidate = json.loads(json.dumps(validate_snapshot(dict(current))))
+    release = spec.get('format') == 'openai_release_table'
+    if release:
+        _validate_release_refresh(candidate, spec, retrieved_at)
     index = alias_index(candidate)
     matched: dict[str, list[dict[str, Any]]] = {}
     unmatched = set()
@@ -469,9 +523,13 @@ def build_candidate(current: Mapping[str, Any], spec: Mapping[str, Any], rows: S
         matched.setdefault(family, []).append({'benchmark': row['benchmark'], 'score': row['score'],
             'source': spec['source'], 'url': spec['url'], 'retrieved_at': retrieved_at,
             'variant': row.get('variant') or row['model']})
-    # A refresh replaces the whole source: models it no longer lists lose its rows.
+    # Leaderboards replace a source. A release comparison may leave previously
+    # observed scores unreported, so replace only the comparisons it supplies.
     for family, entry in candidate['families'].items():
-        entry['scores'] = [r for r in entry['scores'] if r['source'] != spec['source']] + matched.get(family, [])
+        incoming = matched.get(family, [])
+        updated_benchmarks = {row['benchmark'] for row in incoming}
+        entry['scores'] = [row for row in entry['scores'] if row['source'] != spec['source']
+                           or (release and row['benchmark'] not in updated_benchmarks)] + incoming
     candidate['snapshot_id'] = snapshot_id
     return validate_snapshot(candidate), sorted(unmatched)
 
