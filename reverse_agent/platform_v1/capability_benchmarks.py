@@ -19,6 +19,8 @@ import math
 import re
 from collections import Counter
 from datetime import date
+from decimal import Decimal
+from html.parser import HTMLParser
 from pathlib import Path
 from statistics import median
 from typing import Any, Callable, Iterable, Mapping, Sequence
@@ -322,21 +324,126 @@ def needs_benchmark(model_ids: Iterable[str], snapshot: Mapping[str, Any] | None
 def _validate_spec(spec: Mapping[str, Any]) -> None:
     url = urlsplit(spec.get('url', '')) if isinstance(spec.get('url'), str) else None
     if (url is None or url.scheme != 'https' or not url.hostname or url.username is not None
-            or url.password is not None or spec.get('format') not in {'json_rows', 'csv'}
+            or url.password is not None or spec.get('format') not in {'json_rows', 'csv', 'openai_release_table'}
             or not isinstance(spec.get('source'), str) or not spec['source']
             or not isinstance(spec.get('model_field'), str)
             or not isinstance(spec.get('score_fields'), dict) or not spec['score_fields']
-            or any(not isinstance(k, str) or v not in BENCHMARK_KINDS for k, v in spec['score_fields'].items())
+            or any(not isinstance(k, str) or not isinstance(v, str) or v not in BENCHMARK_KINDS
+                   for k, v in spec['score_fields'].items())
             or not isinstance(spec.get('variant_field', ''), str)
             or not isinstance(spec.get('rows_field', 'rows'), str)
             or 'headers' in spec):
         raise ValueError('invalid_benchmark_source')
+    if spec['format'] == 'openai_release_table' and (
+        url.netloc != 'openai.com' or url.query or url.fragment
+        or not re.fullmatch(r'/index/[a-z0-9-]+/?', url.path) or not spec['model_field']
+        or len(set(spec['score_fields'].values())) != len(spec['score_fields'])
+    ):
+        raise ValueError('invalid_benchmark_source')
 
+
+class _ReleaseTables(HTMLParser):
+    """Read the first cell line and track ambiguous table structure."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.tables: list[tuple[list[list[str]], bool]] = []
+        self.table: list[list[str]] | None = None
+        self.row: list[str] | None = None
+        self.cell: list[str] | None = None
+        self.depth = 0
+        self.ambiguous = False
+
+    def handle_starttag(self, tag: str, attrs: Any) -> None:
+        if tag == 'table':
+            if self.depth == 0:
+                self.table = []
+                self.ambiguous = False
+            else:
+                self.ambiguous = True
+            self.depth += 1
+        elif self.depth == 1:
+            if tag == 'tr':
+                self.ambiguous |= self.row is not None
+                self.row = []
+            elif tag in {'th', 'td'} and self.row is not None:
+                self.ambiguous |= self.cell is not None or any(
+                    name in {'colspan', 'rowspan'} and value != '1' for name, value in attrs
+                )
+                self.cell = []
+            elif tag == 'br' and self.cell is not None:
+                self.cell.append('\n')
+
+    def handle_data(self, data: str) -> None:
+        if self.depth == 1 and self.cell is not None:
+            self.cell.append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == 'table' and self.depth:
+            self.depth -= 1
+            if self.depth == 0 and self.table is not None:
+                self.tables.append((self.table, self.ambiguous or self.row is not None or self.cell is not None))
+                self.table = self.row = self.cell = None
+        elif self.depth == 1:
+            if tag in {'th', 'td'} and self.cell is not None and self.row is not None:
+                self.row.append(''.join(self.cell).strip().partition('\n')[0].strip())
+                self.cell = None
+            elif tag == 'tr' and self.row is not None and self.table is not None:
+                self.ambiguous |= self.cell is not None
+                self.table.append(self.row)
+                self.row = self.cell = None
+
+
+def _release_percentage(cell: str) -> float | None:
+    if cell.casefold() in {'', '—', '–', '-', 'n/a'} or re.fullmatch(r'\$\s*\d+(?:,\d{3})*(?:\.\d+)?', cell):
+        return None
+    match = re.fullmatch(r'(\d{1,3}(?:\.\d+)?)\s*%', cell)
+    if not match:
+        raise ValueError('invalid_benchmark_payload')
+    percentage = Decimal(match[1])
+    if not 0 <= percentage <= 100:
+        raise ValueError('invalid_benchmark_payload')
+    return float(percentage)
+
+
+def _parse_release_table(text: str, spec: Mapping[str, Any]) -> list[dict[str, Any]]:
+    parser = _ReleaseTables()
+    parser.feed(text)
+    parser.close()
+    tables = parser.tables
+    if parser.table is not None:
+        tables = [*tables, (parser.table, True)]  # an unclosed comparison is not evidence
+    matches = [(table, ambiguous) for table, ambiguous in tables
+               if table and table[0] and table[0][0] == spec['model_field']]
+    if len(matches) != 1 or matches[0][1]:
+        raise ValueError('invalid_benchmark_payload')
+    header, *rows = matches[0][0]
+    models = header[1:]
+    allowed = spec['score_fields']
+    selected = [row for row in rows if row and row[0] in allowed]
+    if (not models or not all(models) or len({model.casefold() for model in models}) != len(models)
+            or sorted(row[0] for row in selected) != sorted(allowed)):
+        raise ValueError('invalid_benchmark_payload')
+    result = []
+    for label, *values in selected:
+        if len(values) != len(models):
+            raise ValueError('invalid_benchmark_payload')
+        scores = [_release_percentage(cell) for cell in values]
+        if all(score is None for score in scores):
+            raise ValueError('invalid_benchmark_payload')
+        result.extend(
+            {'model': model, 'benchmark': allowed[label], 'score': score,
+             'variant': f'{model} ({label}, provider release table)'}
+            for model, score in zip(models, scores) if score is not None
+        )
+    return result
 
 def parse_source(payload: bytes | str, spec: Mapping[str, Any]) -> list[dict[str, Any]]:
     """Parse a machine-readable leaderboard (recorded fixture or fetched bytes)."""
     _validate_spec(spec)
     text = payload.decode('utf-8') if isinstance(payload, bytes) else payload
+    if spec['format'] == 'openai_release_table':
+        return _parse_release_table(text, spec)
     if spec['format'] == 'json_rows':
         data = json.loads(text)
         rows = data.get(spec.get('rows_field', 'rows')) if isinstance(data, dict) else data
@@ -367,7 +474,10 @@ def fetch_source(spec: Mapping[str, Any], *, opener: Callable[..., Any] | None =
     """One bounded, credential-free GET through ``http_safe`` (no redirects)."""
     _validate_spec(spec)
     from reverse_agent.model_access import http_safe
-    request = Request(spec['url'], headers={'Accept': 'application/json, text/csv'}, method='GET')
+    headers = {'Accept': 'application/json, text/csv'}
+    if spec['format'] == 'openai_release_table':
+        headers = {'Accept': 'text/html', 'User-Agent': 'Nerelan/1.0'}
+    request = Request(spec['url'], headers=headers, method='GET')
     with (opener or http_safe.urlopen)(request, timeout=timeout) as response:
         status = response.getcode()
         if status is not None and not 200 <= status < 300:
@@ -378,10 +488,38 @@ def fetch_source(spec: Mapping[str, Any], *, opener: Callable[..., Any] | None =
     return body
 
 
+def _source_scores(snapshot: Mapping[str, Any], source: str) -> Iterable[Mapping[str, Any]]:
+    return (row for family in snapshot['families'].values() for row in family['scores']
+            if row['source'] == source)
+
+
+def _require_fresh_source(rows: Iterable[Mapping[str, Any]], observed_at: date) -> None:
+    if any(date.fromisoformat(row['retrieved_at']) > observed_at for row in rows):
+        raise ValueError('stale_benchmark_source')
+
+
+def _validate_release_refresh(snapshot: Mapping[str, Any], spec: Mapping[str, Any], retrieved_at: str) -> None:
+    _validate_spec(spec)
+    if not isinstance(retrieved_at, str) or not _DATE.fullmatch(retrieved_at):
+        raise ValueError('invalid_benchmark_retrieved_at')
+    prior = list(_source_scores(snapshot, spec['source']))
+    _require_fresh_source(prior, date.fromisoformat(retrieved_at))
+    labels = {benchmark: label for label, benchmark in spec['score_fields'].items()}
+    for row in prior:
+        label = labels.get(row['benchmark'])
+        if label is not None and (row['url'] != spec['url'] or not row.get('variant', '').endswith(
+                f' ({label}, provider release table)')):
+            # Ranking keys are benchmark and source, not freeform variant text.
+            raise ValueError('incompatible_benchmark_comparison')
+
+
 def build_candidate(current: Mapping[str, Any], spec: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
                     *, retrieved_at: str, snapshot_id: str) -> tuple[dict[str, Any], list[str]]:
     """Replace this source's scores for matched families; report unmatched names."""
     candidate = json.loads(json.dumps(validate_snapshot(dict(current))))
+    release = spec.get('format') == 'openai_release_table'
+    if release:
+        _validate_release_refresh(candidate, spec, retrieved_at)
     index = alias_index(candidate)
     matched: dict[str, list[dict[str, Any]]] = {}
     unmatched = set()
@@ -393,9 +531,13 @@ def build_candidate(current: Mapping[str, Any], spec: Mapping[str, Any], rows: S
         matched.setdefault(family, []).append({'benchmark': row['benchmark'], 'score': row['score'],
             'source': spec['source'], 'url': spec['url'], 'retrieved_at': retrieved_at,
             'variant': row.get('variant') or row['model']})
-    # A refresh replaces the whole source: models it no longer lists lose its rows.
+    # Leaderboards replace a source. A release comparison may leave previously
+    # observed scores unreported, so replace only the comparisons it supplies.
     for family, entry in candidate['families'].items():
-        entry['scores'] = [r for r in entry['scores'] if r['source'] != spec['source']] + matched.get(family, [])
+        incoming = matched.get(family, [])
+        updated_benchmarks = {row['benchmark'] for row in incoming}
+        entry['scores'] = [row for row in entry['scores'] if row['source'] != spec['source']
+                           or (release and row['benchmark'] not in updated_benchmarks)] + incoming
     candidate['snapshot_id'] = snapshot_id
     return validate_snapshot(candidate), sorted(unmatched)
 
@@ -427,25 +569,57 @@ def digest(snapshot: Mapping[str, Any]) -> str:
     return hashlib.sha256(json.dumps(snapshot, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
 
 
+def _candidate_state_lock(state_dir: Path):
+    from .remote_jobs import _BrokerLock
+    return _BrokerLock(state_dir / (CANDIDATE_FILE + '.lock'))
+
+
+def _publish_snapshot(path: Path, snapshot: Mapping[str, Any]) -> None:
+    from ..model_access.store import _write_atomic
+    _write_atomic((json.dumps(snapshot, indent=2, sort_keys=True) + '\n').encode('utf-8'), path)
+
+
+def _stage_candidate_locked(state_dir: Path, candidate: Mapping[str, Any]) -> dict[str, Any]:
+    validate_snapshot(dict(candidate))
+    result = {'digest': digest(candidate), 'changes': diff_snapshots(read_snapshot(state_dir / SNAPSHOT_FILE), candidate)}
+    _publish_snapshot(state_dir / CANDIDATE_FILE, candidate)
+    return result
+
+
 def stage_candidate(state_dir: Path, candidate: Mapping[str, Any]) -> dict[str, Any]:
     """Write the candidate beside the state and return the diff to show the Owner."""
-    validate_snapshot(dict(candidate))
     state_dir = Path(state_dir)
-    (state_dir / CANDIDATE_FILE).write_text(json.dumps(candidate, indent=2, sort_keys=True) + '\n', encoding='utf-8')
-    return {'digest': digest(candidate), 'changes': diff_snapshots(read_snapshot(state_dir / SNAPSHOT_FILE), candidate)}
+    with _candidate_state_lock(state_dir):
+        return _stage_candidate_locked(state_dir, candidate)
 
 
 def adopt_candidate(state_dir: Path, confirm: str) -> dict[str, Any]:
     """Promote the staged candidate only when the Owner confirms its exact digest."""
     state_dir = Path(state_dir)
-    candidate = read_snapshot(state_dir / CANDIDATE_FILE)
-    if candidate is None:
-        raise ValueError('no_candidate')
-    if digest(candidate) != confirm:
-        raise ValueError('candidate_digest_mismatch')
-    (state_dir / SNAPSHOT_FILE).write_text(json.dumps(candidate, indent=2, sort_keys=True) + '\n', encoding='utf-8')
-    (state_dir / CANDIDATE_FILE).unlink()
-    return {'adopted': confirm, 'snapshot_id': candidate['snapshot_id']}
+    with _candidate_state_lock(state_dir):
+        staged = state_dir / CANDIDATE_FILE
+        candidate = read_snapshot(staged)
+        if candidate is None:
+            raise ValueError('no_candidate')
+        if digest(candidate) != confirm:
+            raise ValueError('candidate_digest_mismatch')
+        _publish_snapshot(state_dir / SNAPSHOT_FILE, candidate)
+        staged.unlink()
+        return {'adopted': confirm, 'snapshot_id': candidate['snapshot_id']}
+
+
+def _stage_source_import(state_dir: Path, spec: Mapping[str, Any], rows: Sequence[Mapping[str, Any]],
+                         retrieved_at: str) -> dict[str, Any]:
+    with _candidate_state_lock(state_dir):
+        # Adoption must not move a candidate between these two freshness reads.
+        current = read_snapshot(state_dir / SNAPSHOT_FILE) or seed_snapshot()
+        candidate, unmatched = build_candidate(current, spec, rows, retrieved_at=retrieved_at,
+                                               snapshot_id=f"{spec['source']}@{retrieved_at}")
+        if spec['format'] == 'openai_release_table':
+            staged = read_snapshot(state_dir / CANDIDATE_FILE)
+            if staged is not None:
+                _require_fresh_source(_source_scores(staged, spec['source']), date.fromisoformat(retrieved_at))
+        return {**_stage_candidate_locked(state_dir, candidate), 'unmatched_models': unmatched}
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -471,11 +645,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             spec = json.loads(args.spec.read_text(encoding='utf-8'))
             payload = args.fixture.read_bytes() if args.fixture else fetch_source(spec)
-            current = read_snapshot(args.state_dir / SNAPSHOT_FILE) or seed_snapshot()
-            candidate, unmatched = build_candidate(current, spec, parse_source(payload, spec),
-                                                   retrieved_at=args.retrieved_at,
-                                                   snapshot_id=f"{spec['source']}@{args.retrieved_at}")
-            result = {**stage_candidate(args.state_dir, candidate), 'unmatched_models': unmatched}
+            result = _stage_source_import(args.state_dir, spec, parse_source(payload, spec), args.retrieved_at)
     except (OSError, ValueError) as exc:
         print(json.dumps({'error': str(exc) if isinstance(exc, ValueError) else 'io_error'}))
         return 2
