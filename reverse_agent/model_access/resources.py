@@ -110,10 +110,10 @@ def _observed(profile: Mapping[str, Any] | None) -> dict[str, Any] | None:
     return {field: profile.get(field) for field in _PROFILE_FIELDS} | {"provenance": "LOCAL_METERING"}
 
 
-def _read_profiles(profiles: Callable[[], Mapping[str, Mapping[str, Any]]]) -> tuple[dict[str, Any], str]:
-    # Observed usage is an addition to the view; losing it must not hide the resources.
+def _read_meter(source: Callable[[], Mapping[str, Any]] | None) -> tuple[dict[str, Any], str]:
+    # Missing meters must not hide resources or masquerade as measured zero.
     try:
-        observed = profiles()
+        observed = source() if source is not None else None
         return (dict(observed), "available") if isinstance(observed, Mapping) else ({}, "unavailable")
     except Exception:  # noqa: BLE001 - any profile failure only drops the usage figures
         return {}, "unavailable"
@@ -472,8 +472,9 @@ def build_resource_view(store: Any, profiles: Callable[[], Mapping[str, Mapping[
 
     executors = {item["executor_id"]: item for item in store.list_executors_public()}
     bindings = store.list_bindings_public()
-    observed, observation_status = _read_profiles(profiles)
-    token_totals, quota_snapshots = _read_source(tokens), _read_source(quotas)
+    observed, observation_status = _read_meter(profiles)
+    token_totals, token_status = _read_meter(tokens)
+    quota_snapshots = _read_source(quotas)
     resources = []
     connections = store.list_connections_public()
     for connection in connections:
@@ -524,7 +525,7 @@ def build_resource_view(store: Any, profiles: Callable[[], Mapping[str, Mapping[
             "bindings": rows,
             "observed_usage": totals | {"provenance": "LOCAL_METERING", "window_tasks": OBSERVATION_WINDOW_TASKS,
                                         "status": observation_status},
-            "token_usage": token_sum | {"provenance": "LOCAL_METERING"},
+            "token_usage": token_sum | {"provenance": "LOCAL_METERING", "status": token_status},
             "equivalent_cost": _combine_costs(costs),
             "quota": _quota(connection, native, quota_snapshots),
         })
