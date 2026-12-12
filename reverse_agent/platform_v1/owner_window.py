@@ -601,7 +601,8 @@ class OwnerWindowAdmission:
                           separate_run=separate_run, append_to_window=append_to_window)
 
     def admit_once_from_supervisor(self, goal_ids: Any, *, preset: Any, requested_by: Any = "",
-                                   separate_run: Any = False, append_to_window: Any = "") -> Any:
+                                   separate_run: Any = False, append_to_window: Any = "",
+                                   require_output_scope: bool = False) -> Any:
         """One-request admission (#1893): scope, route preview and admit in a single call.
 
         ``preflight`` + ``admit_from_supervisor`` computed the host's slow route
@@ -616,8 +617,14 @@ class OwnerWindowAdmission:
             raise TaskStoreError("owner_window_request_invalid")
         label = "".join(char for char in requested_by if char.isprintable())[:200]
         request = self.supervisor_request(goal_ids, preset)
-        report = self.preflight(goal_ids, **request, separate_run=separate_run, append_to_window=append_to_window)
+        scope_options = {"require_output_scope": True} if require_output_scope else {}
+        report = self.preflight(goal_ids, **request, separate_run=separate_run, append_to_window=append_to_window,
+                                **scope_options)
         if not report["ok"]:
+            scope_error = next((check["reason"] for check in report["checks"]
+                                if check["check"] == "research_output_scope" and not check["ok"]), None)
+            if scope_error:
+                raise TaskStoreError(scope_error)
             problems = "; ".join(check["reason"] for check in report["checks"] if not check["ok"])
             raise TaskStoreError("owner_window_admit_preflight_failed:" + problems[:500])
         return self.admit(list(goal_ids), **request,
@@ -639,7 +646,8 @@ class OwnerWindowAdmission:
             raise TaskStoreError("owner_window_terminal_confirmation_required")
         return self.admit(goal_ids, **request, confirm=self._digest_confirm(card_digest), surface="ui")
 
-    def preflight(self, goal_ids: Sequence[str], **request: Any) -> dict[str, Any]:
+    def preflight(self, goal_ids: Sequence[str], *, require_output_scope: bool = False,
+                  **request: Any) -> dict[str, Any]:
         """Everything that would refuse activation or block the window, reported, not raised.
 
         Changes nothing beyond what admission does first anyway (binding discovered
@@ -702,6 +710,13 @@ class OwnerWindowAdmission:
                 except TaskStoreError as exc:
                     add("goals", str(exc))
         if scope is not None:
+            if require_output_scope:
+                unscoped = next(((goal["id"], task["id"]) for goal in scope["goals"] for task in goal["tasks"]
+                                 if task.get("capability", "execute_task") == "execute_task"
+                                 and not (task.get("allowed_paths") and task.get("validation_checks"))), None)
+                if unscoped:
+                    add("research_output_scope", f"research_execution_path_scope_required:{unscoped[0]}:{unscoped[1]}")
+                    return result
             tasks = sum(len(goal["tasks"]) for goal in scope["goals"])
             add("goals", "", f"{len(scope['goals'])} goals, {tasks} tasks in {scope['repository']}")
             if "open_draft_pr" in scope["envelope"]["capabilities"]:

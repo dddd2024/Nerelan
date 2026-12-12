@@ -505,6 +505,26 @@ class ResearchLoopTests(unittest.TestCase):
         self.assertEqual(admits, [("campaign-round-1", "owner-run")])
         self.assertEqual(self.goals.records["campaign-round-1"]["status"], "RUNNING")
 
+    def test_owner_scope_refusal_ends_round_before_admission_retries(self):
+        self.config["require_owner_output_scope"] = True
+        write_json(self.file, self.config)
+        self.owner_window()
+        attempts = []
+
+        def reject_unscoped(goal_id, window_id, *, require_output_scope):
+            attempts.append((goal_id, window_id, require_output_scope))
+            raise TaskStoreError(f"research_execution_path_scope_required:{goal_id}:T001")
+
+        for _ in range(6):
+            self.owner_loop(reject_unscoped).tick()
+        failed = self.round(1)
+        self.assertEqual(failed["state"], "FAILED")
+        self.assertEqual(failed["admission"]["state"], "REFUSED")
+        self.assertTrue(failed["goal_failed"])
+        self.assertEqual(attempts, [("campaign-round-1", "owner-run", True)])
+        self.assertEqual(self.goals.records["campaign-round-1"]["status"], "PLANNED")
+        self.assertEqual(self.goals.records["campaign-round-1"]["task_links"], [])
+
     def test_owner_window_admission_is_visible_while_the_call_runs(self):
         admits, admit = self.owner_window()
 
