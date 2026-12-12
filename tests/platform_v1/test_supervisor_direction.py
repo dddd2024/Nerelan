@@ -106,14 +106,46 @@ def test_unidentified_artifact_or_earlier_coverage_never_emits_a_finding():
     assert result(report({"economics": [incomplete]}), "economics") == "UNKNOWN"
 
 
-def test_conflicting_same_timestamp_verdicts_are_unknown():
+def ordered(fact, record, decided_at, authority="retained:verified-review-stream"):
+    return {**fact, "order": {"authority": authority, "record": record, "decided_at": decided_at}}
+
+
+def test_reading_an_old_accept_later_does_not_override_a_new_reject():
+    target = scope("pr-2028-runs", "production_workflow", authority=DEPLOYED)
+    previous = ordered(verdict(target, "ACCEPT"), "retained:old-accept", "2026-12-12T03:00:00Z")
+    current = ordered(verdict(target, "REJECT", stamp=EARLIER), "retained:new-reject", "2026-12-12T04:00:00Z")
+    for decisions in ([previous, current], [current, previous]):
+        outcome = report({"daily_use": [case(target, claim=True, decisions=decisions)]})
+        assert result(outcome, "daily_use") == "OUTCOME_UNPROVEN"
+        assert len(outcome["findings"]) == 1
+    restored = ordered(verdict(target), "retained:new-accept", "2026-12-12T04:40:00Z")
+    assert result(report({"daily_use": [case(target, claim=True, decisions=[current, restored])]}),
+                  "daily_use") == "PROVEN"
+
+
+@pytest.mark.parametrize("ordering", ["missing", "one_missing", "streams", "equal", "inconsistent_record"])
+def test_conflicting_verdicts_without_comparable_authority_order_are_unknown(ordering):
     target = scope("round-37", "scientific_acceptance")
-    evidence = case(target, claim=True, decisions=[verdict(target, "REJECT"), verdict(target)])
-    conflict = report({"research": [evidence]})
+    rejected = verdict(target, "REJECT", stamp=EARLIER)
+    accepted = verdict(target)
+    if ordering != "missing":
+        rejected = ordered(rejected, "retained:first", "2026-12-12T03:00:00Z")
+    if ordering == "streams":
+        accepted = ordered(accepted, "retained:second", EARLIER, "retained:another-stream")
+    elif ordering == "equal":
+        accepted = ordered(accepted, "retained:second", "2026-12-12T03:00:00Z")
+    elif ordering == "inconsistent_record":
+        accepted = ordered(accepted, "retained:first", EARLIER)
+    conflict = report({"research": [case(target, claim=True, decisions=[rejected, accepted])]})
     assert result(conflict, "research") == "UNKNOWN"
     assert conflict["findings"] == []
-    evidence["decisions"][0]["source"]["observed_at"] = EARLIER
-    assert result(report({"research": [evidence]}), "research") == "PROVEN"
+
+
+def test_decision_order_cannot_be_newer_than_its_observation():
+    target = scope("pr-2028-runs", "production_workflow", authority=DEPLOYED)
+    out_of_order = ordered(verdict(target, stamp=EARLIER), "retained:future", PAST)
+    with pytest.raises(ValueError, match="after its observation"):
+        report({"daily_use": [case(target, decisions=[out_of_order])]})
 
 
 def test_duplicate_checkpoint_fingerprint_is_stable_but_retains_the_unresolved_evidence():

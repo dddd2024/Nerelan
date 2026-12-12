@@ -13,8 +13,10 @@ is a ref and UTC observed_at. Scope names the subject, outcome criterion,
 artifact hash, Goal id/revision and deployed authority when applicable.
 Pass null for unknown scope components, an unobserved claim, or unobserved
 coverage. CHECKED coverage means the caller inspected the target's proof
-sources. ACCEPT/REJECT facts are already independently sourced; the CLI
-does not assign or publish verdicts.
+sources. ACCEPT/REJECT facts may carry order {authority, record, decided_at}
+verified by the caller against the immutable decision record. Conflicting
+facts require one comparable authority stream; the observation timestamp
+never orders decisions. The CLI does not assign or publish verdicts.
 """
 
 from __future__ import annotations
@@ -70,15 +72,20 @@ def _stamp(raw: Any) -> datetime:
     return stamp
 
 
-def _source(raw: Any, now: datetime) -> dict[str, Any]:
-    source = _object(raw, {"ref", "observed_at"}, "source")
-    ref = _text(source["ref"], "source reference")
+def _evidence_ref(raw: Any) -> str:
+    ref = _text(raw, "source reference")
     parsed = urlsplit(ref)
     if parsed.scheme == "https":
         if parsed.netloc != "github.com" or not parsed.path.startswith(f"/{REPOSITORY}/") or parsed.query:
             raise ValueError("unknown GitHub source reference")
     elif parsed.scheme not in {"retained", "taskstore"} or not parsed.path or parsed.netloc or parsed.query:
         raise ValueError("unknown local source reference")
+    return ref
+
+
+def _source(raw: Any, now: datetime) -> dict[str, Any]:
+    source = _object(raw, {"ref", "observed_at"}, "source")
+    _evidence_ref(source["ref"])
     if _stamp(source["observed_at"]) > now:
         raise ValueError("source is dated after the checkpoint")
     return source
@@ -119,6 +126,40 @@ def _digest(raw: Any) -> str:
     return hashlib.sha256(json.dumps(raw, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 
+_DecisionOrder = tuple[str, str, datetime]
+
+
+def _decision_order(raw: Any, observed_at: datetime) -> _DecisionOrder | None:
+    if raw is None:
+        return None
+    order = _object(raw, {"authority", "record", "decided_at"}, "decision order")
+    decided_at = _stamp(order["decided_at"])
+    if decided_at > observed_at:
+        raise ValueError("decision is dated after its observation")
+    return _evidence_ref(order["authority"]), _evidence_ref(order["record"]), decided_at
+
+
+def _effective_decision(matching: list[tuple[str, _DecisionOrder | None]]) -> str | None:
+    decisions = {decision for decision, _ in matching}
+    if len(decisions) <= 1:
+        return next(iter(decisions), None)
+
+    authorities = set()
+    records: dict[str, tuple[datetime, str]] = {}
+    for decision, order in matching:
+        if order is None:
+            return "UNKNOWN"
+        authority, record, decided_at = order
+        authorities.add(authority)
+        if records.setdefault(record, (decided_at, decision)) != (decided_at, decision):
+            return "UNKNOWN"
+    if len(authorities) != 1:
+        return "UNKNOWN"
+    latest = max(decided_at for decided_at, _ in records.values())
+    latest_decisions = {decision for decided_at, decision in records.values() if decided_at == latest}
+    return latest_decisions.pop() if len(latest_decisions) == 1 else "UNKNOWN"
+
+
 def _observed_case(raw: Any, now: datetime) -> dict[str, Any]:
     case = _object(raw, {"scope", "claim", "coverage", "decisions", "activity"}, "case")
     claim = case["claim"]
@@ -133,27 +174,30 @@ def _observed_case(raw: Any, now: datetime) -> dict[str, Any]:
         if coverage["state"] not in {"CHECKED", "UNAVAILABLE"}:
             raise ValueError("unknown coverage state")
         _source(coverage["source"], now)
-    matching = []
+    matching: list[tuple[str, _DecisionOrder | None]] = []
     for fact in _items(case["decisions"], maximum=8):
-        _object(fact, {"scope", "decision", "source"}, "decision")
+        keys = {"scope", "decision", "source"}
+        if isinstance(fact, dict) and "order" in fact:
+            keys.add("order")
+        _object(fact, keys, "decision")
         if fact["decision"] not in {"ACCEPT", "REJECT"}:
             raise ValueError("only explicit outcome verdicts belong in decisions")
         decision_scope = _scope(fact["scope"], exact=True)
         source = _source(fact["source"], now)
+        order = _decision_order(fact.get("order"), _stamp(source["observed_at"]))
         if decision_scope == scope:
-            matching.append((_stamp(source["observed_at"]), fact["decision"]))
+            matching.append((fact["decision"], order))
     for fact in _items(case["activity"], maximum=8):
         _object(fact, {"description", "source"}, "activity")
         _text(fact["description"], "activity description")
         _source(fact["source"], now)
 
-    newest = max((stamp for stamp, _ in matching), default=None)
-    decisions = {decision for stamp, decision in matching if stamp == newest}
-    if decisions == {"ACCEPT"}:
+    decision = _effective_decision(matching)
+    if decision == "ACCEPT":
         outcome = "PROVEN"
-    elif len(decisions) > 1:
+    elif decision == "UNKNOWN":
         outcome = "UNKNOWN"
-    elif claim is not None and exact and (decisions == {"REJECT"} or (coverage and coverage["state"] == "CHECKED"
+    elif claim is not None and exact and (decision == "REJECT" or (coverage and coverage["state"] == "CHECKED"
             and _stamp(coverage["source"]["observed_at"]) >= _stamp(claim["observed_at"]))):
         outcome = "OUTCOME_UNPROVEN"
     elif claim is not None or (coverage and coverage["state"] == "UNAVAILABLE"):
