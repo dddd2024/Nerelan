@@ -86,6 +86,42 @@ def validate_plan_inputs(tasks: Sequence[Any]) -> None:
             raise TaskStoreError(f"artifact_input_requires_functional_checks:{task.id}")
 
 
+def validate_review_dependency_cycles(tasks: Sequence[Any]) -> None:
+    """Detect cycles that require the handoff gate's implied review edges."""
+    reviews_by_source: dict[str, list[str]] = {}
+    for task in tasks:
+        if task.artifact_input is not None and _review_identity(task.kind, task.agent_role):
+            source_id = task.artifact_input["plan_task_id"]
+            reviews_by_source.setdefault(source_id, []).append(task.id)
+    if not reviews_by_source:
+        return
+
+    # A non-review consumer also waits for every matching review at handoff.
+    # Add these edges to the declared dependency graph one at a time so an
+    # impossible plan fails even when a cycle needs more than one implied edge.
+    graph = {task.id: list(task.dependencies) for task in tasks}
+    for task in tasks:
+        if task.artifact_input is None or _review_identity(task.kind, task.agent_role):
+            continue
+        for review_id in reviews_by_source.get(task.artifact_input["plan_task_id"], ()):
+            if _depends_on(graph, review_id, task.id):
+                raise TaskStoreError(f"artifact_input_review_dependency_cycle:{task.id}:{review_id}")
+            graph[task.id].append(review_id)
+
+
+def _depends_on(graph: Mapping[str, Sequence[str]], start: str, target: str) -> bool:
+    pending = [start]
+    seen: set[str] = set()
+    while pending:
+        task_id = pending.pop()
+        if task_id == target:
+            return True
+        if task_id not in seen:
+            seen.add(task_id)
+            pending.extend(graph[task_id])
+    return False
+
+
 def freeze_handoff_contract(store: Any, task: Any, *, goal: Any, plan_task: Any,
                             base_commit: str) -> dict[str, Any] | None:
     if (plan_task.kind == "review" or plan_task.agent_role == "reviewer") and plan_task.artifact_input is None:

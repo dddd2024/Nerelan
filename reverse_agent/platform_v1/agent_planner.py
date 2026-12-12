@@ -71,6 +71,9 @@ def build_planner_prompt(*, objective: str, repository: str) -> str:
         "plan commits, pushes, releases or dependency installs.\n"
         "Every task with kind=review or agent_role=reviewer must declare artifact_input; "
         "it performs a model review of that artifact, with host checks as separate evidence. "
+        "Schedule all reviews of a produced artifact before any non-review task consumes that same artifact. "
+        "List those reviews as prerequisites of the consumer. If a check is needed for review, put it in "
+        "the producer's validation or the review's checks instead of a downstream consumer. "
         "Dependencies only order tasks; each task starts from the approved base and cannot see another "
         "task's changes. When a task must build on a predecessor's changes, set "
         '"artifact_input": {"plan_task_id": "<that dependency id>"} (exactly one, and it must be listed in '
