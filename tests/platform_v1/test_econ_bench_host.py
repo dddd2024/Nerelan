@@ -1,18 +1,23 @@
 """Provider-free host arm assembly with a real Owner admission and TaskStore."""
 
+from contextlib import closing
 from dataclasses import asdict
 from hashlib import sha256
 import json
+import sqlite3
 import time
 from types import SimpleNamespace
 
 import pytest
 
-from reverse_agent.platform_v1.agent_planner import AgentPlanner
+from reverse_agent.platform_v1.agent_planner import run_planner_cli
+from reverse_agent.platform_v1.control_store import PlatformControlStore
 from reverse_agent.platform_v1.cost_quality_benchmark import BenchmarkContract
+from reverse_agent.platform_v1.functional_validation import repository_base
+from reverse_agent.platform_v1.run_store import TaskStore
+from reverse_agent.platform_v1.trusted_host import CombinedTrustedHost
 from scripts.econ_bench import git, task_prompt
 from scripts.econ_bench_host import prepare_isolated_host_arm, run_host_arm_fixture
-from test_owner_window import setup
 
 
 def _prepared_input(tmp_path, arm):
@@ -60,76 +65,71 @@ def test_mismatched_comparison_leaves_prepared_input_and_state_untouched(tmp_pat
 
 @pytest.mark.parametrize("arm, expected", [
     ("nerelan-single", ["admission", "deadline", "execution", "review"]),
-    ("nerelan-multi", ["deadline", "planning", "admission", "execution", "review"]),
+    ("nerelan-multi", ["deadline", "planning", "admission", "execution", "execution", "review"]),
 ])
 def test_fixture_arm_uses_one_clock_for_its_real_owner_window(tmp_path, monkeypatch, arm, expected):
-    from reverse_agent.platform_v1 import goal_service, owner_window
-
     task, params = _prepared_input(tmp_path, arm)
     prepared = prepare_isolated_host_arm(task, **params)
+    monkeypatch.setattr(CombinedTrustedHost, "_refresh_external_session_auth",
+                        lambda *_: pytest.fail("fixture must not reach live session refresh"))
     monkeypatch.setenv("REVERSE_AGENT_PROJECT_REGISTRY", str(prepared.state_dir / "project_workspaces.json"))
-    fixture = setup.__wrapped__(prepared.state_dir, monkeypatch)
-    host = next(fixture).host
-    try:
-        workspace = SimpleNamespace(repository=prepared.repository, repo_dir=prepared.source)
-        for module in (owner_window, goal_service):
-            monkeypatch.setattr(module, "resolve_repository_workspace", lambda _: workspace)
-            monkeypatch.setattr(module, "repository_base", lambda _: prepared.source_head)
-        trace = []
-        goals = host._goal_service
-        goals.task_resolver = None
-        goals.quota_forecaster = None
-        control = host._control_store
-        store = host._task_store
+    monkeypatch.delenv("REVERSE_AGENT_BASE_REF", raising=False)
+    git("switch", "-c", "other", cwd=prepared.source)
+    (prepared.source / "fixture.py").write_text("x = 2\n", encoding="utf-8")
+    git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "commit", "-qam", "other tree", cwd=prepared.source)
+    git("update-ref", "refs/remotes/origin/main", "HEAD", cwd=prepared.source)
+    git("switch", "main", cwd=prepared.source)
+    assert repository_base(prepared.repository) != prepared.source_head
+    trace = []
 
-        def start_deadline():
-            trace.append("deadline")
-            expires_at = time.monotonic() + 60
-            return SimpleNamespace(expires_at=expires_at, can_dispatch=lambda: time.monotonic() < expires_at)
+    def start_deadline():
+        trace.append("deadline")
+        expires_at = time.monotonic() + 60
+        return SimpleNamespace(expires_at=expires_at, can_dispatch=lambda: time.monotonic() < expires_at)
 
-        def plan(**_):
-            assert trace == ["deadline"]
+    plan = json.dumps({"tasks": [
+        {"id": "T001", "title": "Implement", "instruction": "Implement the fixture", "agent_role": "coder"},
+        {"id": "T002", "title": "Check", "instruction": "Check the fixture result", "agent_role": "simple",
+         "kind": "analysis", "dependencies": ["T001"]},
+    ]})
+
+    def execute(store, task_id):
+        assert store.get_task(task_id, event_limit=0).branch == prepared.source_head
+        trace.append("execution")
+        for status in ("PREPARING_WORKSPACE", "RUNNING", "VALIDATING", "READY_FOR_REVIEW"):
+            store.transition_to(task_id, status)
+        return SimpleNamespace(success=True)
+
+    def confirm(*_):
+        if arm == "nerelan-multi":
+            db = (prepared.state_dir / "tasks.sqlite3").as_uri()
+            with closing(sqlite3.connect(db + "?mode=ro", uri=True)) as observer:
+                assert observer.execute("SELECT status FROM platform_goal_planning_usage").fetchone() == ("PLANNED",)
             trace.append("planning")
-            return json.dumps({"tasks": [
-                {"id": "T001", "title": "Implement", "instruction": "Implement the fixture", "agent_role": "coder"},
-                {"id": "T002", "title": "Check", "instruction": "Check the fixture result", "agent_role": "simple",
-                 "kind": "analysis", "dependencies": ["T001"]},
-            ]})
+        trace.append("admission")
+        return True
 
-        planner = AgentPlanner(goal_service=goals, roster_resolver=lambda _: ("codex", "pinned"),
-                               binding_model=lambda _: "gpt-test", repo_dir_for=lambda _: str(prepared.source),
-                               workspace_root=prepared.state_dir / "workspaces", runner=plan)
-        coordinator = SimpleNamespace(store=store, control_store=control, dispatch_permit=None,
-                                      task_executor=lambda _: None, _thread=None)
+    def review(store, goal_id):
+        assert store._conn.execute("SELECT status FROM platform_goals WHERE id=?", (goal_id,)).fetchone()[0] == "COMPLETED"
+        trace.append("review")
 
-        def complete_tasks():
-            assert coordinator.dispatch_permit()
-            trace.append("execution")
-            goal = control.list_goals()[0]
-            for link in control.list_goal_tasks(goal.id):
-                for status in ("PREPARING_WORKSPACE", "RUNNING", "VALIDATING", "READY_FOR_REVIEW"):
-                    store.transition_to(link["task_id"], status)
-            control.refresh_goal_status(goal.id)
-            return 1
+    callbacks = {"plan_fixture": plan, "execute_fixture": execute, "start_deadline": start_deadline,
+                 "confirm": confirm, "review_fixture": review}
+    with pytest.raises(ValueError, match="benchmark_host_frozen_base_required"):
+        run_host_arm_fixture(prepared, **callbacks)
+    assert not trace and not (prepared.state_dir / "tasks.sqlite3").exists()
 
-        coordinator.tick = complete_tasks
+    monkeypatch.setenv("REVERSE_AGENT_BASE_REF", prepared.source_head)
+    assert repository_base(prepared.repository) == prepared.source_head
+    with pytest.raises(ValueError, match="benchmark_host_fixture_adapter_required"):
+        run_host_arm_fixture(prepared, **{**callbacks, "plan_fixture": run_planner_cli})
+    assert not trace and not (prepared.state_dir / "tasks.sqlite3").exists()
 
-        def confirm(*_):
-            trace.append("admission")
-            return True
-
-        def review(goal_id):
-            assert coordinator.dispatch_permit()
-            assert control.get_goal(goal_id).status == "COMPLETED"
-            trace.append("review")
-
-        result = run_host_arm_fixture(prepared, goals=goals, planner=planner,
-                                      owner_window=host._owner_window_admission, coordinator=coordinator,
-                                      start_deadline=start_deadline, confirm=confirm, review_fixture=review,
-                                      executor_kind="codex", binding_ref="pinned")
-        assert result["status"] == "COMPLETED" and result["phase"] == "review"
-        assert trace == expected
-        window = control.get_window(result["window_id"])
+    result = run_host_arm_fixture(prepared, **callbacks)
+    assert result["status"] == "COMPLETED" and result["phase"] == "review"
+    assert trace == expected
+    store = TaskStore(str(prepared.state_dir / "tasks.sqlite3"))
+    with closing(store._conn):
+        window = PlatformControlStore(store).get_window(result["window_id"])
         assert window.status == "STOPPED" and window.max_concurrent_tasks == 1 and window.max_retries == 0
-    finally:
-        next(fixture, None)
