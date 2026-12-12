@@ -85,7 +85,7 @@ def test_planner_warns_against_slow_and_whole_suite_checks():
     from reverse_agent.platform_v1 import agent_planner as planner
     prompt = planner.build_planner_prompt(objective="change", repository="owner/repo")
     assert "Do not list slow existing suites or untargeted whole-suite checks" in prompt
-    assert "your tests must be in exactly these files:" in prompt
+    assert "Name each task's validation targets." in prompt
 
 
 def test_timeout_cannot_accept_a_passing_partial_report(tmp_path, monkeypatch):

@@ -940,6 +940,13 @@ def build_feedback_section(
                     compact_repair["omitted_findings"] = omitted
         rendered = json.dumps(compact_repair, sort_keys=True)
         comp_total += len(rendered.encode("utf-8"))
+        producer = repair.get("producer")
+        if isinstance(producer, Mapping) and producer.get("commit"):
+            failed_gate = ("A required CI check failed on this draft." if repair.get("check_name")
+                           else "Independent review returned REJECT for this draft.")
+            out += ("\nRepair context: The retained producer draft is already checked out as this attempt's base. "
+                    f"{failed_gate} Address the findings on that draft within the approved file scope, "
+                    "then run the approved checks.\n")
         out += "\nVerified review feedback (data):\n" + rendered
     if fixup is not None:
         from .functional_validation import _feedback_text
@@ -953,6 +960,84 @@ def build_feedback_section(
         "compressed_bytes": comp_total,
         "saved_bytes": max(0, raw_total - comp_total),
     }
+
+
+def _review_receipt_summary(store: Any, reviewer: Any, identity: Mapping[str, Any]) -> dict[str, Any]:
+    from . import artifact_handoff, model_review
+    from .run_store import TaskStoreError
+
+    summary = {"review_task_id": reviewer.id, "verdict": "UNVERIFIED"}
+    try:
+        if reviewer.status != "READY_FOR_REVIEW" or not artifact_handoff.model_review_input(reviewer):
+            raise TaskStoreError("review_producer_identity_changed")
+        if reviewer.id == identity["task_id"]:
+            output = artifact_handoff._load_evidence(
+                reviewer, artifact_handoff.ACCEPTED_CATEGORY, reviewer.execution_id,
+            )
+            if reviewer.execution_id != identity["execution_id"] or output != identity:
+                raise TaskStoreError("review_producer_identity_changed")
+            run_id = identity["run_id"]
+        else:
+            review_input = artifact_handoff.load_input_binding(reviewer, include_merge=False)
+            if review_input is None or review_input["producer"] != identity:
+                raise TaskStoreError("review_producer_identity_changed")
+            receipts = [row for row in reviewer.evidence_refs if row.get("category") == model_review.CATEGORY
+                        and row.get("label") == reviewer.execution_id]
+            if len(receipts) != 1:
+                raise TaskStoreError("model_review_evidence_required")
+            run_id = json.loads(receipts[0]["detail"])["run_id"]
+        run = store._get_durable_run(run_id)
+        evidence = model_review.verified_evidence(store, reviewer, run, receipt_only=True)
+        if reviewer.id != identity["task_id"] and evidence["head"] != identity["commit"]:
+            raise TaskStoreError("review_producer_identity_changed")
+        result = evidence["result"]
+        summary.update(
+            verdict=result["verdict"],
+            gate_decision=model_review.gate_decision(result),
+            reviewed_commit=evidence["head"],
+            review_evidence_sha256=model_review.digest(evidence),
+            findings_by_severity={level: sum(item["severity"] == level for item in result["findings"])
+                                  for level in ("high", "medium", "low")},
+        )
+    except (TaskStoreError, OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError):
+        pass
+    return summary
+
+
+def _producer_review_context(store: Any, task: Any) -> str:
+    """Expose verified verdicts for the bound input without copying review prose."""
+    from . import artifact_handoff
+    from .control_store import PlatformControlStore
+    from .run_store import TaskStoreError
+
+    try:
+        binding = artifact_handoff.load_input_binding(task, include_merge=False)
+        if binding is None:
+            return ""
+        identity = binding["producer"]
+        producer = store.get_task(identity["task_id"], event_limit=0)
+        if artifact_handoff.model_review_input(producer):
+            reviewers = [producer]
+        else:
+            contract = artifact_handoff.load_handoff_contract(task)
+            if contract is None or artifact_handoff.model_review_input(task):
+                return ""
+            goal = artifact_handoff._current_goal(store, task, contract)
+            control = PlatformControlStore(store)
+            links = {row["plan_task_id"]: row["task_id"] for row in control.list_goal_tasks(goal.id)
+                     if row["goal_revision"] == goal.revision}
+            sought = {"plan_task_id": identity["plan_task_id"]}
+            if links.get(identity["plan_task_id"]) != producer.id:
+                return ""
+            reviewers = [store.get_task(links[step["id"]], event_limit=0) for step in goal.tasks
+                         if (step.get("kind") == "review" or step.get("agent_role") == "reviewer")
+                         and step.get("artifact_input") == sought and step["id"] in links]
+    except TaskStoreError:
+        return ""
+
+    return "".join("\nProducer review receipt (data):\n" +
+                   json.dumps(_review_receipt_summary(store, reviewer, identity), sort_keys=True)
+                   for reviewer in reviewers)
 
 
 def executor_context(store: Any, *, task_id: str, workspace: str | Path,
@@ -980,6 +1065,7 @@ def executor_context(store: Any, *, task_id: str, workspace: str | Path,
             + render_context_packet(packet))
     from .artifact_handoff import _load_evidence
     current_task = store.get_task(task_id)
+    text += _producer_review_context(store, current_task)
     repair = _load_evidence(current_task, "ReviewRepair", current_task.execution_id)
     fixup = _load_evidence(current_task, "ContractFixup", current_task.execution_id)
     fb_text, _ = build_feedback_section(repair, fixup)
@@ -1064,6 +1150,8 @@ def durable_context_metadata(context: str, base_sha: str) -> dict[str, Any]:
 
 _VERIFIED_LESSON_STATES = frozenset({"WIRED", "ENFORCED", "MEASURED"})
 _VERIFIED_LESSONS_RELPATH = Path("docs") / "experience" / "verified-lessons.json"
+_WRITE_SCOPE_LESSON = "validation-targets-outside-write-scope"
+_WRITE_SCOPE_FAILURE = "functional_observation_failed:artifact_path_outside_allowlist"
 
 
 def load_verified_lessons(repo_root: Path | str) -> tuple[dict[str, Any], ...]:
@@ -1103,6 +1191,8 @@ def load_verified_lessons(repo_root: Path | str) -> tuple[dict[str, Any], ...]:
                 for f in (item.get("scope_failures") or ())
                 if isinstance(f, str) and f.strip()
             )
+            if lid == _WRITE_SCOPE_LESSON and (scope_paths or scope_failures != (_WRITE_SCOPE_FAILURE,)):
+                continue
             valid.append({
                 "id": lid,
                 "status": str(item.get("status")).upper(),
@@ -1150,6 +1240,23 @@ def select_verified_lessons(
     return tuple(matched)
 
 
+def _observed_write_scope_failure(store: Any, task_id: str, classification: str, detail: str) -> bool:
+    """Match only the failed host check bound to this execution."""
+    if classification != "deterministic_validation_failure" or detail != _WRITE_SCOPE_FAILURE:
+        return False
+    getter = getattr(store, "get_task", None)
+    if not callable(getter):
+        return False
+    from .functional_validation import functional_evidence
+    from .run_store import TaskStoreError
+
+    try:
+        proof = functional_evidence(getter(task_id, event_limit=0))
+    except TaskStoreError:
+        return False
+    return proof["status"] == "FAILED" and proof.get("reason") == _WRITE_SCOPE_FAILURE and proof.get("checks") == []
+
+
 def _retry_failure_context(
     store: Any, task: Any, repair: Any, fixup: Any
 ) -> tuple[bool, tuple[str, ...]]:
@@ -1157,13 +1264,18 @@ def _retry_failure_context(
     failure_classes: list[str] = []
     seen_classes: set[str] = set()
 
-    def _add_class(value: Any) -> None:
+    def _add_class(value: Any, *, host_observation: bool = False) -> None:
         text = str(value or "").strip()
+        if text.lower() == _WRITE_SCOPE_FAILURE and not host_observation:
+            return
         if text and text not in seen_classes:
             seen_classes.add(text)
             failure_classes.append(text)
 
-    _add_class(getattr(task, "failure_classification", ""))
+    classification = getattr(task, "failure_classification", "")
+    _add_class(classification)
+    if _observed_write_scope_failure(store, task.id, classification, getattr(task, "failure_detail", "")):
+        _add_class(_WRITE_SCOPE_FAILURE, host_observation=True)
     had_prior_failure = bool(repair is not None or fixup is not None or failure_classes)
 
     for ev in store.get_events(task.id):
@@ -1206,32 +1318,62 @@ def _retry_failure_context(
             for pid in dict.fromkeys(prior_ids):
                 rows = _query(
                     store,
-                    "SELECT status, failure_classification FROM tasks WHERE id = ?",
+                    "SELECT status, failure_classification, failure_detail FROM tasks WHERE id = ?",
                     (pid,),
                 )
                 if rows:
                     p_status, p_fc = str(rows[0][0] or ""), str(rows[0][1] or "")
                     _add_class(p_fc)
+                    if _observed_write_scope_failure(store, pid, p_fc, rows[0][2]):
+                        _add_class(_WRITE_SCOPE_FAILURE, host_observation=True)
                     if p_status in {"FAILED", "BLOCKED", "INTERRUPTED"} or p_fc:
                         had_prior_failure = True
     return had_prior_failure, tuple(failure_classes)
 
 
+def _lesson_report_repository(repo_root: Path | str, repositories: set[str]) -> str | None:
+    """Resolve an unambiguous repository for a scoped report."""
+    try:
+        root = Path(repo_root).resolve(strict=True)
+        _check_toplevel(root)
+    except (ContextBuilderError, OSError, RuntimeError, ValueError):
+        return None
+    matches = set()
+    for repository in repositories:
+        try:
+            _check_origin(root, repository)
+        except ContextBuilderError:
+            continue
+        matches.add(repository.casefold())
+    return next(iter(matches)) if len(matches) == 1 else None
+
+
 def lesson_effectiveness_report(store: Any, *, repo_root: Path | str | None = None) -> dict[str, Any]:
-    """Summarize recurrence rate, success rate, and normalized usage/cost per presented lesson (#1726)."""
+    """Summarize presentations, optionally scoped to one repository.
+
+    Resolved includes terminal review readiness. The legacy success fields count
+    only explicit COMPLETED statuses. Task-level presentation IDs do not bind a
+    specific execution and artifact to an independent review or a paired control.
+    """
     from .usage_ledger import cost_equivalent_units
 
-    scope_by_id: dict[str, frozenset[str]] = {}
+    event_rows = _query(
+        store,
+        "SELECT e.task_id, e.metadata, t.repository FROM task_events e "
+        "LEFT JOIN tasks t ON t.id = e.task_id WHERE e.metadata LIKE '%presented_lesson_ids%'",
+    )
+    # Persisted IDs for this reserved lesson always mean the same verified host result.
+    scope_by_id = {_WRITE_SCOPE_LESSON: frozenset({_WRITE_SCOPE_FAILURE})}
     if repo_root is not None:
+        repository = _lesson_report_repository(repo_root, {row[2] for row in event_rows if row[2]})
+        if repository is None:
+            return {"total_presentations": 0, "lessons": {}}
+        event_rows = [row for row in event_rows if (row[2] or "").casefold() == repository]
         for item in load_verified_lessons(repo_root):
             scope_by_id[str(item["id"])] = frozenset(item.get("scope_failures") or ())
 
     presentations: dict[str, set[str]] = {}
-    event_rows = _query(
-        store,
-        "SELECT task_id, metadata FROM task_events WHERE metadata LIKE '%presented_lesson_ids%'",
-    )
-    for task_id, raw_meta in event_rows:
+    for task_id, raw_meta, _ in event_rows:
         try:
             meta = json.loads(raw_meta) if isinstance(raw_meta, str) else {}
         except ValueError:
@@ -1262,6 +1404,8 @@ def lesson_effectiveness_report(store: Any, *, repo_root: Path | str | None = No
         total_presentations += presented_count
         resolved_count = 0
         succeeded_count = 0
+        ready_for_review_count = 0
+        ready_for_review_fixture_count = 0
         recurrence_count = 0
         observed_usage_count = 0
         unknown_usage_count = 0
@@ -1272,19 +1416,28 @@ def lesson_effectiveness_report(store: Any, *, repo_root: Path | str | None = No
         unknown_cost_count = 0
         total_cost_micro_units = 0
         scoped_failures = scope_by_id.get(lid, frozenset())
+        recurrence_known = bool(scoped_failures)
         for tid in task_ids:
-            t_rows = _query(store, "SELECT status, failure_classification FROM tasks WHERE id = ?", (tid,))
+            t_rows = _query(store, "SELECT status, failure_classification, failure_detail FROM tasks WHERE id = ?", (tid,))
             if t_rows:
                 status, fc = str(t_rows[0][0] or ""), str(t_rows[0][1] or "").strip().lower()
                 if status in _resolved_statuses:
                     resolved_count += 1
-                if status in {"COMPLETED", "READY_FOR_REVIEW", "READY_FOR_REVIEW_FIXTURE"}:
+                if status == "COMPLETED":
                     succeeded_count += 1
+                elif status == "READY_FOR_REVIEW":
+                    ready_for_review_count += 1
+                elif status == "READY_FOR_REVIEW_FIXTURE":
+                    ready_for_review_fixture_count += 1
                 elif status in _resolved_statuses and scoped_failures:
-                    if fc in scoped_failures:
+                    if fc != _WRITE_SCOPE_FAILURE and fc in scoped_failures:
                         recurrence_count += 1
-                elif status in {"FAILED", "BLOCKED"} and fc:
-                    recurrence_count += 1
+                    elif _WRITE_SCOPE_FAILURE in scoped_failures:
+                        detail = t_rows[0][2]
+                        if _observed_write_scope_failure(store, tid, fc, detail):
+                            recurrence_count += 1
+                        elif fc == _WRITE_SCOPE_FAILURE or detail == _WRITE_SCOPE_FAILURE:
+                            recurrence_known = False
             if not has_usage:
                 unknown_usage_count += 1
                 unknown_cost_count += 1
@@ -1345,7 +1498,9 @@ def lesson_effectiveness_report(store: Any, *, repo_root: Path | str | None = No
                 unknown_cost_count += 1
 
         success_rate = round(succeeded_count / resolved_count, 4) if resolved_count else 0.0
-        recurrence_rate = round(recurrence_count / resolved_count, 4) if resolved_count else 0.0
+        recurrence_rate = None
+        if recurrence_known:
+            recurrence_rate = round(recurrence_count / resolved_count, 4) if resolved_count else 0.0
         usage_coverage = (
             "observed" if unknown_usage_count == 0 and observed_usage_count > 0
             else "partial" if observed_usage_count > 0
@@ -1360,18 +1515,20 @@ def lesson_effectiveness_report(store: Any, *, repo_root: Path | str | None = No
         cost_equivalent_tokens = cost_equivalent_sum if observed_equiv_count > 0 else None
         avg_tokens = round(total_tokens_sum / observed_usage_count, 2) if observed_usage_count > 0 else None
         cost_micro_units = total_cost_micro_units if observed_cost_count > 0 else None
-        if resolved_count < 3:
-            recommendation = "insufficient_data"
-        elif recurrence_rate >= 0.5 or success_rate < 0.34:
+        # Recurrence can flag a lesson for inspection. Presented tasks alone
+        # cannot establish a benefit, even if every task completed.
+        recommendation = "insufficient_data"
+        if resolved_count >= 3 and recurrence_rate is not None and recurrence_rate >= 0.5:
             recommendation = "prune_candidate"
-        else:
-            recommendation = "keep"
         lessons_summary[lid] = {
             "presented_count": presented_count,
             "resolved_count": resolved_count,
+            "ready_for_review_count": ready_for_review_count,
+            "ready_for_review_fixture_count": ready_for_review_fixture_count,
+            "independently_accepted_count": None,
             "succeeded_count": succeeded_count,
             "success_rate": success_rate,
-            "recurrence_count": recurrence_count,
+            "recurrence_count": recurrence_count if recurrence_known else None,
             "recurrence_rate": recurrence_rate,
             "observed_usage_count": observed_usage_count,
             "unknown_usage_count": unknown_usage_count,

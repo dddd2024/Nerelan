@@ -16,6 +16,7 @@ import logging
 import re
 import threading
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping
@@ -68,8 +69,14 @@ def build_planner_prompt(*, objective: str, repository: str) -> str:
         "Rules: at most " + str(MAX_PLAN_TASKS) + " tasks; ids T001, T002, ...; dependencies reference "
         "earlier ids only; each instruction is self-contained (the agent sees only its own task); do not "
         "plan commits, pushes, releases or dependency installs.\n"
-        "Every task with kind=review or agent_role=reviewer must declare artifact_input; "
-        "it performs a model review of that artifact, with host checks as separate evidence. "
+        "Every task with kind=review or agent_role=reviewer must declare artifact_input. "
+        "The reviewer returns a structured ModelReview verdict through the host and creates no repository files. "
+        "The host checks remain separate evidence. To receive a verified review receipt, a verdict consumer must "
+        "declare the reviewer in dependencies and set artifact_input to either the reviewer output or the reviewed "
+        "implementation. Include the selected artifact producer in dependencies as well. "
+        "Schedule all reviews of a produced artifact before any non-review task consumes that same artifact. "
+        "List those reviews as prerequisites of the consumer. If a check is needed for review, put it in "
+        "the producer's validation or the review's checks instead of a downstream consumer. "
         "Dependencies only order tasks; each task starts from the approved base and cannot see another "
         "task's changes. When a task must build on a predecessor's changes, set "
         '"artifact_input": {"plan_task_id": "<that dependency id>"} (exactly one, and it must be listed in '
@@ -83,7 +90,8 @@ def build_planner_prompt(*, objective: str, repository: str) -> str:
         "Each check must finish within " + str(CHECK_TIMEOUT_SECONDS) + " seconds, so choose a few fast, "
         "focused test files (unit tests for the modules the task changes), not large integration suites. "
         "Do not list slow existing suites or untargeted whole-suite checks. "
-        "Tell each task: your tests must be in exactly these files: followed by its validation targets. "
+        "Name each task's validation targets. Run existing validation targets outside the approved write "
+        "paths without editing them. "
         "Only add allowed_paths to a task with capability \"execute_task\" and non-empty validation_checks; "
         "omit allowed_paths from any task without validation_checks. "
         "When the objective explicitly limits changes, add allowed_paths only to the implementation task with checks, "
@@ -406,7 +414,7 @@ _TRANSIENT_PLANNER_CODES = frozenset({
     "provider_quota_limit", "provider_overloaded", "network_provider_failure",
     "upstream_connection", "executor_stalled", "opencode_execution_timeout", "timeout",
     "magpie_unreachable", "model_control_unavailable", "executor_terminated",
-    "rate_limit", "transient_overload",
+    "rate_limit", "transient_overload", "research_campaign_dispatch_busy", "research_dispatch_scope_changed",
 })
 _TRANSIENT_PLANNER_RE = re.compile(r"(?:429|502|503|529|rate[_ ]limit|quota|overload|timed?[_ ]?out|stalled)", re.IGNORECASE)
 
@@ -440,9 +448,11 @@ class AgentPlanner:
                  binding_model: Callable[[str], str], repo_dir_for: Callable[[str], str],
                  runner: Callable[..., Any] = run_planner_cli,
                  workspace_root: str | Path | None = None,
-                 binding_context: Callable[[str], tuple[Any, Any]] | None = None) -> None:
+                 binding_context: Callable[[str], tuple[Any, Any]] | None = None,
+                 planner_for_goal: Callable[[Any], tuple[str, str]] | None = None) -> None:
         self._goals = goal_service
         self._roster = roster_resolver
+        self._planner_for_goal = planner_for_goal
         self._binding_model = binding_model
         self._repo_dir_for = repo_dir_for
         self._runner = runner
@@ -462,7 +472,25 @@ class AgentPlanner:
 
     def start(self, goal_id: str, *, expected_revision: int, background: bool = True,
               base_commit: str | None = None,
-              fast_path_spec: Mapping[str, Any] | None = None) -> dict[str, Any]:
+              fast_path_spec: Mapping[str, Any] | None = None,
+              can_dispatch: Callable[[], bool] | None = None) -> dict[str, Any]:
+        with ExitStack() as admission:
+            admission.enter_context(self._goals.control_store.planning_admission())
+            return self._start(goal_id, expected_revision, background, base_commit,
+                               fast_path_spec, can_dispatch, admission)
+
+    def _start(self, goal_id: str, expected_revision: int, background: bool, base_commit: str | None,
+               fast_path_spec: Mapping[str, Any] | None, can_dispatch: Callable[[], bool] | None,
+               admission: ExitStack) -> dict[str, Any]:
+        if can_dispatch is not None:
+            # Planning records usage separately. A guarded invocation cannot
+            # start inside a caller transaction it does not own.
+            store = self._goals.store
+            with store._lock:
+                if store._conn.in_transaction:
+                    raise TaskStoreError("guarded_planning_transaction_nested")
+            if not can_dispatch():
+                raise TaskStoreError("research_campaign_dispatch_closed")
         goal = self._goals.control_store.get_goal(goal_id)
         if goal.revision != expected_revision:
             raise TaskStoreError("goal_revision_mismatch")
@@ -470,6 +498,10 @@ class AgentPlanner:
             raise TaskStoreError("goal_not_plannable")
         if goal.orchestration_mode != "agent_team":
             raise TaskStoreError("agent_planner_requires_agent_team_goal")
+        research_base = self._goals.research_source_base(goal)
+        if research_base and base_commit is not None and base_commit != research_base:
+            raise TaskStoreError("research_goal_source_conflict")
+        base_commit = research_base or base_commit
         fast_plan = build_fast_path_plan(goal, fast_path_spec=fast_path_spec)
         if fast_plan is not None:
             with self._lock:
@@ -483,6 +515,7 @@ class AgentPlanner:
                     expected_artifact_digest=goal.artifact_digest,
                     tasks=fast_plan["tasks"],
                     acceptance_criteria=fast_plan["acceptance_criteria"],
+                    can_dispatch=can_dispatch,
                 )
                 job = PlanJob(
                     goal_id,
@@ -496,7 +529,8 @@ class AgentPlanner:
                 self._jobs[goal_id] = job
             self._persist_planning_usage(job, goal, executor_kind="host_fast_path", binding_ref="deterministic")
             return self.status(goal_id)
-        executor_kind, binding_ref = self._roster("planner")
+        executor_kind, binding_ref = (self._planner_for_goal(goal) if self._planner_for_goal is not None
+                                      else self._roster("planner"))
         if executor_kind not in {"claude_code", "codex", "opencode"}:
             raise TaskStoreError("agent_planner_requires_native_executor")
         with self._lock:
@@ -519,15 +553,31 @@ class AgentPlanner:
             with self._lock:
                 job.status, job.error, job.finished_at = "FAILED", f"agent_planner_error:{code}", time.time()
             return self.status(goal_id)
-        work = lambda: self._run(job, goal, executor_kind, binding_ref, source, pinned)  # noqa: E731
+        # Keep the reservation through settlement and release of the research
+        # dispatch lock, even after the background start call returns.
+        def work():
+            with worker_stack:
+                self._run(job, goal, executor_kind, binding_ref, source, pinned, can_dispatch, worker_stack)
+
+        worker_stack = admission.pop_all()
         if background:
-            threading.Thread(target=work, name=f"agent-plan-{goal_id}", daemon=True).start()
+            try:
+                threading.Thread(target=work, name=f"agent-plan-{goal_id}", daemon=True).start()
+            except BaseException:
+                with self._lock:
+                    if current is None:
+                        self._jobs.pop(goal_id, None)
+                    else:
+                        self._jobs[goal_id] = current
+                worker_stack.close()
+                raise
         else:
             work()
         return self.status(goal_id)
 
     def _run(self, job: PlanJob, goal: Any, executor_kind: str, binding_ref: str,
-             source: Path, base_commit: str) -> None:
+             source: Path, base_commit: str, can_dispatch: Callable[[], bool] | None,
+             dispatch_stack: ExitStack) -> None:
         attempt_id: int | None = None
         try:
             extra: dict[str, Any] = {}
@@ -539,14 +589,21 @@ class AgentPlanner:
                     extra["lease_provider"] = lease_provider
             with repository_preparation.planner_worktree(
                     source, self._workspace_root, goal.id, goal.revision, base_commit) as (workspace, _):
+                if can_dispatch is not None and not can_dispatch():
+                    raise TaskStoreError("research_campaign_dispatch_closed")
+                dispatch_lock = getattr(self._goals.control_store, "research_planning_dispatch_lock", None)
+                lock_ref = dispatch_stack.enter_context(dispatch_lock(goal.id)) if callable(dispatch_lock) else ""
                 # Persist an unknown attempt before calling the model so write/settlement
                 # failures never drop a paid planning call from lifecycle coverage.
-                attempt_id = self._begin_planning_usage(goal, executor_kind=executor_kind, binding_ref=binding_ref)
+                attempt_id = self._begin_planning_usage(
+                    goal, executor_kind=executor_kind, binding_ref=binding_ref, dispatch_lock_ref=lock_ref,
+                )
+                model_id = self._binding_model(binding_ref)
+                prompt = build_planner_prompt(objective=goal.objective, repository=goal.repository)
+                if can_dispatch is not None and not can_dispatch():
+                    raise TaskStoreError("research_campaign_dispatch_closed")
                 output = self._runner(
-                    executor_kind=executor_kind, model_id=self._binding_model(binding_ref),
-                    repo_dir=str(workspace),
-                    prompt=build_planner_prompt(objective=goal.objective, repository=goal.repository),
-                    **extra)
+                    executor_kind=executor_kind, model_id=model_id, repo_dir=str(workspace), prompt=prompt, **extra)
             if isinstance(output, PlannerOutput):
                 text, job.usage = output.text, output.usage
             else:
@@ -566,7 +623,7 @@ class AgentPlanner:
                 raise TaskStoreError("goal_changed_during_planning")
             self._goals.plan(goal.id, expected_revision=goal.revision, tasks=plan["tasks"],
                              acceptance_criteria=plan["acceptance_criteria"],
-                             expected_artifact_digest=goal.artifact_digest)
+                             expected_artifact_digest=goal.artifact_digest, can_dispatch=can_dispatch)
             outcome, error = "PLANNED", ""
         except ExecutorRuntimeError as exc:
             outcome, error = "FAILED", f"agent_planner_error:{_runtime_error_code(exc)}"
@@ -584,7 +641,7 @@ class AgentPlanner:
             self._finish_planning_usage(attempt_id, job, executor_kind=executor_kind)
 
     def _begin_planning_usage(
-        self, goal: Any, *, executor_kind: str, binding_ref: str
+        self, goal: Any, *, executor_kind: str, binding_ref: str, dispatch_lock_ref: str
     ) -> int | None:
         recorder = getattr(getattr(self._goals, "control_store", None), "record_planning_usage", None)
         if not callable(recorder):
@@ -600,9 +657,14 @@ class AgentPlanner:
                 usage=None,
                 error="",
                 wall_seconds=None,
+                **({"dispatch_lock_ref": dispatch_lock_ref} if dispatch_lock_ref else {}),
             )
             return int(attempt_id) if attempt_id is not None else None
         except Exception as exc:
+            if isinstance(exc, TaskStoreError):
+                if str(exc) in {"research_campaign_dispatch_busy", "research_dispatch_scope_changed",
+                                "research_planning_outcome_unconfirmed"}:
+                    raise
             raise TaskStoreError("planning_usage_persist_failed") from exc
 
     def _finish_planning_usage(

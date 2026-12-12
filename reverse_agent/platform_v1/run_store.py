@@ -21,11 +21,13 @@ import sqlite3
 import json
 import time
 import uuid
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import wraps
+from pathlib import Path
 from threading import RLock
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from .history_pagination import decode_cursor, encode_cursor, page_limit
 from .usage_ledger import cost_equivalent_units
@@ -1068,8 +1070,16 @@ class TaskStore:
                 "reason_code": reason,
             }
 
-    def cancel_queued_task(self, task_id: str) -> QueueCancelOutcome:
+    def cancel_queued_task(
+        self, task_id: str, *, scope_check: Callable[[], bool] | None = None,
+        operation_id: str = "",
+    ) -> QueueCancelOutcome:
         """Atomically cancel only a never-claimed queued task.
+
+        A trusted caller may provide a read-only scope check against the same
+        store. It runs inside SQLite's writer transaction, so a different
+        connection cannot change Goal ownership after validation. An optional
+        operation ID correlates the committed event with the caller's intent.
 
         All execution-history checks, the conditional status update, and the
         fixed semantic event share one SQLite ``BEGIN IMMEDIATE`` transaction.
@@ -1088,7 +1098,8 @@ class TaskStore:
                     cur.execute("ROLLBACK")
                     raise TaskStoreError(f"task_not_found:{task_id}")
                 status = str(row["status"])
-                reason = self._queue_cancel_reason_locked(task_id, status)
+                reason = ("GOAL_SCOPE_CHANGED" if scope_check is not None and not scope_check()
+                          else self._queue_cancel_reason_locked(task_id, status))
                 if reason == "ALREADY_CANCELLED":
                     cur.execute("COMMIT")
                     return QueueCancelOutcome(
@@ -1141,7 +1152,7 @@ class TaskStore:
                     title="Queued task cancelled",
                     description="Queued task cancellation completed",
                     raw_log="",
-                    metadata={},
+                    metadata={"operation_id": operation_id} if operation_id else {},
                 )
                 cur.execute("COMMIT")
                 return QueueCancelOutcome(
@@ -1271,6 +1282,62 @@ class TaskStore:
                 metadata=metadata,
             )
 
+    def _handle_server_progress(
+        self,
+        task_id: str,
+        event: Mapping[str, Any],
+        *,
+        lease: tuple[str, str, int] | None = None,
+        role_scope: tuple[str, int, str] | None = None,
+    ) -> bool:
+        """Handle an optional stream breadcrumb without occupying the normal store lock."""
+        if event.get("type") != "EXECUTOR_PROGRESS":
+            return False
+        metadata = event.get("metadata")
+        if (not isinstance(metadata, Mapping) or metadata.get("transport_kind") != "server"
+                or metadata.get("progress_kind") != "stream"):
+            return False
+        observed_at = event.get("observed_at")
+        if not isinstance(observed_at, str) or not observed_at:
+            return True
+
+        def persist(connection: Any) -> None:
+            cur = connection.cursor()
+            cur.execute("BEGIN IMMEDIATE")
+            try:
+                execution_id = metadata.get("execution_id")
+                if lease is not None:
+                    run = self._fenced_validate_lease(cur, *lease)
+                    current_scope = (run["current_role"], run["role_attempt"], run["accepted_checkpoint"])
+                    if run["task_id"] != task_id or run["execution_id"] != execution_id or current_scope != role_scope:
+                        raise TaskStoreError("executor_progress_identity_mismatch")
+                task = cur.execute("SELECT execution_id, status FROM tasks WHERE id = ?", (task_id,)).fetchone()
+                if (task is not None and task["execution_id"] == execution_id
+                        and task["status"] not in TERMINAL_STATUSES | {"INTERRUPTED"}):
+                    self._insert_task_event(
+                        cur, task_id=task_id, event_type="EXECUTOR_PROGRESS",
+                        title=event["title"], description=event["description"], metadata=metadata,
+                        observed_at=observed_at,
+                    )
+                connection.commit()
+            except BaseException:
+                connection.rollback()
+                raise
+
+        if self._path == ":memory:":
+            if self._lock.acquire(blocking=False):
+                try:
+                    persist(self._conn)
+                finally:
+                    self._lock.release()
+        else:
+            # Zero SQLite busy timeout: a conflicting writer wins and this breadcrumb is dropped.
+            uri = Path(self._path).resolve().as_uri() + "?mode=rw"
+            with closing(sqlite3.connect(uri, uri=True, timeout=0, isolation_level=None)) as connection:
+                connection.row_factory = sqlite3.Row
+                persist(connection)
+        return True
+
     def latest_events(self, task_id: str, *, limit: int = 1,
                       types: tuple[str, ...] = ()) -> list[dict[str, Any]]:
         """Newest public events first, without the bulk per-action evidence rows.
@@ -1375,16 +1442,33 @@ class TaskStore:
     ) -> TaskEvent:
         if event_type not in VALID_EVENT_TYPES:
             raise TaskStoreError(f"invalid_event_type:{event_type}")
-        now = _utc_now()
+        event = self._insert_task_event(
+            self._conn, task_id=task_id, event_type=event_type, title=title,
+            description=description, raw_log=raw_log, metadata=metadata,
+        )
+        self._update_task_fields(task_id, {"updated_at": event.timestamp})
+        return event
+
+    @staticmethod
+    def _insert_task_event(
+        writer: Any,
+        *,
+        task_id: str,
+        event_type: str,
+        title: str,
+        description: str,
+        raw_log: str = "",
+        metadata: Mapping[str, Any] | None = None,
+        observed_at: str | None = None,
+    ) -> TaskEvent:
+        now = observed_at or _utc_now()
         event_id = f"event-{task_id}-{_short_uuid()}"
-        meta_json = json_dumps_stable(metadata or {})
-        self._conn.execute(
+        writer.execute(
             "INSERT INTO task_events "
             "(id, task_id, type, timestamp, title, description, raw_log, metadata) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (event_id, task_id, event_type, now, title, description, raw_log, meta_json),
+            (event_id, task_id, event_type, now, title, description, raw_log, json_dumps_stable(metadata or {})),
         )
-        self._update_task_fields(task_id, {"updated_at": now})
         return TaskEvent(
             id=event_id,
             task_id=task_id,
@@ -1888,6 +1972,16 @@ class TaskStore:
     # Durable run management (Level-1)
     # ------------------------------------------------------------------
 
+    def _research_lease_control(self):
+        if self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'platform_research_goal_sources'",
+        ).fetchone():
+            # Resolve the control store before BEGIN so older connections can
+            # initialize control schema without committing this lease write.
+            from .control_store import PlatformControlStore
+            return PlatformControlStore(self)
+        return None
+
     @_with_store_lock
     def _acquire_durable_lease(
         self,
@@ -1917,12 +2011,13 @@ class TaskStore:
         Two concurrent TaskStore connections racing on the same SQLite file
         are serialized at the SQLite level: only one wins.
         """
+        research_control = self._research_lease_control()
         cur = self._conn.cursor()
         try:
             cur.execute("BEGIN IMMEDIATE")
             task_row = cur.execute(
                 "SELECT id, status, execution_id, executor_kind, "
-                "orchestration_mode FROM tasks WHERE id = ?",
+                "orchestration_mode, repository FROM tasks WHERE id = ?",
                 (task_id,),
             ).fetchone()
             if task_row is None:
@@ -1958,6 +2053,8 @@ class TaskStore:
                     f"durable_claim_task_not_active:{task_id}:"
                     f"status={current_status}"
                 )
+            if research_control is not None:
+                research_control._require_research_worker_slot(task_id, task_row["repository"])
             existing = cur.execute(
                 "SELECT dr.run_id FROM durable_runs dr WHERE dr.task_id = ? "
                 "LIMIT 1",
@@ -2003,6 +2100,8 @@ class TaskStore:
             ).fetchone()
             return self._lease_handle_from_row(row)
         except TaskStoreError:
+            if self._conn.in_transaction:
+                cur.execute("ROLLBACK")
             raise
         except Exception as exc:
             try:
@@ -2891,12 +2990,13 @@ class TaskStore:
         Two concurrent TaskStore connections cannot produce the same epoch;
         only the first BEGIN IMMEDIATE holder wins.
         """
+        research_control = self._research_lease_control()
         cur = self._conn.cursor()
         try:
             cur.execute("BEGIN IMMEDIATE")
             row = cur.execute(
                 "SELECT dr.*, t.status as task_status, "
-                "t.orchestration_mode, t.executor_kind FROM durable_runs dr "
+                "t.orchestration_mode, t.executor_kind, t.repository FROM durable_runs dr "
                 "JOIN tasks t ON t.id = dr.task_id "
                 "WHERE dr.run_id = ?",
                 (run_id,),
@@ -2904,6 +3004,8 @@ class TaskStore:
             if row is None:
                 cur.execute("ROLLBACK")
                 raise TaskStoreError(f"durable_run_not_found:{run_id}")
+            if research_control is not None:
+                research_control._require_research_worker_slot(row["task_id"], row["repository"])
             paused = cur.execute("SELECT checkpoint_id FROM quota_partial_checkpoints WHERE run_id=? AND state='PAUSED'", (run_id,)).fetchall()
             if row["recovery_classification"] == "quota_wait":
                 raise TaskStoreError("quota_pause_requires_readmission")
@@ -3606,30 +3708,16 @@ class TaskStore:
             cur.execute("BEGIN IMMEDIATE")
             self._fenced_validate_lease(cur, run_id, owner, epoch)
             cur.execute("SELECT 1 FROM tasks WHERE id = ?", (task_id,)).fetchone()
-            now = _utc_now()
-            event_id = f"event-{task_id}-{_short_uuid()}"
-            meta_json = json_dumps_stable(metadata or {})
-            cur.execute(
-                "INSERT INTO task_events "
-                "(id, task_id, type, timestamp, title, description, raw_log, metadata) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (event_id, task_id, event_type, now, title, description, raw_log, meta_json),
+            event = self._insert_task_event(
+                cur, task_id=task_id, event_type=event_type, title=title,
+                description=description, raw_log=raw_log, metadata=metadata,
             )
             cur.execute(
                 "UPDATE tasks SET updated_at = ? WHERE id = ?",
-                (now, task_id),
+                (event.timestamp, task_id),
             )
             cur.execute("COMMIT")
-            return TaskEvent(
-                id=event_id,
-                task_id=task_id,
-                type=event_type,
-                timestamp=now,
-                title=title,
-                description=description,
-                raw_log=raw_log,
-                metadata=dict(metadata or {}),
-            )
+            return event
         except TaskStoreError:
             try:
                 cur.execute("ROLLBACK")
@@ -4010,14 +4098,15 @@ class TaskStore:
     @staticmethod
     def _fenced_validate_lease(
         cur: Any, run_id: str, owner: str, epoch: int
-    ) -> None:
+    ) -> sqlite3.Row:
         """Validate owner+epoch under the caller's BEGIN IMMEDIATE transaction.
 
         Must be called AFTER BEGIN IMMEDIATE and BEFORE any mutation.
         Raises TaskStoreError on mismatch (caller must ROLLBACK).
         """
         row = cur.execute(
-            "SELECT lease_owner, lease_epoch FROM durable_runs WHERE run_id = ?",
+            "SELECT lease_owner, lease_epoch, task_id, execution_id, current_role, role_attempt, "
+            "accepted_checkpoint FROM durable_runs WHERE run_id = ?",
             (run_id,),
         ).fetchone()
         if row is None:
@@ -4028,6 +4117,7 @@ class TaskStore:
                 f"current_owner={row['lease_owner']}:"
                 f"current_epoch={row['lease_epoch']}"
             )
+        return row
 
 class LeaseHandle:
     """Immutable lease handle returned by durable lease operations."""

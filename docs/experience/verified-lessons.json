@@ -60,6 +60,15 @@
         "provider_no_credits"
       ],
       "summary": "Resolve the local Magpie binary via magpie_usage_ingest.magpie_executable(), reuse official 'magpie group add' for routing groups, and keep unclassified gateway providers fail-closed as paid_api."
+    },
+    {
+      "id": "validation-targets-outside-write-scope",
+      "status": "ENFORCED",
+      "stale": false,
+      "source": "PR #1995 (#1994)",
+      "scope_paths": [],
+      "scope_failures": ["functional_observation_failed:artifact_path_outside_allowlist"],
+      "summary": "An approved validation target may be outside the approved write paths. Run the approved checks against those existing files and leave them unchanged unless the write scope explicitly includes them. The host rejects an out-of-scope edit before running validation."
     }
   ]
 }

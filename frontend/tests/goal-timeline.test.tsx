@@ -253,7 +253,17 @@ describe("GoalThread attempts", () => {
     // The side panel lists the step once, with its attempt count and what changed.
     expect(screen.getByTestId("goal-panel-step-T001")).toHaveTextContent("3 次");
     expect(screen.getByTestId("goal-panel-files")).toHaveTextContent("a.py");
-    expect(screen.getByRole("link", { name: "查看完整运行记录" })).toHaveAttribute("href", "/runs?goal=g");
+    expect(screen.getByRole("link", { name: "查看运行记录" })).toHaveAttribute("href", "/runs?goal=g");
+  });
+
+  it("links to run detail without promising omitted events", () => {
+    const step = timeline.steps[0];
+    renderThread(GOAL, { ...timeline, steps: [{ ...step, attempts: [
+      ...step.attempts.slice(0, 2),
+      { ...step.attempts[2], events_total: 247, events_truncated: true },
+    ] }] });
+    expect(within(turn("task-3")).getByRole("link", { name: "查看本次运行详情" }))
+      .toHaveAttribute("href", "/runs?task=task-3");
   });
 
   it("marks a host-retried attempt as interrupted-and-retried instead of a red stop card", () => {

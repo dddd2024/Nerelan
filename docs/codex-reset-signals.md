@@ -55,6 +55,8 @@ Codex 有时会在周窗口结束前全局重置额度，由 OpenAI 的 Tibo（@
 ## 运行
 
 宿主环境设置 `REVERSE_AGENT_CODEX_RESET_WATCH=1` 启用，默认关闭。
+
+设置 `REVERSE_AGENT_CODEX_OFFER_WATCH=1` 可以单独启用优惠线索发现，和重置观察复用同一个轮询。资源池状态的 `codex_offer_leads` 列出近期帖文的原始链接、发布时间、提到的模型和文字依据。订阅使用量倍数与费用变化线索分别标识。线索未经费率、适用账户和有效期核实，不会调整额度、费率或调度。
 `REVERSE_AGENT_CODEX_RESET_WITHIN_HOURS` 取值无效时记录警告并使用 24，不会让宿主无法启动。读取器缓存结果，至多每 15 分钟在后台请求一次，
 选路从不等待网络。当前信号显示在账户页。
 

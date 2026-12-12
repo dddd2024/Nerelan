@@ -122,6 +122,104 @@ def test_producer_cannot_modify_paths_outside_frozen_plan(goal_checks, tmp_path)
     assert json.loads(proof["detail"])["checks"] == []
 
 
+
+@pytest.mark.parametrize(("scenario", "goal_checks"), [
+    ("scoped_edit", "owner/functional"),
+    ("scope_then_check", "owner/functional"),
+    ("generic_failure", "owner/functional"),
+    ("unrelated_checkout", "owner/unrelated"),
+], indirect=["goal_checks"])
+def test_retry_lesson_requires_bound_scope_failure_and_repo_registry(goal_checks, tmp_path, scenario):
+    from reverse_agent.platform_v1.context_builder import (
+        durable_context_metadata, executor_context, lesson_effectiveness_report, presented_lesson_ids,
+    )
+
+    root, _, store, control, goals, goal, window = goal_checks
+    relative_registry = Path("docs/experience/verified-lessons.json")
+    if scenario != "unrelated_checkout":
+        registry = root / relative_registry
+        registry.parent.mkdir(parents=True)
+        registry.write_bytes((Path(__file__).resolve().parents[2] / relative_registry).read_bytes())
+        subprocess.run(["git", "-C", str(root), "add", "--", relative_registry.as_posix()], check=True)
+        subprocess.run(["git", "-C", str(root), "commit", "-qm", "Register verified lessons"], check=True)
+    base = subprocess.check_output(["git", "-C", str(root), "rev-parse", "HEAD"], text=True).strip()
+    goals.plan(goal.id, expected_revision=1, tasks=[{
+        **planned_check(), "allowed_paths": ["app.py"],
+        "validation_checks": [{"profile_id": "python_pytest", "working_directory": ".", "targets": ["test_app.py"]}],
+    }])
+    goals.approve(goal.id, expected_revision=1)
+    goals.launch(goal.id, expected_revision=1, window_id=window.id)
+    original_id = control.list_goal_tasks(goal.id)[0]["task_id"]
+
+    class LocalValidationEdit(LocalImplementation):
+        def execute_role_prepared(self, prepared, store, **kwargs):
+            if scenario != "generic_failure":
+                with (prepared.worktree / "test_app.py").open("a", encoding="utf-8") as target:
+                    target.write("\n# An edit to an existing validation target\n")
+            return super().execute_role_prepared(prepared, store, **kwargs)
+
+    router = ExecutorRouter()
+    code = "value = 3\n" if scenario == "generic_failure" else "value = 2\n"
+    router.replace("opencode", lambda **kwargs: LocalValidationEdit(root, base, code))
+    outcome = durable(store, router).execute_durable_single(original_id, workspace_root=str(tmp_path / "scope-worktrees"))
+    assert not outcome.success
+    source = store.get_task(original_id)
+    assert source.failure_classification == "deterministic_validation_failure"
+    proof = functional_evidence(source)
+    if scenario == "generic_failure":
+        assert proof["reason"] == "functional_check_failed"
+    else:
+        assert proof["reason"] == "functional_observation_failed:artifact_path_outside_allowlist"
+        assert proof["checks"] == []
+
+    retry = store.create_task(title="Retry implementation", repository=goal.repository,
+                             executor_kind=source.executor_kind, binding_ref=source.binding_ref)
+    control.escalate_goal_task(goal.id, goal_revision=goal.revision, plan_task_id="T001",
+                              from_task_id=source.id, to_task_id=retry.id, from_role="", to_role="",
+                              reason="failed:deterministic_validation_failure")
+    ctx = executor_context(store, task_id=retry.id, workspace=root, expected_head=base)
+    lesson = "validation-targets-outside-write-scope"
+    if scenario in {"scoped_edit", "scope_then_check"}:
+        assert presented_lesson_ids(ctx) == (lesson,)
+        metadata = durable_context_metadata(ctx, base)
+        store.add_event(retry.id, event_type="EXECUTOR_RUNNING", title="Durable context rebuilt", metadata=metadata)
+        metrics = lesson_effectiveness_report(store, repo_root=root)["lessons"][lesson]
+        assert metrics["presented_count"] == 1 and metrics["resolved_count"] == 0
+
+        # Raw event metadata does not substitute for the bound host result.
+        store._conn.execute("DELETE FROM task_evidence WHERE task_id=? AND category=?", (source.id, RESULT_CATEGORY))
+        store.add_event(retry.id, event_type="EXECUTOR_RUNNING", title="Unattributed failure label",
+                        metadata={"failure_classification": proof["reason"].upper()})
+        assert presented_lesson_ids(executor_context(store, task_id=retry.id, workspace=root, expected_head=base)) == ()
+
+        # Exercise both a genuine recurrence and a different failure after presentation.
+        from reverse_agent.platform_v1.functional_validation import freeze_contract
+
+        planned = control.get_goal(goal.id)
+        freeze_contract(store, retry, goal=planned, plan_task=goals._normalize_task(planned.tasks[0], seq=0),
+                        base_commit=base)
+        if scenario == "scope_then_check":
+            router.replace("opencode", lambda **kwargs: LocalImplementation(root, base, "value = 3\\n"))
+        assert not durable(store, router).execute_durable_single(
+            retry.id, workspace_root=str(tmp_path / "repeat-scope-worktrees"),
+        ).success
+        expected_reason = "functional_check_failed" if scenario == "scope_then_check" else proof["reason"]
+        assert functional_evidence(store.get_task(retry.id))["reason"] == expected_reason
+        for options in ({}, {"repo_root": root}):
+            metrics = lesson_effectiveness_report(store, **options)["lessons"][lesson]
+            assert metrics["presented_count"] == metrics["resolved_count"] == 1
+            assert metrics["recurrence_count"] == int(scenario == "scoped_edit")
+
+        unrelated = tmp_path / "unrelated-report-root"
+        unrelated.mkdir()
+        subprocess.run(["git", "-C", str(unrelated), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(unrelated), "remote", "add", "origin",
+                        "https://github.com/owner/another.git"], check=True)
+        assert lesson_effectiveness_report(store, repo_root=unrelated) == {"total_presentations": 0, "lessons": {}}
+    else:
+        assert presented_lesson_ids(ctx) == ()
+
+
 def test_scope_is_relative_to_the_approved_predecessor(goal_checks):
     root, base, *_ = goal_checks
 

@@ -408,3 +408,14 @@ def test_connection_binding_equality_preserved_across_mode_switch_and_rollback()
     assert hybrid["summary"] == legacy["summary"]
     assert primary["summary"] == legacy["summary"]
     assert rolled_back["summary"] == legacy["summary"]
+
+
+def test_token_meter_failure_is_distinct_from_an_empty_meter():
+    def unavailable():
+        raise OSError("meter offline")
+
+    for meter in (None, unavailable, lambda: []):
+        view = build_resource_view(_store(), dict, tokens=meter)
+        assert _by_id(view)["sense"]["token_usage"]["status"] == "unavailable"
+    empty = _by_id(build_resource_view(_store(), dict, tokens=dict))["sense"]["token_usage"]
+    assert empty["status"] == "available" and empty["tasks_with_tokens"] == 0

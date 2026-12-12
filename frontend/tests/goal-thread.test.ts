@@ -42,6 +42,24 @@ describe("goalThread", () => {
     expect(view.messages.map((m) => m.role)).toEqual(["user", "system", "assistant"]);
   });
 
+  it("keeps a quota-paused attempt in history without marking it as running", () => {
+    const rows = [
+      { task_id: "paused", plan_task_id: "T001", status: "QUOTA_WAIT", title: "Read" },
+      { task_id: "active", plan_task_id: "T002", status: "RUNNING", title: "Write" },
+      { task_id: "queued", plan_task_id: "T003", status: "QUEUED", title: "Verify" },
+    ];
+    const view = goalThread(goal(rows), timeline(rows.map((row, index) => ({
+      plan_task_id: row.plan_task_id, title: row.title, status: row.status,
+      attempts: [attempt(1, row.task_id, row.status, {
+        started_at: ["2026-11-01T09:00:00Z", "2026-11-01T10:00:00Z", "2026-11-01T08:00:00Z"][index],
+      })],
+    }))));
+    expect(view.messages.slice(1).map((m) => m.id)).toEqual(["paused", "active", "queued"]);
+    expect(dataPart<AttemptHeader>(view.messages[1], "attempt")?.state).toBe("waiting");
+    expect(view.messages[1].status?.type).toBe("complete");
+    expect(dataPart<AttemptHeader>(view.messages[3], "attempt")?.state).toBe("queued");
+  });
+
   it("opens with the Owner's request, then attempts by start time across steps, unstarted last", () => {
     const g = goal([
       { task_id: "impl-2", plan_task_id: "T001", status: "READY_FOR_REVIEW", title: "Implement" },
@@ -104,6 +122,20 @@ describe("goalThread", () => {
     const command = content[3] as unknown as { toolName: string; args: ToolArgs };
     expect(command).toMatchObject({ toolName: "command", args: { category: "COMMAND", detail: "pytest -q" } });
     expect((content[4] as { data: { text: string } }).data.text).toContain("codex/gpt-6.1-sol");
+  });
+
+  it("shows a stream observation as a note without turning it into a tool result", () => {
+    const g = goal([{ task_id: "a1", plan_task_id: "T001", status: "RUNNING", title: "Implement" }]);
+    const t = timeline([{ plan_task_id: "T001", title: "Implement", status: "RUNNING", attempts: [
+      attempt(1, "a1", "RUNNING", {
+        events: [event("obs", "DIAGNOSTIC", { progress_kind: "stream", description: "Observed stream activity" })],
+        tool_actions: 2,
+      }),
+    ] }]);
+    const content = parts(goalThread(g, t).messages[1]);
+    expect(content.map((part) => part.type)).toEqual(["data-attempt", "data-note", "data-note"]);
+    expect(content[1]).toMatchObject({ data: { text: "Observed stream activity" } });
+    expect((content[2] as { data: { text: string } }).data.text).toContain("调用了 2 次工具");
   });
 
   it("keeps an older run's narration as text when no live speech was recorded", () => {
