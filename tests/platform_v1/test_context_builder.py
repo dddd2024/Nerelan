@@ -618,6 +618,27 @@ def test_lesson_effectiveness_report_measures_recurrence_success_and_cost(tmp_pa
         store._conn.close()
 
 
+def test_legacy_presentation_without_a_failure_definition_has_unknown_recurrence(tmp_path):
+    from reverse_agent.platform_v1.context_builder import lesson_effectiveness_report
+
+    store = TaskStore(str(tmp_path / "legacy-lessons.db"))
+    try:
+        for _ in range(3):
+            task = store.create_task(title="Legacy lesson fixture", repository=REPO)
+            store.add_event(task.id, event_type="EXECUTOR_RUNNING", title="Context rebuilt",
+                            metadata={"presented_lesson_ids": ["legacy-lesson"]})
+            store.classify_failure(task.id, classification="deterministic_validation_failure", detail="check failed")
+
+        report = lesson_effectiveness_report(store)
+        summary = report["lessons"]["legacy-lesson"]
+        assert report["total_presentations"] == summary["presented_count"] == summary["resolved_count"] == 3
+        assert summary["recurrence_count"] is None and summary["recurrence_rate"] is None
+        assert summary["cost_coverage"] == summary["usage_coverage"] == "unknown"
+        assert summary["recommendation"] == "insufficient_data"
+    finally:
+        store._conn.close()
+
+
 def test_lesson_effectiveness_report_normalizes_cache_native_summary_and_unknown_usage(tmp_path):
     from reverse_agent.platform_v1.context_builder import lesson_effectiveness_report
 
