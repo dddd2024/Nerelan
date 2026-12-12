@@ -407,3 +407,44 @@ def test_exhausted_planner_waits_without_a_ready_allowed_alternative(monkeypatch
             host._resolve_planner_for_goal(goal)
     finally:
         host._task_store._conn.close()
+
+
+def test_host_planner_retries_same_draft_from_persisted_quota_evidence(monkeypatch, tmp_path):
+    from test_agent_planner import _goals, _planner, PLAN
+    from reverse_agent.platform_v1.run_store import TaskStoreError
+
+    host, _, runnable = _quota_retry_host(monkeypatch, tmp_path)
+    host._task_store._conn.close()
+    goals, goal = _goals(str(tmp_path / "real.sqlite3"))
+    host._goal_service, host._control_store, host._task_store = goals, goals.control_store, goals.store
+    host.model_control_url = ""
+    monkeypatch.setenv("REVERSE_AGENT_TASK_WORKSPACE_ROOT", str(tmp_path / "workspaces"))
+
+    def run(model_id, **kwargs):
+        if model_id == "minimax-code/MiniMax-M3":
+            raise TaskStoreError("quota_exhausted")
+        return json.dumps(PLAN)
+
+    fixture, calls = _planner(tmp_path, goals, run)
+
+    def start():
+        planner = host._agent_planner()  # No in-memory failure state crosses this boundary.
+        planner._repo_dir_for, planner._runner = fixture._repo_dir_for, fixture._runner
+        return planner.start(goal.id, expected_revision=1, background=False, can_dispatch=lambda: True)
+
+    try:
+        assert start()["error"] == "quota_exhausted"
+        assert goals.control_store.get_goal(goal.id).status == "DRAFT"
+        runnable.remove("glm")
+        with pytest.raises(TaskStoreError, match="no_runnable_model"):
+            start()
+        assert len(calls) == 1
+        runnable.add("glm")
+        assert start()["status"] == "PLANNED"
+        assert [call["model_id"] for call in calls] == ["minimax-code/MiniMax-M3", "group/glm"]
+        usage = goals.control_store.list_goal_planning_usage(goal.id)
+        assert [(r["goal_revision"], r["binding_ref"], r["status"]) for r in usage] == [
+            (1, "m3", "FAILED"), (1, "glm", "PLANNED")]
+        assert not goals.control_store.list_goal_tasks(goal.id)
+    finally:
+        goals.store._conn.close()

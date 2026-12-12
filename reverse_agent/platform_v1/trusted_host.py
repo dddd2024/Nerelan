@@ -1021,6 +1021,7 @@ class CombinedTrustedHost:
         return AgentPlanner(
             goal_service=self._goal_service,
             roster_resolver=self._resolve_agent_role,
+            planner_for_goal=self._resolve_planner_for_goal,
             binding_model=lambda binding_ref: self._store.get_binding_public(binding_ref)["model_id"],
             repo_dir_for=lambda repository: str(resolve_repository_workspace(repository).repo_dir),
             workspace_root=self._task_workspace_root(),
