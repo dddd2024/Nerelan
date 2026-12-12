@@ -155,6 +155,80 @@ class TestUrgency:
 
 
 class TestRouting:
+    def test_offered_credit_rate_changes_selection_until_evidence_expires(self):
+        model = "raccoon/glm-5.3"
+        accounts = snapshot(RACCOON)
+        accounts["models"] = [{"model_id": model, "rate": .8, "rate_was": 1.0}]
+        allowances = ra.read_allowances(accounts, now=T)
+        cost, resources = ra.effective_cost(binding(model), GATEWAY, {}, allowances, now=T)
+        assert cost == "paid_api"
+        offer = resources["credit_rate_offer"]
+        assert offer["account_ref"] == accounts["accounts"][0]["account_ref"]
+        assert offer["current_rate"] == .8 and offer["normal_rate"] == 1.0
+        assert ra.urgency({"credit_rate_offer": offer}, now=T) == 0
+
+        regular = candidate("a-regular", "glm-5.3", cost)
+        discounted = candidate("z-discounted", "glm-5.3", cost, resources={"credit_rate_offer": offer})
+        live = choose([regular, discounted], difficulty=3, kind="code", now=T)
+        assert live["binding_ref"] == "z-discounted"
+        assert live["score_breakdown"]["credit_multiplier_source"] == "default"
+        assert live["score_breakdown"]["catalog_credit_rate_ratio"] == .8
+        assert live["score_breakdown"]["catalog_rate_preference"] > 0
+        elapsed = offer["evidence_valid_until"]
+        stale = choose([regular, discounted], difficulty=3, kind="code", now=elapsed)
+        assert stale["binding_ref"] == "a-regular"
+        accounts["models"][0]["rate"] = 1.0
+        restored = ra.read_allowances(accounts, now=T)
+        assert "credit_rate_offer" not in ra.effective_cost(binding(model), GATEWAY, {}, restored, now=T)[1]
+
+    def test_discount_does_not_replace_owner_rate_or_make_a_held_route_eligible(self):
+        regular = candidate("a-regular", "glm-5.3", "subscription")
+        offer = {"evidence_valid_until": T + 60, "current_rate": .5, "normal_rate": 1.0}
+        discounted = candidate("z-discounted", "glm-5.3", "subscription", resources={"credit_rate_offer": offer})
+        configured = {**discounted, "credit_multiplier_info": {"source": "configured", "effective": 2.0}}
+        decision = choose([regular, configured], difficulty=3, kind="code", now=T)
+        assert decision["binding_ref"] == "a-regular"
+        observed = {**discounted, "credit_multiplier_info": {"source": "observed", "effective": 16.0}}
+        decision = choose([regular, observed], difficulty=3, kind="code", now=T)
+        assert decision["binding_ref"] == "a-regular"
+        scored = next(c["score_breakdown"] for c in decision["candidates"] if c["binding_id"] == "z-discounted")
+        assert scored["credit_cost_penalty"] == 1.5 and scored["catalog_rate_preference"] == 0.0
+        held = {**discounted, "runnable": False}
+        decision = choose([regular, held], difficulty=3, kind="code", now=T)
+        assert decision["binding_ref"] == "a-regular"
+        paid = {**discounted, "cost_class": "paid_api"}
+        decision = choose([regular, paid], difficulty=3, kind="code", now=T, allow_paid=False)
+        assert decision["binding_ref"] == "a-regular"
+
+    def test_discount_keeps_unknown_cost_penalty_and_does_not_cross_free_cost_floor(self):
+        offer = {"evidence_valid_until": T + 60, "current_rate": .5, "normal_rate": 1.0}
+        resources = {"credit_rate_offer": offer,
+                     "credit_expiry": {"runs_out_at": T + 10}, "plan_expiry": {"plan_until": T + 10}}
+        free = candidate("z-free", "glm-5.3")
+        paid = candidate("a-discount", "glm-5.3", "subscription", resources=resources,
+                         credit_multiplier_info={"source": "unknown", "effective": None})
+        decision = choose([free, paid], difficulty=3, kind="code", now=T)
+        assert decision["binding_ref"] == "z-free"
+        scored = next(c["score_breakdown"] for c in decision["candidates"] if c["binding_id"] == "a-discount")
+        assert scored["credit_cost_uncertainty_penalty"] == .15
+        assert 0 < scored["catalog_rate_preference"] <= 1 - scored["resource_urgency"]
+        default = dict(paid)
+        default.pop("credit_multiplier_info")
+        decision = choose([free, default], difficulty=3, kind="code", now=T)
+        assert decision["binding_ref"] == "z-free"
+
+    def test_offer_requires_single_fresh_account_and_exact_gateway_model(self):
+        model = "raccoon/glm-5.3"
+        accounts = snapshot(RACCOON)
+        accounts["models"] = [{"model_id": model, "rate": .8, "rate_was": 1.0}]
+        owner = {"groups": {"group/demo": {"members": [model, "workbuddy/glm-5.3"]}}}
+        allowances = ra.read_allowances(accounts, now=T)
+        assert "credit_rate_offer" not in ra.effective_cost(binding("group/demo"), GATEWAY, owner, allowances, now=T)[1]
+        assert "credit_rate_offer" not in ra.effective_cost(binding(model, "direct"), OTHER, {}, allowances, now=T)[1]
+        accounts["accounts"].append({**accounts["accounts"][0], "account_ref": "other", "state": "STALE"})
+        ambiguous = ra.read_allowances(accounts, now=T)
+        assert "credit_rate_offer" not in ra.effective_cost(binding(model), GATEWAY, {}, ambiguous, now=T)[1]
+
     def test_an_allowance_about_to_reset_is_chosen_over_an_unlimited_free_model(self):
         expiring = {"allowance": {"window": "glm-5.3 tokens", "resets_at": T + 2 * 3600}}
         decision = choose([candidate("a-unlimited", "glm-5.3"), candidate("z-allowance", "glm-5.3", resources=expiring)],
