@@ -197,16 +197,18 @@ class PoolMonitor:
         scores, routing, policy = self._last_ledger
         return scores, routing, policy, fresh
 
-    def _codex_reset(self) -> Optional[dict[str, Any]]:
-        """The reset signal routing uses, reduced to what an operator needs."""
+    def _codex_public_observations(self) -> tuple[Optional[dict[str, Any]], list[dict[str, Any]]]:
+        """Use one read of the watcher for the reset and public offer views."""
         try:
             signal = self._reset_signal() or {}
         except Exception:  # noqa: BLE001
-            return None
+            return None, []
+        leads = signal.get("offer_leads")
+        offers = [dict(lead) for lead in leads if isinstance(lead, Mapping)] if isinstance(leads, list) else []
         if signal.get("state") not in {"PLAN_ONLY", "REFRESH_QUOTA"}:
-            return None
+            return None, offers
         return {key: signal.get(key) for key in
-                ("state", "expected_reset_at", "source_url", "assumed", "announced_at")}
+                ("state", "expected_reset_at", "source_url", "assumed", "announced_at")}, offers
 
     def _recent_resets(self) -> list[dict[str, Any]]:
         """Resets seen in account readings, newest first."""
@@ -254,7 +256,7 @@ class PoolMonitor:
             pace = self._weekly_pace()
         except Exception:  # noqa: BLE001 - a bad Owner file must not blank the view
             pace = None
-        codex_reset = self._codex_reset()
+        codex_reset, codex_offer_leads = self._codex_public_observations()
         resets = self._recent_resets()
         drain_since = None
         drain_expected_at = None
@@ -307,6 +309,7 @@ class PoolMonitor:
                 "policy": policy,
                 "budget": runtime.get("budget") or None,
                 "codex_reset": codex_reset,
+                "codex_offer_leads": codex_offer_leads,
                 "quota_resets": resets,
                 "health_audit": health_audit,
                 "health_audit_age_seconds": audit_age,
