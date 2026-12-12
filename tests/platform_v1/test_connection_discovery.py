@@ -125,8 +125,11 @@ def test_codex_catalog_poll_reuses_routing_observation(monkeypatch, tmp_path):
     task_store = TaskStore(db_path=str(tmp_path / "tasks.sqlite3"))
     host = CombinedTrustedHost(store=store, task_store=task_store)
     monkeypatch.setattr(codex_catalog, "list_chatgpt_models", listing)
+    monkeypatch.delenv("REVERSE_AGENT_CODEX_ENABLED", raising=False)
+    monkeypatch.delenv("REVERSE_AGENT_MODEL_CONTROL_LIVE", raising=False)
+    host._refresh_native_codex_catalog()
+    assert seen == []
     monkeypatch.setenv("REVERSE_AGENT_CODEX_ENABLED", "1")
-    monkeypatch.setenv("REVERSE_AGENT_MODEL_CONTROL_LIVE", "1")
     host._refresh_native_codex_catalog()
     host._refresh_native_codex_catalog()
     assert seen == [8]

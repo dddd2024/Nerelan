@@ -414,8 +414,7 @@ class CombinedTrustedHost:
 
     def _refresh_native_codex_catalog(self) -> None:
         """Refresh the managed CLI model list from the existing periodic pool poll."""
-        if (os.environ.get("REVERSE_AGENT_MODEL_CONTROL_LIVE") != "1"
-                or os.environ.get("REVERSE_AGENT_CODEX_ENABLED") != "1"):
+        if os.environ.get("REVERSE_AGENT_CODEX_ENABLED") != "1":
             return
         now = time.monotonic()
         with self._auth_refresh_condition:
