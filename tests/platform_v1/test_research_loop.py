@@ -1406,6 +1406,164 @@ class ResearchLoopTests(unittest.TestCase):
         self.assertFalse((self.repo / "draft.md").exists())
         self.assertEqual((self.repo / "report.md").read_text(), "corrected draft\n")
 
+    def test_stop_during_stale_snapshot_read_does_not_integrate_the_old_draft(self):
+        self.launch()
+        draft = self.task("draft-before-stop", {"draft.md": "stale draft\n"})
+        draft["plan_task_id"] = "T001"
+        self.complete([draft, {"plan_task_id": "T002", "task_id": "review-failure", "status": "FAILED"}],
+                      status="BLOCKED")
+        self.tick()
+        self.assertEqual(self.round()["state"], "GOAL_DONE")
+        self.complete([{"plan_task_id": "T001", "task_id": "replacement", "status": "QUEUED"}],
+                      status="RUNNING")
+        read_snapshot = self.goals.timeline_snapshot
+
+        def stop_during_snapshot(goal_id):
+            (self.root / "state/campaign/STOP").write_text("stopped during snapshot\n")
+            return read_snapshot(goal_id)
+
+        with patch.object(self.goals, "timeline_snapshot", side_effect=stop_during_snapshot):
+            self.tick()
+        self.assertEqual(self.round()["state"], "GOAL_DONE")
+        self.assertEqual(self.git("rev-parse", "main"), self.base)
+        self.assertFalse((self.repo / "draft.md").exists())
+        self.tick()
+        self.assertEqual(self.state()["state"], "STOPPED")
+
+    def launch_frozen(self):
+        sources = {}
+
+        def reserve(*, campaign_id, round_number, base_commit, can_reserve, **request):
+            self.assertTrue(can_reserve())
+            goal = self.goals.create({**request, "idempotency_key": f"{campaign_id}-round-{round_number}"})
+            sources[goal.id] = {"campaign_id": campaign_id, "round_number": round_number,
+                                "repository": request["repository"], "base_commit": base_commit}
+            return goal
+
+        self.goals.control_store.create_research_goal = reserve
+        self.goals.control_store.research_goal_source = sources.get
+        self.goals.research_source_base = lambda goal: sources[goal.id]["base_commit"]
+        self.broker.mkdir(exist_ok=True)
+        self.config["freeze_local_source"] = True
+        write_json(self.file, self.config)
+        self.launch()
+
+    def test_replacement_after_empty_integration_reopens_frozen_round(self):
+        self.launch_frozen()
+        self.complete([{"plan_task_id": "T001", "task_id": "failed-first", "status": "FAILED"}], status="BLOCKED")
+        for _ in range(3):
+            self.tick()
+        frozen = self.round()
+        self.assertEqual(frozen["state"], "WAITING_JOBS")
+        self.assertEqual(frozen["integrations"], {})
+        self.assertEqual(frozen["request_commit"], self.base)
+
+        recovered = self.task("replacement-after-empty-merge", {"report.md": "corrected report\n"})
+        recovered["plan_task_id"] = "T001"
+        self.complete([recovered])
+        self.tick()
+        result = self.round()
+        self.assertEqual(result["state"], "LAUNCHED")
+        self.assertEqual(result["superseded_task_snapshots"][0]["tasks"], frozen["tasks"])
+        self.assertEqual(result["superseded_task_snapshots"][0]["phase"], "WAITING_JOBS")
+        self.assertNotIn("request_commit", result)
+        self.assertEqual(self.state()["round"], 1)
+        self.assertEqual(self.git("rev-parse", "main"), self.base)
+
+        for _ in range(5):
+            self.tick()
+        self.assertEqual(self.round()["state"], "DONE")
+        self.assertIn(recovered["task_id"], self.round()["integrations"])
+        self.assertEqual((self.repo / "report.md").read_text(), "corrected report\n")
+        self.assertEqual(self.goals.launches, ["campaign-round-1"])
+
+    def test_late_replacement_preserves_applied_integration(self):
+        self.launch_frozen()
+        published = self.task("first-work", {"report.md": "retained report\n"})
+        published["plan_task_id"] = "T001"
+        failure = {"plan_task_id": "T002", "task_id": "failed-other", "status": "FAILED"}
+        self.complete([published, failure], status="BLOCKED")
+        self.tick()
+        self.tick()
+        integrated = self.round()
+        self.assertEqual(integrated["state"], "INTEGRATED")
+        self.assertTrue(integrated["integrations"][published["task_id"]]["integrated"])
+
+        retry = {"plan_task_id": "T002", "task_id": "retry-other", "status": "QUEUED"}
+        self.complete([published, retry], status="RUNNING")
+        self.tick()
+        self.assertEqual(self.round()["state"], "WAITING_JOBS")
+        self.assertEqual(self.round()["integrations"], integrated["integrations"])
+        self.assertEqual(self.git("rev-parse", "main"), integrated["request_commit"])
+
+    def test_late_replacement_preserves_unbound_broker_receipt(self):
+        self.launch_frozen()
+        self.complete([{"plan_task_id": "T001", "task_id": "failed-first", "status": "FAILED"}], status="BLOCKED")
+        self.tick()
+        self.tick()
+        self.assertEqual(self.round()["state"], "INTEGRATED")
+        job = "campaign-r1-orphan"
+        self.receipt(job)
+        self.complete([{"plan_task_id": "T001", "task_id": "late-retry", "status": "QUEUED"}], status="RUNNING")
+        self.tick()
+        self.assertEqual(self.round()["state"], "WAITING_JOBS")
+        self.assertEqual(self.round()["orphaned_jobs"], [job])
+        self.assertEqual(self.git("rev-parse", "main"), self.base)
+
+    def test_late_replacement_waits_for_broker_custody_and_holds_it_through_reopen(self):
+        from reverse_agent.platform_v1.remote_jobs import _BrokerLock
+
+        self.launch_frozen()
+        self.complete([{"plan_task_id": "T001", "task_id": "failed-first", "status": "FAILED"}], status="BLOCKED")
+        for _ in range(3):
+            self.tick()
+        self.assertEqual(self.round()["state"], "WAITING_JOBS")
+        self.complete([{"plan_task_id": "T001", "task_id": "late-retry", "status": "QUEUED"}], status="RUNNING")
+        lock = self.broker / ".broker.lock"
+        with _BrokerLock(lock):
+            self.tick()
+        self.assertEqual(self.round()["state"], "WAITING_JOBS")
+
+        loop = self.loop()
+        event = loop._event
+
+        def verify_lock_at_write(record, phase, detail, path):
+            self.assertEqual(phase, "LAUNCHED")
+            with self.assertRaises(OSError):
+                with _BrokerLock(lock):
+                    self.fail("A competing broker acquired receipt custody during reopen")
+            return event(record, phase, detail, path)
+
+        with patch.object(loop, "_event", side_effect=verify_lock_at_write):
+            loop.tick()
+        self.assertEqual(self.round()["state"], "LAUNCHED")
+
+    def test_late_replacement_preserves_source_that_moves_during_receipt_observation(self):
+        self.launch_frozen()
+        self.complete([{"plan_task_id": "T001", "task_id": "failed-first", "status": "FAILED"}], status="BLOCKED")
+        self.tick()
+        self.tick()
+        old = self.round()
+        self.assertEqual(old["state"], "INTEGRATED")
+        self.complete([{"plan_task_id": "T001", "task_id": "late-retry", "status": "QUEUED"}], status="RUNNING")
+        loop = self.loop()
+        lookup = loop._orphaned_jobs
+
+        def move_source_while_observing_receipts(number, round_record):
+            if self.git("rev-parse", "HEAD") == self.base:
+                (self.repo / "owner.md").write_text("independent owner change\n")
+                self.git("add", "--", "owner.md")
+                self.git("commit", "-m", "owner updated canonical source")
+            return lookup(number, round_record)
+
+        with patch.object(loop, "_orphaned_jobs", side_effect=move_source_while_observing_receipts):
+            loop.tick()
+        self.assertEqual(self.round()["state"], "WAITING_JOBS")
+        self.assertEqual(self.round()["tasks"], old["tasks"])
+        self.assertNotIn("superseded_task_snapshots", self.round())
+        self.assertNotEqual(self.git("rev-parse", "HEAD"), self.base)
+        self.assertTrue((self.repo / "owner.md").exists())
+
     def test_legacy_frozen_repair_still_needs_re_review_after_restart(self):
         self.launch()
         repair = self.task("repair-awaiting-review", {"draft.md": "waiting for review\n"})
