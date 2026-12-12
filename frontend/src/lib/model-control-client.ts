@@ -101,7 +101,7 @@ export interface ModelControlClient {
   testProfile(profileId: string, apiKey?: string): Promise<ModelConnectionResult>;
 
   listConnections(): Promise<Connection[]>;
-  upsertConnection(input: ConnectionInput): Promise<Connection>;
+  upsertConnection(input: ConnectionInput, createOnly?: boolean): Promise<Connection>;
   setMagpieAccountLink(connectionId: string, accountRef: string | null): Promise<void>;
   deleteConnection(connectionId: string): Promise<void>;
   testConnection(connectionId: string): Promise<ConnectionProbeResult>;
@@ -420,12 +420,12 @@ export function createHttpModelControlClient(
       return values.map(normalizeConnection);
     },
 
-    async upsertConnection(input) {
+    async upsertConnection(input, createOnly = false) {
       const parsed = ConnectionInputSchema.parse(input);
       const payload = await requestJson(
-        `${connectionsUrl}/${encodeURIComponent(parsed.connectionId)}`,
+        createOnly ? connectionsUrl : `${connectionsUrl}/${encodeURIComponent(parsed.connectionId)}`,
         {
-          method: "PUT",
+          method: createOnly ? "POST" : "PUT",
           body: JSON.stringify(serializeConnectionInput(parsed)),
         },
       );
@@ -709,11 +709,12 @@ export function createMockModelControlClient(
       return structuredClone(connections);
     },
 
-    async upsertConnection(input) {
+    async upsertConnection(input, createOnly = false) {
       const parsed = ConnectionInputSchema.parse(input);
       const existing = connections.find(
         (connection) => connection.connectionId === parsed.connectionId,
       );
+      if (createOnly && existing) throw new Error("connection_id_already_exists");
       const apiKeyAuth = parsed.authMethod === "api_key";
       const executorManagedAuth =
         parsed.authMethod === "account_login" ||

@@ -373,6 +373,10 @@ class _StoredConnection:
         )
 
 
+class ConnectionAlreadyExists(ValueError):
+    """A create-only request collided with a saved connection."""
+
+
 class ModelProfileStore:
     """Profile store with optional durable sanitized metadata persistence.
 
@@ -812,7 +816,7 @@ class ModelProfileStore:
                 raise KeyError(f"connection not found: {connection_id}")
             return stored.public(self._connection_secret_status(stored))
 
-    def upsert_connection(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+    def upsert_connection(self, payload: Mapping[str, Any], *, create_only: bool = False) -> dict[str, Any]:
         _reject_derived_external_status(payload)
         connection = Connection.from_mapping(payload)
         native = NATIVE_CLI_PROVIDERS.get(connection.executor_provider_id)
@@ -823,6 +827,8 @@ class ModelProfileStore:
         with self._lock:
             self._ensure_connection_binding_ready()
             existing = self._connections.get(connection.connection_id)
+            if create_only and existing is not None:
+                raise ConnectionAlreadyExists("connection_id_already_exists")
             authority_changed = _authority_fields_changed(existing, connection)
 
             incoming_api_key = _optional_secret(payload, "api_key", "apiKey")

@@ -22,7 +22,7 @@ from .contracts import Connection, ModelProfile, ProbeResult
 from .magpie import fetch_magpie_snapshot, magpie_enabled
 from .os_vault import VaultUnavailableError
 from .resources import RESOURCE_VIEW_MODES, _read_external, build_resource_view
-from .store import ModelProfileStore
+from .store import ConnectionAlreadyExists, ModelProfileStore
 
 ProbeTransport = Callable[[str, dict[str, str], float], tuple[int, bytes]]
 _MAX_BODY_BYTES = 1_048_576
@@ -380,7 +380,7 @@ class _ModelControlHandler(BaseHTTPRequestHandler):
     )
     account_auth: AccountAuthManager | None = None
     usage_profiles: Callable[[], Mapping[str, Mapping[str, Any]]] = staticmethod(lambda: {})
-    token_usage: Callable[[], Mapping[str, Any]] = staticmethod(lambda: {})
+    token_usage: Callable[[], Mapping[str, Any]] | None = None
     subscription_quotas: Callable[[], Mapping[str, Any]] = staticmethod(lambda: {})
     quota_guard_log: Callable[[], list[Any]] = staticmethod(lambda: [])
     claude_reset_status: Callable[[], Mapping[str, Any]] = staticmethod(lambda: {"enabled": False, "provider": "claude-code", "status": "UNKNOWN"})
@@ -539,6 +539,17 @@ class _ModelControlHandler(BaseHTTPRequestHandler):
             return
         try:
             segments = self._segments()
+            if segments == ["api", "connections"]:
+                try:
+                    created = self.store.upsert_connection(self._read_json(), create_only=True)
+                except ConnectionAlreadyExists as error:
+                    self._send_json(HTTPStatus.CONFLICT, {"error": str(error)})
+                    return
+                connection_id = created["connection_id"]
+                if _external_session_truth_changed(None, created):
+                    self.external_session_refresh(True, connection_id)
+                self._send_json(HTTPStatus.CREATED, self.store.get_connection_public(connection_id))
+                return
             if (len(segments) == 4 and segments[:2] == ["api", "connections"]
                     and segments[3] in {"link-magpie-account", "unlink-magpie-account"}):
                 payload = self._read_json()
@@ -788,7 +799,7 @@ def _handler_factory(
     )
     ConfiguredHandler.account_auth = account_auth
     ConfiguredHandler.usage_profiles = staticmethod(usage_profiles or (lambda: {}))
-    ConfiguredHandler.token_usage = staticmethod(token_usage or (lambda: {}))
+    ConfiguredHandler.token_usage = staticmethod(token_usage) if token_usage is not None else None
     ConfiguredHandler.subscription_quotas = staticmethod(subscription_quotas or (lambda: {}))
     ConfiguredHandler.quota_guard_log = staticmethod(quota_guard_log or (lambda: []))
     ConfiguredHandler.claude_reset_status = staticmethod(claude_reset_status or (lambda: {"provider": "claude-code", "enabled": False, "status": "UNKNOWN"}))
