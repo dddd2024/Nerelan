@@ -19,6 +19,7 @@ from ..model_access.http_safe import urlopen_direct
 from ..model_access.credential_relay import _normalize_model_id
 from .run_store import TaskStoreError
 from .task_runtime import ExecutorRuntimeError
+from .benchmark_arm import remaining_arm_seconds
 
 # One non-streaming request carries the whole frozen diff to a (often reasoning) model
 # and waits for the full JSON verdict. 60 s timed out on every real review on
@@ -34,6 +35,15 @@ REFUSED_STATUSES = frozenset({400, 401, 402, 403, 404, 410, 413, 422})
 
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def _review_timeout():
+    remaining = remaining_arm_seconds()
+    if remaining is None:
+        return TIMEOUT_SECONDS
+    if remaining <= 0:
+        raise TaskStoreError("benchmark_arm_deadline_expired")
+    return min(TIMEOUT_SECONDS, remaining)
 
 
 def keyless_gateway(resolution):
@@ -79,7 +89,7 @@ def _post(base_url, body, headers):
     request = Request(base_url.rstrip("/") + "/chat/completions",
         data=json.dumps(body).encode("utf-8"),
         headers={**headers, "Content-Type": "application/json"})
-    with urlopen_direct(request, timeout=TIMEOUT_SECONDS) as response:
+    with urlopen_direct(request, timeout=_review_timeout()) as response:
         raw = response.read(MAX_RESPONSE_BYTES + 1)
     if len(raw) > MAX_RESPONSE_BYTES:
         raise TaskStoreError("model_review_invalid_output")
@@ -112,6 +122,7 @@ _KNOWN_FINISH_REASONS = frozenset({"length", "content_filter", "tool_calls", "fu
 
 def review(prompt, resolution, lease_provider, groups=None):
     validate_connection(resolution, lease_provider)
+    _review_timeout()
     lease = None
     try:
         if keyless_gateway(resolution):
@@ -125,7 +136,7 @@ def review(prompt, resolution, lease_provider, groups=None):
                 "messages": [{"role": "user", "content": prompt}]})
         else:
             lease = lease_provider(resolution)
-            lease.bind_execution_deadline(TIMEOUT_SECONDS)
+            lease.bind_execution_deadline(_review_timeout())
             prefix = "reverse-agent-relay/"
             if not lease.model_id.startswith(prefix):
                 raise TaskStoreError("review_not_independent")

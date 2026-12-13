@@ -111,13 +111,18 @@ def _native(usage: dict[str, Any], executor_kind: str) -> dict[str, int | None] 
     total_in, cached, output = (_int(usage.get(key)) for key in ("input_tokens", "cached_input_tokens", "output_tokens"))
     if total_in is None or output is None:
         return None
-    cached = cached or 0
     if executor_kind == "codex":
-        # OpenAI usage counts cached tokens inside input_tokens.
-        return {"input": max(total_in - cached, 0), "cache_read": cached, "cache_write": None,
+        # OpenAI includes cached tokens in input_tokens. Keep that input upper bound when the split is unknown.
+        return {"input": max(total_in - (cached or 0), 0), "cache_read": cached, "cache_write": None,
                 "output": output, "reasoning": _int(usage.get("reasoning_output_tokens"))}
     return {"input": total_in, "cache_read": cached, "cache_write": _int(usage.get("cache_write_input_tokens")),
             "output": output, "reasoning": None}
+
+
+def _has_task_subtotal(row: Any) -> bool:
+    return (row["input_units"] is not None and row["output_units"] is not None
+            and (row["status"] == "OBSERVED"
+                 or (row["status"] == "PARTIAL" and row["source_kind"] == "native_summary")))
 
 
 @_store_locked
@@ -131,13 +136,33 @@ def task_token_records(store: Any, *, limit: int = 500) -> list[dict[str, Any]]:
     ids = [row["id"] for row in tasks]
     marks = ",".join("?" * len(ids))
     per_task: dict[str, dict[str, int | None]] = {}
-    for row in conn.execute(
-            "SELECT task_id, source_kind, input_units, cache_read_units, cache_write_units, "
+    missing_cache_reads: set[str] = set()
+    rows = conn.execute(
+            "SELECT task_id, execution_id, role, source_kind, source_id, status, "
+            "input_units, cache_read_units, cache_write_units, "
             "output_units, reasoning_units FROM task_usage_observations "
-            "WHERE (status = 'OBSERVED' OR (status = 'PARTIAL' AND source_kind = 'native_summary')) "
-            "AND input_units IS NOT NULL AND output_units IS NOT NULL "
-            f"AND task_id IN ({marks})", ids):
-        acc = per_task.setdefault(row["task_id"], {
+            f"WHERE task_id IN ({marks}) AND status IN ('OBSERVED', 'PARTIAL', 'UNKNOWN')", ids).fetchall()
+    # Only eligible replacement totals supersede a local subtotal. Incomplete
+    # projections can disclose missing reads without adding to that subtotal.
+    reconciled = {(r["task_id"], r["execution_id"]) for r in rows
+                  if r["source_kind"] == "magpie_measured" and _has_task_subtotal(r)}
+    messages = {(r["task_id"], r["execution_id"], r["role"], r["source_id"]) for r in rows
+                if r["source_kind"] == "assistant_message" and _has_task_subtotal(r)}
+    for row in rows:
+        task_id = row["task_id"]
+        execution_id = row["execution_id"]
+        kind = row["source_kind"]
+        if kind != "magpie_measured" and (task_id, execution_id) in reconciled:
+            continue
+        if kind == "step_finish":
+            message, separator, _ = row["source_id"].rpartition(":")
+            if separator and (task_id, execution_id, row["role"], message) in messages:
+                continue
+        if row["cache_read_units"] is None:
+            missing_cache_reads.add(task_id)
+        if not _has_task_subtotal(row):
+            continue
+        acc = per_task.setdefault(task_id, {
             "input": 0, "cache_read": None, "cache_write": None,
             "output": 0, "reasoning": None,
         })
@@ -174,6 +199,8 @@ def task_token_records(store: Any, *, limit: int = 500) -> list[dict[str, Any]]:
         records.append({
             "task_id": row["id"], "binding_ref": row["binding_ref"], "executor_kind": row["executor_kind"],
             "ok": row["status"] in OK_STATUSES, "tokens": counters, "source": source if counters else None,
+            "cache_read_partial": (row["id"] in missing_cache_reads and counters is not None
+                                   and counters["cache_read"] is not None),
             "models": models, "kind": "code", "difficulty": "unknown",
             "observed_at": meta.get("observed_at"), "turn_count": _int(meta.get("turn_count")),
             "cli_reported_cost_usd": float(cost) if type(cost) in (int, float) and cost >= 0 else None,
@@ -184,7 +211,11 @@ def task_token_records(store: Any, *, limit: int = 500) -> list[dict[str, Any]]:
 @_store_locked
 def estimation_records(store: Any, *, limit: int = 500) -> list[dict[str, Any]]:
     """Claim-level measured history without changing the task accounting projection."""
-    records = task_token_records(store, limit=limit)
+    records = [
+        {**record, "tokens": {**record["tokens"], "cache_read": None}}
+        if record.get("cache_read_partial") else record
+        for record in task_token_records(store, limit=limit)
+    ]
     conn = store._conn
     # Claim snapshots are the durable training boundary, including failed attempts.
     table = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='platform_budget_reservations'").fetchone()
@@ -379,9 +410,9 @@ def _cache_hit_sums() -> dict[str, int]:
     return dict.fromkeys(("tasks", "input", "cache_read", "cache_write"), 0)
 
 
-def _tally_cache(entry: dict[str, Any], tokens: Mapping[str, int | None]) -> None:
-    """Split a task into cache-known vs cache-UNKNOWN, beside the write-UNKNOWN tally."""
-    if tokens.get("cache_read") is None:
+def _tally_cache(entry: dict[str, Any], tokens: Mapping[str, int | None], *, cache_read_partial: bool) -> None:
+    """Count only complete cache reads toward the hit rate."""
+    if cache_read_partial or tokens.get("cache_read") is None:
         entry["cache_read_unknown_tasks"] += 1
         entry["cache_read_unknown_input"] += tokens.get("input") or 0
     else:
@@ -395,13 +426,11 @@ def _tally_cache(entry: dict[str, Any], tokens: Mapping[str, int | None]) -> Non
 
 
 def cache_hit_rate(entry: Mapping[str, Any]) -> float | None:
-    """Cache reads over all prompt tokens of tasks whose cache reads are known.
+    """Cache reads over all prompt tokens of tasks with complete cache-read reporting.
 
-    Tasks that never reported a cache-read figure stay out of the rate: zero
-    reads on a task that reported ``cache_read = 0`` is a real zero, while a
-    task with no cache-read figure at all is UNKNOWN, not free caching. The
-    excluded input is reported separately as ``cache_read_unknown_input``.
-    Returns ``None`` when no task with tokens reported cache reads.
+    Real zeros count as reported. Partial and unreported reads stay out of
+    the rate, and their excluded input is reported as ``cache_read_unknown_input``.
+    Returns ``None`` when there are no eligible prompt tokens.
     """
     hit = entry.get("cache_hit") or {}
     denom = hit.get("input", 0) + hit.get("cache_read", 0) + hit.get("cache_write", 0)
@@ -426,7 +455,8 @@ def binding_token_totals(records: list[dict[str, Any]]) -> dict[str, dict[str, A
         entry["tasks_with_tokens"] += 1
         for key in COUNTERS:
             entry[key] += tokens.get(key) or 0
-        _tally_cache(entry, tokens)
+        cache_read_partial = record.get("cache_read_partial") is True
+        _tally_cache(entry, tokens, cache_read_partial=cache_read_partial)
         # Attribute the task's tokens to the one concrete model it reported, if exactly one.
         model = record["models"][0] if len(record["models"]) == 1 else ""
         per_model = entry["models"].setdefault(model, {
@@ -435,7 +465,7 @@ def binding_token_totals(records: list[dict[str, Any]]) -> dict[str, dict[str, A
             "cache_hit": _cache_hit_sums()})
         for key in COUNTERS:
             per_model[key] += tokens.get(key) or 0
-        _tally_cache(per_model, tokens)
+        _tally_cache(per_model, tokens, cache_read_partial=cache_read_partial)
         if record["cli_reported_cost_usd"] is not None:
             entry["cli_reported_cost_usd"] = (entry["cli_reported_cost_usd"] or 0.0) + record["cli_reported_cost_usd"]
     return totals

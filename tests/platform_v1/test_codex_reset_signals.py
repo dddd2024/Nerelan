@@ -6,6 +6,8 @@ import json
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
 
+import pytest
+
 from reverse_agent.model_access.codex_reset_signals import (
     FEED_URL, MAX_FEED_BYTES, fetch_feed, parse_feed,
 )
@@ -39,6 +41,134 @@ def test_announcement_is_advisory():
     assert event.kind == "RESET_ANNOUNCEMENT"
     assert event.action == "PLAN_ONLY"
     assert event.source_url.endswith(post_id(1))
+
+
+def test_full_original_supplies_reset_time_after_curated_anchor_verification():
+    from reverse_agent.model_access.codex_reset_signals import routing_signal
+
+    posted = datetime(2026, 12, 11, 21, 0, 18, tzinfo=timezone.utc)
+    expected = datetime(2026, 12, 12, 4, tzinfo=timezone.utc)
+    first = expected - timedelta(minutes=3)
+    source = item(1, "Fun fact, 3X usage for GPT-6.3 Astra. Reset lands by 8pm PST.", when=posted)
+    payload = feed(source, item(2, "Reset lands by 5pm PST", when=posted), at=first)
+    payload["events"] = [{
+        "type": "reset", "scope": "global", "preview": False, "confidence": "medium",
+        "url": source["url"], "summary": "Fun fact, 3X usage for GPT-6.3 Astra.",
+        "announced_at": source["at"], "announcement_state": "none",
+        "source": "live", "reset_verification_status": "pending",
+    }]
+    assert routing_signal(parse_feed(payload, now=first), now=first)["state"] == "UNKNOWN"
+    payload["signal"] = {"active": True, "kind": "signal", "tweet_id": source["id"]}
+    signal = routing_signal(parse_feed(payload, now=first), now=first)
+    assert signal["expected_reset_at"] == "2026-12-12T04:00:00Z"
+    assert signal["assumed"] is False
+    assert routing_signal(parse_feed(payload, now=expected), now=expected)["state"] == "UNKNOWN"
+
+
+@pytest.mark.parametrize(("summary", "text", "deadline", "assumed"), [
+    ("Global Codex reset arrives at 8pm PST.",
+     "The release stream starts at 9pm PST. Global Codex reset arrives at 8pm PST.",
+     "2026-12-12T04:00:00Z", False),
+    ("Global Codex reset arrives at 8pm PST.", "We announced a global Codex reset.",
+     "2026-12-12T04:00:00Z", False),
+    ("Global Codex reset.", "The release stream starts at 9pm PST. Global Codex reset arrives at 8pm PST.",
+     "2026-12-12T04:00:00Z", False),
+    ("Global Codex reset.", "The launch starts at 9pm PST. Global Codex reset is next.",
+     "2026-12-12T21:00:18Z", True),
+    ("Global Codex reset.", "Reset lands by 8pm PST and the release starts at 9pm PST.",
+     "2026-12-12T21:00:18Z", True),
+    ("Global Codex reset.", "Global Codex reset is next and the launch stream starts at 9pm PST.",
+     "2026-12-12T21:00:18Z", True),
+    ("Global Codex reset.", "Reset details will be shared at 9pm PST.",
+     "2026-12-12T21:00:18Z", True),
+    ("Global Codex reset.", "The Codex reset is scheduled at 8pm PST.",
+     "2026-12-12T04:00:00Z", False),
+    ("Global Codex reset.", "Reset lands by EOD.",
+     "2026-12-12T07:59:00Z", False),
+    ("Global Codex reset.", "Tomorrow, we reset again. Reset lands by EOD.",
+     "2026-12-12T21:00:18Z", True),
+])
+def test_original_uses_only_an_unambiguous_reset_deadline(summary, text, deadline, assumed):
+    from reverse_agent.model_access.codex_reset_signals import routing_signal
+
+    posted = datetime(2026, 12, 11, 21, 0, 18, tzinfo=timezone.utc)
+    now = datetime(2026, 12, 12, 3, 57, tzinfo=timezone.utc)
+    source = item(1, text, when=posted)
+    payload = feed(source, at=now)
+    payload['events'] = [{
+        'type': 'reset', 'scope': 'global', 'preview': False, 'confidence': 'medium',
+        'url': source['url'], 'summary': summary, 'announced_at': source['at'],
+        'announcement_state': 'announced',
+    }]
+    signal = routing_signal(parse_feed(payload, now=now), now=now)
+    assert signal["expected_reset_at"] == deadline
+    assert signal["assumed"] is assumed
+
+
+@pytest.mark.parametrize("greeting", ["Happy GPT-6.3 Astra day. ", "Happy GPT-6.3 Astra day\n"])
+def test_mirror_label_does_not_turn_completion_only_post_into_new_reset_timer(greeting):
+    from reverse_agent.model_access.codex_reset_signals import routing_signal
+
+    announced = datetime(2026, 12, 11, 21, 0, 18, tzinfo=timezone.utc)
+    deadline = "2026-12-12T04:00:00Z"
+    now = datetime(2026, 12, 12, 4, 12, tzinfo=timezone.utc)
+    first = item(1, "Announcing 3x usage. Reset lands by 8pm PST.", when=announced)
+    done = item(2, greeting + "Reset landed. https://t.co/Example", when=now)
+    common = {"type": "reset", "scope": "global", "preview": False, "confidence": "medium",
+              "announcement_state": "announced"}
+    payload = {**feed(first, done, at=now), "events": [
+        {**common, "url": first["url"], "summary": "Announcing 3x usage.", "announced_at": first["at"]},
+        {**common, "url": done["url"], "summary": done["text"], "announced_at": done["at"]},
+    ]}
+    report = parse_feed(payload, now=now)
+    assert report.announcements[0].expected_at == deadline
+    assert routing_signal(report, now=now)["state"] == "UNKNOWN"
+
+
+def test_market_offers_are_discovered_without_affecting_reset_signals():
+    from reverse_agent.model_access.codex_reset_signals import routing_signal
+
+    usage = item(1, "We are launching GPT-6.3 Astra with 3X the usage on paid plans.")
+    paid = item(2, "Fast mode at no extra charge through Dec 31 for Business.")
+    forged = {**item(3, "70% off API prices"), "url": "https://x.com/other/status/" + post_id(3)}
+    legacy = item(4, "15% off API prices through Friday")
+    archived = {**legacy, "source": "live", "announced_at": legacy["at"]}
+    hidden = item(5, "GPT-6.4 Astra has 2.5x more usage.")
+    report = parse_feed({**feed(usage, forged), "events": [archived],
+                         "radar_context": [usage, paid, hidden]}, now=NOW)
+    assert len(report.offer_leads) == 4
+    by_post = {row.source_url: row for row in report.offer_leads}
+    assert by_post[usage["url"]].models_mentioned == ("gpt-6.3-astra",)
+    assert by_post[usage["url"]].announced_usage_multiple == 3
+    assert by_post[hidden["url"]].announced_usage_multiple == 2.5
+    assert by_post[paid["url"]].kind == by_post[legacy["url"]].kind == "price_or_credit_change"
+    assert all(row.verification == "unverified" for row in by_post.values())
+    assert routing_signal(report, now=NOW)["state"] == "UNKNOWN"
+
+
+def test_offer_only_poll_ages_out_without_enabling_quota_reset():
+    from reverse_agent.model_access.codex_reset_signals import CodexResetSignalReader
+
+    report = parse_feed(feed(
+        item(1, "We have reset limits for all Codex users", explicit=True),
+        item(2, "GPT-6.3 Astra has 3x the usage on paid plans"),
+    ), now=NOW)
+    assert report.events[0].action == "REFRESH_QUOTA"
+    now = [NOW.timestamp()]
+    reader = CodexResetSignalReader(include_resets=False, fetch=lambda: report, clock=lambda: now[0],
+                                    poll_seconds=7200)
+    reader._refresh()
+    signal = reader()
+    assert signal["state"] == "UNKNOWN"
+    assert signal["offer_leads"][0]["announced_usage_multiple"] == 3
+    assert signal["offer_status"] == "FRESH"
+    assert signal["offer_checked_at"] == report.checked_at
+    now[0] += 3600
+    signal = reader()
+    assert signal["state"] == "UNKNOWN"
+    assert signal["offer_status"] == "STALE"
+    assert signal["offer_checked_at"] == report.checked_at
+    assert "offer_leads" not in signal
 
 
 def test_completed_global_codex_reset_only_requests_real_quota_refresh():
@@ -262,7 +392,6 @@ def test_fetch_respects_deadline_even_when_chunks_are_dribbled(monkeypatch):
 from datetime import datetime as _dt, timedelta as _td, timezone as _tz
 import threading as _threading
 
-import pytest
 
 from reverse_agent.model_access.codex_reset_signals import (
     CodexResetSignalReader,

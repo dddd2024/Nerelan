@@ -4,11 +4,10 @@
  * - a centred column: the Owner's request, then each agent attempt as an
  *   assistant turn with its words as prose and its tool calls folded into one
  *   row ("运行 3 条命令、读取 2 个文件") that expands;
- * - a docked composer that starts a new goal (a running agent cannot receive
- *   follow-up messages, so it does not pretend to);
+ * - a read-only execution thread; new requests start from the New Goal action;
  * - a side panel (Codex) with the steps, what changed and the checks.
  */
-import { createContext, useContext, useMemo, useState, type PropsWithChildren, type ReactNode } from "react";
+import { createContext, useContext, useMemo, useState, type PropsWithChildren } from "react";
 import {
   AssistantRuntimeProvider,
   MessagePrimitive,
@@ -24,6 +23,7 @@ import { MarkdownTextPrimitive } from "@assistant-ui/react-markdown";
 import { ArrowDown, Check, ChevronRight, CircleAlert, FileText, FolderSearch, LoaderCircle, PencilLine, Search, SquareTerminal, TestTube2 } from "lucide-react";
 import { Link } from "react-router";
 import type { PlatformGoal, PlatformGoalTimeline, PlatformRetryOptions, PlatformTimelineStep } from "@/lib/platform-client";
+import { runtimeMessage } from "@/lib/runtime-labels";
 import { goalThread, type AttemptFiles, type AttemptHeader, type AttemptStop, type ToolArgs } from "@/lib/goal-thread";
 import { stepTitle } from "@/lib/goal-view";
 import { formatRelativeTime } from "@/lib/format";
@@ -123,6 +123,7 @@ const STATE_TEXT: Record<AttemptHeader["state"], [string, string]> = {
   done: ["完成", "text-ra-status-running"],
   stopped: ["停下", "text-ra-status-error"],
   queued: ["等待开始", "text-ra-text-tertiary"],
+  waiting: [runtimeMessage("QUOTA_WAIT").label, "text-ra-text-tertiary"],
   retried: ["被中断，已自动重试", "text-ra-text-tertiary"],
 };
 
@@ -148,7 +149,7 @@ function NotePart(props: DataMessagePartProps) {
   return (
     <p className="my-1 text-xs text-ra-text-tertiary">
       {data.text}
-      {data.taskId && <Link to={`/runs?task=${encodeURIComponent(data.taskId)}`} className="ml-1 text-ra-accent hover:underline">查看完整运行</Link>}
+      {data.taskId && <Link to={`/runs?task=${encodeURIComponent(data.taskId)}`} className="ml-1 text-ra-accent hover:underline">查看本次运行详情</Link>}
     </p>
   );
 }
@@ -230,8 +231,8 @@ function StepStrip({ steps, roles }: { steps: PlatformTimelineStep[]; roles: Map
       {steps.map((step) => {
         const state = stepState(step);
         const tone = state === "running" ? "text-ra-accent" : state === "blocked" || state === "interrupted" ? "text-ra-status-error"
-          : state === "queued" ? "text-ra-text-tertiary" : "text-ra-status-running";
-        const label = state === "running" ? "进行中" : state === "blocked" || state === "interrupted" ? "停下" : state === "queued" ? "未开始" : "完成";
+          : state === "queued" || state === "waiting" ? "text-ra-text-tertiary" : "text-ra-status-running";
+        const label = state === "running" ? "进行中" : state === "blocked" || state === "interrupted" ? "停下" : state === "waiting" ? runtimeMessage("QUOTA_WAIT").label : state === "queued" ? "未开始" : "完成";
         return (
           <li key={step.plan_task_id} className="inline-flex items-center gap-1">
             <span className="font-medium text-ra-text">{stepTitle(step.title, roles.get(step.plan_task_id) ?? step.plan_task_id)}</span>
@@ -245,7 +246,8 @@ function StepStrip({ steps, roles }: { steps: PlatformTimelineStep[]; roles: Map
 
 function stepState(step: PlatformTimelineStep) {
   const current = step.attempts[step.attempts.length - 1];
-  return statusFor(current?.status ?? step.status);
+  const status = current?.status ?? step.status;
+  return status === "QUOTA_WAIT" ? "waiting" : statusFor(status);
 }
 
 /** Codex-style side panel: the plan's steps, what changed, the checks, the PR. */
@@ -271,7 +273,7 @@ function GoalPanel({ goal, steps, roles }: { goal: PlatformGoal; steps: Platform
             <li key={step.plan_task_id} data-testid={`goal-panel-step-${step.plan_task_id}`}>
               <div className="flex items-center gap-2">
                 <span className={cn("inline-flex h-4 w-4 items-center justify-center",
-                  state === "running" ? "text-ra-accent" : state === "blocked" || state === "interrupted" ? "text-ra-status-error" : state === "queued" ? "text-ra-text-tertiary" : "text-ra-status-running")}>
+                  state === "running" ? "text-ra-accent" : state === "blocked" || state === "interrupted" ? "text-ra-status-error" : state === "queued" || state === "waiting" ? "text-ra-text-tertiary" : "text-ra-status-running")}>
                   {Icon ? <Icon className={cn("h-3.5 w-3.5", state === "running" && "animate-spin")} aria-hidden="true" /> : <span className="h-2 w-2 rounded-full border border-current" />}
                 </span>
                 <span className="min-w-0 flex-1 truncate font-medium text-ra-text">{stepTitle(step.title, roles.get(step.plan_task_id) ?? step.plan_task_id)}</span>
@@ -280,6 +282,7 @@ function GoalPanel({ goal, steps, roles }: { goal: PlatformGoal; steps: Platform
               {(() => {
                 // Only what carries information: a check result, a publication or a reason it won't publish.
                 const facts = [
+                  state === "waiting" ? runtimeMessage("QUOTA_WAIT").label : "",
                   // A finished step without proof must say so; an unfinished one has nothing to report yet.
                   proof.status === "VERIFIED" || proof.status === "FAILED" || proof.status === "FIXTURE_VERIFIED"
                     || state === "review-ready" || state === "fixture-review-ready" ? functionalStatusLabel(proof.status) : "",
@@ -320,7 +323,7 @@ function GoalPanel({ goal, steps, roles }: { goal: PlatformGoal; steps: Platform
       )}
       <Link to={`/runs?goal=${encodeURIComponent(goal.id)}`}
         className="mt-6 inline-block text-xs text-ra-text-tertiary underline-offset-2 hover:text-ra-text hover:underline">
-        查看完整运行记录
+        查看运行记录
       </Link>
     </aside>
   );
@@ -356,11 +359,9 @@ function LandingStatus({ landing }: { landing: NonNullable<PlatformGoalTimeline[
   );
 }
 
-export function GoalThread({ goal, timeline, composer }: {
+export function GoalThread({ goal, timeline }: {
   goal: PlatformGoal;
   timeline?: PlatformGoalTimeline;
-  /** The new-goal composer (it needs repository and mode, which only the goal composer collects). */
-  composer?: ReactNode;
 }) {
   const thread = useMemo(() => goalThread(goal, timeline), [goal, timeline]);
   const roles = useMemo(() => {
@@ -394,7 +395,6 @@ export function GoalThread({ goal, timeline, composer }: {
               <span className="sr-only">回到最新</span>
             </ThreadPrimitive.ScrollToBottom>
           </ThreadPrimitive.Viewport>
-          {composer && <div className="mx-auto w-full max-w-[760px] shrink-0 px-4 pb-4 sm:px-6">{composer}</div>}
         </ThreadPrimitive.Root>
         <GoalPanel goal={goal} steps={thread.steps} roles={roles} />
       </div>

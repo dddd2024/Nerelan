@@ -10,6 +10,7 @@ from typing import Any, Collection, Mapping, Sequence
 import math
 from types import SimpleNamespace
 
+from ..model_access.contracts import NATIVE_CODEX_CATALOG_BLOCKED
 from . import model_review_transport
 from .run_store import TaskStoreError
 
@@ -531,10 +532,11 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
                       "eta_seconds": candidate.get("eta_seconds"),
                       "executor_timeout_seconds": (executor_timeouts or {}).get(candidate["executor_id"])}
         eta, timeout = throughput["eta_seconds"], throughput["executor_timeout_seconds"]
-        if candidate.get("dispatch_block"):
-            # A paid subscription behind a gateway (#1743): above every pin and preference.
+        if block := candidate.get("dispatch_block"):
+            # Dispatch vetoes precede every pin and preference.
+            veto = NATIVE_CODEX_CATALOG_BLOCKED if block == NATIVE_CODEX_CATALOG_BLOCKED else "paid_subscription_gateway"
             excluded.append({"binding_id": candidate["binding_id"], "model_id": candidate.get("model_id"),
-                             "filter": "paid_subscription_gateway", "cause": candidate["dispatch_block"]})
+                             "filter": veto, "cause": block})
             continue
         if window_pool is not None and candidate["binding_id"] not in window_pool:
             excluded.append({"binding_id": candidate["binding_id"], "model_id": candidate.get("model_id"),
@@ -625,6 +627,8 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
                 or role == "planner" and candidate["executor_id"] not in {"codex", "claude_code", "opencode"}
                 or responses_only and candidate["executor_id"] == "claude_code"):
             reason = "executor_fitness"
+        elif role == "planner" and candidate.get("planner_transport_supported") is False:
+            reason = "planner_transport_unsupported"
         elif (override.get("exclude") or difficulty > override.get("max_difficulty", 5)
               or content in override.get("denied_content", ())
               or ("allowed_content" in override and content not in override["allowed_content"])):
@@ -781,6 +785,17 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
         else:
             raw_mult = candidate.get("credit_multiplier", override.get("credit_multiplier", 1.0))
             mult_source = "configured" if ("credit_multiplier" in candidate or "credit_multiplier" in override) else "default"
+        # The published ratio compares this model with its own usual rate.
+        # Its tariff may already be reflected in measured credit usage.
+        offer = (candidate.get("resources") or {}).get("credit_rate_offer")
+        offer_ratio = None
+        if cost_class in {"subscription", "paid_api"} and isinstance(offer, Mapping):
+            rate, normal_rate, valid_until = (offer.get(key) for key in
+                                            ("current_rate", "normal_rate", "evidence_valid_until"))
+            if (all(type(value) in (int, float) and math.isfinite(value)
+                    for value in (rate, normal_rate, valid_until))
+                    and 0 < rate < normal_rate and now < valid_until):
+                offer_ratio = rate / normal_rate
         credit_cost_penalty = (
             round(min(1.5, max(0.0, math.log2(float(raw_mult)) * 0.4)), 4)
             if type(raw_mult) in (int, float) and math.isfinite(raw_mult) and float(raw_mult) > 1.0
@@ -806,11 +821,16 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
                 and candidate["binding_id"] not in avoid_bindings)
             else 0.0
         )
+        catalog_rate_preference = 0.0
+        if offer_ratio is not None and mult_source in {"unknown", "default"}:
+            cost_after_existing_bonuses = max(0.0, cost - resource_urgency - free_channel_fit_bonus)
+            catalog_rate_preference = min(cost_after_existing_bonuses / 2,
+                                          -0.4 * math.log2(max(0.5, offer_ratio)))
         success = bucket.get("success_rate")
         reliability_penalty = measured_reliability_penalty(bucket)
         adjusted = (cost + tool_penalty + refusal_penalty + latency_penalty + throughput_penalty + availability_penalty
                     + pace_penalty + reliability_penalty + credit_cost_penalty + credit_cost_uncertainty_penalty
-                    - context_bonus - resource_urgency - free_channel_fit_bonus)
+                    - context_bonus - resource_urgency - free_channel_fit_bonus - catalog_rate_preference)
         breakdown = {"availability_rank": avail_rank_val,
                      "base_cost": base_cost, "tool_penalty": tool_penalty, "availability_penalty": availability_penalty,
                      "resource_urgency": resource_urgency, "credit_cost_penalty": credit_cost_penalty,
@@ -822,6 +842,9 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
                      "latency_penalty": latency_penalty, "reset_adjustment": cost - base_cost,
                      "throughput_penalty": throughput_penalty, "throughput": throughput,
                      "quota_pressure": 1. - headroom if observed_headroom is not None else None, "quota_penalty": quota_penalty}
+        if offer_ratio is not None:
+            breakdown["catalog_credit_rate_ratio"] = offer_ratio
+            breakdown["catalog_rate_preference"] = catalog_rate_preference
         if pace_penalty > 0:
             breakdown["pace_cause"] = "ahead_of_pace"
             pace_retry, _ = weekly_pace_decision(candidate, now=now, pace=weekly_pace)
@@ -1079,35 +1102,29 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
     review_availability = (_review_availability([pinned] if pinned else reliable_pool,
         [row for row in excluded if not pin or row.get("binding_id") == pin], difficulty)
         if artifact_review else None)
-    outlooks = {}
+    selected_outlook = None
     if review_outlook is not None:
-        # Evaluate the eligible reliable pool before evidence truncation, retaining all
-        # implementation constraints and complete metadata for the chosen route.
-        for item in reliable_pool:
-            outlooks[item["binding_id"]] = review_outlook(item)
-        outlook_rank = {"ready": 2, "held": 1, "none": 0}
+        selected_outlook = review_outlook(chosen)
         if not pinned and reason != "exploration":
-            chosen_outlook = outlook_rank.get(outlooks.get(chosen["binding_id"], {}).get("state"), 0)
-            if chosen_outlook < 2:
-                alternatives = [
-                    item for item in reliable_pool
-                    if item["tier"] >= max(difficulty, stall_tier)
-                    and item["availability_rank"] <= chosen["availability_rank"]
-                    and item["liveness_rank"] <= chosen["liveness_rank"]
-                    and (item.get("quota_admission") or {}).get("decision") != "quota_wait"
-                    and outlook_rank.get(outlooks[item["binding_id"]].get("state"), 0) > chosen_outlook
-                ]
-                if alternatives:
-                    best_outlook = max(
-                        outlook_rank.get(outlooks[item["binding_id"]].get("state"), 0)
-                        for item in alternatives
-                    )
-                    chosen = next(
-                        item for item in alternatives
-                        if outlook_rank.get(outlooks[item["binding_id"]].get("state"), 0) == best_outlook
-                    )
-        if chosen["binding_id"] not in outlooks:
-            outlooks[chosen["binding_id"]] = review_outlook(chosen)
+            outlook_rank = {"ready": 2, "held": 1, "none": 0}
+            best_rank = outlook_rank.get(selected_outlook.get("state"), 0)
+            if best_rank < outlook_rank["ready"]:
+                original = chosen
+                # Respect the original implementation constraints and the pool's tie order.
+                # The first ready alternative ends the search: no later outlook can beat it.
+                for item in reliable_pool:
+                    if (item["binding_id"] == original["binding_id"]
+                            or item["tier"] < max(difficulty, stall_tier)
+                            or item["availability_rank"] > original["availability_rank"]
+                            or item["liveness_rank"] > original["liveness_rank"]
+                            or (item.get("quota_admission") or {}).get("decision") == "quota_wait"):
+                        continue
+                    outlook = review_outlook(item)
+                    rank = outlook_rank.get(outlook.get("state"), 0)
+                    if rank > best_rank:
+                        chosen, selected_outlook, best_rank = item, outlook, rank
+                        if best_rank == outlook_rank["ready"]:
+                            break
     if refused_models:
         reason = "refusal_redispatch"
     if failed_model and not pinned and reason != "underpowered" and not refused_models:
@@ -1150,7 +1167,7 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
             "model_id": chosen["model_id"], "executor_kind": chosen["executor_id"], "tier": chosen["tier"], "reason": reason,
             "underpowered": chosen["tier"] < difficulty, "candidates": evidence,
             **({"review_availability": review_availability} if review_availability else {}),
-            **({"review_outlook": outlooks[chosen["binding_id"]]} if outlooks else {}),
+            **({"review_outlook": selected_outlook} if review_outlook is not None else {}),
             "context_need": context_need, "needs": list(needs), "content_class": content,
             "excluded_candidates": excluded[:10], "excluded_summary": excluded_summary,
             "ranked_summary": {"count": len(ranked), "shown": len(top),

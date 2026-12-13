@@ -37,7 +37,7 @@ def row(store, lease):
         "FROM durable_runs WHERE run_id=?", (lease.run_id,)).fetchone())
 
 
-def observe_calls(store, monkeypatch):
+def observe_calls(store, monkeypatch, *, writer_released=None):
     original = store._heartbeat_durable_lease
     failed, renewed, rejected = threading.Event(), threading.Event(), threading.Event()
     calls = []
@@ -46,9 +46,15 @@ def observe_calls(store, monkeypatch):
         try:
             original(*args)
         except TaskStoreError as exc:
-            failed.set()
             if str(exc).startswith(("lease_fenced:", "lease_expired:")):
                 rejected.set()
+            failed.set()
+            # In recovery cases, release the real writer before the test lets
+            # the worker start spending its short retry budget.
+            if writer_released is not None and len(calls) == 1:
+                assert isinstance(exc.__cause__, sqlite3.OperationalError)
+                assert (exc.__cause__.sqlite_errorcode & 0xff) in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}
+                assert writer_released.wait(2), "fixture writer never released the lock"
             raise
         else:
             renewed.set()
@@ -59,12 +65,14 @@ def observe_calls(store, monkeypatch):
 def test_short_real_writer_lock_recovers_and_persists_a_new_heartbeat(leased, monkeypatch):
     store, lease, other = leased
     before = row(store, lease)
-    calls, failed, renewed, rejected = observe_calls(store, monkeypatch)
+    writer_released = threading.Event()
+    calls, failed, renewed, rejected = observe_calls(store, monkeypatch, writer_released=writer_released)
     other.execute("BEGIN IMMEDIATE")
     heartbeat = context(store, lease)
     def body():
         assert failed.wait(2), "the real SQLite lock was not exercised"
         other.rollback()
+        writer_released.set()
         assert renewed.wait(2), "heartbeat did not resume after the writer lock cleared"
     heartbeat.heartbeat_during(body)
     after = row(store, lease)
@@ -100,7 +108,8 @@ def test_persistent_sqlite_lock_exhausts_a_finite_retry_budget(leased, monkeypat
 def test_retry_cannot_revive_a_lease_expired_or_superseded_behind_the_writer_lock(leased, monkeypatch, takeover):
     store, lease, other = leased
     before = row(store, lease)
-    calls, failed, renewed, rejected = observe_calls(store, monkeypatch)
+    writer_released = threading.Event()
+    calls, failed, renewed, rejected = observe_calls(store, monkeypatch, writer_released=writer_released)
     other.execute("BEGIN IMMEDIATE")
     heartbeat = context(store, lease)
     expected = {}
@@ -113,6 +122,7 @@ def test_retry_cannot_revive_a_lease_expired_or_superseded_behind_the_writer_loc
             other.execute("UPDATE durable_runs SET lease_expiry_ms=1 WHERE run_id=?", (lease.run_id,))
         other.commit()
         expected.update(row(store, lease))
+        writer_released.set()
         assert rejected.wait(2), "retry did not validate the committed lease state"
         heartbeat._thread.join(2)
     heartbeat.heartbeat_during(body)
