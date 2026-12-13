@@ -24,6 +24,7 @@ only bindings that run through the Magpie gateway are matched.
 from __future__ import annotations
 
 from datetime import datetime
+import math
 import os
 import re
 from typing import Any, Mapping
@@ -43,6 +44,7 @@ PLAN_EXPIRY_URGENCY_BONUS = .45
 DAILY_POOL_URGENCY_BONUS = .20
 PROMO_BASE_BONUS = .08
 PROMO_URGENCY_BONUS = .25
+CREDIT_RATE_EVIDENCE_SECONDS = 900
 
 _MODEL_TOKENS = re.compile(
     r"\s*(?P<model>[A-Za-z0-9][A-Za-z0-9 ._:-]{0,120}?)\s+tokens(?:\s*\((?:est\.?|estimated)\))?\s*", re.I)
@@ -232,6 +234,16 @@ def read_allowances(snapshot: Mapping[str, Any] | None, *, now: float) -> dict[s
             account = accounts[0]
         if account.get("state") != "FRESH":
             continue
+        # The published rates are provider-wide. A positive reduction can only
+        # inform a concrete account's estimate when the gateway has one account.
+        account_ref = account.get("account_ref")
+        observed_at = _timestamp(account.get("observed_at"))
+        if (len(accounts) == 1 and isinstance(account_ref, str) and account_ref
+                and observed_at is not None and observed_at <= now < observed_at + CREDIT_RATE_EVIDENCE_SECONDS):
+            result.setdefault("credit_rate_accounts", {})[provider] = {
+                "account_ref": account_ref,
+                "evidence_valid_until": observed_at + CREDIT_RATE_EVIDENCE_SECONDS,
+            }
         plan_until = _timestamp(account.get("plan_until"))
         if plan_until is not None and plan_until > now and str(account.get("renew") or "").lower() == "off":
             plan_expiries = result.setdefault("plan_expiries", {})
@@ -410,6 +422,17 @@ def effective_cost(binding: Mapping[str, Any], connection: Mapping[str, Any], ow
         if cost_class == "subscription" and provider not in paced and not explicit:
             resources["free_model"]["default_cost_class"] = cost_class
             cost_class = "free"
+    if (cost_class in {"subscription", "paid_api"} and model_id == effective_model_id
+            and not model_id.lower().startswith(("group/", "auto/"))
+            and provider not in paced and entitlement["kind"] == ACCOUNT_CREDITS):
+        account = (allowances.get("credit_rate_accounts") or {}).get(provider) or {}
+        rate, normal_rate = entitlement.get("rate"), entitlement.get("rate_was")
+        if (now < account.get("evidence_valid_until", 0)
+                and type(rate) in (int, float) and type(normal_rate) in (int, float)
+                and math.isfinite(normal_rate) and 0 < rate < normal_rate):
+            resources["credit_rate_offer"] = {
+                **account, "current_rate": rate, "normal_rate": normal_rate,
+            }
     return cost_class, resources
 
 
@@ -448,3 +471,56 @@ def urgency(resources: Mapping[str, Any] | None, *, now: float) -> float:
         if type(free_until) in (int, float):
             bonus += PROMO_URGENCY_BONUS * _approach(free_until - now, ALLOWANCE_HORIZON_SECONDS)
     return round(min(0.95, bonus), 6)
+
+
+def native_subscription_evidence(connection: Mapping[str, Any], quota: Mapping[str, Any], *,
+                                 now: float) -> dict[str, Any]:
+    """Project verified headroom on a managed account for the Standard CLI route."""
+    from .quota_reservation import ADMISSION_FRESHNESS_SECONDS
+    from .subscription_gateway import is_native_route
+    from ..model_access.contracts import NATIVE_CLI_PROVIDERS
+    from ..model_access.quota_forecast import parse_time
+    from ..model_access.subscription_quota import CODEX_PRO_WEEKLY_ONLY
+
+    account = connection.get("account_ref")
+    endpoint = connection.get("base_url")
+    if (not isinstance(account, str) or not account.strip() or not is_native_route("codex", connection)
+            or (connection.get("upstream_provider_id"), connection.get("protocol_family"), "codex")
+                != NATIVE_CLI_PROVIDERS["codex"]
+            or not isinstance(endpoint, str) or endpoint.lower().removesuffix("/") not in
+                {"https://chatgpt.com", "https://chatgpt.com:443"}
+            or quota.get("account_ref") != account or quota.get("state") != "OBSERVED"
+            or quota.get("fresh") is not True or quota.get("uncertain") or quota.get("eligible") is False
+            or quota.get("aged_admission") or quota.get("reading_age_seconds") is not None):
+        return {}
+    at = parse_time(quota.get("observed_at"))
+    if at is None or not 0 <= now - at < ADMISSION_FRESHNESS_SECONDS:
+        return {}
+    source = (quota.get("source"), quota.get("provenance"))
+    official = source == ("codex_session_log", "OFFICIAL_VIA_CLI")
+    identified = source == ("magpie", "EXTERNAL_MAGPIE") and quota.get("account_identified") is True
+    plan = str(quota.get("plan") or "").casefold()
+    if quota.get("quota_window_policy") == CODEX_PRO_WEEKLY_ONLY:
+        if not ((official and plan in {"pro", "prolite"}) or (identified and plan in {"", "pro", "prolite"})):
+            return {}
+        required = {"weekly"}
+    elif official and plan == "plus" and not quota.get("quota_window_policy"):
+        required = {"five_hour", "weekly"}
+    else:
+        return {}
+    windows = quota.get("windows")
+    if not isinstance(windows, (list, tuple)) or len(windows) != len(required):
+        return {}
+    until = at + ADMISSION_FRESHNESS_SECONDS
+    for window in windows:
+        if not isinstance(window, Mapping) or not isinstance(window.get("window"), str) or window["window"] not in required:
+            return {}
+        required.remove(window["window"])
+        used = window.get("used_percent")
+        reset = parse_time(window.get("resets_at"))
+        if (type(used) not in (int, float) or not 0 <= used < 100
+                or window.get("reset_passed") or reset is None or reset <= now):
+            return {}
+        until = min(until, reset)
+    return {"account_ref": account, "observed_at": at, "valid_until": until,
+            "basis": "native_subscription_included_usage"}

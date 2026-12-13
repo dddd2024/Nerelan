@@ -110,10 +110,10 @@ def _observed(profile: Mapping[str, Any] | None) -> dict[str, Any] | None:
     return {field: profile.get(field) for field in _PROFILE_FIELDS} | {"provenance": "LOCAL_METERING"}
 
 
-def _read_profiles(profiles: Callable[[], Mapping[str, Mapping[str, Any]]]) -> tuple[dict[str, Any], str]:
-    # Observed usage is an addition to the view; losing it must not hide the resources.
+def _read_meter(source: Callable[[], Mapping[str, Any]] | None) -> tuple[dict[str, Any], str]:
+    # Missing meters must not hide resources or masquerade as measured zero.
     try:
-        observed = profiles()
+        observed = source() if source is not None else None
         return (dict(observed), "available") if isinstance(observed, Mapping) else ({}, "unavailable")
     except Exception:  # noqa: BLE001 - any profile failure only drops the usage figures
         return {}, "unavailable"
@@ -141,11 +141,14 @@ def _combine_costs(parts: list[Mapping[str, Any]], *, cli_reported: Any = None) 
     if not parts:
         return None
     priced = [part for part in parts if part.get("usd") is not None]
+    # A missing date on a priced subtotal can mean it already spans several snapshots.
+    dates = {part.get("price_as_of") for part in priced}
     state = "ESTIMATED" if len(priced) == len(parts) and all(p.get("state") == "ESTIMATED" for p in parts) \
         else "PARTIAL" if priced else "UNKNOWN"
     result = {"state": state, "usd": round(sum(part["usd"] for part in priced), 6) if priced else None,
               "currency": "USD", "provenance": "ESTIMATED_LIST_PRICE",
-              "price_source": parts[0].get("price_source"), "price_as_of": parts[0].get("price_as_of"),
+              "price_source": parts[0].get("price_source"),
+              "price_as_of": next(iter(dates)) if len(dates) == 1 else None,
               "unpriced": sorted({r for part in parts for r in ([part["reason"]] if part.get("reason") else
                                                                  part.get("unpriced", []))}),
               "notes": sorted({note for part in parts for note in part.get("notes", ())})}
@@ -472,8 +475,9 @@ def build_resource_view(store: Any, profiles: Callable[[], Mapping[str, Mapping[
 
     executors = {item["executor_id"]: item for item in store.list_executors_public()}
     bindings = store.list_bindings_public()
-    observed, observation_status = _read_profiles(profiles)
-    token_totals, quota_snapshots = _read_source(tokens), _read_source(quotas)
+    observed, observation_status = _read_meter(profiles)
+    token_totals, token_status = _read_meter(tokens)
+    quota_snapshots = _read_source(quotas)
     resources = []
     connections = store.list_connections_public()
     for connection in connections:
@@ -524,7 +528,7 @@ def build_resource_view(store: Any, profiles: Callable[[], Mapping[str, Mapping[
             "bindings": rows,
             "observed_usage": totals | {"provenance": "LOCAL_METERING", "window_tasks": OBSERVATION_WINDOW_TASKS,
                                         "status": observation_status},
-            "token_usage": token_sum | {"provenance": "LOCAL_METERING"},
+            "token_usage": token_sum | {"provenance": "LOCAL_METERING", "status": token_status},
             "equivalent_cost": _combine_costs(costs),
             "quota": _quota(connection, native, quota_snapshots),
         })

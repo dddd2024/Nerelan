@@ -58,7 +58,7 @@ test("completes one provider-free critical user journey end to end", async ({ ap
 
   // The goal's side panel (wide screens) links to its runs; narrow screens use the shell.
   if (await appPage.evaluate(() => window.innerWidth >= 1024)) {
-    await currentExecution.getByTestId("goal-panel").getByRole("link", { name: "查看完整运行记录" }).click();
+    await currentExecution.getByTestId("goal-panel").getByRole("link", { name: "查看运行记录" }).click();
     await settle(appPage);
   } else {
     await navigateFromShell(appPage, "运行记录");
