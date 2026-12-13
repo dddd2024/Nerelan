@@ -891,20 +891,24 @@ def _contract_feedback(text: str, budget: int) -> str:
     path = ""
     selected = []
     locations = []
+    end = 1
     for index, line in enumerate(lines[1:21], 1):
         if not line.startswith("Artifact rule "):
             break
+        end = index + 1
         match = re.fullmatch(r"Artifact rule whitespace: ([A-Za-z0-9_./ -]+\.(?i:md|markdown))"
                              r"(?: \(line ([1-9][0-9]{0,8})\))?", line)
         if not match:
             continue
         name, location = match.groups()
-        if (len(name) >= 180 or any(part.strip() in {"", ".", ".."} for part in name.split("/"))
+        # The 180-byte public projection can discard up to three bytes of
+        # an incomplete UTF-8 code point. The matched path here is ASCII.
+        if (len(name) >= 177 or any(part.strip() in {"", ".", ".."} for part in name.split("/"))
                 or (path and (name != path or bool(location) != bool(locations)))):
             continue
         path = name
         selected.append(index)
-        if location:
+        if location and location not in locations:
             locations.append(location)
     if not selected:
         return _compress_feedback_text(text, max_chars=budget)[0]
@@ -915,11 +919,18 @@ def _contract_feedback(text: str, budget: int) -> str:
     lead = lines[0] + "\n" + diagnostic
     if len(lead) > budget:
         return _compress_feedback_text(text, max_chars=budget)[0]
+    # A hint must never displace another file's diagnostic. Compress the
+    # remaining prose separately so its head/tail split cannot drop a rule.
+    for index in range(1, end):
+        if index not in selected:
+            if len(lead) + 1 + len(lines[index]) > budget:
+                return (lead + "\n...")[:budget]
+            lead += "\n" + lines[index]
     hint = ("\nCheck newly created/untracked Markdown files too. Preserve intended hard breaks "
             "with one literal backslash immediately before the newline.")
     if len(lead) + len(hint) <= budget:
         lead += hint
-    rest = "\n".join(line for i, line in enumerate(lines[1:], 1) if i not in selected)
+    rest = "\n".join(lines[end:])
     tail = _compress_feedback_text(rest, max_chars=budget - len(lead) - 1)[0]
     return lead + ("\n" + tail if tail else "")
 
