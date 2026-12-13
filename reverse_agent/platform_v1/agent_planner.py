@@ -598,7 +598,14 @@ class AgentPlanner:
         # Check before each explicit dispatch. A peer still running now may settle
         # after this validation fails, so the next request alone cannot prove isolation.
         try:
-            rows = self._goals.control_store.list_goal_planning_usage(goal.id)
+            control = self._goals.control_store
+            # A snapshot alone cannot exclude a peer between this read and the runner.
+            # Require a trusted binding: a canonical-looking key alone can also get
+            # a lock reference, but does not guarantee serialized planning.
+            with control._lock:
+                if control.research_goal_source(goal.id) is None and control._legacy_dispatch_scope(goal.id) is None:
+                    return ()
+                rows = control.list_goal_planning_usage(goal.id)
             if (rows and rows[-1]["id"] == attempt_id and rows[-1]["status"] == "RUNNING"
                     and rows[-1]["goal_revision"] == goal.revision
                     and all(row["status"] in {"FAILED", "PLANNED"} for row in rows[:-1]
@@ -634,7 +641,7 @@ class AgentPlanner:
                 model_id = self._binding_model(binding_ref)
                 prompt = build_planner_prompt(objective=goal.objective, repository=goal.repository)
                 rows = (self._isolated_attempts(goal, attempt_id)
-                        if job.explicit_scope is not None and attempt_id is not None else ())
+                        if job.explicit_scope is not None and attempt_id is not None and lock_ref else ())
                 if (previous is not None and len(rows) >= 2 and rows[-2]["goal_revision"] == goal.revision
                         and rows[-2]["status"] == "FAILED" and (rows[-2]["id"], rows[-2].get("error")) == previous):
                     prompt += "\n\n" + _REPLAN_HINTS[previous[1]]

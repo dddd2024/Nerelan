@@ -374,8 +374,33 @@ def test_planner_only_runs_for_agent_team_goals(tmp_path):
     assert calls == []
 
 
-def test_explicit_replan_uses_only_fixed_guidance_and_stops_after_success(tmp_path):
+def _bound_planning_goal():
+    goals, _ = _goals()
+    goal = goals.control_store.create_research_goal(
+        campaign_id="fixture", round_number=1, base_commit=None, objective="Add a status page",
+        repository="dddd2024/Nerelan", executor_kind="opencode", binding_ref="",
+    )
+    return goals, goal
+
+
+@pytest.mark.parametrize("canonical", [False, True])
+def test_unbound_explicit_retry_dispatches_without_feedback_even_with_a_research_like_key(tmp_path, canonical):
     goals, goal = _goals()
+    if canonical:
+        goal = goals.create({"title": "unbound round 1", "objective": goal.objective, "repository": goal.repository,
+                             "idempotency_key": "unbound-round-1", "executor_kind": "opencode",
+                             "orchestration_mode": "agent_team", "binding_ref": ""})
+    outputs = iter([{"tasks": [{"id": "A", "title": "A", "instruction": "Draft", "kind": "invalid"}]}, PLAN])
+    planner, calls = _planner(tmp_path, goals, lambda **_: json.dumps(next(outputs)))
+    options = dict(expected_revision=1, explicit_request=True, background=False)
+    assert planner.start(goal.id, **options)["error"] == "invalid_task_kind"
+    assert planner.start(goal.id, **options)["status"] == "PLANNED"
+    assert len(calls) == 2 and calls[1]["prompt"] == calls[0]["prompt"]
+    assert goals.store.count_tasks() == 0
+
+
+def test_explicit_replan_uses_only_fixed_guidance_and_stops_after_success(tmp_path):
+    goals, goal = _bound_planning_goal()
     bad = {"tasks": [
         {"id": "A", "title": "Produce", "instruction": "Synthetic note"},
         {"id": "B", "title": "Consume", "instruction": "Read it", "dependencies": ["A"],
@@ -395,7 +420,7 @@ def test_explicit_replan_uses_only_fixed_guidance_and_stops_after_success(tmp_pa
 
 
 def test_explicit_replan_replaces_invalid_kind_excerpt_with_fixed_hint(tmp_path):
-    goals, goal = _goals()
+    goals, goal = _bound_planning_goal()
     bad = {"tasks": [{"id": "A", "kind": "synthetic-invalid-kind", "title": "A", "instruction": "Draft"}]}
     planner, calls = _planner(tmp_path, goals, lambda **_: json.dumps(bad))
     for _ in range(2):
@@ -410,7 +435,7 @@ def test_explicit_replan_replaces_invalid_kind_excerpt_with_fixed_hint(tmp_path)
 @pytest.mark.parametrize("case", ["automatic", "first_automatic", "changed", "success", "newer", "timeout",
                                   "auth", "unsettled", "restart", "missing_first", "missing_retry"])
 def test_replan_does_not_reuse_stale_or_unconfirmed_feedback(tmp_path, monkeypatch, case):
-    goals, goal = _goals()
+    goals, goal = _goals() if case == "unsettled" else _bound_planning_goal()
     control = goals.control_store
     bad = {"tasks": [{"id": "A", "kind": "synthetic-invalid-kind", "title": "A", "instruction": "Draft"}]}
     planner, calls = _planner(tmp_path, goals, lambda **_: json.dumps(bad))
@@ -446,7 +471,7 @@ def test_explicit_replan_duplicate_joins_running_attempt_and_other_goal_starts_c
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
 
-    goals, goal = _goals()
+    goals, goal = _bound_planning_goal()
     other = goals.create({"objective": goal.objective, "repository": goal.repository,
                           "idempotency_key": "other", "executor_kind": "opencode",
                           "orchestration_mode": "agent_team", "binding_ref": ""})
@@ -478,7 +503,8 @@ def test_explicit_replan_duplicate_joins_running_attempt_and_other_goal_starts_c
     assert goals.store.count_tasks() == 0
 
 
-@pytest.mark.parametrize("peer", ["earlier_running", "earlier_late_timeout", "later_running"])
+@pytest.mark.parametrize("peer", ["earlier_running", "earlier_late_timeout", "later_running",
+                                  "during_dispatch", "timeout_during_dispatch"])
 def test_explicit_replan_ignores_overlapping_planner_on_another_connection(tmp_path, peer):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
@@ -501,6 +527,26 @@ def test_explicit_replan_ignores_overlapping_planner_on_another_connection(tmp_p
     options = dict(expected_revision=1, explicit_request=True, background=False)
     try:
         with ThreadPoolExecutor(max_workers=1) as pool:
+            if peer in {"during_dispatch", "timeout_during_dispatch"}:
+                assert b.start(goal.id, **options)["error"] == "invalid_task_kind"
+
+                def admit_peer():
+                    if len(goals.control_store.list_goal_planning_usage(goal.id)) == 2:
+                        pending = pool.submit(a.start, goal.id, **options)
+                        assert entered.wait(20)
+                        if peer == "timeout_during_dispatch":
+                            release.set()
+                            assert pending.result()["error"] == "opencode_execution_timeout"
+                    return True
+
+                try:
+                    assert b.start(goal.id, can_dispatch=admit_peer, **options)["status"] == "PLANNED"
+                    assert entered.is_set() and len(a_calls) == 1 and len(b_calls) == 2
+                    assert b_calls[1]["prompt"] == b_calls[0]["prompt"]
+                    assert goals.store.count_tasks() == 0
+                finally:
+                    release.set()
+                return
             if peer == "later_running":
                 assert b.start(goal.id, **options)["error"] == "invalid_task_kind"
             pending = pool.submit(a.start, goal.id, **options)
@@ -544,7 +590,7 @@ def test_explicit_replan_ignores_late_settlement_after_newer_timeout(tmp_path, m
 
 
 def test_explicit_replan_ignores_runner_error_mimicking_validation(tmp_path):
-    goals, goal = _goals()
+    goals, goal = _bound_planning_goal()
 
     def runner(**kwargs):
         raise TaskStoreError("invalid_task_kind:synthetic diagnostic")
