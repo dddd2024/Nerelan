@@ -144,7 +144,7 @@ function usageRoleLine(role: UsageRolePresentation): string {
     case "all-unknown":
       return `${role.role} 用量未知`;
     case "partial":
-      return `${role.role} ${formatUnits(role.total_token_units)}（部分，${role.unknown_observation_count}/${role.observation_count} 未知）`;
+      return `${role.role} ${formatUnits(role.total_token_units)}（部分，${role.unknown_observation_count}/${role.observation_count} 记录不完整）`;
     case "observed-zero":
       return `${role.role} 0（已观测）`;
     case "observed":
@@ -766,14 +766,14 @@ function RunCard({ run, defaultOpen = false }: { run: PlatformAgentRun; defaultO
           <div className="flex flex-wrap gap-x-4 gap-y-1 text-ra-text-secondary">
             {usage.show_totals ? (
               <>
-                <span>
+                {usage.show_tokens ? <span>
                   用量 {formatUnits(usage.total_token_units)} tokens
                   {usage.kind === "partial"
                     ? "（部分）"
                     : usage.kind === "observed-zero"
                       ? "（已观测为 0）"
                       : ""}
-                </span>
+                </span> : <span>用量未知</span>}
                 <span>
                   {usage.cost_coverage === "unknown"
                     ? "费用未知"
@@ -784,13 +784,15 @@ function RunCard({ run, defaultOpen = false }: { run: PlatformAgentRun; defaultO
                       ? "（已观测为 0）"
                       : ""}
                 </span>
-                <span>
+                {usage.observation_count === usage.unknown_observation_count ? (
+                  <span>{usage.observation_count} 条计量不完整</span>
+                ) : <span>
                   {usage.observation_count - usage.unknown_observation_count} /{" "}
                   {usage.observation_count} 条已观测
                   {usage.kind === "partial"
                     ? `，${usage.unknown_observation_count} 条未知`
                     : ""}
-                </span>
+                </span>}
               </>
             ) : usage.kind === "no-observations" ? (
               <span>尚无用量观测记录</span>

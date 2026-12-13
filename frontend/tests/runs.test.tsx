@@ -74,6 +74,33 @@ afterEach(() => {
 
 describe("Agent Runs page", () => {
   it.each([
+    [140, 2500, "partial", "费用 $0.0025（部分）"],
+    [140, 0, "unknown", "费用未知"],
+    [0, 2500, "partial", "费用 $0.0025（部分）"],
+  ] as const)("shows available fields when all rows are incomplete (%i tokens, %i cost)", async (tokens, cost, coverage, label) => {
+    vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "true");
+    const run = httpRun("only-partial");
+    const usage = {
+      ...run.usage, status: "USAGE_UNKNOWN", input_units: tokens, total_token_units: tokens,
+      cost_coverage: coverage, cost_micro_units: cost, observation_count: 1,
+      unknown_observation_count: 1, provenance_ids: ["p"],
+    };
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) =>
+      String(input).endsWith("/api/runs")
+        ? jsonResponse({ runs: [{ ...run, usage }] })
+        : jsonResponse({ error: "not found" }, 404),
+    ));
+    renderWithProviders(<RunsPage />);
+    const card = await screen.findByTestId("run-usage-only-partial");
+    expect(card).toHaveTextContent(label);
+    expect(card).toHaveTextContent(tokens ? "用量 140 tokens（部分）" : "用量未知");
+    expect(card).toHaveTextContent("1 条计量不完整");
+    expect(card).not.toHaveTextContent("均未提供数值");
+    if (tokens === 0) expect(card).not.toHaveTextContent("0 tokens");
+    if (cost === 0) expect(card).not.toHaveTextContent("费用 $0");
+  });
+
+  it.each([
     ["unknown", 0, "费用未知"],
     [undefined, 0, "费用未知"],
     ["partial", 5000, "费用 $0.0050（部分）"],

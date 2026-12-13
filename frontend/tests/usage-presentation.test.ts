@@ -231,6 +231,18 @@ describe("deriveUsagePresentation", () => {
 
 
 describe("independent cost coverage", () => {
+  it("keeps positive native subtotals for a role without any complete record", () => {
+    const role = observedRole({ unknown_observation_count: 1, cost_micro_units: 0 });
+    const result = deriveUsagePresentation(summary({
+      status: "USAGE_UNKNOWN", unknown_observation_count: 1, cost_micro_units: 0,
+      cost_coverage: "unknown", per_role: [role],
+    }));
+    expect(result.kind).toBe("partial");
+    expect(result.show_totals).toBe(true);
+    expect(result.cost_coverage).toBe("unknown");
+    expect(result.per_role[0]).toMatchObject({ kind: "partial", total_token_units: 1500 });
+  });
+
   it.each([
     ["unknown", 0, "unknown"],
     ["partial", 5000, "partial"],
