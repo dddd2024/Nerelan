@@ -11,7 +11,7 @@ alters a Draft PR and never changes a Goal or Task outcome.
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -287,7 +287,9 @@ class PublicationController:
             raise
 
     def publish_artifact(self, task_id: str, *, window_id: str,
-                         goal_id: str, base_branch: str = "main") -> PublicationRecord:
+                         goal_id: str, base_branch: str = "main",
+                         recovery: Mapping[str, Any] | None = None,
+                         repair_of: Mapping[str, Any] | None = None) -> PublicationRecord:
         """Publish the retained validated commit, preserving its review identity.
 
         Legacy worktree publication remains available through publish(). Normal
@@ -372,6 +374,70 @@ class PublicationController:
             body += "\n" + "\n".join(decisions)
         body += findings_md
         self._require_open_source(goal_id, fresh=True)
+        landing = self.control_store.landing_progress(goal_id)
+        if repair_of is not None:
+            if (recovery is not None or landing != repair_of or landing["head_sha"] == artifact["commit"]
+                    or landing["repository"] != goal.repository or landing["goal_id"] != goal_id
+                    or landing["phase"] not in {"WAITING", "BLOCKED"}
+                    or existing and existing.pr_number not in {0, landing["pr_number"]}):
+                raise TaskStoreError("publication_recovery_identity_mismatch")
+            # The coordinator observed a repair, never an intent to create a
+            # replacement PR. A prior push may already have reached this Draft.
+            from .landing_loop import planned_review_binding
+            _, review_id = planned_review_binding(self.control_store, goal, task_id)
+            review_input = artifacts.bind_consumer_input(self.store, review_id, allow_create=False)
+            if review_input["producer"]["commit"] != artifact["commit"]:
+                raise TaskStoreError("landing_review_head_mismatch")
+
+            def check_repair():
+                self._require_open_source(goal_id, fresh=True)
+                current = self.control_store.get_goal(goal_id)
+                if (not self.autonomy.authorize(window_id=window_id, operation="open_draft_pr",
+                        repository=goal.repository, subject_id=goal_id,
+                        input_payload={"task_id": task_id, "goal_id": goal_id}, record_receipt=False)
+                        or current.window_id != window_id or current.revision != goal.revision
+                        or planned_review_binding(self.control_store, current, task_id)[1] != review_id
+                        or self.store.get_task(review_id, event_limit=0).status != "READY_FOR_REVIEW"
+                        or self.control_store.landing_progress(goal_id) != repair_of
+                        or self.control_store.pending_landing_operations(landing["identity"])
+                        or landing["tick_lease_ms"]):
+                    raise TaskStoreError("landing_recovery_state_changed")
+
+            pr = self._recorded_draft(workspace, landing, branch, base_branch,
+                                      (landing["head_sha"], artifact["commit"]))
+            if pr["headRefOid"] != artifact["commit"]:
+                if (self._remote_branch_head(workspace, branch) != landing["head_sha"]
+                        or self._ancestry_verdict(workspace, landing["head_sha"], artifact["commit"]) != "yes"):
+                    raise TaskStoreError("publication_pr_head_or_draft_mismatch")
+                check_repair()
+                save("PENDING")
+                self._recorded_draft(workspace, landing, branch, base_branch, (landing["head_sha"],))
+                check_repair()
+                self._git(workspace, "push", "origin", artifact["commit"] + ":refs/heads/" + branch)
+                save("PUSHED")
+                pr = self._recorded_draft(workspace, landing, branch, base_branch, (artifact["commit"],))
+            check_repair()
+            return save("COMPLETE", pr)
+        if recovery is not None:
+            if landing != recovery or recovery["head_sha"] != artifact["commit"]:
+                raise TaskStoreError("publication_recovery_identity_mismatch")
+            self.control_store.require_unposted_review(recovery)
+        if landing is not None and landing["head_sha"] == artifact["commit"]:
+            # A recovered reviewer is working on an already published artifact.
+            # Never push it again or search for a replacement PR by branch.
+            if (not existing or existing.status not in {"COMPLETE", "PUSHED"}
+                    or existing.commit_sha != artifact["commit"] or existing.branch != branch
+                    or existing.repository != goal.repository or existing.base_branch != base_branch
+                    or landing["repository"] != goal.repository
+                    or existing.pr_number not in {0, landing["pr_number"]}
+                    or (existing.status == "COMPLETE" and existing.pr_number != landing["pr_number"])):
+                raise TaskStoreError("publication_recovery_identity_mismatch")
+            pr = self._recorded_draft(workspace, landing, branch, base_branch, (artifact["commit"],))
+            if (self.control_store.get_publication(task_id) != existing
+                    or self.control_store.landing_progress(goal_id) != landing):
+                raise TaskStoreError("publication_recovery_identity_mismatch")
+            # A missing link can only be rebound in the fenced comment claim.
+            return replace(existing, pr_number=pr["number"], pr_url=pr["url"])
         if self._remote_branch_contains(workspace, branch, artifact["commit"]):
             # The goal branch already carries this artifact; a later step of the
             # same goal may have advanced it (#1955). Pushing it again is a
@@ -394,6 +460,24 @@ class PublicationController:
         if not pr.get("isDraft") or pr.get("headRefOid") != artifact["commit"]:
             raise TaskStoreError("publication_pr_head_or_draft_mismatch")
         return save("COMPLETE", pr)
+
+    def _recorded_draft(self, workspace, landing, branch, base_branch, heads):
+        pr = self._json(self._gh(workspace, "pr", "view", str(landing["pr_number"]),
+            "--repo", landing["repository"], "--json",
+            "number,url,state,isDraft,baseRefName,headRefName,headRefOid,isCrossRepository").stdout)
+        if (not isinstance(pr, dict) or type(pr.get("number")) is not int or pr["number"] != landing["pr_number"]
+                or not isinstance(pr.get("url"), str) or not pr["url"]
+                or pr.get("state") not in ("OPEN", "MERGED", "CLOSED")
+                or type(pr.get("isDraft")) is not bool or type(pr.get("isCrossRepository")) is not bool
+                or not all(isinstance(pr.get(k), str) and pr[k] for k in ("headRefName", "baseRefName", "headRefOid"))
+                or not re.fullmatch(r"[0-9a-f]{40}", pr["headRefOid"])):
+            raise TaskStoreError("publication_json_readback_invalid")
+        if (pr["state"] != "OPEN" or not pr["isDraft"] or pr["isCrossRepository"]
+                or pr["headRefName"] != branch or pr["baseRefName"] != base_branch
+                or pr["headRefOid"] not in heads):
+            self.control_store.park_changed_review_draft(landing)
+            raise TaskStoreError("publication_pr_head_or_draft_mismatch")
+        return pr
 
     def reconcile_pending_publication(
         self,

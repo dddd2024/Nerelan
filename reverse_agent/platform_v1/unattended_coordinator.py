@@ -8,6 +8,7 @@ import logging
 import math
 import os
 from pathlib import Path
+import re
 import sqlite3
 import subprocess
 import threading
@@ -479,7 +480,10 @@ class UnattendedCoordinator:
                 or self.control_store.landing_operation(landing["identity"], "review_comment") is not None):
             return False
         review = self._planned_review(goal, task)
-        return review is not None and self._has_retained_review(review)
+        return (review is not None
+                and (review.status == "READY_FOR_REVIEW"
+                     or review.status == "FAILED" and review.failure_classification == "model_review_rejected")
+                and self._has_retained_review(review))
 
     def _planned_review(self, goal: Any, task: Any) -> Any:
         """The current attempt of the one planned review of ``task``, or None."""
@@ -531,10 +535,10 @@ class UnattendedCoordinator:
             if not source.get("commit"):
                 return False
             if source["commit"] == landing.get("head_sha"):
+                from .landing_loop import matching_review_draft
                 observed = self.landing_loop.github.observe_pr(dict(landing))
-                return (observed.get("state") == "OPEN" and observed.get("draft") is True
-                        and (observed.get("head_sha") == accepted["commit"]
-                             or observed.get("head_sha") == landing["head_sha"] and reason != "landing_head_race"))
+                heads = (accepted["commit"],) if reason == "landing_head_race" else (landing["head_sha"], accepted["commit"])
+                return matching_review_draft(landing, observed, heads)
             try:
                 producer = self.store.get_task(source["task_id"])
             except (TaskStoreError, KeyError):
@@ -589,9 +593,20 @@ class UnattendedCoordinator:
                     break
         if not matched_prior:
             return False
+        from .landing_loop import matching_review_draft
         observed = self.landing_loop.github.observe_pr(dict(landing))
-        return (observed.get("state") == "OPEN" and observed.get("draft") is True
-                and observed.get("head_sha") in {landing.get("head_sha"), accepted["commit"]})
+        # A repair may have crashed after its own push. Only the previous
+        # or repaired head can be resumed. Park confirmed drift once.
+        head = observed.get("head_sha")
+        if matching_review_draft(landing, observed, (landing.get("head_sha"), accepted["commit"])):
+            return True
+        if (head not in (landing.get("head_sha"), accepted["commit"])
+                and observed.get("state") in ("OPEN", "CLOSED") and type(observed.get("draft")) is bool
+                and observed.get("repository") and observed["repository"] == landing.get("repository")
+                and observed.get("base_branch") == "main"
+                and isinstance(head, str) and re.fullmatch(r"[0-9a-f]{40}", head)):
+            self.control_store.park_changed_review_draft(landing)
+        return False
 
     def _advance_landing(self, *windows):
         if self.landing_loop is None:
@@ -691,7 +706,8 @@ class UnattendedCoordinator:
                     # relinks a fresh one), so even reviewed work waits for space.
                     break
                 try:
-                    if (landing is not None and not self._can_resume_parked_review(goal, task, accepted, landing)
+                    resume = landing is not None and self._can_resume_parked_review(goal, task, accepted, landing)
+                    if (landing is not None and not resume
                             and not self._republishes_rejected_head(goal, task, accepted, landing)
                             and not self._republishes_uncommented_blocked_head(goal, task, accepted, landing)):
                         continue
@@ -699,7 +715,9 @@ class UnattendedCoordinator:
                         planned_review_binding(self.control_store, goal, task.id)
                     self.landing_loop.publish_and_review(task.id, window_id=window.id,
                         publication=self.publication, goals=self.goals,
-                        execution=self._durable_service(), workspace_root=self.workspace_root)
+                        execution=self._durable_service(), workspace_root=self.workspace_root,
+                        recovery=landing if resume else None,
+                        repair_of=landing if not resume else None)
                 except PlannedReviewLinkError as exc:
                     # The direct gate can also observe a link change after the scan.
                     self._note_held(task.id, str(exc), publication_window_id=window.id)
