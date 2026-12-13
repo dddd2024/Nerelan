@@ -699,7 +699,7 @@ class OwnerWindowAdmission:
                         add("goals", str(exc))
                         if str(exc) == "research_goal_local_only":
                             warnings.append({"warning": str(exc), "goal_id": goal_id,
-                                             "detail": "本地科研目标不能新建带自动合并权限的窗口。请选择「试跑」并重新确认。"})
+                                             "detail": "本地科研目标不能新建带自动合并权限的窗口。若有「试跑」选项，可选择后重新预检并确认。"})
                         return result
             if holds["stale"]:
                 warnings.append({"warning": "stale_claims_retired",
