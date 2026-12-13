@@ -3067,6 +3067,39 @@ with control.research_planning_dispatch_lock(sys.argv[2]) as lock_ref:
         self.assertEqual(len(calls), 2)
         self.assertEqual(self.round()["state"], "LAUNCHED")
 
+    def test_restart_does_not_redispatch_a_settled_structural_failure(self):
+        from reverse_agent.platform_v1.control_store import PlatformControlStore
+        from reverse_agent.platform_v1.run_store import TaskStore
+
+        self.tick()
+        goal_id = self.round()["goal_id"]
+        db = str(self.root / "planning.sqlite")
+        store = TaskStore(db)
+        try:
+            PlatformControlStore(store).record_planning_usage(
+                goal_id, goal_revision=1, executor_kind="codex", binding_ref="fixture",
+                status="FAILED", usage_status="unknown", error="artifact_input_requires_functional_checks:T002",
+            )
+        finally:
+            store._conn.close()
+        reopened = TaskStore(db)
+        self.addCleanup(reopened._conn.close)
+        self.goals.control_store.list_goal_planning_usage = PlatformControlStore(reopened).list_goal_planning_usage
+        self.planner = Planner(self.goals)
+        self.tick()
+        self.assertEqual(self.planner.starts, [])
+        self.assertEqual(self.round()["state"], "FAILED")
+        self.assertEqual(self.round()["history"][-1]["detail"], "artifact_input_requires_functional_checks")
+
+    def test_restart_ignores_superseded_structural_failures(self):
+        self.tick()
+        self.goals.records[self.round()["goal_id"]]["revision"] = 2
+        old = dict(goal_revision=2, status="FAILED", error="invalid_task_kind")
+        self.goals.control_store.list_goal_planning_usage = lambda _: (
+            old, dict(old, status="PLANNED", error=""), dict(old, goal_revision=1))
+        self.tick()
+        self.assertEqual(self.planner.starts, [self.round()["goal_id"]])
+
     def test_permanent_planner_failure_still_triggers_paused_failing(self):
         self.planner.status = lambda gid: {"status": "FAILED", "error": "agent_plan_not_json", "finished_at": 100.0}
         for _ in range(6):
