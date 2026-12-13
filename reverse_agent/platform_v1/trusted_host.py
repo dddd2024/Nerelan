@@ -1416,9 +1416,12 @@ class CombinedTrustedHost:
         if not routing_group_id(binding.get("model_id")):
             return ()
         members = group_members(binding.get("model_id"), self._routing_groups() if groups is None else groups)
-        tokens = set(re.findall(r"[\w-]+(?:/[\w./-]+)?", detail or ""))
+        # Keep version dots and complete paths. Sentence punctuation must not
+        # hide the last member of an ambiguous list. Account refs stay opaque.
+        tokens = {token.rstrip(".") for token in re.findall(r"[\w./-]+", detail or "")}
+        models = {token.casefold() for token in tokens}
         providers = getattr(self, "_magpie_provider_accounts", {})
-        named = tuple(m for m in members if m in tokens or upstream_namespace(m) in tokens
+        named = tuple(m for m in members if m.casefold() in models or upstream_namespace(m) in models
                       or binding_accounts(m, providers).intersection(tokens))
         # A list of alternatives does not identify which account refused.
         sources = {binding_accounts(m, providers) or upstream_namespace(m) for m in named}

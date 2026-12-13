@@ -60,7 +60,8 @@ def test_direct_hold_blocks_single_account_group_but_not_healthy_failover():
     assert h._limit_hit_until(connection, bindings[2]) is not None
 
 
-@pytest.mark.parametrize("detail", ["429 upstream raccoon/a refused", "429 account r1", "429 provider raccoon"])
+@pytest.mark.parametrize("detail", ["429 upstream raccoon/a refused", "429 account r1", "429 provider raccoon",
+                                    "429 from Raccoon/a.", "429 from RACCOON/a...", "429 provider Raccoon."])
 def test_group_member_error_holds_only_named_account(detail):
     h, db, bindings, connection = make_host()
     fail(db, "group", detail)
@@ -99,15 +100,30 @@ def test_group_refusal_uses_the_named_members_own_reset():
     assert h._limit_hit_until(connection, bindings[2]) is None
 
 
-@pytest.mark.parametrize("kind", ["rate_limit_hit", "executor_stalled"])
-def test_group_failure_listing_alternatives_has_no_single_account_attribution(kind):
+@pytest.mark.parametrize("kind", ["api_error_429", "executor_stalled"])
+@pytest.mark.parametrize("detail", ["candidates raccoon/a workbuddy/b", "candidates: raccoon/a, workbuddy/b.",
+                                    "candidates: WorkBuddy/b, raccoon/a.", "Raccoon/a or WorkBuddy/b",
+                                    "not-raccoon/a", "raccoon/a.more", "unknown/raccoon/a", "raccoon.invalid"])
+def test_group_failure_listing_alternatives_has_no_single_account_attribution(kind, detail):
     h, db, bindings = quota_host()
     now = datetime.now(timezone.utc).isoformat()
     db.execute("INSERT INTO tasks VALUES ('g', 'group', 'FAILED', ?, ?, '', ?, ?)",
-               (kind, "candidates raccoon/a workbuddy/b", now, now))
+               (kind, detail, now, now))
     assert h._quota_check(bindings[2], task_specific=True)["decision"] == "switch"
     assert h._quota_check(bindings[0], task_specific=True) is None
     assert h._quota_check(bindings[3], task_specific=True) is None
+
+
+def test_member_tokens_preserve_dotted_model_ids_and_opaque_account_case():
+    h, _, bindings, _ = make_host()
+    groups = {"group/shared": {"members": ["raccoon/glm-5.4", "workbuddy/glm-5.4"]}}
+    def identify(text):
+        return h._group_failure_members(bindings[2], text, groups)
+
+    assert identify("429 from Raccoon/glm-5.4.") == ("raccoon/glm-5.4",)
+    assert identify("raccoon/glm-5.4.1") == ()
+    assert identify("Raccoon/glm-5.4, workbuddy/glm-5.4.") == ()
+    assert identify("unknown account R1") == ()
 
 
 def quota_host():
