@@ -649,8 +649,10 @@ class OwnerWindowAdmission:
         """
         checks: list[dict[str, Any]] = []
 
-        def add(check: str, reason: str = "", detail: str = "") -> None:
-            checks.append({"check": check, "ok": not reason, "reason": reason, "detail": detail})
+        def add(check: str, reason: str = "", detail: str = "") -> dict[str, Any]:
+            entry = {"check": check, "ok": not reason, "reason": reason, "detail": detail}
+            checks.append(entry)
+            return entry
 
         # Not refusals: what the window would do but the Owner may not expect.
         warnings: list[dict[str, str]] = []
@@ -689,18 +691,6 @@ class OwnerWindowAdmission:
             else:
                 add("active_window", "", f"appending to {target.id}" if target is not None
                     else f"separate run beside {len(windows)} active runs" if separate and windows else "none")
-            # Only a new landing window checks every bound Goal for GitHub eligibility.
-            # Appending local research to an existing run keeps its local-only receipt.
-            if not held and target is None and OWNER_LANDING_CAPABILITY in envelope["capabilities"]:
-                for goal_id in goal_ids:
-                    try:
-                        control.require_github_goal(goal_id)
-                    except TaskStoreError as exc:
-                        add("goals", str(exc))
-                        if str(exc) == "research_goal_local_only":
-                            warnings.append({"warning": str(exc), "goal_id": goal_id,
-                                             "detail": "本地科研目标不能新建带自动合并权限的窗口。若有「试跑」选项，可选择后重新预检并确认。"})
-                        return result
             if holds["stale"]:
                 warnings.append({"warning": "stale_claims_retired",
                                  "detail": f"{holds['stale']} expired claims of closed windows no longer hold "
@@ -716,8 +706,8 @@ class OwnerWindowAdmission:
                     add("goals", str(exc))
         if scope is not None:
             tasks = sum(len(goal["tasks"]) for goal in scope["goals"])
-            add("goals", "", f"{len(scope['goals'])} goals, {tasks} tasks in {scope['repository']}")
-            if "open_draft_pr" in scope["envelope"]["capabilities"]:
+            goals_check = add("goals", "", f"{len(scope['goals'])} goals, {tasks} tasks in {scope['repository']}")
+            if not scope.get("research_local_only") and "open_draft_pr" in scope["envelope"]["capabilities"]:
                 for goal in scope["goals"]:
                     if not published_plan_tasks(goal["tasks"]):
                         # #1462: such a goal turns COMPLETED and nothing is ever published.
@@ -730,8 +720,26 @@ class OwnerWindowAdmission:
             else:
                 add("model_pool", "", "live pool of the active continuous window")
             try:
-                result["preview"] = self._route_preview(scope)
-                add("routing", "", f"{len(result['preview'])} tasks with routing plans")
+                preview = self._route_preview(scope)
+                add("routing", "", f"{len(preview)} tasks with routing plans")
+                # Only new landing windows check every bound Goal for publication; an
+                # append keeps its local-only receipt. Keep scope/routing refusals first.
+                if (scope.get("research_local_only") and scope["admission"] == "new_window"
+                        and OWNER_LANDING_CAPABILITY in envelope["capabilities"]
+                        and all(check["ok"] for check in checks)):
+                    reason = "research_goal_local_only"
+                    goals_check.update(ok=False, reason=reason, detail="")
+                    # A bounded trial needs exclusivity, including reservations by
+                    # scheduled windows that active_windows() does not yet return.
+                    with host._task_store._lock:
+                        exclusive = control._conn.execute(
+                            "SELECT 1 FROM platform_autonomous_windows WHERE status='ACTIVE' LIMIT 1"
+                        ).fetchone() is not None
+                    if not exclusive:
+                        warnings.append({"warning": reason, "goal_id": goal_ids[0],
+                                         "detail": "可选择「试跑」，重新预检后再确认。"})
+                    return result
+                result["preview"] = preview
                 # #1893: the one-request admission reuses this exact scope and preview,
                 # so the slow route preview is computed once per admit request.
                 result["_prepared"] = (goal_ids, envelope, canonical_json(scope), result["preview"])
@@ -749,6 +757,8 @@ class OwnerWindowAdmission:
                     "starts_at", "expires_at", "capabilities", "max_tasks", "max_concurrent_tasks",
                     "max_retries", "max_token_units", "max_cost_micro_units")},
                 "paid_api": scope["paid_api"]}
+            if scope.get("research_local_only"):
+                result["scope"]["research_local_only"] = True
             result["scope"]["envelope"]["continuous"] = bool(env.get("continuous"))
             result["scope"]["envelope"]["separate_run"] = bool(env.get("separate_run"))
             result["scope"]["envelope"]["append_to_window"] = env.get("append_to_window", "")

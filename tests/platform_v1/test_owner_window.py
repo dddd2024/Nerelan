@@ -642,6 +642,8 @@ def test_research_source_admission_keeps_shared_window_but_blocks_publication(se
     )
     assert report["ok"], report["checks"]
     assert report["scope"]["base_sha"] == approved
+    assert report["scope"].get("research_local_only") is True
+    assert not any(w["warning"] == "research_goal_local_only" for w in report["warnings"])
     attached, _ = admit(host, [research.id], hours=0, max_tasks=0, continuous=True,
                         max_concurrent=3, capabilities=WITH_LANDING, append_to_window=window.id)
     assert attached.id == window.id
@@ -1562,7 +1564,8 @@ class TestPreflight:
     def by_check(self, report):
         return {check["check"]: check for check in report["checks"]}
 
-    def test_new_landing_window_refuses_local_research_before_confirmation(self, setup, tmp_path):
+    @pytest.fixture
+    def research_goal(self, setup, tmp_path):
         import subprocess
 
         def git(*args):
@@ -1571,14 +1574,19 @@ class TestPreflight:
         git("init", "-b", "main")
         git("-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
             "-c", "commit.gpgSign=false", "commit", "--allow-empty", "-m", "local source")
-        host = setup.host
-        goal = host._control_store.create_research_goal(
+        return setup.host._control_store.create_research_goal(
             campaign_id="local", round_number=1, repository="owner/repo", executor_kind="codex",
             binding_ref="pinned", objective="Document the archive", base_commit=git("rev-parse", "HEAD"),
         )
-        goal = host._goal_service.plan(goal.id, expected_revision=goal.revision, tasks=[
+
+    def plan_research(self, setup, goal):
+        return setup.host._goal_service.plan(goal.id, expected_revision=goal.revision, tasks=[
             {"id": "T001", "title": "Document", "instruction": "Document the archive"},
         ]).goal
+
+    def test_new_landing_window_refuses_local_research_before_confirmation(self, setup, research_goal):
+        host = setup.host
+        goal = self.plan_research(setup, research_goal)
         admission = host._owner_window_admission
         request = admission.card_request([goal.id])["request"]
         report = admission.preflight(**request)
@@ -1586,8 +1594,66 @@ class TestPreflight:
         assert self.by_check(report)["goals"]["reason"] == "research_goal_local_only"
         assert any("试跑" in warning["detail"] for warning in report["warnings"])
         assert request["continuous"] and "land_reviewed_pr" in request["capabilities"]
-        assert admission.preflight(**admission.card_request([goal.id], "trial")["request"])["ok"]
+        trial = admission.card_request([goal.id], "trial")["request"]
+        checked = admission.preflight(**trial)
+        assert checked["ok"] and checked["scope"]["research_local_only"] is True
         untouched(setup, goal)
+        window = admission.admit_from_card(**trial, card_digest=checked["card_digest"])
+        assert "land_reviewed_pr" not in window.capabilities
+        assert host._control_store.get_goal(goal.id).window_id == window.id
+
+    @pytest.mark.parametrize("local_first", [True, False])
+    def test_mixed_sources_keep_the_scope_refusal(self, setup, research_goal, local_first):
+        local = self.plan_research(setup, research_goal)
+        ordinary = setup.planned("ordinary", "codex", "pinned")
+        goal_ids = [local.id, ordinary.id] if local_first else [ordinary.id, local.id]
+        admission = setup.host._owner_window_admission
+        for preset in ("continuous", "trial"):
+            request = admission.card_request(goal_ids, preset)["request"]
+            report = admission.preflight(**request)
+            assert not report["ok"] and "card_digest" not in report
+            assert self.by_check(report)["goals"]["reason"] == "research_goal_source_conflict"
+            assert not any(w["warning"] == "research_goal_local_only" for w in report["warnings"])
+            with pytest.raises(TaskStoreError, match="^research_goal_source_conflict$"):
+                admission.admit(**request, confirm=lambda *_: pytest.fail("confirmed a mixed-source batch"))
+        untouched(setup, local, ordinary)
+
+    def test_unplanned_local_goal_keeps_the_scope_refusal(self, setup, research_goal):
+        admission = setup.host._owner_window_admission
+        request = admission.card_request([research_goal.id])["request"]
+        reason = f"owner_window_goal_not_admissible:{research_goal.id}"
+        report = admission.preflight(**request)
+        assert not report["ok"] and "card_digest" not in report
+        assert self.by_check(report)["goals"]["reason"] == reason
+        assert not any(w["warning"] == "research_goal_local_only" for w in report["warnings"])
+        with pytest.raises(TaskStoreError, match=f"^{reason}$"):
+            admission.admit(**request, confirm=lambda *_: pytest.fail("confirmed an unplanned Goal"))
+        untouched(setup, research_goal)
+
+    @pytest.mark.parametrize("existing", ["bounded", "separate_continuous", "scheduled"])
+    def test_local_research_does_not_offer_trial_when_it_cannot_open_a_window(self, setup, research_goal, existing):
+        local = self.plan_research(setup, research_goal)
+        ordinary = setup.planned("ordinary", "codex", "pinned")
+        admission = setup.host._owner_window_admission
+        if existing == "separate_continuous":
+            request = admission.card_request([ordinary.id])["request"]
+            normal = admission.preflight(**request)
+            assert normal["ok"]
+            old = admission.admit_from_card(**request, card_digest=normal["card_digest"])
+        else:
+            old, _ = admit(setup.host, [ordinary.id])
+            if existing == "scheduled":
+                setup.db._conn.execute(
+                    "UPDATE platform_autonomous_windows SET starts_at=?, expires_at=? WHERE id=?",
+                    ("2099-01-01T00:00:00Z", "2099-01-02T00:00:00Z", old.id),
+                )
+        request = admission.card_request([local.id])["request"]
+        report = admission.preflight(**request, separate_run=existing == "separate_continuous")
+        assert not report["ok"]
+        if existing == "bounded":
+            assert self.by_check(report)["active_window"]["reason"] == f"active_window_already_exists:{old.id}"
+        assert not any(w["warning"] == "research_goal_local_only" for w in report["warnings"])
+        assert setup.host._control_store.get_goal(local.id) == local
 
     def test_a_clean_scope_reports_ok_with_the_expected_models_and_changes_nothing(self, setup):
         a, b = setup.planned("a", "codex", "pinned"), setup.planned("b", "opencode", "free", tasks=2)

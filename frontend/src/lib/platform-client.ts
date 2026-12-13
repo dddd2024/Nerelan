@@ -1744,6 +1744,8 @@ export interface OwnerWindowPreflightCheck {
 export interface OwnerWindowPreflightScope {
   repository: string;
   base_sha: string;
+  /** The host checked a local research source; the Goal cannot publish to GitHub. */
+  research_local_only?: boolean;
   /** The goals at the revisions the card digest covers. */
   goals: Array<{ id: string; revision?: number; objective: string; mode: string; tasks: Array<{ id: string | null; title: string | null }> }>;
   /** Every binding Start authorizes for the window (routing may move between them). */

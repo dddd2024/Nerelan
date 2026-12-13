@@ -32,6 +32,7 @@ const REASONS: Record<string, string> = {
   owner_window_pinned_binding_outside_pool: "目标指定的模型不在本窗口可用的模型里。",
   owner_window_max_tasks_below_planned_tasks: "任务上限小于计划的步数。",
   owner_window_requires_one_repository: "一次只能启动同一个仓库的目标。",
+  research_goal_source_conflict: "目标的来源不一致，不能放在同一个执行窗口。",
   owner_window_capability_missing: "计划里有一步需要的能力不在窗口里。",
   owner_window_scope_too_large: "一次启动的范围太大。",
   separate_run_cost_cap_mismatch: "同时进行的运行共用一个费用上限：请用相同的上限。",
@@ -180,7 +181,10 @@ function PlanStart({ goal }: { goal: PlatformGoal }) {
   }
 
   const failed = report?.checks.filter((check) => !check.ok) ?? [];
-  const localOnly = failed.some((check) => check.reason === "research_goal_local_only");
+  const offerTrial = Boolean(card?.request.continuous && card.presets.trial
+    && failed.length === 1 && failed[0].reason === "research_goal_local_only"
+    && report?.warnings?.some((warning) => warning.warning === "research_goal_local_only"));
+  const canPublish = report?.ok && card?.request.capabilities.includes("open_draft_pr");
   const repositoryBlocked = failed.some((check) => check.reason.split(":", 1)[0] === "owner_window_requires_one_repository");
   const terminal = card?.confirmation === "terminal" || report?.confirmation === "terminal";
   const stale = Boolean(report?.scope) && !scopeMatchesGoal(report, goal);
@@ -196,10 +200,14 @@ function PlanStart({ goal }: { goal: PlatformGoal }) {
       <h3 className="text-sm font-medium text-ra-text">开始执行</h3>
       <p className="mt-1 text-xs text-ra-text-secondary">
         {card?.request.continuous
-          ? (card.request.capabilities.includes("land_reviewed_pr")
-            ? "开始后持续处理任务，直到你停止。账户额度不足时会等待或换用可用账户；独立审查与门禁通过后自动合并，不用付费 API。"
-            : "开始后持续处理任务，直到你停止。账户额度不足时会等待或换用可用账户。")
-          : "选好执行窗口后点「开始」。窗口到期、任务数或 Token 用完就会停下；只开 Draft PR，不用付费 API。"}
+          ? "开始后持续处理任务，直到你停止。账户额度不足时会等待或换用可用账户。"
+          : "预检通过后点「开始」。窗口到期、任务数或 Token 用完就会停下。"}
+        {report?.scope?.research_local_only
+          ? "本地科研结果只保存到本地，不会开 PR。"
+          : canPublish && (card?.request.capabilities.includes("land_reviewed_pr")
+            ? "符合发布条件的变更在独立审查与门禁通过后自动合并。"
+            : "符合发布条件时只开 Draft PR。")}
+        不用付费 API。
       </p>
       {goal.repository ? (
         <p data-testid="start-repository" className="mt-1 text-xs text-ra-text-tertiary">仓库：{goal.repository}</p>
@@ -211,7 +219,7 @@ function PlanStart({ goal }: { goal: PlatformGoal }) {
 
       {card ? (
         <>
-          {(!card.request.continuous || localOnly) && <div role="radiogroup" aria-label="执行窗口" className="mt-3 flex flex-wrap gap-2">
+          {(!card.request.continuous || offerTrial) && <div role="radiogroup" aria-label="执行窗口" className="mt-3 flex flex-wrap gap-2">
             {Object.entries(card.presets).map(([name, values]) => (
               <button key={name} type="button" role="radio" aria-checked={card.preset === name}
                 disabled={locked} data-testid={`start-preset-${name}`}
@@ -261,7 +269,7 @@ function PlanStart({ goal }: { goal: PlatformGoal }) {
                 <li key={check.check} data-testid={`start-check-${check.check}`} className="flex items-start gap-2 text-sm text-ra-status-error" title={check.reason}>
                   <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
                   <span>{check.reason === "research_goal_local_only"
-                    ? "本地科研目标只能在本地执行。"
+                    ? "本地科研目标不能新开带自动合并权限的窗口。"
                     : `${CHECK_LABELS[check.check] ?? check.check}：${reasonText(check.reason)}`}</span>
                 </li>
               ))}
@@ -275,7 +283,7 @@ function PlanStart({ goal }: { goal: PlatformGoal }) {
                 : "请检查运行范围，或等当前运行结束后再试。"}
             </p>
           ) : null}
-          {report.warnings?.map((warning) => (
+          {report.warnings?.filter((warning) => warning.warning !== "research_goal_local_only" || offerTrial).map((warning) => (
             <p key={`${warning.warning}-${warning.goal_id ?? ""}`} className="text-xs text-ra-status-warning">
               {warning.warning === "goal_unpublishable"
                 ? "注意：计划里没有把检查过的结果交给审查的步骤，完成后不会自动开 Draft PR。"

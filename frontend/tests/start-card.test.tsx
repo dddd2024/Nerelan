@@ -149,7 +149,7 @@ describe("start card", () => {
     const cmd = await screen.findByTestId("start-terminal");
     expect(cmd).toHaveTextContent("--continuous --max-concurrent 3 --max-retries 2 --capability execute_task --capability validate_task --capability open_draft_pr --land-reviewed-pr");
     expect(cmd).not.toHaveTextContent("--capability land_reviewed_pr");
-    expect(screen.getByText(/独立审查与门禁通过后自动合并/)).toBeInTheDocument();
+    expect(await screen.findByText(/独立审查与门禁通过后自动合并/)).toBeInTheDocument();
   });
 
   it("shows every model Start authorizes and the ones left out", async () => {
@@ -174,13 +174,15 @@ describe("start card", () => {
     expect(activate).not.toHaveBeenCalled();
   });
 
-  it("offers an explicit trial after local research is refused without carrying over continuous settings", async () => {
+  it("offers an explicit local-only trial without carrying over continuous settings or promising a PR", async () => {
     const continuous = { ...CARD, preset: "continuous", request: { ...CARD.request, continuous: true, max_concurrent: 3 } };
     const trial = { ...CARD, preset: "trial", request: { ...CARD.request, hours: 2 } };
+    const warnings = [{ warning: "research_goal_local_only", detail: "可选择「试跑」，重新预检后再确认。" }];
     vi.spyOn(client, "fetchOwnerWindowCard").mockImplementation(async (_, preset) => preset === "trial" ? trial : continuous);
     const preflight = vi.spyOn(client, "preflightOwnerWindow").mockImplementation(async (request) =>
-      request.continuous ? { ...PASS, ok: false, scope: null, checks: [
-        { check: "goals", ok: false, reason: "research_goal_local_only", detail: "" }] } : PASS);
+      request.continuous ? { ...PASS, ok: false, scope: null, warnings, checks: [
+        { check: "goals", ok: false, reason: "research_goal_local_only", detail: "" }]
+      } : { ...PASS, scope: { ...SCOPE, research_local_only: true } });
     const activate = vi.spyOn(client, "activateOwnerWindow").mockResolvedValue({ id: "window-1" } as client.PlatformWindow);
     renderWithProviders(<StartCard goal={GOAL} />);
     expect(await screen.findByTestId("start-check-goals")).toHaveTextContent("本地科研目标");
@@ -189,9 +191,39 @@ describe("start card", () => {
     await userEvent.click(await screen.findByTestId("start-preset-trial"));
     await waitFor(() => expect(preflight).toHaveBeenLastCalledWith(trial.request));
     await waitFor(() => expect(screen.getByTestId("start-button")).toBeEnabled());
+    expect(screen.getByText(/不会开 PR/)).toBeInTheDocument();
+    expect(screen.queryByText(/只开 Draft PR/)).not.toBeInTheDocument();
     expect(activate).not.toHaveBeenCalled();
     await userEvent.click(screen.getByTestId("start-button"));
     await waitFor(() => expect(activate).toHaveBeenCalledWith(trial.request, PASS.card_digest));
+  });
+
+  it.each([true, false])("does not suggest trial without an unblocked offer (%s)", async (blocked) => {
+    const continuous = { ...CARD, preset: "continuous", request: { ...CARD.request, continuous: true } };
+    vi.spyOn(client, "fetchOwnerWindowCard").mockResolvedValue(continuous);
+    vi.spyOn(client, "preflightOwnerWindow").mockResolvedValue({ ...PASS, ok: false, scope: null,
+      warnings: blocked ? [{ warning: "research_goal_local_only", detail: "可选择「试跑」" }] : [],
+      checks: [
+        ...(blocked ? [{ check: "active_window", ok: false, reason: "active_window_already_exists:w", detail: "" }] : []),
+        { check: "goals", ok: false, reason: "research_goal_local_only", detail: "" },
+      ],
+    });
+    renderWithProviders(<StartCard goal={GOAL} />);
+    await screen.findByTestId("start-check-goals");
+    expect(screen.queryByText(/试跑/)).not.toBeInTheDocument();
+    expect(screen.getByTestId("start-button")).toBeDisabled();
+  });
+
+  it.each([true, false])("keeps publication language specific to the checked scope (%s)", async (local) => {
+    const continuous = { ...CARD, preset: "continuous", request: { ...CARD.request,
+      continuous: true, capabilities: ["execute_task", "open_draft_pr", "land_reviewed_pr"] } };
+    vi.spyOn(client, "fetchOwnerWindowCard").mockResolvedValue(continuous);
+    vi.spyOn(client, "preflightOwnerWindow").mockResolvedValue({ ...PASS,
+      scope: { ...SCOPE, research_local_only: local, envelope: local ? { append_to_window: "w" } : {} } });
+    renderWithProviders(<StartCard goal={GOAL} />);
+    expect(await screen.findByText(local ? /不会开 PR/ : /独立审查与门禁通过后自动合并/)).toBeInTheDocument();
+    if (local) expect(screen.queryByText(/自动合并|只开 Draft PR/)).not.toBeInTheDocument();
+    await waitFor(() => expect(screen.getByTestId("start-button")).toBeEnabled());
   });
 
   it("refetches with the chosen preset", async () => {
