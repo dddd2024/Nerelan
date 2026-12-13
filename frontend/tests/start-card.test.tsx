@@ -174,6 +174,26 @@ describe("start card", () => {
     expect(activate).not.toHaveBeenCalled();
   });
 
+  it("offers an explicit trial after local research is refused without carrying over continuous settings", async () => {
+    const continuous = { ...CARD, preset: "continuous", request: { ...CARD.request, continuous: true, max_concurrent: 3 } };
+    const trial = { ...CARD, preset: "trial", request: { ...CARD.request, hours: 2 } };
+    vi.spyOn(client, "fetchOwnerWindowCard").mockImplementation(async (_, preset) => preset === "trial" ? trial : continuous);
+    const preflight = vi.spyOn(client, "preflightOwnerWindow").mockImplementation(async (request) =>
+      request.continuous ? { ...PASS, ok: false, scope: null, checks: [
+        { check: "goals", ok: false, reason: "research_goal_local_only", detail: "" }] } : PASS);
+    const activate = vi.spyOn(client, "activateOwnerWindow").mockResolvedValue({ id: "window-1" } as client.PlatformWindow);
+    renderWithProviders(<StartCard goal={GOAL} />);
+    expect(await screen.findByTestId("start-check-goals")).toHaveTextContent("本地科研目标");
+    expect(screen.getByTestId("start-button")).toBeDisabled();
+    await userEvent.selectOptions(screen.getByRole("combobox"), "4");
+    await userEvent.click(await screen.findByTestId("start-preset-trial"));
+    await waitFor(() => expect(preflight).toHaveBeenLastCalledWith(trial.request));
+    await waitFor(() => expect(screen.getByTestId("start-button")).toBeEnabled());
+    expect(activate).not.toHaveBeenCalled();
+    await userEvent.click(screen.getByTestId("start-button"));
+    await waitFor(() => expect(activate).toHaveBeenCalledWith(trial.request, PASS.card_digest));
+  });
+
   it("refetches with the chosen preset", async () => {
     const fetchCard = vi.spyOn(client, "fetchOwnerWindowCard").mockResolvedValue(CARD);
     vi.spyOn(client, "preflightOwnerWindow").mockResolvedValue(PASS);

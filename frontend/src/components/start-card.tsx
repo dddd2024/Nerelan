@@ -122,7 +122,7 @@ function PlanStart({ goal }: { goal: PlatformGoal }) {
   const card = rawCard && {
     ...rawCard, request: {
       ...rawCard.request,
-      ...(concurrency !== null ? { max_concurrent: concurrency } : {}),
+      ...(rawCard.request.continuous && concurrency !== null ? { max_concurrent: concurrency } : {}),
       ...(separateRun && rawCard.request.continuous ? { separate_run: true } : {}),
     },
   };
@@ -180,6 +180,7 @@ function PlanStart({ goal }: { goal: PlatformGoal }) {
   }
 
   const failed = report?.checks.filter((check) => !check.ok) ?? [];
+  const localOnly = failed.some((check) => check.reason === "research_goal_local_only");
   const repositoryBlocked = failed.some((check) => check.reason.split(":", 1)[0] === "owner_window_requires_one_repository");
   const terminal = card?.confirmation === "terminal" || report?.confirmation === "terminal";
   const stale = Boolean(report?.scope) && !scopeMatchesGoal(report, goal);
@@ -210,7 +211,7 @@ function PlanStart({ goal }: { goal: PlatformGoal }) {
 
       {card ? (
         <>
-          {!card.request.continuous && <div role="radiogroup" aria-label="执行窗口" className="mt-3 flex flex-wrap gap-2">
+          {(!card.request.continuous || localOnly) && <div role="radiogroup" aria-label="执行窗口" className="mt-3 flex flex-wrap gap-2">
             {Object.entries(card.presets).map(([name, values]) => (
               <button key={name} type="button" role="radio" aria-checked={card.preset === name}
                 disabled={locked} data-testid={`start-preset-${name}`}
@@ -259,7 +260,9 @@ function PlanStart({ goal }: { goal: PlatformGoal }) {
               {failed.map((check) => (
                 <li key={check.check} data-testid={`start-check-${check.check}`} className="flex items-start gap-2 text-sm text-ra-status-error" title={check.reason}>
                   <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
-                  <span>{CHECK_LABELS[check.check] ?? check.check}：{reasonText(check.reason)}</span>
+                  <span>{check.reason === "research_goal_local_only"
+                    ? "本地科研目标只能在本地执行。"
+                    : `${CHECK_LABELS[check.check] ?? check.check}：${reasonText(check.reason)}`}</span>
                 </li>
               ))}
             </ul>
