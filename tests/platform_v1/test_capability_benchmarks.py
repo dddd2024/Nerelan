@@ -559,13 +559,13 @@ SNAPSHOT = Path(cb.__file__).with_name('capability_benchmarks_snapshot.json')
 
 def test_reviewed_initial_snapshot_is_valid_and_cited():
     data = cb.read_snapshot(SNAPSHOT)
-    assert data['snapshot_id'] == 'public-leaderboards@2026-12-09'
+    assert data['snapshot_id'] == 'public-leaderboards@2026-12-13'
     seed = cb.seed_snapshot()
     # Every seed family keeps its aliases (refreshes only append aliases and families).
     assert all(data['families'][f]['aliases'][:len(e['aliases'])] == e['aliases'] for f, e in seed['families'].items())
     rows = [r for e in data['families'].values() for r in e['scores']]
     assert rows and all(r['url'].startswith('https://') and r['variant']
-                        and r['retrieved_at'] in {'2026-10-20', '2026-12-09'} for r in rows)
+                        and r['retrieved_at'] in {'2026-10-20', '2026-12-09', '2026-12-13'} for r in rows)
     # Families without verified numbers stay needs_benchmark.
     assert {x['family'] for x in cb.needs_benchmark(list(cb.SEED_FAMILIES), data)} == {
         'claude-opus', 'claude-sonnet', 'codestral', 'agnes-3.0'}
@@ -662,3 +662,44 @@ def test_sonnet_5_5_ids_share_one_prior_once_scores_exist():
     native = routing_capabilities.tier_detail('sonnet', {}, 'code', 3, benchmarks=priors)
     gateway = routing_capabilities.tier_detail('claude/claude-sonnet-5-5', {}, 'code', 3, benchmarks=priors)
     assert native == gateway and native['source'] == 'benchmark' and native['benchmark']['family'] == 'claude-sonnet-5-5'
+
+
+def test_packaged_gpt_6_3_astra_has_two_exact_terminal_bench_citations():
+    data = cb.read_snapshot(SNAPSHOT)
+    family = data['families']['gpt-6.3-astra']
+    assert family['aliases'] == ['gpt-6.3-astra']
+    assert family['scores'] == [
+        {'benchmark': 'terminal_bench', 'score': 68.69, 'source': 'vals.ai',
+         'url': 'https://www.vals.ai/benchmarks/terminal-bench-4',
+         'retrieved_at': '2026-12-13',
+         'variant': 'GPT-6.3 Astra (Mini-SWE-agent, Terminal-Bench 4.0)'},
+        {'benchmark': 'terminal_bench', 'score': 68.18, 'source': 'tbench.ai',
+         'url': 'https://www.tbench.ai/?version=4.1',
+         'retrieved_at': '2026-12-13',
+         'variant': 'GPT-6.3 Astra (Codex, max, Terminal-Bench 4.1)'},
+    ]
+    priors = cb.BenchmarkPriors(data)
+    assert priors.family('gpt-6.3-astra') == 'gpt-6.3-astra'
+    assert priors.family('gpt-6.3-astra-mini') is None
+    assert priors.lookup('gpt-6.3-astra-mini', 'code') is None
+    code = priors.lookup('gpt-6.3-astra', 'code')
+    assert code is not None and code['snapshot_id'] == 'public-leaderboards@2026-12-13'
+    assert {source['source'] for source in code['sources']} == {'vals.ai', 'tbench.ai'}
+    assert priors.lookup('gpt-6.3-astra', 'writing') is None
+
+
+def test_packaged_astra_supplement_preserves_existing_adopted_rating(tmp_path):
+    adopted = five_models()
+    adopted['families']['gpt-6.1-sol'] = adopted['families'].pop('m5')
+    adopted['families']['gpt-6.1-sol']['aliases'] = ['gpt-6.1-sol']
+    path = tmp_path / cb.SNAPSHOT_FILE
+    path.write_text(json.dumps(adopted), encoding='utf-8')
+    before = path.read_bytes()
+    rating = cb.BenchmarkPriors(adopted).lookup('gpt-6.1-sol', 'code')
+    assert rating is not None
+    supplemented = cb.read_benchmark_priors(tmp_path / 'state.json')
+    assert supplemented.lookup('gpt-6.1-sol', 'code') == rating
+    assert supplemented.family('gpt-6.3-astra') == 'gpt-6.3-astra'
+    assert supplemented.lookup('gpt-6.3-astra', 'code') is not None
+    assert supplemented.lookup('gpt-6.3-astra', 'writing') is None
+    assert path.read_bytes() == before

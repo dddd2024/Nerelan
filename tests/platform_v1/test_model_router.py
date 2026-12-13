@@ -1417,3 +1417,108 @@ def test_review_availability_handles_mixed_iso_string_and_float_until_values():
     ]
     result = choose(pool, difficulty=4, kind="review", author_models=("glm-5.3",))
     assert result["review_availability"] == {"state": "held", "until": earlier_ts}
+
+
+def astra_pair(old_model):
+    from reverse_agent.platform_v1.model_availability import observation
+    from reverse_agent.platform_v1.routing_capabilities import CapabilityTable
+
+    evidence = {"account_ref": "a", "observed_at": 1000, "valid_until": 1600,
+                "basis": "native_subscription_included_usage"}
+    rows = [candidate("a", old_model, "subscription", "codex", connection_id="c", account_ref="a",
+                      native_account=True, native_subscription_evidence=evidence),
+            candidate("z", "gpt-6.3-astra", "subscription", "codex", connection_id="c", account_ref="a",
+                      native_account=True, native_subscription_evidence=evidence)]
+    for row in rows:
+        row["availability"] = observation(now=1080, success=True)
+        row["review_connection"] = {"auth_method": "external_cli_session", "protocol_family": "codex-cli"}
+
+    class Benchmarks:
+        def lookup(self, model, kind):
+            return {"family": model, "tier": 5, "percentile": .95 if model == "gpt-6.3-astra" else .9,
+                    "confidence": "high", "snapshot_id": "synthetic", "sources": []}
+
+    table = CapabilityTable()
+    table.benchmarks = Benchmarks()
+    profiles = {r["binding_id"]: {"task_buckets": {"code:4": {"attempts": 5, "success_rate": 1., "timeouts": 0}}} for r in rows}
+    options = dict(difficulty=4, kind="code", profiles=profiles, capability_table=table, now=1100, exploration_draw=1)
+    return rows, options
+
+
+@pytest.mark.parametrize("old_model", ["gpt-6.2-astra", "gpt-6-astra"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_native_subscription_tie_in_router(old_model, reverse):
+    rows, options = astra_pair(old_model)
+    table = options["capability_table"]
+    if reverse:
+        rows.reverse()
+    result = select_model(rows, **options)
+    assert result["binding_ref"] == "z"
+    detail = result["score_breakdown"]["native_subscription_tie_break"]
+    assert ("included_usage_ratio" in detail) == (old_model == "gpt-6.2-astra")
+    assert select_model(rows, **(options | {"pin": "a"}))["binding_ref"] == "a"
+    for change in ({"account_ref": "other"}, {"connection_id": "other"},
+                   {"native_subscription_evidence": {}}, {"native_account": False},
+                   {"credit_multiplier": 1.0}, {"quota": {"decision": "switch", "reason": "quota_exhausted"}}):
+        altered = [r | change if r["binding_id"] == "z" else r for r in rows]
+        assert select_model(altered, **options)["binding_ref"] == "a"
+    assert select_model(rows, **(options | {"now": 1600}))["binding_ref"] == "a"
+    assert select_model(rows, **(options | {"overrides": {"z": {"credit_multiplier": 1.0}}}))["binding_ref"] == "a"
+    if old_model == "gpt-6-astra":
+        original = table.benchmarks.lookup
+        table.benchmarks.lookup = lambda model, kind: original(model, kind) | {"confidence": "low"}
+        assert select_model(rows, **options)["binding_ref"] == "a"
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_identified_subscription_from_quota_reading_to_selection(monkeypatch, reverse):
+    from reverse_agent.model_access.subscription_quota import magpie_account_quotas
+    from reverse_agent.platform_v1 import quota_reservation
+    from reverse_agent.platform_v1.model_availability import observation
+    from reverse_agent.platform_v1.resource_allowances import native_subscription_evidence
+    from reverse_agent.platform_v1.trusted_host import _usable_quota
+
+    connection = dict(connection_id="c", auth_method="external_cli_session", account_ref="a",
+                      executor_provider_id="codex", upstream_provider_id="openai", protocol_family="codex-cli",
+                      base_url="https://chatgpt.com")
+    account = dict(account_ref="a", provider="codex", plan="prolite", account_identified=True, state="FRESH",
+                   kind="subscription", observed_at="1970-01-01T00:18:10Z", windows=[
+                       dict(name="7 days", used_percent=20, resets_at="1970-01-01T02:00:00Z")])
+    quota = magpie_account_quotas({"status": "available", "accounts": [account]}, now=1100)["a"]
+    monkeypatch.setattr("reverse_agent.platform_v1.trusted_host.time.time", lambda: 1100.)
+    reading = _usable_quota("a", [quota])
+    need = {"windows": {"weekly": {"p80": 1}}}
+    admission = quota_reservation.admission(reading, need, now=1100)
+    assert admission["decision"] == "ok"
+    evidence = native_subscription_evidence(connection, reading, now=1100)
+    rows, options = astra_pair("gpt-6.2-astra")
+    for index, row in enumerate(rows):
+        row.update(availability=observation(now=1080 + 10 * index, success=True),
+                   native_subscription_evidence=evidence, quota_admission=admission)
+    result = select_model(rows[::-1] if reverse else rows, **options)
+    assert result["binding_ref"] == "z"
+    assert result["score_breakdown"]["native_subscription_tie_break"]["included_usage_ratio"] == 3
+    assert admission == quota_reservation.admission(reading, need, now=1100)
+    for change in ({"source": "public_lead"}, {"provenance": "UNAVAILABLE"}, {"fresh": False},
+                   {"account_identified": False}, {"aged_admission": True}, {"state": "UNKNOWN"}):
+        assert not native_subscription_evidence(connection, reading | change, now=1100)
+
+
+@pytest.mark.parametrize("damage", ["ready", "penalty", "unreliable", "future", "expired", "missing", "refusal"])
+def test_native_tie_cannot_override_health_or_refusal_order(damage):
+    rows, options = astra_pair("gpt-6.2-astra")
+    if damage == "unreliable":
+        options["profiles"]["z"]["execution_reliability"] = {
+            "code": {"reliable": False, "consecutive_non_completions": 8}}
+    elif damage == "refusal":
+        options.update(needs=("tool_use",), refused_models=("unrelated",))
+        for row, tool, risk in zip(rows, (.75, 1.), (0., .25)):
+            row["metadata"] = {"tool_reliability": tool, "refusal_rates": {"code": risk}}
+    else:
+        for row in rows:
+            row["availability"].update({"ready": dict(state="READY", reason="managed_login_ready"),
+                                        "penalty": dict(penalty=.5), "future": dict(observed_at=1200),
+                                        "expired": dict(expires_at=1100), "missing": dict(observed_at=None)}[damage])
+    result = select_model(rows, **options)
+    assert result["binding_ref"] == "a"
+    assert "native_subscription_tie_break" not in result["score_breakdown"]

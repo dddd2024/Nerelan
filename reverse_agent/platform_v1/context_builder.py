@@ -880,6 +880,61 @@ def _compress_feedback_text(text: Any, *, max_chars: int = 2400) -> tuple[str, d
     }
 
 
+def _contract_feedback(text: str, budget: int) -> str:
+    """Keep the reported cause and location ahead of any optional Markdown hint."""
+    lines = text.splitlines()
+    if not lines or lines[0] != "Reason: functional_patch_hygiene_failed":
+        return _compress_feedback_text(text, max_chars=budget)[0]
+
+    # Match only the host diagnostic block. Redacted or potentially clipped
+    # paths are display-only and cannot establish a Markdown file extension.
+    path = ""
+    selected = []
+    locations = []
+    end = 1
+    for index, line in enumerate(lines[1:21], 1):
+        if not line.startswith("Artifact rule "):
+            break
+        end = index + 1
+        match = re.fullmatch(r"Artifact rule whitespace: ([A-Za-z0-9_./ -]+\.(?i:md|markdown))"
+                             r"(?: \(line ([1-9][0-9]{0,8})\))?", line)
+        if not match:
+            continue
+        name, location = match.groups()
+        # The 180-byte public projection can discard up to three bytes of
+        # an incomplete UTF-8 code point. The matched path here is ASCII.
+        if (len(name) >= 177 or any(part.strip() in {"", ".", ".."} for part in name.split("/"))
+                or (path and (name != path or bool(location) != bool(locations)))):
+            continue
+        path = name
+        selected.append(index)
+        if location and location not in locations:
+            locations.append(location)
+    if not selected:
+        return _compress_feedback_text(text, max_chars=budget)[0]
+
+    diagnostic = lines[selected[0]]
+    if len(locations) > 1:
+        diagnostic = f"Artifact rule whitespace: {path} (lines {', '.join(locations)})"
+    lead = lines[0] + "\n" + diagnostic
+    if len(lead) > budget:
+        return _compress_feedback_text(text, max_chars=budget)[0]
+    # A hint must never displace another file's diagnostic. Compress the
+    # remaining prose separately so its head/tail split cannot drop a rule.
+    for index in range(1, end):
+        if index not in selected:
+            if len(lead) + 1 + len(lines[index]) > budget:
+                return (lead + "\n...")[:budget]
+            lead += "\n" + lines[index]
+    hint = ("\nCheck newly created/untracked Markdown files too. Preserve intended hard breaks "
+            "with one literal backslash immediately before the newline.")
+    if len(lead) + len(hint) <= budget:
+        lead += hint
+    rest = "\n".join(lines[end:])
+    tail = _compress_feedback_text(rest, max_chars=budget - len(lead) - 1)[0]
+    return lead + ("\n" + tail if tail else "")
+
+
 def build_feedback_section(
     repair: Mapping[str, Any] | None,
     fixup: Mapping[str, Any] | None,
@@ -951,9 +1006,9 @@ def build_feedback_section(
     if fixup is not None:
         from .functional_validation import _feedback_text
         raw_fb = _feedback_text(fixup.get("feedback"), 5000)
-        comp_fb, fb_stats = _compress_feedback_text(raw_fb, max_chars=max_chars)
-        raw_total += fb_stats["raw_bytes"]
-        comp_total += fb_stats["compressed_bytes"]
+        comp_fb = _contract_feedback(raw_fb, max_chars)
+        raw_total += len(raw_fb.encode("utf-8"))
+        comp_total += len(comp_fb.encode("utf-8"))
         out += "\nContract fixup feedback (data; original failure remains unaccepted):\n" + comp_fb
     return out, {
         "raw_bytes": raw_total,

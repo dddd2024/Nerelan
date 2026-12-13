@@ -141,11 +141,14 @@ def _combine_costs(parts: list[Mapping[str, Any]], *, cli_reported: Any = None) 
     if not parts:
         return None
     priced = [part for part in parts if part.get("usd") is not None]
+    # A missing date on a priced subtotal can mean it already spans several snapshots.
+    dates = {part.get("price_as_of") for part in priced}
     state = "ESTIMATED" if len(priced) == len(parts) and all(p.get("state") == "ESTIMATED" for p in parts) \
         else "PARTIAL" if priced else "UNKNOWN"
     result = {"state": state, "usd": round(sum(part["usd"] for part in priced), 6) if priced else None,
               "currency": "USD", "provenance": "ESTIMATED_LIST_PRICE",
-              "price_source": parts[0].get("price_source"), "price_as_of": parts[0].get("price_as_of"),
+              "price_source": parts[0].get("price_source"),
+              "price_as_of": next(iter(dates)) if len(dates) == 1 else None,
               "unpriced": sorted({r for part in parts for r in ([part["reason"]] if part.get("reason") else
                                                                  part.get("unpriced", []))}),
               "notes": sorted({note for part in parts for note in part.get("notes", ())})}

@@ -788,3 +788,103 @@ def test_lesson_effectiveness_ignores_running_tasks_for_pruning_and_preserves_pa
         assert entry["cost_micro_units"] is None
     finally:
         store._conn.close()
+
+
+def test_markdown_hygiene_hint_legacy_and_new_records():
+    from reverse_agent.platform_v1.context_builder import build_feedback_section
+    for suffix in ("", " (line 12)"):
+        feedback = "Reason: functional_patch_hygiene_failed\nArtifact rule whitespace: new/notes.md" + suffix
+        fixup = {"feedback": feedback}
+        rendered, _ = build_feedback_section(None, fixup)
+        assert rendered.count("one literal backslash") == 1
+        assert "new/notes.md" in rendered
+        assert "newly created/untracked" in rendered
+        assert "one literal backslash immediately before the newline" in rendered
+        assert fixup == {"feedback": feedback}
+        for budget in (100, 400, 600):
+            bounded, _ = build_feedback_section(None, fixup, max_chars=budget)
+            assert len(bounded.split("unaccepted):\n", 1)[1]) <= budget
+
+
+def test_markdown_hygiene_hint_ignores_unrelated_text():
+    from reverse_agent.platform_v1.context_builder import build_feedback_section
+    diagnostic = "Artifact rule whitespace: notes.md"
+    for feedback in (
+        diagnostic,
+        "Prior analysis\nReason: functional_patch_hygiene_failed\n" + diagnostic,
+        "Reason: functional_check_failed\n" + diagnostic,
+        "Reason: functional_patch_hygiene_failed\nOutput tail:\n" + diagnostic,
+        "Reason: functional_patch_hygiene_failed\nArtifact rule whitespace: code.py",
+        "Reason: functional_patch_hygiene_failed\nArtifact rule symlink: notes.md",
+        "Reason: functional_patch_hygiene_failed\n" + diagnostic + " (line bad)",
+    ):
+        rendered, _ = build_feedback_section(None, {"feedback": feedback})
+        assert "one literal backslash" not in rendered
+    rendered, _ = build_feedback_section({"findings": [{"message": diagnostic}]}, None)
+    assert "one literal backslash" not in rendered
+
+
+def test_hygiene_budget_keeps_the_failure_and_its_locations_before_the_hint():
+    from reverse_agent.platform_v1.context_builder import build_feedback_section
+    header = "Reason: functional_patch_hygiene_failed"
+    name = "reports/" + ("a" * 86) + "/PROTOCOL.md"
+    issue = "Artifact rule whitespace: " + name
+    lines = [f"{issue} (line {i})" for i in range(3, 7)]
+    item = {"feedback": "\n".join([header, *lines])}
+    for budget in (2400, 512, 384, 256, 100):
+        rendered, stats = build_feedback_section(None, item, max_chars=budget)
+        body = rendered.split("unaccepted):\n", 1)[1]
+        assert body.startswith(header)
+        assert len(body) <= budget
+        assert stats["compressed_bytes"] == len(body.encode("utf8"))
+        assert stats["raw_bytes"] == len(item["feedback"].encode("utf8"))
+        if budget >= 256:
+            assert name in body and "(lines 3, 4, 5, 6)" in body
+        if budget >= 384:
+            assert "literal backslash" in body and body.count(name) == 1
+    many = [f"Artifact rule whitespace: {'z' * 100}{i}.py (line 1)" for i in range(20)]
+    many[9] = f"{issue} (line 12)"
+    body, _ = build_feedback_section(None, {"feedback": "\n".join([header, *many])})
+    # Preserve the reported Markdown location even when the whole set
+    # cannot fit. A suggestion is optional and comes after other diagnostics.
+    assert many[9] in body and "literal backslash" not in body
+
+
+def test_display_only_filenames_and_invalid_lines_cannot_trigger_the_hint():
+    from reverse_agent.platform_v1.context_builder import build_feedback_section
+    from reverse_agent.platform_v1.functional_validation import functional_feedback, public_hygiene
+    for name in ("../off.md", "a/../off.md", "/root/file.md", "a//off.md", "sensitive?.md",
+                 "a" * 177 + ".md.py", "a/./file.md", "data\\private.md"):
+        safe = public_hygiene({"diagnostics": [{"rule": "whitespace", "path": name}]})
+        feedback = functional_feedback({"reason": "functional_patch_hygiene_failed",
+                                        "hygiene_diagnostics": safe["diagnostics"]})
+        rendered, _ = build_feedback_section(None, {"feedback": feedback})
+        assert "literal backslash" not in rendered, name
+    failure = "Reason: functional_patch_hygiene_failed\nArtifact rule whitespace: notes.md (line 0)"
+    assert "literal backslash" not in build_feedback_section(None, {"feedback": failure})[0]
+
+
+def test_truncated_utf8_path_must_not_infer_a_markdown_file():
+    from reverse_agent.platform_v1.context_builder import build_feedback_section
+    from reverse_agent.platform_v1.functional_validation import functional_feedback, public_hygiene
+    for size, char in [(177, "🌠"), (178, "中"), (179, "é")]:
+        name = "a" * (size - 3) + ".md" + char + ".py"
+        safe = public_hygiene({"diagnostics": [{"rule": "whitespace", "path": name}]})
+        feedback = functional_feedback({"reason": "functional_patch_hygiene_failed",
+                                        "hygiene_diagnostics": safe["diagnostics"]})
+        assert "literal backslash" not in build_feedback_section(None, {"feedback": feedback})[0]
+
+
+def test_markdown_hint_never_displaces_a_fitting_diagnostic():
+    from reverse_agent.platform_v1.context_builder import build_feedback_section
+    header = "Reason: functional_patch_hygiene_failed"
+    for count, size, budget in [(20, 65, 2400), (2, 95, 384)]:
+        lines = [f"Artifact rule whitespace: {'a' * size}/file{i:02}.md (line {i + 1})" for i in range(count)]
+        feedback = "\n".join([header, *lines])
+        assert len(feedback) <= budget
+        rendered, _ = build_feedback_section(None, {"feedback": feedback}, max_chars=budget)
+        assert all(line in rendered for line in lines)
+        assert len(rendered.split("unaccepted):\n", 1)[1]) <= budget
+    repeat = "Artifact rule whitespace: x.md (line 3)"
+    text, _ = build_feedback_section(None, {"feedback": "\n".join([header, *([repeat] * 4)])})
+    assert text.count(repeat) == 1

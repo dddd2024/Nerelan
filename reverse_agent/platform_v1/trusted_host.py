@@ -1174,7 +1174,8 @@ class CombinedTrustedHost:
         availability_history = self._routing_availability_history()
         pace = weekly_pace_config(owner)
         paced_providers = set(pace.get("providers", ()))
-        from .resource_allowances import effective_cost
+        from .resource_allowances import effective_cost, native_subscription_evidence
+        from .routing_inputs import explicit_cost_class
         allowances = self._resource_allowances(refresh=not forecast)
         allowance_now = time.time()
         if planner_refusals:
@@ -1223,6 +1224,7 @@ class CombinedTrustedHost:
                 # A declared group failing over onto a paced account spends it too.
                 paced_provider = paced_group_provider(binding["model_id"], owner.get("groups", {}), paced_providers)
             pace_input = ""
+            quota_view = {}
             try:
                 # Headroom comes from this connection's own account, never the provider summary,
                 # and only while that observation is fresh now (persisted forecast evidence ages too).
@@ -1235,6 +1237,7 @@ class CombinedTrustedHost:
                 windows = quota_view.get("windows", ())
                 pace_input = str(quota_view.get("pace_input") or "")
             except Exception:  # noqa: BLE001 - unknown headroom is not evidence of exhaustion
+                quota_view = {}
                 windows = ()
                 pace_input = "gateway_quota_read_failed" if paced_provider else ""
             weekly_window = next((w for w in windows if w.get("window") in {"weekly", "7d", "week"}), {})
@@ -1265,6 +1268,10 @@ class CombinedTrustedHost:
                          "account_pools": self._binding_pool_entries(binding, connections, pool_limits, owner.get("groups", {})),
                          "runnable": binding["binding_id"] in runnable, "quota": quota,
                                 "native_account": native,
+                                "native_subscription_evidence": (
+                                    native_subscription_evidence(connection, quota_view, now=allowance_now)
+                                    if native and binding["executor_id"] == "codex" and cost_class == "subscription"
+                                    and not explicit_cost_class(binding, connection, owner) else {}),
                                 "eta_seconds": throughput_estimate["eta_seconds"],
                                 "throughput": throughput_estimate,
                                 "quota_admission": admission,

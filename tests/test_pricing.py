@@ -52,3 +52,18 @@ def test_vendored_snapshot_prices_the_models_in_use():
     assert snapshot["source"] == "https://models.dev/api.json" and snapshot["fetched_at"]
     for model in ("claude-sonnet-5-5", "claude-opus-5-5", "gpt-6.1-sol", "glm-5.2", "kimi-k3"):
         assert lookup_price(model)[1] is not None, model
+
+
+def test_new_codex_catalog_rates_are_estimates_with_their_own_as_of_date():
+    # Same non-cached input, cache reads, and output as the real #2017 execution.
+    tokens = {"input": 51_191, "cache_read": 398_720, "output": 5_135}
+    for model, expected in (("gpt-6.3-astra", 0.774416), ("gpt-6.2-astra", 0.774416),
+                            ("gpt-6.2-sol", 0.193604)):
+        estimate = equivalent_cost(model, tokens)
+        assert estimate["state"] == "ESTIMATED" and estimate["provenance"] == "ESTIMATED_LIST_PRICE"
+        assert estimate["usd"] == expected
+        assert estimate["price_as_of"] == "2026-12-13"
+        assert "long_context_tier_not_applied" in estimate["notes"]
+    previous = equivalent_cost("gpt-6-astra", tokens)
+    assert previous["usd"] == 1.16738 and previous["price_as_of"] == load_snapshot()["fetched_at"]
+    assert equivalent_cost("gpt-6.3-astra-unknown", tokens)["usd"] is None

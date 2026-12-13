@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "snapshot_id": "public-leaderboards@2026-12-09",
+  "snapshot_id": "public-leaderboards@2026-12-13",
   "families": {
     "deepseek-v4.1-flash": {
       "aliases": [
@@ -2632,6 +2632,29 @@
           "url": "https://www.tbench.ai/",
           "retrieved_at": "2026-12-09",
           "variant": "Beam 1.0 (mini-swe-agent, none)"
+        }
+      ]
+    },
+    "gpt-6.3-astra": {
+      "aliases": [
+        "gpt-6.3-astra"
+      ],
+      "scores": [
+        {
+          "benchmark": "terminal_bench",
+          "score": 68.69,
+          "source": "vals.ai",
+          "url": "https://www.vals.ai/benchmarks/terminal-bench-4",
+          "retrieved_at": "2026-12-13",
+          "variant": "GPT-6.3 Astra (Mini-SWE-agent, Terminal-Bench 4.0)"
+        },
+        {
+          "benchmark": "terminal_bench",
+          "score": 68.18,
+          "source": "tbench.ai",
+          "url": "https://www.tbench.ai/?version=4.1",
+          "retrieved_at": "2026-12-13",
+          "variant": "GPT-6.3 Astra (Codex, max, Terminal-Bench 4.1)"
         }
       ]
     }
