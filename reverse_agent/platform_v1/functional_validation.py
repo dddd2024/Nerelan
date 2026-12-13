@@ -532,13 +532,12 @@ def freeze_contract(store: Any, task: Any, *, goal: Any, plan_task: Any, base_co
     if allowed_paths:
         contract["allowed_paths"] = list(allowed_paths)
     previous = load_contract(store.get_task(task.id))
-    if previous is not None:
-        if previous != contract:
-            raise TaskStoreError("functional_contract_conflict")
-        return previous
-    identity = digest(contract)
-    store.add_evidence(task.id, category=CONTRACT_CATEGORY, label="approved_goal_checks",
-                       value=identity, status="APPROVED", detail=canonical(contract), raw_json_digest=identity)
+    if previous is not None and previous != contract:
+        raise TaskStoreError("functional_contract_conflict")
+    # An equal decoded document must still match the approved label and
+    # canonical bytes under the same lock as the insert.
+    store._bind_artifact_evidence(task.id, category=CONTRACT_CATEGORY,
+                                 label="approved_goal_checks", document=contract)
     return contract
 
 
