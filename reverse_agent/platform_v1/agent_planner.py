@@ -352,6 +352,14 @@ def _raw_excerpt(text: str) -> str:
             + redacted[-_RAW_EXCERPT_LIMIT:])
 
 
+_REPLAN_HINTS = {
+    "artifact_input_requires_functional_checks": (
+        "Previous plan failed validation. Check validation_checks on both the producer and the consumer of each artifact."
+    ),
+    "invalid_task_kind": "Previous plan failed validation. Choose each task kind from the allowed kinds above.",
+}
+
+
 @dataclass
 class PlanJob:
     goal_id: str
@@ -364,6 +372,9 @@ class PlanJob:
     raw_excerpt: str = ""
     transient: bool = False
     usage_status: str | None = None
+    # Private, live request identity. The usage ledger alone cannot prove explicit intent.
+    explicit_scope: tuple[int, str, str] | None = None
+    attempt_id: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         data = {"goal_id": self.goal_id, "status": self.status, "error": self.error,
@@ -473,15 +484,15 @@ class AgentPlanner:
     def start(self, goal_id: str, *, expected_revision: int, background: bool = True,
               base_commit: str | None = None,
               fast_path_spec: Mapping[str, Any] | None = None,
-              can_dispatch: Callable[[], bool] | None = None) -> dict[str, Any]:
+              can_dispatch: Callable[[], bool] | None = None, explicit_request: bool = False) -> dict[str, Any]:
         with ExitStack() as admission:
             admission.enter_context(self._goals.control_store.planning_admission())
             return self._start(goal_id, expected_revision, background, base_commit,
-                               fast_path_spec, can_dispatch, admission)
+                               fast_path_spec, can_dispatch, admission, explicit_request)
 
     def _start(self, goal_id: str, expected_revision: int, background: bool, base_commit: str | None,
                fast_path_spec: Mapping[str, Any] | None, can_dispatch: Callable[[], bool] | None,
-               admission: ExitStack) -> dict[str, Any]:
+               admission: ExitStack, explicit_request: bool) -> dict[str, Any]:
         if can_dispatch is not None:
             # Planning records usage separately. A guarded invocation cannot
             # start inside a caller transaction it does not own.
@@ -537,7 +548,15 @@ class AgentPlanner:
             current = self._jobs.get(goal_id)
             if current is not None and current.status == "RUNNING":
                 return current.to_dict()
-            job = PlanJob(goal_id, planner={"executor_kind": executor_kind, "binding_ref": binding_ref})
+            scope = (goal.revision, goal.status, goal.artifact_digest) if explicit_request else None
+            previous = None
+            if (scope is not None and current is not None and current.explicit_scope == scope
+                    and current.status == "FAILED" and current.attempt_id is not None):
+                code = current.error.partition(":")[0]
+                if code in _REPLAN_HINTS:
+                    previous = (current.attempt_id, code)
+            job = PlanJob(goal_id, planner={"executor_kind": executor_kind, "binding_ref": binding_ref},
+                          explicit_scope=scope)
             self._jobs[goal_id] = job
         # No frozen-goal-base contract is exposed by this GoalRecord. Callers
         # can supply an explicit base without adding a persistent goal field.
@@ -557,7 +576,7 @@ class AgentPlanner:
         # dispatch lock, even after the background start call returns.
         def work():
             with worker_stack:
-                self._run(job, goal, executor_kind, binding_ref, source, pinned, can_dispatch, worker_stack)
+                self._run(job, goal, executor_kind, binding_ref, source, pinned, can_dispatch, worker_stack, previous)
 
         worker_stack = admission.pop_all()
         if background:
@@ -577,7 +596,7 @@ class AgentPlanner:
 
     def _run(self, job: PlanJob, goal: Any, executor_kind: str, binding_ref: str,
              source: Path, base_commit: str, can_dispatch: Callable[[], bool] | None,
-             dispatch_stack: ExitStack) -> None:
+             dispatch_stack: ExitStack, previous: tuple[int, str] | None) -> None:
         attempt_id: int | None = None
         try:
             extra: dict[str, Any] = {}
@@ -600,6 +619,13 @@ class AgentPlanner:
                 )
                 model_id = self._binding_model(binding_ref)
                 prompt = build_planner_prompt(objective=goal.objective, repository=goal.repository)
+                if previous is not None and attempt_id is not None:
+                    # Require adjacent attempts and a settled failure, even across concurrent planners.
+                    rows = self._goals.control_store.list_goal_planning_usage(goal.id)
+                    if (len(rows) >= 2 and rows[-1]["id"] == attempt_id and rows[-1]["status"] == "RUNNING"
+                            and rows[-2]["goal_revision"] == goal.revision and rows[-2]["status"] == "FAILED"
+                            and (rows[-2]["id"], rows[-2]["error"]) == previous):
+                        prompt += "\n\n" + _REPLAN_HINTS[previous[1]]
                 if can_dispatch is not None and not can_dispatch():
                     raise TaskStoreError("research_campaign_dispatch_closed")
                 output = self._runner(
@@ -608,6 +634,8 @@ class AgentPlanner:
                 text, job.usage = output.text, output.usage
             else:
                 text = output
+            # Only validation of returned output can qualify, never a runner error with a similar message.
+            job.attempt_id = attempt_id
             try:
                 plan = extract_plan(text)
             except TaskStoreError:

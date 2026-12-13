@@ -1054,7 +1054,7 @@ class _TaskHandler(BaseHTTPRequestHandler):
                     if self.agent_planner is None:
                         raise TaskStoreError("agent_planner_unavailable")
                     self._send_json(HTTPStatus.ACCEPTED,
-                                    self.agent_planner.start(segments[2], expected_revision=revision))
+                                    self.agent_planner.start(segments[2], expected_revision=revision, explicit_request=True))
                     return
                 if action == "launch":
                     goal = self.goal_service.launch(

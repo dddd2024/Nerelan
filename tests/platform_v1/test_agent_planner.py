@@ -374,6 +374,130 @@ def test_planner_only_runs_for_agent_team_goals(tmp_path):
     assert calls == []
 
 
+def test_explicit_replan_uses_only_fixed_guidance_and_stops_after_success(tmp_path):
+    goals, goal = _goals()
+    bad = {"tasks": [
+        {"id": "A", "title": "Produce", "instruction": "Synthetic note"},
+        {"id": "B", "title": "Consume", "instruction": "Read it", "dependencies": ["A"],
+         "artifact_input": {"plan_task_id": "A"}},
+    ]}
+    outputs = iter([bad, bad, PLAN, PLAN])
+    planner, calls = _planner(tmp_path, goals, lambda **_: json.dumps(next(outputs)))
+    for count, expected in enumerate(("FAILED", "FAILED", "PLANNED", "PLANNED"), 1):
+        status = planner.start(goal.id, expected_revision=1, background=False, explicit_request=True)
+        assert status["status"] == expected and len(calls) == count
+    original = build_planner_prompt(objective=goal.objective, repository=goal.repository)
+    corrected = original + (
+        "\n\nPrevious plan failed validation. Check validation_checks on both the producer and the consumer of each artifact."
+    )
+    assert [call["prompt"] for call in calls] == [original, corrected, corrected, original]
+    assert goals.store.count_tasks() == 0
+
+
+def test_explicit_replan_replaces_invalid_kind_excerpt_with_fixed_hint(tmp_path):
+    goals, goal = _goals()
+    bad = {"tasks": [{"id": "A", "kind": "synthetic-invalid-kind", "title": "A", "instruction": "Draft"}]}
+    planner, calls = _planner(tmp_path, goals, lambda **_: json.dumps(bad))
+    for _ in range(2):
+        status = planner.start(goal.id, expected_revision=1, background=False, explicit_request=True)
+        assert status["error"] == "invalid_task_kind"
+    assert len(calls) == 2
+    assert calls[1]["prompt"] == (
+        calls[0]["prompt"] + "\n\nPrevious plan failed validation. Choose each task kind from the allowed kinds above."
+    )
+
+
+@pytest.mark.parametrize("case", ["automatic", "first_automatic", "changed", "success", "newer", "timeout",
+                                  "auth", "unsettled", "restart"])
+def test_replan_does_not_reuse_stale_or_unconfirmed_feedback(tmp_path, monkeypatch, case):
+    goals, goal = _goals()
+    control = goals.control_store
+    bad = {"tasks": [{"id": "A", "kind": "synthetic-invalid-kind", "title": "A", "instruction": "Draft"}]}
+    planner, calls = _planner(tmp_path, goals, lambda **_: json.dumps(bad))
+    if case == "unsettled":
+        monkeypatch.setattr(control, "settle_planning_usage", lambda *a, **kw: None)
+    status = planner.start(goal.id, expected_revision=1, background=False, explicit_request=case != "first_automatic")
+    assert status["error"] == "invalid_task_kind"
+    if case == "changed":
+        goal = goals.amend(goal.id, expected_revision=1, objective="Update the status page")
+    elif case == "success":
+        goals.plan(goal.id, expected_revision=1, tasks=PLAN["tasks"])
+    elif case in {"newer", "auth", "timeout"}:
+        control.record_planning_usage(goal.id, goal_revision=1, executor_kind="codex", binding_ref="fixture",
+                                     status="FAILED", usage_status="unknown",
+                                     error={"newer": "invalid_task_kind", "auth": "authentication_failed",
+                                            "timeout": "timeout"}[case])
+    elif case == "restart":
+        planner, calls = _planner(tmp_path, goals, lambda **_: json.dumps(bad))
+    planner.start(goal.id, expected_revision=goal.revision, background=False, explicit_request=case != "automatic")
+    assert calls[-1]["prompt"] == build_planner_prompt(objective=goal.objective, repository=goal.repository)
+
+
+def test_explicit_replan_duplicate_joins_running_attempt_and_other_goal_starts_clean(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    goals, goal = _goals()
+    other = goals.create({"objective": goal.objective, "repository": goal.repository,
+                          "idempotency_key": "other", "executor_kind": "opencode",
+                          "orchestration_mode": "agent_team", "binding_ref": ""})
+    entered, release = Event(), Event()
+
+    def runner(**kwargs):
+        if len(calls) == 1:
+            return json.dumps({"tasks": [{"id": "A", "title": "A", "instruction": "Draft", "kind": "invalid"}]})
+        if len(calls) == 3:
+            entered.set()
+            assert release.wait(10)
+        return json.dumps(PLAN)
+
+    planner, calls = _planner(tmp_path, goals, runner)
+    options = dict(expected_revision=1, explicit_request=True, background=False)
+    assert planner.start(goal.id, **options)["error"] == "invalid_task_kind"
+    assert planner.start(other.id, **options)["status"] == "PLANNED"
+    assert calls[1]["prompt"] == calls[0]["prompt"]
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        retry = pool.submit(planner.start, goal.id, **options)
+        try:
+            assert entered.wait(10)
+            assert planner.start(goal.id, **options)["status"] == "RUNNING"
+        finally:
+            release.set()
+        assert retry.result()["status"] == "PLANNED"
+    assert len(calls) == 3 and calls[2]["prompt"].endswith("Choose each task kind from the allowed kinds above.")
+    assert len(goals.control_store.list_goal_planning_usage(goal.id)) == 2
+    assert goals.store.count_tasks() == 0
+
+
+def test_explicit_replan_ignores_late_settlement_after_newer_timeout(tmp_path, monkeypatch):
+    goals, goal = _goals()
+    control = goals.control_store
+    pending = []
+    bad = {"tasks": [{"id": "A", "title": "A", "instruction": "Draft", "kind": "invalid"}]}
+    planner, calls = _planner(tmp_path, goals, lambda **_: json.dumps(bad))
+    with monkeypatch.context() as patch:
+        patch.setattr(control, "settle_planning_usage", lambda *a, **kw: pending.append((a, kw)))
+        planner.start(goal.id, expected_revision=1, explicit_request=True, background=False)
+    control.record_planning_usage(goal.id, goal_revision=1, executor_kind="codex", binding_ref="fixture",
+                                  status="FAILED", usage_status="unknown", error="timeout")
+    args, kwargs = pending.pop()
+    control.settle_planning_usage(*args, **kwargs)
+    planner.start(goal.id, expected_revision=1, explicit_request=True, background=False)
+    assert len(calls) == 2 and calls[1]["prompt"] == calls[0]["prompt"]
+
+
+def test_explicit_replan_ignores_runner_error_mimicking_validation(tmp_path):
+    goals, goal = _goals()
+
+    def runner(**kwargs):
+        raise TaskStoreError("invalid_task_kind:synthetic diagnostic")
+
+    planner, calls = _planner(tmp_path, goals, runner)
+    for _ in range(2):
+        assert planner.start(goal.id, expected_revision=1, explicit_request=True, background=False)["status"] == "FAILED"
+    assert len(calls) == 2 and calls[1]["prompt"] == calls[0]["prompt"]
+
+
 def test_planned_chain_hands_artifacts_to_dependent_tasks(tmp_path):
     checks = [{"profile_id": "python_pytest", "working_directory": "."}]
     chain = {"tasks": [
