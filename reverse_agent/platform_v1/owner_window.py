@@ -689,6 +689,18 @@ class OwnerWindowAdmission:
             else:
                 add("active_window", "", f"appending to {target.id}" if target is not None
                     else f"separate run beside {len(windows)} active runs" if separate and windows else "none")
+            # Only a new landing window checks every bound Goal for GitHub eligibility.
+            # Appending local research to an existing run keeps its local-only receipt.
+            if not held and target is None and OWNER_LANDING_CAPABILITY in envelope["capabilities"]:
+                for goal_id in goal_ids:
+                    try:
+                        control.require_github_goal(goal_id)
+                    except TaskStoreError as exc:
+                        add("goals", str(exc))
+                        if str(exc) == "research_goal_local_only":
+                            warnings.append({"warning": str(exc), "goal_id": goal_id,
+                                             "detail": "本地科研目标不能新建带自动合并权限的窗口。请选择「试跑」并重新确认。"})
+                        return result
             if holds["stale"]:
                 warnings.append({"warning": "stale_claims_retired",
                                  "detail": f"{holds['stale']} expired claims of closed windows no longer hold "

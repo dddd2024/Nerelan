@@ -1562,6 +1562,33 @@ class TestPreflight:
     def by_check(self, report):
         return {check["check"]: check for check in report["checks"]}
 
+    def test_new_landing_window_refuses_local_research_before_confirmation(self, setup, tmp_path):
+        import subprocess
+
+        def git(*args):
+            return subprocess.check_output(["git", "-C", str(tmp_path), *args], text=True).strip()
+
+        git("init", "-b", "main")
+        git("-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
+            "-c", "commit.gpgSign=false", "commit", "--allow-empty", "-m", "local source")
+        host = setup.host
+        goal = host._control_store.create_research_goal(
+            campaign_id="local", round_number=1, repository="owner/repo", executor_kind="codex",
+            binding_ref="pinned", objective="Document the archive", base_commit=git("rev-parse", "HEAD"),
+        )
+        goal = host._goal_service.plan(goal.id, expected_revision=goal.revision, tasks=[
+            {"id": "T001", "title": "Document", "instruction": "Document the archive"},
+        ]).goal
+        admission = host._owner_window_admission
+        request = admission.card_request([goal.id])["request"]
+        report = admission.preflight(**request)
+        assert not report["ok"] and "card_digest" not in report
+        assert self.by_check(report)["goals"]["reason"] == "research_goal_local_only"
+        assert any("试跑" in warning["detail"] for warning in report["warnings"])
+        assert request["continuous"] and "land_reviewed_pr" in request["capabilities"]
+        assert admission.preflight(**admission.card_request([goal.id], "trial")["request"])["ok"]
+        untouched(setup, goal)
+
     def test_a_clean_scope_reports_ok_with_the_expected_models_and_changes_nothing(self, setup):
         a, b = setup.planned("a", "codex", "pinned"), setup.planned("b", "opencode", "free", tasks=2)
         report = setup.host._owner_window_admission.preflight([a.id, b.id], **REQUEST)
