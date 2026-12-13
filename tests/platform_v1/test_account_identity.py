@@ -73,6 +73,44 @@ def test_unattributed_group_error_does_not_invent_account_evidence():
     assert h._limit_hit_until(connection, bindings[0]) is None
 
 
+def test_direct_hold_resolution_does_not_reload_the_catalog_per_variant():
+    h, db, bindings, connection = make_host()
+    bindings.extend(dict(bindings[3], binding_id=f"other-{i}") for i in range(100))
+    calls = []
+    h._store.list_connections_public = lambda: calls.append("connections") or [connection]
+    h._routing_groups = lambda: calls.append("groups") or GROUPS
+    fail(db, "group", "429 upstream raccoon/a")
+    assert h._limit_hit_until(connection, bindings[0]) is not None
+    assert calls.count("connections") <= 1
+    assert calls.count("groups") <= 1
+
+
+def test_an_allowance_scoped_model_does_not_inherit_another_models_group_error(monkeypatch):
+    h, db, bindings, connection = make_host()
+    fail(db, "group", "429 upstream raccoon/a")
+    from reverse_agent.platform_v1 import resource_allowances
+    monkeypatch.setattr(resource_allowances, "account_windows_gate", lambda _: False)
+    assert h._limit_hit_until(connection, bindings[1]) is None
+    assert h._limit_hit_until(connection, bindings[0]) is not None
+
+
+def test_an_unknown_group_keeps_its_own_refusal_without_blocking_siblings():
+    h, db, bindings, connection = make_host()
+    h._routing_groups = lambda: {}
+    fail(db, "group", "429")
+    assert h._limit_hit_until(connection, bindings[2]) is not None
+    assert h._limit_hit_until(connection, bindings[0]) is None
+
+
+def test_an_explicit_group_concurrency_limit_survives_member_account_counting():
+    h, db, bindings, connection = make_host()
+    db.execute("INSERT INTO tasks (id, binding_ref, status) VALUES ('g', 'group', 'RUNNING')")
+    limits = {"group:shared": {"max_in_flight": 1}, "raccoon": {"max_in_flight": 2}}
+    counts = h._in_flight_by_upstream({b["binding_id"]: b for b in bindings},
+                                      {"magpie": connection}, pool_limits=limits)
+    assert counts["group:shared"] == counts["account:r1"] == 1
+
+
 def test_direct_and_group_in_flight_share_account_counters_and_router_cap():
     h, db, bindings, connection = make_host()
     for key in ("direct", "group"):
