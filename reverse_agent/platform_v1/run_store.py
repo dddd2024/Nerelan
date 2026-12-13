@@ -1586,21 +1586,17 @@ class TaskStore:
                             or goal["artifact_digest"] != document["goal_artifact_digest"]
                             or len(retained) != 1 or retained[0]["value"] != document["producer_digest"]):
                         raise TaskStoreError("artifact_producer_changed_before_bind")
-                if category == "FunctionalContract":
-                    rows = self._conn.execute(
-                        "SELECT value, status, detail, raw_json_digest, label FROM task_evidence "
-                        "WHERE task_id = ? AND category = ?", (task_id, category),
-                    ).fetchall()
-                    if rows and (len(rows) != 1 or tuple(rows[0]) != (identity, status, detail, identity, label)):
-                        raise TaskStoreError("functional_contract_conflict")
-                else:
-                    rows = self._conn.execute(
-                        "SELECT value, status, detail, raw_json_digest FROM task_evidence "
-                        "WHERE task_id = ? AND category = ? AND label = ?", (task_id, category, label),
-                    ).fetchall()
+                # There is one functional contract per task, regardless of
+                # label. Other evidence stays scoped to the existing label.
+                rows = self._conn.execute(
+                    "SELECT value, status, detail, raw_json_digest, label FROM task_evidence "
+                    "WHERE task_id = ? AND category = ? AND (label = ? OR category = 'FunctionalContract')",
+                    (task_id, category, label),
+                ).fetchall()
                 if rows:
-                    if category != "FunctionalContract" and (
-                            len(rows) != 1 or tuple(rows[0]) != (identity, status, detail, identity)):
+                    if len(rows) != 1 or tuple(rows[0]) != (identity, status, detail, identity, label):
+                        if category == "FunctionalContract":
+                            raise TaskStoreError("functional_contract_conflict")
                         raise TaskStoreError("artifact_binding_conflict")
                 else:
                     self.add_evidence(task_id, category=category, label=label, value=identity,

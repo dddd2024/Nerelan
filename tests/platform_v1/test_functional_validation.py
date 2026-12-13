@@ -129,6 +129,27 @@ def test_contract_freeze_participates_in_outer_transaction(contract_store):
     assert fv.load_contract(store.get_task(task.id)) is None
 
 
+@pytest.mark.parametrize("in_transaction", [False, True])
+@pytest.mark.parametrize("column", ["label", "detail"])
+def test_repeated_freeze_requires_the_exact_approved_record(contract_store, in_transaction, column):
+    import json
+    store, task, goal, plan = contract_store
+    contract = fv.freeze_contract(store, task, goal=goal, plan_task=plan, base_commit="b" * 40)
+    change = "other" if column == "label" else json.dumps(contract, indent=2)
+    store._conn.execute(f"UPDATE task_evidence SET {column} = ? WHERE task_id = ?", (change, task.id))
+    before = store.get_task(task.id).evidence_refs
+    if in_transaction:
+        store._conn.execute("BEGIN IMMEDIATE")
+    try:
+        with pytest.raises(TaskStoreError, match="functional_contract_conflict"):
+            fv.freeze_contract(store, task, goal=goal, plan_task=plan, base_commit="b" * 40)
+        assert store._conn.in_transaction is in_transaction
+        assert store.get_task(task.id).evidence_refs == before
+    finally:
+        if in_transaction:
+            store._conn.execute("ROLLBACK")
+
+
 def test_actual_pytest_accepts_the_changed_artifact_and_preserves_real_index(implementation):
     root, base, store, task_id = implementation
     index = root / ".git/index"
