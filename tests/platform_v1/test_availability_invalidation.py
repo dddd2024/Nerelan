@@ -7,6 +7,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from reverse_agent.platform_v1.model_availability import AvailabilityCache, NO_CREDITS, observation
@@ -35,6 +37,66 @@ def _connection(base_url: str = "https://relay.example/v1", updated_at: str = "2
         "enabled": True,
         "updated_at": updated_at,
     }
+
+@pytest.fixture
+def signed_in_host(monkeypatch):
+    from reverse_agent.platform_v1.trusted_host import CombinedTrustedHost
+
+    host = object.__new__(CombinedTrustedHost)
+    host._availability_cache = AvailabilityCache()
+    host._availability_invalidation = lambda *args, **kwargs: (None, None, None)
+    host._store = SimpleNamespace(get_executor_public=lambda _: {"readiness_status": "managed_login_ready"})
+    host._availability_probe = lambda *_: pytest.fail("readiness must not cause a probe")
+    monkeypatch.setenv("REVERSE_AGENT_MAGPIE_URL", "http://127.0.0.1:3425")
+    return host
+
+
+@pytest.mark.parametrize("executor,provider", [("codex", "codex"), ("claude_code", "claude-code")])
+@pytest.mark.parametrize("method", ["none", "api_key"])
+def test_signed_in_cli_does_not_promote_a_relay(signed_in_host, executor, provider, method, monkeypatch):
+    host = signed_in_host
+    now = 1_800_000_000
+    monkeypatch.setattr("reverse_agent.platform_v1.model_availability.time.time", lambda: now)
+    binding = dict(_binding(), executor_id=executor)
+    relay = dict(_connection(), auth_method=method, executor_provider_id="openai-compatible")
+    if method == "none":
+        relay["base_url"] = "http://127.0.0.1:3425/v1"
+    options = dict(allow_paid=False, cost_class="subscription", history=[], probe_allowed=True)
+
+    def read(connection, runnable=True):
+        return host._routing_availability(binding, connection, runnable=runnable, **options)
+
+    assert read(relay)["state"] == "UNKNOWN"
+    for entry in (observation(now=now - 30, error="transient"), observation(now=now - 10, success=True)):
+        host._availability_cache.remember(binding, relay, entry)
+        assert read(relay) == entry
+    native = dict(_connection(), auth_method="external_cli_session", executor_provider_id=provider)
+    assert read(native, runnable=False)["state"] == "UNKNOWN"
+    assert read(native) == {"state": "READY", "reason": "managed_login_ready"}
+    assert read(dict(native, executor_provider_id="other"))["state"] == "UNKNOWN"
+
+
+def test_cli_login_does_not_prove_recovery_after_a_gateway_refusal(signed_in_host, monkeypatch):
+    from reverse_agent.platform_v1.model_availability import codex_pool_no_match_classification
+
+    group = dict(_binding("route", "group/alpha"), executor_id="codex")
+    relay = dict(_connection("http://127.0.0.1:3425/v1"), auth_method="none")
+    reason = codex_pool_no_match_classification(binding_ref="route", model_id=group["model_id"],
+        connection_id=relay["connection_id"], base_url=relay["base_url"], auth_method="none")
+    assert reason
+    failed_at = 1_800_000_000
+    failure = {"status": "FAILED", "failure_classification": reason, "failure_detail": "",
+               "updated_at": datetime.fromtimestamp(failed_at, timezone.utc).isoformat()}
+    host = signed_in_host
+    options = dict(allow_paid=False, cost_class="free", runnable=True, probe_allowed=True)
+    for elapsed, expected in [(600, "UNAVAILABLE"), (1801, "UNKNOWN")]:
+        monkeypatch.setattr("reverse_agent.platform_v1.model_availability.time.time", lambda: failed_at + elapsed)
+        actual = host._routing_availability(group, relay, history=[failure], **options)
+        assert actual["state"] == expected
+    external = dict(_connection(), auth_method="external_cli_session", executor_provider_id="opencode")
+    assert host._routing_availability(_binding(), external, history=[], **options) == {
+        "state": "READY", "reason": "external_session_ready"}
+
 
 def test_group_no_matching_binding_holds_only_verified_gateway_route(monkeypatch):
     from reverse_agent.platform_v1.model_availability import codex_pool_no_match_classification

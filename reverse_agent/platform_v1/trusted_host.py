@@ -1856,7 +1856,9 @@ class CombinedTrustedHost:
                                           POOL_NO_MATCH_TTL_SECONDS, codex_pool_no_match_classification,
                                           no_credits_ttl,
                                           REVIEW_REFUSED_RE, REVIEW_REFUSED_TTL_SECONDS,
-                                          no_credits_error, observation, native_owner_account)
+                                          no_credits_error, observation)
+        from ..model_access.contracts import NATIVE_CLI_PROVIDER_FOR_EXECUTOR
+        from .subscription_gateway import is_native_route
         if "native_codex_catalog_authority" in binding:
             # A saved binding can outlive its listing, or be replaced during selection.
             if not self._store.native_codex_evidence_matches(binding, connection):
@@ -1963,18 +1965,20 @@ class CombinedTrustedHost:
             pool_verifier = getattr(self, "_pool_verifier", None)
             if pool_verifier is not None and hasattr(pool_verifier, "clear_tried"):
                 pool_verifier.clear_tried(binding.get("binding_id"))
-        if native_owner_account(binding, connection) and result["state"] in {"UNKNOWN", "TRANSIENT"}:
-            if runnable is None:
-                runnable = binding["binding_id"] in self._runnable_bindings()
-            if runnable:
-                # A relay executor can be runnable without a native login. Do not
-                # label that API connection as a managed native account.
-                executor = self._store.get_executor_public(binding["executor_id"])
-                if executor.get("readiness_status") == "managed_login_ready":
-                    return {"state": "READY", "reason": "managed_login_ready"}
-                if (connection.get("auth_method") == "external_cli_session"
-                        and binding["executor_id"] not in {"codex", "claude_code"}):
-                    return {"state": "READY", "reason": "external_session_ready"}
+        # Probe protection also covers relay executors. A local login only
+        # establishes readiness on the connection that actually uses it.
+        if connection.get("auth_method") != "external_cli_session" or result["state"] not in {"UNKNOWN", "TRANSIENT"}:
+            return result
+        if runnable is None:
+            runnable = binding["binding_id"] in self._runnable_bindings()
+        if not runnable:
+            return result
+        executor_id = binding["executor_id"]
+        if executor_id not in NATIVE_CLI_PROVIDER_FOR_EXECUTOR:
+            return {"state": "READY", "reason": "external_session_ready"}
+        if (is_native_route(executor_id, connection)
+                and self._store.get_executor_public(executor_id).get("readiness_status") == "managed_login_ready"):
+            return {"state": "READY", "reason": "managed_login_ready"}
         return result
 
     def _codex_pool_success_at(self, row: Mapping[str, Any], pool_route: str) -> float | None:
