@@ -8,6 +8,7 @@ import logging
 import math
 import os
 from pathlib import Path
+import re
 import sqlite3
 import subprocess
 import threading
@@ -590,8 +591,18 @@ class UnattendedCoordinator:
         if not matched_prior:
             return False
         observed = self.landing_loop.github.observe_pr(dict(landing))
-        return (observed.get("state") == "OPEN" and observed.get("draft") is True
-                and observed.get("head_sha") in {landing.get("head_sha"), accepted["commit"]})
+        # A repair may have crashed after its own push. Only the previous
+        # or repaired head can be resumed. Park confirmed drift once.
+        head = observed.get("head_sha")
+        if (observed.get("state") == "OPEN" and observed.get("draft") is True
+                and head in (landing.get("head_sha"), accepted["commit"])):
+            return True
+        if (observed.get("state") in ("OPEN", "CLOSED") and type(observed.get("draft")) is bool
+                and observed.get("repository") and observed["repository"] == landing.get("repository")
+                and observed.get("base_branch") == "main"
+                and isinstance(head, str) and re.fullmatch(r"[0-9a-f]{40}", head)):
+            self.control_store.park_changed_review_draft(landing)
+        return False
 
     def _advance_landing(self, *windows):
         if self.landing_loop is None:

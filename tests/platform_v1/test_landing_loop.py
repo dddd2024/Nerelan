@@ -71,6 +71,42 @@ def setup_loop(path, *, capabilities=("land_reviewed_pr",), repository="dddd2024
     return store, window, state, fake, loop
 
 
+@pytest.mark.parametrize("case", ["idle", "waiting", "tick", "comment", "claim", "unknown",
+                                   "newer", "another_reason", "complete", "superseded"])
+def test_park_changed_review_draft_preserves_other_authority(tmp_path, case):
+    control, window, state, _, _ = setup_loop(tmp_path / "tasks.sqlite3")
+    identity = state["identity"]
+    try:
+        phase = "WAITING" if case in {"waiting", "tick", "comment", "claim", "unknown"} else "BLOCKED"
+        snapshot = control.schedule_landing(identity, expected_phase="PENDING", phase=phase)
+        if case == "tick":
+            assert control.lease_landing_tick(identity, 1000)
+        elif case in {"comment", "claim", "unknown"}:
+            op = "review_comment" if case == "comment" else "update_branch"
+            claim = control.claim_landing_operation(identity, op, window_id=window.id)
+            assert claim
+            if case != "claim":
+                control.record_landing_outcome(identity, op, claim,
+                    outcome="UNKNOWN" if case == "unknown" else "SUCCEEDED", evidence={"head": state["head_sha"]})
+        elif case == "newer":
+            control.ensure_landing(repository=state["repository"], goal_id=state["goal_id"],
+                                   pr_number=1266, head_sha="b" * 40, review_round=2)
+        elif case in {"another_reason", "complete", "superseded"}:
+            control.finish_landing_tick(identity, "BLOCKED" if case == "another_reason" else case.upper(),
+                                        "preserve", 0)
+        before = control.get_landing(identity)
+        outstanding = control.pending_landing_operations(identity)
+        control.park_changed_review_draft(snapshot)
+        after = control.get_landing(identity)
+        if case in {"idle", "waiting"}:
+            assert after == dict(before, phase="BLOCKED", parking_reason="publication_pr_head_or_draft_mismatch")
+        else:
+            assert after == before
+        assert control.pending_landing_operations(identity) == outstanding
+    finally:
+        control.task_store._conn.close()
+
+
 def test_reopen_and_reconcile_interrupted_operation(tmp_path):
     path = tmp_path / "tasks.sqlite3"
     store, window, state, fake, loop = setup_loop(path)
@@ -1740,6 +1776,24 @@ def test_republishes_uncommented_blocked_head_and_routed_adapter_fallback(tmp_pa
     landing = {"identity": "i", "phase": "BLOCKED", "parking_reason": "", "head_sha": "a" * 40}
     assert coordinator._republishes_uncommented_blocked_head(
         goal, SimpleNamespace(id="new", execution_id="exec-new"), {"commit": "b" * 40}, landing) is True
+
+    # A successful repair of an old head cannot advance a branch now owned
+    # by a separate correction. An incomplete read must remain retryable.
+    parked = []
+    coordinator.control_store.park_changed_review_draft = parked.append
+    landing.update(repository="owner/repository")
+    observed = {"repository": landing["repository"], "state": "OPEN", "draft": True, "base_branch": "main"}
+    coordinator.landing_loop.github.observe_pr = lambda state: observed
+
+    def reenter():
+        return coordinator._republishes_uncommented_blocked_head(
+            goal, SimpleNamespace(id="new", execution_id="exec-new"), {"commit": "b" * 40}, landing)
+
+    assert not reenter() and not parked
+    observed["head_sha"] = "b" * 40
+    assert reenter() and not parked
+    observed["head_sha"] = "c" * 40
+    assert not reenter() and parked == [landing]
 
     # RoutedLandingGitHubAdapter resolves retained worktrees via list_task_escalations when pr_number matches,
     # allows repo_dir fallback only for read-only methods, and fails closed on invoke_verdict.

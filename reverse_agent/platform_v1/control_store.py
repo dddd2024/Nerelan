@@ -684,6 +684,21 @@ class PlatformControlStore:
                 (goal_id,)).fetchone()
         return dict(row) if row else None
 
+    def park_changed_review_draft(self, state: Mapping[str, Any]) -> None:
+        """Stop recovering an unposted review once its exact Draft has changed."""
+        with self._lock:
+            self._conn.execute(
+                "UPDATE platform_landing_state SET phase='BLOCKED', "
+                "parking_reason='publication_pr_head_or_draft_mismatch' "
+                "WHERE identity=? AND phase=? AND parking_reason=? AND tick_lease_ms=0 "
+                "AND (phase='WAITING' OR (phase='BLOCKED' AND parking_reason='')) "
+                "AND identity=(SELECT identity FROM platform_landing_state WHERE goal_id=? "
+                "ORDER BY rowid DESC LIMIT 1) "
+                "AND NOT EXISTS (SELECT 1 FROM platform_landing_operations WHERE identity=? "
+                "AND (operation='review_comment' OR status IN ('CLAIMED','UNKNOWN')))",
+                (state["identity"], state["phase"], state["parking_reason"], state["goal_id"], state["identity"]),
+            )
+
     def recoverable_landing(self, goal_id: str) -> dict[str, Any]:
         """Only an execution-complete Goal parked at the authorization boundary."""
         with self._lock:

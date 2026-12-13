@@ -11,7 +11,7 @@ alters a Draft PR and never changes a Goal or Task outcome.
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -372,6 +372,38 @@ class PublicationController:
             body += "\n" + "\n".join(decisions)
         body += findings_md
         self._require_open_source(goal_id, fresh=True)
+        landing = self.control_store.landing_progress(goal_id)
+        if landing is not None and landing["head_sha"] == artifact["commit"]:
+            # A recovered reviewer is working on an already published artifact.
+            # Never push it again or search for a replacement PR by branch.
+            if (not existing or existing.status not in {"COMPLETE", "PUSHED"}
+                    or existing.commit_sha != artifact["commit"] or existing.branch != branch
+                    or existing.repository != goal.repository or existing.base_branch != base_branch
+                    or landing["repository"] != goal.repository
+                    or existing.pr_number not in {0, landing["pr_number"]}
+                    or (existing.status == "COMPLETE" and existing.pr_number != landing["pr_number"])):
+                raise TaskStoreError("publication_recovery_identity_mismatch")
+            pr = self._json(self._gh(workspace, "pr", "view", str(landing["pr_number"]),
+                "--repo", goal.repository, "--json",
+                "number,url,state,isDraft,baseRefName,headRefName,headRefOid,isCrossRepository").stdout)
+            if (not isinstance(pr, dict) or type(pr.get("number")) is not int or pr["number"] != landing["pr_number"]
+                    or not isinstance(pr.get("url"), str) or not pr["url"]
+                    or pr.get("state") not in ("OPEN", "MERGED", "CLOSED")
+                    or type(pr.get("isDraft")) is not bool or type(pr.get("isCrossRepository")) is not bool
+                    or not all(isinstance(pr.get(k), str) and pr[k] for k in ("headRefName", "baseRefName", "headRefOid"))
+                    or not re.fullmatch(r"[0-9a-f]{40}", pr["headRefOid"])):
+                raise TaskStoreError("publication_json_readback_invalid")
+            if (pr["state"] != "OPEN" or not pr["isDraft"] or pr["isCrossRepository"]
+                    or pr["headRefName"] != branch or pr["baseRefName"] != base_branch
+                    or pr["headRefOid"] != artifact["commit"]):
+                self.control_store.park_changed_review_draft(landing)
+                raise TaskStoreError("publication_pr_head_or_draft_mismatch")
+            if (self.control_store.get_publication(task_id) != existing
+                    or self.control_store.landing_progress(goal_id) != landing):
+                raise TaskStoreError("publication_recovery_identity_mismatch")
+            # Project the live identity for the review without rewriting a
+            # historical PUSHED receipt whose PR number had been cleared.
+            return replace(existing, pr_number=pr["number"], pr_url=pr["url"])
         if self._remote_branch_contains(workspace, branch, artifact["commit"]):
             # The goal branch already carries this artifact; a later step of the
             # same goal may have advanced it (#1955). Pushing it again is a

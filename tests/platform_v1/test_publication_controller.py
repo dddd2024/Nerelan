@@ -171,6 +171,63 @@ def artifact_publisher(setup):
 LATER_STEP_HEAD = "c" * 40
 
 
+@pytest.mark.parametrize("change", ["head", "ready", "closed", "merged", "base", "fork", "same",
+                                    "network", "ambiguous", "old_pushed", "matching_pushed"])
+def test_late_review_only_reuses_the_recorded_pr(review_setup, change):
+    publisher, store, goal, remote = artifact_publisher(review_setup)
+    task = review_setup[2]
+    kwargs = dict(window_id=goal.window_id, goal_id=goal.id)
+    first = publisher.publish_artifact(task, **kwargs)
+    landing = store.ensure_landing(repository=goal.repository, goal_id=goal.id, pr_number=first.pr_number,
+                                   head_sha=first.commit_sha, review_round=1)
+    store.schedule_landing(landing["identity"], expected_phase="PENDING", phase="BLOCKED")
+    pr = dict(number=first.pr_number, url=first.pr_url, state="OPEN", isDraft=True, baseRefName="main",
+              headRefName=first.branch, headRefOid=first.commit_sha, isCrossRepository=False)
+    if change in ("head", "old_pushed"):
+        pr["headRefOid"] = remote["head"] = LATER_STEP_HEAD
+    if change in ("old_pushed", "matching_pushed"):
+        # The previous host could already have lost the publication's PR link.
+        store._conn.execute("UPDATE platform_publications SET status='PUSHED', pr_number=0, pr_url='' "
+                            "WHERE task_id=?", (task,))
+    if change in ("closed", "merged"):
+        remote["pr"] = False
+        pr["state"] = change.upper()
+    if change == "ready":
+        pr["isDraft"] = False
+    if change == "base":
+        pr["baseRefName"] = "elsewhere"
+    if change == "fork":
+        pr["isCrossRepository"] = True
+    if change == "ambiguous":
+        pr.pop("isDraft")
+    before = store.get_publication(task)
+    run, seen = publisher.runner, []
+
+    def inspect(argv, cwd):
+        if argv[:3] == ("gh", "pr", "view"):
+            assert argv[3] == str(first.pr_number) and goal.repository in argv
+            seen.append(argv)
+            return CommandResult(1) if change == "network" else CommandResult(0, json.dumps(pr))
+        if argv[:2] == ("git", "merge-base"):
+            return CommandResult(0)  # a correction carries the old head as an ancestor
+        return run(argv, cwd)
+
+    publisher.runner = inspect
+    if change in ("same", "matching_pushed"):
+        recovered = publisher.publish_artifact(task, **kwargs)
+        assert recovered.pr_number == first.pr_number and recovered.pr_url == first.pr_url
+        assert recovered.status == before.status
+    else:
+        with pytest.raises(TaskStoreError):
+            publisher.publish_artifact(task, **kwargs)
+    assert store.get_publication(task) == before
+    assert len(seen) == 1 and remote["creates"] == 1 and len(remote["pushes"]) == 1
+    parked = store.get_landing(landing["identity"])
+    assert parked["phase"] == "BLOCKED"
+    expected = "" if change in {"same", "network", "ambiguous", "matching_pushed"} else "publication_pr_head_or_draft_mismatch"
+    assert parked["parking_reason"] == expected
+
+
 def remote_branch_publisher(setup, *, remote_head, visible_from=1, contains=True):
     """Publisher whose fake remote branch already carries the artifact commit."""
     store = setup[0]
