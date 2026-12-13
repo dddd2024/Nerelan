@@ -30,6 +30,22 @@ describe("GoalComposer compact progressive disclosure", () => {
     vi.unstubAllEnvs();
   });
 
+  it("explains the HTTP fixture limit even with advanced options closed, without changing the draft", async () => {
+    vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "1");
+    const onSubmit = vi.fn(async (_input: StartGoalInput) => {});
+    const user = userEvent.setup();
+    renderWithProviders(<GoalComposer compact busy={false} onSubmit={onSubmit} />);
+    await user.type(screen.getByLabelText("描述最终目标"), "检查示例文件和计划内容");
+    const advanced = screen.getByRole("button", { name: "高级" });
+    await user.click(advanced);
+    await user.selectOptions(screen.getByLabelText("执行模式"), "deterministic_fixture");
+    expect(screen.queryByText(/审阅并批准后再启动/)).not.toBeInTheDocument();
+    await user.click(advanced);
+    expect(screen.getByText(/无模型演练.*不能启动/)).toBeVisible();
+    await user.click(screen.getByLabelText("创建并审阅目标"));
+    expect(onSubmit.mock.calls[0][0]).toMatchObject({ executorKind: "deterministic_fixture", bindingRef: "" });
+  });
+
   it("submits the draft without consulting the retired delegated policy", async () => {
     vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "1");
     const policy = vi.spyOn(platformClient, "fetchApprovedPolicyIfConfigured").mockResolvedValue(null);

@@ -702,6 +702,11 @@ function isMock() {
   return import.meta.env.MODE === "test" && !import.meta.env.VITE_TASK_CLIENT_USE_HTTP;
 }
 
+// Only the mock client simulates starting a fixture Goal. HTTP windows admit model executors.
+export function isPlanOnlyFixture(kind: PlatformGoal["executor_kind"]): boolean {
+  return kind === "deterministic_fixture" && !isMock();
+}
+
 const now = new Date();
 const mockGoal: PlatformGoal = {
   id: "goal-demo-platform",

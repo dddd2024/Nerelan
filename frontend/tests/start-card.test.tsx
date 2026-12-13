@@ -33,6 +33,19 @@ beforeEach(() => {
 });
 
 describe("start card", () => {
+  it("keeps an existing fixture plan reviewable without offering a real window", () => {
+    vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "1");
+    try {
+      const card = vi.spyOn(client, "fetchOwnerWindowCard").mockResolvedValue(CARD);
+      renderWithProviders(<StartCard goal={{ ...GOAL, executor_kind: "deterministic_fixture" }} />);
+      expect(screen.getByText(/无模型演练.*不能启动/)).toBeVisible();
+      expect(screen.queryByTestId("start-button")).not.toBeInTheDocument();
+      expect(card).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("starts a continuous run with concurrency and no window caps or presets", async () => {
     const continuous = { ...CARD, preset: "continuous", request: { ...CARD.request,
       continuous: true, hours: 0, max_tasks: 0, max_token_units: 0, max_concurrent: 3 } };
