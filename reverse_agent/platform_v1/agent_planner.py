@@ -594,6 +594,20 @@ class AgentPlanner:
             work()
         return self.status(goal_id)
 
+    def _isolated_attempts(self, goal: Any, attempt_id: int) -> tuple[dict[str, Any], ...]:
+        # Check before each explicit dispatch. A peer still running now may settle
+        # after this validation fails, so the next request alone cannot prove isolation.
+        try:
+            rows = self._goals.control_store.list_goal_planning_usage(goal.id)
+            if (rows and rows[-1]["id"] == attempt_id and rows[-1]["status"] == "RUNNING"
+                    and rows[-1]["goal_revision"] == goal.revision
+                    and all(row["status"] in {"FAILED", "PLANNED"} for row in rows[:-1]
+                            if row["goal_revision"] == goal.revision)):
+                return rows
+        except Exception:  # Optional feedback must never block an authorized planning request.
+            LOG.warning("Skipping planner feedback: attempt history unavailable")
+        return ()
+
     def _run(self, job: PlanJob, goal: Any, executor_kind: str, binding_ref: str,
              source: Path, base_commit: str, can_dispatch: Callable[[], bool] | None,
              dispatch_stack: ExitStack, previous: tuple[int, str] | None) -> None:
@@ -619,13 +633,11 @@ class AgentPlanner:
                 )
                 model_id = self._binding_model(binding_ref)
                 prompt = build_planner_prompt(objective=goal.objective, repository=goal.repository)
-                if previous is not None and attempt_id is not None:
-                    # Require adjacent attempts and a settled failure, even across concurrent planners.
-                    rows = self._goals.control_store.list_goal_planning_usage(goal.id)
-                    if (len(rows) >= 2 and rows[-1]["id"] == attempt_id and rows[-1]["status"] == "RUNNING"
-                            and rows[-2]["goal_revision"] == goal.revision and rows[-2]["status"] == "FAILED"
-                            and (rows[-2]["id"], rows[-2]["error"]) == previous):
-                        prompt += "\n\n" + _REPLAN_HINTS[previous[1]]
+                rows = (self._isolated_attempts(goal, attempt_id)
+                        if job.explicit_scope is not None and attempt_id is not None else ())
+                if (previous is not None and len(rows) >= 2 and rows[-2]["goal_revision"] == goal.revision
+                        and rows[-2]["status"] == "FAILED" and (rows[-2]["id"], rows[-2].get("error")) == previous):
+                    prompt += "\n\n" + _REPLAN_HINTS[previous[1]]
                 if can_dispatch is not None and not can_dispatch():
                     raise TaskStoreError("research_campaign_dispatch_closed")
                 output = self._runner(
@@ -635,7 +647,7 @@ class AgentPlanner:
             else:
                 text = output
             # Only validation of returned output can qualify, never a runner error with a similar message.
-            job.attempt_id = attempt_id
+            job.attempt_id = attempt_id if rows else None
             try:
                 plan = extract_plan(text)
             except TaskStoreError:

@@ -408,12 +408,21 @@ def test_explicit_replan_replaces_invalid_kind_excerpt_with_fixed_hint(tmp_path)
 
 
 @pytest.mark.parametrize("case", ["automatic", "first_automatic", "changed", "success", "newer", "timeout",
-                                  "auth", "unsettled", "restart"])
+                                  "auth", "unsettled", "restart", "missing_first", "missing_retry"])
 def test_replan_does_not_reuse_stale_or_unconfirmed_feedback(tmp_path, monkeypatch, case):
     goals, goal = _goals()
     control = goals.control_store
     bad = {"tasks": [{"id": "A", "kind": "synthetic-invalid-kind", "title": "A", "instruction": "Draft"}]}
     planner, calls = _planner(tmp_path, goals, lambda **_: json.dumps(bad))
+    if case in {"missing_first", "missing_retry"}:
+        history = control.list_goal_planning_usage
+
+        def interrupted_read(goal_id):
+            if len(calls) == (0 if case == "missing_first" else 1):
+                raise TaskStoreError("history_unavailable")
+            return history(goal_id)
+
+        monkeypatch.setattr(control, "list_goal_planning_usage", interrupted_read)
     if case == "unsettled":
         monkeypatch.setattr(control, "settle_planning_usage", lambda *a, **kw: None)
     status = planner.start(goal.id, expected_revision=1, background=False, explicit_request=case != "first_automatic")
@@ -467,6 +476,54 @@ def test_explicit_replan_duplicate_joins_running_attempt_and_other_goal_starts_c
     assert len(calls) == 3 and calls[2]["prompt"].endswith("Choose each task kind from the allowed kinds above.")
     assert len(goals.control_store.list_goal_planning_usage(goal.id)) == 2
     assert goals.store.count_tasks() == 0
+
+
+@pytest.mark.parametrize("peer", ["earlier_running", "earlier_late_timeout", "later_running"])
+def test_explicit_replan_ignores_overlapping_planner_on_another_connection(tmp_path, peer):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    db = str(tmp_path / "shared.sqlite")
+    goals, goal = _goals(db)
+    other_store = TaskStore(db)
+    other = GoalService(store=other_store, control_store=PlatformControlStore(other_store))
+    entered, release = Event(), Event()
+
+    def slow(**kwargs):
+        entered.set()
+        assert release.wait(20)
+        raise TaskStoreError("opencode_execution_timeout")
+
+    a, a_calls = _planner(tmp_path, other, slow)
+    bad = {"tasks": [{"id": "A", "title": "A", "instruction": "Draft", "kind": "invalid"}]}
+    outputs = iter([bad, PLAN])
+    b, b_calls = _planner(tmp_path, goals, lambda **_: json.dumps(next(outputs)))
+    options = dict(expected_revision=1, explicit_request=True, background=False)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            if peer == "later_running":
+                assert b.start(goal.id, **options)["error"] == "invalid_task_kind"
+            pending = pool.submit(a.start, goal.id, **options)
+            try:
+                assert entered.wait(20)
+                if peer != "later_running":
+                    assert b.start(goal.id, **options)["error"] == "invalid_task_kind"
+                if peer == "earlier_late_timeout":
+                    release.set()
+                    assert pending.result()["error"] == "opencode_execution_timeout"
+                rows = goals.control_store.list_goal_planning_usage(goal.id)
+                errors = ["opencode_execution_timeout" if release.is_set() else "", "invalid_task_kind"]
+                assert [row["error"] for row in rows] == (errors[::-1] if peer == "later_running" else errors)
+                assert b.start(goal.id, **options)["status"] == "PLANNED"
+            finally:
+                release.set()
+            assert pending.result()["error"] == "opencode_execution_timeout"
+        assert len(a_calls) == 1 and len(b_calls) == 2
+        assert goals.store.count_tasks() == 0
+        assert b_calls[1]["prompt"] == b_calls[0]["prompt"]
+    finally:
+        other_store._conn.close()
+        goals.store._conn.close()
 
 
 def test_explicit_replan_ignores_late_settlement_after_newer_timeout(tmp_path, monkeypatch):
