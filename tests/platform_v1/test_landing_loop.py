@@ -96,6 +96,11 @@ def test_park_changed_review_draft_preserves_other_authority(tmp_path, case):
                                         "preserve", 0)
         before = control.get_landing(identity)
         outstanding = control.pending_landing_operations(identity)
+        if case in {"idle", "waiting"}:
+            control.require_unposted_review(snapshot)
+        else:
+            with pytest.raises(TaskStoreError, match="landing_recovery_state_changed"):
+                control.require_unposted_review(snapshot)
         control.park_changed_review_draft(snapshot)
         after = control.get_landing(identity)
         if case in {"idle", "waiting"}:
@@ -446,6 +451,7 @@ class ProgressGitHub(FakeGitHubAdapter):
         if self.fail:
             raise GitHubAdapterError("rate_limit")
         return dict(repository=state["repository"], head_sha=self.head, main_sha=self.main,
+                    head_branch="nerelan/" + state.get("goal_id", "fixture"), head_repository=state["repository"],
                     base_branch="main", state="OPEN", draft=self.draft, behind=self.behind,
                     merged=self.merged, merge_commit="d" * 40 if self.merged else None,
                     changed_paths=self.paths, body=self.body)
@@ -1314,6 +1320,98 @@ def _coordinator_toolless_harness(toolless, monkeypatch):
     return s, control, goal, producer, retained, github, goals, coordinator, now
 
 
+def test_late_review_recovers_the_exact_publication_without_a_second_draft(toolless, review_setup, monkeypatch):
+    from reverse_agent.platform_v1.live_landing import LiveLandingGitHubAdapter, RoutedLandingGitHubAdapter
+    from test_publication_controller import artifact_publisher, CommandResult
+
+    s, control, goal, producer, retained, github, _, worker, _ = _coordinator_toolless_harness(toolless, monkeypatch)
+    assert s["service"].execute_durable_single(task_id=s["consumer"], workspace_root=s["root"]).success
+    control.refresh_goal_status(goal.id)
+    publisher, _, _, remote = artifact_publisher(review_setup)
+    published = publisher.publish_artifact(producer.id, window_id=goal.window_id, goal_id=goal.id)
+    state = control.ensure_landing(repository=goal.repository, goal_id=goal.id, pr_number=published.pr_number,
+                                   head_sha=retained["commit"], review_round=1)
+    control.schedule_landing(state["identity"], expected_phase="PENDING", phase="BLOCKED")
+    control._conn.execute("UPDATE platform_publications SET status='PUSHED',pr_number=0,pr_url='' WHERE task_id=?",
+                          (producer.id,))
+    runner = publisher.runner
+
+    def read_pr(argv, cwd):
+        if argv[:3] == ("gh", "pr", "view"):
+            return CommandResult(0, json.dumps(dict(number=published.pr_number, url=published.pr_url,
+                state="OPEN", isDraft=True, headRefName=published.branch, baseRefName="main",
+                headRefOid=published.commit_sha, isCrossRepository=False)))
+        return runner(argv, cwd)
+
+    publisher.runner = read_pr
+    worker.publication = publisher
+    worker.landing_loop.github = RoutedLandingGitHubAdapter(control)
+    monkeypatch.setattr(LiveLandingGitHubAdapter, "_run", lambda *a, **kw: pytest.fail("unexpected GitHub operation"))
+    observed = github.observe_pr(state)
+    monkeypatch.setattr(LiveLandingGitHubAdapter, "observe_pr", lambda self, state: observed.copy())
+    monkeypatch.setattr(LiveLandingGitHubAdapter, "post_review_comment",
+                        lambda self, *args: github.post_review_comment(*args))
+    monkeypatch.setattr(LiveLandingGitHubAdapter, "reconcile_review_comment",
+                        lambda self, *args: github.reconcile_review_comment(*args))
+    monkeypatch.setattr(worker.landing_loop, "_resolve_quietly", lambda *a, **kw: None)
+    window = control.get_window(goal.window_id)
+    # A stale first-publication scan cannot reopen a completed landing, and
+    # a future deadline is not bypassed just because the review arrived.
+    control.finish_landing_tick(state["identity"], "COMPLETE", "", 0)
+    with pytest.raises(TaskStoreError, match="landing_recovery_state_changed"):
+        worker.landing_loop.publish_and_review(producer.id, window_id=goal.window_id,
+            publication=publisher, goals=worker.goals, execution=s["service"], workspace_root=s["root"])
+    assert control.get_landing(state["identity"])["phase"] == "COMPLETE"
+    control.finish_landing_tick(state["identity"], "WAITING", "", control_module._utc_now_ms() + 60000)
+    assert not worker._publish_ready(window)
+    assert control.get_landing(state["identity"])["next_attempt_ms"] > control_module._utc_now_ms()
+    assert not github.comments and control.get_publication(producer.id).pr_number == 0
+    control.finish_landing_tick(state["identity"], "BLOCKED", "", 0)
+    # A recovery scan must not fall through to a first publication if another
+    # actor finishes this landing between eligibility and the controller.
+    with monkeypatch.context() as race:
+        allowed = worker._can_resume_parked_review
+
+        def finish_after_scan(*args):
+            assert allowed(*args)
+            control.finish_landing_tick(state["identity"], "COMPLETE", "", 0)
+            return True
+
+        race.setattr(worker, "_can_resume_parked_review", finish_after_scan)
+        assert not worker._publish_ready(window)
+        assert control.get_landing(state["identity"])["phase"] == "COMPLETE"
+        assert not github.comments and remote["creates"] == 1
+    control.finish_landing_tick(state["identity"], "BLOCKED", "", 0)
+    for key, wrong in (("draft", False), ("merged", True), ("base_branch", "other"),
+                       ("state", "CLOSED"), ("head_repository", "other/fork"), ("head_branch", "other")):
+        before = observed[key]
+        observed[key] = wrong
+        assert not worker._publish_ready(window)
+        assert not github.comments and control.get_publication(producer.id).pr_number == 0
+        assert control.landing_operation(state["identity"], "review_comment") is None
+        observed[key] = before
+    with monkeypatch.context() as race:
+        claim = control.claim_landing_operation
+
+        def compete(*args, **kwargs):
+            control.finish_landing_tick(state["identity"], "SUPERSEDED", "", 0)
+            return claim(*args, **kwargs)
+
+        race.setattr(control, "claim_landing_operation", compete)
+        assert not worker._publish_ready(window)
+        assert control.get_landing(state["identity"])["phase"] == "SUPERSEDED"
+        assert control.get_publication(producer.id).pr_number == 0
+        assert not github.comments and control.landing_operation(state["identity"], "review_comment") is None
+    control.finish_landing_tick(state["identity"], "BLOCKED", "", 0)
+    assert worker._publish_ready(window), worker._last_error
+    assert len(github.comments) == 1
+    assert control.landing_operation(state["identity"], "review_comment")["status"] == "SUCCEEDED"
+    assert control.get_publication(producer.id).pr_number == published.pr_number
+    assert len(remote["pushes"]) == remote["creates"] == 1
+    assert not worker._publish_ready(window)
+    assert len(github.comments) == 1 and len(s["calls"]) == 1
+
+
 def test_coordinator_resumes_landing_after_retried_review_succeeds(review_setup, monkeypatch):
     from reverse_agent.platform_v1.goal_service import GoalService
     from reverse_agent.platform_v1.unattended_coordinator import UnattendedCoordinator
@@ -1357,11 +1455,18 @@ def test_coordinator_resumes_landing_after_retried_review_succeeds(review_setup,
         },
     )
     service = durable(store, router)
+    def publish(task_id, **kwargs):
+        existing = control.get_publication(task_id)
+        if existing:
+            return existing
+        return control.upsert_publication(task_id=task_id, repository=goal.repository, base_branch="main",
+            branch="nerelan/" + goal.id, status="COMPLETE", request_digest="f" * 64,
+            commit_sha=retained["commit"], pr_number=1266, pr_url="https://example/pr/1266")
+
     coordinator = UnattendedCoordinator(
         store=store, control_store=control, autonomy=loop.autonomy,
         router=router, workspace_root=root, landing_loop=loop,
-        publication=SimpleNamespace(publish_artifact=lambda task_id, **kwargs: SimpleNamespace(
-            commit_sha=retained["commit"], pr_number=1266)),
+        publication=SimpleNamespace(publish_artifact=publish),
         goals=goals,
     )
     monkeypatch.setattr(coordinator, "_durable_service", lambda: service)
@@ -1447,37 +1552,23 @@ def test_coordinator_publishes_an_accepted_repair_of_a_rejected_head(review_setu
     def linked(kind):
         plan = next(raw["id"] for raw in goal.tasks if (raw.get("kind") == "review") is (kind == "review"))
         return next(row["task_id"] for row in control.list_goal_tasks(goal.id) if row["plan_task_id"] == plan)
-    github = ProgressGitHub()
-    github.accepted, github.comments, published, reviewer = False, {}, [], [True]
+    github = ResolveProgressGitHub()
+    published, reviewer = [], [True]
     github.pr_state = "OPEN"
     observe = github.observe_pr
     github.observe_pr = lambda state: dict(observe(state), state=github.pr_state)
 
-    def verdict(state, claim_id):
-        # As landing_review answers: a head nobody reviewed is not a rejected head.
-        named = [body for body in github.comments.values() if state["head_sha"] in body]
-        passed = any("ACCEPT" in body for body in named)
-        return dict(passed=passed, reason="accepted" if passed else
-                    "latest_review_verdict_rejects_head" if named else "independent_review_verdict_missing")
-    github.invoke_verdict = verdict
-
     def publish(task_id, **kwargs):
         github.head = accepted(task_id)["commit"]
-        github.accepted = False  # no verdict names the new head yet
         published.append(github.head)
         if broken[0] and scenario == "interrupted_push" and github.head != published[0]:
             broken[0] = False
             raise TaskStoreError("publication_pr_head_or_draft_mismatch")  # after the push
-        return SimpleNamespace(commit_sha=github.head, pr_number=1266)
+        return control.upsert_publication(task_id=task_id, repository=goal.repository, base_branch="main",
+            branch="nerelan/" + goal.id, status="COMPLETE", request_digest="f" * 64,
+            commit_sha=github.head, pr_number=1266, pr_url="https://example/pr/1266")
     broken = [scenario in {"github_error", "interrupted_push"}]
 
-    def post(state, claim, body):
-        github.comments[claim] = body
-        github.accepted = "Nerelan-Review: ACCEPT " + github.head in body
-    github.post_review_comment = post
-    github.reconcile_review_comment = lambda state, claim: dict(
-        identity=state["identity"], operation="review_comment", claim_id=claim,
-        outcome="SUCCEEDED" if claim in github.comments else "UNKNOWN")
     loop = LandingLoopController(control_store=control, github=github,
         autonomy=AutonomyService(control_store=control, capabilities=CapabilityRegistry()))
 
@@ -1554,8 +1645,10 @@ def test_coordinator_publishes_an_accepted_repair_of_a_rejected_head(review_setu
     assert not broken[0]
     assert github.merged and control.landing_progress(goal.id)["phase"] == "COMPLETE"
     assert published[0] == first and set(published[1:]) == {second}
-    assert sorted(body.split("Nerelan-Review: ")[1] for body in github.comments.values()) == [
+    assert sorted(body.split("Nerelan-Review: ")[1] for body in github.comments.values()
+                  if "Nerelan-Review: " in body) == [
         "ACCEPT " + second, "REJECT " + first]
+    assert not landing_review.unresolved_rejects(github.entries())
 
 
 @pytest.mark.parametrize("change, allowed", [
@@ -1578,6 +1671,7 @@ def test_only_an_accepted_repair_of_the_rejected_head_is_republished(monkeypatch
         {"status": case["comment"]} if case["comment"] else None))
     coordinator.store = SimpleNamespace(get_task=lambda task_id: SimpleNamespace(id=task_id, execution_id=task_id))
     coordinator.landing_loop = SimpleNamespace(github=SimpleNamespace(observe_pr=lambda state: {
+        "repository": "o/r", "head_repository": "o/r", "head_branch": "nerelan/g", "base_branch": "main", "merged": False,
         "state": case["pr_state"], "draft": case["draft"], "head_sha": case["pr_head"]}))
     monkeypatch.setattr(coordinator, "_planned_review", lambda goal, task: SimpleNamespace(status=case["review"]))
     monkeypatch.setattr(coordinator, "_has_retained_review", lambda review: case["reviewed"])
@@ -1589,7 +1683,8 @@ def test_only_an_accepted_repair_of_the_rejected_head_is_republished(monkeypatch
             return {"producer": {"commit": "e" * 40, "task_id": "middle"}}
         return {"producer": {"commit": case["repairs"], "task_id": "new"}}
     monkeypatch.setattr(artifact_handoff, "_load_evidence", repair_of)
-    landing = {"identity": "i", **{k: case[k] for k in ("phase", "parking_reason", "head_sha")}}
+    landing = {"identity": "i", "repository": "o/r", "goal_id": "g",
+               **{k: case[k] for k in ("phase", "parking_reason", "head_sha")}}
     assert coordinator._republishes_rejected_head(
         None, SimpleNamespace(id="new", execution_id="e"), {"commit": "b" * 40}, landing) is allowed
 
@@ -1760,6 +1855,8 @@ def test_republishes_uncommented_blocked_head_and_routed_adapter_fallback(tmp_pa
         )
     )
     coordinator.landing_loop = SimpleNamespace(github=SimpleNamespace(observe_pr=lambda state: {
+        "repository": "owner/repository", "head_repository": "owner/repository", "merged": False,
+        "head_branch": "nerelan/g1", "base_branch": "main",
         "state": "OPEN", "draft": True, "head_sha": "a" * 40}))
     monkeypatch.setattr(coordinator, "_planned_review", lambda goal, task: SimpleNamespace(status="READY_FOR_REVIEW"))
     monkeypatch.setattr(coordinator, "_has_retained_review", lambda review: True)
@@ -1773,7 +1870,8 @@ def test_republishes_uncommented_blocked_head_and_routed_adapter_fallback(tmp_pa
 
     monkeypatch.setattr(artifact_handoff, "_load_evidence", fake_load)
     goal = SimpleNamespace(id="g1", revision=1)
-    landing = {"identity": "i", "phase": "BLOCKED", "parking_reason": "", "head_sha": "a" * 40}
+    landing = {"identity": "i", "phase": "BLOCKED", "parking_reason": "", "head_sha": "a" * 40,
+               "repository": "owner/repository", "goal_id": goal.id}
     assert coordinator._republishes_uncommented_blocked_head(
         goal, SimpleNamespace(id="new", execution_id="exec-new"), {"commit": "b" * 40}, landing) is True
 
@@ -1781,8 +1879,8 @@ def test_republishes_uncommented_blocked_head_and_routed_adapter_fallback(tmp_pa
     # by a separate correction. An incomplete read must remain retryable.
     parked = []
     coordinator.control_store.park_changed_review_draft = parked.append
-    landing.update(repository="owner/repository")
-    observed = {"repository": landing["repository"], "state": "OPEN", "draft": True, "base_branch": "main"}
+    observed = {"repository": landing["repository"], "state": "OPEN", "draft": True, "base_branch": "main",
+                "head_repository": landing["repository"], "head_branch": "nerelan/g1", "merged": False}
     coordinator.landing_loop.github.observe_pr = lambda state: observed
 
     def reenter():
@@ -1792,6 +1890,14 @@ def test_republishes_uncommented_blocked_head_and_routed_adapter_fallback(tmp_pa
     assert not reenter() and not parked
     observed["head_sha"] = "b" * 40
     assert reenter() and not parked
+    for key, bad in (("repository", "other/r"), ("base_branch", "other"), ("head_branch", "not-ours"),
+                     ("head_repository", "fork/r"), ("merged", True), ("draft", False)):
+        good = observed[key]
+        observed[key] = bad
+        assert not reenter() and not parked
+        observed.pop(key)
+        assert not reenter() and not parked
+        observed[key] = good
     observed["head_sha"] = "c" * 40
     assert not reenter() and parked == [landing]
 

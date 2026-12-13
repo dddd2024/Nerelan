@@ -16,6 +16,21 @@ from . import artifact_handoff as artifacts, model_review
 
 
 RED_MAIN_RECHECK_MS = 5 * 60_000
+
+
+def matching_review_draft(state, observed, heads):
+    """Recovery may only write to the known same-repository goal Draft."""
+    from .publication_controller import PublicationController
+    repository = state.get("repository")
+    goal_id = state.get("goal_id")
+    return bool(repository and goal_id and observed.get("state") == "OPEN"
+                and observed.get("draft") is True and observed.get("merged") is False
+                and observed.get("repository") == observed.get("head_repository") == repository
+                and observed.get("base_branch") == "main"
+                and observed.get("head_branch") == "nerelan/" + PublicationController._safe_slug(goal_id)
+                and observed.get("head_sha") in heads)
+
+
 R2_PATH_PATTERNS = (
     "AGENTS.md", "docs/agents/*", ".github/workflows/*", "reverse_agent/landing_review.py",
     "requirements*.txt", "pyproject.toml", "frontend/package.json", "frontend/package-lock.json",
@@ -88,7 +103,7 @@ class LandingLoopController:
             raise TaskStoreError("goal_source_issue_closed")
 
     def publish_and_review(self, task_id: str, *, window_id: str,
-                           publication, goals, execution, workspace_root: str):
+                           publication, goals, execution, workspace_root: str, recovery=None):
         """Advance one linked validate-only review using its routed executor.
 
         Task execution and repair admission remain owned by GoalService and the
@@ -103,9 +118,11 @@ class LandingLoopController:
         # Reject steps that cannot enter automatic review before they advance the
         # shared PR branch. Repairs may relink the reviewer after publication.
         source, review_task_id = planned_review_binding(self.control_store, goal, task_id)
-        record = publication.publish_artifact(task_id, window_id=window_id, goal_id=goal_id)
+        if recovery is not None:
+            self.control_store.require_unposted_review(recovery)
+        record = publication.publish_artifact(task_id, window_id=window_id, goal_id=goal_id, recovery=recovery)
         producer = store.get_task(task_id)
-        if artifacts._load_evidence(producer, "ReviewRepair", producer.execution_id) is not None:
+        if recovery is None and artifacts._load_evidence(producer, "ReviewRepair", producer.execution_id) is not None:
             goals._repair_rejected_reviews(goal_id)
             source, review_task_id = planned_review_binding(self.control_store, goal, task_id)
         review = store.get_task(review_task_id)
@@ -119,16 +136,30 @@ class LandingLoopController:
         review_round = 1 + sum(row["goal_revision"] == goal.revision
             and row["plan_task_id"] == source and row["reason"].startswith("model_review_repair:")
             for row in history)
-        state = self.control_store.ensure_landing(repository=goal.repository, goal_id=goal_id,
-            pr_number=record.pr_number, head_sha=record.commit_sha, review_round=review_round)
+        if recovery is not None:
+            if (recovery["goal_id"] != goal_id or recovery["pr_number"] != record.pr_number
+                    or recovery["head_sha"] != record.commit_sha or recovery["review_round"] != review_round
+                    or (review.status != "READY_FOR_REVIEW" and not (
+                        review.status == "FAILED" and review.failure_classification == "model_review_rejected"))):
+                raise TaskStoreError("landing_recovery_state_changed")
+            state = recovery
+        else:
+            state = self.control_store.ensure_landing(repository=goal.repository, goal_id=goal_id,
+                pr_number=record.pr_number, head_sha=record.commit_sha, review_round=review_round)
+            if state["phase"] != "PENDING":
+                raise TaskStoreError("landing_recovery_state_changed")
         if review_round > goals.max_review_rounds:
-            self.control_store.schedule_landing(state["identity"], expected_phase=state["phase"], phase="BLOCKED")
+            if recovery is None:
+                self.control_store.schedule_landing(state["identity"], expected_phase=state["phase"], phase="BLOCKED")
             raise TaskStoreError("model_review_round_limit")
         # The task's binding is the router's selected executor. Never construct a
         # preferred executor here; durable execution includes the host relay path.
-        self.control_store.schedule_landing(state["identity"], expected_phase=state["phase"], phase="WAITING")
+        if recovery is None:
+            self.control_store.schedule_landing(state["identity"], expected_phase=state["phase"], phase="WAITING")
         if not any(row.get("category") == model_review.CATEGORY and row.get("label") == review.execution_id
                    for row in review.evidence_refs):
+            if recovery is not None:
+                raise TaskStoreError("model_review_evidence_required")
             from .unattended_coordinator import UnattendedCoordinator
             coordinator = UnattendedCoordinator(store=store, control_store=self.control_store,
                 autonomy=self.autonomy, router=getattr(execution, "router", None),
@@ -157,7 +188,8 @@ class LandingLoopController:
                 store.add_event(review.id, event_type="EXECUTOR_PROGRESS", title="Landing review parked",
                     metadata={"reason": reason, "landing_identity": state["identity"]})
                 return self.control_store.schedule_landing(state["identity"], expected_phase="WAITING", phase="BLOCKED")
-        comment = self.post_review(state["identity"], review.id, window_id=window_id)
+        comment = self.post_review(state["identity"], review.id, window_id=window_id,
+                                   recovery=(recovery, record) if recovery is not None else None)
         if not comment or comment["status"] != "SUCCEEDED":
             return self.control_store.get_landing(state["identity"])
         current = store.get_task(review.id)
@@ -170,7 +202,7 @@ class LandingLoopController:
                 self.control_store.schedule_landing(state["identity"], expected_phase="WAITING", phase="BLOCKED")
         return self.control_store.get_landing(state["identity"])
 
-    def post_review(self, identity: str, review_task_id: str, *, window_id: str):
+    def post_review(self, identity: str, review_task_id: str, *, window_id: str, recovery=None):
         """Only host-verified retained evidence may produce a trusted marker.
 
         Model text stays in local evidence, never in a trusted GitHub comment.
@@ -206,6 +238,10 @@ class LandingLoopController:
         observed = self.github.observe_pr(state)
         if observed.get("head_sha") != state["head_sha"]:
             raise TaskStoreError("landing_review_stale_head")
+        if recovery is not None:
+            self.control_store.require_unposted_review(recovery[0])
+            if not matching_review_draft(state, observed, (state["head_sha"],)):
+                raise TaskStoreError("publication_pr_head_or_draft_mismatch")
         claim = self.control_store.landing_operation(identity, "review_comment")
         if claim is not None:
             resolved = self.reconcile(identity, "review_comment", window_id=window_id)
@@ -213,7 +249,7 @@ class LandingLoopController:
                 return resolved
         if self._source_closed(state["goal_id"], fresh=True):
             raise TaskStoreError("goal_source_issue_closed")
-        claim_id = self.claim(identity, "review_comment", window_id=window_id)
+        claim_id = self.claim(identity, "review_comment", window_id=window_id, review_recovery=recovery)
         if not claim_id:
             return self.control_store.landing_operation(identity, "review_comment")
         result = evidence["result"]
@@ -437,10 +473,11 @@ class LandingLoopController:
                 input_payload=state, record_receipt=record_receipt):
             raise TaskStoreError("landing_denied_by_window")
 
-    def claim(self, identity: str, operation: str, *, window_id: str) -> str | None:
+    def claim(self, identity: str, operation: str, *, window_id: str, review_recovery=None) -> str | None:
         state = self.control_store.get_landing(identity)
         self._authorize(state, window_id, operation)
-        return self.control_store.claim_landing_operation(identity, operation, window_id=window_id)
+        return self.control_store.claim_landing_operation(identity, operation, window_id=window_id,
+                                                          review_recovery=review_recovery)
 
     def claim_conflict_push(self, identity: str, *, window_id: str, intent: dict[str, str]) -> str:
         """Persist the exact Git target, then re-read live authority at the push boundary."""

@@ -287,7 +287,8 @@ class PublicationController:
             raise
 
     def publish_artifact(self, task_id: str, *, window_id: str,
-                         goal_id: str, base_branch: str = "main") -> PublicationRecord:
+                         goal_id: str, base_branch: str = "main",
+                         recovery: Mapping[str, Any] | None = None) -> PublicationRecord:
         """Publish the retained validated commit, preserving its review identity.
 
         Legacy worktree publication remains available through publish(). Normal
@@ -373,6 +374,10 @@ class PublicationController:
         body += findings_md
         self._require_open_source(goal_id, fresh=True)
         landing = self.control_store.landing_progress(goal_id)
+        if recovery is not None:
+            if landing != recovery or recovery["head_sha"] != artifact["commit"]:
+                raise TaskStoreError("publication_recovery_identity_mismatch")
+            self.control_store.require_unposted_review(recovery)
         if landing is not None and landing["head_sha"] == artifact["commit"]:
             # A recovered reviewer is working on an already published artifact.
             # Never push it again or search for a replacement PR by branch.
@@ -401,8 +406,7 @@ class PublicationController:
             if (self.control_store.get_publication(task_id) != existing
                     or self.control_store.landing_progress(goal_id) != landing):
                 raise TaskStoreError("publication_recovery_identity_mismatch")
-            # Project the live identity for the review without rewriting a
-            # historical PUSHED receipt whose PR number had been cleared.
+            # A missing link can only be rebound in the fenced comment claim.
             return replace(existing, pr_number=pr["number"], pr_url=pr["url"])
         if self._remote_branch_contains(workspace, branch, artifact["commit"]):
             # The goal branch already carries this artifact; a later step of the

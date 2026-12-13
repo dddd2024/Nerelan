@@ -15,7 +15,7 @@ import sqlite3
 import time
 import uuid
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import base64
 from pathlib import Path
@@ -699,6 +699,40 @@ class PlatformControlStore:
                 (state["identity"], state["phase"], state["parking_reason"], state["goal_id"], state["identity"]),
             )
 
+    def require_unposted_review(self, expected: Mapping[str, Any]) -> None:
+        """Revalidate the exact scan result without taking over any in-flight work."""
+        with self._lock:
+            identity = expected["identity"]
+            if (self.landing_progress(expected["goal_id"]) != expected or expected["tick_lease_ms"]
+                    or expected["next_attempt_ms"] > _utc_now_ms()
+                    or not (expected["phase"] == "WAITING"
+                            or expected["phase"] == "BLOCKED" and not expected["parking_reason"])
+                    or self.pending_landing_operations(identity)
+                    or self.landing_operation(identity, "review_comment") is not None):
+                raise TaskStoreError("landing_recovery_state_changed")
+
+    def _resume_review_locked(self, state, expected, record: PublicationRecord, window_id: str) -> None:
+        """Reopen and bind the exact published Draft inside the review claim transaction."""
+        self.require_unposted_review(expected)
+        goal = self.get_goal(state["goal_id"])
+        if (state != expected or goal.window_id != window_id or record.repository != goal.repository
+                or record.base_branch != "main" or record.commit_sha != state["head_sha"]
+                or record.pr_number != state["pr_number"] or not record.pr_url
+                or not self._conn.execute("SELECT 1 FROM platform_goal_task_links "
+                                         "WHERE task_id=? AND goal_id=? AND goal_revision=?",
+                                         (record.task_id, goal.id, goal.revision)).fetchone()):
+            raise TaskStoreError("publication_recovery_identity_mismatch")
+        prior = self.get_publication(record.task_id)
+        if record.status == "PUSHED" and prior == replace(record, pr_number=0, pr_url=""):
+            # A previous host cleared the link before observing the PR. Only
+            # the same request and a twice-verified open Draft can restore it.
+            self._conn.execute(
+                "UPDATE platform_publications SET status='COMPLETE', pr_number=?, pr_url=?, updated_at=? "
+                "WHERE id=?", (record.pr_number, record.pr_url, _utc_now(), record.id))
+        elif record.status != "COMPLETE" or prior != record:
+            raise TaskStoreError("publication_recovery_identity_mismatch")
+        self.schedule_landing(state["identity"], expected_phase=state["phase"], phase="WAITING")
+
     def recoverable_landing(self, goal_id: str) -> dict[str, Any]:
         """Only an execution-complete Goal parked at the authorization boundary."""
         with self._lock:
@@ -977,7 +1011,8 @@ class PlatformControlStore:
                 raise
 
     def claim_landing_operation(self, identity: str, operation: str, *, window_id: str,
-                                conflict_intent: Mapping[str, str] | None = None) -> str | None:
+                                conflict_intent: Mapping[str, str] | None = None,
+                                review_recovery: tuple[Mapping[str, Any], PublicationRecord] | None = None) -> str | None:
         """Atomic cross-connection claim. Interrupted claims are never auto-replayed."""
         if operation not in {"review_comment", "resolve_comment", "update_branch", "mark_ready", "verdict", "merge",
                              "conflict_push"}:
@@ -1013,6 +1048,11 @@ class PlatformControlStore:
                     raise TaskStoreError("landing_recovery_write_outside_scope")
                 if operation not in COMMENT_OPERATIONS:
                     self.check_owner_landing_scope(window, state["goal_id"], identity=identity)
+                if review_recovery is not None:
+                    if operation != "review_comment":
+                        raise TaskStoreError("invalid_landing_schedule")
+                    self._resume_review_locked(state, *review_recovery, window_id)
+                    state = self.get_landing(identity)
                 now = _utc_now_ms()
                 row = self._conn.execute(
                     "SELECT * FROM platform_landing_operations WHERE identity=? AND operation=?",
