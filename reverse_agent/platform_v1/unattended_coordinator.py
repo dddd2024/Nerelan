@@ -716,7 +716,8 @@ class UnattendedCoordinator:
                     self.landing_loop.publish_and_review(task.id, window_id=window.id,
                         publication=self.publication, goals=self.goals,
                         execution=self._durable_service(), workspace_root=self.workspace_root,
-                        recovery=landing if resume else None)
+                        recovery=landing if resume else None,
+                        repair_of=landing if not resume else None)
                 except PlannedReviewLinkError as exc:
                     # The direct gate can also observe a link change after the scan.
                     self._note_held(task.id, str(exc), publication_window_id=window.id)

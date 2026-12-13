@@ -1320,7 +1320,10 @@ def _coordinator_toolless_harness(toolless, monkeypatch):
     return s, control, goal, producer, retained, github, goals, coordinator, now
 
 
-def test_late_review_recovers_the_exact_publication_without_a_second_draft(toolless, review_setup, monkeypatch):
+@pytest.mark.parametrize("interruption", [None, "review_replaced", "stopped", "superseded", "closed_after_claim"])
+def test_late_review_recovers_the_exact_publication_without_a_second_draft(
+    toolless, review_setup, monkeypatch, interruption,
+):
     from reverse_agent.platform_v1.live_landing import LiveLandingGitHubAdapter, RoutedLandingGitHubAdapter
     from test_publication_controller import artifact_publisher, CommandResult
 
@@ -1355,6 +1358,49 @@ def test_late_review_recovers_the_exact_publication_without_a_second_draft(tooll
                         lambda self, *args: github.reconcile_review_comment(*args))
     monkeypatch.setattr(worker.landing_loop, "_resolve_quietly", lambda *a, **kw: None)
     window = control.get_window(goal.window_id)
+    if interruption:
+        from reverse_agent.platform_v1.run_store import TaskStore
+        peer_store = TaskStore(s["store"].db_path)
+        peer = PlatformControlStore(peer_store)
+        claim_review = worker.landing_loop.claim
+        identity = state["identity"]
+
+        def interleave(*args, **kwargs):
+            if interruption == "review_replaced":
+                link = next(row for row in peer.list_goal_tasks(goal.id) if row["task_id"] == s["consumer"])
+                replacement = peer_store.create_task(title="Fresh review", executor_kind="opencode")
+                peer.escalate_goal_task(goal.id, goal_revision=goal.revision, plan_task_id=link["plan_task_id"],
+                    from_task_id=s["consumer"], to_task_id=replacement.id, from_role="reviewer",
+                    to_role="reviewer", reason="rerouted")
+            claim_id = claim_review(*args, **kwargs)
+            assert claim_id
+            if interruption == "stopped":
+                peer.stop_window(window.id)
+            elif interruption == "superseded":
+                assert peer.lease_landing_tick(identity, control_module._utc_now_ms())
+                lease = peer.get_landing(identity)["tick_lease_ms"]
+                peer.ensure_landing(repository=goal.repository, goal_id=goal.id, pr_number=published.pr_number,
+                                    head_sha="d" * 40, review_round=2)
+                peer.finish_landing_tick(identity, "SUPERSEDED", "", 0, lease=lease)
+            elif interruption == "closed_after_claim":
+                observed["state"] = "CLOSED"
+            return claim_id
+
+        monkeypatch.setattr(worker.landing_loop, "claim", interleave)
+        try:
+            assert not worker._publish_ready(window)
+            assert not github.comments and remote["creates"] == len(remote["pushes"]) == 1
+            op = peer.landing_operation(identity, "review_comment")
+            if interruption == "review_replaced":
+                assert op is None and peer.get_publication(producer.id).pr_number == 0
+                assert peer.get_landing(identity)["phase"] == "BLOCKED"
+                assert any(row["task_id"] != s["consumer"] and row["plan_task_id"] == "B"
+                           for row in peer.list_goal_tasks(goal.id))
+            else:
+                assert op["status"] == "ABSENT"
+        finally:
+            peer_store._conn.close()
+        return
     # A stale first-publication scan cannot reopen a completed landing, and
     # a future deadline is not bypassed just because the review arrived.
     control.finish_landing_tick(state["identity"], "COMPLETE", "", 0)

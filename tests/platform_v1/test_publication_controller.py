@@ -294,6 +294,53 @@ def test_retained_publication_reuses_goal_branch_and_draft_across_repairs(review
     assert all(push.endswith(":refs/heads/" + first.branch) for push in remote["pushes"])
 
 
+def test_repair_publication_stays_bound_to_the_original_draft(review_setup):
+    publisher, control, goal, remote = artifact_publisher(review_setup)
+    kwargs = dict(window_id=goal.window_id, goal_id=goal.id)
+    first = publisher.publish_artifact(review_setup[2], **kwargs)
+    landing = control.ensure_landing(repository=goal.repository, goal_id=goal.id, pr_number=first.pr_number,
+                                     head_sha=first.commit_sha, review_round=1)
+    store, control, service, goal_id = rejected(review_setup)
+    repair, _, result = repair_and_review(review_setup, service, goal_id, '{"verdict":"ACCEPT","findings":[]}')
+    assert result.success
+    task = store.get_task(repair)
+    head = artifact_handoff._load_evidence(task, artifact_handoff.ACCEPTED_CATEGORY, task.execution_id)["commit"]
+    runner = publisher.runner
+    peer_store = TaskStore(store.db_path)
+    peer = PlatformControlStore(peer_store)
+
+    def observe(argv, cwd):
+        if argv[:3] == ("gh", "pr", "view"):
+            assert argv[3] == str(first.pr_number)
+            if race == "finish":
+                peer.finish_landing_tick(landing["identity"], "COMPLETE", "", 0)
+            return CommandResult(0, json.dumps(dict(number=first.pr_number, url=first.pr_url,
+                state="CLOSED" if race == "close" else "OPEN", isDraft=True, headRefName=first.branch,
+                baseRefName="main", headRefOid=remote["head"], isCrossRepository=False)))
+        if argv[:2] == ("git", "merge-base"):
+            assert argv[2:] == ("--is-ancestor", first.commit_sha, head)
+            return CommandResult(0)
+        if argv[0] == "gh":
+            pytest.fail("A repair must never search for or create another PR")
+        return runner(argv, cwd)
+
+    publisher.runner = observe
+    try:
+        for race in ("finish", "close", "normal"):
+            before = peer.finish_landing_tick(landing["identity"], "BLOCKED", "", 0)
+            if race != "normal":
+                with pytest.raises(TaskStoreError):
+                    publisher.publish_artifact(repair, repair_of=before, **kwargs)
+                assert len(remote["pushes"]) == 1 and peer.get_publication(repair) is None
+                continue
+            complete = publisher.publish_artifact(repair, repair_of=before, **kwargs)
+            assert complete.pr_number == first.pr_number and complete.commit_sha == head
+            replay = publisher.publish_artifact(repair, repair_of=before, **kwargs)
+            assert replay.pr_number == first.pr_number and len(remote["pushes"]) == 2
+    finally:
+        peer_store._conn.close()
+
+
 def test_artifact_publication_refuses_unverified_output(review_setup, monkeypatch):
     publication, control, goal, remote = artifact_publisher(review_setup)
     from reverse_agent.platform_v1 import functional_validation

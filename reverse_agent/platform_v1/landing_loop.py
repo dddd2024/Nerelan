@@ -9,7 +9,7 @@ import json
 from typing import Any, Callable
 
 from .autonomy import AutonomyService
-from .control_store import OWNER_LANDING_CAPABILITY, PlatformControlStore
+from .control_store import OWNER_LANDING_CAPABILITY, PlatformControlStore, ReviewRecovery
 from .github_adapter import LandingGitHubAdapter
 from .run_store import TaskStoreError
 from . import artifact_handoff as artifacts, model_review
@@ -103,7 +103,7 @@ class LandingLoopController:
             raise TaskStoreError("goal_source_issue_closed")
 
     def publish_and_review(self, task_id: str, *, window_id: str,
-                           publication, goals, execution, workspace_root: str, recovery=None):
+                           publication, goals, execution, workspace_root: str, recovery=None, repair_of=None):
         """Advance one linked validate-only review using its routed executor.
 
         Task execution and repair admission remain owned by GoalService and the
@@ -120,9 +120,13 @@ class LandingLoopController:
         source, review_task_id = planned_review_binding(self.control_store, goal, task_id)
         if recovery is not None:
             self.control_store.require_unposted_review(recovery)
-        record = publication.publish_artifact(task_id, window_id=window_id, goal_id=goal_id, recovery=recovery)
+        if repair_of is not None and self.control_store.landing_progress(goal_id) != repair_of:
+            raise TaskStoreError("landing_recovery_state_changed")
+        record = publication.publish_artifact(task_id, window_id=window_id, goal_id=goal_id,
+                                              recovery=recovery, repair_of=repair_of)
         producer = store.get_task(task_id)
-        if recovery is None and artifacts._load_evidence(producer, "ReviewRepair", producer.execution_id) is not None:
+        if (recovery is None and repair_of is None
+                and artifacts._load_evidence(producer, "ReviewRepair", producer.execution_id) is not None):
             goals._repair_rejected_reviews(goal_id)
             source, review_task_id = planned_review_binding(self.control_store, goal, task_id)
         review = store.get_task(review_task_id)
@@ -144,6 +148,9 @@ class LandingLoopController:
                 raise TaskStoreError("landing_recovery_state_changed")
             state = recovery
         else:
+            if repair_of is not None and (self.control_store.landing_progress(goal_id) != repair_of
+                    or repair_of["pr_number"] != record.pr_number or review.status != "READY_FOR_REVIEW"):
+                raise TaskStoreError("landing_recovery_state_changed")
             state = self.control_store.ensure_landing(repository=goal.repository, goal_id=goal_id,
                 pr_number=record.pr_number, head_sha=record.commit_sha, review_round=review_round)
             if state["phase"] != "PENDING":
@@ -155,10 +162,10 @@ class LandingLoopController:
         # The task's binding is the router's selected executor. Never construct a
         # preferred executor here; durable execution includes the host relay path.
         if recovery is None:
-            self.control_store.schedule_landing(state["identity"], expected_phase=state["phase"], phase="WAITING")
+            state = self.control_store.schedule_landing(state["identity"], expected_phase=state["phase"], phase="WAITING")
         if not any(row.get("category") == model_review.CATEGORY and row.get("label") == review.execution_id
                    for row in review.evidence_refs):
-            if recovery is not None:
+            if recovery is not None or repair_of is not None:
                 raise TaskStoreError("model_review_evidence_required")
             from .unattended_coordinator import UnattendedCoordinator
             coordinator = UnattendedCoordinator(store=store, control_store=self.control_store,
@@ -188,8 +195,8 @@ class LandingLoopController:
                 store.add_event(review.id, event_type="EXECUTOR_PROGRESS", title="Landing review parked",
                     metadata={"reason": reason, "landing_identity": state["identity"]})
                 return self.control_store.schedule_landing(state["identity"], expected_phase="WAITING", phase="BLOCKED")
-        comment = self.post_review(state["identity"], review.id, window_id=window_id,
-                                   recovery=(recovery, record) if recovery is not None else None)
+        retained = ReviewRecovery(state, record, review) if recovery is not None or repair_of is not None else None
+        comment = self.post_review(state["identity"], review.id, window_id=window_id, recovery=retained)
         if not comment or comment["status"] != "SUCCEEDED":
             return self.control_store.get_landing(state["identity"])
         current = store.get_task(review.id)
@@ -202,7 +209,8 @@ class LandingLoopController:
                 self.control_store.schedule_landing(state["identity"], expected_phase="WAITING", phase="BLOCKED")
         return self.control_store.get_landing(state["identity"])
 
-    def post_review(self, identity: str, review_task_id: str, *, window_id: str, recovery=None):
+    def post_review(self, identity: str, review_task_id: str, *, window_id: str,
+                    recovery: ReviewRecovery | None = None):
         """Only host-verified retained evidence may produce a trusted marker.
 
         Model text stays in local evidence, never in a trusted GitHub comment.
@@ -239,7 +247,7 @@ class LandingLoopController:
         if observed.get("head_sha") != state["head_sha"]:
             raise TaskStoreError("landing_review_stale_head")
         if recovery is not None:
-            self.control_store.require_unposted_review(recovery[0])
+            self.control_store.require_unposted_review(recovery.landing)
             if not matching_review_draft(state, observed, (state["head_sha"],)):
                 raise TaskStoreError("publication_pr_head_or_draft_mismatch")
         claim = self.control_store.landing_operation(identity, "review_comment")
@@ -262,7 +270,10 @@ class LandingLoopController:
                 f"({blocking_count} blocking, {advisory_count} advisory findings).\n"
                 f"<!-- nerelan-operation:{claim_id} -->\n"
                 f"Nerelan-Review: {decision} {state['head_sha']}")
-        self._require_source_before_write(state, "review_comment", claim_id)
+        if recovery is not None:
+            self._guard_review_write(recovery, claim_id, window_id)
+        else:
+            self._require_source_before_write(state, "review_comment", claim_id)
         self.github.post_review_comment(state, claim_id, body)
         receipt = self.reconcile(identity, "review_comment", window_id=window_id)
         if receipt["status"] == "SUCCEEDED" and decision == "ACCEPT":
@@ -270,6 +281,22 @@ class LandingLoopController:
             # this call into a failure a caller might retry. The tick retries it.
             self._resolve_quietly(identity, window_id=window_id)
         return receipt
+
+    def _guard_review_write(self, recovery: ReviewRecovery, claim: str, window_id: str) -> None:
+        state = recovery.landing
+        try:
+            self._require_source_before_write(state, "review_comment", claim, fresh=True)
+            if not matching_review_draft(state, self.github.observe_pr(state), (state["head_sha"],)):
+                raise TaskStoreError("publication_pr_head_or_draft_mismatch")
+            self._authorize(state, window_id, "review_comment", record_receipt=False)
+            self.control_store.require_review_write(recovery, claim, window_id)
+        except Exception:
+            # This guard owns a claim, but the remote write has not been invoked.
+            op = self.control_store.landing_operation(state["identity"], "review_comment")
+            if op and op["claim_id"] == claim and op["status"] == "CLAIMED":
+                self.control_store.record_landing_outcome(state["identity"], "review_comment", claim,
+                    outcome="ABSENT", evidence={"reason": "review_preflight_failed", "head": state["head_sha"]})
+            raise
 
     def _resolve_quietly(self, identity: str, *, window_id: str) -> dict[str, Any] | None:
         from .github_adapter import GitHubAdapterError
