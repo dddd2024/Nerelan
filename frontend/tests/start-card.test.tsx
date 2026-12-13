@@ -38,7 +38,7 @@ describe("start card", () => {
       continuous: true, hours: 0, max_tasks: 0, max_token_units: 0, max_concurrent: 3 } };
     vi.spyOn(client, "fetchOwnerWindowCard").mockResolvedValue(continuous);
     const preflight = vi.spyOn(client, "preflightOwnerWindow").mockResolvedValue(PASS);
-    const activate = vi.spyOn(client, "activateOwnerWindow").mockResolvedValue({} as never);
+    const activate = vi.spyOn(client, "activateOwnerWindow").mockResolvedValue({ id: "window-1" } as client.PlatformWindow);
     renderWithProviders(<StartCard goal={GOAL} />);
     expect(await screen.findByTestId("start-bounds")).toHaveTextContent("持续运行，直到你停止 · 同时 3 个任务");
     expect(screen.queryByRole("radiogroup")).not.toBeInTheDocument();
@@ -54,7 +54,7 @@ describe("start card", () => {
   it("shows the bounds and each step's model, and starts with the card digest", async () => {
     vi.spyOn(client, "fetchOwnerWindowCard").mockResolvedValue(CARD);
     vi.spyOn(client, "preflightOwnerWindow").mockResolvedValue(PASS);
-    const activate = vi.spyOn(client, "activateOwnerWindow").mockResolvedValue({} as never);
+    const activate = vi.spyOn(client, "activateOwnerWindow").mockResolvedValue({ id: "window-1" } as client.PlatformWindow);
     renderWithProviders(<StartCard goal={GOAL} />);
     expect(await screen.findByTestId("start-bounds")).toHaveTextContent("时长 24 小时 · 最多 3 个任务 · 每步最多重试 2 次 · 同时 1 个 · Token 上限 2M");
     await waitFor(() => expect(screen.getByTestId("start-button")).toBeEnabled());
@@ -76,7 +76,7 @@ describe("start card", () => {
     vi.spyOn(client, "fetchOwnerWindowCard").mockResolvedValue(CARD);
     vi.spyOn(client, "preflightOwnerWindow").mockResolvedValue({ ...PASS, ok: false, scope: null, checks: [
       { check: "goals", ok: false, reason: "owner_window_requires_one_repository", detail: "" }] });
-    const activate = vi.spyOn(client, "activateOwnerWindow").mockResolvedValue({} as never);
+    const activate = vi.spyOn(client, "activateOwnerWindow").mockResolvedValue({ id: "window-1" } as client.PlatformWindow);
     renderWithProviders(<StartCard goal={{ ...GOAL, repository: "local-owner/app" } as PlatformGoal} />);
     expect(screen.getByTestId("start-repository")).toHaveTextContent("仓库：local-owner/app");
     expect(await screen.findByTestId("start-blocked-one-repository")).toHaveTextContent("local-owner/app");
@@ -167,7 +167,7 @@ describe("start card", () => {
     vi.spyOn(client, "fetchOwnerWindowCard").mockResolvedValue(CARD);
     vi.spyOn(client, "preflightOwnerWindow").mockResolvedValue({
       ...PASS, scope: { ...SCOPE, goals: [{ ...SCOPE.goals[0], revision: 3 }] } });
-    const activate = vi.spyOn(client, "activateOwnerWindow").mockResolvedValue({} as never);
+    const activate = vi.spyOn(client, "activateOwnerWindow").mockResolvedValue({ id: "window-1" } as client.PlatformWindow);
     renderWithProviders(<StartCard goal={GOAL} />);
     expect(await screen.findByTestId("start-stale")).toHaveTextContent("计划刚被修改过");
     expect(screen.getByTestId("start-button")).toBeDisabled();
@@ -207,6 +207,35 @@ async function startAndLoseReply() {
 }
 
 describe("owner window acknowledgement", () => {
+  it("does not send two activation requests before React repaints", async () => {
+    const activate = lostReply();
+    const view = renderWithProviders(<Confirmation goal={LOCAL} />);
+    await waitFor(() => expect(screen.getByTestId("start-button")).toBeEnabled());
+    const start = screen.getByTestId("start-button");
+    act(() => { start.click(); start.click(); });
+    await screen.findByTestId("start-pending");
+    expect(activate).toHaveBeenCalledTimes(1);
+    view.unmount();
+  });
+
+  it.each(["network_error", "timeout", "cancelled", "invalid_response"])(
+    "requires readback when HTTP 201 headers arrive but the response fails (%s)",
+    async (reason) => {
+      const activate = lostReply().mockRejectedValue(new PlatformClientError(201, reason, reason));
+      renderWithProviders(<Confirmation goal={LOCAL} />, { initialEntries: ["/approvals"] });
+      await startAndLoseReply();
+      expect(screen.getByTestId("location")).toHaveTextContent("/approvals");
+      expect(activate).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("does not navigate on an empty activation response", async () => {
+    lostReply().mockResolvedValue({} as never);
+    renderWithProviders(<Confirmation goal={LOCAL} />, { initialEntries: ["/approvals"] });
+    await startAndLoseReply();
+    expect(screen.getByTestId("location")).toHaveTextContent("/approvals");
+  });
+
   it.each([401, 403, 409])("keeps a definite %i refusal distinct from an uncertain reply", async (status) => {
     const activate = lostReply().mockRejectedValue(new PlatformClientError(status, "owner_window_confirmation_refused"));
     const read = vi.spyOn(client, "fetchGoal");

@@ -45,7 +45,7 @@ function reasonText(reason: string): string {
 function isAmbiguousActivationError(error: unknown): boolean {
   if (!(error instanceof PlatformClientError) || error.status === 401 || error.status === 403) return false;
   return error.status === 0 || error.status >= 500
-    || (error.status >= 200 && error.status < 300 && error.errorClass === "invalid_response");
+    || (error.status >= 200 && error.status < 300);
 }
 
 function confirmsLaunch(fresh: PlatformGoal | null, expected: PlatformGoal): boolean {
@@ -141,7 +141,14 @@ function PlanStart({ goal }: { goal: PlatformGoal }) {
   }).at(-1);
   const start = useMutation({
     mutationKey: activationKey,
-    mutationFn: () => activateOwnerWindow(card!.request, report!.card_digest!),
+    mutationFn: async () => {
+      const window = await activateOwnerWindow(card!.request, report!.card_digest!);
+      if (typeof window?.id !== "string" || !window.id.trim()) {
+        // A successful transport with an unreadable receipt is still ambiguous.
+        throw new PlatformClientError(0, "invalid_response", "invalid_response");
+      }
+      return window;
+    },
     retry: false,
     onError: (error) => {
       if (error instanceof PlatformClientError && error.code === "owner_window_scope_changed") {
@@ -162,6 +169,15 @@ function PlanStart({ goal }: { goal: PlatformGoal }) {
     void queryClient.invalidateQueries({ queryKey: ["platform"] });
     navigate(`/?goal=${encodeURIComponent(goal.id)}`);
   };
+
+  function activate() {
+    // The cache changes synchronously. A second click can precede React's disabled render.
+    const latest = queryClient.getMutationCache().findAll({ mutationKey: activationKey, exact: true }).at(-1)?.state;
+    if (!canStart || latest?.status === "pending" || latest?.status === "success"
+        || isAmbiguousActivationError(latest?.error)) return;
+    setNotice("");
+    start.mutate(undefined, { onSuccess: openGoal });
+  }
 
   const failed = report?.checks.filter((check) => !check.ok) ?? [];
   const repositoryBlocked = failed.some((check) => check.reason.split(":", 1)[0] === "owner_window_requires_one_repository");
@@ -327,7 +343,7 @@ function PlanStart({ goal }: { goal: PlatformGoal }) {
           <code className="mt-1 block break-all rounded-lg border border-ra-border bg-ra-base p-2 font-mono">{terminalCommand(card)}</code>
         </div>
       ) : (
-        <button type="button" data-testid="start-button" disabled={!canStart} onClick={() => { setNotice(""); start.mutate(undefined, { onSuccess: openGoal }); }}
+        <button type="button" data-testid="start-button" disabled={!canStart} onClick={activate}
           className="mt-4 inline-flex items-center gap-2 rounded-lg bg-ra-accent px-4 py-2 text-sm font-medium text-ra-base disabled:opacity-50">
           {start.isPending ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" /> : <Play className="h-4 w-4" aria-hidden="true" />}
           {start.isPending ? "正在启动…" : "开始"}
