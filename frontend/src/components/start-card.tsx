@@ -1,9 +1,10 @@
 import { useEffect, useState } from "react";
-import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useMutation, useMutationState, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router";
 import { AlertTriangle, CheckCircle2, Loader2, Play } from "lucide-react";
 import {
   activateOwnerWindow,
+  fetchGoal,
   fetchOwnerWindowCard,
   preflightOwnerWindow,
   PlatformClientError,
@@ -39,6 +40,18 @@ const REASONS: Record<string, string> = {
 function reasonText(reason: string): string {
   const code = reason.split(":", 1)[0];
   return REASONS[code] ?? reason;
+}
+
+function isAmbiguousActivationError(error: unknown): boolean {
+  if (!(error instanceof PlatformClientError) || error.status === 401 || error.status === 403) return false;
+  return error.status === 0 || error.status >= 500
+    || (error.status >= 200 && error.status < 300 && error.errorClass === "invalid_response");
+}
+
+function confirmsLaunch(fresh: PlatformGoal | null, expected: PlatformGoal): boolean {
+  return !!fresh && fresh.id === expected.id && !!expected.repository && fresh.repository === expected.repository
+    && fresh.revision === expected.revision && typeof fresh.window_id === "string" && !!fresh.window_id.trim()
+    && (fresh.status === "RUNNING" || fresh.status === "COMPLETED");
 }
 
 function tokens(value: number) {
@@ -89,6 +102,11 @@ function terminalCommand(card: OwnerWindowCard) {
  * not show. In the Owner's strict mode the card shows the terminal command.
  */
 export function StartCard({ goal }: { goal: PlatformGoal }) {
+  // Each plan owns its activation and readback callbacks. Unmounting detaches late replies.
+  return <PlanStart key={JSON.stringify([goal.id, goal.repository, goal.revision])} goal={goal} />;
+}
+
+function PlanStart({ goal }: { goal: PlatformGoal }) {
   const [preset, setPreset] = useState("");
   const [concurrency, setConcurrency] = useState<number | null>(null);
   const [separateRun, setSeparateRun] = useState(false);
@@ -114,13 +132,17 @@ export function StartCard({ goal }: { goal: PlatformGoal }) {
     enabled: Boolean(card), staleTime: 15_000, retry: false,
   });
   const report = preflightQuery.data;
+  // Editing a plan or switching pages can temporarily unmount this card.
+  // Keep the in-flight request and a lost acknowledgement tied to this revision.
+  const activationKey = ["owner-window-activation", goal.id, goal.repository, goal.revision];
+  const last = useMutationState({
+    filters: { mutationKey: activationKey, exact: true },
+    select: ({ state }) => isAmbiguousActivationError(state.error) ? "unconfirmed" : state.status,
+  }).at(-1);
   const start = useMutation({
+    mutationKey: activationKey,
     mutationFn: () => activateOwnerWindow(card!.request, report!.card_digest!),
-    onSuccess: async () => {
-      await queryClient.invalidateQueries({ queryKey: ["goals"] });
-      await queryClient.invalidateQueries({ queryKey: ["platform"] });
-      navigate(`/?goal=${encodeURIComponent(goal.id)}`);
-    },
+    retry: false,
     onError: (error) => {
       if (error instanceof PlatformClientError && error.code === "owner_window_scope_changed") {
         setNotice("你确认之后范围变了（计划、模型或参数），已重新检查，请再看一遍再开始。");
@@ -131,14 +153,22 @@ export function StartCard({ goal }: { goal: PlatformGoal }) {
       }
     },
   });
+  const pending = last === "unconfirmed" || isAmbiguousActivationError(start.error);
+  const locked = pending || last === "pending" || last === "success" || start.isPending || start.isSuccess;
+  // A manual GET must not reuse a cached Goal or an in-flight read from before Start.
+  const check = useMutation({ mutationFn: () => fetchGoal(goal.id), retry: false });
+  const openGoal = () => {
+    void queryClient.invalidateQueries({ queryKey: ["goals"] });
+    void queryClient.invalidateQueries({ queryKey: ["platform"] });
+    navigate(`/?goal=${encodeURIComponent(goal.id)}`);
+  };
 
   const failed = report?.checks.filter((check) => !check.ok) ?? [];
-  // A window serves one repository: another repository's window blocks this goal until it ends.
   const repositoryBlocked = failed.some((check) => check.reason.split(":", 1)[0] === "owner_window_requires_one_repository");
   const terminal = card?.confirmation === "terminal" || report?.confirmation === "terminal";
   const stale = Boolean(report?.scope) && !scopeMatchesGoal(report, goal);
   const canStart = Boolean(card && report?.ok && report.card_digest && scopeMatchesGoal(report, goal)
-    && !terminal && !start.isPending);
+    && !terminal && !locked);
   useEffect(() => {
     // The host checked a newer plan than the one shown: bring the shown plan up to date.
     if (stale) void queryClient.invalidateQueries({ queryKey: ["goals", goal.id] });
@@ -167,7 +197,7 @@ export function StartCard({ goal }: { goal: PlatformGoal }) {
           {!card.request.continuous && <div role="radiogroup" aria-label="执行窗口" className="mt-3 flex flex-wrap gap-2">
             {Object.entries(card.presets).map(([name, values]) => (
               <button key={name} type="button" role="radio" aria-checked={card.preset === name}
-                data-testid={`start-preset-${name}`}
+                disabled={locked} data-testid={`start-preset-${name}`}
                 onClick={() => { setNotice(""); setPreset(name); }}
                 className={cn("rounded-lg border px-3 py-1.5 text-sm",
                   card.preset === name ? "border-ra-accent bg-ra-accent/10 text-ra-text" : "border-ra-border text-ra-text-secondary hover:bg-ra-tertiary")}>
@@ -177,7 +207,7 @@ export function StartCard({ goal }: { goal: PlatformGoal }) {
           </div>}
           {card.request.continuous && <label className="mt-3 flex items-center gap-2 text-sm text-ra-text-secondary">
             同时执行
-            <select aria-label="同时执行的任务数" value={card.request.max_concurrent}
+            <select aria-label="同时执行的任务数" disabled={locked} value={card.request.max_concurrent}
               onChange={(event) => setConcurrency(Number(event.target.value))}
               className="rounded border border-ra-border bg-ra-base px-2 py-1">
               {Array.from({ length: 8 }, (_, index) => index + 1).map((value) => <option key={value} value={value}>{value}</option>)}
@@ -185,7 +215,7 @@ export function StartCard({ goal }: { goal: PlatformGoal }) {
             个任务
           </label>}
           {card.request.continuous && <label className="mt-2 flex items-center gap-2 text-sm text-ra-text-secondary">
-            <input type="checkbox" data-testid="start-separate-run" checked={separateRun}
+            <input type="checkbox" data-testid="start-separate-run" disabled={locked} checked={separateRun}
               onChange={(event) => { setNotice(""); setSeparateRun(event.target.checked); }} />
             另开一个独立的运行（不加入已有运行，并发总数和费用上限共用）
           </label>}
@@ -206,7 +236,7 @@ export function StartCard({ goal }: { goal: PlatformGoal }) {
         <div data-testid="start-preflight" className="mt-3 space-y-2">
           {failed.length === 0 ? (
             <p className="flex items-center gap-2 text-sm text-ra-status-running">
-              <CheckCircle2 className="h-4 w-4" aria-hidden="true" />检查通过，可以开始。
+              <CheckCircle2 className="h-4 w-4" aria-hidden="true" />{locked ? "启动前检查已通过。" : "检查通过，可以开始。"}
             </p>
           ) : (
             <ul className="space-y-1">
@@ -220,7 +250,10 @@ export function StartCard({ goal }: { goal: PlatformGoal }) {
           )}
           {repositoryBlocked ? (
             <p role="status" data-testid="start-blocked-one-repository" className="text-xs text-ra-status-warning">
-              暂时无法开始：正在运行的执行窗口属于另一个仓库，不能加入 {goal.repository || "这个仓库"} 的目标。等那个窗口结束或先停止它，再回来开始。
+              {goal.repository || "这个仓库"} 的目标无法加入其他仓库的运行。
+              {card?.request.continuous && !separateRun
+                ? "可勾选「另开一个独立的运行」，与现有运行共用并发和费用上限。"
+                : "请检查运行范围，或等当前运行结束后再试。"}
             </p>
           ) : null}
           {report.warnings?.map((warning) => (
@@ -264,7 +297,27 @@ export function StartCard({ goal }: { goal: PlatformGoal }) {
       ) : null}
 
       {notice ? <p role="status" className="mt-3 text-sm text-ra-status-warning">{notice}</p> : null}
-      {start.isError && !(start.error instanceof PlatformClientError && start.error.code === "owner_window_scope_changed") ? (
+      {pending ? (
+        <div data-testid="start-pending" className="mt-3 space-y-2">
+          <p role="status" className="text-sm text-ra-status-warning">
+            尚未收到启动确认。目标可能已经开始执行。
+          </p>
+          <button type="button" data-testid="start-check" disabled={check.isPending}
+            onClick={() => check.mutate(undefined, {
+              onSuccess: (fresh) => { if (confirmsLaunch(fresh, goal)) openGoal(); },
+            })}
+            className="inline-flex items-center gap-2 rounded-lg border border-ra-border px-3 py-1.5 text-sm text-ra-text-secondary hover:bg-ra-tertiary disabled:opacity-50">
+            {check.isPending ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" /> : null}
+            查看启动结果
+          </button>
+          {check.isError || (check.isSuccess && !confirmsLaunch(check.data, goal)) ? (
+            <p role="status" data-testid="start-check-notice" className="text-xs text-ra-status-warning">
+              {check.isError ? "暂时读不到目标状态，请稍后再查。" : "还没有确认这版计划的启动结果，请稍后再查。"}
+            </p>
+          ) : null}
+        </div>
+      ) : null}
+      {start.isError && !pending && !(start.error instanceof PlatformClientError && start.error.code === "owner_window_scope_changed") ? (
         <p role="alert" data-testid="start-error" className="mt-3 text-sm text-ra-status-error">{(start.error as Error).message}</p>
       ) : null}
 
@@ -274,10 +327,10 @@ export function StartCard({ goal }: { goal: PlatformGoal }) {
           <code className="mt-1 block break-all rounded-lg border border-ra-border bg-ra-base p-2 font-mono">{terminalCommand(card)}</code>
         </div>
       ) : (
-        <button type="button" data-testid="start-button" disabled={!canStart} onClick={() => { setNotice(""); start.mutate(); }}
+        <button type="button" data-testid="start-button" disabled={!canStart} onClick={() => { setNotice(""); start.mutate(undefined, { onSuccess: openGoal }); }}
           className="mt-4 inline-flex items-center gap-2 rounded-lg bg-ra-accent px-4 py-2 text-sm font-medium text-ra-base disabled:opacity-50">
           {start.isPending ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" /> : <Play className="h-4 w-4" aria-hidden="true" />}
-          开始
+          {start.isPending ? "正在启动…" : "开始"}
         </button>
       )}
     </section>

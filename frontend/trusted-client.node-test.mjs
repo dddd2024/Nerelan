@@ -182,6 +182,28 @@ test('local delivery can finish after the ordinary request deadline', async () =
   }
 });
 
+test('owner-window activation can finish after the ordinary request deadline', async () => {
+  const f = await fixture((_, response) => {
+    setTimeout(() => response.end('{}'), 10_100);
+  });
+  try {
+    const request = { ...req(f.api), method: 'POST', url: f.api + '/api/owner-window/activate' };
+    assert.equal((await forwardTaskRequest(request, f.config)).status, 200);
+  } finally {
+    await f.close();
+  }
+});
+
+test('owner-window activation keeps the caller timeout override', async () => {
+  const f = await fixture(() => {});
+  try {
+    const request = { ...req(f.api), method: 'POST', url: f.api + '/api/owner-window/activate' };
+    await assert.rejects(forwardTaskRequest(request, f.config, { timeout: 30 }), /client_transport_timeout/);
+  } finally {
+    await f.close();
+  }
+});
+
 test('slow backend is bounded with a fixed error', async () => {
   const f = await fixture(() => {});
   try { await assert.rejects(forwardTaskRequest(req(f.api), f.config, { timeout: 30 }), /client_transport_timeout/); }

@@ -1,5 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { screen, waitFor } from "@testing-library/react";
+import { useLocation } from "react-router";
+import { act, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { renderWithProviders } from "./test-utils";
 import * as client from "@/lib/platform-client";
@@ -84,6 +85,29 @@ describe("start card", () => {
     expect(activate).not.toHaveBeenCalled();
   });
 
+  it("offers a separate run for a different repository without starting it", async () => {
+    vi.spyOn(client, "fetchOwnerWindowCard").mockResolvedValue({
+      ...CARD, preset: "continuous", request: { ...CARD.request, continuous: true },
+    });
+    const preflight = vi.spyOn(client, "preflightOwnerWindow").mockImplementation(async (request) => (
+      request.separate_run ? PASS : { ...PASS, ok: false, scope: null, checks: [
+        { check: "goals", ok: false, reason: "owner_window_requires_one_repository", detail: "" },
+      ] }
+    ));
+    const activate = vi.spyOn(client, "activateOwnerWindow");
+    renderWithProviders(<StartCard goal={LOCAL} />);
+    const hint = await screen.findByTestId("start-blocked-one-repository");
+    expect(hint).toHaveTextContent("另开一个独立的运行");
+    expect(hint).not.toHaveTextContent("先停止");
+    const separate = screen.getByTestId("start-separate-run");
+    expect(separate).not.toBeChecked();
+    expect(screen.getByTestId("start-button")).toBeDisabled();
+    await userEvent.click(separate);
+    await waitFor(() => expect(screen.getByTestId("start-button")).toBeEnabled());
+    expect(preflight).toHaveBeenLastCalledWith(expect.objectContaining({ separate_run: true }));
+    expect(activate).not.toHaveBeenCalled();
+  });
+
   it("asks again when the scope changed after the Owner looked", async () => {
     vi.spyOn(client, "fetchOwnerWindowCard").mockResolvedValue(CARD);
     const preflight = vi.spyOn(client, "preflightOwnerWindow").mockResolvedValue(PASS);
@@ -156,5 +180,111 @@ describe("start card", () => {
     renderWithProviders(<StartCard goal={GOAL} />);
     await userEvent.click(await screen.findByTestId("start-preset-trial"));
     await waitFor(() => expect(fetchCard).toHaveBeenLastCalledWith(["goal-x"], "trial"));
+  });
+});
+
+// Render the route as well as the card so that late navigation is observable.
+function Confirmation({ goal = GOAL }: { goal?: PlatformGoal }) {
+  const location = useLocation();
+  return <><output data-testid="location">{location.pathname + location.search}</output><StartCard goal={goal} /></>;
+}
+
+const LOCAL = { ...GOAL, repository: "local/planning-review" };
+const RUNNING = { ...LOCAL, status: "RUNNING" as const, window_id: "window-1" };
+
+function lostReply() {
+  vi.spyOn(client, "fetchOwnerWindowCard").mockResolvedValue(CARD);
+  vi.spyOn(client, "preflightOwnerWindow").mockResolvedValue({ ...PASS, scope: { ...SCOPE, repository: LOCAL.repository } });
+  return vi.spyOn(client, "activateOwnerWindow").mockRejectedValue(new PlatformClientError(502, "trusted_client_transport_failed"));
+}
+
+async function startAndLoseReply() {
+  await waitFor(() => expect(screen.getByTestId("start-button")).toBeEnabled());
+  await userEvent.click(screen.getByTestId("start-button"));
+  await screen.findByTestId("start-pending");
+  expect(screen.getByTestId("start-button")).toBeDisabled();
+  expect(screen.queryByTestId("start-error")).not.toBeInTheDocument();
+}
+
+describe("owner window acknowledgement", () => {
+  it.each([401, 403, 409])("keeps a definite %i refusal distinct from an uncertain reply", async (status) => {
+    const activate = lostReply().mockRejectedValue(new PlatformClientError(status, "owner_window_confirmation_refused"));
+    const read = vi.spyOn(client, "fetchGoal");
+    renderWithProviders(<Confirmation goal={LOCAL} />);
+    await waitFor(() => expect(screen.getByTestId("start-button")).toBeEnabled());
+    await userEvent.click(screen.getByTestId("start-button"));
+    expect(await screen.findByTestId("start-error")).toBeInTheDocument();
+    expect(screen.queryByTestId("start-pending")).not.toBeInTheDocument();
+    expect(read).not.toHaveBeenCalled();
+    expect(activate).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["RUNNING", "COMPLETED"] as const)("checks the same revision after a lost reply and finds %s", async (status) => {
+    const activate = lostReply();
+    const read = vi.spyOn(client, "fetchGoal").mockResolvedValue({ ...RUNNING, status });
+    renderWithProviders(<Confirmation goal={LOCAL} />, { initialEntries: ["/approvals"] });
+    await startAndLoseReply();
+    await userEvent.click(screen.getByTestId("start-button"));
+    await userEvent.click(screen.getByTestId("start-check"));
+    await waitFor(() => expect(screen.getByTestId("location")).toHaveTextContent("/?goal=goal-x"));
+    expect(activate).toHaveBeenCalledTimes(1);
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(read.mock.calls[0][0]).toBe(LOCAL.id);
+  });
+
+  it.each([
+    { ...RUNNING, id: "other" }, { ...RUNNING, repository: "local/other" },
+    { ...RUNNING, revision: 3 }, { ...RUNNING, window_id: "" }, { ...RUNNING, window_id: "  " }, LOCAL,
+  ])("leaves a mismatched or early read unresolved %#", async (result) => {
+    const activate = lostReply();
+    vi.spyOn(client, "fetchGoal").mockResolvedValue(result);
+    renderWithProviders(<Confirmation goal={LOCAL} />, { initialEntries: ["/approvals"] });
+    await startAndLoseReply();
+    await userEvent.click(screen.getByTestId("start-check"));
+    await screen.findByTestId("start-check-notice");
+    expect(screen.getByTestId("start-button")).toBeDisabled();
+    expect(screen.getByTestId("location")).toHaveTextContent("/approvals");
+    expect(activate).toHaveBeenCalledTimes(1);
+  });
+
+  it("can check again after a failed read without posting again", async () => {
+    const activate = lostReply();
+    vi.spyOn(client, "fetchGoal").mockRejectedValueOnce(new PlatformClientError(503, "busy")).mockResolvedValueOnce(RUNNING);
+    renderWithProviders(<Confirmation goal={LOCAL} />);
+    await startAndLoseReply();
+    await userEvent.click(screen.getByTestId("start-check"));
+    await screen.findByTestId("start-check-notice");
+    expect(screen.getByTestId("start-button")).toBeDisabled();
+    await userEvent.click(screen.getByTestId("start-check"));
+    await waitFor(() => expect(screen.getByTestId("location")).toHaveTextContent("/?goal=goal-x"));
+    expect(activate).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves the lost acknowledgement when the same card is reopened", async () => {
+    const activate = lostReply();
+    const view = renderWithProviders(<Confirmation goal={LOCAL} />, { initialEntries: ["/approvals"] });
+    await startAndLoseReply();
+    view.rerender(<div />);
+    view.rerender(<Confirmation goal={LOCAL} />);
+    await screen.findByTestId("start-pending");
+    await screen.findByTestId("start-preflight");
+    await userEvent.click(screen.getByTestId("start-button"));
+    expect(activate).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId("start-button")).toBeDisabled();
+  });
+
+  it("does not navigate on a late answer after switching goals", async () => {
+    lostReply();
+    let resolve!: (goal: PlatformGoal) => void;
+    const answer = new Promise<PlatformGoal>((done) => { resolve = done; });
+    vi.spyOn(client, "fetchGoal").mockReturnValue(answer);
+    const view = renderWithProviders(<Confirmation goal={LOCAL} />, { initialEntries: ["/approvals"] });
+    await startAndLoseReply();
+    await userEvent.click(screen.getByTestId("start-check"));
+    expect(screen.getByTestId("start-check")).toBeDisabled();
+    view.rerender(<Confirmation goal={{ ...LOCAL, id: "another" }} />);
+    await act(async () => { resolve(RUNNING); await answer; });
+    expect(screen.getByTestId("location")).toHaveTextContent("/approvals");
+    expect(screen.queryByTestId("start-pending")).not.toBeInTheDocument();
   });
 });
