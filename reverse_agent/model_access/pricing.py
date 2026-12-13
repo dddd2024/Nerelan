@@ -98,6 +98,8 @@ def equivalent_cost(model_id: str, tokens: Mapping[str, Any],
     if price is None:
         return base | {"state": "UNKNOWN", "reason": "no_list_price" if vendor else "vendor_unknown",
                        "vendor": vendor, "usd": None}
+    # An incremental snapshot may add individual models without refreshing older rows.
+    base["price_as_of"] = price.get("fetched_at") or base["price_as_of"]
     notes = []
     total = Decimal(0)
     for field in PRICE_FIELDS:
