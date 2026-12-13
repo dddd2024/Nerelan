@@ -1,11 +1,13 @@
 """Real repository/test-process proof for the fixed functional oracle."""
 from pathlib import Path
 import contextlib
+from concurrent.futures import ThreadPoolExecutor
 import os
 import shutil
 import subprocess
 import sys
 import time
+from threading import Barrier
 from types import SimpleNamespace
 
 import pytest
@@ -45,6 +47,107 @@ def implementation(tmp_path):
 def validate(fixture):
     root, base, store, task_id = fixture
     return fv.validate_functional(store.get_task(task_id), worktree=root, base_commit=base, execution_id="run-exact")
+
+
+@pytest.fixture
+def contract_store(tmp_path):
+    store = TaskStore(str(tmp_path / "contracts.sqlite3"))
+    task = store.create_task(title="Freeze checks", repository="owner/sample", executor_kind="opencode")
+    goal = SimpleNamespace(id="goal-functional", revision=1, artifact_digest="a" * 64)
+    plan = SimpleNamespace(id="T001", capability="execute_task", validation_checks=(
+        {"profile_id": "python_pytest", "working_directory": "."},))
+    yield store, task, goal, plan
+    store._conn.close()
+
+
+@pytest.mark.parametrize("changed_base", [False, True])
+def test_concurrent_stale_contract_reads_bind_once(contract_store, monkeypatch, changed_base):
+    store, task, goal, plan = contract_store
+    other = TaskStore(store.db_path)
+    barrier = Barrier(2)
+    original_load = fv.load_contract
+
+    def stale_load(snapshot):
+        contract = original_load(snapshot)
+        assert contract is None
+        barrier.wait(timeout=10)
+        return contract
+
+    def freeze(target, base):
+        try:
+            return fv.freeze_contract(target, task, goal=goal, plan_task=plan, base_commit=base)
+        except TaskStoreError as exc:
+            return str(exc)
+
+    monkeypatch.setattr(fv, "load_contract", stale_load)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            first = pool.submit(freeze, store, "b" * 40)
+            second = pool.submit(freeze, other, ("c" if changed_base else "b") * 40)
+            results = [first.result(timeout=15), second.result(timeout=15)]
+        rows = [row for row in store.get_task(task.id).evidence_refs if row["category"] == fv.CONTRACT_CATEGORY]
+        assert len(rows) == 1
+        retained = original_load(store.get_task(task.id))
+        if changed_base:
+            assert results.count("functional_contract_conflict") == 1
+            assert retained in results
+        else:
+            assert results == [retained, retained]
+    finally:
+        other._conn.close()
+
+
+@pytest.mark.parametrize("corruption", ["duplicate", "label", "status"])
+def test_contract_binding_rejects_existing_conflicting_rows(contract_store, corruption):
+    store, task, goal, plan = contract_store
+    contract = fv.freeze_contract(store, task, goal=goal, plan_task=plan, base_commit="b" * 40)
+    if corruption == "duplicate":
+        store.add_evidence(task.id, category=fv.CONTRACT_CATEGORY, label="approved_goal_checks",
+                           value=fv.digest(contract), status="APPROVED", detail=fv.canonical(contract),
+                           raw_json_digest=fv.digest(contract))
+        with pytest.raises(TaskStoreError, match="functional_contract_ambiguous"):
+            fv.freeze_contract(store, task, goal=goal, plan_task=plan, base_commit="b" * 40)
+    else:
+        store._conn.execute(f"UPDATE task_evidence SET {corruption} = ? WHERE task_id = ?",
+                            ("unexpected", task.id))
+    before = store.get_task(task.id).evidence_refs
+    with pytest.raises(TaskStoreError, match="functional_contract_conflict"):
+        store._bind_artifact_evidence(task.id, category=fv.CONTRACT_CATEGORY,
+                                      label="approved_goal_checks", document=contract)
+    assert store.get_task(task.id).evidence_refs == before
+
+
+def test_contract_freeze_participates_in_outer_transaction(contract_store):
+    store, task, goal, plan = contract_store
+    store._conn.execute("BEGIN IMMEDIATE")
+    try:
+        fv.freeze_contract(store, task, goal=goal, plan_task=plan, base_commit="b" * 40)
+        assert fv.load_contract(store.get_task(task.id)) is not None
+        assert store._conn.in_transaction
+    finally:
+        store._conn.execute("ROLLBACK")
+    assert fv.load_contract(store.get_task(task.id)) is None
+
+
+@pytest.mark.parametrize("in_transaction", [False, True])
+@pytest.mark.parametrize("column", ["label", "detail"])
+def test_repeated_freeze_requires_the_exact_approved_record(contract_store, in_transaction, column):
+    import json
+    store, task, goal, plan = contract_store
+    contract = fv.freeze_contract(store, task, goal=goal, plan_task=plan, base_commit="b" * 40)
+    change = "other" if column == "label" else json.dumps(contract, indent=2)
+    store._conn.execute(f"UPDATE task_evidence SET {column} = ? WHERE task_id = ?", (change, task.id))
+    before = store.get_task(task.id).evidence_refs
+    if in_transaction:
+        store._conn.execute("BEGIN IMMEDIATE")
+    try:
+        with pytest.raises(TaskStoreError, match="functional_contract_conflict"):
+            fv.freeze_contract(store, task, goal=goal, plan_task=plan, base_commit="b" * 40)
+        assert store._conn.in_transaction is in_transaction
+        assert store.get_task(task.id).evidence_refs == before
+    finally:
+        if in_transaction:
+            store._conn.execute("ROLLBACK")
 
 
 def test_actual_pytest_accepts_the_changed_artifact_and_preserves_real_index(implementation):
@@ -1438,3 +1541,42 @@ def test_an_unlistable_dir_elsewhere_still_stops_the_search(tmp_path, monkeypatc
     _unlistable_under(monkeypatch, blocked)
     with pytest.raises(PermissionError):
         fv._node_modules_in(project.resolve())
+
+
+@pytest.mark.parametrize("line", [None, 12, True, "0", "03", "-1", "1.2", "\uff11\uff12", "1\n", "9" * 10, {}, []])
+def test_hygiene_malformed_locations_preserve_output(line):
+    raw = {"exit_code": 1, "diagnostics": [{"path": "notes.md", "rule": "whitespace", "line": line}]}
+    assert fv.public_hygiene(raw, include_locations=True) == fv.public_hygiene(raw)
+    assert fv.functional_feedback({"hygiene_diagnostics": raw["diagnostics"]}).endswith("whitespace: notes.md")
+
+
+def test_hygiene_locations_opt_in_bounded_and_rule_specific():
+    rows = [{"path": "notes.md", "rule": "whitespace", "line": str(i), "source": "PRIVATE"}
+            for i in range(1, 25)]
+    raw = {"exit_code": 1, "diagnostics": rows}
+    legacy = fv.public_hygiene(raw)
+    public = fv.public_hygiene(raw, include_locations=True)
+    assert all(set(row) == {"path", "rule"} for row in legacy["diagnostics"])
+    assert len(public["diagnostics"]) == 20
+    assert public["diagnostics_truncated"]
+    assert public["diagnostics"][0] == {"path": "notes.md", "rule": "whitespace", "line": "1"}
+    feedback = fv.functional_feedback({"hygiene_diagnostics": public["diagnostics"]})
+    assert "Artifact rule whitespace: notes.md (line 1)" in feedback
+    assert "PRIVATE" not in feedback
+    rows[0]["rule"] = "symlink"
+    assert "line" not in fv.public_hygiene(raw, include_locations=True)["diagnostics"][0]
+
+
+def test_new_untracked_markdown_locations_leave_artifact_unchanged(implementation):
+    root, *_ = implementation
+    path = root / "new.md"
+    content = b"first  \nsecond  \nthird  \nfourth  \n"
+    path.write_bytes(content)
+    index_before = (root / ".git/index").read_bytes()
+    result = validate(implementation)
+    assert result["reason"] == "functional_patch_hygiene_failed"
+    assert result["checks"] == []
+    assert result["hygiene_diagnostics"] == [
+        {"path": "new.md", "rule": "whitespace", "line": str(i)} for i in range(1, 5)]
+    assert path.read_bytes() == content
+    assert (root / ".git/index").read_bytes() == index_before

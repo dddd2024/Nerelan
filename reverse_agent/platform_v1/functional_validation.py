@@ -532,13 +532,12 @@ def freeze_contract(store: Any, task: Any, *, goal: Any, plan_task: Any, base_co
     if allowed_paths:
         contract["allowed_paths"] = list(allowed_paths)
     previous = load_contract(store.get_task(task.id))
-    if previous is not None:
-        if previous != contract:
-            raise TaskStoreError("functional_contract_conflict")
-        return previous
-    identity = digest(contract)
-    store.add_evidence(task.id, category=CONTRACT_CATEGORY, label="approved_goal_checks",
-                       value=identity, status="APPROVED", detail=canonical(contract), raw_json_digest=identity)
+    if previous is not None and previous != contract:
+        raise TaskStoreError("functional_contract_conflict")
+    # An equal decoded document must still match the approved label and
+    # canonical bytes under the same lock as the insert.
+    store._bind_artifact_evidence(task.id, category=CONTRACT_CATEGORY,
+                                 label="approved_goal_checks", document=contract)
     return contract
 
 
@@ -1468,7 +1467,7 @@ def validate_functional(task: Any, *, worktree: str | Path, base_commit: str, ex
             result["hygiene_diagnostics"] = [{"path": item["path"], "rule": item["rule"]} for item in exc.violations]
             raise TaskStoreError("functional_patch_hygiene_failed")
         result["tree_before"] = before
-        result["hygiene_diagnostics"] = public_hygiene(hygiene)["diagnostics"]
+        result["hygiene_diagnostics"] = public_hygiene(hygiene, include_locations=True)["diagnostics"]
         from .artifact_handoff import check_input_snapshot, _digest as artifact_digest
         consumed = check_input_snapshot(task, root, head=result["head_before"], tree=before)
         if consumed is not None:
@@ -1553,7 +1552,9 @@ def validate_functional(task: Any, *, worktree: str | Path, base_commit: str, ex
 def functional_feedback(result: Mapping[str, Any]) -> str:
     lines = [f"Reason: {result.get('reason') or 'functional_check_failed'}"]
     for item in result.get("hygiene_diagnostics", ())[:20]:
-        lines.append(f"Artifact rule {item['rule']}: {item['path']}")
+        location = _whitespace_line(item)
+        suffix = f" (line {location})" if location else ""
+        lines.append(f"Artifact rule {item['rule']}: {item['path']}{suffix}")
     for check in result.get("checks", ()):
         report = check.get("test_report") or {}
         targets = " ".join(check.get("targets", ())) or check.get("working_directory", ".")
@@ -1569,10 +1570,24 @@ def functional_feedback(result: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def public_hygiene(hygiene: Mapping[str, Any]) -> dict[str, Any]:
+def _whitespace_line(item: Mapping[str, Any]) -> str:
+    value = item.get("line")
+    if (item.get("rule") == "whitespace" and isinstance(value, str)
+            and re.fullmatch(r"[1-9][0-9]{0,8}", value)):
+        return value
+    return ""
+
+
+def public_hygiene(hygiene: Mapping[str, Any], *, include_locations: bool = False) -> dict[str, Any]:
+    # Retained snapshot comparisons depend on the default projection staying unchanged.
     rows = hygiene.get("diagnostics", hygiene.get("artifact_violations", ()))
     diagnostics = [{"path": re.sub(r"[^A-Za-z0-9_./? -]", "?", _feedback_text(item["path"], 180)),
                     "rule": item["rule"]} for item in rows[:20]]
+    if include_locations:
+        for source, target in zip(rows[:20], diagnostics):
+            location = _whitespace_line(source)
+            if location:
+                target["line"] = location
     if hygiene.get("exit_code") and not diagnostics:
         diagnostics = [{"path": "(patch)", "rule": "whitespace"}]
     return {"exit_code": hygiene.get("exit_code"), "diagnostics": diagnostics,
