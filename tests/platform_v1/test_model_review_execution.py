@@ -54,7 +54,7 @@ class Reviewer(LocalImplementation):
 def review_setup(goal_checks, tmp_path, request, monkeypatch):
     root, base, store, control, goals, goal, window = goal_checks
     selection = getattr(request, "param", "single")
-    mode = "single" if selection in {"review_handoff", "reviewed_implementation_handoff"} else selection
+    mode = "single" if selection in {"review_handoff", "reviewed_implementation_handoff", "review_chain"} else selection
     if mode != goal.orchestration_mode:
         goal = goals.amend(goal.id, expected_revision=goal.revision, objective=goal.objective, orchestration_mode=mode)
     tasks = [planned_check("A"),
@@ -64,6 +64,10 @@ def review_setup(goal_checks, tmp_path, request, monkeypatch):
         tasks.append({**planned_check("C"), "dependencies": ["B"], "artifact_input": {"plan_task_id": "B"}})
     if selection == "reviewed_implementation_handoff":
         tasks.append({**planned_check("C"), "dependencies": ["A", "B"], "artifact_input": {"plan_task_id": "A"}})
+    if selection == "review_chain":
+        for name, source in (("C", "B"), ("D", "C"), ("E", "D")):
+            tasks.append({**planned_check(name), "kind": "review", "agent_role": "reviewer",
+                          "dependencies": [source], "artifact_input": {"plan_task_id": source}})
     planned = goals.plan(goal.id, expected_revision=goal.revision, tasks=tasks).goal
     goals.approve(goal.id, expected_revision=planned.revision)
     goals.launch(goal.id, expected_revision=planned.revision, window_id=window.id)

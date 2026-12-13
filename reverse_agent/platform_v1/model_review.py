@@ -371,7 +371,10 @@ def exact_diff(root, base, head):
     return result.stdout.decode("utf-8")
 
 
-def review_authors(store, task, binding):
+def review_authors(store, task, binding, *, _verified_reviews=None):
+    # Share exact accepted-review proofs only within this top-level read.
+    if _verified_reviews is None:
+        _verified_reviews = {}
     groups = model_router.store_groups(store)
     from .control_store import PlatformControlStore
     from .goal_service import GoalService
@@ -414,6 +417,11 @@ def review_authors(store, task, binding):
                     and not has_completed_event
                     and author_task.failure_classification in _TRUNCATED_AUTHOR_FAILURES
                 ) or (not has_completed_event and _provider_refused_attempt(author_task, events))
+                if (not has_completed_event and author_id == links[source]["task_id"]
+                        and author_task.status == "READY_FOR_REVIEW"
+                        and artifacts.model_review_input(author_task)):
+                    reported = _accepted_native_review_models(
+                        store, author_task, observations, groups, _verified_reviews)
                 if not reported and _legacy_codex_locked_model(author_task, events, observations):
                     # Recorded before Codex events named the host-locked model (#1870):
                     # the host's own single-model turn record is that same fact.
@@ -431,6 +439,85 @@ def review_authors(store, task, binding):
             raise TaskStoreError("review_not_independent")
         actual.add(resolver_model)
     return goal, selected, tuple(sorted(actual))
+
+
+def _check_native_turn(store, task, observations, receipt):
+    """Bind the native reviewer's usage to the one settled read-only call."""
+    rows = _journal_rows(store, rpc_intent_key(task.execution_id))
+    if not receipt or len(rows) != 1:
+        raise TaskStoreError("review_not_independent")
+    call = rows[0]
+    if (call["operation_key"] != RPC_OPERATION or call["task_id"] != task.id
+            or call["run_id"] != receipt["run_id"] or call["state"] != "SUCCESS"
+            or call["result_state"] != "success" or call["external_operation_id"] != receipt["request_id"]
+            or call["request_digest"] != rpc_intent_digest(receipt["request_digest"], receipt["binding_identity"])):
+        raise TaskStoreError("review_not_independent")
+    # CodexExecutor.execute_review_prepared emits both native adapters' turn IDs.
+    turn = hashlib.sha256((task.execution_id + ":" + receipt["request_id"]).encode()).hexdigest()
+    for row in observations:
+        if (row.execution_id != task.execution_id or row.role != "reviewer" or not row.model_id
+                or row.provider_id != task.executor_kind.replace("_", "-")
+                or row.source_id != "review-turn-" + turn
+                or row.id != "usage-review-" + hashlib.sha256((turn + row.model_id).encode()).hexdigest()
+                or (row.source_kind, row.status) not in {
+                    ("native_summary", "PARTIAL"), ("assistant_message", "UNKNOWN")}):
+            raise TaskStoreError("review_not_independent")
+
+
+def _accepted_native_review_models(store, task, observations, groups, verified_reviews):
+    """Prove a completed native reviewer from its accepted artifact and receipt."""
+    try:
+        accepted = artifacts._load_evidence(task, artifacts.ACCEPTED_CATEGORY, task.execution_id)
+        contract = artifacts.load_handoff_contract(task)
+        goal = artifacts._current_goal(store, task, contract)
+        artifacts._matching_functional_contract(task, contract)
+        proof = functional.functional_evidence(task)
+        if accepted is None or proof.get("verified") is not True:
+            raise TaskStoreError("review_not_independent")
+        expected = {"version": 1, "task_id": task.id, "execution_id": task.execution_id,
+            "repository": task.repository, "goal_id": goal.id, "goal_revision": goal.revision,
+            "goal_artifact_digest": goal.artifact_digest, "plan_task_id": contract["plan_task_id"],
+            "base_commit": contract["base_commit"], "contract_digest": proof["contract_digest"],
+            "result_digest": proof["result_digest"], "source_head": proof["head"], "tree": proof["tree"],
+            "run_id": proof["run_id"], "lease_epoch": proof["lease_epoch"], "ref": artifacts._retention_ref(task)}
+        if (set(accepted) != {*expected, "commit"}
+                or any(accepted[key] != value for key, value in expected.items())
+                or not isinstance(accepted["commit"], str)
+                or not re.fullmatch(r"[0-9a-f]{40}", accepted["commit"])):
+            raise TaskStoreError("review_not_independent")
+        run = store._get_durable_run(accepted["run_id"])
+        if (run.task_id != task.id or run.execution_id != task.execution_id
+                or accepted["source_head"] != run.worktree_head_sha
+                or accepted["base_commit"] != run.repository_base_sha
+                or type(accepted["lease_epoch"]) is not int
+                or not 1 <= accepted["lease_epoch"] <= run.lease_epoch
+                or not observations):
+            raise TaskStoreError("review_not_independent")
+        receipt = artifacts._load_evidence(task, CATEGORY, task.execution_id)
+        _check_native_turn(store, task, observations, receipt)
+        key = (task.id, task.execution_id, run.run_id, digest(accepted), digest(receipt))
+        if key not in verified_reviews:
+            # A pending entry also fails closed on a cyclic review lineage.
+            verified_reviews[key] = None
+            root = Path(run.worktree_path)
+            if (functional.git_output(root, "rev-parse", "--verify", accepted["ref"]) != accepted["commit"]
+                    or functional.git_output(root, "rev-parse", f"{accepted['commit']}^{{tree}}") != accepted["tree"]
+                    or functional.git_output(root, "rev-list", "--parents", "-n", "1", accepted["commit"]).split()
+                        != [accepted["commit"], accepted["source_head"]]):
+                raise TaskStoreError("review_not_independent")
+            verified = verified_evidence(store, task, run, receipt_only=True,
+                                         _verified_reviews=verified_reviews)
+            if accepted["tree"] != verified["tree"]:
+                raise TaskStoreError("review_not_independent")
+            verified_reviews[key] = {model_router.model_identity(model, groups)
+                                    for model in verified["actual_models"]}
+        models = verified_reviews[key]
+        observed = {model_router.model_identity(row.model_id, groups) for row in observations}
+        if not models or "" in observed or models != observed:
+            raise TaskStoreError("review_not_independent")
+        return models
+    except (TaskStoreError, KeyError, TypeError, ValueError, OSError) as exc:
+        raise TaskStoreError("review_not_independent") from exc
 
 
 def _provider_refused_attempt(author_task, events):
@@ -517,11 +604,12 @@ def _retained_receipt_input(store, task, run):
     return binding
 
 
-def verified_evidence(store, task, run, *, require_accept=True, receipt_only=False):
+def verified_evidence(store, task, run, *, require_accept=True, receipt_only=False,
+                      _verified_reviews=None):
     """Verify retained review evidence for gates or a read-only context receipt."""
     binding = (_retained_receipt_input(store, task, run) if receipt_only
                else artifacts.bind_consumer_input(store, task.id, allow_create=False))
-    _, _, authors = review_authors(store, task, binding)
+    _, _, authors = review_authors(store, task, binding, _verified_reviews=_verified_reviews)
     rows = [row for row in task.evidence_refs if row.get("category") == CATEGORY
             and row.get("label") == task.execution_id]
     if len(rows) != 1:
