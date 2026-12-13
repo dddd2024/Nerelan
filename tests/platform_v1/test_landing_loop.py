@@ -2314,7 +2314,7 @@ def test_automatic_landing_requires_one_planned_review_before_publication(review
         for raw in goal.tasks
     ]
     control = SimpleNamespace(task_store=object(), get_goal=lambda _: goal,
-        goal_id_for_task=lambda _: goal.id, list_goal_tasks=lambda _: links)
+        goal_id_for_task=lambda _: goal.id, list_goal_tasks=lambda _: links, require_github_goal=lambda _: None)
     loop = LandingLoopController(control_store=control, autonomy=None, github=None)
     publication = SimpleNamespace(publish_artifact=lambda *a, **kw: pytest.fail(
         "invalid landing plan must not publish to the shared branch"))

@@ -155,6 +155,80 @@ class TestUrgency:
 
 
 class TestRouting:
+    def test_offered_credit_rate_changes_selection_until_evidence_expires(self):
+        model = "raccoon/glm-5.3"
+        accounts = snapshot(RACCOON)
+        accounts["models"] = [{"model_id": model, "rate": .8, "rate_was": 1.0}]
+        allowances = ra.read_allowances(accounts, now=T)
+        cost, resources = ra.effective_cost(binding(model), GATEWAY, {}, allowances, now=T)
+        assert cost == "paid_api"
+        offer = resources["credit_rate_offer"]
+        assert offer["account_ref"] == accounts["accounts"][0]["account_ref"]
+        assert offer["current_rate"] == .8 and offer["normal_rate"] == 1.0
+        assert ra.urgency({"credit_rate_offer": offer}, now=T) == 0
+
+        regular = candidate("a-regular", "glm-5.3", cost)
+        discounted = candidate("z-discounted", "glm-5.3", cost, resources={"credit_rate_offer": offer})
+        live = choose([regular, discounted], difficulty=3, kind="code", now=T)
+        assert live["binding_ref"] == "z-discounted"
+        assert live["score_breakdown"]["credit_multiplier_source"] == "default"
+        assert live["score_breakdown"]["catalog_credit_rate_ratio"] == .8
+        assert live["score_breakdown"]["catalog_rate_preference"] > 0
+        elapsed = offer["evidence_valid_until"]
+        stale = choose([regular, discounted], difficulty=3, kind="code", now=elapsed)
+        assert stale["binding_ref"] == "a-regular"
+        accounts["models"][0]["rate"] = 1.0
+        restored = ra.read_allowances(accounts, now=T)
+        assert "credit_rate_offer" not in ra.effective_cost(binding(model), GATEWAY, {}, restored, now=T)[1]
+
+    def test_discount_does_not_replace_owner_rate_or_make_a_held_route_eligible(self):
+        regular = candidate("a-regular", "glm-5.3", "subscription")
+        offer = {"evidence_valid_until": T + 60, "current_rate": .5, "normal_rate": 1.0}
+        discounted = candidate("z-discounted", "glm-5.3", "subscription", resources={"credit_rate_offer": offer})
+        configured = {**discounted, "credit_multiplier_info": {"source": "configured", "effective": 2.0}}
+        decision = choose([regular, configured], difficulty=3, kind="code", now=T)
+        assert decision["binding_ref"] == "a-regular"
+        observed = {**discounted, "credit_multiplier_info": {"source": "observed", "effective": 16.0}}
+        decision = choose([regular, observed], difficulty=3, kind="code", now=T)
+        assert decision["binding_ref"] == "a-regular"
+        scored = next(c["score_breakdown"] for c in decision["candidates"] if c["binding_id"] == "z-discounted")
+        assert scored["credit_cost_penalty"] == 1.5 and scored["catalog_rate_preference"] == 0.0
+        held = {**discounted, "runnable": False}
+        decision = choose([regular, held], difficulty=3, kind="code", now=T)
+        assert decision["binding_ref"] == "a-regular"
+        paid = {**discounted, "cost_class": "paid_api"}
+        decision = choose([regular, paid], difficulty=3, kind="code", now=T, allow_paid=False)
+        assert decision["binding_ref"] == "a-regular"
+
+    def test_discount_keeps_unknown_cost_penalty_and_does_not_cross_free_cost_floor(self):
+        offer = {"evidence_valid_until": T + 60, "current_rate": .5, "normal_rate": 1.0}
+        resources = {"credit_rate_offer": offer,
+                     "credit_expiry": {"runs_out_at": T + 10}, "plan_expiry": {"plan_until": T + 10}}
+        free = candidate("z-free", "glm-5.3")
+        paid = candidate("a-discount", "glm-5.3", "subscription", resources=resources,
+                         credit_multiplier_info={"source": "unknown", "effective": None})
+        decision = choose([free, paid], difficulty=3, kind="code", now=T)
+        assert decision["binding_ref"] == "z-free"
+        scored = next(c["score_breakdown"] for c in decision["candidates"] if c["binding_id"] == "a-discount")
+        assert scored["credit_cost_uncertainty_penalty"] == .15
+        assert 0 < scored["catalog_rate_preference"] <= 1 - scored["resource_urgency"]
+        default = dict(paid)
+        default.pop("credit_multiplier_info")
+        decision = choose([free, default], difficulty=3, kind="code", now=T)
+        assert decision["binding_ref"] == "z-free"
+
+    def test_offer_requires_single_fresh_account_and_exact_gateway_model(self):
+        model = "raccoon/glm-5.3"
+        accounts = snapshot(RACCOON)
+        accounts["models"] = [{"model_id": model, "rate": .8, "rate_was": 1.0}]
+        owner = {"groups": {"group/demo": {"members": [model, "workbuddy/glm-5.3"]}}}
+        allowances = ra.read_allowances(accounts, now=T)
+        assert "credit_rate_offer" not in ra.effective_cost(binding("group/demo"), GATEWAY, owner, allowances, now=T)[1]
+        assert "credit_rate_offer" not in ra.effective_cost(binding(model, "direct"), OTHER, {}, allowances, now=T)[1]
+        accounts["accounts"].append({**accounts["accounts"][0], "account_ref": "other", "state": "STALE"})
+        ambiguous = ra.read_allowances(accounts, now=T)
+        assert "credit_rate_offer" not in ra.effective_cost(binding(model), GATEWAY, {}, ambiguous, now=T)[1]
+
     def test_an_allowance_about_to_reset_is_chosen_over_an_unlimited_free_model(self):
         expiring = {"allowance": {"window": "glm-5.3 tokens", "resets_at": T + 2 * 3600}}
         decision = choose([candidate("a-unlimited", "glm-5.3"), candidate("z-allowance", "glm-5.3", resources=expiring)],
@@ -183,3 +257,31 @@ class TestVerification:
         allowances = ra.read_allowances(snapshot(WORKBUDDY), now=T)
         host._resource_allowances = lambda refresh=True: allowances
         assert PoolVerifier(host).verify_once(now=T) == "w-allowance"
+
+
+def test_native_subscription_positive_fresh_evidence():
+    from reverse_agent.platform_v1.resource_allowances import native_subscription_evidence
+    connection = {"account_ref": "a", "auth_method": "external_cli_session", "executor_provider_id": "codex",
+                  "upstream_provider_id": "openai", "protocol_family": "codex-cli", "base_url": "https://chatgpt.com"}
+    week = {"window": "weekly", "used_percent": 20, "resets_at": "2026-12-14T00:00:00Z"}
+    short = dict(week, window="five_hour")
+    quota = {"account_ref": "a", "state": "OBSERVED", "source": "codex_session_log",
+             "provenance": "OFFICIAL_VIA_CLI", "plan": "plus", "observed_at": "2026-12-13T00:00:00Z",
+             "fresh": True, "windows": [short, week]}
+    now = datetime.fromisoformat(quota["observed_at"]).timestamp() + 10
+    assert native_subscription_evidence(connection, quota, now=now)
+    for change in ({"observed_at": "bad"}, {"observed_at": "2026-12-14T00:00:00Z"},
+                   {"aged_admission": True}, {"account_ref": "other"}, {"plan": "pro"},
+                   {"source": "public_lead"}, {"windows": []}, {"windows": [week]}, {"windows": [week, week]},
+                   {"windows": [short, dict(week, used_percent=100)]},
+                   {"windows": [short, dict(week, resets_at="2026-12-12T00:00:00Z")]},
+                   {"windows": [week, dict(short, used_percent=float("nan"))]}):
+        assert not native_subscription_evidence(connection, quota | change, now=now)
+    assert not native_subscription_evidence(connection, quota, now=now + 601)
+    for change in ({"auth_method": "api_key"}, {"base_url": "http://127.0.0.1:3425"},
+                   {"base_url": "https://chatgpt.com.invalid"}, {"base_url": "https://chatgpt.com/other"},
+                   {"protocol_family": "openai"}, {"upstream_provider_id": "other"}, {"executor_provider_id": "other"}):
+        assert not native_subscription_evidence(connection | change, quota, now=now)
+    pro = dict(quota, plan="pro", quota_window_policy="codex_pro_weekly_only", windows=[week])
+    assert native_subscription_evidence(connection, pro, now=now)
+    assert not native_subscription_evidence(connection, pro | {"plan": "free"}, now=now)

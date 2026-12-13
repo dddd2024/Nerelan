@@ -32,15 +32,31 @@ test("settings hub opens independent sections without mixing their controls", as
 
   await appPage.getByRole("link", { name: /返回设置/ }).click();
   await appPage.getByRole("link", { name: /AI 资源与账号/ }).click();
-  // The e2e mock server has no Model Control backend, so assert list ownership by heading.
+  // The mock server has no Model Control backend. Check which sections own the editor controls.
   const connectionsHeading = appPage.getByTestId("settings-model-access-index").getByRole("heading", { name: "连接", exact: true });
   const bindingsHeading = appPage.getByTestId("settings-model-access-index").getByRole("heading", { name: "绑定", exact: true });
   await expect(connectionsHeading).toBeVisible();
   await expect(bindingsHeading).toHaveCount(0);
   await appPage.getByTestId("settings-section-note").getByRole("link", { name: "模型与路由" }).click();
   await expect(appPage).toHaveURL(/\/settings\/models$/);
-  await expect(bindingsHeading).toBeVisible();
+  const catalog = appPage.getByTestId("model-catalog");
+  await expect(catalog.getByRole("heading", { name: "可用模型目录" })).toBeVisible();
   await expect(connectionsHeading).toHaveCount(0);
+  await expect(bindingsHeading).toHaveCount(0);
+  await expect(appPage.getByTestId("connection-binding-editor")).toHaveCount(0);
+  const newBinding = appPage.getByRole("button", { name: "新建绑定", exact: true });
+  await expect(newBinding).toHaveCount(0);
+
+  await catalog.getByRole("link", { name: "高级：编辑绑定" }).click();
+  await expect(appPage).toHaveURL(/\/settings\/advanced$/);
+  await expect(connectionsHeading).toBeVisible();
+  await expect(bindingsHeading).toBeVisible();
+  await expect(catalog).toHaveCount(0);
+  await newBinding.click();
+  await expect(appPage.getByTestId("binding-editor")).toBeVisible();
+
+  await appPage.goBack();
+  await expect(catalog).toBeVisible();
   await appPage.goBack();
   await expect(appPage).toHaveURL(/\/settings\/resources$/);
   await expect(connectionsHeading).toBeVisible();

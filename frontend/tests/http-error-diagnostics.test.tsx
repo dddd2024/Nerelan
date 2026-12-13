@@ -71,6 +71,42 @@ describe("request failure evidence", () => {
 });
 
 describe("goal reads", () => {
+  it("keeps the post-error timeline poll scheduled across unrelated renders", async () => {
+    vi.useFakeTimers();
+    let calls = 0;
+    vi.spyOn(Math, "random").mockImplementation(() => ((++calls % 251) + 1) / 252);
+    const cached = { goal: { id: "offline-live", status: "RUNNING" }, steps: [] };
+    const recovered = { ...cached, goal: { ...cached.goal, status: "COMPLETED" }, marker: "received after recovery" };
+    let attempts = 0;
+    const fetch = vi.fn(async () => ++attempts <= 3
+      ? Response.json({ error: "offline" }, { status: 502 })
+      : Response.json(recovered));
+    vi.stubGlobal("fetch", fetch);
+    const client = new QueryClient();
+    const key = ["goals", "offline-live", "timeline"];
+    client.setQueryData(key, cached);
+    const hook = renderHook(() => useGoalTimeline("offline-live"), {
+      wrapper: ({ children }: { children: ReactNode }) =>
+        <QueryClientProvider client={client}>{children}</QueryClientProvider>,
+    });
+    act(() => { void client.invalidateQueries({ queryKey: key }); });
+    for (let i = 0; i < 19; i++) {
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+      hook.rerender();
+    }
+    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(hook.result.current.error).toMatchObject({ status: 502, retryable: true });
+    expect(hook.result.current.data).toEqual(cached);
+    for (let i = 0; i < 24; i++) {
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+      hook.rerender();
+    }
+    expect(fetch).toHaveBeenCalledTimes(4);
+    expect(hook.result.current.data).toEqual(recovered);
+    expect(hook.result.current.error).toBeNull();
+    client.clear();
+  });
+
   it("discovers landing after execution ends and stops polling when landing parks", async () => {
     vi.useFakeTimers();
     const initial = { goal: { id: "publishing", status: "COMPLETED" }, steps: [], landing: null, awaiting_landing: true };

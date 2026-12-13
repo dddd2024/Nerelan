@@ -415,6 +415,47 @@ def test_host_goal_pin_and_roster_pin_and_optional_planner(monkeypatch, tmp_path
     assert reloaded.get_agent_roster_public()["roles"]["coder"]["pin"] is True
 
 
+@pytest.mark.parametrize("native_executor", ["claude_code", "codex"])
+def test_host_skips_gateway_native_planner_without_probing_or_holding_it(
+        monkeypatch, tmp_path, native_executor):
+    host = fixture_host(monkeypatch, tmp_path)
+    host._store.upsert_connection({
+        "connection_id": "local-gateway", "name": "Local gateway", "provider": "openai-compatible",
+        "base_url": "http://127.0.0.1:3425/v1", "auth_method": "none",
+    })
+    host._store.upsert_binding({
+        "binding_id": "gateway-planner", "name": "Gateway planner", "executor_id": native_executor,
+        "connection_id": "local-gateway", "model_id": "group/kimi-k3",
+    })
+    (tmp_path / "model_routing_overrides.json").write_text(json.dumps({
+        "groups": {"group/kimi-k3": {"identity": "kimi-k3", "members": ["fixture/kimi-k3"]}},
+    }))
+    host._store.refresh_executor_availability(
+        lambda: {executor: f"fixture/{executor}.cmd" for executor in ("opencode", "claude_code", "codex")})
+    monkeypatch.setattr(host, "_runnable_bindings", lambda: {"gateway-planner", "strong"})
+    monkeypatch.setattr(host, "_routing_paid_allowed", lambda *args: True)
+    monkeypatch.setattr(host, "_routing_probe_window_allowed", lambda goal: True)
+    probe_flags = {}
+
+    def observe_availability(binding, connection, *, probe_allowed, **kwargs):
+        probe_flags[binding["binding_id"]] = probe_allowed
+        return {"state": "AVAILABLE", "reason": "fixture"}
+
+    monkeypatch.setattr(host, "_routing_availability", observe_availability)
+    planner = PlannedTask("planner", "Plan", "Plan", agent_role="planner",
+                          difficulty=4, kind="research_design")
+    decision = host._resolve_task_model(planner)
+    assert decision["binding_ref"] == "strong"
+    assert {row["binding_id"]: row["filter"] for row in decision["excluded_candidates"]}[
+        "gateway-planner"] == "planner_transport_unsupported"
+    assert probe_flags["gateway-planner"] is False
+    assert host._resolve_agent_role("planner") == ("claude_code", "strong")
+
+    execution = PlannedTask("T001", "Edit", "Edit", agent_role="coder", difficulty=2)
+    assert host._resolve_task_model(
+        execution, goal=SimpleNamespace(binding_ref="gateway-planner"))["binding_ref"] == "gateway-planner"
+
+
 def test_review_resolves_author_before_selection_even_in_reordered_plan(monkeypatch, tmp_path):
     from tests.platform_v1.test_agent_team import _team, _window_payload
     host = fixture_host(monkeypatch, tmp_path)
@@ -1211,13 +1252,47 @@ def test_review_outlook_selects_complete_qualifying_route(options):
     def outlook(row):
         seen.append(row["binding_id"])
         return {"state": "ready" if row["binding_id"] == "a" else "held", "until": 123}
+    original = choose(pool, difficulty=4, **options)["binding_ref"]
     result = choose(pool, difficulty=4, review_outlook=outlook, **options)
     assert result["binding_ref"] == "a"
-    assert set(seen) == {"a", "b"}
+    assert seen == (["a"] if original == "a" else ["b", "a"])
     assert result["review_outlook"]["state"] == "ready"
     assert result["score_breakdown"] == next(row["score_breakdown"] for row in result["candidates"]
                                               if row["binding_id"] == "a")
     assert result["model_id"] == "deepseek-v4-pro"
+
+
+@pytest.mark.parametrize("pin", ["", "b"])
+def test_review_outlook_does_not_check_alternatives_when_the_winner_is_ready(pin):
+    pool = [candidate("a", "kimi-k3"), candidate("b", "deepseek-v4-pro", "subscription"),
+            candidate("c", "opus", "subscription")]
+    winner = choose(pool, difficulty=4, pin=pin)["binding_ref"]
+    seen = []
+
+    def outlook(row):
+        seen.append(row["binding_id"])
+        return {"state": "ready"}
+
+    result = choose(pool, difficulty=4, pin=pin, review_outlook=outlook)
+    assert result["binding_ref"] == winner
+    assert result["review_outlook"] == {"state": "ready"}
+    assert seen == [winner]
+
+
+def test_review_outlook_stops_at_first_ready_qualifying_alternative():
+    pool = [candidate("a-none", "kimi-k3")] + [
+        candidate(ref, "kimi-k3", "subscription") for ref in ("b-held", "c-ready", "d-ready")
+    ]
+    seen = []
+
+    def outlook(row):
+        seen.append(row["binding_id"])
+        return {"state": row["binding_id"].split("-")[1]}
+
+    result = choose(pool, difficulty=4, review_outlook=outlook)
+    assert result["binding_ref"] == "c-ready"
+    assert result["review_outlook"] == {"state": "ready"}
+    assert seen == ["a-none", "b-held", "c-ready"]
 
 
 def test_review_outlook_never_weakens_implementation_and_does_not_block():
@@ -1342,3 +1417,108 @@ def test_review_availability_handles_mixed_iso_string_and_float_until_values():
     ]
     result = choose(pool, difficulty=4, kind="review", author_models=("glm-5.3",))
     assert result["review_availability"] == {"state": "held", "until": earlier_ts}
+
+
+def astra_pair(old_model):
+    from reverse_agent.platform_v1.model_availability import observation
+    from reverse_agent.platform_v1.routing_capabilities import CapabilityTable
+
+    evidence = {"account_ref": "a", "observed_at": 1000, "valid_until": 1600,
+                "basis": "native_subscription_included_usage"}
+    rows = [candidate("a", old_model, "subscription", "codex", connection_id="c", account_ref="a",
+                      native_account=True, native_subscription_evidence=evidence),
+            candidate("z", "gpt-6.3-astra", "subscription", "codex", connection_id="c", account_ref="a",
+                      native_account=True, native_subscription_evidence=evidence)]
+    for row in rows:
+        row["availability"] = observation(now=1080, success=True)
+        row["review_connection"] = {"auth_method": "external_cli_session", "protocol_family": "codex-cli"}
+
+    class Benchmarks:
+        def lookup(self, model, kind):
+            return {"family": model, "tier": 5, "percentile": .95 if model == "gpt-6.3-astra" else .9,
+                    "confidence": "high", "snapshot_id": "synthetic", "sources": []}
+
+    table = CapabilityTable()
+    table.benchmarks = Benchmarks()
+    profiles = {r["binding_id"]: {"task_buckets": {"code:4": {"attempts": 5, "success_rate": 1., "timeouts": 0}}} for r in rows}
+    options = dict(difficulty=4, kind="code", profiles=profiles, capability_table=table, now=1100, exploration_draw=1)
+    return rows, options
+
+
+@pytest.mark.parametrize("old_model", ["gpt-6.2-astra", "gpt-6-astra"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_native_subscription_tie_in_router(old_model, reverse):
+    rows, options = astra_pair(old_model)
+    table = options["capability_table"]
+    if reverse:
+        rows.reverse()
+    result = select_model(rows, **options)
+    assert result["binding_ref"] == "z"
+    detail = result["score_breakdown"]["native_subscription_tie_break"]
+    assert ("included_usage_ratio" in detail) == (old_model == "gpt-6.2-astra")
+    assert select_model(rows, **(options | {"pin": "a"}))["binding_ref"] == "a"
+    for change in ({"account_ref": "other"}, {"connection_id": "other"},
+                   {"native_subscription_evidence": {}}, {"native_account": False},
+                   {"credit_multiplier": 1.0}, {"quota": {"decision": "switch", "reason": "quota_exhausted"}}):
+        altered = [r | change if r["binding_id"] == "z" else r for r in rows]
+        assert select_model(altered, **options)["binding_ref"] == "a"
+    assert select_model(rows, **(options | {"now": 1600}))["binding_ref"] == "a"
+    assert select_model(rows, **(options | {"overrides": {"z": {"credit_multiplier": 1.0}}}))["binding_ref"] == "a"
+    if old_model == "gpt-6-astra":
+        original = table.benchmarks.lookup
+        table.benchmarks.lookup = lambda model, kind: original(model, kind) | {"confidence": "low"}
+        assert select_model(rows, **options)["binding_ref"] == "a"
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_identified_subscription_from_quota_reading_to_selection(monkeypatch, reverse):
+    from reverse_agent.model_access.subscription_quota import magpie_account_quotas
+    from reverse_agent.platform_v1 import quota_reservation
+    from reverse_agent.platform_v1.model_availability import observation
+    from reverse_agent.platform_v1.resource_allowances import native_subscription_evidence
+    from reverse_agent.platform_v1.trusted_host import _usable_quota
+
+    connection = dict(connection_id="c", auth_method="external_cli_session", account_ref="a",
+                      executor_provider_id="codex", upstream_provider_id="openai", protocol_family="codex-cli",
+                      base_url="https://chatgpt.com")
+    account = dict(account_ref="a", provider="codex", plan="prolite", account_identified=True, state="FRESH",
+                   kind="subscription", observed_at="1970-01-01T00:18:10Z", windows=[
+                       dict(name="7 days", used_percent=20, resets_at="1970-01-01T02:00:00Z")])
+    quota = magpie_account_quotas({"status": "available", "accounts": [account]}, now=1100)["a"]
+    monkeypatch.setattr("reverse_agent.platform_v1.trusted_host.time.time", lambda: 1100.)
+    reading = _usable_quota("a", [quota])
+    need = {"windows": {"weekly": {"p80": 1}}}
+    admission = quota_reservation.admission(reading, need, now=1100)
+    assert admission["decision"] == "ok"
+    evidence = native_subscription_evidence(connection, reading, now=1100)
+    rows, options = astra_pair("gpt-6.2-astra")
+    for index, row in enumerate(rows):
+        row.update(availability=observation(now=1080 + 10 * index, success=True),
+                   native_subscription_evidence=evidence, quota_admission=admission)
+    result = select_model(rows[::-1] if reverse else rows, **options)
+    assert result["binding_ref"] == "z"
+    assert result["score_breakdown"]["native_subscription_tie_break"]["included_usage_ratio"] == 3
+    assert admission == quota_reservation.admission(reading, need, now=1100)
+    for change in ({"source": "public_lead"}, {"provenance": "UNAVAILABLE"}, {"fresh": False},
+                   {"account_identified": False}, {"aged_admission": True}, {"state": "UNKNOWN"}):
+        assert not native_subscription_evidence(connection, reading | change, now=1100)
+
+
+@pytest.mark.parametrize("damage", ["ready", "penalty", "unreliable", "future", "expired", "missing", "refusal"])
+def test_native_tie_cannot_override_health_or_refusal_order(damage):
+    rows, options = astra_pair("gpt-6.2-astra")
+    if damage == "unreliable":
+        options["profiles"]["z"]["execution_reliability"] = {
+            "code": {"reliable": False, "consecutive_non_completions": 8}}
+    elif damage == "refusal":
+        options.update(needs=("tool_use",), refused_models=("unrelated",))
+        for row, tool, risk in zip(rows, (.75, 1.), (0., .25)):
+            row["metadata"] = {"tool_reliability": tool, "refusal_rates": {"code": risk}}
+    else:
+        for row in rows:
+            row["availability"].update({"ready": dict(state="READY", reason="managed_login_ready"),
+                                        "penalty": dict(penalty=.5), "future": dict(observed_at=1200),
+                                        "expired": dict(expires_at=1100), "missing": dict(observed_at=None)}[damage])
+    result = select_model(rows, **options)
+    assert result["binding_ref"] == "a"
+    assert "native_subscription_tie_break" not in result["score_breakdown"]

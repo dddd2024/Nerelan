@@ -73,6 +73,59 @@ afterEach(() => {
 
 
 describe("Agent Runs page", () => {
+  it.each([
+    [140, 2500, "partial", "费用 $0.0025（部分）"],
+    [140, 0, "unknown", "费用未知"],
+    [0, 2500, "partial", "费用 $0.0025（部分）"],
+  ] as const)("shows available fields when all rows are incomplete (%i tokens, %i cost)", async (tokens, cost, coverage, label) => {
+    vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "true");
+    const run = httpRun("only-partial");
+    const usage = {
+      ...run.usage, status: "USAGE_UNKNOWN", input_units: tokens, total_token_units: tokens,
+      cost_coverage: coverage, cost_micro_units: cost, observation_count: 1,
+      unknown_observation_count: 1, provenance_ids: ["p"],
+    };
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) =>
+      String(input).endsWith("/api/runs")
+        ? jsonResponse({ runs: [{ ...run, usage }] })
+        : jsonResponse({ error: "not found" }, 404),
+    ));
+    renderWithProviders(<RunsPage />);
+    const card = await screen.findByTestId("run-usage-only-partial");
+    expect(card).toHaveTextContent(label);
+    expect(card).toHaveTextContent(tokens ? "用量 140 tokens（部分）" : "用量未知");
+    expect(card).toHaveTextContent("1 条计量不完整");
+    expect(card).not.toHaveTextContent("均未提供数值");
+    if (tokens === 0) expect(card).not.toHaveTextContent("0 tokens");
+    if (cost === 0) expect(card).not.toHaveTextContent("费用 $0");
+  });
+
+  it.each([
+    ["unknown", 0, "费用未知"],
+    [undefined, 0, "费用未知"],
+    ["partial", 5000, "费用 $0.0050（部分）"],
+    [undefined, 5000, "费用 $0.0050（部分）"],
+  ] as const)("keeps cost coverage %s separate from observed tokens", async (coverage, cost, label) => {
+    vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "true");
+    const run = httpRun("cost-coverage");
+    const usage = {
+      ...run.usage, status: "OBSERVED", cost_coverage: coverage,
+      input_units: 840, total_token_units: 840, cost_micro_units: cost,
+      observation_count: 6, provenance_ids: ["a", "b", "c", "d", "e", "f"],
+    };
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) =>
+      String(input).endsWith("/api/runs")
+        ? jsonResponse({ runs: [{ ...run, usage }] })
+        : jsonResponse({ error: "not found" }, 404),
+    ));
+    renderWithProviders(<RunsPage />);
+    const card = await screen.findByTestId("run-usage-cost-coverage");
+    expect(card.textContent).toContain("用量 840 tokens");
+    expect(card.textContent).toContain("6 / 6 条已观测");
+    expect(card.textContent).toContain(label);
+    expect(card.textContent).not.toContain("tokens（部分）");
+    if (cost === 0) expect(card.textContent).not.toContain("费用 $0");
+  });
   it("explains failures and window stops while preserving their exact codes", async () => {
     vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "true");
     const run = {
@@ -257,6 +310,59 @@ describe("Agent Runs page", () => {
     await user.keyboard("{Enter}");
     expect(toggle).toHaveAttribute("aria-expanded", "false");
     expect(screen.queryByTestId("run-detail-task-demo-2")).not.toBeInTheDocument();
+  });
+
+  it("expands the linked run's already fetched activity in order without extra requests", async () => {
+    vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "true");
+    const taskId = "task-retained-history";
+    const events = Array.from({ length: 100 }, (_, index) => ({
+      id: `history-${index}`,
+      task_id: taskId,
+      category: "PROGRESS",
+      timestamp: "2026-08-22T06:00:00.000Z",
+      title: `已记录事件 ${index}`,
+      description: "",
+    }));
+    const run = {
+      ...httpRun(taskId),
+      status: "READY_FOR_REVIEW",
+      state: "READY_FOR_REVIEW",
+      activity: events.slice(-5),
+      activity_total: 247,
+    };
+    const api = vi.fn(async (input: RequestInfo | URL) =>
+      jsonResponse(String(input).endsWith(`/api/runs/${taskId}`)
+        ? { ...run, events, event_count: 247, events_truncated: true }
+        : { runs: [run] }),
+    );
+    vi.stubGlobal("fetch", api);
+    const user = userEvent.setup();
+    renderWithProviders(<RunsPage />, { initialEntries: [`/runs?task=${taskId}`] });
+
+    const toggle = await screen.findByRole("button", { name: "显示较早活动" });
+    const list = screen.getByRole("list", { name: "运行活动时间线" });
+    expect(toggle).toHaveAttribute("aria-controls", list.id);
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(within(list).getAllByRole("listitem")).toHaveLength(5);
+    expect(screen.getByText("最近 5 / 共 247 条")).toBeInTheDocument();
+    const callsBeforeExpansion = api.mock.calls.length;
+
+    toggle.focus();
+    await user.keyboard("{Enter}");
+
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(toggle).toHaveFocus();
+    expect(within(list).getAllByRole("listitem").map((row) => row.dataset.testid))
+      .toEqual(events.map((event) => `run-activity-${event.id}`));
+    expect(screen.getByText("已显示 100 / 共 247 条")).toBeInTheDocument();
+    expect(screen.getByText("更早的活动未包含在本次运行详情中。")).toBeInTheDocument();
+
+    await user.keyboard("{Enter}");
+
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(toggle).toHaveFocus();
+    expect(within(list).getAllByRole("listitem")).toHaveLength(5);
+    expect(api).toHaveBeenCalledTimes(callsBeforeExpansion);
   });
 
   it("renders the finite cancel contract and keeps unsupported controls disabled", async () => {
@@ -469,15 +575,15 @@ describe("Agent Runs page", () => {
     vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "true");
     const zeroTotals = { input_units: 0, output_units: 0, reasoning_units: 0, cache_read_units: 0, cache_write_units: 0, cost_micro_units: 0, total_token_units: 0 };
     const observedZero = { ...httpRun("task-usage-observed-zero"),
-      usage: { status: "OBSERVED", ...zeroTotals, observation_count: 2, unknown_observation_count: 0, provenance_ids: ["a", "b"], per_role: [] } };
+      usage: { status: "OBSERVED", cost_coverage: "observed", ...zeroTotals, observation_count: 2, unknown_observation_count: 0, provenance_ids: ["a", "b"], per_role: [] } };
     const noObs = { ...httpRun("task-usage-no-obs"),
       usage: { status: "USAGE_UNKNOWN", ...zeroTotals, observation_count: 0, unknown_observation_count: 0, provenance_ids: [], per_role: [] } };
     const allUnknown = { ...httpRun("task-usage-all-unknown"),
       usage: { status: "USAGE_UNKNOWN", ...zeroTotals, observation_count: 1, unknown_observation_count: 1, provenance_ids: ["u"], per_role: [] } };
     const partial = { ...httpRun("task-usage-partial"),
-      usage: { status: "USAGE_UNKNOWN", input_units: 1000, output_units: 200, reasoning_units: 0, cache_read_units: 300, cache_write_units: 0, cost_micro_units: 5000, total_token_units: 1500, observation_count: 3, unknown_observation_count: 1, provenance_ids: ["o1", "o2", "u"], per_role: [] } };
+      usage: { status: "USAGE_UNKNOWN", cost_coverage: "partial", input_units: 1000, output_units: 200, reasoning_units: 0, cache_read_units: 300, cache_write_units: 0, cost_micro_units: 5000, total_token_units: 1500, observation_count: 3, unknown_observation_count: 1, provenance_ids: ["o1", "o2", "u"], per_role: [] } };
     const partialZero = { ...httpRun("task-usage-partial-zero"),
-      usage: { status: "USAGE_UNKNOWN", ...zeroTotals, observation_count: 2, unknown_observation_count: 1, provenance_ids: ["z", "u"], per_role: [] } };
+      usage: { status: "USAGE_UNKNOWN", cost_coverage: "partial", ...zeroTotals, observation_count: 2, unknown_observation_count: 1, provenance_ids: ["z", "u"], per_role: [] } };
     vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
       if (url.endsWith("/api/runs")) return jsonResponse({ runs: [observedZero, noObs, allUnknown, partial, partialZero] });

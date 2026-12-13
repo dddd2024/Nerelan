@@ -144,7 +144,7 @@ function usageRoleLine(role: UsageRolePresentation): string {
     case "all-unknown":
       return `${role.role} 用量未知`;
     case "partial":
-      return `${role.role} ${formatUnits(role.total_token_units)}（部分，${role.unknown_observation_count}/${role.observation_count} 未知）`;
+      return `${role.role} ${formatUnits(role.total_token_units)}（部分，${role.unknown_observation_count}/${role.observation_count} 记录不完整）`;
     case "observed-zero":
       return `${role.role} 0（已观测）`;
     case "observed":
@@ -617,8 +617,17 @@ function RunDetail({ run, open }: { run: PlatformAgentRun; open: boolean }) {
 }
 
 function RunDetailContent({ run }: { run: PlatformAgentRunDetail }) {
-  const events = run.activity ?? run.events ?? [];
-  const activityTotal = run.activity_total ?? run.event_count ?? run.events?.length ?? events.length;
+  const [activityExpanded, setActivityExpanded] = useState(false);
+  const recentEvents = run.activity ?? run.events ?? [];
+  const availableEvents = run.events ?? [];
+  const canExpandActivity = availableEvents.length > recentEvents.length;
+  const showAvailableActivity = canExpandActivity && activityExpanded;
+  const events = showAvailableActivity ? availableEvents : recentEvents;
+  const activityTotal = Math.max(run.activity_total ?? run.event_count ?? 0, recentEvents.length, availableEvents.length);
+  const activityListId = `run-activity-list-${run.task_id}`;
+  const activityCount = activityTotal > events.length
+    ? `${showAvailableActivity ? "已显示" : "最近"} ${events.length} / 共 ${activityTotal} 条`
+    : `${events.length} 条结构化活动`;
   const changedFiles = run.changed_files ?? [];
   const agents = run.agents ?? [];
   const currentAgent = run.current_agent ?? eventAgent(run.current_activity);
@@ -642,9 +651,33 @@ function RunDetailContent({ run }: { run: PlatformAgentRunDetail }) {
       </section>
 
       <section aria-labelledby={`run-activity-heading-${run.task_id}`} data-testid={`run-activity-section-${run.task_id}`}>
-        <div className="flex items-center justify-between gap-3"><h3 id={`run-activity-heading-${run.task_id}`} className="text-xs font-semibold text-ra-text-tertiary">执行活动</h3><span className="text-xs text-ra-text-tertiary">{activityTotal > events.length ? `最近 ${events.length} / 共 ${activityTotal} 条` : `${events.length} 条结构化活动`}</span></div>
-        {activityTotal > events.length ? <p className="ra-measure mt-2 text-xs text-ra-text-tertiary">为保持详情清晰，仅显示最近 {events.length} 条结构化活动。</p> : null}
-        {events.length > 0 ? <ol className="mt-2" aria-label="运行活动时间线">{events.map((event) => <ActivityRow key={event.id} event={event} />)}</ol> : <p data-testid={`run-activity-empty-${run.task_id}`} className="mt-3 rounded-xl border border-dashed border-ra-border py-6 text-center text-xs text-ra-text-tertiary">暂无结构化活动。</p>}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 id={`run-activity-heading-${run.task_id}`} className="text-xs font-semibold text-ra-text-tertiary">执行活动</h3>
+          <span className="text-xs text-ra-text-tertiary">{activityCount}</span>
+        </div>
+        {canExpandActivity ? (
+          <button
+            type="button"
+            aria-expanded={showAvailableActivity}
+            aria-controls={activityListId}
+            onClick={() => setActivityExpanded((expanded) => !expanded)}
+            className="mt-1 min-h-7 rounded px-1 text-xs font-medium text-ra-accent hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent"
+          >
+            {showAvailableActivity ? "收起较早活动" : "显示较早活动"}
+          </button>
+        ) : null}
+        {activityTotal > events.length && (!canExpandActivity || showAvailableActivity) ? (
+          <p className="ra-measure mt-2 text-xs text-ra-text-tertiary">
+            {showAvailableActivity ? "更早的活动未包含在本次运行详情中。" : `为保持详情清晰，仅显示最近 ${events.length} 条结构化活动。`}
+          </p>
+        ) : null}
+        {events.length > 0 || canExpandActivity ? (
+          <ol id={activityListId} className="mt-2" aria-label="运行活动时间线">
+            {events.map((event) => <ActivityRow key={event.id} event={event} />)}
+          </ol>
+        ) : (
+          <p data-testid={`run-activity-empty-${run.task_id}`} className="mt-3 rounded-xl border border-dashed border-ra-border py-6 text-center text-xs text-ra-text-tertiary">暂无结构化活动。</p>
+        )}
       </section>
 
       <section aria-labelledby={`run-files-heading-${run.task_id}`} data-testid={`run-files-section-${run.task_id}`}>
@@ -733,29 +766,33 @@ function RunCard({ run, defaultOpen = false }: { run: PlatformAgentRun; defaultO
           <div className="flex flex-wrap gap-x-4 gap-y-1 text-ra-text-secondary">
             {usage.show_totals ? (
               <>
-                <span>
+                {usage.show_tokens ? <span>
                   用量 {formatUnits(usage.total_token_units)} tokens
                   {usage.kind === "partial"
                     ? "（部分）"
                     : usage.kind === "observed-zero"
                       ? "（已观测为 0）"
                       : ""}
-                </span>
+                </span> : <span>用量未知</span>}
                 <span>
-                  费用 {formatCost(usage.cost_micro_units)}
-                  {usage.kind === "partial"
+                  {usage.cost_coverage === "unknown"
+                    ? "费用未知"
+                    : `费用 ${formatCost(usage.cost_micro_units)}`}
+                  {usage.cost_coverage === "partial"
                     ? "（部分）"
-                    : usage.kind === "observed-zero"
+                    : usage.cost_coverage === "observed" && usage.cost_micro_units === 0
                       ? "（已观测为 0）"
                       : ""}
                 </span>
-                <span>
+                {usage.observation_count === usage.unknown_observation_count ? (
+                  <span>{usage.observation_count} 条计量不完整</span>
+                ) : <span>
                   {usage.observation_count - usage.unknown_observation_count} /{" "}
                   {usage.observation_count} 条已观测
                   {usage.kind === "partial"
                     ? `，${usage.unknown_observation_count} 条未知`
                     : ""}
-                </span>
+                </span>}
               </>
             ) : usage.kind === "no-observations" ? (
               <span>尚无用量观测记录</span>

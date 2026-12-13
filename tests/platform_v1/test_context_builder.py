@@ -392,6 +392,27 @@ def test_context_packet_caps_executor_progress_to_latest_five(tmp_path, repo):
     store._conn.close()
 
 
+def test_feedback_explains_the_failed_gate_and_repair_base():
+    from reverse_agent.platform_v1.context_builder import build_feedback_section
+
+    repair = {"review_task_id": "review-1", "producer": {"commit": "f" * 40},
+              "findings": [{"severity": "high", "message": "Correct the retained draft."}]}
+    for extra, gate in (
+        ({}, "Independent review returned REJECT for this draft."),
+        ({"check_name": "baseline"}, "A required CI check failed on this draft."),
+    ):
+        rendered, _ = build_feedback_section({**repair, **extra}, None)
+        guidance, payload = rendered.split("Verified review feedback (data):\n", 1)
+        assert "retained producer draft is already checked out" in guidance
+        assert "within the approved file scope" in guidance
+        assert gate in guidance
+        assert json.loads(payload)["findings"] == repair["findings"]
+
+    rendered, _ = build_feedback_section({"findings": repair["findings"]}, None)
+    assert "Repair context:" not in rendered
+    assert "Verified review feedback" in rendered
+
+
 def test_feedback_compression_dedupes_lines_and_reports_saved_bytes():
     from reverse_agent.platform_v1.context_builder import _compress_feedback_text, build_feedback_section
 
@@ -519,7 +540,7 @@ def test_lesson_effectiveness_report_measures_recurrence_success_and_cost(tmp_pa
     _write_verified_lessons(repo)
     store = TaskStore(str(tmp_path / "eff.db"))
     try:
-        # eol-guard: 3 presentations -> 2 COMPLETED, 1 non-matching failure => keep
+        # Legacy completion is distinct from readiness and independent acceptance.
         for seq, (status, fc, tokens, cost) in enumerate([
             ("COMPLETED", "", 1000, 200),
             ("READY_FOR_REVIEW", "", 1200, 250),
@@ -572,7 +593,9 @@ def test_lesson_effectiveness_report_measures_recurrence_success_and_cost(tmp_pa
         assert report["total_presentations"] == 7
         eol = report["lessons"]["eol-guard"]
         assert eol["presented_count"] == 3
-        assert eol["succeeded_count"] == 2
+        assert eol["succeeded_count"] == eol["ready_for_review_count"] == 1
+        assert eol["success_rate"] == 0.3333
+        assert eol["independently_accepted_count"] is None
         assert eol["recurrence_count"] == 0
         assert eol["usage_coverage"] == "observed"
         assert eol["cost_coverage"] == "observed"
@@ -580,7 +603,7 @@ def test_lesson_effectiveness_report_measures_recurrence_success_and_cost(tmp_pa
         assert eol["cost_equivalent_tokens"] == 3300
         assert eol["avg_tokens"] == 1100.0
         assert eol["cost_micro_units"] == 600
-        assert eol["recommendation"] == "keep"
+        assert eol["recommendation"] == "insufficient_data"
 
         noisy = report["lessons"]["stale-or-noisy"]
         assert noisy["presented_count"] == 3
@@ -593,6 +616,60 @@ def test_lesson_effectiveness_report_measures_recurrence_success_and_cost(tmp_pa
         thin = report["lessons"]["thin-sample"]
         assert thin["recommendation"] == "insufficient_data"
         assert thin["usage_coverage"] == "unknown" and thin["total_tokens"] is None
+    finally:
+        store._conn.close()
+
+
+@pytest.mark.parametrize("status", ["READY_FOR_REVIEW", "READY_FOR_REVIEW_FIXTURE", "COMPLETED"])
+def test_lesson_presentations_alone_cannot_establish_benefit(tmp_path, repo, status):
+    from reverse_agent.platform_v1.context_builder import lesson_effectiveness_report
+
+    _write_verified_lessons(repo)
+    store = TaskStore(str(tmp_path / "unpaired.db"))
+    try:
+        # #1726 T0 had three ready tasks, one recurrence and no usage receipts.
+        for seq in range(4):
+            task = store.create_task(title=f"unpaired-{seq}", repository=REPO)
+            store.add_event(task.id, event_type="EXECUTOR_RUNNING", title="Context rebuilt",
+                            metadata={"presented_lesson_ids": ["stale-or-noisy"]})
+            store._conn.execute(
+                "UPDATE tasks SET status = ?, failure_classification = ? WHERE id = ?",
+                (status if seq else "FAILED", "" if seq else "check_timeout", task.id),
+            )
+        store._conn.commit()
+
+        result = lesson_effectiveness_report(store, repo_root=repo)["lessons"]["stale-or-noisy"]
+        assert result["presented_count"] == result["resolved_count"] == 4
+        assert result["recurrence_count"] == 1 and result["recurrence_rate"] == 0.25
+        assert result["ready_for_review_count"] == (3 if status == "READY_FOR_REVIEW" else 0)
+        assert result["ready_for_review_fixture_count"] == (3 if status == "READY_FOR_REVIEW_FIXTURE" else 0)
+        assert result["succeeded_count"] == (3 if status == "COMPLETED" else 0)
+        assert result["success_rate"] == (0.75 if status == "COMPLETED" else 0.0)
+        assert result["independently_accepted_count"] is None
+        assert result["usage_coverage"] == result["cost_coverage"] == "unknown"
+        assert result["cost_micro_units"] is None
+        assert result["recommendation"] == "insufficient_data"
+    finally:
+        store._conn.close()
+
+
+def test_legacy_presentation_without_a_failure_definition_has_unknown_recurrence(tmp_path):
+    from reverse_agent.platform_v1.context_builder import lesson_effectiveness_report
+
+    store = TaskStore(str(tmp_path / "legacy-lessons.db"))
+    try:
+        for _ in range(3):
+            task = store.create_task(title="Legacy lesson fixture", repository=REPO)
+            store.add_event(task.id, event_type="EXECUTOR_RUNNING", title="Context rebuilt",
+                            metadata={"presented_lesson_ids": ["legacy-lesson"]})
+            store.classify_failure(task.id, classification="deterministic_validation_failure", detail="check failed")
+
+        report = lesson_effectiveness_report(store)
+        summary = report["lessons"]["legacy-lesson"]
+        assert report["total_presentations"] == summary["presented_count"] == summary["resolved_count"] == 3
+        assert summary["recurrence_count"] is None and summary["recurrence_rate"] is None
+        assert summary["cost_coverage"] == summary["usage_coverage"] == "unknown"
+        assert summary["recommendation"] == "insufficient_data"
     finally:
         store._conn.close()
 
@@ -711,3 +788,103 @@ def test_lesson_effectiveness_ignores_running_tasks_for_pruning_and_preserves_pa
         assert entry["cost_micro_units"] is None
     finally:
         store._conn.close()
+
+
+def test_markdown_hygiene_hint_legacy_and_new_records():
+    from reverse_agent.platform_v1.context_builder import build_feedback_section
+    for suffix in ("", " (line 12)"):
+        feedback = "Reason: functional_patch_hygiene_failed\nArtifact rule whitespace: new/notes.md" + suffix
+        fixup = {"feedback": feedback}
+        rendered, _ = build_feedback_section(None, fixup)
+        assert rendered.count("one literal backslash") == 1
+        assert "new/notes.md" in rendered
+        assert "newly created/untracked" in rendered
+        assert "one literal backslash immediately before the newline" in rendered
+        assert fixup == {"feedback": feedback}
+        for budget in (100, 400, 600):
+            bounded, _ = build_feedback_section(None, fixup, max_chars=budget)
+            assert len(bounded.split("unaccepted):\n", 1)[1]) <= budget
+
+
+def test_markdown_hygiene_hint_ignores_unrelated_text():
+    from reverse_agent.platform_v1.context_builder import build_feedback_section
+    diagnostic = "Artifact rule whitespace: notes.md"
+    for feedback in (
+        diagnostic,
+        "Prior analysis\nReason: functional_patch_hygiene_failed\n" + diagnostic,
+        "Reason: functional_check_failed\n" + diagnostic,
+        "Reason: functional_patch_hygiene_failed\nOutput tail:\n" + diagnostic,
+        "Reason: functional_patch_hygiene_failed\nArtifact rule whitespace: code.py",
+        "Reason: functional_patch_hygiene_failed\nArtifact rule symlink: notes.md",
+        "Reason: functional_patch_hygiene_failed\n" + diagnostic + " (line bad)",
+    ):
+        rendered, _ = build_feedback_section(None, {"feedback": feedback})
+        assert "one literal backslash" not in rendered
+    rendered, _ = build_feedback_section({"findings": [{"message": diagnostic}]}, None)
+    assert "one literal backslash" not in rendered
+
+
+def test_hygiene_budget_keeps_the_failure_and_its_locations_before_the_hint():
+    from reverse_agent.platform_v1.context_builder import build_feedback_section
+    header = "Reason: functional_patch_hygiene_failed"
+    name = "reports/" + ("a" * 86) + "/PROTOCOL.md"
+    issue = "Artifact rule whitespace: " + name
+    lines = [f"{issue} (line {i})" for i in range(3, 7)]
+    item = {"feedback": "\n".join([header, *lines])}
+    for budget in (2400, 512, 384, 256, 100):
+        rendered, stats = build_feedback_section(None, item, max_chars=budget)
+        body = rendered.split("unaccepted):\n", 1)[1]
+        assert body.startswith(header)
+        assert len(body) <= budget
+        assert stats["compressed_bytes"] == len(body.encode("utf8"))
+        assert stats["raw_bytes"] == len(item["feedback"].encode("utf8"))
+        if budget >= 256:
+            assert name in body and "(lines 3, 4, 5, 6)" in body
+        if budget >= 384:
+            assert "literal backslash" in body and body.count(name) == 1
+    many = [f"Artifact rule whitespace: {'z' * 100}{i}.py (line 1)" for i in range(20)]
+    many[9] = f"{issue} (line 12)"
+    body, _ = build_feedback_section(None, {"feedback": "\n".join([header, *many])})
+    # Preserve the reported Markdown location even when the whole set
+    # cannot fit. A suggestion is optional and comes after other diagnostics.
+    assert many[9] in body and "literal backslash" not in body
+
+
+def test_display_only_filenames_and_invalid_lines_cannot_trigger_the_hint():
+    from reverse_agent.platform_v1.context_builder import build_feedback_section
+    from reverse_agent.platform_v1.functional_validation import functional_feedback, public_hygiene
+    for name in ("../off.md", "a/../off.md", "/root/file.md", "a//off.md", "sensitive?.md",
+                 "a" * 177 + ".md.py", "a/./file.md", "data\\private.md"):
+        safe = public_hygiene({"diagnostics": [{"rule": "whitespace", "path": name}]})
+        feedback = functional_feedback({"reason": "functional_patch_hygiene_failed",
+                                        "hygiene_diagnostics": safe["diagnostics"]})
+        rendered, _ = build_feedback_section(None, {"feedback": feedback})
+        assert "literal backslash" not in rendered, name
+    failure = "Reason: functional_patch_hygiene_failed\nArtifact rule whitespace: notes.md (line 0)"
+    assert "literal backslash" not in build_feedback_section(None, {"feedback": failure})[0]
+
+
+def test_truncated_utf8_path_must_not_infer_a_markdown_file():
+    from reverse_agent.platform_v1.context_builder import build_feedback_section
+    from reverse_agent.platform_v1.functional_validation import functional_feedback, public_hygiene
+    for size, char in [(177, "🌠"), (178, "中"), (179, "é")]:
+        name = "a" * (size - 3) + ".md" + char + ".py"
+        safe = public_hygiene({"diagnostics": [{"rule": "whitespace", "path": name}]})
+        feedback = functional_feedback({"reason": "functional_patch_hygiene_failed",
+                                        "hygiene_diagnostics": safe["diagnostics"]})
+        assert "literal backslash" not in build_feedback_section(None, {"feedback": feedback})[0]
+
+
+def test_markdown_hint_never_displaces_a_fitting_diagnostic():
+    from reverse_agent.platform_v1.context_builder import build_feedback_section
+    header = "Reason: functional_patch_hygiene_failed"
+    for count, size, budget in [(20, 65, 2400), (2, 95, 384)]:
+        lines = [f"Artifact rule whitespace: {'a' * size}/file{i:02}.md (line {i + 1})" for i in range(count)]
+        feedback = "\n".join([header, *lines])
+        assert len(feedback) <= budget
+        rendered, _ = build_feedback_section(None, {"feedback": feedback}, max_chars=budget)
+        assert all(line in rendered for line in lines)
+        assert len(rendered.split("unaccepted):\n", 1)[1]) <= budget
+    repeat = "Artifact rule whitespace: x.md (line 3)"
+    text, _ = build_feedback_section(None, {"feedback": "\n".join([header, *([repeat] * 4)])})
+    assert text.count(repeat) == 1

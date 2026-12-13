@@ -1,10 +1,12 @@
 import { AgentPlanButton } from "@/components/agent-plan-button";
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useBindings } from "@/hooks/use-model-access";
+import { useRegisteredProjects } from "@/hooks/use-projects";
 import { useRepositories } from "@/hooks/use-repositories";
 import type { GoalConfigurationInput, GoalPlanInput } from "@/lib/goal-continuation-operation";
 import type { PlatformGoal } from "@/lib/platform-client";
 import { FUNCTIONAL_PROFILES, functionalChecksError } from "@/lib/functional-validation";
+import { localProjects } from "@/lib/project-client";
 import type { FunctionalCheckInput } from "@/types";
 
 interface Props {
@@ -34,8 +36,31 @@ export function GoalReviewEditor({ goal, busy, onEditingChange, onConfigurationR
   const [error, setError] = useState("");
   const bindingsQuery = useBindings();
   const repositoriesQuery = useRepositories({ enabled: goal.executor_kind !== "deterministic_fixture" || (mode === "configuration" && draft.executor_kind !== "deterministic_fixture") });
+  const projectsQuery = useRegisteredProjects();
   const bindings = (bindingsQuery.data ?? []).filter((binding) => binding.enabled && binding.executorId === draft.executor_kind);
   const repositories = repositoriesQuery.data ?? [];
+  // Host-registered local Git projects. Their identity is the exact registered owner/repo.
+  const registeredLocalProjects = useMemo(() => localProjects(projectsQuery.data), [projectsQuery.data]);
+  const registeredLocalRepositories = useMemo(
+    () => new Set(registeredLocalProjects.map((project) => project.repository)),
+    [registeredLocalProjects],
+  );
+  // Every repository this host can serve here: the GitHub catalog plus registered local projects.
+  const repositoryOptions = useMemo(() => {
+    const seen = new Set<string>();
+    const options: { value: string; label: string }[] = [];
+    for (const repository of repositoriesQuery.data ?? []) {
+      if (seen.has(repository.full_name)) continue;
+      seen.add(repository.full_name);
+      options.push({ value: repository.full_name, label: repository.full_name });
+    }
+    for (const project of registeredLocalProjects) {
+      if (seen.has(project.repository)) continue;
+      seen.add(project.repository);
+      options.push({ value: project.repository, label: `${project.repository} · 本地项目` });
+    }
+    return options;
+  }, [repositoriesQuery.data, registeredLocalProjects]);
   const editable = ["DRAFT", "PLANNED", "APPROVED"].includes(goal.status) && !goal.task_links?.length;
   const stale = base.revision !== goal.revision || base.status !== goal.status;
   const isOpenCode = draft.executor_kind !== "deterministic_fixture";
@@ -43,11 +68,19 @@ export function GoalReviewEditor({ goal, busy, onEditingChange, onConfigurationR
   const nativeSingleOnly = draft.executor_kind === "codex" || draft.executor_kind === "claude_code";
   // In a multi-agent team every task routes through the Agent team roster by role.
   const teamMode = draft.orchestration_mode === "agent_team";
+  /*
+   * A repository identity is usable when the GitHub catalog lists it, or when the host
+   * registered it as a local Git project. A registered local project stays usable when
+   * the GitHub listing is unavailable; an unregistered name is refused, never guessed.
+   */
+  const repositoryUsable = (identity: string) =>
+    registeredLocalRepositories.has(identity.trim())
+    || (!repositoriesQuery.isError && repositories.some((repository) => repository.full_name === identity));
   const configurationValid = draft.objective.trim().length > 0 && draft.repository.includes("/")
     && (!nativeSingleOnly || draft.orchestration_mode !== "sequential_team")
-    && (!isOpenCode || (!bindingsQuery.isError && !repositoriesQuery.isError
+    && (!isOpenCode || (!bindingsQuery.isError
       && (teamMode || bindings.some((binding) => binding.bindingId === draft.binding_ref))
-      && repositories.some((repository) => repository.full_name === draft.repository)));
+      && repositoryUsable(draft.repository)));
   const planValid = tasks.length > 0 && tasks.every((task) => task.title.trim() && task.instruction?.trim())
     && tasks.every((task) => !functionalChecksError(task.validation_checks))
     && tasks.every((task) => !task.artifact_input || (task.dependencies.includes(task.artifact_input.plan_task_id)
@@ -55,18 +88,22 @@ export function GoalReviewEditor({ goal, busy, onEditingChange, onConfigurationR
       && tasks.some((source) => source.id === task.artifact_input?.plan_task_id && source.validation_checks?.length)))
     && criteria.split("\n").some((line) => line.trim());
   const currentConfigurationReady = goal.executor_kind === "deterministic_fixture"
-    || (!bindingsQuery.isError && !repositoriesQuery.isError
+    || (!bindingsQuery.isError
       // An unpinned Agent team routes each task by role, as configurationValid already allows.
       && ((goal.orchestration_mode === "agent_team" && !goal.binding_ref)
         || bindings.some((binding) => binding.bindingId === goal.binding_ref))
-      && repositories.some((repository) => repository.full_name === goal.repository));
+      && repositoryUsable(goal.repository));
 
   useEffect(() => { onEditingChange(mode !== null); }, [mode, onEditingChange]);
+  const currentGitHubRepository = repositories.some((repository) => repository.full_name === goal.repository);
+  const currentLocalProject = registeredLocalRepositories.has(goal.repository.trim());
   const configurationIssue = currentConfigurationReady ? ""
-    : repositoriesQuery.isError ? (repositoriesQuery.error?.message || "主机读不到 GitHub 仓库列表。")
+    : repositoriesQuery.isError && !currentLocalProject ? (repositoriesQuery.error?.message || "主机读不到 GitHub 仓库列表。")
     : bindingsQuery.isError ? "读不到模型绑定列表，请稍后重试。"
-    : repositoriesQuery.isSuccess && !repositories.some((repository) => repository.full_name === goal.repository)
-      ? `仓库 ${goal.repository} 不在主机可用的仓库里：请编辑目标改用可用仓库，或确认 GitHub 账号有权限。`
+    : !currentGitHubRepository && projectsQuery.isPending ? "正在读取仓库和模型绑定…"
+    : !currentGitHubRepository && projectsQuery.isError ? "主机读不到本地项目列表，请稍后重试。"
+    : repositoriesQuery.isSuccess && !currentLocalProject && !currentGitHubRepository
+      ? `仓库 ${goal.repository} 不在主机可用的仓库里：请编辑目标改用可用仓库，在主机上登记该项目，或确认 GitHub 账号有权限。`
     : bindingsQuery.isSuccess && goal.binding_ref && !bindings.some((binding) => binding.bindingId === goal.binding_ref)
       ? `模型绑定 ${goal.binding_ref} 不可用：请在设置里启用它，或编辑目标改用其他绑定。`
     : bindingsQuery.isSuccess && !goal.binding_ref && goal.orchestration_mode !== "agent_team"
@@ -131,9 +168,9 @@ export function GoalReviewEditor({ goal, busy, onEditingChange, onConfigurationR
           <label className="block text-sm">仓库<select aria-label="目标仓库" className={fieldClass} value={draft.repository} disabled={busy || repositoriesQuery.isPending}
             onChange={(event) => setDraft({ ...draft, repository: event.target.value })}>
             <option value="">选择仓库</option>
-            {draft.repository && !repositories.some((repository) => repository.full_name === draft.repository)
+            {draft.repository && !repositoryOptions.some((option) => option.value === draft.repository)
               && <option value={draft.repository} disabled>{draft.repository}（未在当前列表中找到）</option>}
-            {repositories.map((repository) => <option key={repository.full_name} value={repository.full_name}>{repository.full_name}</option>)}
+            {repositoryOptions.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
           </select></label>
           <label className="block text-sm">模型绑定<select aria-label="目标模型绑定" className={fieldClass} value={draft.binding_ref} disabled={busy || bindingsQuery.isPending}
             onChange={(event) => setDraft({ ...draft, binding_ref: event.target.value })}>
@@ -151,7 +188,7 @@ export function GoalReviewEditor({ goal, busy, onEditingChange, onConfigurationR
           {bindingsQuery.isError && <p role="alert">模型绑定读取失败。<button type="button" onClick={() => void bindingsQuery.refetch()}>重试模型绑定</button></p>}
           {(bindingsQuery.isPending || repositoriesQuery.isPending) && <p className="text-sm">正在读取仓库与模型绑定…</p>}
           {!bindingsQuery.isPending && !bindingsQuery.isError && bindings.length === 0 && <p className="text-sm">暂无可用的 OpenCode 模型绑定，请先在设置中配置。</p>}
-          {!repositoriesQuery.isPending && !repositoriesQuery.isError && repositories.length === 0 && <p className="text-sm">暂无可选仓库。</p>}
+          {!repositoriesQuery.isPending && !repositoriesQuery.isError && repositoryOptions.length === 0 && <p className="text-sm">暂无可选仓库。</p>}
         </> : <label className="block text-sm">仓库<input aria-label="目标仓库" className={fieldClass} value={draft.repository} disabled={busy}
           onChange={(event) => setDraft({ ...draft, repository: event.target.value })} /></label>}
       </> : <>

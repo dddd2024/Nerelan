@@ -30,10 +30,17 @@ the client, behind the same switch:
         --goal G1 --step implement --revision 3 [--binding B]
     python -m reverse_agent.platform_v1.supervisor_requests --state-dir DIR reconcile_operation \
         --operation op-1 --reason "process gone, no reply saved" [--requested-by NAME]
+    python -m reverse_agent.platform_v1.supervisor_requests --state-dir DIR reconcile_publication \
+        --task T1 [--goal G1] [--window W1] --reason "why" [--requested-by NAME]
 
 ``status`` only reads (like the client, it may mark an overdue window expired). ``stop_window`` is the client's stop (it also revokes standing
 renewal). ``retry_step`` is the Owner retry of decision 2026-11-12 A, with its rules:
 only inside the Goal's active window, never past its bounds.
+
+``reconcile_publication`` settles one archived PENDING publication receipt whose
+retained artifact already landed on its remote goal branch. It reads that branch and
+moves the receipt only: it never pushes, never opens or alters a Draft PR and never
+changes a Goal or Task outcome.
 
 The command writes ``<id>.request.json`` into ``supervisor_requests/`` beside the task
 store and waits for ``<id>.result.json``. The host removes a request before acting on
@@ -96,11 +103,14 @@ _FIELDS = {
     "retry_step": {"action", "goal_id", "step", "revision", "binding_ref"},
     # #1597: settle one PENDING external operation evidence cannot settle, recording who and why.
     "reconcile_operation": {"action", "operation_id", "reason", "requested_by"},
+    # Settle one archived PENDING publication receipt whose artifact already
+    # landed on its remote goal branch: receipt-only, never a push or a PR.
+    "reconcile_publication": {"action", "task_id", "goal_id", "window_id", "reason", "requested_by"},
 }
 # #1881: these can take minutes (route preview, admission). The watcher thread runs
 # them one at a time on a worker so status, stop and retry requests are not queued
 # behind them.
-SLOW_ACTIONS = frozenset({"draft", "preflight", "activate", "admit"})
+SLOW_ACTIONS = frozenset({"draft", "preflight", "activate", "admit", "reconcile_publication"})
 _REF = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}")
 STATUS_GOALS = 20
 
@@ -297,8 +307,9 @@ class SupervisorRequests:
                 coordinator = getattr(self._host, "_coordinator", None)
                 if coordinator is None:
                     raise TaskStoreError("coordinator_unavailable")
+                self._host._control_store.set_planning_paused(True)
                 coordinator.stop(timeout=0.0)
-                result = {**coordinator.status(), **({"reason": _printable(reason)[:160]} if _printable(reason) else {})}
+                result = {**self._dispatch_status(coordinator), **({"reason": _printable(reason)[:160]} if _printable(reason) else {})}
             elif action == "reconcile_operation":
                 operation_id, reason = payload.get("operation_id"), payload.get("reason", "")
                 requested_by = payload.get("requested_by", "")
@@ -306,12 +317,27 @@ class SupervisorRequests:
                     raise TaskStoreError("supervisor_request_invalid")
                 result = self._host._goal_service.owner_reconcile_operation(
                     operation_id, reason=_printable(reason), requested_by=_printable(requested_by))
+            elif action == "reconcile_publication":
+                task_id = payload.get("task_id")
+                goal_id, window_id = payload.get("goal_id", ""), payload.get("window_id", "")
+                reason, requested_by = payload.get("reason", ""), payload.get("requested_by", "")
+                if not (_ref(task_id) and isinstance(goal_id, str) and isinstance(window_id, str)
+                        and isinstance(reason, str) and isinstance(requested_by, str)):
+                    raise TaskStoreError("supervisor_request_invalid")
+                publication = getattr(self._host, "_publication_controller", None)
+                if publication is None:
+                    raise TaskStoreError("publication_controller_unavailable")
+                result = publication.reconcile_pending_publication(
+                    task_id, goal_id=goal_id, window_id=window_id,
+                    requested_by=_printable(requested_by), reason=_printable(reason))
             elif action == "resume_dispatch":
                 coordinator = getattr(self._host, "_coordinator", None)
                 if coordinator is None:
                     raise TaskStoreError("coordinator_unavailable")
                 coordinator.start()
-                result = coordinator.status()
+                if coordinator.status()["lifecycle"] in {"RUNNING", "RECOVERING"}:
+                    self._host._control_store.set_planning_paused(False)
+                result = self._dispatch_status(coordinator)
             else:
                 goal_id, step = payload.get("goal_id"), payload.get("step")
                 revision, binding_ref = payload.get("revision"), payload.get("binding_ref", "")
@@ -381,24 +407,34 @@ class SupervisorRequests:
             raise TaskStoreError("supervisor_draft_binding_not_usable")
         return executor, binding_ref
 
+    def _dispatch_status(self, coordinator: Any) -> dict[str, Any]:
+        status = {**coordinator.status(), **self._host._control_store.planning_dispatch_status()}
+        # Maintenance callers already wait for STOPPED. The coordinator thread
+        # can finish before an independently admitted planning job settles.
+        if status["planning_paused"] and status["inflight_planner_count"] and status["lifecycle"] == "STOPPED":
+            status["lifecycle"] = "DRAINING"
+        return status
+
     def _status(self, goal_id: Any) -> dict[str, Any]:
         """Read-only: the active windows and the recent Goals, or one Goal with its retry options."""
         control = self._host._control_store
         active = [window_to_dict(window) for window in control.active_windows()]
         windows = {"active_window": active[-1] if active else None, "active_windows": active}
         coordinator = getattr(self._host, "_coordinator", None)
-        coord_status = coordinator.status() if coordinator is not None else None
+        coord_status = self._dispatch_status(coordinator) if coordinator is not None else None
+        monitor = getattr(self._host, "_pool_monitor", None)
+        read_offer_watch = getattr(monitor, "cached_public_offer_watch", None)
+        offer_watch = (read_offer_watch() if callable(read_offer_watch)
+                       else {"state": "UNKNOWN", "checked_at": None, "leads": []})
+        runtime = {"coordinator": coord_status, "codex_offer_watch": offer_watch}
         if goal_id:
             if not _ref(goal_id):
                 raise TaskStoreError("supervisor_request_invalid")
             goal = control.get_goal(goal_id)
-            return {**windows,
-                    "coordinator": coord_status,
+            return {**windows, **runtime,
                     "goal": self._goal_summary(goal), "retry": self._host._goal_service.retry_options(goal.id)}
         goals = control.list_goals(limit=STATUS_GOALS)
-        return {**windows,
-                "coordinator": coord_status,
-                "goals": [self._goal_summary(goal) for goal in goals]}
+        return {**windows, **runtime, "goals": [self._goal_summary(goal) for goal in goals]}
 
 
 def _run_choice(payload: dict[str, Any]) -> dict[str, Any]:
@@ -520,6 +556,12 @@ def main(argv: list[str] | None = None) -> int:
     reconcile.add_argument("--operation", required=True, dest="operation_id")
     reconcile.add_argument("--reason", required=True)
     reconcile.add_argument("--requested-by", default="")
+    reconcile_publication = actions.add_parser("reconcile_publication")
+    reconcile_publication.add_argument("--task", required=True, dest="task_id")
+    reconcile_publication.add_argument("--goal", default="", dest="goal_id")
+    reconcile_publication.add_argument("--window", default="", dest="window_id")
+    reconcile_publication.add_argument("--reason", required=True)
+    reconcile_publication.add_argument("--requested-by", default="")
     retry = actions.add_parser("retry_step")
     retry.add_argument("--goal", required=True, dest="goal_id")
     retry.add_argument("--step", required=True)

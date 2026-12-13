@@ -186,6 +186,34 @@ def test_tokens_and_list_price_cost_per_binding_connection_and_total():
     assert view["summary"]["equivalent_cost"]["state"] == "PARTIAL"
 
 
+def test_price_dates_represent_the_priced_rows_at_every_level():
+    old, new = "gpt-6-astra", "gpt-6.3-astra"
+    for models, state, usd, as_of in [
+        ((old, new), "ESTIMATED", 0.018, None),
+        ((new, old), "ESTIMATED", 0.018, None),
+        (("unknown", new), "PARTIAL", 0.008, "2026-12-13"),
+        ((new, "unknown"), "PARTIAL", 0.008, "2026-12-13"),
+        (("unknown",), "UNKNOWN", None, None),
+    ]:
+        tokens = _ledger(**{"claude-sonnet": {model: {"input": 1000} for model in models}})
+        view = build_resource_view(_store(), dict, tokens=lambda: tokens)
+        connection = _by_id(view)["claude-account"]
+        for level in (connection["bindings"][0], connection, view["summary"]):
+            cost = level["equivalent_cost"]
+            assert (cost["state"], cost["usd"], cost["price_as_of"]) == (state, usd, as_of)
+
+
+def test_an_aggregate_with_mixed_dates_stays_undated_alongside_a_dated_subtotal():
+    from reverse_agent.model_access.resources import _combine_costs
+    first = {"usd": 0, "state": "ESTIMATED", "price_as_of": "2026-10-14"}
+    later = {"usd": 1.0, "state": "ESTIMATED", "price_as_of": "2026-12-13"}
+    mixed = _combine_costs([later, first])
+    assert mixed["price_as_of"] is None
+    assert _combine_costs([later, mixed])["price_as_of"] is None
+    assert _combine_costs([mixed, later])["price_as_of"] is None
+    assert _combine_costs([first, first])["price_as_of"] == "2026-10-14"
+
+
 def test_an_unresolved_claude_alias_is_not_priced():
     tokens = _ledger(**{"claude-sonnet": {"": {"input": 1000, "output": 1000}}})  # model "sonnet"
     cost = _by_id(build_resource_view(_store(), dict, tokens=lambda: tokens))["claude-account"]["bindings"][0]
@@ -408,3 +436,14 @@ def test_connection_binding_equality_preserved_across_mode_switch_and_rollback()
     assert hybrid["summary"] == legacy["summary"]
     assert primary["summary"] == legacy["summary"]
     assert rolled_back["summary"] == legacy["summary"]
+
+
+def test_token_meter_failure_is_distinct_from_an_empty_meter():
+    def unavailable():
+        raise OSError("meter offline")
+
+    for meter in (None, unavailable, lambda: []):
+        view = build_resource_view(_store(), dict, tokens=meter)
+        assert _by_id(view)["sense"]["token_usage"]["status"] == "unavailable"
+    empty = _by_id(build_resource_view(_store(), dict, tokens=dict))["sense"]["token_usage"]
+    assert empty["status"] == "available" and empty["tasks_with_tokens"] == 0

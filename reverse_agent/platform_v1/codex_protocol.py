@@ -164,6 +164,8 @@ class CodexTurn:
     failure_classification: str = ""
     # Bounded, redacted copy of the provider's error message (empty on success).
     failure_detail: str = ""
+    # A structured terminal provider response, never an earlier diagnostic.
+    terminal_pool_no_match: bool = False
     # Reset timestamp the provider stated inside the failure message, when it did.
     failure_reset_at: str = ""
     usage: dict[str, int] | None = None
@@ -406,6 +408,8 @@ class CodexJsonl:
             if kind == "turn.failed":
                 terminal = _usage_limit_message(event)
                 detail = terminal or (self._error_detail if self._error_fresh else "")
+                from .model_availability import provider_terminal_pool_no_match
+                self.turn.terminal_pool_no_match = provider_terminal_pool_no_match(terminal)
                 if detail and usage_limit_hit(detail):
                     self._publish_failure(self._limit_classification, detail, terminal=terminal)
                 elif detail and no_credits_error(detail):

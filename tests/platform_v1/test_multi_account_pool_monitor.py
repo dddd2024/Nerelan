@@ -282,6 +282,19 @@ class TestDiagnosticProjection:
 
 
 class TestPoolMonitor:
+    def test_offer_leads_are_visible_even_without_a_reset_signal(self):
+        reads = []
+        lead = {"kind": "usage_multiplier", "verification": "unverified"}
+
+        def read_signal():
+            reads.append(True)
+            return {"state": "UNKNOWN", "offer_leads": [lead]}
+
+        view = monitor(reset_signal=read_signal).refresh()
+        assert reads == [True]
+        assert view["codex_reset"] is None
+        assert view["codex_offer_leads"] == [lead]
+
     def test_joins_perception_cooldowns_scores_and_policy(self):
         item = Cooldown("a", until=NOW + 60, kind="account_abnormal", streak=1, tier="quarantine")
         view = monitor(
@@ -437,6 +450,44 @@ class TestPoolMonitor:
         runtime["coordinator"]["ticks"] = 6
         assert pool.refresh()["alerts"]["active"] == []
 
+    def test_accounts_rechecks_offer_source_even_if_monitor_has_not_polled(self, monkeypatch):
+        from reverse_agent.model_access.codex_reset_signals import CodexResetSignalReader, parse_feed
+        from reverse_agent.platform_v1.task_service import _TaskHandler
+        from test_codex_reset_signals import NOW, feed, item
+
+        clock = [NOW.timestamp()]
+        payload = feed(item(1, "GPT-6.3 Astra has 3x the usage on paid plans"), at=NOW)
+        reader = CodexResetSignalReader(include_resets=False, poll_seconds=7200, clock=lambda: clock[0],
+                                        fetch=lambda: parse_feed(payload, now=NOW))
+        reader._refresh()
+        pool = monitor(reset_signal=reader, clock=lambda: clock[0])
+        handler = SimpleNamespace(pool_monitor=pool)
+        original = pool.refresh()
+        monkeypatch.setattr(pool, "_thread", object())  # A stalled monitor retains the last view.
+        monkeypatch.setattr(pool, "refresh", lambda: pytest.fail("unexpected refresh"))
+        monkeypatch.setattr(pool, "_reset_signal", lambda: pytest.fail("unexpected watcher read"))
+        for age, expected, count in [(3600, "FRESH", 1), (3601, "STALE", 0)]:
+            clock[0] = NOW.timestamp() + age
+            response = _TaskHandler._platform_accounts_response(handler)
+            watch = pool.cached_public_offer_watch()
+            assert len(response["codex_offer_leads"]) == count
+            assert response["codex_offer_status"] == watch["state"] == expected
+            assert response["codex_offer_checked_at"] == watch["checked_at"] == payload["fetched_at"]
+            assert response["accounts"] == original["accounts"]
+            assert response["codex_reset"] == original["codex_reset"] is None
+            assert response["quota_resets"] == original["quota_resets"]
+        assert len(original["codex_offer_leads"]) == 1
+
+    def test_accounts_suppress_leads_without_source_freshness(self):
+        pool = monitor(reset_signal=lambda: {"state": "UNKNOWN", "offer_leads": [
+            {"source_url": "https://x.com/thsottiaux/status/2131494304573215049",
+             "published_at": "2026-12-11T21:00:18Z", "kind": "usage_multiplier",
+             "verification": "unverified", "models_mentioned": ["gpt-6.3-astra"]}]})
+        view = pool.view()
+        assert view["codex_offer_leads"] == []
+        assert view["codex_offer_status"] == "UNKNOWN"
+        assert view["codex_offer_checked_at"] is None
+
     def test_view_uses_the_cache_inside_the_interval(self):
         calls = []
         pool = monitor(stored_statuses=lambda: calls.append(1) or [status()])
@@ -571,10 +622,10 @@ class TestHostLifecycle:
             def server_close(self):
                 pass
 
-        monkeypatch.setattr(host_module, "ThreadingHTTPServer", Server)
         monkeypatch.setattr(relay_module, "run_credential_relay_server", lambda **kw: Server())
         task_store = TaskStore(db_path=str(tmp_path / "tasks.sqlite3"))
         host = host_module.CombinedTrustedHost(store=ModelProfileStore(), task_store=task_store,
+                                               model_control_port=0, task_api_port=0,
                                                auth_list_probe=lambda: {})
         return host, task_store
 
