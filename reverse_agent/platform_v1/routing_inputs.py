@@ -88,9 +88,8 @@ def routing_group_id(model_id: Any) -> str:
 def upstream_namespace(model_id: Any) -> str:
     """The upstream a gateway model id spends: ``trae-cn`` for ``trae-cn/glm-5.2``, else "".
 
-    A routing group is its own upstream (``group:<id>``): its members are separate
-    accounts, so one group's refusal or stall says nothing about another group or
-    about a single-account binding.
+    Group namespaces are fallback route identifiers, not account identities.
+    Resolve their member accounts before applying account holds or concurrency.
     """
     group = routing_group_id(model_id)
     if group:
@@ -145,6 +144,25 @@ def group_members(model_id: Any, groups: Mapping[str, Any] | None) -> tuple[str,
                       if isinstance(key, str) and key.strip().lower() == group), None)
     members = entry.get("members") if isinstance(entry, Mapping) else None
     return tuple(m for m in members if isinstance(m, str)) if isinstance(members, list) else ()
+
+
+def binding_accounts(model_id: Any, providers: Mapping[str, Any],
+                     groups: Mapping[str, Any] | None = None) -> frozenset[str]:
+    """Resolve Magpie account refs; an incomplete or ambiguous relation is UNKNOWN ()."""
+    members = group_members(model_id, groups) if routing_group_id(model_id) else (str(model_id or ""),)
+    refs: set[str] = set()
+    for member in members:
+        found = providers.get(upstream_namespace(member), ())
+        if not isinstance(found, (list, tuple)) or len(found) != 1 or not isinstance(found[0], str) or not found[0]:
+            return frozenset()
+        refs.add(found[0])
+    return frozenset(refs)
+
+
+def binding_pools(model_id: Any, groups: Mapping[str, Any] | None = None) -> tuple[str, ...]:
+    """Potential physical pools; reserve every member until the served account is known."""
+    members = group_members(model_id, groups)
+    return tuple(sorted({upstream_namespace(m) for m in members})) if members else (upstream_namespace(model_id),)
 
 
 def paced_group_provider(model_id: Any, groups: Mapping[str, Any] | None, paced: Any) -> str:
