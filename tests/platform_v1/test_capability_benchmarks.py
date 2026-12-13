@@ -244,6 +244,215 @@ PAYLOAD = json.dumps({'rows': [
 ]}).encode()
 
 
+def test_openai_release_table_reads_percentages_and_ignores_cost(tmp_path):
+    spec = dict(source='OpenAI Astra release comparison',
+                url='https://openai.com/index/introducing-gpt-6-3-astra/',
+                format='openai_release_table', model_field='Benchmark',
+                score_fields={'Terminal-Bench 4.1': 'terminal_bench'})
+    payload = """
+    <table><tr><th>Benchmark</th><th>GPT-6.3 Astra</th><th>Claude Opus 5.5</th><th>Other</th></tr>
+    <tr><th>Terminal-Bench 4.1<br><small>Agentic coding</small></th>
+        <td><strong>67.3%</strong><br><em>$4.40</em></td>
+        <td>65.8%<br><em>$14.30</em></td><td>$5.5</td></tr>
+    <tr><th>Unconfigured track</th><td>10%</td><td>20%</td><td>30%</td></tr>
+    </table>"""
+    rows = cb.parse_source(payload, spec)
+    assert [(row['model'], row['benchmark'], row['score']) for row in rows] == [
+        ('GPT-6.3 Astra', 'terminal_bench', 67.3), ('Claude Opus 5.5', 'terminal_bench', 65.8),
+    ]
+    assert all('Terminal-Bench 4.1' in row['variant'] for row in rows)
+    fresh = cb.seed_snapshot()
+    fresh['families']['gpt-6.3-astra'] = {'aliases': ['gpt-6.3 astra'], 'scores': []}
+    candidate, unmatched = cb.build_candidate(fresh, spec, rows, retrieved_at='2026-12-12',
+                                               snapshot_id='official-release@2026-12-12')
+    assert unmatched == ['Claude Opus 5.5']
+    cb.stage_candidate(tmp_path, candidate)
+    assert not (tmp_path / cb.SNAPSHOT_FILE).exists()
+    assert candidate['families']['gpt-6.3-astra']['scores'][0]['url'] == spec['url']
+    for altered in (payload + payload, payload.replace('Terminal-Bench 4.1', 'Terminal-Bench 4.2')):
+        with pytest.raises(ValueError, match='invalid_benchmark_payload'):
+            cb.parse_source(altered, spec)
+    with pytest.raises(ValueError, match='invalid_benchmark_source'):
+        cb.parse_source(payload, dict(spec, url='https://example.test/index/introducing-gpt-6-3-astra/'))
+
+
+RELEASE_SPEC = {
+    'source': 'OpenAI Astra release comparison', 'url': 'https://openai.com/index/introducing-gpt-6-3-astra/',
+    'format': 'openai_release_table', 'model_field': 'Benchmark',
+    'score_fields': {'Terminal-Bench 4.1': 'terminal_bench'},
+}
+
+
+def _release_comparison(opus='65.8%<br>$14.30', *, label='Terminal-Bench 4.1'):
+    return f"""
+    <table><tr><th>Benchmark</th><th>GPT-6.3 Astra</th><th>Claude Opus 5.5</th>
+        <th>Claude Fable 5.2</th><th>Gemini 4 Neon</th></tr>
+    <tr><th>{label}<br>Agentic coding</th><td><strong>67.3%</strong><br>$4.40</td>
+        <td>{opus}</td><td>65.8%</td><td>61.2%</td></tr></table>
+    """
+
+
+def _adopted_release_fixture(retrieved_at='2026-12-12'):
+    seed = cb.seed_snapshot()
+    for model in ('gpt-6.3 astra', 'claude opus 5.5', 'claude fable 5.2', 'gemini 4 neon'):
+        seed['families'][model.replace(' ', '-')] = {'aliases': [model], 'scores': []}
+    rows = cb.parse_source(_release_comparison(), RELEASE_SPEC)
+    candidate, unmatched = cb.build_candidate(seed, RELEASE_SPEC, rows, retrieved_at=retrieved_at,
+                                               snapshot_id='release-baseline')
+    assert not unmatched
+    return candidate
+
+
+@pytest.mark.parametrize('change', [
+    'above_range', 'rounded_over_limit', 'bad_text', 'colspan', 'rowspan', 'unclosed', 'old', 'different_version',
+])
+def test_invalid_official_import_leaves_adopted_and_prior_candidate_unchanged(tmp_path, capsys, change):
+    snapshot = cb.SNAPSHOT_FILE
+    candidate = cb.CANDIDATE_FILE
+    baseline = json.dumps(_adopted_release_fixture(), sort_keys=True).encode()
+    for name in (snapshot, candidate):
+        (tmp_path / name).write_bytes(baseline)
+    payload = _release_comparison()
+    spec = RELEASE_SPEC.copy()
+    date = '2026-12-13'
+    error = 'invalid_benchmark_payload'
+    if change == 'above_range':
+        payload = _release_comparison('101%<br>$14.30')
+    elif change == 'rounded_over_limit':
+        payload = _release_comparison('100.0000000000000000001%<br>$14.30')
+    elif change == 'bad_text':
+        payload = _release_comparison('65.8%%<br>$14.30')
+    elif change == 'colspan':
+        payload = payload.replace('<th>Claude Opus', '<th colspan="2">Claude Opus')
+    elif change == 'rowspan':
+        payload = payload.replace('<td>65.8%', '<td rowspan="2">65.8%')
+    elif change == 'unclosed':
+        payload = payload.replace('</table>', '')
+    elif change == 'old':
+        date, error = '2026-12-11', 'stale_benchmark_source'
+    else:
+        spec['score_fields'] = {'Terminal-Bench 5.0': 'terminal_bench'}
+        payload = _release_comparison(label='Terminal-Bench 5.0')
+        error = 'incompatible_benchmark_comparison'
+    spec_path = tmp_path / 'release.json'
+    source_path = tmp_path / 'release.html'
+    spec_path.write_text(json.dumps(spec), encoding='utf-8')
+    source_path.write_text(payload, encoding='utf-8')
+    assert cb.main(['import', '--state-dir', str(tmp_path), '--spec', str(spec_path), '--fixture', str(source_path),
+                    '--retrieved-at', date]) == 2
+    assert json.loads(capsys.readouterr().out) == {'error': error}
+    for name in (snapshot, candidate):
+        assert (tmp_path / name).read_bytes() == baseline
+
+
+def test_official_import_cannot_replace_newer_staged_observations(tmp_path, capsys):
+    adopted = _adopted_release_fixture()
+    adopted_bytes = json.dumps(adopted, sort_keys=True).encode()
+    (tmp_path / cb.SNAPSHOT_FILE).write_bytes(adopted_bytes)
+    (tmp_path / 'release.json').write_text(json.dumps(RELEASE_SPEC), encoding='utf-8')
+    source_path = tmp_path / 'release.html'
+    candidate_path = tmp_path / cb.CANDIDATE_FILE
+    args = ['import', '--state-dir', str(tmp_path), '--spec', str(tmp_path / 'release.json'),
+            '--fixture', str(source_path)]
+
+    source_path.write_text(_release_comparison('72.0%'), encoding='utf-8')
+    assert cb.main([*args, '--retrieved-at', '2026-12-14']) == 0
+    capsys.readouterr()
+    newer = candidate_path.read_bytes()
+    source_path.write_text(_release_comparison('64.0%'), encoding='utf-8')
+    assert cb.main([*args, '--retrieved-at', '2026-12-13']) == 2
+    assert json.loads(capsys.readouterr().out) == {'error': 'stale_benchmark_source'}
+    assert candidate_path.read_bytes() == newer
+
+    source_path.write_text(_release_comparison('100.0000000000000000000%'), encoding='utf-8')
+    assert cb.main([*args, '--retrieved-at', '2026-12-15']) == 0
+    assert cb.read_snapshot(candidate_path)['families']['claude-opus-5.5']['scores'][0]['score'] == 100
+    assert (tmp_path / cb.SNAPSHOT_FILE).read_bytes() == adopted_bytes
+
+
+def test_official_import_and_candidate_commands_share_publication_lock(tmp_path, monkeypatch, capsys):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    original = _adopted_release_fixture('2026-12-10')
+    adopted = tmp_path / cb.SNAPSHOT_FILE
+    adopted.write_text(json.dumps(original), encoding='utf-8')
+    original_bytes = adopted.read_bytes()
+    newer, _ = cb.build_candidate(
+        original, RELEASE_SPEC, cb.parse_source(_release_comparison('72.0%'), RELEASE_SPEC),
+        retrieved_at='2026-12-12', snapshot_id='confirmed-newer',
+    )
+    digest = cb.stage_candidate(tmp_path, newer)['digest']
+    staged = tmp_path / cb.CANDIDATE_FILE
+    newer_bytes = staged.read_bytes()
+    manifest = tmp_path / 'release.json'
+    manifest.write_text(json.dumps(RELEASE_SPEC), encoding='utf-8')
+    source = tmp_path / 'release.html'
+    source.write_text(_release_comparison('64.0%'), encoding='utf-8')
+    reviewed = tmp_path / 'reviewed.json'
+    reviewed.write_text(json.dumps(original), encoding='utf-8')
+    import_args = ['import', '--state-dir', str(tmp_path), '--spec', str(manifest), '--fixture', str(source),
+                   '--retrieved-at', '2026-12-11']
+    adopt_args = ['adopt', '--state-dir', str(tmp_path), '--confirm', digest]
+    stage_args = ['stage', '--state-dir', str(tmp_path), '--snapshot', str(reviewed)]
+
+    entered, release = Event(), Event()
+    build = cb.build_candidate
+
+    def pause_after_adopted_read(current, spec, rows, **kwargs):
+        assert current == original
+        entered.set()
+        assert release.wait(5)
+        return build(current, spec, rows, **kwargs)
+
+    monkeypatch.setattr(cb, 'build_candidate', pause_after_adopted_read)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending_import = pool.submit(cb.main, import_args)
+        try:
+            assert entered.wait(5)
+            for command in (adopt_args, stage_args):
+                assert cb.main(command) == 2
+                assert json.loads(capsys.readouterr().out) == {'error': 'io_error'}
+                assert adopted.read_bytes() == original_bytes
+                assert staged.read_bytes() == newer_bytes
+        finally:
+            release.set()
+        assert pending_import.result(timeout=5) == 2
+    assert json.loads(capsys.readouterr().out) == {'error': 'stale_benchmark_source'}
+    assert staged.read_bytes() == newer_bytes
+    monkeypatch.setattr(cb, 'build_candidate', build)
+
+    assert cb.main(adopt_args) == 0
+    assert json.loads(capsys.readouterr().out)['adopted'] == digest
+    assert cb.read_snapshot(adopted) == newer and not staged.exists()
+    assert cb.main(import_args) == 2
+    assert json.loads(capsys.readouterr().out) == {'error': 'stale_benchmark_source'}
+    assert not staged.exists()
+
+
+def test_official_import_preserves_older_scores_for_unreported_cells():
+    current = _adopted_release_fixture()
+    rows = cb.parse_source(_release_comparison('—'), RELEASE_SPEC)
+    refreshed, unmatched = cb.build_candidate(current, RELEASE_SPEC, rows, retrieved_at='2026-12-13',
+                                               snapshot_id='release-refresh')
+    assert not unmatched
+    assert refreshed['families']['claude-opus-5.5']['scores'] == current['families']['claude-opus-5.5']['scores']
+    assert refreshed['families']['gpt-6.3-astra']['scores'][0]['retrieved_at'] == '2026-12-13'
+
+
+def test_official_spec_cannot_map_two_versions_into_one_comparison():
+    spec = {**RELEASE_SPEC, 'score_fields': {'Terminal-Bench 4.1': 'terminal_bench',
+                                           'Terminal-Bench 5.0': 'terminal_bench'}}
+    with pytest.raises(ValueError, match='invalid_benchmark_source'):
+        cb.parse_source(_release_comparison(), spec)
+
+
+def test_official_extractor_rejects_a_row_without_a_single_reported_percentage():
+    payload = _release_comparison().replace('67.3%', '—').replace('65.8%', 'N/A').replace('61.2%', '')
+    with pytest.raises(ValueError, match='invalid_benchmark_payload'):
+        cb.parse_source(payload, RELEASE_SPEC)
+
+
 def test_importer_parses_recorded_fixture_and_stages_diff(tmp_path):
     rows = cb.parse_source(PAYLOAD, SPEC)
     assert {(r['model'], r['benchmark']) for r in rows} == {
@@ -350,13 +559,13 @@ SNAPSHOT = Path(cb.__file__).with_name('capability_benchmarks_snapshot.json')
 
 def test_reviewed_initial_snapshot_is_valid_and_cited():
     data = cb.read_snapshot(SNAPSHOT)
-    assert data['snapshot_id'] == 'public-leaderboards@2026-12-09'
+    assert data['snapshot_id'] == 'public-leaderboards@2026-12-13'
     seed = cb.seed_snapshot()
     # Every seed family keeps its aliases (refreshes only append aliases and families).
     assert all(data['families'][f]['aliases'][:len(e['aliases'])] == e['aliases'] for f, e in seed['families'].items())
     rows = [r for e in data['families'].values() for r in e['scores']]
     assert rows and all(r['url'].startswith('https://') and r['variant']
-                        and r['retrieved_at'] in {'2026-10-20', '2026-12-09'} for r in rows)
+                        and r['retrieved_at'] in {'2026-10-20', '2026-12-09', '2026-12-13'} for r in rows)
     # Families without verified numbers stay needs_benchmark.
     assert {x['family'] for x in cb.needs_benchmark(list(cb.SEED_FAMILIES), data)} == {
         'claude-opus', 'claude-sonnet', 'codestral', 'agnes-3.0'}
@@ -453,3 +662,44 @@ def test_sonnet_5_5_ids_share_one_prior_once_scores_exist():
     native = routing_capabilities.tier_detail('sonnet', {}, 'code', 3, benchmarks=priors)
     gateway = routing_capabilities.tier_detail('claude/claude-sonnet-5-5', {}, 'code', 3, benchmarks=priors)
     assert native == gateway and native['source'] == 'benchmark' and native['benchmark']['family'] == 'claude-sonnet-5-5'
+
+
+def test_packaged_gpt_6_3_astra_has_two_exact_terminal_bench_citations():
+    data = cb.read_snapshot(SNAPSHOT)
+    family = data['families']['gpt-6.3-astra']
+    assert family['aliases'] == ['gpt-6.3-astra']
+    assert family['scores'] == [
+        {'benchmark': 'terminal_bench', 'score': 68.69, 'source': 'vals.ai',
+         'url': 'https://www.vals.ai/benchmarks/terminal-bench-4',
+         'retrieved_at': '2026-12-13',
+         'variant': 'GPT-6.3 Astra (Mini-SWE-agent, Terminal-Bench 4.0)'},
+        {'benchmark': 'terminal_bench', 'score': 68.18, 'source': 'tbench.ai',
+         'url': 'https://www.tbench.ai/?version=4.1',
+         'retrieved_at': '2026-12-13',
+         'variant': 'GPT-6.3 Astra (Codex, max, Terminal-Bench 4.1)'},
+    ]
+    priors = cb.BenchmarkPriors(data)
+    assert priors.family('gpt-6.3-astra') == 'gpt-6.3-astra'
+    assert priors.family('gpt-6.3-astra-mini') is None
+    assert priors.lookup('gpt-6.3-astra-mini', 'code') is None
+    code = priors.lookup('gpt-6.3-astra', 'code')
+    assert code is not None and code['snapshot_id'] == 'public-leaderboards@2026-12-13'
+    assert {source['source'] for source in code['sources']} == {'vals.ai', 'tbench.ai'}
+    assert priors.lookup('gpt-6.3-astra', 'writing') is None
+
+
+def test_packaged_astra_supplement_preserves_existing_adopted_rating(tmp_path):
+    adopted = five_models()
+    adopted['families']['gpt-6.1-sol'] = adopted['families'].pop('m5')
+    adopted['families']['gpt-6.1-sol']['aliases'] = ['gpt-6.1-sol']
+    path = tmp_path / cb.SNAPSHOT_FILE
+    path.write_text(json.dumps(adopted), encoding='utf-8')
+    before = path.read_bytes()
+    rating = cb.BenchmarkPriors(adopted).lookup('gpt-6.1-sol', 'code')
+    assert rating is not None
+    supplemented = cb.read_benchmark_priors(tmp_path / 'state.json')
+    assert supplemented.lookup('gpt-6.1-sol', 'code') == rating
+    assert supplemented.family('gpt-6.3-astra') == 'gpt-6.3-astra'
+    assert supplemented.lookup('gpt-6.3-astra', 'code') is not None
+    assert supplemented.lookup('gpt-6.3-astra', 'writing') is None
+    assert path.read_bytes() == before

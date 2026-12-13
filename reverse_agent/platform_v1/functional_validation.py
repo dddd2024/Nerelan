@@ -24,7 +24,7 @@ import xml.etree.ElementTree as ET
 from typing import Any, Mapping, Sequence
 
 from reverse_agent.executor_neutral.core import _snapshot_workspace, SnapshotIndirectionError
-from .repository_workspace import resolve_repository_workspace
+from .repository_workspace import git_identity_environment, resolve_repository_workspace
 from .run_store import TaskStoreError
 from .required_review_artifact import validate_required_artifacts
 
@@ -454,10 +454,10 @@ def _missing_targets(checks: Any, root: Path) -> list[str]:
     return missing
 
 
-def git_output(root: Path, *args: str, missing_ref_ok: bool = False) -> str:
+def git_output(root: Path, *args: str, missing_ref_ok: bool = False, env: Mapping[str, str] | None = None) -> str:
     result = subprocess.run(["git", "-C", str(root), *args], stdin=subprocess.DEVNULL,
                             capture_output=True, text=True, encoding="utf-8", errors="replace",
-                            timeout=15, check=False)
+                            timeout=15, check=False, env=env)
     if missing_ref_ok and result.returncode == 1 and not result.stdout:
         return ""
     if result.returncode or len(result.stdout) > 16384:
@@ -468,15 +468,16 @@ def git_output(root: Path, *args: str, missing_ref_ok: bool = False) -> str:
 def repository_base(repository: str) -> str:
     """Freeze the configured base ref, locally fetched main, or HEAD in an unfetched checkout."""
     binding = resolve_repository_workspace(repository)
+    env = git_identity_environment()
     base_ref = os.environ.get("REVERSE_AGENT_BASE_REF", "").strip()
     if base_ref:
         if base_ref.startswith("-") or any(ch.isspace() for ch in base_ref):
             raise TaskStoreError("functional_base_invalid")
-        head = git_output(binding.repo_dir, "rev-parse", "--verify", f"{base_ref}^{{commit}}")
+        head = git_output(binding.repo_dir, "rev-parse", "--verify", f"{base_ref}^{{commit}}", env=env)
     else:
         head = (git_output(binding.repo_dir, "rev-parse", "--verify", "--quiet",
-                           "refs/remotes/origin/main^{commit}", missing_ref_ok=True)
-                or git_output(binding.repo_dir, "rev-parse", "HEAD"))
+                           "refs/remotes/origin/main^{commit}", missing_ref_ok=True, env=env)
+                or git_output(binding.repo_dir, "rev-parse", "HEAD", env=env))
     if not _SHA40.fullmatch(head):
         raise TaskStoreError("functional_base_invalid")
     return head
@@ -531,13 +532,12 @@ def freeze_contract(store: Any, task: Any, *, goal: Any, plan_task: Any, base_co
     if allowed_paths:
         contract["allowed_paths"] = list(allowed_paths)
     previous = load_contract(store.get_task(task.id))
-    if previous is not None:
-        if previous != contract:
-            raise TaskStoreError("functional_contract_conflict")
-        return previous
-    identity = digest(contract)
-    store.add_evidence(task.id, category=CONTRACT_CATEGORY, label="approved_goal_checks",
-                       value=identity, status="APPROVED", detail=canonical(contract), raw_json_digest=identity)
+    if previous is not None and previous != contract:
+        raise TaskStoreError("functional_contract_conflict")
+    # An equal decoded document must still match the approved label and
+    # canonical bytes under the same lock as the insert.
+    store._bind_artifact_evidence(task.id, category=CONTRACT_CATEGORY,
+                                 label="approved_goal_checks", document=contract)
     return contract
 
 
@@ -1467,7 +1467,7 @@ def validate_functional(task: Any, *, worktree: str | Path, base_commit: str, ex
             result["hygiene_diagnostics"] = [{"path": item["path"], "rule": item["rule"]} for item in exc.violations]
             raise TaskStoreError("functional_patch_hygiene_failed")
         result["tree_before"] = before
-        result["hygiene_diagnostics"] = public_hygiene(hygiene)["diagnostics"]
+        result["hygiene_diagnostics"] = public_hygiene(hygiene, include_locations=True)["diagnostics"]
         from .artifact_handoff import check_input_snapshot, _digest as artifact_digest
         consumed = check_input_snapshot(task, root, head=result["head_before"], tree=before)
         if consumed is not None:
@@ -1552,7 +1552,9 @@ def validate_functional(task: Any, *, worktree: str | Path, base_commit: str, ex
 def functional_feedback(result: Mapping[str, Any]) -> str:
     lines = [f"Reason: {result.get('reason') or 'functional_check_failed'}"]
     for item in result.get("hygiene_diagnostics", ())[:20]:
-        lines.append(f"Artifact rule {item['rule']}: {item['path']}")
+        location = _whitespace_line(item)
+        suffix = f" (line {location})" if location else ""
+        lines.append(f"Artifact rule {item['rule']}: {item['path']}{suffix}")
     for check in result.get("checks", ()):
         report = check.get("test_report") or {}
         targets = " ".join(check.get("targets", ())) or check.get("working_directory", ".")
@@ -1568,10 +1570,24 @@ def functional_feedback(result: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def public_hygiene(hygiene: Mapping[str, Any]) -> dict[str, Any]:
+def _whitespace_line(item: Mapping[str, Any]) -> str:
+    value = item.get("line")
+    if (item.get("rule") == "whitespace" and isinstance(value, str)
+            and re.fullmatch(r"[1-9][0-9]{0,8}", value)):
+        return value
+    return ""
+
+
+def public_hygiene(hygiene: Mapping[str, Any], *, include_locations: bool = False) -> dict[str, Any]:
+    # Retained snapshot comparisons depend on the default projection staying unchanged.
     rows = hygiene.get("diagnostics", hygiene.get("artifact_violations", ()))
     diagnostics = [{"path": re.sub(r"[^A-Za-z0-9_./? -]", "?", _feedback_text(item["path"], 180)),
                     "rule": item["rule"]} for item in rows[:20]]
+    if include_locations:
+        for source, target in zip(rows[:20], diagnostics):
+            location = _whitespace_line(source)
+            if location:
+                target["line"] = location
     if hygiene.get("exit_code") and not diagnostics:
         diagnostics = [{"path": "(patch)", "rule": "whitespace"}]
     return {"exit_code": hygiene.get("exit_code"), "diagnostics": diagnostics,

@@ -95,8 +95,8 @@ export function useConnections() {
 export function useUpsertConnection() {
   const queryClient = useQueryClient();
   const client = getDefaultModelControlClient();
-  return useMutation<Connection, Error, ConnectionInput>({
-    mutationFn: (input) => client.upsertConnection(input),
+  return useMutation<Connection, Error, { input: ConnectionInput; createOnly: boolean }>({
+    mutationFn: ({ input, createOnly }) => client.upsertConnection(input, createOnly),
     onSuccess: async () => {
       replaceConnections(queryClient, await client.listConnections());
     },

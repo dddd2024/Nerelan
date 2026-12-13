@@ -1136,6 +1136,8 @@ class TaskExecutionService:
 
     def _store_event_callback(self, task_id: str, event: dict[str, Any]) -> None:
         try:
+            if isinstance(self.store, TaskStore) and self.store._handle_server_progress(task_id, event):
+                return
             self.store.add_event(
                 task_id,
                 event_type=event.get("type", "EXECUTOR_FINISHED"),

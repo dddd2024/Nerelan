@@ -1,4 +1,4 @@
-"""Bounded, untrusted public Codex reset announcements; never account quota evidence.
+"""Bounded public Codex reset signals and offer leads; never account quota evidence.
 
 The host scheduler owns polling, durable event deduplication, owner authorisation
 and actual vendor quota refresh. This observer cannot create/dispatch a task.
@@ -11,7 +11,7 @@ import re
 import threading
 import time
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone, tzinfo
 from typing import Any, Callable, Sequence
 from urllib.error import HTTPError, URLError
@@ -26,6 +26,12 @@ MAX_FETCH_SECONDS = 5.0
 X_EPOCH_MS = 1288834974657
 
 _POST_ID = re.compile(r"[0-9]{10,25}\Z")
+_SUBSCRIPTION_USAGE = re.compile(
+    r"\b([1-9]\d?(?:\.\d+)?)\s*[x×]\s+(?:the\s+|more\s+)?(?:usage|limits?|allowance)\b", re.I)
+_MODEL_NAME = re.compile(r"\bGPT[-\s]?(\d+(?:\.\d+)*)(?:\s+(Astra|Sol|Luna))?\b", re.I)
+_OFFER_LANGUAGE = re.compile(
+    r"\b(?:discount(?:s|ed)?|at no extra charge|\d+(?:\.\d+)?%\s+off|"
+    r"free (?:until|through|for)|(?:cut|reducing|lowering)\s+(?:the\s+)?(?:API\s+)?prices?)\b", re.I)
 # Tibo's own wording for a same-day global reset ("Just kidding, today is a reset.").
 _TODAY_RESET = re.compile(r"\btoday is (?:a|the) (?:global )?reset\b", re.IGNORECASE)
 _SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
@@ -118,6 +124,20 @@ class ResetObservation:
     events: tuple[ResetEvent, ...]
     reason: str | None = None
     announcements: tuple[Announcement, ...] = ()
+    offer_leads: tuple[OfferLead, ...] = ()
+
+
+@dataclass(frozen=True)
+class OfferLead:
+    """A public post worth checking against provider terms and account evidence."""
+
+    source_url: str
+    published_at: str
+    kind: str
+    models_mentioned: tuple[str, ...]
+    announced_usage_multiple: float | None
+    excerpt: str
+    verification: str = "unverified"
 
 
 # --- times stated in a post, read relative to the post that states them -------
@@ -236,6 +256,32 @@ def stated_time(text: str, posted: datetime) -> datetime | None:
 
 
 _ANNOUNCEMENT_GROUP = timedelta(hours=12)
+_RESET_TIME_CLAUSE = re.compile(
+    r"^\s*(?:(?:the|global|codex|weekly)\s+)*reset\s+"
+    r"(?:(?:will\s+)?(?:lands?|arrives?|happens?|occurs?|starts?|takes? place)|is(?:\s+scheduled)?)\s+",
+    re.I,
+)
+_LANDED_FOOTNOTE = re.compile(
+    r"(?:^|[.!]\s+|\r?\n)[ \t]*(?:the\s+)?(?:(?:global|codex|weekly)\s+)*reset\s+(?:has\s+)?landed[.!]?"
+    r"(?:\s+https://t\.co/[A-Za-z0-9]+)*\s*$", re.I)
+
+
+def _original_reset_time(text: str, posted: datetime) -> datetime | None:
+    """Read an exact deadline in a plain sentence whose subject is the reset."""
+    # The clock clause stands alone. A separate day qualifier may change its date.
+    if not plain_statement(text) or _TOMORROW.search(text):
+        return None
+    times: set[datetime] = set()
+    for line in text.splitlines():
+        for sentence in _SENTENCE_END.split(line):
+            clause = _RESET_TIME_CLAUSE.match(sentence)
+            if clause is None:
+                continue
+            deadline = sentence[clause.end():].rstrip().rstrip(".! ")
+            if any(pattern.fullmatch(deadline) for pattern in (_MIDNIGHT, _CLOCK, _EOD, _RELATIVE)):
+                if (when := stated_time(deadline, posted)) is not None:
+                    times.add(when)
+    return next(iter(times)) if len(times) == 1 else None
 
 
 def _site_announcements(events: object, now: datetime,
@@ -273,6 +319,11 @@ def _site_announcements(events: object, now: datetime,
                 or not isinstance(url, str) or not isinstance(summary, str) or len(summary) > 8000
                 or summary.rstrip().endswith("?")):
             continue
+        landed = _LANDED_FOOTNOTE.search(summary)
+        if landed and not _RESET.search(summary[:landed.start()]):
+            # The mirror can put a completion-only post in its future-event
+            # lane. It cannot start a new timer or refresh quota by itself.
+            continue
         identity = url.rsplit("/", 1)[-1]
         if not _POST_ID.fullmatch(identity) or url != f"https://x.com/thsottiaux/status/{identity}":
             continue
@@ -304,12 +355,21 @@ def _site_announcements(events: object, now: datetime,
     start = group[0][0]
     anchors = {identity for _, identity, _, _ in group}
     texts = [(posted, text) for posted, _, text, _ in group]
+    # Fill a missing deadline from the original only after the anchor gate.
+    # An explicit curated time takes precedence over broader post text.
+    originals = {identity: text for _, identity, text, _, _ in posts if identity in anchors}
+    original_times = [
+        _original_reset_time(originals[identity], posted)
+        for posted, identity, text, _ in group
+        if identity in originals and stated_time(text, posted) is None
+    ]
     # A reply's time counts only when the reply is a plain statement ("Lands by
     # midnight PST."), never a guess ("maybe by 10am PT?").
     texts += [(posted, text) for posted, _, text, _, thread in posts
               if thread & anchors and start <= posted <= start + _ANNOUNCEMENT_GROUP
               and plain_statement(text)]
-    stated = sorted(t for t in (stated_time(text, posted) for posted, text in texts) if t and t > newest)
+    statement_times = [stated_time(text, posted) for posted, text in texts]
+    stated = sorted(t for t in [*statement_times, *original_times] if t and t > newest)
     if not stated and any(announces_today(text) for _, text in texts):
         # "today is a reset" with no time: today in Pacific time, where Tibo posts from.
         stated = [_next_at(start, _PACIFIC, 0, 0)]
@@ -363,6 +423,48 @@ def _global_codex_reset(text: str) -> bool:
     # Reject negations, exceptions, partial scope and trailing clauses by
     # requiring the entire message to match a narrow completion grammar.
     return bool(_UNAMBIGUOUS_GLOBAL_DONE.fullmatch(text.strip()))
+
+
+def _offer_leads(payload: dict, posts: dict[str, tuple[dict, str, datetime]],
+                 now: datetime) -> tuple[OfferLead, ...]:
+    """Collect leads from the existing feed, regardless of its reset classifier."""
+    found: dict[str, OfferLead] = {}
+    candidates = {identity: post[1:] for identity, post in posts.items()}
+    for lane in ("radar_context", "events"):
+        rows = payload.get(lane)
+        if not isinstance(rows, list) or len(rows) > 200:
+            continue
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            if lane == "events":
+                if row.get("source") != "live":
+                    continue
+                row = {**row, "at": row.get("announced_at")}
+            checked = _valid_post(row, now)
+            if checked is not None:
+                identity, text, when = checked
+                candidates.setdefault(identity, (text, when))
+    for identity, (text, when) in candidates.items():
+        models = tuple(dict.fromkeys(
+            f"gpt-{version}{f'-{family.lower()}' if family else ''}"
+            for version, family in _MODEL_NAME.findall(text)))
+        usage = _SUBSCRIPTION_USAGE.search(text)
+        if usage and models:
+            kind = "usage_multiplier"
+        elif _OFFER_LANGUAGE.search(text):
+            kind = "price_or_credit_change"
+            usage = None
+        else:
+            continue
+        found[identity] = OfferLead(
+            source_url=f"https://x.com/thsottiaux/status/{identity}",
+            published_at=when.isoformat().replace("+00:00", "Z"),
+            kind=kind, models_mentioned=models,
+            announced_usage_multiple=float(usage[1]) if usage else None,
+            excerpt=text[:240],
+        )
+    return tuple(sorted(found.values(), key=lambda item: item.published_at, reverse=True)[:20])
 
 
 def parse_feed(payload: object, *, now: datetime | None = None) -> ResetObservation:
@@ -454,7 +556,8 @@ def parse_feed(payload: object, *, now: datetime | None = None) -> ResetObservat
     return ResetObservation("FRESH", checked_at, tuple(events),
                             announcements=_site_announcements(payload.get("events"), now, posts,
                                                               signal=payload.get("signal"),
-                                                              completed_times=completed_times))
+                                                              completed_times=completed_times),
+                            offer_leads=_offer_leads(payload, valid, now))
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -582,10 +685,12 @@ class CodexResetSignalReader:
 
     def __init__(self, *, poll_seconds: float = 900.0,
                  within: timedelta = DEFAULT_ASSUMED_RESET_WITHIN,
+                 include_resets: bool = True,
                  fetch: Callable[[], ResetObservation] | None = None,
                  clock: Callable[[], float] = time.time) -> None:
         self._poll_seconds = poll_seconds
         self._within = within
+        self._include_resets = include_resets
         self._fetch = fetch or fetch_feed
         self._clock = clock
         self._lock = threading.Lock()
@@ -609,7 +714,18 @@ class CodexResetSignalReader:
                 threading.Thread(target=self._refresh, name="nerelan-codex-reset", daemon=True).start()
             observation = self._observation
         now = datetime.fromtimestamp(self._clock(), timezone.utc)
-        return routing_signal(observation, now=now, within=self._within)
+        signal = (routing_signal(observation, now=now, within=self._within)
+                  if self._include_resets else {"state": "UNKNOWN", "reason": "reset_watch_disabled"})
+        if observation.status in {"FRESH", "STALE"} and observation.checked_at:
+            age = now - _parse_time(observation.checked_at)
+            if age >= -MAX_CLOCK_SKEW:
+                signal["offer_checked_at"] = observation.checked_at
+                if observation.status == "STALE" or age > MAX_FEED_AGE:
+                    signal["offer_status"] = "STALE"
+                else:
+                    signal["offer_status"] = "FRESH"
+                    signal["offer_leads"] = [asdict(item) for item in observation.offer_leads]
+        return signal
 
 
 def fetch_feed(*, opener: Callable[..., Any] | None = None,

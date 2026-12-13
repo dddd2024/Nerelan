@@ -197,7 +197,7 @@ describe("Platform V2 Home Workspace V2", () => {
     expect(composer.compareDocumentPosition(recent) & Node.DOCUMENT_POSITION_FOLLOWING).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
   });
 
-  it("opens a recent goal as a thread with a compact docked composer", async () => {
+  it("opens a recent goal as a read-only thread without a new-goal composer", async () => {
     const user = userEvent.setup();
     render(<HomePage />, { factory: () => seededHomeClient(), initialEntries: ["/"] });
     await user.click(await screen.findByRole("button", { name: /完善无人值守多 Agent 平台/ }));
@@ -205,12 +205,8 @@ describe("Platform V2 Home Workspace V2", () => {
     // The Owner's request opens the conversation.
     expect(screen.getByTestId("thread-user-message")).toHaveTextContent("目标 A");
     expect(screen.getByTestId("current-execution-section")).toContainElement(screen.getByTestId("goal-thread"));
-    // A compact composer docks under the thread to start another goal.
-    const composer = screen.getByTestId("goal-composer-section");
-    expect(screen.getByTestId("goal-thread")).toContainElement(composer);
-    expect(within(composer).getByLabelText("描述最终目标")).toHaveAttribute("placeholder", "另起一个新目标…");
-    // Compact mode names only the repository in the bottom row, with no execution summary.
-    expect(within(composer).getByTestId("goal-composer-execution-summary")).not.toHaveTextContent("·");
+    expect(screen.queryByTestId("goal-composer-section")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("描述最终目标")).not.toBeInTheDocument();
     expect(screen.queryByTestId("recent-goals-section")).not.toBeInTheDocument();
     expect(screen.getByLabelText("返回新目标")).toHaveAttribute("href", "/");
   });

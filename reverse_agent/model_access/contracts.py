@@ -411,6 +411,9 @@ class ExecutorDescriptor:
         return result
 
 
+NATIVE_CODEX_CATALOG_BLOCKED = "native_codex_catalog_authority_unconfirmed"
+
+
 @dataclass(frozen=True, slots=True)
 class Binding:
     """References one executor, one connection and one model identifier."""
@@ -421,6 +424,7 @@ class Binding:
     connection_id: str
     model_id: str
     enabled: bool = True
+    native_codex_catalog_binding: bool = False
 
     @classmethod
     def from_mapping(cls, value: Mapping[str, Any]) -> "Binding":

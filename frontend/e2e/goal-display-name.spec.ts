@@ -1,6 +1,6 @@
 import { test, expect, open, settle } from "./fixtures";
 
-test("a local Goal display name survives reload without changing the request", async ({ appPage }) => {
+test("a local Goal display name survives reload without changing the request", async ({ appPage, isMobile }) => {
   const original = "完善无人值守多 Agent 平台";
   const short = "平台恢复与审查";
   await open(appPage, "/?goal=goal-demo-platform");
@@ -21,6 +21,13 @@ test("a local Goal display name survives reload without changing the request", a
   await expect(request).toHaveText(objective ?? "");
   await appPage.reload();
   await expect(appPage.getByRole("heading", { name: short })).toBeVisible();
+  if (!isMobile) {
+    const sidebar = appPage.getByTestId("sidebar-recent-goal-goal-demo-platform");
+    await expect(sidebar.getByText(short, { exact: true })).toBeVisible();
+  }
+  await open(appPage, "/goals");
+  const row = appPage.getByTestId("goal-row-goal-demo-platform");
+  await expect(row.getByText(short, { exact: true })).toBeVisible();
   await open(appPage, "/");
   const recent = appPage.getByTestId("recent-goals-section");
   await expect(recent.getByText(short, { exact: true })).toBeVisible();
