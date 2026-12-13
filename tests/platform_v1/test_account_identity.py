@@ -1,6 +1,7 @@
 """Account identity and shared routing constraints, without provider calls."""
 from datetime import datetime, timezone
 from types import SimpleNamespace
+import json
 import sqlite3
 import pytest
 
@@ -208,7 +209,7 @@ def test_direct_and_group_in_flight_share_account_counters_and_router_cap():
         db.execute("INSERT INTO tasks (id, binding_ref, status) VALUES (?, ?, 'RUNNING')", (key, key))
     limits = {"raccoon": {"max_in_flight": 2}, "workbuddy": {"max_in_flight": 3}}
     counts = h._in_flight_by_upstream({b["binding_id"]: b for b in bindings}, {"magpie": connection}, pool_limits=limits)
-    assert counts == {"account:r1": 2, "account:w1": 1}
+    assert counts == {"account:r1": 2, "account:w1": 1, "raccoon": 2, "workbuddy": 1, "group:shared": 1}
     row = candidate("shared", "flash-lite", account_pools=h._binding_pool_entries(bindings[2], {"magpie": connection}, limits))
     from reverse_agent.platform_v1.model_router import ModelSelectionError
     with pytest.raises(ModelSelectionError):
@@ -239,8 +240,73 @@ def test_group_reserves_each_account_once_and_honors_shared_pool_override():
     db.execute("INSERT INTO tasks (id, binding_ref, status) VALUES ('g', 'group', 'RUNNING')")
     by_id = {b["binding_id"]: b for b in bindings}
     limits = {"raccoon": {"max_in_flight": 1, "shared_account_pool": "owner-pool"}}
-    assert h._in_flight_by_upstream(by_id, {"magpie": connection}, pool_limits=limits) == {"owner-pool": 1}
+    assert h._in_flight_by_upstream(by_id, {"magpie": connection}, pool_limits=limits) == {
+        "owner-pool": 1, "account:r1": 1, "group:shared": 1}
     assert h._in_flight_by_upstream(by_id, {"magpie": connection}, exclude_task_id="g", pool_limits=limits) == {}
+
+
+def test_same_pool_and_account_members_keep_the_tighter_cap_once():
+    h, db, bindings, connection = make_host()
+    h._magpie_provider_accounts = dict(PROVIDERS, workbuddy=["r1"])
+    limits = {"raccoon": {"max_in_flight": 3}, "workbuddy": {"max_in_flight": 1, "shared_account_pool": "raccoon"}}
+    entries = h._binding_pool_entries(bindings[2], {"magpie": connection}, limits)
+    assert len(entries) == 3
+    assert dict(entries) == {"group:shared": {}, "account:r1": {"max_in_flight": 1}, "raccoon": {"max_in_flight": 1}}
+
+
+@pytest.mark.parametrize("alias,shared,same_account", [
+    ("workbuddy", "raccoon", False),
+    ("group:shared", "raccoon", False),
+    ("workbuddy", "owner-pool", True),
+])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_shared_pool_and_account_are_both_enforced_before_claim(tmp_path, alias, shared, same_account, reverse):
+    from reverse_agent.platform_v1.routing_inputs import effective_pool_limits
+    from reverse_agent.platform_v1.run_store import TaskStoreError
+    h, db, bindings, connection = make_host()
+    if same_account:
+        h._magpie_provider_accounts = dict(PROVIDERS, workbuddy=["r1"])
+    h._routing_groups = lambda: {"group/shared": {"members": ["workbuddy/b"]}}
+    h._store.list_bindings_public = lambda: bindings
+    h._store.get_connection_public = lambda _: connection
+    h._store._state_path = tmp_path / "model_setup_state.json"
+    overrides = {"pool_limits": {alias: {"max_in_flight": 1, "shared_account_pool": shared}}}
+    (tmp_path / "model_routing_overrides.json").write_text(json.dumps(overrides), encoding="utf-8")
+    peer = "group" if alias == "group:shared" else "other"
+    active, waiting = (peer, "direct") if reverse else ("direct", peer)
+    db.execute("INSERT INTO tasks (id, binding_ref, status) VALUES ('active', ?, 'RUNNING')", (active,))
+    by_id = {b["binding_id"]: b for b in bindings}
+    limits = effective_pool_limits(overrides)
+    connections = {"magpie": connection}
+    counts = h._in_flight_by_upstream(by_id, connections, pool_limits=limits)
+    entries = h._binding_pool_entries(by_id[waiting], connections, limits)
+    row = candidate(waiting, "flash-lite", account_pools=entries)
+    alternative = candidate("independent", "gpt-6")
+    decision = choose([row, alternative], pool_limits=limits, in_flight_by_upstream=counts)
+    assert decision["excluded_summary"] == {"pool_concurrency_limit": 1}
+    assert decision["binding_ref"] == "independent"
+    task = SimpleNamespace(id="new", binding_ref=waiting, status="QUEUED", executor_kind="opencode")
+    with pytest.raises(TaskStoreError, match="QUOTA_WAIT:pool_concurrency_limit"):
+        h._prepare_task_quota(task)
+    db.execute("UPDATE tasks SET status='READY_FOR_REVIEW' WHERE id='active'")
+    h._prepare_task_quota(task)
+
+
+def test_native_subscription_preference_cannot_escape_an_occupied_named_pool():
+    from reverse_agent.platform_v1.model_router import ModelSelectionError, select_model
+    from test_model_router import astra_pair
+    h, db, bindings, connection = make_host()
+    bindings[0]["model_id"] = "zcode/a"  # the named target has no own cap
+    h._magpie_provider_accounts = {"zcode": ["z1"]}
+    db.execute("INSERT INTO tasks (id, binding_ref, status) VALUES ('active','direct','RUNNING')")
+    limits = {"a": {"max_in_flight": 1, "shared_account_pool": "zcode"}}
+    counts = h._in_flight_by_upstream({b["binding_id"]: b for b in bindings},
+                                      {"magpie": connection}, pool_limits=limits)
+    pair, options = astra_pair("gpt-6-astra")
+    assert select_model(pair, pool_limits=limits, **options)["model_id"] == "gpt-6.3-astra"
+    with pytest.raises(ModelSelectionError) as exc:
+        select_model(pair, pool_limits=limits, in_flight_by_upstream=counts, **options)
+    assert exc.value.decision["excluded_summary"] == {"pool_concurrency_limit": 2}
 
 
 def test_attributed_group_stall_cools_only_member_account():

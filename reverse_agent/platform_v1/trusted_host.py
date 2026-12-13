@@ -1437,28 +1437,30 @@ class CombinedTrustedHost:
     def _binding_pool_entries(self, binding, connections, pool_limits, groups=None):
         from .routing_inputs import binding_accounts, binding_pools, effective_pool_limit_for, routing_group_id
         from .resource_allowances import gateway_connection
+        # A provider name may itself be an Owner-configured shared pool
+        # target, even without its own cap. Keep that counter for every route.
+        key = self._binding_pool_key(binding, connections)
+        entries = {}
+        if key:
+            pool, caps = effective_pool_limit_for(key, pool_limits)
+            entries[pool] = caps
         connection = connections.get(binding.get("connection_id"), {})
         if not gateway_connection(connection):
-            key = self._binding_pool_key(binding, connections)
-            return [effective_pool_limit_for(key, pool_limits)] if key else []
-        entries = {}
+            return list(entries.items())
         model_id = binding.get("model_id")
-        if routing_group_id(model_id):
-            if groups is None:
-                groups = self._routing_groups()
-            # A group may have a tighter cap than any one of its members.
-            key = self._binding_pool_key(binding, connections)
-            pool, caps = effective_pool_limit_for(key, pool_limits)
-            if caps.get("max_in_flight"):
-                entries[pool] = caps
+        if routing_group_id(model_id) and groups is None:
+            groups = self._routing_groups()
         for namespace in binding_pools(model_id, groups):
-            key, cfg = effective_pool_limit_for(namespace, pool_limits)
+            if not namespace:
+                continue
+            pool, caps = effective_pool_limit_for(namespace, pool_limits)
             refs = binding_accounts(namespace + "/_", getattr(self, "_magpie_provider_accounts", {}))
-            if len(refs) == 1 and key == namespace:
-                key = "account:" + next(iter(refs))
-            previous = entries.setdefault(key, {})
-            for cap, value in cfg.items():
-                previous[cap] = min(previous.get(cap, value), value)
+            # Count each pool and each proven account once, including when
+            # two differently named providers use the same account.
+            for counter in (pool, *("account:" + ref for ref in refs)):
+                previous = entries.setdefault(counter, {})
+                for cap, value in caps.items():
+                    previous[cap] = min(previous.get(cap, value), value)
         return list(entries.items())
 
     @staticmethod
