@@ -3067,38 +3067,100 @@ with control.research_planning_dispatch_lock(sys.argv[2]) as lock_ref:
         self.assertEqual(len(calls), 2)
         self.assertEqual(self.round()["state"], "LAUNCHED")
 
-    def test_restart_does_not_redispatch_a_settled_structural_failure(self):
+    def _restart_after_invalid_plan(self, *, correct=False):
+        from reverse_agent.platform_v1.agent_planner import AgentPlanner
+        from reverse_agent.platform_v1.autonomy import AutonomyService
+        from reverse_agent.platform_v1.capability_registry import CapabilityRegistry
         from reverse_agent.platform_v1.control_store import PlatformControlStore
+        from reverse_agent.platform_v1.goal_service import GoalService
         from reverse_agent.platform_v1.run_store import TaskStore
 
-        self.tick()
-        goal_id = self.round()["goal_id"]
+        self.config["freeze_local_source"] = True
+        write_json(self.file, self.config)
+        self.git("update-ref", "refs/remotes/origin/main", self.base)
         db = str(self.root / "planning.sqlite")
-        store = TaskStore(db)
-        try:
-            PlatformControlStore(store).record_planning_usage(
-                goal_id, goal_revision=1, executor_kind="codex", binding_ref="fixture",
-                status="FAILED", usage_status="unknown", error="artifact_input_requires_functional_checks:T002",
-            )
-        finally:
+        checks = [{"profile_id": "python_pytest", "working_directory": "."}]
+        calls = []
+
+        def runner(**kwargs):
+            calls.append(kwargs["prompt"])
+            return json.dumps({"tasks": [
+                {"id": "T001", "title": "Produce", "instruction": "Write evidence", "validation_checks": checks,
+                 "allowed_paths": ["docs/**"]},
+                {"id": "T002", "title": "Check", "instruction": "Read evidence", "dependencies": ["T001"],
+                 "artifact_input": {"plan_task_id": "T001"}, "validation_checks": checks if len(calls) > 1 else []},
+            ]})
+
+        def connect():
+            store = TaskStore(db)
+            self.addCleanup(store._conn.close)
+            control = PlatformControlStore(store)
+            self.goals = GoalService(store=store, control_store=control, roster_resolver=lambda _: ("codex", "binding"))
+            self.planner = AgentPlanner(goal_service=self.goals, roster_resolver=lambda _: ("codex", "binding"),
+                binding_model=lambda _: "fixture", repo_dir_for=lambda _: str(self.repo), runner=runner,
+                workspace_root=self.root / "planner")
+            start = self.planner.start
+            self.planner.start = lambda *a, **kw: start(*a, **kw, background=False)
+            return store, control
+
+        store, control = connect()
+        now = datetime.now(timezone.utc)
+        AutonomyService(control_store=control, capabilities=CapabilityRegistry()).activate({
+            "policy_id": "research", "policy_revision": 1, "owner_identity": "fixture",
+            "starts_at": (now - timedelta(seconds=5)).isoformat(),
+            "expires_at": (now + timedelta(hours=1)).isoformat(), "repositories": ["owner/research"],
+            "capabilities": ["execute_task", "validate_task"], "max_concurrent_tasks": 2,
+            "max_tasks": 10, "max_retries": 1, "confirmation": "ACTIVATE",
+        })
+        with patch.dict(os.environ, {"REVERSE_AGENT_REPO_DIR": str(self.repo)}):
+            self.tick()
+            self.tick()
+            goal_id = self.round()["goal_id"]
+            draft = control.get_goal(goal_id)
+            self.assertEqual(self.planner.status(goal_id)["error"], "artifact_input_requires_functional_checks:T002")
+            if correct:
+                self.assertEqual(self.planner.start(goal_id, expected_revision=draft.revision)["status"], "PLANNED")
             store._conn.close()
-        reopened = TaskStore(db)
-        self.addCleanup(reopened._conn.close)
-        self.goals.control_store.list_goal_planning_usage = PlatformControlStore(reopened).list_goal_planning_usage
-        self.planner = Planner(self.goals)
-        self.tick()
-        self.assertEqual(self.planner.starts, [])
+            store, control = connect()
+            self.assertEqual(self.planner.status(goal_id)["status"], "NONE")
+            self.tick()
+            self.assertEqual(self.round()["goal_id"], goal_id)
+            self.assertEqual(control.get_goal(goal_id).revision, draft.revision)
+            self.assertEqual(self.round()["source_commit"], self.base)
+            self.assertEqual(len(calls), 2 if correct else 1)
+            return control.get_goal(goal_id), control.list_goal_planning_usage(goal_id)
+
+    def test_restart_does_not_redispatch_a_settled_structural_failure(self):
+        goal, attempts = self._restart_after_invalid_plan()
+        self.assertEqual(goal.status, "DRAFT")
+        self.assertEqual([row["status"] for row in attempts], ["FAILED"])
         self.assertEqual(self.round()["state"], "FAILED")
         self.assertEqual(self.round()["history"][-1]["detail"], "artifact_input_requires_functional_checks")
 
+    def test_restart_keeps_explicitly_corrected_plan_on_same_goal(self):
+        goal, attempts = self._restart_after_invalid_plan(correct=True)
+        self.assertEqual([row["status"] for row in attempts], ["FAILED", "PLANNED"])
+        self.assertEqual(goal.status, "RUNNING")
+        self.assertEqual(list(goal.tasks[0]["allowed_paths"]), ["docs/**"])
+        self.assertEqual(self.round()["state"], "LAUNCHED")
+
     def test_restart_ignores_superseded_structural_failures(self):
         self.tick()
-        self.goals.records[self.round()["goal_id"]]["revision"] = 2
+        goal_id = self.round()["goal_id"]
+        self.goals.records[goal_id]["revision"] = 2
         old = dict(goal_revision=2, status="FAILED", error="invalid_task_kind")
-        self.goals.control_store.list_goal_planning_usage = lambda _: (
-            old, dict(old, status="PLANNED", error=""), dict(old, goal_revision=1))
-        self.tick()
-        self.assertEqual(self.planner.starts, [self.round()["goal_id"]])
+        for rows in (
+            (dict(old, goal_revision=1),),
+            (old, dict(old, status="PLANNED", error="")),
+            (old, dict(old, error="agent_planner_error:timeout")),
+            (old, dict(old, status="RUNNING", error="")),
+        ):
+            # Leave dispatch and any unsettled-attempt guard to the existing planner.
+            with self.subTest(rows=rows), patch.object(self.planner, "start") as start:
+                self.goals.control_store.list_goal_planning_usage = lambda _: rows
+                self.tick()
+                start.assert_called_once()
+                self.assertEqual(self.round()["state"], "PLANNING")
 
     def test_permanent_planner_failure_still_triggers_paused_failing(self):
         self.planner.status = lambda gid: {"status": "FAILED", "error": "agent_plan_not_json", "finished_at": 100.0}
