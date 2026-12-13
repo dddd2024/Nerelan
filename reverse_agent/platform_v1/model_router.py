@@ -1090,9 +1090,10 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
     else:
         chosen, reason = max(reliable_pool, key=lambda c: c["tier"]), "underpowered"
     # Pairwise preference after hard filters; scores and admission stay unchanged.
-    if kind == "code" and not pinned and reason == "cheapest_qualifying" and chosen in reliable_qualifying:
+    if (kind == "code" and not reviewing and not pin and not refused_models
+            and reason == "cheapest_qualifying" and chosen in reliable_qualifying):
         for alternative in reliable_qualifying:
-            basis = _native_subscription_tie(chosen, alternative, overrides or {}, now=now)
+            basis = _native_subscription_tie(chosen, alternative, overrides or {}, profiles or {}, now=now)
             if basis:
                 chosen = alternative
                 chosen["score_breakdown"]["native_subscription_tie_break"] = basis
@@ -1199,17 +1200,29 @@ def prior_characteristics(model: str) -> dict[str, Any]:
             **PRIOR_MODELS.get(model.lower().rsplit("/", 1)[-1], {})}
 
 
-def _native_subscription_tie(current, alternative, overrides, *, now):
+def _native_subscription_tie(current, alternative, overrides, profiles, *, now):
     if current["model_id"] not in {"gpt-6.2-astra", "gpt-6-astra"} or alternative["model_id"] != "gpt-6.3-astra":
         return None
     for row in (current, alternative):
         evidence = row.get("native_subscription_evidence") or {}
-        if (row.get("executor_id") != "codex" or not row.get("native_account")
+        available = row["availability"]
+        # A managed login is weaker evidence than a recent successful call.
+        # The timestamps can differ across models on the same account.
+        if (available.get("state") != "AVAILABLE" or available.get("penalty", 0) != 0
+                or not all(type(available.get(k)) in (int, float) and math.isfinite(available[k])
+                           for k in ("observed_at", "expires_at"))
+                or not available["observed_at"] <= now < available["expires_at"]
+                or not execution_reliability(profiles.get(row["binding_id"], {}), "code")["reliable"]):
+            return None
+        if (row.get("executor_id") != "codex" or row.get("native_account") is not True
+                or (row.get("review_connection") or {}).get("auth_method") != "external_cli_session"
                 or row.get("cost_class") != "subscription" or row.get("unproven")
+                or row.get("tier_source") in {"owner_table", "owner_override"}
                 or row.get("availability_rank") != 0 or row.get("liveness_rank") != LIVENESS_CLEAN
-                or row.get("quota_penalty") or (row.get("quota_admission") or {}).get("decision") == "quota_wait"
+                or row.get("quota_penalty") or (row.get("quota_admission") or {}).get("decision") not in (None, "ok")
+                or (row.get("quota") or {}).get("decision") not in {None, "ok"}
                 or not row.get("account_ref") or not row.get("connection_id")
-                or evidence.get("account_ref") != row.get("account_ref")
+                or not isinstance(evidence, Mapping) or evidence.get("account_ref") != row.get("account_ref")
                 or evidence.get("basis") != "native_subscription_included_usage"
                 or not all(type(evidence.get(k)) in (int, float) and math.isfinite(evidence[k])
                            for k in ("observed_at", "valid_until"))
@@ -1218,7 +1231,7 @@ def _native_subscription_tie(current, alternative, overrides, *, now):
                 or row["score_breakdown"].get("credit_multiplier_source") not in {"default", "unknown"}):
             return None
     if any(current.get(k) != alternative.get(k) for k in
-           ("account_ref", "connection_id", "score", "tier", "liveness_rank", "availability_rank", "availability")):
+           ("account_ref", "connection_id", "score", "tier", "refusal_risk")):
         return None
     if current["model_id"] == "gpt-6.2-astra":
         return {"reason": "included_usage_vs_gpt_6_2_astra", "included_usage_ratio": 3,

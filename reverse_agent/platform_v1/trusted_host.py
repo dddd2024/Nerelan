@@ -1259,9 +1259,10 @@ class CombinedTrustedHost:
             # ``binding`` carries the host's ``dispatch_block`` verdict (subscription_gateway).
             candidate = {**binding, "runnable": binding["binding_id"] in runnable, "quota": quota,
                                 "native_account": native,
-                                "native_subscription_evidence": native_subscription_evidence(
-                                    connection, quota_view, now=allowance_now)
-                                    if not explicit_cost_class(binding, connection, owner) else {},
+                                "native_subscription_evidence": (
+                                    native_subscription_evidence(connection, quota_view, now=allowance_now)
+                                    if native and binding["executor_id"] == "codex" and cost_class == "subscription"
+                                    and not explicit_cost_class(binding, connection, owner) else {}),
                                 "eta_seconds": throughput_estimate["eta_seconds"],
                                 "throughput": throughput_estimate,
                                 "quota_admission": admission,

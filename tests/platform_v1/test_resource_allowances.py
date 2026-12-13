@@ -261,19 +261,27 @@ class TestVerification:
 
 def test_native_subscription_positive_fresh_evidence():
     from reverse_agent.platform_v1.resource_allowances import native_subscription_evidence
-    connection = {"account_ref": "a", "auth_method": "external_cli_session", "executor_provider_id": "codex"}
+    connection = {"account_ref": "a", "auth_method": "external_cli_session", "executor_provider_id": "codex",
+                  "upstream_provider_id": "openai", "protocol_family": "codex-cli", "base_url": "https://chatgpt.com"}
+    week = {"window": "weekly", "used_percent": 20, "resets_at": "2026-12-14T00:00:00Z"}
+    short = dict(week, window="five_hour")
     quota = {"account_ref": "a", "state": "OBSERVED", "source": "codex_session_log",
              "provenance": "OFFICIAL_VIA_CLI", "plan": "plus", "observed_at": "2026-12-13T00:00:00Z",
-             "windows": [{"used_percent": 20, "resets_at": "2026-12-14T00:00:00Z"}]}
-    from datetime import datetime
+             "fresh": True, "windows": [short, week]}
     now = datetime.fromisoformat(quota["observed_at"]).timestamp() + 10
     assert native_subscription_evidence(connection, quota, now=now)
     for change in ({"observed_at": "bad"}, {"observed_at": "2026-12-14T00:00:00Z"},
                    {"aged_admission": True}, {"account_ref": "other"}, {"plan": "pro"},
-                   {"source": "public_lead"}, {"windows": []},
-                   {"windows": [{"used_percent": 100, "resets_at": "2026-12-14T00:00:00Z"}]},
-                   {"windows": [{"used_percent": 20, "resets_at": "2026-12-12T00:00:00Z"}]}):
+                   {"source": "public_lead"}, {"windows": []}, {"windows": [week]}, {"windows": [week, week]},
+                   {"windows": [short, dict(week, used_percent=100)]},
+                   {"windows": [short, dict(week, resets_at="2026-12-12T00:00:00Z")]},
+                   {"windows": [week, dict(short, used_percent=float("nan"))]}):
         assert not native_subscription_evidence(connection, quota | change, now=now)
     assert not native_subscription_evidence(connection, quota, now=now + 601)
-    assert not native_subscription_evidence(connection | {"auth_method": "api_key"}, quota, now=now)
-    assert native_subscription_evidence(connection, quota | {"plan": "pro", "quota_window_policy": "codex_pro_weekly_only"}, now=now)
+    for change in ({"auth_method": "api_key"}, {"base_url": "http://127.0.0.1:3425"},
+                   {"base_url": "https://chatgpt.com.invalid"}, {"base_url": "https://chatgpt.com/other"},
+                   {"protocol_family": "openai"}, {"upstream_provider_id": "other"}, {"executor_provider_id": "other"}):
+        assert not native_subscription_evidence(connection | change, quota, now=now)
+    pro = dict(quota, plan="pro", quota_window_policy="codex_pro_weekly_only", windows=[week])
+    assert native_subscription_evidence(connection, pro, now=now)
+    assert not native_subscription_evidence(connection, pro | {"plan": "free"}, now=now)

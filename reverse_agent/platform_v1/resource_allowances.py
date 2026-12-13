@@ -475,37 +475,52 @@ def urgency(resources: Mapping[str, Any] | None, *, now: float) -> float:
 
 def native_subscription_evidence(connection: Mapping[str, Any], quota: Mapping[str, Any], *,
                                  now: float) -> dict[str, Any]:
-    """Positive included usage evidence only; never changes quota admission or prices."""
+    """Project verified headroom on a managed account for the Standard CLI route."""
     from .quota_reservation import ADMISSION_FRESHNESS_SECONDS
+    from .subscription_gateway import is_native_route
+    from ..model_access.contracts import NATIVE_CLI_PROVIDERS
     from ..model_access.quota_forecast import parse_time
+    from ..model_access.subscription_quota import CODEX_PRO_WEEKLY_ONLY
 
     account = connection.get("account_ref")
-    if (not account or connection.get("auth_method") != "external_cli_session"
-            or connection.get("executor_provider_id") != "codex" or connection.get("base_url")
+    endpoint = connection.get("base_url")
+    if (not isinstance(account, str) or not account.strip() or not is_native_route("codex", connection)
+            or (connection.get("upstream_provider_id"), connection.get("protocol_family"), "codex")
+                != NATIVE_CLI_PROVIDERS["codex"]
+            or not isinstance(endpoint, str) or endpoint.lower().removesuffix("/") not in
+                {"https://chatgpt.com", "https://chatgpt.com:443"}
             or quota.get("account_ref") != account or quota.get("state") != "OBSERVED"
+            or quota.get("fresh") is not True or quota.get("uncertain") or quota.get("eligible") is False
             or quota.get("aged_admission") or quota.get("reading_age_seconds") is not None):
         return {}
     at = parse_time(quota.get("observed_at"))
-    if at is None or not 0 <= now - at <= ADMISSION_FRESHNESS_SECONDS:
+    if at is None or not 0 <= now - at < ADMISSION_FRESHNESS_SECONDS:
         return {}
-    official = (quota.get("provenance") == "OFFICIAL_VIA_CLI"
-                and quota.get("source") == "codex_session_log")
-    pro = (quota.get("quota_window_policy") == "codex_pro_weekly_only"
-           and (official or quota.get("source") == "magpie" and quota.get("account_identified") is True))
-    if not (pro or official and str(quota.get("plan", "")).lower() == "plus"):
+    source = (quota.get("source"), quota.get("provenance"))
+    official = source == ("codex_session_log", "OFFICIAL_VIA_CLI")
+    identified = source == ("magpie", "EXTERNAL_MAGPIE") and quota.get("account_identified") is True
+    plan = str(quota.get("plan") or "").casefold()
+    if quota.get("quota_window_policy") == CODEX_PRO_WEEKLY_ONLY:
+        if not ((official and plan in {"pro", "prolite"}) or (identified and plan in {"", "pro", "prolite"})):
+            return {}
+        required = {"weekly"}
+    elif official and plan == "plus" and not quota.get("quota_window_policy"):
+        required = {"five_hour", "weekly"}
+    else:
         return {}
     windows = quota.get("windows")
-    if not isinstance(windows, (list, tuple)) or not windows:
+    if not isinstance(windows, (list, tuple)) or len(windows) != len(required):
         return {}
+    until = at + ADMISSION_FRESHNESS_SECONDS
     for window in windows:
-        if not isinstance(window, Mapping):
+        if not isinstance(window, Mapping) or not isinstance(window.get("window"), str) or window["window"] not in required:
             return {}
+        required.remove(window["window"])
         used = window.get("used_percent")
         reset = parse_time(window.get("resets_at"))
         if (type(used) not in (int, float) or not 0 <= used < 100
                 or window.get("reset_passed") or reset is None or reset <= now):
             return {}
-    return {"account_ref": account, "observed_at": at,
-            "valid_until": min(at + ADMISSION_FRESHNESS_SECONDS,
-                               *(parse_time(w["resets_at"]) for w in windows)),
+        until = min(until, reset)
+    return {"account_ref": account, "observed_at": at, "valid_until": until,
             "basis": "native_subscription_included_usage"}
