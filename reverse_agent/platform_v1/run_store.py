@@ -259,6 +259,75 @@ class UsageObservation:
     payload_digest: str
     created_at: str
 
+    def verify_payload(self) -> None:
+        """Check a retained row under the same label, counter and digest rules as a write."""
+        got = _usage_payload_digest(
+            observation_id=self.id, execution_id=self.execution_id, role=self.role, model_id=self.model_id,
+            provider_id=self.provider_id, source_kind=self.source_kind, source_id=self.source_id, status=self.status,
+            input_units=self.input_units, output_units=self.output_units, reasoning_units=self.reasoning_units,
+            cache_read_units=self.cache_read_units, cache_write_units=self.cache_write_units,
+            cost_micro_units=self.cost_micro_units,
+        )
+        if self.payload_digest != got:
+            raise TaskStoreError("usage_observation_digest_mismatch")
+
+
+def _usage_payload_digest(*, observation_id: str, execution_id: str, role: str, model_id: str,
+                          provider_id: str, source_kind: str, source_id: str, status: str,
+                          input_units: int | None, output_units: int | None, reasoning_units: int | None,
+                          cache_read_units: int | None, cache_write_units: int | None,
+                          cost_micro_units: int | None) -> str:
+    import hashlib
+    import re
+
+    labels = {
+        "observation_id": observation_id,
+        "execution_id": execution_id,
+        "role": role,
+        "model_id": model_id,
+        "provider_id": provider_id,
+        "source_kind": source_kind,
+        "source_id": source_id,
+    }
+    safe_label = re.compile(r"^[A-Za-z0-9._:/@-]*$")
+    for name, value in labels.items():
+        if not isinstance(value, str) or len(value) > 256:
+            raise TaskStoreError(f"invalid_usage_label:{name}")
+        if name not in {"provider_id"} and not value:
+            raise TaskStoreError(f"invalid_usage_label:{name}")
+        if not safe_label.fullmatch(value) or "://" in value:
+            raise TaskStoreError(f"invalid_usage_label:{name}")
+    if status not in {"OBSERVED", "PARTIAL", "UNKNOWN"}:
+        raise TaskStoreError("invalid_usage_status")
+    metrics = {
+        "input_units": input_units,
+        "output_units": output_units,
+        "reasoning_units": reasoning_units,
+        "cache_read_units": cache_read_units,
+        "cache_write_units": cache_write_units,
+        "cost_micro_units": cost_micro_units,
+    }
+    if status == "OBSERVED":
+        for name, value in metrics.items():
+            if name == "cost_micro_units":
+                if value is not None and (type(value) is not int or value < 0):
+                    raise TaskStoreError(f"invalid_usage_metric:{name}")
+            elif type(value) is not int or value < 0:
+                raise TaskStoreError(f"invalid_usage_metric:{name}")
+    elif status == "PARTIAL":
+        if not any(value is not None for value in metrics.values()):
+            raise TaskStoreError("partial_usage_requires_measurement")
+        for name, value in metrics.items():
+            if value is not None and (type(value) is not int or value < 0):
+                raise TaskStoreError(f"invalid_usage_metric:{name}")
+    elif any(value is not None for value in metrics.values()):
+        raise TaskStoreError("unknown_usage_must_not_carry_numeric_zero")
+
+    digest_payload = {**labels, "status": status, **metrics}
+    return hashlib.sha256(
+        json_dumps_stable(digest_payload).encode("utf-8")
+    ).hexdigest()
+
 
 # ---------------------------------------------------------------------------
 # Store
@@ -1632,56 +1701,12 @@ class TaskStore:
         headers and adjacent secret sentinels outside the persistence surface.
         """
 
-        import hashlib
-        import re
-
-        labels = {
-            "observation_id": observation_id,
-            "execution_id": execution_id,
-            "role": role,
-            "model_id": model_id,
-            "provider_id": provider_id,
-            "source_kind": source_kind,
-            "source_id": source_id,
-        }
-        safe_label = re.compile(r"^[A-Za-z0-9._:/@-]*$")
-        for name, value in labels.items():
-            if not isinstance(value, str) or len(value) > 256:
-                raise TaskStoreError(f"invalid_usage_label:{name}")
-            if name not in {"provider_id"} and not value:
-                raise TaskStoreError(f"invalid_usage_label:{name}")
-            if not safe_label.fullmatch(value) or "://" in value:
-                raise TaskStoreError(f"invalid_usage_label:{name}")
-        if status not in {"OBSERVED", "PARTIAL", "UNKNOWN"}:
-            raise TaskStoreError("invalid_usage_status")
-        metrics = {
-            "input_units": input_units,
-            "output_units": output_units,
-            "reasoning_units": reasoning_units,
-            "cache_read_units": cache_read_units,
-            "cache_write_units": cache_write_units,
-            "cost_micro_units": cost_micro_units,
-        }
-        if status == "OBSERVED":
-            for name, value in metrics.items():
-                if name == "cost_micro_units":
-                    if value is not None and (type(value) is not int or value < 0):
-                        raise TaskStoreError(f"invalid_usage_metric:{name}")
-                elif type(value) is not int or value < 0:
-                    raise TaskStoreError(f"invalid_usage_metric:{name}")
-        elif status == "PARTIAL":
-            if not any(value is not None for value in metrics.values()):
-                raise TaskStoreError("partial_usage_requires_measurement")
-            for name, value in metrics.items():
-                if value is not None and (type(value) is not int or value < 0):
-                    raise TaskStoreError(f"invalid_usage_metric:{name}")
-        elif any(value is not None for value in metrics.values()):
-            raise TaskStoreError("unknown_usage_must_not_carry_numeric_zero")
-
-        digest_payload = {**labels, "status": status, **metrics}
-        payload_digest = hashlib.sha256(
-            json_dumps_stable(digest_payload).encode("utf-8")
-        ).hexdigest()
+        payload_digest = _usage_payload_digest(
+            observation_id=observation_id, execution_id=execution_id, role=role, model_id=model_id,
+            provider_id=provider_id, source_kind=source_kind, source_id=source_id, status=status,
+            input_units=input_units, output_units=output_units, reasoning_units=reasoning_units,
+            cache_read_units=cache_read_units, cache_write_units=cache_write_units, cost_micro_units=cost_micro_units,
+        )
         now = _utc_now()
         with self._lock:
             task = self._conn.execute(

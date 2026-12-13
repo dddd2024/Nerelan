@@ -454,7 +454,12 @@ def _check_native_turn(store, task, observations, receipt):
         raise TaskStoreError("review_not_independent")
     # CodexExecutor.execute_review_prepared emits both native adapters' turn IDs.
     turn = hashlib.sha256((task.execution_id + ":" + receipt["request_id"]).encode()).hexdigest()
+    # An alias can collapse to the same normalized identity for independence,
+    # but cannot account for a missing raw model observation.
+    if sorted(row.model_id for row in observations) != sorted(receipt["actual_models"]):
+        raise TaskStoreError("review_not_independent")
     for row in observations:
+        row.verify_payload()
         if (row.execution_id != task.execution_id or row.role != "reviewer" or not row.model_id
                 or row.provider_id != task.executor_kind.replace("_", "-")
                 or row.source_id != "review-turn-" + turn
@@ -462,6 +467,30 @@ def _check_native_turn(store, task, observations, receipt):
                 or (row.source_kind, row.status) not in {
                     ("native_summary", "PARTIAL"), ("assistant_message", "UNKNOWN")}):
             raise TaskStoreError("review_not_independent")
+
+
+def _check_native_completion(store, task, run, accepted, receipt):
+    """An accepted reviewer finished validation after binding the input and review."""
+    bound = artifacts.load_input_binding(task, include_merge=False)
+    if (not bound or bound["run_id"] != run.run_id or run.accepted_checkpoint != "POST_VALIDATION"
+            or run.current_role != "complete" or run.validation_command_id != task.validation_command_id
+            or run.validation_exit_code != 0 or task.validation_exit_code != 0
+            or run.validation_output_digest != accepted["result_digest"]
+            or run.validation_output_digest != task.validation_output_digest
+            or type(receipt["lease_epoch"]) is not int or type(bound["lease_epoch"]) is not int
+            or not 1 <= bound["lease_epoch"] <= receipt["lease_epoch"] <= accepted["lease_epoch"] <= run.lease_epoch
+            or receipt["workspace_identity"]["head"] != accepted["source_head"]
+            or receipt["workspace_identity"]["tree"] != accepted["tree"]):
+        raise TaskStoreError("review_not_independent")
+    # execute_review binds the input before dispatch and the same receipt to
+    # each subsequent role. POST_VALIDATION persists its result on the run.
+    review_digest = digest(receipt)
+    checkpoints = store._get_durable_checkpoints(run.run_id)
+    if (run.role_attempt != 1 or any(cp.role_attempt != run.role_attempt for cp in checkpoints)
+            or [(cp.checkpoint_name, cp.artifact_digest) for cp in checkpoints] != [
+                ("PRE_PLANNER", digest(bound)), ("POST_PLANNER", review_digest),
+                ("POST_CODER", review_digest), ("POST_REVIEWER", review_digest), ("POST_VALIDATION", "")]):
+        raise TaskStoreError("review_not_independent")
 
 
 def _accepted_native_review_models(store, task, observations, groups, verified_reviews):
@@ -490,11 +519,11 @@ def _accepted_native_review_models(store, task, observations, groups, verified_r
                 or accepted["source_head"] != run.worktree_head_sha
                 or accepted["base_commit"] != run.repository_base_sha
                 or type(accepted["lease_epoch"]) is not int
-                or not 1 <= accepted["lease_epoch"] <= run.lease_epoch
                 or not observations):
             raise TaskStoreError("review_not_independent")
         receipt = artifacts._load_evidence(task, CATEGORY, task.execution_id)
         _check_native_turn(store, task, observations, receipt)
+        _check_native_completion(store, task, run, accepted, receipt)
         key = (task.id, task.execution_id, run.run_id, digest(accepted), digest(receipt))
         if key not in verified_reviews:
             # A pending entry also fails closed on a cyclic review lineage.
@@ -516,7 +545,7 @@ def _accepted_native_review_models(store, task, observations, groups, verified_r
         if not models or "" in observed or models != observed:
             raise TaskStoreError("review_not_independent")
         return models
-    except (TaskStoreError, KeyError, TypeError, ValueError, OSError) as exc:
+    except (TaskStoreError, KeyError, TypeError, ValueError, AttributeError, OSError) as exc:
         raise TaskStoreError("review_not_independent") from exc
 
 
