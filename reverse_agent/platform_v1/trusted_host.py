@@ -492,6 +492,12 @@ class CombinedTrustedHost:
         """Whether the account a failed attempt ran on reset since, with room again."""
         try:
             account, model = self._binding_reset_account(binding_ref)
+            return self._account_reset_released(account, model, failed_at, stated_reset)
+        except Exception:  # an unavailable binding cannot prove a reset
+            return False
+
+    def _account_reset_released(self, account, model, failed_at, stated_reset):
+        try:
             return account is not None and self._control_store.quota_resets.released(
                 account, model, hit_at=failed_at, now=time.time(), stated_reset=stated_reset)
         except Exception:  # noqa: BLE001 - without evidence the ordinary backoff stands
@@ -1406,13 +1412,17 @@ class CombinedTrustedHost:
     def _group_failure_members(self, binding, detail, groups=None):
         """Attribute only explicitly named declared members, never every group account."""
         import re
-        from .routing_inputs import binding_accounts, group_members, routing_group_id
+        from .routing_inputs import binding_accounts, group_members, routing_group_id, upstream_namespace
         if not routing_group_id(binding.get("model_id")):
             return ()
         members = group_members(binding.get("model_id"), self._routing_groups() if groups is None else groups)
         tokens = set(re.findall(r"[\w-]+(?:/[\w./-]+)?", detail or ""))
-        return tuple(m for m in members if m in tokens or m.split("/", 1)[0] in tokens
-                     or binding_accounts(m, getattr(self, "_magpie_provider_accounts", {})).intersection(tokens))
+        providers = getattr(self, "_magpie_provider_accounts", {})
+        named = tuple(m for m in members if m in tokens or upstream_namespace(m) in tokens
+                      or binding_accounts(m, providers).intersection(tokens))
+        # A list of alternatives does not identify which account refused.
+        sources = {binding_accounts(m, providers) or upstream_namespace(m) for m in named}
+        return named if len(sources) == 1 else ()
 
     def _binding_pool_entries(self, binding, connections, pool_limits, groups=None):
         from .routing_inputs import binding_accounts, binding_pools, effective_pool_limit_for, routing_group_id
@@ -2694,7 +2704,10 @@ class CombinedTrustedHost:
         account = connection.get("account_ref")
         if account:
             return f"account:{account}"
-        refs = self._binding_account_refs(binding, connection)
+        from .routing_inputs import routing_group_id
+        # A stall with no member evidence stays on the route, even if the
+        # group currently lists a single possible account.
+        refs = () if routing_group_id(binding.get("model_id")) else self._binding_account_refs(binding, connection)
         if gateway_connection(connection) and len(refs) == 1:
             return "account:" + next(iter(refs))
         namespace = _upstream_namespace(binding)
@@ -2759,18 +2772,39 @@ class CombinedTrustedHost:
         from .routing_inputs import group_members, routing_group_id
         members = (group_members(binding.get("model_id"), self._routing_groups())
                    if routing_group_id(binding.get("model_id")) else ())
-        if members:
-            connections = {c["connection_id"]: c for c in self._store.list_connections_public()}
-            _, grouped = self._liveness_attempts()
-            holds = [liveness_cooldown(grouped.get(self._liveness_upstream(
-                dict(binding, model_id=m), connections), ()), now=time.time()) for m in members]
-            return min(holds, key=lambda h: h["until"]) if all(holds) else None
         upstreams, grouped = self._liveness_attempts()
         upstream = upstreams.get(binding["binding_id"])
         if upstream is None:
             return None
-        hold = liveness_cooldown(grouped.get(upstream, ()), now=time.time())
+        now = time.time()
+        hold = liveness_cooldown(grouped.get(upstream, ()), now=now)
+        if members:
+            connections = {c["connection_id"]: c for c in self._store.list_connections_public()}
+            holds = [liveness_cooldown(grouped.get(self._liveness_upstream(
+                dict(binding, model_id=m), connections), ()), now=now) for m in members]
+            if all(holds):
+                earliest = min(holds, key=lambda h: h["until"])
+                if hold is None or earliest["until"] > hold["until"]:
+                    hold = earliest
         return None if hold is None else hold | {"upstream": upstream}
+
+    def _group_member_limit(self, connection, binding, members):
+        """A refusal on one member and exhausted readings on the rest can close the group."""
+        from .quota_guard import parse_time
+        holds = {m: self._limit_hit_until(connection, dict(binding, model_id=m)) for m in members}
+        deadlines = [t for t in holds.values() if t is not None]
+        if not deadlines:
+            return None  # The ordinary gateway check handles pure exhaustion.
+        for member, until in holds.items():
+            if until is not None:
+                continue
+            exhausted = self._gateway_upstream_exhausted(dict(binding, model_id=member), connection)
+            if exhausted is None:
+                return None
+            reset = parse_time(exhausted.get("until"))
+            if reset is not None:
+                deadlines.append(reset)
+        return min(deadlines)
 
     def _limit_hit_until(self, connection: Mapping[str, Any],
                          binding: Mapping[str, Any] | None = None) -> float | None:
@@ -2779,6 +2813,8 @@ class CombinedTrustedHost:
         from .routing_inputs import binding_accounts, group_members, routing_group_id
         group_candidates = {}
         isolated_model = False
+        group_route = False
+        member_limit = None
         # A recorded account is shared by every connection naming it; an unbound login is only itself.
         account = connection.get("account_ref")
         connections = {c["connection_id"] for c in self._store.list_connections_public()
@@ -2792,15 +2828,16 @@ class CombinedTrustedHost:
             model_id = str(binding.get("model_id") or "")
             members = group_members(model_id, groups)
             if members and not any(routing_group_id(m) for m in members):
-                holds = [self._limit_hit_until(connection, dict(binding, model_id=m)) for m in members]
-                return min(holds) if all(h is not None for h in holds) else None
+                member_limit = self._group_member_limit(connection, binding, members)
             # The local Magpie gateway fronts many upstream accounts behind one connection.
             # One upstream's refusal holds only that upstream's models, never the whole
             # gateway (2026-11-14: one 429 on workbuddy held all ~169 Magpie models for an
             # hour). Any other connection is one account, whatever its model ids look like.
             if routing_group_id(model_id):
-                # An unknown group keeps its own hold but cannot identify a member.
-                candidates = [b for b in candidates if _upstream_namespace(b) == namespace]
+                # Group refusals without member attribution belong to this route only.
+                group_route = True
+                group_candidates = {b["binding_id"]: b for b in candidates if _upstream_namespace(b) == namespace}
+                candidates = []
             else:
                 from .resource_allowances import account_windows_gate, model_entitlement
                 providers = getattr(self, "_magpie_provider_accounts", {})
@@ -2815,7 +2852,7 @@ class CombinedTrustedHost:
                     candidates = [b for b in candidates if b.get("model_id") == model_id]
         bindings = [b["binding_id"] for b in candidates] + list(group_candidates)
         if not bindings:
-            return None
+            return member_limit
         now = time.time()
         # Stated resets are bounded to seven days from the recorded failure,
         # never from a later admission check. Keep those older failures discoverable.
@@ -2827,14 +2864,18 @@ class CombinedTrustedHost:
             "AND updated_at >= ? AND binding_ref IN ({}) ORDER BY updated_at DESC".format(",".join("?" * len(bindings))),
             (since, *bindings)).fetchall()
         quota = None
-        holds = []
+        holds = [] if member_limit is None else [member_limit]
         for row in rows:
             source = group_candidates.get(row["binding_ref"])
+            attributed = ()
             if source is not None:
                 attributed = self._group_failure_members(source, row["failure_detail"], groups)
-                if isolated_model and set(attributed) != {model_id}:
+                if group_route:
+                    if attributed:
+                        continue  # Already checked in member_limit, where failover is possible.
+                elif isolated_model and set(attributed) != {model_id}:
                     continue
-                if not attributed or any(
+                elif not attributed or any(
                         _upstream_namespace({"model_id": m}) != namespace and
                         (not refs or binding_accounts(m, providers) != refs) for m in attributed):
                     continue
@@ -2857,7 +2898,13 @@ class CombinedTrustedHost:
                 pass
             if stated is not None and stated <= now:
                 continue  # An expired stated failure cannot renew on a later quota window.
-            if self._quota_reset_released(row["binding_ref"], hit_at, stated):
+            if attributed:
+                released = all(self._account_reset_released(
+                    self._reset_account(connection, {"model_id": member}), member, hit_at, stated)
+                    for member in attributed)
+            else:
+                released = self._quota_reset_released(row["binding_ref"], hit_at, stated)
+            if released:
                 continue  # The account's own readings show it reset after this refusal.
             if stated is not None:
                 # Only exhausted windows may extend a stated account hold.

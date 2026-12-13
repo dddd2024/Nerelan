@@ -39,6 +39,7 @@ def make_host():
     h._routing_groups = lambda: GROUPS
     h._magpie_provider_accounts = PROVIDERS
     h._resource_allowances = lambda: {}
+    h._subscription_quotas = lambda: {}
     h._account_quota = lambda c: {}
     h._quota_reset_released = lambda *args: False
     return h, conn, bindings, connection
@@ -71,6 +72,80 @@ def test_unattributed_group_error_does_not_invent_account_evidence():
     h, db, bindings, connection = make_host()
     fail(db, "group", "429")
     assert h._limit_hit_until(connection, bindings[0]) is None
+    assert h._limit_hit_until(connection, bindings[3]) is None
+    assert h._limit_hit_until(connection, bindings[2]) is not None
+    h._routing_groups = lambda: {"group/shared": {"members": ["raccoon/a", "raccoon/c"]}}
+    assert h._limit_hit_until(connection, bindings[2]) is not None
+    assert h._limit_hit_until(connection, bindings[1]) is None
+
+
+def test_group_refusal_uses_the_named_members_own_reset():
+    h, db, bindings, connection = make_host()
+    del h._quota_reset_released
+    h._store.get_connection_public = lambda _: connection
+    fail(db, "group", "429 upstream raccoon/a refused")
+    seen = []
+
+    def released(account, model, **kw):
+        seen.append((account, model))
+        return account == "r1" and model == "raccoon/a"
+
+    h._control_store = SimpleNamespace(quota_resets=SimpleNamespace(released=released))
+    assert h._limit_hit_until(connection, bindings[0]) is None
+    assert h._limit_hit_until(connection, bindings[1]) is None
+    assert seen == [("r1", "raccoon/a")] * 2
+    h._control_store.quota_resets.released = lambda *a, **kw: False
+    assert h._limit_hit_until(connection, bindings[0]) is not None
+    assert h._limit_hit_until(connection, bindings[2]) is None
+
+
+@pytest.mark.parametrize("kind", ["rate_limit_hit", "executor_stalled"])
+def test_group_failure_listing_alternatives_has_no_single_account_attribution(kind):
+    h, db, bindings = quota_host()
+    now = datetime.now(timezone.utc).isoformat()
+    db.execute("INSERT INTO tasks VALUES ('g', 'group', 'FAILED', ?, ?, '', ?, ?)",
+               (kind, "candidates raccoon/a workbuddy/b", now, now))
+    assert h._quota_check(bindings[2], task_specific=True)["decision"] == "switch"
+    assert h._quota_check(bindings[0], task_specific=True) is None
+    assert h._quota_check(bindings[3], task_specific=True) is None
+
+
+def quota_host():
+    h, db, bindings, connection = make_host()
+    h._store.list_bindings_public = lambda: bindings
+    h._store.get_connection_public = lambda _: connection
+    return h, db, bindings
+
+
+def test_group_combines_real_member_refusals_and_observed_exhaustion():
+    from test_gateway_upstream_exhaustion import reading, LATER
+    h, db, bindings = quota_host()
+    h._magpie_account_readings = {"r1": reading("raccoon", ("Credits", 40, LATER)),
+                                  "w1": reading("workbuddy", ("Credits", 100, LATER))}
+    fail(db, "direct")
+    assert h._quota_check(bindings[0], task_specific=True)["reason"] == "limit_hit"
+    assert h._quota_check(bindings[3], task_specific=True)["reason"] == "observed_exhausted"
+    hit = h._quota_check(bindings[2], task_specific=True)
+    assert hit["decision"] == "switch" and hit["reason"] == "limit_hit"
+    h._magpie_account_readings["w1"] = reading("workbuddy", ("Credits", 40, LATER))
+    assert h._quota_check(bindings[2], task_specific=True) is None
+    h._magpie_account_readings["w1"] = reading("workbuddy", ("Credits", 100, LATER), state="STALE")
+    assert h._quota_check(bindings[2], task_specific=True) is None
+
+
+@pytest.mark.parametrize("failed", [("direct", "other"), ("group",)])
+def test_cooling_group_keeps_route_scope_and_a_complete_quota_verdict(failed):
+    h, db, bindings = quota_host()
+    now = datetime.now(timezone.utc).isoformat()
+    for ref in failed:
+        db.execute("INSERT INTO tasks VALUES (?, ?, 'FAILED', 'executor_stalled', '', '', ?, ?)",
+                   (ref, ref, now, now))
+    verdict = h._quota_check(bindings[2], task_specific=True)
+    assert verdict["decision"] == "switch" and verdict["reason"] == "liveness_cooldown"
+    assert verdict["upstream"] and verdict["until"]
+    if failed == ("group",):
+        assert h._liveness_cooldown(bindings[0]) is None
+        assert h._liveness_cooldown(bindings[3]) is None
 
 
 def test_direct_hold_resolution_does_not_reload_the_catalog_per_variant():
