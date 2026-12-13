@@ -7,9 +7,13 @@ attempt, and the three bases stay apart.
 from __future__ import annotations
 
 import json
+import socket
+import subprocess
+
+import pytest
 
 from reverse_agent.platform_v1.control_store import PlatformControlStore
-from reverse_agent.platform_v1.cost_report import build_cost_report
+from reverse_agent.platform_v1.cost_report import build_cost_report, main
 from reverse_agent.platform_v1.magpie_usage_ingest import parse_usage_csv
 from reverse_agent.platform_v1.run_store import TaskStore
 
@@ -315,3 +319,68 @@ def test_doctor_reports_the_new_run_requirement_in_plain_language():
     detail = report["checks"]["tasks_with_session_id"]["detail"]
     assert detail.startswith("0/3")
     assert "only runs after the join-key change" in detail
+
+
+_RECEIPTS = "id,round,status,error,wall_ms,input_units,output_units,cost_micro_units\n"
+
+
+def test_local_brief_counts_receipts_without_invoking_an_agent_or_overwriting(tmp_path, monkeypatch):
+    def unexpected(*args, **kwargs):
+        pytest.fail("a local tabulation must not start a subprocess or use the network")
+
+    monkeypatch.setattr(socket.socket, "connect", unexpected)
+    monkeypatch.setattr(subprocess, "Popen", unexpected)
+    source = tmp_path / "attempts.csv"
+    source.write_text(_RECEIPTS + "7,8,FAILED,quota_exhausted,401,20,,5\n"
+                      "8,8,FAILED,quota_exhausted,703,,0,8\n9,9,PLANNED,,62,0,15,5\n"
+                      "10,10,RUNNING,,,,,0\n", encoding="utf-8-sig")
+    args = ["planning-brief", "--csv", str(source)]
+    assert main(args) == 0
+    data, brief = tmp_path / "summary.json", tmp_path / "summary.md"
+    assert json.loads(data.read_text(encoding="utf8")) == {
+        "rounds": 3, "attempts": 4, "planned": 1, "failed": 2, "unsettled": 1, "missing_usage": 3,
+        "observed_failed_input": 20, "observed_failed_output": 0, "failed_ms": 1104,
+        "top_error": "quota_exhausted", "top_error_count": 2, "top_error_ms": 1104, "cash": "UNKNOWN"}
+    text = brief.read_text(encoding="utf8")
+    assert "第 8 至 10 轮" in text and "额度恢复" in text and "UNKNOWN" in text
+    before = [p.stat().st_mtime_ns for p in (data, brief)]
+    assert main(args) == 0 and before == [p.stat().st_mtime_ns for p in (data, brief)]
+    data.unlink()
+    brief.write_text("user edit", encoding="utf8")
+    with pytest.raises(SystemExit):
+        main(args)
+    assert not data.exists() and brief.read_text(encoding="utf8") == "user edit"
+
+
+def test_planning_brief_reads_only_the_requested_campaign_once(tmp_path):
+    db = tmp_path / "tasks.sqlite3"
+    store = TaskStore(str(db))
+    control = PlatformControlStore(store)
+    for i, name in enumerate(("other", "example", "example"), 1):
+        goal = _goal(control, f"item {i}")
+        scope = (goal.id, name, i, "o/r")
+        store._conn.execute("INSERT INTO platform_research_goal_sources VALUES(?,?,?,?,?)", (*scope, "a" * 40))
+        store._conn.execute("INSERT INTO platform_research_goal_dispatch_scopes VALUES(?,?,?,?)", scope)
+        control.record_planning_usage(goal.id, goal_revision=1, executor_kind="opencode", binding_ref="p",
+            status="FAILED", usage_status="unknown", usage=None, wall_seconds=0.0357,
+            error="artifact_input_requires_functional_checks")
+    store._conn.close()
+    before = db.read_bytes()
+    args = ["planning-brief", "--db", str(db), "--repository", "o/r", "--campaign", "example",
+            "--rounds", "1", "2", "--out", str(tmp_path)]
+    assert main(args) == 0 and db.read_bytes() == before
+    data = json.loads((tmp_path / "summary.json").read_text(encoding="utf8"))
+    assert data["attempts"] == data["failed"] == data["missing_usage"] == 1
+    assert data["top_error_ms"] == 36 and data["observed_failed_input"] is None
+    assert "两端" in (tmp_path / "summary.md").read_text(encoding="utf8")
+
+
+@pytest.mark.parametrize("body", ["", "1,1,FAILED,x,5,0,0,\n1,1,FAILED,x,5,0,0,", "2,1,PLANNED,,1,2",
+                                  "1,1,FAILED,x,5," + "9" * 400 + ",0,",
+                                  "2,1,FAILED,raw text,1,2,,", "2,1,RUNNING,,-20,1,1,"])
+def test_bad_planning_input_never_creates_a_report(tmp_path, body):
+    source = tmp_path / "receipts.csv"
+    source.write_text(_RECEIPTS + body, encoding="utf8")
+    with pytest.raises(SystemExit):
+        main(["planning-brief", "--csv", str(source)])
+    assert list(tmp_path.iterdir()) == [source]
