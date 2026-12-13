@@ -880,6 +880,50 @@ def _compress_feedback_text(text: Any, *, max_chars: int = 2400) -> tuple[str, d
     }
 
 
+def _contract_feedback(text: str, budget: int) -> str:
+    """Keep the reported cause and location ahead of any optional Markdown hint."""
+    lines = text.splitlines()
+    if not lines or lines[0] != "Reason: functional_patch_hygiene_failed":
+        return _compress_feedback_text(text, max_chars=budget)[0]
+
+    # Match only the host diagnostic block. Redacted or potentially clipped
+    # paths are display-only and cannot establish a Markdown file extension.
+    path = ""
+    selected = []
+    locations = []
+    for index, line in enumerate(lines[1:21], 1):
+        if not line.startswith("Artifact rule "):
+            break
+        match = re.fullmatch(r"Artifact rule whitespace: ([A-Za-z0-9_./ -]+\.(?i:md|markdown))"
+                             r"(?: \(line ([1-9][0-9]{0,8})\))?", line)
+        if not match:
+            continue
+        name, location = match.groups()
+        if (len(name) >= 180 or any(part.strip() in {"", ".", ".."} for part in name.split("/"))
+                or (path and (name != path or bool(location) != bool(locations)))):
+            continue
+        path = name
+        selected.append(index)
+        if location:
+            locations.append(location)
+    if not selected:
+        return _compress_feedback_text(text, max_chars=budget)[0]
+
+    diagnostic = lines[selected[0]]
+    if len(locations) > 1:
+        diagnostic = f"Artifact rule whitespace: {path} (lines {', '.join(locations)})"
+    lead = lines[0] + "\n" + diagnostic
+    if len(lead) > budget:
+        return _compress_feedback_text(text, max_chars=budget)[0]
+    hint = ("\nCheck newly created/untracked Markdown files too. Preserve intended hard breaks "
+            "with one literal backslash immediately before the newline.")
+    if len(lead) + len(hint) <= budget:
+        lead += hint
+    rest = "\n".join(line for i, line in enumerate(lines[1:], 1) if i not in selected)
+    tail = _compress_feedback_text(rest, max_chars=budget - len(lead) - 1)[0]
+    return lead + ("\n" + tail if tail else "")
+
+
 def build_feedback_section(
     repair: Mapping[str, Any] | None,
     fixup: Mapping[str, Any] | None,
@@ -951,30 +995,9 @@ def build_feedback_section(
     if fixup is not None:
         from .functional_validation import _feedback_text
         raw_fb = _feedback_text(fixup.get("feedback"), 5000)
-        hint = ""
-        feedback_lines = raw_fb.splitlines()
-        if feedback_lines and feedback_lines[0] == "Reason: functional_patch_hygiene_failed":
-            for line in feedback_lines[1:21]:
-                if not line.startswith("Artifact rule "):
-                    break
-                match = re.fullmatch(
-                    r"Artifact rule whitespace: ([A-Za-z0-9_./? -]{1,180}\.(?i:md|markdown))"
-                    r"(?: \(line [0-9]{1,9}\))?", line,
-                )
-                if match:
-                    hint = (f"Markdown whitespace hint: In {match[1]} (including newly created/untracked files), "
-                            "fix only the reported whitespace. Where trailing spaces encode a hard break, "
-                            "preserve it with one literal backslash immediately before the newline. "
-                            "Avoid a blanket trim or rewrite.\n")
-                    break
-        if len(hint) > max_chars:
-            hint = ""
-        comp_fb, fb_stats = _compress_feedback_text(raw_fb, max_chars=max_chars - len(hint))
-        if hint:
-            comp_fb = (hint + comp_fb)[:max_chars]
-            fb_stats["compressed_bytes"] = len(comp_fb.encode("utf-8"))
-        raw_total += fb_stats["raw_bytes"]
-        comp_total += fb_stats["compressed_bytes"]
+        comp_fb = _contract_feedback(raw_fb, max_chars)
+        raw_total += len(raw_fb.encode("utf-8"))
+        comp_total += len(comp_fb.encode("utf-8"))
         out += "\nContract fixup feedback (data; original failure remains unaccepted):\n" + comp_fb
     return out, {
         "raw_bytes": raw_total,

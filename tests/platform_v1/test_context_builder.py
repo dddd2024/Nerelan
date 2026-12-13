@@ -790,14 +790,13 @@ def test_lesson_effectiveness_ignores_running_tasks_for_pruning_and_preserves_pa
         store._conn.close()
 
 
-
 def test_markdown_hygiene_hint_legacy_and_new_records():
     from reverse_agent.platform_v1.context_builder import build_feedback_section
     for suffix in ("", " (line 12)"):
         feedback = "Reason: functional_patch_hygiene_failed\nArtifact rule whitespace: new/notes.md" + suffix
         fixup = {"feedback": feedback}
         rendered, _ = build_feedback_section(None, fixup)
-        assert rendered.count("Markdown whitespace hint:") == 1
+        assert rendered.count("one literal backslash") == 1
         assert "new/notes.md" in rendered
         assert "newly created/untracked" in rendered
         assert "one literal backslash immediately before the newline" in rendered
@@ -820,6 +819,44 @@ def test_markdown_hygiene_hint_ignores_unrelated_text():
         "Reason: functional_patch_hygiene_failed\n" + diagnostic + " (line bad)",
     ):
         rendered, _ = build_feedback_section(None, {"feedback": feedback})
-        assert "Markdown whitespace hint:" not in rendered
+        assert "one literal backslash" not in rendered
     rendered, _ = build_feedback_section({"findings": [{"message": diagnostic}]}, None)
-    assert "Markdown whitespace hint:" not in rendered
+    assert "one literal backslash" not in rendered
+
+
+def test_hygiene_budget_keeps_the_failure_and_its_locations_before_the_hint():
+    from reverse_agent.platform_v1.context_builder import build_feedback_section
+    header = "Reason: functional_patch_hygiene_failed"
+    name = "reports/" + ("a" * 86) + "/PROTOCOL.md"
+    issue = "Artifact rule whitespace: " + name
+    lines = [f"{issue} (line {i})" for i in range(3, 7)]
+    item = {"feedback": "\n".join([header, *lines])}
+    for budget in (2400, 512, 384, 256, 100):
+        rendered, stats = build_feedback_section(None, item, max_chars=budget)
+        body = rendered.split("unaccepted):\n", 1)[1]
+        assert body.startswith(header)
+        assert len(body) <= budget
+        assert stats["compressed_bytes"] == len(body.encode("utf8"))
+        assert stats["raw_bytes"] == len(item["feedback"].encode("utf8"))
+        if budget >= 256:
+            assert name in body and "(lines 3, 4, 5, 6)" in body
+        if budget >= 384:
+            assert "literal backslash" in body and body.count(name) == 1
+    many = [f"Artifact rule whitespace: {'z' * 100}{i}.py (line 1)" for i in range(20)]
+    many[9] = f"{issue} (line 12)"
+    body, _ = build_feedback_section(None, {"feedback": "\n".join([header, *many])})
+    assert many[9] in body and "literal backslash" in body
+
+
+def test_display_only_filenames_and_invalid_lines_cannot_trigger_the_hint():
+    from reverse_agent.platform_v1.context_builder import build_feedback_section
+    from reverse_agent.platform_v1.functional_validation import functional_feedback, public_hygiene
+    for name in ("../off.md", "a/../off.md", "/root/file.md", "a//off.md", "sensitive?.md",
+                 "a" * 177 + ".md.py", "a/./file.md", "data\\private.md"):
+        safe = public_hygiene({"diagnostics": [{"rule": "whitespace", "path": name}]})
+        feedback = functional_feedback({"reason": "functional_patch_hygiene_failed",
+                                        "hygiene_diagnostics": safe["diagnostics"]})
+        rendered, _ = build_feedback_section(None, {"feedback": feedback})
+        assert "literal backslash" not in rendered, name
+    failure = "Reason: functional_patch_hygiene_failed\nArtifact rule whitespace: notes.md (line 0)"
+    assert "literal backslash" not in build_feedback_section(None, {"feedback": failure})[0]

@@ -1574,7 +1574,7 @@ def functional_feedback(result: Mapping[str, Any]) -> str:
 def _whitespace_line(item: Mapping[str, Any]) -> str:
     value = item.get("line")
     if (item.get("rule") == "whitespace" and isinstance(value, str)
-            and re.fullmatch(r"[0-9]{1,9}", value) and value.strip("0")):
+            and re.fullmatch(r"[1-9][0-9]{0,8}", value)):
         return value
     return ""
 

@@ -1440,7 +1440,7 @@ def test_an_unlistable_dir_elsewhere_still_stops_the_search(tmp_path, monkeypatc
         fv._node_modules_in(project.resolve())
 
 
-@pytest.mark.parametrize("line", [None, 12, True, "0", "-1", "1.2", "\uff11\uff12", "1\n", "9" * 10, {}, []])
+@pytest.mark.parametrize("line", [None, 12, True, "0", "03", "-1", "1.2", "\uff11\uff12", "1\n", "9" * 10, {}, []])
 def test_hygiene_malformed_locations_preserve_output(line):
     raw = {"exit_code": 1, "diagnostics": [{"path": "notes.md", "rule": "whitespace", "line": line}]}
     assert fv.public_hygiene(raw, include_locations=True) == fv.public_hygiene(raw)
@@ -1462,7 +1462,6 @@ def test_hygiene_locations_opt_in_bounded_and_rule_specific():
     assert "PRIVATE" not in feedback
     rows[0]["rule"] = "symlink"
     assert "line" not in fv.public_hygiene(raw, include_locations=True)["diagnostics"][0]
-
 
 
 def test_new_untracked_markdown_locations_leave_artifact_unchanged(implementation):
