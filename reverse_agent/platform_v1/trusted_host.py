@@ -1016,11 +1016,11 @@ class CombinedTrustedHost:
         from .agent_planner import AgentPlanner
         from .repository_workspace import resolve_repository_workspace
 
-        def _binding_context(binding_ref: str) -> tuple[Any, Any]:
+        def _binding_context(binding_ref: str, executor_kind: str = "opencode") -> tuple[Any, Any]:
             if not self.model_control_url:
                 return None, None
             resolution = self._binding_resolver_factory(self.model_control_url).resolve(
-                binding_ref, task_executor="opencode"
+                binding_ref, task_executor=executor_kind
             )
             return resolution, self._lease_provider_factory()
 

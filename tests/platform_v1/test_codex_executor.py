@@ -685,3 +685,13 @@ def test_codex_review_other_failures_stay_generic(tmp_path, monkeypatch):
     with pytest.raises(ExecutorRuntimeError, match="model_review_process_failed"):
         executor.execute_review_prepared(prepared, store, task_id=task.id, prompt="Review diff")
     store._conn.close()
+
+
+def test_build_codex_argv_includes_output_schema_when_set():
+    argv = build_codex_argv("native.exe", Path("."), "gpt-6.1-sol", "read-only", output_schema="C:/tmp/schema.json")
+    assert "--output-schema" in argv
+    idx = argv.index("--output-schema")
+    assert argv[idx + 1] == "C:/tmp/schema.json"
+    assert argv[-1] == "-"
+    plain = build_codex_argv("native.exe", Path("."), "gpt-6.1-sol", "read-only")
+    assert "--output-schema" not in plain
