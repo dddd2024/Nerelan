@@ -157,10 +157,11 @@ function usageRoleLine(role: UsageRolePresentation): string {
 function usageSourceLine({ source, usage }: PlatformRunUsageSource): string {
   const label = {
     native_summary: "原生执行器记录",
-    magpie_measured: "Magpie 关联记录",
-    other: "其他执行记录",
+    magpie_measured: "Magpie 网关记录（未确认归属）",
+    other: usage.per_role.length > 0 && usage.per_role.every(({ role }) => role === "reviewer")
+      ? "审查记录" : "其他执行记录",
   }[source];
-  const view = deriveUsagePresentation(usage);
+  const view = deriveUsagePresentation({ ...usage, per_role: [], provenance_ids: [] });
   const tokens = view.show_tokens
     ? `${formatUnits(view.total_token_units)} tokens${view.kind === "partial" ? "（部分）" : ""}`
     : "用量未知";

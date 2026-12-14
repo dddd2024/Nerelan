@@ -1087,8 +1087,10 @@ def test_zero_cost_requires_every_counter_to_be_measured_zero(read_model, field)
         assert getattr(store.list_usage_observations(task.id)[0], field) == value
 
 
-@pytest.mark.parametrize("priced", [True, False])
-def test_run_keeps_reused_thread_source_records_separate(read_model, priced):
+@pytest.mark.parametrize(
+    "priced,review_status", [(True, "OBSERVED"), (False, "OBSERVED"), (True, "PARTIAL")],
+)
+def test_run_keeps_reused_thread_source_records_separate(read_model, priced, review_status):
     from reverse_agent.platform_v1.real_settlement import reconcile_task_usage_from_magpie
 
     model, store, _ = read_model
@@ -1121,8 +1123,9 @@ def test_run_keeps_reused_thread_source_records_separate(read_model, priced):
     store.append_usage_observation(
         new.id, observation_id="independent-review", execution_id=new.execution_id,
         role="reviewer", model_id="fixture", provider_id="fixture", source_kind="assistant_message",
-        source_id="different-request", status="OBSERVED", input_units=10, output_units=10,
-        cache_read_units=0, cache_write_units=0, reasoning_units=0, cost_micro_units=2000,
+        source_id="different-request", status=review_status, input_units=10, output_units=10,
+        cache_read_units=0, cache_write_units=0,
+        reasoning_units=0 if review_status == "OBSERVED" else None, cost_micro_units=2000,
     )
     raw = store.list_usage_observations(new.id)
     before = store._conn.total_changes
@@ -1134,10 +1137,12 @@ def test_run_keeps_reused_thread_source_records_separate(read_model, priced):
     assert usage["cost_coverage"] == "unknown"
     assert usage["total_token_units"] is None and usage["cost_micro_units"] is None
     assert usage["input_units"] is None and usage["per_role"] == []
-    assert usage["observation_count"] == len(raw) == 3
+    assert usage["observation_count"] == usage["unknown_observation_count"] == len(raw) == 3
     assert set(usage["provenance_ids"]) == {obs.id for obs in raw}
-    assert detail["usage_evidence"]["state"] == "USAGE_UNRECONCILED"
-    assert detail["usage_evidence"]["positive_token_units"] is None
+    evidence = detail["usage_evidence"]
+    assert evidence["state"] == "USAGE_UNRECONCILED" and evidence["positive_token_units"] is None
+    assert evidence["task_usage_records"] == 3
+    assert evidence["confirmed_numeric_records"] == (2 if review_status == "OBSERVED" else 1)
     sources = {item["source"]: item["usage"] for item in usage["unreconciled_sources"]}
     assert sources["native_summary"]["total_token_units"] == 140
     assert sources["native_summary"]["cost_coverage"] == "unknown"
@@ -1147,6 +1152,10 @@ def test_run_keeps_reused_thread_source_records_separate(read_model, priced):
     assert sources["other"]["total_token_units"] == 20
     assert sources["other"]["cost_micro_units"] == 2000
     assert sources["other"]["per_role"][0]["role"] == "reviewer"
+    assert sources["other"]["cost_coverage"] == ("observed" if review_status == "OBSERVED" else "partial")
+    for breakdown in sources.values():
+        assert "provenance_ids" not in breakdown
+        assert all("provenance_ids" not in role for role in breakdown["per_role"])
     assert "earlier-request" not in json.dumps(usage) and "shared-native-thread" not in json.dumps(usage)
     assert store.list_usage_observations(new.id) == raw and store._conn.total_changes == before
     assert store.usage_summary(new.id)["total_token_units"] == 300

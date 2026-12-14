@@ -336,7 +336,9 @@ type RunUsageMetric =
 
 export interface PlatformRunUsageSource {
   source: "native_summary" | "magpie_measured" | "other";
-  usage: PlatformUsageSummary;
+  usage: Omit<PlatformUsageSummary, "provenance_ids" | "per_role"> & {
+    per_role: Array<Omit<PlatformUsageRole, "provenance_ids">>;
+  };
 }
 
 type PlatformRunUnreconciledUsage = Omit<PlatformUsageSummary, RunUsageMetric> &

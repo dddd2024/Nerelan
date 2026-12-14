@@ -580,7 +580,8 @@ def _usage_evidence(usage: Mapping[str, Any]) -> dict[str, Any]:
     Usage observations are task-attributed local receipts; they do not prove a
     specific Magpie gateway session/served model or upstream provider billing.
     """
-    unresolved = bool(usage.get("unreconciled_sources"))
+    sources = usage.get("unreconciled_sources") or ()
+    unresolved = bool(sources)
     count = usage.get("observation_count", 0)
     unknown = usage.get("unknown_observation_count", 0)
     if type(count) is not int or type(unknown) is not int or count < 0 or unknown < 0 or unknown > count:
@@ -590,6 +591,10 @@ def _usage_evidence(usage: Mapping[str, Any]) -> dict[str, Any]:
         known = count - unknown
         if unresolved:
             state = "USAGE_UNRECONCILED"
+            known = sum(
+                item["usage"]["observation_count"] - item["usage"]["unknown_observation_count"]
+                for item in sources
+            )
         elif count == 0:
             state = "NO_USAGE_RECEIPT"
         elif known == 0:

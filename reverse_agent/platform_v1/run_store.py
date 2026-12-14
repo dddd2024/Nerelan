@@ -1809,6 +1809,17 @@ class TaskStore:
                         and o.source_kind in {"native_summary", "magpie_measured"} else "other"
                     )
                     groups[source].append(o)
+                sources = []
+                for source, rows in groups.items():
+                    if not rows:
+                        continue
+                    breakdown = self._summarize_usage_observations(rows)
+                    # Top-level provenance is an existing wire field. Source
+                    # breakdowns need only quantities and roles, not more IDs.
+                    breakdown.pop("provenance_ids")
+                    for role in breakdown["per_role"]:
+                        role.pop("provenance_ids")
+                    sources.append({"source": source, "usage": breakdown})
                 return {
                     "status": "USAGE_UNKNOWN",
                     "cost_coverage": "unknown",
@@ -1817,13 +1828,13 @@ class TaskStore:
                         "cache_write_units", "cost_micro_units", "total_token_units",
                     )),
                     "observation_count": len(observations),
-                    "unknown_observation_count": sum(o.status != "OBSERVED" for o in observations),
+                    # No row can establish a combined numeric total. Legacy
+                    # clients use these counts to decide whether to print it.
+                    # The per-source counts below retain actual completeness.
+                    "unknown_observation_count": len(observations),
                     "provenance_ids": [o.id for o in observations],
                     "per_role": [],
-                    "unreconciled_sources": [
-                        {"source": source, "usage": self._summarize_usage_observations(rows)}
-                        for source, rows in groups.items() if rows
-                    ],
+                    "unreconciled_sources": sources,
                 }
         return self._summarize_usage_observations(observations)
 

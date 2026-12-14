@@ -3,7 +3,8 @@ import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { renderWithProviders } from "./test-utils";
 import { RunsPage } from "@/routes/runs";
-import type { PlatformRunCurrentActivity } from "@/lib/platform-client";
+import type { PlatformRunCurrentActivity, PlatformUsageSummary } from "@/lib/platform-client";
+import { deriveUsagePresentation } from "@/lib/usage-presentation";
 
 function httpRun(taskId: string) {
   return {
@@ -88,11 +89,12 @@ describe("Agent Runs page", () => {
     const other = {
       ...gateway, input_units: 10, output_units: 10, cache_read_units: 0,
       total_token_units: 20, cost_coverage: "observed", cost_micro_units: 2000,
+      per_role: [{ role: "reviewer" }],
     };
     const usage = {
       ...run.usage, input_units: null, output_units: null, cache_read_units: null,
       cache_write_units: null, reasoning_units: null, total_token_units: null, cost_micro_units: null,
-      cost_coverage: "unknown", observation_count: 3, unknown_observation_count: 1,
+      cost_coverage: "unknown", observation_count: 3, unknown_observation_count: 3,
       unreconciled_sources: [
         { source: "native_summary", usage: native },
         { source: "magpie_measured", usage: gateway },
@@ -105,11 +107,15 @@ describe("Agent Runs page", () => {
         : jsonResponse({ error: "not found" }, 404),
     ));
     renderWithProviders(<RunsPage />);
+    const legacy = deriveUsagePresentation(usage as unknown as PlatformUsageSummary);
+    expect(legacy).toMatchObject({
+      kind: "all-unknown", show_totals: false, show_tokens: false, cost_coverage: "unknown",
+    });
     const usageSection = await screen.findByTestId("run-usage-unreconciled-unreconciled");
     expect(usageSection).toHaveTextContent("总用量和总费用尚未核对");
     expect(usageSection).toHaveTextContent("原生执行器记录：140 tokens（部分），费用未知");
-    expect(usageSection).toHaveTextContent(`Magpie 关联记录：140 tokens，费用${priced ? " $0.0050" : "未知"}`);
-    expect(usageSection).toHaveTextContent("其他执行记录：20 tokens，费用 $0.0020");
+    expect(usageSection).toHaveTextContent(`Magpie 网关记录（未确认归属）：140 tokens，费用${priced ? " $0.0050" : "未知"}`);
+    expect(usageSection).toHaveTextContent("审查记录：20 tokens，费用 $0.0020");
     expect(usageSection).not.toHaveTextContent("300 tokens");
     expect(usageSection).not.toHaveTextContent("$0.0070");
   });
