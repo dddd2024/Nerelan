@@ -148,13 +148,12 @@ function _draftPr(value: unknown, title: string): Task["draftPr"] {
   };
 }
 
-function _publicationFailure(value: unknown): string {
+function _publicationFailure(value: unknown): Task["draftPublicationFailure"] {
   const publication = _publicationRecord(value);
-  if (!publication || publication.status !== "FAILED") return "";
-  const classification = String(
-    publication.failure_classification ?? "publication_failed",
-  );
-  return `Draft PR publication failed: ${classification}`;
+  if (!publication || publication.status !== "FAILED") return undefined;
+  const raw = publication.failure_classification;
+  const classification = typeof raw === "string" ? raw.trim() : "";
+  return { classification: classification || "publication_failed" };
 }
 
 function _toTask(raw: Record<string, unknown> | undefined): Task {
@@ -174,7 +173,10 @@ function _toTask(raw: Record<string, unknown> | undefined): Task {
     ? normalizeFunctionalValidation(functionalRaw, executor) : undefined;
   const title = String(source.title ?? raw.title ?? "");
   const executionBlocker = String(source.blocker ?? raw.failure_detail ?? "");
-  const publicationBlocker = _publicationFailure(publication);
+  const draftPublicationFailure = _publicationFailure(publication);
+  // Keep the existing read model for TaskProgress and clients using blocker.
+  const publicationBlocker = draftPublicationFailure
+    ? `Draft PR publication failed: ${draftPublicationFailure.classification}` : "";
   return {
     id: String(source.id ?? raw.id ?? ""),
     title,
@@ -191,6 +193,7 @@ function _toTask(raw: Record<string, unknown> | undefined): Task {
       (String(source.modelProfileId ?? raw.model_profile_ref ?? "") ||
         undefined) as Task["modelProfileId"],
     draftPr: _draftPr(publication, title),
+    draftPublicationFailure,
     branch: String(source.branch ?? raw.branch ?? (source.id ?? raw.id ?? "")),
     activity: activity.map((e, i) => {
       const type = _activityType(e?.type);

@@ -130,6 +130,8 @@ export interface Task {
   modelProfileId?: string;
   bindingRef?: string;
   draftPr?: DraftPr;
+  /** Failure reported by persisted draft publication, independent of task state. */
+  draftPublicationFailure?: { classification: string };
   branch: string;
   activity: ActivityEvent[];
   changes: ChangedFile[];

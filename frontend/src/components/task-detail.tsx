@@ -1,31 +1,34 @@
-import { PanelRight, X } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { Link } from "react-router";
 import {
   BarChart2,
   ChevronRight,
   ExternalLink,
+  FileCode2,
   ArrowLeft,
-  Settings2,
+  History,
   GitBranch,
   GitPullRequest,
   ShieldCheck,
 } from "lucide-react";
-import { TaskProgress } from "@/components/task-progress";
-import { ChangesPanel } from "@/components/changes-panel";
+import { ActivityStream } from "@/components/activity-stream";
+import { DiffViewer } from "@/components/diff-viewer";
+import { FunctionalValidationView } from "@/components/functional-validation";
+import { normalizeFunctionalValidation, functionalStatusLabel } from "@/lib/functional-validation";
+import { uiLocale } from "@/lib/ui-locale";
+import "./task-review-bench.css";
 import { CustomPolicyEditor } from "@/components/custom-policy-editor";
 import { ErrorState } from "@/components/error-state";
 import { EvidencePanel } from "@/components/evidence-panel";
 import { LoadingState } from "@/components/loading-state";
 import { LocalDeliveryPanel } from "@/components/local-delivery-panel";
 import { PermissionsPanel } from "@/components/permissions-panel";
-import { useBreakpoint } from "@/hooks/use-breakpoint";
 import { usePlatformStatus } from "@/hooks/use-platform";
 import { usePublishTask } from "@/hooks/use-task";
 import { cn } from "@/lib/cn";
 import { displayObjective, displayTitle } from "@/lib/display-title";
-import { taskBlockerCopy, taskReviewNotice } from "@/lib/task-status-copy";
-import { runtimeTitle } from "@/lib/runtime-labels";
+import { taskBlockerCopy, taskActionCopy } from "@/lib/task-status-copy";
+import { runtimeMessage } from "@/lib/runtime-labels";
 import { taskProjectHref, taskProjectName } from "@/lib/task-project";
 import {
   authorityStatusLabel,
@@ -38,205 +41,45 @@ import {
 } from "@/lib/format";
 import { profileToPolicy } from "@/lib/profile-mapper";
 import type { PolicyContract, Task } from "@/types";
-import { AgentCanvasWorkbenchFrame } from "@/vendor/agent-canvas-v1.6.1/agent-canvas-workbench-frame";
-import { ResizeHandle } from "@/vendor/agent-canvas-v1.6.1/resize-handle";
 
-type WorkspacePane = "changes" | "evidence" | "authority";
-type MobilePane = "activity" | WorkspacePane;
+import type { ChangedFile } from "@/types";
 
-const RIGHT_TABS: {
-  id: WorkspacePane;
-  label: string;
-  icon: React.ComponentType<React.SVGProps<SVGSVGElement>>;
-}[] = [
-  { id: "changes", label: "变更文件", icon: GitBranch },
-  { id: "evidence", label: "证据", icon: BarChart2 },
-  { id: "authority", label: "授权", icon: ShieldCheck },
-];
+type Pane = "changes" | "evidence" | "activity" | "authority";
+const PANES = [
+  { id: "changes", zh: "改动", en: "Changes", Icon: GitBranch },
+  { id: "evidence", zh: "检查与证据", en: "Checks", Icon: BarChart2 },
+  { id: "activity", zh: "执行记录", en: "Activity", Icon: History },
+  { id: "authority", zh: "授权", en: "Access", Icon: ShieldCheck },
+] as const;
 
-interface RightPanelProps {
-  rightTab: WorkspacePane;
-  setRightTab: (tab: WorkspacePane) => void;
-  displayTask: Task;
-  policy: ReturnType<typeof profileToPolicy>;
+export function TaskDetail(props: TaskDetailProps) {
+  return <TaskReviewBench key={props.task?.id ?? ""} {...props} />;
 }
-
-function renderWorkspacePane(
-  pane: WorkspacePane,
-  task: Task,
-  policy: ReturnType<typeof profileToPolicy>,
-) {
-  switch (pane) {
-    case "changes":
-      return <ChangesPanel changes={task.changes} />;
-    case "evidence":
-      return <EvidencePanel evidence={task.evidence} />;
-    case "authority":
-      return <PermissionsPanel policy={policy} />;
-  }
-}
-
-/** Keep the single tab stop reachable by arrows, Home and End. */
-function movePane(event: React.KeyboardEvent<HTMLButtonElement>) {
-  const list = event.currentTarget.closest('[role="tablist"]');
-  if (!list) return;
-  const items = Array.from(list.querySelectorAll<HTMLButtonElement>('button[role="tab"]'));
-  const index = items.indexOf(event.currentTarget);
-  if (index === -1) return;
-  const next = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1 :
-    event.key === "ArrowRight" ? (index + 1) % items.length :
-    event.key === "ArrowLeft" ? (index + items.length - 1) % items.length : -1;
-  if (next === -1) return;
-  event.preventDefault();
-  items[next].click();
-  items[next].focus();
-}
-
-/** Right-side navigation and content for the desktop two-pane workspace. */
-function RightPanelTabList({
-  rightTab,
-  setRightTab,
-}: Pick<RightPanelProps, "rightTab" | "setRightTab">) {
-  return (
-    <div
-      role="tablist"
-      aria-label="工作区分区"
-      className="flex min-h-10 items-center gap-0.5 px-1.5 [container-type:inline-size]"
-    >
-      {RIGHT_TABS.map((tab) => {
-        const TabIcon = tab.icon;
-        const selected = rightTab === tab.id;
-        return (
-          <button
-            key={tab.id}
-            type="button"
-            role="tab"
-            id={`tab-${tab.id}`}
-            aria-selected={selected}
-            aria-controls={`tabpanel-${tab.id}`}
-            tabIndex={selected ? 0 : -1}
-            onKeyDown={movePane}
-            onClick={() => setRightTab(tab.id)}
-            className={cn(
-              "flex h-8 items-center gap-1.5 rounded-md px-2.5 text-sm font-medium",
-              "focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent",
-              selected
-                ? "bg-ra-tertiary text-ra-text"
-                : "text-ra-text-tertiary hover:text-ra-text hover:bg-ra-tertiary/50",
-            )}
-            data-testid={`right-tab-${tab.id}`}
-          >
-            <TabIcon className="h-4 w-4" aria-hidden="true" />
-            <span>{tab.label}</span>
-          </button>
-        );
-      })}
-    </div>
-  );
-}
-
-function RightPanelContent({
-  rightTab,
-  displayTask,
-  policy,
-}: Omit<RightPanelProps, "setRightTab">) {
-  return (
-    <div
-      role="tabpanel"
-      id={`tabpanel-${rightTab}`}
-      aria-labelledby={`tab-${rightTab}`}
-      className="h-full overflow-y-auto custom-scrollbar"
-      data-testid="right-panel-content"
-      data-active-pane={rightTab}
-    >
-      <div className="p-4">
-        {renderWorkspacePane(rightTab, displayTask, policy)}
-      </div>
-    </div>
-  );
-}
-
-/**
- * OpenHands ConversationMain + root-layout adaptation for task detail.
- *
- * Desktop (1024px+): resizable Activity / secondary-workspace split.
- * Mobile and tablet (<1024px): one reversible selector controlling exactly
- * one of Activity, Changed Files, Evidence and Authority.
- */
-export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps) {
-  const [sideOpen, setSideOpen] = useState(false);
-  const [rightTab, setRightTab] = useState<WorkspacePane>("changes");
-  const [mobilePane, setMobilePane] = useState<MobilePane>("activity");
-  const [customEditorOpen, setCustomEditorOpen] = useState(false);
+function TaskReviewBench({ task, isLoading, isError, error }: TaskDetailProps) {
+  const [selected, setSelected] = useState<Pane | null>(null);
+  const [policyOpen, setPolicyOpen] = useState(false);
   const [editorPolicy, setEditorPolicy] = useState<PolicyContract | null>(null);
-  const [leftWidth, setLeftWidth] = useState(() => typeof window !== "undefined" && window.innerWidth >= 1280 ? 65 : 55);
-  const [isDragging, setIsDragging] = useState(false);
-
-  const breakpoint = useBreakpoint();
-  const isDesktop = breakpoint === "desktop";
-  const splitContainerRef = useRef<HTMLDivElement>(null);
-  const detailRef = useRef<HTMLElement>(null);
+  const editRef = useRef<HTMLButtonElement>(null);
+  const scrollHost = useRef<HTMLElement>(null);
+  const scrollByPane = useRef<Partial<Record<Pane, number>>>({});
+  const ready = task?.state === "READY_FOR_HUMAN";
+  const blocked = Boolean(task && ["BLOCKED_EXTERNAL", "REWORK_REQUIRED", "FAILED_TERMINAL", "WAITING_FOR_OWNER"].includes(task.state));
+  const proof = normalizeFunctionalValidation(task?.functionalValidation, task?.executor);
+  const hasFunctionalDetails = proof.status !== "UNVERIFIED" ||
+    Boolean(proof.checks?.length || proof.reason || proof.contract_digest || proof.result_digest || proof.run_id);
+  const hasChecks = Boolean(task?.evidence.length || hasFunctionalDetails);
+  const pane: Pane = selected ?? (ready && task?.changes.some((file) => Boolean(file.path))
+    ? "changes" : blocked && hasChecks ? "evidence" : "activity");
+  useLayoutEffect(() => {
+    // The scroll container is shared, but each panel is a separate reading location.
+    if (scrollHost.current) scrollHost.current.scrollTop = scrollByPane.current[pane] ?? 0;
+  }, [pane]);
   const platformStatus = usePlatformStatus();
   const publication = usePublishTask(task?.id ?? "");
-
-  const closeSide = useCallback(() => {
-    setSideOpen(false);
-    requestAnimationFrame(() => document.getElementById("workspace-opener")?.focus());
-  }, []);
-
-  useEffect(() => {
-    if (!isDesktop || !sideOpen || customEditorOpen) return;
-    const onEscape = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.defaultPrevented || !(event.target instanceof Node) ||
-        !detailRef.current?.contains(event.target)) return;
-      event.preventDefault();
-      closeSide();
-    };
-    document.addEventListener("keydown", onEscape);
-    return () => document.removeEventListener("keydown", onEscape);
-  }, [isDesktop, sideOpen, customEditorOpen, closeSide]);
-
-  useEffect(() => {
-    if (!isDragging) return;
-
-    const handleMouseMove = (event: MouseEvent) => {
-      const splitContainer = splitContainerRef.current;
-      if (!splitContainer) return;
-      const rect = splitContainer.getBoundingClientRect();
-      if (rect.width <= 0) return;
-      setLeftWidth(clampWidth(((event.clientX - rect.left) / rect.width) * 100));
-    };
-    const stopDragging = () => setIsDragging(false);
-
-    document.addEventListener("mousemove", handleMouseMove);
-    document.addEventListener("mouseup", stopDragging);
-    return () => {
-      document.removeEventListener("mousemove", handleMouseMove);
-      document.removeEventListener("mouseup", stopDragging);
-    };
-  }, [isDragging]);
-
-  const handleResizeKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
-    switch (event.key) {
-      case "ArrowLeft":
-        setLeftWidth((width) => clampWidth(width - 5));
-        event.preventDefault();
-        break;
-      case "ArrowRight":
-        setLeftWidth((width) => clampWidth(width + 5));
-        event.preventDefault();
-        break;
-      case "Home":
-        setLeftWidth(30);
-        event.preventDefault();
-        break;
-      case "End":
-        setLeftWidth(80);
-        event.preventDefault();
-        break;
-    }
-  };
-
+  const publishInFlight = useRef(false);
+  const locale = uiLocale();
+  const en = locale === "en";
+  const t = (zh: string, english: string) => en ? english : zh;
   const displayTask = task ?? null;
 
   if (isLoading) {
@@ -286,9 +129,13 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
     changedPaths.length > 0 &&
     !displayTask.draftPr &&
     windowCanPublish;
+  const lastPublishError = !displayTask.draftPr ? displayTask.draftPublicationFailure : undefined;
+  const publishError = !displayTask.draftPr && publication.isError;
+  const actionLabel = publication.isPending ? t("正在发布草稿 PR…", "Publishing draft PR…")
+    : lastPublishError || publishError ? t("重试发布草稿 PR", "Retry draft PR") : t("发布草稿 PR", "Publish draft PR");
+  const publishDetails = publishError && publication.error instanceof Error
+    ? publication.error.message : lastPublishError?.classification;
 
-
-  const stateDotColor = displayTask.state === "READY_FOR_HUMAN" ? "bg-ra-status-warning" : state.dot;
   const objective = displayObjective(displayTask.title);
 
   /*
@@ -374,29 +221,32 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
     </section>
   );
 
-  const narrative = (
-    <TaskProgress
-      key={displayTask.id}
-      task={displayTask}
-      supporting={threadSummary}
-      title={isDesktop ? displayTitle(displayTask.title) : undefined}
-      openPane={(pane) => {
-        if (isDesktop) { setRightTab(pane); setSideOpen(true); }
-        else setMobilePane(pane);
-        requestAnimationFrame(() => document.getElementById((isDesktop ? "tab-" : "mobile-tab-") + pane)?.focus());
-      }}
-    />
-  );
 
-  return (
-    <main
-      data-testid="task-detail"
-      className="reader folio flex h-full min-h-0 flex-col"
-      data-panel={isDesktop && sideOpen ? "open" : "closed"}
-      ref={detailRef}
-    >
-      <header className="flex max-h-[46%] shrink-0 flex-col gap-2 overflow-y-auto border-b border-ra-border px-4 py-3 md:px-7 md:py-4" data-testid="task-detail-header">
-        <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+  const head = displayTask.draftPr?.headSha ?? "";
+  const recordedHead = /^[0-9a-f]{40}$/i.test(head) ? head.toLowerCase() : "";
+  const hasInlineDiff = displayTask.changes.some((file) => Boolean(file.diff?.trim()));
+  const stale = Boolean(proof.verified && displayTask.draftPr && proof.head !== recordedHead);
+  const failed = displayTask.testStatus === "FAIL" || proof.status === "FAILED";
+  const verification = failed ? t("测试未通过", "Tests failed") : stale ? t("测试未与此 PR 版本核对", "Tests not verified for this PR revision")
+    : ready && proof.verified ? t("功能测试通过", "Functional tests passed") : proof.status === "FIXTURE_VERIFIED"
+      ? functionalStatusLabel(proof.status, locale) : ready ? t("功能尚未验证", "Functional tests not verified") : "";
+  const failure = displayTask.failureClassification ? runtimeMessage(displayTask.failureClassification) : undefined;
+  const reason = blocked ? (!en && failure?.nextStep ? failure.label
+    : displayTask.blocker ? taskBlockerCopy(displayTask.blocker, locale) : "") : "";
+  const next = blocked ? (displayTask.nextAction ? taskActionCopy(displayTask.nextAction, locale) : !en ? failure?.nextStep : "") : "";
+  const tab = (id: Pane, moveFocus = true) => {
+    if (pane !== id && scrollHost.current) {
+      scrollByPane.current[pane] = scrollHost.current.scrollTop;
+    }
+    setSelected(id);
+    if (moveFocus) {
+      requestAnimationFrame(() => document.getElementById("bench-tab-" + id)?.focus({ preventScroll: true }));
+    }
+  };
+
+  return <main data-testid="task-detail" className="review-bench" ref={scrollHost}>
+    <div className="bench-page">
+      <header data-testid="task-detail-header">
           <nav aria-label="任务归属" className="flex min-w-0 items-center gap-2 text-[13px] text-ra-text-tertiary" data-testid="task-project-context">
             <Link to="/tasks" aria-label="返回任务列表"
                   className="inline-flex min-h-8 shrink-0 items-center gap-1.5 hover:text-ra-text">
@@ -417,49 +267,12 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
               </Link></>
             ) : null}
           </nav>
-          <div className="flex shrink-0 items-center gap-3 text-xs text-ra-text-tertiary">
-            <span className={cn("sr-only",
-              displayTask.state === "READY_FOR_HUMAN" && "text-ra-status-warning"
-            )} title={runtimeTitle(displayTask.state)}>
-              <span aria-hidden="true" className={cn("size-1.5 rounded-full", stateDotColor)} />
-              {state.label}
-            </span>
-            <button type="button" aria-label="编辑权限" title={permissionModeLabel(displayTask.permissionProfile)}
-              onClick={() => {
-                setEditorPolicy(profileToPolicy(displayTask.permissionProfile));
-                setCustomEditorOpen(true);
-              }}
-              className="inline-flex min-h-8 items-center gap-1.5 rounded-md text-ra-text-secondary hover:text-ra-text">
-              <Settings2 className="size-3.5" aria-hidden="true" />
-              <span>{risk.label}</span>
-            </button>
-            {isDesktop && (
-              <button id="workspace-opener" className="folio-open" type="button"
-                aria-expanded={sideOpen}
-                aria-controls="desktop-right-panel"
-                onClick={() => {
-                  if (sideOpen) closeSide();
-                  else {
-                    setSideOpen(true);
-                    requestAnimationFrame(() => document.getElementById("tab-" + rightTab)?.focus());
-                  }
-                }}>
-                {sideOpen ? <X size={16} /> : <PanelRight size={16} />}
-                {sideOpen ? "收起侧栏" : "文件、证据与授权"}
-              </button>
-            )}
-          </div>
-        </div>
-        {!isDesktop && <h1 title={displayTitle(displayTask.title)} className="text-xl font-semibold leading-8 tracking-[-0.015em] text-ra-text [overflow-wrap:anywhere] sm:text-[22px]">
-          {displayTitle(displayTask.title)}
-        </h1>}
-        {(displayTask.executor === "codex" || displayTask.executor === "claude_code") && displayTask.state === "READY_FOR_HUMAN" && (
-          <p className="text-sm text-ra-text-secondary">{taskReviewNotice()}</p>
-        )}
+
+        <div className="bench-title-row"><h1>{displayTitle(displayTask.title)}</h1>
       {displayTask.draftPr ? (
         <div
           data-testid="task-draft-pr"
-          className="flex items-center gap-2 rounded-lg border border-ra-border bg-ra-tertiary/30 px-3 py-2 text-sm"
+          className="bench-pr"
         >
           <GitPullRequest className="h-4 w-4 text-ra-text-tertiary" aria-hidden="true" />
           <a
@@ -468,28 +281,27 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
             rel="noreferrer"
             className="inline-flex items-center gap-1 text-ra-accent hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent"
           >
-            Draft PR #{displayTask.draftPr.number}
+            {en ? "Draft PR" : "草稿 PR"} #{displayTask.draftPr.number}
+            {changedPaths.length > 0 && !hasInlineDiff ? t(" · 查看差异", " · View diff") : ""}
             <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
           </a>
-          {displayTask.draftPr.headSha ? (
-            <span className="font-mono text-xs text-ra-text-tertiary">
-              {displayTask.draftPr.headSha.slice(0, 8)}
-            </span>
-          ) : null}
+          {recordedHead && <span className="text-xs text-ra-text-secondary" title={head} data-testid="task-draft-pr-version">
+            {t("记录版本", "Recorded revision")} <code>{recordedHead.slice(0, 8)}</code>
+          </span>}
         </div>
       ) : canPublish ? (
         <div className="flex items-center gap-2" data-testid="task-publication-action">
           <button
             type="button"
-            aria-label="发布草稿 PR"
             disabled={publication.isPending}
             onClick={() => {
-              if (!activeWindow) return;
-              publication.mutate({
+              if (!canPublish || !activeWindow || publishInFlight.current) return;
+              publishInFlight.current = true;
+              void publication.mutateAsync({
                 windowId: activeWindow.id,
                 title: displayTask.title,
                 allowedPaths: changedPaths,
-              });
+              }).catch(() => undefined).finally(() => { publishInFlight.current = false; });
             }}
             className={cn(
               "inline-flex items-center gap-2 rounded-md border border-ra-border px-3 py-1.5 text-sm font-medium text-ra-text",
@@ -498,175 +310,122 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
             )}
           >
             <GitPullRequest className="h-4 w-4" aria-hidden="true" />
-            {publication.isPending ? "正在发布草稿 PR…" : "发布草稿 PR"}
+            {actionLabel}
           </button>
         </div>
       ) : null}
 
-      {publication.isError ? (
-        <p role="alert" className="text-sm text-ra-status-error">
-          {publication.error instanceof Error
-            ? `发布草稿 PR 失败：${publication.error.message}`
-            : "发布草稿 PR 失败"}
-        </p>
-      ) : null}
 
-      <LocalDeliveryPanel task={displayTask} />
 
-      </header>
-
-      {isDesktop ? (
-        <AgentCanvasWorkbenchFrame
-          primaryLabel="执行活动"
-          secondaryLabel="任务工作台"
-          containerRef={splitContainerRef}
-          leftWidth={leftWidth}
-          isDragging={isDragging}
-          primaryHeader={
-            <div className="flex min-w-0 items-center gap-2 px-4">
-              <span className="text-sm font-semibold text-ra-text">执行活动</span>
-            </div>
-          }
-          primaryPane={narrative}
-          resizeHandle={
-            <ResizeHandle
-              onMouseDown={(event) => {
-                event.preventDefault();
-                setIsDragging(true);
-              }}
-              onKeyDown={handleResizeKeyDown}
-              value={leftWidth}
-              min={30}
-              max={80}
-              controls="desktop-left-panel desktop-right-panel"
-              isDragging={isDragging}
-            />
-          }
-          secondaryTabs={
-            <RightPanelTabList
-              rightTab={rightTab}
-              setRightTab={setRightTab}
-            />
-          }
-          secondaryPane={
-            <RightPanelContent
-              rightTab={rightTab}
-              displayTask={displayTask}
-              policy={policy}
-            />
-          }
-        />
-      ) : (
-        <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-          <div
-            role="tablist"
-            aria-label="移动工作区"
-            className="grid shrink-0 grid-cols-[1.2fr_1.2fr_1fr_1fr] items-center border-b border-ra-border"
-          >
-            <MobileTab
-              id="activity"
-              label="执行活动"
-              selected={mobilePane === "activity"}
-              onSelect={() => setMobilePane("activity")}
-              testId="mobile-pane-activity"
-            />
-            {RIGHT_TABS.map((tab) => (
-              <MobileTab
-                key={tab.id}
-                id={tab.id}
-                label={tab.label}
-                icon={tab.icon}
-                selected={mobilePane === tab.id}
-                onSelect={() => setMobilePane(tab.id)}
-                testId={`right-tab-${tab.id}`}
-              />
-            ))}
-          </div>
-
-          <div
-            role="tabpanel"
-            id={`mobile-panel-${mobilePane}`}
-            aria-labelledby={`mobile-tab-${mobilePane}`}
-            className="min-h-0 flex-1 overflow-y-auto custom-scrollbar p-4 bg-ra-workspace"
-            data-testid="right-panel-content"
-            data-active-pane={mobilePane}
-          >
-            {mobilePane === "activity" ? narrative : renderWorkspacePane(mobilePane, displayTask, policy)}
-          </div>
         </div>
-      )}
+        <div className="bench-status" data-testid="task-level-one-meta">
+          <span className={blocked ? "bench-blocked" : ready ? "bench-ready" : ""}><i aria-hidden="true"/>{en ? ({ READY_FOR_HUMAN: "Waiting for review", RUNNING: "Running", BLOCKED_EXTERNAL: "Blocked", REWORK_REQUIRED: "Needs rework", FAILED_TERMINAL: "Failed", WAITING_FOR_OWNER: "Waiting for the owner" })[displayTask.state] : state.label}</span>
+          {verification && (hasChecks
+            ? <button type="button" onClick={() => tab("evidence")} data-testid="work-verification">{verification}</button>
+            : <small className="text-[13px] text-ra-text-secondary" data-testid="work-verification">{verification}</small>)}
+        </div>
+        {reason || next ? <div className="bench-reason">
+          {reason && <p title={displayTask.blocker || displayTask.failureClassification}>{reason}</p>}{next && next !== reason && <p>{next}</p>}
+        </div> : null}
+        {(lastPublishError || publishError) && (
+          <div className="mt-2 text-sm" data-testid="task-publication-feedback">
+            <p role="alert" className="font-medium text-ra-status-error">
+              {publishError ? t("发布草稿 PR 失败", "Could not publish draft PR")
+                : t("上次发布草稿 PR 失败", "The last draft PR publication failed")}
+            </p>
+            {publishDetails && <details className="mt-0.5 text-xs text-ra-text-secondary">
+              <summary className="min-h-6 w-fit cursor-pointer py-1">{t("错误详情", "Error details")}</summary>
+              <code className="break-all">{publishDetails}</code>
+            </details>}
+          </div>
+        )}
+        <LocalDeliveryPanel task={displayTask} />
+      </header>
+      <div role="tablist" aria-label={t("任务工作区", "Task workspace")} className="bench-tabs">
+        {PANES.map(({id,zh,en:english,Icon},i) => <button type="button" key={id} id={"bench-tab-" + id}
+          role="tab" tabIndex={pane === id ? 0 : -1} aria-selected={pane === id} aria-controls={"bench-panel-" + id}
+          onClick={() => tab(id, false)} onKeyDown={(event) => {
+            const n = PANES.length;
+            const at = event.key === "Home" ? 0 : event.key === "End" ? n - 1
+              : event.key === "ArrowLeft" ? (i + n - 1) % n : event.key === "ArrowRight" ? (i + 1) % n : -1;
+            if (at >= 0) { event.preventDefault(); tab(PANES[at].id); }
+          }}><Icon size={16} aria-hidden="true" />{t(zh,english)}</button>)}
+      </div>
+      {PANES.map(({id}) => <section key={id} role="tabpanel" className="bench-content" id={"bench-panel-" + id} hidden={id !== pane}
+        aria-labelledby={"bench-tab-" + id}>
+        {id === "changes" ? <ReviewFiles files={displayTask.changes} en={en} />
+        : id === "evidence" ? <>
+          {hasFunctionalDetails && displayTask.functionalValidation && <details className="bench-meta">
+            <summary>{stale ? t("旧版本测试", "Tests from earlier revision") : t("功能测试详情", "Functional test details")}</summary>
+            <FunctionalValidationView evidence={displayTask.functionalValidation} executor={displayTask.executor} locale={locale} />
+          </details>}
+          {(displayTask.evidence.length > 0 || !hasFunctionalDetails) && <EvidencePanel evidence={displayTask.evidence} />}
+        </> : id === "activity" ? <><ActivityStream events={displayTask.activity} showAllOnOpen />{threadSummary}</>
+          : <><div className="bench-permission"><span>{risk.label} · {authorityStatusLabel(displayTask.authorityStatus)}</span>
+              <button type="button" className="bench-pr" ref={editRef} onClick={() => {
+                setEditorPolicy(profileToPolicy(displayTask.permissionProfile)); setPolicyOpen(true);
+              }}>{t("编辑权限", "Edit permissions")}</button></div>
+            <PermissionsPanel policy={policy}/></>}
+      </section>)}
+    </div>
+    {policyOpen && <CustomPolicyEditor open policy={editorPolicy ?? policy} onChange={setEditorPolicy} onClose={() => {
+      setPolicyOpen(false);
+      requestAnimationFrame(() => editRef.current?.focus());
+    }}/>}
+  </main>;
+}
 
-      {customEditorOpen ? (
-        <CustomPolicyEditor
-          open={customEditorOpen}
-          policy={editorPolicy ?? profileToPolicy(displayTask.permissionProfile)}
-          onChange={setEditorPolicy}
-          onClose={() => setCustomEditorOpen(false)}
-        />
-      ) : null}
-    </main>
+function ReviewFiles({ files, en }: { files: ChangedFile[]; en: boolean }) {
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const [query, setQuery] = useState("");
+  const firstDiff = files.findIndex((file) => Boolean(file.diff?.trim()));
+  if (files.length === 0) return <p className="bench-empty" data-testid="changes-empty">{en ? "No file changes recorded." : "暂无文件改动。"}</p>;
+  const term = query.trim().toLowerCase();
+  const visible = files.map((file, index) => ({ file, index })).filter(({ file }) =>
+    !term || file.path.toLowerCase().includes(term),
   );
-}
-
-interface MobileTabProps {
-  id: MobilePane;
-  label: string;
-  selected: boolean;
-  onSelect: () => void;
-  testId: string;
-  icon?: React.ComponentType<React.SVGProps<SVGSVGElement>>;
-}
-
-function MobileTab({
-  id,
-  label,
-  selected,
-  onSelect,
-  testId,
-  icon: Icon,
-}: MobileTabProps) {
-  return (
-    <button
-      type="button"
-      role="tab"
-      id={`mobile-tab-${id}`}
-      aria-selected={selected}
-      aria-controls={`mobile-panel-${id}`}
-      tabIndex={selected ? 0 : -1}
-      onKeyDown={movePane}
-      onClick={onSelect}
-      className={cn(
-        "flex min-w-0 items-center justify-center gap-1.5 py-1.5 text-[13px] font-medium max-[470px]:[&_svg]:hidden",
-        "focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent",
-        selected
-          ? "bg-ra-tertiary text-ra-text"
-          : "text-ra-text-tertiary hover:text-ra-text hover:bg-ra-tertiary/50",
-      )}
-      data-testid={testId}
-    >
-      {Icon ? (
-        <Icon className="h-4 w-4" aria-hidden="true" />
-      ) : (
-        <svg
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="2"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          className="h-4 w-4"
-          aria-hidden="true"
-        >
-          <path d="M22 12h-4l-3 9L9 3l-3 9H2" />
-        </svg>
-      )}
-      <span>{label}</span>
-    </button>
-  );
-}
-
-function clampWidth(width: number) {
-  return Math.max(30, Math.min(80, width));
+  const plus = files.reduce((sum, file) => sum + file.additions, 0);
+  const minus = files.reduce((sum, file) => sum + file.deletions, 0);
+  const count = term
+    ? en ? `${visible.length} of ${files.length} changed files` : `${visible.length} / ${files.length} 个文件`
+    : en ? files.length + (files.length === 1 ? " changed file" : " changed files") : files.length + " 个文件有改动";
+  return <div data-testid="changes-panel">
+    <div className="bench-file-tools">
+      <div className="bench-totals"><h2 aria-live="polite">{count}</h2>
+        {!term && plus > 0 && <span className="text-ra-status-success">+{plus}</span>}
+        {!term && minus > 0 && <span className="text-ra-status-error">−{minus}</span>}
+      </div>
+      {(files.length > 8 || query) && <input className="bench-file-filter" type="search"
+        aria-label={en ? "Filter changed files" : "筛选变更文件"}
+        placeholder={en ? "Filter by name or path" : "按文件名或路径筛选"}
+        value={query} onChange={(event) => setQuery(event.currentTarget.value)} />}
+    </div>
+    {firstDiff < 0 && <p className="bench-file-note" data-testid="changes-metadata-only">
+      {en ? "Only the changed file list is available." : "当前只收到变更文件清单。"}
+    </p>}
+    {visible.length === 0 ? <p className="bench-empty">{en ? "No files match the filter." : "没有匹配的文件。"}</p>
+      : <div className="bench-files">{visible.map(({ file, index: i }) => {
+      const hasDiff = Boolean(file.diff?.trim());
+      const open = hasDiff && (expanded[file.path] ?? i === firstDiff);
+      const testId = "changes-file-" + file.path;
+      const row = <>
+        {hasDiff ? <ChevronRight size={16} aria-hidden="true" /> : <FileCode2 size={16} aria-hidden="true" />}
+        <code>{file.path}</code>
+        {!hasDiff && firstDiff !== -1 && <span className="text-ra-text-tertiary">{en ? "Diff unavailable" : "差异未提供"}</span>}
+        {file.additions > 0 && <span className="text-ra-status-success">+{file.additions}</span>}
+        {file.deletions > 0 && <span className="text-ra-status-error">−{file.deletions}</span>}
+      </>;
+      return <div key={file.path + ":" + i}>
+        {hasDiff ? <>
+          <button type="button" aria-expanded={open} aria-controls={"bench-diff-" + i} data-testid={testId}
+            className="bench-file" onClick={() => setExpanded((prior) => ({...prior,[file.path]: !open}))}>
+            {row}
+          </button>
+          <div id={"bench-diff-" + i} hidden={!open}>{open && <DiffViewer diff={file.diff} className="bench-diff" />}</div>
+        </> : <div data-testid={testId} className="bench-file bench-file-static">{row}</div>}
+      </div>;
+    })}</div>}
+  </div>;
 }
 
 function Meta({ label, value }: { label: string; value: string }) {

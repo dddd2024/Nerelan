@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { screen } from "@testing-library/react";
+import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { renderWithProviders } from "./test-utils";
 import { AppShell } from "@/components/app-shell";
@@ -164,49 +164,50 @@ describe("Task inbox (OpenHands HomeScreen adaptation)", () => {
   });
 });
 
-describe("Task detail (OpenHands ConversationMain adaptation)", () => {
-  it("renders header with title, status dot, and badges", () => {
+describe("Task review workspace", () => {
+  it("keeps the task title, review status and file changes visible first", () => {
     renderWithProviders(<TaskDetail task={FIXTURE_TASK} isLoading={false} isError={false} />);
-    expect(screen.getByTestId("task-detail")).toBeInTheDocument();
-    expect(screen.getByTestId("resize-handle")).toBeInTheDocument();
+    const detail = screen.getByTestId("task-detail");
+    expect(within(detail).getByRole("heading", { level: 1 })).toHaveTextContent("provider-free closure");
+    expect(within(detail).getByText("等待人工审查")).toBeVisible();
+    expect(within(detail).getByRole("tab", { name: "改动", selected: true })).toBeVisible();
+    expect(within(screen.getByRole("tabpanel")).getByTestId("diff-viewer")).toHaveTextContent("+added");
   });
 
-  it("renders resizable workspace with activity stream and tab panel", async () => {
+  it("returns to the same open diff after visiting the execution record", async () => {
     const user = userEvent.setup();
     renderWithProviders(<TaskDetail task={FIXTURE_TASK} isLoading={false} isError={false} />);
-    expect(screen.getByTestId("desktop-split-container")).toHaveAttribute(
-      "data-agent-canvas-source",
-      "v1.6.1",
-    );
-    expect(screen.getByTestId("resize-handle-container")).toHaveAttribute(
-      "data-agent-canvas-source",
-      "v1.6.1",
-    );
-    expect(screen.getByTestId("activity-stream")).toBeInTheDocument();
-    expect(screen.getByTestId("right-panel-content")).toBeInTheDocument();
-    const changesTab = screen.getByTestId("right-tab-changes");
-    await user.click(changesTab);
-    expect(screen.getByTestId("changes-panel")).toBeInTheDocument();
+    await user.click(screen.getByRole("tab", { name: "执行记录" }));
+    expect(within(screen.getByRole("tabpanel")).getByTestId("activity-stream")).toBeVisible();
+    expect(screen.getAllByRole("tabpanel")).toHaveLength(1);
+    await user.click(screen.getByRole("tab", { name: "改动" }));
+    expect(within(screen.getByRole("tabpanel")).getByRole("button", { name: /src\/main.py/ }))
+      .toHaveAttribute("aria-expanded", "true");
   });
 
-  it("renders evidence tab with collapsible items", async () => {
+  it("can inspect the recorded evidence without losing the workspace", async () => {
     const user = userEvent.setup();
     renderWithProviders(<TaskDetail task={FIXTURE_TASK} isLoading={false} isError={false} />);
-    const evidenceTab = screen.getByTestId("right-tab-evidence");
-    await user.click(evidenceTab);
-    expect(screen.getByTestId("evidence-panel")).toBeInTheDocument();
+    await user.click(screen.getByRole("tab", { name: "检查与证据" }));
+    const panel = within(screen.getByRole("tabpanel"));
+    await user.click(panel.getByRole("button", { name: /tests/ }));
+    expect(panel.getByText("212 passed")).toBeVisible();
   });
 
-  it("resize handle is keyboard accessible", () => {
+  it("returns keyboard focus from the permissions editor", async () => {
+    const user = userEvent.setup();
     renderWithProviders(<TaskDetail task={FIXTURE_TASK} isLoading={false} isError={false} />);
-    const handle = screen.getByTestId("resize-handle");
-    expect(handle).toBeInTheDocument();
-    expect(handle.tagName).toBe("DIV");
-    // The slider's own indicator is a one-pixel line, and it is the only tab stop
-    // on the surface, so `focus:outline-none` would leave keyboard focus
-    // effectively invisible. It has to inherit the `:focus-visible` baseline
-    // declared in index.css rather than opt out of it.
-    expect(handle.className).not.toContain("focus:outline-none");
+    screen.getByRole("tab", { name: "改动" }).focus();
+    await user.keyboard("{End}");
+    const authorization = screen.getByRole("tab", { name: "授权" });
+    await waitFor(() => expect(authorization).toHaveFocus());
+    await user.tab();
+    const edit = within(screen.getByRole("tabpanel")).getByRole("button", { name: "编辑权限" });
+    expect(edit).toHaveFocus();
+    await user.keyboard("{Enter}");
+    const dialog = await screen.findByRole("dialog");
+    await user.click(within(dialog).getByRole("button", { name: /^关闭$/ }));
+    await waitFor(() => expect(edit).toHaveFocus());
   });
 });
 
