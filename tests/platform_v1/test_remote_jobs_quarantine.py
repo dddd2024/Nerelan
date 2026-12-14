@@ -22,7 +22,7 @@ import pytest
 from reverse_agent.platform_v1 import remote_jobs
 from reverse_agent.platform_v1.remote_jobs import RemoteJobBroker
 
-from test_remote_jobs import receipt, remote, request, setup
+from test_remote_jobs import receipt, remote, request, setup, _remote_program
 
 JOB = "e001-baseline"
 REASON = "owner quarantine: #1364 regression"
@@ -761,7 +761,7 @@ def test_public_quarantine_refuses_local_root_inside_an_outbox_before_archive(
     scan = tmp_path / "ws"
     outbox = scan / "task" / ".nerelan-remote" / "outbox" / JOB
     profile = remote_jobs.RemoteJobProfile(
-        "lab", "wjc/jobs", outbox / "broker-local", (scan,),
+        "lab", "wjc/jobs", "wjc", outbox / "broker-local", (scan,),
         max_upload_bytes=1024, max_download_bytes=2048)
 
     class ForbiddenTransport:
@@ -788,3 +788,49 @@ def test_public_quarantine_refuses_local_root_inside_an_outbox_before_archive(
     assert not nested
     assert not (broker.profile.local_root / QUARANTINE_DIR / JOB / QUARANTINE_FENCE).exists()
     assert (outbox / "job.json").exists()
+
+
+# Issue 1949: the remote containment boundary is profile-driven, so quarantine
+# flows carry the profile's allowed_root into the helper instead of assuming wjc.
+
+
+def test_quarantine_flow_carries_a_custom_allowed_root_to_the_remote_helper(
+        setup, tmp_path):
+    """Full quarantine cycle on a custom allowed_root; helper enforces it, not wjc."""
+    broker, transport, now = setup
+    profile = remote_jobs.RemoteJobProfile(
+        "lab", "labs/jobs", "labs", broker.profile.local_root,
+        broker.profile.scan_roots, max_wall_seconds=100, poll_seconds=1,
+        max_upload_bytes=1024, max_download_bytes=2048)
+    broker = RemoteJobBroker(profile, transport, lambda: now[0])
+
+    request(broker, JOB, gpu=False)
+    broker.tick()
+    assert receipt(broker, JOB)["state"] == "RUNNING"
+    # Containment moved from ~/wjc to the profile's ~/labs.
+    assert transport.launches[0][2] == transport.home / "labs/jobs" / JOB
+    assert all(call["allowed_root"] == "labs" for call in transport.calls)
+
+    (transport.home / "labs/jobs" / JOB / "exit_code").write_text("0")
+    broker.tick()
+    assert receipt(broker, JOB)["state"] == "RESULT_COLLECTED"
+    transport.calls.clear()
+    transport.launches.clear()
+
+    report = broker.quarantine(JOB, reason="owner quarantine: custom allowed_root")
+    assert report["state"] == "QUARANTINED"
+    assert broker.receipts() == []
+    broker.tick()
+    assert transport.calls == []
+    assert transport.launches == []
+
+    # A wjc-only path lies outside allowed_root='labs': the helper must refuse it.
+    foreign = _remote_program({
+        "op": "probe", "root": "wjc/foreign", "allowed_root": "labs",
+        "job_id": "e002-foreign", "digest": "0" * 64, "now": 1000,
+        "command": "true", "outputs": [], "wall": 10, "cap": 1024,
+        "fallback_launched_at": 1000, "grace": 5, "devices": ""})
+    code, out, err = transport.run(
+        ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=20", "lab",
+         "python3", "-"], 120, stdin_text=foreign)
+    assert code == 1 and out == "" and err
