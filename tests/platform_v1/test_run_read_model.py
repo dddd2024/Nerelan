@@ -1085,3 +1085,77 @@ def test_zero_cost_requires_every_counter_to_be_measured_zero(read_model, field)
         assert summary["cost_coverage"] == "unknown"
         assert summary["total_token_units"] == (value or 0)
         assert getattr(store.list_usage_observations(task.id)[0], field) == value
+
+
+@pytest.mark.parametrize(
+    "case,expected_tokens,expected_cost,expected_coverage",
+    [
+        ("priced", 140, 5000, "observed"),
+        ("unpriced", 140, 0, "unknown"),
+        ("proxy-zero", 140, 0, "unknown"),
+        ("reviewer", 160, 7000, "observed"),
+        ("separate-debit", 160, 7000, "observed"),
+        ("paid-native", 280, 7000, "partial"),
+        ("other-execution", 280, 5000, "partial"),
+        ("other-session", 280, 5000, "partial"),
+        ("multiple-sessions", 280, 5000, "partial"),
+        ("separate-request", 280, 5000, "partial"),
+        ("different-tokens", 281, 5000, "partial"),
+    ],
+)
+def test_run_usage_reconciles_only_a_proven_native_duplicate(
+    read_model, case, expected_tokens, expected_cost, expected_coverage,
+) -> None:
+    import hashlib
+
+    from reverse_agent.platform_v1.real_settlement import reconcile_task_usage_from_magpie
+
+    model, store, _ = read_model
+    task = store.create_task(title="native usage", executor_kind="codex", binding_ref="fixture")
+    event = {"agent_session_id": "native-session"}
+    if case == "separate-request":
+        event["request_id"] = "another-request"
+    if case == "multiple-sessions":
+        store.add_event(task.id, event_type="EXECUTOR_RUNNING", title="started",
+                        metadata={"agent_session_id": "another-session"})
+    store.add_event(task.id, event_type="EXECUTOR_COMPLETED", title="done", metadata=event)
+    session = "another-session" if case == "other-session" else "native-session"
+    execution = "separate-exec" if case == "other-execution" else task.execution_id
+    identity = hashlib.sha256(f"{execution}:{session}".encode()).hexdigest()
+    store.append_usage_observation(
+        task.id, observation_id="native", execution_id=execution,
+        role="executor", model_id="model", provider_id="provider",
+        source_kind="native_summary", source_id=f"codex-turn-{identity}",
+        status="PARTIAL", input_units=100, output_units=20, cache_read_units=20,
+        cost_micro_units=2000 if case == "paid-native" else None,
+    )
+    if case in {"reviewer", "separate-debit"}:
+        store.append_usage_observation(
+            task.id, observation_id="extra", execution_id=task.execution_id,
+            role="reviewer" if case == "reviewer" else "executor",
+            model_id="model", provider_id="provider", source_kind="assistant_message",
+            source_id="other-request", status="OBSERVED", input_units=10, output_units=10,
+            cache_read_units=0, cache_write_units=0, reasoning_units=0, cost_micro_units=2000,
+        )
+    row = {
+        "rid": "rid-1", "session": "native-session", "t_epoch": 1,
+        "input": 101 if case == "different-tokens" else 100, "output": 20,
+        "cache_read": 20, "cache_write": 0, "reasoning": 0,
+        "priced": case != "unpriced", "cost_usd": 0 if case == "proxy-zero" else 0.005,
+    }
+    result = reconcile_task_usage_from_magpie(store, task, env={}, usage_rows=[row])
+    assert result["status"] == "reconciled"
+    raw = store.list_usage_observations(task.id)
+    before = store._conn.total_changes
+    detail = model.run_detail(task.id)
+    usage = detail["usage"]
+    assert model.list_runs()["runs"][0]["usage"] == usage
+    assert detail["usage_evidence"]["positive_token_units"] == expected_tokens
+    assert usage["total_token_units"] == expected_tokens
+    assert (usage["cost_micro_units"], usage["cost_coverage"]) == (expected_cost, expected_coverage)
+    assert sum(
+        r["input_units"] + r["output_units"] + r["cache_read_units"] for r in usage["per_role"]
+    ) == expected_tokens
+    assert len(raw) == (3 if case in {"reviewer", "separate-debit"} else 2)
+    assert store.list_usage_observations(task.id) == raw
+    assert store._conn.total_changes == before

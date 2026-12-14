@@ -1784,8 +1784,49 @@ class TaskStore:
             ).fetchall()
             return tuple(self._row_to_usage_observation(row) for row in rows)
 
+    def _run_usage_basis(
+        self, task_id: str, observations: tuple[UsageObservation, ...],
+    ) -> tuple[UsageObservation, ...]:
+        """In the read view only, replace an unpriced native subtotal proved to be the same call."""
+        measured = [o for o in observations if o.source_kind == "magpie_measured"]
+        if len(measured) != 1 or measured[0].status != "OBSERVED" or measured[0].role != "executor":
+            return observations
+        gateway = measured[0]
+        candidates = [
+            o for o in observations
+            if o.source_kind == "native_summary" and o.role == gateway.role
+            and (o.execution_id, o.window_id, o.claim_epoch)
+            == (gateway.execution_id, gateway.window_id, gateway.claim_epoch)
+        ]
+        if len(candidates) != 1:
+            return observations
+        native = candidates[0]
+        if native.status != "PARTIAL" or native.cost_micro_units is not None:
+            return observations
+        if native.input_units is None or native.output_units is None:
+            return observations
+        for key in ("input_units", "output_units", "reasoning_units", "cache_read_units", "cache_write_units"):
+            value = getattr(native, key)
+            if value is not None and value != getattr(gateway, key):
+                return observations
+
+        # The gateway joins by session OR request ID. With more than one
+        # possible join key the retained gateway aggregate cannot prove which
+        # native turn it covers. Match the native executor's exact turn ID.
+        import hashlib
+
+        from .real_settlement import task_positive_identities
+
+        sessions, request_ids = task_positive_identities(self, task_id)
+        if len(sessions) != 1 or request_ids:
+            return observations
+        identity = hashlib.sha256(f"{native.execution_id}:{sessions[0]}".encode()).hexdigest()
+        if native.source_id not in {f"codex-turn-{identity}", f"claude_code-turn-{identity}"}:
+            return observations
+        return tuple(o for o in observations if o is not native)
+
     def usage_summary(self, task_id: str) -> dict[str, Any]:
-        observations = self.list_usage_observations(task_id)
+        observations = self._run_usage_basis(task_id, self.list_usage_observations(task_id))
         totals = {
             "input_units": 0,
             "output_units": 0,
