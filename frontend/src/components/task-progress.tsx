@@ -149,4 +149,3 @@ export function TaskProgress({ task, supporting, openPane, title }: {
     </article>
   );
 }
-
