@@ -20,6 +20,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import sqlite3
 import subprocess
 import time
@@ -3296,8 +3297,13 @@ class DurableExecutionService:
         live_statuses = frozenset({
             "PREPARING_WORKSPACE", "RUNNING", "RUNNING_FIXTURE", "VALIDATING",
         })
+        fixture_validation_receipt = (
+            stored_task.executor_kind == "deterministic_fixture"
+            and run_obj.accepted_checkpoint == "POST_VALIDATION"
+            and not self._has_functional_contract(task_id)
+        )
         if (
-            stored_task.status in live_statuses
+            (stored_task.status in live_statuses or fixture_validation_receipt)
             and lease_expiry_ms > now_ms
             and existing_owner
             and existing_epoch > 0
@@ -3334,6 +3340,23 @@ class DurableExecutionService:
         if workspace_root and run_obj.worktree_path and run_obj.worktree_path != workspace_root:
             raise DurableResumeError(
                 f"workspace_mismatch:{run_obj.worktree_path}!={workspace_root}"
+            )
+
+        if fixture_validation_receipt:
+            # This checkpoint already accepted fixture hygiene. Read its saved
+            # result even if the disposable checkout has since been removed.
+            if (stored_task.status != "INTERRUPTED"
+                    or run_obj.execution_id != stored_task.execution_id
+                    or run_obj.validation_command_id != "git_diff_check"
+                    or run_obj.validation_exit_code != 0
+                    or not re.fullmatch(r"[0-9a-f]{64}", run_obj.validation_output_digest or "")):
+                raise DurableResumeError(f"fixture_post_validation_receipt_invalid:{task_id}")
+            return TaskExecutionOutcome(
+                task_id=task_id,
+                execution_id=run_obj.execution_id,
+                success=True,
+                validation_command_id=run_obj.validation_command_id,
+                validation_exit_code=run_obj.validation_exit_code,
             )
 
         accepted_cp_pre = getattr(run_obj, "accepted_checkpoint", "") or ""
