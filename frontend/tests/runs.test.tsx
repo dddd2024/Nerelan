@@ -73,6 +73,47 @@ afterEach(() => {
 
 
 describe("Agent Runs page", () => {
+
+  it.each([true, false])("keeps unresolved source amounts separate (gateway priced: %s)", async (priced) => {
+    vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "true");
+    const run = httpRun("unreconciled");
+    const native = {
+      ...run.usage, input_units: 100, output_units: 20, cache_read_units: 20,
+      total_token_units: 140, observation_count: 1, unknown_observation_count: 1,
+    };
+    const gateway = {
+      ...native, status: "OBSERVED", cost_coverage: priced ? "observed" : "unknown",
+      cost_micro_units: priced ? 5000 : 0, unknown_observation_count: 0,
+    };
+    const other = {
+      ...gateway, input_units: 10, output_units: 10, cache_read_units: 0,
+      total_token_units: 20, cost_coverage: "observed", cost_micro_units: 2000,
+    };
+    const usage = {
+      ...run.usage, input_units: null, output_units: null, cache_read_units: null,
+      cache_write_units: null, reasoning_units: null, total_token_units: null, cost_micro_units: null,
+      cost_coverage: "unknown", observation_count: 3, unknown_observation_count: 1,
+      unreconciled_sources: [
+        { source: "native_summary", usage: native },
+        { source: "magpie_measured", usage: gateway },
+        { source: "other", usage: other },
+      ],
+    };
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) =>
+      String(input).endsWith("/api/runs")
+        ? jsonResponse({ runs: [{ ...run, usage }] })
+        : jsonResponse({ error: "not found" }, 404),
+    ));
+    renderWithProviders(<RunsPage />);
+    const usageSection = await screen.findByTestId("run-usage-unreconciled-unreconciled");
+    expect(usageSection).toHaveTextContent("总用量和总费用尚未核对");
+    expect(usageSection).toHaveTextContent("原生执行器记录：140 tokens（部分），费用未知");
+    expect(usageSection).toHaveTextContent(`Magpie 关联记录：140 tokens，费用${priced ? " $0.0050" : "未知"}`);
+    expect(usageSection).toHaveTextContent("其他执行记录：20 tokens，费用 $0.0020");
+    expect(usageSection).not.toHaveTextContent("300 tokens");
+    expect(usageSection).not.toHaveTextContent("$0.0070");
+  });
+
   it.each([
     [140, 2500, "partial", "费用 $0.0025（部分）"],
     [140, 0, "unknown", "费用未知"],
