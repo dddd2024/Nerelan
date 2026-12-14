@@ -79,6 +79,8 @@ class ExecutionLeaseHandle:
     model_id: str
     _release_callback: Callable[[], None] | None = None
     _deadline_callback: Callable[[int | float], None] | None = None
+    # Private attestation from the frozen upstream route, not the HTTP payload.
+    verified_openai_chat_usage: bool = False
 
     def bind_execution_deadline(self, timeout_seconds: int | float) -> None:
         """Bind this capability to the executor's validated execution budget.

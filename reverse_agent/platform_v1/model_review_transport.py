@@ -132,7 +132,7 @@ def _usage_detail(details, key):
 
 
 def _extract_usage(payload):
-    """Normalize OpenAI-compatible ``usage``; unknown stays None, never zero.
+    """Read the raw counters from OpenAI-shaped ``usage``, without assuming a basis.
 
     Only a dict ``usage`` object is read. Every counter is a non-negative int or
     None: absent, non-dict, negative, boolean or non-numeric values stay unknown,
@@ -151,6 +151,24 @@ def _extract_usage(payload):
         "cache_read_units": _usage_count(_usage_detail(prompt_details, "cached_tokens")),
         "cache_write_units": _usage_count(_usage_detail(prompt_details, "cache_write_tokens")),
     }
+
+
+def _additive_review_usage(payload, *, verified_openai_chat_usage):
+    """Project attested inclusive Chat Completions counters into disjoint units."""
+    units = _extract_usage({})
+    if verified_openai_chat_usage is not True:
+        return units
+
+    raw = _extract_usage(payload)
+    prompt, cached = raw["input_units"], raw["cache_read_units"]
+    # A write may overlap other prompt counters. Without a proven zero we
+    # cannot produce a disjoint input split or assume zero write charges.
+    if prompt is not None and cached is not None and cached <= prompt and raw["cache_write_units"] == 0:
+        units.update(input_units=prompt - cached, cache_read_units=cached, cache_write_units=0)
+    complete, reasoning = raw["output_units"], raw["reasoning_units"]
+    if complete is not None and reasoning is not None and reasoning <= complete:
+        units.update(output_units=complete - reasoning, reasoning_units=reasoning)
+    return units
 
 
 def review(prompt, resolution, lease_provider, groups=None):
@@ -208,7 +226,9 @@ def review(prompt, resolution, lease_provider, groups=None):
             raise TaskStoreError("model_review_invalid_output:request_id_missing")
         # A group's member echo is recorded as itself: the evidence names what served.
         return {"response": text, "actual_models": [served], "request_id": request_id,
-                "usage": _extract_usage(payload), "quota_observations": []}
+                "usage": _additive_review_usage(
+                    payload, verified_openai_chat_usage=getattr(lease, "verified_openai_chat_usage", False)
+                ), "quota_observations": []}
     except (TaskStoreError, ExecutorRuntimeError):
         raise
     except TimeoutError as exc:

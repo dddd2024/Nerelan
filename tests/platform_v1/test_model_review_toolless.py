@@ -31,6 +31,7 @@ def toolless(review_setup, monkeypatch):
         return SimpleNamespace(model_id="reverse-agent-relay/test", lease_id="fake-lease",
             relay_url="http://127.0.0.1:1234",
             bind_execution_deadline=state["deadlines"].append,
+            verified_openai_chat_usage=state.get("verified_openai_chat_usage", False),
             release=lambda: state["released"].append(True))
     def chat(handle, body):
         state["calls"].append(body)
@@ -732,12 +733,11 @@ def test_absent_or_malformed_usage_is_explicitly_unknown(payload):
     assert transport._extract_usage(payload) == UNKNOWN_USAGE
 
 
-def test_gateway_review_returns_normalized_usage(monkeypatch):
+def test_gateway_review_without_attestation_does_not_count_unknown_usage(monkeypatch):
     monkeypatch.setattr(transport, "_post", lambda *args: gateway_reply(usage=FULL_USAGE))
     reply = transport.review("prompt", gateway(), None)
-    assert reply["usage"] == {"input_units": 123, "output_units": 45,
-                              "reasoning_units": 9, "cache_read_units": 100,
-                              "cache_write_units": 7}
+    assert reply["usage"] == UNKNOWN_USAGE
+    assert reply["response"] == ACCEPT
 
 
 @pytest.mark.parametrize("usage", [None, [], "bad", -1,
@@ -768,21 +768,27 @@ def test_usage_never_relaxes_the_existing_answer_checks(monkeypatch, changes, re
 
 def test_toolless_review_persists_full_usage_as_observed(toolless):
     s = toolless
-    s["payload"]["usage"] = FULL_USAGE
+    s["verified_openai_chat_usage"] = True
+    s["payload"]["usage"] = {
+        **FULL_USAGE, "prompt_tokens_details": {"cached_tokens": 100, "cache_write_tokens": 0}
+    }
     result = run(s)
     assert result.success, result
     (observation,) = s["store"].list_usage_observations(s["consumer"])
     assert observation.role == "reviewer" and observation.status == "OBSERVED"
     assert (observation.input_units, observation.output_units, observation.reasoning_units,
-            observation.cache_read_units, observation.cache_write_units) == (123, 45, 9, 100, 7)
+            observation.cache_read_units, observation.cache_write_units) == (23, 36, 9, 100, 0)
     assert observation.cost_micro_units is None
 
 
 @pytest.mark.parametrize("usage,known", [
-    ({"prompt_tokens": 11}, "input_units"),
-    ({"completion_tokens": 5}, "output_units")])
+    ({"prompt_tokens": 11, "prompt_tokens_details": {
+        "cached_tokens": 0, "cache_write_tokens": 0}}, "input_units"),
+    ({"completion_tokens": 5, "completion_tokens_details": {
+        "reasoning_tokens": 0}}, "output_units")])
 def test_toolless_review_persists_partial_usage(toolless, usage, known):
     s = toolless
+    s["verified_openai_chat_usage"] = True
     s["payload"]["usage"] = usage
     result = run(s)
     assert result.success, result
