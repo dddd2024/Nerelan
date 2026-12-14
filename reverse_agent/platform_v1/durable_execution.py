@@ -1906,6 +1906,16 @@ class DurableExecutionService:
                 failure_detail=final.failure_detail,
             )
 
+        # A fixture creates its own checkout, unlike the prepared executors.
+        # Bind it before publishing any resumable post-dispatch checkpoint.
+        worktree = str(Path(workspace_root).resolve() / task_id)
+        head = self._git_rev_parse_head(worktree)
+        if not head:
+            raise TaskExecutionError(f"fixture_worktree_identity_missing:{task_id}")
+        self.store._set_worktree_identity(
+            lease.run_id, worktree, head, lease.owner, lease.epoch,
+        )
+
         self.store._accept_checkpoint(
             lease.run_id, "POST_PLANNER",
             _digest(_json_payload(exec_result)),
@@ -3309,6 +3319,15 @@ class DurableExecutionService:
                 f"invalid_resume_status:{stored_task.status}"
             )
 
+        # An accepted fixture result can only be revalidated in the checkout
+        # it produced. A legacy row with no identity must not fall back to cwd.
+        fixture_worktree_required = (
+            stored_task.executor_kind == "deterministic_fixture"
+            and run_obj.accepted_checkpoint in {"POST_PLANNER", "POST_CODER", "POST_REVIEWER"}
+        )
+        if fixture_worktree_required and not (run_obj.worktree_path and run_obj.worktree_head_sha):
+            raise DurableResumeError(f"fixture_worktree_identity_missing:{task_id}")
+
         wt_path = run_obj.worktree_path
         if not wt_path:
             wt_path = workspace_root
@@ -3323,6 +3342,8 @@ class DurableExecutionService:
 
         if Path(wt_path).exists():
             actual_head = self._git_rev_parse_head(wt_path)
+            if fixture_worktree_required and actual_head != run_obj.worktree_head_sha:
+                raise DurableResumeError(f"fixture_worktree_head_mismatch:{task_id}")
             stored_base = self._resume_base_head(stored_task, run_obj)
             if stored_base and actual_head != stored_base:
                 raise DurableResumeError(
