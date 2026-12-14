@@ -770,7 +770,8 @@ def test_toolless_review_persists_full_usage_as_observed(toolless):
     s = toolless
     s["verified_openai_chat_usage"] = True
     s["payload"]["usage"] = {
-        **FULL_USAGE, "prompt_tokens_details": {"cached_tokens": 100, "cache_write_tokens": 0}
+        **FULL_USAGE, "total_tokens": 168,
+        "prompt_tokens_details": {"cached_tokens": 100, "cache_write_tokens": 0}
     }
     result = run(s)
     assert result.success, result
@@ -781,19 +782,20 @@ def test_toolless_review_persists_full_usage_as_observed(toolless):
     assert observation.cost_micro_units is None
 
 
-@pytest.mark.parametrize("usage,known", [
-    ({"prompt_tokens": 11, "prompt_tokens_details": {
-        "cached_tokens": 0, "cache_write_tokens": 0}}, "input_units"),
-    ({"completion_tokens": 5, "completion_tokens_details": {
-        "reasoning_tokens": 0}}, "output_units")])
-def test_toolless_review_persists_partial_usage(toolless, usage, known):
+@pytest.mark.parametrize("usage", [
+    {"prompt_tokens": 11, "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0}},
+    {"completion_tokens": 5, "completion_tokens_details": {"reasoning_tokens": 0}},
+])
+def test_toolless_review_does_not_persist_partial_usage_for_settlement(toolless, usage):
     s = toolless
     s["verified_openai_chat_usage"] = True
     s["payload"]["usage"] = usage
     result = run(s)
     assert result.success, result
     (observation,) = s["store"].list_usage_observations(s["consumer"])
-    assert observation.status == "PARTIAL" and getattr(observation, known) is not None
+    assert observation.status == "UNKNOWN"
+    assert (observation.input_units, observation.output_units, observation.reasoning_units,
+            observation.cache_read_units, observation.cache_write_units) == (None,) * 5
     assert observation.cost_micro_units is None
 
 
