@@ -16,7 +16,7 @@ import uuid
 from typing import Any, Callable, Iterator, Mapping
 
 from .autonomy import AutonomyService
-from .control_store import PlatformControlStore
+from .control_store import PlatformControlStore, TERMINAL_TASK_STATES
 from .durable_execution import DurableExecutionService, DurableResumeError
 from .model_availability import HOST_VERSION_CHANGED, OWNER_WINDOW_POOL_MISROUTE
 from .run_store import ORPHANED_PREPARATION, TaskStore, TaskStoreError, _utc_now, pre_dispatch_interruption
@@ -593,7 +593,69 @@ class UnattendedCoordinator:
         return (observed.get("state") == "OPEN" and observed.get("draft") is True
                 and observed.get("head_sha") in {landing.get("head_sha"), accepted["commit"]})
 
-    def _advance_landing(self, *windows):
+    def _landing_awaiting_async_review(self, landing: Mapping[str, Any], goal: Any) -> bool:
+        """True when a WAITING landing is still awaiting its background planned review.
+
+        Keeps the coordinator tick non-blocking and prevents landing_loop.tick from
+        running update_branch or GitHub polls while the linked review is executing or
+        awaiting normal escalation. Parks the landing if the review is already BLOCKED.
+        """
+        if (landing.get("phase") != "WAITING"
+                or self.control_store.landing_operation(landing["identity"], "review_comment") is not None
+                or self.goals is None
+                or self.publication is None):
+            return False
+        from . import artifact_handoff as artifacts
+        from .landing_loop import PlannedReviewLinkError, planned_review_binding
+
+        links = [row for row in self.control_store.list_goal_tasks(goal.id)
+                 if int(row["goal_revision"]) == goal.revision]
+        review = None
+        for row in links:
+            try:
+                task = self.store.get_task(row["task_id"])
+            except (TaskStoreError, KeyError):
+                continue
+            accepted = artifacts._load_evidence(task, artifacts.ACCEPTED_CATEGORY, task.execution_id)
+            if not accepted or accepted.get("commit") != landing.get("head_sha"):
+                continue
+            try:
+                _, review_task_id = planned_review_binding(self.control_store, goal, task.id)
+                review = self.store.get_task(review_task_id)
+            except (TaskStoreError, KeyError, PlannedReviewLinkError):
+                return False
+            break
+        if review is None:
+            return False
+        if self._has_retained_review(review):
+            # Verdict is retained locally, but review_comment is not yet posted (e.g.
+            # one-publication-per-tick cap or disk hold). Hold landing_loop.tick until
+            # _publish_ready posts review_comment so update_branch cannot race ahead.
+            return True
+        if review.status in TERMINAL_TASK_STATES:
+            reason = review.failure_classification or f"review_{review.status.lower()}"
+            if not any(
+                event.type == "EXECUTOR_PROGRESS"
+                and event.title == "Landing review parked"
+                and event.metadata.get("landing_identity") == landing["identity"]
+                for event in self.store.get_events(review.id)
+            ):
+                self.store.add_event(
+                    review.id,
+                    event_type="EXECUTOR_PROGRESS",
+                    title="Landing review parked",
+                    metadata={"reason": reason, "landing_identity": landing["identity"]},
+                )
+            try:
+                self.control_store.schedule_landing(
+                    landing["identity"], expected_phase="WAITING", phase="BLOCKED"
+                )
+            except TaskStoreError:
+                pass
+            return True
+        return True
+
+    def _advance_landing(self, *windows, background: bool = False):
         if self.landing_loop is None:
             return
         recoveries = set()
@@ -603,8 +665,10 @@ class UnattendedCoordinator:
                 recoveries.add(recovery)
                 self.landing_loop.tick(recovery, window_id=window.id)
         for window in windows:
-            # At most one publication (it may run a review) per tick, whichever window has it.
-            if self._publish_ready(window):
+            # At most one publication (and synchronous review when background=False) per tick.
+            published = (self._publish_ready(window, inline_review=False)
+                         if background else self._publish_ready(window))
+            if published:
                 break
         rows = self.control_store._conn.execute(
             "SELECT identity,goal_id FROM platform_landing_state WHERE phase NOT IN "
@@ -615,6 +679,8 @@ class UnattendedCoordinator:
             goal = self.control_store.get_goal(row["goal_id"])
             if goal.window_id:
                 current = self.control_store.get_landing(row["identity"])
+                if self._landing_awaiting_async_review(current, goal):
+                    continue
                 if not self._conflict_review_ready(current, goal.window_id):
                     continue
                 self.landing_loop.tick(row["identity"], window_id=goal.window_id)
@@ -660,7 +726,7 @@ class UnattendedCoordinator:
                 if repaired:
                     break
 
-    def _publish_ready(self, window) -> bool:
+    def _publish_ready(self, window, *, inline_review: bool = True) -> bool:
         """Publish one reviewed-ready task of this window; True when one was published."""
         # Bounded scan over local intent; GitHub truth is read by each tick.
         if window is not None and self.publication is not None and self.goals is not None:
@@ -699,7 +765,8 @@ class UnattendedCoordinator:
                         planned_review_binding(self.control_store, goal, task.id)
                     self.landing_loop.publish_and_review(task.id, window_id=window.id,
                         publication=self.publication, goals=self.goals,
-                        execution=self._durable_service(), workspace_root=self.workspace_root)
+                        execution=self._durable_service(), workspace_root=self.workspace_root,
+                        **({} if inline_review else {"inline_review": False}))
                 except PlannedReviewLinkError as exc:
                     # The direct gate can also observe a link change after the scan.
                     self._note_held(task.id, str(exc), publication_window_id=window.id)
@@ -780,7 +847,7 @@ class UnattendedCoordinator:
             except TaskStoreError as exc:
                 self._last_error = f"standing_adoption_failed:{exc}"
         first = self._ticks % len(windows)
-        self._advance_landing(*windows[first:], *windows[:first])
+        self._advance_landing(*windows[first:], *windows[:first], background=background)
         with self._lifecycle_lock:
             # Bound admission *before* claiming: old graph batches continue
             # running and still occupy slots even if newer tasks arrive.
@@ -945,7 +1012,13 @@ class UnattendedCoordinator:
                 hold_recheck.pop(task_id, None)
             # Taken before preparation: a reset observed meanwhile invalidates this hold.
             hold_generation = getattr(self, "_quota_hold_generation", 0)
-            operation = "resume_task" if task.status in {"INTERRUPTED", "QUOTA_WAIT"} else "execute_task"
+            from . import artifact_handoff as artifacts
+            if task.status in {"INTERRUPTED", "QUOTA_WAIT"}:
+                operation = "resume_task"
+            elif artifacts.model_review_input(task):
+                operation = "validate_task"
+            else:
+                operation = "execute_task"
             auth_key = (window.id, operation, task.status)
             skip_initial_auth = deferred_auth.get(task_id) == auth_key
             if not self.autonomy.authorize(

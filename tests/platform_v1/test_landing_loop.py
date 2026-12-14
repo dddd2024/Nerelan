@@ -2321,3 +2321,205 @@ def test_automatic_landing_requires_one_planned_review_before_publication(review
     with pytest.raises(TaskStoreError, match="landing_requires_one_planned_review"):
         loop.publish_and_review("task", window_id="window", publication=publication,
             goals=None, execution=None, workspace_root="")
+
+
+@pytest.mark.parametrize("slots,verdict", [(1, "ACCEPT"), (2, "ACCEPT"), (2, "REJECT")])
+def test_poller_first_publication_slow_review_spare_slot_and_full_capacity_control(
+    toolless, monkeypatch, slots, verdict
+):
+    import threading
+    import time
+    from reverse_agent.platform_v1 import model_review_transport as transport
+    from reverse_agent.platform_v1.goal_service import GoalService
+    from reverse_agent.platform_v1.unattended_coordinator import UnattendedCoordinator
+    from test_model_review_execution import ACCEPT, REJECT
+
+    s = toolless
+    control = PlatformControlStore(s["store"])
+    goal = control.get_goal(control.goal_id_for_task(s["producer"]))
+    s["store"]._conn.execute("UPDATE platform_goals SET orchestration_mode = 'agent_team' WHERE id = ?", (goal.id,))
+    s["store"]._conn.execute(
+        "UPDATE platform_autonomous_windows SET capabilities_json = ?, max_concurrent_tasks = ?, max_retries = 10",
+        (json.dumps(["execute_task", "resume_task", "validate_task", "open_draft_pr", "land_reviewed_pr"]), slots),
+    )
+    producer = s["store"].get_task(s["producer"])
+    retained = artifact_handoff._load_evidence(producer, artifact_handoff.ACCEPTED_CATEGORY, producer.execution_id)
+    head = retained["commit"]
+
+    goals = GoalService(
+        store=s["store"], control_store=control,
+        roster_resolver=lambda role: ("opencode", "standin-" + role),
+    )
+    g2 = goals.create({
+        "objective": "Unrelated task", "repository": goal.repository,
+        "idempotency_key": f"unrelated-{slots}-{verdict}",
+        "executor_kind": "opencode", "orchestration_mode": "single", "binding_ref": "local-test-binding",
+    })
+    g2_planned = goals.plan(g2.id, expected_revision=g2.revision, tasks=[
+        {"id": "W1", "title": "Unrelated step", "instruction": "Run unrelated work",
+         "validation_checks": [{"profile_id": "python_pytest", "working_directory": "."}]}
+    ]).goal
+    goals.approve(g2.id, expected_revision=g2_planned.revision)
+    goals.launch(g2.id, expected_revision=g2_planned.revision, window_id=goal.window_id)
+    other_task_id = control.list_goal_tasks(g2.id)[0]["task_id"]
+
+    s["payload"]["choices"][0]["message"]["content"] = ACCEPT if verdict == "ACCEPT" else REJECT
+    review_entered = threading.Event()
+    allow_reply = threading.Event()
+    other_entered = threading.Event()
+
+    def gated_chat(handle, body):
+        review_entered.set()
+        assert allow_reply.wait(timeout=5.0)
+        s["calls"].append(body)
+        return s["payload"]
+
+    monkeypatch.setattr(transport, "chat", gated_chat)
+
+    def execute_task(task_id):
+        if task_id == other_task_id:
+            other_entered.set()
+            for st in ("PREPARING_WORKSPACE", "RUNNING", "VALIDATING", "READY_FOR_REVIEW"):
+                s["store"].transition_to(task_id, st)
+            return SimpleNamespace(success=True, execution_id=s["store"].get_task(task_id).execution_id)
+        return s["service"].execute_durable_single(task_id=task_id, workspace_root=str(s["root"]))
+
+    published = []
+
+    def publish(task_id, **kwargs):
+        published.append(task_id)
+        return SimpleNamespace(commit_sha=head, pr_number=1943)
+
+    github = CommentGitHub()
+    github.head = head
+    loop = LandingLoopController(
+        control_store=control,
+        autonomy=AutonomyService(control_store=control, capabilities=CapabilityRegistry()),
+        github=github,
+    )
+    coordinator = UnattendedCoordinator(
+        store=s["store"], control_store=control, autonomy=loop.autonomy,
+        router=s["service"].router, workspace_root=s["root"], landing_loop=loop,
+        publication=SimpleNamespace(publish_artifact=publish),
+        goals=goals, goal_escalator=goals.escalate_failed_tasks,
+        task_executor=execute_task, poll_interval=0.1,
+    )
+    coordinator.start()
+    try:
+        assert review_entered.wait(timeout=5.0)
+        ticks_at_hold = coordinator.status()["ticks"]
+        deadline = time.monotonic() + 2.0
+        while coordinator.status()["ticks"] < ticks_at_hold + 2 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert coordinator.status()["ticks"] > ticks_at_hold
+        assert github.comments == {}
+
+        if slots == 2:
+            assert other_entered.wait(timeout=3.0)
+        else:
+            time.sleep(0.25)
+            assert not other_entered.is_set()
+
+        allow_reply.set()
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            comments_done = len(github.comments) == 1
+            other_done = other_entered.is_set()
+            reviewer_done = (
+                s["store"].get_task(s["consumer"]).status in {"READY_FOR_REVIEW", "FAILED"}
+                and coordinator.status()["inflight_task_count"] == 0
+            )
+            repair_done = (
+                verdict != "REJECT"
+                or any(row["reason"].startswith("model_review_repair:")
+                       for row in control.list_task_escalations(goal.id))
+            )
+            if comments_done and other_done and reviewer_done and repair_done:
+                break
+            time.sleep(0.02)
+    finally:
+        allow_reply.set()
+        coordinator.stop(timeout=10.0)
+
+    assert published == [producer.id]
+    assert len(s["calls"]) == 1
+    assert len(github.comments) == 1
+    comment_body = next(iter(github.comments.values()))
+    assert f"Nerelan-Review: {verdict} {head}" in comment_body
+    reviewer = s["store"].get_task(s["consumer"])
+    if verdict == "ACCEPT":
+        assert reviewer.status == "READY_FOR_REVIEW"
+    else:
+        assert reviewer.status == "FAILED"
+        assert reviewer.failure_classification == "model_review_rejected"
+        assert any(row["reason"].startswith("model_review_repair:")
+                   for row in control.list_task_escalations(goal.id))
+
+
+def test_background_unresolved_review_restart_idempotency(toolless, monkeypatch):
+    import time
+    from reverse_agent.platform_v1.goal_service import GoalService
+    from reverse_agent.platform_v1.unattended_coordinator import UnattendedCoordinator
+
+    s = toolless
+    control = PlatformControlStore(s["store"])
+    goal = control.get_goal(control.goal_id_for_task(s["producer"]))
+    s["store"]._conn.execute(
+        "UPDATE platform_autonomous_windows SET capabilities_json = ?, max_concurrent_tasks = 2",
+        (json.dumps(["execute_task", "resume_task", "validate_task", "open_draft_pr", "land_reviewed_pr"]),),
+    )
+    producer = s["store"].get_task(s["producer"])
+    retained = artifact_handoff._load_evidence(producer, artifact_handoff.ACCEPTED_CATEGORY, producer.execution_id)
+    head = retained["commit"]
+
+    def fail_append(*args, **kwargs):
+        raise TaskStoreError("host_write_interrupted")
+
+    monkeypatch.setattr(s["store"], "append_usage_observation", fail_append)
+
+    published = []
+
+    def publish(task_id, **kwargs):
+        published.append(task_id)
+        return SimpleNamespace(commit_sha=head, pr_number=1944)
+
+    github = CommentGitHub()
+    github.head = head
+    loop = LandingLoopController(
+        control_store=control,
+        autonomy=AutonomyService(control_store=control, capabilities=CapabilityRegistry()),
+        github=github,
+    )
+    goals = GoalService(store=s["store"], control_store=control)
+    coord1 = UnattendedCoordinator(
+        store=s["store"], control_store=control, autonomy=loop.autonomy,
+        router=s["service"].router, workspace_root=s["root"], landing_loop=loop,
+        publication=SimpleNamespace(publish_artifact=publish),
+        goals=goals, goal_escalator=goals.escalate_failed_tasks,
+    )
+    monkeypatch.setattr(coord1, "_durable_service", lambda: s["service"])
+    assert coord1.tick(background=True) == 1
+    deadline = time.monotonic() + 3.0
+    while coord1.status()["inflight_task_count"] > 0 and time.monotonic() < deadline:
+        time.sleep(0.02)
+
+    assert published == [producer.id]
+    assert len(s["calls"]) == 1
+    assert github.comments == {}
+    assert s["store"].get_task(s["consumer"]).status == "BLOCKED"
+
+    # Simulated host restart with a new coordinator instance: reconciles and parks without replay or ACCEPT.
+    coord2 = UnattendedCoordinator(
+        store=s["store"], control_store=control, autonomy=loop.autonomy,
+        router=s["service"].router, workspace_root=s["root"], landing_loop=loop,
+        publication=SimpleNamespace(publish_artifact=publish),
+        goals=goals, goal_escalator=goals.escalate_failed_tasks,
+    )
+    monkeypatch.setattr(coord2, "_durable_service", lambda: s["service"])
+    coord2.reconcile()
+    assert coord2.tick(background=True) == 0
+    assert control.landing_progress(goal.id)["phase"] == "BLOCKED"
+    assert published == [producer.id]
+    assert len(s["calls"]) == 1
+    assert github.comments == {}
+    assert s["store"].get_task(s["consumer"]).status == "BLOCKED"

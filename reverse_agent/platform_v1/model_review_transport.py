@@ -28,9 +28,10 @@ from .benchmark_arm import remaining_arm_seconds
 TIMEOUT_SECONDS = 600
 MAX_RESPONSE_BYTES = 512 * 1024
 # The upstream answered that it will not serve this request on this binding. Sending the
-# same request to it again cannot help; another binding may. 408, 409, 425, 429 and 5xx
-# stay transport errors and retry. 400 and 403 can also be about the prompt, so the
-# marker says only what was observed.
+# same request to it again cannot help; another binding may. 408, 409, 425 and 5xx stay
+# transport errors and retry; a 429 is the account's own terminal rate-limit answer and
+# keeps its typed class so quota holds get typed evidence. 400 and 403 can also be about
+# the prompt, so the marker says only what was observed.
 REFUSED_STATUSES = frozenset({400, 401, 402, 403, 404, 410, 413, 422})
 
 
@@ -182,6 +183,10 @@ def review(prompt, resolution, lease_provider, groups=None):
         raise TaskStoreError("timeout") from exc
     except HTTPError as exc:
         exc.close()
+        if exc.code == 429:
+            # The account terminal rate-limit answer: typed quota evidence,
+            # never the provider body, URL or headers.
+            raise TaskStoreError("api_error_429") from exc
         if exc.code in REFUSED_STATUSES:
             raise TaskStoreError(f"MODEL_UNAVAILABLE:review_http_{exc.code}") from exc
         raise TaskStoreError("transport_error") from exc

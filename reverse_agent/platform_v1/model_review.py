@@ -66,6 +66,11 @@ SETTLED_STATES = frozenset({"SUCCESS", "RECONCILED"})
 # reply reached the host; untyped exceptions raised by the call also qualify.
 ABANDONED_NO_REPLY = "model_review_abandoned_no_reply"
 NO_REPLY_CAUSES = frozenset({"timeout", "transport_error", "model_review_process_failed"})
+# A terminal rate limit the call itself proved (the native parser's turn events or
+# the HTTP status the tool-less transport received) before any reply reached the
+# host. It settles the RPC as a failure once and feeds the existing neutral_failure
+# and quota admission paths; it is never a review verdict.
+KNOWN_RATE_LIMIT_CAUSES = frozenset({"codex_usage_limit", "claude_code_usage_limit", "api_error_429"})
 # Untyped causes a pre-#1618 BLOCKED detail may name for a call with no reply.
 # Other names may come from host writes after a reply arrived, so stay held.
 LEGACY_NO_REPLY_CAUSES = NO_REPLY_CAUSES | frozenset({"TimeoutError", "OSError", "ConnectionError",
@@ -824,6 +829,14 @@ def execute_review(service, task_id, workspace_root, lease):
                     raise CompletionUnknown(f"model_review_completion_unknown:response_unsaved: reviewer call "
                         f"{operation.operation_id} completed but its response was not saved ({cause}); "
                         "journal stays PENDING, not replayed, reconcile manually") from exc
+                if typed and cause in KNOWN_RATE_LIMIT_CAUSES:
+                    # A terminal rate limit the call itself proved before any reply reached
+                    # the host: settle once as failure and preserve the existing structured
+                    # quota classification directly without wrapping it.
+                    store._reconcile_external_operation(operation_id=operation.operation_id,
+                        external_operation_id="", result_state="failure",
+                        run_id=lease.run_id, owner=lease.owner, epoch=lease.epoch)
+                    raise
                 # A native CLI reviewer is a local process the executor ran in its own job:
                 # an executor error escaping execute_review_prepared means that process tree
                 # was torn down (a failed teardown surfaces as OSError instead), so no reply
