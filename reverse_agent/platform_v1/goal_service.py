@@ -2101,7 +2101,8 @@ class GoalService:
                     producer = self.store.get_task(links[source_id]["task_id"])
                     landing = self.control_store.landing_progress(goal.id)
                     if (landing is not None
-                            and landing.get("phase") == "WAITING"
+                            and (landing.get("phase") == "WAITING"
+                                 or landing.get("phase") == "BLOCKED" and not landing.get("parking_reason"))
                             and landing.get("head_sha") == binding["producer"].get("commit")):
                         comment = self.control_store.landing_operation(landing["identity"], "review_comment")
                         if comment is None or comment.get("status") != "SUCCEEDED":

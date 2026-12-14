@@ -16,7 +16,7 @@ import uuid
 from typing import Any, Callable, Iterator, Mapping
 
 from .autonomy import AutonomyService
-from .control_store import PlatformControlStore
+from .control_store import PlatformControlStore, TERMINAL_TASK_STATES
 from .durable_execution import DurableExecutionService, DurableResumeError
 from .model_availability import HOST_VERSION_CHANGED, OWNER_WINDOW_POOL_MISROUTE
 from .run_store import ORPHANED_PREPARATION, TaskStore, TaskStoreError, _utc_now, pre_dispatch_interruption
@@ -602,7 +602,8 @@ class UnattendedCoordinator:
         """
         if (landing.get("phase") != "WAITING"
                 or self.control_store.landing_operation(landing["identity"], "review_comment") is not None
-                or self.goals is None):
+                or self.goals is None
+                or self.publication is None):
             return False
         from . import artifact_handoff as artifacts
         from .landing_loop import PlannedReviewLinkError, planned_review_binding
@@ -624,10 +625,15 @@ class UnattendedCoordinator:
             except (TaskStoreError, KeyError, PlannedReviewLinkError):
                 return False
             break
-        if review is None or self._has_retained_review(review):
+        if review is None:
             return False
-        if review.status == "BLOCKED":
-            reason = review.failure_classification or "review_blocked"
+        if self._has_retained_review(review):
+            # Verdict is retained locally, but review_comment is not yet posted (e.g.
+            # one-publication-per-tick cap or disk hold). Hold landing_loop.tick until
+            # _publish_ready posts review_comment so update_branch cannot race ahead.
+            return True
+        if review.status in TERMINAL_TASK_STATES:
+            reason = review.failure_classification or f"review_{review.status.lower()}"
             if not any(
                 event.type == "EXECUTOR_PROGRESS"
                 and event.title == "Landing review parked"

@@ -10,7 +10,7 @@ from types import SimpleNamespace
 from typing import Any, Callable
 
 from .autonomy import AutonomyService
-from .control_store import OWNER_LANDING_CAPABILITY, PlatformControlStore
+from .control_store import OWNER_LANDING_CAPABILITY, PlatformControlStore, TERMINAL_TASK_STATES
 from .github_adapter import LandingGitHubAdapter
 from .run_store import TaskStoreError
 from . import artifact_handoff as artifacts, model_review
@@ -144,8 +144,8 @@ class LandingLoopController:
         if not any(row.get("category") == model_review.CATEGORY and row.get("label") == review.execution_id
                    for row in review.evidence_refs):
             if not inline_review:
-                if review.status == "BLOCKED":
-                    reason = review.failure_classification or "review_blocked"
+                if review.status in TERMINAL_TASK_STATES:
+                    reason = review.failure_classification or f"review_{review.status.lower()}"
                     store.add_event(review.id, event_type="EXECUTOR_PROGRESS", title="Landing review parked",
                         metadata={"reason": reason, "landing_identity": state["identity"]})
                     return self.control_store.schedule_landing(state["identity"], expected_phase="WAITING", phase="BLOCKED")

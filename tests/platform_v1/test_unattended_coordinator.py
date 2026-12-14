@@ -3264,3 +3264,247 @@ def test_background_review_denied_without_validate_task_capability(tmp_path, mon
         assert parked_events[0].metadata["reason"] == "review_denied_by_window"
     finally:
         store._conn.close()
+
+
+def test_background_retained_review_waits_for_review_comment_before_update_branch(tmp_path, monkeypatch):
+    monkeypatch.delenv("REVERSE_AGENT_PROJECT_REGISTRY", raising=False)
+    store, control, autonomy, goals, landing, github, window, repository, artifacts, model_review, bind_review_contract = (
+        _make_async_review_fixture(tmp_path)
+    )
+    try:
+        def setup_ready_goal(idx: int, head_sha: str, pr_number: int):
+            g = goals.create({"objective": f"Goal {idx}", "idempotency_key": f"async-ret-{idx}", "repository": repository})
+            goals.plan(g.id, expected_revision=1, tasks=[
+                {"id": "impl", "kind": "code", "title": "Implement", "instruction": "Edit code",
+                 "validation_checks": [{"profile_id": "python_pytest", "working_directory": ".", "targets": ["test_app.py"]}]},
+                {"id": "rev", "kind": "review", "agent_role": "reviewer", "title": "Review",
+                 "instruction": "Review diff", "dependencies": ["impl"], "artifact_input": {"plan_task_id": "impl"},
+                 "validation_checks": [{"profile_id": "python_pytest", "working_directory": ".", "targets": ["test_app.py"]}]},
+            ])
+            goals.approve(g.id, expected_revision=1)
+            control._conn.execute("UPDATE platform_goals SET status='RUNNING', window_id=? WHERE id=?", (window.id, g.id))
+            impl = store.create_task(title=f"impl{idx}", repository=repository, executor_kind="codex", binding_ref="author-b")
+            for st in ("PREPARING_WORKSPACE", "RUNNING", "VALIDATING", "READY_FOR_REVIEW"):
+                store.transition_to(impl.id, st)
+            store._bind_artifact_evidence(impl.id, category=artifacts.ACCEPTED_CATEGORY, label=impl.execution_id,
+                                          document={"commit": head_sha})
+            rev = store.create_task(title=f"rev{idx}", repository=repository, executor_kind="opencode", binding_ref="rev-b")
+            control.link_goal_task(g.id, goal_revision=1, plan_task_id="impl", task_id=impl.id, dependencies=(), seq=0)
+            control.link_goal_task(g.id, goal_revision=1, plan_task_id="rev", task_id=rev.id, dependencies=("impl",), seq=1)
+            bind_review_contract(g.id, rev.id, head_sha)
+            run = store._acquire_durable_lease(
+                task_id=rev.id, execution_id=rev.execution_id, lease_owner="test-owner",
+                execution_authority_sha="auth", planning_sha="auth", repository_base_sha=head_sha)
+            ev = {"version": 1, "evidence_kind": "model_review", "run_id": run.run_id,
+                  "execution_id": rev.execution_id, "lease_epoch": 1,
+                  "input_digest": f"d-{idx}", "head": head_sha, "tree": "t", "base": head_sha,
+                  "workspace_identity": {"head": head_sha, "tree": "t", "clean": True},
+                  "binding_ref": "rev-b", "selected_model": "m-rev", "binding_identity": "bi",
+                  "actual_models": ["m-rev"], "authors": ["author"],
+                  "request_digest": f"rd-{idx}", "request_id": f"req-{idx}",
+                  "response": '{"verdict":"ACCEPT","findings":[]}',
+                  "response_digest": f"resp-{idx}", "quota_observations": [],
+                  "result": {"verdict": "ACCEPT", "findings": []}}
+            store._bind_artifact_evidence(rev.id, category=model_review.CATEGORY,
+                                          label=rev.execution_id, document=ev, lease=run)
+            for st in ("RUNNING", "VALIDATING", "READY_FOR_REVIEW"):
+                store.transition_to(rev.id, st)
+            ln = control.ensure_landing(repository=repository, goal_id=g.id, pr_number=pr_number,
+                                        head_sha=head_sha, review_round=1)
+            control.schedule_landing(ln["identity"], expected_phase=ln["phase"], phase="WAITING")
+            return g, impl, rev, ln
+
+        head1, head2 = "1" * 40, "2" * 40
+        g1, impl1, rev1, l1 = setup_ready_goal(1, head1, 201)
+        g2, impl2, rev2, l2 = setup_ready_goal(2, head2, 202)
+        store._conn.commit()
+
+        by_rev = {
+            rev1.id: {"goal_id": g1.id, "base_commit": head1, "producer": {"task_id": impl1.id, "commit": head1}},
+            rev2.id: {"goal_id": g2.id, "base_commit": head2, "producer": {"task_id": impl2.id, "commit": head2}},
+        }
+        monkeypatch.setattr(artifacts, "bind_consumer_input", lambda _s, tid, **_kw: by_rev[tid])
+        monkeypatch.setattr(model_review, "verified_evidence", lambda _s, t, _r, **_kw: {
+            "head": by_rev[t.id]["base_commit"],
+            "result": json.loads(next(r["detail"] for r in t.evidence_refs if r["category"] == model_review.CATEGORY))["result"],
+        })
+
+        orig_observe = github.observe_pr
+        updated_heads = []
+
+        def observe_with_behind(state):
+            obs = orig_observe(state)
+            if state["head_sha"] == head2:
+                obs["behind"] = True
+            return obs
+
+        github.observe_pr = observe_with_behind
+        github.update_branch = lambda state, claim_id: updated_heads.append(state["head_sha"])
+
+        coordinator = UnattendedCoordinator(
+            store=store, control_store=control, autonomy=autonomy, router=ExecutorRouter(),
+            workspace_root=tmp_path / "ws", goals=goals, landing_loop=landing, publication=object(),
+        )
+
+        # Tick 1: one publication posts l1's review_comment; l2 has retained review but NO review_comment yet,
+        # so landing_loop.tick must NOT touch l2 or call update_branch before review_comment is posted.
+        coordinator.tick(background=True)
+        assert len(github.comments) == 1
+        assert updated_heads == []
+        posted_first = github.comments[0]["identity"]
+        other_head = head2 if posted_first == l1["identity"] else head1
+        assert not any(head == other_head for _, head in github.ticked_heads)
+
+        # Tick 2: posts the second review_comment; only after review_comment posts can l2's update_branch run.
+        coordinator.tick(background=True)
+        assert len(github.comments) == 2
+        assert control.landing_operation(l2["identity"], "review_comment")["status"] == "SUCCEEDED"
+        assert updated_heads == [head2]
+    finally:
+        store._conn.close()
+
+
+@pytest.mark.parametrize("status,classification,expected_reason", [
+    ("FAILED", "review_not_independent", "review_not_independent"),
+    ("CANCELLED", "", "review_cancelled"),
+])
+def test_background_terminal_failed_or_cancelled_review_parks_waiting_landing(
+        tmp_path, monkeypatch, status, classification, expected_reason):
+    monkeypatch.delenv("REVERSE_AGENT_PROJECT_REGISTRY", raising=False)
+    store, control, autonomy, goals, landing, github, window, repository, artifacts, _, bind_review_contract = (
+        _make_async_review_fixture(tmp_path)
+    )
+    try:
+        g1 = goals.create({"objective": "Goal terminal", "idempotency_key": f"async-term-{status}",
+                           "repository": repository})
+        goals.plan(g1.id, expected_revision=1, tasks=[
+            {"id": "impl", "kind": "code", "title": "Implement", "instruction": "Edit code",
+             "validation_checks": [{"profile_id": "python_pytest", "working_directory": ".", "targets": ["test_app.py"]}]},
+            {"id": "rev", "kind": "review", "agent_role": "reviewer", "title": "Review",
+             "instruction": "Review diff", "dependencies": ["impl"], "artifact_input": {"plan_task_id": "impl"},
+             "validation_checks": [{"profile_id": "python_pytest", "working_directory": ".", "targets": ["test_app.py"]}]},
+        ])
+        goals.approve(g1.id, expected_revision=1)
+        control._conn.execute("UPDATE platform_goals SET status='RUNNING', window_id=? WHERE id=?", (window.id, g1.id))
+        impl1 = store.create_task(title="impl1", repository=repository, executor_kind="codex", binding_ref="author-b")
+        for st in ("PREPARING_WORKSPACE", "RUNNING", "VALIDATING", "READY_FOR_REVIEW"):
+            store.transition_to(impl1.id, st)
+        head1 = "d" * 40
+        store._bind_artifact_evidence(impl1.id, category=artifacts.ACCEPTED_CATEGORY, label=impl1.execution_id,
+                                      document={"commit": head1})
+        rev1 = store.create_task(title="rev1", repository=repository, executor_kind="opencode", binding_ref="rev-b")
+        for st in (("PREPARING_WORKSPACE", "RUNNING", "FAILED") if status == "FAILED" else ("CANCELLED",)):
+            store.transition_to(rev1.id, st)
+        if classification:
+            store._conn.execute("UPDATE tasks SET failure_classification=? WHERE id=?", (classification, rev1.id))
+        control.link_goal_task(g1.id, goal_revision=1, plan_task_id="impl", task_id=impl1.id, dependencies=(), seq=0)
+        control.link_goal_task(g1.id, goal_revision=1, plan_task_id="rev", task_id=rev1.id, dependencies=("impl",), seq=1)
+        bind_review_contract(g1.id, rev1.id, head1)
+        l1 = control.ensure_landing(repository=repository, goal_id=g1.id, pr_number=105, head_sha=head1, review_round=1)
+        control.schedule_landing(l1["identity"], expected_phase=l1["phase"], phase="WAITING")
+        store._conn.commit()
+
+        coordinator = UnattendedCoordinator(
+            store=store, control_store=control, autonomy=autonomy, router=ExecutorRouter(),
+            workspace_root=tmp_path / "ws", goals=goals, landing_loop=landing, publication=object(),
+        )
+        assert coordinator.tick(background=True) == 0
+        assert control.get_landing(l1["identity"])["phase"] == "BLOCKED"
+        assert github.ticked_heads == []
+        parked_events = [e for e in store.get_events(rev1.id) if e.title == "Landing review parked"]
+        assert len(parked_events) == 1
+        assert parked_events[0].metadata["reason"] == expected_reason
+    finally:
+        store._conn.close()
+
+
+def test_background_unreasoned_blocked_landing_waits_to_post_reject_before_repair(tmp_path, monkeypatch):
+    monkeypatch.delenv("REVERSE_AGENT_PROJECT_REGISTRY", raising=False)
+    store, control, autonomy, goals, landing, github, window, repository, artifacts, model_review, bind_review_contract = (
+        _make_async_review_fixture(tmp_path)
+    )
+    try:
+        g1 = goals.create({"objective": "Goal unreasoned reject", "idempotency_key": "async-unr-rej",
+                           "repository": repository, "orchestration_mode": "agent_team"})
+        goals.plan(g1.id, expected_revision=1, tasks=[
+            {"id": "impl", "kind": "code", "title": "Implement", "instruction": "Edit code",
+             "validation_checks": [{"profile_id": "python_pytest", "working_directory": ".", "targets": ["test_app.py"]}]},
+            {"id": "rev", "kind": "review", "agent_role": "reviewer", "title": "Review",
+             "instruction": "Review diff", "dependencies": ["impl"], "artifact_input": {"plan_task_id": "impl"},
+             "validation_checks": [{"profile_id": "python_pytest", "working_directory": ".", "targets": ["test_app.py"]}]},
+        ])
+        goals.approve(g1.id, expected_revision=1)
+        control._conn.execute("UPDATE platform_goals SET status='RUNNING', window_id=? WHERE id=?", (window.id, g1.id))
+        impl1 = store.create_task(title="impl1", repository=repository, executor_kind="codex", binding_ref="author-b")
+        for st in ("PREPARING_WORKSPACE", "RUNNING", "VALIDATING", "READY_FOR_REVIEW"):
+            store.transition_to(impl1.id, st)
+        head1 = "9" * 40
+        g_approved = control.get_goal(g1.id)
+        store._bind_artifact_evidence(impl1.id, category=artifacts.CONTRACT_CATEGORY, label="approved_goal_artifact",
+                                      document={
+                                          "version": 2, "task_id": impl1.id, "repository": repository,
+                                          "goal_id": g1.id, "goal_revision": 1,
+                                          "goal_artifact_digest": g_approved.artifact_digest,
+                                          "plan_task_id": "impl", "base_commit": "0" * 40,
+                                          "artifact_input": None, "export_required": True,
+                                          "capability": "execute_task", "kind": "code",
+                                          "agent_role": "coder", "validation_mode": "functional_checks",
+                                      })
+        store._bind_artifact_evidence(impl1.id, category=artifacts.ACCEPTED_CATEGORY, label=impl1.execution_id,
+                                      document={"commit": head1})
+        rev2 = store.create_task(title="rev2", repository=repository, executor_kind="opencode", binding_ref="rev-b")
+        control.link_goal_task(g1.id, goal_revision=1, plan_task_id="impl", task_id=impl1.id, dependencies=(), seq=0)
+        control.link_goal_task(g1.id, goal_revision=1, plan_task_id="rev", task_id=rev2.id, dependencies=("impl",), seq=1)
+        bind_review_contract(g1.id, rev2.id, head1)
+        run = store._acquire_durable_lease(
+            task_id=rev2.id, execution_id=rev2.execution_id, lease_owner="test-owner",
+            execution_authority_sha="auth", planning_sha="auth", repository_base_sha=head1)
+        reject_payload = {
+            "verdict": "REJECT",
+            "findings": [{"path": "app.py", "line": 1, "severity": "high", "message": "Fix bug"}],
+        }
+        ev = {"version": 1, "evidence_kind": "model_review", "run_id": run.run_id,
+              "execution_id": rev2.execution_id, "lease_epoch": 1,
+              "input_digest": "d", "head": head1, "tree": "t", "base": head1,
+              "workspace_identity": {"head": head1, "tree": "t", "clean": True},
+              "binding_ref": "rev-b", "selected_model": "m-rev", "binding_identity": "bi",
+              "actual_models": ["m-rev"], "authors": ["author"],
+              "request_digest": "rd", "request_id": "req-rej",
+              "response": json.dumps(reject_payload),
+              "response_digest": "resp-rej", "quota_observations": [],
+              "result": reject_payload}
+        store._bind_artifact_evidence(rev2.id, category=model_review.CATEGORY,
+                                      label=rev2.execution_id, document=ev, lease=run)
+        for st in ("RUNNING", "FAILED"):
+            store.transition_to(rev2.id, st)
+        store._conn.execute("UPDATE tasks SET failure_classification='model_review_rejected' WHERE id=?", (rev2.id,))
+        l1 = control.ensure_landing(repository=repository, goal_id=g1.id, pr_number=106, head_sha=head1, review_round=1)
+        control.schedule_landing(l1["identity"], expected_phase=l1["phase"], phase="BLOCKED")
+        store._conn.commit()
+
+        monkeypatch.setattr(artifacts, "bind_consumer_input", lambda _s, tid, **_kw: {
+            "goal_id": g1.id, "base_commit": head1, "producer": {"task_id": impl1.id, "commit": head1}
+        })
+        monkeypatch.setattr(artifacts, "load_input_binding", lambda _t, **_kw: {
+            "goal_id": g1.id, "base_commit": head1, "producer": {"task_id": impl1.id, "commit": head1}
+        })
+        monkeypatch.setattr(model_review, "verified_evidence", lambda _s, t, _r, **_kw: {
+            "head": head1, "result": reject_payload
+        })
+
+        # Unreasoned BLOCKED landing must still hold repair relinking until review_comment is posted.
+        assert list(goals.escalate_failed_tasks(g1.id)) == []
+
+        coordinator = UnattendedCoordinator(
+            store=store, control_store=control, autonomy=autonomy, router=ExecutorRouter(),
+            workspace_root=tmp_path / "ws", goals=goals, goal_escalator=goals.escalate_failed_tasks,
+            landing_loop=landing, publication=object(),
+        )
+        coordinator.tick(background=True)
+        assert len(github.comments) == 1
+        assert f"Nerelan-Review: REJECT {head1}" in github.comments[0]["body"]
+        assert control.landing_operation(l1["identity"], "review_comment")["status"] == "SUCCEEDED"
+        repairs = [row for row in control.list_task_escalations(g1.id) if row["reason"].startswith("model_review_repair:")]
+        assert len(repairs) == 1
+    finally:
+        store._conn.close()
