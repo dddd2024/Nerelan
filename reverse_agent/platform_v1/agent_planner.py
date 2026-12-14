@@ -246,6 +246,7 @@ def extract_plan(text: str) -> dict[str, Any]:
     # validation still requires catalog profiles and an artifact from a declared dependency.
     allowed = {"id", "title", "instruction", "agent_role", "difficulty", "kind", "dependencies",
                "validation_checks", "artifact_input", "context_need", "needs", "allowed_paths"}
+    nullable_optional = {"agent_role", "validation_checks", "artifact_input", "context_need", "needs", "allowed_paths"}
     tasks = []
     for raw in validated_plan.tasks:
         if not isinstance(raw, dict):
@@ -257,7 +258,11 @@ def extract_plan(text: str) -> dict[str, Any]:
         # Capabilities and host validation commands are never taken from a planner. A review
         # validates its input artifact without changing it, so reviewer tasks are derived as
         # validate_task (the host rejects any tree change); everything else stays execute_task.
-        task = {key: raw[key] for key in allowed if raw.get(key) is not None}
+        task = {
+            key: raw[key]
+            for key in allowed
+            if key in raw and not (key in nullable_optional and raw[key] is None)
+        }
         try:
             task["difficulty"], task["kind"] = task_traits(task)
             task["context_need"], task["needs"] = requirements(task)
