@@ -40,6 +40,11 @@ const ICONS: Record<ActivityEventType, { icon: React.ComponentType<React.SVGProp
   DRAFT_PR_OPEN: { icon: GitPullRequest, color: "text-ra-text-tertiary" },
   WORKFLOWS_OBSERVED: { icon: Workflow, color: "text-ra-status-success" },
   READY_FOR_HUMAN: { icon: Flag, color: "text-ra-text-tertiary" },
+  MODEL_SELECTED: { icon: Search, color: "text-ra-text-tertiary" },
+  MODEL_REFUSED: { icon: StopCircle, color: "text-ra-status-warning" },
+  MODEL_SELECTION_FAILED: { icon: StopCircle, color: "text-ra-status-error" },
+  QUEUE_CANCELLED: { icon: StopCircle, color: "text-ra-text-tertiary" },
+  UNKNOWN: { icon: FileText, color: "text-ra-text-tertiary" },
 };
 
 /** Any CJK range: the runtime title already speaks the user's language. */
@@ -91,12 +96,13 @@ function savedDensity(): ActivityDensity {
 }
 
 function rowTitle(event: ActivityEvent): string {
-  return LOCALIZED_TEXT.test(event.title) ? event.title : activityEventLabel(event.type);
+  return event.type !== "UNKNOWN" && LOCALIZED_TEXT.test(event.title) ? event.title : activityEventLabel(event.type);
 }
 
 function hasRuntimeWording(event: ActivityEvent): boolean {
   return (
-    !LOCALIZED_TEXT.test(event.title) ||
+    (event.type === "UNKNOWN" && Boolean(event.title || event.description)) ||
+    (Boolean(event.title) && !LOCALIZED_TEXT.test(event.title)) ||
     (Boolean(event.description) && !LOCALIZED_TEXT.test(event.description))
   );
 }
@@ -189,7 +195,7 @@ export function ActivityStream({ events, showAllOnOpen = false }: ActivityStream
                 {density === "detail" ? (
                   <p className="font-mono text-xs text-ra-text-tertiary"
                      data-testid={`event-source-${e.id}`}>
-                    {e.type} · {e.id} · {e.timestamp}
+                    {e.sourceType ?? e.type} · {e.id} · {e.timestamp}
                   </p>
                 ) : null}
                 {expandable ? (

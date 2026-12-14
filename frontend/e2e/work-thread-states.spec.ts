@@ -11,7 +11,7 @@ test("Evidence links lead to the reason and keyboard tabs lead back",async({appP
    ["frontend-v1",3,"运行中","本地检查","vitest","运行中"],
  ] as const){
    await open(p,"/tasks/task-"+id);await settle(p);await disableMotion(p);
-   await expect(story.locator("h2")).toHaveText(state);
+   await expect(story.locator(".work-decision h2")).toHaveText(state);
    await expect(story).not.toContainText("上次独立审查已通过");
    await expect(story).not.toContainText("修改已完成");
    await expect(p.getByTestId("task-publication-action")).toHaveCount(0);

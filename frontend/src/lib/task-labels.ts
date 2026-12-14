@@ -53,6 +53,11 @@ const EVENT_LABELS: Record<ActivityEventType, string> = {
   DRAFT_PR_OPEN: "草稿 PR 已创建",
   WORKFLOWS_OBSERVED: "已核对流水线",
   READY_FOR_HUMAN: "等待人工处理",
+  MODEL_SELECTED: "已选择模型",
+  MODEL_REFUSED: "模型拒绝执行",
+  MODEL_SELECTION_FAILED: "未能选择模型",
+  QUEUE_CANCELLED: "已取消排队",
+  UNKNOWN: "其他执行记录",
 };
 
 /** Localized label for an authority state, or the raw value as a fallback. */

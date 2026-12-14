@@ -28,12 +28,9 @@ const EMPTY_TASK: Task = {
 type UnknownEvent = Record<string, unknown> | undefined;
 type UnknownArray = Array<UnknownEvent>;
 
-function _activityType(
-  value: unknown,
-  fallback: ActivityEventType,
-): ActivityEventType {
-  if (typeof value !== "string") return fallback;
-  if (value in {
+function _activityType(value: unknown): ActivityEventType {
+  if (typeof value !== "string") return "UNKNOWN";
+  if (Object.hasOwn({
     DISCOVERED: 0,
     VALIDATED: 0,
     WORKSPACE_READY: 0,
@@ -48,8 +45,12 @@ function _activityType(
     DRAFT_PR_OPEN: 0,
     WORKFLOWS_OBSERVED: 0,
     READY_FOR_HUMAN: 0,
-  }) return value as ActivityEventType;
-  return fallback;
+    MODEL_SELECTED: 0,
+    MODEL_REFUSED: 0,
+    MODEL_SELECTION_FAILED: 0,
+    QUEUE_CANCELLED: 0,
+  }, value)) return value as ActivityEventType;
+  return "UNKNOWN";
 }
 
 function _state(v: unknown, fallback: Task["state"]): Task["state"] {
@@ -191,19 +192,13 @@ function _toTask(raw: Record<string, unknown> | undefined): Task {
         undefined) as Task["modelProfileId"],
     draftPr: _draftPr(publication, title),
     branch: String(source.branch ?? raw.branch ?? (source.id ?? raw.id ?? "")),
-    activity: activity.map((e) => {
-      if (!e)
-        return {
-          id: "",
-          type: "EXECUTOR_FINISHED",
-          timestamp: "",
-          title: "",
-          description: "",
-          expanded: false,
-        };
+    activity: activity.map((e, i) => {
+      const type = _activityType(e?.type);
+      if (!e) return { id: `a-${i}`, type, timestamp: "", title: "", description: "", expanded: false };
       return {
-        id: String(e.id ?? ""),
-        type: _activityType(e.type, "EXECUTOR_FINISHED"),
+        id: String(e.id ?? `a-${i}`),
+        type,
+        sourceType: type === "UNKNOWN" && typeof e.type === "string" && e.type !== "" ? e.type : undefined,
         timestamp: String((e as { timestamp?: string }).timestamp ?? ""),
         title: String((e as { title?: string }).title ?? ""),
         description: String((e as { description?: string }).description ?? ""),

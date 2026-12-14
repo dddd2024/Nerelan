@@ -134,11 +134,6 @@ function _array<T>(value: unknown): Array<T> {
   return Array.isArray(value) ? value : [];
 }
 
-function _statusOf(event: Record<string, unknown> | undefined) {
-  if (!event) return "";
-  return String((event as { type?: string }).type ?? "");
-}
-
 function _hasOwn(source: Record<string, unknown>, key: string): boolean {
   return Object.prototype.hasOwnProperty.call(source, key);
 }
@@ -249,13 +244,13 @@ function _normalizeTask(raw: Record<string, unknown>) {
       (raw.binding_ref as string | undefined) ??
       undefined,
     branch: String(source.branch ?? raw.branch ?? id),
-    activity: activity.map((e: Record<string, unknown>, i: number) => ({
-      id: String(e.id ?? `a-${i}`),
-      type: _statusOf(e as Record<string, unknown>) || "EXECUTOR_FINISHED",
-      timestamp: String(e.timestamp ?? ""),
-      title: String(e.title ?? ""),
-      description: String(e.description ?? ""),
-      rawLog: String((e as { raw_log?: string }).raw_log ?? ""),
+    activity: activity.map((e, i) => ({
+      id: String(e?.id ?? `a-${i}`),
+      type: typeof e?.type === "string" ? e.type : "",
+      timestamp: String(e?.timestamp ?? ""),
+      title: String(e?.title ?? ""),
+      description: String(e?.description ?? ""),
+      rawLog: String(e?.raw_log ?? ""),
       expanded: false,
     })),
     changes: changes.map((c: Record<string, unknown>) => ({

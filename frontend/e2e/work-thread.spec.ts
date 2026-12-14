@@ -50,7 +50,7 @@ test("Only read controls, disclosure and keyboard navigation on #114",async({app
     await expect(p.getByTestId("permissions-panel")).toBeVisible();
     await p.keyboard.press("Escape");
  }
- await story.locator(".work-files-heading").press("Enter");
+ await story.getByRole("button",{name:"查看改动"}).press("Enter");
  await expect(tab("changes")).toBeFocused();
  await expect(p.getByTestId("changes-panel")).toBeVisible();
  await p.getByTestId(/^changes-file-/).first().click();
