@@ -38,7 +38,18 @@ MAX_JSON_BYTES = 1_048_576
 MAX_SSE_EVENT_BYTES = 1_048_576
 _OVERSIZED_SSE_PREFIX_BYTES = 2048
 _PROGRESS_BREADCRUMB_INTERVAL_SECONDS = 60.0
-_PROGRESS_QUEUE: Queue[tuple[Callable[[str, str], None], str, str]] = Queue(maxsize=16)
+
+
+@dataclass(frozen=True)
+class ServerToolMilestone:
+    """One observed lifecycle phase, independent of command contents or outcome."""
+
+    phase: str
+    observation_id: str
+
+
+ServerProgressObserver = Callable[[str | ServerToolMilestone, str], None]
+_PROGRESS_QUEUE: Queue[tuple[ServerProgressObserver, str | ServerToolMilestone, str]] = Queue(maxsize=16)
 _PROGRESS_WORKER_LOCK = Lock()
 _progress_worker: Thread | None = None
 SERVER_USERNAME = "reverse-agent"
@@ -420,6 +431,26 @@ def _part_progress(part: Mapping[str, Any]) -> tuple[str, str] | None:
     return _safe_digest(identity, "part-"), _state_digest(part)
 
 
+def _tool_milestone(part: Mapping[str, Any], session_id: str) -> ServerToolMilestone | None:
+    # The caller already scoped the SSE event to this session. Never synthesize
+    # a tool identity from inputs or output, or resolve one across sessions.
+    state = part.get("state")
+    if part.get("type") != "tool" or not isinstance(state, Mapping):
+        return None
+    status = state.get("status")
+    if not isinstance(status, str):
+        return None
+    phase = {"pending": "REQUESTED", "running": "START_REPORTED",
+             "completed": "TERMINAL_REPORTED", "error": "TERMINAL_REPORTED"}.get(status)
+    # Both published ToolPart shapes name the canonical part and message
+    # independently of callID, which is not a message-part identity.
+    part_id, message_id = part.get("id"), part.get("messageID")
+    if not phase or not all(isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9._:-]{1,256}", value)
+                            for value in (part_id, message_id)):
+        return None
+    return ServerToolMilestone(phase, _safe_digest(json.dumps([session_id, message_id, part_id]), "tool-"))
+
+
 def _completed_tool_signature(part: Mapping[str, Any]) -> tuple[str, str] | None:
     """Return ``(part_key, call_signature)`` for a completed/errored tool part, or None."""
     if part.get("type") != "tool":
@@ -742,7 +773,7 @@ class OpenCodeServerClient:
         model_id: str,
         agent: str,
         usage_observer: Callable[[Mapping[str, Any]], bool],
-        progress_observer: Callable[[str, str], None] | None = None,
+        progress_observer: ServerProgressObserver | None = None,
         resume_session_id: str = "",
         fork_resume: bool = True,
     ) -> ServerTransportResult:
@@ -796,17 +827,30 @@ class OpenCodeServerClient:
             )
             progress_deadline = time.monotonic() + self.idle_timeout
             next_breadcrumb_at = 0.0
+            next_milestone_at: dict[str, float] = {}
 
-            def mark_progress(at: float, kind: str) -> None:
+            def mark_progress(at: float, kind: str, milestone: ServerToolMilestone | None = None) -> None:
                 nonlocal progress_deadline, next_breadcrumb_at
                 progress_deadline = at + self.idle_timeout
-                if progress_observer is not None and at >= next_breadcrumb_at:
+                if progress_observer is None:
+                    return
+                update: str | ServerToolMilestone = kind
+                if milestone is not None:
+                    # Keep a small independent budget: recent narration must
+                    # not hide the first typed start. All samples stay lossy.
+                    if at < next_milestone_at.get(milestone.phase, 0.0):
+                        return
+                    next_milestone_at[milestone.phase] = at + _PROGRESS_BREADCRUMB_INTERVAL_SECONDS
+                    update = milestone
+                elif at >= next_breadcrumb_at:
                     next_breadcrumb_at = at + _PROGRESS_BREADCRUMB_INTERVAL_SECONDS
-                    observed_at = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
-                    try:
-                        _PROGRESS_QUEUE.put_nowait((progress_observer, kind, observed_at))
-                    except Full:
-                        pass
+                else:
+                    return
+                observed_at = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+                try:
+                    _PROGRESS_QUEUE.put_nowait((progress_observer, update, observed_at))
+                except Full:
+                    pass
 
             progress = _ProgressFilter()
             seen_messages: dict[str, str] = {}
@@ -831,7 +875,12 @@ class OpenCodeServerClient:
                 elif event_type == "message.part.updated" and isinstance(part, Mapping) and part.get("sessionID") == session_id:
                     update = _part_progress(part)
                     if update is not None and progress.remember(*update):
-                        mark_progress(now, "message.part.updated")
+                        # Legacy SDK events omit the envelope session. A
+                        # declared session must also match the nested part.
+                        milestone = None
+                        if progress_observer is not None and properties.get("sessionID", session_id) == session_id:
+                            milestone = _tool_milestone(part, session_id)
+                        mark_progress(now, "message.part.updated", milestone)
                     tool_sig = _completed_tool_signature(part)
                     if tool_sig is not None:
                         tool_key, sig = tool_sig
@@ -1289,7 +1338,7 @@ def run_managed_server_role(
     model_id: str,
     agent: str,
     usage_observer: Callable[[Mapping[str, Any]], bool],
-    progress_observer: Callable[[str, str], None] | None = None,
+    progress_observer: ServerProgressObserver | None = None,
 ) -> ServerTransportResult:
     """Start, use, and stop exactly one authenticated loopback server child."""
 

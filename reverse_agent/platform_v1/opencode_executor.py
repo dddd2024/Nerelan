@@ -46,6 +46,7 @@ from .eol_normalization import normalize_executor_line_endings
 from .opencode_server_transport import (
     ManagedOpenCodeServer,
     OpenCodeServerTransportError,
+    ServerToolMilestone,
     run_managed_server_role,
     start_managed_server,
 )
@@ -2556,7 +2557,12 @@ class OpenCodeExecutor:
                 except Exception:
                     progress_callback = None
 
-            def _observe_progress(kind: str, observed_at: str) -> None:
+            def _observe_progress(update: str | ServerToolMilestone, observed_at: str) -> None:
+                if isinstance(update, ServerToolMilestone):
+                    kind = "message.part.updated"
+                    tool = {"tool_phase": update.phase, "tool_observation_id": update.observation_id}
+                else:
+                    kind, tool = update, {}
                 _emit(progress_callback, task_id, {
                     "type": "EXECUTOR_PROGRESS",
                     "title": "OpenCode Server",
@@ -2565,7 +2571,7 @@ class OpenCodeExecutor:
                     "metadata": {
                         "executor_kind": "opencode", "transport_kind": "server",
                         "execution_id": execution_id, "role": role,
-                        "progress_kind": "stream", "stream_event": kind,
+                        "progress_kind": "stream", "stream_event": kind, **tool,
                     },
                 })
 
