@@ -453,8 +453,8 @@ def test_a_refused_review_settles_its_call_and_is_not_a_model_failure(toolless, 
 
 def test_a_terminal_http_429_settles_the_call_once_and_keeps_typed_quota_evidence(toolless, monkeypatch):
     from urllib.error import HTTPError
-    from reverse_agent.platform_v1.model_profiles import neutral_failure
-    from reverse_agent.platform_v1.quota_guard import account_refusal_hold
+    from reverse_agent.platform_v1.model_profiles import compute_agent_profiles, neutral_failure
+    from reverse_agent.platform_v1.quota_guard import account_refusal_hold, is_route_fault
     s = toolless
     def refuse(*args, **kwargs):
         raise HTTPError("http://127.0.0.1:1/v1/chat/completions", 429, "no", {}, None)
@@ -463,17 +463,171 @@ def test_a_terminal_http_429_settles_the_call_once_and_keeps_typed_quota_evidenc
     assert not result.success
     task = s["store"].get_task(s["consumer"])
     assert task.status == "FAILED"
-    assert task.failure_classification == "model_review_abandoned_no_reply:api_error_429"
+    assert task.failure_classification == "api_error_429"
     # No provider body, URL or headers reach the persisted detail.
     assert "127.0.0.1" not in task.failure_detail and "no" != task.failure_detail
-    # The call stays neutral evidence (no reply), and the typed cause feeds quota admission.
-    assert neutral_failure(task.failure_classification, task.failure_detail) == "model_review_abandoned_no_reply"
+    # Uses the existing quota taxonomy directly: neutral capability, upstream attribution,
+    # non-degraded review reliability, quota hold, and liveness route fault.
+    assert neutral_failure(task.failure_classification, task.failure_detail) == "quota_or_rate_limit"
     assert account_refusal_hold(task.failure_classification) is not None
+    assert is_route_fault(task.failure_classification) is True
+    s["store"].add_event(s["consumer"], event_type="MODEL_SELECTED", title="Selected",
+                         metadata={"kind": "review", "difficulty": 3})
+    profiles = compute_agent_profiles(s["store"])[task.binding_ref]
+    assert profiles["rate_limited"] == 1
+    assert profiles["failure_attribution"] == {"capability": 0, "upstream": 1, "executor": 0}
+    assert profiles.get("execution_reliability", {}).get("review", {}).get("non_completions", 0) == 0
     # The RPC settled as a failure exactly once; a replay is a fresh review attempt.
     rows = s["store"]._conn.execute("SELECT state, result_state FROM durable_external_operations WHERE task_id = ?",
                                     (task.id,)).fetchall()
     assert [tuple(row) for row in rows] == [("RECONCILED", "failure")]
     assert s["released"] == [True]
+
+
+def test_post_reply_rate_limit_error_still_triggers_completion_unknown(toolless, monkeypatch):
+    s = toolless
+    calls = []
+    def fake_review(*args, **kwargs):
+        calls.append(1)
+        return {"actual_models": ["other"], "request_id": "req-after-reply", "response": ACCEPT}
+    monkeypatch.setattr(transport, "review", fake_review)
+    def fail_append(*args, **kwargs):
+        raise TaskStoreError("api_error_429")
+    monkeypatch.setattr(s["store"], "append_usage_observation", fail_append)
+    result = s["service"].execute_durable_single(task_id=s["consumer"], workspace_root=s["root"])
+    assert not result.success
+    assert result.failure_classification == "model_review_completion_unknown"
+    task = s["store"].get_task(s["consumer"])
+    assert task.status == "BLOCKED"
+    assert task.failure_classification == "blocked"
+    assert task.failure_detail.startswith("model_review_completion_unknown:")
+    rows = s["store"]._conn.execute("SELECT state FROM durable_external_operations WHERE task_id = ?",
+                                    (task.id,)).fetchall()
+    assert [tuple(row) for row in rows] == [("PENDING",)]
+    # Re-running the unsettled task refuses without invoking transport.review a second time.
+    with pytest.raises(TaskStoreError, match="durable_claim_task_not_active"):
+        s["service"].execute_durable_single(task_id=s["consumer"], workspace_root=s["root"])
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("classification", ["api_error_429", "codex_usage_limit", "claude_code_usage_limit"])
+def test_rate_limited_review_respects_backoff_reset_and_standin(tmp_path, classification):
+    from datetime import datetime, timedelta, timezone
+    from reverse_agent.platform_v1 import artifact_handoff as artifacts
+    from reverse_agent.platform_v1.autonomy import AutonomyService
+    from reverse_agent.platform_v1.capability_registry import CapabilityRegistry
+    from reverse_agent.platform_v1.control_store import PlatformControlStore
+    from reverse_agent.platform_v1.goal_service import GoalService
+    from reverse_agent.platform_v1.model_profiles import compute_agent_profiles, neutral_failure
+    from reverse_agent.platform_v1.quota_guard import account_refusal_hold, is_route_fault
+    from reverse_agent.platform_v1.run_store import TaskStore
+
+    assert neutral_failure(classification, classification) == "quota_or_rate_limit"
+    assert account_refusal_hold(classification) is not None
+    if classification == "api_error_429":
+        assert is_route_fault(classification) is True
+
+    store = TaskStore(str(tmp_path / "escalate.sqlite3"))
+    try:
+        control = PlatformControlStore(store)
+        autonomy = AutonomyService(control_store=control, capabilities=CapabilityRegistry())
+        now = datetime.now(timezone.utc)
+        window = autonomy.activate({
+            "policy_id": "review-rate-limit-policy", "policy_revision": 1, "owner_identity": "owner",
+            "starts_at": (now - timedelta(seconds=5)).isoformat(),
+            "expires_at": (now + timedelta(hours=1)).isoformat(),
+            "repositories": ["o/r"], "capabilities": ["execute_task", "validate_task"],
+            "max_concurrent_tasks": 2, "max_tasks": 10, "max_retries": 0,
+            "confirmation": "ACTIVATE",
+        })
+        control._conn.execute(
+            "UPDATE platform_autonomous_windows SET confirmation_mode='OWNER_WINDOW', expires_at='' WHERE id=?",
+            (window.id,),
+        )
+        reset_gate = {"released": False}
+        goals = GoalService(
+            store=store, control_store=control,
+            roster_resolver=lambda role: ("opencode", "standin-reviewer"),
+            quota_reset_released=lambda binding, failed_at, reset_at: reset_gate["released"],
+        )
+        goal = goals.create({"objective": "Review rate limit", "idempotency_key": "rl-rev-goal",
+                             "repository": "o/r", "executor_kind": "opencode",
+                             "orchestration_mode": "agent_team"})
+        control.save_goal_plan(goal.id, expected_revision=1, spec_markdown="Spec", plan_markdown="Plan",
+                               acceptance_criteria=["ok"], tasks=[
+                                   {"id": "impl", "kind": "code", "title": "Implement", "instruction": "Edit code",
+                                    "validation_checks": [{"profile_id": "python_pytest", "working_directory": ".",
+                                                           "targets": ["test_app.py"]}]},
+                                   {"id": "rev", "kind": "review", "agent_role": "reviewer",
+                                    "title": "Review", "instruction": "Review diff",
+                                    "dependencies": ["impl"], "artifact_input": {"plan_task_id": "impl"}},
+                               ])
+        goals.approve(goal.id, expected_revision=1)
+        control._conn.execute("UPDATE platform_goals SET status='RUNNING', window_id=? WHERE id=?",
+                              (window.id, goal.id))
+        impl = store.create_task(title="impl", repository="o/r", executor_kind="codex", binding_ref="b-impl")
+        for st in ("PREPARING_WORKSPACE", "RUNNING", "VALIDATING", "READY_FOR_REVIEW"):
+            store.transition_to(impl.id, st)
+        control.link_goal_task(goal.id, goal_revision=1, plan_task_id="impl", task_id=impl.id, dependencies=(), seq=0)
+
+        # Past MAX_TRANSIENT_RETRIES (2) free host retries so continuous backoff applies.
+        rev_0 = store.create_task(title="rev0", repository="o/r", executor_kind="opencode", binding_ref="b-rev-0")
+        for st in ("PREPARING_WORKSPACE", "RUNNING", "FAILED"):
+            store.transition_to(rev_0.id, st)
+        rev_prev = store.create_task(title="rev1", repository="o/r", executor_kind="opencode", binding_ref="b-rev-1")
+        for st in ("PREPARING_WORKSPACE", "RUNNING", "FAILED"):
+            store.transition_to(rev_prev.id, st)
+        rev_curr = store.create_task(title="rev2", repository="o/r", executor_kind="opencode", binding_ref="b-rev-2")
+        for st in ("PREPARING_WORKSPACE", "RUNNING", "FAILED"):
+            store.transition_to(rev_curr.id, st)
+        store._conn.execute(
+            "UPDATE tasks SET failure_classification=?, failure_detail=? WHERE id IN (?, ?, ?)",
+            (classification, classification, rev_0.id, rev_prev.id, rev_curr.id),
+        )
+        store.add_event(rev_curr.id, event_type="MODEL_SELECTED", title="Selected",
+                        metadata={"kind": "review", "difficulty": 3})
+        profiles = compute_agent_profiles(store)[rev_curr.binding_ref]
+        assert profiles["rate_limited"] >= 1
+        assert profiles["failure_attribution"]["upstream"] >= 1
+        assert profiles["failure_attribution"]["executor"] == 0
+        assert profiles.get("execution_reliability", {}).get("review", {}).get("non_completions", 0) == 0
+        control.link_goal_task(goal.id, goal_revision=1, plan_task_id="rev", task_id=rev_curr.id,
+                               dependencies=("impl",), seq=1)
+        g_approved = control.get_goal(goal.id)
+        store._bind_artifact_evidence(rev_curr.id, category=artifacts.CONTRACT_CATEGORY,
+                                      label="approved_goal_artifact", document={
+                                          "version": 2,
+                                          "task_id": rev_curr.id,
+                                          "repository": "o/r",
+                                          "goal_id": goal.id,
+                                          "goal_revision": 1,
+                                          "goal_artifact_digest": g_approved.artifact_digest,
+                                          "plan_task_id": "rev",
+                                          "base_commit": "a" * 40,
+                                          "artifact_input": {"plan_task_id": "impl"},
+                                          "export_required": False,
+                                          "capability": "validate_task",
+                                          "kind": "review",
+                                          "agent_role": "reviewer",
+                                          "validation_mode": "model_review",
+                                      })
+        for step, (src_id, dst_id) in enumerate(((rev_0.id, rev_prev.id), (rev_prev.id, rev_curr.id)), start=1):
+            store._conn.execute(
+                "INSERT INTO platform_task_escalations (goal_id, goal_revision, plan_task_id, step, from_task_id, to_task_id, from_role, to_role, reason, created_at) "
+                "VALUES (?, 1, 'rev', ?, ?, ?, 'reviewer', 'reviewer', 'host_retry:quota_or_rate_limit', ?)",
+                (goal.id, step, src_id, dst_id, now.isoformat()),
+            )
+        store._conn.commit()
+
+        # Before reset and inside backoff: held (no duplicate replacement).
+        assert list(goals.escalate_failed_tasks(goal.id)) == []
+        # After quota reset clears backoff: stand-in route is scheduled immediately.
+        reset_gate["released"] = True
+        created = goals.escalate_failed_tasks(goal.id)
+        assert len(created) == 1
+        assert store.get_task(created[0]["to_task_id"]).binding_ref == "standin-reviewer"
+    finally:
+        store._conn.close()
 
 
 @pytest.mark.parametrize("changes,detail", [

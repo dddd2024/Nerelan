@@ -829,13 +829,21 @@ def execute_review(service, task_id, workspace_root, lease):
                     raise CompletionUnknown(f"model_review_completion_unknown:response_unsaved: reviewer call "
                         f"{operation.operation_id} completed but its response was not saved ({cause}); "
                         "journal stays PENDING, not replayed, reconcile manually") from exc
+                if typed and cause in KNOWN_RATE_LIMIT_CAUSES:
+                    # A terminal rate limit the call itself proved before any reply reached
+                    # the host: settle once as failure and preserve the existing structured
+                    # quota classification directly without wrapping it.
+                    store._reconcile_external_operation(operation_id=operation.operation_id,
+                        external_operation_id="", result_state="failure",
+                        run_id=lease.run_id, owner=lease.owner, epoch=lease.epoch)
+                    raise
                 # A native CLI reviewer is a local process the executor ran in its own job:
                 # an executor error escaping execute_review_prepared means that process tree
                 # was torn down (a failed teardown surfaces as OSError instead), so no reply
                 # can still arrive and nothing can bind (#1597, 2026-11-30).
                 native_ended = (not toolless and isinstance(exc, ExecutorRuntimeError)
                                 and native_cli_failure(cause))
-                if typed and cause not in NO_REPLY_CAUSES and cause not in KNOWN_RATE_LIMIT_CAUSES and not native_ended:
+                if typed and cause not in NO_REPLY_CAUSES and not native_ended:
                     raise CompletionUnknown(f"model_review_completion_unknown:{cause}: "
                         f"reviewer call {operation.operation_id} may have completed remotely; journal "
                         "stays PENDING, not replayed, reconcile manually") from exc
@@ -919,17 +927,10 @@ def execute_review(service, task_id, workspace_root, lease):
                               subprocess.SubprocessError)):
             reason = str(exc) if isinstance(exc, (TaskStoreError, ExecutorRuntimeError)) else "model_review_evidence_invalid"
             classification = reason.split(":", 1)[0]
-            if classification == ABANDONED_NO_REPLY:
-                parts = reason.split(":", 2)
-                if len(parts) > 1 and parts[1] in KNOWN_RATE_LIMIT_CAUSES:
-                    # A terminal rate limit keeps its typed cause so quota admission
-                    # and neutral_failure see typed evidence instead of a generic hold.
-                    classification = ABANDONED_NO_REPLY + ":" + parts[1]
         else:
             raise
         store._fenced_classify_failure(lease.run_id, task_id, classification=classification,
                                       detail=reason, owner=lease.owner, epoch=lease.epoch)
         return TaskExecutionOutcome(task_id=task_id, execution_id=task.execution_id if task else "", success=False,
             validation_command_id=functional.FUNCTIONAL_COMMAND_ID, validation_exit_code=-1,
-            failure_classification=(classification if classification != "blocked" else reason.split(":", 1)[0]),
-            failure_detail=reason)
+            failure_classification=reason.split(":", 1)[0], failure_detail=reason)

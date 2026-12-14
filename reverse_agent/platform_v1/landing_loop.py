@@ -6,6 +6,7 @@ and pre-merge verdict transitions against current external observations.
 from __future__ import annotations
 
 import json
+from types import SimpleNamespace
 from typing import Any, Callable
 
 from .autonomy import AutonomyService
@@ -88,7 +89,8 @@ class LandingLoopController:
             raise TaskStoreError("goal_source_issue_closed")
 
     def publish_and_review(self, task_id: str, *, window_id: str,
-                           publication, goals, execution, workspace_root: str):
+                           publication, goals, execution, workspace_root: str,
+                           inline_review: bool = True):
         """Advance one linked validate-only review using its routed executor.
 
         Task execution and repair admission remain owned by GoalService and the
@@ -103,8 +105,20 @@ class LandingLoopController:
         # Reject steps that cannot enter automatic review before they advance the
         # shared PR branch. Repairs may relink the reviewer after publication.
         source, review_task_id = planned_review_binding(self.control_store, goal, task_id)
-        record = publication.publish_artifact(task_id, window_id=window_id, goal_id=goal_id)
         producer = store.get_task(task_id)
+        accepted = artifacts._load_evidence(producer, artifacts.ACCEPTED_CATEGORY, producer.execution_id)
+        existing = self.control_store.landing_progress(goal_id)
+        if (existing is not None
+                and isinstance(accepted, dict)
+                and existing.get("head_sha") == accepted.get("commit")
+                and existing.get("pr_number")
+                and (existing.get("phase") == "WAITING"
+                     or existing.get("phase") == "BLOCKED" and not existing.get("parking_reason"))
+                and self.control_store.landing_operation(existing["identity"], "review_comment") is None):
+            record = SimpleNamespace(commit_sha=existing["head_sha"], pr_number=existing["pr_number"])
+        else:
+            record = publication.publish_artifact(task_id, window_id=window_id, goal_id=goal_id)
+            producer = store.get_task(task_id)
         if artifacts._load_evidence(producer, "ReviewRepair", producer.execution_id) is not None:
             goals._repair_rejected_reviews(goal_id)
             source, review_task_id = planned_review_binding(self.control_store, goal, task_id)
@@ -129,6 +143,18 @@ class LandingLoopController:
         self.control_store.schedule_landing(state["identity"], expected_phase=state["phase"], phase="WAITING")
         if not any(row.get("category") == model_review.CATEGORY and row.get("label") == review.execution_id
                    for row in review.evidence_refs):
+            if not inline_review:
+                if review.status == "BLOCKED":
+                    reason = review.failure_classification or "review_blocked"
+                    store.add_event(review.id, event_type="EXECUTOR_PROGRESS", title="Landing review parked",
+                        metadata={"reason": reason, "landing_identity": state["identity"]})
+                    return self.control_store.schedule_landing(state["identity"], expected_phase="WAITING", phase="BLOCKED")
+                if not self.autonomy.authorize(window_id=window_id, operation="validate_task",
+                        repository=goal.repository, subject_id=review.id, input_payload=state):
+                    store.add_event(review.id, event_type="EXECUTOR_PROGRESS", title="Landing review parked",
+                        metadata={"reason": "review_denied_by_window", "landing_identity": state["identity"]})
+                    return self.control_store.schedule_landing(state["identity"], expected_phase="WAITING", phase="BLOCKED")
+                return self.control_store.get_landing(state["identity"])
             from .unattended_coordinator import UnattendedCoordinator
             coordinator = UnattendedCoordinator(store=store, control_store=self.control_store,
                 autonomy=self.autonomy, router=getattr(execution, "router", None),

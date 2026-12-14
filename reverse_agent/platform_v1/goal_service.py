@@ -2099,6 +2099,13 @@ class GoalService:
                         continue
                     source_id = review_plan.artifact_input["plan_task_id"]
                     producer = self.store.get_task(links[source_id]["task_id"])
+                    landing = self.control_store.landing_progress(goal.id)
+                    if (landing is not None
+                            and landing.get("phase") == "WAITING"
+                            and landing.get("head_sha") == binding["producer"].get("commit")):
+                        comment = self.control_store.landing_operation(landing["identity"], "review_comment")
+                        if comment is None or comment.get("status") != "SUCCEEDED":
+                            continue
                     rounds = [row for row in history if int(row["goal_revision"]) == goal.revision
                               and row["plan_task_id"] == source_id and row["reason"].startswith("model_review_repair:")]
                     if (len(rounds) + 1 >= self.max_review_rounds
