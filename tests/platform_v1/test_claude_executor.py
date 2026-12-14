@@ -415,3 +415,18 @@ def test_claude_review_terminal_usage_limit_keeps_its_typed_classification(tmp_p
         executor.execute_review_prepared(prepared, store, task_id=task.id, prompt="Review diff")
     assert str(error.value) == "claude_code_usage_limit"
     store._conn.close()
+
+
+def test_build_claude_argv_json_schema_and_structured_output_protocol():
+    schema = '{"type":"object"}'
+    argv = build_claude_argv("claude", "opus", "read-only", json_schema=schema)
+    assert "--json-schema" in argv
+    assert argv[argv.index("--json-schema") + 1] == schema
+    parser = ClaudeStreamJson()
+    parser.feed(
+        b'{"type":"system","subtype":"init","session_id":"s-schema"}\n'
+        b'{"type":"result","subtype":"success","is_error":false,"result":"",'
+        b'"structured_output":{"tasks":[{"id":"T001","title":"t","instruction":"i"}],"acceptance_criteria":["ok"]}}\n'
+    )
+    turn = parser.finish()
+    assert json.loads(turn.final_text)["tasks"][0]["id"] == "T001"
