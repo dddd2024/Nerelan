@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 import inspect
 from pathlib import Path
 import tempfile
-from typing import Any, Callable, Literal, Mapping
+from typing import Any, Callable, Mapping
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
@@ -146,18 +146,6 @@ def _parse_plan_object(text: str) -> Any:
         if isinstance(obj, dict) and isinstance(obj.get("tasks"), list) and obj["tasks"]:
             return obj
     raise TaskStoreError("agent_plan_not_json")
-
-
-class PlannerCheckSchema(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    profile_id: Literal["python_pytest", "npm_test"]
-    working_directory: str = "."
-    targets: list[str] | None = None
-
-
-class PlannerArtifactInputSchema(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    plan_task_id: str
 
 
 class PlannerTaskSchema(BaseModel):
@@ -643,15 +631,14 @@ class AgentPlanner:
     def start(self, goal_id: str, *, expected_revision: int, background: bool = True,
               base_commit: str | None = None,
               fast_path_spec: Mapping[str, Any] | None = None,
-              allow_fast_path: bool = True,
               can_dispatch: Callable[[], bool] | None = None) -> dict[str, Any]:
         with ExitStack() as admission:
             admission.enter_context(self._goals.control_store.planning_admission())
             return self._start(goal_id, expected_revision, background, base_commit,
-                               fast_path_spec, allow_fast_path, can_dispatch, admission)
+                               fast_path_spec, can_dispatch, admission)
 
     def _start(self, goal_id: str, expected_revision: int, background: bool, base_commit: str | None,
-               fast_path_spec: Mapping[str, Any] | None, allow_fast_path: bool,
+               fast_path_spec: Mapping[str, Any] | None,
                can_dispatch: Callable[[], bool] | None, admission: ExitStack) -> dict[str, Any]:
         if can_dispatch is not None:
             # Planning records usage separately. A guarded invocation cannot
@@ -673,7 +660,7 @@ class AgentPlanner:
         if research_base and base_commit is not None and base_commit != research_base:
             raise TaskStoreError("research_goal_source_conflict")
         base_commit = research_base or base_commit
-        if fast_path_spec is None and allow_fast_path and goal.status == "DRAFT" and not research_base:
+        if fast_path_spec is None and goal.status == "DRAFT" and not research_base:
             resolved_repo: str | None = None
             try:
                 resolved_repo = self._repo_dir_for(goal.repository)
@@ -923,6 +910,10 @@ def infer_fast_path_spec(goal: Any, *, repo_dir: str | Path | None = None) -> di
         return None
     if root is not None and exists is not None:
         for check in checks:
+            if check.get("profile_id") == "npm_test":
+                if not exists("frontend/package.json"):
+                    return None
+                continue
             if check.get("profile_id") != "python_pytest":
                 continue
             targets = check.get("targets") or ()

@@ -818,7 +818,7 @@ def test_auto_fast_path_plans_scoped_draft_r1_goal_and_skips_ineligible(tmp_path
     assert status_replan["status"] == "PLANNED"
     assert len(calls) == 1
 
-    # Opt-out allow_fast_path=False invokes the model planner.
+    # Opt-out fast_path_spec={} invokes the model planner.
     opt_out = goals.create({
         "title": "Fix app opt out",
         "objective": "Only touch `app.py`.\nVerify with `tests/test_app.py`.",
@@ -826,7 +826,7 @@ def test_auto_fast_path_plans_scoped_draft_r1_goal_and_skips_ineligible(tmp_path
         "idempotency_key": "auto-fast-optout",
         "orchestration_mode": "agent_team",
     })
-    planner.start(opt_out.id, expected_revision=1, background=False, allow_fast_path=False)
+    planner.start(opt_out.id, expected_revision=1, background=False, fast_path_spec={})
     assert len(calls) == 2
 
     # Unscoped, R2-sensitive, and research goals never use auto fast-path.
@@ -856,8 +856,23 @@ def test_auto_fast_path_plans_scoped_draft_r1_goal_and_skips_ineligible(tmp_path
     planner.start(research_goal.id, expected_revision=1, background=False)
     assert len(calls) == 4
 
+    # Frontend npm test without frontend/package.json does not use auto fast-path.
+    npm_missing = goals.create({
+        "title": "Fix frontend view",
+        "objective": "Only touch `frontend/src/App.tsx`.\nRun `npm test`.",
+        "repository": "dddd2024/Nerelan",
+        "idempotency_key": "auto-fast-npm-missing",
+        "orchestration_mode": "agent_team",
+    })
+    (repo / "frontend" / "src").mkdir(parents=True)
+    (repo / "frontend" / "src" / "App.tsx").write_text("export const App = 1;\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "frontend-no-pkg")
+    planner.start(npm_missing.id, expected_revision=1, background=False)
+    assert len(calls) == 5
 
-def test_agent_plan_http_route_forwards_allow_fast_path_and_triggers_auto_fast_path(tmp_path):
+
+def test_agent_plan_http_route_triggers_auto_fast_path_for_scoped_draft(tmp_path):
     import threading
     from http.server import ThreadingHTTPServer
     from urllib.request import Request, urlopen

@@ -1053,17 +1053,8 @@ class _TaskHandler(BaseHTTPRequestHandler):
                 if action == "agent-plan":
                     if self.agent_planner is None:
                         raise TaskStoreError("agent_planner_unavailable")
-                    planner_kwargs: dict[str, Any] = {}
-                    if "fast_path_spec" in payload and payload["fast_path_spec"] is not None:
-                        if not isinstance(payload["fast_path_spec"], dict):
-                            raise TaskStoreError("agent_planner_fast_path_invalid")
-                        planner_kwargs["fast_path_spec"] = payload["fast_path_spec"]
-                    if "allow_fast_path" in payload:
-                        if not isinstance(payload["allow_fast_path"], bool):
-                            raise TaskStoreError("agent_planner_fast_path_invalid")
-                        planner_kwargs["allow_fast_path"] = payload["allow_fast_path"]
                     self._send_json(HTTPStatus.ACCEPTED,
-                                    self.agent_planner.start(segments[2], expected_revision=revision, **planner_kwargs))
+                                    self.agent_planner.start(segments[2], expected_revision=revision))
                     return
                 if action == "launch":
                     goal = self.goal_service.launch(
