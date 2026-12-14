@@ -1,0 +1,89 @@
+.folio {--ink:var(--ra-text);--subtle:var(--ra-text-tertiary);--key:var(--ra-accent-tone-blue)}
+.reader.folio #desktop-left-panel > :first-child {display:none}
+.folio[data-panel="closed"] #desktop-left-panel {width:100%!important}
+.folio[data-panel="closed"] [data-testid="desktop-split-container"] > :not(#desktop-left-panel) {display:none}
+.folio-open, .work-line, .work-agent, .work-files-heading, .work-files-heading span:last-child, .work-files summary, .work-log > button, .work-decision, .work-decision h2, .work-decision button, .work-meta {display:flex;align-items:center;gap:8px}
+.folio-open, .work-thread button, .work-thread summary {cursor:pointer}
+.folio-open {min-height:32px;padding-left:16px;border-left:1px solid var(--ra-border);font-size:13px}
+.folio-open:hover, .work-log > button:hover, .work-files-heading:hover span:last-child {color:var(--key)}
+.work-thread {max-width:700px;margin:clamp(28px,6vh,76px) auto 30px;overflow-wrap:anywhere;container-type:inline-size;color:var(--ink)}
+.work-thread h1 {font-size:29px;font-weight:650;line-height:1.4;letter-spacing:-.03em;margin:0 0 38px}
+.work-line {gap:14px;font-weight:600;font-size:16px;line-height:26px;flex-wrap:wrap}
+.work-agent svg {background:var(--ink);color:var(--ra-workspace);width:24px;height:24px;border-radius:7px;padding:4px;stroke-width:2.4}
+.work-line time,.work-log {font-size:13px;color:var(--subtle);font-weight:400}
+.work-log {padding:7px 0 11px}
+.work-log > button {min-height:32px;gap:4px;margin-left:-4px}
+.work-log > button[aria-expanded=true] svg,.work-files details[open] summary svg:last-child {transform:rotate(90deg)}
+#work-records:not(:empty) {margin:11px 0 8px;padding:7px 0 6px 17px;border-left:2px solid var(--ra-border)}
+.work-report {font-size:17px;line-height:1.95;text-wrap:pretty}
+.work-report code {font-family:ui-monospace,monospace;font-size:.85em;padding:2px 5px;background:var(--ra-light);border-radius:5px}
+.work-files {font-size:13px;background:color-mix(in srgb, var(--ra-light) 88%,var(--ra-text) 2%);margin:19px 0 20px;border-radius:15px;padding:5px 18px 10px;font-variant-numeric:tabular-nums}
+.work-files-heading {font-size:14px;min-height:46px;width:100%;font-weight:600;gap:9px}
+.work-files-heading span:last-child {margin-left:auto;color:var(--subtle);font-weight:400;font-size:13px;gap:5px}
+.work-files summary {cursor:pointer;min-height:41px;list-style:none;gap:12px}
+.work-files summary::-webkit-details-marker {display:none}
+.work-files summary:hover .work-file-name {text-decoration:underline;text-underline-offset:3px}
+.work-file-icon,.work-files summary svg:last-child {flex-shrink:0;color:var(--subtle)}
+.work-file-name {font-family:ui-monospace,monospace;font-size:13px;flex:1;min-width:0}
+.work-diff {margin:5px 0 12px;max-width:100%;overflow:auto}
+.work-diff p {color:var(--subtle);margin-block:8px}
+.diff-bar {display:flex;width:65px;height:7px;gap:2px;border-radius:2px;overflow:hidden}
+.diff-bar span:first-child {background:var(--ra-status-success)}
+.diff-bar span:last-child {background:var(--ra-status-error)}
+.work-decision {position:relative;gap:18px;justify-content:space-between;flex-wrap:wrap;margin:33px 0 0;padding-left:19px;border-left:3px solid var(--key)}
+.work-decision h2 {color:var(--key);font-size:15px;font-weight:600}
+.work-decision p {font-size:19px;font-weight:550;line-height:1.5;margin:6px 0 0}
+.work-decision button {font-size:14px;font-weight:500;min-height:39px;background:var(--key);color:var(--ra-workspace);border-radius:10px;padding:0 15px}
+.work-decision[data-issue=true] {border-color:var(--ra-status-error)}
+.work-decision[data-issue=true] h2 {color:var(--ra-status-error)}
+.work-decision button:hover {filter:brightness(.9)}
+.work-meta {margin-top:29px;gap:18px;flex-wrap:wrap;color:var(--subtle);font-size:12px}
+.work-meta > section {margin:0;padding:0}
+.work-meta:has(details[open]) > section {width:100%}
+@container (max-width:480px) {
+  .work-thread h1 {font-size:23px}
+  .work-report {font-size:16px;line-height:1.85}
+  .work-line {font-size:14px;gap:6px 11px}
+  .work-line time {font-size:12px}
+  .work-files {padding:3px 11px 6px;margin:15px 0}
+  .work-files summary {gap:7px;min-height:44px;font-size:12px}
+  .work-file-name {font-size:12px}
+  .diff-bar,.work-file-icon {display:none}
+  .work-decision {gap:14px;margin-top:24px;padding-left:14px}
+  .work-decision p {font-size:17px}
+  .work-meta {margin-top:19px}
+}
+@media(max-width:767px){.work-thread {margin:9px auto 26px}}
+
+/* Keep the tab treatment local to task detail. */
+.reader.folio #desktop-left-panel > :last-child {
+  padding: 0 28px 32px;
+}
+.reader.folio [aria-label="执行记录显示方式"] {
+  margin: 0 0 18px;
+}
+.reader.folio [role="tablist"] {
+  padding-inline: 12px;
+  height: 52px;
+}
+.reader.folio [role="tab"] {
+  color: var(--ra-text-tertiary);
+  height: 100%;
+  border-radius: 0;
+  border-bottom: 2px solid transparent;
+}
+.reader.folio [role="tab"][aria-selected="true"] {
+  background: transparent;
+  border-color: var(--ra-text);
+  color: var(--ra-text);
+  font-weight: 600;
+}
+@container (width < 300px) {
+  .reader.folio [aria-label="工作区分区"] button {
+    padding-inline: 6px;
+    font-size: 13px;
+  }
+  .reader.folio [aria-label="工作区分区"] button svg {
+    display: none;
+  }
+}

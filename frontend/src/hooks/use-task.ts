@@ -274,7 +274,7 @@ function _toTask(raw: Record<string, unknown> | undefined): Task {
       (String(source.executionId ?? source.execution_id ?? raw.execution_id ?? "") ||
         undefined) as Task["executionId"],
     failureClassification:
-      (String((raw as { failure_classification?: string }).failure_classification ?? "") ||
+      (String(source.failureClassification ?? raw.failure_classification ?? "") ||
         undefined) as Task["failureClassification"],
     validationCommandId,
     validationExitCode: (source.validationExitCode ?? source.validation_exit_code ?? raw.validation_exit_code) as number | undefined,

@@ -139,7 +139,8 @@ describe("task list rows", () => {
       testStatus: "PENDING", workflowStatus: "UNKNOWN",
     }} isLoading={false} isError={false} />);
     const summary = screen.getByTestId("task-thread-summary");
-    expect(within(summary).getByText("审查缺少独立性：请配置与实施者独立的审查者后再试。"))
+    expect(within(summary).getByText("审查缺少独立性"))
       .toHaveAttribute("title", "review_not_independent");
+    expect(within(summary).getByText("查看任务失败原因和执行记录")).toBeVisible();
   });
 });
