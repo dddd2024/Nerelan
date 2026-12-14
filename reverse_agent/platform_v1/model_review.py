@@ -698,6 +698,28 @@ def verified_evidence(store, task, run, *, require_accept=True, receipt_only=Fal
         raise TaskStoreError("model_review_evidence_invalid") from exc
 
 
+_USAGE_FIELDS = ("input_units", "output_units", "reasoning_units", "cache_read_units", "cache_write_units")
+
+
+def _review_usage_units(usage):
+    """Normalize a transport usage dict for persistence; unknown stays None, never zero."""
+    if not isinstance(usage, dict):
+        return dict.fromkeys(_USAGE_FIELDS)
+    units = {}
+    for field in _USAGE_FIELDS:
+        value = usage.get(field)
+        units[field] = value if type(value) is int and value >= 0 else None
+    return units
+
+
+def _review_usage_status(units):
+    """OBSERVED needs both input and output known; exactly one is PARTIAL; else UNKNOWN."""
+    known = (units["input_units"] is not None, units["output_units"] is not None)
+    if all(known):
+        return "OBSERVED"
+    return "PARTIAL" if any(known) else "UNKNOWN"
+
+
 def execute_review(service, task_id, workspace_root, lease):
     from .durable_execution import _check_crash_seam
     from .task_execution import TaskExecutionOutcome
@@ -810,10 +832,11 @@ def execute_review(service, task_id, workspace_root, lease):
                     from .model_review_transport import review
                     reply = review(prompt, resolution, service.lease_provider, groups=groups)
                     reply.update(binding_ref=task.binding_ref, execution_id=task.execution_id)
+                    usage = _review_usage_units(reply.get("usage"))
                     store.append_usage_observation(task_id, observation_id=reply["request_id"],
                         execution_id=task.execution_id, role="reviewer", model_id=reply["actual_models"][0],
                         provider_id=resolution.provider_id, source_kind="assistant_message",
-                        source_id=reply["request_id"], status="UNKNOWN")
+                        source_id=reply["request_id"], status=_review_usage_status(usage), **usage)
                 else:
                     reply = executor.execute_review_prepared(prepared, store, task_id=task_id, prompt=prompt)
             except Exception as exc:
