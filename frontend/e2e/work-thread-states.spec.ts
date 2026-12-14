@@ -8,10 +8,10 @@ test("blocked and running tasks show their real reasons and allow read-only work
   });
   const tab = (name: string) => p.getByRole("tab", { name, exact: true });
   const panel = p.getByRole("tabpanel");
-  for (const [id, rows, state, category, proof, detail, initial] of [
-    ["codex-quota-blocked", 4, "外部阻塞", "执行器", "rate_limit_exceeded", "上游配额耗尽", "检查与证据"],
-    ["rework-required", 3, "需要返工", "审计", "REJECTED", "缺少来源", "检查与证据"],
-    ["frontend-v1", 3, "运行中", "本地检查", "vitest", "运行中", "执行记录"],
+  for (const [id, rows, state, category, proof, detail, initial, defaultOpen] of [
+    ["codex-quota-blocked", 4, "外部阻塞", "执行器", "rate_limit_exceeded", "上游配额耗尽", "检查与证据", true],
+    ["rework-required", 3, "需要返工", "审计", "REJECTED", "缺少来源", "检查与证据", true],
+    ["frontend-v1", 3, "运行中", "本地检查", "vitest", "运行中", "执行记录", false],
   ] as const) {
     await open(p, "/tasks/task-" + id);
     await settle(p);
@@ -28,12 +28,21 @@ test("blocked and running tasks show their real reasons and allow read-only work
     await tab("检查与证据").press("Enter");
     const evidence = panel.getByTestId("evidence-panel");
     const receipt = evidence.getByRole("button", { name: new RegExp(category) });
-    await expect(receipt).toHaveAttribute("aria-expanded", "false");
+    const details = evidence.getByRole("region", { name: new RegExp(category) });
+    await expect(receipt).toHaveAttribute("aria-expanded", String(defaultOpen));
+    await expect(evidence.getByRole("button", { expanded: true })).toHaveCount(defaultOpen ? 1 : 0);
     if (id === "codex-quota-blocked") await expect(evidence).toContainText("1 失败");
+    if (defaultOpen) {
+      await expect(details).toContainText(proof);
+      await expect(details).toContainText(detail);
+      await receipt.press("Enter");
+      await expect(receipt).toHaveAttribute("aria-expanded", "false");
+    }
+    await expect(details).toHaveCount(0);
     await receipt.press("Enter");
     await expect(receipt).toHaveAttribute("aria-expanded", "true");
-    await expect(evidence).toContainText(proof);
-    await expect(evidence).toContainText(detail);
+    await expect(details).toContainText(proof);
+    await expect(details).toContainText(detail);
     await tab("检查与证据").focus();
     await p.keyboard.press("End");
     await expect(panel.getByTestId("permissions-panel")).toBeVisible();
