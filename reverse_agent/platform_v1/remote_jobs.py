@@ -73,6 +73,7 @@ def _positive(value, name):
 class RemoteJobProfile:
     ssh_alias: str
     remote_root: str
+    allowed_root: str
     local_root: Path
     scan_roots: tuple[Path, ...]
     max_concurrent: int = 1
@@ -85,8 +86,12 @@ class RemoteJobProfile:
 
     def __post_init__(self):
         _relative(self.remote_root)
-        if self.remote_root != "wjc" and not self.remote_root.startswith("wjc/"):
-            raise ValueError("remote_root must be wjc or beneath wjc/")
+        # allowed_root names the remote containment boundary every path check
+        # enforces: remote_root must equal it or lie directly beneath it.
+        _relative(self.allowed_root)
+        if (self.remote_root != self.allowed_root
+                and not self.remote_root.startswith(self.allowed_root + "/")):
+            raise ValueError("remote_root must equal allowed_root or lie beneath <allowed_root>/")
         if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._-]*", self.ssh_alias):
             raise ValueError("invalid ssh_alias")
         for name in ("max_concurrent", "max_wall_seconds", "max_upload_bytes",
@@ -151,13 +156,13 @@ import base64, glob, hashlib, json, os, pathlib, signal, subprocess, sys, time
 p = json.loads(sys.argv[1])
 root = pathlib.Path.home() / p['root']
 job = root / p['job_id']
-home_wjc = pathlib.Path.home() / 'wjc'
+home_allowed = pathlib.Path.home() / p['allowed_root']
 def safe(path):
     # Reject symlinks in every existing component, including the configured root.
     for part in [path, *path.parents]:
         if part.is_symlink():
             raise ValueError('remote symlink refused')
-    path.resolve().relative_to(home_wjc.resolve())
+    path.resolve().relative_to(home_allowed.resolve())
     return path
 safe(job)
 job.mkdir(parents=True, exist_ok=True)
@@ -781,8 +786,8 @@ class RemoteJobBroker:
 
     def _remote(self, receipt, op):
         request = receipt["request"]
-        data = {"op": op, "root": self.profile.remote_root, "job_id": receipt["job_id"],
-                "digest": receipt["request_digest"], "now": self.clock(),
+        data = {"op": op, "root": self.profile.remote_root, "allowed_root": self.profile.allowed_root,
+                "job_id": receipt["job_id"], "digest": receipt["request_digest"], "now": self.clock(),
                 "command": request["command"], "outputs": request["outputs"],
                 "wall": request["max_wall_seconds"], "cap": self.profile.max_download_bytes,
                 "fallback_launched_at": receipt.get("launch_attempted_at", receipt["discovered_at"]),
