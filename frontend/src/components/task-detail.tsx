@@ -1,5 +1,5 @@
 import { PanelRight, X } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "react-router";
 import {
   BarChart2,
@@ -77,9 +77,11 @@ function renderWorkspacePane(
 }
 
 /** Keep the single tab stop reachable by arrows, Home and End. */
-function movePane(event: React.KeyboardEvent<HTMLDivElement>) {
-  const items = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>("button[role=tab]"));
-  const index = items.indexOf(event.target as HTMLButtonElement);
+function movePane(event: React.KeyboardEvent<HTMLButtonElement>) {
+  const list = event.currentTarget.closest('[role="tablist"]');
+  if (!list) return;
+  const items = Array.from(list.querySelectorAll<HTMLButtonElement>('button[role="tab"]'));
+  const index = items.indexOf(event.currentTarget);
   if (index === -1) return;
   const next = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1 :
     event.key === "ArrowRight" ? (index + 1) % items.length :
@@ -98,7 +100,6 @@ function RightPanelTabList({
   return (
     <div
       role="tablist"
-      onKeyDown={movePane}
       aria-label="工作区分区"
       className="flex min-h-10 items-center gap-0.5 px-1.5 [container-type:inline-size]"
     >
@@ -114,6 +115,7 @@ function RightPanelTabList({
             aria-selected={selected}
             aria-controls={`tabpanel-${tab.id}`}
             tabIndex={selected ? 0 : -1}
+            onKeyDown={movePane}
             onClick={() => setRightTab(tab.id)}
             className={cn(
               "flex h-8 items-center gap-1.5 rounded-md px-2.5 text-sm font-medium",
@@ -173,8 +175,26 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
   const breakpoint = useBreakpoint();
   const isDesktop = breakpoint === "desktop";
   const splitContainerRef = useRef<HTMLDivElement>(null);
+  const detailRef = useRef<HTMLElement>(null);
   const platformStatus = usePlatformStatus();
   const publication = usePublishTask(task?.id ?? "");
+
+  const closeSide = useCallback(() => {
+    setSideOpen(false);
+    requestAnimationFrame(() => document.getElementById("workspace-opener")?.focus());
+  }, []);
+
+  useEffect(() => {
+    if (!isDesktop || !sideOpen || customEditorOpen) return;
+    const onEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented || !(event.target instanceof Node) ||
+        !detailRef.current?.contains(event.target)) return;
+      event.preventDefault();
+      closeSide();
+    };
+    document.addEventListener("keydown", onEscape);
+    return () => document.removeEventListener("keydown", onEscape);
+  }, [isDesktop, sideOpen, customEditorOpen, closeSide]);
 
   useEffect(() => {
     if (!isDragging) return;
@@ -354,10 +374,6 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
     </section>
   );
 
-  const closeSide = () => {
-    setSideOpen(false);
-    requestAnimationFrame(() => document.getElementById("workspace-opener")?.focus());
-  };
   const narrative = (
     <TaskProgress
       key={displayTask.id}
@@ -377,9 +393,7 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
       data-testid="task-detail"
       className="reader folio flex h-full min-h-0 flex-col"
       data-panel={isDesktop && sideOpen ? "open" : "closed"}
-      onKeyDown={(e) => {
-        if (isDesktop && sideOpen && e.key === "Escape" && !customEditorOpen) closeSide();
-      }}
+      ref={detailRef}
     >
       <header className="flex max-h-[46%] shrink-0 flex-col gap-2 overflow-y-auto border-b border-ra-border px-4 py-3 md:px-7 md:py-4" data-testid="task-detail-header">
         <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
@@ -546,7 +560,6 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
           <div
             role="tablist"
-            onKeyDown={movePane}
             aria-label="移动工作区"
             className="grid shrink-0 grid-cols-[1.2fr_1.2fr_1fr_1fr] items-center border-b border-ra-border"
           >
@@ -620,6 +633,7 @@ function MobileTab({
       aria-selected={selected}
       aria-controls={`mobile-panel-${id}`}
       tabIndex={selected ? 0 : -1}
+      onKeyDown={movePane}
       onClick={onSelect}
       className={cn(
         "flex min-w-0 items-center justify-center gap-1.5 py-1.5 text-[13px] font-medium max-[470px]:[&_svg]:hidden",

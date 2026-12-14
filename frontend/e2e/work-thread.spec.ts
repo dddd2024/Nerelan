@@ -3,7 +3,13 @@ test("Only read controls, disclosure and keyboard navigation on #114",async({app
  test.setTimeout(90000);
  const requests: string[] = [];
  p.on("request",request=>{if(!["GET","HEAD","OPTIONS"].includes(request.method()))requests.push(request.method())});
- await open(p,"/tasks/task-pr114-provider-free");await settle(p);await disableMotion(p);
+ await open(p, "/tasks");
+ const task = p.getByTestId("task-card-task-pr114-provider-free");
+ await expect(task).toBeVisible();
+ await task.press("Enter");
+ await expect(p).toHaveURL(/\/tasks\/task-pr114-provider-free$/);
+ await settle(p);
+ await disableMotion(p);
  const story = p.locator(".work-thread");
  const disclosure = story.locator(".work-log > button");
  const tab=(suffix:string)=>p.locator("#"+(isMobile?"mobile-":"")+"tab-"+suffix);
@@ -38,11 +44,37 @@ test("Only read controls, disclosure and keyboard navigation on #114",async({app
  await p.getByTestId("evidence-panel").getByRole("button",{name:/审计/}).click();
  await expect(p.getByText("ACCEPTED a1b2c3d",{exact:true})).toBeVisible();
  await expect(p.getByTestId("evidence-panel")).toContainText("4 通过");
- await tab("evidence").press("End");
- await expect(tab("authority")).toBeFocused();
+ const tablist = tab("evidence").locator("..");
+ const expectSelected = async (name: string) => {
+   await expect(tab(name)).toBeFocused();
+   await expect(tab(name)).toHaveAttribute("aria-selected", "true");
+   await expect(tablist.locator('button[role="tab"][tabindex="0"]')).toHaveCount(1);
+ };
+ await tab("evidence").focus();
+ await p.keyboard.press("ArrowRight");
+ await expectSelected("authority");
+ await p.keyboard.press("ArrowRight");
+ await expectSelected(isMobile ? "activity" : "changes");
+ await p.keyboard.press("ArrowLeft");
+ await expectSelected("authority");
+ await p.keyboard.press("Home");
+ await expectSelected(isMobile ? "activity" : "changes");
+ await p.keyboard.press("End");
+ await expectSelected("authority");
  await expect(p.getByTestId("permissions-panel")).toBeVisible();
- if(isMobile)await p.keyboard.press("Home");
- else{
+ if (isMobile) {
+    await p.keyboard.press("Home");
+    await expectSelected("activity");
+ } else {
+    const opener = p.locator("#workspace-opener");
+    await p.getByRole("button", { name: "编辑权限" }).press("Enter");
+    const editor = p.getByRole("dialog", { name: "自定义策略编辑器" });
+    await expect(editor).toBeVisible();
+    await p.keyboard.press("Escape");
+    await expect(opener).toHaveAttribute("aria-expanded", "true");
+    await expect(editor).toBeVisible();
+    await editor.getByRole("button", { name: "关闭", exact: true }).click();
+    await expect(editor).not.toBeVisible();
     await p.keyboard.press("Escape");
     await expect(p.locator("#workspace-opener")).toBeFocused();
     await expect(p.getByTestId("permissions-panel")).not.toBeVisible();
