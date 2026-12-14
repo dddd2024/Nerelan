@@ -224,7 +224,7 @@ function TaskReviewBench({ task, isLoading, isError, error }: TaskDetailProps) {
 
   const head = displayTask.draftPr?.headSha ?? "";
   const recordedHead = /^[0-9a-f]{40}$/i.test(head) ? head.toLowerCase() : "";
-  const hasInlineDiff = displayTask.changes.some((file) => Boolean(file.diff?.trim()));
+  const reviewDiffUrl = githubPrFilesUrl(displayTask.draftPr, displayTask.repository);
   const stale = Boolean(proof.verified && displayTask.draftPr && proof.head !== recordedHead);
   const failed = displayTask.testStatus === "FAIL" || proof.status === "FAILED";
   const verification = failed ? t("测试未通过", "Tests failed") : stale ? t("测试未与此 PR 版本核对", "Tests not verified for this PR revision")
@@ -281,8 +281,7 @@ function TaskReviewBench({ task, isLoading, isError, error }: TaskDetailProps) {
             rel="noreferrer"
             className="inline-flex items-center gap-1 text-ra-accent hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent"
           >
-            {en ? "Draft PR" : "草稿 PR"} #{displayTask.draftPr.number}
-            {changedPaths.length > 0 && !hasInlineDiff ? t(" · 查看差异", " · View diff") : ""}
+            PR #{displayTask.draftPr.number}
             <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
           </a>
           {recordedHead && <span className="text-xs text-ra-text-secondary" title={head} data-testid="task-draft-pr-version">
@@ -353,13 +352,13 @@ function TaskReviewBench({ task, isLoading, isError, error }: TaskDetailProps) {
       </div>
       {PANES.map(({id}) => <section key={id} role="tabpanel" className="bench-content" id={"bench-panel-" + id} hidden={id !== pane}
         aria-labelledby={"bench-tab-" + id}>
-        {id === "changes" ? <ReviewFiles files={displayTask.changes} en={en} />
+        {id === "changes" ? <ReviewFiles files={displayTask.changes} en={en} reviewDiffUrl={reviewDiffUrl} />
         : id === "evidence" ? <>
           {hasFunctionalDetails && displayTask.functionalValidation && <details className="bench-meta">
             <summary>{stale ? t("旧版本测试", "Tests from earlier revision") : t("功能测试详情", "Functional test details")}</summary>
             <FunctionalValidationView evidence={displayTask.functionalValidation} executor={displayTask.executor} locale={locale} />
           </details>}
-          {(displayTask.evidence.length > 0 || !hasFunctionalDetails) && <EvidencePanel evidence={displayTask.evidence} />}
+          {(displayTask.evidence.length > 0 || !hasFunctionalDetails) && <EvidencePanel evidence={displayTask.evidence} revealFirstFailure />}
         </> : id === "activity" ? <><ActivityStream events={displayTask.activity} showAllOnOpen />{threadSummary}</>
           : <><div className="bench-permission"><span>{risk.label} · {authorityStatusLabel(displayTask.authorityStatus)}</span>
               <button type="button" className="bench-pr" ref={editRef} onClick={() => {
@@ -375,7 +374,27 @@ function TaskReviewBench({ task, isLoading, isError, error }: TaskDetailProps) {
   </main>;
 }
 
-function ReviewFiles({ files, en }: { files: ChangedFile[]; en: boolean }) {
+/** A publication receipt identifies a PR; it does not tell us its current status. */
+function githubPrFilesUrl(pr: Task["draftPr"], repository?: string): string | undefined {
+  if (!pr || !repository) return undefined;
+  try {
+    const url = new URL(pr.url);
+    const match = /^\/([a-z0-9_.-]+\/[a-z0-9_.-]+)\/pull\/(\d+)\/?$/i.exec(url.pathname);
+    if (url.origin !== "https://github.com" || url.username || url.password ||
+        !match || match[1]?.toLowerCase() !== repository.toLowerCase() || match[2] !== String(pr.number)) {
+      return undefined;
+    }
+    return "https://github.com" + url.pathname.replace(/\/$/, "") + "/files";
+  } catch {
+    return undefined;
+  }
+}
+
+function ReviewFiles({ files, en, reviewDiffUrl }: {
+  files: ChangedFile[];
+  en: boolean;
+  reviewDiffUrl?: string;
+}) {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [query, setQuery] = useState("");
   const firstDiff = files.findIndex((file) => Boolean(file.diff?.trim()));
@@ -402,6 +421,13 @@ function ReviewFiles({ files, en }: { files: ChangedFile[]; en: boolean }) {
     </div>
     {firstDiff < 0 && <p className="bench-file-note" data-testid="changes-metadata-only">
       {en ? "Only the changed file list is available." : "当前只收到变更文件清单。"}
+      {reviewDiffUrl && <>{" "}
+        <a href={reviewDiffUrl} target="_blank" rel="noreferrer"
+          className="inline-flex min-h-6 items-center gap-1 text-ra-accent underline-offset-2 hover:underline">
+          {en ? "View diff on GitHub" : "在 GitHub 查看差异"}
+          <ExternalLink size={13} aria-hidden="true" />
+        </a>
+      </>}
     </p>}
     {visible.length === 0 ? <p className="bench-empty">{en ? "No files match the filter." : "没有匹配的文件。"}</p>
       : <div className="bench-files">{visible.map(({ file, index: i }) => {

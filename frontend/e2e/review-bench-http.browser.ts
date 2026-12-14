@@ -234,16 +234,22 @@ test("recorded PR SHA controls proof wording and metadata-only files never prete
   for (const withPR of [true, false]) {
     await p.goto(withPR ? "/tasks/synth-metadata-pr" : "/tasks/synth-metadata-local");
     const panel = p.getByRole("tabpanel");
-    await expect(panel.getByTestId("changes-metadata-only")).toHaveText("当前只收到变更文件清单。");
+    const note = panel.getByTestId("changes-metadata-only");
+    await expect(note).toContainText("当前只收到变更文件清单。");
+    const filesLink = note.getByRole("link", { name: "在 GitHub 查看差异" });
     await expect(panel.getByTestId(/^changes-file-/)).toHaveCount(changedPaths.length);
     await expect(panel.getByRole("button", { name: /range-check/ })).toHaveCount(0);
     await expect(panel.getByTestId("diff-viewer")).toHaveCount(0);
     const link = p.getByTestId("task-draft-pr").getByRole("link");
     if (withPR) {
-      await expect(link).toHaveAccessibleName(/草稿 PR #732.*查看差异/);
+      await expect(link).toHaveAccessibleName("PR #732");
+      await expect(filesLink).toHaveAttribute("href", destination + "/files");
       await expect(link).toHaveAttribute("href", destination);
       await expect(version).toHaveText("记录版本 bbbbbbbb");
       await expect(check).toHaveText("功能测试通过");
-    } else await expect(link).toHaveCount(0);
+    } else {
+      await expect(link).toHaveCount(0);
+      await expect(filesLink).toHaveCount(0);
+    }
   }
 });

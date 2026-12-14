@@ -174,7 +174,7 @@ describe("Task Draft PR publication flow", () => {
     await user.click(publish);
 
     const draft = await screen.findByTestId("task-draft-pr");
-    expect(within(draft).getByRole("link", { name: /草稿 PR #732/ })).toHaveAttribute("href", COMPLETE_PUBLICATION.pr_url);
+    expect(within(draft).getByRole("link", { name: "PR #732" })).toHaveAttribute("href", COMPLETE_PUBLICATION.pr_url);
     expect(screen.queryByRole("button", { name: "发布草稿 PR" })).not.toBeInTheDocument();
     expect(taskReads).toBeGreaterThanOrEqual(2);
     expect(publishBodies).toEqual([
@@ -188,7 +188,11 @@ describe("Task Draft PR publication flow", () => {
     ]);
   });
 
-  it("restores an existing completed Draft PR on the first server read", async () => {
+  it.each([
+    [COMPLETE_PUBLICATION.pr_url, true],
+    ["https://github.com/other/project/pull/732", false],
+    ["https://github.com/dddd2024/Nerelan/pull/733", false],
+  ])("links reviewed file metadata only to the matching GitHub PR: %s", async (prUrl, hasDiffLink) => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -196,7 +200,7 @@ describe("Task Draft PR publication flow", () => {
         const method = init?.method ?? "GET";
         if (url.endsWith("/api/platform/status")) return jsonResponse(platformStatus());
         if (url.endsWith(`/api/tasks/${TASK_ID}`) && method === "GET") {
-          return jsonResponse(taskResponse(COMPLETE_PUBLICATION));
+          return jsonResponse(taskResponse({ ...COMPLETE_PUBLICATION, pr_url: prUrl }));
         }
         throw new Error(`unexpected fetch: ${method} ${url}`);
       }),
@@ -205,8 +209,12 @@ describe("Task Draft PR publication flow", () => {
     renderWithProviders(<Harness />);
 
     const draft = await screen.findByTestId("task-draft-pr");
-    const link = within(draft).getByRole("link", { name: /草稿 PR #732/ });
-    expect(link).toHaveAttribute("href", COMPLETE_PUBLICATION.pr_url);
+    const link = within(draft).getByRole("link", { name: "PR #732" });
+    expect(link).toHaveAttribute("href", prUrl);
+    const note = screen.getByTestId("changes-metadata-only");
+    const files = within(note).queryByRole("link", { name: "在 GitHub 查看差异" });
+    if (hasDiffLink) expect(files).toHaveAttribute("href", prUrl + "/files");
+    else expect(files).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "发布草稿 PR" })).not.toBeInTheDocument();
   });
 
