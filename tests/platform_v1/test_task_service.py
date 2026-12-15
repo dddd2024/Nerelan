@@ -2666,6 +2666,61 @@ def test_agent_runs_listing_and_detail_over_http(task_server) -> None:
     assert status == 404
 
 
+@pytest.mark.parametrize(
+    ("scenario", "reason", "refusal"),
+    [
+        ("bad_contract", "RESUME_ARTIFACT_CONTRACT_INVALID", "artifact_evidence_invalid"),
+        ("paused", "QUOTA_RESUME_REQUIRES_READMISSION", "quota_pause_requires_readmission"),
+        ("resuming", "QUOTA_RESUME_ALREADY_STARTED", "quota_resume_dispatch_ambiguous"),
+    ],
+)
+def test_run_detail_has_read_only_recovery_reason(task_server, scenario, reason, refusal):
+    base, server = task_server
+    store = server.RequestHandlerClass.store
+    task = store.create_task(title="interrupted call fixture", executor_kind="deterministic_fixture")
+    lease = store._acquire_durable_lease(
+        task_id=task.id, execution_id=task.execution_id, lease_owner="original-worker",
+        execution_authority_sha="test_authority", planning_sha="test_planning",
+    )
+    store._accept_checkpoint(lease.run_id, "PRE_PLANNER", "", 1, lease.owner, lease.epoch)
+    store.set_state(task.id, "RUNNING")
+    store._record_external_operation(
+        operation_key=f"single-exec-{task.id}",
+        idempotency_key=f"single-exec-{task.id}-{task.execution_id}",
+        request_digest="synthetic-call", run_id=lease.run_id, task_id=task.id,
+        owner=lease.owner, epoch=lease.epoch,
+    )
+    store._reconcile_expired_runs(now_ms=lease.expiry_ms + 1, max_age_ms=1000)
+    assert store.get_task(task.id).status == "INTERRUPTED"
+    if scenario == "bad_contract":
+        store._conn.execute(
+            "INSERT INTO task_evidence (id, task_id, category, label, value, status, detail, raw_json_digest) "
+            "VALUES ('malformed-frozen', ?, 'ArtifactContract', 'approved_goal_artifact', "
+            "'not-a-digest', 'APPROVED', 'not-json', 'not-a-digest')",
+            (task.id,),
+        )
+    else:
+        store._conn.execute(
+            "INSERT INTO quota_partial_checkpoints VALUES (?, ?, ?, ?, '{}')",
+            ("quota-fixture", lease.run_id, lease.epoch, scenario.upper()),
+        )
+
+    store._conn.execute("PRAGMA query_only=ON")
+    changes_before = store._conn.total_changes
+    code, detail = _req(base, "GET", f"/api/runs/{task.id}")
+    assert code == 200 and detail["task_id"] == task.id
+    assert detail["status"] == "INTERRUPTED"
+    assert detail["controls"]["resume"] == {
+        "action": "RESUME", "scope": "DURABLE_RECOVERY",
+        "availability": "UNAVAILABLE", "reason_code": reason,
+    }
+    assert store._conn.total_changes == changes_before
+    store._conn.execute("PRAGMA query_only=OFF")
+    code, error = _req(base, "POST", f"/api/tasks/{task.id}/resume", {})
+    assert code == 409 and refusal in error["error"]
+    assert store.get_task(task.id).status == "INTERRUPTED"
+
+
 def test_new_read_model_routes_fail_closed_on_unknown_paths(task_server) -> None:
     base, _ = task_server
     status, _ = _req(base, "GET", "/api/inbox/extra/segments")

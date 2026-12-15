@@ -36,6 +36,7 @@ from .run_store import (
     TaskStore,
     TaskStoreError,
     _row_to_durable_run,
+    _single_dispatch_idempotency_key,
 )
 from .repository_workspace import (
     RepositoryWorkspaceError,
@@ -1399,7 +1400,7 @@ class DurableExecutionService:
         if validation_only_input(self.store.get_task(task_id)):
             return self._validate_input_without_roles(task_id, lease)
 
-        idempotency_key = f"single-exec-{task_id}-{run.execution_id}"
+        idempotency_key = _single_dispatch_idempotency_key(task_id, run.execution_id)
         request_digest = _digest(_json_payload({
             "task_id": task_id,
             "execution_id": run.execution_id,
@@ -3502,7 +3503,7 @@ class DurableExecutionService:
         )
 
         executor_kwargs = self._build_executor_kwargs(task)
-        idempotency_key = f"single-exec-{task_id}-{run.execution_id}"
+        idempotency_key = _single_dispatch_idempotency_key(task_id, run.execution_id)
         partial = self.store._conn.execute(
             "SELECT checkpoint_id FROM quota_partial_checkpoints WHERE run_id=? AND state='RESUMING'",
             (lease.run_id,)).fetchone()

@@ -180,6 +180,88 @@ def test_durable_observation_is_bounded_and_read_only(read_model) -> None:
     assert store._get_durable_run(lease.run_id).run_id == observation.run_id
 
 
+@pytest.mark.parametrize(
+    ("scenario", "availability", "reason"),
+    [
+        ("no_receipt", "AVAILABLE", "INTERRUPTED_DURABLE_READY"),
+        ("unrelated_pending", "AVAILABLE", "INTERRUPTED_DURABLE_READY"),
+        ("old_execution_pending", "AVAILABLE", "INTERRUPTED_DURABLE_READY"),
+        ("matching_pending", "UNAVAILABLE", "SINGLE_DISPATCH_RECEIPT_EXISTS"),
+        ("matching_success", "UNAVAILABLE", "SINGLE_DISPATCH_RECEIPT_EXISTS"),
+        ("completed_task", "UNAVAILABLE", "STATUS_NOT_INTERRUPTED"),
+        ("post_planner", "AVAILABLE", "INTERRUPTED_DURABLE_READY"),
+        ("quota_paused", "UNAVAILABLE", "QUOTA_RESUME_REQUIRES_READMISSION"),
+        ("quota_resuming", "UNAVAILABLE", "QUOTA_RESUME_ALREADY_STARTED"),
+    ],
+)
+def test_resume_control_reads_exact_dispatch_journal_after_reopen(
+    tmp_path, scenario, availability, reason
+) -> None:
+    path = tmp_path / "tasks.db"
+    store = TaskStore(path)
+    task = store.create_task(
+        title="same interrupted task",
+        executor_kind="deterministic_fixture",
+        orchestration_mode="single",
+    )
+    lease = store._acquire_durable_lease(
+        task_id=task.id, execution_id=task.execution_id, lease_owner="worker",
+        expiry_ms=60_000,
+    )
+    store._accept_checkpoint(lease.run_id, "PRE_PLANNER", "", 1, lease.owner, lease.epoch)
+    store.set_state(task.id, "RUNNING")
+    if scenario != "no_receipt":
+        # Match the recorded wire value independently of the projection helper.
+        work = "other-role" if scenario == "unrelated_pending" else "single-exec"
+        execution = "old-execution" if scenario == "old_execution_pending" else task.execution_id
+        receipt = store._record_external_operation(
+            operation_key=f"{work}-{task.id}",
+            idempotency_key=f"{work}-{task.id}-{execution}",
+            request_digest="synthetic-call",
+            run_id=lease.run_id, task_id=task.id, owner=lease.owner, epoch=lease.epoch,
+        )
+        if scenario == "matching_success":
+            store._reconcile_external_operation(
+                operation_id=receipt.operation_id, external_operation_id="settled-fixture",
+                result_state="success", run_id=lease.run_id, owner=lease.owner, epoch=lease.epoch,
+            )
+    if scenario == "post_planner":
+        store._accept_checkpoint(lease.run_id, "POST_PLANNER", "saved", 1, lease.owner, lease.epoch)
+    if scenario == "completed_task":
+        store.set_state(task.id, "VALIDATING")
+        store.set_state(task.id, "READY_FOR_REVIEW_FIXTURE")
+    store._conn.close()
+
+    store = TaskStore(path)
+    try:
+        if scenario != "completed_task":
+            store._reconcile_expired_runs(now_ms=lease.expiry_ms + 1, max_age_ms=1000)
+            assert store.get_task(task.id).status == "INTERRUPTED"
+        if scenario in {"quota_paused", "quota_resuming"}:
+            store._conn.execute(
+                "INSERT INTO quota_partial_checkpoints VALUES (?, ?, ?, ?, '{}')",
+                ("quota-fixture", lease.run_id, lease.epoch, scenario.removeprefix("quota_").upper()),
+            )
+        model = RunReadModel(store=store, control_store=PlatformControlStore(store))
+        store._conn.execute("PRAGMA query_only=ON")
+        statements = []
+        store._conn.set_trace_callback(statements.append)
+        before = store._conn.total_changes
+        run = model.run_detail(task.id)
+        assert run["task_id"] == task.id
+        if scenario != "completed_task":
+            assert run["status"] == "INTERRUPTED"
+        assert store._conn.total_changes == before
+        assert statements and all(stmt.lstrip().upper().startswith("SELECT ") for stmt in statements)
+        assert run["controls"]["resume"] == {
+            "action": "RESUME",
+            "scope": "DURABLE_RECOVERY",
+            "availability": availability,
+            "reason_code": reason,
+        }
+    finally:
+        store._conn.close()
+
 def test_structured_activity_allowlist_never_returns_raw_metadata_or_log(read_model) -> None:
     model, store, _ = read_model
     task = store.create_task(title="allowlisted activity")

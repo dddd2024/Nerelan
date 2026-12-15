@@ -137,6 +137,10 @@ def _short_uuid() -> str:
 ORPHANED_PREPARATION = "orphaned_preparation"
 
 
+def _single_dispatch_idempotency_key(task_id: str, execution_id: str) -> str:
+    return f"single-exec-{task_id}-{execution_id}"
+
+
 def pre_dispatch_interruption(conn: sqlite3.Connection, task: Any, *, now_ms: int | None = None,
                               own_claim: bool = False) -> bool:
     """True when nothing of the task's latest attempt was dispatched and nothing can still be live.
@@ -775,6 +779,15 @@ class TaskStore:
             "CREATE INDEX IF NOT EXISTS idx_task_evidence_task ON task_evidence(task_id)")
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_task_changed_files_task ON task_changed_files(task_id)")
+
+        # Keep run-detail polling and the fenced journal lookup bounded. These
+        # indexes do not change uniqueness, prior receipts, or checkpoint states.
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_external_operations_idempotency_key "
+            "ON durable_external_operations(idempotency_key)")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_quota_partial_run_state "
+            "ON quota_partial_checkpoints(run_id, state)")
 
         # Backfill run_id + task_id for any pre-existing external ops rows.
         _ext_cols = {
@@ -3161,6 +3174,37 @@ class TaskStore:
             raise TaskStoreError(
                 f"recover_durable_lease_failed:{exc}"
             ) from exc
+    @staticmethod
+    def _external_operation_key_exists(
+        reader: sqlite3.Connection | sqlite3.Cursor, idempotency_key: str
+    ) -> bool:
+        # The key alone is authoritative; any existing state (or digest conflict)
+        # prevents rerunning the same call.
+        return reader.execute(
+            "SELECT 1 FROM durable_external_operations WHERE idempotency_key = ? LIMIT 1",
+            (idempotency_key,),
+        ).fetchone() is not None
+
+    def single_dispatch_resume_blocker(self, task_id: str, run: DurableRunObservation) -> str:
+        """Read known manual-resume blockers without taking a write lease."""
+        with self._lock:
+            if run.recovery_classification == "quota_wait":
+                return "QUOTA_RESUME_REQUIRES_READMISSION"
+            for state, reason in (
+                ("PAUSED", "QUOTA_RESUME_REQUIRES_READMISSION"),
+                ("RESUMING", "QUOTA_RESUME_ALREADY_STARTED"),
+            ):
+                if self._conn.execute(
+                    "SELECT 1 FROM quota_partial_checkpoints WHERE run_id = ? AND state = ? LIMIT 1",
+                    (run.run_id, state),
+                ).fetchone() is not None:
+                    return reason
+            if self._external_operation_key_exists(
+                self._conn, _single_dispatch_idempotency_key(task_id, run.execution_id),
+            ):
+                return "SINGLE_DISPATCH_RECEIPT_EXISTS"
+            return ""
+
     def _external_operation_prevents_dispatch(
         self, idempotency_key: str, request_digest: str,
         run_id: str = "", owner: str = "", epoch: int = 0,
@@ -3189,19 +3233,9 @@ class TaskStore:
                     ):
                         cur.execute("ROLLBACK")
                         return False
-                # Look up by key alone: an existing key blocks dispatch even
-                # when the requested digest differs (idempotency conflict).
-                row = cur.execute(
-                    "SELECT state FROM durable_external_operations "
-                    "WHERE idempotency_key = ? LIMIT 1",
-                    (idempotency_key,),
-                ).fetchone()
+                recorded = self._external_operation_key_exists(cur, idempotency_key)
                 cur.execute("COMMIT")
-                if row is None:
-                    return False
-                # PENDING is ambiguous: dispatch may or may not have completed.
-                # Fail closed: prevent re-dispatch for ANY existing state.
-                return True
+                return recorded
             except Exception:
                 try:
                     cur.execute("ROLLBACK")

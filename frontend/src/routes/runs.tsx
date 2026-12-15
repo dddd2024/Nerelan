@@ -77,7 +77,11 @@ type PlatformRunResumeControl = {
     | "INTERRUPTED_DURABLE_READY"
     | "STATUS_NOT_INTERRUPTED"
     | "NO_DURABLE_RUN"
-    | "ORCHESTRATION_MODE_UNSUPPORTED";
+    | "ORCHESTRATION_MODE_UNSUPPORTED"
+    | "SINGLE_DISPATCH_RECEIPT_EXISTS"
+    | "QUOTA_RESUME_REQUIRES_READMISSION"
+    | "QUOTA_RESUME_ALREADY_STARTED"
+    | "RESUME_ARTIFACT_CONTRACT_INVALID";
 };
 
 type PlatformAgentRunDetailWithResume = Omit<PlatformAgentRunDetail, "controls"> & {
@@ -263,7 +267,18 @@ function cancelReason(control?: PlatformRunCancelControl) {
 
 function resumeReason(control?: PlatformRunResumeControl) {
   if (!control) return "服务器未提供可用的持久化恢复能力。";
-  return RESUME_REASON_LABELS[control.reason_code] ?? "当前运行不支持安全恢复。";
+  switch (control.reason_code) {
+    case "SINGLE_DISPATCH_RECEIPT_EXISTS":
+      return "这次调用已有记录，当前无法手动再次派发。";
+    case "QUOTA_RESUME_REQUIRES_READMISSION":
+      return "这次运行在等待重新通过额度检查，暂不支持手动恢复。";
+    case "QUOTA_RESUME_ALREADY_STARTED":
+      return "上次额度恢复已开始，结果尚未核对，不能手动再发一次。";
+    case "RESUME_ARTIFACT_CONTRACT_INVALID":
+      return "保存的任务交付约定无法核对，暂不能恢复。";
+    default:
+      return RESUME_REASON_LABELS[control.reason_code] ?? "当前运行不支持安全恢复。";
+  }
 }
 
 function focusRunToggle(taskId: string) {
