@@ -136,8 +136,8 @@ export function HomePage() {
       <GoalComposer
         busy={startGoal.isPending}
         focusKey={newGoalRequest}
-        onSubmit={async (input) => {
-          const goal = await startGoal.mutateAsync(input);
+        onSubmit={(input) => startGoal.mutateAsync(input)}
+        onSaved={(goal) => {
           setSelectedId(goal.id);
           navigate(`/approvals?goal=${encodeURIComponent(goal.id)}`);
         }}

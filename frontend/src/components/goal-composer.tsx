@@ -18,7 +18,8 @@ interface GoalComposerProps {
   /** Changes when the Owner asks for a new goal: the text box takes focus. */
   focusKey?: unknown;
   busy: boolean;
-  onSubmit: (input: StartGoalInput) => Promise<void>;
+  onSubmit: (input: StartGoalInput) => Promise<{ id: string } | void>;
+  onSaved?: (goal: { id: string }) => void;
 }
 
 interface GoalComposerDraft extends StartGoalInput {
@@ -105,10 +106,12 @@ function persistDraft(draft: GoalComposerDraft) {
   }
 }
 
-function clearPersistedDraft() {
+function clearPersistedDraft(operationId: string) {
   if (typeof window === "undefined") return;
   try {
-    window.sessionStorage.removeItem(DRAFT_STORAGE_KEY);
+    const raw = window.sessionStorage.getItem(DRAFT_STORAGE_KEY);
+    const stored = raw ? JSON.parse(raw) as Partial<GoalComposerDraft> | null : null;
+    if (stored?.operationId === operationId) window.sessionStorage.removeItem(DRAFT_STORAGE_KEY);
   } catch {
     // A stale UI draft cannot mutate server Goal identity.
   }
@@ -124,6 +127,7 @@ function resizeObjectiveTextarea(element: HTMLTextAreaElement) {
 export function GoalComposer({
   busy,
   onSubmit,
+  onSaved,
   compact = false,
   placeholder = "让 Nerelan 做点什么…",
   focusKey,
@@ -234,18 +238,22 @@ export function GoalComposer({
           ...(draftRef.current.teamMode ? { teamMode: true } : {}),
         };
 
+        let saved: { id: string } | void;
         try {
-          await onSubmit(submitted);
+          saved = await onSubmit(submitted);
         } catch {
           return;
         }
 
-        if (draftRef.current.operationId !== submitted.operationId) return;
-        const next = freshDraft();
-        clearPersistedDraft();
-        replaceDraft(next, false);
+        // A newer draft may have been typed in this view or after returning
+        // to Home. The saved operation owns neither that draft nor its focus.
+        clearPersistedDraft(submitted.operationId);
+        const textarea = textareaRef.current;
+        if (!textarea || draftRef.current.operationId !== submitted.operationId) return;
+        replaceDraft(freshDraft(), false);
         setOptionsOpen(false);
-        if (textareaRef.current) textareaRef.current.style.height = "auto";
+        textarea.style.height = "auto";
+        if (saved) onSaved?.(saved);
       }}
     >
       <div className="px-2 pt-2">
