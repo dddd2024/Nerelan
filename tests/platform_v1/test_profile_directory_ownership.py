@@ -431,3 +431,26 @@ def test_standalone_durable_model_control_reenters_with_same_clean_store(tmp_pat
                 listener.shutdown()
             serving.result(timeout=8)
     assert ModelProfileStore(profiles._state_path).get_connection_public("native")["account_ref"] == "after-restart"
+
+
+def test_durable_partial_startup_releases_directory_without_disrupting_port_owner(tmp_path):
+    import socket
+
+    rejected = _host(tmp_path / "rejected.sqlite3")
+    with socket.socket() as port_owner:
+        port_owner.bind(("127.0.0.1", 0))
+        port_owner.listen()
+        port = port_owner.getsockname()[1]
+        with pytest.raises(OSError):
+            rejected.start(coordinator_paused=True, task_api_port=port)
+        assert not rejected._started_servers
+        assert rejected._profile_writer.drained
+        with socket.create_connection(("127.0.0.1", port), timeout=2):
+            pass
+
+        replacement = _host(tmp_path / "replacement.sqlite3")
+        replacement.start(coordinator_paused=True)
+        try:
+            assert _update(replacement, "after-start-failure")["account_ref"] == "after-start-failure"
+        finally:
+            replacement.stop()

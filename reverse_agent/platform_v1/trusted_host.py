@@ -3492,7 +3492,9 @@ class CombinedTrustedHost:
                     )
                     self._claude_reset_watcher.start()
         except BaseException:
-            self.stop()
+            # The outer lifecycle owns one public stop call, even when a
+            # partial startup first has to seal and close its own resources.
+            self._stop_profile_generation()
             raise
 
     def _cleanup_runtime_resources(self, *, close_account_auth: bool) -> None:
@@ -3592,6 +3594,9 @@ class CombinedTrustedHost:
         return threads
 
     def stop(self) -> None:
+        self._stop_profile_generation()
+
+    def _stop_profile_generation(self) -> None:
         writer = getattr(self, "_profile_writer", None)
         actors = tuple(getattr(self, name, None) for name in (
             "_coordinator", "_pool_monitor", "_pool_verifier", "_supervisor_requests",
