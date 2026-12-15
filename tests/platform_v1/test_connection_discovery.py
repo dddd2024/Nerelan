@@ -651,3 +651,121 @@ def test_collection_create_serializes_duplicate_ids_and_preserves_existing_bindi
     assert reopened.list_bindings_public() == bindings
     assert request("edited", edit=True)[0] == 200
     assert store.get_connection_public(cid)["base_url"] == "https://example.invalid/edited"
+
+
+@pytest.mark.parametrize("scenario", ["current", "stale", "stale_rediscovered", "between_reads", "mid_read", "rediscovered", "explicit"])
+def test_coordinator_claim_respects_native_catalog_account(tmp_path, monkeypatch, scenario):
+    from reverse_agent.platform_v1.autonomy import AutonomyService
+    from reverse_agent.platform_v1.binding_resolver import BindingResolutionError
+    from reverse_agent.platform_v1.capability_registry import CapabilityRegistry
+    from reverse_agent.platform_v1.control_store import PlatformControlStore
+    from reverse_agent.platform_v1.run_store import TaskStore
+    from reverse_agent.platform_v1.task_runtime import ExecutorRouter
+    from reverse_agent.platform_v1.trusted_host import CombinedTrustedHost
+    from reverse_agent.platform_v1.unattended_coordinator import UnattendedCoordinator
+
+    host = object.__new__(CombinedTrustedHost)
+    host._store = profiles = ModelProfileStore(state_path=tmp_path / "profiles.json")
+    host._task_store = store = TaskStore(tmp_path / "tasks.sqlite3")
+    host._control_store = control = PlatformControlStore(store)
+    connection = {"connection_id": "native", "name": "Native", "provider": "codex",
+                  "base_url": "https://example.invalid", "auth_method": "external_cli_session",
+                  "account_ref": "account-first"}
+    model = "gpt-6.3-astra"
+
+    def discover():
+        catalog = discover_connection_models(store=profiles, connection_id="native", live_enabled=True,
+                                              native_codex_listing=lambda: [model])
+        assert catalog["status"] == "discovered"
+        profiles.bind_discovered_catalog("native")
+        return next(b["binding_id"] for b in profiles.list_bindings_public() if b["model_id"] == model)
+
+    def remap():
+        profiles.upsert_connection({**connection, "account_ref": "account-second"})
+
+    profiles.upsert_connection(connection)
+    old_ref = discover()
+    binding_ref = old_ref
+    if scenario in {"stale", "stale_rediscovered", "rediscovered", "explicit"}:
+        remap()
+    if scenario in {"stale_rediscovered", "rediscovered"}:
+        new_ref = discover()
+        assert new_ref != old_ref
+        if scenario == "rediscovered":
+            binding_ref = new_ref
+    elif scenario == "explicit":
+        binding_ref = "explicit"
+        profiles.upsert_binding({"binding_id": binding_ref, "name": "Approved",
+                                 "connection_id": "native", "executor_id": "codex",
+                                 "model_id": "gpt-6.2-sol", "enabled": True})
+
+    if scenario == "between_reads":
+        list_bindings = profiles.list_bindings_public
+
+        def list_before_remap():
+            bindings = list_bindings()
+            remap()
+            return bindings
+
+        monkeypatch.setattr(profiles, "list_bindings_public", list_before_remap)
+
+    now = time.time()
+    readings = {account: {"account_ref": account, "source": "official", "observed_at": now,
+                          "windows": [{"window": name, "used_percent": used, "resets_at": now + 3600,
+                                       "capacity_units": {"low": 100_000_000}}
+                                      for name in ("five_hour", "weekly")]}
+                for account, used in (("account-first", 5), ("account-second", 15))}
+    quota_reads = []
+
+    def read_quota():
+        quota_reads.append(True)
+        if scenario == "mid_read":
+            remap()
+        return readings
+
+    monkeypatch.setattr(host, "_subscription_quotas", read_quota)
+    autonomy = AutonomyService(control_store=control, capabilities=CapabilityRegistry())
+    window = autonomy.activate({
+        "policy_id": "catalog-scope", "policy_revision": 1, "owner_identity": "owner",
+        "starts_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - 60)),
+        "expires_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now + 3600)),
+        "repositories": ["example/project"], "capabilities": ["execute_task"],
+        "max_concurrent_tasks": 1, "max_tasks": 1, "max_retries": 1, "confirmation": "ACTIVATE",
+    })
+    goal = control.create_goal(title="Catalog claim", objective="Test quota attribution", repository="example/project",
+                               idempotency_key="catalog-claim", executor_kind="codex", orchestration_mode="single",
+                               binding_ref=binding_ref)
+    control.save_goal_plan(goal.id, expected_revision=1, spec_markdown="Scope", plan_markdown="Plan",
+        tasks=[{"id": "T1", "title": "Task", "instruction": "Do work", "difficulty": 3}], acceptance_criteria=[])
+    control.approve_goal(goal.id, expected_revision=1)
+    task = store.create_task(title="Task", repository=goal.repository, executor_kind="codex", binding_ref=binding_ref,
+                             permission_profile="AUTONOMOUS_WINDOW", policy_ref=window.policy_id)
+    control.link_goal_task(goal.id, goal_revision=1, plan_task_id="T1", task_id=task.id, dependencies=(), seq=0)
+    control.mark_goal_running(goal.id, revision=1, window_id=window.id)
+
+    coordinator = UnattendedCoordinator(store=store, control_store=control, autonomy=autonomy,
+        router=ExecutorRouter(), workspace_root=tmp_path, quota_preparer=host._prepare_task_quota,
+        dispatch_settler=host._settle_task_dispatch)
+    claims = list(coordinator._claim_ready(window, held=[], disk_waiting=[]))
+    row = store._conn.execute(
+        "SELECT binding_ref, account_ref, quota_state, state FROM platform_budget_reservations WHERE task_id=?",
+        (task.id,),
+    ).fetchone()
+    reservation = tuple(row) if row else None
+    tasks_started = control.get_window(window.id).tasks_started
+    observations = host._forecast_evidence()
+    if scenario in {"stale", "stale_rediscovered", "between_reads", "mid_read"}:
+        assert (claims, reservation, tasks_started, list(observations)) == ([], None, 0, [])
+        assert store._conn.execute("SELECT COUNT(*) FROM platform_quota_admissions").fetchone()[0] == 0
+        assert quota_reads == ([True] if scenario == "mid_read" else [])
+        assert coordinator.status()["held"][0]["reason"] == (
+            "QUOTA_WAIT:binding_unknown" if scenario == "stale_rediscovered" else NATIVE_CODEX_CATALOG_BLOCKED)
+        assert (store.get_task(task.id).status, store.get_task(task.id).binding_ref) == ("QUEUED", old_ref)
+        if scenario != "stale_rediscovered":
+            with pytest.raises(BindingResolutionError, match=NATIVE_CODEX_CATALOG_BLOCKED):
+                profiles.resolve_execution_snapshot(old_ref)
+    else:
+        account = "account-first" if scenario == "current" else "account-second"
+        assert (claims, tasks_started, list(observations)) == ([(task.id, 1)], 1, [account])
+        assert reservation == (binding_ref, account, "OBSERVED", "ACTIVE")
+        assert quota_reads == [True]

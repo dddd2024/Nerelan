@@ -2397,6 +2397,9 @@ class CombinedTrustedHost:
                 raise TaskStoreError("QUOTA_WAIT:binding_unknown")
             return
         connection = self._store.get_connection_public(binding["connection_id"])
+        catalog_scoped = "native_codex_catalog_authority" in binding
+        if catalog_scoped and not self._store.native_codex_evidence_matches(binding, connection):
+            raise TaskStoreError(NATIVE_CODEX_CATALOG_BLOCKED)
         from .routing_inputs import effective_pool_limit_for, effective_pool_limits, read_overrides
         try:
             owner_overrides = read_overrides(getattr(self._store, "_state_path", None))
@@ -2470,6 +2473,10 @@ class CombinedTrustedHost:
         except (OSError, ValueError):
             pace = {}  # an unreadable policy releases nothing and never stops the tick
         need = self._native_quota_need(binding, task, evidence, estimation_records(self._task_store), pace)
+        # Quota refresh can outlive this listing; do not persist an account
+        # admission unless the binding still belongs to that same account.
+        if catalog_scoped and not self._store.native_codex_evidence_matches(binding, connection):
+            raise TaskStoreError(NATIVE_CODEX_CATALOG_BLOCKED)
         self._control_store.prepare_quota_admission(task_id=task.id,
             binding_ref=binding["binding_id"], account_ref=account, evidence=evidence, need=need, resume_route=resume_route)
         return None
