@@ -1,11 +1,12 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type ReactNode,
 } from "react";
-import { NavLink, useLocation, useNavigate } from "react-router";
+import { matchPath, NavLink, useLocation, useNavigate, useNavigationType } from "react-router";
 import { Menu, Plus, X } from "lucide-react";
 import { Sidebar } from "@/components/sidebar";
 import { ConversationPanel } from "@/components/conversation-panel";
@@ -14,6 +15,7 @@ import { isPrimaryShortcut } from "@/lib/shortcuts";
 
 const DRAWER_ID = "mobile-nav-drawer";
 const DRAWER_LABEL = "导航";
+const TASK_LIST_HISTORY_LIMIT = 40;
 
 const SIDEBAR_ITEMS: { to: string; label: string }[] = [
   { to: "/", label: "首页" },
@@ -41,6 +43,10 @@ export function AppShell({ children }: { children: ReactNode }) {
   const location = useLocation();
   const navigate = useNavigate();
   const previousPathnameRef = useRef(location.pathname);
+  const navigationType = useNavigationType();
+  const taskListActive = matchPath("/tasks", location.pathname) !== null;
+  const workspaceOutletRef = useRef<HTMLDivElement>(null);
+  const taskListPositions = useRef(new Map<string, number>());
 
   const [conversationPanelOpen, setConversationPanelOpen] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -49,6 +55,28 @@ export function AppShell({ children }: { children: ReactNode }) {
   const closeButtonRef = useRef<HTMLButtonElement>(null);
   const drawerRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<string | null>(null);
+
+  useLayoutEffect(() => {
+    const outlet = workspaceOutletRef.current;
+    if (!taskListActive || !outlet) return;
+
+    // The workspace, not the window, scrolls. A location key belongs to one
+    // history entry; opening the same filter again must not inherit its offset.
+    const entry = location.key;
+    const positions = taskListPositions.current;
+    outlet.scrollTop = navigationType === "POP" ? (positions.get(entry) ?? 0) : 0;
+    positions.delete(entry);
+    const remember = () => positions.set(entry, outlet.scrollTop);
+    remember();
+    if (positions.size > TASK_LIST_HISTORY_LIMIT) {
+      const oldest = positions.keys().next().value;
+      if (oldest !== undefined) positions.delete(oldest);
+    }
+    // Remember while the list is visible, before a shorter detail view can
+    // clamp the shared outlet's scrollTop during route teardown.
+    outlet.addEventListener("scroll", remember, { passive: true });
+    return () => outlet.removeEventListener("scroll", remember);
+  }, [location.key, navigationType, taskListActive]);
 
   // Every piece of work starts as a goal: "新建" opens the home composer, focused.
   const startNewGoal = useCallback(() => {
@@ -301,6 +329,7 @@ export function AppShell({ children }: { children: ReactNode }) {
         aria-hidden={mobileNavOpen ? "true" : undefined}
       >
         <div
+          ref={workspaceOutletRef}
           data-testid="workspace-outlet"
           className="flex-1 relative overflow-auto custom-scrollbar"
         >
