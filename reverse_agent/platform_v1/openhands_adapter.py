@@ -89,8 +89,8 @@ def ingest_events(
     """Ingest OpenHands events and produce untrusted ExecutionEvidence.
 
     The evidence is "untrusted" because it comes from the agent's event
-    stream. The deterministic accepter (``acceptance.py``) will override
-    this with Git-truth and CI-truth before making a final decision.
+    stream. The deterministic accepter (``execution_evidence_acceptance.py``)
+    will override this with Git-truth and CI-truth before making a final decision.
 
     The binding fields (``repository``, ``base_sha``, ``head_sha``,
     ``pr_number``, ``required_workflows``) are required so that

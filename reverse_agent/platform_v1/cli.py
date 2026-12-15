@@ -24,7 +24,7 @@ import json
 import sys
 from typing import Any, Sequence
 
-from . import acceptance, openhands_adapter, policy_adapter
+from . import execution_evidence_acceptance, openhands_adapter, policy_adapter
 from .contracts import (
     ExecutionBinding,
     ExecutionEvidence,
@@ -173,7 +173,7 @@ def cmd_evaluate_acceptance(args: Sequence[str]) -> int:
         binding = ExecutionBinding(work_item=work_item, attempt=attempt)
         # F9: from_mapping always forces fixture/caller_asserted
         evidence = ExecutionEvidence.from_mapping(data["evidence"])
-        result = acceptance.evaluate_acceptance(binding, evidence)
+        result = execution_evidence_acceptance.evaluate_acceptance(binding, evidence)
         _print_json(result.to_mapping())
         if result.status == "ACCEPTED":
             return 0
