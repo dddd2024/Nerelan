@@ -66,6 +66,8 @@ Coordinator    enabled, inert until an owner activates a bounded window
 
 Task history lives in a host-owned store (`%LOCALAPPDATA%\Nerelan\platform-v1\tasks.sqlite3` on Windows, `$XDG_DATA_HOME/Nerelan/platform-v1/` elsewhere), so it no longer depends on which checkout or worktree started the launcher. On the first start after upgrading, `dev-up.ps1` names the previous `.platform_v1_runtime/tasks.sqlite3`; the host copies it once with SQLite's online backup while the new store is absent and never modifies the original. If that copy cannot be verified, startup fails instead of opening an empty history. `REVERSE_AGENT_TASK_DB_PATH` / `REVERSE_AGENT_TASK_DB_DIR` still select an explicit store and skip adoption.
 
+Only one Nerelan instance can write a model configuration directory at a time, even if the instances use different SQLite filenames or ports. Use separate directories for simultaneous instances. While a host owns a directory, use its live group sync; standalone `group_sync --apply` is for an idle configuration. Read-only planning remains available.
+
 ### Product workflow
 
 ```text

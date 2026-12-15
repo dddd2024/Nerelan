@@ -1111,17 +1111,8 @@ class _BrokerLock:
     def __enter__(self):
         self.stream = self.path.open("a+b" if self.create else "r+b")
         try:
-            if os.name == "nt":
-                import msvcrt
-                self.stream.seek(0, os.SEEK_END)
-                if self.stream.tell() == 0:
-                    self.stream.write(b"0")
-                    self.stream.flush()
-                self.stream.seek(0)
-                msvcrt.locking(self.stream.fileno(), msvcrt.LK_NBLCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(self.stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            from ..local_file_lock import acquire_exclusive
+            acquire_exclusive(self.stream)
         except BaseException:
             self.stream.close()
             raise

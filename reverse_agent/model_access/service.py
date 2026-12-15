@@ -22,6 +22,7 @@ from .contracts import Connection, ModelProfile, ProbeResult
 from .magpie import fetch_magpie_snapshot, magpie_enabled
 from .os_vault import VaultUnavailableError
 from .resources import RESOURCE_VIEW_MODES, _read_external, build_resource_view
+from .profile_ownership import ProfileDirectoryWriter, track_profile_handler
 from .store import ConnectionAlreadyExists, ModelProfileStore
 
 ProbeTransport = Callable[[str, dict[str, str], float], tuple[int, bytes]]
@@ -859,15 +860,21 @@ def run_model_control_service(
         "REVERSE_AGENT_MODEL_CONTROL_ORIGIN", "http://localhost:5173"
     )
     live_enabled = os.environ.get("REVERSE_AGENT_MODEL_CONTROL_LIVE") == "1"
-    server = ExclusiveThreadingHTTPServer(
-        (bind_host, bind_port),
-        _handler_factory(
-            store or store_from_environment(),
-            live_enabled=live_enabled,
-            allowed_origin=allowed_origin,
-        ),
-    )
-    server.serve_forever()
+    profiles = store or store_from_environment()
+    state_path = getattr(profiles, "_state_path", None)
+    writer = ProfileDirectoryWriter(state_path) if state_path is not None else None
+    try:
+        if writer is not None:
+            profiles.attach_profile_writer(writer)
+        with ExclusiveThreadingHTTPServer(
+            (bind_host, bind_port),
+            track_profile_handler(
+                _handler_factory(profiles, live_enabled=live_enabled, allowed_origin=allowed_origin), writer),
+        ) as server:
+            server.serve_forever()
+    finally:
+        if writer is not None:
+            writer.close()
 
 
 if __name__ == "__main__":
