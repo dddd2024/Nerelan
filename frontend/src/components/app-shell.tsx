@@ -17,6 +17,8 @@ const DRAWER_ID = "mobile-nav-drawer";
 const DRAWER_LABEL = "导航";
 const TASK_LIST_HISTORY_LIMIT = 40;
 
+type TaskListView = { scrollTop: number; queueOpen: boolean };
+
 const SIDEBAR_ITEMS: { to: string; label: string }[] = [
   { to: "/", label: "首页" },
   { to: "/goals", label: "目标" },
@@ -46,7 +48,7 @@ export function AppShell({ children }: { children: ReactNode }) {
   const navigationType = useNavigationType();
   const taskListActive = matchPath("/tasks", location.pathname) !== null;
   const workspaceOutletRef = useRef<HTMLDivElement>(null);
-  const taskListPositions = useRef(new Map<string, number>());
+  const taskListViews = useRef(new Map<string, TaskListView>());
 
   const [conversationPanelOpen, setConversationPanelOpen] = useState(false);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -63,19 +65,38 @@ export function AppShell({ children }: { children: ReactNode }) {
     // The workspace, not the window, scrolls. A location key belongs to one
     // history entry; opening the same filter again must not inherit its offset.
     const entry = location.key;
-    const positions = taskListPositions.current;
-    outlet.scrollTop = navigationType === "POP" ? (positions.get(entry) ?? 0) : 0;
-    positions.delete(entry);
-    const remember = () => positions.set(entry, outlet.scrollTop);
+    const views = taskListViews.current;
+    const saved = navigationType === "POP" ? views.get(entry) : undefined;
+    const queue = () => outlet.querySelector<HTMLDetailsElement>('details[data-testid="section-queued"]');
+    const disclosure = queue();
+    // Restore the native disclosure first: folding it moves every recent row
+    // and can hide the queued row, even when the saved pixel offset still fits.
+    if (disclosure) disclosure.open = saved?.queueOpen ?? false;
+    outlet.scrollTop = saved?.scrollTop ?? 0;
+    views.delete(entry);
+    const remember = () => views.set(entry, {
+      scrollTop: outlet.scrollTop,
+      queueOpen: queue()?.open ?? false,
+    });
+    const rememberQueue = (event: Event) => {
+      if (event.target === queue()) remember();
+    };
     remember();
-    if (positions.size > TASK_LIST_HISTORY_LIMIT) {
-      const oldest = positions.keys().next().value;
-      if (oldest !== undefined) positions.delete(oldest);
+    if (views.size > TASK_LIST_HISTORY_LIMIT) {
+      const oldest = views.keys().next().value;
+      if (oldest !== undefined) views.delete(oldest);
     }
     // Remember while the list is visible, before a shorter detail view can
-    // clamp the shared outlet's scrollTop during route teardown.
+    // clamp the shared outlet's scrollTop during route teardown. Native
+    // disclosure toggles do not bubble, so listen in the capture phase.
     outlet.addEventListener("scroll", remember, { passive: true });
-    return () => outlet.removeEventListener("scroll", remember);
+    outlet.addEventListener("toggle", rememberQueue, true);
+    outlet.addEventListener("click", remember, true);
+    return () => {
+      outlet.removeEventListener("scroll", remember);
+      outlet.removeEventListener("toggle", rememberQueue, true);
+      outlet.removeEventListener("click", remember, true);
+    };
   }, [location.key, navigationType, taskListActive]);
 
   // Every piece of work starts as a goal: "新建" opens the home composer, focused.
