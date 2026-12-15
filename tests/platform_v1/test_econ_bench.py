@@ -434,3 +434,33 @@ def test_workspace_entry_point_metadata_never_registers_a_plugin(tmp_path):
 
 def test_trusted_args_register_each_plugin_once():
     assert bench.trusted_pytest_args(["a.b", "c", "a.b"], ["t.py", "-q"]) == ["-p", "a.b", "-p", "c", "t.py", "-q"]
+
+
+def test_report_marks_native_completed_turns_and_host_imports_as_receipt_only(tmp_path, monkeypatch):
+    monkeypatch.setattr(bench, "BENCH_HOME", tmp_path)
+    stdout = [
+        json.dumps({"type": "turn.completed", "usage": {
+            "input_tokens": 100, "cached_input_tokens": 10, "output_tokens": 0,
+        }}),
+        json.dumps({"type": "turn.started"}),
+        json.dumps({"type": "turn.failed"}),
+    ]
+    native = {"task": "T1", "arm": "codex", "timed_out": True, **bench.codex_usage(stdout)}
+    path = bench.arm_dir("T1", "codex") / "run.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(native), encoding="utf-8")
+    host = {"task": "T1", "orchestration_mode": "single",
+            "whole_arm_accounting_coverage": "verified", "usage": {"input_units": 0},
+            "list_price_usd": None, "actual_paid_cost_usd": None}
+    bench.record("T1", "nerelan-single", host)
+    host_path = bench.arm_dir("T1", "nerelan-single") / "run.json"
+    before = {file: file.read_bytes() for file in (path, host_path)}
+    rows = {row["arm"]: row for row in bench.report()}
+    assert rows["codex"]["usage"]["input_units"] == 90
+    assert rows["codex"]["usage"]["output_units"] == 0
+    assert rows["nerelan-single"]["usage"]["input_units"] == 0
+    assert rows["nerelan-single"]["list_price_usd"] is None
+    assert rows["nerelan-single"]["actual_paid_cost_usd"] is None
+    assert all(row["usage_scope"] == "reported_receipt" for row in rows.values())
+    assert all(row["whole_arm_accounting_coverage"] == "unverified" for row in rows.values())
+    assert {file: file.read_bytes() for file in before} == before

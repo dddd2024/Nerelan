@@ -43,14 +43,24 @@ def test_unknown_usage_and_subscription_cost_never_become_zero():
     assert not a['independently_accepted']
     result = compare_arms(a, b)
     assert result['cash_savings_fraction'] is None
-    assert set(result['blockers']) == {'independent_acceptance_missing', 'cash_cost_unknown', 'tool_equivalence_unverified'}
+    assert set(result['blockers']) == {
+        'attempt_coverage_unverified', 'independent_acceptance_missing',
+        'cash_cost_unknown', 'tool_equivalence_unverified',
+    }
+    assert a['usage']['input_units']['known_total'] is None
 
 
-def test_quality_and_same_contract_gate_cash_comparison():
+def test_quality_and_cash_receipts_do_not_prove_whole_arm_coverage():
     a = summary(cash_cost=10, currency='USD', acceptance=accepted(),observed_tools_digest='d'*64)
     b = summary('B', cash_cost=4, currency='USD', acceptance=accepted(),observed_tools_digest='d'*64)
-    assert compare_arms(a,b)['cash_savings_fraction'] == .6
-    assert compare_arms(a,b)['general_savings_claim'] is False
+    assert a['independently_accepted'] and b['independently_accepted']
+    assert (a['cash_cost'], b['cash_cost']) == (10, 4)
+    a['whole_arm_accounting_coverage'] = b['whole_arm_accounting_coverage'] = 'verified'
+    result = compare_arms(a,b)
+    assert result['blockers'] == ['attempt_coverage_unverified']
+    assert not result['comparable_cash_cost']
+    assert result['cash_savings_fraction'] is None
+    assert result['general_savings_claim'] is False
     b['contract_identity'] = replace(CONTRACT, base_commit='f'*40).identity
     with pytest.raises(BenchmarkError, match='comparison_mismatch'):
         compare_arms(a,b)
@@ -68,8 +78,11 @@ def test_retry_role_usage_retains_unknown_fields():
     other = SimpleNamespace(**{**row.__dict__, 'cost_micro_units':None})
     s = summarize_arm(Observations((row,other)), contract=CONTRACT, arm='B', task_ids=['task'],delivery_task_id='task',
                       wall_seconds=2, verification_seconds=0, coordination_seconds=0)
-    assert s['usage']['input_units']['total'] == 10
-    assert s['usage']['cost_micro_units'] == {'known_total':8, 'unknown_observations':1, 'total':None}
+    assert s['usage']['input_units']['listed_observations_total'] == 10
+    assert s['usage']['input_units']['total'] is None
+    assert s['usage']['cost_micro_units'] == {
+        'known_total':8, 'unknown_observations':1, 'listed_observations_total':None, 'total':None,
+    }
     other.execution_id = 'old-execution'
     with pytest.raises(BenchmarkError, match='execution_mismatch'):
         summarize_arm(Observations((other,)), contract=CONTRACT, arm='B', task_ids=['task'],delivery_task_id='task',
@@ -117,3 +130,56 @@ def test_quality_pass_after_timeout_cannot_become_completed_workflow():
                     verification_seconds=2,coordination_seconds=1,acceptance=accepted())
     assert s['artifact_independently_accepted']
     assert not s['workflow_completed'] and not s['independently_accepted']
+
+
+@pytest.mark.parametrize(
+    ('failed_receipt', 'include_review', 'review_metered', 'subtotal', 'listed_total'),
+    [
+        ('missing', True, True, 110, 110),
+        (None, True, True, 110, None),
+        (25, True, True, 135, 135),
+        (0, True, True, 110, 110),
+        (25, False, True, 125, 125),
+        (25, True, False, 125, None),
+    ],
+)
+def test_attempt_receipts_do_not_certify_whole_arm_token_total(
+    failed_receipt, include_review, review_metered, subtotal, listed_total,
+):
+    def receipt(task_id, source_id, tokens):
+        optional = 0 if tokens is not None else None
+        return SimpleNamespace(
+            execution_id='exec-'+task_id, source_id=source_id,
+            input_units=tokens, output_units=optional, reasoning_units=optional,
+            cache_read_units=optional, cache_write_units=optional, cost_micro_units=None,
+        )
+
+    class Attempts(Observations):
+        def get_events(self, task_id):
+            if task_id == 'task':
+                return (
+                    SimpleNamespace(type='EXECUTOR_RUNNING', id='started', metadata={}),
+                    SimpleNamespace(type='EXECUTOR_FINISHED', id='failed', metadata={'classification':'codex_timeout'}),
+                    SimpleNamespace(type='EXECUTOR_COMPLETED', id='successful-retry', metadata={}),
+                )
+            return ()
+
+        def list_usage_observations(self, task_id):
+            if task_id == 'review':
+                return (receipt('review', 'review-request', 10),) if review_metered else ()
+            rows = [receipt('task', 'successful-retry', 100)]
+            if failed_receipt != 'missing':
+                rows.insert(0, receipt('task', 'failed', failed_receipt))
+            return tuple(rows)
+
+    s = summarize_arm(
+        Attempts(), contract=CONTRACT, arm='B', task_ids=['task', 'review'] if include_review else ['task'],
+        delivery_task_id='task', wall_seconds=2, verification_seconds=0, coordination_seconds=0,
+    )
+    assert s['usage']['input_units']['total'] is None
+    assert s['usage']['input_units']['known_total'] == subtotal
+    assert s['usage']['input_units']['listed_observations_total'] == listed_total
+    assert s['usage']['output_units']['known_total'] == 0
+    assert s['whole_arm_accounting_coverage'] == 'unverified'
+    assert s['usage']['cost_micro_units']['known_total'] is None
+    assert s['cash_cost'] is None and s['quota_units'] is None

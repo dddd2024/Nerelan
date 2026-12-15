@@ -62,10 +62,11 @@ def summarize_arm(store: Any, *, contract: BenchmarkContract, arm: str,
                   quota_units: float | None = None, human_seconds: float | None = None,
                   observed_tools_digest: str | None = None,
                   acceptance: Mapping[str, Any] | None = None) -> dict[str, Any]:
-    """Read actual TaskStore usage, counting every admitted role and retry.
+    """Read the supplied tasks' usage observations, not a closed whole-arm ledger.
 
-    Acceptance must come from a trusted caller's independent evaluator. This
-    function checks its binding; it does not certify reviewer independence.
+    A caller's task IDs do not attest the complete set of planning, execution and
+    review attempts. Acceptance also comes from a trusted independent evaluator;
+    this function checks its binding, not reviewer independence.
     """
     if not isinstance(arm, str) or not arm or len(arm) > 80 or any(ord(c) < 32 for c in arm):
         raise BenchmarkError("benchmark_arm_invalid")
@@ -111,14 +112,22 @@ def summarize_arm(store: Any, *, contract: BenchmarkContract, arm: str,
             if row.execution_id != task.execution_id:
                 raise BenchmarkError("benchmark_execution_mismatch")
             rows.append(row)
-    # No observations is unknown, and an incomplete set never becomes zero.
+    # Even complete counters on present rows cannot establish that all attempts
+    # were observed. Preserve numeric observations separately, including true zero.
     metrics = {}
     for field in ('input_units', 'output_units', 'reasoning_units', 'cache_read_units',
                   'cache_write_units', 'cost_micro_units'):
         values = [getattr(row, field) for row in rows]
-        metrics[field] = {"known_total":sum(x for x in values if x is not None),
-                          "unknown_observations":sum(x is None for x in values),
-                          "total":sum(values) if values and not missing_usage_tasks and all(x is not None for x in values) else None}
+        known = [value for value in values if value is not None]
+        subtotal = sum(known) if known else None
+        metrics[field] = {
+            "known_total": subtotal,
+            "unknown_observations": len(values) - len(known),
+            "listed_observations_total": (
+                subtotal if not missing_usage_tasks and len(known) == len(values) else None
+            ),
+            "total": None,
+        }
     accepted = False
     artifact_accepted = False
     delivery = next(task for task in tasks if task['task_id'] == delivery_task_id)
@@ -140,6 +149,7 @@ def summarize_arm(store: Any, *, contract: BenchmarkContract, arm: str,
             'arm':arm, 'tasks':tasks, 'usage':metrics, 'usage_observation_count':len(rows),
             'delivery_task_id':delivery_task_id,
             'missing_usage_tasks':missing_usage_tasks,
+            'whole_arm_accounting_coverage':'unverified',
             'native_usage':native_usage,
             'observed_tools_digest':observed_tools_digest,
             'wall_seconds':wall, 'verification_seconds':verification, 'coordination_seconds':coordination,
@@ -151,7 +161,9 @@ def summarize_arm(store: Any, *, contract: BenchmarkContract, arm: str,
 def compare_arms(left: Mapping[str, Any], right: Mapping[str, Any]) -> dict[str, Any]:
     if left['contract_identity'] != right['contract_identity'] or left['arm'] == right['arm']:
         raise BenchmarkError("benchmark_comparison_mismatch")
-    reasons = []
+    # No current summary producer independently binds a complete attempt set.
+    # Neither reported cash nor a pre-existing summary can override that gap.
+    reasons = ['attempt_coverage_unverified']
     if any(x['observed_tools_digest'] is None for x in (left, right)):
         reasons.append('tool_equivalence_unverified')
     elif left['observed_tools_digest'] != right['observed_tools_digest']:
@@ -165,6 +177,6 @@ def compare_arms(left: Mapping[str, Any], right: Mapping[str, Any]) -> dict[str,
     elif left['cash_cost'] == 0:
         reasons.append('zero_baseline_cash_cost')
     return {'schema_version':1, 'scope':'SINGLE_FROZEN_TASK', 'general_savings_claim':False,
-            'contract_identity':left['contract_identity'], 'comparable_cash_cost':not reasons,
-            'cash_savings_fraction':((left['cash_cost']-right['cash_cost']) / left['cash_cost']) if not reasons else None,
+            'contract_identity':left['contract_identity'], 'comparable_cash_cost':False,
+             'cash_savings_fraction':None,
             'blockers':reasons}
