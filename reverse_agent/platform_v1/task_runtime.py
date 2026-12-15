@@ -412,19 +412,31 @@ def _normalize_executor_kind(kind: str) -> str:
     return kind.strip().casefold()
 
 
+def _create_opencode_executor(**kwargs: Any) -> Executor:
+    from .opencode_executor import OpenCodeExecutor
+    return OpenCodeExecutor(**kwargs)
+
+
+def _create_codex_executor(**kwargs: Any) -> Executor:
+    from .codex_executor import CodexExecutor
+    return CodexExecutor(**kwargs)
+
+
+def _create_claude_code_executor(**kwargs: Any) -> Executor:
+    from .claude_executor import ClaudeCodeExecutor
+    return ClaudeCodeExecutor(**kwargs)
+
+
 class ExecutorRouter:
     """Dispatch to the registered executor for a given executor_kind."""
 
     def __init__(self) -> None:
-        from .opencode_executor import OpenCodeExecutor
-        from .codex_executor import CodexExecutor
-        from .claude_executor import ClaudeCodeExecutor
-
+        # Independent registrations never need to import a built-in adapter.
         self._registry: dict[str, Callable[..., Executor]] = {
             "deterministic_fixture": lambda **_: DeterministicFixtureExecutor(),
-            "opencode": lambda **kwargs: OpenCodeExecutor(**kwargs),
-            "codex": lambda **kwargs: CodexExecutor(**kwargs),
-            "claude_code": lambda **kwargs: ClaudeCodeExecutor(**kwargs),
+            "opencode": _create_opencode_executor,
+            "codex": _create_codex_executor,
+            "claude_code": _create_claude_code_executor,
         }
 
     def register(self, kind: str, factory: Callable[..., Executor]) -> None:
