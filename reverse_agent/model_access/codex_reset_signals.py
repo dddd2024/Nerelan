@@ -26,16 +26,21 @@ MAX_FETCH_SECONDS = 5.0
 X_EPOCH_MS = 1288834974657
 
 _POST_ID = re.compile(r"[0-9]{10,25}\Z")
+_INLINE_SPACE = r"[ \t\u00a0\u202f]"
 _SUBSCRIPTION_USAGE = re.compile(
-    r"\b([1-9]\d?(?:\.\d+)?)\s*[x×]\s+(?:the\s+|more\s+)?(?:usage|limits?|allowance)\b", re.I)
+    rf"\b([1-9]\d?(?:\.\d+)?){_INLINE_SPACE}*[x×]{_INLINE_SPACE}+"
+    rf"(?:(?:the|more){_INLINE_SPACE}+)?(?:usage|limits?|allowance)\b", re.I)
+_USAGE_REPORT_OR_NEGATION = re.compile(
+    r"""["“”]|\b(?:according to|\w+n['’]t|say(?:s|ing)?|said|"""
+    r"report(?:s|ed|edly|ing)?|claim(?:s|ed|ing)?)\b", re.I)
 _MODEL_VERSION = r"\d+(?:\.\d+)*"
 _MODEL_FAMILY = r"Astra|Sol|Luna"
 _MODEL_NAME = re.compile(rf"\bGPT[-\s]?({_MODEL_VERSION})(?:\s+({_MODEL_FAMILY}))?\b", re.I)
-# Extend typographic matching only for complete recognized family names. A
-# global dash rewrite would turn a new, unknown name into a bare version.
+# Extend typographic matching only for complete recognized family names in a
+# bounded announcement shape. A generic dash rewrite can invent a bare alias.
 _TYPOGRAPHIC_MODEL_NAME = re.compile(
-    rf"\bGPT[\u2010-\u2014]({_MODEL_VERSION})[^\S\r\n]+({_MODEL_FAMILY})\b"
-    r"(?![-\u2010-\u2014]|\.\w)", re.I)
+    rf"\bGPT[\u2010-\u2014]({_MODEL_VERSION}){_INLINE_SPACE}+({_MODEL_FAMILY})"
+    rf"(?=\Z|[,!?;:)\]]|\.(?!\w)|{_INLINE_SPACE}+(?:has|with|offers|does)\b)", re.I)
 _OFFER_LANGUAGE = re.compile(
     r"\b(?:discount(?:s|ed)?|at no extra charge|\d+(?:\.\d+)?%\s+off|"
     r"free (?:until|through|for)|(?:cut|reducing|lowering)\s+(?:the\s+)?(?:API\s+)?prices?)\b", re.I)
@@ -457,7 +462,10 @@ def _offer_leads(payload: dict, posts: dict[str, tuple[dict, str, datetime]],
         models = tuple(dict.fromkeys(
             f"gpt-{version}{f'-{family.lower()}' if family else ''}"
             for version, family in _MODEL_NAME.findall(model_text)))
-        usage = _SUBSCRIPTION_USAGE.search(text)
+        # A reported/negated number is not an announced usage multiple. Keep
+        # the independent price lead path available without attaching that number.
+        usage = (_SUBSCRIPTION_USAGE.search(text)
+                 if plain_statement(text) and not _USAGE_REPORT_OR_NEGATION.search(text) else None)
         if usage and models:
             kind = "usage_multiplier"
         elif _OFFER_LANGUAGE.search(text):
