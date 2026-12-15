@@ -9,6 +9,7 @@ delivery_manifest.json, and persists a LocalDelivery evidence record.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -152,6 +153,16 @@ def _valid_delivery_branch(branch: str) -> bool:
     )
 
 
+def _patch_matches_digest(path: Path, expected: str) -> bool:
+    try:
+        if path.is_symlink() or not path.is_file():
+            return False
+        with path.open("rb") as patch_file:
+            return hashlib.file_digest(patch_file, "sha256").hexdigest() == expected
+    except OSError:
+        return False
+
+
 def _replay_reclaimed_delivery(
     store: TaskStore,
     task: Task,
@@ -188,7 +199,12 @@ def _replay_reclaimed_delivery(
             "manifest_path": str(manifest_path),
         }.items()):
             return None
-        if any(p.is_symlink() or not p.is_file() for p in (manifest_path, patch_path)):
+        # Legacy receipts cannot attest to the original export. Do not infer the
+        # digest from the file or a fresh Git export after the checkout is gone.
+        patch_sha256 = document.pop("patch_sha256", None)
+        if not isinstance(patch_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", patch_sha256):
+            return None
+        if manifest_path.is_symlink() or not manifest_path.is_file():
             return None
         if json.loads(manifest_path.read_text(encoding="utf-8")) != document:
             return None
@@ -240,12 +256,7 @@ def _replay_reclaimed_delivery(
         ).split("\0") if name)
         if not changed or list(changed) != document["changed_files"]:
             return None
-        patch = _run_git(
-            ["format-patch", "--no-ext-diff", "--no-textconv", "-1", commit, "--stdout"],
-            cwd=repo, env=env, text=False,
-        )
-        if (patch.returncode or not patch.stdout or patch_path.stat().st_size != len(patch.stdout)
-                or patch_path.read_bytes() != patch.stdout):
+        if not _patch_matches_digest(patch_path, patch_sha256):
             return None
         current = store.get_task(task.id)
         if (current.status != task.status or current.repository != task.repository
@@ -353,6 +364,7 @@ def deliver_local_workspace(
 
     recorded = next((ev for ev in task.evidence_refs if ev.get("category") == "LocalDelivery"), None)
     prior_manifest = None
+    patch_sha256: str | None = None
     outcomes: list[ValidationCommandOutcome] = []
     if recorded is not None or manifest_path.exists():
         try:
@@ -365,6 +377,12 @@ def deliver_local_workspace(
             }.items()):
                 return LocalDeliveryResult("FAILED", "delivery_identity_changed", goal_id, task_id, task.repository)
             if recorded is not None:
+                if "patch_sha256" in prior_manifest:
+                    patch_sha256 = prior_manifest.pop("patch_sha256")
+                    if not isinstance(patch_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", patch_sha256):
+                        return LocalDeliveryResult(
+                            "FAILED", "delivery_manifest_invalid", goal_id, task_id, task.repository,
+                        )
                 outcomes = [ValidationCommandOutcome(**item) for item in prior_manifest["validations"]]
         except (AttributeError, KeyError, OSError, TypeError, ValueError):
             return LocalDeliveryResult("FAILED", "delivery_manifest_invalid", goal_id, task_id, task.repository)
@@ -548,20 +566,28 @@ def deliver_local_workspace(
                 validations=tuple(outcomes),
             )
 
-    # 4. Export unified patch + per-task manifest atomically (never overwrites sibling tasks).
-    patch_res = _run_git(["format-patch", "-1", commit_sha, "--stdout"], cwd=wt, text=False)
-    if patch_res.returncode != 0:
-        return LocalDeliveryResult(
-            "FAILED",
-            "patch_export_failed",
-            goal_id,
-            task_id,
-            task.repository,
-            branch=branch,
-            commit_sha=commit_sha,
-            changed_files=changed,
-            validations=tuple(outcomes),
-        )
+    # 4. Preserve a recorded export. With a checkout present, a missing or
+    # changed patch can be restored only if Git reproduces the attested bytes.
+    # A legacy receipt keeps the prior export behavior, without digest backfill.
+    patch_bytes: bytes | None = None
+    if patch_sha256 is None or not _patch_matches_digest(patch_path, patch_sha256):
+        patch_res = _run_git(["format-patch", "-1", commit_sha, "--stdout"], cwd=wt, text=False)
+        exported_sha256 = hashlib.sha256(patch_res.stdout).hexdigest()
+        if (patch_res.returncode or not patch_res.stdout
+                or (patch_sha256 is not None and exported_sha256 != patch_sha256)):
+            return LocalDeliveryResult(
+                "FAILED",
+                "patch_export_failed",
+                goal_id,
+                task_id,
+                task.repository,
+                branch=branch,
+                commit_sha=commit_sha,
+                changed_files=changed,
+                validations=tuple(outcomes),
+            )
+        patch_bytes = patch_res.stdout
+        patch_sha256 = exported_sha256
 
     manifest = prior_manifest if recorded is not None else {
         "goal_id": goal_id,
@@ -577,7 +603,8 @@ def deliver_local_workspace(
     }
     manifest_bytes = (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
     try:
-        _atomic_write_bytes(patch_path, patch_res.stdout)
+        if patch_bytes is not None:
+            _atomic_write_bytes(patch_path, patch_bytes)
         _atomic_write_bytes(manifest_path, manifest_bytes)
     except OSError:
         return LocalDeliveryResult(
@@ -594,7 +621,8 @@ def deliver_local_workspace(
                 label=branch,
                 value=commit_sha,
                 status="DELIVERED",
-                detail=json.dumps(manifest, ensure_ascii=False),
+                # Keep the attestation in the durable receipt, not the exported manifest.
+                detail=json.dumps({**manifest, "patch_sha256": patch_sha256}, ensure_ascii=False),
             )
         except TaskStoreError:
             return LocalDeliveryResult(

@@ -1,6 +1,9 @@
 """Read-only retry of a completed local delivery after preserve reclamation."""
 
+from dataclasses import asdict
+import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -32,6 +35,11 @@ class ReclaimedReceiptTests(unittest.TestCase):
         self.workspaces.mkdir()
         self.out = root / "deliveries"
         self.db_path = root / "tasks.sqlite3"
+        global_config = root / "gitconfig"
+        self.enterContext(patch.dict(os.environ, {
+            "GIT_CONFIG_GLOBAL": str(global_config), "GIT_CONFIG_NOSYSTEM": "1",
+        }))
+        _git(self.repo, "config", "--global", "format.signature", "original signature")
         _git(self.repo, "init", "--initial-branch=main")
         (self.repo / "artifact.txt").write_text("initial\n", encoding="utf-8")
         _git(self.repo, "add", "--", "artifact.txt")
@@ -53,9 +61,15 @@ class ReclaimedReceiptTests(unittest.TestCase):
             self.patch = Path(outcome.patch_path)
             self.manifest = Path(outcome.manifest_path)
             self.artifact_bytes = (self.patch.read_bytes(), self.manifest.read_bytes())
+            _git(self.repo, "config", "--global", "format.signature", "updated signature")
             self.assertEqual(self.deliver(store).commit_sha, outcome.commit_sha)
+            self.patch_after_attached_retry = self.patch.read_bytes()
         finally:
             store._conn.close()
+        self.store = TaskStore(str(self.db_path))
+        self.addCleanup(self.store._conn.close)
+
+    def reclaim(self):
         records = AutoReclaimer(
             self.workspaces, self.db_path, mode="apply", retention_days=1, preserve=True,
         ).reclaim_finished(time.time() + 3 * 86400)
@@ -64,8 +78,6 @@ class ReclaimedReceiptTests(unittest.TestCase):
         self.preserved_ref = records[0]["preserved_ref"]
         self.assertTrue(self.preserved_ref.startswith(f"{PRESERVE_PREFIX}{self.task_id}/"))
         self.assertFalse(self.worktree.exists())
-        self.store = TaskStore(str(self.db_path))
-        self.addCleanup(self.store._conn.close)
 
     def deliver(self, store, **overrides):
         return local_delivery.deliver_local_workspace(store, **{
@@ -75,11 +87,14 @@ class ReclaimedReceiptTests(unittest.TestCase):
         })
 
     def test_replays_same_delivery_no_new_work(self):
+        self.reclaim()
         self.store._conn.execute("PRAGMA query_only=1")
         run = subprocess.run
+        git_commands = []
 
         def git_only(args, **kwargs):
             self.assertEqual(args[0], "git", "unexpected validation subprocess")
+            git_commands.append(args[1])
             return run(args, **kwargs)
 
         with patch.object(self.store, "add_evidence", side_effect=AssertionError("second receipt")), patch.object(
@@ -89,6 +104,10 @@ class ReclaimedReceiptTests(unittest.TestCase):
             again = self.deliver(self.store)
         self.assertEqual(replay, self.receipt)
         self.assertEqual(again, self.receipt)
+        self.assertTrue(git_commands)
+        self.assertLessEqual(set(git_commands), {
+            "rev-parse", "check-ref-format", "worktree", "show", "for-each-ref", "diff-tree",
+        })
         self.assertEqual((self.patch.read_bytes(), self.manifest.read_bytes()), self.artifact_bytes)
         self.assertFalse(self.worktree.exists())
         self.assertEqual(_git(self.repo, "rev-parse", replay.branch), replay.commit_sha)
@@ -99,7 +118,58 @@ class ReclaimedReceiptTests(unittest.TestCase):
         for category in ("LocalDelivery", "ValidationCommand"):
             self.assertEqual(sum(e["category"] == category for e in result.evidence_refs), 1)
 
+    def test_original_export_bound_to_receipt_without_changing_result_or_manifest(self):
+        original_patch, original_manifest = self.artifact_bytes
+        self.assertIn(b"original signature", original_patch)
+        self.assertEqual(self.patch_after_attached_retry, original_patch)
+        external_manifest = json.loads(original_manifest)
+        self.assertNotIn("patch_sha256", external_manifest)
+        self.assertNotIn("patch_sha256", asdict(self.receipt))
+        row, = [e for e in self.store.get_task(self.task_id).evidence_refs if e["category"] == "LocalDelivery"]
+        document = json.loads(row["detail"])
+        self.assertEqual(document.pop("patch_sha256"), hashlib.sha256(original_patch).hexdigest())
+        self.assertEqual(document, external_manifest)
+
+    def test_checkout_recovers_patch_only_if_it_can_restore_attested_bytes(self):
+        self.store._conn.execute("PRAGMA query_only=1")
+        self.patch.unlink()
+        failed = self.deliver(self.store)
+        self.assertEqual((failed.status, failed.reason), ("FAILED", "patch_export_failed"))
+        self.assertFalse(self.patch.exists())
+        _git(self.repo, "config", "--global", "format.signature", "original signature")
+        repaired = self.deliver(self.store)
+        self.assertEqual((repaired.status, repaired.commit_sha), ("DELIVERED", self.receipt.commit_sha))
+        self.assertEqual((self.patch.read_bytes(), self.manifest.read_bytes()), self.artifact_bytes)
+
+    def test_legacy_checkout_retry_does_not_backfill_a_digest(self):
+        row, = [e for e in self.store.get_task(self.task_id).evidence_refs if e["category"] == "LocalDelivery"]
+        manifest_only = self.manifest.read_text(encoding="utf-8")
+        self.store._conn.execute("UPDATE task_evidence SET detail=? WHERE id=?", (manifest_only, row["id"]))
+        self.assertEqual(self.deliver(self.store).status, "DELIVERED")
+        self.assertIn(b"updated signature", self.patch.read_bytes())
+        saved, = [e for e in self.store.get_task(self.task_id).evidence_refs if e["category"] == "LocalDelivery"]
+        self.assertEqual(saved["detail"], manifest_only)
+        self.reclaim()
+        failure = self.deliver(self.store)
+        self.assertEqual((failure.status, failure.reason), ("FAILED", "worktree_missing"))
+
+    def test_legacy_malformed_and_wrong_digest_cannot_replay(self):
+        self.reclaim()
+        row, = [e for e in self.store.get_task(self.task_id).evidence_refs if e["category"] == "LocalDelivery"]
+        document = json.loads(row["detail"])
+        document.pop("patch_sha256", None)
+        for replacement in ({}, {"patch_sha256": None}, {"patch_sha256": "not a sha256"},
+                            {"patch_sha256": "0" * 64}):
+            with self.subTest(digest=replacement):
+                self.store._conn.execute(
+                    "UPDATE task_evidence SET detail=? WHERE id=?",
+                    (json.dumps({**document, **replacement}), row["id"]),
+                )
+                result = self.deliver(self.store)
+                self.assertEqual((result.status, result.reason), ("FAILED", "worktree_missing"))
+
     def test_wrong_identity_or_policy_cannot_replay(self):
+        self.reclaim()
         other = self.store.create_task(title="Different task", repository="fixture/local")
         self.store._conn.execute("UPDATE tasks SET status='READY_FOR_REVIEW' WHERE id=?", (other.id,))
         for request in (
@@ -114,6 +184,7 @@ class ReclaimedReceiptTests(unittest.TestCase):
                 self.assertEqual(self.deliver(self.store, **request).status, "FAILED")
 
     def test_missing_or_changed_artifact_cannot_replay(self):
+        self.reclaim()
         for path in (self.patch, self.manifest):
             original = path.read_bytes()
             for changed in (None, b"X" + original[1:]):
@@ -128,6 +199,7 @@ class ReclaimedReceiptTests(unittest.TestCase):
                         path.write_bytes(original)
 
     def test_unbound_receipt_or_ref_cannot_replay(self):
+        self.reclaim()
         row, = [e for e in self.store.get_task(self.task_id).evidence_refs if e["category"] == "LocalDelivery"]
         saved = row["detail"]
         for changed in ("invalid json", json.dumps({**json.loads(saved), "task_id": "other-task"})):
