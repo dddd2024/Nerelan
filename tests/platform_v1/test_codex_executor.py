@@ -124,7 +124,7 @@ def test_native_bytecode_only_cannot_mask_no_product_changes(repository, tmp_pat
 
 def test_literal_posix_backslash_cannot_hide_tracked_bytecode(monkeypatch, tmp_path):
     """Git byte paths must not be folded across POSIX backslash/slash identities."""
-    from reverse_agent.platform_v1 import opencode_executor as collector
+    from reverse_agent.platform_v1 import worktree_changes as collector
 
     def fake_ls_files(argv, **_kwargs):
         if argv[:3] != ["git", "ls-files", "--others"]:
@@ -137,16 +137,16 @@ def test_literal_posix_backslash_cannot_hide_tracked_bytecode(monkeypatch, tmp_p
         )
 
     monkeypatch.setattr(collector.subprocess, "run", fake_ls_files)
-    monkeypatch.setattr(collector, "_collect_changed_files", lambda _root: [
+    monkeypatch.setattr(collector, "collect_changed_files", lambda _root: [
         {"path": "__pycache__/fixture.pyc", "status": "modified"}
     ])
-    files = collector._collect_final_product_files(tmp_path)
+    files = collector.collect_final_product_files(tmp_path)
     assert [f["path"] for f in files] == ["__pycache__/fixture.pyc"]
 
 
 def test_head_tracked_change_wins_over_untracked_cache_view(monkeypatch, tmp_path):
     """The same path in the HEAD delta must remain product evidence."""
-    from reverse_agent.platform_v1 import opencode_executor as collector
+    from reverse_agent.platform_v1 import worktree_changes as collector
 
     path = "__pycache__/original.pyc"
 
@@ -158,10 +158,10 @@ def test_head_tracked_change_wins_over_untracked_cache_view(monkeypatch, tmp_pat
         return SimpleNamespace(returncode=0, stdout=path.encode() + bytes([0]))
 
     monkeypatch.setattr(collector.subprocess, "run", fake_git)
-    monkeypatch.setattr(collector, "_collect_changed_files", lambda _root: [
+    monkeypatch.setattr(collector, "collect_changed_files", lambda _root: [
         {"path": path, "status": "modified"}
     ])
-    assert collector._collect_final_product_files(tmp_path) == [
+    assert collector.collect_final_product_files(tmp_path) == [
         {"path": path, "status": "modified"}
     ]
 
