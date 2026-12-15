@@ -2427,6 +2427,8 @@ def test_poller_first_publication_slow_review_spare_slot_and_full_capacity_contr
             assert other_task_id in control.runnable_tasks(
                 goal.window_id, respect_attempt_limits=True, respect_reservation_limits=True,
             )
+            # An admitted task can still be QUEUED while its worker starts.
+            assert coordinator.status()["inflight_task_count"] == 1
 
         allow_reply.set()
         deadline = time.monotonic() + 15.0
