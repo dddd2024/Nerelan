@@ -375,7 +375,7 @@ function RunResumeControl({
   onRequest,
   onConfirm,
   onBack,
-  onRetry,
+  onCheckStatus,
 }: {
   taskId: string;
   control?: PlatformRunResumeControl;
@@ -385,11 +385,10 @@ function RunResumeControl({
   onRequest: () => void;
   onConfirm: () => void;
   onBack: () => void;
-  onRetry: () => void;
+  onCheckStatus: () => void;
 }) {
-  const resumeButtonRef = useRef<HTMLButtonElement>(null);
   const confirmButtonRef = useRef<HTMLButtonElement>(null);
-  const retryButtonRef = useRef<HTMLButtonElement>(null);
+  const checkButtonRef = useRef<HTMLButtonElement>(null);
   const available = control?.action === "RESUME"
     && control.scope === "DURABLE_RECOVERY"
     && control.availability === "AVAILABLE";
@@ -400,17 +399,8 @@ function RunResumeControl({
   }, [confirming, pending]);
 
   useEffect(() => {
-    if (error && !pending) retryButtonRef.current?.focus();
+    if (error && !pending) checkButtonRef.current?.focus();
   }, [error, pending]);
-
-  const retry = () => {
-    onRetry();
-    if (available) {
-      resumeButtonRef.current?.focus();
-    } else {
-      focusRunToggle(taskId);
-    }
-  };
 
   const compact = !available && !confirming && !pending && !error;
   if (compact) {
@@ -418,7 +408,7 @@ function RunResumeControl({
       <details data-testid={`run-resume-control-${taskId}`} className="rounded-lg border border-ra-border/60 bg-ra-light/30 px-3 py-2 text-xs">
         <summary className="cursor-pointer font-medium text-ra-text-secondary">恢复运行 · 不可用</summary>
         <p id={`run-resume-help-${taskId}`} data-testid={`run-resume-help-${taskId}`} className="mt-1 text-ra-text-tertiary">{reason}</p>
-        <button type="button" ref={resumeButtonRef} data-testid={`run-resume-${taskId}`} disabled aria-describedby={`run-resume-help-${taskId}`} onClick={onRequest} className="mt-2 inline-flex min-h-10 items-center justify-center rounded-lg border border-ra-border px-3 py-2 font-medium text-ra-text-secondary disabled:cursor-not-allowed disabled:opacity-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent">恢复运行</button>
+        <button type="button" data-testid={`run-resume-${taskId}`} disabled aria-describedby={`run-resume-help-${taskId}`} onClick={onRequest} className="mt-2 inline-flex min-h-10 items-center justify-center rounded-lg border border-ra-border px-3 py-2 font-medium text-ra-text-secondary disabled:cursor-not-allowed disabled:opacity-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent">恢复运行</button>
       </details>
     );
   }
@@ -433,9 +423,8 @@ function RunResumeControl({
         </div>
         <button
           type="button"
-          ref={resumeButtonRef}
           data-testid={`run-resume-${taskId}`}
-          disabled={!available || pending}
+          disabled={!available || pending || Boolean(error)}
           aria-describedby={`run-resume-help-${taskId}`}
           onClick={onRequest}
           className="inline-flex min-h-10 items-center justify-center rounded-lg border border-ra-border px-3 py-2 text-xs font-medium text-ra-text-secondary hover:bg-ra-light disabled:cursor-not-allowed disabled:opacity-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent"
@@ -443,7 +432,7 @@ function RunResumeControl({
           {pending ? "正在提交恢复请求…" : "恢复运行"}
         </button>
       </div>
-      {confirming && available && !pending ? (
+      {confirming && available && !pending && !error ? (
         <div role="group" aria-label="确认恢复中断运行" data-testid={`run-resume-confirm-${taskId}`} className="mt-3 rounded-lg border border-ra-border bg-ra-base p-3 text-xs text-ra-text-secondary">
           <p>恢复会使用持久化运行记录继续执行；服务端仍会重新校验检查点、租约、工作区和执行权限，当前提示不代表恢复一定成功。</p>
           <div className="mt-3 flex flex-wrap gap-2">
@@ -455,7 +444,7 @@ function RunResumeControl({
       {error ? (
         <div role="alert" data-testid={`run-resume-error-${taskId}`} className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-ra-status-error/40 bg-ra-status-error/10 p-3 text-xs text-ra-status-error">
           <span>{error}</span>
-          <button type="button" ref={retryButtonRef} onClick={retry} className="inline-flex min-h-9 items-center rounded-lg border border-ra-status-error/50 px-2.5 py-1.5 font-medium focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent">重试</button>
+          <button type="button" ref={checkButtonRef} onClick={onCheckStatus} className="inline-flex min-h-9 items-center rounded-lg border border-ra-status-error/50 px-2.5 py-1.5 font-medium focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent">检查运行状态</button>
         </div>
       ) : null}
     </section>
@@ -558,17 +547,32 @@ function RunDetail({ run, open }: { run: PlatformAgentRun; open: boolean }) {
       if (!isCurrent(context?.generation)) return;
       setResumeConfirming(false);
       if (error instanceof PlatformClientError && error.status === 409) {
-        await Promise.all([
+        const [latest] = await Promise.all([
           detailQuery.refetch(),
           queryClient.refetchQueries({ queryKey: ["runs"] }),
-        ]).catch(() => undefined);
+        ]);
         if (!isCurrent(context?.generation)) return;
-        setResumeError("恢复请求与最新运行状态冲突，已重新读取服务器状态，请重试。");
+        setResumeError(latest.isSuccess
+          ? "恢复请求与最新运行状态冲突，已重新读取服务器状态。"
+          : "恢复请求与运行状态冲突，暂时无法读取最新状态。");
         return;
       }
-      setResumeError("恢复请求未完成，请稍后重试。");
+      setResumeError("暂时无法确认恢复结果，请先检查这条运行的最新状态。");
     },
   });
+
+  async function checkResumeStatus() {
+    const { generation } = lifecycleRef.current;
+    const latest = await detailQuery.refetch({ cancelRefetch: false });
+    if (!isCurrent(generation)) return;
+    if (!latest.isSuccess) {
+      setResumeError("仍无法读取最新运行状态。请在连接恢复后再检查。");
+      return;
+    }
+    setResumeError("");
+    focusRunToggle(run.task_id);
+    void queryClient.refetchQueries({ queryKey: ["runs"] });
+  }
 
   if (!open) return null;
 
@@ -576,14 +580,14 @@ function RunDetail({ run, open }: { run: PlatformAgentRun; open: boolean }) {
     <div id={`run-detail-${run.task_id}`} role="region" aria-labelledby={`run-toggle-${run.task_id}`} data-testid={`run-detail-${run.task_id}`} className="mt-4 border-t border-ra-border/70 pt-4">
       {detailQuery.isLoading ? (
         <div role="status" aria-live="polite" data-testid={`run-detail-loading-${run.task_id}`} className="rounded-xl border border-dashed border-ra-border py-8 text-center text-sm text-ra-text-tertiary">正在加载运行详情…</div>
-      ) : detailQuery.isError ? (
+      ) : detailQuery.isError && !resumeError ? (
         <div role="alert" data-testid={`run-detail-error-${run.task_id}`} className="rounded-xl border border-dashed border-ra-border py-8 text-center">
           <p className="text-sm text-ra-text-secondary">暂时无法加载运行详情。</p>
           <button type="button" onClick={() => { setCancelError(""); setConfirming(false); setResumeError(""); setResumeConfirming(false); void detailQuery.refetch(); }} className="mt-3 inline-flex items-center gap-2 rounded-lg border border-ra-border px-3 py-1.5 text-xs text-ra-text-secondary hover:bg-ra-light focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent"><RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />重试</button>
         </div>
       ) : (
         <>
-          <RunCancelControl
+          {!detailQuery.isError && <RunCancelControl
             taskId={run.task_id}
             control={detailQuery.data?.controls?.cancel}
             confirming={confirming}
@@ -593,7 +597,7 @@ function RunDetail({ run, open }: { run: PlatformAgentRun; open: boolean }) {
             onConfirm={() => { cancelMutation.mutate(); }}
             onBack={() => { setCancelError(""); setConfirming(false); }}
             onRetry={() => { setCancelError(""); setConfirming(false); cancelMutation.mutate(); }}
-          />
+          />}
           <div className="mt-3">
             <RunResumeControl
               taskId={run.task_id}
@@ -604,12 +608,12 @@ function RunDetail({ run, open }: { run: PlatformAgentRun; open: boolean }) {
               onRequest={() => { setResumeError(""); setResumeConfirming(true); }}
               onConfirm={() => { resumeMutation.mutate(); }}
               onBack={() => { setResumeError(""); setResumeConfirming(false); }}
-              onRetry={() => { setResumeError(""); setResumeConfirming(false); resumeMutation.mutate(); }}
+              onCheckStatus={() => { void checkResumeStatus(); }}
             />
           </div>
-          <div className="mt-5">
+          {!detailQuery.isError && <div className="mt-5">
             <RunDetailContent run={detailQuery.data ?? { ...run, events: [], changed_files: [] }} />
-          </div>
+          </div>}
         </>
       )}
     </div>

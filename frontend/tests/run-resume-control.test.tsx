@@ -9,8 +9,8 @@ function resumeRunFixture(taskId: string) {
     task_id: taskId,
     title: `可恢复运行 ${taskId}`,
     repository: "dddd2024/reverse-agent",
-    status: "RUNNING",
-    state: "RUNNING",
+    status: "INTERRUPTED",
+    state: "INTERRUPTED",
     executor_kind: "opencode",
     orchestration_mode: "single",
     created_at: "2026-09-02T03:00:00.000Z",
@@ -120,7 +120,7 @@ describe("Agent Runs durable Resume control", () => {
     });
   });
 
-  it("refetches authoritative detail and list before surfacing a bounded 409 alert, then retries with a real POST", async () => {
+  it("refetches after a 409 and requires an explicit new confirmation before another POST", async () => {
     vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "true");
     const run = resumeRunFixture("task-resume-409");
     const calls: string[] = [];
@@ -153,9 +153,96 @@ describe("Agent Runs durable Resume control", () => {
     expect(calls.slice(firstPost + 1).some((call) => call === "GET http://127.0.0.1:8766/api/runs/task-resume-409")).toBe(true);
     expect(calls.slice(firstPost + 1).some((call) => call === "GET http://127.0.0.1:8766/api/runs")).toBe(true);
 
-    await user.click(within(alert).getByRole("button", { name: "重试" }));
-    await waitFor(() => expect(resumeCalls).toBe(2));
+    await user.click(within(alert).getByRole("button", { name: "检查运行状态" }));
     await waitFor(() => expect(screen.queryByTestId("run-resume-error-task-resume-409")).not.toBeInTheDocument());
+    expect(resumeCalls).toBe(1);
+    await user.click(screen.getByTestId("run-resume-task-resume-409"));
+    expect(resumeCalls).toBe(1);
+    await user.click(screen.getByRole("button", { name: "确认恢复" }));
+    await waitFor(() => expect(resumeCalls).toBe(2));
+  });
+
+  it.each([true, false])("checks the same run after a lost response (request accepted: %s)", async (wasAccepted) => {
+    vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "true");
+    const taskId = "task-resume-unknown";
+    const interrupted = resumeRunFixture(taskId);
+    const running = {
+      ...interrupted,
+      status: "RUNNING",
+      state: "RUNNING",
+      controls: {
+        ...interrupted.controls,
+        resume: {
+          ...interrupted.controls.resume,
+          availability: "UNAVAILABLE",
+          reason_code: "STATUS_NOT_INTERRUPTED",
+        },
+      },
+    };
+    let current = interrupted;
+    let resumeCalls = 0;
+    let detailReads = 0;
+    let detailOffline = false;
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/runs")) return jsonResponse({ runs: [current] });
+      if (url.endsWith(`/api/runs/${taskId}`)) {
+        detailReads += 1;
+        return detailOffline ? jsonResponse({ error: "offline" }, 503) : jsonResponse(current);
+      }
+      if (url.endsWith(`/api/tasks/${taskId}/resume`)) {
+        resumeCalls += 1;
+        if (resumeCalls === 1) {
+          if (wasAccepted) current = running;
+          throw new TypeError("connection reset");
+        }
+        current = running;
+        return jsonResponse({ status: "RUNNING" });
+      }
+      return jsonResponse({ error: "not found" }, 404);
+    }));
+
+    const user = userEvent.setup();
+    renderWithProviders(<RunsPage />);
+    const toggle = await screen.findByTestId(`run-toggle-${taskId}`);
+    await user.click(toggle);
+    const resume = await screen.findByTestId(`run-resume-${taskId}`);
+    await user.click(resume);
+    await user.click(screen.getByRole("button", { name: "确认恢复" }));
+    const alert = await screen.findByTestId(`run-resume-error-${taskId}`);
+    expect(alert).toHaveTextContent("暂时无法确认恢复结果");
+    expect(resume).toBeDisabled();
+    expect(resumeCalls).toBe(1);
+
+    const check = within(alert).getByRole("button", { name: "检查运行状态" });
+    expect(check).toHaveFocus();
+    if (!wasAccepted) {
+      detailOffline = true;
+      await user.keyboard("{Enter}");
+      await waitFor(() => expect(alert).toHaveTextContent("仍无法读取最新运行状态"));
+      expect(resume).toBeDisabled();
+      expect(resumeCalls).toBe(1);
+      detailOffline = false;
+    }
+
+    const before = detailReads;
+    check.focus();
+    await user.keyboard("{Enter}");
+    await waitFor(() => expect(screen.queryByTestId(`run-resume-error-${taskId}`)).not.toBeInTheDocument());
+    expect(detailReads).toBeGreaterThan(before);
+    expect(toggle).toHaveFocus();
+    expect(resumeCalls).toBe(1);
+
+    const nextResume = screen.getByTestId(`run-resume-${taskId}`);
+    if (wasAccepted) {
+      expect(nextResume).toBeDisabled();
+      expect(toggle).toHaveAccessibleName(/运行中/);
+    } else {
+      await user.click(nextResume);
+      expect(resumeCalls).toBe(1);
+      await user.click(screen.getByRole("button", { name: "确认恢复" }));
+      await waitFor(() => expect(resumeCalls).toBe(2));
+    }
   });
 
   it("scopes pending state to one card, suppresses duplicate posts, and ignores a late error after collapse", async () => {
