@@ -464,3 +464,42 @@ def test_report_marks_native_completed_turns_and_host_imports_as_receipt_only(tm
     assert all(row["usage_scope"] == "reported_receipt" for row in rows.values())
     assert all(row["whole_arm_accounting_coverage"] == "unverified" for row in rows.values())
     assert {file: file.read_bytes() for file in before} == before
+
+
+def test_cli_report_does_not_publish_legacy_whole_arm_metrics(tmp_path, monkeypatch):
+    from contextlib import redirect_stdout
+    from io import StringIO
+
+    monkeypatch.setattr(bench, "BENCH_HOME", tmp_path)
+    legacy = {
+        "task": "T1", "orchestration_mode": "single",
+        "usage_observation_count": 2,
+        "usage": {
+            "input_units": {"known_total": 110, "unknown_observations": 0, "total": 110},
+            "output_units": {"known_total": 0, "unknown_observations": 0, "total": 0},
+            "cost_micro_units": {"known_total": 0, "unknown_observations": 2, "total": None},
+            "reasoning_units": {"total": 17},
+        },
+        "cash_savings_fraction": 0.6, "comparable_cash_cost": True,
+        "general_savings_claim": True, "list_price_usd": None,
+    }
+    bench.record("T1", "nerelan-single", legacy)
+    path = bench.arm_dir("T1", "nerelan-single") / "run.json"
+    before = path.read_bytes()
+    out = StringIO()
+    with redirect_stdout(out):
+        assert bench.main(["report"]) == 0
+    row, = json.loads(out.getvalue())
+    assert row["whole_arm_accounting_coverage"] == "unverified"
+    assert row["usage_scope"] == "reported_receipt"
+    assert row["usage"] == {
+        "input_units": {"known_total": 110, "unknown_observations": 0, "total": None},
+        "output_units": {"known_total": 0, "unknown_observations": 0, "total": None},
+        "cost_micro_units": {"known_total": None, "unknown_observations": 2, "total": None},
+        "reasoning_units": {"total": None},
+    }
+    assert row["cash_savings_fraction"] is None
+    assert row["comparable_cash_cost"] is False
+    assert row["general_savings_claim"] is False
+    assert row["list_price_usd"] is None
+    assert path.read_bytes() == before
