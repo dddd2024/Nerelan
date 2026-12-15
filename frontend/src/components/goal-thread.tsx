@@ -5,7 +5,7 @@
  *   assistant turn with its words as prose and its tool calls folded into one
  *   row ("运行 3 条命令、读取 2 个文件") that expands;
  * - a read-only execution thread; new requests start from the New Goal action;
- * - a side panel (Codex) with the steps, what changed and the checks.
+ * - steps, changes and checks are available on demand within the workspace.
  */
 import { createContext, useContext, useMemo, useState, type PropsWithChildren } from "react";
 import {
@@ -20,15 +20,13 @@ import {
   type ToolCallMessagePartProps,
 } from "@assistant-ui/react";
 import { MarkdownTextPrimitive } from "@assistant-ui/react-markdown";
-import { ArrowDown, Check, ChevronRight, CircleAlert, FileText, FolderSearch, LoaderCircle, PencilLine, Search, SquareTerminal, TestTube2 } from "lucide-react";
+import { ArrowDown, ChevronRight, CircleAlert, FileText, FolderSearch, LoaderCircle, PencilLine, Search, SquareTerminal, TestTube2 } from "lucide-react";
 import { Link } from "react-router";
-import type { PlatformGoal, PlatformGoalTimeline, PlatformRetryOptions, PlatformTimelineStep } from "@/lib/platform-client";
+import type { PlatformGoal, PlatformGoalTimeline, PlatformRetryOptions } from "@/lib/platform-client";
 import { runtimeMessage } from "@/lib/runtime-labels";
 import { goalThread, type AttemptFiles, type AttemptHeader, type AttemptStop, type ToolArgs } from "@/lib/goal-thread";
-import { stepTitle } from "@/lib/goal-view";
 import { formatRelativeTime } from "@/lib/format";
-import { functionalStatusLabel, normalizeFunctionalValidation } from "@/lib/functional-validation";
-import { publicationText, statusFor } from "@/components/goal-progress";
+import { GoalDeliverySummary, GoalStepStrip } from "@/components/goal-delivery-summary";
 import { StepRetry } from "@/components/step-retry";
 import { livenessLabel } from "@/lib/run-vocabulary";
 import { cn } from "@/lib/cn";
@@ -54,8 +52,9 @@ function UserMessage() {
   const text = useAuiState((state) => state.message.parts.map((part) => ("text" in part ? String(part.text) : "")).join(""));
   const long = text.length > 220 || text.split("\n").length > 4;
   return (
-    <MessagePrimitive.Root className="mb-8 flex justify-end" data-testid="thread-user-message">
-      <div className="max-w-[80%] rounded-2xl bg-ra-tertiary px-4 py-3">
+    <MessagePrimitive.Root className="mb-8 flex justify-end lg:mb-6 lg:justify-start" data-testid="thread-user-message">
+      <div className="max-w-[80%] rounded-2xl bg-ra-tertiary px-4 py-3 lg:w-full lg:max-w-none lg:rounded-lg lg:border lg:border-ra-border lg:border-l-2 lg:border-l-ra-border-strong lg:bg-ra-light lg:px-5 lg:py-3.5">
+        <span className="mb-1 hidden text-xs font-semibold text-ra-text-tertiary lg:block">目标说明</span>
         <div className={cn("whitespace-pre-line text-base leading-[1.75] text-ra-text", long && !open && "line-clamp-4")}>
           <MessagePrimitive.Parts />
         </div>
@@ -72,7 +71,7 @@ function UserMessage() {
 
 /** The agent's words as markdown, styled like an agent chat's prose. Raw HTML is never rendered. */
 const MARKDOWN_COMPONENTS = {
-  p: ({ node: _node, ...props }: { node?: unknown }) => <p className="my-2 text-base leading-[1.75] text-ra-text" {...props} />,
+  p: ({ node: _node, ...props }: { node?: unknown }) => <p className="my-2 text-base leading-[1.75] text-ra-text lg:max-w-[68ch]" {...props} />,
   ul: ({ node: _node, ...props }: { node?: unknown }) => <ul className="my-2 list-disc space-y-1 pl-5 text-base leading-[1.75] text-ra-text" {...props} />,
   ol: ({ node: _node, ...props }: { node?: unknown }) => <ol className="my-2 list-decimal space-y-1 pl-5 text-base leading-[1.75] text-ra-text" {...props} />,
   h1: ({ children, node: _node, ...props }: PropsWithChildren<{ node?: unknown }>) => <h3 className="mb-1 mt-4 text-base font-semibold text-ra-text" {...props}>{children}</h3>,
@@ -131,12 +130,12 @@ function AttemptHeaderPart(props: DataMessagePartProps) {
   const data = props.data as AttemptHeader;
   const [label, tone] = STATE_TEXT[data.state];
   return (
-    <div className="mb-1.5 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 text-xs text-ra-text-tertiary" data-testid="thread-attempt-header">
-      <span className="text-[13px] font-medium text-ra-text-secondary">{data.step}</span>
+    <div className="mb-1.5 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 text-xs text-ra-text-tertiary lg:mb-2 lg:items-center lg:gap-x-2" data-testid="thread-attempt-header">
+      <span className="text-[13px] font-medium text-ra-text-secondary lg:text-[15px] lg:font-semibold lg:text-ra-text">{data.step}</span>
       {data.attempts > 1 && <span>第 {data.attempt} 次</span>}
       {data.agent && <span>· {data.agent}</span>}
       {data.startedAt && data.state !== "queued" && <span>· {formatRelativeTime(data.startedAt)}</span>}
-      <span className={cn("ml-auto inline-flex items-center gap-1", tone)}>
+      <span className={cn("ml-auto inline-flex items-center gap-1 lg:rounded-md lg:border lg:border-ra-border lg:bg-ra-base lg:px-2 lg:py-0.5 lg:font-medium", tone)}>
         {data.state === "running" && <LoaderCircle className="h-3 w-3 animate-spin" aria-hidden="true" />}
         {data.state === "running" && data.live ? livenessLabel(data.live) : label}
       </span>
@@ -159,7 +158,7 @@ function FilesPart(props: DataMessagePartProps) {
   const add = data.files.reduce((sum, file) => sum + file.additions, 0);
   const del = data.files.reduce((sum, file) => sum + file.deletions, 0);
   return (
-    <details className="group my-2 rounded-xl border border-ra-border" data-testid="thread-files">
+    <details className="group my-2 rounded-xl border border-ra-border lg:rounded-lg lg:bg-[var(--ra-panel-bg)]" data-testid="thread-files">
       <summary className="flex cursor-pointer list-none items-center gap-2 px-3 py-2 text-[13px] text-ra-text hover:bg-ra-light/50 focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent [&::-webkit-details-marker]:hidden">
         改了 {data.files.length} 个文件
         <span className="font-mono text-xs text-ra-status-running">+{add}</span>
@@ -223,112 +222,6 @@ function AssistantMessage() {
   );
 }
 
-/** Below the panel's breakpoint, the steps as one line above the conversation. */
-function StepStrip({ steps, roles }: { steps: PlatformTimelineStep[]; roles: Map<string, string> }) {
-  if (steps.length === 0) return null;
-  return (
-    <ol aria-label="步骤" data-testid="goal-step-strip" className="mb-6 flex flex-wrap gap-x-4 gap-y-1 text-xs text-ra-text-secondary lg:hidden">
-      {steps.map((step) => {
-        const state = stepState(step);
-        const tone = state === "running" ? "text-ra-accent" : state === "blocked" || state === "interrupted" ? "text-ra-status-error"
-          : state === "queued" || state === "waiting" ? "text-ra-text-tertiary" : "text-ra-status-running";
-        const label = state === "running" ? "进行中" : state === "blocked" || state === "interrupted" ? "停下" : state === "waiting" ? runtimeMessage("QUOTA_WAIT").label : state === "queued" ? "未开始" : "完成";
-        return (
-          <li key={step.plan_task_id} className="inline-flex items-center gap-1">
-            <span className="font-medium text-ra-text">{stepTitle(step.title, roles.get(step.plan_task_id) ?? step.plan_task_id)}</span>
-            <span className={tone}>{label}</span>
-          </li>
-        );
-      })}
-    </ol>
-  );
-}
-
-function stepState(step: PlatformTimelineStep) {
-  const current = step.attempts[step.attempts.length - 1];
-  const status = current?.status ?? step.status;
-  return status === "QUOTA_WAIT" ? "waiting" : statusFor(status);
-}
-
-/** Codex-style side panel: the plan's steps, what changed, the checks, the PR. */
-function GoalPanel({ goal, steps, roles }: { goal: PlatformGoal; steps: PlatformTimelineStep[]; roles: Map<string, string> }) {
-  // Each step's newest attempt that changed files; its task page shows the diff.
-  const files = new Map<string, { additions: number; deletions: number; taskId: string }>();
-  for (const step of steps) {
-    const latest = [...step.attempts].reverse().find((attempt) => (attempt.changed_files ?? []).length > 0);
-    for (const file of latest?.changed_files ?? []) {
-      files.set(file.path, { additions: file.additions ?? 0, deletions: file.deletions ?? 0, taskId: latest!.task_id });
-    }
-  }
-  return (
-    <aside aria-label="目标概况" data-testid="goal-panel" className="hidden w-80 shrink-0 overflow-y-auto border-l border-ra-border px-5 py-5 text-sm lg:block custom-scrollbar">
-      <h2 className="mb-2 text-xs font-medium text-ra-text-tertiary">步骤</h2>
-      <ol className="space-y-3">
-        {steps.map((step) => {
-          const state = stepState(step);
-          const current = step.attempts[step.attempts.length - 1];
-          const proof = normalizeFunctionalValidation(step.functional_validation, current?.executor_kind);
-          const Icon = state === "running" ? LoaderCircle : state === "review-ready" || state === "fixture-review-ready" ? Check : state === "blocked" || state === "interrupted" ? CircleAlert : null;
-          return (
-            <li key={step.plan_task_id} data-testid={`goal-panel-step-${step.plan_task_id}`}>
-              <div className="flex items-center gap-2">
-                <span className={cn("inline-flex h-4 w-4 items-center justify-center",
-                  state === "running" ? "text-ra-accent" : state === "blocked" || state === "interrupted" ? "text-ra-status-error" : state === "queued" || state === "waiting" ? "text-ra-text-tertiary" : "text-ra-status-running")}>
-                  {Icon ? <Icon className={cn("h-3.5 w-3.5", state === "running" && "animate-spin")} aria-hidden="true" /> : <span className="h-2 w-2 rounded-full border border-current" />}
-                </span>
-                <span className="min-w-0 flex-1 truncate font-medium text-ra-text">{stepTitle(step.title, roles.get(step.plan_task_id) ?? step.plan_task_id)}</span>
-                {step.attempts.length > 1 && <span className="text-xs text-ra-text-tertiary">{step.attempts.length} 次</span>}
-              </div>
-              {(() => {
-                // Only what carries information: a check result, a publication or a reason it won't publish.
-                const facts = [
-                  state === "waiting" ? runtimeMessage("QUOTA_WAIT").label : "",
-                  // A finished step without proof must say so; an unfinished one has nothing to report yet.
-                  proof.status === "VERIFIED" || proof.status === "FAILED" || proof.status === "FIXTURE_VERIFIED"
-                    || state === "review-ready" || state === "fixture-review-ready" ? functionalStatusLabel(proof.status) : "",
-                  step.publication || step.publication_blocked ? publicationText(step.publication, step.publication_blocked) : "",
-                ].filter(Boolean);
-                return facts.length ? <p className="ml-6 mt-0.5 text-xs text-ra-text-tertiary">{facts.join(" · ")}</p> : null;
-              })()}
-              {step.publication?.pr_url && (
-                <a href={step.publication.pr_url} target="_blank" rel="noreferrer" className="ml-6 text-xs text-ra-accent hover:underline">
-                  打开 PR #{step.publication.pr_number}
-                </a>
-              )}
-              {current && (
-                <Link to={`/runs?task=${encodeURIComponent(current.task_id)}`} className="ml-6 block text-xs text-ra-text-tertiary hover:text-ra-text hover:underline">
-                  查看这一步的运行
-                </Link>
-              )}
-            </li>
-          );
-        })}
-      </ol>
-      {files.size > 0 && (
-        <>
-          <h2 className="mb-2 mt-6 text-xs font-medium text-ra-text-tertiary">改动（{files.size} 个文件）</h2>
-          <ul className="space-y-1" data-testid="goal-panel-files">
-            {[...files.entries()].map(([path, file]) => (
-              <li key={path}>
-                <Link to={`/tasks/${encodeURIComponent(file.taskId)}`} title={`${path}（查看改动）`}
-                  className="flex items-center gap-2 rounded font-mono text-xs hover:bg-ra-light/60 focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent">
-                  <span className="min-w-0 flex-1 truncate text-ra-text-secondary">{path.split("/").pop()}</span>
-                  <span className="text-ra-status-running">+{file.additions}</span>
-                  <span className="text-ra-status-error">−{file.deletions}</span>
-                </Link>
-              </li>
-            ))}
-          </ul>
-        </>
-      )}
-      <Link to={`/runs?goal=${encodeURIComponent(goal.id)}`}
-        className="mt-6 inline-block text-xs text-ra-text-tertiary underline-offset-2 hover:text-ra-text hover:underline">
-        查看运行记录
-      </Link>
-    </aside>
-  );
-}
-
 const LANDING_PHASE_LABELS = new Map([
   ["PENDING", "等待处理合并流程"],
   ["WAITING", "等待合并条件满足"],
@@ -381,10 +274,11 @@ export function GoalThread({ goal, timeline }: {
     <AssistantRuntimeProvider runtime={runtime}>
       <div className="flex min-h-0 flex-1" data-testid="goal-thread">
         <ThreadPrimitive.Root className="flex min-h-0 min-w-0 flex-1 flex-col">
+          <GoalDeliverySummary goalId={goal.id} steps={thread.steps} roles={roles} />
           <ThreadPrimitive.Viewport className="relative min-h-0 flex-1 overflow-y-auto custom-scrollbar">
-            <div className="mx-auto w-full max-w-[760px] px-4 pb-8 pt-6 sm:px-6">
+            <div className="mx-auto w-full max-w-[760px] px-4 pb-8 pt-6 sm:px-6 lg:max-w-[832px] lg:px-7">
               {timeline?.landing && <LandingStatus landing={timeline.landing} />}
-              <StepStrip steps={thread.steps} roles={roles} />
+              <GoalStepStrip steps={thread.steps} roles={roles} />
               <ThreadPrimitive.Messages
                 components={{ UserMessage, AssistantMessage, SystemMessage }}
               />
@@ -396,7 +290,6 @@ export function GoalThread({ goal, timeline }: {
             </ThreadPrimitive.ScrollToBottom>
           </ThreadPrimitive.Viewport>
         </ThreadPrimitive.Root>
-        <GoalPanel goal={goal} steps={thread.steps} roles={roles} />
       </div>
     </AssistantRuntimeProvider>
     </ThreadContext.Provider>

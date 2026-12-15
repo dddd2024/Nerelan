@@ -13,7 +13,7 @@ import userEvent from "@testing-library/user-event";
 import * as platformClient from "@/lib/platform-client";
 import { __setMockGoalStatus } from "@/lib/platform-client";
 import { HomePage } from "@/routes/home";
-import type { PlatformGoal } from "@/lib/platform-client";
+import type { PlatformGoal, PlatformGoalTimeline } from "@/lib/platform-client";
 
 const DEMO_ID = "goal-demo-platform";
 const ts = "2026-01-01T00:00:00Z";
@@ -211,16 +211,41 @@ describe("Platform V2 Home Workspace V2", () => {
     expect(screen.getByLabelText("返回新目标")).toHaveAttribute("href", "/");
   });
 
-  it("keeps only the goal's own side panel and no activity-stream placeholder", async () => {
+  it("keeps Goal delivery details collapsed and its exact run history reachable", async () => {
+    const user = userEvent.setup();
     await homeReady();
     const main = screen.getByTestId("platform-home");
     expect(main.querySelector("[class*='grid-cols']")).toBeNull();
-    // The one aside is the goal's steps-and-changes panel (wide screens only).
-    expect([...main.querySelectorAll("aside")]).toEqual([screen.getByTestId("goal-panel")]);
-    expect(screen.getByTestId("goal-panel")).toHaveClass("hidden", "lg:block");
+    expect(main.querySelector("aside")).toBeNull();
+    const details = screen.getByTestId("goal-delivery-details");
+    const panel = screen.getByTestId("goal-panel");
+    const summary = screen.getByText("步骤与交付", { selector: "summary" });
+    expect(details).not.toHaveAttribute("open");
+    expect(panel).not.toBeVisible();
+    expect(screen.getByRole("link", { name: "查看运行记录" })).toHaveAttribute("href", "/runs?goal=goal-demo-platform");
+    await user.click(summary);
+    expect(details).toHaveAttribute("open");
+    expect(panel).toBeVisible();
+    expect(screen.getByTestId("goal-panel-step-T001")).toHaveTextContent("分析目标与代码库");
+    expect(within(panel).getAllByRole("link", { name: "查看这一步的运行" })[0]).toHaveAttribute("href", "/runs?task=t1");
+    await user.click(summary);
+    expect(panel).not.toBeVisible();
+    expect(screen.getByTestId("goal-state-label")).toHaveTextContent("进行中");
     expect(main.querySelector('[data-testid="activity-stream-slot"]')).toBeNull();
     expect(screen.queryByText("Multi-agent workspace")).not.toBeInTheDocument();
     expect(screen.queryByText(/能力$/)).not.toBeInTheDocument();
+  });
+
+  it("does not show an empty delivery disclosure for a goal without steps", async () => {
+    const client = seededHomeClient();
+    __setMockGoalStatus(DEMO_ID, { status: "RUNNING", task_links: [] });
+    const goal = makeGoal("RUNNING", []);
+    client.setQueryData(["goals", DEMO_ID], goal);
+    client.setQueryData<PlatformGoalTimeline>(["goals", DEMO_ID, "timeline"], { goal, steps: [], plan: [] });
+    render(<HomePage />, { factory: () => client });
+    expect(await screen.findByTestId("goal-thread")).toBeInTheDocument();
+    expect(screen.queryByTestId("goal-delivery-details")).not.toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "查看运行记录" })).toHaveAttribute("href", "/runs?goal=goal-demo-platform");
   });
 
   it("shows authoritative current-execution state from the selected goal detail", async () => {
