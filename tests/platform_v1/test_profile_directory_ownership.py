@@ -319,3 +319,115 @@ def test_standalone_apply_is_rejected_before_planning_but_dry_run_can_proceed(tm
         assert calls == [state]
     assert group_sync.main(["--apply", "--json", "--state-path", str(state)]) == 0
     assert calls == [state, state]
+
+
+@pytest.mark.parametrize("mutation", ["repeat_connection_edit", "unlink_account"])
+def test_standalone_native_listing_and_connection_writer_both_make_progress(tmp_path, monkeypatch, mutation):
+    from contextlib import contextmanager
+    from threading import Thread, current_thread
+    from reverse_agent.model_access.service import discover_connection_models
+
+    profiles = ModelProfileStore(tmp_path / "model_setup_state.json")
+    connection = dict(_NATIVE, connection_id="native", account_ref="before")
+    profiles.upsert_connection(connection)
+
+    reader_in_listing, writer_at_gate, reader_at_gate, release_writer = (Event() for _ in range(4))
+    written, listed, errors = [], [], []
+    configuration_write = profiles.configuration_write
+
+    @contextmanager
+    def order():
+        name = current_thread().name
+        if name == "profile-listing-fixture":
+            reader_at_gate.set()
+        with configuration_write():
+            if name == "profile-writing-fixture":
+                writer_at_gate.set()
+                assert release_writer.wait(5)
+            yield
+
+    def fixture_listing():
+        reader_in_listing.set()
+        assert writer_at_gate.wait(5)
+        return ["gpt-6.3-astra"]
+
+    def read():
+        return discover_connection_models(store=profiles, connection_id="native", live_enabled=True,
+                                          native_codex_listing=fixture_listing)
+
+    def write():
+        if mutation == "unlink_account":
+            return profiles.set_native_account_link("native", None, {})
+        return profiles.upsert_connection(connection)
+
+    def run(action, output):
+        try:
+            output.append(action())
+        except BaseException as exc:
+            errors.append(exc)
+
+    monkeypatch.setattr(profiles, "configuration_write", order)
+    reader = Thread(target=run, args=(read, listed), name="profile-listing-fixture", daemon=True)
+    writer = Thread(target=run, args=(write, written), name="profile-writing-fixture", daemon=True)
+    reader.start()
+    assert reader_in_listing.wait(3)  # The managed listing itself holds neither lock.
+    writer.start()
+    try:
+        assert writer_at_gate.wait(3)
+        assert reader_at_gate.wait(3)  # Before the fix this reader already holds the profile lock.
+    finally:
+        release_writer.set()
+    writer.join(timeout=3)
+    reader.join(timeout=3)
+    assert not (writer.is_alive() or reader.is_alive()), "profile configuration lock order deadlocked"
+    assert errors == []
+    assert len(written) == len(listed) == 1
+    if mutation == "unlink_account":
+        assert written[0].get("account_ref") is None
+        assert listed[0]["status"] == "native_account_ambiguous"
+    else:
+        assert written[0]["account_ref"] == "before"
+        assert listed[0]["status"] == "discovered"
+
+
+def test_standalone_durable_model_control_reenters_with_same_clean_store(tmp_path, monkeypatch):
+    from queue import Empty, Queue
+    from reverse_agent.model_access import service
+
+    profiles = ModelProfileStore(tmp_path / "model_setup_state.json")
+    listeners = Queue()
+    forbid_second_bind = Event()
+    base_server = service.ExclusiveThreadingHTTPServer
+
+    class LoopbackFixture(base_server):
+        def __init__(self, addr, handler):
+            assert not forbid_second_bind.is_set(), "conflicting service opened a socket"
+            super().__init__((addr[0], 0), handler)
+            listeners.put(self)
+
+    monkeypatch.setattr(service, "ExclusiveThreadingHTTPServer", LoopbackFixture)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        for account in ("first", "after-restart"):
+            serving = pool.submit(service.run_model_control_service, host="127.0.0.1", store=profiles)
+            try:
+                listener = listeners.get(timeout=5)
+            except Empty:
+                serving.result(timeout=1)  # Report startup error, not a queue timeout.
+                raise
+            try:
+                port = listener.server_address[1]
+                req = Request(f"http://127.0.0.1:{port}/api/connections/native",
+                              method="PUT", data=json.dumps(dict(_NATIVE, account_ref=account)).encode(),
+                              headers={"Content-Type": "application/json"})
+                with urlopen(req, timeout=5) as response:
+                    assert json.load(response)["account_ref"] == account
+                forbid_second_bind.set()
+                try:
+                    with pytest.raises(ProfileWriterUnavailable, match="model_configuration_in_use"):
+                        service.run_model_control_service(host="127.0.0.1", store=profiles)
+                finally:
+                    forbid_second_bind.clear()
+            finally:
+                listener.shutdown()
+            serving.result(timeout=8)
+    assert ModelProfileStore(profiles._state_path).get_connection_public("native")["account_ref"] == "after-restart"

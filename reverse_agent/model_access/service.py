@@ -306,9 +306,10 @@ def discover_connection_models(
         listed = native_codex_listing() if native_codex_listing is not None else list_chatgpt_models(timeout=timeout)
         if listed is None:
             return _discovery("native_catalog_unavailable", "Codex ChatGPT account did not return a model catalog")
-        # The CLI read may take seconds. Recheck the exact same account under
-        # the model store's lock, and keep that lock through catalog publication.
-        with store._lock:
+        # Listing can take seconds; it runs before either lock. Keep the
+        # normal configuration -> profile order through recheck and publish
+        # so a standalone editor cannot deadlock the catalog's nested write.
+        with store.configuration_write(), store._lock:
             if store.native_codex_catalog_authority(connection) != authority:
                 return _ambiguous_codex_account()
             return _record_discovery(store, connection_id, listed, {}, native_codex_authority=authority)
@@ -865,7 +866,11 @@ def run_model_control_service(
     writer = ProfileDirectoryWriter(state_path) if state_path is not None else None
     try:
         if writer is not None:
-            profiles.attach_profile_writer(writer)
+            # Replace only our own drained predecessor. A CombinedTrustedHost
+            # may still have background work tied to an injected store.
+            previous = getattr(profiles, "_standalone_control_writer", None)
+            profiles.attach_profile_writer(writer, previous=previous)
+            profiles._standalone_control_writer = writer
         with ExclusiveThreadingHTTPServer(
             (bind_host, bind_port),
             track_profile_handler(
