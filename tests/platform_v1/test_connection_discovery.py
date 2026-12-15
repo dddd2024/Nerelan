@@ -4,6 +4,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import json
 import sys
+from threading import Event, Thread
 import time
 from typing import Any
 
@@ -653,7 +654,11 @@ def test_collection_create_serializes_duplicate_ids_and_preserves_existing_bindi
     assert store.get_connection_public(cid)["base_url"] == "https://example.invalid/edited"
 
 
-@pytest.mark.parametrize("scenario", ["current", "stale", "stale_rediscovered", "between_reads", "mid_read", "rediscovered", "explicit"])
+@pytest.mark.parametrize("scenario", [
+    "current", "stale", "stale_rediscovered", "between_reads", "mid_read", "rediscovered", "explicit",
+    "before_sql", "after_staging", "after_staging_full", "final_permit", "competing_writer",
+    "valid_hold_then_remap", "legacy_hold_then_remap", "aba", "pool_hold", "pool_remap",
+])
 def test_coordinator_claim_respects_native_catalog_account(tmp_path, monkeypatch, scenario):
     from reverse_agent.platform_v1.autonomy import AutonomyService
     from reverse_agent.platform_v1.binding_resolver import BindingResolutionError
@@ -667,7 +672,7 @@ def test_coordinator_claim_respects_native_catalog_account(tmp_path, monkeypatch
     host = object.__new__(CombinedTrustedHost)
     host._store = profiles = ModelProfileStore(state_path=tmp_path / "profiles.json")
     host._task_store = store = TaskStore(tmp_path / "tasks.sqlite3")
-    host._control_store = control = PlatformControlStore(store)
+    host._control_store = control = PlatformControlStore(store, catalog_hold_current=profiles.native_codex_hold_current)
     connection = {"connection_id": "native", "name": "Native", "provider": "codex",
                   "base_url": "https://example.invalid", "auth_method": "external_cli_session",
                   "account_ref": "account-first"}
@@ -715,12 +720,23 @@ def test_coordinator_claim_respects_native_catalog_account(tmp_path, monkeypatch
                                        "capacity_units": {"low": 100_000_000}}
                                       for name in ("five_hour", "weekly")]}
                 for account, used in (("account-first", 5), ("account-second", 15))}
+    full = scenario in {"after_staging_full", "valid_hold_then_remap", "legacy_hold_then_remap"}
+    if full:
+        for quota_window in readings["account-first"]["windows"]:
+            quota_window["used_percent"] = 100
     quota_reads = []
 
     def read_quota():
+        assert not profiles._lock._is_owned()
+        assert not store._lock._is_owned()
         quota_reads.append(True)
         if scenario == "mid_read":
-            remap()
+            # Use a second writer thread so reentrant acquisition cannot hide
+            # accidentally holding the profile lock across telemetry.
+            editor = Thread(target=remap, daemon=True)
+            editor.start()
+            editor.join(timeout=3)
+            assert not editor.is_alive()
         return readings
 
     monkeypatch.setattr(host, "_subscription_quotas", read_quota)
@@ -746,7 +762,80 @@ def test_coordinator_claim_respects_native_catalog_account(tmp_path, monkeypatch
     coordinator = UnattendedCoordinator(store=store, control_store=control, autonomy=autonomy,
         router=ExecutorRouter(), workspace_root=tmp_path, quota_preparer=host._prepare_task_quota,
         dispatch_settler=host._settle_task_dispatch)
+    if scenario in {"pool_hold", "pool_remap"}:
+        monkeypatch.setattr(host, "_binding_pool_entries",
+                            lambda *_a, **_kw: [("fixture-pool", {"max_in_flight": 1})])
+
+        def pool_use(*_a, **_kw):
+            if scenario == "pool_remap":
+                remap()
+            return {"fixture-pool": 1}
+
+        monkeypatch.setattr(host, "_in_flight_by_upstream", pool_use)
+    editor = None
+    if scenario in {"before_sql", "aba"}:
+        claim = control.claim_task
+
+        def claim_after_remap(**kwargs):
+            remap()
+            if scenario == "aba":
+                profiles.upsert_connection(connection)
+                assert discover() != old_ref
+            return claim(**kwargs)
+
+        monkeypatch.setattr(control, "claim_task", claim_after_remap)
+    if scenario in {"after_staging", "after_staging_full"}:
+        write = control._write_quota_admission
+
+        def write_before_remap(**kwargs):
+            write(**kwargs)
+            assert store._conn.in_transaction
+            remap()
+
+        monkeypatch.setattr(control, "_write_quota_admission", write_before_remap)
+    if scenario == "final_permit":
+        def permit():
+            # Only the final permit sees the tentative reservation. Same-thread
+            # remapping must be caught even if profile uses a reentrant lock.
+            if store._conn.in_transaction and control.quota_reservations():
+                remap()
+            return True
+
+        coordinator.dispatch_permit = permit
+    if scenario == "competing_writer":
+        from contextlib import contextmanager
+
+        original_authority = profiles.native_codex_admission_authority
+        order = []
+        contested = Event()
+
+        def writer():
+            obtained = profiles._lock.acquire(blocking=False)
+            if obtained:
+                profiles._lock.release()
+            order.append(("other writer could obtain lock", obtained))
+            contested.set()
+            remap()
+
+        @contextmanager
+        def watch_authority(*args):
+            nonlocal editor
+            order.append(("SQL first", store._lock._is_owned() and store._conn.in_transaction
+                          and not profiles._lock._is_owned()))
+            with original_authority(*args) as valid:
+                editor = Thread(target=writer, daemon=True)
+                editor.start()
+                assert contested.wait(timeout=3)
+                yield valid
+                order.append(("COMMIT under profile", profiles._lock._is_owned() and not store._conn.in_transaction))
+
+        monkeypatch.setattr(profiles, "native_codex_admission_authority", watch_authority)
+
     claims = list(coordinator._claim_ready(window, held=[], disk_waiting=[]))
+    if editor is not None:
+        editor.join(timeout=3)
+        assert not editor.is_alive() and profiles.get_connection_public("native")["account_ref"] == "account-second"
+        assert order == [("SQL first", True), ("other writer could obtain lock", False), ("COMMIT under profile", True)]
     row = store._conn.execute(
         "SELECT binding_ref, account_ref, quota_state, state FROM platform_budget_reservations WHERE task_id=?",
         (task.id,),
@@ -754,18 +843,38 @@ def test_coordinator_claim_respects_native_catalog_account(tmp_path, monkeypatch
     reservation = tuple(row) if row else None
     tasks_started = control.get_window(window.id).tasks_started
     observations = host._forecast_evidence()
-    if scenario in {"stale", "stale_rediscovered", "between_reads", "mid_read"}:
-        assert (claims, reservation, tasks_started, list(observations)) == ([], None, 0, [])
+    if scenario in {"pool_hold", "pool_remap"}:
+        assert (claims, reservation, tasks_started, list(observations), quota_reads) == ([], None, 0, [], [])
         assert store._conn.execute("SELECT COUNT(*) FROM platform_quota_admissions").fetchone()[0] == 0
-        assert quota_reads == ([True] if scenario == "mid_read" else [])
-        assert coordinator.status()["held"][0]["reason"] == (
-            "QUOTA_WAIT:binding_unknown" if scenario == "stale_rediscovered" else NATIVE_CODEX_CATALOG_BLOCKED)
-        assert (store.get_task(task.id).status, store.get_task(task.id).binding_ref) == ("QUEUED", old_ref)
-        if scenario != "stale_rediscovered":
-            with pytest.raises(BindingResolutionError, match=NATIVE_CODEX_CATALOG_BLOCKED):
-                profiles.resolve_execution_snapshot(old_ref)
-    else:
-        account = "account-first" if scenario == "current" else "account-second"
+        if scenario == "pool_hold":
+            assert control.quota_hold(task.id)["reason"] == "pool_concurrency_limit"
+            remap()
+        assert control.quota_hold(task.id) is None
+    elif scenario in {"valid_hold_then_remap", "legacy_hold_then_remap"}:
+        assert (claims, reservation, tasks_started, list(observations)) == ([], None, 0, ["account-first"])
+        assert control.quota_hold(task.id)["reason"] == "quota_capacity"
+        assert list(coordinator._claim_ready(window, held=[], disk_waiting=[])) == []
+        assert quota_reads == [True], "a current hold must reuse its existing timer"
+        if scenario == "legacy_hold_then_remap":
+            store._conn.execute("UPDATE platform_quota_admissions SET verdict_json=json_remove(verdict_json, '$._catalog_scoped')")
+        remap()
+        assert control.quota_hold(task.id) is None
+        assert list(coordinator._claim_ready(window, held=[], disk_waiting=[])) == []
+        assert coordinator.status()["held"][0]["reason"] == NATIVE_CODEX_CATALOG_BLOCKED
+        assert host._forecast_evidence() == observations
+        assert quota_reads == [True]
+    elif scenario in {"current", "rediscovered", "explicit", "competing_writer"}:
+        account = "account-first" if scenario in {"current", "competing_writer"} else "account-second"
         assert (claims, tasks_started, list(observations)) == ([(task.id, 1)], 1, [account])
         assert reservation == (binding_ref, account, "OBSERVED", "ACTIVE")
         assert quota_reads == [True]
+    else:
+        assert (claims, reservation, tasks_started, list(observations)) == ([], None, 0, [])
+        assert store._conn.execute("SELECT COUNT(*) FROM platform_quota_admissions").fetchone()[0] == 0
+        assert quota_reads == ([] if scenario in {"stale", "stale_rediscovered", "between_reads"} else [True])
+        assert coordinator.status()["held"][0]["reason"] == (
+            "QUOTA_WAIT:binding_unknown" if scenario == "stale_rediscovered" else NATIVE_CODEX_CATALOG_BLOCKED)
+        assert (store.get_task(task.id).status, store.get_task(task.id).binding_ref) == ("QUEUED", old_ref)
+        if scenario not in {"stale_rediscovered", "aba"}:
+            with pytest.raises(BindingResolutionError, match=NATIVE_CODEX_CATALOG_BLOCKED):
+                profiles.resolve_execution_snapshot(old_ref)
