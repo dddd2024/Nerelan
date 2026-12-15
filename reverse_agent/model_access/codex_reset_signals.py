@@ -28,7 +28,14 @@ X_EPOCH_MS = 1288834974657
 _POST_ID = re.compile(r"[0-9]{10,25}\Z")
 _SUBSCRIPTION_USAGE = re.compile(
     r"\b([1-9]\d?(?:\.\d+)?)\s*[x×]\s+(?:the\s+|more\s+)?(?:usage|limits?|allowance)\b", re.I)
-_MODEL_NAME = re.compile(r"\bGPT[-\s]?(\d+(?:\.\d+)*)(?:\s+(Astra|Sol|Luna))?\b", re.I)
+_MODEL_VERSION = r"\d+(?:\.\d+)*"
+_MODEL_FAMILY = r"Astra|Sol|Luna"
+_MODEL_NAME = re.compile(rf"\bGPT[-\s]?({_MODEL_VERSION})(?:\s+({_MODEL_FAMILY}))?\b", re.I)
+# Extend typographic matching only for complete recognized family names. A
+# global dash rewrite would turn a new, unknown name into a bare version.
+_TYPOGRAPHIC_MODEL_NAME = re.compile(
+    rf"\bGPT[\u2010-\u2014]({_MODEL_VERSION})[^\S\r\n]+({_MODEL_FAMILY})\b"
+    r"(?![-\u2010-\u2014]|\.\w)", re.I)
 _OFFER_LANGUAGE = re.compile(
     r"\b(?:discount(?:s|ed)?|at no extra charge|\d+(?:\.\d+)?%\s+off|"
     r"free (?:until|through|for)|(?:cut|reducing|lowering)\s+(?:the\s+)?(?:API\s+)?prices?)\b", re.I)
@@ -446,9 +453,10 @@ def _offer_leads(payload: dict, posts: dict[str, tuple[dict, str, datetime]],
                 identity, text, when = checked
                 candidates.setdefault(identity, (text, when))
     for identity, (text, when) in candidates.items():
+        model_text = _TYPOGRAPHIC_MODEL_NAME.sub(r"GPT-\1 \2", text)
         models = tuple(dict.fromkeys(
             f"gpt-{version}{f'-{family.lower()}' if family else ''}"
-            for version, family in _MODEL_NAME.findall(text)))
+            for version, family in _MODEL_NAME.findall(model_text)))
         usage = _SUBSCRIPTION_USAGE.search(text)
         if usage and models:
             kind = "usage_multiplier"

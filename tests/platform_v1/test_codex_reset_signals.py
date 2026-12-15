@@ -146,6 +146,57 @@ def test_market_offers_are_discovered_without_affecting_reset_signals():
     assert routing_signal(report, now=NOW)["state"] == "UNKNOWN"
 
 
+@pytest.mark.parametrize("name", [
+    "GPT-6.3 Astra",
+    "GPT\u20116.3\u202fAstra",
+    "GPT\u20106.3\u00a0Astra",
+    "GPT\u20136.3 Astra",
+])
+def test_offer_known_model_accepts_typographic_separators_without_changing_evidence(name):
+    from reverse_agent.model_access.codex_reset_signals import routing_signal
+
+    post = item(1, f"{name} has 3x the usage on paid plans.")
+    report = parse_feed(feed(post), now=NOW)
+    offer, = report.offer_leads
+    assert offer.models_mentioned == ("gpt-6.3-astra",)
+    assert offer.excerpt == post["text"]
+    assert offer.source_url == post["url"]
+    assert offer.announced_usage_multiple == 3
+    assert offer.verification == "unverified"
+    assert report.announcements == ()
+    assert routing_signal(report, now=NOW) == {
+        "state": "UNKNOWN", "reason": "no_current_announcement"
+    }
+
+
+@pytest.mark.parametrize("name", [
+    "GPT\u20116.3 Terra",
+    "GPT\u20116.3 Astra-Future",
+    "GPT\u20116.3",
+])
+def test_offer_typographic_unknown_does_not_create_a_model_alias(name):
+    from reverse_agent.model_access.codex_reset_signals import routing_signal
+
+    # Retain the public price lead and its text without inventing a model ID.
+    post = item(1, f"{name} has 15% off API prices through Friday.")
+    report = parse_feed(feed(post), now=NOW)
+    offer, = report.offer_leads
+    assert offer.models_mentioned == ()
+    assert offer.excerpt == post["text"]
+    assert offer.verification == "unverified"
+    assert routing_signal(report, now=NOW)["state"] == "UNKNOWN"
+
+
+def test_existing_ascii_model_without_family_still_emits_advisory():
+    from reverse_agent.model_access.codex_reset_signals import routing_signal
+
+    report = parse_feed(feed(item(1, "GPT-6.3 has 3x the usage on paid plans.")), now=NOW)
+    offer, = report.offer_leads
+    assert offer.models_mentioned == ("gpt-6.3",)
+    assert offer.verification == "unverified"
+    assert routing_signal(report, now=NOW)["state"] == "UNKNOWN"
+
+
 def test_offer_only_poll_ages_out_without_enabling_quota_reset():
     from reverse_agent.model_access.codex_reset_signals import CodexResetSignalReader
 
