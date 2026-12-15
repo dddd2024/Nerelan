@@ -16,9 +16,10 @@ import re
 import subprocess
 import time
 import uuid
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
-from .run_store import TaskStore, TaskStoreError
+from .repository_workspace import git_identity_environment
+from .run_store import Task, TaskStore, TaskStoreError
 
 _PROTECTED_BRANCHES = frozenset({"main", "master"})
 _BRANCH_SAFE = re.compile(r"[^A-Za-z0-9._/-]+")
@@ -71,6 +72,7 @@ class LocalDeliveryResult:
 
 def _run_git(
     args: Sequence[str], *, cwd: Path, timeout: int = 60, text: bool = True,
+    env: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]:
     return subprocess.run(
         ["git", *args],
@@ -82,6 +84,7 @@ def _run_git(
         errors="replace" if text else None,
         timeout=timeout,
         check=False,
+        env=env,
     )
 
 
@@ -139,6 +142,126 @@ def _decode_excerpt(value: Any, limit: int = 1000) -> str:
     return str(value or "")[-limit:]
 
 
+def _valid_delivery_branch(branch: str) -> bool:
+    return (
+        bool(branch)
+        and branch not in _PROTECTED_BRANCHES
+        and not branch.startswith(("-", "refs/"))
+        and branch.startswith("nerelan/")
+        and ".." not in branch
+    )
+
+
+def _replay_reclaimed_delivery(
+    store: TaskStore,
+    task: Task,
+    *,
+    goal_id: str,
+    worktree: Path,
+    repo: Path,
+    patch_path: Path,
+    manifest_path: Path,
+    branch: str,
+    validation_commands: Sequence[Sequence[str]],
+) -> LocalDeliveryResult | None:
+    """Read back a completed delivery only when its exact artifacts still exist."""
+    from .workspace_reclaim import PRESERVE_PREFIX
+
+    if task.status not in {"READY_FOR_REVIEW", "COMPLETED"} or worktree.name != task.id:
+        return None
+    if not _valid_delivery_branch(branch):
+        return None
+    receipts = [e for e in task.evidence_refs if e.get("category") == "LocalDelivery"]
+    if len(receipts) != 1:
+        return None
+    receipt = receipts[0]
+    commit = receipt.get("value")
+    if (receipt.get("status") != "DELIVERED" or receipt.get("label") != branch
+            or not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit)):
+        return None
+
+    try:
+        document = json.loads(receipt["detail"])
+        if not isinstance(document, dict) or any(document.get(key) != expected for key, expected in {
+            "task_id": task.id, "goal_id": goal_id, "repository": task.repository,
+            "branch": branch, "commit_sha": commit, "patch_path": str(patch_path),
+            "manifest_path": str(manifest_path),
+        }.items()):
+            return None
+        if any(p.is_symlink() or not p.is_file() for p in (manifest_path, patch_path)):
+            return None
+        if json.loads(manifest_path.read_text(encoding="utf-8")) != document:
+            return None
+        required = [tuple(str(token) for token in row if str(token).strip())
+                    for row in validation_commands]
+        required = [row for row in required if row]
+        outcomes = tuple(ValidationCommandOutcome(**outcome) for outcome in document["validations"])
+        if (not required or any(not isinstance(outcome.command, list)
+                    or type(outcome.returncode) is not int or outcome.returncode != 0
+                    or type(outcome.duration_ms) is not int or outcome.duration_ms < 0
+                    or not isinstance(outcome.stdout_excerpt, str) or not isinstance(outcome.stderr_excerpt, str)
+                    for outcome in outcomes)
+                or [tuple(outcome.command) for outcome in outcomes] != required):
+            return None
+
+        env = {**git_identity_environment(), "GIT_NO_LAZY_FETCH": "1"}
+
+        def observe(*args: str) -> str:
+            result = _run_git(args, cwd=repo, env=env)
+            if result.returncode:
+                raise ValueError("delivery observation failed")
+            return result.stdout.rstrip("\n")
+
+        if (Path(observe("rev-parse", "--show-toplevel")).resolve() != repo
+                or observe("check-ref-format", "--branch", branch) != branch
+                or observe("rev-parse", "--verify", f"refs/heads/{branch}^{{commit}}") != commit):
+            return None
+        registered = observe("worktree", "list", "--porcelain", "-z").split("\0")
+        if any(Path(field[9:]).resolve() == worktree for field in registered if field.startswith("worktree ")):
+            return None
+        base, title, trailer = observe(
+            "show", "-s", "--format=%P%x00%s%x00%(trailers:key=Nerelan-Delivery-Branch,valueonly)", commit,
+        ).split("\0")
+        if (base != document["base_sha"] or title != f"nerelan({goal_id}): deliver task {task.id}"
+                or trailer != branch):
+            return None
+        reclaim_prefix = f"{PRESERVE_PREFIX}{task.id}/"
+        preserved = observe(
+            "for-each-ref", "--format=%(refname)%00%(objectname)%00%(parent)%00%(subject)", reclaim_prefix,
+        )
+        if not any(
+            ref == f"{reclaim_prefix}{oid[:12]}" and parents.split(" ", 1)[0] == commit
+            and subject == f"workspace reclaim: {task.id}"
+            for ref, oid, parents, subject in (line.split("\0") for line in preserved.splitlines())
+        ):
+            return None
+        changed = tuple(name for name in observe(
+            "diff-tree", "--no-commit-id", "--name-only", "--no-renames", "-r", "-z", commit,
+        ).split("\0") if name)
+        if not changed or list(changed) != document["changed_files"]:
+            return None
+        patch = _run_git(
+            ["format-patch", "--no-ext-diff", "--no-textconv", "-1", commit, "--stdout"],
+            cwd=repo, env=env, text=False,
+        )
+        if (patch.returncode or not patch.stdout or patch_path.stat().st_size != len(patch.stdout)
+                or patch_path.read_bytes() != patch.stdout):
+            return None
+        current = store.get_task(task.id)
+        if (current.status != task.status or current.repository != task.repository
+                or current.execution_id != task.execution_id
+                or [e for e in current.evidence_refs if e.get("category") == "LocalDelivery"] != receipts):
+            return None
+    except (OSError, RuntimeError, KeyError, ValueError, TypeError, subprocess.SubprocessError, TaskStoreError):
+        return None
+    return LocalDeliveryResult(
+        "DELIVERED", "local_delivery_succeeded", goal_id, task.id, task.repository,
+        branch, commit, str(patch_path), str(manifest_path), changed,
+        tuple(ValidationCommandOutcome(tuple(x.command), x.returncode, x.duration_ms,
+                                       x.stdout_excerpt, x.stderr_excerpt) for x in outcomes),
+    )
+
+
 def deliver_local_workspace(
     store: TaskStore,
     *,
@@ -175,6 +298,15 @@ def deliver_local_workspace(
     manifest_path = delivery_dir / f"{task_id}.manifest.json"
 
     if not wt.exists() or not wt.is_dir():
+        if not wt.exists() and not Path(worktree_path).is_symlink() and not (out_root / goal_id).is_symlink():
+            replay = _replay_reclaimed_delivery(
+                store, task, goal_id=goal_id, worktree=wt, repo=repo,
+                patch_path=patch_path, manifest_path=manifest_path,
+                branch=(target_branch or _default_delivery_branch(goal_id, task_id)).strip(),
+                validation_commands=validation_commands,
+            )
+            if replay is not None:
+                return replay
         return LocalDeliveryResult("FAILED", "worktree_missing", goal_id, task_id, task.repository)
 
     # Confine worktree_path: must be a detached linked worktree of repo_dir, never main checkout (or subdir) or unrelated repo.
@@ -194,14 +326,7 @@ def deliver_local_workspace(
 
     # Restrict delivery branches strictly to the nerelan/ namespace and validate ref format.
     branch = (target_branch or _default_delivery_branch(goal_id, task_id)).strip()
-    if (
-        not branch
-        or branch in _PROTECTED_BRANCHES
-        or branch.startswith("-")
-        or branch.startswith("refs/")
-        or not branch.startswith("nerelan/")
-        or ".." in branch
-    ):
+    if not _valid_delivery_branch(branch):
         return LocalDeliveryResult("FAILED", "protected_or_invalid_delivery_branch", goal_id, task_id, task.repository)
     ref_ok = _run_git(["check-ref-format", "--branch", branch], cwd=repo)
     if ref_ok.returncode != 0:
