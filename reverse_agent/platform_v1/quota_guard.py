@@ -401,6 +401,31 @@ _POST_EXECUTION_CLASSIFICATIONS = frozenset({
     "deterministic_validation_failure",
 })
 _HOST_PRE_PROMPT_SUFFIX = " [dispatch_phase=pre_prompt]"
+_HOST_OPENCODE_PRE_PROMPT_RE = re.compile(
+    r"^opencode_server:[A-Za-z0-9_.:-]+ \[dispatch_phase=pre_prompt\]$"
+)
+_HOST_REVIEW_PRE_PROMPT_PREFIXES = frozenset({
+    "model_review_abandoned_no_reply",
+    "review_not_independent",
+    "transport_error",
+    "timeout",
+    "benchmark_arm_deadline_expired",
+    "api_error_429",
+})
+
+
+def _is_host_pre_prompt(row: Mapping[str, Any], prefix: str) -> bool:
+    """Only recognize structured phase metadata or trusted host-generated pre-prompt formats."""
+    if prefix in _POST_EXECUTION_CLASSIFICATIONS:
+        return False
+    if row.get("dispatch_phase") == "pre_prompt":
+        return True
+    detail = str(row.get("failure_detail") or "").rstrip()
+    if not detail.endswith(_HOST_PRE_PROMPT_SUFFIX):
+        return False
+    if _HOST_OPENCODE_PRE_PROMPT_RE.fullmatch(detail):
+        return True
+    return prefix in _HOST_REVIEW_PRE_PROMPT_PREFIXES or prefix.startswith("model_review_")
 
 
 def is_stall_outcome(classification: str | None, *, kind: str = "code") -> bool:
@@ -429,11 +454,8 @@ def is_executed_attempt(row: Mapping[str, Any]) -> bool:
     prefix = classification.split(":", 1)[0]
     if prefix in _PRE_EXECUTION_REFUSAL_PREFIXES or ACCOUNT_LIMIT.search(classification):
         return False
-    if prefix not in _POST_EXECUTION_CLASSIFICATIONS:
-        if row.get("dispatch_phase") == "pre_prompt":
-            return False
-        if str(row.get("failure_detail") or "").rstrip().endswith(_HOST_PRE_PROMPT_SUFFIX):
-            return False
+    if _is_host_pre_prompt(row, prefix):
+        return False
     return True
 
 

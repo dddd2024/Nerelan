@@ -2808,14 +2808,22 @@ class CombinedTrustedHost:
             status, classification = row["status"], row["failure_classification"]
             if status == "BLOCKED":
                 # A routing-retry-budget park hides the failed attempt it settled (#1871);
-                # read it as that attempt, so it still counts as a route fault. Other
-                # parks are policy/blockers, never attempt evidence.
-                if classification != "routing_retry_budget_exhausted":
+                # read it as that attempt, so it still counts as a route fault. A native
+                # reviewer stall kept BLOCKED to preserve the unresolved-operation gate
+                # also carries confirmed post-launch stall evidence (#1937). Other parks
+                # are policy/blockers, never attempt evidence.
+                if classification == "routing_retry_budget_exhausted":
+                    attempt = _parked_attempt_classification(row)
+                    if not attempt:
+                        continue
+                    status, classification = "FAILED", attempt
+                elif (classification == "blocked"
+                      and (row["failure_detail"] or "").startswith(
+                          ("model_review_completion_unknown:executor_stalled:",
+                           "model_review_completion_unknown:server_stream_stalled:"))):
+                    status, classification = "FAILED", (row["failure_detail"] or "").split(":", 2)[1]
+                else:
                     continue
-                attempt = _parked_attempt_classification(row)
-                if not attempt:
-                    continue
-                status, classification = "FAILED", attempt
             try:
                 at = datetime.fromisoformat((row["failure_at"] or row["updated_at"]).replace("Z", "+00:00")).timestamp()
             except (ValueError, TypeError, AttributeError):

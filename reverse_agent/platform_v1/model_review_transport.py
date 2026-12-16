@@ -284,9 +284,11 @@ def review(prompt, resolution, lease_provider, groups=None):
             err.pre_prompt = True
         raise err from exc
     except (ValueError, TypeError, KeyError, IndexError, AttributeError) as exc:
-        err = TaskStoreError("model_review_invalid_output:payload_malformed")
         if not prompt_dispatched:
+            err = TaskStoreError("transport_error")
             err.pre_prompt = True
+        else:
+            err = TaskStoreError("model_review_invalid_output:payload_malformed")
         raise err from exc
     except Exception as exc:
         err = TaskStoreError("transport_error")

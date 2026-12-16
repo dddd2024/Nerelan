@@ -2746,3 +2746,153 @@ def test_model_review_rejected_quoting_dispatch_phase_marker_still_counts():
         "failure_detail": "review_not_independent",
         "dispatch_phase": "pre_prompt",
     }) is False
+
+
+def test_toolless_review_lease_key_and_value_errors_classify_as_pre_prompt_transport_error():
+    from reverse_agent.platform_v1 import model_review_transport
+    from reverse_agent.platform_v1.quota_guard import is_executed_attempt, stall_rate_stats
+
+    now = 1_800_000_000.0
+    resolution = SimpleNamespace(
+        executor_id="opencode", provider_id="p", model_id="p/m",
+        auth_method="api_key", relay_required=True, native_endpoint="/chat/completions",
+        base_url="https://api.example.com/v1",
+    )
+    for exc_obj in (KeyError("missing_binding"), ValueError("vault_unavailable")):
+        with pytest.raises(TaskStoreError) as exc_info:
+            model_review_transport.review(
+                "prompt", resolution,
+                lambda _r, _e=exc_obj: (_ for _ in ()).throw(_e),
+            )
+        assert str(exc_info.value) == "transport_error"
+        assert getattr(exc_info.value, "pre_prompt", False) is True
+        persisted = {
+            "status": "FAILED",
+            "failure_classification": "transport_error",
+            "failure_detail": "transport_error [dispatch_phase=pre_prompt]",
+            "at": now - 10,
+        }
+        assert is_executed_attempt(persisted) is False
+        history = [
+            {"status": "FAILED", "failure_classification": "model_review_abandoned_no_reply",
+             "failure_detail": "model_review_abandoned_no_reply:timeout: no reply", "at": now - 400},
+            {"status": "READY_FOR_REVIEW", "failure_classification": "", "at": now - 300},
+            {"status": "READY_FOR_REVIEW", "failure_classification": "", "at": now - 200},
+            {"status": "READY_FOR_REVIEW", "failure_classification": "", "at": now - 100},
+            persisted,
+        ]
+        stats = stall_rate_stats(history, now=now, kind="review")
+        assert stats["stalls"] == 1 and stats["attempts"] == 4 and stats["high_stall"] is False
+
+
+def test_blocked_native_reviewer_executor_stalled_counts_in_host_stall_history(monkeypatch, tmp_path):
+    from datetime import datetime, timedelta, timezone
+    from reverse_agent.platform_v1.run_store import TaskStore
+
+    host = fixture_host(monkeypatch, tmp_path)
+    store = TaskStore(tmp_path / "tasks.sqlite3")
+    host._task_store = store
+    now_dt = datetime.now(timezone.utc)
+    # 1 ordinary review stall + 3 successes = 1/4 (0.25), plus 1 BLOCKED native reviewer executor_stalled -> 2/5 (0.40).
+    rows = [
+        ("FAILED", "model_review_abandoned_no_reply", "model_review_abandoned_no_reply:codex_timeout: no reply"),
+        ("READY_FOR_REVIEW", "", ""),
+        ("READY_FOR_REVIEW", "", ""),
+        ("READY_FOR_REVIEW", "", ""),
+        ("BLOCKED", "blocked",
+         "model_review_completion_unknown:executor_stalled: reviewer call op-9 may have completed remotely"),
+    ]
+    for idx, (status, cls, detail) in enumerate(rows):
+        t = store.create_task(title=f"rev-hist-{idx}", repository="owner/repo",
+                              executor_kind="codex", binding_ref="cheap")
+        ts = (now_dt - timedelta(hours=6 - idx)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        store._conn.execute(
+            "UPDATE tasks SET status = ?, failure_classification = ?, failure_detail = ?, "
+            "created_at = ?, updated_at = ?, failure_at = ? WHERE id = ?",
+            (status, cls, detail, ts, ts, ts if status in {"FAILED", "BLOCKED"} else "", t.id),
+        )
+    store._conn.commit()
+    stats = host._stall_rate_stats({"binding_id": "cheap"}, kind="review", now=now_dt.timestamp())
+    assert stats is not None
+    assert stats["stalls"] == 2
+    assert stats["attempts"] == 5
+    assert stats["rate"] == 0.4
+    assert stats["high_stall"] is True
+
+
+def test_opencode_executor_nonzero_trailing_marker_still_counts_as_executed():
+    from reverse_agent.platform_v1.quota_guard import is_executed_attempt, stall_rate_stats
+
+    now = 1_800_000_000.0
+    spoofed = {
+        "status": "FAILED",
+        "failure_classification": "executor_nonzero",
+        "failure_detail": "opencode_nonzero:exit=1:executor_nonzero stderr echoed [dispatch_phase=pre_prompt]",
+        "at": now - 10,
+    }
+    assert is_executed_attempt(spoofed) is True
+    # 3 stalls + 7 successes + 1 spoofed executor_nonzero = 3/11 (0.2727 -> not high_stall).
+    history = (
+        [{"status": "FAILED", "failure_classification": "server_stream_stalled", "at": now - 600 + i} for i in range(3)]
+        + [{"status": "READY_FOR_REVIEW", "failure_classification": "", "at": now - 500 + i} for i in range(7)]
+        + [spoofed]
+    )
+    stats = stall_rate_stats(history, now=now, kind="code")
+    assert stats["stalls"] == 3 and stats["attempts"] == 11 and stats["high_stall"] is False
+
+
+def test_native_post_stream_oserror_classifies_as_process_failed_not_start_failed(tmp_path):
+    from reverse_agent.platform_v1.claude_executor import ClaudeCodeExecutor
+    from reverse_agent.platform_v1.codex_executor import CodexExecutor, CodexPreparedContext
+    from reverse_agent.platform_v1.opencode_executor import RoleContext
+    from reverse_agent.platform_v1.quota_guard import is_executed_attempt
+    from reverse_agent.platform_v1.run_store import TaskStore
+
+    base_sha = "b" * 40
+    store = TaskStore(tmp_path / "tasks.sqlite3")
+    for cls_type, kind, model in (
+        (CodexExecutor, "codex", "gpt-5.4"),
+        (ClaudeCodeExecutor, "claude_code", "claude-sonnet-4-6"),
+    ):
+        task = store.create_task(title=f"post-stream-{kind}", repository="owner/repo",
+                                 executor_kind=kind, binding_ref=f"b-{kind}")
+        wt = tmp_path / task.id
+        wt.mkdir()
+        ex = cls_type(
+            model_id=model,
+            repo_dir=str(tmp_path),
+            base_ref=base_sha,
+            sandbox="workspace-write",
+            readiness_probe=lambda _cli: "managed_login_ready",
+            binding_resolution=SimpleNamespace(
+                binding_ref=f"b-{kind}", executor_id=kind, provider_id=kind,
+                model_id=model, auth_method="external_cli_session",
+                external_session_status="available", relay_required=False,
+            ),
+        )
+        calls = {"n": 0}
+        def _verify(_w, _b, _calls=calls):
+            _calls["n"] += 1
+            if _calls["n"] >= 2:
+                raise OSError("post-stream git verification I/O error")
+        ex._verify_workspace = _verify
+        fake_turn = SimpleNamespace(
+            failed=False, failure_classification="", failure_detail="",
+            failure_reset_at=None, tool_launch_failed=False, terminal_pool_no_match=False,
+            thread_id="t1", models=[model], usage=None, final_text="ok",
+            rate_limits=None, reported_cost_usd=None,
+        )
+        ex._parser = lambda _cb, _t=fake_turn: SimpleNamespace(turn=_t, finish=lambda: _t)
+        ex._stream = lambda _prep, _prompt, _parser, **kw: 0
+        prepared = CodexPreparedContext(wt, base_sha, f"exec-{task.id}", "cli.exe", kind)
+        res = ex.execute_role_prepared(
+            prepared, store, role_context=RoleContext("executor", task.id, wt),
+        )
+        assert res.success is False
+        assert res.process_exit_code == 0
+        assert res.failure_classification == f"{kind}_process_failed"
+        assert is_executed_attempt({
+            "status": "FAILED",
+            "failure_classification": res.failure_classification,
+            "failure_detail": res.error,
+        }) is True

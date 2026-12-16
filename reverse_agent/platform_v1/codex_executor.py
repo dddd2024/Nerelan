@@ -814,7 +814,10 @@ class CodexExecutor:
             self._verify_workspace(prepared.worktree, prepared.base_sha)
         except (ExecutorRuntimeError, OSError) as exc:
             persist_unknown_usage()
-            classification = str(exc) if isinstance(exc, ExecutorRuntimeError) else self._e("process_start_failed")
+            classification = (
+                str(exc) if isinstance(exc, ExecutorRuntimeError)
+                else (self._e("process_start_failed") if getattr(exc, "pre_prompt", False) else self._e("process_failed"))
+            )
             if pool_route and classification == "codex_turn_failed" and parser.turn.terminal_pool_no_match:
                 classification = pool_route
             detail = re.sub(r"\[dispatch_phase=[^\]]*\]", "[dispatch_phase_redacted]", parser.turn.failure_detail)

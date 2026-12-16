@@ -2299,8 +2299,9 @@ class OpenCodeExecutor:
             changed_files = _collect_changed_files(worktree)
             nonzero_error = "opencode_nonzero:exit=%d:%s" % (exit_code, fail_class)
             if error_diagnostic:
+                safe_diag = re.sub(r"\[dispatch_phase=[^\]]*\]", "[dispatch_phase_redacted]", error_diagnostic)
                 nonzero_error = "%s %s" % (
-                    nonzero_error, error_diagnostic[:MAX_EVIDENCE_STRING_LEN]
+                    nonzero_error, safe_diag[:MAX_EVIDENCE_STRING_LEN]
                 )
             return ExecutorResult(
                 success=False,
