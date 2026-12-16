@@ -56,6 +56,54 @@ def test_execution_guidance_distinguishes_validators_from_approved_writes(paths,
         assert "Inside allowed_paths" not in title
 
 
+@pytest.mark.parametrize(("target", "path", "scope"), [
+    ("tests", "tests/**", "full"),
+    ("tests/unit", "tests/**", "full"),
+    ("tests", "tests/test_report.py", "partial"),
+    ("tests", "tests/unit/**", "partial"),
+    ("tests", "docs/report.md", "outside"),
+    ("tests", "tests_extra/**", "outside"),
+    ("foo.py", "foo.py/**", "outside"),
+], ids=["directory", "nested", "one-file", "subtree", "disjoint", "sibling-prefix", "file"])
+def test_execution_guidance_respects_directory_write_scope(target, path, scope):
+    task = GoalService._normalize_task({
+        "title": "Update the report", "instruction": "Verify the revised evidence",
+        "allowed_paths": [path],
+        "validation_checks": [{"profile_id": "python_pytest", "targets": [target]}],
+    }, seq=0)
+    title = GoalService._execution_title(SimpleNamespace(title="Report"), task)
+
+    assert f"Run the approved validation using {target}." in title
+    assert f"Modify only the approved paths {path}." in title
+    if scope == "outside":
+        assert f"Outside allowed_paths, run existing tests only. Leave {target} unchanged." in title
+        assert "edit or create" not in title
+        return
+
+    assert f"Leave {target} unchanged." not in title
+    if scope == "partial":
+        assert f"Under {target}, you may edit or create only files covered by allowed_paths." in title
+        assert "Leave files outside allowed_paths unchanged." in title
+        assert "Inside allowed_paths" not in title
+    else:
+        assert "Inside allowed_paths, you may edit or create" in title
+        assert "only files covered" not in title
+
+
+def test_execution_guidance_limits_edits_for_normalized_repository_root(monkeypatch):
+    # Raw "." targets are invalid today. Exercise the projected target at the guidance boundary.
+    monkeypatch.setattr("reverse_agent.platform_v1.functional_validation.validation_guidance",
+                        lambda checks: {"targets": ["."]})
+    task = SimpleNamespace(id="T001", title="Update", instruction="Verify", needs=(),
+                           validation_checks=(), allowed_paths=("tests/test_report.py",))
+    title = GoalService._execution_title(SimpleNamespace(title="Report"), task)
+
+    assert "Run the approved validation using the repository root." in title
+    assert "Under the repository root, you may edit or create only files covered by allowed_paths." in title
+    assert "Leave files outside allowed_paths unchanged." in title
+    assert "Modify only the approved paths tests/test_report.py." in title
+
+
 def test_execution_guidance_marks_validate_task_read_only():
     _, _, _, goals = _services()
     goal = goals.create({"objective": "Review the evidence report", "idempotency_key": "read-only-guidance"})
