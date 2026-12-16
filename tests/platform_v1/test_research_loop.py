@@ -38,7 +38,7 @@ class Goals:
             prior_research_work=lambda **_: None,
             list_goal_tasks=lambda goal_id: [
                 {**link, "goal_revision": link.get("goal_revision", self.records[goal_id]["revision"])}
-                for link in self.detail(goal_id).get("task_links", [])
+                for link in self._snapshot(goal_id).get("task_links", [])
                 if link.get("goal_revision", self.records[goal_id]["revision"]) == self.records[goal_id]["revision"]
             ],
         )
@@ -52,10 +52,13 @@ class Goals:
         return SimpleNamespace(**self.records[key])
 
     def detail(self, goal_id):
-        return dict(self.records[goal_id])
+        raise AssertionError("research polling must not request Goal detail and its quota forecast")
 
     def timeline_snapshot(self, goal_id):
-        return self.detail(goal_id)
+        return self._snapshot(goal_id)
+
+    def _snapshot(self, goal_id):
+        return dict(self.records[goal_id])
 
     def goal(self, goal_id):
         """The Goal behind a round, as the control store reports it."""
@@ -107,7 +110,7 @@ class StoreBackedGoals(Goals):
         super().__init__()
         self.store = store
 
-    def detail(self, goal_id):
+    def _snapshot(self, goal_id):
         record = dict(self.records[goal_id])
         links = []
         for link in record.get("task_links", []):
@@ -532,7 +535,7 @@ class ResearchLoopTests(unittest.TestCase):
 
     def test_owner_window_admission_return_without_commit_is_unconfirmed(self):
         admits, _ = self.owner_window()
-        original_detail = self.goals.detail
+        snapshot = self.goals.timeline_snapshot
         returned = []
 
         def no_commit(goal_id, window_id):
@@ -542,9 +545,9 @@ class ResearchLoopTests(unittest.TestCase):
         def read_goal(goal_id):
             if (self.round(1).get("admission") or {}).get("state") == "RETURNED":
                 returned.append(self.round(1)["admission"])
-            return original_detail(goal_id)
+            return snapshot(goal_id)
 
-        with patch.object(self.goals, "detail", side_effect=read_goal):
+        with patch.object(self.goals, "timeline_snapshot", side_effect=read_goal):
             for _ in range(4):
                 self.owner_loop(no_commit).tick()
         self.assertEqual(len(returned), 1)
@@ -553,7 +556,7 @@ class ResearchLoopTests(unittest.TestCase):
         self.assertEqual(self.round(1)["admission"], {**returned[0], "state": "UNCONFIRMED"})
         self.assertEqual(self.round(1)["state"], "LAUNCHED")
         self.assertEqual(self.round(1)["history"][-1]["detail"], "owner window admission unconfirmed")
-        self.assertEqual(original_detail("campaign-round-1")["status"], "PLANNED")
+        self.assertEqual(snapshot("campaign-round-1")["status"], "PLANNED")
         self.assertEqual(admits, [("campaign-round-1", "owner-run")])
 
     def test_owner_window_admission_approval_without_launch_persists_unconfirmed(self):
@@ -621,6 +624,11 @@ class ResearchLoopTests(unittest.TestCase):
         self.assertEqual(waiting["admission"]["state"], "WAITING")
         self.assertEqual(waiting["admission"]["reason"], refusal[0])
         self.assertEqual(waiting["admission"]["finished_at"], self.now)
+        with patch.object(self.goals, "timeline_snapshot", wraps=self.goals.timeline_snapshot) as snapshot:
+            self.owner_loop(admit).tick()
+        snapshot.assert_any_call(waiting["goal_id"])
+        self.assertEqual(self.round()["admission"], waiting["admission"])
+        self.assertEqual(len(admits), 1)
         self.now += research_loop.ADMIT_RETRY_SECONDS
         self.owner_loop(admit).tick()
         self.assertEqual(self.round(1)["history"], waiting["history"])
@@ -630,6 +638,7 @@ class ResearchLoopTests(unittest.TestCase):
         refusal.clear()
         self.owner_loop(admit).tick()
         self.assertEqual(self.round(1)["state"], "LAUNCHED")
+        self.assertEqual(self.round(1)["admission"]["state"], "ADMITTED")
         self.assertEqual(len(admits), 3)
         self.assertEqual(self.state()["state"], "RUNNING")
 
@@ -1353,16 +1362,16 @@ class ResearchLoopTests(unittest.TestCase):
         self.assertEqual(self.round()["state"], "FAILED")
 
     def test_round_launch_reads_timeline_without_rebuilding_quota_forecast(self):
-        read_snapshot = self.goals.detail
-        with patch.object(self.goals, "detail", side_effect=AssertionError("quota forecast in launch polling")), \
-                patch.object(self.goals, "timeline_snapshot", side_effect=read_snapshot):
+        with patch.object(self.goals, "timeline_snapshot", wraps=self.goals.timeline_snapshot) as snapshot:
             self.launch()
+        snapshot.assert_any_call("campaign-round-1")
+        self.assertEqual(self.planner.starts, ["campaign-round-1"])
         self.assertEqual(self.goals.launches, ["campaign-round-1"])
 
     def test_uses_timeline_for_launched_round_instead_of_quota_forecast(self):
         self.launch()
         goal_id = "campaign-round-1"
-        live = self.goals.detail(goal_id)
+        live = self.goals.timeline_snapshot(goal_id)
         response = {**live, "status": "RUNNING", "task_links": [
             {"plan_task_id": "T001", "task_id": "active-repair", "status": "QUEUED"},
             {"plan_task_id": "T002", "task_id": "rejected-review", "status": "FAILED"},
@@ -1370,8 +1379,7 @@ class ResearchLoopTests(unittest.TestCase):
         for repair_status in ("QUEUED", "READY_FOR_REVIEW"):
             with self.subTest(repair_status=repair_status):
                 response["task_links"][0]["status"] = repair_status
-                with patch.object(self.goals, "detail", side_effect=AssertionError("quota forecast in round poll")), \
-                        patch.object(self.goals, "timeline_snapshot", return_value=response):
+                with patch.object(self.goals, "timeline_snapshot", return_value=response):
                     self.tick()
                 self.assertEqual(self.round()["state"], "LAUNCHED")
                 self.assertNotIn("tasks", self.round())
@@ -1653,7 +1661,7 @@ class ResearchLoopTests(unittest.TestCase):
         self.assertEqual(store.get_task(stale.id).status, "QUEUED")
         self.assertEqual(store.get_task(later.id).status, "QUEUED")
         self.assertEqual(store.get_task(unrelated.id).status, "QUEUED")
-        self.assertEqual(self.goals.detail("other-goal")["task_links"][0]["status"], "QUEUED")
+        self.assertEqual(self.goals.timeline_snapshot("other-goal")["task_links"][0]["status"], "QUEUED")
         # The failed attempt keeps its own evidence.
         self.assertEqual(store.get_task(failed.id).status, "FAILED")
         self.assertEqual(store.get_task(failed.id).failure_classification, "executor_failed")
@@ -2127,6 +2135,23 @@ with control.research_planning_dispatch_lock(sys.argv[2]) as lock_ref:
         self.assertEqual(list(self.round()["queue_settlement"]["cancelled"]), [queued.id])
         self.assertEqual([event.type for event in store.get_events(queued.id)].count("QUEUE_CANCELLED"), 1)
         self.assertEqual(self.state()["round"], 2)
+
+    def test_failed_round_recovery_checks_timeline_ownership_without_a_goal_getter(self):
+        store = self.store_backed_goals()
+        queued = self.store_task(store, "queued")
+        self.launch()
+        self.complete([{"task_id": queued.id, "goal_revision": 1}], status="BLOCKED")
+        self.tick()
+        failed = {**self.round(), "state": "FAILED", "goal_failed": True}
+        write_json(self.root / "state/campaign/rounds/1.json", failed)
+
+        # Without the direct control-store read, settlement still needs the exact Goal revision.
+        self.goals.control_store.get_goal = None
+        with patch.object(self.goals, "timeline_snapshot", wraps=self.goals.timeline_snapshot) as snapshot:
+            self.tick()
+        snapshot.assert_any_call(failed["goal_id"])
+        self.assertEqual(store.get_task(queued.id).status, "CANCELLED")
+        self.assertEqual(self.round()["queue_settlement"]["goal_revision"], failed["goal_revision"])
 
     def test_old_failed_round_settles_the_steps_it_left_queued(self):
         store = self.store_backed_goals()
@@ -2800,9 +2825,19 @@ with control.research_planning_dispatch_lock(sys.argv[2]) as lock_ref:
             repo_dir_for=lambda repository: str(self.repo), runner=runner)
         # Complete synchronously to remove scheduling timing from this API test.
         start = self.planner.start
-        with patch.dict(os.environ, {"REVERSE_AGENT_REPO_DIR": str(self.repo)}), patch.object(
-                self.planner, "start", side_effect=lambda *a, **kw: start(*a, **kw, background=False)):
+        with (
+            patch.dict(os.environ, {"REVERSE_AGENT_REPO_DIR": str(self.repo)}),
+            patch.object(self.planner, "start", side_effect=lambda *a, **kw: start(*a, **kw, background=False)),
+            patch.object(self.goals, "detail", side_effect=AssertionError("unexpected Goal detail read")),
+            patch.object(self.goals, "_quota_fit", wraps=self.goals._quota_fit) as forecast,
+        ):
             self.launch()
+            # Only the plan write forecasts. Approval, launch and subsequent polls reuse the timeline.
+            forecast.assert_called_once()
+            self.assertEqual(forecast.call_args.args[0].status, "DRAFT")
+            forecast.reset_mock()
+            self.tick()
+            forecast.assert_not_called()
         self.assertEqual(len(calls), 1)
         goal = control.get_goal(self.round()["goal_id"])
         self.assertEqual(goal.status, "RUNNING")
