@@ -995,7 +995,7 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
                      and c["availability_rank"] == 0 and c["liveness_rank"] == LIVENESS_CLEAN]
         pool = preferred or pool
     if refused_models:
-        pool = sorted(pool, key=lambda c: (c["availability_rank"], c["refusal_risk"], c["quota_wait_rank"], c["stall_rate_rank"], *c["score"], c["binding_id"]))
+        pool = sorted(pool, key=lambda c: (c["availability_rank"], c["quota_wait_rank"], c["stall_rate_rank"], c["refusal_risk"], *c["score"], c["binding_id"]))
         pinned = None  # a refusal never sends the task back to its pinned author
     downgrade_fallback = False
     if failed_model and not pinned and not refused_models:

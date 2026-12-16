@@ -1314,8 +1314,13 @@ class CombinedTrustedHost:
                                    binding, owner, observed_multipliers=observed_multipliers
                                ),
                                "cost_class": cost_class, "resources": resources,
-                               **({"stall_stats": self._stall_rate_stats(binding, kind=task.kind, now=allowance_now)}
-                                  if task.kind in {"code", "review"} and getattr(self, "_task_store", None) is not None
+                               **({"stall_stats": self._stall_rate_stats(
+                                      binding,
+                                      kind="review" if (task.kind == "review" or getattr(task, "agent_role", "") == "reviewer") else task.kind,
+                                      now=allowance_now,
+                                  )}
+                                  if (task.kind in {"code", "review"} or getattr(task, "agent_role", "") == "reviewer")
+                                  and getattr(self, "_task_store", None) is not None
                                   else {})}
             if role == "planner" and binding["executor_id"] in {"codex", "claude_code"}:
                 # The native planner runs a managed session. Only OpenCode's

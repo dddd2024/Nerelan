@@ -2626,10 +2626,11 @@ class GoalService:
                 # evidence (#1533): it routes like a fresh selection at the task's own floor,
                 # avoiding the faulted binding and the step's stalled ones without excluding
                 # them, never as a capability retry that must reach a higher or proven tier.
+                from .artifact_handoff import _review_identity
                 from .quota_guard import is_stall_outcome
                 channel_fault = kind != "model" and not (refusal or refused_models or unavailable or no_reply)
                 review_stall_retry = (
-                    plan_task.kind == "review"
+                    _review_identity(plan_task.kind, getattr(plan_task, "agent_role", ""))
                     and (no_reply or is_stall_outcome(failed.failure_classification, kind="review"))
                 )
                 avoid = {}

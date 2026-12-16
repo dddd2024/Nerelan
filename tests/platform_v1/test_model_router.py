@@ -1638,12 +1638,15 @@ def test_goal_service_review_retry_accumulates_failed_reviewers_to_pick_third(tm
             "max_concurrent_tasks": 2, "max_tasks": 10, "max_retries": 5,
             "confirmation": "ACTIVATE",
         })
-        # Include tier-5 rev-a alongside tier-4 rev-b and tier-4 rev-c at difficulty 4:
+        # Include tier-5 rev-a alongside genuine tier-4 rev-b and tier-4 rev-c at difficulty 4:
         # capability escalation must not bounce back to failed tier-5 rev-a while tier-4 rev-c qualifies.
+        assert FIXTURE_TIERS["opus"] == 5
+        assert FIXTURE_TIERS["deepseek-v4-pro"] == 4
+        assert FIXTURE_TIERS["kimi-k3"] == 4
         pool = [
             candidate("rev-a", "opus", "free"),
             candidate("rev-b", "deepseek-v4-pro", "free"),
-            candidate("rev-c", "sonnet", "subscription"),
+            candidate("rev-c", "kimi-k3", "subscription"),
         ]
         seen_avoids: list[tuple[str, ...]] = []
 
@@ -1733,21 +1736,153 @@ def test_stall_rank_respects_hard_quota_wait_and_applies_during_refusal_redispat
         {"status": "READY_FOR_REVIEW", "failure_classification": None, "at": now - 3000},
         {"status": "READY_FOR_REVIEW", "failure_classification": None, "at": now - 3600},
     ]
-    # Hard quota_wait must never beat a dispatchable route during retry paths.
+    # Hard quota_wait must never beat a dispatchable route during retry paths (both survive admission).
+    hold = {"decision": "quota_wait", "reason": "quota_capacity", "state": "UNKNOWN"}
     retry_pool = [
-        candidate("held-clean", "sonnet", "free", quota={"decision": "switch", "reason": "limit_hit", "reset_at": now + 600}),
-        candidate("runnable-stally", "deepseek-v4-pro", "free", liveness_attempts=stalls),
+        candidate("held-clean", "deepseek-v4-pro", "free", quota_admission=hold),
+        candidate("runnable-stally", "kimi-k3", "free", liveness_attempts=stalls),
     ]
     retry_res = choose(retry_pool, difficulty=4, kind="code", failed_model="glm-5.3", failed_tier=3, now=now)
     assert retry_res["binding_ref"] == "runnable-stally"
+    assert {c["binding_id"] for c in retry_res["candidates"]} == {"held-clean", "runnable-stally"}
 
-    # During refusal redispatch, a 0-stall route with a soft warning beats a 3/6-stall route.
+    # During refusal redispatch, stall_rate_rank and quota_wait_rank beat unequal refusal_risk.
+    profiles_unequal_refusal = {
+        "stally-zero-refusal": {
+            "task_buckets": {"code:4": {"attempts": 6, "success_rate": 1.0, "timeouts": 0}},
+            "refusals": 0, "attempts": 6,
+        },
+        "clean-one-refusal": {
+            "task_buckets": {"code:4": {"attempts": 6, "success_rate": 1.0, "timeouts": 0}},
+            "refusals": 1, "attempts": 6,
+        },
+    }
     refusal_pool = [
-        candidate("stally-free", "deepseek-v4-pro", "free", liveness_attempts=stalls),
-        candidate("warn-clean", "sonnet", "subscription", quota={"decision": "warn", "reason": "near_limit"}),
+        candidate("stally-zero-refusal", "deepseek-v4-pro", "free", liveness_attempts=stalls),
+        candidate("clean-one-refusal", "kimi-k3", "subscription", quota={"decision": "warn", "reason": "near_limit"}),
     ]
-    refusal_res = choose(refusal_pool, difficulty=4, kind="code", refused_models=("glm-5.3",), now=now)
-    assert refusal_res["binding_ref"] == "warn-clean"
+    refusal_res = choose(
+        refusal_pool, difficulty=4, kind="code", refused_models=("glm-5.3",),
+        profiles=profiles_unequal_refusal, now=now,
+    )
+    assert refusal_res["binding_ref"] == "clean-one-refusal"
+
+    # A quota_wait candidate with zero refusals must not beat a dispatchable peer with one refusal.
+    refusal_wait_pool = [
+        candidate("stally-zero-refusal", "deepseek-v4-pro", "free", quota_admission=hold),
+        candidate("clean-one-refusal", "kimi-k3", "subscription"),
+    ]
+    refusal_wait_res = choose(
+        refusal_wait_pool, difficulty=4, kind="code", refused_models=("glm-5.3",),
+        profiles=profiles_unequal_refusal, now=now,
+    )
+    assert refusal_wait_res["binding_ref"] == "clean-one-refusal"
+    assert {c["binding_id"] for c in refusal_wait_res["candidates"]} == {"stally-zero-refusal", "clean-one-refusal"}
+
+
+def test_stall_rate_pre_dispatch_failures_preserve_threshold_crossing():
+    from reverse_agent.platform_v1.quota_guard import stall_rate_stats
+
+    now = 1_800_000_000.0
+    rows = (
+        [{"status": "FAILED", "failure_classification": "server_stream_stalled", "at": now - 600 * (i + 1)} for i in range(3)]
+        + [{"status": "READY_FOR_REVIEW", "failure_classification": "", "at": now - 3600 * (i + 1)} for i in range(7)]
+        + [
+            {"status": "FAILED", "failure_classification": "native_owner_execution_binding_changed_or_missing", "at": now - 100},
+            {"status": "FAILED", "failure_classification": "cli_unavailable", "at": now - 200},
+            {"status": "FAILED", "failure_classification": "model_review_runtime_inside_product", "at": now - 300},
+            {"status": "FAILED", "failure_classification": "model_review_input_changed", "at": now - 400},
+        ]
+    )
+    stats = stall_rate_stats(rows, now=now, kind="code")
+    assert stats["stalls"] == 3
+    assert stats["attempts"] == 10
+    assert stats["rate"] == 0.3
+    assert stats["high_stall"] is True
+
+
+def test_goal_service_review_stall_retry_recognizes_agent_role_reviewer(tmp_path):
+    from datetime import datetime, timedelta, timezone
+    from reverse_agent.platform_v1.autonomy import AutonomyService
+    from reverse_agent.platform_v1.capability_registry import CapabilityRegistry
+    from reverse_agent.platform_v1.control_store import PlatformControlStore
+    from reverse_agent.platform_v1.run_store import TaskStore
+    from reverse_agent.platform_v1 import artifact_handoff as artifacts
+
+    store = TaskStore(tmp_path / "tasks.sqlite3")
+    try:
+        control = PlatformControlStore(store)
+        autonomy = AutonomyService(control_store=control, capabilities=CapabilityRegistry())
+        now = datetime.now(timezone.utc)
+        window = autonomy.activate({
+            "policy_id": "review-role-1937", "policy_revision": 1, "owner_identity": "owner",
+            "starts_at": (now - timedelta(seconds=5)).isoformat(),
+            "expires_at": (now + timedelta(hours=1)).isoformat(),
+            "repositories": ["o/r"], "capabilities": ["execute_task", "validate_task"],
+            "max_concurrent_tasks": 2, "max_tasks": 10, "max_retries": 5,
+            "confirmation": "ACTIVATE",
+        })
+        pool = [
+            candidate("rev-a", "opus", "free"),
+            candidate("rev-b", "deepseek-v4-pro", "free"),
+            candidate("rev-c", "kimi-k3", "subscription"),
+        ]
+
+        def resolver(plan_task, *, goal=None, failed_binding="", failed_tier=0, avoid_bindings=(), stall_tier=0, **kw):  # noqa: ARG001
+            if not artifacts._review_identity(plan_task.kind, getattr(plan_task, "agent_role", "")):
+                return {"executor_kind": "opencode", "binding_ref": "coder-1", "model_id": "glm-5.3", "tier": 4, "reason": "fixture"}
+            failed_model = next((c["model_id"] for c in pool if c["binding_id"] == failed_binding), "")
+            return choose(pool, difficulty=4, kind="review", author_models=("glm-5.3",),
+                          failed_model=failed_model, failed_tier=failed_tier,
+                          avoid_bindings=avoid_bindings, stall_tier=stall_tier)
+
+        goals = GoalService(store=store, control_store=control, task_resolver=resolver)
+        goal = goals.create({"objective": "Reviewer role avoidance", "idempotency_key": "rev-role-1937",
+                             "repository": "o/r", "executor_kind": "opencode", "orchestration_mode": "agent_team"})
+        control.save_goal_plan(goal.id, expected_revision=1, spec_markdown="Spec", plan_markdown="Plan",
+                               acceptance_criteria=["ok"], tasks=[
+                                   {"id": "impl", "kind": "code", "title": "Implement", "instruction": "Edit", "difficulty": 4,
+                                    "validation_checks": [{"profile_id": "python_pytest", "working_directory": ".", "targets": ["test_app.py"]}]},
+                                   {"id": "rev", "kind": "code", "agent_role": "reviewer", "title": "Review", "instruction": "Check",
+                                    "difficulty": 4, "dependencies": ["impl"], "artifact_input": {"plan_task_id": "impl"},
+                                    "validation_checks": [{"profile_id": "python_pytest", "working_directory": ".", "targets": ["test_app.py"]}]},
+                               ])
+        goals.approve(goal.id, expected_revision=1)
+        control._conn.execute("UPDATE platform_goals SET status='RUNNING', window_id=? WHERE id=?", (window.id, goal.id))
+        impl = store.create_task(title="impl", repository="o/r", executor_kind="opencode", binding_ref="coder-1")
+        for st in ("PREPARING_WORKSPACE", "RUNNING", "VALIDATING", "READY_FOR_REVIEW"):
+            store.transition_to(impl.id, st)
+        store.append_usage_observation(impl.id, observation_id="obs-impl", execution_id=impl.execution_id,
+            role="executor", model_id="glm-5.3", provider_id="local", source_kind="assistant_message", source_id="s1", status="UNKNOWN")
+        control.link_goal_task(goal.id, goal_revision=1, plan_task_id="impl", task_id=impl.id, dependencies=(), seq=0)
+
+        rev1 = store.create_task(title="rev1", repository="o/r", executor_kind="opencode", binding_ref="rev-a")
+        for st in ("PREPARING_WORKSPACE", "RUNNING", "FAILED"):
+            store.transition_to(rev1.id, st)
+        store._conn.execute("UPDATE tasks SET failure_classification = 'model_review_abandoned_no_reply' WHERE id = ?", (rev1.id,))
+        control.link_goal_task(goal.id, goal_revision=1, plan_task_id="rev", task_id=rev1.id, dependencies=("impl",), seq=1)
+        g_approved = control.get_goal(goal.id)
+        store._bind_artifact_evidence(rev1.id, category=artifacts.CONTRACT_CATEGORY, label="approved_goal_artifact", document={
+            "version": 2, "task_id": rev1.id, "repository": "o/r", "goal_id": goal.id, "goal_revision": 1,
+            "goal_artifact_digest": g_approved.artifact_digest, "plan_task_id": "rev", "base_commit": "a" * 40,
+            "artifact_input": {"plan_task_id": "impl"}, "export_required": False, "capability": "validate_task",
+            "kind": "code", "agent_role": "reviewer", "validation_mode": "model_review",
+        })
+        store._conn.commit()
+        created1 = goals.escalate_failed_tasks(goal.id)
+        assert len(created1) == 1
+        rev2_id = created1[0]["to_task_id"]
+        assert store.get_task(rev2_id).binding_ref == "rev-b"
+
+        for st in ("PREPARING_WORKSPACE", "RUNNING", "FAILED"):
+            store.transition_to(rev2_id, st)
+        store._conn.execute("UPDATE tasks SET failure_classification = 'model_review_invalid_output' WHERE id = ?", (rev2_id,))
+        store._conn.commit()
+        created2 = goals.escalate_failed_tasks(goal.id)
+        assert len(created2) == 1
+        assert store.get_task(created2[0]["to_task_id"]).binding_ref == "rev-c"
+    finally:
+        store._conn.close()
 
 
 def test_host_router_wires_7d_stall_rate_even_after_later_success(monkeypatch, tmp_path):

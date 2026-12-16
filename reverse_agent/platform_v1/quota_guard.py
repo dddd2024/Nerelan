@@ -291,6 +291,10 @@ _PRE_EXECUTION_REFUSAL_PREFIXES = frozenset({
     "executor_dispatch_failed",
     "ambiguous_external_operation",
     "paid_subscription_behind_gateway_blocked",
+    "native_owner_execution_binding_changed_or_missing",
+    "cli_unavailable",
+    "model_review_runtime_inside_product",
+    "model_review_input_changed",
 })
 
 
