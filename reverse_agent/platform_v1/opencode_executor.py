@@ -45,8 +45,10 @@ from .binding_resolver import OpenCodeBindingResolution
 from .eol_normalization import normalize_executor_line_endings
 from .opencode_server_transport import (
     ManagedOpenCodeServer,
+    ManagedServerCleanupUnconfirmed,
     OpenCodeServerTransportError,
     ServerToolMilestone,
+    ServerTransportResult,
     run_managed_server_role,
     start_managed_server,
 )
@@ -2607,6 +2609,33 @@ class OpenCodeExecutor:
                 usage_observer=_observe_usage,
                 progress_observer=_observe_progress if progress_callback is not None else None,
             )
+        except ManagedServerCleanupUnconfirmed as exc:
+            # Observed stream rows are a subtotal when final cleanup is unknown.
+            # Keep them intact and record one coverage marker per attempt and role.
+            _persist_usage_observations(store, task_id, [{
+                "observation_id": "usage-" + hashlib.sha256(
+                    "|".join((task_id, execution_id, role_context.role,
+                              "managed_server_cleanup_unconfirmed")).encode("utf-8")
+                ).hexdigest(),
+                "execution_id": execution_id,
+                "role": role_context.role,
+                "model_id": _safe_usage_label(model_for_server, "unknown"),
+                "provider_id": _safe_usage_label(model_for_server.partition("/")[0], "", allow_empty=True),
+                "source_kind": "cleanup_unconfirmed",
+                "source_id": "managed-server",
+                "status": "UNKNOWN",
+            }])
+            stream = exc.stream_result
+            return self._server_failure_result(
+                task_id=task_id,
+                worktree=worktree,
+                execution_id=execution_id,
+                role=role_context.role,
+                event_callback=event_callback,
+                classification="cleanup_unconfirmed",
+                abort_state=stream.abort_state if stream is not None else "UNKNOWN",
+                stream_result=stream,
+            )
         except OpenCodeServerTransportError as exc:
             classification = str(exc)
             if not classification.startswith("server_"):
@@ -2695,7 +2724,19 @@ class OpenCodeExecutor:
         classification: str,
         abort_state: str,
         failure_reset_at: str = "",
+        stream_result: ServerTransportResult | None = None,
     ) -> ExecutorResult:
+        cleanup_unconfirmed = classification == "cleanup_unconfirmed"
+        cleanup_evidence: dict[str, Any] = {}
+        if cleanup_unconfirmed:
+            cleanup_evidence.update(cleanup_confirmed=False, usage_accounting="UNKNOWN")
+            if stream_result is not None:
+                # This is diagnostic evidence, not a request identity for settlement.
+                cleanup_evidence.update(
+                    stream_failure_classification=stream_result.failure_classification,
+                    session_provenance=stream_result.session_digest,
+                    usage_event_count=stream_result.usage_event_count,
+                )
         _emit(event_callback, task_id, {
             "type": "EXECUTOR_FINISHED",
             "title": "OpenCode Server transport failed",
@@ -2707,6 +2748,7 @@ class OpenCodeExecutor:
                 "failure_classification": classification,
                 "abort_state": abort_state,
                 "provider_hard_cutoff_claimed": False,
+                **cleanup_evidence,
             },
         })
         return ExecutorResult(
@@ -2715,7 +2757,7 @@ class OpenCodeExecutor:
             validation_command_id="",
             validation_output_digest="",
             validation_output_summary="",
-            changed_files=_collect_changed_files(worktree),
+            changed_files=[] if cleanup_unconfirmed else _collect_changed_files(worktree),
             error=f"opencode_server:{classification}",
             workspace=str(worktree),
             execution_id=execution_id,

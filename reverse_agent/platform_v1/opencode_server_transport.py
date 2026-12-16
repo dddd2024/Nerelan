@@ -188,6 +188,14 @@ class ServerTransportResult:
     resumed: bool = False
 
 
+class ManagedServerCleanupUnconfirmed(OpenCodeServerTransportError):
+    """A bounded final wait failed; keep the earlier stream result if known."""
+
+    def __init__(self, stream_result: ServerTransportResult | None) -> None:
+        super().__init__("server_cleanup_unconfirmed")
+        self.stream_result = stream_result
+
+
 @dataclass(frozen=True)
 class ProviderAuthMethod:
     """Sanitized provider-advertised authentication method."""
@@ -1349,8 +1357,9 @@ def run_managed_server_role(
         child_env=child_env,
         timeout=timeout,
     )
+    stream_result: ServerTransportResult | None = None
     try:
-        return managed.client.run_role(
+        stream_result = managed.client.run_role(
             directory=cwd,
             title=title,
             prompt=prompt,
@@ -1360,5 +1369,9 @@ def run_managed_server_role(
             usage_observer=usage_observer,
             progress_observer=progress_observer,
         )
+        return stream_result
     finally:
-        managed.close()
+        try:
+            managed.close()
+        except subprocess.TimeoutExpired as exc:
+            raise ManagedServerCleanupUnconfirmed(stream_result) from exc
