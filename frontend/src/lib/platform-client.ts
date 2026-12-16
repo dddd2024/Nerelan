@@ -329,6 +329,29 @@ export interface PlatformUsageSummary {
   per_role: PlatformUsageRole[];
 }
 
+type RunUsageMetric =
+  | "input_units" | "output_units" | "reasoning_units"
+  | "cache_read_units" | "cache_write_units"
+  | "cost_micro_units" | "total_token_units";
+
+export interface PlatformRunUsageSource {
+  source: "native_summary" | "magpie_measured" | "other";
+  usage: Omit<PlatformUsageSummary, "provenance_ids" | "per_role"> & {
+    per_role: Array<Omit<PlatformUsageRole, "provenance_ids">>;
+  };
+}
+
+type PlatformRunUnreconciledUsage = Omit<PlatformUsageSummary, RunUsageMetric> &
+  Record<RunUsageMetric, null> & {
+    status: "USAGE_UNKNOWN";
+    cost_coverage: "unknown";
+    unreconciled_sources: PlatformRunUsageSource[];
+  };
+
+export type PlatformRunUsage =
+  | (PlatformUsageSummary & { unreconciled_sources?: never })
+  | PlatformRunUnreconciledUsage;
+
 export interface PlatformBudgetSummary {
   enforcement_class: UsageEnforcementClass;
   provider_quota_state: "NOT_CONFIGURED" | "OBSERVED" | "UNKNOWN";
@@ -649,7 +672,7 @@ export interface PlatformAgentRun {
   event_count?: number;
   events_truncated?: boolean;
   changed_files?: PlatformRunChangedFile[];
-  usage: PlatformUsageSummary;
+  usage: PlatformRunUsage;
   budget: PlatformBudgetSummary | null;
   publication: {
     status: string;
