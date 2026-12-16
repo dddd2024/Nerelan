@@ -795,6 +795,7 @@ def execute_review(service, task_id, workspace_root, lease):
             if len(rows) != 1:
                 raise TaskStoreError("model_review_evidence_invalid")
             evidence = verified_evidence(store, task, run, require_accept=False)
+            rpc_dispatched = True
         if evidence is None:
             kwargs = service._build_executor_kwargs(task)  # preserves binding/quota/account admission
             resolution = kwargs.get("binding_resolution")

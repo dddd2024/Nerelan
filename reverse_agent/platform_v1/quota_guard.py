@@ -272,7 +272,6 @@ _PRE_EXECUTION_REFUSAL_PREFIXES = frozenset({
     "pool_tpm_limit",
     "orphaned_preparation",
     "pre_validation_failed",
-    "review_not_independent",
     "no_runnable_model",
     "pinned_model_unavailable",
     "no_willing_model",

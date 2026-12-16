@@ -1020,6 +1020,8 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
             pool = [c for c in candidate_pool if c["tier"] == max(item["tier"] for item in candidate_pool)]
     if artifact_review and codex_authored and not pinned:
         review_pool = [c for c in pool if not _is_unreliable_unproven(c)] or pool
+        if strict_quality_floor:
+            review_pool = [c for c in review_pool if not c["unproven"] and c["tier"] >= difficulty] or review_pool
         best_review_rank = min(
             (c["availability_rank"], c["quota_wait_rank"], c["stall_rate_rank"])
             for c in review_pool

@@ -2341,6 +2341,50 @@ def test_review_stall_retry_quota_wait_does_not_beat_dispatchable_shared_upstrea
             )
             assert res_unk["binding_ref"] == "bench-unk-clean", (task_kind, res_unk["binding_ref"])
 
+    # (d) Strict quality floor (R2/R3/low-verifiability) during Codex-authored review with two toolless reviewers:
+    #     proven 3/6-stall toolless reviewer must beat unproven 0/6-stall toolless reviewer in both input orders
+    #     and for both AVAILABLE and equally UNKNOWN availability.
+    for avail in ({"state": "AVAILABLE", "reason": "fixture"}, unknown_avail):
+        tl_proven = {
+            **candidate("toolless-proven-stally", "claude-sonnet-4-6", "subscription", executor="opencode",
+                        liveness_attempts=stalls_36h),
+            "availability": avail,
+            "account_ref": "acct-a",
+        }
+        tl_bench = {
+            **candidate("toolless-bench-clean", "m4", "subscription", executor="opencode",
+                        liveness_attempts=clean_36h),
+            "availability": avail,
+            "account_ref": "acct-b",
+        }
+        tl_profiles = {
+            "toolless-proven-stally": {"task_buckets": {"review:4": {"attempts": 6, "success_rate": 0.9, "timeouts": 0}}},
+        }
+        for floor_kw in ({"change_risk": "R2"}, {"change_risk": "R3"}, {"verifiability": "low"}):
+            for ordered_pool in ([tl_proven, tl_bench], [tl_bench, tl_proven]):
+                res_floor = select_model(
+                    ordered_pool, difficulty=4, kind="review",
+                    author_models=("gpt-6.1-sol",), author_executors=("codex",),
+                    exploration_budget=0, profiles=tl_profiles, capability_table=unk_table,
+                    allow_paid=True, now=now, **floor_kw,
+                )
+                assert res_floor["binding_ref"] == "toolless-proven-stally", (avail, floor_kw, res_floor["binding_ref"])
+
+
+def test_post_dispatch_review_not_independent_counts_as_executed_attempt():
+    from reverse_agent.platform_v1.quota_guard import is_executed_attempt
+
+    # Pre-dispatch review_not_independent carries [dispatch_phase=pre_prompt] -> excluded.
+    assert is_executed_attempt({
+        "status": "FAILED", "failure_classification": "review_not_independent",
+        "failure_detail": "review_not_independent [dispatch_phase=pre_prompt]",
+    }) is False
+    # Post-dispatch review_not_independent (e.g. response echoed wrong model) has no pre_prompt marker -> counted.
+    assert is_executed_attempt({
+        "status": "FAILED", "failure_classification": "review_not_independent",
+        "failure_detail": "review_not_independent",
+    }) is True
+
 
 def test_toolless_review_lease_failure_marks_pre_prompt():
     from reverse_agent.platform_v1 import model_review_transport
