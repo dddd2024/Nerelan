@@ -341,7 +341,9 @@ def _map_frontend_evidence(items: list[Mapping[str, Any]]) -> list[dict[str, Any
             "category": it.get("category", "Info"),
             "label": it.get("label", ""),
             "value": it.get("value", ""),
-            "status": _map_frontend_evidence_status(it.get("status", "info")),
+            "status": _map_frontend_evidence_status(
+                it.get("status", "info"), category=it.get("category", "Info"),
+            ),
             "detail": it.get("detail", ""),
             "rawJson": it.get("raw_json_digest", ""),
         }
@@ -349,7 +351,14 @@ def _map_frontend_evidence(items: list[Mapping[str, Any]]) -> list[dict[str, Any
     ]
 
 
-def _map_frontend_evidence_status(status: str) -> str:
+def _map_frontend_evidence_status(status: str, *, category: str = "Info") -> str:
+    # Local delivery records the outcome of each command with its own status
+    # vocabulary. Do not promote other evidence or overall task acceptance.
+    if category == "ValidationCommand":
+        if status == "PASSED":
+            return "pass"
+        if status == "FAILED":
+            return "fail"
     return {
         "pass": "pass",
         "fail": "fail",

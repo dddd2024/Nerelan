@@ -294,7 +294,8 @@ def test_security_guards_downgrade_confinement_traversal_and_missing_validator(t
         _git(["worktree", "remove", "--force", str(wt)], other_repo)
 
 
-def test_http_projects_and_deliver_local_endpoints(tmp_path: Path, monkeypatch):
+@pytest.mark.parametrize("validator_rc", [0, 1])
+def test_http_projects_and_deliver_local_endpoints(tmp_path: Path, monkeypatch, validator_rc):
     import threading
     import urllib.error
     import urllib.request
@@ -382,19 +383,43 @@ def test_http_projects_and_deliver_local_endpoints(tmp_path: Path, monkeypatch):
             code, body = req("POST", f"/api/tasks/{task.id}/deliver-local", {})
             assert code == 409 and body["reason"] == "validation_commands_required", (code, body)
 
-            # 5c. Host configures validation_commands -> HTTP deliver-local runs them and returns 200 DELIVERED
+            # The task detail starts without a command result. Host-configured
+            # validation then runs through the same route as local delivery.
+            detail_path = f"/api/tasks/{task.id}"
+            code, before = req("GET", detail_path)
+            assert code == 200
+            assert not [e for e in before["frontend_task"]["evidence"] if e["category"] == "ValidationCommand"]
             register_project_workspace(
                 reg,
                 repository="local/httpproj",
                 repo_dir=repo,
                 mode="local",
-                validation_commands=[[sys.executable, "-c", "print('http-ok')"]],
+                validation_commands=[[sys.executable, "-c", f"raise SystemExit({validator_rc})"]],
             )
-            code, body = req("POST", f"/api/tasks/{task.id}/deliver-local", {})
-            assert code == 200 and body["status"] == "DELIVERED", (code, body)
-            assert body["branch"].startswith("nerelan/")
-            assert Path(body["patch_path"]).exists()
-            assert Path(body["manifest_path"]).name == f"{task.id}.manifest.json"
+            code, body = req("POST", f"{detail_path}/deliver-local", {})
+            if validator_rc:
+                assert code == 409 and body["reason"] == "validation_command_failed", (code, body)
+            else:
+                assert code == 200 and body["status"] == "DELIVERED", (code, body)
+                assert body["branch"].startswith("nerelan/")
+                assert Path(body["patch_path"]).exists()
+                assert Path(body["manifest_path"]).name == f"{task.id}.manifest.json"
+
+            # Reload through the desktop detail read path, not the delivery response.
+            store.add_evidence(task.id, category="Info", label="note", value="", status="FAILED")
+            code, detail = req("GET", detail_path)
+            assert code == 200
+            raw = [e for e in detail["evidence"] if e["category"] == "ValidationCommand"]
+            projected = {e["category"]: e for e in detail["frontend_task"]["evidence"]}
+            assert [e["status"] for e in raw] == ["FAILED" if validator_rc else "PASSED"]
+            assert projected["ValidationCommand"]["status"] == ("fail" if validator_rc else "pass")
+            assert projected["ValidationCommand"]["id"] == raw[0]["id"]
+            assert projected["Info"]["status"] == "info"
+            assert detail["frontend_task"]["testStatus"] == before["frontend_task"]["testStatus"]
+            if validator_rc:
+                assert "LocalDelivery" not in projected
+            else:
+                assert projected["LocalDelivery"]["status"] == "info"
 
             # 5d. HTTP cannot unregister a mode="github" project or a local project with host validation_commands
             gh_repo = _init_repo(tmp_path / "http_gh", origin_url="https://github.com/dddd2024/Nerelan.git")
