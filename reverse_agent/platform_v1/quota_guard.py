@@ -360,6 +360,8 @@ def is_executed_attempt(row: Mapping[str, Any]) -> bool:
         return True
     if status != "FAILED":
         return False
+    if "[dispatch_phase=pre_prompt]" in str(row.get("failure_detail") or ""):
+        return False
     classification = str(row.get("failure_classification") or "")
     if not classification:
         return False

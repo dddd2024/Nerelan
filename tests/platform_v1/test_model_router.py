@@ -1893,6 +1893,118 @@ def test_host_router_applies_review_stall_rank_for_reviewer_role_across_all_kind
     assert cheap_row["stall_attempts"] == 6
 
 
+def test_pre_prompt_vs_post_prompt_server_transport_failures_in_stall_rate(monkeypatch, tmp_path):
+    from datetime import datetime, timedelta, timezone
+    from reverse_agent.platform_v1 import opencode_server_transport as transport
+    from reverse_agent.platform_v1.opencode_executor import OpenCodeExecutor
+    from reverse_agent.platform_v1.quota_guard import is_executed_attempt
+    from reverse_agent.platform_v1.run_store import TaskStore
+
+    client = transport.OpenCodeServerClient(base_url="http://127.0.0.1:4096", username="u", password="p", timeout=5.0)
+    monkeypatch.setattr(client, "health", lambda **kw: "1.0.0")
+
+    class _DummyStream:
+        def close(self):
+            pass
+
+    # 1. Pre-prompt failures in run_role (initial SSE disconnect, initial SSE timeout, session_directory_mismatch, malformed JSON)
+    #    must all mark pre_prompt=True on OpenCodeServerTransportError and produce [dispatch_phase=pre_prompt] in executor result.
+    pre_cases = [
+        ("sse_disconnect", lambda *a, **k: (_ for _ in ()).throw(transport.OpenCodeServerTransportError("server_event_disconnected")), None),
+        ("sse_timeout", lambda *a, **k: (_ for _ in ()).throw(transport.OpenCodeServerTransportError("server_event_timeout")), None),
+        ("session_mismatch", lambda *a, **k: {"type": "server.connected"}, lambda **k: (_ for _ in ()).throw(transport.OpenCodeServerTransportError("session_directory_mismatch"))),
+        ("session_malformed", lambda *a, **k: {"type": "server.connected"}, lambda **k: (_ for _ in ()).throw(transport.OpenCodeServerTransportError("server_json_malformed"))),
+    ]
+    executor = object.__new__(OpenCodeExecutor)
+    persisted_pre_rows = []
+    for label, read_fn, create_fn in pre_cases:
+        monkeypatch.setattr(client, "_open_sse", lambda **kw: _DummyStream())
+        monkeypatch.setattr(client, "_read_sse_event", read_fn)
+        if create_fn is not None:
+            monkeypatch.setattr(client, "create_session", create_fn)
+        with pytest.raises(transport.OpenCodeServerTransportError) as exc_info:
+            client.run_role(
+                directory=str(tmp_path), title=label, prompt="hi",
+                provider_id="p", model_id="m", agent="", usage_observer=lambda u: False,
+            )
+        assert getattr(exc_info.value, "pre_prompt", False) is True, label
+        cls = str(exc_info.value)
+        if not cls.startswith("server_"):
+            cls = "server_transport_failed"
+        res = executor._server_failure_result(
+            task_id="t1", worktree=tmp_path, execution_id="e1", role="implementer",
+            event_callback=None, classification=cls, abort_state="NOT_REQUESTED",
+            pre_prompt=bool(getattr(exc_info.value, "pre_prompt", False)),
+        )
+        assert "[dispatch_phase=pre_prompt]" in res.error, label
+        persisted_pre_rows.append((res.failure_classification, res.error))
+
+    # 2. Post-prompt server_event_disconnected (after prompt_async ran) must NOT mark pre_prompt=True.
+    read_calls = {"n": 0}
+    def _post_prompt_read(*a, **k):
+        read_calls["n"] += 1
+        if read_calls["n"] == 1:
+            return {"type": "server.connected"}
+        raise transport.OpenCodeServerTransportError("server_event_disconnected")
+
+    monkeypatch.setattr(client, "_open_sse", lambda **kw: _DummyStream())
+    monkeypatch.setattr(client, "_read_sse_event", _post_prompt_read)
+    monkeypatch.setattr(client, "create_session", lambda **kw: "ses_123456")
+    monkeypatch.setattr(client, "prompt_async", lambda **kw: None)
+    with pytest.raises(transport.OpenCodeServerTransportError) as post_exc:
+        client.run_role(
+            directory=str(tmp_path), title="post", prompt="hi",
+            provider_id="p", model_id="m", agent="", usage_observer=lambda u: False,
+        )
+    assert getattr(post_exc.value, "pre_prompt", False) is False
+    post_res = executor._server_failure_result(
+        task_id="t2", worktree=tmp_path, execution_id="e2", role="implementer",
+        event_callback=None, classification=str(post_exc.value), abort_state="NOT_REQUESTED",
+        pre_prompt=bool(getattr(post_exc.value, "pre_prompt", False)),
+    )
+    assert "[dispatch_phase=pre_prompt]" not in post_res.error
+    assert is_executed_attempt({"status": "FAILED", "failure_classification": post_res.failure_classification, "failure_detail": post_res.error}) is True
+
+    # 3. Verify through CombinedTrustedHost: 3 stalls + 7 successes + all 4 persisted pre-prompt rows
+    #    stays 3/10 (0.30) and demotes cheap; adding the post-prompt disconnect turns it into 3/11 (0.2727).
+    host = fixture_host(monkeypatch, tmp_path)
+    store = TaskStore(tmp_path / "tasks_phase.sqlite3")
+    host._task_store = store
+    now_dt = datetime.now(timezone.utc)
+    hist = (
+        [("FAILED", "server_stream_stalled", "opencode_server:server_stream_stalled")] * 3
+        + [("READY_FOR_REVIEW", "", "")] * 7
+        + [("FAILED", cls, detail) for cls, detail in persisted_pre_rows]
+    )
+    for idx, (status, cls, detail) in enumerate(hist):
+        t = store.create_task(title=f"ph-{idx}", repository="owner/repo",
+                              executor_kind="opencode", binding_ref="cheap")
+        ts = (now_dt - timedelta(minutes=10 * (idx + 1))).strftime("%Y-%m-%dT%H:%M:%SZ")
+        store._conn.execute(
+            "UPDATE tasks SET status = ?, failure_classification = ?, failure_detail = ?, created_at = ?, updated_at = ?, failure_at = ? WHERE id = ?",
+            (status, cls, detail, ts, ts, ts if status == "FAILED" else "", t.id),
+        )
+    store._conn.commit()
+    res_pre = host._resolve_task_model(PlannedTask("T001", "t", "i", difficulty=2))
+    assert res_pre["binding_ref"] != "cheap"
+    cheap_pre = next(c for c in res_pre["candidates"] if c["binding_id"] == "cheap")
+    assert cheap_pre["stall_attempts"] == 10 and cheap_pre["stall_rate"] == 0.3
+
+    # Now add the post-prompt disconnect -> denominator becomes 11 (3/11 = 0.2727 < 0.30), cheap is no longer demoted.
+    t_post = store.create_task(title="ph-post", repository="owner/repo",
+                               executor_kind="opencode", binding_ref="cheap")
+    ts_post = (now_dt - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    store._conn.execute(
+        "UPDATE tasks SET status = 'FAILED', failure_classification = ?, failure_detail = ?, created_at = ?, updated_at = ?, failure_at = ? WHERE id = ?",
+        (post_res.failure_classification, post_res.error, ts_post, ts_post, ts_post, t_post.id),
+    )
+    store._conn.commit()
+    res_post = host._resolve_task_model(PlannedTask("T001", "t", "i", difficulty=2))
+    cheap_post = next(c for c in res_post["candidates"] if c["binding_id"] == "cheap")
+    assert cheap_post["stall_attempts"] == 11 and cheap_post["stall_rate"] == 0.2727
+    assert res_post["binding_ref"] == "cheap"
+
+
 def test_goal_service_review_stall_retry_recognizes_agent_role_reviewer(tmp_path):
     from datetime import datetime, timedelta, timezone
     from reverse_agent.platform_v1.autonomy import AutonomyService

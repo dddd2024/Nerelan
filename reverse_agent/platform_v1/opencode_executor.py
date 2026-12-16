@@ -2593,6 +2593,7 @@ class OpenCodeExecutor:
                     **binding_metadata,
                 },
             })
+            entered_server_run = True
             result = run_managed_server_role(
                 cli_path=cli_path,
                 is_cmd=is_cmd,
@@ -2619,6 +2620,7 @@ class OpenCodeExecutor:
                 event_callback=event_callback,
                 classification=classification,
                 abort_state="NOT_REQUESTED",
+                pre_prompt=bool(getattr(exc, "pre_prompt", False)) or not locals().get("entered_server_run", False),
             )
         except Exception:
             return self._server_failure_result(
@@ -2695,6 +2697,7 @@ class OpenCodeExecutor:
         classification: str,
         abort_state: str,
         failure_reset_at: str = "",
+        pre_prompt: bool = False,
     ) -> ExecutorResult:
         _emit(event_callback, task_id, {
             "type": "EXECUTOR_FINISHED",
@@ -2706,6 +2709,7 @@ class OpenCodeExecutor:
                 "role": role,
                 "failure_classification": classification,
                 "abort_state": abort_state,
+                "dispatch_phase": "pre_prompt" if pre_prompt else "post_prompt",
                 "provider_hard_cutoff_claimed": False,
             },
         })
@@ -2716,7 +2720,7 @@ class OpenCodeExecutor:
             validation_output_digest="",
             validation_output_summary="",
             changed_files=_collect_changed_files(worktree),
-            error=f"opencode_server:{classification}",
+            error=f"opencode_server:{classification}" + (" [dispatch_phase=pre_prompt]" if pre_prompt else ""),
             workspace=str(worktree),
             execution_id=execution_id,
             process_exit_code=-1,

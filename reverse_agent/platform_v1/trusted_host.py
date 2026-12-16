@@ -2829,7 +2829,8 @@ class CombinedTrustedHost:
                             duration_seconds = at - created_ts
                 except (KeyError, ValueError, TypeError, AttributeError):
                     duration_seconds = None
-            entry = {"status": status, "failure_classification": classification, "at": at,
+            entry = {"status": status, "failure_classification": classification,
+                     "failure_detail": row["failure_detail"] or "", "at": at,
                      **({"duration_seconds": duration_seconds} if duration_seconds is not None else {})}
             by_binding.setdefault(row["binding_ref"], []).append(entry)
             source = bindings.get(row["binding_ref"])
