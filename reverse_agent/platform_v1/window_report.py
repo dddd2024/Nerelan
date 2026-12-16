@@ -421,6 +421,24 @@ def _planning_row_state(row: Mapping[str, Any], cost_eq_fn: Any) -> dict[str, An
     }
 
 
+
+def _delivery_cash_observation(row: Mapping[str, Any]) -> int | None:
+    """Return an observed cash amount, without promoting legacy proxy zero."""
+    status = row.get("status")
+    cost = row.get("cost_micro_units")
+    if status not in {"OBSERVED", "PARTIAL"} or type(cost) is not int or cost < 0:
+        return None
+    if cost == 0 and row.get("source_kind") in {"assistant_message", "step_finish"}:
+        # Older local OpenCode rows used zero for missing provider pricing.
+        # Keep explicit, complete no-usage zero; separately priced gateway
+        # receipts have their own provenance and are not subject to this rule.
+        if status != "OBSERVED" or any(
+            type(row.get(field)) is not int or row[field] != 0 for field in _USAGE_COUNTERS
+        ):
+            return None
+    return cost
+
+
 def _accepted_delivery_costs(
     control_store: Any, task_store: TaskStore, goals: Any
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -588,20 +606,15 @@ def _accepted_delivery_costs(
             if all(v is not None for v in eq_vals):
                 observed_equiv_tasks += 1
                 cost_equivalent_sum += sum(int(v) for v in eq_vals if v is not None)
-            has_all_cost = all(row.get("status") == "OBSERVED" and type(row.get("cost_micro_units")) is int for row in obs_rows)
-            has_any_cost = any(row.get("status") in {"OBSERVED", "PARTIAL"} and type(row.get("cost_micro_units")) is int for row in obs_rows)
-            if has_all_cost:
+            eligible_cash = [_delivery_cash_observation(row) for row in obs_rows]
+            measured_cash = [cost for cost in eligible_cash if cost is not None]
+            if len(measured_cash) == len(obs_rows) and all(row["status"] == "OBSERVED" for row in obs_rows):
                 observed_cost_tasks += 1
-                cost_micro_sum += sum(int(row["cost_micro_units"]) for row in obs_rows)
-            elif has_any_cost:
+            elif measured_cash:
                 partial_cost_tasks += 1
-                cost_micro_sum += sum(
-                    int(row["cost_micro_units"])
-                    for row in obs_rows
-                    if row.get("status") in {"OBSERVED", "PARTIAL"} and type(row.get("cost_micro_units")) is int
-                )
             else:
                 unknown_cost_tasks += 1
+            cost_micro_sum += sum(measured_cash)
 
         usage_cov = (
             "observed" if observed_usage_tasks == attempt_count and partial_usage_tasks == 0 and unknown_usage_tasks == 0
