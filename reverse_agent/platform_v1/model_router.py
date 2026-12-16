@@ -1048,18 +1048,18 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
     # unless every proven qualifying candidate is degraded (cooling/shortfall/unready)
     # while a clean, ready unmeasured candidate exists.
     proven_pool = [c for c in pool if not c["unproven"] and c["tier"] >= difficulty]
-    has_dispatchable_qualifying = any(
-        c["tier"] >= difficulty and c["quota_wait_rank"] == 0 and not _is_unreliable_unproven(c)
-        for c in pool
-    )
+    qualifying_reliable = [
+        c for c in pool if c["tier"] >= difficulty and not _is_unreliable_unproven(c)
+    ]
+    best_avail = min((c["availability_rank"] for c in qualifying_reliable), default=0)
+    has_dispatchable_qualifying = any(c["quota_wait_rank"] == 0 for c in qualifying_reliable)
     has_dispatchable_proven = any(c["quota_wait_rank"] == 0 for c in proven_pool)
     has_low_stall_qualifying = any(
-        c["tier"] >= difficulty and c["quota_wait_rank"] == 0 and c["stall_rate_rank"] == 0
-        and c["availability_rank"] == 0 and not _is_unreliable_unproven(c)
-        for c in pool
+        c["quota_wait_rank"] == 0 and c["stall_rate_rank"] == 0 and c["availability_rank"] == best_avail
+        for c in qualifying_reliable
     )
     has_low_stall_proven = any(
-        c["quota_wait_rank"] == 0 and c["stall_rate_rank"] == 0 and c["availability_rank"] == 0
+        c["quota_wait_rank"] == 0 and c["stall_rate_rank"] == 0 and c["availability_rank"] == best_avail
         for c in proven_pool
     )
     has_healthy_proven = any(
@@ -1076,8 +1076,10 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
         if c["unproven"] and c["availability_rank"] == 0 and c["liveness_rank"] == 0 and c["quota_penalty"] == 0
            and c.get("execution_reliability", {}).get("reliable", True)
     ]
-    if (proven_pool and proven_preserves_best_eligibility
-            and (has_healthy_proven or not clean_unproven or bool(failed_model) or strict_quality_floor)):
+    if proven_pool and (
+        strict_quality_floor
+        or (proven_preserves_best_eligibility and (has_healthy_proven or not clean_unproven or bool(failed_model)))
+    ):
         pool = proven_pool
     qualifying = [c for c in pool if c["tier"] >= difficulty]
     reliable_qualifying = [c for c in qualifying if c.get("execution_reliability", {}).get("reliable", True)]

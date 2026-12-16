@@ -2295,6 +2295,52 @@ def test_review_stall_retry_quota_wait_does_not_beat_dispatchable_shared_upstrea
         assert s_by_id["codex-bench"]["tier_source"] == "benchmark" and s_by_id["codex-bench"]["unproven"] is True
         assert s_by_id["proven-stally"]["unproven"] is False and s_by_id["proven-stally"]["stall_rate"] == 0.5
 
+    # (c) Equally UNKNOWN availability (e.g. latest success 36h ago -> availability cache expired, 7d stall valid):
+    #     0/6-stall benchmark candidate must still beat 3/6-stall proven candidate for both code and review in both orders.
+    unknown_avail = {"state": "UNKNOWN", "reason": "stale"}
+    stalls_36h = [
+        {"status": "READY_FOR_REVIEW", "failure_classification": "", "at": now - 36 * 3600},
+        {"status": "FAILED", "failure_classification": "server_stream_stalled", "at": now - 40 * 3600},
+        {"status": "FAILED", "failure_classification": "server_stream_stalled", "at": now - 44 * 3600},
+        {"status": "FAILED", "failure_classification": "server_stream_stalled", "at": now - 48 * 3600},
+        {"status": "READY_FOR_REVIEW", "failure_classification": "", "at": now - 52 * 3600},
+        {"status": "READY_FOR_REVIEW", "failure_classification": "", "at": now - 56 * 3600},
+    ]
+    clean_36h = [
+        {"status": "READY_FOR_REVIEW", "failure_classification": "", "at": now - (36 + i * 4) * 3600}
+        for i in range(6)
+    ]
+    unk_table = routing_capabilities.CapabilityTable({
+        "claude-sonnet-4-6": {"tiers": {"code": 4, "review": 4}},
+    })
+    unk_table.benchmarks = cb.BenchmarkPriors(five_models(second_source=False))
+    unk_proven = {
+        **candidate("proven-unk-stally", "claude-sonnet-4-6", "subscription", executor="claude_code",
+                    liveness_attempts=stalls_36h),
+        "availability": unknown_avail,
+        "account_ref": "acct-claude",
+        "review_connection": {"auth_method": "external_cli_session", "relay_required": False},
+    }
+    unk_bench = {
+        **candidate("bench-unk-clean", "m4", "subscription", executor="codex", liveness_attempts=clean_36h),
+        "availability": unknown_avail,
+        "account_ref": "acct-shared",
+    }
+    unk_profiles = {
+        "proven-unk-stally": {"task_buckets": {
+            "code:4": {"attempts": 6, "success_rate": 0.9, "timeouts": 0},
+            "review:4": {"attempts": 6, "success_rate": 0.9, "timeouts": 0},
+        }},
+    }
+    for task_kind in ("code", "review"):
+        extra = {"author_models": ("gpt-6.1-sol",), "author_executors": ("codex",)} if task_kind == "review" else {}
+        for ordered_pool in ([unk_proven, unk_bench], [unk_bench, unk_proven]):
+            res_unk = select_model(
+                ordered_pool, difficulty=4, kind=task_kind, exploration_budget=0,
+                profiles=unk_profiles, capability_table=unk_table, allow_paid=True, now=now, **extra,
+            )
+            assert res_unk["binding_ref"] == "bench-unk-clean", (task_kind, res_unk["binding_ref"])
+
 
 def test_toolless_review_lease_failure_marks_pre_prompt():
     from reverse_agent.platform_v1 import model_review_transport
