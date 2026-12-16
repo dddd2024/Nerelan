@@ -580,6 +580,8 @@ def _usage_evidence(usage: Mapping[str, Any]) -> dict[str, Any]:
     Usage observations are task-attributed local receipts; they do not prove a
     specific Magpie gateway session/served model or upstream provider billing.
     """
+    sources = usage.get("unreconciled_sources") or ()
+    unresolved = bool(sources)
     count = usage.get("observation_count", 0)
     unknown = usage.get("unknown_observation_count", 0)
     if type(count) is not int or type(unknown) is not int or count < 0 or unknown < 0 or unknown > count:
@@ -587,7 +589,13 @@ def _usage_evidence(usage: Mapping[str, Any]) -> dict[str, Any]:
         known = 0
     else:
         known = count - unknown
-        if count == 0:
+        if unresolved:
+            state = "USAGE_UNRECONCILED"
+            known = sum(
+                item["usage"]["observation_count"] - item["usage"]["unknown_observation_count"]
+                for item in sources
+            )
+        elif count == 0:
             state = "NO_USAGE_RECEIPT"
         elif known == 0:
             state = "USAGE_UNKNOWN"
@@ -605,7 +613,7 @@ def _usage_evidence(usage: Mapping[str, Any]) -> dict[str, Any]:
         "state": state,
         "task_usage_records": count if type(count) is int and count >= 0 else 0,
         "confirmed_numeric_records": known,
-        "positive_token_units": (
+        "positive_token_units": None if unresolved else (
             usage.get("total_token_units") if type(usage.get("total_token_units")) is int
             and usage["total_token_units"] > 0 else 0
         ),
@@ -828,7 +836,7 @@ class RunReadModel:
         )
         current_activity = projected_events[-1] if projected_events else None
         validation = self._validation(task)
-        usage = self.store.usage_summary(task.id)
+        usage = self.store.usage_summary(task.id, separate_overlapping_sources=True)
         return {
             "task_id": task.id,
             "title": _safe_text(task.title),
