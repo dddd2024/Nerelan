@@ -3565,12 +3565,37 @@ class GoalService:
         from .functional_validation import validation_guidance
         guidance = validation_guidance(task.validation_checks)
         paths = getattr(task, "allowed_paths", ())
-        targets = ", ".join(guidance["targets"])
+
+        def target_names(items: Sequence[str]) -> str:
+            return ", ".join("the repository root" if item == "." else item for item in items)
+
+        targets = target_names(guidance["targets"])
         validation = ""
         if targets:
             if paths:
-                validation = (f"\n\nRun the approved validation using {targets}. "
-                              "Leave validation files outside the approved write paths unchanged.")
+                from reverse_agent.executor_neutral.core import _path_allowed
+                run_only, editable, partial = [], [], []
+                for target in guidance["targets"]:
+                    if _path_allowed(target, paths):
+                        editable.append(target)
+                    elif target.endswith(".py"):
+                        # A descendant rule never grants edits to the test file itself.
+                        run_only.append(target)
+                    elif f"{target}/**" in paths:
+                        editable.append(f"files under {target}")
+                    elif target == "." or any(path.startswith(f"{target}/") for path in paths):
+                        partial.append(target)
+                    else:
+                        run_only.append(target)
+                validation = f"\n\nRun the approved validation using {targets}."
+                if run_only:
+                    validation += ("\nOutside allowed_paths, run existing tests only. "
+                                   f"Leave {', '.join(run_only)} unchanged.")
+                if editable:
+                    validation += f"\nInside allowed_paths, you may edit or create {', '.join(editable)}."
+                if partial:
+                    validation += (f"\nUnder {target_names(partial)}, you may edit or create only files covered by "
+                                   "allowed_paths. Leave files outside allowed_paths unchanged.")
             elif getattr(task, "capability", "") == "validate_task":
                 validation = (f"\n\nRun the approved validation using {targets}. "
                               "Do not modify any files.")
