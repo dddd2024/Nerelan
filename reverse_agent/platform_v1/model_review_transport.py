@@ -178,11 +178,11 @@ def _additive_review_usage(payload, *, verified_openai_chat_usage):
 
 
 def review(prompt, resolution, lease_provider, groups=None):
-    validate_connection(resolution, lease_provider)
-    _review_timeout()
     lease = None
     prompt_dispatched = False
     try:
+        validate_connection(resolution, lease_provider)
+        _review_timeout()
         if keyless_gateway(resolution):
             # The binding's model id is the gateway's own id under the connection's provider prefix.
             prefix = resolution.provider_id + "/"

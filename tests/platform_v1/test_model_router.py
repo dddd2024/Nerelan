@@ -2232,18 +2232,66 @@ def test_review_stall_retry_quota_wait_does_not_beat_dispatchable_shared_upstrea
     )
     assert res["binding_ref"] == "codex-ready"
 
-    # Also verify a benchmark-rated (unproven) dispatchable tier-5 Codex reviewer beats a quota_wait proven Claude reviewer.
-    profiles_benchmark_codex = {
-        "rev-failed": {"task_buckets": {"review:5": {"attempts": 3, "success_rate": 1.0, "timeouts": 0}}},
-        "claude-held": {"task_buckets": {"review:5": {"attempts": 3, "success_rate": 1.0, "timeouts": 0}}},
+    # Also verify with genuine BenchmarkPriors (no owner_table entry for m4 -> tier_source="benchmark", unproven=True):
+    # (a) benchmark-rated dispatchable Codex reviewer beats quota_wait proven Claude reviewer, and
+    # (b) 0/6-stall benchmark-rated Codex reviewer beats 3/6-stall proven reviewer in BOTH input orders.
+    from reverse_agent.platform_v1 import capability_benchmarks as cb, routing_capabilities
+    from tests.platform_v1.test_capability_benchmarks import five_models
+
+    bench_table = routing_capabilities.CapabilityTable({
+        "opus": {"tiers": {"review": 4}},
+        "claude-sonnet-4-6": {"tiers": {"review": 4}},
+    })
+    bench_table.benchmarks = cb.BenchmarkPriors(five_models(second_source=False))
+    bench_codex = {**candidate("codex-bench", "m4", "subscription", executor="codex", liveness_attempts=clean),
+                   "account_ref": "acct-shared"}
+    bench_rev_failed = {**candidate("rev-failed", "opus", "free", executor="opencode", liveness_attempts=clean),
+                        "account_ref": "acct-shared"}
+    bench_claude_held = {**candidate("claude-held", "claude-sonnet-4-6", "subscription", executor="claude_code",
+                                     quota_admission=hold, liveness_attempts=clean),
+                         "account_ref": "acct-claude",
+                         "review_connection": {"auth_method": "external_cli_session", "relay_required": False}}
+    bench_profiles = {
+        "rev-failed": {"task_buckets": {"review:4": {"attempts": 3, "success_rate": 1.0, "timeouts": 0}}},
+        "claude-held": {"task_buckets": {"review:4": {"attempts": 3, "success_rate": 1.0, "timeouts": 0}}},
     }
-    res_unproven = choose(
-        pool, difficulty=5, kind="review",
-        author_models=("gpt-6.1-sol",), author_executors=("codex",),
-        avoid_bindings=("rev-failed",), stall_tier=5,
-        profiles=profiles_benchmark_codex, now=now,
+    res_unproven = select_model(
+        [bench_rev_failed, bench_codex, bench_claude_held],
+        difficulty=4, kind="review", author_models=("gpt-6.1-sol",), author_executors=("codex",),
+        avoid_bindings=("rev-failed",), stall_tier=4,
+        profiles=bench_profiles, capability_table=bench_table, allow_paid=True, now=now,
     )
-    assert res_unproven["binding_ref"] == "codex-ready"
+    assert res_unproven["binding_ref"] == "codex-bench"
+    by_id = {c["binding_id"]: c for c in res_unproven["candidates"]}
+    assert by_id["codex-bench"]["tier_source"] == "benchmark" and by_id["codex-bench"]["unproven"] is True
+    assert by_id["claude-held"]["unproven"] is False
+
+    # (b) 3/6-stall proven reviewer (latest attempt successful, no cooldown/quota hold) vs 0/6-stall benchmark reviewer:
+    stalls_latest_ok = [
+        {"status": "READY_FOR_REVIEW", "failure_classification": "", "at": now - 600},
+        {"status": "FAILED", "failure_classification": "model_review_invalid_output", "at": now - 1200},
+        {"status": "FAILED", "failure_classification": "model_review_invalid_output", "at": now - 1800},
+        {"status": "FAILED", "failure_classification": "model_review_invalid_output", "at": now - 2400},
+        {"status": "READY_FOR_REVIEW", "failure_classification": "", "at": now - 3000},
+        {"status": "READY_FOR_REVIEW", "failure_classification": "", "at": now - 3600},
+    ]
+    proven_stally = {**candidate("proven-stally", "claude-sonnet-4-6", "subscription", executor="claude_code",
+                                 liveness_attempts=stalls_latest_ok),
+                     "account_ref": "acct-claude",
+                     "review_connection": {"auth_method": "external_cli_session", "relay_required": False}}
+    stally_profiles = {
+        "proven-stally": {"task_buckets": {"review:4": {"attempts": 6, "success_rate": 0.5, "timeouts": 0}}},
+    }
+    for ordered_pool in ([proven_stally, bench_codex], [bench_codex, proven_stally]):
+        res_stall = select_model(
+            ordered_pool, difficulty=4, kind="review",
+            author_models=("gpt-6.1-sol",), author_executors=("codex",),
+            profiles=stally_profiles, capability_table=bench_table, allow_paid=True, now=now,
+        )
+        assert res_stall["binding_ref"] == "codex-bench"
+        s_by_id = {c["binding_id"]: c for c in res_stall["candidates"]}
+        assert s_by_id["codex-bench"]["tier_source"] == "benchmark" and s_by_id["codex-bench"]["unproven"] is True
+        assert s_by_id["proven-stally"]["unproven"] is False and s_by_id["proven-stally"]["stall_rate"] == 0.5
 
 
 def test_toolless_review_lease_failure_marks_pre_prompt():
@@ -2260,6 +2308,16 @@ def test_toolless_review_lease_failure_marks_pre_prompt():
             lambda r: (_ for _ in ()).throw(RuntimeError("connection_id_drift_before_lease")),
         )
     assert getattr(exc_info.value, "pre_prompt", False) is True
+
+    # Preflight connection validation failure before dispatch also marks pre_prompt=True.
+    bad_resolution = SimpleNamespace(
+        executor_id="opencode", provider_id="p", model_id="p/m",
+        auth_method="none", relay_required=False, native_endpoint="/chat/completions",
+        base_url="https://api.example.com/v1",
+    )
+    with pytest.raises(TaskStoreError, match="model_review_connection_unsupported") as preflight_exc:
+        model_review_transport.review("prompt", bad_resolution, lambda r: None)
+    assert getattr(preflight_exc.value, "pre_prompt", False) is True
 
 
 def test_goal_service_review_stall_retry_recognizes_agent_role_reviewer(tmp_path):
