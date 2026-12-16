@@ -141,24 +141,118 @@ CONFIRMED_EXHAUSTION_REASONS = frozenset({"limit_hit", "limit_reached", "observe
 ACCOUNT_LIMIT = re.compile(r"api_error_429|rate_limit|usage_limit")
 # Failures that mean quota, not agent skill: the account's answer, or the host refusing dispatch for it.
 LIMIT_HIT = re.compile(ACCOUNT_LIMIT.pattern + r"|quota_exhausted")
-LIMIT_HIT_HOLD_SECONDS = 3600  # when the account's own reset time is unknown
+LIMIT_HIT_HOLD_SECONDS = 3600  # fallback when limit kind and reset time are both unknown
 # An executor read "quota/plan/entitlement exhausted" in the account's answer. Coding plans
 # refill in multi-hour windows, so an hour-long hold re-picks a still-empty plan (#1497).
 PLAN_EXHAUSTED_HOLD_SECONDS = 5 * 3600
+SHORT_WINDOW_HOLD_SECONDS = 120
+SHORT_WINDOW_HOLD_MAX_SECONDS = 30 * 60
+QUOTA_EXHAUSTED_HOLD_SECONDS = PLAN_EXHAUSTED_HOLD_SECONDS
+QUOTA_EXHAUSTED_HOLD_MAX_SECONDS = 24 * 3600
+ACCOUNT_RESTRICTED_HOLD_SECONDS = 24 * 3600
 _EXECUTOR_REPORTED_EXHAUSTION = re.compile(r"\A\w+_nonzero:(?:exit=-?\d+:)?quota_exhausted\b")
+_ACCOUNT_RESTRICTED_RE = re.compile(
+    r"调用功能已暂时受限|账号存在异常调用|account\s+(?:is\s+)?(?:temporarily\s+)?restricted|account\s+(?:is\s+)?suspended",
+    re.IGNORECASE,
+)
+_SHORT_WINDOW_LIMIT_RE = re.compile(
+    r"\b(?:rpm|tpm)(?:/(?:rpm|tpm))?\s*(?:exhausted|limit)"
+    r"|inference\s+exceeds\s+(?:tpm|rpm)(?:/(?:tpm|rpm))?\s+limit"
+    r"|请求频率超限|频率超限|超出频率限制|调用频率超限|并发(?:数)?超限"
+    r"|too\s+many\s+requests\b.*\b(?:per\s+(?:minute|second)|rpm|tpm)\b",
+    re.IGNORECASE,
+)
+_PERIODIC_QUOTA_RE = re.compile(
+    r"\brequests?\s+(?:have\s+|has\s+)?exceeded\s+(?:the\s+|your\s+)?quota\b"
+    r"|\b(?:free\s+)?usage\s+limit\s+reached\b|\bout\s+of\s+its\s+allowance\b"
+    r"|\bquota\s+exceeded\b|\bplan\s+exhausted\b",
+    re.IGNORECASE,
+)
 
 
-def account_refusal_hold(classification: str, detail: str = "") -> int | None:
+def classify_account_refusal(classification: str, detail: str = "") -> str | None:
+    """Classify an account rate-limit/quota answer into ``short_window``, ``quota``,
+    ``account_restricted``, or ``unknown`` (#1944). Returns None for host refusals.
+    """
+    cls = classification or ""
+    if not (ACCOUNT_LIMIT.search(cls)
+            or (cls == "quota_exhausted" and _EXECUTOR_REPORTED_EXHAUSTION.match(detail or ""))):
+        return None
+    text = f"{cls} {detail or ''}"
+    if _ACCOUNT_RESTRICTED_RE.search(text):
+        return "account_restricted"
+    if _SHORT_WINDOW_LIMIT_RE.search(text):
+        return "short_window"
+    if _PERIODIC_QUOTA_RE.search(text) or cls == "quota_exhausted":
+        return "quota"
+    return "unknown"
+
+
+def account_refusal_hold(classification: str, detail: str = "", *, consecutive_hits: int = 1) -> int | None:
     """The fallback hold for a failure in which the account itself said it is out of quota.
 
     None for anything else, including the host's own ``quota_exhausted:...`` dispatch
     refusals: those repeat an existing hold, they are not fresh account evidence.
     """
-    if ACCOUNT_LIMIT.search(classification or ""):
-        return LIMIT_HIT_HOLD_SECONDS
-    if classification == "quota_exhausted" and _EXECUTOR_REPORTED_EXHAUSTION.match(detail or ""):
-        return PLAN_EXHAUSTED_HOLD_SECONDS
-    return None
+    kind = classify_account_refusal(classification, detail)
+    if kind is None:
+        return None
+    hits = max(1, int(consecutive_hits))
+    if kind == "short_window":
+        return min(SHORT_WINDOW_HOLD_SECONDS * (2 ** min(hits - 1, 16)), SHORT_WINDOW_HOLD_MAX_SECONDS)
+    if kind == "quota":
+        return min(QUOTA_EXHAUSTED_HOLD_SECONDS * (2 ** min(hits - 1, 16)), QUOTA_EXHAUSTED_HOLD_MAX_SECONDS)
+    if kind == "account_restricted":
+        return ACCOUNT_RESTRICTED_HOLD_SECONDS
+    return LIMIT_HIT_HOLD_SECONDS
+
+
+def refusal_hold_from_history(rows: Iterable[Mapping[str, Any]], *, now: float,
+                              quota: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
+    """Compute active hold (with kind and consecutive doubling) from newest-first attempts."""
+    candidates: list[tuple[Mapping[str, Any], str, float]] = []
+    for row in rows:
+        status = row.get("status")
+        if status in LIVENESS_SUCCESS_STATUSES:
+            break  # a later success clears the consecutive refusal streak
+        if status not in {"FAILED", "BLOCKED"}:
+            continue
+        cls = str(row.get("failure_classification") or "")
+        detail = str(row.get("failure_detail") or "")
+        kind = classify_account_refusal(cls, detail)
+        if kind is None:
+            continue
+        at = row.get("at")
+        if type(at) not in (int, float) or at > now:
+            continue
+        candidates.append((row, kind, float(at)))
+    if not candidates:
+        return None
+    streaks: dict[str, int] = {}
+    for _, kind, _ in candidates:
+        streaks[kind] = streaks.get(kind, 0) + 1
+    best: dict[str, Any] | None = None
+    for row, kind, hit_at in candidates:
+        cls = str(row.get("failure_classification") or "")
+        detail = str(row.get("failure_detail") or "")
+        hold_seconds = account_refusal_hold(cls, detail, consecutive_hits=streaks[kind])
+        assert hold_seconds is not None
+        stated = row.get("stated_reset_at")
+        if type(stated) in (int, float) and stated > hit_at:
+            until = float(stated)
+        elif hit_at >= now - 86400:
+            until = limit_hit_until(hit_at, quota, hold_seconds)
+        else:
+            continue
+        if until > now and (best is None or until > best["until"]):
+            best = {
+                "kind": kind,
+                "until": until,
+                "hold_seconds": hold_seconds,
+                "consecutive_hits": streaks[kind],
+                "hit_at": hit_at,
+            }
+    return best
 
 
 def limit_hit_until(hit_at: float, quota: Mapping[str, Any] | None,

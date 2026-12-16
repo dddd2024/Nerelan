@@ -2517,8 +2517,17 @@ class CombinedTrustedHost:
             until = self._limit_hit_until(connection, binding)
             if until is not None:
                 # The account itself refused a recent run: exhausted until it resets, whatever the estimate says.
-                return {"decision": "switch", "reason": "limit_hit", "window": None,
-                        "until": datetime.fromtimestamp(until, timezone.utc).isoformat().replace("+00:00", "Z")}
+                verdict = {"decision": "switch", "reason": "limit_hit", "window": None,
+                           "until": datetime.fromtimestamp(until, timezone.utc).isoformat().replace("+00:00", "Z")}
+                last_hit = getattr(self, "_last_limit_hit", None)
+                if (isinstance(last_hit, tuple) and len(last_hit) == 3
+                        and last_hit[0] == connection.get("connection_id")
+                        and last_hit[1] == (binding or {}).get("binding_id")
+                        and isinstance(last_hit[2], Mapping) and last_hit[2].get("until") == until):
+                    verdict["limit_kind"] = last_hit[2]["kind"]
+                    if last_hit[2]["kind"] == "account_restricted":
+                        verdict["owner_notice"] = "account_restricted"
+                return verdict
             exhausted = self._gateway_upstream_exhausted(binding, connection)
             if exhausted is not None:
                 return exhausted
@@ -2828,26 +2837,41 @@ class CombinedTrustedHost:
 
     def _group_member_limit(self, connection, binding, members):
         """A refusal on one member and exhausted readings on the rest can close the group."""
+        detail = self._group_member_limit_detail(connection, binding, members)
+        return None if detail is None else detail["until"]
+
+    def _group_member_limit_detail(self, connection, binding, members):
         from .quota_guard import parse_time
-        holds = {m: self._limit_hit_until(connection, dict(binding, model_id=m)) for m in members}
-        deadlines = [t for t in holds.values() if t is not None]
-        if not deadlines:
+        holds = {m: self._limit_hit_detail(connection, dict(binding, model_id=m)) for m in members}
+        entries = [d for d in holds.values() if d is not None]
+        if not entries:
             return None  # The ordinary gateway check handles pure exhaustion.
-        for member, until in holds.items():
-            if until is not None:
+        for member, detail in holds.items():
+            if detail is not None:
                 continue
             exhausted = self._gateway_upstream_exhausted(dict(binding, model_id=member), connection)
             if exhausted is None:
                 return None
             reset = parse_time(exhausted.get("until"))
             if reset is not None:
-                deadlines.append(reset)
-        return min(deadlines)
+                entries.append({"until": reset, "kind": "quota", "consecutive_hits": 1})
+        return min(entries, key=lambda d: d["until"])
 
     def _limit_hit_until(self, connection: Mapping[str, Any],
                          binding: Mapping[str, Any] | None = None) -> float | None:
         """When a run on this account last failed for quota, and the account has not reset since."""
-        from .quota_guard import account_refusal_hold, limit_hit_until
+        detail = self._limit_hit_detail(connection, binding)
+        self._last_limit_hit = (
+            connection.get("connection_id"),
+            (binding or {}).get("binding_id"),
+            detail,
+        )
+        return None if detail is None else detail["until"]
+
+    def _limit_hit_detail(self, connection: Mapping[str, Any],
+                          binding: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
+        """Detailed active hold (until, kind, consecutive_hits) for the account/binding (#1944)."""
+        from .quota_guard import LIVENESS_SUCCESS_STATUSES, account_refusal_hold, classify_account_refusal, limit_hit_until
         from .routing_inputs import binding_accounts, group_members, routing_group_id
         group_candidates = {}
         isolated_model = False
@@ -2866,7 +2890,7 @@ class CombinedTrustedHost:
             model_id = str(binding.get("model_id") or "")
             members = group_members(model_id, groups)
             if members and not any(routing_group_id(m) for m in members):
-                member_limit = self._group_member_limit(connection, binding, members)
+                member_limit = self._group_member_limit_detail(connection, binding, members)
             # The local Magpie gateway fronts many upstream accounts behind one connection.
             # One upstream's refusal holds only that upstream's models, never the whole
             # gateway (2026-11-14: one 429 on workbuddy held all ~169 Magpie models for an
@@ -2896,15 +2920,22 @@ class CombinedTrustedHost:
         # never from a later admission check. Keep those older failures discoverable.
         since = datetime.fromtimestamp(now - 7 * 86400, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         rows = self._task_store._conn.execute(
-            "SELECT binding_ref, failure_classification, failure_detail, failure_reset_at, failure_at, updated_at "
+            "SELECT status, binding_ref, failure_classification, failure_detail, failure_reset_at, failure_at, updated_at "
             "FROM tasks "
-            "WHERE status IN ('FAILED', 'BLOCKED') "
+            "WHERE status IN ('FAILED', 'BLOCKED', 'READY_FOR_REVIEW') "
             "AND updated_at >= ? AND binding_ref IN ({}) ORDER BY updated_at DESC".format(",".join("?" * len(bindings))),
             (since, *bindings)).fetchall()
         quota = None
-        holds = [] if member_limit is None else [member_limit]
+        entries: list[dict[str, Any]] = [] if member_limit is None else [member_limit]
+        relevant_hits: list[tuple[Any, str, float, tuple[str, ...]]] = []
+        seen_success = False
         for row in rows:
+            status = row["status"]
             source = group_candidates.get(row["binding_ref"])
+            if status in LIVENESS_SUCCESS_STATUSES:
+                if source is None or group_route:
+                    seen_success = True
+                continue
             attributed = ()
             if source is not None:
                 attributed = self._group_failure_members(source, row["failure_detail"], groups)
@@ -2918,12 +2949,20 @@ class CombinedTrustedHost:
                         (not refs or binding_accounts(m, providers) != refs) for m in attributed):
                     continue
             # Host refusals are not fresh account evidence.
-            hold = account_refusal_hold(row["failure_classification"] or "", row["failure_detail"] or "")
-            if hold is None:
+            kind = classify_account_refusal(row["failure_classification"] or "", row["failure_detail"] or "")
+            if kind is None:
                 continue
             hit_at = datetime.fromisoformat((row["failure_at"] or row["updated_at"]).replace("Z", "+00:00")).timestamp()
             if hit_at > now:
                 continue
+            relevant_hits.append((row, kind, hit_at, attributed, seen_success))
+        # Count consecutive refusals per kind before the newest success so doubling
+        # increases for uninterrupted repeats and resets on READY_FOR_REVIEW (#1944).
+        streaks: dict[str, int] = {}
+        for _, kind, _, _, after_success in relevant_hits:
+            if not after_success:
+                streaks[kind] = streaks.get(kind, 0) + 1
+        for row, kind, hit_at, attributed, after_success in relevant_hits:
             if quota is None:
                 # Only the fresh observation may extend a hold; stale diagnostics never do.
                 quota = self._account_quota(connection)
@@ -2944,6 +2983,12 @@ class CombinedTrustedHost:
                 released = self._quota_reset_released(row["binding_ref"], hit_at, stated)
             if released:
                 continue  # The account's own readings show it reset after this refusal.
+            streak = 1 if after_success else streaks.get(kind, 1)
+            hold = account_refusal_hold(
+                row["failure_classification"] or "", row["failure_detail"] or "", consecutive_hits=streak,
+            )
+            if hold is None:
+                continue
             if stated is not None:
                 # Only exhausted windows may extend a stated account hold.
                 from .quota_guard import parse_time
@@ -2958,11 +3003,11 @@ class CombinedTrustedHost:
                     reset = float(value) if type(value) in (int, float) else parse_time(value)
                     if reset is not None and reset > hit_at:
                         resets.append(reset)
-                holds.append(max(resets))
+                entries.append({"until": max(resets), "kind": kind, "consecutive_hits": streak})
             elif hit_at >= now - 86400:
-                holds.append(limit_hit_until(hit_at, quota, hold))
-        until = max(holds, default=0)
-        return until if until > now else None
+                entries.append({"until": limit_hit_until(hit_at, quota, hold), "kind": kind, "consecutive_hits": streak})
+        best = max(entries, key=lambda d: d["until"], default=None)
+        return best if best is not None and best["until"] > now else None
 
     def _runnable_bindings(self) -> set[str]:
         """Bindings that could dispatch now: enabled, credential usable, executor ready (resolver rules)."""

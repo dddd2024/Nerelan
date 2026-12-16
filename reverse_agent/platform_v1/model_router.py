@@ -739,6 +739,10 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
             elif reason == "quota_exhausted":
                 from .quota_guard import parse_time
                 exclusion["retry_at"] = parse_time(quota.get("until"))
+                if quota.get("limit_kind"):
+                    exclusion["limit_kind"] = quota["limit_kind"]
+                if quota.get("owner_notice"):
+                    exclusion["owner_notice"] = quota["owner_notice"]
             elif reason == "quota_capacity" and admission:
                 exclusion["quota_admission"] = admission
             elif reason in {"pool_concurrency_limit", "pool_rpm_limit", "pool_tpm_limit"}:
