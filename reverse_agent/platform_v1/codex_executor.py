@@ -19,9 +19,10 @@ from typing import Any, Mapping
 
 from .codex_protocol import CodexJsonl, CodexProtocolError, public_text
 from .eol_normalization import normalize_executor_line_endings
-from .opencode_executor import _collect_final_product_files, _emit, _persist_usage_observations
+from .opencode_executor import _emit, _persist_usage_observations
 from .repository_preparation import prepare_linked_worktree
 from .task_runtime import ExecutorResult, ExecutorRuntimeError, LocalValidationRunner
+from .worktree_changes import collect_final_product_files as _collect_final_product_files
 
 
 _TASK_TEMP = ".nt"  # Legacy fixed name: older residue is never adopted or deleted.

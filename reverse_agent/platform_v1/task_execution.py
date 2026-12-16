@@ -19,8 +19,6 @@ from .binding_resolver import BindingResolver
 from .artifact_handoff import validation_only_input, model_review_input
 from .opencode_executor import (
     RoleContext,
-    _collect_product_diff,
-    _collect_final_product_files,
     _handoff_digest,
     _remove_handoff,
     _validate_plan_handoff,
@@ -42,6 +40,10 @@ from .task_runtime import (
     QuotaPauseOutcome,
     ExecutorRouter,
     ExecutorRuntimeError,
+)
+from .worktree_changes import (
+    collect_final_product_files as _collect_final_product_files,
+    collect_product_diff as _collect_product_diff,
 )
 
 
