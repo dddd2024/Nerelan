@@ -734,7 +734,10 @@ def _redact_review_text(value: Any, limit: int) -> str:
     return redacted.encode("utf-8")[:limit].decode("utf-8", errors="ignore")
 
 
-def _persist_invalid_output_evidence(store, task_id, lease, task, selected_model, reason, raw_text):
+def _persist_invalid_output_evidence(
+    store, task_id, lease, task, selected_model, reason, raw_text,
+    *, raw_bytes: int | None = None, raw_digest: str = "",
+):
     """Store a bounded, secret-redacted copy of an invalid review answer for diagnostics (#1943)."""
     if not isinstance(raw_text, str):
         return
@@ -745,8 +748,12 @@ def _persist_invalid_output_evidence(store, task_id, lease, task, selected_model
     safe = encoded_raw.decode("utf-8")
     redacted = _OPAQUE_SECRET_RE.sub("[REDACTED]", public_text(safe, len(encoded_raw) + 4096))
     redacted_bytes = redacted.encode("utf-8")
-    truncated = len(redacted_bytes) > INVALID_OUTPUT_MAX_BYTES
-    bounded = redacted_bytes[:INVALID_OUTPUT_MAX_BYTES].decode("utf-8", errors="ignore") if truncated else redacted
+    orig_bytes = raw_bytes if isinstance(raw_bytes, int) and raw_bytes >= 0 else len(encoded_raw)
+    orig_digest = (raw_digest if isinstance(raw_digest, str) and raw_digest
+                   else hashlib.sha256(encoded_raw).hexdigest())
+    truncated = len(redacted_bytes) > INVALID_OUTPUT_MAX_BYTES or orig_bytes > len(encoded_raw)
+    bounded = (redacted_bytes[:INVALID_OUTPUT_MAX_BYTES].decode("utf-8", errors="ignore")
+               if len(redacted_bytes) > INVALID_OUTPUT_MAX_BYTES else redacted)
     doc = {
         "version": 1,
         "evidence_kind": INVALID_OUTPUT_CATEGORY,
@@ -757,8 +764,8 @@ def _persist_invalid_output_evidence(store, task_id, lease, task, selected_model
         "reason": str(reason),
         "raw_response": bounded,
         "truncated": truncated,
-        "raw_response_bytes": len(encoded_raw),
-        "raw_response_digest": hashlib.sha256(encoded_raw).hexdigest(),
+        "raw_response_bytes": orig_bytes,
+        "raw_response_digest": orig_digest,
     }
     store._bind_artifact_evidence(task_id, category=INVALID_OUTPUT_CATEGORY, label=task.execution_id,
                                   document=doc, lease=lease)
@@ -884,6 +891,8 @@ def execute_review(service, task_id, workspace_root, lease):
                 else:
                     reply = executor.execute_review_prepared(prepared, store, task_id=task_id, prompt=prompt)
             except Exception as exc:
+                if isinstance(exc, CompletionUnknown):
+                    raise
                 typed = isinstance(exc, (TaskStoreError, ExecutorRuntimeError))
                 cause = str(exc).split(":", 1)[0] if typed else type(exc).__name__
                 if typed and cause in KNOWN_CALL_FAILURES:
@@ -953,6 +962,8 @@ def execute_review(service, task_id, workspace_root, lease):
                         _persist_invalid_output_evidence(
                             store, task_id, lease, task, selected_model,
                             str(parse_exc), reply["response"],
+                            raw_bytes=reply.get("response_raw_bytes"),
+                            raw_digest=reply.get("response_raw_digest", ""),
                         )
                     except Exception:
                         pass

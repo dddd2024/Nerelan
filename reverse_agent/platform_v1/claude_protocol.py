@@ -10,6 +10,7 @@ subscription usage is never converted into an invented dollar cost.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from typing import Any, Callable
 
@@ -212,6 +213,13 @@ class ClaudeStreamJson:
                 if not raw_result and isinstance(event.get("structured_output"), (dict, list)):
                     raw_result = json.dumps(event["structured_output"])
                 self.turn.final_text = public_text(raw_result, 64 * 1024)
+                if isinstance(raw_result, str):
+                    raw_bytes = raw_result.encode("utf-8", errors="replace")
+                    self.turn.final_text_raw_bytes = len(raw_bytes)
+                    self.turn.final_text_raw_digest = hashlib.sha256(raw_bytes).hexdigest()
+                else:
+                    self.turn.final_text_raw_bytes = None
+                    self.turn.final_text_raw_digest = ""
             else:
                 reason = subtype if isinstance(subtype, str) and subtype.replace("_", "").isalnum() else "error"
                 if reason == "success":
