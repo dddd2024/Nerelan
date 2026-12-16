@@ -389,8 +389,95 @@ def _validated_session(value: Any) -> str | None:
     return encoded
 
 
+def _replay_usage_changes(pages: Any) -> dict[str, Any]:
+    """Reduce captured (requested cursor, HTTP status, decoded body) tuples.
+
+    A capture must keep one visibility scope, with no mutable source filters.
+    This local replay caps pages/rows at MAX_PAGES/PAGE_LIMIT and does not prove
+    upstream freshness or scope. Diagnostics carry no request or settlement
+    evidence: even a numeric input field may be an upstream defaulted zero.
+    """
+    revisions: dict[str, tuple[int, tuple[int | None, ...] | None]] = {}
+    cursor, seen, read = "start", {"start"}, 0
+    input_index = tuple(_TOKEN_FIELDS).index("input")
+
+    def result(reason: str | None) -> dict[str, Any]:
+        current = [facts for _, facts in revisions.values() if facts is not None]
+        at_head = reason is None
+        return {
+            **_usage_result("ok" if at_head else "incomplete", reason, pages_read=read,
+                            reached_cap=reason in ("page_cap", "page_row_cap")),
+            "source": "magpie_offline_replay", "endpoint": None,
+            "replay": {"capture_end_reached": at_head,
+                       "replayed_active_id_count": len(current) if at_head else None,
+                       "rows_with_numeric_input_field": sum(f[input_index] is not None for f in current) if at_head else None,
+                       "replayed_tombstone_count": len(revisions) - len(current) if at_head else None},
+        }
+
+    if not isinstance(pages, (list, tuple)):
+        return result("invalid_replay")
+    for supplied in pages[:MAX_PAGES]:
+        if not isinstance(supplied, (list, tuple)) or len(supplied) != 3:
+            return result("invalid_replay")
+        requested, status, page = supplied
+        if requested != cursor:
+            return result("cursor_mismatch")
+        read += 1
+        if type(status) is not int:
+            return result("http_error")
+        if status != 200:
+            err = page.get("error") if isinstance(page, Mapping) else None
+            code = err.get("code") if isinstance(err, Mapping) else None
+            if status == 400 and code in ("cursor_invalid", "cursor_filter_changed"):
+                return result(code)
+            if status == 410 and code in ("cursor_expired", "cursor_reset"):
+                return result(code)
+            return result({401: "visibility_unavailable", 403: "visibility_unavailable",
+                           503: "temporarily_unavailable"}.get(status, "http_error"))
+        if not isinstance(page, Mapping):
+            return result("invalid_change_page")
+        rows, deleted = page.get("rows"), page.get("deleted")
+        next_cursor, more = page.get("next_cursor"), page.get("has_more")
+        if (not isinstance(rows, list) or not isinstance(deleted, list)
+                or not isinstance(more, bool)
+                or not isinstance(next_cursor, str) or not 0 < len(next_cursor) <= _STRING_LIMIT):
+            return result("invalid_change_page")
+        if len(rows) + len(deleted) > PAGE_LIMIT:
+            return result("page_row_cap")
+        if next_cursor in seen and (next_cursor != cursor or more or rows or deleted):
+            return result("cursor_did_not_advance")
+
+        page_ids: set[str] = set()
+        for gone, changes in ((False, rows), (True, deleted)):
+            for change in changes:
+                if not isinstance(change, Mapping):
+                    return result("invalid_change_page")
+                identity, seq = change.get("id"), change.get("seq")
+                if (not isinstance(identity, str) or not 0 < len(identity) <= _STRING_LIMIT
+                        or identity in page_ids or type(seq) is not int or seq <= 0):
+                    return result("invalid_change_page")
+                page_ids.add(identity)
+                facts = None if gone else tuple(
+                    None if change.get("usage_unknown") is True else _count(change.get(key))
+                    for key in _TOKEN_FIELDS.values()
+                )
+                previous = revisions.get(identity)
+                if previous is None or seq > previous[0]:
+                    revisions[identity] = (seq, facts)
+                elif seq == previous[0] and previous[1] != facts:
+                    return result("conflicting_revision")
+
+        if not more:
+            return result(None if read == len(pages) else "trailing_pages")
+        cursor = next_cursor
+        seen.add(cursor)
+    return result("page_cap" if read == MAX_PAGES else "missing_page")
+
+
+
 def fetch_usage_requests(base_url: str = "http://127.0.0.1:3425", opener: Any = None,
-                         timeout: float = 2.0) -> dict[str, Any]:
+                         timeout: float = 2.0, *,
+                         replay_pages: list | tuple | None = None) -> dict[str, Any]:
     """Opt-in bounded read of the per-request ledger; no startup path calls this.
 
     Pages are read in order through the documented offset/limit parameters up to
@@ -399,7 +486,13 @@ def fetch_usage_requests(base_url: str = "http://127.0.0.1:3425", opener: Any = 
     request identity and no changing reported total, so a capped, short or
     unverifiable scan is partial rather than zero or complete. ``reported_total`` is
     a row count, never tokens or cost: no summary endpoint is read.
+
+    With explicit captured replay_pages, no URL or opener is used. Replay
+    diagnostics are identity-free; complete always stays false and rows
+    stays empty, so the legacy reconciler cannot consume this as usage evidence.
     """
+    if replay_pages is not None:
+        return _replay_usage_changes(replay_pages)
     if not validate_loopback_origin(base_url):
         return _usage_result("refused", "invalid_url")
     origin = base_url.rstrip("/")
