@@ -215,21 +215,36 @@ def review(prompt, resolution, lease_provider, groups=None):
             raise TaskStoreError("model_review_invalid_output:choice_count")
         choice = choices[0]
         message = choice["message"]
+        content = message.get("content") if isinstance(message, dict) else None
         if choice.get("finish_reason") != "stop":
             # Allowlisted: a provider value never reaches the persisted detail.
             raw = choice.get("finish_reason")
             reason = raw if raw in _KNOWN_FINISH_REASONS else "other"
-            raise TaskStoreError("model_review_invalid_output:finish_reason_" + reason)
+            err = TaskStoreError("model_review_invalid_output:finish_reason_" + reason)
+            if isinstance(content, str):
+                err.raw_response = content
+            raise err
         if (message.get("role") != "assistant"
                 or message.get("tool_calls") or message.get("function_call")
                 or payload.get("tool_calls") or payload.get("function_call")):
-            raise TaskStoreError("model_review_invalid_output:not_plain_assistant_reply")
+            err = TaskStoreError("model_review_invalid_output:not_plain_assistant_reply")
+            if isinstance(content, str):
+                err.raw_response = content
+            raise err
         from .model_review import parse_response
-        text = message.get("content")
-        parse_response(text)
+        text = content
+        try:
+            parse_response(text)
+        except TaskStoreError as exc:
+            if isinstance(text, str):
+                exc.raw_response = text
+            raise
         request_id = payload.get("id")
         if not isinstance(request_id, str) or not request_id.strip():
-            raise TaskStoreError("model_review_invalid_output:request_id_missing")
+            err = TaskStoreError("model_review_invalid_output:request_id_missing")
+            if isinstance(text, str):
+                err.raw_response = text
+            raise err
         # A group's member echo is recorded as itself: the evidence names what served.
         return {"response": text, "actual_models": [served], "request_id": request_id,
                 "usage": _additive_review_usage(

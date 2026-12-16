@@ -7,6 +7,7 @@ unknown; subscription tokens are never converted to an invented dollar cost.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from dataclasses import dataclass, field
@@ -161,9 +162,14 @@ class CodexTurn:
     # Launch failures that a later successfully launched command superseded.
     recovered_launch_failures: int = 0
     final_text: str = ""
+    final_text_raw_bytes: int | None = None
+    final_text_raw_digest: str = ""
+    final_text_truncated: bool = False
     failure_classification: str = ""
     # Bounded, redacted copy of the provider's error message (empty on success).
     failure_detail: str = ""
+    # Unformatted fresh terminal/error diagnostic selected by the parser (never includes stale Earlier diagnostic).
+    terminal_failure_detail: str = ""
     # A structured terminal provider response, never an earlier diagnostic.
     terminal_pool_no_match: bool = False
     # Reset timestamp the provider stated inside the failure message, when it did.
@@ -227,6 +233,7 @@ class CodexJsonl:
         self.turn.failed = True
         self.turn.completed = False
         self.turn.failure_classification = classification
+        self.turn.terminal_failure_detail = public_text(detail, _FAILURE_DETAIL_LIMIT)
         evidence = detail
         if self._error_seen and (terminal is not None or not self._error_fresh):
             terminal_evidence = terminal if terminal is not None else detail
@@ -312,6 +319,9 @@ class CodexJsonl:
             # earlier interim message stand in for it, nor reuse an earlier error
             # as the detail of what follows. After the terminal event it cannot be.
             self.turn.final_text = ""
+            self.turn.final_text_raw_bytes = None
+            self.turn.final_text_raw_digest = ""
+            self.turn.final_text_truncated = False
             self._error_fresh = False
 
     def finish(self) -> CodexTurn:
@@ -423,6 +433,7 @@ class CodexJsonl:
                 self.turn.completed = True
                 self.turn.failed = False
                 self.turn.failure_classification = ""
+                self.turn.terminal_failure_detail = ""
                 self.progress_seq += 1
             usage = event.get("usage")
             if isinstance(usage, dict):
@@ -448,10 +459,22 @@ class CodexJsonl:
             # Allowlisted projection only: never relay arbitrary provider/MCP data.
             public: dict[str, Any] = {"type": kind, "item_type": public_text(item_type, 80)}
             if item_type == "agent_message":
-                text = public_text(item.get("text"), 64 * 1024)
+                raw_text = item.get("text")
+                redacted_plus = public_text(raw_text, 64 * 1024 + 4)
+                redacted_bytes = redacted_plus.encode("utf-8")
+                was_truncated = len(redacted_bytes) > 64 * 1024
+                text = redacted_bytes[:64 * 1024].decode("utf-8", errors="ignore") if was_truncated else redacted_plus
                 public["text"] = text
                 if kind == "item.completed":
                     self.turn.final_text = text
+                    self.turn.final_text_truncated = was_truncated
+                    if isinstance(raw_text, str):
+                        raw_bytes = raw_text.encode("utf-8", errors="replace")
+                        self.turn.final_text_raw_bytes = len(raw_bytes)
+                        self.turn.final_text_raw_digest = hashlib.sha256(raw_bytes).hexdigest()
+                    else:
+                        self.turn.final_text_raw_bytes = None
+                        self.turn.final_text_raw_digest = ""
             elif item_type == "command_execution":
                 output = item.get("aggregated_output")
                 exit_code = item.get("exit_code")
