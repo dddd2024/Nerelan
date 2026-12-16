@@ -2896,3 +2896,94 @@ def test_native_post_stream_oserror_classifies_as_process_failed_not_start_faile
             "failure_classification": res.failure_classification,
             "failure_detail": res.error,
         }) is True
+
+
+def test_binding_resolution_and_lease_refusals_through_execute_review_preserve_stall_rate(monkeypatch, tmp_path):
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import patch
+    from reverse_agent.platform_v1 import model_review, model_review_transport
+    from reverse_agent.platform_v1.binding_resolver import BindingResolutionError
+    from reverse_agent.platform_v1.run_store import TaskStore
+
+    host = fixture_host(monkeypatch, tmp_path)
+    store = TaskStore(tmp_path / "tasks.sqlite3")
+    host._task_store = store
+    now_dt = datetime.now(timezone.utc)
+
+    # 3 stalls + 7 successes = 3/10 (0.30 -> high_stall=True) on "cheap".
+    base_rows = (
+        [("FAILED", "model_review_abandoned_no_reply", "model_review_abandoned_no_reply:timeout: no reply")] * 3
+        + [("READY_FOR_REVIEW", "", "")] * 7
+    )
+    for idx, (st, cls, det) in enumerate(base_rows):
+        t = store.create_task(title=f"seed-{idx}", repository="owner/repo",
+                              executor_kind="opencode", binding_ref="cheap")
+        ts = (now_dt - timedelta(hours=12 - idx)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        store._conn.execute(
+            "UPDATE tasks SET status=?, failure_classification=?, failure_detail=?, "
+            "created_at=?, updated_at=?, failure_at=? WHERE id=?",
+            (st, cls, det, ts, ts, ts if st == "FAILED" else "", t.id),
+        )
+    store._conn.commit()
+
+    def _run_review_with_error(exc_obj, *, in_lease: bool = False):
+        task = store.create_task(title="rev-probe", repository="owner/repo",
+                                 executor_kind="opencode", binding_ref="cheap")
+        lease = store._acquire_durable_lease(
+            task_id=task.id, execution_id=task.execution_id, lease_owner="test-owner",
+        )
+        res_obj = SimpleNamespace(
+            binding_ref="cheap", connection_id="c1", executor_id="opencode",
+            provider_id="p", model_id="p/reviewer-model", auth_method="api_key",
+            relay_required=True, native_endpoint="/chat/completions",
+            base_url="https://api.example.com/v1",
+        )
+        binding = {
+            "goal_id": "g1", "plan_task_id": "T2", "base_commit": "a" * 40,
+            "producer": {"task_id": task.id, "commit": "b" * 40, "tree": "c" * 40},
+        }
+        planned = SimpleNamespace(instruction="review", validation_checks=())
+        goal = SimpleNamespace(objective="obj", spec_markdown="spec")
+        service = SimpleNamespace(
+            store=store,
+            lease_provider=lambda _r: (_ for _ in ()).throw(exc_obj),
+            _build_executor_kwargs=(
+                (lambda _t: {"binding_resolution": res_obj})
+                if in_lease else (lambda _t: (_ for _ in ()).throw(exc_obj))
+            ),
+            _trusted_authority_sha=lambda: "a" * 40,
+            _trusted_planning_sha=lambda: "a" * 40,
+        )
+        ws = tmp_path / f"ws-{task.id}"
+        ws.mkdir()
+        ws_id = {"head": "b" * 40, "tree": "c" * 40, "status": "", "diff": ""}
+        with patch.object(model_review.artifacts, "bind_consumer_input", return_value=binding), \
+             patch.object(model_review.artifacts, "model_review_input", return_value=binding), \
+             patch.object(model_review, "review_authors", return_value=(goal, planned, ("author/m",))), \
+             patch.object(model_review_transport, "validate_connection", return_value=None), \
+             patch.object(model_review, "prepare_artifact", return_value=ws), \
+             patch.object(model_review, "workspace_identity", return_value=ws_id), \
+             patch.object(model_review, "exact_diff", return_value="diff"), \
+             patch.object(model_review, "_base_agents_context", return_value=""), \
+             patch.object(model_review_transport, "urlopen_direct", side_effect=AssertionError("no http")):
+            model_review.execute_review(service, task.id, str(tmp_path), lease)
+        return store.get_task(task.id)
+
+    # 1. Pre-dispatch BindingResolutionError: magpie_unreachable and QUOTA_WAIT:quota_capacity
+    for err in (BindingResolutionError("magpie_unreachable"), BindingResolutionError("QUOTA_WAIT:quota_capacity")):
+        row = _run_review_with_error(err, in_lease=False)
+        assert row.status == "FAILED"
+        assert "[dispatch_phase=pre_prompt]" in row.failure_detail
+        stats = host._stall_rate_stats({"binding_id": "cheap"}, kind="review", now=datetime.now(timezone.utc).timestamp())
+        assert stats is not None and stats["stalls"] == 3 and stats["attempts"] == 10 and stats["high_stall"] is True
+
+    # 2. Pre-dispatch lease KeyError / ValueError through real execute_review persists
+    #    model_review_abandoned_no_reply:transport_error ... [dispatch_phase=pre_prompt] and keeps 3/10.
+    for lease_err in (KeyError("missing"), ValueError("vault_unavailable")):
+        row = _run_review_with_error(lease_err, in_lease=True)
+        assert row.status == "FAILED"
+        assert row.failure_classification == "model_review_abandoned_no_reply"
+        assert "transport_error" in row.failure_detail
+        assert row.failure_detail.rstrip().endswith(" [dispatch_phase=pre_prompt]")
+        stats = host._stall_rate_stats({"binding_id": "cheap"}, kind="review", now=datetime.now(timezone.utc).timestamp())
+        assert stats is not None and stats["stalls"] == 3 and stats["attempts"] == 10 and stats["high_stall"] is True
