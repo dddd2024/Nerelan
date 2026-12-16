@@ -1794,10 +1794,14 @@ class UnattendedCoordinator:
         adds group members, rewrites the overrides atomically and adds bindings.
         """
         db_dir = os.environ.get("REVERSE_AGENT_TASK_DB_DIR", "").strip()
-        state_path = Path(db_dir) / "model_setup_state.json" if db_dir else None
-        if state_path is None or not state_path.exists():
+        if not db_dir:
+            return  # Retain the existing periodic-sync activation boundary.
+        store = getattr(self, "binding_store", None)
+        state_path = getattr(store, "_state_path", None) or Path(db_dir) / "model_setup_state.json"
+        if state_path is None or not Path(state_path).exists():
             return
-        cache_path = Path(db_dir) / "magpie_usage_cache.jsonl"
+        state_path = Path(state_path).resolve()
+        cache_path = state_path.with_name("magpie_usage_cache.jsonl")
         now_m = time.monotonic()
         try:
             from .group_sync import maybe_periodic_group_sync
@@ -1806,7 +1810,7 @@ class UnattendedCoordinator:
                 cache_path=cache_path if cache_path.exists() else None,
                 last_run_monotonic=getattr(self, "_group_sync_at", None),
                 now_monotonic=now_m,
-                store=getattr(self, "binding_store", None),
+                store=store,
             )
             if ran:
                 self._group_sync_at = now_m
