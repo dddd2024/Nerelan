@@ -731,6 +731,7 @@ def _redact_review_text(value: Any, limit: int) -> str:
 
     safe = value.encode("utf-8", errors="replace").decode("utf-8")
     redacted = _OPAQUE_SECRET_RE.sub("[REDACTED]", public_text(safe, len(safe.encode("utf-8")) + 4096))
+    redacted = re.sub(r"\[dispatch_phase=[^\]]*\]", "[dispatch_phase_redacted]", redacted)
     return redacted.encode("utf-8")[:limit].decode("utf-8", errors="ignore")
 
 
@@ -777,6 +778,7 @@ def execute_review(service, task_id, workspace_root, lease):
     store = service.store
     store._validate_durable_lease(lease.run_id, lease.owner, lease.epoch)
     task = None
+    rpc_dispatched = False
     try:
         task = store.get_task(task_id)
         binding = artifacts.bind_consumer_input(store, task_id, lease=lease)
@@ -794,6 +796,7 @@ def execute_review(service, task_id, workspace_root, lease):
             if len(rows) != 1:
                 raise TaskStoreError("model_review_evidence_invalid")
             evidence = verified_evidence(store, task, run, require_accept=False)
+            rpc_dispatched = True
         if evidence is None:
             kwargs = service._build_executor_kwargs(task)  # preserves binding/quota/account admission
             resolution = kwargs.get("binding_resolution")
@@ -879,6 +882,7 @@ def execute_review(service, task_id, workspace_root, lease):
             _check_crash_seam("MODEL_REVIEW_AFTER_INTENT")
             reply = None
             try:
+                rpc_dispatched = True
                 if toolless:
                     from .model_review_transport import review
                     reply = review(prompt, resolution, service.lease_provider, groups=groups)
@@ -940,9 +944,13 @@ def execute_review(service, task_id, workspace_root, lease):
                     safe_detail = _redact_review_text(getattr(exc, "failure_detail", ""), 300)
                     if safe_detail:
                         detail_suffix = f"; cause_detail={safe_detail}"
-                raise TaskStoreError(f"{ABANDONED_NO_REPLY}:{cause}: reviewer call {operation.operation_id} "
+                from .quota_guard import _PRE_EXECUTION_REFUSAL_PREFIXES
+                err = TaskStoreError(f"{ABANDONED_NO_REPLY}:{cause}: reviewer call {operation.operation_id} "
                     "ended with no reply; its read-only intent is settled as a failure and the review "
-                    f"retries in a new execution{detail_suffix}") from exc
+                    f"retries in a new execution{detail_suffix}")
+                if cause in _PRE_EXECUTION_REFUSAL_PREFIXES or getattr(exc, "pre_prompt", False):
+                    err.pre_prompt = True
+                raise err from exc
             _check_crash_seam("MODEL_REVIEW_AFTER_CALL")
             try:
                 if not isinstance(reply, dict):
@@ -1020,6 +1028,7 @@ def execute_review(service, task_id, workspace_root, lease):
         # reads, settlement), first consults the journal of this execution.
         # BaseException crash seams pass through and leave the intent durable.
         unresolved = _unresolved_intent(store, task_id, task, exc)
+        pre_prompt = False
         if unresolved is not None:
             # Unknown completion is not a remote failure: BLOCKED is never retried
             # automatically, so the reviewer cannot be called a second time.
@@ -1034,10 +1043,19 @@ def execute_review(service, task_id, workspace_root, lease):
                     if safe_detail and safe_detail not in reason:
                         reason = f"{reason}: {safe_detail}"
             classification = reason.split(":", 1)[0]
+            pre_prompt = (
+                (not rpc_dispatched or getattr(exc, "pre_prompt", False))
+                and classification != "model_review_rejected"
+            )
+            if pre_prompt and not reason.rstrip().endswith(" [dispatch_phase=pre_prompt]"):
+                reason = f"{reason} [dispatch_phase=pre_prompt]"
         else:
             raise
+        dispatch_phase = "pre_prompt" if pre_prompt else ("post_prompt" if unresolved is None else "")
         store._fenced_classify_failure(lease.run_id, task_id, classification=classification,
-                                      detail=reason, owner=lease.owner, epoch=lease.epoch)
+                                      detail=reason, dispatch_phase=dispatch_phase,
+                                      owner=lease.owner, epoch=lease.epoch)
+        outcome_classification = reason.split(":", 1)[0] if unresolved is not None else classification
         return TaskExecutionOutcome(task_id=task_id, execution_id=task.execution_id if task else "", success=False,
             validation_command_id=functional.FUNCTIONAL_COMMAND_ID, validation_exit_code=-1,
-            failure_classification=reason.split(":", 1)[0], failure_detail=reason)
+            failure_classification=outcome_classification, failure_detail=reason)

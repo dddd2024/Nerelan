@@ -786,9 +786,17 @@ class OpenCodeServerClient:
         # idle window, never by the role budget: a continuous-window budget may be the 24 h
         # runaway guard (#1551), and a silent setup step must still stop like silent work.
         setup_deadline = min(deadline, time.monotonic() + self.idle_timeout)
-        version = self.health(timeout=self._remaining(setup_deadline))
-        stream = _DeadlineSSEStream(self._open_sse(
-            directory=directory, timeout=self._remaining(setup_deadline)))
+        prompt_dispatched = False
+        try:
+            version = self.health(timeout=self._remaining(setup_deadline))
+            stream = _DeadlineSSEStream(self._open_sse(
+                directory=directory, timeout=self._remaining(setup_deadline)))
+        except Exception as exc:
+            try:
+                exc.pre_prompt = True
+            except Exception:
+                pass
+            raise
         session_id = ""
         resumed = False
         fork_started_ms = 0
@@ -816,6 +824,8 @@ class OpenCodeServerClient:
             if not session_id:
                 session_id = self.create_session(directory=directory, title=title,
                                                  timeout=self._remaining(setup_deadline))
+            prompt_timeout = self._remaining(setup_deadline)
+            prompt_dispatched = True
             self.prompt_async(
                 directory=directory,
                 session_id=session_id,
@@ -823,7 +833,7 @@ class OpenCodeServerClient:
                 provider_id=provider_id,
                 model_id=model_id,
                 agent=agent,
-                timeout=self._remaining(setup_deadline),
+                timeout=prompt_timeout,
             )
             progress_deadline = time.monotonic() + self.idle_timeout
             next_breadcrumb_at = 0.0
@@ -1011,6 +1021,9 @@ class OpenCodeServerClient:
                         session_id=session_id,
                     )
         except OpenCodeServerTransportError as exc:
+            if not prompt_dispatched:
+                exc.pre_prompt = True
+                raise
             if str(exc) != "server_event_timeout" or not session_id:
                 raise
             classification = "server_role_deadline_exceeded" if time.monotonic() >= deadline else "server_stream_stalled"
@@ -1020,6 +1033,13 @@ class OpenCodeServerClient:
                 abort_state="STREAM_ABORT_CONFIRMED" if confirmed else "STREAM_ABORT_UNKNOWN",
                 server_version=version, session_digest=_safe_digest(session_id, "session-"),
                 usage_event_count=usage_count, session_id=session_id)
+        except Exception as exc:
+            if not prompt_dispatched:
+                try:
+                    exc.pre_prompt = True
+                except Exception:
+                    pass
+            raise
         finally:
             try:
                 stream.close()
@@ -1178,7 +1198,9 @@ class OpenCodeServerClient:
         accept: str,
     ) -> Request:
         if not path.startswith("/") or "//" in path or "?" in path or "#" in path:
-            raise OpenCodeServerTransportError("server_request_path_invalid")
+            err = OpenCodeServerTransportError("server_request_path_invalid")
+            err.pre_prompt = True
+            raise err
         url = self.base_url + path
         if query:
             url += "?" + urlencode(query)
@@ -1187,7 +1209,9 @@ class OpenCodeServerClient:
         if body is not None:
             data = json.dumps(body, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
             if len(data) > MAX_JSON_BYTES:
-                raise OpenCodeServerTransportError("server_request_too_large")
+                err = OpenCodeServerTransportError("server_request_too_large")
+                err.pre_prompt = True
+                raise err
             headers["Content-Type"] = "application/json"
         return Request(url, data=data, headers=headers, method=method)
 
@@ -1256,7 +1280,10 @@ class ManagedOpenCodeServer:
         if self._closed:
             return
         self._closed = True
-        self.client.dispose(directory=self.directory)
+        try:
+            self.client.dispose(directory=self.directory)
+        except Exception:
+            pass
         try:
             self.process.wait(timeout=2.0)
         except subprocess.TimeoutExpired:
@@ -1278,29 +1305,38 @@ def start_managed_server(
 ) -> ManagedOpenCodeServer:
     """Start one authenticated loopback server and return after health passes."""
 
-    password = secrets.token_urlsafe(32)
-    env = dict(child_env)
-    env["OPENCODE_SERVER_USERNAME"] = SERVER_USERNAME
-    env["OPENCODE_SERVER_PASSWORD"] = password
-    port = _reserve_loopback_port()
-    server_args = ["serve", "--hostname", "127.0.0.1", "--port", str(port)]
-    if is_cmd:
-        comspec = os.environ.get("COMSPEC", "cmd.exe")
-        argv = [comspec, "/d", "/s", "/c", cli_path, *server_args]
-    else:
-        argv = [cli_path, *server_args]
     try:
-        process = subprocess.Popen(
-            argv,
-            cwd=cwd,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            shell=False,
-        )
-    except (FileNotFoundError, OSError) as exc:
-        raise OpenCodeServerTransportError("server_process_start_failed") from exc
+        password = secrets.token_urlsafe(32)
+        env = dict(child_env)
+        env["OPENCODE_SERVER_USERNAME"] = SERVER_USERNAME
+        env["OPENCODE_SERVER_PASSWORD"] = password
+        port = _reserve_loopback_port()
+        server_args = ["serve", "--hostname", "127.0.0.1", "--port", str(port)]
+        if is_cmd:
+            comspec = os.environ.get("COMSPEC", "cmd.exe")
+            argv = [comspec, "/d", "/s", "/c", cli_path, *server_args]
+        else:
+            argv = [cli_path, *server_args]
+        try:
+            process = subprocess.Popen(
+                argv,
+                cwd=cwd,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                shell=False,
+            )
+        except (FileNotFoundError, OSError) as exc:
+            err = OpenCodeServerTransportError("server_process_start_failed")
+            err.pre_prompt = True
+            raise err from exc
+    except Exception as exc:
+        try:
+            exc.pre_prompt = True
+        except Exception:
+            pass
+        raise
     client = OpenCodeServerClient(
         base_url=f"http://127.0.0.1:{port}",
         username=SERVER_USERNAME,
@@ -1320,7 +1356,11 @@ def start_managed_server(
                 if time.monotonic() >= deadline:
                     raise OpenCodeServerTransportError("server_health_timeout")
                 time.sleep(0.05)
-    except Exception:
+    except Exception as exc:
+        try:
+            exc.pre_prompt = True
+        except Exception:
+            pass
         managed.close()
         raise
 
