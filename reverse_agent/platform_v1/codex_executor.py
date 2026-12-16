@@ -941,8 +941,14 @@ class CodexExecutor:
             code = self._stream(prepared, prompt, parser, runtime_path=runtime_path)
             turn = parser.finish()
         if code != 0 or turn.failed or turn.tool_launch_failed:
-            detail = turn.failure_detail if turn.failed and not turn.tool_launch_failed else ""
-            raw_cls = turn.failure_classification if turn.failed and not turn.tool_launch_failed else ""
+            if turn.failed and not turn.tool_launch_failed:
+                detail = (turn.terminal_failure_detail
+                          if turn.terminal_failure_detail or "\nEarlier diagnostic:" in turn.failure_detail
+                          else turn.failure_detail)
+                raw_cls = turn.failure_classification
+            else:
+                detail = ""
+                raw_cls = ""
             raise self._review_failure(raw_cls, detail)
         self._verify_workspace(prepared.worktree, prepared.base_sha)
         if not turn.thread_id:
@@ -997,6 +1003,8 @@ class CodexExecutor:
             result["response_raw_bytes"] = turn.final_text_raw_bytes
         if turn.final_text_raw_digest:
             result["response_raw_digest"] = turn.final_text_raw_digest
+        if turn.final_text_truncated:
+            result["response_truncated"] = True
         return result
 
     def _stream(self, prepared, prompt, parser, *, runtime_path=None):

@@ -972,7 +972,7 @@ def test_native_review_stale_no_credits_diagnostic_does_not_poison_routing_repla
         parser.feed(
             b'{"type":"thread.started","thread_id":"thr-stale-credits"}\n'
             b'{"type":"turn.started"}\n'
-            b'{"type":"error","message":"402 Insufficient credits on fallback attempt"}\n'
+            b'{"type":"error","error":{"message":"402 Insufficient credits on fallback attempt"}}\n'
             b'{"type":"item.completed","item":{"type":"agent_message","text":"still checking"}}\n'
             b'{"type":"turn.failed","error":{"message":"HTTP 429: inference exceeds tpm/rpm limit (429)"}}\n'
         )
@@ -1142,3 +1142,126 @@ def test_native_review_invalid_output_records_pre_truncation_bytes_and_digest(re
     assert doc["raw_response_digest"] == expected_digest
     assert doc["truncated"] is True
     assert len(doc["raw_response"].encode("utf-8")) <= 16 * 1024
+
+
+def test_native_review_combined_events_preserve_long_terminal_and_fresh_error(review_setup, monkeypatch):
+    store, router, _, consumer, _, _, _ = review_setup
+    resolution = SimpleNamespace(
+        binding_ref="local-test-binding", connection_id="c1", executor_id="codex",
+        provider_id="codex", model_id="gpt-5", auth_method="external_cli_session",
+        relay_required=False, external_session_status="available",
+    )
+    # 290-byte terminal message ending in 429 after an earlier diagnostic (would be clipped at 220B in display format).
+    long_terminal = ("prefix-" * 36) + " inference exceeds tpm/rpm limit (429)"
+    assert 260 < len(long_terminal) < 350
+
+    def _stream_combined(self, prepared, prompt, parser, *, runtime_path=None):  # noqa: ARG001
+        payload = json.dumps({"type": "turn.failed", "error": {"message": long_terminal}}).encode("utf-8")
+        parser.feed(
+            b'{"type":"thread.started","thread_id":"thr-comb-290"}\n'
+            b'{"type":"turn.started"}\n'
+            b'{"type":"error","error":{"message":"reconnecting transient socket"}}\n'
+            + payload + b"\n"
+        )
+        return 1
+
+    def factory(**kwargs):
+        monkeypatch.setattr(codex_executor, "resolve_codex_cli", lambda *a, **k: "codex")
+        executor = codex_executor.CodexExecutor(
+            codex_exe="codex", binding_resolution=resolution, repo_dir=kwargs["repo_dir"],
+            base_ref=kwargs["base_ref"], sandbox="read-only",
+        )
+        monkeypatch.setattr(executor, "_require_ready", lambda *a: None)
+        monkeypatch.setattr(executor, "_verify_workspace", lambda *a: None)
+        monkeypatch.setattr(executor, "_stream", _stream_combined.__get__(executor, codex_executor.CodexExecutor))
+        return executor
+
+    router.replace("codex", factory)
+    result = run_review(review_setup)
+    assert not result.success
+    assert result.failure_classification == "codex_usage_limit"
+
+
+def test_native_review_empty_terminal_preserves_fresh_error(review_setup, monkeypatch):
+    store, router, _, consumer, _, _, _ = review_setup
+    resolution = SimpleNamespace(
+        binding_ref="local-test-binding", connection_id="c1", executor_id="codex",
+        provider_id="codex", model_id="gpt-5", auth_method="external_cli_session",
+        relay_required=False, external_session_status="available",
+    )
+
+    def _stream_fresh_then_empty(self, prepared, prompt, parser, *, runtime_path=None):  # noqa: ARG001
+        parser.feed(
+            b'{"type":"thread.started","thread_id":"thr-fresh-empty"}\n'
+            b'{"type":"turn.started"}\n'
+            b'{"type":"error","error":{"message":"inference exceeds tpm/rpm limit (429)"}}\n'
+            b'{"type":"turn.failed","error":{"message":""}}\n'
+        )
+        return 1
+
+    def factory(**kwargs):
+        monkeypatch.setattr(codex_executor, "resolve_codex_cli", lambda *a, **k: "codex")
+        executor = codex_executor.CodexExecutor(
+            codex_exe="codex", binding_resolution=resolution, repo_dir=kwargs["repo_dir"],
+            base_ref=kwargs["base_ref"], sandbox="read-only",
+        )
+        monkeypatch.setattr(executor, "_require_ready", lambda *a: None)
+        monkeypatch.setattr(executor, "_verify_workspace", lambda *a: None)
+        monkeypatch.setattr(executor, "_stream", _stream_fresh_then_empty.__get__(executor, codex_executor.CodexExecutor))
+        return executor
+
+    router.replace("codex", factory)
+    result = run_review(review_setup)
+    assert not result.success
+    assert result.failure_classification == "codex_usage_limit"
+
+
+def test_native_review_short_redacted_invalid_output_is_not_marked_truncated(review_setup, monkeypatch):
+    from dataclasses import replace
+    from test_functional_execution import LocalBinding
+
+    store, router, _, consumer, _, _, _ = review_setup
+    orig_resolve = LocalBinding.resolve
+    monkeypatch.setattr(
+        LocalBinding, "resolve",
+        lambda self, ref, *, task_executor: replace(orig_resolve(self, ref, task_executor=task_executor), model_id="gpt-5"),
+    )
+    short_secret_reply = "Invalid answer Bearer sk-very-long-secret-token-1234567890abcdef"
+
+    def _stream_short_redacted(self, prepared, prompt, parser, *, runtime_path=None):  # noqa: ARG001
+        msg = json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": short_secret_reply}}).encode("utf-8")
+        parser.feed(
+            b'{"type":"thread.started","thread_id":"thr-short-redacted"}\n'
+            b'{"type":"turn.started"}\n' + msg + b"\n"
+            b'{"type":"turn.completed","usage":{"input_tokens":10,"cached_input_tokens":0,"output_tokens":20}}\n'
+        )
+        return 0
+
+    def factory(**kwargs):
+        monkeypatch.setattr(codex_executor, "resolve_codex_cli", lambda *a, **k: "codex")
+        orig = kwargs["binding_resolution"]
+        res = SimpleNamespace(
+            binding_ref=orig.binding_ref, connection_id="c1", executor_id="codex",
+            provider_id="codex", model_id=orig.model_id, auth_method="external_cli_session",
+            relay_required=False, external_session_status="available",
+        )
+        executor = codex_executor.CodexExecutor(
+            codex_exe="codex", model_id=res.model_id, binding_resolution=res, repo_dir=kwargs["repo_dir"],
+            base_ref=kwargs["base_ref"], sandbox="read-only",
+        )
+        monkeypatch.setattr(executor, "_require_ready", lambda *a: None)
+        monkeypatch.setattr(executor, "_verify_workspace", lambda *a: None)
+        monkeypatch.setattr(executor, "_stream", _stream_short_redacted.__get__(executor, codex_executor.CodexExecutor))
+        return executor
+
+    router.replace("codex", factory)
+    result = run_review(review_setup)
+    assert not result.success
+    assert result.failure_classification == "model_review_invalid_output"
+    task = store.get_task(consumer)
+    ev = [ref for ref in task.evidence_refs if ref.get("category") == "ModelReviewInvalidOutput"]
+    assert len(ev) == 1
+    doc = json.loads(ev[0]["detail"])
+    assert doc["truncated"] is False
+    assert doc["raw_response_bytes"] == len(short_secret_reply.encode("utf-8"))
+    assert "sk-very-long-secret-token" not in doc["raw_response"]

@@ -736,7 +736,7 @@ def _redact_review_text(value: Any, limit: int) -> str:
 
 def _persist_invalid_output_evidence(
     store, task_id, lease, task, selected_model, reason, raw_text,
-    *, raw_bytes: int | None = None, raw_digest: str = "",
+    *, raw_bytes: int | None = None, raw_digest: str = "", raw_truncated: bool = False,
 ):
     """Store a bounded, secret-redacted copy of an invalid review answer for diagnostics (#1943)."""
     if not isinstance(raw_text, str):
@@ -751,7 +751,7 @@ def _persist_invalid_output_evidence(
     orig_bytes = raw_bytes if isinstance(raw_bytes, int) and raw_bytes >= 0 else len(encoded_raw)
     orig_digest = (raw_digest if isinstance(raw_digest, str) and raw_digest
                    else hashlib.sha256(encoded_raw).hexdigest())
-    truncated = len(redacted_bytes) > INVALID_OUTPUT_MAX_BYTES or orig_bytes > len(encoded_raw)
+    truncated = len(redacted_bytes) > INVALID_OUTPUT_MAX_BYTES or bool(raw_truncated)
     bounded = (redacted_bytes[:INVALID_OUTPUT_MAX_BYTES].decode("utf-8", errors="ignore")
                if len(redacted_bytes) > INVALID_OUTPUT_MAX_BYTES else redacted)
     doc = {
@@ -964,6 +964,7 @@ def execute_review(service, task_id, workspace_root, lease):
                             str(parse_exc), reply["response"],
                             raw_bytes=reply.get("response_raw_bytes"),
                             raw_digest=reply.get("response_raw_digest", ""),
+                            raw_truncated=bool(reply.get("response_truncated")),
                         )
                     except Exception:
                         pass
