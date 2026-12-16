@@ -1,9 +1,10 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router";
 import type { PlatformGoal, PlatformGoalTaskLink } from "@/lib/platform-client";
 import { goalProgressLine } from "@/lib/goal-progress-line";
+import { FIXTURE_TASKS } from "@/fixtures/tasks";
 
 const link = (over: Partial<PlatformGoalTaskLink>): PlatformGoalTaskLink => ({
   task_id: "t1", plan_task_id: "T001", title: "改 README", status: "QUEUED", ...over,
@@ -53,12 +54,34 @@ const GOALS = [
   { id: "g-other", title: "整理文档", objective: "docs", repository: "o/r", status: "DRAFT", updated_at: "2026-11-11T00:00:00Z", task_links: [] },
 ] as unknown as PlatformGoal[];
 
+type QueryState = "ready" | "loading" | "error";
+const searchState = vi.hoisted(() => ({
+  goals: "ready" as QueryState,
+  tasks: "ready" as QueryState,
+}));
 const navigate = vi.fn();
 vi.mock("react-router", async (actual) => ({ ...(await actual<typeof import("react-router")>()), useNavigate: () => navigate }));
-vi.mock("@/hooks/use-platform", () => ({ useGoals: () => ({ data: GOALS }) }));
-vi.mock("@/hooks/use-tasks", () => ({ useTasks: () => ({ data: [], isLoading: false, isError: false }) }));
+vi.mock("@/hooks/use-platform", () => ({
+  useGoals: () => ({
+    data: searchState.goals === "ready" ? GOALS : undefined,
+    isLoading: searchState.goals === "loading",
+    isError: searchState.goals === "error",
+  }),
+}));
+vi.mock("@/hooks/use-tasks", () => ({
+  useTasks: () => ({
+    data: searchState.tasks === "ready" ? FIXTURE_TASKS : undefined,
+    isLoading: searchState.tasks === "loading",
+    isError: searchState.tasks === "error",
+  }),
+}));
 
-describe("search finds goals", () => {
+describe("command palette results", () => {
+  beforeEach(() => {
+    searchState.goals = "ready";
+    searchState.tasks = "ready";
+  });
+
   it("lists one entry per issue and opens the goal", async () => {
     const { ConversationPanel } = await import("@/components/conversation-panel");
     const onClose = vi.fn();
@@ -69,12 +92,56 @@ describe("search finds goals", () => {
     await userEvent.type(screen.getByTestId("task-search-input"), "文档");
     expect(screen.getByTestId("conversation-goal-g-other")).toHaveTextContent("草稿：等你生成计划");
     expect(screen.queryByTestId("conversation-goal-g-new")).not.toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent("显示 1 项结果");
     await userEvent.click(screen.getByTestId("conversation-goal-g-other"));
     expect(navigate).toHaveBeenCalledWith("/?goal=g-other");
     expect(onClose).toHaveBeenCalled();
 
     await userEvent.clear(screen.getByTestId("task-search-input"));
     await userEvent.type(screen.getByTestId("task-search-input"), "不存在的词");
-    expect(screen.getByTestId("conversation-panel-empty")).toHaveTextContent("没有匹配的目标或任务。");
+    expect(screen.getByTestId("conversation-panel-empty")).toHaveTextContent("没有匹配的命令、目标或任务。");
+  });
+
+  it("counts command-only matches, does not show an empty state, and opens with Enter", async () => {
+    const { ConversationPanel } = await import("@/components/conversation-panel");
+    const user = userEvent.setup();
+    render(<MemoryRouter><ConversationPanel open onClose={() => {}} /></MemoryRouter>);
+    await user.type(screen.getByTestId("task-search-input"), "运行记录");
+    expect(screen.getByRole("option", { name: "运行记录" })).toBeVisible();
+    expect(screen.queryByTestId("conversation-panel-empty")).not.toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent("显示 1 项结果");
+    await user.keyboard("{Enter}");
+    expect(navigate).toHaveBeenCalledWith("/runs");
+  });
+
+  it("counts all displayed options when different kinds match", async () => {
+    const { ConversationPanel } = await import("@/components/conversation-panel");
+    render(<MemoryRouter><ConversationPanel open onClose={() => {}} /></MemoryRouter>);
+    await userEvent.type(screen.getByTestId("task-search-input"), "审查");
+    expect(screen.getByTestId("palette-command-go-/inbox")).toBeVisible();
+    expect(screen.getByTestId("conversation-panel-list")).toBeVisible();
+    expect(screen.getByRole("status")).toHaveTextContent(
+      `显示 ${screen.getAllByRole("option").length} 项结果`,
+    );
+  });
+
+  it.each([
+    ["goals", "loading", "正在加载目标…"],
+    ["goals", "error", "无法加载目标列表。"],
+    ["tasks", "loading", "正在加载任务…"],
+    ["tasks", "error", "无法加载任务列表。"],
+  ] as const)("distinguishes %s %s from a completed search with no matches", async (source, state, message) => {
+    searchState[source] = state;
+    const { ConversationPanel } = await import("@/components/conversation-panel");
+    const user = userEvent.setup();
+    render(<MemoryRouter><ConversationPanel open onClose={() => {}} /></MemoryRouter>);
+    const input = screen.getByTestId("task-search-input");
+    await user.type(input, "不存在的词");
+    expect(screen.getByText(message)).toBeVisible();
+    expect(screen.queryByTestId("conversation-panel-empty")).not.toBeInTheDocument();
+    await user.clear(input);
+    await user.type(input, "运行记录");
+    expect(screen.getByRole("option", { name: "运行记录" })).toBeVisible();
+    expect(screen.getByRole("status")).toHaveTextContent("显示 1 项结果");
   });
 });

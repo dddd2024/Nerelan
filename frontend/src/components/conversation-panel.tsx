@@ -84,7 +84,7 @@ function resolvedDark() {
  */
 export function ConversationPanel({ open, onClose, onNewTask }: ConversationPanelProps) {
   const { data: tasks, isLoading, isError } = useTasks();
-  const { data: goals } = useGoals();
+  const { data: goals, isLoading: goalsLoading, isError: goalsError } = useGoals();
   const location = useLocation();
   const navigate = useNavigate();
   const inputRef = useRef<HTMLInputElement>(null);
@@ -150,6 +150,19 @@ export function ConversationPanel({ open, onClose, onNewTask }: ConversationPane
     );
   }, [navigate, normalized, onNewTask, open]);
 
+  const tasksAvailable = !isLoading && !isError && tasks !== undefined;
+  const resultCount = commands.length + filteredGoals.length + (tasksAvailable ? filteredTasks.length : 0);
+  const loading = goalsLoading || isLoading;
+  const unavailable = goalsError || (!tasksAvailable && !isLoading);
+  const noMatches = normalized && resultCount === 0 && !loading && !unavailable;
+  const resultSummary = !normalized
+    ? "快速跳转"
+    : loading && resultCount === 0
+      ? "正在搜索…"
+      : unavailable && resultCount === 0
+        ? "结果不完整"
+        : `显示 ${resultCount} 项结果`;
+
   const handleGoalClick = (goalId: string) => {
     navigate(`/?goal=${encodeURIComponent(goalId)}`);
     onClose();
@@ -183,7 +196,7 @@ export function ConversationPanel({ open, onClose, onNewTask }: ConversationPane
         aria-label="命令面板"
         className="flex max-h-[64vh] w-full max-w-[640px] flex-col overflow-hidden rounded-xl border border-ra-border bg-ra-workspace shadow-[var(--ra-shadow-3)]"
       >
-        <Command shouldFilter={false} loop label="搜索任务或命令" className="flex min-h-0 flex-1 flex-col">
+        <Command shouldFilter={false} loop label="搜索命令、目标或任务" className="flex min-h-0 flex-1 flex-col">
           <div className="flex h-12 shrink-0 items-center gap-2 border-b border-ra-border px-3">
             <Search className="h-4 w-4 shrink-0 text-ra-text-tertiary" aria-hidden="true" />
             <Command.Input
@@ -191,7 +204,7 @@ export function ConversationPanel({ open, onClose, onNewTask }: ConversationPane
               data-testid="task-search-input"
               value={query}
               onValueChange={setQuery}
-              placeholder="搜索任务、项目、分支或命令…"
+              placeholder="搜索命令、目标、任务、项目或分支…"
               className="min-w-0 flex-1 bg-transparent text-sm text-ra-text placeholder:text-ra-text-tertiary focus:outline-none"
             />
             <button
@@ -204,7 +217,7 @@ export function ConversationPanel({ open, onClose, onNewTask }: ConversationPane
             </button>
           </div>
 
-          <Command.List label="命令与任务" className="min-h-[90px] overflow-y-auto px-1.5 py-1.5 custom-scrollbar">
+          <Command.List label="命令、目标与任务" className="min-h-[90px] overflow-y-auto px-1.5 py-1.5 custom-scrollbar">
             {commands.length > 0 ? (
               <Command.Group heading="命令">
                 {commands.map((command) => {
@@ -245,6 +258,15 @@ export function ConversationPanel({ open, onClose, onNewTask }: ConversationPane
               </Command.Group>
             ) : null}
 
+            {goalsLoading ? (
+              <div className="px-4 py-3 text-center text-xs text-ra-text-tertiary">正在加载目标…</div>
+            ) : goalsError ? (
+              <div className="flex items-center justify-center gap-2 px-4 py-3 text-xs text-ra-status-error">
+                <AlertCircle className="h-4 w-4" aria-hidden="true" />
+                无法加载目标列表。
+              </div>
+            ) : null}
+
             {isLoading ? (
               <div className="px-4 py-8 text-center text-xs text-ra-text-tertiary">正在加载任务…</div>
             ) : isError || !tasks ? (
@@ -255,16 +277,7 @@ export function ConversationPanel({ open, onClose, onNewTask }: ConversationPane
                 <AlertCircle className="h-4 w-4" aria-hidden="true" />
                 无法加载任务列表。
               </div>
-            ) : filteredTasks.length === 0 ? (
-              filteredGoals.length === 0 ? (
-                <div
-                  data-testid="conversation-panel-empty"
-                  className="px-4 py-8 text-center text-xs text-ra-text-tertiary"
-                >
-                  {normalized ? "没有匹配的目标或任务。" : "还没有任务。"}
-                </div>
-              ) : null
-            ) : (
+            ) : filteredTasks.length > 0 ? (
               <Command.Group heading="任务" data-testid="conversation-panel-list">
                 {filteredTasks.map((task) => {
                   const isActive = location.pathname === `/tasks/${task.id}`;
@@ -301,11 +314,20 @@ export function ConversationPanel({ open, onClose, onNewTask }: ConversationPane
                   );
                 })}
               </Command.Group>
-            )}
+            ) : null}
+
+            {noMatches ? (
+              <div
+                data-testid="conversation-panel-empty"
+                className="px-4 py-8 text-center text-xs text-ra-text-tertiary"
+              >
+                没有匹配的命令、目标或任务。
+              </div>
+            ) : null}
           </Command.List>
 
-          <div className="flex items-center justify-between border-t border-ra-border px-3 py-1.5 text-[11px] text-ra-text-tertiary">
-            <span>{normalized ? `${filteredTasks.length} 个匹配任务` : "最近任务"}</span>
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-x-3 border-t border-ra-border px-3 py-1.5 text-[11px] text-ra-text-tertiary">
+            <span role="status">{resultSummary}</span>
             <span>↑↓ 选择 · Enter 打开 · Esc 关闭</span>
           </div>
         </Command>
