@@ -3370,3 +3370,75 @@ def test_sandbox_1326_retry_exhaustion_preserves_pre_prompt_while_post_session_c
     assert any(ev.metadata.get("dispatch_phase") == "post_prompt" for ev in store.get_events(u3_row.id))
     stats_u3 = host._stall_rate_stats({"binding_id": "cheap"}, kind="review", now=datetime.now(timezone.utc).timestamp())
     assert stats_u3 is not None and stats_u3["stalls"] == 3 and stats_u3["attempts"] == 6 and stats_u3["high_stall"] is True
+
+    # 4. ClaudeStreamJson thinking_tokens progress frame (increments progress_seq, not _events) on
+    #    1st attempt (no retry) and 3rd/final attempt must BOTH persist post_prompt, not pre_prompt.
+    from reverse_agent.platform_v1.claude_executor import ClaudeCodeExecutor
+
+    def _run_claude_review(stdout_seq):
+        idx_box = {"i": 0, "calls": 0}
+
+        def _factory(*a, **kw):  # noqa: ARG001
+            idx_box["calls"] += 1
+            out = stdout_seq[min(idx_box["i"], len(stdout_seq) - 1)]
+            idx_box["i"] += 1
+            return _FakeProc(1, stdout=out, stderr=b"CreateProcessWithLogonW failed: os error 1326\n")
+
+        task = store.create_task(title="rev-claude-1326", repository="owner/repo",
+                                 executor_kind="claude_code", binding_ref="cheap")
+        ws = tmp_path / task.id
+        ws.mkdir()
+        lease = store._acquire_durable_lease(
+            task_id=task.id, execution_id=task.execution_id, lease_owner="test-owner",
+        )
+        res_obj = SimpleNamespace(
+            binding_ref="cheap", connection_id="c1", executor_id="claude_code",
+            provider_id="anthropic", model_id="claude-sonnet-4-6", auth_method="external_cli_session",
+            external_session_status="available", relay_required=False,
+        )
+        ex = ClaudeCodeExecutor(
+            model_id="claude-sonnet-4-6", repo_dir=str(tmp_path), base_ref=base_sha,
+            sandbox="read-only",
+            process_factory=_factory,
+            readiness_probe=lambda _cli: "managed_login_ready",
+            binding_resolution=res_obj,
+        )
+        ex._verify_workspace = lambda _w, _b: None
+        ex.prepare_worktree_once = lambda tid, _root: CodexPreparedContext(ws, base_sha, f"exec-{tid}", "claude", "claude_code")
+        binding = {
+            "goal_id": "g1", "plan_task_id": "T2", "base_commit": base_sha,
+            "producer": {"task_id": task.id, "commit": base_sha, "tree": "c" * 40},
+        }
+        planned = SimpleNamespace(instruction="review", validation_checks=())
+        goal = SimpleNamespace(objective="obj", spec_markdown="spec")
+        service = SimpleNamespace(
+            store=store,
+            router=SimpleNamespace(create_executor=lambda **kw: ex),
+            _build_executor_kwargs=lambda _t: {"binding_resolution": res_obj},
+            _trusted_authority_sha=lambda: base_sha,
+            _trusted_planning_sha=lambda: base_sha,
+        )
+        ws_id = {"head": base_sha, "tree": "c" * 40, "status": "", "diff": ""}
+        with patch.object(model_review.artifacts, "bind_consumer_input", return_value=binding), \
+             patch.object(model_review.artifacts, "model_review_input", return_value=binding), \
+             patch.object(model_review, "review_authors", return_value=(goal, planned, ("gpt-5.4",))), \
+             patch.object(model_review, "workspace_identity", return_value=ws_id), \
+             patch.object(model_review, "exact_diff", return_value="diff"), \
+             patch.object(model_review, "_base_agents_context", return_value=""):
+            model_review.execute_review(service, task.id, str(tmp_path), lease)
+        return store.get_task(task.id), idx_box["calls"]
+
+    thinking = json.dumps({"type": "system", "subtype": "thinking_tokens", "tokens": 64}).encode() + b"\n"
+    c1_row, c1_calls = _run_claude_review([thinking])
+    assert c1_calls == 1
+    assert "claude_code_process_start_failed" not in c1_row.failure_detail
+    assert any(ev.metadata.get("dispatch_phase") == "post_prompt" for ev in store.get_events(c1_row.id))
+    stats_c1 = host._stall_rate_stats({"binding_id": "cheap"}, kind="review", now=datetime.now(timezone.utc).timestamp())
+    assert stats_c1 is not None and stats_c1["stalls"] == 4 and stats_c1["attempts"] == 7
+
+    c3_row, c3_calls = _run_claude_review([b"", b"", thinking])
+    assert c3_calls == 3
+    assert "claude_code_process_start_failed" not in c3_row.failure_detail
+    assert any(ev.metadata.get("dispatch_phase") == "post_prompt" for ev in store.get_events(c3_row.id))
+    stats_c3 = host._stall_rate_stats({"binding_id": "cheap"}, kind="review", now=datetime.now(timezone.utc).timestamp())
+    assert stats_c3 is not None and stats_c3["stalls"] == 5 and stats_c3["attempts"] == 8

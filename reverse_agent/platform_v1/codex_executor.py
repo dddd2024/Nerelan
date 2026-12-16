@@ -1028,13 +1028,15 @@ class CodexExecutor:
     def _stream(self, prepared, prompt, parser, *, runtime_path=None):
         """Run the child CLI, retrying a transient Windows sandbox 1326 launch failure before session start."""
         for attempt in range(_SANDBOX_1326_MAX_RETRIES + 1):
-            code, stderr_tail = self._stream_once(prepared, prompt, parser, runtime_path=runtime_path)
+            code, stderr_tail, saw_stdout = self._stream_once(prepared, prompt, parser, runtime_path=runtime_path)
             if isinstance(code, dict) or code == 0:
                 return code
-            # Only retry if the child CLI never started a session or emitted any event
+            # Only retry if the child CLI never started a session or emitted any output/progress
             # (zero model calls, zero workspace mutation) and stderr proves a 1326 launch error.
             has_pending_stdout = (
-                bool(bytes(getattr(parser, "_buffer", b"")).strip())
+                saw_stdout
+                or int(getattr(parser, "progress_seq", 0)) > 0
+                or bool(bytes(getattr(parser, "_buffer", b"")).strip())
                 or bool(getattr(parser, "_discarding", False))
                 or int(getattr(parser, "_discarded_bytes", 0)) > 0
             )
@@ -1131,6 +1133,7 @@ class CodexExecutor:
         finished = set()
         stderr_bytes = 0
         stderr_tail = bytearray()
+        saw_stdout = False
         quota_boundary = False
         try:
             while len(finished) < 2:
@@ -1154,6 +1157,8 @@ class CodexExecutor:
                 if chunk is None:
                     finished.add(channel)
                 elif channel == "out":
+                    if chunk.strip():
+                        saw_stdout = True
                     parser.feed(chunk)
                     if has_progress_seq:
                         seq = getattr(parser, "progress_seq", 0)
@@ -1170,12 +1175,12 @@ class CodexExecutor:
                     if len(stderr_tail) > 2048:
                         del stderr_tail[:-2048]
             try:
-                return proc.wait(timeout=max(0.001, deadline - time.monotonic())), bytes(stderr_tail)
+                return proc.wait(timeout=max(0.001, deadline - time.monotonic())), bytes(stderr_tail), saw_stdout
             except subprocess.TimeoutExpired as exc:
                 raise CodexProtocolError(self._e("timeout")) from exc
         except QuotaBoundary:
             quota_boundary = True
-            return parser.native_quota.finish(proc, job, parser, prompt), bytes(stderr_tail)
+            return parser.native_quota.finish(proc, job, parser, prompt), bytes(stderr_tail), saw_stdout
         finally:
             stopping.set()
             # Close only this owned process tree, including surviving tool children.
