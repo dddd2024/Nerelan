@@ -334,19 +334,73 @@ _PRE_EXECUTION_REFUSAL_PREFIXES = frozenset({
     "model_id_must_be_string",
     "model_id_must_not_have_leading_trailing_whitespace",
     "codex_cli_missing",
+    "codex_cli_unavailable",
     "codex_cli_requires_native_executable",
+    "codex_gateway_invalid",
+    "codex_home_unavailable",
     "codex_model_id_invalid",
+    "codex_prepared_identity_mismatch",
+    "codex_process_start_failed",
     "codex_project_configuration_unapproved",
-    "codex_sandbox_invalid",
+    "codex_requires_exact_base_sha",
     "codex_requires_managed_session_binding",
+    "codex_resume_session_invalid",
+    "codex_sandbox_invalid",
+    "codex_session_unavailable",
+    "codex_single_mode_only",
+    "codex_task_identity_mismatch",
+    "codex_task_instruction_invalid",
+    "codex_timeout_invalid",
     "claude_code_cli_missing",
     "claude_code_cli_requires_native_executable",
     "claude_code_cli_unavailable",
+    "claude_code_gateway_invalid",
+    "claude_code_home_unavailable",
     "claude_code_model_id_invalid",
+    "claude_code_prepared_identity_mismatch",
+    "claude_code_process_start_failed",
+    "claude_code_project_configuration_unapproved",
+    "claude_code_relay_lease_unavailable",
     "claude_code_relay_requires_lease_provider",
+    "claude_code_requires_exact_base_sha",
+    "claude_code_requires_managed_session_binding",
+    "claude_code_resume_session_invalid",
     "claude_code_sandbox_invalid",
     "claude_code_sandbox_root_invalid",
+    "claude_code_session_unavailable",
+    "claude_code_single_mode_only",
+    "claude_code_task_identity_mismatch",
+    "claude_code_task_instruction_invalid",
+    "claude_code_timeout_invalid",
+    "native_task_temp_unavailable",
+    "workspace_root_required",
 })
+_POST_EXECUTION_CLASSIFICATIONS = frozenset({
+    "model_review_rejected",
+    "model_review_invalid_output",
+    "model_review_input_mutation",
+    "model_review_completion_unknown",
+    "invalid_output",
+    "codex_turn_failed",
+    "claude_code_turn_failed",
+    "codex_process_failed",
+    "claude_code_process_failed",
+    "codex_no_product_changes",
+    "claude_code_no_product_changes",
+    "codex_tool_launch_failed",
+    "claude_code_tool_launch_failed",
+    "codex_timeout",
+    "claude_code_timeout",
+    "codex_stream_read_failed",
+    "claude_code_stream_read_failed",
+    "codex_stdin_write_failed",
+    "claude_code_stdin_write_failed",
+    "codex_stderr_limit_exceeded",
+    "claude_code_stderr_limit_exceeded",
+    "patch_hygiene_failed",
+    "deterministic_validation_failure",
+})
+_HOST_PRE_PROMPT_SUFFIX = " [dispatch_phase=pre_prompt]"
 
 
 def is_stall_outcome(classification: str | None, *, kind: str = "code") -> bool:
@@ -369,14 +423,17 @@ def is_executed_attempt(row: Mapping[str, Any]) -> bool:
         return True
     if status != "FAILED":
         return False
-    if "[dispatch_phase=pre_prompt]" in str(row.get("failure_detail") or ""):
-        return False
     classification = str(row.get("failure_classification") or "")
     if not classification:
         return False
     prefix = classification.split(":", 1)[0]
     if prefix in _PRE_EXECUTION_REFUSAL_PREFIXES or ACCOUNT_LIMIT.search(classification):
         return False
+    if prefix not in _POST_EXECUTION_CLASSIFICATIONS:
+        if row.get("dispatch_phase") == "pre_prompt":
+            return False
+        if str(row.get("failure_detail") or "").rstrip().endswith(_HOST_PRE_PROMPT_SUFFIX):
+            return False
     return True
 
 

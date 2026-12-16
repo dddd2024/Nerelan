@@ -817,7 +817,7 @@ class CodexExecutor:
             classification = str(exc) if isinstance(exc, ExecutorRuntimeError) else self._e("process_start_failed")
             if pool_route and classification == "codex_turn_failed" and parser.turn.terminal_pool_no_match:
                 classification = pool_route
-            detail = parser.turn.failure_detail
+            detail = re.sub(r"\[dispatch_phase=[^\]]*\]", "[dispatch_phase_redacted]", parser.turn.failure_detail)
             error = classification if not detail else f"{classification}: {detail}"
             return ExecutorResult(False, -1, "", "", "", error=error,
                 workspace=str(prepared.worktree), execution_id=prepared.execution_id,
@@ -928,23 +928,33 @@ class CodexExecutor:
 
     def execute_review_prepared(self, prepared, store, *, task_id, prompt):
         """Run only the reviewer with native sandbox enforcement and external scratch."""
-        if not self.enforces_read_only_review():
-            raise ExecutorRuntimeError("model_review_sandbox_unsupported")
-        if (prepared.execution_id != f"exec-{task_id}" or prepared.worktree.name != task_id
-                or prepared.executor_kind != self.KIND):
-            raise ExecutorRuntimeError("model_review_prepared_identity_mismatch")
-        self._verify_workspace(prepared.worktree, prepared.base_sha)
-        if any((prepared.worktree / relative).exists() for relative in self.PROJECT_CONFIG):
-            raise ExecutorRuntimeError("codex_project_configuration_unapproved")
-        if self._binding_resolution is None:
-            raise ExecutorRuntimeError("review_not_independent")
-        parser = self._parser(None)
-        with tempfile.TemporaryDirectory(prefix="nerelan-review-") as runtime:
-            runtime_path = Path(runtime).resolve()
-            if runtime_path == prepared.worktree or prepared.worktree in runtime_path.parents:
-                raise ExecutorRuntimeError("model_review_runtime_inside_product")
-            code = self._stream(prepared, prompt, parser, runtime_path=runtime_path)
-            turn = parser.finish()
+        entered_stream = False
+        try:
+            if not self.enforces_read_only_review():
+                raise ExecutorRuntimeError("model_review_sandbox_unsupported")
+            if (prepared.execution_id != f"exec-{task_id}" or prepared.worktree.name != task_id
+                    or prepared.executor_kind != self.KIND):
+                raise ExecutorRuntimeError("model_review_prepared_identity_mismatch")
+            self._verify_workspace(prepared.worktree, prepared.base_sha)
+            if any((prepared.worktree / relative).exists() for relative in self.PROJECT_CONFIG):
+                raise ExecutorRuntimeError("codex_project_configuration_unapproved")
+            if self._binding_resolution is None:
+                raise ExecutorRuntimeError("review_not_independent")
+            parser = self._parser(None)
+            with tempfile.TemporaryDirectory(prefix="nerelan-review-") as runtime:
+                runtime_path = Path(runtime).resolve()
+                if runtime_path == prepared.worktree or prepared.worktree in runtime_path.parents:
+                    raise ExecutorRuntimeError("model_review_runtime_inside_product")
+                entered_stream = True
+                code = self._stream(prepared, prompt, parser, runtime_path=runtime_path)
+                turn = parser.finish()
+        except Exception as exc:
+            if not entered_stream:
+                try:
+                    exc.pre_prompt = True
+                except (AttributeError, TypeError):
+                    pass
+            raise
         if code != 0 or turn.failed or turn.tool_launch_failed:
             if turn.failed and not turn.tool_launch_failed:
                 detail = (turn.terminal_failure_detail
@@ -1032,30 +1042,42 @@ class CodexExecutor:
     def _stream_once(self, prepared, prompt, parser, *, runtime_path=None):
         from .functional_validation import ProcessCleanupUnconfirmed, _terminate
         from .native_quota import QuotaBoundary
-        environment = _task_temp_env(runtime_path or prepared.worktree, self._child_env())
-        job = _new_job()
+        launched = False
+        job = None
         try:
-            proc = self._process_factory(self._argv(prepared),
-                cwd=str(prepared.worktree), env=environment, stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=False,
-                start_new_session=os.name != "nt",
-                creationflags=(subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW | 4) if job else 0)
-            if job:
-                try:
-                    job.attach_and_resume(proc)
-                except BaseException:
-                    job.close()
+            environment = _task_temp_env(runtime_path or prepared.worktree, self._child_env())
+            job = _new_job()
+            try:
+                proc = self._process_factory(self._argv(prepared),
+                    cwd=str(prepared.worktree), env=environment, stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=False,
+                    start_new_session=os.name != "nt",
+                    creationflags=(subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW | 4) if job else 0)
+                if job:
                     try:
-                        if proc.poll() is None:
-                            proc.kill()
-                        proc.wait(timeout=5)
-                    except (OSError, subprocess.TimeoutExpired) as cleanup_error:
-                        raise ProcessCleanupUnconfirmed(
-                            f"process {proc.pid} not confirmed stopped after attach failure") from cleanup_error
-                    raise
-        except BaseException:
-            if job:
-                job.close()
+                        job.attach_and_resume(proc)
+                    except BaseException:
+                        job.close()
+                        job = None
+                        try:
+                            if proc.poll() is None:
+                                proc.kill()
+                            proc.wait(timeout=5)
+                        except (OSError, subprocess.TimeoutExpired) as cleanup_error:
+                            raise ProcessCleanupUnconfirmed(
+                                f"process {proc.pid} not confirmed stopped after attach failure") from cleanup_error
+                        raise
+                launched = True
+            except BaseException:
+                if job:
+                    job.close()
+                raise
+        except Exception as exc:
+            if not launched and not isinstance(exc, ProcessCleanupUnconfirmed):
+                try:
+                    exc.pre_prompt = True
+                except (AttributeError, TypeError):
+                    pass
             raise
         packets = queue.Queue(maxsize=16)
         stopping = threading.Event()

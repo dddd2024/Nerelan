@@ -731,6 +731,7 @@ def _redact_review_text(value: Any, limit: int) -> str:
 
     safe = value.encode("utf-8", errors="replace").decode("utf-8")
     redacted = _OPAQUE_SECRET_RE.sub("[REDACTED]", public_text(safe, len(safe.encode("utf-8")) + 4096))
+    redacted = re.sub(r"\[dispatch_phase=[^\]]*\]", "[dispatch_phase_redacted]", redacted)
     return redacted.encode("utf-8")[:limit].decode("utf-8", errors="ignore")
 
 
@@ -944,14 +945,12 @@ def execute_review(service, task_id, workspace_root, lease):
                     if safe_detail:
                         detail_suffix = f"; cause_detail={safe_detail}"
                 from .quota_guard import _PRE_EXECUTION_REFUSAL_PREFIXES
-                pre_prompt_suffix = (
-                    " [dispatch_phase=pre_prompt]"
-                    if (cause in _PRE_EXECUTION_REFUSAL_PREFIXES or getattr(exc, "pre_prompt", False))
-                    else ""
-                )
-                raise TaskStoreError(f"{ABANDONED_NO_REPLY}:{cause}: reviewer call {operation.operation_id} "
+                err = TaskStoreError(f"{ABANDONED_NO_REPLY}:{cause}: reviewer call {operation.operation_id} "
                     "ended with no reply; its read-only intent is settled as a failure and the review "
-                    f"retries in a new execution{detail_suffix}{pre_prompt_suffix}") from exc
+                    f"retries in a new execution{detail_suffix}")
+                if cause in _PRE_EXECUTION_REFUSAL_PREFIXES or getattr(exc, "pre_prompt", False):
+                    err.pre_prompt = True
+                raise err from exc
             _check_crash_seam("MODEL_REVIEW_AFTER_CALL")
             try:
                 if not isinstance(reply, dict):
@@ -1043,7 +1042,11 @@ def execute_review(service, task_id, workspace_root, lease):
                     if safe_detail and safe_detail not in reason:
                         reason = f"{reason}: {safe_detail}"
             classification = reason.split(":", 1)[0]
-            if (not rpc_dispatched or getattr(exc, "pre_prompt", False)) and "[dispatch_phase=pre_prompt]" not in reason:
+            if (
+                (not rpc_dispatched or getattr(exc, "pre_prompt", False))
+                and classification != "model_review_rejected"
+                and not reason.rstrip().endswith(" [dispatch_phase=pre_prompt]")
+            ):
                 reason = f"{reason} [dispatch_phase=pre_prompt]"
         else:
             raise

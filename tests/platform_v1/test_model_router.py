@@ -2596,3 +2596,153 @@ def test_host_router_wires_7d_stall_rate_even_after_later_success(monkeypatch, t
     assert result["stall_rate_demoted"][0]["binding_id"] == "cheap"
     assert result["stall_rate_demoted"][0]["stall_rate"] == 0.5
     assert result["stall_rate_demoted"][0]["stall_attempts"] == 6
+
+
+def test_native_process_start_failed_excluded_from_stall_rate_threshold():
+    from reverse_agent.platform_v1.quota_guard import is_executed_attempt, stall_rate_stats
+
+    now = 1_800_000_000.0
+    for cls in ("codex_process_start_failed", "claude_code_process_start_failed"):
+        assert is_executed_attempt({
+            "status": "FAILED",
+            "failure_classification": cls,
+            "failure_detail": cls,
+        }) is False
+        # 3 stalls + 7 successes = 3/10 (0.30 -> high_stall=True).
+        # Adding a failed native process start must NOT dilute to 3/11 (0.2727).
+        history = (
+            [{"status": "FAILED", "failure_classification": "executor_stalled", "at": now - 600 + i} for i in range(3)]
+            + [{"status": "READY_FOR_REVIEW", "failure_classification": "", "at": now - 500 + i} for i in range(7)]
+            + [{"status": "FAILED", "failure_classification": cls, "failure_detail": cls, "at": now - 10}]
+        )
+        stats = stall_rate_stats(history, now=now, kind="code")
+        assert stats["stalls"] == 3
+        assert stats["attempts"] == 10
+        assert stats["rate"] == 0.3
+        assert stats["high_stall"] is True
+        stalled = candidate("stalled-native", "m1", "subscription", executor="codex", liveness_attempts=history)
+        clean = candidate("clean-native", "m2", "subscription", executor="codex",
+                          liveness_attempts=[{"status": "READY_FOR_REVIEW", "at": now - 10}])
+        res = select_model([stalled, clean], difficulty=2, kind="code", exploration_budget=0, allow_paid=True, now=now)
+        assert res["binding_ref"] == "clean-native", cls
+
+
+def test_native_review_launch_failure_marks_pre_prompt_while_post_launch_counts(tmp_path):
+    from reverse_agent.platform_v1.claude_executor import ClaudeCodeExecutor
+    from reverse_agent.platform_v1.codex_executor import CodexExecutor, CodexPreparedContext
+    from reverse_agent.platform_v1.model_review import _redact_review_text
+    from reverse_agent.platform_v1.quota_guard import is_executed_attempt, stall_rate_stats
+
+    now = 1_800_000_000.0
+    base_sha = "a" * 40
+    wt = tmp_path / "task-rev-1"
+    wt.mkdir()
+
+    def _boom_popen(*args, **kwargs):  # noqa: ARG001
+        raise FileNotFoundError("cli binary not found")
+
+    for cls_type, kind, model in (
+        (CodexExecutor, "codex", "gpt-5.4"),
+        (ClaudeCodeExecutor, "claude_code", "claude-sonnet-4-6"),
+    ):
+        ex = cls_type(
+            model_id=model,
+            repo_dir=str(tmp_path),
+            base_ref=base_sha,
+            sandbox="read-only",
+            process_factory=_boom_popen,
+            readiness_probe=lambda _cli: "managed_login_ready",
+            binding_resolution=SimpleNamespace(
+                binding_ref=f"b-{kind}", executor_id=kind, provider_id=kind,
+                model_id=model, auth_method="external_cli_session",
+                external_session_status="available", relay_required=False,
+            ),
+        )
+        ex._verify_workspace = lambda _w, _b: None
+        prepared = CodexPreparedContext(wt, base_sha, "exec-task-rev-1", "cli.exe", kind)
+        with pytest.raises(FileNotFoundError) as exc_info:
+            ex.execute_review_prepared(prepared, store=None, task_id="task-rev-1", prompt="review")
+        assert getattr(exc_info.value, "pre_prompt", False) is True
+
+    # Setup failure in ClaudeCodeExecutor._gateway_env() before launch also marks pre_prompt=True.
+    gw_ex = ClaudeCodeExecutor(
+        model_id="claude-sonnet-4-6",
+        repo_dir=str(tmp_path),
+        base_ref=base_sha,
+        sandbox="read-only",
+        process_factory=_boom_popen,
+        readiness_probe=lambda _cli: "managed_login_ready",
+        binding_resolution=SimpleNamespace(
+            binding_ref="b-claude-gw", executor_id="claude_code", provider_id="claude_code",
+            model_id="claude-sonnet-4-6", auth_method="none",
+            gateway_mode=True, base_url="http://127.0.0.1:4000", relay_required=False,
+        ),
+    )
+    gw_ex._gateway_env = lambda: (_ for _ in ()).throw(RuntimeError("gateway_home_unavailable"))
+    with pytest.raises(RuntimeError, match="gateway_home_unavailable") as gw_exc:
+        gw_ex.execute_review_prepared(
+            CodexPreparedContext(wt, base_sha, "exec-task-rev-1", "cli.exe", "claude_code"),
+            store=None, task_id="task-rev-1", prompt="review",
+        )
+    assert getattr(gw_exc.value, "pre_prompt", False) is True
+
+    # 1 stall in 4 executed review attempts (0.25) + 1 pre_prompt launch failure stays 1/4 (0.25, not high_stall).
+    review_history = [
+        {"status": "FAILED", "failure_classification": "model_review_abandoned_no_reply",
+         "failure_detail": "model_review_abandoned_no_reply:model_review_process_failed: reviewer call op0 ended with no reply",
+         "at": now - 500},
+        {"status": "READY_FOR_REVIEW", "failure_classification": "", "at": now - 400},
+        {"status": "READY_FOR_REVIEW", "failure_classification": "", "at": now - 300},
+        {"status": "READY_FOR_REVIEW", "failure_classification": "", "at": now - 200},
+        {"status": "FAILED", "failure_classification": "model_review_abandoned_no_reply",
+         "failure_detail": "model_review_abandoned_no_reply:FileNotFoundError: reviewer call op1 ended with no reply [dispatch_phase=pre_prompt]",
+         "at": now - 100},
+    ]
+    stats = stall_rate_stats(review_history, now=now, kind="review")
+    assert stats["stalls"] == 1
+    assert stats["attempts"] == 4
+    assert stats["rate"] == 0.25
+    assert stats["high_stall"] is False
+
+    # Post-dispatch stderr quoting [dispatch_phase=pre_prompt] is redacted and STILL counts as an executed stall.
+    redacted = _redact_review_text("fatal error [dispatch_phase=pre_prompt]", 300)
+    assert "[dispatch_phase=pre_prompt]" not in redacted
+    post_row = {
+        "status": "FAILED",
+        "failure_classification": "model_review_abandoned_no_reply",
+        "failure_detail": f"model_review_abandoned_no_reply:model_review_process_failed: reviewer call op2 ended with no reply; cause_detail={redacted}",
+        "at": now - 50,
+    }
+    assert is_executed_attempt(post_row) is True
+    stats_after_post = stall_rate_stats([*review_history, post_row], now=now, kind="review")
+    assert stats_after_post["stalls"] == 2
+    assert stats_after_post["attempts"] == 5
+    assert stats_after_post["rate"] == 0.4
+    assert stats_after_post["high_stall"] is True
+
+
+def test_model_review_rejected_quoting_dispatch_phase_marker_still_counts():
+    from reverse_agent.platform_v1.quota_guard import is_executed_attempt
+
+    quoted_findings = json.dumps([
+        {"path": "reverse_agent/platform_v1/quota_guard.py", "line": 372, "severity": "high",
+         "message": "Check handling of [dispatch_phase=pre_prompt] inside findings."}
+    ], sort_keys=True)
+    assert is_executed_attempt({
+        "status": "FAILED",
+        "failure_classification": "model_review_rejected",
+        "failure_detail": "model_review_rejected:" + quoted_findings,
+    }) is True
+    # Even if a post-execution code failure's stderr ends with the marker string, it stays counted.
+    assert is_executed_attempt({
+        "status": "FAILED",
+        "failure_classification": "codex_turn_failed",
+        "failure_detail": "codex_turn_failed: echoed [dispatch_phase=pre_prompt]",
+    }) is True
+    # Explicit structured dispatch_phase="pre_prompt" is still respected for ambiguous classifications.
+    assert is_executed_attempt({
+        "status": "FAILED",
+        "failure_classification": "review_not_independent",
+        "failure_detail": "review_not_independent",
+        "dispatch_phase": "pre_prompt",
+    }) is False
