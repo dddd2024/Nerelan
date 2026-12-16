@@ -123,8 +123,8 @@ _KNOWN_FINISH_REASONS = frozenset({"length", "content_filter", "tool_calls", "fu
 
 
 def _usage_count(value):
-    """A token counter is a non-negative int; anything else is explicitly unknown."""
-    return value if type(value) is int and value >= 0 else None
+    """Keep counters exact in the JSON integer range used by budget arithmetic."""
+    return value if type(value) is int and 0 <= value <= (1 << 53) - 1 else None
 
 
 def _usage_detail(details, key):
@@ -132,7 +132,7 @@ def _usage_detail(details, key):
 
 
 def _extract_usage(payload):
-    """Normalize OpenAI-compatible ``usage``; unknown stays None, never zero.
+    """Read the raw counters from OpenAI-shaped ``usage``, without assuming a basis.
 
     Only a dict ``usage`` object is read. Every counter is a non-negative int or
     None: absent, non-dict, negative, boolean or non-numeric values stay unknown,
@@ -151,6 +151,30 @@ def _extract_usage(payload):
         "cache_read_units": _usage_count(_usage_detail(prompt_details, "cached_tokens")),
         "cache_write_units": _usage_count(_usage_detail(prompt_details, "cache_write_tokens")),
     }
+
+
+def _additive_review_usage(payload, *, verified_openai_chat_usage):
+    """Return a complete disjoint receipt, or no settlement counters at all."""
+    unknown = _extract_usage({})
+    if verified_openai_chat_usage is not True:
+        return unknown
+
+    raw = _extract_usage(payload)
+    prompt, cached = raw["input_units"], raw["cache_read_units"]
+    complete, reasoning = raw["output_units"], raw["reasoning_units"]
+    usage = payload.get("usage") if isinstance(payload, dict) else None
+    total = _usage_count(usage.get("total_tokens")) if isinstance(usage, dict) else None
+
+    # PARTIAL is spendable in delegated token-only windows. An optional detail
+    # may legitimately be absent, but it does not prove zero or a complete split.
+    # A nonzero write may overlap other prompt counters; the allocation is unknown.
+    if (None in (prompt, cached, complete, reasoning, total)
+            or raw["cache_write_units"] != 0 or cached > prompt or reasoning > complete
+            or prompt + complete != total):
+        return unknown
+
+    return {"input_units": prompt - cached, "output_units": complete - reasoning,
+            "reasoning_units": reasoning, "cache_read_units": cached, "cache_write_units": 0}
 
 
 def review(prompt, resolution, lease_provider, groups=None):
@@ -208,7 +232,9 @@ def review(prompt, resolution, lease_provider, groups=None):
             raise TaskStoreError("model_review_invalid_output:request_id_missing")
         # A group's member echo is recorded as itself: the evidence names what served.
         return {"response": text, "actual_models": [served], "request_id": request_id,
-                "usage": _extract_usage(payload), "quota_observations": []}
+                "usage": _additive_review_usage(
+                    payload, verified_openai_chat_usage=getattr(lease, "verified_openai_chat_usage", False)
+                ), "quota_observations": []}
     except (TaskStoreError, ExecutorRuntimeError):
         raise
     except TimeoutError as exc:
