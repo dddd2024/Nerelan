@@ -2842,7 +2842,15 @@ class CombinedTrustedHost:
 
     def _group_member_limit_detail(self, connection, binding, members):
         from .quota_guard import parse_time
-        holds = {m: self._limit_hit_detail(connection, dict(binding, model_id=m)) for m in members}
+        holds: dict[str, dict[str, Any] | None] = {}
+        for m in members:
+            until = self._limit_hit_until(connection, dict(binding, model_id=m))
+            if until is None:
+                holds[m] = None
+            else:
+                last_hit = getattr(self, "_last_limit_hit", None)
+                detail = last_hit[2] if (isinstance(last_hit, tuple) and len(last_hit) == 3 and isinstance(last_hit[2], Mapping) and last_hit[2].get("until") == until) else None
+                holds[m] = dict(detail) if detail is not None else {"until": until, "kind": "unknown", "consecutive_hits": 1}
         entries = [d for d in holds.values() if d is not None]
         if not entries:
             return None  # The ordinary gateway check handles pure exhaustion.
@@ -2860,17 +2868,6 @@ class CombinedTrustedHost:
     def _limit_hit_until(self, connection: Mapping[str, Any],
                          binding: Mapping[str, Any] | None = None) -> float | None:
         """When a run on this account last failed for quota, and the account has not reset since."""
-        detail = self._limit_hit_detail(connection, binding)
-        self._last_limit_hit = (
-            connection.get("connection_id"),
-            (binding or {}).get("binding_id"),
-            detail,
-        )
-        return None if detail is None else detail["until"]
-
-    def _limit_hit_detail(self, connection: Mapping[str, Any],
-                          binding: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
-        """Detailed active hold (until, kind, consecutive_hits) for the account/binding (#1944)."""
         from .quota_guard import LIVENESS_SUCCESS_STATUSES, account_refusal_hold, classify_account_refusal, limit_hit_until
         from .routing_inputs import binding_accounts, group_members, routing_group_id
         group_candidates = {}
@@ -2914,7 +2911,12 @@ class CombinedTrustedHost:
                     candidates = [b for b in candidates if b.get("model_id") == model_id]
         bindings = [b["binding_id"] for b in candidates] + list(group_candidates)
         if not bindings:
-            return member_limit
+            self._last_limit_hit = (
+                connection.get("connection_id"),
+                (binding or {}).get("binding_id"),
+                member_limit,
+            )
+            return None if member_limit is None else member_limit["until"]
         now = time.time()
         # Stated resets are bounded to seven days from the recorded failure,
         # never from a later admission check. Keep those older failures discoverable.
@@ -3007,7 +3009,13 @@ class CombinedTrustedHost:
             elif hit_at >= now - 86400:
                 entries.append({"until": limit_hit_until(hit_at, quota, hold), "kind": kind, "consecutive_hits": streak})
         best = max(entries, key=lambda d: d["until"], default=None)
-        return best if best is not None and best["until"] > now else None
+        active = best if best is not None and best["until"] > now else None
+        self._last_limit_hit = (
+            connection.get("connection_id"),
+            (binding or {}).get("binding_id"),
+            active,
+        )
+        return None if active is None else active["until"]
 
     def _runnable_bindings(self) -> set[str]:
         """Bindings that could dispatch now: enabled, credential usable, executor ready (resolver rules)."""
