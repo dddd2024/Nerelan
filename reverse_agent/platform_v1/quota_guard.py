@@ -251,3 +251,80 @@ def liveness_cooldown(attempts: Iterable[Mapping[str, Any]], *, now: float) -> d
         return {"reason": "liveness_cooldown", "stalls": stalls, "since": last, "seconds": seconds, "until": until,
                 "persistent_faults": streak}
     return {"reason": "liveness_cooldown", "stalls": stalls, "since": last, "seconds": seconds, "until": until}
+
+
+STALL_RATE_LOOKBACK_SECONDS = 7 * 24 * 3600
+STALL_RATE_MIN_ATTEMPTS = 4
+STALL_RATE_THRESHOLD = 0.3
+REVIEW_STALL_CLASSES = LIVENESS_STALL_CLASSES | frozenset({
+    "model_review_abandoned_no_reply",
+    "invalid_output",
+})
+_PRE_EXECUTION_REFUSAL_PREFIXES = frozenset({
+    "quota_exhausted",
+    "MODEL_UNAVAILABLE",
+    "model_unavailable",
+    "weekly_pace",
+    "account_quarantined",
+    "pool_concurrency_limit",
+    "pool_rpm_limit",
+    "pool_tpm_limit",
+})
+
+
+def is_stall_outcome(classification: str | None, *, kind: str = "code") -> bool:
+    """Whether a failed attempt classification counts toward the route's stall rate."""
+    value = str(classification or "")
+    if value in LIVENESS_STALL_CLASSES:
+        return True
+    if kind == "review":
+        return (
+            value in REVIEW_STALL_CLASSES
+            or value.startswith(("invalid_output:", "model_review_invalid_output:", "model_review_abandoned_no_reply"))
+        )
+    return False
+
+
+def is_executed_attempt(row: Mapping[str, Any]) -> bool:
+    """Whether an attempt row reached execution (excludes pre-dispatch quota/unavailable refusals)."""
+    status = row.get("status")
+    if status in LIVENESS_SUCCESS_STATUSES:
+        return True
+    if status != "FAILED":
+        return False
+    classification = str(row.get("failure_classification") or "")
+    if not classification:
+        return False
+    prefix = classification.split(":", 1)[0]
+    if prefix in _PRE_EXECUTION_REFUSAL_PREFIXES or ACCOUNT_LIMIT.search(classification):
+        return False
+    return True
+
+
+def stall_rate_stats(attempts: Iterable[Mapping[str, Any]], *, now: float, kind: str = "code") -> dict[str, Any]:
+    """Compute 7-day executed stall rate for one binding; successes never erase earlier stalls."""
+    stalls = 0
+    total = 0
+    stall_durations: list[float] = []
+    cutoff = now - STALL_RATE_LOOKBACK_SECONDS
+    for row in attempts:
+        at = row.get("at")
+        if type(at) not in (int, float) or at > now or at < cutoff:
+            continue
+        if not is_executed_attempt(row):
+            continue
+        total += 1
+        if row.get("status") == "FAILED" and is_stall_outcome(row.get("failure_classification"), kind=kind):
+            stalls += 1
+            duration = row.get("duration_seconds")
+            if type(duration) in (int, float) and duration > 0:
+                stall_durations.append(float(duration))
+    rate = round(stalls / total, 4) if total else 0.0
+    high_stall = total >= STALL_RATE_MIN_ATTEMPTS and (stalls / total) >= STALL_RATE_THRESHOLD
+    return {
+        "stalls": stalls,
+        "attempts": total,
+        "rate": rate,
+        "high_stall": high_stall,
+        "median_stall_seconds": round(median(stall_durations), 2) if stall_durations else None,
+    }

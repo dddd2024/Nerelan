@@ -1522,3 +1522,123 @@ def test_native_tie_cannot_override_health_or_refusal_order(damage):
     result = select_model(rows, **options)
     assert result["binding_ref"] == "a"
     assert "native_subscription_tie_break" not in result["score_breakdown"]
+
+
+# --- #1937: rank by 7-day executed stall rate without erasing after a success ---------
+
+
+def test_stall_rate_ranks_3_in_6_with_last_success_below_clean_pricier_candidate():
+    now = 1_800_000_000.0
+    attempts = [
+        {"status": "READY_FOR_REVIEW", "failure_classification": None, "at": now - 600},
+        {"status": "FAILED", "failure_classification": "server_stream_stalled", "at": now - 1200, "duration_seconds": 2100},
+        {"status": "FAILED", "failure_classification": "executor_stalled", "at": now - 1800, "duration_seconds": 1800},
+        {"status": "FAILED", "failure_classification": "server_stream_stalled", "at": now - 2400, "duration_seconds": 2400},
+        {"status": "READY_FOR_REVIEW", "failure_classification": None, "at": now - 3000},
+        {"status": "READY_FOR_REVIEW", "failure_classification": None, "at": now - 3600},
+        # Pre-dispatch quota refusals do not reach execution and must not dilute the denominator.
+        {"status": "FAILED", "failure_classification": "quota_exhausted:observed_exhausted", "at": now - 4200},
+    ]
+    pool = [
+        candidate("stally-free", "glm-5.3", "free", liveness_attempts=attempts),
+        candidate("clean-sub", "glm-5.3", "subscription"),
+    ]
+    result = choose(pool, difficulty=3, kind="code", now=now)
+    assert result["binding_ref"] == "clean-sub"
+    assert result["reason"] == "cheapest_qualifying"
+    assert result["stall_rate"] == 0.0
+    assert result["stall_attempts"] == 0
+    assert result["stall_rate_demoted"] == [{"binding_id": "stally-free", "stall_rate": 0.5, "stall_attempts": 6}]
+    stally_detail = next(row for row in result["candidates"] if row["binding_id"] == "stally-free")
+    assert (stally_detail["stall_rate"], stally_detail["stall_attempts"], stally_detail["stall_count"]) == (0.5, 6, 3)
+    assert stally_detail["score_breakdown"]["stall_rate_penalty"] > 0
+
+
+def test_high_stall_binding_remains_eligible_when_only_qualifying_candidate():
+    now = 1_800_000_000.0
+    attempts = [
+        {"status": "FAILED", "failure_classification": "server_stream_stalled", "at": now - 600, "duration_seconds": 1800},
+        {"status": "FAILED", "failure_classification": "server_stream_stalled", "at": now - 1200, "duration_seconds": 1800},
+        {"status": "FAILED", "failure_classification": "executor_stalled", "at": now - 1800, "duration_seconds": 1800},
+        {"status": "READY_FOR_REVIEW", "failure_classification": None, "at": now - 2400},
+    ]
+    pool = [candidate("only-strong", "opus", "subscription", liveness_attempts=attempts),
+            candidate("weak-clean", "flash-lite", "free")]
+    result = choose(pool, difficulty=5, kind="code", now=now)
+    assert result["binding_ref"] == "only-strong"
+    assert not result["underpowered"]
+    assert result["stall_rate"] == 0.75
+    assert result["stall_attempts"] == 4
+
+
+def test_single_stall_keeps_cooldown_without_stall_rate_penalty_below_4_attempts():
+    from reverse_agent.platform_v1.quota_guard import liveness_cooldown, stall_rate_stats
+
+    now = 1_800_000_000.0
+    attempts = [{"status": "FAILED", "failure_classification": "server_stream_stalled", "at": now - 300}]
+    assert liveness_cooldown(attempts, now=now) is not None
+    stats = stall_rate_stats(attempts, now=now, kind="code")
+    assert stats["attempts"] == 1 and stats["stalls"] == 1 and stats["high_stall"] is False
+    pool = [candidate("one-stall", "glm-5.3", "free", liveness_attempts=attempts),
+            candidate("clean-sub", "glm-5.3", "subscription")]
+    result = choose(pool, difficulty=3, kind="code", now=now)
+    assert result["binding_ref"] == "one-stall"
+    assert "stall_rate" not in result
+    assert result["score_breakdown"]["stall_rate_penalty"] == 0.0
+
+
+def test_review_stall_rate_and_step_avoidance_pick_third_qualifying_reviewer():
+    now = 1_800_000_000.0
+    bad_review_attempts = [
+        {"status": "READY_FOR_REVIEW", "failure_classification": None, "at": now - 400},
+        {"status": "FAILED", "failure_classification": "model_review_abandoned_no_reply", "at": now - 800},
+        {"status": "FAILED", "failure_classification": "invalid_output:schema_mismatch", "at": now - 1200},
+        {"status": "READY_FOR_REVIEW", "failure_classification": None, "at": now - 1600},
+    ]
+    pool = [
+        candidate("rev-a", "kimi-k3", "free", liveness_attempts=bad_review_attempts),
+        candidate("rev-b", "deepseek-v4-pro", "free"),
+        candidate("rev-c", "sonnet", "subscription"),
+    ]
+    # Review stall rate (counting abandoned_no_reply + invalid_output) demotes rev-a below rev-c.
+    by_rate = choose([pool[0], pool[2]], difficulty=4, kind="review", author_models=("glm-5.3",), now=now)
+    assert by_rate["binding_ref"] == "rev-c"
+    assert by_rate["stall_rate_demoted"] == [{"binding_id": "rev-a", "stall_rate": 0.5, "stall_attempts": 4}]
+    # A review step whose last two attempts failed on rev-a and rev-b picks qualifying rev-c before returning to rev-a.
+    result = choose(pool, difficulty=4, kind="review", author_models=("glm-5.3",),
+                    avoid_bindings=("rev-a", "rev-b"), now=now)
+    assert result["binding_ref"] == "rev-c"
+    assert result["liveness"]["fallback"] is False
+
+
+def test_host_router_wires_7d_stall_rate_even_after_later_success(monkeypatch, tmp_path):
+    from datetime import datetime, timedelta, timezone
+    from reverse_agent.platform_v1.run_store import TaskStore
+
+    host = fixture_host(monkeypatch, tmp_path)
+    store = TaskStore(tmp_path / "tasks.sqlite3")
+    host._task_store = store
+    now_dt = datetime.now(timezone.utc)
+    # Create 3 stalls + 3 successes (with a success newest!) on "cheap" within 7 days.
+    for idx, (status, cls) in enumerate([
+        ("READY_FOR_REVIEW", ""),
+        ("READY_FOR_REVIEW", ""),
+        ("FAILED", "server_stream_stalled"),
+        ("FAILED", "executor_stalled"),
+        ("FAILED", "server_stream_stalled"),
+        ("READY_FOR_REVIEW", ""),
+    ]):
+        t = store.create_task(title=f"hist-{idx}", repository="owner/repo",
+                              executor_kind="opencode", binding_ref="cheap")
+        ts = (now_dt - timedelta(hours=6 - idx)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        store._conn.execute(
+            "UPDATE tasks SET status = ?, failure_classification = ?, created_at = ?, updated_at = ?, failure_at = ? WHERE id = ?",
+            (status, cls, ts, ts, ts if status == "FAILED" else "", t.id),
+        )
+    store._conn.commit()
+    task = PlannedTask("T001", "t", "i", difficulty=2)
+    result = host._resolve_task_model(task)
+    assert result["binding_ref"] != "cheap"
+    assert result["stall_rate_demoted"][0]["binding_id"] == "cheap"
+    assert result["stall_rate_demoted"][0]["stall_rate"] == 0.5
+    assert result["stall_rate_demoted"][0]["stall_attempts"] == 6

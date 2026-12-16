@@ -1301,7 +1301,10 @@ class CombinedTrustedHost:
                                "credit_multiplier_info": resolve_credit_multiplier(
                                    binding, owner, observed_multipliers=observed_multipliers
                                ),
-                               "cost_class": cost_class, "resources": resources}
+                               "cost_class": cost_class, "resources": resources,
+                               **({"stall_stats": self._stall_rate_stats(binding, kind=task.kind, now=allowance_now)}
+                                  if task.kind in {"code", "review"} and getattr(self, "_task_store", None) is not None
+                                  else {})}
             if role == "planner" and binding["executor_id"] in {"codex", "claude_code"}:
                 # The native planner runs a managed session. Only OpenCode's
                 # planner currently receives gateway or lease binding context.
@@ -2749,8 +2752,9 @@ class CombinedTrustedHost:
         since = datetime.fromtimestamp(time.time() - PERSISTENT_FAULT_LOOKBACK_SECONDS,
                                        timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         grouped: dict[str, list[dict[str, Any]]] = {}
+        by_binding: dict[str, list[dict[str, Any]]] = {}
         for row in conn.execute(
-                "SELECT binding_ref, status, failure_classification, failure_detail, failure_at, updated_at FROM tasks "
+                "SELECT binding_ref, status, failure_classification, failure_detail, created_at, failure_at, updated_at FROM tasks "
                 "WHERE updated_at >= ? AND status IN ('FAILED', 'READY_FOR_REVIEW', 'BLOCKED') AND binding_ref != ''",
                 (since,)).fetchall():
             upstream = upstreams.get(row["binding_ref"])
@@ -2771,6 +2775,17 @@ class CombinedTrustedHost:
                 at = datetime.fromisoformat((row["failure_at"] or row["updated_at"]).replace("Z", "+00:00")).timestamp()
             except (ValueError, TypeError, AttributeError):
                 continue
+            duration_seconds = None
+            try:
+                if row["created_at"]:
+                    created_ts = datetime.fromisoformat(row["created_at"].replace("Z", "+00:00")).timestamp()
+                    if at >= created_ts:
+                        duration_seconds = at - created_ts
+            except (KeyError, ValueError, TypeError, AttributeError):
+                duration_seconds = None
+            entry = {"status": status, "failure_classification": classification, "at": at,
+                     **({"duration_seconds": duration_seconds} if duration_seconds is not None else {})}
+            by_binding.setdefault(row["binding_ref"], []).append(entry)
             source = bindings.get(row["binding_ref"])
             members = self._group_failure_members(source, row["failure_detail"]) if source and status == "FAILED" else ()
             targets = {self._liveness_upstream(dict(source, model_id=m), connections) for m in members} or {upstream}
@@ -2779,8 +2794,25 @@ class CombinedTrustedHost:
                     {"status": status, "failure_classification": classification, "at": at})
         for attempts in grouped.values():
             attempts.sort(key=lambda item: item["at"], reverse=True)
-        self._liveness_attempts_cache = (key, time.monotonic(), (upstreams, grouped))
+        for attempts in by_binding.values():
+            attempts.sort(key=lambda item: item["at"], reverse=True)
+        now_mono = time.monotonic()
+        self._liveness_attempts_cache = (key, now_mono, (upstreams, grouped))
+        self._liveness_attempts_by_binding_cache = (key, now_mono, by_binding)
         return upstreams, grouped
+
+    def _stall_rate_stats(self, binding: Mapping[str, Any], *, kind: str, now: float) -> dict[str, Any] | None:
+        """7-day executed stall rate for one binding (#1937), reusing _liveness_attempts."""
+        if kind not in {"code", "review"}:
+            return None
+        from .quota_guard import stall_rate_stats
+        self._liveness_attempts()
+        cached = getattr(self, "_liveness_attempts_by_binding_cache", None)
+        by_binding = cached[2] if cached is not None else {}
+        attempts = by_binding.get(binding["binding_id"], ())
+        if not attempts:
+            return None
+        return stall_rate_stats(attempts, now=now, kind=kind)
 
     def _liveness_cooldown(self, binding: Mapping[str, Any]) -> dict[str, Any] | None:
         """The active liveness cool-down of the binding's upstream (#1596), or None."""
