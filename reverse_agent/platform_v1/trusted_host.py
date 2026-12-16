@@ -2813,6 +2813,9 @@ class CombinedTrustedHost:
         """7-day executed stall rate for one binding (#1937), reusing _liveness_attempts."""
         if kind not in {"code", "review"}:
             return None
+        conn = getattr(getattr(self, "_task_store", None), "_conn", None)
+        if conn is None or not hasattr(conn, "total_changes") or not callable(getattr(conn, "execute", None)):
+            return None
         from .quota_guard import stall_rate_stats
         self._liveness_attempts()
         cached = getattr(self, "_liveness_attempts_by_binding_cache", None)
