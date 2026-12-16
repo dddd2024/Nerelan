@@ -1017,14 +1017,12 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
             pool = [c for c in candidate_pool if c["tier"] == max(item["tier"] for item in candidate_pool)]
     if artifact_review and codex_authored and not pinned:
         review_pool = [c for c in pool if not _is_unreliable_unproven(c)] or pool
-        best_availability = min(c["availability_rank"] for c in review_pool)
-        best_stall = min(
-            c["stall_rate_rank"] for c in review_pool
-            if c["availability_rank"] == best_availability
+        best_review_rank = min(
+            (c["availability_rank"], c["quota_wait_rank"], c["stall_rate_rank"])
+            for c in review_pool
         )
         independent_toolless = [c for c in review_pool if c["review_transport"] in {"toolless", "claude_code"}
-                                and c["availability_rank"] == best_availability
-                                and c["stall_rate_rank"] == best_stall]
+                                and (c["availability_rank"], c["quota_wait_rank"], c["stall_rate_rank"]) == best_review_rank]
         pool = independent_toolless or pool
     def expiring(c: Mapping[str, Any]) -> float:
         # Only a clean, admitted route may spend an expiring allowance on exploration.

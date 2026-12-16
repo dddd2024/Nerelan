@@ -1198,7 +1198,9 @@ class OpenCodeServerClient:
         accept: str,
     ) -> Request:
         if not path.startswith("/") or "//" in path or "?" in path or "#" in path:
-            raise OpenCodeServerTransportError("server_request_path_invalid")
+            err = OpenCodeServerTransportError("server_request_path_invalid")
+            err.pre_prompt = True
+            raise err
         url = self.base_url + path
         if query:
             url += "?" + urlencode(query)
@@ -1207,7 +1209,9 @@ class OpenCodeServerClient:
         if body is not None:
             data = json.dumps(body, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
             if len(data) > MAX_JSON_BYTES:
-                raise OpenCodeServerTransportError("server_request_too_large")
+                err = OpenCodeServerTransportError("server_request_too_large")
+                err.pre_prompt = True
+                raise err
             headers["Content-Type"] = "application/json"
         return Request(url, data=data, headers=headers, method=method)
 
@@ -1276,7 +1280,10 @@ class ManagedOpenCodeServer:
         if self._closed:
             return
         self._closed = True
-        self.client.dispose(directory=self.directory)
+        try:
+            self.client.dispose(directory=self.directory)
+        except Exception:
+            pass
         try:
             self.process.wait(timeout=2.0)
         except subprocess.TimeoutExpired:

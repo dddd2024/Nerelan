@@ -2100,6 +2100,51 @@ def test_codex_authored_review_transport_preference_respects_stall_rate_rank():
     )
     assert res["binding_ref"] == "codex-clean"
 
+    # Mixed-transport stall retry: a quota_wait 0/6-stall Claude reviewer must NOT beat a ready 0/6-stall Codex reviewer.
+    hold = {"decision": "quota_wait", "reason": "quota_capacity", "state": "UNKNOWN"}
+    retry_pool = [
+        candidate("toolless-stally", "opus", "free", executor="opencode", liveness_attempts=stalls),
+        candidate("codex-clean", "sonnet", "subscription", executor="codex", liveness_attempts=clean),
+        {**candidate("claude-held", "claude-sonnet-4-6", "subscription", executor="claude_code",
+                     quota_admission=hold, liveness_attempts=clean),
+         "review_connection": {"auth_method": "external_cli_session", "relay_required": False}},
+    ]
+    retry_res = choose(
+        retry_pool, difficulty=5, kind="review",
+        author_models=("gpt-6.1-sol",), author_executors=("codex",),
+        avoid_bindings=("other-failed",), stall_tier=5, now=now,
+    )
+    assert retry_res["binding_ref"] == "codex-clean"
+
+
+def test_managed_server_close_preserves_pre_prompt_error_and_oversized_prompt_is_pre_prompt(monkeypatch, tmp_path):
+    import http.client
+    from reverse_agent.platform_v1 import opencode_server_transport as transport
+
+    # 1. Oversized prompt fails inside local _request construction with pre_prompt=True before opener.open.
+    monkeypatch.setattr(transport, "MAX_JSON_BYTES", 64)
+    client = transport.OpenCodeServerClient(
+        base_url="http://127.0.0.1:4096", username="u", password="p", timeout=5.0,
+    )
+    with pytest.raises(transport.OpenCodeServerTransportError, match="server_request_too_large") as exc_info:
+        client.prompt_async(
+            directory=str(tmp_path), session_id="ses_123", prompt="A" * 200,
+            provider_id="p", model_id="m", agent="", timeout=5.0,
+        )
+    assert getattr(exc_info.value, "pre_prompt", False) is True
+
+    # 2. ManagedOpenCodeServer.close() suppresses dispose BadStatusLine and still reaps the child process.
+    waited = {"n": 0}
+    class _FakeProc:
+        def wait(self, timeout=None):  # noqa: ARG002
+            waited["n"] += 1
+            return 0
+    bad_client = transport.OpenCodeServerClient(base_url="http://127.0.0.1:4096", username="u", password="p", timeout=5.0)
+    monkeypatch.setattr(bad_client, "dispose", lambda **kw: (_ for _ in ()).throw(http.client.BadStatusLine("EOF")))
+    managed = transport.ManagedOpenCodeServer(process=_FakeProc(), client=bad_client, directory=str(tmp_path))
+    managed.close()
+    assert waited["n"] == 1
+
 
 def test_goal_service_review_stall_retry_recognizes_agent_role_reviewer(tmp_path):
     from datetime import datetime, timedelta, timezone

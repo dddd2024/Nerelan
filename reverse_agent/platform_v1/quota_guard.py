@@ -312,6 +312,8 @@ _PRE_EXECUTION_REFUSAL_PREFIXES = frozenset({
     "server_model_provider_required",
     "server_budget_snapshot_unavailable",
     "server_budget_snapshot_invalid",
+    "server_request_path_invalid",
+    "server_request_too_large",
     "session_create_invalid",
     "session_directory_missing",
     "session_directory_mismatch",
