@@ -2628,9 +2628,10 @@ class GoalService:
                 # them, never as a capability retry that must reach a higher or proven tier.
                 from .artifact_handoff import _review_identity
                 from .quota_guard import is_stall_outcome
+                is_review_step = _review_identity(plan_task.kind, getattr(plan_task, "agent_role", ""))
                 channel_fault = kind != "model" and not (refusal or refused_models or unavailable or no_reply)
                 review_stall_retry = (
-                    _review_identity(plan_task.kind, getattr(plan_task, "agent_role", ""))
+                    is_review_step
                     and (no_reply or is_stall_outcome(failed.failure_classification, kind="review"))
                 )
                 avoid = {}
@@ -2640,6 +2641,13 @@ class GoalService:
                     avoid = {"avoid_bindings": tuple(dict.fromkeys([
                         failed.binding_ref, *stalled_refs, *no_change,
                     ])), "stall_tier": plan_task.difficulty}
+                elif is_review_step and (unavailable or refusal or refused_models):
+                    stalled_refs, _ = self._stalled_step_bindings(plan_task.id, history)
+                    avoid_refs = tuple(dict.fromkeys(
+                        ([failed.binding_ref, *stalled_refs] if unavailable else stalled_refs)
+                    ))
+                    if avoid_refs:
+                        avoid = {"avoid_bindings": avoid_refs, "stall_tier": plan_task.difficulty}
                 try:
                     retry_args = {"refused_models": refused_models} if refused_models else {}
                     retry_args.update(self._review_authors(plan_task, goal, planned))
