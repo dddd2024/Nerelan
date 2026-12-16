@@ -43,7 +43,9 @@ def _review_timeout():
     if remaining is None:
         return TIMEOUT_SECONDS
     if remaining <= 0:
-        raise TaskStoreError("benchmark_arm_deadline_expired")
+        err = TaskStoreError("benchmark_arm_deadline_expired")
+        err.pre_prompt = True
+        raise err
     return min(TIMEOUT_SECONDS, remaining)
 
 

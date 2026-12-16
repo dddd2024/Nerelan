@@ -1052,26 +1052,32 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
         c["tier"] >= difficulty and c["quota_wait_rank"] == 0 and not _is_unreliable_unproven(c)
         for c in pool
     )
-    if has_dispatchable_qualifying:
-        proven_pool = [c for c in proven_pool if c["quota_wait_rank"] == 0]
+    has_dispatchable_proven = any(c["quota_wait_rank"] == 0 for c in proven_pool)
     has_low_stall_qualifying = any(
         c["tier"] >= difficulty and c["quota_wait_rank"] == 0 and c["stall_rate_rank"] == 0
         and c["availability_rank"] == 0 and not _is_unreliable_unproven(c)
         for c in pool
     )
-    if has_low_stall_qualifying:
-        proven_pool = [c for c in proven_pool if c["stall_rate_rank"] == 0]
+    has_low_stall_proven = any(
+        c["quota_wait_rank"] == 0 and c["stall_rate_rank"] == 0 and c["availability_rank"] == 0
+        for c in proven_pool
+    )
     has_healthy_proven = any(
         c["availability_rank"] == 0 and c["liveness_rank"] == 0 and c["quota_penalty"] == 0
         and c["stall_rate_rank"] == 0
         for c in proven_pool
+    )
+    proven_preserves_best_eligibility = (
+        (not has_dispatchable_qualifying or has_dispatchable_proven)
+        and (not has_low_stall_qualifying or has_low_stall_proven)
     )
     clean_unproven = [
         c for c in pool
         if c["unproven"] and c["availability_rank"] == 0 and c["liveness_rank"] == 0 and c["quota_penalty"] == 0
            and c.get("execution_reliability", {}).get("reliable", True)
     ]
-    if proven_pool and (has_healthy_proven or not clean_unproven or bool(failed_model) or strict_quality_floor):
+    if (proven_pool and proven_preserves_best_eligibility
+            and (has_healthy_proven or not clean_unproven or bool(failed_model) or strict_quality_floor)):
         pool = proven_pool
     qualifying = [c for c in pool if c["tier"] >= difficulty]
     reliable_qualifying = [c for c in qualifying if c.get("execution_reliability", {}).get("reliable", True)]

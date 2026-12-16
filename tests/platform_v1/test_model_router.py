@@ -2255,16 +2255,18 @@ def test_review_stall_retry_quota_wait_does_not_beat_dispatchable_shared_upstrea
         "rev-failed": {"task_buckets": {"review:4": {"attempts": 3, "success_rate": 1.0, "timeouts": 0}}},
         "claude-held": {"task_buckets": {"review:4": {"attempts": 3, "success_rate": 1.0, "timeouts": 0}}},
     }
-    res_unproven = select_model(
-        [bench_rev_failed, bench_codex, bench_claude_held],
-        difficulty=4, kind="review", author_models=("gpt-6.1-sol",), author_executors=("codex",),
-        avoid_bindings=("rev-failed",), stall_tier=4,
-        profiles=bench_profiles, capability_table=bench_table, allow_paid=True, now=now,
-    )
-    assert res_unproven["binding_ref"] == "codex-bench"
-    by_id = {c["binding_id"]: c for c in res_unproven["candidates"]}
-    assert by_id["codex-bench"]["tier_source"] == "benchmark" and by_id["codex-bench"]["unproven"] is True
-    assert by_id["claude-held"]["unproven"] is False
+    import itertools
+    for perm in itertools.permutations([bench_rev_failed, bench_codex, bench_claude_held]):
+        res_unproven = select_model(
+            list(perm),
+            difficulty=4, kind="review", author_models=("gpt-6.1-sol",), author_executors=("codex",),
+            avoid_bindings=("rev-failed",), stall_tier=4,
+            profiles=bench_profiles, capability_table=bench_table, allow_paid=True, now=now,
+        )
+        assert res_unproven["binding_ref"] == "codex-bench"
+        by_id = {c["binding_id"]: c for c in res_unproven["candidates"]}
+        assert by_id["codex-bench"]["tier_source"] == "benchmark" and by_id["codex-bench"]["unproven"] is True
+        assert by_id["claude-held"]["unproven"] is False
 
     # (b) 3/6-stall proven reviewer (latest attempt successful, no cooldown/quota hold) vs 0/6-stall benchmark reviewer:
     stalls_latest_ok = [
@@ -2318,6 +2320,75 @@ def test_toolless_review_lease_failure_marks_pre_prompt():
     with pytest.raises(TaskStoreError, match="model_review_connection_unsupported") as preflight_exc:
         model_review_transport.review("prompt", bad_resolution, lambda r: None)
     assert getattr(preflight_exc.value, "pre_prompt", False) is True
+
+    # Final _review_timeout() expiry inside _post before urlopen_direct must also mark pre_prompt=True
+    # for both keyless gateway ([10, 0]) and relay ([10, 9, 0]) transports with zero HTTP calls.
+    from unittest.mock import patch
+    gw_res = SimpleNamespace(
+        executor_id="opencode", provider_id="p", model_id="p/m",
+        auth_method="none", relay_required=False, native_endpoint="/chat/completions",
+        base_url="http://127.0.0.1:4000/v1",
+    )
+    gw_seq = iter([10, 0])
+    with patch.object(model_review_transport, "remaining_arm_seconds", side_effect=lambda: next(gw_seq)), \
+         patch.object(model_review_transport, "urlopen_direct", side_effect=AssertionError("no http call")) as send_gw:
+        with pytest.raises(TaskStoreError, match="benchmark_arm_deadline_expired") as gw_exc:
+            model_review_transport.review("prompt", gw_res, lambda r: None)
+        assert getattr(gw_exc.value, "pre_prompt", False) is True
+        assert send_gw.call_count == 0
+
+    class _FakeLease:
+        relay_url = "http://127.0.0.1:4099/v1"
+        lease_id = "lease-1"
+        model_id = "reverse-agent-relay/m"
+        def bind_execution_deadline(self, seconds):  # noqa: ARG002
+            pass
+        def release(self):
+            pass
+
+    relay_seq = iter([10, 9, 0])
+    with patch.object(model_review_transport, "remaining_arm_seconds", side_effect=lambda: next(relay_seq)), \
+         patch.object(model_review_transport, "urlopen_direct", side_effect=AssertionError("no http call")) as send_rl:
+        with pytest.raises(TaskStoreError, match="benchmark_arm_deadline_expired") as rl_exc:
+            model_review_transport.review("prompt", resolution, lambda r: _FakeLease())
+        assert getattr(rl_exc.value, "pre_prompt", False) is True
+        assert send_rl.call_count == 0
+
+
+def test_proven_high_stall_implementer_preserved_for_review_outlook_fallback():
+    now = 1_800_000_000.0
+    stalls_latest_ok = [
+        {"status": "READY_FOR_REVIEW", "failure_classification": "", "at": now - 600},
+        {"status": "FAILED", "failure_classification": "server_stream_stalled", "at": now - 1200},
+        {"status": "FAILED", "failure_classification": "server_stream_stalled", "at": now - 1800},
+        {"status": "FAILED", "failure_classification": "server_stream_stalled", "at": now - 2400},
+        {"status": "READY_FOR_REVIEW", "failure_classification": "", "at": now - 3000},
+        {"status": "READY_FOR_REVIEW", "failure_classification": "", "at": now - 3600},
+    ]
+    clean = [
+        {"status": "READY_FOR_REVIEW", "failure_classification": "", "at": now - 600 * (i + 1)}
+        for i in range(6)
+    ]
+    # Implementer A (3/6 stalls, review tier 3) and Implementer B (0/6 stalls, review tier 4):
+    # B is the only tier-4 reviewer, so review_outlook marks B as "none" and A as "ready".
+    # proven_pool must keep A alongside B so the goal remains routable (A implements, B reviews) in both orders.
+    table = {
+        "deepseek-v4-pro": {"tiers": {"code": 4, "review": 3}},
+        "kimi-k3": {"tiers": {"code": 4, "review": 4}},
+    }
+    impl_a = candidate("impl-a", "deepseek-v4-pro", "free", liveness_attempts=stalls_latest_ok)
+    impl_b = candidate("impl-b", "kimi-k3", "free", liveness_attempts=clean)
+    profiles = {
+        "impl-a": {"task_buckets": {"code:4": {"attempts": 3, "success_rate": 1.0, "timeouts": 0}}},
+        "impl-b": {"task_buckets": {"code:4": {"attempts": 3, "success_rate": 1.0, "timeouts": 0}}},
+    }
+    for ordered_pool in ([impl_a, impl_b], [impl_b, impl_a]):
+        res = select_model(
+            ordered_pool, difficulty=4, kind="code",
+            profiles=profiles, capability_table=table, allow_paid=True, now=now,
+            review_outlook=lambda row: {"state": "ready" if row["binding_id"] == "impl-a" else "none"},
+        )
+        assert res["binding_ref"] == "impl-a"
 
 
 def test_goal_service_review_stall_retry_recognizes_agent_role_reviewer(tmp_path):
