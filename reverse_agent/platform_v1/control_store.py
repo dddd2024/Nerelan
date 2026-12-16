@@ -14,7 +14,7 @@ import re
 import sqlite3
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import base64
@@ -331,11 +331,26 @@ class RoadmapPhaseRecord:
     updated_at: str
 
 
+@dataclass(frozen=True)
+class CatalogQuotaAdmission:
+    """Native catalog quota input, staged in the claim rather than before it."""
+
+    task_id: str
+    binding_ref: str
+    account_ref: str
+    evidence: Mapping[str, Any]
+    need: Mapping[str, Any]
+    resume_route: Mapping[str, Any] | None
+    authority: Callable[[], AbstractContextManager[bool]]
+
+
 class PlatformControlStore:
     """Control-plane extension backed by the exact TaskStore SQLite database."""
 
-    def __init__(self, task_store: TaskStore) -> None:
+    def __init__(self, task_store: TaskStore, *,
+                 catalog_hold_current: Callable[[str, str, bool], bool] | None = None) -> None:
         self.task_store = task_store
+        self._catalog_hold_current = catalog_hold_current
         self._conn = task_store._conn
         self._lock = task_store._lock
         # The host's API and research planners share this control store. This
@@ -3169,14 +3184,23 @@ class PlatformControlStore:
     def quota_hold(self, task_id: str) -> dict[str, Any] | None:
         """A hold is dispatch state, not observed usage or an executor failure."""
         with self._lock:
-            row = self._conn.execute("SELECT verdict_json FROM platform_quota_admissions WHERE task_id=?", (task_id,)).fetchone()
+            row = self._conn.execute(
+                "SELECT binding_ref, account_ref, verdict_json FROM platform_quota_admissions WHERE task_id=?",
+                (task_id,),
+            ).fetchone()
             verdict = json.loads(row["verdict_json"]) if row else {}
-            if verdict.get("decision") == "quota_wait":
+            scoped = verdict.pop("_catalog_scoped", False)
+            if (verdict.get("decision") == "quota_wait"
+                    and self._quota_hold_authority(row["binding_ref"], row["account_ref"], scoped)):
                 return verdict
             return self._dispatch_hold_locked(task_id)
 
+    def _quota_hold_authority(self, binding_ref: str, account_ref: str, scoped: bool) -> bool:
+        validate = self._catalog_hold_current
+        return (not scoped if validate is None else validate(binding_ref, account_ref, scoped))
+
     def note_dispatch_hold(self, task_id: str, *, binding_ref: str, verdict: Mapping[str, Any],
-                           now: float | None = None) -> None:
+                           now: float | None = None, catalog_account: str | None = None) -> None:
         """Remember a shared-pool refusal made before any claim or admission row (#1533).
 
         It lives in this process only: the pool refuses again on the next tick, so a
@@ -3189,7 +3213,8 @@ class PlatformControlStore:
             prior = holds.get(task_id)
             first = (prior["first_seen"] if prior and prior["binding_ref"] == binding_ref
                      and prior["verdict"].get("reason") == verdict.get("reason") else at)
-            holds[task_id] = {"binding_ref": binding_ref, "verdict": dict(verdict), "first_seen": first, "seen": at}
+            holds[task_id] = {"binding_ref": binding_ref, "verdict": dict(verdict), "first_seen": first, "seen": at,
+                              "catalog_account": catalog_account}
             if len(holds) > DISPATCH_HOLD_LIMIT:
                 del holds[next(iter(holds))]
 
@@ -3201,6 +3226,9 @@ class PlatformControlStore:
         row = self._conn.execute("SELECT binding_ref FROM tasks WHERE id=?", (task_id,)).fetchone()
         if row is None or row["binding_ref"] != hold["binding_ref"] or at - hold["seen"] > DISPATCH_HOLD_TTL_SECONDS:
             return None  # moved, or the pool stopped refusing it
+        if (hold["catalog_account"] is not None
+                and not self._quota_hold_authority(hold["binding_ref"], hold["catalog_account"], True)):
+            return None
         held_for = at - hold["first_seen"]
         if hold["verdict"].get("reason") in {"pool_rpm_limit", "pool_tpm_limit"} and held_for < POOL_RATE_WINDOW_SECONDS:
             return None  # a rate hold shorter than its own window says nothing about the pool's capacity
@@ -3228,6 +3256,16 @@ class PlatformControlStore:
 
         The transaction rechecks freshness; this preparation grants no claim.
         """
+        selected, need = self._normalize_quota_admission(
+            account_ref, evidence, need, small_task, safety_buffer, refresh)
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            self._write_quota_admission(task_id=task_id, binding_ref=binding_ref, account_ref=account_ref,
+                                        selected=selected, need=need, small_task=small_task,
+                                        safety_buffer=safety_buffer, resume_route=resume_route)
+
+    @staticmethod
+    def _normalize_quota_admission(account_ref, evidence, need, small_task, safety_buffer, refresh=None):
         from . import quota_reservation
         if not small_task:
             # Small-task eligibility is judged on the real estimate, never a capped one.
@@ -3235,49 +3273,54 @@ class PlatformControlStore:
         selected = quota_reservation.observation(account_ref, [evidence], refresh=refresh,
                                                  small_task=small_task)
         quota_reservation.admission(selected, need, buffer=safety_buffer, small_task=small_task)
-        with self._lock, self._conn:
-            self._conn.execute("BEGIN IMMEDIATE")
-            current = self.task_store.get_task(task_id, event_limit=0)
-            expected_binding = resume_route["source_binding"] if resume_route else binding_ref
-            if current.binding_ref != expected_binding:
-                raise TaskStoreError("quota_reservation_identity_changed")
-            active = self._conn.execute("SELECT account_ref, binding_ref FROM platform_budget_reservations WHERE task_id=? AND state='ACTIVE'", (task_id,)).fetchone()
-            if active and (active["account_ref"] != account_ref or active["binding_ref"] != binding_ref):
-                raise TaskStoreError("quota_reservation_identity_changed")
-            resume_checkpoint = None
-            if current.status == "QUOTA_WAIT":
-                payload = self.task_store._verify_quota_resume(task_id)
-                prior = self._conn.execute("SELECT evidence_json FROM platform_quota_admissions WHERE task_id=?", (task_id,)).fetchone()
-                from ..model_access.quota_forecast import parse_time
-                def observed_at(value):
-                    return float(value) if quota_reservation._number(value) else parse_time(value)
-                old_at = observed_at(json.loads(prior[0]).get("observed_at")) if prior else None
-                new_at = observed_at(selected.get("observed_at"))
-                if old_at is None or new_at is None or new_at <= old_at:
-                    raise TaskStoreError("QUOTA_WAIT:fresh_evidence_unavailable")
-                resume_checkpoint = payload["resume_state"]["checkpoint_id"]
-            previous = self._conn.execute("SELECT evidence_json FROM platform_quota_observations WHERE account_ref=?", (account_ref,)).fetchone()
-            if previous:
-                rows = [dict(r) for r in self._conn.execute("SELECT * FROM platform_budget_reservations WHERE account_ref=?", (account_ref,))]
-                for row in rows:
-                    row["settlement"] = json.loads(row["settlement_json"])
-                rates = quota_reservation.attributable_calibration(json.loads(previous[0]), selected, rows)
-                if rates:
-                    existing = self.quota_calibration(account_ref)
-                    existing.update(rates)
-                    self._conn.execute("INSERT OR REPLACE INTO platform_quota_calibrations VALUES (?,?,?)",
-                        (account_ref, json.dumps(existing), json.dumps({"before": json.loads(previous[0]), "after": selected, "claims": rows})))
-                else:
-                    self._delta_calibrate_locked(account_ref, selected, rows)
-            self._conn.execute("INSERT INTO platform_quota_observations VALUES (?,?,?) ON CONFLICT(account_ref) DO UPDATE SET observed_at=excluded.observed_at, evidence_json=excluded.evidence_json WHERE excluded.observed_at > platform_quota_observations.observed_at OR (excluded.observed_at = platform_quota_observations.observed_at AND ?)",
-                               # The same reading, now aged and padded, replaces its fresh copy for the claim check.
-                               (account_ref, selected.get("observed_at") or "", json.dumps(selected),
-                                selected.get("aged_admission") is True))
-            self._conn.execute("INSERT OR REPLACE INTO platform_quota_admissions (task_id,binding_ref,account_ref,evidence_json,need_json,small_task,safety_buffer) VALUES (?,?,?,?,?,?,?)",
-                               (task_id, binding_ref, account_ref, json.dumps(selected), json.dumps(need), int(small_task), safety_buffer))
-            if resume_checkpoint:
-                self._conn.execute("UPDATE platform_quota_admissions SET verdict_json=? WHERE task_id=?",
-                                   (json.dumps({"resume_checkpoint": resume_checkpoint, "resume_route": resume_route}), task_id))
+        return selected, need
+
+    def _write_quota_admission(self, *, task_id, binding_ref, account_ref, selected, need,
+                               small_task=False, safety_buffer=10, resume_route=None):
+        """Stage a prepared observation in the caller's SQL transaction."""
+        from . import quota_reservation
+
+        current = self.task_store.get_task(task_id, event_limit=0)
+        expected_binding = resume_route["source_binding"] if resume_route else binding_ref
+        if current.binding_ref != expected_binding:
+            raise TaskStoreError("quota_reservation_identity_changed")
+        active = self._conn.execute("SELECT account_ref, binding_ref FROM platform_budget_reservations WHERE task_id=? AND state='ACTIVE'", (task_id,)).fetchone()
+        if active and (active["account_ref"] != account_ref or active["binding_ref"] != binding_ref):
+            raise TaskStoreError("quota_reservation_identity_changed")
+        resume_checkpoint = None
+        if current.status == "QUOTA_WAIT":
+            payload = self.task_store._verify_quota_resume(task_id)
+            prior = self._conn.execute("SELECT evidence_json FROM platform_quota_admissions WHERE task_id=?", (task_id,)).fetchone()
+            from ..model_access.quota_forecast import parse_time
+            def observed_at(value):
+                return float(value) if quota_reservation._number(value) else parse_time(value)
+            old_at = observed_at(json.loads(prior[0]).get("observed_at")) if prior else None
+            new_at = observed_at(selected.get("observed_at"))
+            if old_at is None or new_at is None or new_at <= old_at:
+                raise TaskStoreError("QUOTA_WAIT:fresh_evidence_unavailable")
+            resume_checkpoint = payload["resume_state"]["checkpoint_id"]
+        previous = self._conn.execute("SELECT evidence_json FROM platform_quota_observations WHERE account_ref=?", (account_ref,)).fetchone()
+        if previous:
+            rows = [dict(r) for r in self._conn.execute("SELECT * FROM platform_budget_reservations WHERE account_ref=?", (account_ref,))]
+            for row in rows:
+                row["settlement"] = json.loads(row["settlement_json"])
+            rates = quota_reservation.attributable_calibration(json.loads(previous[0]), selected, rows)
+            if rates:
+                existing = self.quota_calibration(account_ref)
+                existing.update(rates)
+                self._conn.execute("INSERT OR REPLACE INTO platform_quota_calibrations VALUES (?,?,?)",
+                    (account_ref, json.dumps(existing), json.dumps({"before": json.loads(previous[0]), "after": selected, "claims": rows})))
+            else:
+                self._delta_calibrate_locked(account_ref, selected, rows)
+        self._conn.execute("INSERT INTO platform_quota_observations VALUES (?,?,?) ON CONFLICT(account_ref) DO UPDATE SET observed_at=excluded.observed_at, evidence_json=excluded.evidence_json WHERE excluded.observed_at > platform_quota_observations.observed_at OR (excluded.observed_at = platform_quota_observations.observed_at AND ?)",
+                           # The same reading, now aged and padded, replaces its fresh copy for the claim check.
+                           (account_ref, selected.get("observed_at") or "", json.dumps(selected),
+                            selected.get("aged_admission") is True))
+        self._conn.execute("INSERT OR REPLACE INTO platform_quota_admissions (task_id,binding_ref,account_ref,evidence_json,need_json,small_task,safety_buffer) VALUES (?,?,?,?,?,?,?)",
+                           (task_id, binding_ref, account_ref, json.dumps(selected), json.dumps(need), int(small_task), safety_buffer))
+        if resume_checkpoint:
+            self._conn.execute("UPDATE platform_quota_admissions SET verdict_json=? WHERE task_id=?",
+                               (json.dumps({"resume_checkpoint": resume_checkpoint, "resume_route": resume_route}), task_id))
 
     def _new_reservation_denial(self, window: sqlite3.Row) -> str | None:
         """Check new spend using the caller's read or claim transaction."""
@@ -3329,8 +3372,15 @@ class PlatformControlStore:
         expected_binding: str | None = None,
         skip_quota_admission: bool = False,
         dispatch_permit: Callable[[], bool] | None = None,
+        catalog_quota: CatalogQuotaAdmission | None = None,
     ) -> tuple[int, AutonomousWindowRecord]:
         """Admit work; an optional fresh-task permit must be local and non-blocking."""
+        staged_quota = None
+        if catalog_quota is not None:
+            if catalog_quota.task_id != task_id:
+                raise TaskStoreError("quota_reservation_identity_changed")
+            staged_quota = self._normalize_quota_admission(
+                catalog_quota.account_ref, catalog_quota.evidence, catalog_quota.need, False, 10)
         with self._lock:
             return self._claim_task_locked(
                 window_id=window_id,
@@ -3341,7 +3391,22 @@ class PlatformControlStore:
                 expected_binding=expected_binding,
                 skip_quota_admission=skip_quota_admission,
                 dispatch_permit=dispatch_permit,
+                catalog_quota=catalog_quota,
+                staged_quota=staged_quota,
             )
+
+    @staticmethod
+    def _commit_quota_claim(cur, catalog_quota: CatalogQuotaAdmission | None) -> None:
+        if catalog_quota is None:
+            cur.execute("COMMIT")
+            return
+        # SQLite -> profile is the standing lock order. Keep the profile
+        # authority through COMMIT; no permit, probe or user callback runs here.
+        from ..model_access.contracts import NATIVE_CODEX_CATALOG_BLOCKED
+        with catalog_quota.authority() as current:
+            if not current:
+                raise TaskStoreError(NATIVE_CODEX_CATALOG_BLOCKED)
+            cur.execute("COMMIT")
 
     @staticmethod
     def _unstarted_permit_marker(owner: str, epoch: int) -> str:
@@ -3369,6 +3434,8 @@ class PlatformControlStore:
         expected_binding: str | None = None,
         skip_quota_admission: bool = False,
         dispatch_permit: Callable[[], bool] | None = None,
+        catalog_quota: CatalogQuotaAdmission | None = None,
+        staged_quota: tuple[Mapping[str, Any], Mapping[str, Any]] | None = None,
     ) -> tuple[int, AutonomousWindowRecord]:
         now_ms = _utc_now_ms()
         cur = self._conn.cursor()
@@ -3461,6 +3528,17 @@ class PlatformControlStore:
                                "WHERE task_id = ? AND state = 'ACTIVE'", (task_id,)).fetchone()
             ):
                 raise TaskStoreError("dispatch_permit_requires_fresh_task")
+            zero_dispatch_resume = (
+                self._zero_dispatch_resume_locked(task_id=task_id, status=task["status"])
+                or (skip_quota_admission and task["status"] == "INTERRUPTED")
+            )
+            if zero_dispatch_resume:
+                catalog_quota = None  # proven zero dispatch needs no catalog admission
+            if catalog_quota is not None:
+                selected, need = staged_quota
+                self._write_quota_admission(
+                    task_id=task_id, binding_ref=catalog_quota.binding_ref, account_ref=catalog_quota.account_ref,
+                    selected=selected, need=need, resume_route=catalog_quota.resume_route)
             quota_input = cur.execute("SELECT * FROM platform_quota_admissions WHERE task_id=?", (task_id,)).fetchone()
             quota_verdict = None
             if quota_input is not None:
@@ -3483,10 +3561,6 @@ class PlatformControlStore:
                     raise TaskStoreError("quota_reservation_identity_changed")
                 if active_reservation is not None and (active_reservation["account_ref"] != quota_input["account_ref"] or active_reservation["binding_ref"] != quota_input["binding_ref"]):
                     raise TaskStoreError("quota_reservation_identity_changed")
-            zero_dispatch_resume = (
-                self._zero_dispatch_resume_locked(task_id=task_id, status=task["status"])
-                or (skip_quota_admission and task["status"] == "INTERRUPTED")
-            )
             if quota_input is not None and not zero_dispatch_resume:
                 from . import quota_reservation
                 outstanding = self.quota_reservations(quota_input["account_ref"], exclude_active_for=task_id)
@@ -3507,10 +3581,12 @@ class PlatformControlStore:
                         latest_evidence["aged_admission"] = False
                 quota_verdict = quota_reservation.admission(latest_evidence, quota_need, outstanding,
                     small_task=bool(quota_input["small_task"]), buffer=quota_input["safety_buffer"])
-                cur.execute("UPDATE platform_quota_admissions SET verdict_json=? WHERE task_id=?", (json.dumps(quota_verdict), task_id))
+                persisted_verdict = dict(quota_verdict, _catalog_scoped=True) if catalog_quota else quota_verdict
+                cur.execute("UPDATE platform_quota_admissions SET verdict_json=? WHERE task_id=?",
+                            (json.dumps(persisted_verdict), task_id))
                 if quota_verdict["decision"] == "quota_wait":
                     # Persist the hold without acquiring a claim or spending budgets.
-                    cur.execute("COMMIT")
+                    self._commit_quota_claim(cur, catalog_quota)
                     raise TaskStoreError("QUOTA_WAIT:" + (quota_verdict["until"] or "unknown_reset"))
             if task["status"] == "QUOTA_WAIT":
                 if quota_input is None or active_reservation is not None:
@@ -3599,7 +3675,7 @@ class PlatformControlStore:
                 )
                 if dispatch_permit() is not True:
                     raise TaskStoreError("dispatch_permit_denied")
-            cur.execute("COMMIT")
+            self._commit_quota_claim(cur, catalog_quota)
             return epoch, self.get_window(window_id)
         except TaskStoreError:
             try:
