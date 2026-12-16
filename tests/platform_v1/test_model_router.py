@@ -1750,11 +1750,11 @@ def test_stall_rank_respects_hard_quota_wait_and_applies_during_refusal_redispat
     profiles_unequal_refusal = {
         "stally-zero-refusal": {
             "task_buckets": {"code:4": {"attempts": 6, "success_rate": 1.0, "timeouts": 0}},
-            "refusals": 0, "attempts": 6,
+            "refusal_rates": {"code": 0.0},
         },
         "clean-one-refusal": {
             "task_buckets": {"code:4": {"attempts": 6, "success_rate": 1.0, "timeouts": 0}},
-            "refusals": 1, "attempts": 6,
+            "refusal_rates": {"code": 1 / 6},
         },
     }
     refusal_pool = [
@@ -1766,6 +1766,8 @@ def test_stall_rank_respects_hard_quota_wait_and_applies_during_refusal_redispat
         profiles=profiles_unequal_refusal, now=now,
     )
     assert refusal_res["binding_ref"] == "clean-one-refusal"
+    risks = {c["binding_id"]: c["refusal_risk"] for c in refusal_res["candidates"]}
+    assert risks["stally-zero-refusal"] == 0.0 and risks["clean-one-refusal"] > risks["stally-zero-refusal"]
 
     # A quota_wait candidate with zero refusals must not beat a dispatchable peer with one refusal.
     refusal_wait_pool = [
@@ -1778,6 +1780,8 @@ def test_stall_rank_respects_hard_quota_wait_and_applies_during_refusal_redispat
     )
     assert refusal_wait_res["binding_ref"] == "clean-one-refusal"
     assert {c["binding_id"] for c in refusal_wait_res["candidates"]} == {"stally-zero-refusal", "clean-one-refusal"}
+    wait_risks = {c["binding_id"]: c["refusal_risk"] for c in refusal_wait_res["candidates"]}
+    assert wait_risks["stally-zero-refusal"] == 0.0 and wait_risks["clean-one-refusal"] > wait_risks["stally-zero-refusal"]
 
 
 def test_stall_rate_pre_dispatch_failures_preserve_threshold_crossing():
@@ -1792,6 +1796,10 @@ def test_stall_rate_pre_dispatch_failures_preserve_threshold_crossing():
             {"status": "FAILED", "failure_classification": "cli_unavailable", "at": now - 200},
             {"status": "FAILED", "failure_classification": "model_review_runtime_inside_product", "at": now - 300},
             {"status": "FAILED", "failure_classification": "model_review_input_changed", "at": now - 400},
+            {"status": "FAILED", "failure_classification": "server_process_start_failed", "at": now - 500},
+            {"status": "FAILED", "failure_classification": "server_process_exited_before_health", "at": now - 600},
+            {"status": "FAILED", "failure_classification": "server_health_timeout", "at": now - 700},
+            {"status": "FAILED", "failure_classification": "server_model_provider_required", "at": now - 800},
         ]
     )
     stats = stall_rate_stats(rows, now=now, kind="code")
@@ -1799,6 +1807,39 @@ def test_stall_rate_pre_dispatch_failures_preserve_threshold_crossing():
     assert stats["attempts"] == 10
     assert stats["rate"] == 0.3
     assert stats["high_stall"] is True
+
+
+@pytest.mark.parametrize("task_kind", ["analysis", "writing", "research_design"])
+def test_host_router_applies_review_stall_rank_for_reviewer_role_across_all_kinds(monkeypatch, tmp_path, task_kind):
+    from datetime import datetime, timedelta, timezone
+    from reverse_agent.platform_v1.run_store import TaskStore
+
+    host = fixture_host(monkeypatch, tmp_path)
+    store = TaskStore(tmp_path / f"tasks_{task_kind}.sqlite3")
+    host._task_store = store
+    now_dt = datetime.now(timezone.utc)
+    for idx, (status, cls) in enumerate([
+        ("FAILED", "model_review_invalid_output"),
+        ("FAILED", "model_review_invalid_output"),
+        ("FAILED", "model_review_invalid_output"),
+        ("READY_FOR_REVIEW", ""),
+        ("READY_FOR_REVIEW", ""),
+        ("READY_FOR_REVIEW", ""),
+    ]):
+        t = store.create_task(title=f"rev-{idx}", repository="owner/repo",
+                              executor_kind="opencode", binding_ref="cheap")
+        ts = (now_dt - timedelta(hours=6 - idx)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        store._conn.execute(
+            "UPDATE tasks SET status = ?, failure_classification = ?, created_at = ?, updated_at = ?, failure_at = ? WHERE id = ?",
+            (status, cls, ts, ts, ts if status == "FAILED" else "", t.id),
+        )
+    store._conn.commit()
+    task = PlannedTask(
+        "R001", "review", "check", kind=task_kind, agent_role="reviewer",
+        difficulty=2, artifact_input={"plan_task_id": "impl"},
+    )
+    result = host._resolve_task_model(task, author_models=("glm-5.3",))
+    assert result["binding_ref"] != "cheap"
 
 
 def test_goal_service_review_stall_retry_recognizes_agent_role_reviewer(tmp_path):

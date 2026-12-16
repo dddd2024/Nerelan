@@ -829,11 +829,12 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
         success = bucket.get("success_rate")
         reliability_penalty = measured_reliability_penalty(bucket)
         raw_stall = None
-        if kind in {"code", "review"}:
+        stall_kind = "review" if reviewing else kind
+        if stall_kind in {"code", "review"}:
             if isinstance(candidate.get("stall_stats"), Mapping):
                 raw_stall = candidate["stall_stats"]
             elif candidate.get("liveness_attempts") is not None:
-                raw_stall = stall_rate_stats(candidate["liveness_attempts"], now=now, kind=kind)
+                raw_stall = stall_rate_stats(candidate["liveness_attempts"], now=now, kind=stall_kind)
         stall_attempts = int(raw_stall.get("attempts") or 0) if raw_stall else 0
         stall_count = int(raw_stall.get("stalls") or 0) if raw_stall else 0
         stall_rate = round(float(raw_stall.get("rate") or 0.0), 4) if raw_stall else 0.0
@@ -842,7 +843,7 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
             if raw_stall and "high_stall" in raw_stall
             else (stall_attempts >= STALL_RATE_MIN_ATTEMPTS and stall_rate >= STALL_RATE_THRESHOLD)
         )
-        stall_rate_rank = 1 if (kind in {"code", "review"} and high_stall) else 0
+        stall_rate_rank = 1 if (stall_kind in {"code", "review"} and high_stall) else 0
         stall_rate_penalty = 0.0
         if stall_rate_rank:
             expected_cost = cost / max(0.05, 1.0 - min(0.95, stall_rate))
