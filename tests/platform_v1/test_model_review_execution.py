@@ -885,8 +885,8 @@ def test_review_authors_ignores_pre_dispatch_blocked_and_unchanged_reused_repair
 
 
 @pytest.mark.parametrize("message,expected_cls,expected_snippet", [
-    ("inference exceeds tpm/rpm limit (429 Authorization: Bearer sk-secret-12345)", "codex_usage_limit",
-     "inference exceeds tpm/rpm limit (429"),
+    ("inference exceeds tpm/rpm limit (429 Authorization: Bearer sk-secret-12345 github_pat_11ABCDEF12345678)",
+     "codex_usage_limit", "inference exceeds tpm/rpm limit (429"),
     ("Copilot 400: The requested model is not supported.", "MODEL_UNAVAILABLE", "model_is_not_supported"),
 ])
 def test_native_review_upstream_failure_preserves_cause_and_redacts_secrets(
@@ -927,8 +927,32 @@ def test_native_review_upstream_failure_preserves_cause_and_redacts_secrets(
     assert task.failure_classification == expected_cls
     assert expected_snippet in task.failure_detail
     assert "sk-secret-12345" not in task.failure_detail
+    assert "github_pat_11ABCDEF12345678" not in task.failure_detail
     assert "model_review_abandoned_no_reply" not in task.failure_classification
     rows = store._conn.execute(
         "SELECT state, result_state FROM durable_external_operations WHERE task_id = ?", (consumer,)
     ).fetchall()
     assert [tuple(r) for r in rows] == [("RECONCILED", "failure")]
+
+
+def test_native_review_failure_ignores_stale_earlier_diagnostic_and_handles_claude_429():
+    from reverse_agent.platform_v1.claude_executor import ClaudeCodeExecutor
+
+    codex = codex_executor.CodexExecutor(model_id="gpt-5", sandbox="read-only")
+    stale_and_terminal = (
+        "Terminal: Copilot 400: The requested model is not supported.\n"
+        "Earlier diagnostic: inference exceeds tpm/rpm limit (429)"
+    )
+    err = codex._review_failure("codex_turn_failed", stale_and_terminal)
+    assert str(err) == "MODEL_UNAVAILABLE:model_is_not_supported"
+
+    stale_refusal = (
+        "Terminal: internal server crash\n"
+        "Earlier diagnostic: Copilot 400: The requested model is not supported."
+    )
+    err2 = codex._review_failure("codex_turn_failed", stale_refusal)
+    assert str(err2) == "model_review_process_failed"
+
+    claude = ClaudeCodeExecutor(model_id="opus", sandbox="read-only")
+    err3 = claude._review_failure("claude_code_turn_failed:api_error_429", "API Error: 429")
+    assert str(err3) == "claude_code_usage_limit"

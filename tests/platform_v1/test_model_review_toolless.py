@@ -816,7 +816,7 @@ def test_toolless_review_without_usable_usage_stays_unknown(toolless, usage):
 
 def test_invalid_output_persists_bounded_redacted_raw_answer_evidence(toolless):
     s = toolless
-    raw_bad = '{"verdict":"ACCEPT","note":"Authorization: Bearer sk-topsecret-1943"}'
+    raw_bad = '{"verdict":"ACCEPT","note":"Authorization: Bearer sk-topsecret-1943 github_pat_11SECRET98765432"}'
     s["payload"]["choices"][0]["message"]["content"] = raw_bad
     result = run(s)
     assert not result.success
@@ -830,9 +830,40 @@ def test_invalid_output_persists_bounded_redacted_raw_answer_evidence(toolless):
     assert doc["evidence_kind"] == "ModelReviewInvalidOutput"
     assert doc["reason"] == "model_review_invalid_output:schema_mismatch"
     assert "sk-topsecret-1943" not in doc["raw_response"]
+    assert "github_pat_11SECRET98765432" not in doc["raw_response"]
     assert doc["truncated"] is False
     assert doc["raw_response_bytes"] == len(raw_bad.encode("utf-8"))
     assert doc["raw_response_digest"] == hashlib.sha256(raw_bad.encode("utf-8")).hexdigest()
+
+
+def test_invalid_output_captures_finish_reason_length_and_post_reply_quota_exhausted_stays_blocked(toolless, monkeypatch):
+    s = toolless
+    s["payload"]["choices"][0]["finish_reason"] = "length"
+    s["payload"]["choices"][0]["message"]["content"] = '{"verdict":"ACCEPT","findings":['
+    result = run(s)
+    assert not result.success
+    assert result.failure_classification == "model_review_invalid_output"
+    task = s["store"].get_task(s["consumer"])
+    diag_rows = [r for r in task.evidence_refs if r["category"] == "ModelReviewInvalidOutput"]
+    assert len(diag_rows) == 1
+    assert json.loads(diag_rows[0]["detail"])["reason"] == "model_review_invalid_output:finish_reason_length"
+
+
+def test_post_reply_quota_exhausted_still_triggers_completion_unknown(toolless, monkeypatch):
+    s = toolless
+    monkeypatch.setattr(transport, "review", lambda *a, **k: {
+        "actual_models": ["local/test"], "request_id": "req-after-reply-qe", "response": ACCEPT,
+    })
+    monkeypatch.setattr(s["store"], "append_usage_observation", lambda *a, **k: (_ for _ in ()).throw(TaskStoreError("quota_exhausted")))
+    result = run(s)
+    assert not result.success
+    assert result.failure_classification == "model_review_completion_unknown"
+    task = s["store"].get_task(s["consumer"])
+    assert task.status == "BLOCKED"
+    rows = s["store"]._conn.execute(
+        "SELECT state FROM durable_external_operations WHERE task_id = ?", (task.id,)
+    ).fetchall()
+    assert [tuple(r) for r in rows] == [("PENDING",)]
 
 
 def test_invalid_output_truncates_oversized_raw_answer_at_16kib(toolless):

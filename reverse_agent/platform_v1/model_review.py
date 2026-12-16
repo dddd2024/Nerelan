@@ -58,7 +58,7 @@ _TRUNCATED_AUTHOR_FAILURES = frozenset({
 # the call (timeout, lost reply, transport error) may have completed remotely.
 KNOWN_CALL_FAILURES = frozenset({"model_review_invalid_output", "review_not_independent",
     "model_review_connection_unsupported", "model_review_sandbox_unsupported",
-    "MODEL_UNAVAILABLE", "quota_exhausted"})  # the upstream refused the call: no completion exists
+    "MODEL_UNAVAILABLE"})  # the upstream refused the call: no completion exists
 # Receipt states that settle the reviewer call; any other row is unresolved.
 SETTLED_STATES = frozenset({"SUCCESS", "RECONCILED"})
 # A reviewer call is read-only and evidence binds only from a reply this host
@@ -72,7 +72,7 @@ NO_REPLY_CAUSES = frozenset({"timeout", "transport_error", "model_review_process
 # the HTTP status the tool-less transport received) before any reply reached the
 # host. It settles the RPC as a failure once and feeds the existing neutral_failure
 # and quota admission paths; it is never a review verdict.
-KNOWN_RATE_LIMIT_CAUSES = frozenset({"codex_usage_limit", "claude_code_usage_limit", "api_error_429"})
+KNOWN_RATE_LIMIT_CAUSES = frozenset({"codex_usage_limit", "claude_code_usage_limit", "api_error_429", "quota_exhausted"})
 # Untyped causes a pre-#1618 BLOCKED detail may name for a call with no reply.
 # Other names may come from host writes after a reply arrived, so stay held.
 LEGACY_NO_REPLY_CAUSES = NO_REPLY_CAUSES | frozenset({"TimeoutError", "OSError", "ConnectionError",
@@ -722,16 +722,31 @@ def _review_usage_status(units):
     return "PARTIAL" if any(known) else "UNKNOWN"
 
 
+def _redact_review_text(value: Any, limit: int) -> str:
+    """Scrub secrets and opaque credential tokens, normalizing surrogates before UTF-8 bounding."""
+    if not isinstance(value, str):
+        return ""
+    from .codex_protocol import public_text
+    from .run_read_model import _OPAQUE_SECRET_RE
+
+    safe = value.encode("utf-8", errors="replace").decode("utf-8")
+    redacted = _OPAQUE_SECRET_RE.sub("[REDACTED]", public_text(safe, len(safe.encode("utf-8")) + 4096))
+    return redacted.encode("utf-8")[:limit].decode("utf-8", errors="ignore")
+
+
 def _persist_invalid_output_evidence(store, task_id, lease, task, selected_model, reason, raw_text):
     """Store a bounded, secret-redacted copy of an invalid review answer for diagnostics (#1943)."""
     if not isinstance(raw_text, str):
         return
     from .codex_protocol import public_text
+    from .run_read_model import _OPAQUE_SECRET_RE
 
     encoded_raw = raw_text.encode("utf-8", errors="replace")
-    redacted = public_text(raw_text, len(encoded_raw) + 4096)
-    truncated = len(redacted.encode("utf-8")) > INVALID_OUTPUT_MAX_BYTES
-    bounded = redacted.encode("utf-8")[:INVALID_OUTPUT_MAX_BYTES].decode("utf-8", errors="ignore") if truncated else redacted
+    safe = encoded_raw.decode("utf-8")
+    redacted = _OPAQUE_SECRET_RE.sub("[REDACTED]", public_text(safe, len(encoded_raw) + 4096))
+    redacted_bytes = redacted.encode("utf-8")
+    truncated = len(redacted_bytes) > INVALID_OUTPUT_MAX_BYTES
+    bounded = redacted_bytes[:INVALID_OUTPUT_MAX_BYTES].decode("utf-8", errors="ignore") if truncated else redacted
     doc = {
         "version": 1,
         "evidence_kind": INVALID_OUTPUT_CATEGORY,
@@ -913,8 +928,7 @@ def execute_review(service, task_id, workspace_root, lease):
                     run_id=lease.run_id, owner=lease.owner, epoch=lease.epoch)
                 detail_suffix = ""
                 if isinstance(exc, ExecutorRuntimeError):
-                    from .codex_protocol import public_text
-                    safe_detail = public_text(getattr(exc, "failure_detail", ""), 300)
+                    safe_detail = _redact_review_text(getattr(exc, "failure_detail", ""), 300)
                     if safe_detail:
                         detail_suffix = f"; cause_detail={safe_detail}"
                 raise TaskStoreError(f"{ABANDONED_NO_REPLY}:{cause}: reviewer call {operation.operation_id} "
@@ -1004,8 +1018,7 @@ def execute_review(service, task_id, workspace_root, lease):
             if isinstance(exc, ExecutorRuntimeError):
                 extra_detail = getattr(exc, "failure_detail", "")
                 if isinstance(extra_detail, str) and extra_detail.strip():
-                    from .codex_protocol import public_text
-                    safe_detail = public_text(extra_detail.strip(), 300)
+                    safe_detail = _redact_review_text(extra_detail.strip(), 300)
                     if safe_detail and safe_detail not in reason:
                         reason = f"{reason}: {safe_detail}"
             classification = reason.split(":", 1)[0]

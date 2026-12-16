@@ -883,28 +883,39 @@ class CodexExecutor:
         from .model_availability import (MODEL_REFUSAL_MARKERS, availability_error,
                                          model_refusal_error, no_credits_error,
                                          provider_rate_limit_reply)
+        from .model_review import _redact_review_text
+
+        safe_detail = _redact_review_text(detail, 300) if detail else ""
+        # Classify only fresh terminal evidence; never let a stale Earlier diagnostic hijack the terminal cause.
+        terminal_detail = safe_detail.split("\nEarlier diagnostic:", 1)[0].strip()
+        if terminal_detail.startswith("Terminal:"):
+            terminal_detail = terminal_detail[len("Terminal:"):].strip()
 
         code_name = "model_review_process_failed"
         limit_cls = f"{self.KIND}_usage_limit"
-        if raw_cls == limit_cls or (detail and provider_rate_limit_reply(detail)):
+        if raw_cls == limit_cls or raw_cls.endswith(":api_error_429"):
             code_name = limit_cls
-        elif raw_cls == "quota_exhausted" or (detail and no_credits_error(detail)):
+        elif raw_cls == "quota_exhausted":
             code_name = "quota_exhausted"
         elif raw_cls.startswith("MODEL_UNAVAILABLE"):
             code_name = raw_cls
-        elif detail:
-            marker = model_refusal_error(detail) or next(
+        elif terminal_detail and provider_rate_limit_reply(terminal_detail):
+            code_name = limit_cls
+        elif terminal_detail and no_credits_error(terminal_detail):
+            code_name = "quota_exhausted"
+        elif terminal_detail:
+            marker = model_refusal_error(terminal_detail) or next(
                 (m.replace(" ", "_") for m in MODEL_REFUSAL_MARKERS
-                 if m in detail.lower() or m.replace(" ", "_") in detail.lower()),
+                 if m in terminal_detail.lower() or m.replace(" ", "_") in terminal_detail.lower()),
                 None,
             )
             if not marker and any(tok in raw_cls for tok in ("api_error_400", "api_error_404")):
-                marker = availability_error(detail)
+                marker = availability_error(terminal_detail)
             if marker:
                 code_name = f"MODEL_UNAVAILABLE:{marker}"
         err = ExecutorRuntimeError(code_name)
-        if detail:
-            err.failure_detail = detail
+        if safe_detail:
+            err.failure_detail = safe_detail
         return err
 
     def execute_review_prepared(self, prepared, store, *, task_id, prompt):
