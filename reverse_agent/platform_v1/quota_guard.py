@@ -258,6 +258,7 @@ STALL_RATE_MIN_ATTEMPTS = 4
 STALL_RATE_THRESHOLD = 0.3
 REVIEW_STALL_CLASSES = LIVENESS_STALL_CLASSES | frozenset({
     "model_review_abandoned_no_reply",
+    "model_review_invalid_output",
     "invalid_output",
 })
 _PRE_EXECUTION_REFUSAL_PREFIXES = frozenset({
@@ -269,6 +270,17 @@ _PRE_EXECUTION_REFUSAL_PREFIXES = frozenset({
     "pool_concurrency_limit",
     "pool_rpm_limit",
     "pool_tpm_limit",
+    "orphaned_preparation",
+    "pre_validation_failed",
+    "review_not_independent",
+    "no_runnable_model",
+    "pinned_model_unavailable",
+    "no_willing_model",
+    "policy_denied",
+    "executor_unavailable",
+    "review_transport_unsupported",
+    "owner_window_binding_outside_confirmed_pool",
+    "blocked",
 })
 
 

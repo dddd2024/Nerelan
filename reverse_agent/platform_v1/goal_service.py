@@ -1359,7 +1359,7 @@ class GoalService:
         One fact for every reroute path: a step never moves back onto a binding it
         already stalled on while another route qualifies (#1596, #1533).
         """
-        from .quota_guard import LIVENESS_STALL_CLASSES
+        from .quota_guard import LIVENESS_STALL_CLASSES, is_stall_outcome
         stalled: list[str] = []
         attempts: list[Any] = []
         for row in history:
@@ -1371,6 +1371,7 @@ class GoalService:
                 continue
             attempts.append(attempt)
             if ((attempt.failure_classification in LIVENESS_STALL_CLASSES
+                 or is_stall_outcome(attempt.failure_classification, kind="review")
                  or _attempt_failure_cause(attempt) == UPSTREAM_CONNECTION)
                     and attempt.binding_ref not in stalled):
                 stalled.append(attempt.binding_ref)
@@ -2625,9 +2626,14 @@ class GoalService:
                 # evidence (#1533): it routes like a fresh selection at the task's own floor,
                 # avoiding the faulted binding and the step's stalled ones without excluding
                 # them, never as a capability retry that must reach a higher or proven tier.
+                from .quota_guard import is_stall_outcome
                 channel_fault = kind != "model" and not (refusal or refused_models or unavailable or no_reply)
+                review_stall_retry = (
+                    plan_task.kind == "review"
+                    and (no_reply or is_stall_outcome(failed.failure_classification, kind="review"))
+                )
                 avoid = {}
-                if channel_fault:
+                if channel_fault or review_stall_retry:
                     stalled_refs, earlier = self._stalled_step_bindings(plan_task.id, history)
                     no_change = self._no_change_step_bindings(plan_task.id, goal.revision, history, earlier)
                     avoid = {"avoid_bindings": tuple(dict.fromkeys([

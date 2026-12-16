@@ -1592,15 +1592,19 @@ def test_review_stall_rate_and_step_avoidance_pick_third_qualifying_reviewer():
     bad_review_attempts = [
         {"status": "READY_FOR_REVIEW", "failure_classification": None, "at": now - 400},
         {"status": "FAILED", "failure_classification": "model_review_abandoned_no_reply", "at": now - 800},
-        {"status": "FAILED", "failure_classification": "invalid_output:schema_mismatch", "at": now - 1200},
+        # Production stores the bare classification without the colon sub-reason suffix.
+        {"status": "FAILED", "failure_classification": "model_review_invalid_output", "at": now - 1200},
         {"status": "READY_FOR_REVIEW", "failure_classification": None, "at": now - 1600},
+        # Pre-execution failures like orphaned_preparation must not dilute the executed denominator.
+        {"status": "FAILED", "failure_classification": "orphaned_preparation", "at": now - 2000},
     ]
     pool = [
         candidate("rev-a", "kimi-k3", "free", liveness_attempts=bad_review_attempts),
         candidate("rev-b", "deepseek-v4-pro", "free"),
-        candidate("rev-c", "sonnet", "subscription"),
+        candidate("rev-c", "sonnet", "subscription", quota={"decision": "warn", "reason": "near_limit"}),
     ]
-    # Review stall rate (counting abandoned_no_reply + invalid_output) demotes rev-a below rev-c.
+    # Review stall rate (counting abandoned_no_reply + persisted bare model_review_invalid_output)
+    # demotes rev-a below rev-c even when rev-c carries a soft quota warning.
     by_rate = choose([pool[0], pool[2]], difficulty=4, kind="review", author_models=("glm-5.3",), now=now)
     assert by_rate["binding_ref"] == "rev-c"
     assert by_rate["stall_rate_demoted"] == [{"binding_id": "rev-a", "stall_rate": 0.5, "stall_attempts": 4}]
@@ -1609,6 +1613,110 @@ def test_review_stall_rate_and_step_avoidance_pick_third_qualifying_reviewer():
                     avoid_bindings=("rev-a", "rev-b"), now=now)
     assert result["binding_ref"] == "rev-c"
     assert result["liveness"]["fallback"] is False
+
+
+def test_goal_service_review_retry_accumulates_failed_reviewers_to_pick_third(tmp_path):
+    from datetime import datetime, timedelta, timezone
+    from reverse_agent.platform_v1.autonomy import AutonomyService
+    from reverse_agent.platform_v1.capability_registry import CapabilityRegistry
+    from reverse_agent.platform_v1.control_store import PlatformControlStore
+    from reverse_agent.platform_v1.goal_service import GoalService
+    from reverse_agent.platform_v1.run_store import TaskStore
+
+    store = TaskStore(str(tmp_path / "review_retry.sqlite3"))
+    try:
+        control = PlatformControlStore(store)
+        autonomy = AutonomyService(control_store=control, capabilities=CapabilityRegistry())
+        now = datetime.now(timezone.utc)
+        window = autonomy.activate({
+            "policy_id": "review-retry-1937", "policy_revision": 1, "owner_identity": "owner",
+            "starts_at": (now - timedelta(seconds=5)).isoformat(),
+            "expires_at": (now + timedelta(hours=1)).isoformat(),
+            "repositories": ["o/r"], "capabilities": ["execute_task", "validate_task"],
+            "max_concurrent_tasks": 2, "max_tasks": 10, "max_retries": 5,
+            "confirmation": "ACTIVATE",
+        })
+        pool = [
+            candidate("rev-a", "kimi-k3", "free"),
+            candidate("rev-b", "deepseek-v4-pro", "free"),
+            candidate("rev-c", "sonnet", "subscription"),
+        ]
+        seen_avoids: list[tuple[str, ...]] = []
+
+        def resolver(plan_task, *, goal=None, failed_binding="", failed_tier=0, avoid_bindings=(), stall_tier=0, **kw):  # noqa: ARG001
+            seen_avoids.append(tuple(avoid_bindings))
+            if plan_task.kind != "review":
+                return {"executor_kind": "opencode", "binding_ref": "coder-1", "model_id": "glm-5.3", "tier": 4, "reason": "fixture"}
+            failed_model = next((c["model_id"] for c in pool if c["binding_id"] == failed_binding), "")
+            return choose(pool, difficulty=4, kind="review", author_models=("glm-5.3",),
+                          failed_model=failed_model, failed_tier=failed_tier,
+                          avoid_bindings=avoid_bindings, stall_tier=stall_tier)
+
+        goals = GoalService(store=store, control_store=control, task_resolver=resolver)
+        goal = goals.create({"objective": "Review avoidance", "idempotency_key": "rev-avoid-1937",
+                             "repository": "o/r", "executor_kind": "opencode", "orchestration_mode": "agent_team"})
+        control.save_goal_plan(goal.id, expected_revision=1, spec_markdown="Spec", plan_markdown="Plan",
+                               acceptance_criteria=["ok"], tasks=[
+                                   {"id": "impl", "kind": "code", "title": "Implement", "instruction": "Edit", "difficulty": 4,
+                                    "validation_checks": [{"profile_id": "python_pytest", "working_directory": ".", "targets": ["test_app.py"]}]},
+                                   {"id": "rev", "kind": "review", "agent_role": "reviewer", "title": "Review", "instruction": "Check",
+                                    "difficulty": 4, "dependencies": ["impl"], "artifact_input": {"plan_task_id": "impl"},
+                                    "validation_checks": [{"profile_id": "python_pytest", "working_directory": ".", "targets": ["test_app.py"]}]},
+                               ])
+        goals.approve(goal.id, expected_revision=1)
+        control._conn.execute("UPDATE platform_goals SET status='RUNNING', window_id=? WHERE id=?", (window.id, goal.id))
+        impl = store.create_task(title="impl", repository="o/r", executor_kind="opencode", binding_ref="coder-1")
+        for st in ("PREPARING_WORKSPACE", "RUNNING", "VALIDATING", "READY_FOR_REVIEW"):
+            store.transition_to(impl.id, st)
+        store.append_usage_observation(impl.id, observation_id="obs-impl", execution_id=impl.execution_id,
+            role="executor", model_id="glm-5.3", provider_id="local", source_kind="assistant_message", source_id="s1", status="UNKNOWN")
+        control.link_goal_task(goal.id, goal_revision=1, plan_task_id="impl", task_id=impl.id, dependencies=(), seq=0)
+
+        # Attempt 1 on rev-a fails with model_review_abandoned_no_reply.
+        from reverse_agent.platform_v1 import artifact_handoff as artifacts
+        rev1 = store.create_task(title="rev1", repository="o/r", executor_kind="opencode", binding_ref="rev-a")
+        for st in ("PREPARING_WORKSPACE", "RUNNING", "FAILED"):
+            store.transition_to(rev1.id, st)
+        store._conn.execute("UPDATE tasks SET failure_classification = 'model_review_abandoned_no_reply' WHERE id = ?", (rev1.id,))
+        control.link_goal_task(goal.id, goal_revision=1, plan_task_id="rev", task_id=rev1.id, dependencies=("impl",), seq=1)
+        g_approved = control.get_goal(goal.id)
+        store._bind_artifact_evidence(rev1.id, category=artifacts.CONTRACT_CATEGORY, label="approved_goal_artifact", document={
+            "version": 2, "task_id": rev1.id, "repository": "o/r", "goal_id": goal.id, "goal_revision": 1,
+            "goal_artifact_digest": g_approved.artifact_digest, "plan_task_id": "rev", "base_commit": "a" * 40,
+            "artifact_input": {"plan_task_id": "impl"}, "export_required": False, "capability": "validate_task",
+            "kind": "review", "agent_role": "reviewer", "validation_mode": "model_review",
+        })
+        store._conn.commit()
+        created1 = goals.escalate_failed_tasks(goal.id)
+        assert len(created1) == 1
+        rev2_id = created1[0]["to_task_id"]
+        assert store.get_task(rev2_id).binding_ref == "rev-b"
+
+        # Attempt 2 on rev-b fails with persisted bare model_review_invalid_output -> must pick rev-c, not rev-a.
+        for st in ("PREPARING_WORKSPACE", "RUNNING", "FAILED"):
+            store.transition_to(rev2_id, st)
+        store._conn.execute("UPDATE tasks SET failure_classification = 'model_review_invalid_output' WHERE id = ?", (rev2_id,))
+        store._conn.commit()
+        created2 = goals.escalate_failed_tasks(goal.id)
+        assert len(created2) == 1
+        rev3_id = created2[0]["to_task_id"]
+        assert store.get_task(rev3_id).binding_ref == "rev-c"
+        assert set(seen_avoids[-1]) >= {"rev-a", "rev-b"}
+    finally:
+        store._conn.close()
+
+
+def test_host_stall_rate_stats_tolerates_incomplete_sqlite_schema(monkeypatch, tmp_path):
+    import sqlite3
+    from types import SimpleNamespace
+
+    host = fixture_host(monkeypatch, tmp_path)
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    conn.execute("CREATE TABLE tasks (id TEXT, binding_ref TEXT, status TEXT, failure_classification TEXT, updated_at TEXT)")
+    host._task_store = SimpleNamespace(_conn=conn)
+    assert host._stall_rate_stats({"binding_id": "cheap"}, kind="code", now=1_800_000_000.0) is None
+    conn.close()
 
 
 def test_host_router_wires_7d_stall_rate_even_after_later_success(monkeypatch, tmp_path):

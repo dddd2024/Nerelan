@@ -2850,7 +2850,10 @@ class CombinedTrustedHost:
         if conn is None or not hasattr(conn, "total_changes") or not callable(getattr(conn, "execute", None)):
             return None
         from .quota_guard import stall_rate_stats
-        self._liveness_attempts()
+        try:
+            self._liveness_attempts()
+        except Exception:  # noqa: BLE001 - optional history lookup must not break routing on partial schemas
+            return None
         cached = getattr(self, "_liveness_attempts_by_binding_cache", None)
         by_binding = cached[2] if cached is not None else {}
         attempts = by_binding.get(binding["binding_id"], ())

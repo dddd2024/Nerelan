@@ -906,7 +906,7 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
             apply_routing_feedback(ranked, account_feedback, now=now)
         except Exception:  # noqa: BLE001 - measured advice cannot replace hard admission
             pass
-    ranked.sort(key=lambda c: (c["availability_rank"], c["score"][0], c["stall_rate_rank"], *c["score"][1:], c["binding_id"]))
+    ranked.sort(key=lambda c: (c["availability_rank"], c["stall_rate_rank"], *c["score"], c["binding_id"]))
     if not ranked:
         error = _review_error(
             "review_not_independent" if artifact_review else "no_willing_model" if refused_models or "security_simulation" in needs else "no_runnable_model",
