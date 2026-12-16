@@ -390,9 +390,11 @@ def _validated_session(value: Any) -> str | None:
 
 
 def fetch_usage_requests(base_url: str = "http://127.0.0.1:3425", opener: Any = None,
-                         timeout: float = 2.0) -> dict[str, Any]:
+                         timeout: float = 2.0, query: str | None = None) -> dict[str, Any]:
     """Opt-in bounded read of the per-request ledger; no startup path calls this.
 
+    An optional session or request id filters every page. Coverage applies to
+    the filtered result, and callers still need to match identities exactly.
     Pages are read in order through the documented offset/limit parameters up to
     MAX_ROWS sanitized rows. ``complete`` is True only when the ledger's own row
     count was fully read with no cap, no unparseable row, no duplicate or missing
@@ -400,6 +402,12 @@ def fetch_usage_requests(base_url: str = "http://127.0.0.1:3425", opener: Any = 
     unverifiable scan is partial rather than zero or complete. ``reported_total`` is
     a row count, never tokens or cost: no summary endpoint is read.
     """
+    query_suffix = ""
+    if query is not None:
+        encoded = _validated_session(query)
+        if encoded is None or any(ch.isspace() or not ch.isprintable() or ch == ";" for ch in query):
+            return _usage_result("refused", "invalid_query")
+        query_suffix = f"&q={encoded}"
     if not validate_loopback_origin(base_url):
         return _usage_result("refused", "invalid_url")
     origin = base_url.rstrip("/")
@@ -424,8 +432,8 @@ def fetch_usage_requests(base_url: str = "http://127.0.0.1:3425", opener: Any = 
         raw_rids: list[str | None] = []
         offset = 0
         while pages_read < MAX_PAGES:
-            page = _read_page(open_request, origin,
-                              "%s?offset=%d&limit=%d" % (USAGE_ENDPOINT, offset, PAGE_LIMIT), timeout)
+            path = f"{USAGE_ENDPOINT}?offset={offset}&limit={PAGE_LIMIT}{query_suffix}"
+            page = _read_page(open_request, origin, path, timeout)
             # Private values are collected before the structural checks refuse a page,
             # so a malformed page still scrubs the evidence already read.
             page_secrets |= _private_strings(page)
