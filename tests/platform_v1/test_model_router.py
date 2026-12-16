@@ -2146,6 +2146,89 @@ def test_managed_server_close_preserves_pre_prompt_error_and_oversized_prompt_is
     assert waited["n"] == 1
 
 
+def test_review_preparation_failures_do_not_dilute_stall_threshold(monkeypatch, tmp_path):
+    from datetime import datetime, timedelta, timezone
+    from reverse_agent.platform_v1.quota_guard import is_executed_attempt
+    from reverse_agent.platform_v1.run_store import TaskStore
+
+    # Review preparation failures persisted before any reviewer RPC must never dilute 3/10 (0.30) to 3/11.
+    prep_rows = [
+        ("model_review_workspace_unavailable", "model_review_workspace_unavailable [dispatch_phase=pre_prompt]"),
+        ("binding_disabled", "binding_disabled [dispatch_phase=pre_prompt]"),
+        ("codex_managed_login_unavailable", "codex_managed_login_unavailable [dispatch_phase=pre_prompt]"),
+        ("model_review_abandoned_no_reply",
+         "model_review_abandoned_no_reply:codex_project_configuration_unapproved: reviewer call op1 ended with no reply [dispatch_phase=pre_prompt]"),
+        # Also verify legacy rows without the [dispatch_phase=pre_prompt] tag stay excluded by classification prefix.
+        ("model_review_workspace_unavailable", "model_review_workspace_unavailable"),
+        ("binding_disabled", "binding_disabled"),
+        ("codex_managed_login_unavailable", "codex_managed_login_unavailable"),
+    ]
+    for cls, detail in prep_rows:
+        assert is_executed_attempt({"status": "FAILED", "failure_classification": cls, "failure_detail": detail}) is False
+
+    host = fixture_host(monkeypatch, tmp_path)
+    for conn in host._store.list_connections_public():
+        if conn.get("auth_method") == "external_cli_session":
+            continue
+        clean_conn = {k: v for k, v in conn.items() if k != "external_session_status"}
+        host._store.upsert_connection({
+            **clean_conn,
+            "base_url": "http://127.0.0.1:4000/v1",
+            "auth_method": "none",
+            "relay_required": False,
+        })
+    store = TaskStore(tmp_path / "tasks_rev_prep.sqlite3")
+    host._task_store = store
+    now_dt = datetime.now(timezone.utc)
+    hist = (
+        [("FAILED", "model_review_invalid_output", "model_review_invalid_output:not_json")] * 3
+        + [("READY_FOR_REVIEW", "", "")] * 7
+        + [("FAILED", cls, detail) for cls, detail in prep_rows]
+    )
+    for idx, (status, cls, detail) in enumerate(hist):
+        t = store.create_task(title=f"rp-{idx}", repository="owner/repo",
+                              executor_kind="opencode", binding_ref="cheap")
+        ts = (now_dt - timedelta(minutes=10 * (idx + 1))).strftime("%Y-%m-%dT%H:%M:%SZ")
+        store._conn.execute(
+            "UPDATE tasks SET status = ?, failure_classification = ?, failure_detail = ?, created_at = ?, updated_at = ?, failure_at = ? WHERE id = ?",
+            (status, cls, detail, ts, ts, ts if status == "FAILED" else "", t.id),
+        )
+    store._conn.commit()
+    task = PlannedTask("R002", "review", "check", kind="review", agent_role="reviewer",
+                       difficulty=2, artifact_input={"plan_task_id": "impl"})
+    res = host._resolve_task_model(task, author_models=("glm-5.3",))
+    assert res["binding_ref"] != "cheap"
+    cheap_row = next(c for c in res["candidates"] if c["binding_id"] == "cheap")
+    assert cheap_row["stall_attempts"] == 10
+    assert cheap_row["stall_rate"] == 0.3
+
+
+def test_review_stall_retry_quota_wait_does_not_beat_dispatchable_shared_upstream_reviewer():
+    now = 1_800_000_000.0
+    clean = [
+        {"status": "READY_FOR_REVIEW", "failure_classification": "", "at": now - 600 * (i + 1)}
+        for i in range(6)
+    ]
+    hold = {"decision": "quota_wait", "reason": "quota_capacity", "state": "UNKNOWN"}
+    # rev-failed (avoided) and codex-ready share liveness_upstream="acct-shared"; claude-held is on a separate upstream but quota_wait.
+    pool = [
+        {**candidate("rev-failed", "opus", "free", executor="opencode", liveness_attempts=clean),
+         "liveness_upstream": "acct-shared"},
+        {**candidate("codex-ready", "sonnet", "subscription", executor="codex", liveness_attempts=clean),
+         "liveness_upstream": "acct-shared"},
+        {**candidate("claude-held", "claude-sonnet-4-6", "subscription", executor="claude_code",
+                     quota_admission=hold, liveness_attempts=clean),
+         "liveness_upstream": "acct-claude",
+         "review_connection": {"auth_method": "external_cli_session", "relay_required": False}},
+    ]
+    res = choose(
+        pool, difficulty=5, kind="review",
+        author_models=("gpt-6.1-sol",), author_executors=("codex",),
+        avoid_bindings=("rev-failed",), stall_tier=5, now=now,
+    )
+    assert res["binding_ref"] == "codex-ready"
+
+
 def test_goal_service_review_stall_retry_recognizes_agent_role_reviewer(tmp_path):
     from datetime import datetime, timedelta, timezone
     from reverse_agent.platform_v1.autonomy import AutonomyService

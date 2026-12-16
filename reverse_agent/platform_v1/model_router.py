@@ -960,7 +960,10 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
         ranked_top = max(c["tier"] for c in ranked)
         stall_eligible = {c["binding_id"] for c in ranked if c["tier"] >= floor} or {
             c["binding_id"] for c in ranked if c["tier"] == ranked_top}
-        best = min(c["liveness_rank"] for c in ranked if c["binding_id"] in eligible)
+        eligible_items = [c for c in ranked if c["binding_id"] in eligible]
+        dispatchable_eligible = [c for c in eligible_items if c["quota_wait_rank"] == 0]
+        liveness_pool = dispatchable_eligible or eligible_items
+        best = min(c["liveness_rank"] for c in liveness_pool)
         kept = []
         for item in ranked:
             below_floor = bool(stall_tier) and item["binding_id"] not in stall_eligible

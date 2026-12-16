@@ -777,6 +777,7 @@ def execute_review(service, task_id, workspace_root, lease):
     store = service.store
     store._validate_durable_lease(lease.run_id, lease.owner, lease.epoch)
     task = None
+    rpc_dispatched = False
     try:
         task = store.get_task(task_id)
         binding = artifacts.bind_consumer_input(store, task_id, lease=lease)
@@ -879,6 +880,7 @@ def execute_review(service, task_id, workspace_root, lease):
             _check_crash_seam("MODEL_REVIEW_AFTER_INTENT")
             reply = None
             try:
+                rpc_dispatched = True
                 if toolless:
                     from .model_review_transport import review
                     reply = review(prompt, resolution, service.lease_provider, groups=groups)
@@ -940,9 +942,11 @@ def execute_review(service, task_id, workspace_root, lease):
                     safe_detail = _redact_review_text(getattr(exc, "failure_detail", ""), 300)
                     if safe_detail:
                         detail_suffix = f"; cause_detail={safe_detail}"
+                from .quota_guard import _PRE_EXECUTION_REFUSAL_PREFIXES
+                pre_prompt_suffix = " [dispatch_phase=pre_prompt]" if cause in _PRE_EXECUTION_REFUSAL_PREFIXES else ""
                 raise TaskStoreError(f"{ABANDONED_NO_REPLY}:{cause}: reviewer call {operation.operation_id} "
                     "ended with no reply; its read-only intent is settled as a failure and the review "
-                    f"retries in a new execution{detail_suffix}") from exc
+                    f"retries in a new execution{detail_suffix}{pre_prompt_suffix}") from exc
             _check_crash_seam("MODEL_REVIEW_AFTER_CALL")
             try:
                 if not isinstance(reply, dict):
@@ -1034,10 +1038,12 @@ def execute_review(service, task_id, workspace_root, lease):
                     if safe_detail and safe_detail not in reason:
                         reason = f"{reason}: {safe_detail}"
             classification = reason.split(":", 1)[0]
+            if not rpc_dispatched and "[dispatch_phase=pre_prompt]" not in reason:
+                reason = f"{reason} [dispatch_phase=pre_prompt]"
         else:
             raise
         store._fenced_classify_failure(lease.run_id, task_id, classification=classification,
                                       detail=reason, owner=lease.owner, epoch=lease.epoch)
         return TaskExecutionOutcome(task_id=task_id, execution_id=task.execution_id if task else "", success=False,
             validation_command_id=functional.FUNCTIONAL_COMMAND_ID, validation_exit_code=-1,
-            failure_classification=reason.split(":", 1)[0], failure_detail=reason)
+            failure_classification=classification, failure_detail=reason)
