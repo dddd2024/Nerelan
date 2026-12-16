@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import AbstractContextManager
 from dataclasses import asdict
 import inspect
 import logging
@@ -16,7 +17,7 @@ import uuid
 from typing import Any, Callable, Iterator, Mapping
 
 from .autonomy import AutonomyService
-from .control_store import PlatformControlStore, TERMINAL_TASK_STATES
+from .control_store import CatalogQuotaAdmission, PlatformControlStore, TERMINAL_TASK_STATES
 from .durable_execution import DurableExecutionService, DurableResumeError
 from .model_availability import HOST_VERSION_CHANGED, OWNER_WINDOW_POOL_MISROUTE
 from .run_store import ORPHANED_PREPARATION, TaskStore, TaskStoreError, _utc_now, pre_dispatch_interruption
@@ -246,8 +247,9 @@ class UnattendedCoordinator:
         self._last_error = ""
         self._last_batch: dict[str, Any] = {}
         self._quota_held_authorized: dict[str, tuple[str, str, str]] = {}
-        # task id -> ((binding, status, window), monotonic recheck deadline, reevaluation generation)
-        self._quota_hold_recheck_at: dict[str, tuple[tuple[str, str, str], float, int]] = {}
+        # task id -> ((binding, status, window), deadline, reset generation, optional catalog authority)
+        self._quota_hold_recheck_at: dict[str, tuple[
+            tuple[str, str, str], float, int, Callable[[], AbstractContextManager[bool]] | None]] = {}
         self._quota_hold_generation = 0
         self._ticks = 0
         self._executions = 0
@@ -1007,8 +1009,14 @@ class UnattendedCoordinator:
                 # A reroute, status or window change invalidates the hold it was measured for.
                 if (recheck[0] == hold_identity and time.monotonic() < recheck[1]
                         and recheck[2] == getattr(self, "_quota_hold_generation", 0)):
-                    held.append(task_id)  # still offered to the rerouter, but no receipt or quota read
-                    continue
+                    authority = recheck[3]
+                    if authority is None:
+                        held.append(task_id)
+                        continue
+                    with authority() as current:
+                        if current:
+                            held.append(task_id)
+                            continue  # cached hold is still current; no receipt or quota read
                 hold_recheck.pop(task_id, None)
             # Taken before preparation: a reset observed meanwhile invalidates this hold.
             hold_generation = getattr(self, "_quota_hold_generation", 0)
@@ -1033,6 +1041,7 @@ class UnattendedCoordinator:
                 continue
             if self._stop.is_set():
                 break
+            catalog_quota = None
             try:
                 if task.status == "QUOTA_WAIT" and self.quota_preparer is None:
                     raise TaskStoreError("QUOTA_WAIT:fresh_evidence_unavailable")
@@ -1049,6 +1058,8 @@ class UnattendedCoordinator:
                     if zero_dispatch_resume or self.quota_preparer is None
                     else self.quota_preparer(task)
                 )
+                if isinstance(feedback_identity, CatalogQuotaAdmission):
+                    catalog_quota, feedback_identity = feedback_identity, None
                 if skip_initial_auth:
                     if not self.autonomy.authorize(
                         window_id=window.id,
@@ -1067,6 +1078,7 @@ class UnattendedCoordinator:
                     lease_ms=self.claim_lease_ms,
                     expected_binding=task.binding_ref,
                     **({"feedback_identity": feedback_identity} if feedback_identity is not None else {}),
+                    **({"catalog_quota": catalog_quota} if catalog_quota is not None else {}),
                     **({"skip_quota_admission": True} if zero_dispatch_resume else {}),
                     **({"dispatch_permit": self._dispatch_allowed} if self.dispatch_permit is not None else {}),
                 )
@@ -1102,10 +1114,10 @@ class UnattendedCoordinator:
                     now = time.time()
                     until = _quota_hold_until(str(exc), now)
                     if until is not None:
-                        # Monotonic deadline: a wall-clock correction cannot stretch the bound.
+                        # A scoped timer cannot outlive the catalog that caused it.
                         hold_recheck[task_id] = (hold_identity, time.monotonic()
                                                  + min(until - now, QUOTA_HOLD_RECHECK_SECONDS),
-                                                 hold_generation)
+                                                 hold_generation, catalog_quota.authority if catalog_quota else None)
                     if self._last_error.startswith("QUOTA_WAIT"):
                         self._last_error = ""
                     continue
