@@ -897,6 +897,7 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
                                           else LIVENESS_SAME_UPSTREAM if upstream_keys(candidate).intersection(avoid_upstreams)
                                           else LIVENESS_CLEAN),
                            availability_rank=int(candidate.get("availability", {}).get("state") not in {"AVAILABLE", "READY"}),
+                           quota_wait_rank=int((candidate.get("quota_admission") or {}).get("decision") == "quota_wait"),
                            score=[quota_penalty, adjusted, -(success if success is not None else -1),
                                   speed if speed is not None else float("inf")],
                            **({"execution_reliability": reliability} if reliability is not None else {})))
@@ -906,7 +907,7 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
             apply_routing_feedback(ranked, account_feedback, now=now)
         except Exception:  # noqa: BLE001 - measured advice cannot replace hard admission
             pass
-    ranked.sort(key=lambda c: (c["availability_rank"], c["stall_rate_rank"], *c["score"], c["binding_id"]))
+    ranked.sort(key=lambda c: (c["availability_rank"], c["quota_wait_rank"], c["stall_rate_rank"], *c["score"], c["binding_id"]))
     if not ranked:
         error = _review_error(
             "review_not_independent" if artifact_review else "no_willing_model" if refused_models or "security_simulation" in needs else "no_runnable_model",
@@ -994,7 +995,7 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
                      and c["availability_rank"] == 0 and c["liveness_rank"] == LIVENESS_CLEAN]
         pool = preferred or pool
     if refused_models:
-        pool = sorted(pool, key=lambda c: (c["availability_rank"], c["refusal_risk"], c["score"][0], c["stall_rate_rank"], *c["score"][1:], c["binding_id"]))
+        pool = sorted(pool, key=lambda c: (c["availability_rank"], c["refusal_risk"], c["quota_wait_rank"], c["stall_rate_rank"], *c["score"], c["binding_id"]))
         pinned = None  # a refusal never sends the task back to its pinned author
     downgrade_fallback = False
     if failed_model and not pinned and not refused_models:

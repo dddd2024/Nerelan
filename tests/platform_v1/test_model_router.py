@@ -1595,8 +1595,10 @@ def test_review_stall_rate_and_step_avoidance_pick_third_qualifying_reviewer():
         # Production stores the bare classification without the colon sub-reason suffix.
         {"status": "FAILED", "failure_classification": "model_review_invalid_output", "at": now - 1200},
         {"status": "READY_FOR_REVIEW", "failure_classification": None, "at": now - 1600},
-        # Pre-execution failures like orphaned_preparation must not dilute the executed denominator.
+        # Pre-execution failures must not dilute the executed denominator.
         {"status": "FAILED", "failure_classification": "orphaned_preparation", "at": now - 2000},
+        {"status": "FAILED", "failure_classification": "binding_resolution_failed:binding_unavailable", "at": now - 2400},
+        {"status": "FAILED", "failure_classification": "stream_budget_exhausted_before_dispatch", "at": now - 2800},
     ]
     pool = [
         candidate("rev-a", "kimi-k3", "free", liveness_attempts=bad_review_attempts),
@@ -1636,8 +1638,10 @@ def test_goal_service_review_retry_accumulates_failed_reviewers_to_pick_third(tm
             "max_concurrent_tasks": 2, "max_tasks": 10, "max_retries": 5,
             "confirmation": "ACTIVATE",
         })
+        # Include tier-5 rev-a alongside tier-4 rev-b and tier-4 rev-c at difficulty 4:
+        # capability escalation must not bounce back to failed tier-5 rev-a while tier-4 rev-c qualifies.
         pool = [
-            candidate("rev-a", "kimi-k3", "free"),
+            candidate("rev-a", "opus", "free"),
             candidate("rev-b", "deepseek-v4-pro", "free"),
             candidate("rev-c", "sonnet", "subscription"),
         ]
@@ -1717,6 +1721,33 @@ def test_host_stall_rate_stats_tolerates_incomplete_sqlite_schema(monkeypatch, t
     host._task_store = SimpleNamespace(_conn=conn)
     assert host._stall_rate_stats({"binding_id": "cheap"}, kind="code", now=1_800_000_000.0) is None
     conn.close()
+
+
+def test_stall_rank_respects_hard_quota_wait_and_applies_during_refusal_redispatch():
+    now = 1_800_000_000.0
+    stalls = [
+        {"status": "FAILED", "failure_classification": "server_stream_stalled", "at": now - 600},
+        {"status": "FAILED", "failure_classification": "server_stream_stalled", "at": now - 1200},
+        {"status": "FAILED", "failure_classification": "server_stream_stalled", "at": now - 1800},
+        {"status": "READY_FOR_REVIEW", "failure_classification": None, "at": now - 2400},
+        {"status": "READY_FOR_REVIEW", "failure_classification": None, "at": now - 3000},
+        {"status": "READY_FOR_REVIEW", "failure_classification": None, "at": now - 3600},
+    ]
+    # Hard quota_wait must never beat a dispatchable route during retry paths.
+    retry_pool = [
+        candidate("held-clean", "sonnet", "free", quota={"decision": "switch", "reason": "limit_hit", "reset_at": now + 600}),
+        candidate("runnable-stally", "deepseek-v4-pro", "free", liveness_attempts=stalls),
+    ]
+    retry_res = choose(retry_pool, difficulty=4, kind="code", failed_model="glm-5.3", failed_tier=3, now=now)
+    assert retry_res["binding_ref"] == "runnable-stally"
+
+    # During refusal redispatch, a 0-stall route with a soft warning beats a 3/6-stall route.
+    refusal_pool = [
+        candidate("stally-free", "deepseek-v4-pro", "free", liveness_attempts=stalls),
+        candidate("warn-clean", "sonnet", "subscription", quota={"decision": "warn", "reason": "near_limit"}),
+    ]
+    refusal_res = choose(refusal_pool, difficulty=4, kind="code", refused_models=("glm-5.3",), now=now)
+    assert refusal_res["binding_ref"] == "warn-clean"
 
 
 def test_host_router_wires_7d_stall_rate_even_after_later_success(monkeypatch, tmp_path):

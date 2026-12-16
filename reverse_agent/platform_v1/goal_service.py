@@ -2642,12 +2642,13 @@ class GoalService:
                 try:
                     retry_args = {"refused_models": refused_models} if refused_models else {}
                     retry_args.update(self._review_authors(plan_task, goal, planned))
-                    # Non-model failures say nothing about capability: do not raise the tier floor.
+                    # Non-model and review-stall failures avoid earlier faulted reviewers at the
+                    # task's own floor rather than bouncing back via higher-tier escalation (#1937).
                     decision = self._resolve_with_review(plan_task, goal=goal,
                                                   failed_binding="" if (refusal or refused_models or unavailable
-                                                                        or no_reply or channel_fault)
+                                                                        or no_reply or channel_fault or review_stall_retry)
                                                   else failed.binding_ref,
-                                                  failed_tier=failed_tier if kind == "model" and not unavailable else 0,
+                                                  failed_tier=failed_tier if kind == "model" and not unavailable and not review_stall_retry else 0,
                                                   **avoid, **retry_args)
                 except TaskStoreError as exc:
                     if str(exc) == "review_not_independent":

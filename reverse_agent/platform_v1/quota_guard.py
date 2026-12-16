@@ -281,6 +281,16 @@ _PRE_EXECUTION_REFUSAL_PREFIXES = frozenset({
     "review_transport_unsupported",
     "owner_window_binding_outside_confirmed_pool",
     "blocked",
+    "binding_resolution_failed",
+    "stream_budget_usage_unknown_before_dispatch",
+    "stream_budget_exhausted_before_dispatch",
+    "model_review_connection_unsupported",
+    "model_review_sandbox_unsupported",
+    "review_diff_too_large",
+    "worktree_preparation_failed",
+    "executor_dispatch_failed",
+    "ambiguous_external_operation",
+    "paid_subscription_behind_gateway_blocked",
 })
 
 
