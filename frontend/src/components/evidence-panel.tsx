@@ -97,6 +97,51 @@ function EvidenceSummary({ evidence }: { evidence: EvidenceItem[] }) {
   );
 }
 
+const INVALID_REVIEW_OUTPUT = "ModelReviewInvalidOutput";
+
+function invalidReviewPresentation(detail: string | undefined, executionLabel: string) {
+  const legacy = (excerpt = "") => ({
+    canonical: false,
+    detail: "审查回复的诊断元数据不完整。",
+    excerpt,
+  });
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(detail ?? "");
+  } catch {
+    return legacy(detail);
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return legacy(typeof parsed === "string" ? parsed : "");
+  }
+  const {
+    version, evidence_kind, run_id, execution_id, binding_ref, selected_model,
+    reason, raw_response, raw_response_bytes, truncated, raw_response_digest,
+  } = parsed as Record<string, unknown>;
+  const excerpt = typeof raw_response === "string" ? raw_response : "";
+  if (
+    version !== 1 || evidence_kind !== INVALID_REVIEW_OUTPUT || execution_id !== executionLabel ||
+    [run_id, execution_id, binding_ref, selected_model].some((field) => typeof field !== "string" || !field.trim()) ||
+    typeof reason !== "string" || !/^model_review_invalid_output(?::[a-z][a-z0-9_]{0,63})?$/.test(reason) ||
+    typeof raw_response !== "string" ||
+    typeof raw_response_bytes !== "number" || !Number.isSafeInteger(raw_response_bytes) || raw_response_bytes < 0 ||
+    typeof truncated !== "boolean" ||
+    typeof raw_response_digest !== "string" || !/^[0-9a-f]{64}$/.test(raw_response_digest)
+  ) {
+    return legacy(excerpt);
+  }
+  return {
+    canonical: true,
+    detail: [
+      `原因：${reason}`,
+      `原始回复大小：${raw_response_bytes} 字节`,
+      truncated ? "保留记录已截断" : "保留记录未截断",
+      `宿主记录的原始回复 SHA-256：${raw_response_digest}`,
+    ].join(" · "),
+    excerpt,
+  };
+}
+
 function EvidenceRow({
   item,
   copiedId,
@@ -109,6 +154,10 @@ function EvidenceRow({
   const [showRaw, setShowRaw] = useState(false);
   const style = STATUS_STYLE[item.status];
   const looksLikeSha = /^[0-9a-f]{6,}$/i.test(item.value);
+  const invalidReview = item.category === INVALID_REVIEW_OUTPUT ? invalidReviewPresentation(item.detail, item.label) : null;
+  const detail = invalidReview ? invalidReview.detail : item.detail;
+  const raw = invalidReview ? invalidReview.excerpt : item.rawJson;
+  const canShowValue = !invalidReview || invalidReview.canonical;
 
   return (
     <div className="rounded-md border border-ra-border bg-ra-tertiary/50 p-2">
@@ -119,7 +168,7 @@ function EvidenceRow({
         <Badge className={cn(style.badge)}>{style.label}</Badge>
       </div>
       <div className="mt-1 flex items-center gap-2">
-        <span
+        {canShowValue ? <span
           className={cn(
             "font-mono text-xs text-ra-text-secondary",
             looksLikeSha && "truncate",
@@ -127,11 +176,11 @@ function EvidenceRow({
           title={looksLikeSha ? item.value : undefined}
         >
           {item.value}
-        </span>
-        {item.detail ? (
-          <span className="text-xs text-ra-text-tertiary">· {item.detail}</span>
+        </span> : null}
+        {detail ? (
+          <span className={cn("text-xs text-ra-text-tertiary", invalidReview && "min-w-0 break-all")}>· {detail}</span>
         ) : null}
-        {looksLikeSha && item.rawJson && (
+        {canShowValue && looksLikeSha && item.rawJson && (
           <button
             type="button"
             aria-label="复制 SHA"
@@ -151,7 +200,7 @@ function EvidenceRow({
           </span>
         ) : null}
       </div>
-      {item.rawJson ? (
+      {raw ? (
         <div className="mt-1">
           <button
             type="button"
@@ -164,7 +213,11 @@ function EvidenceRow({
             )}
             data-testid={`evidence-raw-toggle-${item.id}`}
           >
-            {showRaw ? "隐藏原始 JSON" : "显示原始 JSON"}
+            {invalidReview?.canonical
+              ? (showRaw ? "隐藏脱敏的审查回复" : "显示脱敏的审查回复")
+              : invalidReview
+                ? (showRaw ? "隐藏保留的审查记录" : "显示保留的审查记录")
+                : (showRaw ? "隐藏原始 JSON" : "显示原始 JSON")}
           </button>
           {showRaw ? (
             <pre
@@ -172,7 +225,7 @@ function EvidenceRow({
               data-testid={`evidence-raw-${item.id}`}
               className="mt-1 overflow-x-auto rounded-md border border-ra-border bg-ra-input p-2 font-mono text-xs text-ra-text-secondary"
             >
-              {item.rawJson}
+              {raw}
             </pre>
           ) : null}
         </div>
