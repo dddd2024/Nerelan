@@ -23,6 +23,11 @@ from typing import Any, Iterable, Mapping, Sequence
 from ..model_access.contracts import NATIVE_CLI_PROVIDERS
 from ..model_access.pricing import equivalent_cost
 from ..model_access.quota_forecast import guard, parse_time, worst
+from .model_availability import (
+    ACCOUNT_RESTRICTED_PATTERN,
+    PERIODIC_QUOTA_PATTERN,
+    SHORT_WINDOW_LIMIT_PATTERN,
+)
 
 
 def typical_task_units(records: Iterable[Mapping[str, Any]], binding_id: str, model_id: str) -> float | None:
@@ -152,20 +157,18 @@ QUOTA_EXHAUSTED_HOLD_MAX_SECONDS = 24 * 3600
 ACCOUNT_RESTRICTED_HOLD_SECONDS = 24 * 3600
 _EXECUTOR_REPORTED_EXHAUSTION = re.compile(r"\A\w+_nonzero:(?:exit=-?\d+:)?quota_exhausted\b")
 _ACCOUNT_RESTRICTED_RE = re.compile(
-    r"调用功能已暂时受限|账号存在异常调用|account\s+(?:is\s+)?(?:temporarily\s+)?restricted|account\s+(?:is\s+)?suspended",
+    ACCOUNT_RESTRICTED_PATTERN
+    + r"|account\s+(?:is\s+)?(?:temporarily\s+)?restricted|account\s+(?:is\s+)?suspended",
     re.IGNORECASE,
 )
 _SHORT_WINDOW_LIMIT_RE = re.compile(
-    r"\b(?:rpm|tpm)(?:/(?:rpm|tpm))?\s*(?:exhausted|limit)"
-    r"|inference\s+exceeds\s+(?:tpm|rpm)(?:/(?:tpm|rpm))?\s+limit"
-    r"|请求频率超限|频率超限|超出频率限制|调用频率超限|并发(?:数)?超限"
-    r"|too\s+many\s+requests\b.*\b(?:per\s+(?:minute|second)|rpm|tpm)\b",
+    SHORT_WINDOW_LIMIT_PATTERN
+    + r"|too\s+many\s+requests\b.*\b(?:per\s+(?:minute|second)|rpm|tpm)\b",
     re.IGNORECASE,
 )
 _PERIODIC_QUOTA_RE = re.compile(
-    r"\brequests?\s+(?:have\s+|has\s+)?exceeded\s+(?:the\s+|your\s+)?quota\b"
-    r"|\b(?:free\s+)?usage\s+limit\s+reached\b|\bout\s+of\s+its\s+allowance\b"
-    r"|\bquota\s+exceeded\b|\bplan\s+exhausted\b",
+    PERIODIC_QUOTA_PATTERN
+    + r"|\bquota\s+exceeded\b|\bplan\s+exhausted\b",
     re.IGNORECASE,
 )
 
@@ -209,12 +212,19 @@ def account_refusal_hold(classification: str, detail: str = "", *, consecutive_h
 
 def refusal_hold_from_history(rows: Iterable[Mapping[str, Any]], *, now: float,
                               quota: Mapping[str, Any] | None = None) -> dict[str, Any] | None:
-    """Compute active hold (with kind and consecutive doubling) from newest-first attempts."""
-    candidates: list[tuple[Mapping[str, Any], str, float]] = []
-    for row in rows:
+    """Compute active hold (with kind and consecutive doubling) from attempt history."""
+    timed: list[tuple[float, int, Mapping[str, Any]]] = []
+    for idx, row in enumerate(rows):
+        at = row.get("at")
+        if type(at) not in (int, float) or at > now:
+            continue
+        timed.append((float(at), idx, row))
+    timed.sort(key=lambda item: (-item[0], item[1]))
+    eligible: list[tuple[Mapping[str, Any], str, float, float | None]] = []
+    for hit_at, _, row in timed:
         status = row.get("status")
         if status in LIVENESS_SUCCESS_STATUSES:
-            break  # a later success clears the consecutive refusal streak
+            break  # a later success clears earlier fallback holds and consecutive streaks
         if status not in {"FAILED", "BLOCKED"}:
             continue
         cls = str(row.get("failure_classification") or "")
@@ -222,46 +232,57 @@ def refusal_hold_from_history(rows: Iterable[Mapping[str, Any]], *, now: float,
         kind = classify_account_refusal(cls, detail)
         if kind is None:
             continue
-        at = row.get("at")
-        if type(at) not in (int, float) or at > now:
+        if row.get("released") and kind != "account_restricted":
             continue
-        candidates.append((row, kind, float(at)))
-    if not candidates:
+        raw_stated = row.get("stated_reset_at")
+        stated = float(raw_stated) if type(raw_stated) in (int, float) and raw_stated > hit_at else None
+        if stated is not None and stated <= now:
+            continue
+        if stated is None and hit_at < now - 86400:
+            continue
+        eligible.append((row, kind, hit_at, stated))
+    if not eligible:
         return None
     streaks: dict[str, int] = {}
-    for _, kind, _ in candidates:
-        streaks[kind] = streaks.get(kind, 0) + 1
     best: dict[str, Any] | None = None
-    for row, kind, hit_at in candidates:
+    # Assign each row its cumulative consecutive count oldest-to-newest so an
+    # older fallback hit never retroactively borrows a newer hit's streak.
+    for row, kind, hit_at, stated in reversed(eligible):
+        streaks[kind] = streaks.get(kind, 0) + 1
+        streak = streaks[kind]
         cls = str(row.get("failure_classification") or "")
         detail = str(row.get("failure_detail") or "")
-        hold_seconds = account_refusal_hold(cls, detail, consecutive_hits=streaks[kind])
+        hold_seconds = account_refusal_hold(cls, detail, consecutive_hits=streak)
         assert hold_seconds is not None
-        stated = row.get("stated_reset_at")
-        if type(stated) in (int, float) and stated > hit_at:
-            until = float(stated)
-        elif hit_at >= now - 86400:
-            until = limit_hit_until(hit_at, quota, hold_seconds)
+        if stated is not None:
+            until = stated
         else:
-            continue
+            until = limit_hit_until(hit_at, quota, hold_seconds, limit_kind=kind)
         if until > now and (best is None or until > best["until"]):
             best = {
                 "kind": kind,
                 "until": until,
                 "hold_seconds": hold_seconds,
-                "consecutive_hits": streaks[kind],
+                "consecutive_hits": streak,
                 "hit_at": hit_at,
+                **({"owner_notice": "account_restricted"} if kind == "account_restricted" else {}),
             }
     return best
 
 
 def limit_hit_until(hit_at: float, quota: Mapping[str, Any] | None,
-                    hold_seconds: float = LIMIT_HIT_HOLD_SECONDS) -> float:
+                    hold_seconds: float = LIMIT_HIT_HOLD_SECONDS, *,
+                    limit_kind: str = "unknown") -> float:
     """Until when an account that just refused a run counts as exhausted.
 
     The earliest known window reset after the hit; otherwise a fixed hold. An estimate that
     the window has room again never overrides what the account actually answered.
+    Short-window tpm/rpm holds and account restrictions are not governed by periodic
+    account quota windows, so they always use ``hit_at + hold_seconds`` unless the
+    refusal itself carried a stated reset time.
     """
+    if limit_kind in {"short_window", "account_restricted"}:
+        return hit_at + hold_seconds
     resets = []
     for window in (quota or {}).get("windows", ()) if isinstance(quota, Mapping) else ():
         value = window.get("resets_at") if isinstance(window, Mapping) else None

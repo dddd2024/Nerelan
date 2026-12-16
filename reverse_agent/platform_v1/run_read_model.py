@@ -363,8 +363,21 @@ def _model_selection_description(metadata: Mapping[str, Any]) -> str:
             summary += ". Candidates: " + "; ".join(rows)
     exclusions = metadata.get("excluded_candidates")
     if isinstance(exclusions, list):
-        rows = [f"{_safe_text(row.get('model_id'), limit=128)}: {_safe_text(row.get('filter'), limit=128)}"
-                for row in exclusions[:10] if isinstance(row, Mapping)]
+        rows = []
+        for row in exclusions[:10]:
+            if not isinstance(row, Mapping):
+                continue
+            label = f"{_safe_text(row.get('model_id'), limit=128)}: {_safe_text(row.get('filter'), limit=128)}"
+            extra = []
+            if row.get("limit_kind"):
+                extra.append(_safe_text(row.get("limit_kind"), limit=64))
+            if row.get("until"):
+                extra.append(f"until {_safe_text(row.get('until'), limit=64)}")
+            if row.get("owner_notice"):
+                extra.append(f"notice={_safe_text(row.get('owner_notice'), limit=64)}")
+            if extra:
+                label += " (" + ", ".join(extra) + ")"
+            rows.append(label)
         if rows:
             summary += ". Excluded: " + "; ".join(rows)
     return summary
