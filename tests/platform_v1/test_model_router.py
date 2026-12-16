@@ -3787,3 +3787,244 @@ def test_goal_service_review_retry_avoids_earlier_unavailable_reviewer_after_rec
         assert "rev-a" in avoid_seen[-1] and "rev-b" in avoid_seen[-1]
     finally:
         store._conn.close()
+
+
+@pytest.mark.parametrize("second_cls", ["model_review_workspace_unverifiable", "model_review_input_mutation"])
+def test_host_ordinary_review_escalation_does_not_infer_stall_tier_from_prior_tier5_avoidance(monkeypatch, tmp_path, second_cls):
+    from datetime import datetime, timedelta, timezone
+    from reverse_agent.platform_v1 import artifact_handoff as artifacts
+    from reverse_agent.platform_v1.autonomy import AutonomyService
+    from reverse_agent.platform_v1.capability_registry import CapabilityRegistry
+    from reverse_agent.platform_v1.control_store import PlatformControlStore
+    from reverse_agent.platform_v1.goal_service import GoalService
+    from reverse_agent.platform_v1.run_store import TaskStore
+
+    host = fixture_host(monkeypatch, tmp_path)
+    store = TaskStore(tmp_path / f"host-esc-{second_cls}.sqlite3")
+    control = PlatformControlStore(store)
+    host._task_store = store
+    host._control_store = control
+    now_dt = datetime.now(timezone.utc)
+    autonomy = AutonomyService(control_store=control, capabilities=CapabilityRegistry())
+    window = autonomy.activate({
+        "policy_id": f"host-esc-{second_cls}", "policy_revision": 1, "owner_identity": "owner",
+        "starts_at": (now_dt - timedelta(seconds=5)).isoformat(),
+        "expires_at": (now_dt + timedelta(hours=1)).isoformat(),
+        "repositories": ["o/r"], "capabilities": ["execute_task", "validate_task"],
+        "max_concurrent_tasks": 2, "max_tasks": 10, "max_retries": 5,
+        "confirmation": "ACTIVATE",
+    })
+    # Configure 3 distinct review bindings on host: A (tier 5 opus), B (tier 3 gemini-flash), C (tier 4 deepseek-v4-pro).
+    conns = [
+        {"connection_id": f"c-{tag}", "name": tag, "provider": "openai-compatible",
+         "upstream_provider_id": None, "protocol_family": "openai",
+         "executor_provider_id": "openai-compatible", "account_ref": f"acct-{tag}",
+         "base_url": f"http://127.0.0.1:{port}/v1", "anthropic_base_url": None,
+         "auth_method": "none", "enabled": True, "credential_configured": False,
+         "secret_status": "not_applicable", "external_session_status": "not_applicable"}
+        for tag, port in (("a", 4001), ("b", 4002), ("c", 4003))
+    ]
+    bindings = [
+        {"binding_id": f"rev-{tag}", "name": f"rev-{tag}", "connection_id": f"c-{tag}",
+         "executor_id": "opencode", "model_id": model, "enabled": True,
+         "dispatch_block": "", "native_endpoint": "/chat/completions"}
+        for tag, model in (("a", "opus"), ("b", "gemini-flash"), ("c", "deepseek-v4-pro"))
+    ]
+    monkeypatch.setattr(host._store, "list_bindings_public", lambda: list(bindings))
+    monkeypatch.setattr(host._store, "list_connections_public", lambda: list(conns))
+    monkeypatch.setattr(host._store, "list_executors_public", lambda: [{"executor_id": "opencode", "operational": True}])
+    monkeypatch.setattr(host._store, "get_agent_roster_public", lambda: {"roles": {}})
+    monkeypatch.setattr(host, "_runnable_bindings", lambda: {"rev-a", "rev-b", "rev-c"})
+    monkeypatch.setattr(host, "_usage_profiles", lambda: {})
+    host._quota_check = lambda b, **kw: None
+
+    goals = GoalService(store=store, control_store=control, task_resolver=host._resolve_task_model)
+    try:
+        goal = goals.create({
+            "objective": "Host ordinary escalation without tier-5 floor leak",
+            "idempotency_key": f"host-esc-{second_cls}",
+            "repository": "o/r", "executor_kind": "opencode", "orchestration_mode": "agent_team",
+        })
+        control.save_goal_plan(
+            goal.id, expected_revision=1, spec_markdown="spec", plan_markdown="plan",
+            acceptance_criteria=["ok"],
+            tasks=[
+                {"id": "impl", "kind": "code", "title": "impl", "instruction": "code", "difficulty": 3,
+                 "validation_checks": [{"profile_id": "python_pytest", "working_directory": ".", "targets": ["test_app.py"]}]},
+                {"id": "rev", "kind": "review", "agent_role": "reviewer", "title": "rev", "instruction": "review",
+                 "difficulty": 3, "dependencies": ["impl"], "artifact_input": {"plan_task_id": "impl"},
+                 "validation_checks": [{"profile_id": "python_pytest", "working_directory": ".", "targets": ["test_app.py"]}]},
+            ],
+        )
+        goals.approve(goal.id, expected_revision=1)
+        control._conn.execute("UPDATE platform_goals SET status='RUNNING', window_id=? WHERE id=?", (window.id, goal.id))
+        prod = store.create_task(title="impl", repository="o/r", executor_kind="opencode", binding_ref="coder-1")
+        for st in ("PREPARING_WORKSPACE", "RUNNING", "VALIDATING", "READY_FOR_REVIEW"):
+            store.transition_to(prod.id, st)
+        store.append_usage_observation(
+            prod.id, observation_id=f"obs-hesc-{second_cls}", execution_id=prod.execution_id,
+            role="executor", model_id="glm-5.3", provider_id="local",
+            source_kind="assistant_message", source_id="s1", status="UNKNOWN",
+        )
+        control.link_goal_task(goal.id, goal_revision=1, plan_task_id="impl", task_id=prod.id, dependencies=(), seq=0)
+
+        # A (tier 5) fails invalid_output -> B (tier 3) selected -> B fails workspace_unverifiable/input_mutation -> must select C (tier 4), NOT block!
+        rev1 = store.create_task(title="rev1", repository="o/r", executor_kind="opencode", binding_ref="rev-a")
+        for st in ("PREPARING_WORKSPACE", "RUNNING", "FAILED"):
+            store.transition_to(rev1.id, st)
+        store._conn.execute(
+            "UPDATE tasks SET failure_classification='model_review_invalid_output', "
+            "failure_detail='model_review_invalid_output:not_json' WHERE id=?",
+            (rev1.id,),
+        )
+        control.link_goal_task(goal.id, goal_revision=1, plan_task_id="rev", task_id=rev1.id, dependencies=("impl",), seq=1)
+        g_approved = control.get_goal(goal.id)
+        store._bind_artifact_evidence(rev1.id, category=artifacts.CONTRACT_CATEGORY, label="approved_goal_artifact", document={
+            "version": 2, "task_id": rev1.id, "repository": "o/r", "goal_id": goal.id, "goal_revision": 1,
+            "goal_artifact_digest": g_approved.artifact_digest, "plan_task_id": "rev", "base_commit": "a" * 40,
+            "artifact_input": {"plan_task_id": "impl"}, "export_required": False, "capability": "validate_task",
+            "kind": "review", "agent_role": "reviewer", "validation_mode": "model_review",
+        })
+        store._conn.commit()
+
+        created1 = goals.escalate_failed_tasks(goal.id)
+        rev2_id = created1[0]["to_task_id"]
+        assert store.get_task(rev2_id).binding_ref == "rev-b"
+        store.add_event(rev2_id, event_type="MODEL_SELECTED", title="sel", description="", metadata={"tier": 3, "binding_ref": "rev-b"})
+
+        for st in ("PREPARING_WORKSPACE", "RUNNING", "FAILED"):
+            store.transition_to(rev2_id, st)
+        store._conn.execute(
+            "UPDATE tasks SET failure_classification=?, failure_detail=? WHERE id=?",
+            (second_cls, second_cls, rev2_id),
+        )
+        store._conn.commit()
+        created2 = goals.escalate_failed_tasks(goal.id)
+        assert len(created2) == 1
+        assert store.get_task(created2[0]["to_task_id"]).binding_ref == "rev-c"
+        assert store.get_task(rev2_id).status == "FAILED"
+    finally:
+        store._conn.close()
+
+
+def test_quota_held_review_reroute_preserves_prior_unavailable_reviewer_avoidance(tmp_path):
+    from datetime import datetime, timedelta, timezone
+    from reverse_agent.platform_v1 import artifact_handoff as artifacts
+    from reverse_agent.platform_v1.autonomy import AutonomyService
+    from reverse_agent.platform_v1.capability_registry import CapabilityRegistry
+    from reverse_agent.platform_v1.control_store import PlatformControlStore
+    from reverse_agent.platform_v1.goal_service import GoalService
+    from reverse_agent.platform_v1.run_store import TaskStore
+
+    now = 1_800_000_000.0
+    now_dt = datetime.now(timezone.utc)
+    store = TaskStore(tmp_path / "tasks-quota-reroute-rev.sqlite3")
+    control = PlatformControlStore(store)
+    autonomy = AutonomyService(control_store=control, capabilities=CapabilityRegistry())
+    window = autonomy.activate({
+        "policy_id": "quota-reroute-rev", "policy_revision": 1, "owner_identity": "owner",
+        "starts_at": (now_dt - timedelta(seconds=5)).isoformat(),
+        "expires_at": (now_dt + timedelta(hours=1)).isoformat(),
+        "repositories": ["o/r"], "capabilities": ["execute_task", "validate_task"],
+        "max_concurrent_tasks": 2, "max_tasks": 10, "max_retries": 5,
+        "confirmation": "ACTIVATE",
+    })
+    avoid_seen = []
+    a_available = {"flag": False}
+
+    def resolver(plan_task, **kw):
+        avoid_seen.append(tuple(kw.get("avoid_bindings", ())))
+        held = kw.get("quota_held_binding", "")
+        pool = [
+            {**candidate("rev-a", "opus", "free", executor="opencode"), "account_ref": "acct-a",
+             "availability": {"state": "AVAILABLE", "reason": "recovered"}
+             if a_available["flag"] else {"state": "UNAVAILABLE", "reason": "review_http_400"}},
+            {**candidate("rev-b", "deepseek-v4-pro", "free", executor="opencode"), "account_ref": "acct-b"},
+            {**candidate("rev-c", "kimi-k3", "subscription", executor="opencode"), "account_ref": "acct-c",
+             **({"quota_admission": {"decision": "quota_wait", "reason": "quota_capacity"}} if held == "rev-c" else {})},
+            {**candidate("rev-d", "sonnet", "subscription", executor="opencode"), "account_ref": "acct-d"},
+        ]
+        if held:
+            pool = [c for c in pool if c["binding_id"] != held]
+        return choose(
+            pool, difficulty=plan_task.difficulty, kind="review",
+            author_models=("glm-5.3",), avoid_bindings=kw.get("avoid_bindings", ()),
+            stall_tier=kw.get("stall_tier", 0), now=now,
+        )
+
+    goals = GoalService(store=store, control_store=control, task_resolver=resolver)
+    try:
+        goal = goals.create({
+            "objective": "Quota reroute preserves prior unavailable reviewer",
+            "idempotency_key": "quota-reroute-rev",
+            "repository": "o/r", "executor_kind": "opencode", "orchestration_mode": "agent_team",
+        })
+        control.save_goal_plan(
+            goal.id, expected_revision=1, spec_markdown="spec", plan_markdown="plan",
+            acceptance_criteria=["ok"],
+            tasks=[
+                {"id": "impl", "kind": "code", "title": "impl", "instruction": "code", "difficulty": 4,
+                 "validation_checks": [{"profile_id": "python_pytest", "working_directory": ".", "targets": ["test_app.py"]}]},
+                {"id": "rev", "kind": "review", "agent_role": "reviewer", "title": "rev", "instruction": "review",
+                 "difficulty": 4, "dependencies": ["impl"], "artifact_input": {"plan_task_id": "impl"},
+                 "validation_checks": [{"profile_id": "python_pytest", "working_directory": ".", "targets": ["test_app.py"]}]},
+            ],
+        )
+        goals.approve(goal.id, expected_revision=1)
+        control._conn.execute("UPDATE platform_goals SET status='RUNNING', window_id=? WHERE id=?", (window.id, goal.id))
+        prod = store.create_task(title="impl", repository="o/r", executor_kind="opencode", binding_ref="coder-1")
+        for st in ("PREPARING_WORKSPACE", "RUNNING", "VALIDATING", "READY_FOR_REVIEW"):
+            store.transition_to(prod.id, st)
+        store.append_usage_observation(
+            prod.id, observation_id="obs-qrr", execution_id=prod.execution_id,
+            role="executor", model_id="glm-5.3", provider_id="local",
+            source_kind="assistant_message", source_id="s1", status="UNKNOWN",
+        )
+        control.link_goal_task(goal.id, goal_revision=1, plan_task_id="impl", task_id=prod.id, dependencies=(), seq=0)
+
+        # 1. A unavailable -> B selected.
+        rev1 = store.create_task(title="rev1", repository="o/r", executor_kind="opencode", binding_ref="rev-a")
+        for st in ("PREPARING_WORKSPACE", "RUNNING", "FAILED"):
+            store.transition_to(rev1.id, st)
+        store._conn.execute(
+            "UPDATE tasks SET failure_classification='MODEL_UNAVAILABLE', failure_detail='MODEL_UNAVAILABLE:review_http_400' WHERE id=?",
+            (rev1.id,),
+        )
+        control.link_goal_task(goal.id, goal_revision=1, plan_task_id="rev", task_id=rev1.id, dependencies=("impl",), seq=1)
+        g_approved = control.get_goal(goal.id)
+        store._bind_artifact_evidence(rev1.id, category=artifacts.CONTRACT_CATEGORY, label="approved_goal_artifact", document={
+            "version": 2, "task_id": rev1.id, "repository": "o/r", "goal_id": goal.id, "goal_revision": 1,
+            "goal_artifact_digest": g_approved.artifact_digest, "plan_task_id": "rev", "base_commit": "a" * 40,
+            "artifact_input": {"plan_task_id": "impl"}, "export_required": False, "capability": "validate_task",
+            "kind": "review", "agent_role": "reviewer", "validation_mode": "model_review",
+        })
+        store._conn.commit()
+        rev2_id = goals.escalate_failed_tasks(goal.id)[0]["to_task_id"]
+        assert store.get_task(rev2_id).binding_ref == "rev-b"
+
+        # 2. A recovers, B fails invalid_output -> C selected.
+        a_available["flag"] = True
+        for st in ("PREPARING_WORKSPACE", "RUNNING", "FAILED"):
+            store.transition_to(rev2_id, st)
+        store._conn.execute(
+            "UPDATE tasks SET failure_classification='model_review_invalid_output', failure_detail='model_review_invalid_output:not_json' WHERE id=?",
+            (rev2_id,),
+        )
+        store._conn.commit()
+        rev3_id = goals.escalate_failed_tasks(goal.id)[0]["to_task_id"]
+        assert store.get_task(rev3_id).binding_ref == "rev-c"
+
+        # 3. C becomes quota-held -> _reroute_quota_held must avoid BOTH A and B and pick D!
+        store.add_event(rev3_id, event_type="MODEL_SELECTED", title="sel", description="",
+                        metadata={"binding_ref": "rev-c", "model_id": "kimi-k3", "tier": 4})
+        control.quota_hold = lambda tid: (
+            {"reason": "quota_capacity", "retry_after": (now_dt + timedelta(hours=1)).isoformat()}
+            if tid == rev3_id else None
+        )
+        planned_map = {raw["id"]: goals._normalize_task(raw, seq=seq) for seq, raw in enumerate(control.get_goal(goal.id).tasks)}
+        rerouted = goals._reroute_quota_held(control.get_goal(goal.id), planned_map)
+        assert len(rerouted) == 1
+        assert store.get_task(rev3_id).binding_ref == "rev-d"
+        assert "rev-a" in avoid_seen[-1] and "rev-b" in avoid_seen[-1]
+    finally:
+        store._conn.close()

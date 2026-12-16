@@ -1391,6 +1391,26 @@ class GoalService:
             and attempt.failure_detail in {"functional_implementation_missing", "artifact_consumer_implementation_missing"}
         ))
 
+    def _prior_failed_review_bindings(self, plan_task: PlannedTask, goal_revision: int,
+                                      history: Sequence[Mapping[str, Any]]) -> list[str]:
+        """Prior failed reviewer bindings for this step in the current goal revision (#1937)."""
+        from .artifact_handoff import _review_identity
+        if not _review_identity(plan_task.kind, getattr(plan_task, "agent_role", "")):
+            return []
+        refs: list[str] = []
+        for row in history:
+            if (row["plan_task_id"] != plan_task.id
+                    or int(row.get("goal_revision", goal_revision)) != goal_revision
+                    or not row.get("from_task_id")):
+                continue
+            try:
+                attempt = self.store.get_task(row["from_task_id"])
+            except TaskStoreError:
+                continue
+            if attempt.binding_ref and attempt.binding_ref not in refs:
+                refs.append(attempt.binding_ref)
+        return refs
+
     def _stall_reroute(self, plan_task: PlannedTask, goal: Any, planned: Mapping[str, PlannedTask],
                        failed: Any, history: Sequence[Mapping[str, Any]]) -> tuple[dict[str, Any] | None, str]:
         """Another eligible binding for a stalled step, or None with the reason (#1596).
@@ -1405,6 +1425,9 @@ class GoalService:
         avoided = [failed.binding_ref] + [ref for ref in stalled if ref != failed.binding_ref]
         no_change = [ref for ref in self._no_change_step_bindings(plan_task.id, goal.revision, history, earlier)
                      if ref not in avoided]
+        prior_review = [ref for ref in self._prior_failed_review_bindings(plan_task, goal.revision, history)
+                        if ref not in avoided and ref not in no_change]
+        soft_avoid = [*no_change, *prior_review]
         attempts = [failed] + earlier
         # The floor is the strongest tier this step was routed at: a stall never undoes an
         # escalation or moves the retained tree to a weaker model (#1596 review).
@@ -1414,10 +1437,10 @@ class GoalService:
         floor = max(tiers) if tiers else None
         try:
             review_args = self._review_authors(plan_task, goal, planned)
-            floor_args = {"stall_floor_bindings": tuple(avoided)} if no_change else {}
-            decision = self._resolve_with_review(plan_task, goal=goal, avoid_bindings=tuple(avoided + no_change),
+            floor_args = {"stall_floor_bindings": tuple(avoided)} if soft_avoid else {}
+            decision = self._resolve_with_review(plan_task, goal=goal, avoid_bindings=tuple(avoided + soft_avoid),
                                                  stall_tier=floor, **review_args, **floor_args)
-            if no_change and (decision.get("liveness") or {}).get("fallback"):
+            if soft_avoid and (decision.get("liveness") or {}).get("fallback"):
                 # Restore the original stall preference when soft avoidance left
                 # only fallback candidates. This pass cannot trigger a probe.
                 decision = self._resolve_with_review(plan_task, goal=goal, avoid_bindings=tuple(avoided),
@@ -1469,7 +1492,13 @@ class GoalService:
             held_tier = selected.get("tier")
             if history is None:
                 history = self._escalations(goal.id)
-            stalled = [ref for ref in self._stalled_step_bindings(plan_task.id, history)[0] if ref != task.binding_ref]
+            stalled = [
+                ref for ref in dict.fromkeys([
+                    *self._stalled_step_bindings(plan_task.id, history)[0],
+                    *self._prior_failed_review_bindings(plan_task, goal.revision, history),
+                ])
+                if ref != task.binding_ref
+            ]
             # Avoid the step's stalled bindings with the task's own floor: stall-tier rules stay with stall retries.
             avoid = {"avoid_bindings": tuple(stalled), "stall_tier": plan_task.difficulty} if stalled else {}
             try:
@@ -2634,17 +2663,7 @@ class GoalService:
                     is_review_step
                     and (no_reply or is_stall_outcome(failed.failure_classification, kind="review"))
                 )
-                prior_failed_reviewers = []
-                if is_review_step:
-                    for row in previous:
-                        if not row.get("from_task_id"):
-                            continue
-                        try:
-                            prev_attempt = self.store.get_task(row["from_task_id"])
-                        except TaskStoreError:
-                            continue
-                        if prev_attempt.binding_ref and prev_attempt.binding_ref not in prior_failed_reviewers:
-                            prior_failed_reviewers.append(prev_attempt.binding_ref)
+                prior_failed_reviewers = self._prior_failed_review_bindings(plan_task, goal.revision, history)
                 avoid = {}
                 if channel_fault or review_stall_retry:
                     stalled_refs, earlier = self._stalled_step_bindings(plan_task.id, history)
@@ -2660,9 +2679,10 @@ class GoalService:
                         *prior_failed_reviewers,
                     ]))
                     if avoid_refs:
-                        avoid = {"avoid_bindings": avoid_refs}
                         if unavailable or refusal or refused_models:
-                            avoid["stall_tier"] = plan_task.difficulty
+                            avoid = {"avoid_bindings": avoid_refs, "stall_tier": plan_task.difficulty}
+                        else:
+                            avoid = {"avoid_bindings": avoid_refs, "stall_floor_bindings": ()}
                 try:
                     retry_args = {"refused_models": refused_models} if refused_models else {}
                     retry_args.update(self._review_authors(plan_task, goal, planned))
