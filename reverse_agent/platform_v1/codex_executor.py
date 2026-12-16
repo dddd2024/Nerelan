@@ -902,10 +902,15 @@ class CodexExecutor:
             code_name = "quota_exhausted"
         elif raw_cls.startswith("MODEL_UNAVAILABLE"):
             code_name = raw_cls
-        elif terminal_detail and provider_rate_limit_reply(terminal_detail):
+        elif terminal_detail and (
+            provider_rate_limit_reply(terminal_detail)
+            or bool(re.search(r"(?i)\bapi\s+error\s*:\s*429\b|\brate_limit_error\b", terminal_detail))
+        ):
             code_name = limit_cls
         elif terminal_detail and no_credits_error(terminal_detail):
             code_name = "quota_exhausted"
+            if not no_credits_error(safe_detail):
+                safe_detail = _redact_review_text(f"402 Insufficient credits: {raw_terminal}", 300)
         elif terminal_detail:
             marker = model_refusal_error(terminal_detail) or next(
                 (m.replace(" ", "_") for m in MODEL_REFUSAL_MARKERS

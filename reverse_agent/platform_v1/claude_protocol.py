@@ -212,7 +212,7 @@ class ClaudeStreamJson:
                 raw_result = event.get("result")
                 if not raw_result and isinstance(event.get("structured_output"), (dict, list)):
                     raw_result = json.dumps(event["structured_output"])
-                redacted_plus = public_text(raw_result, 64 * 1024 + 1)
+                redacted_plus = public_text(raw_result, 64 * 1024 + 4)
                 redacted_bytes = redacted_plus.encode("utf-8")
                 was_truncated = len(redacted_bytes) > 64 * 1024
                 self.turn.final_text = (redacted_bytes[:64 * 1024].decode("utf-8", errors="ignore")

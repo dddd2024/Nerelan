@@ -460,7 +460,7 @@ class CodexJsonl:
             public: dict[str, Any] = {"type": kind, "item_type": public_text(item_type, 80)}
             if item_type == "agent_message":
                 raw_text = item.get("text")
-                redacted_plus = public_text(raw_text, 64 * 1024 + 1)
+                redacted_plus = public_text(raw_text, 64 * 1024 + 4)
                 redacted_bytes = redacted_plus.encode("utf-8")
                 was_truncated = len(redacted_bytes) > 64 * 1024
                 text = redacted_bytes[:64 * 1024].decode("utf-8", errors="ignore") if was_truncated else redacted_plus

@@ -1265,3 +1265,79 @@ def test_native_review_short_redacted_invalid_output_is_not_marked_truncated(rev
     assert doc["truncated"] is False
     assert doc["raw_response_bytes"] == len(short_secret_reply.encode("utf-8"))
     assert "sk-very-long-secret-token" not in doc["raw_response"]
+
+
+def test_native_review_text_only_api_error_429_and_late_billing_and_multibyte_truncation(review_setup, monkeypatch):
+    from reverse_agent.platform_v1.claude_executor import ClaudeCodeExecutor
+    from reverse_agent.platform_v1.claude_protocol import ClaudeStreamJson
+    from reverse_agent.platform_v1.codex_protocol import CodexJsonl
+    from reverse_agent.platform_v1.model_availability import no_credits_error
+
+    # 1. Text-only API Error: 429 without api_error_status classifies as usage_limit for both Codex and Claude Code.
+    text_429 = 'API Error: 429 {"error":{"type":"rate_limit_error","message":"Please retry later"}}'
+    store, router, _, consumer, _, _, _ = review_setup
+    resolution = SimpleNamespace(
+        binding_ref="local-test-binding", connection_id="c1", executor_id="codex",
+        provider_id="codex", model_id="gpt-5", auth_method="external_cli_session",
+        relay_required=False, external_session_status="available",
+    )
+
+    def _stream_text_429(self, prepared, prompt, parser, *, runtime_path=None):  # noqa: ARG001
+        payload = json.dumps({"type": "turn.failed", "error": {"message": text_429}}).encode("utf-8")
+        parser.feed(
+            b'{"type":"thread.started","thread_id":"thr-text-429"}\n'
+            b'{"type":"turn.started"}\n' + payload + b"\n"
+        )
+        return 1
+
+    def factory(**kwargs):
+        monkeypatch.setattr(codex_executor, "resolve_codex_cli", lambda *a, **k: "codex")
+        executor = codex_executor.CodexExecutor(
+            codex_exe="codex", binding_resolution=resolution, repo_dir=kwargs["repo_dir"],
+            base_ref=kwargs["base_ref"], sandbox="read-only",
+        )
+        monkeypatch.setattr(executor, "_require_ready", lambda *a: None)
+        monkeypatch.setattr(executor, "_verify_workspace", lambda *a: None)
+        monkeypatch.setattr(executor, "_stream", _stream_text_429.__get__(executor, codex_executor.CodexExecutor))
+        return executor
+
+    router.replace("codex", factory)
+    result = run_review(review_setup)
+    assert not result.success
+    assert result.failure_classification == "codex_usage_limit"
+
+    claude_parser = ClaudeStreamJson(None)
+    claude_payload = json.dumps({
+        "type": "result", "subtype": "error", "is_error": True, "result": text_429,
+    }).encode("utf-8")
+    claude_parser.feed(b'{"type":"system","subtype":"init","session_id":"s-429"}\n' + claude_payload + b"\n")
+    claude_turn = claude_parser.finish()
+    claude = ClaudeCodeExecutor(model_id="opus", sandbox="read-only")
+    claude_err = claude._review_failure(claude_turn.failure_classification, claude_turn.failure_detail)
+    assert str(claude_err) == "claude_code_usage_limit"
+
+    # 2. Late billing refusal after byte 300 keeps no_credits_error matchable in persisted failure_detail.
+    late_billing = ("prefix-" * 52) + " 402 Insufficient credits"
+    assert len(late_billing) > 350
+    codex = codex_executor.CodexExecutor(model_id="gpt-5", sandbox="read-only")
+    bill_err = codex._review_failure("codex_turn_failed", late_billing)
+    assert str(bill_err) == "quota_exhausted"
+    assert no_credits_error(bill_err.failure_detail)
+    assert len(bill_err.failure_detail.encode("utf-8")) <= 300
+
+    # 3. 65,539-byte multibyte UTF-8 response (final 3-byte char crosses 64 KiB) sets final_text_truncated=True in both parsers.
+    multibyte_text = ("A" * 65536) + "\u4e2d"
+    assert len(multibyte_text.encode("utf-8")) == 65539
+    cp = CodexJsonl(None)
+    cmsg = json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": multibyte_text}}).encode("utf-8")
+    cp.feed(b'{"type":"thread.started","thread_id":"thr-mb"}\n{"type":"turn.started"}\n' + cmsg + b'\n{"type":"turn.completed"}\n')
+    cturn = cp.finish()
+    assert cturn.final_text_truncated is True
+    assert cturn.final_text_raw_bytes == 65539
+
+    clp = ClaudeStreamJson(None)
+    clmsg = json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": multibyte_text}).encode("utf-8")
+    clp.feed(b'{"type":"system","subtype":"init","session_id":"s-mb"}\n' + clmsg + b"\n")
+    clturn = clp.finish()
+    assert clturn.final_text_truncated is True
+    assert clturn.final_text_raw_bytes == 65539
