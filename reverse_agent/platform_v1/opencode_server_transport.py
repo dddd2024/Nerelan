@@ -791,8 +791,11 @@ class OpenCodeServerClient:
             version = self.health(timeout=self._remaining(setup_deadline))
             stream = _DeadlineSSEStream(self._open_sse(
                 directory=directory, timeout=self._remaining(setup_deadline)))
-        except OpenCodeServerTransportError as exc:
-            exc.pre_prompt = True
+        except Exception as exc:
+            try:
+                exc.pre_prompt = True
+            except Exception:
+                pass
             raise
         session_id = ""
         resumed = False
@@ -1295,31 +1298,38 @@ def start_managed_server(
 ) -> ManagedOpenCodeServer:
     """Start one authenticated loopback server and return after health passes."""
 
-    password = secrets.token_urlsafe(32)
-    env = dict(child_env)
-    env["OPENCODE_SERVER_USERNAME"] = SERVER_USERNAME
-    env["OPENCODE_SERVER_PASSWORD"] = password
-    port = _reserve_loopback_port()
-    server_args = ["serve", "--hostname", "127.0.0.1", "--port", str(port)]
-    if is_cmd:
-        comspec = os.environ.get("COMSPEC", "cmd.exe")
-        argv = [comspec, "/d", "/s", "/c", cli_path, *server_args]
-    else:
-        argv = [cli_path, *server_args]
     try:
-        process = subprocess.Popen(
-            argv,
-            cwd=cwd,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            shell=False,
-        )
-    except (FileNotFoundError, OSError) as exc:
-        err = OpenCodeServerTransportError("server_process_start_failed")
-        err.pre_prompt = True
-        raise err from exc
+        password = secrets.token_urlsafe(32)
+        env = dict(child_env)
+        env["OPENCODE_SERVER_USERNAME"] = SERVER_USERNAME
+        env["OPENCODE_SERVER_PASSWORD"] = password
+        port = _reserve_loopback_port()
+        server_args = ["serve", "--hostname", "127.0.0.1", "--port", str(port)]
+        if is_cmd:
+            comspec = os.environ.get("COMSPEC", "cmd.exe")
+            argv = [comspec, "/d", "/s", "/c", cli_path, *server_args]
+        else:
+            argv = [cli_path, *server_args]
+        try:
+            process = subprocess.Popen(
+                argv,
+                cwd=cwd,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                shell=False,
+            )
+        except (FileNotFoundError, OSError) as exc:
+            err = OpenCodeServerTransportError("server_process_start_failed")
+            err.pre_prompt = True
+            raise err from exc
+    except Exception as exc:
+        try:
+            exc.pre_prompt = True
+        except Exception:
+            pass
+        raise
     client = OpenCodeServerClient(
         base_url=f"http://127.0.0.1:{port}",
         username=SERVER_USERNAME,

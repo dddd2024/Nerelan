@@ -2056,6 +2056,50 @@ def test_pre_prompt_vs_post_prompt_server_transport_failures_in_stall_rate(monke
         "failure_detail": setup_res.error,
     }) is False
 
+    # 6. OSError during start_managed_server port reservation and generic HTTP errors during health/SSE setup
+    #    must both carry pre_prompt=True so they never dilute the executed-attempt denominator.
+    monkeypatch.setattr(transport, "_reserve_loopback_port", lambda: (_ for _ in ()).throw(OSError("port bind denied")))
+    with pytest.raises(OSError) as port_exc:
+        transport.start_managed_server(
+            cli_path="opencode", is_cmd=False, cwd=str(tmp_path), child_env={}, timeout=5.0,
+        )
+    assert getattr(port_exc.value, "pre_prompt", False) is True
+
+    import http.client
+    bad_client = transport.OpenCodeServerClient(base_url="http://127.0.0.1:4096", username="u", password="p", timeout=5.0)
+    monkeypatch.setattr(bad_client, "health", lambda **kw: (_ for _ in ()).throw(http.client.BadStatusLine("EOF")))
+    with pytest.raises(http.client.BadStatusLine) as http_exc:
+        bad_client.run_role(
+            directory=str(tmp_path), title="bad-health", prompt="hi",
+            provider_id="p", model_id="m", agent="", usage_observer=lambda u: False,
+        )
+    assert getattr(http_exc.value, "pre_prompt", False) is True
+
+
+def test_codex_authored_review_transport_preference_respects_stall_rate_rank():
+    now = 1_800_000_000.0
+    stalls = [
+        {"status": "FAILED", "failure_classification": "model_review_invalid_output", "at": now - 600},
+        {"status": "FAILED", "failure_classification": "model_review_invalid_output", "at": now - 1200},
+        {"status": "FAILED", "failure_classification": "model_review_invalid_output", "at": now - 1800},
+        {"status": "READY_FOR_REVIEW", "failure_classification": "", "at": now - 2400},
+        {"status": "READY_FOR_REVIEW", "failure_classification": "", "at": now - 3000},
+        {"status": "READY_FOR_REVIEW", "failure_classification": "", "at": now - 3600},
+    ]
+    clean = [
+        {"status": "READY_FOR_REVIEW", "failure_classification": "", "at": now - 600 * (i + 1)}
+        for i in range(6)
+    ]
+    pool = [
+        candidate("toolless-stally", "opus", "free", executor="opencode", liveness_attempts=stalls),
+        candidate("codex-clean", "sonnet", "subscription", executor="codex", liveness_attempts=clean),
+    ]
+    res = choose(
+        pool, difficulty=5, kind="review",
+        author_models=("gpt-6.1-sol",), author_executors=("codex",), now=now,
+    )
+    assert res["binding_ref"] == "codex-clean"
+
 
 def test_goal_service_review_stall_retry_recognizes_agent_role_reviewer(tmp_path):
     from datetime import datetime, timedelta, timezone
