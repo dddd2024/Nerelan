@@ -21,6 +21,8 @@ from .run_store import TaskStoreError
 from .task_runtime import ExecutorRuntimeError
 
 CATEGORY = "ModelReview"
+INVALID_OUTPUT_CATEGORY = "ModelReviewInvalidOutput"
+INVALID_OUTPUT_MAX_BYTES = 16 * 1024
 MAX_DIFF_BYTES = 1024 * 1024
 REVIEW_CHECKLIST = {"version": "nerelan-review-v1", "items": [
     "Correctness against the approved objective and acceptance criteria",
@@ -70,7 +72,7 @@ NO_REPLY_CAUSES = frozenset({"timeout", "transport_error", "model_review_process
 # the HTTP status the tool-less transport received) before any reply reached the
 # host. It settles the RPC as a failure once and feeds the existing neutral_failure
 # and quota admission paths; it is never a review verdict.
-KNOWN_RATE_LIMIT_CAUSES = frozenset({"codex_usage_limit", "claude_code_usage_limit", "api_error_429"})
+KNOWN_RATE_LIMIT_CAUSES = frozenset({"codex_usage_limit", "claude_code_usage_limit", "api_error_429", "quota_exhausted"})
 # Untyped causes a pre-#1618 BLOCKED detail may name for a call with no reply.
 # Other names may come from host writes after a reply arrived, so stay held.
 LEGACY_NO_REPLY_CAUSES = NO_REPLY_CAUSES | frozenset({"TimeoutError", "OSError", "ConnectionError",
@@ -720,6 +722,55 @@ def _review_usage_status(units):
     return "PARTIAL" if any(known) else "UNKNOWN"
 
 
+def _redact_review_text(value: Any, limit: int) -> str:
+    """Scrub secrets and opaque credential tokens, normalizing surrogates before UTF-8 bounding."""
+    if not isinstance(value, str):
+        return ""
+    from .codex_protocol import public_text
+    from .run_read_model import _OPAQUE_SECRET_RE
+
+    safe = value.encode("utf-8", errors="replace").decode("utf-8")
+    redacted = _OPAQUE_SECRET_RE.sub("[REDACTED]", public_text(safe, len(safe.encode("utf-8")) + 4096))
+    return redacted.encode("utf-8")[:limit].decode("utf-8", errors="ignore")
+
+
+def _persist_invalid_output_evidence(
+    store, task_id, lease, task, selected_model, reason, raw_text,
+    *, raw_bytes: int | None = None, raw_digest: str = "", raw_truncated: bool = False,
+):
+    """Store a bounded, secret-redacted copy of an invalid review answer for diagnostics (#1943)."""
+    if not isinstance(raw_text, str):
+        return
+    from .codex_protocol import public_text
+    from .run_read_model import _OPAQUE_SECRET_RE
+
+    encoded_raw = raw_text.encode("utf-8", errors="replace")
+    safe = encoded_raw.decode("utf-8")
+    redacted = _OPAQUE_SECRET_RE.sub("[REDACTED]", public_text(safe, len(encoded_raw) + 4096))
+    redacted_bytes = redacted.encode("utf-8")
+    orig_bytes = raw_bytes if isinstance(raw_bytes, int) and raw_bytes >= 0 else len(encoded_raw)
+    orig_digest = (raw_digest if isinstance(raw_digest, str) and raw_digest
+                   else hashlib.sha256(encoded_raw).hexdigest())
+    truncated = len(redacted_bytes) > INVALID_OUTPUT_MAX_BYTES or bool(raw_truncated)
+    bounded = (redacted_bytes[:INVALID_OUTPUT_MAX_BYTES].decode("utf-8", errors="ignore")
+               if len(redacted_bytes) > INVALID_OUTPUT_MAX_BYTES else redacted)
+    doc = {
+        "version": 1,
+        "evidence_kind": INVALID_OUTPUT_CATEGORY,
+        "run_id": lease.run_id,
+        "execution_id": task.execution_id,
+        "binding_ref": task.binding_ref,
+        "selected_model": selected_model,
+        "reason": str(reason),
+        "raw_response": bounded,
+        "truncated": truncated,
+        "raw_response_bytes": orig_bytes,
+        "raw_response_digest": orig_digest,
+    }
+    store._bind_artifact_evidence(task_id, category=INVALID_OUTPUT_CATEGORY, label=task.execution_id,
+                                  document=doc, lease=lease)
+
+
 def execute_review(service, task_id, workspace_root, lease):
     from .durable_execution import _check_crash_seam
     from .task_execution import TaskExecutionOutcome
@@ -840,9 +891,19 @@ def execute_review(service, task_id, workspace_root, lease):
                 else:
                     reply = executor.execute_review_prepared(prepared, store, task_id=task_id, prompt=prompt)
             except Exception as exc:
+                if isinstance(exc, CompletionUnknown):
+                    raise
                 typed = isinstance(exc, (TaskStoreError, ExecutorRuntimeError))
                 cause = str(exc).split(":", 1)[0] if typed else type(exc).__name__
                 if typed and cause in KNOWN_CALL_FAILURES:
+                    if cause == "model_review_invalid_output":
+                        try:
+                            _persist_invalid_output_evidence(
+                                store, task_id, lease, task, selected_model,
+                                str(exc), getattr(exc, "raw_response", None),
+                            )
+                        except Exception:
+                            pass
                     store._reconcile_external_operation(operation_id=operation.operation_id,
                         external_operation_id="", result_state="failure",
                         run_id=lease.run_id, owner=lease.owner, epoch=lease.epoch)
@@ -874,9 +935,14 @@ def execute_review(service, task_id, workspace_root, lease):
                 store._reconcile_external_operation(operation_id=operation.operation_id,
                     external_operation_id="", result_state="failure",
                     run_id=lease.run_id, owner=lease.owner, epoch=lease.epoch)
+                detail_suffix = ""
+                if isinstance(exc, ExecutorRuntimeError):
+                    safe_detail = _redact_review_text(getattr(exc, "failure_detail", ""), 300)
+                    if safe_detail:
+                        detail_suffix = f"; cause_detail={safe_detail}"
                 raise TaskStoreError(f"{ABANDONED_NO_REPLY}:{cause}: reviewer call {operation.operation_id} "
                     "ended with no reply; its read-only intent is settled as a failure and the review "
-                    "retries in a new execution") from exc
+                    f"retries in a new execution{detail_suffix}") from exc
             _check_crash_seam("MODEL_REVIEW_AFTER_CALL")
             try:
                 if not isinstance(reply, dict):
@@ -888,8 +954,20 @@ def execute_review(service, task_id, workspace_root, lease):
                         or reply.get("execution_id") != task.execution_id):
                     raise TaskStoreError("review_not_independent")
                 result = parse_response(reply.get("response"))
-            except TaskStoreError:
+            except TaskStoreError as parse_exc:
                 # The reply arrived: its outcome is known even though it is unusable.
+                if (str(parse_exc).split(":", 1)[0] == "model_review_invalid_output"
+                        and isinstance(reply, dict) and isinstance(reply.get("response"), str)):
+                    try:
+                        _persist_invalid_output_evidence(
+                            store, task_id, lease, task, selected_model,
+                            str(parse_exc), reply["response"],
+                            raw_bytes=reply.get("response_raw_bytes"),
+                            raw_digest=reply.get("response_raw_digest", ""),
+                            raw_truncated=bool(reply.get("response_truncated")),
+                        )
+                    except Exception:
+                        pass
                 request_id = reply.get("request_id") if isinstance(reply, dict) else ""
                 store._reconcile_external_operation(operation_id=operation.operation_id,
                     external_operation_id=request_id if isinstance(request_id, str) else "",
@@ -949,6 +1027,12 @@ def execute_review(service, task_id, workspace_root, lease):
         elif isinstance(exc, (TaskStoreError, ExecutorRuntimeError, OSError, ValueError, TypeError, KeyError,
                               subprocess.SubprocessError)):
             reason = str(exc) if isinstance(exc, (TaskStoreError, ExecutorRuntimeError)) else "model_review_evidence_invalid"
+            if isinstance(exc, ExecutorRuntimeError):
+                extra_detail = getattr(exc, "failure_detail", "")
+                if isinstance(extra_detail, str) and extra_detail.strip():
+                    safe_detail = _redact_review_text(extra_detail.strip(), 300)
+                    if safe_detail and safe_detail not in reason:
+                        reason = f"{reason}: {safe_detail}"
             classification = reason.split(":", 1)[0]
         else:
             raise

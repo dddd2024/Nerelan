@@ -1645,7 +1645,8 @@ class TaskStore:
         import hashlib
         import json
 
-        if category not in {"ArtifactContract", "AcceptedArtifact", "ArtifactInput", "ModelReview", "ReviewRepair",
+        if category not in {"ArtifactContract", "AcceptedArtifact", "ArtifactInput", "ModelReview",
+                            "ModelReviewInvalidOutput", "ReviewRepair",
                             "FailedAttemptTree", "ContractFixup", "FailedTreeRestored", "AttemptDisposition",
                             "TimeoutCheckAttempt", "ConflictRepairAttempt", "ConflictRepairResolution",
                             "ConflictMergeBinding", "FunctionalContract"}:
