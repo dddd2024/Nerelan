@@ -243,14 +243,16 @@ def _codex_config_flags(gateway_base: str | None) -> list[str]:
 
 
 def build_codex_argv(cli: str, cwd: Path, model: str, sandbox: str, *, gateway_base: str | None = None,
-                     persist: bool = False) -> list[str]:
+                     persist: bool = False, output_schema: str = "") -> list[str]:
     if sandbox not in {"read-only", "workspace-write"}:
         raise ExecutorRuntimeError("codex_sandbox_invalid")
     model = validate_codex_model(model) if gateway_base is None else validate_gateway_model(model)
     # Only a Nerelan-owned CODEX_HOME (gateway runs) keeps sessions; the Owner's stays ephemeral.
     persistence = [] if persist and gateway_base is not None else ["--ephemeral"]
+    schema_flags = ["--output-schema", output_schema] if output_schema else []
     return [cli, "exec", "--ignore-user-config", *persistence, "--json", "--color", "never",
-            "--sandbox", sandbox, "--model", model, "--cd", str(cwd), *_codex_config_flags(gateway_base), "-"]
+            "--sandbox", sandbox, "--model", model, "--cd", str(cwd), *_codex_config_flags(gateway_base),
+            *schema_flags, "-"]
 
 
 SESSION_STARTED_TITLE = "Native session started"
@@ -557,7 +559,8 @@ class CodexExecutor:
             return build_codex_resume_argv(prepared.cli_path, self._model_id, self._sandbox, resume,
                                            gateway_base=self.gateway_base)
         return build_codex_argv(prepared.cli_path, prepared.worktree, self._model_id, self._sandbox,
-                                gateway_base=self.gateway_base, persist=self.gateway_base is not None)
+                                gateway_base=self.gateway_base, persist=self.gateway_base is not None,
+                                output_schema=getattr(self, "_output_schema", ""))
 
     def _child_env(self) -> dict[str, str]:
         env = codex_child_env(self._parent_env)
@@ -895,6 +898,13 @@ class CodexExecutor:
             code = self._stream(prepared, prompt, parser, runtime_path=runtime_path)
             turn = parser.finish()
         if code != 0 or turn.failed or turn.tool_launch_failed:
+            # A terminal rate limit the parser proved from the provider's own turn
+            # events keeps its typed classification as typed quota evidence; every
+            # other failure (process exit, protocol error, sandbox helper) keeps the
+            # generic class. No provider detail is carried: only the typed cause.
+            if (turn.failed and not turn.tool_launch_failed
+                    and turn.failure_classification == f"{self.KIND}_usage_limit"):
+                raise ExecutorRuntimeError(turn.failure_classification)
             raise ExecutorRuntimeError("model_review_process_failed")
         self._verify_workspace(prepared.worktree, prepared.base_sha)
         if not turn.thread_id:

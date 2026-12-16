@@ -208,7 +208,10 @@ class ClaudeStreamJson:
             self.turn.completed = subtype == "success" and not is_error
             self.turn.failed = not self.turn.completed
             if self.turn.completed:
-                self.turn.final_text = public_text(event.get("result"), 64 * 1024)
+                raw_result = event.get("result")
+                if not raw_result and isinstance(event.get("structured_output"), (dict, list)):
+                    raw_result = json.dumps(event["structured_output"])
+                self.turn.final_text = public_text(raw_result, 64 * 1024)
             else:
                 reason = subtype if isinstance(subtype, str) and subtype.replace("_", "").isalnum() else "error"
                 if reason == "success":

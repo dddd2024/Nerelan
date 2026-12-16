@@ -771,3 +771,334 @@ def test_fast_path_cannot_overwrite_first_plan_saved_at_the_same_revision(tmp_pa
     with pytest.raises(TaskStoreError, match="goal_changed_during_planning"):
         planner.start(goal.id, expected_revision=1, background=False, fast_path_spec=scope)
     assert goals.control_store.get_goal(goal.id).tasks[1]["difficulty"] == 5
+
+
+def test_auto_fast_path_plans_scoped_draft_r1_goal_and_skips_ineligible(tmp_path, monkeypatch):
+    goals, _ = _goals()
+    repo = tmp_path / "source"
+    repo.mkdir()
+    _git(repo, "init")
+    _git(repo, "remote", "add", "origin", "https://github.com/dddd2024/Nerelan.git")
+    (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_app.py").write_text("def test_ok(): assert True\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "init")
+    monkeypatch.delenv("REVERSE_AGENT_PROJECT_REGISTRY", raising=False)
+    monkeypatch.setenv("REVERSE_AGENT_REPO_DIR", str(repo))
+
+    calls = []
+    planner = AgentPlanner(
+        goal_service=goals,
+        roster_resolver=lambda role: ("opencode", "cheap"),
+        binding_model=lambda ref: "local/cheap",
+        repo_dir_for=lambda repository: str(repo),
+        runner=lambda **kw: calls.append(kw) or json.dumps(PLAN),
+        workspace_root=tmp_path / "workspaces",
+    )
+
+    scoped = goals.create({
+        "title": "Fix app value",
+        "objective": "Only touch `app.py` and `tests/test_app.py`.\nVerify with `tests/test_app.py`.",
+        "repository": "dddd2024/Nerelan",
+        "idempotency_key": "auto-fast-1",
+        "orchestration_mode": "agent_team",
+    })
+    status = planner.start(scoped.id, expected_revision=1, background=False)
+    assert status["status"] == "PLANNED"
+    assert status["planner"] == {"executor_kind": "host_fast_path", "binding_ref": "deterministic"}
+    assert status["usage_status"] == "confirmed_zero"
+    assert calls == []
+    saved = goals.control_store.get_goal(scoped.id)
+    assert [t["id"] for t in saved.tasks] == ["T001", "T002"]
+    assert saved.tasks[0]["allowed_paths"] == ["app.py", "tests/test_app.py"]
+
+    # Re-planning an already PLANNED goal does not re-trigger auto fast-path.
+    status_replan = planner.start(scoped.id, expected_revision=1, background=False)
+    assert status_replan["status"] == "PLANNED"
+    assert len(calls) == 1
+
+    # Opt-out fast_path_spec={} invokes the model planner.
+    opt_out = goals.create({
+        "title": "Fix app opt out",
+        "objective": "Only touch `app.py`.\nVerify with `tests/test_app.py`.",
+        "repository": "dddd2024/Nerelan",
+        "idempotency_key": "auto-fast-optout",
+        "orchestration_mode": "agent_team",
+    })
+    planner.start(opt_out.id, expected_revision=1, background=False, fast_path_spec={})
+    assert len(calls) == 2
+
+    # Unscoped, R2-sensitive, and research goals never use auto fast-path.
+    r2_goal = goals.create({
+        "title": "Edit AGENTS",
+        "objective": "Only touch `AGENTS.md`.\nVerify with `tests/test_app.py`.",
+        "repository": "dddd2024/Nerelan",
+        "idempotency_key": "auto-fast-r2",
+        "orchestration_mode": "agent_team",
+    })
+    planner.start(r2_goal.id, expected_revision=1, background=False)
+    assert len(calls) == 3
+
+    research_goal = goals.create({
+        "title": "Research goal",
+        "objective": "Only touch `app.py`.\nVerify with `tests/test_app.py`.",
+        "repository": "dddd2024/Nerelan",
+        "idempotency_key": "auto-fast-research",
+        "orchestration_mode": "agent_team",
+    })
+    goals.store._conn.execute(
+        "INSERT INTO platform_research_goal_sources (goal_id, campaign_id, round_number, repository, base_commit) "
+        "VALUES (?, 'camp', 1, 'dddd2024/Nerelan', ?)",
+        (research_goal.id, _git(repo, "rev-parse", "HEAD")),
+    )
+    goals.store._conn.commit()
+    planner.start(research_goal.id, expected_revision=1, background=False)
+    assert len(calls) == 4
+
+    # Frontend npm test without frontend/package.json does not use auto fast-path.
+    npm_missing = goals.create({
+        "title": "Fix frontend view",
+        "objective": "Only touch `frontend/src/App.tsx`.\nRun `npm test`.",
+        "repository": "dddd2024/Nerelan",
+        "idempotency_key": "auto-fast-npm-missing",
+        "orchestration_mode": "agent_team",
+    })
+    (repo / "frontend" / "src").mkdir(parents=True)
+    (repo / "frontend" / "src" / "App.tsx").write_text("export const App = 1;\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "frontend-no-pkg")
+    planner.start(npm_missing.id, expected_revision=1, background=False)
+    assert len(calls) == 5
+
+
+def test_agent_plan_http_route_triggers_auto_fast_path_for_scoped_draft(tmp_path):
+    import threading
+    from http.server import ThreadingHTTPServer
+    from urllib.request import Request, urlopen
+    from _local_client_fixture import client_headers, client_session
+    from reverse_agent.platform_v1.task_runtime import ExecutorRouter
+    from reverse_agent.platform_v1.task_service import _handler_factory
+
+    goals, _ = _goals()
+    repo = tmp_path / "source"
+    repo.mkdir()
+    _git(repo, "init")
+    _git(repo, "remote", "add", "origin", "https://github.com/dddd2024/Nerelan.git")
+    (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_app.py").write_text("def test_ok(): assert True\n", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "init")
+
+    calls = []
+    planner = AgentPlanner(
+        goal_service=goals,
+        roster_resolver=lambda role: ("opencode", "cheap"),
+        binding_model=lambda ref: "local/cheap",
+        repo_dir_for=lambda repository: str(repo),
+        runner=lambda **kw: calls.append(kw) or json.dumps(PLAN),
+        workspace_root=tmp_path / "workspaces",
+    )
+    goal = goals.create({
+        "title": "Scoped HTTP goal",
+        "objective": "Only touch `app.py`.\nVerify with `tests/test_app.py`.",
+        "repository": "dddd2024/Nerelan",
+        "idempotency_key": "http-auto-fast",
+        "orchestration_mode": "agent_team",
+    })
+    handler = _handler_factory(
+        goals.store, ExecutorRouter(), allowed_origin="http://localhost:5173",
+        execution_authority_sha="fixture-authority", planning_sha="fixture-plan",
+        control_store=goals.control_store, goal_service=goals, agent_planner=planner,
+        local_client_session=client_session(),
+    )
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        req = Request(
+            f"{base}/api/goals/{goal.id}/agent-plan",
+            method="POST",
+            data=json.dumps({"expected_revision": 1}).encode(),
+            headers=client_headers({"Content-Type": "application/json"}),
+        )
+        with urlopen(req, timeout=10) as response:
+            assert response.status == 202
+            body = json.load(response)
+        assert body["status"] == "PLANNED"
+        assert body["planner"] == {"executor_kind": "host_fast_path", "binding_ref": "deterministic"}
+        assert calls == []
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+def test_native_planner_gateway_bindings_and_structured_output_flags(tmp_path):
+    from types import SimpleNamespace
+    from reverse_agent.platform_v1.codex_executor import CodexExecutor
+    from reverse_agent.platform_v1.claude_executor import ClaudeCodeExecutor
+    from reverse_agent.platform_v1.agent_planner import planner_output_json_schema
+
+    schema = planner_output_json_schema()
+    assert schema["additionalProperties"] is False
+    assert set(schema["required"]) == {"tasks", "acceptance_criteria"}
+    assert schema["properties"]["tasks"]["items"]["additionalProperties"] is False
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    # 1. Gateway Codex planner accepts namespaced model_id and omits --output-schema.
+    gw_codex_res = SimpleNamespace(
+        binding_ref="magpie-codex", connection_id="c1", executor_id="codex",
+        provider_id="openai-compatible", model_id="group/nerelan-kimi-k3",
+        base_url="http://127.0.0.1:3425/v1", auth_method="none",
+        relay_required=False, external_session_status="not_required", gateway_mode=True,
+    )
+    seen_codex_gw = []
+    codex_events = [
+        {"type": "thread.started", "thread_id": "t-gw"},
+        {"type": "turn.started"},
+        {"type": "item.completed", "item": {"type": "agent_message", "text": json.dumps(PLAN)}},
+        {"type": "turn.completed"},
+    ]
+    codex_script = "import sys,json;sys.stdin.read();print(" + repr("\n".join(json.dumps(e) for e in codex_events)) + ")"
+    out_gw = run_planner_cli(
+        executor_kind="codex", model_id="group/nerelan-kimi-k3", repo_dir=str(repo), prompt="plan",
+        binding_resolution=gw_codex_res,
+        executor_factory=lambda **kw: CodexExecutor(
+            codex_exe=sys.executable, readiness_probe=lambda _: "managed_login_ready",
+            process_factory=lambda argv, **popen: (
+                seen_codex_gw.append(argv) or subprocess.Popen([sys.executable, "-u", "-c", codex_script], **popen)
+            ),
+            **kw,
+        ),
+    )
+    assert extract_plan(out_gw.text)["tasks"][0]["id"] == "T001"
+    assert "--output-schema" not in seen_codex_gw[0]
+
+    # 2. Official Codex planner passes --output-schema <temp_file> and deletes it after completion.
+    off_codex_res = SimpleNamespace(
+        binding_ref="chatgpt-codex", connection_id="c2", executor_id="codex",
+        provider_id="codex", model_id="gpt-6.1-sol",
+        base_url="", auth_method="external_cli_session",
+        relay_required=False, external_session_status="available", gateway_mode=False,
+    )
+    seen_codex_off = []
+    out_off = run_planner_cli(
+        executor_kind="codex", model_id="gpt-6.1-sol", repo_dir=str(repo), prompt="plan",
+        binding_resolution=off_codex_res,
+        executor_factory=lambda **kw: CodexExecutor(
+            codex_exe=sys.executable, readiness_probe=lambda _: "managed_login_ready",
+            process_factory=lambda argv, **popen: (
+                seen_codex_off.append(argv) or subprocess.Popen([sys.executable, "-u", "-c", codex_script], **popen)
+            ),
+            **kw,
+        ),
+    )
+    assert extract_plan(out_off.text)["tasks"][0]["id"] == "T001"
+    assert "--output-schema" in seen_codex_off[0]
+    schema_path = seen_codex_off[0][seen_codex_off[0].index("--output-schema") + 1]
+    assert not Path(schema_path).exists()
+
+    # 3. Gateway Claude planner accepts namespaced model_id and omits --json-schema.
+    gw_claude_res = SimpleNamespace(
+        binding_ref="magpie-claude", connection_id="c3", executor_id="claude_code",
+        provider_id="anthropic-compatible", model_id="group/nerelan-kimi-k3",
+        base_url="http://127.0.0.1:3425/anthropic", auth_method="none",
+        relay_required=False, external_session_status="not_required", gateway_mode=True,
+    )
+    seen_claude_gw = []
+    claude_events = [
+        {"type": "system", "subtype": "init", "session_id": "c-gw"},
+        {"type": "result", "subtype": "success", "is_error": False, "result": json.dumps(PLAN)},
+    ]
+    claude_script = "import sys,json;sys.stdin.read();print(" + repr("\n".join(json.dumps(e) for e in claude_events)) + ")"
+    out_cl_gw = run_planner_cli(
+        executor_kind="claude_code", model_id="group/nerelan-kimi-k3", repo_dir=str(repo), prompt="plan",
+        binding_resolution=gw_claude_res,
+        executor_factory=lambda **kw: ClaudeCodeExecutor(
+            claude_exe=sys.executable, readiness_probe=lambda _: "managed_login_ready",
+            process_factory=lambda argv, **popen: (
+                seen_claude_gw.append(argv) or subprocess.Popen([sys.executable, "-u", "-c", claude_script], **popen)
+            ),
+            **kw,
+        ),
+    )
+    assert extract_plan(out_cl_gw.text)["tasks"][0]["id"] == "T001"
+    assert "--json-schema" not in seen_claude_gw[0]
+
+    # 4. Official Claude planner passes --json-schema and parses structured_output.
+    seen_claude_off = []
+    claude_struct_events = [
+        {"type": "system", "subtype": "init", "session_id": "c-off"},
+        {"type": "result", "subtype": "success", "is_error": False, "result": "", "structured_output": PLAN},
+    ]
+    claude_struct_script = "import sys,json;sys.stdin.read();print(" + repr("\n".join(json.dumps(e) for e in claude_struct_events)) + ")"
+    out_cl_off = run_planner_cli(
+        executor_kind="claude_code", model_id="opus", repo_dir=str(repo), prompt="plan",
+        executor_factory=lambda **kw: ClaudeCodeExecutor(
+            claude_exe=sys.executable, readiness_probe=lambda _: "managed_login_ready",
+            process_factory=lambda argv, **popen: (
+                seen_claude_off.append(argv) or subprocess.Popen([sys.executable, "-u", "-c", claude_struct_script], **popen)
+            ),
+            **kw,
+        ),
+    )
+    assert extract_plan(out_cl_off.text)["tasks"][0]["id"] == "T001"
+    assert "--json-schema" in seen_claude_off[0]
+
+
+def test_agent_planner_passes_executor_kind_to_binding_context_for_codex(tmp_path):
+    from types import SimpleNamespace
+    goals, goal = _goals()
+    seen_ctx = []
+    planner = AgentPlanner(
+        goal_service=goals,
+        roster_resolver=lambda role: ("codex", "magpie-codex"),
+        binding_model=lambda ref: "group/nerelan-kimi-k3",
+        repo_dir_for=lambda repository: str(tmp_path / "source"),
+        runner=lambda **kw: seen_ctx.append(kw) or json.dumps(PLAN),
+        workspace_root=tmp_path / "workspaces",
+        binding_context=lambda ref, kind: (SimpleNamespace(binding_ref=ref, executor_id=kind), "lease-prov"),
+    )
+    repo = tmp_path / "source"
+    repo.mkdir()
+    _git(repo, "init")
+    (repo / "a.txt").write_text("x", encoding="utf-8")
+    _git(repo, "add", ".")
+    _git(repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "init")
+
+    status = planner.start(goal.id, expected_revision=1, background=False)
+    assert status["status"] == "PLANNED"
+    assert seen_ctx[0]["binding_resolution"].executor_id == "codex"
+    assert seen_ctx[0]["lease_provider"] == "lease-prov"
+
+
+def test_extract_plan_pydantic_omits_null_optionals_and_opencode_recovers_earlier_json():
+    from reverse_agent.platform_v1.agent_planner import _opencode_planner_final_text
+
+    nullable_payload = {
+        "tasks": [{
+            "id": "T001", "title": "Fix", "instruction": "Do fix", "agent_role": None,
+            "difficulty": 2, "kind": "code", "dependencies": [],
+            "validation_checks": None, "artifact_input": None,
+            "context_need": None, "needs": None, "allowed_paths": None,
+        }],
+        "acceptance_criteria": ["Passes"],
+    }
+    extracted = extract_plan(json.dumps(nullable_payload))
+    assert "agent_role" not in extracted["tasks"][0]
+    assert "allowed_paths" not in extracted["tasks"][0]
+    assert "validation_checks" not in extracted["tasks"][0]
+
+    with pytest.raises(TaskStoreError, match="agent_plan_task_invalid"):
+        extract_plan(json.dumps({"tasks": [{"id": "T001", "title": "x", "instruction": "y", "dependencies": "bad"}]}))
+
+    stdout = "\n".join([
+        json.dumps({"type": "text", "part": {"type": "text", "text": json.dumps(PLAN)}}),
+        json.dumps({"type": "text", "part": {"type": "text", "text": "Plan complete."}}),
+    ])
+    assert extract_plan(_opencode_planner_final_text(stdout))["tasks"][0]["id"] == "T001"

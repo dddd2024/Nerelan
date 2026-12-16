@@ -17,13 +17,20 @@ Requests are attached to task attempts by the conservative
 fully attributed carries ``None`` for the Magpie bases, so a comparison can
 exclude it rather than treating invisible spend as free.
 
-Read-only: no dispatch, no model call, no write except the optional usage cache.
+No dispatch or model calls. The planning-brief command reads a receipt CSV
+or an existing campaign database and writes two local files without a Goal.
 """
 from __future__ import annotations
 
+import argparse
+import csv
 import json
 import math
+import sqlite3
+import sys
 import time
+from collections import Counter
+from contextlib import closing
 from itertools import groupby
 from pathlib import Path
 from sqlite3 import Row
@@ -389,10 +396,141 @@ def run_doctor(*, last: str = "6h", limit: int = 200) -> dict[str, Any]:
     return report
 
 
-def main(argv: Optional[list[str]] = None) -> int:
-    import argparse
+def _brief_rows(args):
+    from .control_store import _RESEARCH_CAMPAIGN_GOALS
+
+    if args.csv:
+        if args.repository or args.campaign:
+            raise ValueError("CSV input cannot select a database campaign")
+        with args.csv.open(encoding="utf-8-sig", newline="") as stream:
+            reader = csv.DictReader(stream, strict=True)
+            header = reader.fieldnames or []
+            required = {"id", "round", "status", "error", "wall_ms", "input_units", "output_units"}
+            if not required.issubset(header) or len(header) != len(set(header)):
+                raise ValueError("invalid planning receipt header")
+            for row in reader:
+                if None in row or None in row.values():
+                    raise ValueError(f"incomplete CSV row {reader.line_num}")
+                yield row
+        return
+    if not args.campaign or not args.repository or not args.out:
+        raise ValueError("--db requires --repository, --campaign and --out")
+    prefix = args.campaign + "-round-"
+    with closing(sqlite3.connect(args.db.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA query_only=ON")
+        # The same Goal may appear in both binding tables. Count each receipt once.
+        yield from db.execute(_RESEARCH_CAMPAIGN_GOALS + """
+            SELECT DISTINCT p.id, g.round_number AS round, p.status, p.error,
+                   round(p.wall_seconds * 1000) AS wall_ms, p.input_units, p.output_units
+            FROM campaign_goals g JOIN platform_goal_planning_usage p ON p.goal_id=g.id
+            ORDER BY p.id
+        """, dict(repository=args.repository, campaign_id=args.campaign, prefix=prefix, pattern=prefix + "*"))
+
+
+def _brief_number(value):
+    if value is None or value == "":
+        return None
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    if not str(value).isascii() or not str(value).isdigit() or len(str(value)) > 19:
+        raise ValueError("expected a nonnegative integer or blank")
+    return int(value)
+
+
+def _planning_brief(receipts, bounds):
+    from .control_store import _sanitize_planning_error
+
+    attempts = {}
+    for raw in receipts:
+        row = {key: _brief_number(raw[key]) for key in ("id", "round", "input_units", "output_units", "wall_ms")}
+        if not row["id"] or not row["round"] or row["id"] in attempts:
+            raise ValueError("missing or duplicate receipt identity")
+        status, error = raw["status"], raw["error"] or ""
+        if status not in {"PLANNED", "FAILED", "RUNNING"} or error != _sanitize_planning_error(error):
+            raise ValueError("invalid planning status or error code")
+        attempts[row["id"]] = dict(row, status=status, error=error or "UNKNOWN")
+    rows = [row for row in attempts.values() if not bounds or bounds[0] <= row["round"] <= bounds[1]]
+    if not rows:
+        raise ValueError("no planning receipts in the requested range")
+    rounds = {row["round"] for row in rows}
+    counts = Counter(row["status"] for row in rows)
+    failed = [row for row in rows if row["status"] == "FAILED"]
+    reasons = Counter(row["error"] for row in failed)
+    top = max(reasons, key=reasons.get, default=None)  # first occurrence breaks a tie
+    top_rows = [row for row in failed if row["error"] == top]
+    report = dict(rounds=len(rounds), attempts=len(rows), planned=counts["PLANNED"], failed=len(failed),
+        unsettled=counts["RUNNING"], missing_usage=sum(
+            row["input_units"] is None or row["output_units"] is None for row in rows),
+        observed_failed_input=_planning_measure(failed, "input_units")["observed_subtotal"],
+        observed_failed_output=_planning_measure(failed, "output_units")["observed_subtotal"],
+        failed_ms=_planning_measure(failed, "wall_ms")["total"], top_error=top,
+        top_error_count=len(top_rows), top_error_ms=_planning_measure(top_rows, "wall_ms")["total"],
+        cash="UNKNOWN")  # cost_micro_units alone does not identify a cash debit
+    display = {key: value if value is not None else "UNKNOWN" for key, value in report.items()}
+    lines = [f"# 第 {min(rounds)} 至 {max(rounds)} 轮规划简报", "",
+        "共 {rounds} 轮，{attempts} 次尝试。生成计划 {planned} 次，失败 {failed} 次，另有 {unsettled} 次未结算。".format(**display)]
+    if top:
+        lines += ["", "最常见的失败是 `{top_error}`，共 {top_error_count} 次，累计 {top_error_ms} 毫秒。".format(**display),
+            "失败累计耗时 {failed_ms} 毫秒。已观测失败输入 {observed_failed_input}、输出 {observed_failed_output} Token。".format(**display)]
+    lines += ["", "全部记录中有 {missing_usage} 条缺少输入或输出计量。现金成本为 UNKNOWN。各次耗时相加不能代表可节省的时间。".format(**display)]
+    if top:
+        if top in {"quota_exhausted", "agent_planner_error:quota_exhausted"}:
+            action = "先暂停同一账户的重复尝试，核实额度恢复时间。有符合要求的其他账户时再换路。"
+        elif top == "artifact_input_requires_functional_checks":
+            action = "先核对交付依赖的两端。产出步骤和接收步骤都应列出可运行的校验，审查步骤也要列出。"
+        elif top == "invalid_functional_allowed_paths":
+            action = "先核对写入范围，使用仓库相对文件名或以 /** 结尾的目录规则。"
+        else:
+            action = f"先核对回执 {top_rows[0]['id']} 的失败步骤，再决定是否重试同类任务。"
+        lines += ["", action]
+    return report, "\n".join(lines) + "\n"
+
+
+def _brief_command(argv):
     parser = argparse.ArgumentParser(
-        description="Compare the accepted-only cost metric with all-in costs per basis (read-only).")
+        prog="cost_report planning-brief", description="从规划回执生成 summary.md 和 summary.json，无需模型。",
+        epilog="CSV 需包含 id, round, status, error, wall_ms, input_units, output_units。空白表示未知。")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--csv", type=Path, help="按行记录规划尝试的 UTF-8 CSV")
+    source.add_argument("--db", type=Path, help="现有 TaskStore，仅读取指定项目和科研任务")
+    parser.add_argument("--repository")
+    parser.add_argument("--campaign")
+    parser.add_argument("--rounds", type=int, nargs=2, metavar=("FIRST", "LAST"))
+    parser.add_argument("--out", type=Path, help="输出目录，默认与 CSV 同目录，不覆盖已有结果")
+    args = parser.parse_args(argv)
+    if args.rounds and not 1 <= args.rounds[0] <= args.rounds[1]:
+        parser.error("expected positive rounds in ascending order")
+    try:
+        report, text = _planning_brief(_brief_rows(args), args.rounds)
+        folder = args.out or args.csv.parent
+        files = {folder / "summary.json": json.dumps(report, ensure_ascii=False, indent=2) + "\n",
+                 folder / "summary.md": text}
+        folder.mkdir(exist_ok=True)
+        pending = {}
+        for path, content in files.items():
+            payload = content.encode("utf-8")
+            if path.is_symlink() or path.exists():
+                if path.is_symlink() or not path.is_file() or path.read_bytes() != payload:
+                    raise ValueError("output already exists with different contents, choose a new --out directory")
+            else:
+                pending[path] = payload
+        for path, payload in pending.items():
+            with path.open("xb") as stream:
+                stream.write(payload)
+    except (OSError, csv.Error, sqlite3.Error, ValueError) as exc:
+        parser.error(str(exc))
+    print(*files, sep="\n")
+    return 0
+
+
+def main(argv: Optional[list[str]] = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["planning-brief"]:
+        return _brief_command(argv[1:])
+    parser = argparse.ArgumentParser(
+        description="Compare the accepted-only cost metric with all-in costs per basis (read-only).",
+        epilog="For a local planning report use cost_report planning-brief --help.")
     parser.add_argument("--last", default="6h", help="Magpie usage window such as 2h, 90m, 7d")
     parser.add_argument("--from-cache", action="store_true", help="skip the CLI and reuse the cache")
     parser.add_argument("--limit", type=int, default=200, help="how many recent tasks and Goals to consider per readout")

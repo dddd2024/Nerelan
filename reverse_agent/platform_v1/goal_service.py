@@ -2099,6 +2099,14 @@ class GoalService:
                         continue
                     source_id = review_plan.artifact_input["plan_task_id"]
                     producer = self.store.get_task(links[source_id]["task_id"])
+                    landing = self.control_store.landing_progress(goal.id)
+                    if (landing is not None
+                            and (landing.get("phase") == "WAITING"
+                                 or landing.get("phase") == "BLOCKED" and not landing.get("parking_reason"))
+                            and landing.get("head_sha") == binding["producer"].get("commit")):
+                        comment = self.control_store.landing_operation(landing["identity"], "review_comment")
+                        if comment is None or comment.get("status") != "SUCCEEDED":
+                            continue
                     rounds = [row for row in history if int(row["goal_revision"]) == goal.revision
                               and row["plan_task_id"] == source_id and row["reason"].startswith("model_review_repair:")]
                     if (len(rounds) + 1 >= self.max_review_rounds
@@ -3563,6 +3571,9 @@ class GoalService:
             if paths:
                 validation = (f"\n\nRun the approved validation using {targets}. "
                               "Leave validation files outside the approved write paths unchanged.")
+            elif getattr(task, "capability", "") == "validate_task":
+                validation = (f"\n\nRun the approved validation using {targets}. "
+                              "Do not modify any files.")
             else:
                 validation = f"\n\nyour tests must be in exactly these files: {targets}"
         scope = "\n\nModify only the approved paths " + ", ".join(paths) + "." if paths else ""
