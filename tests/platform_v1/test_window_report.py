@@ -729,3 +729,72 @@ def test_agent_planner_unsettled_attempt_and_error_redaction_hold_lifecycle_inva
             assert locked_row["cost_equivalent_tokens"] is None
     finally:
         store._conn = real_conn
+
+
+@pytest.mark.parametrize(
+    "source_kind,status,input_units,price,expected_coverage,expected_cash",
+    [
+        ("assistant_message", "OBSERVED", 168, 0, "unknown", None),
+        ("step_finish", "OBSERVED", 168, 0, "unknown", None),
+        ("assistant_message", "OBSERVED", 168, None, "unknown", None),
+        ("assistant_message", "PARTIAL", None, 0, "unknown", None),
+        ("assistant_message", "OBSERVED", 0, 0, "observed", 0),
+        ("assistant_message", "OBSERVED", 168, 90, "observed", 90),
+        ("assistant_message", "PARTIAL", 168, 90, "partial", None),
+    ],
+)
+def test_accepted_delivery_cash_coverage_does_not_treat_unpriced_local_zero_as_exact(
+    tmp_path, source_kind, status, input_units, price, expected_coverage, expected_cash
+):
+    store, control, window, goal, task_id = _completed_task_window(tmp_path)
+    task = store.get_task(task_id)
+    store._conn.execute("UPDATE tasks SET status='READY_FOR_REVIEW' WHERE id=?", (task_id,))
+    store._conn.execute(
+        "INSERT INTO platform_landing_state (identity, repository, goal_id, pr_number, head_sha, "
+        "review_round, phase, next_attempt_ms) VALUES ('cash-fixture', ?, ?, 99, ?, 1, 'COMPLETE', 0)",
+        (goal.repository, goal.id, "c" * 40),
+    )
+    store.append_usage_observation(
+        task_id, observation_id="legacy-or-priced", execution_id=task.execution_id, role="executor",
+        model_id="fixture", provider_id="fixture", source_kind=source_kind,
+        source_id="fixed-receipt", status=status, input_units=input_units,
+        output_units=0, reasoning_units=0, cache_read_units=0, cache_write_units=0,
+        cost_micro_units=price,
+    )
+    report = build_report(control, store, window.id)
+    delivery, = report["accepted_delivery_costs"]
+    assert (delivery["cost_coverage"], delivery["cost_micro_units"]) == (expected_coverage, expected_cash)
+    assert delivery["measured_cost_micro_units"] == (90 if price == 90 else expected_cash)
+    assert report["cost_per_accepted_delivery"]["avg_cost_micro_units_per_delivery"] == expected_cash
+    assert store.list_usage_observations(task_id)[0].cost_micro_units == price
+    assert delivery["measured_tokens"] == (input_units or 0)
+
+
+def test_accepted_delivery_cash_keeps_explicit_priced_gateway_zero(tmp_path):
+    from reverse_agent.model_access.magpie_usage import parse_usage_request
+    from reverse_agent.platform_v1.real_settlement import reconcile_task_usage_from_magpie
+
+    store, control, window, goal, task_id = _completed_task_window(tmp_path)
+    task = store.get_task(task_id)
+    store._conn.execute("UPDATE tasks SET status='READY_FOR_REVIEW' WHERE id=?", (task_id,))
+    store._conn.execute(
+        "INSERT INTO platform_landing_state (identity, repository, goal_id, pr_number, head_sha, "
+        "review_round, phase, next_attempt_ms) VALUES ('cash-fixture', ?, ?, 99, ?, 1, 'COMPLETE', 0)",
+        (goal.repository, goal.id, "c" * 40),
+    )
+    store.add_event(task_id, event_type="EXECUTOR_COMPLETED", title="Synthetic request",
+                    metadata={"request_id": "same-exact-request"})
+    receipt = parse_usage_request({
+        "rid": "same-exact-request", "providerAccount": "fixture-account", "model": "fixture",
+        "t": "2026-12-14T00:00:00Z", "priced": True, "cost": 0,
+        "in": 20, "out": 40, "reasoning": 8, "cache_read": 100, "cache_write": 0, "cache_write_1h": 0,
+    })
+    settlement = reconcile_task_usage_from_magpie(store, task, usage_rows=[receipt])
+    assert settlement["status"] == "reconciled"
+    assert settlement["requests"] == 1
+    assert settlement["cost_micro_units"] == 0
+    report = build_report(control, store, window.id)
+    delivery, = report["accepted_delivery_costs"]
+    assert (delivery["usage_coverage"], delivery["total_tokens"]) == ("observed", 168)
+    assert (delivery["cost_coverage"], delivery["cost_micro_units"]) == ("observed", 0)
+    assert report["cost_per_accepted_delivery"]["avg_cost_micro_units_per_delivery"] == 0
