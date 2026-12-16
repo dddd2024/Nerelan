@@ -2634,20 +2634,35 @@ class GoalService:
                     is_review_step
                     and (no_reply or is_stall_outcome(failed.failure_classification, kind="review"))
                 )
+                prior_failed_reviewers = []
+                if is_review_step:
+                    for row in previous:
+                        if not row.get("from_task_id"):
+                            continue
+                        try:
+                            prev_attempt = self.store.get_task(row["from_task_id"])
+                        except TaskStoreError:
+                            continue
+                        if prev_attempt.binding_ref and prev_attempt.binding_ref not in prior_failed_reviewers:
+                            prior_failed_reviewers.append(prev_attempt.binding_ref)
                 avoid = {}
                 if channel_fault or review_stall_retry:
                     stalled_refs, earlier = self._stalled_step_bindings(plan_task.id, history)
                     no_change = self._no_change_step_bindings(plan_task.id, goal.revision, history, earlier)
                     avoid = {"avoid_bindings": tuple(dict.fromkeys([
-                        failed.binding_ref, *stalled_refs, *no_change,
+                        failed.binding_ref, *stalled_refs, *prior_failed_reviewers, *no_change,
                     ])), "stall_tier": plan_task.difficulty}
-                elif is_review_step and (unavailable or refusal or refused_models):
+                elif is_review_step:
                     stalled_refs, _ = self._stalled_step_bindings(plan_task.id, history)
-                    avoid_refs = tuple(dict.fromkeys(
-                        ([failed.binding_ref, *stalled_refs] if unavailable else stalled_refs)
-                    ))
+                    avoid_refs = tuple(dict.fromkeys([
+                        *([failed.binding_ref] if unavailable else ()),
+                        *stalled_refs,
+                        *prior_failed_reviewers,
+                    ]))
                     if avoid_refs:
-                        avoid = {"avoid_bindings": avoid_refs, "stall_tier": plan_task.difficulty}
+                        avoid = {"avoid_bindings": avoid_refs}
+                        if unavailable or refusal or refused_models:
+                            avoid["stall_tier"] = plan_task.difficulty
                 try:
                     retry_args = {"refused_models": refused_models} if refused_models else {}
                     retry_args.update(self._review_authors(plan_task, goal, planned))
