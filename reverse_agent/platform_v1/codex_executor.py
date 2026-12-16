@@ -1033,12 +1033,15 @@ class CodexExecutor:
                 return code
             # Only retry if the child CLI never started a session or emitted any event
             # (zero model calls, zero workspace mutation) and stderr proves a 1326 launch error.
-            if (attempt < _SANDBOX_1326_MAX_RETRIES
-                    and not getattr(parser.turn, "thread_id", "")
+            if (not getattr(parser.turn, "thread_id", "")
                     and getattr(parser, "_events", 0) == 0
                     and _is_transient_sandbox_1326(stderr_tail)):
-                time.sleep(_SANDBOX_1326_BACKOFF_SECONDS[min(attempt, len(_SANDBOX_1326_BACKOFF_SECONDS) - 1)])
-                continue
+                if attempt < _SANDBOX_1326_MAX_RETRIES:
+                    time.sleep(_SANDBOX_1326_BACKOFF_SECONDS[min(attempt, len(_SANDBOX_1326_BACKOFF_SECONDS) - 1)])
+                    continue
+                err = ExecutorRuntimeError(self._e("process_start_failed"))
+                err.pre_prompt = True
+                raise err
             return code
         return code
 

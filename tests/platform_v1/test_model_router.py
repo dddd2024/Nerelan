@@ -3120,3 +3120,232 @@ def test_pre_dispatch_artifact_admission_and_structured_phase_preserve_review_se
             exploration_budget=0, allow_paid=True, now=now_ts,
         )
         assert chosen["binding_ref"] == "clean"
+
+
+def test_post_prompt_workspace_unverifiable_counts_as_executed_attempt(monkeypatch, tmp_path):
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import patch
+    from reverse_agent.platform_v1 import model_review, model_review_transport
+    from reverse_agent.platform_v1.quota_guard import is_executed_attempt
+    from reverse_agent.platform_v1.run_store import TaskStore
+
+    host = fixture_host(monkeypatch, tmp_path)
+    store = TaskStore(tmp_path / "tasks.sqlite3")
+    host._task_store = store
+    now_dt = datetime.now(timezone.utc)
+
+    # Seed 3 stalls + 7 successes = 3/10 (0.30 -> high_stall=True) on "cheap".
+    base_rows = (
+        [("FAILED", "model_review_abandoned_no_reply", "model_review_abandoned_no_reply:timeout: no reply")] * 3
+        + [("READY_FOR_REVIEW", "", "")] * 7
+    )
+    for idx, (st, cls, det) in enumerate(base_rows):
+        t = store.create_task(title=f"post-ws-{idx}", repository="owner/repo",
+                              executor_kind="opencode", binding_ref="cheap")
+        ts = (now_dt - timedelta(hours=12 - idx)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        store._conn.execute(
+            "UPDATE tasks SET status=?, failure_classification=?, failure_detail=?, "
+            "created_at=?, updated_at=?, failure_at=? WHERE id=?",
+            (st, cls, det, ts, ts, ts if st == "FAILED" else "", t.id),
+        )
+    store._conn.commit()
+
+    task = store.create_task(title="rev-post-ws", repository="owner/repo",
+                             executor_kind="opencode", binding_ref="cheap")
+    lease = store._acquire_durable_lease(
+        task_id=task.id, execution_id=task.execution_id, lease_owner="test-owner",
+    )
+    res_obj = SimpleNamespace(
+        binding_ref="cheap", connection_id="c1", executor_id="opencode",
+        provider_id="p", model_id="p/reviewer-model", auth_method="api_key",
+        relay_required=True, native_endpoint="/chat/completions",
+        base_url="https://api.example.com/v1",
+    )
+    binding = {
+        "goal_id": "g1", "plan_task_id": "T2", "base_commit": "a" * 40,
+        "producer": {"task_id": task.id, "commit": "b" * 40, "tree": "c" * 40},
+    }
+    planned = SimpleNamespace(instruction="review", validation_checks=())
+    goal = SimpleNamespace(objective="obj", spec_markdown="spec")
+    service = SimpleNamespace(
+        store=store,
+        lease_provider=lambda _r: None,
+        _build_executor_kwargs=lambda _t: {"binding_resolution": res_obj},
+        _trusted_authority_sha=lambda: "a" * 40,
+        _trusted_planning_sha=lambda: "a" * 40,
+    )
+    ws = tmp_path / f"ws-{task.id}"
+    ws.mkdir()
+    ws_id = {"head": "b" * 40, "tree": "c" * 40, "status": "", "diff": ""}
+    ws_calls = {"n": 0}
+
+    def _ws_identity(_root):
+        ws_calls["n"] += 1
+        if ws_calls["n"] == 1:
+            return ws_id
+        raise TaskStoreError("model_review_workspace_unverifiable")
+
+    reply = {
+        "response": json.dumps({"verdict": "ACCEPT", "findings": []}),
+        "actual_models": ["p/reviewer-model"],
+        "request_id": "req-post-ws-1",
+        "usage": {
+            "input_units": 100, "output_units": 10,
+            "reasoning_units": 0, "cache_read_units": 0, "cache_write_units": 0,
+        },
+        "quota_observations": [],
+    }
+    with patch.object(model_review.artifacts, "bind_consumer_input", return_value=binding), \
+         patch.object(model_review.artifacts, "model_review_input", return_value=binding), \
+         patch.object(model_review, "review_authors", return_value=(goal, planned, ("author/m",))), \
+         patch.object(model_review_transport, "validate_connection", return_value=None), \
+         patch.object(model_review, "prepare_artifact", return_value=ws), \
+         patch.object(model_review, "workspace_identity", side_effect=_ws_identity), \
+         patch.object(model_review, "exact_diff", return_value="diff"), \
+         patch.object(model_review, "_base_agents_context", return_value=""), \
+         patch.object(model_review_transport, "review", return_value=dict(reply)):
+        model_review.execute_review(service, task.id, str(tmp_path), lease)
+
+    persisted = store.get_task(task.id)
+    assert persisted.status == "FAILED"
+    assert persisted.failure_classification == "model_review_workspace_unverifiable"
+    assert any(ev.metadata.get("dispatch_phase") == "post_prompt" for ev in store.get_events(task.id))
+
+    now_ts = datetime.now(timezone.utc).timestamp()
+    stats = host._stall_rate_stats({"binding_id": "cheap"}, kind="review", now=now_ts)
+    assert stats is not None and stats["stalls"] == 3 and stats["attempts"] == 11 and stats["high_stall"] is False
+
+    stalled_cand = {**candidate("cheap", "m1", "free", executor="opencode"), "stall_stats": stats, "account_ref": "acct-a"}
+    clean_cand = {
+        **candidate("clean", "m2", "subscription", executor="opencode"),
+        "stall_stats": {"stalls": 0, "attempts": 6, "rate": 0.0, "high_stall": False, "median_stall_seconds": None},
+        "account_ref": "acct-b",
+    }
+    for ordered in ([stalled_cand, clean_cand], [clean_cand, stalled_cand]):
+        chosen = select_model(
+            ordered, difficulty=2, kind="review", author_models=("author/m",),
+            exploration_budget=0, allow_paid=True, now=now_ts,
+        )
+        assert chosen["binding_ref"] == "cheap"
+
+    # Quota/unavailable refusals remain excluded even with post_prompt metadata.
+    for cls in ("api_error_429", "quota_exhausted", "MODEL_UNAVAILABLE:review_http_404"):
+        assert is_executed_attempt({
+            "status": "FAILED", "failure_classification": cls, "dispatch_phase": "post_prompt",
+        }) is False
+
+
+def test_sandbox_1326_retry_exhaustion_preserves_pre_prompt_while_post_session_counts(monkeypatch, tmp_path):
+    import io
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import patch
+    from reverse_agent.platform_v1 import codex_executor, model_review
+    from reverse_agent.platform_v1.codex_executor import CodexExecutor, CodexPreparedContext
+    from reverse_agent.platform_v1.run_store import TaskStore
+
+    monkeypatch.setattr("reverse_agent.platform_v1.functional_validation._terminate", lambda proc, job: None)
+    monkeypatch.setattr("reverse_agent.platform_v1.codex_executor._new_job", lambda: None)
+    monkeypatch.setattr("reverse_agent.platform_v1.codex_executor._SANDBOX_1326_BACKOFF_SECONDS", (0.0, 0.0))
+
+    class _FakeProc:
+        def __init__(self, rc, stdout=b"", stderr=b""):
+            self._rc = rc
+            self.stdin = io.BytesIO()
+            self.stdout = io.BytesIO(stdout)
+            self.stderr = io.BytesIO(stderr)
+            self.pid = 4321
+        def poll(self):
+            return self._rc
+        def wait(self, timeout=None):  # noqa: ARG002
+            return self._rc
+        def kill(self):
+            pass
+
+    base_sha = "a" * 40
+    host = fixture_host(monkeypatch, tmp_path)
+    store = TaskStore(tmp_path / "tasks.sqlite3")
+    host._task_store = store
+    now_dt = datetime.now(timezone.utc)
+
+    # Seed 1 stall + 3 successes = 1/4 (0.25 -> high_stall=False) on "cheap".
+    seed_rows = [
+        ("FAILED", "model_review_abandoned_no_reply", "model_review_abandoned_no_reply:codex_timeout: no reply"),
+        ("READY_FOR_REVIEW", "", ""),
+        ("READY_FOR_REVIEW", "", ""),
+        ("READY_FOR_REVIEW", "", ""),
+    ]
+    for idx, (st, cls, det) in enumerate(seed_rows):
+        t = store.create_task(title=f"s1326-{idx}", repository="owner/repo",
+                              executor_kind="codex", binding_ref="cheap")
+        ts = (now_dt - timedelta(hours=8 - idx)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        store._conn.execute(
+            "UPDATE tasks SET status=?, failure_classification=?, failure_detail=?, "
+            "created_at=?, updated_at=?, failure_at=? WHERE id=?",
+            (st, cls, det, ts, ts, ts if st == "FAILED" else "", t.id),
+        )
+    store._conn.commit()
+
+    def _run_native_review(stdout_bytes: bytes):
+        task = store.create_task(title="rev-1326", repository="owner/repo",
+                                 executor_kind="codex", binding_ref="cheap")
+        ws = tmp_path / task.id
+        ws.mkdir()
+        lease = store._acquire_durable_lease(
+            task_id=task.id, execution_id=task.execution_id, lease_owner="test-owner",
+        )
+        res_obj = SimpleNamespace(
+            binding_ref="cheap", connection_id="c1", executor_id="codex",
+            provider_id="openai", model_id="gpt-5.4", auth_method="external_cli_session",
+            external_session_status="available", relay_required=False,
+        )
+        ex = CodexExecutor(
+            model_id="gpt-5.4", repo_dir=str(tmp_path), base_ref=base_sha,
+            sandbox="read-only",
+            process_factory=lambda *a, **kw: _FakeProc(
+                1, stdout=stdout_bytes, stderr=b"CreateProcessWithLogonW failed: os error 1326\n",
+            ),
+            readiness_probe=lambda _cli: "managed_login_ready",
+            binding_resolution=res_obj,
+        )
+        ex._verify_workspace = lambda _w, _b: None
+        ex.prepare_worktree_once = lambda tid, _root: CodexPreparedContext(ws, base_sha, f"exec-{tid}", "codex", "codex")
+        binding = {
+            "goal_id": "g1", "plan_task_id": "T2", "base_commit": base_sha,
+            "producer": {"task_id": task.id, "commit": base_sha, "tree": "c" * 40},
+        }
+        planned = SimpleNamespace(instruction="review", validation_checks=())
+        goal = SimpleNamespace(objective="obj", spec_markdown="spec")
+        service = SimpleNamespace(
+            store=store,
+            router=SimpleNamespace(create_executor=lambda **kw: ex),
+            _build_executor_kwargs=lambda _t: {"binding_resolution": res_obj},
+            _trusted_authority_sha=lambda: base_sha,
+            _trusted_planning_sha=lambda: base_sha,
+        )
+        ws_id = {"head": base_sha, "tree": "c" * 40, "status": "", "diff": ""}
+        with patch.object(model_review.artifacts, "bind_consumer_input", return_value=binding), \
+             patch.object(model_review.artifacts, "model_review_input", return_value=binding), \
+             patch.object(model_review, "review_authors", return_value=(goal, planned, ("claude-sonnet-4-6",))), \
+             patch.object(model_review, "workspace_identity", return_value=ws_id), \
+             patch.object(model_review, "exact_diff", return_value="diff"), \
+             patch.object(model_review, "_base_agents_context", return_value=""):
+            model_review.execute_review(service, task.id, str(tmp_path), lease)
+        return store.get_task(task.id)
+
+    # 1. Exhausted pre-session 1326 retries (zero stdout events) -> pre_prompt, rate stays 1/4 (0.25).
+    pre_row = _run_native_review(b"")
+    assert pre_row.status == "FAILED"
+    assert pre_row.failure_classification == "model_review_abandoned_no_reply"
+    assert "codex_process_start_failed" in pre_row.failure_detail
+    assert any(ev.metadata.get("dispatch_phase") == "pre_prompt" for ev in store.get_events(pre_row.id))
+    now_ts = datetime.now(timezone.utc).timestamp()
+    stats_pre = host._stall_rate_stats({"binding_id": "cheap"}, kind="review", now=now_ts)
+    assert stats_pre is not None and stats_pre["stalls"] == 1 and stats_pre["attempts"] == 4 and stats_pre["high_stall"] is False
+
+    # 2. Failure AFTER session started (thread.started emitted) -> post_prompt, rate becomes 2/5 (0.40, high_stall=True).
+    started = json.dumps({"type": "thread.started", "thread_id": "thr-1"}).encode() + b"\n"
+    post_row = _run_native_review(started)
+    assert post_row.status == "FAILED"
+    assert any(ev.metadata.get("dispatch_phase") == "post_prompt" for ev in store.get_events(post_row.id))
+    stats_post = host._stall_rate_stats({"binding_id": "cheap"}, kind="review", now=datetime.now(timezone.utc).timestamp())
+    assert stats_post is not None and stats_post["stalls"] == 2 and stats_post["attempts"] == 5 and stats_post["high_stall"] is True

@@ -485,6 +485,17 @@ _POST_EXECUTION_CLASSIFICATIONS = frozenset({
     "patch_hygiene_failed",
     "deterministic_validation_failure",
 })
+_QUOTA_OR_UNAVAILABLE_PREFIXES = frozenset({
+    "quota_exhausted",
+    "QUOTA_WAIT",
+    "MODEL_UNAVAILABLE",
+    "model_unavailable",
+    "weekly_pace",
+    "account_quarantined",
+    "pool_concurrency_limit",
+    "pool_rpm_limit",
+    "pool_tpm_limit",
+})
 _HOST_PRE_PROMPT_SUFFIX = " [dispatch_phase=pre_prompt]"
 _HOST_OPENCODE_PRE_PROMPT_RE = re.compile(
     r"^opencode_server:[A-Za-z0-9_.:-]+ \[dispatch_phase=pre_prompt\]$"
@@ -540,7 +551,14 @@ def is_executed_attempt(row: Mapping[str, Any]) -> bool:
     if not classification:
         return False
     prefix = classification.split(":", 1)[0]
-    if prefix in _PRE_EXECUTION_REFUSAL_PREFIXES or ACCOUNT_LIMIT.search(classification):
+    if prefix in _QUOTA_OR_UNAVAILABLE_PREFIXES or ACCOUNT_LIMIT.search(classification):
+        return False
+    phase = row.get("dispatch_phase")
+    if phase == "post_prompt":
+        return True
+    if phase == "pre_prompt" and prefix not in _POST_EXECUTION_CLASSIFICATIONS:
+        return False
+    if prefix in _PRE_EXECUTION_REFUSAL_PREFIXES:
         return False
     if _is_host_pre_prompt(row, prefix):
         return False
