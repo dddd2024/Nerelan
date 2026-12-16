@@ -2796,7 +2796,7 @@ with control.research_planning_dispatch_lock(sys.argv[2]) as lock_ref:
             for _ in range(4):
                 self.tick()
 
-    def test_real_goal_service_and_agent_planner_with_fake_runner(self):
+    def _real_campaign(self, tasks):
         from reverse_agent.platform_v1.agent_planner import AgentPlanner
         from reverse_agent.platform_v1.autonomy import AutonomyService
         from reverse_agent.platform_v1.capability_registry import CapabilityRegistry
@@ -2818,16 +2818,22 @@ with control.research_planning_dispatch_lock(sys.argv[2]) as lock_ref:
         calls = []
         def runner(**kwargs):
             calls.append(kwargs)
-            return json.dumps({"acceptance_criteria": ["Document evidence"], "tasks": [
-                {"id": "T001", "title": "Research", "instruction": "Document evidence"}]})
+            return json.dumps({"acceptance_criteria": ["Document evidence"], "tasks": tasks})
         self.planner = AgentPlanner(goal_service=self.goals,
             roster_resolver=lambda role: ("codex", "binding"), binding_model=lambda ref: "fake",
             repo_dir_for=lambda repository: str(self.repo), runner=runner)
         # Complete synchronously to remove scheduling timing from this API test.
         start = self.planner.start
+        self.enterContext(patch.dict(os.environ, {"REVERSE_AGENT_REPO_DIR": str(self.repo)}))
+        self.enterContext(patch.object(
+            self.planner, "start", side_effect=lambda *a, **kw: start(*a, **kw, background=False)))
+        return control, calls
+
+    def test_real_goal_service_and_agent_planner_with_fake_runner(self):
+        control, calls = self._real_campaign([
+            {"id": "T001", "title": "Research", "instruction": "Document evidence",
+             "validation_checks": [{"profile_id": "python_pytest", "working_directory": "."}]}])
         with (
-            patch.dict(os.environ, {"REVERSE_AGENT_REPO_DIR": str(self.repo)}),
-            patch.object(self.planner, "start", side_effect=lambda *a, **kw: start(*a, **kw, background=False)),
             patch.object(self.goals, "detail", side_effect=AssertionError("unexpected Goal detail read")),
             patch.object(self.goals, "_quota_fit", wraps=self.goals._quota_fit) as forecast,
         ):
@@ -2843,6 +2849,133 @@ with control.research_planning_dispatch_lock(sys.argv[2]) as lock_ref:
         self.assertEqual(goal.status, "RUNNING")
         self.assertEqual(goal.idempotency_key, "campaign-round-1")
         self.assertEqual(len(control.list_goal_tasks(goal.id)), 1)
+
+    def test_require_write_scope_is_strictly_boolean(self):
+        self.assertFalse(self.loop().config["require_write_scope"])
+        for value in (0, 1, None, "false", "true"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "require_write_scope must be boolean"):
+                write_json(self.file, dict(self.config, require_write_scope=value))
+                research_loop.load_campaign(self.file)
+
+    def test_checked_write_scope_preserves_review_and_validation_authority(self):
+        from reverse_agent.platform_v1.functional_validation import load_contract
+
+        write_json(self.file, dict(self.config, require_write_scope=True))
+        checks = [{"profile_id": "python_pytest", "working_directory": ".", "targets": ["tests/test_report.py"]}]
+        control, calls = self._real_campaign([
+            {"id": "T001", "title": "Inspect", "instruction": "Read the archive", "kind": "analysis"},
+            {"id": "T002", "title": "Report", "instruction": "Write the report", "kind": "analysis",
+             "validation_checks": checks, "allowed_paths": ["reports/**", "index.md"]},
+            {"id": "T003", "title": "Review", "instruction": "Review the report", "agent_role": "reviewer",
+             "dependencies": ["T002"], "artifact_input": {"plan_task_id": "T002"}, "validation_checks": checks},
+        ])
+        self.launch()
+        self.assertIn("declare non-empty allowed_paths", calls[0]["prompt"])
+        goal = control.get_goal(self.round()["goal_id"])
+        contracts = {link["plan_task_id"]: load_contract(self.goals.store.get_task(link["task_id"]))
+                     for link in control.list_goal_tasks(goal.id)}
+        self.assertIsNone(contracts["T001"])
+        self.assertEqual(contracts["T002"]["allowed_paths"], ["index.md", "reports/**"])
+        self.assertEqual(contracts["T002"]["goal_artifact_digest"], goal.artifact_digest)
+        self.assertTrue(contracts["T002"]["requires_implementation"])
+        self.assertFalse(contracts["T003"]["requires_implementation"])
+        self.assertNotIn("allowed_paths", contracts["T003"])
+
+    def test_missing_write_scope_fails_before_approval_and_preserves_the_planned_goal(self):
+        write_json(self.file, dict(self.config, require_write_scope=True))
+        task = {"title": "Report", "instruction": "Only write results.json. Leave RESEARCH_LOG.md unchanged.",
+                "validation_checks": [{"profile_id": "python_pytest", "working_directory": "."}]}
+        control, calls = self._real_campaign([
+            dict(task, id="T001", allowed_paths=["reports/**"]),
+            # A planner-supplied capability cannot turn an implementation into a validation.
+            dict(task, id="T002", allowed_paths=None, capability="validate_task"),
+            dict(task, id="T003", allowed_paths=[]),
+            dict(task, id="T004", kind="analysis", dependencies=["T001"], artifact_input={"plan_task_id": "T001"}),
+        ])
+        self.tick()
+        self.tick()
+        before = self.round()
+        planned = control.get_goal(before["goal_id"])
+        self.assertEqual(planned.status, "PLANNED")
+        self.tick()
+        failed = self.round()
+        self.assertEqual(failed["state"], "FAILED")
+        self.assertTrue(failed["goal_failed"])
+        self.assertEqual(failed["history"][:-1], before["history"])
+        self.assertIn("allowed_paths", failed["history"][-1]["detail"])
+        self.assertEqual(failed["plan_rejection"], {
+            "phase": "PLANNING", "reason": "research_write_scope_required", "goal_id": planned.id,
+            "goal_revision": planned.revision, "artifact_digest": planned.artifact_digest,
+            "plan_task_ids": ["T002", "T003", "T004"],
+        })
+        self.tick()
+        self.assertEqual(self.state()["failed_rounds"], 1)
+        self.assertEqual(self.round(), failed)
+        self.assertEqual(control.get_goal(planned.id), planned)
+        self.assertFalse(control.list_goal_tasks(planned.id))
+        self.assertEqual([row["status"] for row in control.list_goal_planning_usage(planned.id)], ["PLANNED"])
+        self.assertEqual(len(calls), 1)
+
+    def test_invalid_write_paths_still_fail_in_plan_validation(self):
+        write_json(self.file, dict(self.config, require_write_scope=True))
+        task = {"id": "T001", "title": "Report", "instruction": "Write the report",
+                "validation_checks": [{"profile_id": "python_pytest", "working_directory": "."}]}
+        control, _ = self._real_campaign([task])
+        for n, invalid in enumerate(("   ", "reports/*.md"), 1):
+            with self.subTest(invalid=invalid):
+                task["allowed_paths"] = ["reports/**", invalid]
+                for _ in range(4):
+                    self.tick()
+                failed = self.round(n)
+                self.assertEqual(failed["state"], "FAILED")
+                self.assertEqual(failed["history"][-1]["detail"], "invalid_functional_allowed_paths")
+                self.assertFalse(control.list_goal_tasks(failed["goal_id"]))
+
+    def test_invalid_stored_pattern_cannot_pass_admission_on_list_presence(self):
+        write_json(self.file, dict(self.config, require_write_scope=True))
+        control, calls = self._real_campaign([])
+        self.tick()
+        goal_id = self.round()["goal_id"]
+        # Simulate an existing plan that did not pass through today's GoalService.
+        planned = control.save_goal_plan(goal_id, expected_revision=1, spec_markdown="Spec", plan_markdown="Plan",
+            acceptance_criteria=["Report"], tasks=[{
+                "id": "T001", "title": "Report", "instruction": "Write the report",
+                "validation_checks": [{"profile_id": "python_pytest", "working_directory": "."}],
+                "allowed_paths": ["../other/**"],
+            }])
+        self.tick()
+        self.assertEqual(self.round()["plan_rejection"]["plan_task_ids"], ["T001"])
+        self.assertEqual(control.get_goal(goal_id), planned)
+        self.assertFalse(calls)
+
+    def test_enabling_write_scope_does_not_recheck_an_existing_launch(self):
+        from reverse_agent.platform_v1.functional_validation import load_contract
+
+        control, calls = self._real_campaign([{
+            "id": "T001", "title": "Report", "instruction": "Write the report",
+            "validation_checks": [{"profile_id": "python_pytest", "working_directory": "."}],
+        }])
+        self.tick()
+        self.tick()
+        self.assertNotIn("declare non-empty allowed_paths", calls[0]["prompt"])
+        write_json(self.file, dict(self.config, require_write_scope=False))
+        launch = self.goals.launch
+
+        def crash_after_launch(*args, **kwargs):
+            launch(*args, **kwargs)
+            raise SystemExit
+
+        with patch.object(self.goals, "launch", side_effect=crash_after_launch), self.assertRaises(SystemExit):
+            self.tick()
+        self.assertEqual(self.round()["state"], "PLANNING")
+        goal = control.get_goal(self.round()["goal_id"])
+        links = control.list_goal_tasks(goal.id)
+        self.assertEqual(goal.status, "RUNNING")
+        self.assertNotIn("allowed_paths", load_contract(self.goals.store.get_task(links[0]["task_id"])))
+        write_json(self.file, dict(self.config, require_write_scope=True))
+        self.tick()
+        self.assertEqual(self.round()["state"], "LAUNCHED")
+        self.assertEqual(control.list_goal_tasks(goal.id), links)
 
     def test_local_source_is_frozen_across_loop_restart_planning_and_retry(self):
         from reverse_agent.platform_v1.agent_planner import AgentPlanner
