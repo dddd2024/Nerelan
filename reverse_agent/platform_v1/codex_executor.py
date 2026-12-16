@@ -878,6 +878,35 @@ class CodexExecutor:
         # Subclasses have different permission semantics and must opt in explicitly.
         return self.KIND == "codex" and self._sandbox == "read-only"
 
+    def _review_failure(self, raw_cls: str, detail: str) -> ExecutorRuntimeError:
+        """Map a native review failure to its typed cause while keeping redacted detail (#1943)."""
+        from .model_availability import (MODEL_REFUSAL_MARKERS, availability_error,
+                                         model_refusal_error, no_credits_error,
+                                         provider_rate_limit_reply)
+
+        code_name = "model_review_process_failed"
+        limit_cls = f"{self.KIND}_usage_limit"
+        if raw_cls == limit_cls or (detail and provider_rate_limit_reply(detail)):
+            code_name = limit_cls
+        elif raw_cls == "quota_exhausted" or (detail and no_credits_error(detail)):
+            code_name = "quota_exhausted"
+        elif raw_cls.startswith("MODEL_UNAVAILABLE"):
+            code_name = raw_cls
+        elif detail:
+            marker = model_refusal_error(detail) or next(
+                (m.replace(" ", "_") for m in MODEL_REFUSAL_MARKERS
+                 if m in detail.lower() or m.replace(" ", "_") in detail.lower()),
+                None,
+            )
+            if not marker and any(tok in raw_cls for tok in ("api_error_400", "api_error_404")):
+                marker = availability_error(detail)
+            if marker:
+                code_name = f"MODEL_UNAVAILABLE:{marker}"
+        err = ExecutorRuntimeError(code_name)
+        if detail:
+            err.failure_detail = detail
+        return err
+
     def execute_review_prepared(self, prepared, store, *, task_id, prompt):
         """Run only the reviewer with native sandbox enforcement and external scratch."""
         if not self.enforces_read_only_review():
@@ -898,14 +927,9 @@ class CodexExecutor:
             code = self._stream(prepared, prompt, parser, runtime_path=runtime_path)
             turn = parser.finish()
         if code != 0 or turn.failed or turn.tool_launch_failed:
-            # A terminal rate limit the parser proved from the provider's own turn
-            # events keeps its typed classification as typed quota evidence; every
-            # other failure (process exit, protocol error, sandbox helper) keeps the
-            # generic class. No provider detail is carried: only the typed cause.
-            if (turn.failed and not turn.tool_launch_failed
-                    and turn.failure_classification == f"{self.KIND}_usage_limit"):
-                raise ExecutorRuntimeError(turn.failure_classification)
-            raise ExecutorRuntimeError("model_review_process_failed")
+            detail = public_text(turn.failure_detail, 300) if turn.failed and not turn.tool_launch_failed else ""
+            raw_cls = turn.failure_classification if turn.failed and not turn.tool_launch_failed else ""
+            raise self._review_failure(raw_cls, detail)
         self._verify_workspace(prepared.worktree, prepared.base_sha)
         if not turn.thread_id:
             raise ExecutorRuntimeError("review_not_independent")

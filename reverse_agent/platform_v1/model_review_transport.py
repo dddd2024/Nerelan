@@ -226,7 +226,12 @@ def review(prompt, resolution, lease_provider, groups=None):
             raise TaskStoreError("model_review_invalid_output:not_plain_assistant_reply")
         from .model_review import parse_response
         text = message.get("content")
-        parse_response(text)
+        try:
+            parse_response(text)
+        except TaskStoreError as exc:
+            if isinstance(text, str):
+                exc.raw_response = text
+            raise
         request_id = payload.get("id")
         if not isinstance(request_id, str) or not request_id.strip():
             raise TaskStoreError("model_review_invalid_output:request_id_missing")

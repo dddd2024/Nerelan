@@ -882,3 +882,50 @@ def test_review_authors_ignores_pre_dispatch_blocked_and_unchanged_reused_repair
     store._conn.execute("UPDATE tasks SET status = 'FAILED' WHERE id = ?", (changed_reused.id,))
     store._conn.commit()
     assert gs._authored_nothing_without_usage(store.get_task(changed_reused.id), ()) is False
+
+
+@pytest.mark.parametrize("message,expected_cls,expected_snippet", [
+    ("inference exceeds tpm/rpm limit (429 Authorization: Bearer sk-secret-12345)", "codex_usage_limit",
+     "inference exceeds tpm/rpm limit (429"),
+    ("Copilot 400: The requested model is not supported.", "MODEL_UNAVAILABLE", "model_is_not_supported"),
+])
+def test_native_review_upstream_failure_preserves_cause_and_redacts_secrets(
+    review_setup, monkeypatch, message, expected_cls, expected_snippet
+):
+    store, router, _, consumer, _, _, _ = review_setup
+    resolution = SimpleNamespace(
+        binding_ref="local-test-binding", connection_id="c1", executor_id="codex",
+        provider_id="codex", model_id="gpt-5", auth_method="external_cli_session",
+        relay_required=False, external_session_status="available",
+    )
+
+    def _stream_failed(self, prepared, prompt, parser, *, runtime_path=None):  # noqa: ARG001
+        payload = json.dumps({"type": "turn.failed", "error": {"message": message}}).encode("utf-8")
+        parser.feed(
+            b'{"type":"thread.started","thread_id":"thr-1943"}\n'
+            b'{"type":"turn.started"}\n' + payload + b"\n"
+        )
+        return 1
+
+    def factory(**kwargs):
+        executor = codex_executor.CodexExecutor(
+            binding_resolution=resolution, repo_dir=kwargs["repo_dir"], base_ref=kwargs["base_ref"], sandbox="read-only"
+        )
+        monkeypatch.setattr(executor, "_verify_workspace", lambda *a: None)
+        monkeypatch.setattr(executor, "_stream", _stream_failed.__get__(executor, codex_executor.CodexExecutor))
+        return executor
+
+    router.replace("codex", factory)
+    result = run_review(review_setup)
+    assert not result.success
+    assert result.failure_classification == expected_cls, result
+    task = store.get_task(consumer)
+    assert task.status == "FAILED"
+    assert task.failure_classification == expected_cls
+    assert expected_snippet in task.failure_detail
+    assert "sk-secret-12345" not in task.failure_detail
+    assert "model_review_abandoned_no_reply" not in task.failure_classification
+    rows = store._conn.execute(
+        "SELECT state, result_state FROM durable_external_operations WHERE task_id = ?", (consumer,)
+    ).fetchall()
+    assert [tuple(r) for r in rows] == [("RECONCILED", "failure")]
