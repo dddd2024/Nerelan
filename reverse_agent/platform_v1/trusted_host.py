@@ -60,7 +60,7 @@ from .task_service import _default_task_db_path, _ensure_db_path, adopt_legacy_t
 from .durable_execution import DurableExecutionService
 from .autonomy import AutonomyService
 from .capability_registry import CapabilityRegistry
-from .control_store import PlatformControlStore
+from .control_store import CatalogQuotaAdmission, PlatformControlStore
 from .goal_service import GoalService
 from .goal_source_issue import GoalSourceIssues
 from .publication_controller import PublicationController
@@ -316,7 +316,8 @@ class CombinedTrustedHost:
             server_factory=account_auth_server_factory,
             refresh=self._refresh_external_session_auth,
         )
-        self._control_store = PlatformControlStore(self._task_store)
+        self._control_store = PlatformControlStore(
+            self._task_store, catalog_hold_current=getattr(self._store, "native_codex_hold_current", None))
         self._capability_registry = CapabilityRegistry(
             pack_dir=os.environ.get("REVERSE_AGENT_CAPABILITY_PACK_DIR") or None
         )
@@ -1000,6 +1001,17 @@ class CombinedTrustedHost:
                 _release_callback=_release,
                 _deadline_callback=lambda seconds: manager.bind_execution_deadline(
                     lease_id, seconds
+                ),
+                # The relay forwards to the exact bound endpoint with no redirects.
+                # A compatibility URL, provider/model string or reply shape alone
+                # does not attest to the upstream's token accounting.
+                verified_openai_chat_usage=(
+                    snapshot.executor_id == "opencode"
+                    and snapshot.auth_method == "api_key"
+                    and snapshot.upstream_provider_id == "openai"
+                    and snapshot.protocol_family == "openai"
+                    and snapshot.base_url == "https://api.openai.com/v1"
+                    and snapshot.native_endpoint == "/chat/completions"
                 ),
             )
 
@@ -2336,17 +2348,25 @@ class CombinedTrustedHost:
         rows = self._control_store.quota_reservations()
         return quota_reservation.goal_fit(routed, evidence, rows, alternatives=alternatives)
 
-    def _pool_hold(self, task, binding: Mapping[str, Any], reason: str, pool_key: str, used: int, cap: int):
+    def _pool_hold(self, task, binding: Mapping[str, Any], reason: str, pool_key: str, used: int, cap: int,
+                   *, catalog_authority=None, catalog_account=None):
         """Refuse before claim and leave the hold where the quota rerouter reads it (#1533)."""
         self.__dict__.setdefault("_pending_pool_dispatches", {}).pop(task.id, None)
         note = getattr(getattr(self, "_control_store", None), "note_dispatch_hold", None)
         if callable(note):
-            note(task.id, binding_ref=binding["binding_id"],
-                 verdict={"decision": "quota_wait", "reason": reason, "pool": pool_key, "used": used, "cap": cap})
+            verdict = {"decision": "quota_wait", "reason": reason, "pool": pool_key, "used": used, "cap": cap}
+            if catalog_authority is None:
+                note(task.id, binding_ref=binding["binding_id"], verdict=verdict)
+            else:
+                with self._control_store._lock, catalog_authority() as current:
+                    if not current:
+                        raise TaskStoreError(NATIVE_CODEX_CATALOG_BLOCKED)
+                    note(task.id, binding_ref=binding["binding_id"], verdict=verdict,
+                         catalog_account=catalog_account)
         raise TaskStoreError(f"QUOTA_WAIT:{reason}:{pool_key}:{used}/{cap}")
 
-    def _prepare_task_quota(self, task) -> dict[str, str] | None:
-        """Account-bound preparation outside the coordinator's claim transaction."""
+    def _prepare_task_quota(self, task) -> CatalogQuotaAdmission | dict[str, str] | None:
+        """Read quota outside the claim; defer catalog-scoped writes to its transaction."""
         from . import quota_reservation
         from .usage_ledger import estimation_records
         # A dispatch left pending by an earlier preparation that never settled is void.
@@ -2400,6 +2420,17 @@ class CombinedTrustedHost:
                 raise TaskStoreError("QUOTA_WAIT:binding_unknown")
             return
         connection = self._store.get_connection_public(binding["connection_id"])
+        catalog_scoped = "native_codex_catalog_authority" in binding
+        catalog_authority = None
+        account = connection.get("account_ref") or connection["connection_id"]
+        if catalog_scoped:
+            if not self._store.native_codex_evidence_matches(binding, connection):
+                raise TaskStoreError(NATIVE_CODEX_CATALOG_BLOCKED)
+
+            def catalog_authority():
+                return self._store.native_codex_admission_authority(binding, connection)
+
+        pool_scope = dict(catalog_authority=catalog_authority, catalog_account=account) if catalog_scoped else {}
         from .routing_inputs import effective_pool_limit_for, effective_pool_limits, read_overrides
         try:
             owner_overrides = read_overrides(getattr(self._store, "_state_path", None))
@@ -2439,7 +2470,7 @@ class CombinedTrustedHost:
             )
             for key, cap in limits:
                 if in_flight.get(key, 0) >= cap:
-                    self._pool_hold(task, binding, "pool_concurrency_limit", key, in_flight[key], cap)
+                    self._pool_hold(task, binding, "pool_concurrency_limit", key, in_flight[key], cap, **pool_scope)
         rpm_cap = pool_cfg.get("rpm_limit")
         tpm_cap = pool_cfg.get("tpm_limit")
         rate_fn = getattr(self, "_recent_pool_rates", None)
@@ -2448,9 +2479,9 @@ class CombinedTrustedHost:
             rpm_used = rpm_by_pool.get(pool_key, 0)
             tpm_used = tpm_by_pool.get(pool_key, 0)
             if isinstance(rpm_cap, int) and rpm_cap > 0 and rpm_used >= rpm_cap:
-                self._pool_hold(task, binding, "pool_rpm_limit", pool_key, rpm_used, rpm_cap)
+                self._pool_hold(task, binding, "pool_rpm_limit", pool_key, rpm_used, rpm_cap, **pool_scope)
             if isinstance(tpm_cap, int) and tpm_cap > 0 and tpm_used >= tpm_cap:
-                self._pool_hold(task, binding, "pool_tpm_limit", pool_key, tpm_used, tpm_cap)
+                self._pool_hold(task, binding, "pool_tpm_limit", pool_key, tpm_used, tpm_cap, **pool_scope)
         feedback_identity = ({"binding_ref": binding["binding_id"],
                               "account_ref": connection.get("account_ref") or connection["connection_id"]}
                              if os.environ.get("REVERSE_AGENT_MULTI_ACCOUNT_ENABLED") == "1" else None)
@@ -2466,13 +2497,15 @@ class CombinedTrustedHost:
         provider = connection.get("executor_provider_id")
         if provider not in NATIVE_CLI_PROVIDERS:
             return feedback_identity  # identity is useful even when this route has no quota windows
-        account = connection.get("account_ref") or connection["connection_id"]
         evidence = self._native_quota_evidence(connection, refresh=True)
         try:
             pace = self._weekly_pace_policy()
         except (OSError, ValueError):
             pace = {}  # an unreadable policy releases nothing and never stops the tick
         need = self._native_quota_need(binding, task, evidence, estimation_records(self._task_store), pace)
+        if catalog_authority is not None:
+            return CatalogQuotaAdmission(task.id, binding["binding_id"], account, evidence,
+                                         need, resume_route, catalog_authority)
         self._control_store.prepare_quota_admission(task_id=task.id,
             binding_ref=binding["binding_id"], account_ref=account, evidence=evidence, need=need, resume_route=resume_route)
         return None

@@ -1102,3 +1102,18 @@ def test_extract_plan_pydantic_omits_null_optionals_and_opencode_recovers_earlie
         json.dumps({"type": "text", "part": {"type": "text", "text": "Plan complete."}}),
     ])
     assert extract_plan(_opencode_planner_final_text(stdout))["tasks"][0]["id"] == "T001"
+
+
+
+def test_native_planner_shape_comes_from_local_task_fields():
+    from reverse_agent.platform_v1.agent_planner import PlannerTaskSchema, planner_output_json_schema
+
+    task = planner_output_json_schema()["properties"]["tasks"]["items"]
+    assert task["additionalProperties"] is False
+    assert task["required"] == list(task["properties"]) == list(PlannerTaskSchema.model_fields)
+    props = task["properties"]
+    assert props["dependencies"] == {"type": "array", "items": {"type": "string"}}
+    assert props["agent_role"] == {"type": ["string", "null"]}
+    assert props["allowed_paths"] == {"type": ["array", "null"], "items": {"type": "string"}}
+    assert props["validation_checks"]["items"]["required"] == ["profile_id", "working_directory", "targets"]
+    assert props["artifact_input"]["anyOf"][0]["required"] == ["plan_task_id"]
