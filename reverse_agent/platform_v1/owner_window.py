@@ -602,7 +602,8 @@ class OwnerWindowAdmission:
                           separate_run=separate_run, append_to_window=append_to_window)
 
     def admit_once_from_supervisor(self, goal_ids: Any, *, preset: Any, requested_by: Any = "",
-                                   separate_run: Any = False, append_to_window: Any = "") -> Any:
+                                   separate_run: Any = False, append_to_window: Any = "",
+                                   expected_revisions: Mapping[str, int] | None = None) -> Any:
         """One-request admission (#1893): scope, route preview and admit in a single call.
 
         ``preflight`` + ``admit_from_supervisor`` computed the host's slow route
@@ -621,6 +622,12 @@ class OwnerWindowAdmission:
         if not report["ok"]:
             problems = "; ".join(check["reason"] for check in report["checks"] if not check["ok"])
             raise TaskStoreError("owner_window_admit_preflight_failed:" + problems[:500])
+        # Bind a caller's plan checks to the same scope that admit() rechecks
+        # inside the transaction, including changes just before preflight.
+        if expected_revisions is not None and expected_revisions != {
+            goal["id"]: goal["revision"] for goal in report["scope"]["goals"]
+        }:
+            raise TaskStoreError("owner_window_scope_changed")
         return self.admit(list(goal_ids), **request,
                           confirm=self._digest_confirm(report["card_digest"]),
                           surface="supervisor", requested_by=label,
