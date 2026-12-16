@@ -1002,6 +1002,17 @@ class CombinedTrustedHost:
                 _deadline_callback=lambda seconds: manager.bind_execution_deadline(
                     lease_id, seconds
                 ),
+                # The relay forwards to the exact bound endpoint with no redirects.
+                # A compatibility URL, provider/model string or reply shape alone
+                # does not attest to the upstream's token accounting.
+                verified_openai_chat_usage=(
+                    snapshot.executor_id == "opencode"
+                    and snapshot.auth_method == "api_key"
+                    and snapshot.upstream_provider_id == "openai"
+                    and snapshot.protocol_family == "openai"
+                    and snapshot.base_url == "https://api.openai.com/v1"
+                    and snapshot.native_endpoint == "/chat/completions"
+                ),
             )
 
         return _provider
