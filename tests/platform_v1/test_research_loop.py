@@ -290,6 +290,109 @@ class ResearchLoopTests(unittest.TestCase):
         self.assertEqual(self.round()["state"], "RESULTS_IMPORTED")
         return job
 
+    def test_default_round_brief_matches_legacy_objective_exactly(self):
+        expected = (
+            "Find evidence\n\nResearch round 1 (attempt 1; 0 earlier round(s) integrated work, "
+            "0 earlier attempt(s) produced nothing and do not count as rounds).\n"
+            "Read RESEARCH_LOG.md, results/ and earlier rounds in the repository. "
+            "Append a section for this round to RESEARCH_LOG.md: hypothesis, what was run, "
+            "what the results show, what's next; state uncertainty. Request remote experiments "
+            "only through .nerelan-remote/outbox/<job_id>/job.json; prefix job ids campaign-r1-. "
+            "Job request format: put the input files in that outbox directory, then write job.json LAST "
+            "with exactly these fields (job_id, command, files, outputs, max_wall_seconds, gpu, purpose), "
+            'for example {"job_id": "campaign-r1-baseline", "command": "python3 run.py --seed 0", '
+            '"files": ["run.py"], "outputs": ["results/*.json"], "max_wall_seconds": 900, '
+            '"gpu": false, "purpose": "One sentence on what this run measures"}. '
+            "files are paths relative to the outbox directory; the command runs in the job's own server "
+            "directory with those files; outputs are relative glob patterns collected after the run; "
+            "gpu false hides all GPUs. A job id is never run twice: use a new id for every attempt and "
+            "never edit a submitted request. Collected results appear in results/<job_id>/ for a later "
+            "round, not in this one. All server research directories, experiment files and raw data "
+            "MUST live under ~/wjc; write outputs, temporary files and caches inside the broker job directory. "
+            "Write CAMPAIGN_DONE.md with justification when the objective is met or cannot be met. "
+            "Successful CLI execution is not functional or scientific acceptance.")
+        self.assertEqual(self.loop()._objective(1, False), expected)
+        write_json(self.file, dict(self.config, round_brief=None))
+        self.assertEqual(self.loop()._objective(1, False), expected)
+
+    def test_default_brief_uses_configured_broker_allowed_root(self):
+        from reverse_agent.platform_v1.remote_jobs import ENV_PROFILE, configured_broker
+
+        default = self.loop()._objective(1, False)
+        profile = self.root / "profile.json"
+        env = {ENV_PROFILE: str(profile), research_loop.ENV_CAMPAIGN: str(self.file)}
+        for allowed in ("wjc", "custom/root"):
+            write_json(profile, dict(ssh_alias="lab", allowed_root=allowed, remote_root=f"{allowed}/jobs",
+                                     local_root=str(self.broker), scan_roots=[str(self.repo)]))
+            with self.subTest(allowed=allowed), patch.dict(os.environ, env), patch.object(
+                    research_loop, "resolve_repository_workspace", return_value=SimpleNamespace(repo_dir=self.repo)):
+                loop = configured_loop(goal_service=self.goals, planner=self.planner, broker=configured_broker())
+                self.assertEqual(loop.broker_root, self.broker)
+                self.assertEqual(loop._objective(1, False), default.replace("~/wjc", f"~/{allowed}"))
+
+    def test_maintenance_campaign_disables_research_brief_stop_and_log(self):
+        brief = "Execute the planned maintenance tasks."
+        write_json(self.file, dict(self.config, round_brief=brief, stop_file="", log_file=""))
+        self.launch()
+        self.complete([self.task("maintenance", {"CAMPAIGN_DONE.md": "ignored\n"})])
+        for _ in range(7):
+            self.tick()
+        record = self.round()
+        self.assertEqual(record["state"], "DONE")
+        self.assertEqual(self.round(2)["state"], "PLANNING")
+        self.assertNotIn("research_log_updated", record)
+        self.assertNotIn("research_log_present", record)
+        self.assertTrue(self.goals.requests[0]["objective"].endswith("\n" + brief))
+        for text in (record["objective"], json.dumps(record["history"]), json.dumps(self.state()["history"])):
+            self.assertNotRegex(text, r"RESEARCH_LOG|CAMPAIGN_DONE|~/wjc")
+
+    def test_empty_brief_keeps_write_scope_and_null_files_disable_checks(self):
+        write_json(self.file, dict(self.config, round_brief="", stop_file=None, log_file=None,
+                                   require_write_scope=True, max_rounds=1))
+        self.tick()
+        self.goals.records["campaign-round-1"]["tasks"] = []
+        self.launch()
+        objective = self.goals.requests[0]["objective"]
+        self.assertTrue(objective.endswith("Omit allowed_paths for reviews and unchecked tasks.\n"))
+        self.complete([self.task("maintenance", {"report.md": "done\n"})])
+        for _ in range(7):
+            self.tick()
+        self.assertNotIn("research_log_present", self.round())
+        self.assertEqual(self.state()["state"], "COMPLETED")
+        self.assertEqual(self.state()["history"][-1]["detail"], "round limit")
+
+    def test_custom_campaign_files_track_updates_and_stop_only_between_rounds(self):
+        log, stop = "notes/progress.md", "notes/done.md"
+        write_json(self.file, dict(self.config, log_file=log, stop_file=stop))
+        self.launch()
+        self.assertIn(f"Read {log}", self.round()["objective"])
+        self.assertIn(f"Write {stop}", self.round()["objective"])
+        self.complete([self.task("first", {"CAMPAIGN_DONE.md": "ignored\n"})])
+        for _ in range(6):
+            self.tick()
+        self.assertFalse(self.round()["research_log_present"])
+        self.assertIn(f"{log} was not updated", json.dumps(self.round()["history"]))
+        self.launch()
+        self.complete([self.task("second", {log: "done\n", stop: "finished\n"})], 2)
+        for _ in range(7):
+            self.tick()
+        record = self.round(2)
+        self.assertTrue(record["research_log_updated"])
+        self.assertTrue(record["research_log_present"])
+        self.assertEqual(record["state"], "DONE")
+        self.assertEqual(self.state()["state"], "COMPLETED")
+        self.assertIn(stop, self.state()["history"][-1]["detail"])
+
+    def test_campaign_policy_rejects_invalid_types_and_unsafe_paths(self):
+        for name in ("round_brief", "stop_file", "log_file"):
+            invalid = [False, 0, [], {}]
+            if name != "round_brief":
+                invalid.extend(["/absolute", "C:/absolute", "../escape", "dir/../escape", r"dir\file", "."])
+            for value in invalid:
+                with self.subTest(name=name, value=value), self.assertRaisesRegex(ValueError, name):
+                    write_json(self.file, {**self.config, name: value})
+                    research_loop.load_campaign(self.file)
+
     def test_three_rounds_and_restarts(self):
         for n in range(1, 4):
             self.launch()
@@ -368,6 +471,7 @@ class ResearchLoopTests(unittest.TestCase):
         self.assertTrue(integrations["first"]["integrated"])
         self.assertIn("error", integrations["conflict"])
         self.assertTrue(integrations["other"]["integrated"])
+        self.assertEqual(self.round()["task_outcomes"]["conflict"], "INTEGRATION_FAILED")
         self.assertEqual(self.git("status", "--porcelain"), "")
 
     def test_restart_aborts_only_the_campaigns_conflicting_merge(self):
@@ -1353,6 +1457,26 @@ class ResearchLoopTests(unittest.TestCase):
         self.assertEqual(self.state()["round"], 2)
         self.assertEqual(self.state()["state"], "RUNNING")
 
+    def test_partial_integration_reports_each_task_without_changing_blocked_goal(self):
+        self.launch()
+        ready = dict(self.task("work", {"report.md": "result\n"}), plan_task_id="T001")
+        failed = dict(task_id="check", plan_task_id="T002", status="FAILED")
+        self.complete([failed, ready], status="BLOCKED")
+        self.tick()
+        self.assertEqual(self.round()["task_outcomes"], {"T001": "READY_FOR_REVIEW", "T002": "FAILED"})
+        self.assertIn("T001=READY_FOR_REVIEW, T002=FAILED", self.round()["history"][-1]["detail"])
+        for _ in range(5):
+            self.tick()
+        record = self.round()
+        self.assertEqual(self.goals.records[record["goal_id"]]["status"], "BLOCKED")
+        self.assertEqual(record["state"], "FAILED")
+        self.assertEqual(self.state()["failed_rounds"], 1)
+        self.assertTrue(record["integrations"]["work"]["integrated"])
+        self.assertEqual(record["task_outcomes"], {"T001": "INTEGRATED", "T002": "FAILED"})
+        details = {event["state"]: event["detail"] for event in record["history"]}
+        for detail in (details["INTEGRATED"], details["FAILED"], self.state()["history"][-1]["detail"]):
+            self.assertIn("T001=INTEGRATED, T002=FAILED", detail)
+
     def test_failed_goal_with_queued_dependents_finishes(self):
         self.launch()
         self.complete([{ "task_id": "failed", "status": "FAILED"},
@@ -1400,6 +1524,8 @@ class ResearchLoopTests(unittest.TestCase):
         result = self.round()
         self.assertEqual(result["state"], "LAUNCHED")
         self.assertEqual(result["superseded_task_snapshots"][0]["tasks"], frozen["tasks"])
+        self.assertEqual(result["superseded_task_snapshots"][0]["task_outcomes"], frozen["task_outcomes"])
+        self.assertNotIn("task_outcomes", result)
         self.assertEqual(result["integrations"], {})
         self.assertEqual(self.git("rev-parse", "main"), self.base)
         self.assertFalse((self.repo / "draft.md").exists())
