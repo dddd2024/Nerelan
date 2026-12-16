@@ -1784,29 +1784,61 @@ def test_stall_rank_respects_hard_quota_wait_and_applies_during_refusal_redispat
     assert wait_risks["stally-zero-refusal"] == 0.0 and wait_risks["clean-one-refusal"] > wait_risks["stally-zero-refusal"]
 
 
-def test_stall_rate_pre_dispatch_failures_preserve_threshold_crossing():
+def test_stall_rate_pre_dispatch_failures_preserve_threshold_crossing(monkeypatch, tmp_path):
+    from datetime import datetime, timedelta, timezone
     from reverse_agent.platform_v1.quota_guard import stall_rate_stats
+    from reverse_agent.platform_v1.run_store import TaskStore
 
     now = 1_800_000_000.0
+    pre_dispatch = (
+        "native_owner_execution_binding_changed_or_missing",
+        "cli_unavailable",
+        "model_review_runtime_inside_product",
+        "model_review_input_changed",
+        "server_process_start_failed",
+        "server_process_exited_before_health",
+        "server_health_timeout",
+        "server_version_invalid",
+        "server_event_connect_failed",
+        "server_event_content_type_invalid",
+        "server_model_provider_required",
+    )
     rows = (
         [{"status": "FAILED", "failure_classification": "server_stream_stalled", "at": now - 600 * (i + 1)} for i in range(3)]
         + [{"status": "READY_FOR_REVIEW", "failure_classification": "", "at": now - 3600 * (i + 1)} for i in range(7)]
-        + [
-            {"status": "FAILED", "failure_classification": "native_owner_execution_binding_changed_or_missing", "at": now - 100},
-            {"status": "FAILED", "failure_classification": "cli_unavailable", "at": now - 200},
-            {"status": "FAILED", "failure_classification": "model_review_runtime_inside_product", "at": now - 300},
-            {"status": "FAILED", "failure_classification": "model_review_input_changed", "at": now - 400},
-            {"status": "FAILED", "failure_classification": "server_process_start_failed", "at": now - 500},
-            {"status": "FAILED", "failure_classification": "server_process_exited_before_health", "at": now - 600},
-            {"status": "FAILED", "failure_classification": "server_health_timeout", "at": now - 700},
-            {"status": "FAILED", "failure_classification": "server_model_provider_required", "at": now - 800},
-        ]
+        + [{"status": "FAILED", "failure_classification": cls, "at": now - 50 * (i + 1)} for i, cls in enumerate(pre_dispatch)]
     )
     stats = stall_rate_stats(rows, now=now, kind="code")
     assert stats["stalls"] == 3
     assert stats["attempts"] == 10
     assert stats["rate"] == 0.3
     assert stats["high_stall"] is True
+
+    # Verify through CombinedTrustedHost that adding pre-dispatch server startup failures
+    # does not dilute 3/10 (0.30) to 3/11 (0.2727) or restore the stalled binding to first place.
+    host = fixture_host(monkeypatch, tmp_path)
+    store = TaskStore(tmp_path / "tasks_threshold.sqlite3")
+    host._task_store = store
+    now_dt = datetime.now(timezone.utc)
+    hist = (
+        [("FAILED", "server_stream_stalled")] * 3
+        + [("READY_FOR_REVIEW", "")] * 7
+        + [("FAILED", cls) for cls in ("server_event_connect_failed", "server_event_content_type_invalid", "server_version_invalid")]
+    )
+    for idx, (status, cls) in enumerate(hist):
+        t = store.create_task(title=f"thr-{idx}", repository="owner/repo",
+                              executor_kind="opencode", binding_ref="cheap")
+        ts = (now_dt - timedelta(minutes=10 * (idx + 1))).strftime("%Y-%m-%dT%H:%M:%SZ")
+        store._conn.execute(
+            "UPDATE tasks SET status = ?, failure_classification = ?, created_at = ?, updated_at = ?, failure_at = ? WHERE id = ?",
+            (status, cls, ts, ts, ts if status == "FAILED" else "", t.id),
+        )
+    store._conn.commit()
+    res = host._resolve_task_model(PlannedTask("T001", "t", "i", difficulty=2))
+    assert res["binding_ref"] != "cheap"
+    cheap_row = next(c for c in res["candidates"] if c["binding_id"] == "cheap")
+    assert cheap_row["stall_attempts"] == 10
+    assert cheap_row["stall_rate"] == 0.3
 
 
 @pytest.mark.parametrize("task_kind", ["analysis", "writing", "research_design"])
@@ -1815,8 +1847,28 @@ def test_host_router_applies_review_stall_rank_for_reviewer_role_across_all_kind
     from reverse_agent.platform_v1.run_store import TaskStore
 
     host = fixture_host(monkeypatch, tmp_path)
+    # Give every fixture connection a supported loopback review endpoint so cheap
+    # survives review_transport validation and competes purely on stall ranking.
+    for conn in host._store.list_connections_public():
+        if conn.get("auth_method") == "external_cli_session":
+            continue
+        clean_conn = {k: v for k, v in conn.items() if k != "external_session_status"}
+        host._store.upsert_connection({
+            **clean_conn,
+            "base_url": "http://127.0.0.1:4000/v1",
+            "auth_method": "none",
+            "relay_required": False,
+        })
     store = TaskStore(tmp_path / f"tasks_{task_kind}.sqlite3")
     host._task_store = store
+    task = PlannedTask(
+        "R001", "review", "check", kind=task_kind, agent_role="reviewer",
+        difficulty=2, artifact_input={"plan_task_id": "impl"},
+    )
+    # Control case: without stall history, cheap wins.
+    control = host._resolve_task_model(task, author_models=("glm-5.3",))
+    assert control["binding_ref"] == "cheap"
+
     now_dt = datetime.now(timezone.utc)
     for idx, (status, cls) in enumerate([
         ("FAILED", "model_review_invalid_output"),
@@ -1834,12 +1886,11 @@ def test_host_router_applies_review_stall_rank_for_reviewer_role_across_all_kind
             (status, cls, ts, ts, ts if status == "FAILED" else "", t.id),
         )
     store._conn.commit()
-    task = PlannedTask(
-        "R001", "review", "check", kind=task_kind, agent_role="reviewer",
-        difficulty=2, artifact_input={"plan_task_id": "impl"},
-    )
     result = host._resolve_task_model(task, author_models=("glm-5.3",))
     assert result["binding_ref"] != "cheap"
+    cheap_row = next(c for c in result["candidates"] if c["binding_id"] == "cheap")
+    assert cheap_row["stall_rate"] == 0.5
+    assert cheap_row["stall_attempts"] == 6
 
 
 def test_goal_service_review_stall_retry_recognizes_agent_role_reviewer(tmp_path):
