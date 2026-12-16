@@ -1032,29 +1032,34 @@ def _review_receipt_summary(store: Any, reviewer: Any, identity: Mapping[str, An
             if reviewer.execution_id != identity["execution_id"] or output != identity:
                 raise TaskStoreError("review_producer_identity_changed")
             run_id = identity["run_id"]
+            reviewed_commit = identity["source_head"]
         else:
             review_input = artifact_handoff.load_input_binding(reviewer, include_merge=False)
             if review_input is None or review_input["producer"] != identity:
                 raise TaskStoreError("review_producer_identity_changed")
-            receipts = [row for row in reviewer.evidence_refs if row.get("category") == model_review.CATEGORY
-                        and row.get("label") == reviewer.execution_id]
-            if len(receipts) != 1:
-                raise TaskStoreError("model_review_evidence_required")
-            run_id = json.loads(receipts[0]["detail"])["run_id"]
+            run_id = review_input["run_id"]
+            reviewed_commit = identity["commit"]
+        if not isinstance(run_id, str):
+            raise TaskStoreError("model_review_evidence_invalid")
         run = store._get_durable_run(run_id)
+        if run.task_id != reviewer.id or run.execution_id != reviewer.execution_id:
+            raise TaskStoreError("review_producer_identity_changed")
         evidence = model_review.verified_evidence(store, reviewer, run, receipt_only=True)
-        if reviewer.id != identity["task_id"] and evidence["head"] != identity["commit"]:
+        if evidence["head"] != reviewed_commit:
             raise TaskStoreError("review_producer_identity_changed")
         result = evidence["result"]
+        severities = model_review.BLOCKING_SEVERITIES | model_review.NON_BLOCKING_SEVERITIES
         summary.update(
             verdict=result["verdict"],
             gate_decision=model_review.gate_decision(result),
             reviewed_commit=evidence["head"],
             review_evidence_sha256=model_review.digest(evidence),
+            finding_count=len(result["findings"]),
             findings_by_severity={level: sum(item["severity"] == level for item in result["findings"])
-                                  for level in ("high", "medium", "low")},
+                                  for level in severities},
         )
-    except (TaskStoreError, OSError, subprocess.SubprocessError, KeyError, TypeError, ValueError):
+    except (TaskStoreError, OSError, subprocess.SubprocessError, AttributeError, KeyError, TypeError, ValueError):
+        # A malformed stored response can fail string operations during verification.
         pass
     return summary
 

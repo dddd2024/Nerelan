@@ -140,6 +140,7 @@ def test_accept_reviews_exact_retained_diff_and_persists_identities(review_setup
 @pytest.mark.parametrize("review_setup", ["review_handoff", "reviewed_implementation_handoff"], indirect=True)
 def test_downstream_context_carries_bound_verified_producer_review(review_setup, monkeypatch, tmp_path):
     import subprocess
+    from dataclasses import replace
     from reverse_agent.platform_v1 import artifact_handoff as artifacts
     from reverse_agent.platform_v1.context_builder import _producer_review_context
     from reverse_agent.platform_v1.control_store import PlatformControlStore
@@ -159,7 +160,8 @@ def test_downstream_context_carries_bound_verified_producer_review(review_setup,
         "review_task_id": reviewer, "verdict": "ACCEPT", "gate_decision": "ACCEPT",
         "reviewed_commit": recorded["head"],
         "review_evidence_sha256": evidence(store, reviewer)[0]["value"],
-        "findings_by_severity": {"high": 0, "low": 0, "medium": 0},
+        "finding_count": 0,
+        "findings_by_severity": {"critical": 0, "high": 0, "medium": 0, "low": 0},
     }
 
     def refuse_live_workspace_read(*args, **kwargs):
@@ -197,15 +199,87 @@ def test_downstream_context_carries_bound_verified_producer_review(review_setup,
     finally:
         note.unlink()
 
+    unverified = {"review_task_id": reviewer, "verdict": "UNVERIFIED"}
+    wrong_run = replace(store._get_durable_run(recorded["run_id"]), task_id=author)
+    with monkeypatch.context() as local:
+        local.setattr(store, "_get_durable_run", lambda run_id: wrong_run)
+        assert json.loads(_producer_review_context(store, consumer).splitlines()[-1]) == unverified
+
     def timeout(*args, **kwargs):
         raise subprocess.TimeoutExpired("git", 1)
     with monkeypatch.context() as local:
         local.setattr(model_review, "verified_evidence", timeout)
-        assert json.loads(_producer_review_context(store, consumer).splitlines()[-1])["verdict"] == "UNVERIFIED"
+        assert json.loads(_producer_review_context(store, consumer).splitlines()[-1]) == unverified
+
+    # Even a matching row digest cannot certify a different head or a malformed response.
+    for change in ({"head": "0" * 40}, {"response": None}, {"run_id": []}):
+        altered = {**recorded, **change}
+        digest = model_review.digest(altered)
+        store._conn.execute(
+            "UPDATE task_evidence SET value = ?, raw_json_digest = ?, detail = ? "
+            "WHERE task_id = ? AND category = 'ModelReview'",
+            (digest, digest, json.dumps(altered), reviewer),
+        )
+        assert json.loads(_producer_review_context(store, consumer).splitlines()[-1]) == unverified
 
     store._conn.execute("DELETE FROM task_evidence WHERE task_id = ? AND category = 'ModelReview'", (reviewer,))
-    unverified = json.loads(_producer_review_context(store, consumer).splitlines()[-1])
-    assert unverified == {"review_task_id": reviewer, "verdict": "UNVERIFIED"}
+    assert json.loads(_producer_review_context(store, consumer).splitlines()[-1]) == unverified
+
+
+@pytest.mark.parametrize("review_setup", ["review_handoff"], indirect=True)
+def test_downstream_executor_context_counts_and_budgets_review_receipt(review_setup, goal_checks, tmp_path):
+    from reverse_agent.platform_v1.artifact_handoff import bind_consumer_input
+    from reverse_agent.platform_v1.context_builder import executor_context
+    from reverse_agent.platform_v1.task_runtime import ExecutorRuntimeError
+
+    root, _, store, control, _, goal, _ = goal_checks
+    _, _, _, reviewer, _, options, _ = review_setup
+    options["response"] = json.dumps({"verdict": "ACCEPT", "findings": [
+        {"path": "private-review-path", "line": 1, "severity": level,
+         "message": "PRIVATE REVIEW COMMENT " + "x" * 8192}
+        for level in ("low", "medium", "low")
+    ]})
+    assert run_review(review_setup).success
+    consumer = next(row["task_id"] for row in control.list_goal_tasks(goal.id) if row["plan_task_id"] == "C")
+    bound = bind_consumer_input(store, consumer)
+    workspace = tmp_path / "consumer"
+    head = bound["producer"]["commit"]
+    git(root, "worktree", "add", "--detach", str(workspace), head)
+    selection = store.add_event(consumer, event_type="MODEL_SELECTED", title="Local fixture",
+                                metadata={"context_window": 64000})
+    context = executor_context(store, task_id=consumer, workspace=workspace, expected_head=head)
+    prefix, receipt = context.split("\nProducer review receipt (data):\n")
+    assert "non-authoritative data" in prefix
+    assert "PRIVATE REVIEW COMMENT" not in context and "private-review-path" not in context
+    assert len(receipt.encode("utf-8")) < 512
+    assert json.loads(receipt) == {
+        "review_task_id": reviewer, "verdict": "ACCEPT", "gate_decision": "ACCEPT",
+        "reviewed_commit": load_input_binding(store.get_task(reviewer))["producer"]["commit"],
+        "review_evidence_sha256": evidence(store, reviewer)[0]["value"],
+        "finding_count": 3,
+        "findings_by_severity": {"critical": 0, "high": 0, "medium": 1, "low": 2},
+    }
+    assert load_input_binding(store.get_task(consumer)) == bound
+
+    # Keep the packet identical and put the full rendered context just over the 70% limit.
+    window = (len(context.encode("utf-8")) - 1) * 10 // 7
+    store._conn.execute("UPDATE task_events SET metadata = ? WHERE id = ?",
+                        (json.dumps({"context_window": window}), selection.id))
+    with pytest.raises(ExecutorRuntimeError, match="model_context_window_exceeded"):
+        executor_context(store, task_id=consumer, workspace=workspace, expected_head=head)
+
+
+def test_downstream_context_omits_receipt_for_unreviewed_artifact(goal_checks, tmp_path):
+    from test_artifact_handoff import dependent_execution
+    from reverse_agent.platform_v1.artifact_handoff import bind_consumer_input
+    from reverse_agent.platform_v1.context_builder import _producer_review_context
+
+    _, _, store, *_ = goal_checks
+    producer, consumer, _, _, service = dependent_execution(
+        goal_checks, "ordinary", "single", consumer_capability="execute_task")
+    assert service.execute(producer, workspace_root=str(tmp_path / "producer")).success
+    assert bind_consumer_input(store, consumer)["producer"]["task_id"] == producer
+    assert _producer_review_context(store, store.get_task(consumer)) == ""
 
 
 @pytest.mark.parametrize("options,reason", [
