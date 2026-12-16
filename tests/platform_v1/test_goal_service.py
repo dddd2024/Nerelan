@@ -22,25 +22,38 @@ def _services():
     return store, control, autonomy, GoalService(store=store, control_store=control)
 
 
-@pytest.mark.parametrize("paths", [[], ["docs/report.md"], ["docs/report.md", "tests/**"]])
-def test_execution_guidance_distinguishes_validators_from_approved_writes(paths):
+@pytest.mark.parametrize(("paths", "run_only", "editable"), [
+    ([], "", ""),
+    (["docs/guide.md", "docs/report.md"], "tests/test_report.py, tests/test_summary.py", ""),
+    (["tests/**"], "", "tests/test_report.py, tests/test_summary.py"),
+    (["tests/test_report.py"], "tests/test_summary.py", "tests/test_report.py"),
+], ids=["unscoped", "outside", "inside", "mixed"])
+def test_execution_guidance_distinguishes_validators_from_approved_writes(paths, run_only, editable):
     _, _, _, goals = _services()
     goal = goals.create({"objective": "Revise the evidence report", "idempotency_key": "write-scope-guidance"})
     task = goals._normalize_task({
         "id": "T001", "title": "Update the report", "instruction": "Verify the revised evidence",
         "capability": "execute_task", "allowed_paths": paths,
-        "validation_checks": [{"profile_id": "python_pytest", "working_directory": ".",
-                               "targets": ["tests/test_report.py"]}],
+        "validation_checks": [{"profile_id": "python_pytest", "working_directory": "tests",
+                               "targets": ["test_report.py", "test_summary.py"]}],
     }, seq=0)
     title = goals._execution_title(goal, task)
-    if paths:
-        assert "Run the approved validation using tests/test_report.py." in title
-        assert "Leave validation files outside the approved write paths unchanged." in title
-        assert "your tests must be in exactly these files" not in title
-        assert "Modify only the approved paths " + ", ".join(paths) in title
+    targets = "tests/test_report.py, tests/test_summary.py"
+    if not paths:
+        assert title.endswith(f"Verify the revised evidence\n\nyour tests must be in exactly these files: {targets}")
+        return
+
+    assert "your tests must be in exactly these files" not in title
+    assert f"Run the approved validation using {targets}." in title
+    assert "Modify only the approved paths " + ", ".join(paths) in title
+    if run_only:
+        assert f"Outside allowed_paths, run existing tests only. Leave {run_only} unchanged." in title
     else:
-        assert "your tests must be in exactly these files: tests/test_report.py" in title
-        assert "approved write paths" not in title
+        assert "Outside allowed_paths" not in title
+    if editable:
+        assert f"Inside allowed_paths, you may edit or create {editable}." in title
+    else:
+        assert "Inside allowed_paths" not in title
 
 
 def test_execution_guidance_marks_validate_task_read_only():

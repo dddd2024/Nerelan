@@ -3569,8 +3569,19 @@ class GoalService:
         validation = ""
         if targets:
             if paths:
-                validation = (f"\n\nRun the approved validation using {targets}. "
-                              "Leave validation files outside the approved write paths unchanged.")
+                from reverse_agent.executor_neutral.core import _path_allowed
+                run_only, editable = [], []
+                for target in guidance["targets"]:
+                    if _path_allowed(target, paths):
+                        editable.append(target)
+                    else:
+                        run_only.append(target)
+                validation = f"\n\nRun the approved validation using {targets}."
+                if run_only:
+                    validation += ("\nOutside allowed_paths, run existing tests only. "
+                                   f"Leave {', '.join(run_only)} unchanged.")
+                if editable:
+                    validation += f"\nInside allowed_paths, you may edit or create {', '.join(editable)}."
             elif getattr(task, "capability", "") == "validate_task":
                 validation = (f"\n\nRun the approved validation using {targets}. "
                               "Do not modify any files.")

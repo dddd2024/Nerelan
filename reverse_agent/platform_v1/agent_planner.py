@@ -95,7 +95,7 @@ def build_planner_prompt(*, objective: str, repository: str) -> str:
         "focused test files (unit tests for the modules the task changes), not large integration suites. "
         "Do not list slow existing suites or untargeted whole-suite checks. "
         "Name each task's validation targets. Run existing validation targets outside the approved write "
-        "paths without editing them. "
+        "paths without editing them. Identify which targets inside allowed_paths may be edited or created. "
         "Only add allowed_paths to a task with capability \"execute_task\" and non-empty validation_checks; "
         "omit allowed_paths from any task without validation_checks. "
         "Each allowed_paths entry must be a relative file path or dir/** (never *.py globs, trailing /, or ./). "
