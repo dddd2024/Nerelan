@@ -15,6 +15,7 @@ import threading
 import time
 
 from .agent_planner import is_transient_planner_error
+from .functional_validation import normalize_allowed_paths
 from .repository_workspace import resolve_repository_workspace
 from .remote_jobs import JOB_ID, REQUEST_FIELDS, _atomic_json, _relative
 from .run_store import TaskStoreError
@@ -64,6 +65,8 @@ def load_campaign(path):
         raise ValueError("frozen local research source requires push=false")
     if type(config.setdefault("allow_campaign_done", True)) is not bool:
         raise ValueError("allow_campaign_done must be boolean")
+    if type(config.setdefault("require_write_scope", False)) is not bool:
+        raise ValueError("require_write_scope must be boolean")
     return config
 
 
@@ -78,7 +81,8 @@ class ResearchLoop:
                  repo_dir=None, clock=time.time, admit=None):
         self.config = load_campaign(campaign)
         # Owner continuous runs launch only Goals admitted into them (#1939); the
-        # host supplies the admission, ``admit(goal_id, window_id)``.
+        # host supplies admit(goal_id, window_id), also binding expected_revision
+        # when the campaign checks the plan's write scope.
         self.admit = admit
         self.repo = resolve_repository_workspace(
             self.config["repository"], source_dir=repo_dir).repo_dir
@@ -143,6 +147,33 @@ class ResearchLoop:
         when = time.strftime("; earliest retry %Y-%m-%dT%H:%MZ", time.gmtime(min(due))) if due else ""
         return f"waiting for a model: {reason} ({', '.join(causes) or 'no candidates'}){when}"
 
+    def _reject_unscoped_plan(self, record, goal, path):
+        # GoalService has already derived validate_task for reviews. Like
+        # freeze_contract, only checked execute_task steps require implementation.
+        unscoped = []
+        for task in goal["tasks"]:
+            if task.get("capability", "execute_task") != "execute_task" or not task.get("validation_checks"):
+                continue
+            try:
+                paths = normalize_allowed_paths(task.get("allowed_paths", ()))
+            except TaskStoreError:
+                paths = ()  # An invalid stored scope cannot authorize a write either.
+            if not paths:
+                unscoped.append(task["id"])
+        if not unscoped:
+            return False
+        # Keep the PLANNED artifact and planner usage intact. A prior admission
+        # attempt, if any, remains separate evidence in the round.
+        record["goal_failed"] = True
+        record["plan_rejection"] = {
+            "phase": record["state"], "reason": "research_write_scope_required",
+            "goal_id": goal["id"], "goal_revision": goal["revision"],
+            "artifact_digest": goal["artifact_digest"], "plan_task_ids": unscoped,
+        }
+        self._event(record, "FAILED", "research_write_scope_required: missing or invalid allowed_paths for "
+                    + ", ".join(unscoped), path)
+        return True
+
     def _owner_window_admit(self, record, goal, window, path):
         """Join an Owner continuous run through its admission, never by a bare launch (#1939).
 
@@ -174,7 +205,10 @@ class ResearchLoop:
             else:
                 self._save(record, path)
             try:
-                self.admit(goal["id"], window.id)
+                if self.config["require_write_scope"]:
+                    self.admit(goal["id"], window.id, expected_revision=goal["revision"])
+                else:
+                    self.admit(goal["id"], window.id)
             except TaskStoreError as exc:
                 reason = str(exc)
             finished_at = self.clock()
@@ -488,6 +522,9 @@ class ResearchLoop:
             if self._prior_round_holds(campaign, n):
                 return
             if self._stop.is_set() or self._campaign_end(campaign):
+                return
+            if (self.config["require_write_scope"] and goal["status"] == "PLANNED"
+                    and self._reject_unscoped_plan(record, goal, path)):
                 return
             for key in ("planner_wait_attempts", "planner_wait_seen", "planner_retry_after"):
                 record.pop(key, None)
@@ -1299,6 +1336,9 @@ class ResearchLoop:
                 + ("ORPHANED jobs (they ran, but their request was never integrated, so no results were "
                    "imported): " + ", ".join(orphaned) + "; request these experiments again with new job ids.\n"
                    if orphaned else "")
+                + ("For every execute_task with non-empty validation_checks, declare non-empty allowed_paths "
+                   "covering only that task's intended writes. Omit allowed_paths for reviews and unchecked tasks.\n"
+                   if self.config["require_write_scope"] else "")
                 + "Read RESEARCH_LOG.md, results/ and earlier rounds in the repository. "
                 "Append a section for this round to RESEARCH_LOG.md: hypothesis, what was run, "
                 "what the results show, what's next; state uncertainty. Request remote experiments "
