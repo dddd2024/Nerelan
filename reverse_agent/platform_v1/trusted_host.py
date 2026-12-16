@@ -2753,8 +2753,15 @@ class CombinedTrustedHost:
                                        timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         grouped: dict[str, list[dict[str, Any]]] = {}
         by_binding: dict[str, list[dict[str, Any]]] = {}
+        task_cols = {col[1] for col in conn.execute("PRAGMA table_info(tasks)").fetchall()}
+        has_created_at = "created_at" in task_cols
+        select_cols = (
+            "binding_ref, status, failure_classification, failure_detail, created_at, failure_at, updated_at"
+            if has_created_at
+            else "binding_ref, status, failure_classification, failure_detail, failure_at, updated_at"
+        )
         for row in conn.execute(
-                "SELECT binding_ref, status, failure_classification, failure_detail, created_at, failure_at, updated_at FROM tasks "
+                f"SELECT {select_cols} FROM tasks "
                 "WHERE updated_at >= ? AND status IN ('FAILED', 'READY_FOR_REVIEW', 'BLOCKED') AND binding_ref != ''",
                 (since,)).fetchall():
             upstream = upstreams.get(row["binding_ref"])
@@ -2776,13 +2783,14 @@ class CombinedTrustedHost:
             except (ValueError, TypeError, AttributeError):
                 continue
             duration_seconds = None
-            try:
-                if row["created_at"]:
-                    created_ts = datetime.fromisoformat(row["created_at"].replace("Z", "+00:00")).timestamp()
-                    if at >= created_ts:
-                        duration_seconds = at - created_ts
-            except (KeyError, ValueError, TypeError, AttributeError):
-                duration_seconds = None
+            if has_created_at:
+                try:
+                    if row["created_at"]:
+                        created_ts = datetime.fromisoformat(row["created_at"].replace("Z", "+00:00")).timestamp()
+                        if at >= created_ts:
+                            duration_seconds = at - created_ts
+                except (KeyError, ValueError, TypeError, AttributeError):
+                    duration_seconds = None
             entry = {"status": status, "failure_classification": classification, "at": at,
                      **({"duration_seconds": duration_seconds} if duration_seconds is not None else {})}
             by_binding.setdefault(row["binding_ref"], []).append(entry)
