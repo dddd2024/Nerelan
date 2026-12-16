@@ -73,6 +73,7 @@ def test_connection_executor_and_binding_are_structurally_independent() -> None:
         "connection_id",
         "model_id",
         "enabled",
+        "native_codex_catalog_binding",
     }
 
 
@@ -321,12 +322,14 @@ def test_binding_endpoints_validate_references_and_never_accept_credentials(
     )
     assert status == 200
     assert created == binding_payload()
+    # Reads include current dispatch metadata; the write receipt does not.
+    expected_read = binding_payload(dispatch_block="", native_endpoint="/chat/completions")
     status, listed = api_request(port, "GET", "/api/bindings")
     assert status == 200
-    assert listed == [created]
+    assert listed == [expected_read]
     status, fetched = api_request(port, "GET", "/api/bindings/coding-fast")
     assert status == 200
-    assert fetched == created
+    assert fetched == expected_read
 
     status, error = api_request(
         port,
@@ -352,7 +355,8 @@ def test_binding_endpoints_validate_references_and_never_accept_credentials(
     )
     assert status == 400
     assert "credentials" in error["error"]
-    assert store.list_bindings_public() == [created]
+    assert "fake-key-not-real" not in json.dumps(error)
+    assert store.list_bindings_public() == [expected_read]
 
 
 def test_connection_delete_endpoint_fails_closed_while_referenced(
