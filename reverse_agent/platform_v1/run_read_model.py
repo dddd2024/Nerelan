@@ -15,7 +15,7 @@ import re
 from typing import Any, Callable, Mapping, Sequence
 
 from .control_store import PlatformControlStore
-from .run_store import TaskStore, TaskStoreError
+from .run_store import TaskStore, TaskStoreError, server_tool_phase
 
 MAX_RUNS = 100
 MAX_ACTIVITY = 5
@@ -78,7 +78,7 @@ _METADATA_KEYS = frozenset({
     "validation_exit_code", "exit_code", "changed_file_count", "failure_classification",
     "waiting_reason", "checkpoint", "recovery_classification", "mutation_command_id",
     "fixture_path", "binding_ref", "model_id", "excluded_candidates", "difficulty", "kind", "reason", "candidates",
-    "progress_kind",
+    "progress_kind", "executor_kind", "transport_kind", "stream_event", "tool_phase", "tool_observation_id",
 })
 
 
@@ -381,6 +381,7 @@ def _event_projection(event: Mapping[str, Any], *, task: Any) -> dict[str, Any]:
     metadata = _metadata(event)
     event_type = _safe_text(event.get("type"), limit=64)
     category = _category_for_event(event_type, metadata)
+    tool_phase = server_tool_phase(metadata) if category == "DIAGNOSTIC" and event_type == "EXECUTOR_PROGRESS" else ""
     worker_originated = event_type in WORKER_EVENT_TYPES
     role = _safe_role(metadata.get("role"))
     persisted_agent_identity = metadata.get(
@@ -441,6 +442,8 @@ def _event_projection(event: Mapping[str, Any], *, task: Any) -> dict[str, Any]:
         # "text" marks the agent speaking (live progress), so a timeline can show it as prose.
         "progress_kind": (_safe_text(metadata.get("progress_kind"), limit=16)
                           if event_type == "EXECUTOR_PROGRESS" else ""),
+        # A historical observation, not current process/command state.
+        **({"tool_phase": tool_phase} if tool_phase else {}),
         "status": _status_for_event(category, metadata, event_type),
         "stage": _event_stage(event_type, category, metadata),
         "agent_id": agent_id,

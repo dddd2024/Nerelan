@@ -421,6 +421,17 @@ class ResearchLoop:
             goal = self.goals.timeline_snapshot(record["goal_id"])
             if goal["status"] == "DRAFT":
                 status = self.planner.status(goal["id"])
+                if status["status"] == "NONE":
+                    # A restart can lose the in-memory failure between settlement and this tick.
+                    # Recover only definitive plan rejections, never infer an outcome for a live call.
+                    usage = getattr(self.goals.control_store, "list_goal_planning_usage", None)
+                    rows = usage(goal["id"]) if callable(usage) else ()
+                    latest = next((row for row in reversed(rows) if row["goal_revision"] == goal["revision"]), None)
+                    if latest and latest["status"] == "FAILED" and latest["error"] in {
+                        "artifact_input_requires_functional_checks", "artifact_input_not_dependency",
+                        "invalid_task_kind", "invalid_functional_allowed_paths",
+                    }:
+                        status = {"status": "FAILED", "error": latest["error"]}
                 if status["status"] == "FAILED":
                     err = str(status.get("error") or "planning failed")
                     if status.get("transient") is True or is_transient_planner_error(err):
