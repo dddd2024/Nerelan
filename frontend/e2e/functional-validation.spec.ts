@@ -5,14 +5,30 @@ test("keeps mock Goal completion unverified and opens its exact Run evidence", a
   await settle(appPage);
   const turn = appPage.locator('[data-testid="thread-assistant-message"][data-message-id="task-demo-1"]');
   await expect(turn.getByTestId("thread-attempt-header")).toContainText("完成");
-  // The side panel with each step's checks and publication shows on wide screens only.
   if (await appPage.evaluate(() => window.innerWidth >= 1024)) {
-    const step = appPage.getByTestId("goal-panel-step-T001");
+    const details = appPage.getByTestId("goal-delivery-details");
+    const toggle = details.locator("summary");
+    const step = details.getByTestId("goal-panel-step-T001");
+    await expect(appPage.getByTestId("goal-state-label")).toHaveText("进行中");
+    await expect(details).not.toHaveAttribute("open", "");
+    await expect(step).toBeHidden();
+    await toggle.focus();
+    await toggle.press("Enter");
+    await expect(toggle).toBeFocused();
+    await expect(step).toBeVisible();
     await expect(step).toContainText("尚未完成测试");
-    // With no publication yet the panel says nothing about it rather than "none yet".
     await expect(step).not.toContainText("Draft PR");
+    await expect(details.getByTestId("goal-panel-files")
+      .getByTitle("reverse_agent/platform_v1/task_execution.py（查看改动）", { exact: true })).toHaveAttribute("href", "/tasks/task-demo-1");
+    await toggle.press("Enter");
+    await expect(step).toBeHidden();
+    await expect(toggle).toBeFocused();
+    await toggle.press("Enter");
+    await step.getByRole("link", { name: "查看这一步的运行" }).click();
+    await expect(appPage).toHaveURL(/\/runs\?task=task-demo-1$/);
+  } else {
+    await open(appPage, "/runs?task=task-demo-1");
   }
-  await open(appPage, "/runs?task=task-demo-1");
   await settle(appPage);
   const selected = appPage.getByRole("region", { name: "选中运行" });
   await expect(selected.getByTestId("run-overview-task-demo-1")).toBeVisible();
