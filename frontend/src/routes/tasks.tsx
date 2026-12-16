@@ -5,8 +5,7 @@ import { useTasks } from "@/hooks/use-tasks";
 import { usePlatformStatus } from "@/hooks/use-platform";
 import { diskHoldLine } from "@/lib/disk-status";
 import { TaskInbox } from "@/components/task-inbox";
-import { PageHeader } from "@/components/page-header";
-import { cn } from "@/lib/cn";
+import { PageHeader, PageSurface } from "@/components/page-header";
 import { taskCopy } from "@/lib/ui-locale";
 
 export const TASK_LIST_REFRESH_INTERVAL_MS = 2_500;
@@ -56,20 +55,14 @@ export function TasksPage() {
   }, [refetch]);
 
   return (
-    <main
-      data-testid="tasks-page"
-      className={cn(
-        "flex h-full flex-col bg-ra-workspace px-4 py-6 sm:px-6 lg:px-7 lg:py-8",
-        "custom-scrollbar-always",
-      )}
-    >
+    <PageSurface data-testid="tasks-page">
       {/*
        * The task collection previously rendered with no heading at all: this
        * was the only top-level surface without an `h1` or a page header.
        */}
       {/* No helper line: the grouped list explains itself, and the previous
           sentence described the surface to evaluators rather than users (#1200). */}
-      <PageHeader title={taskCopy().tasksTitle} icon={ListChecks} />
+      <PageHeader title={taskCopy().tasksTitle} icon={ListChecks} className="mb-5" />
       {repository ? (
         <div
           data-testid="tasks-repository-filter"
@@ -84,15 +77,13 @@ export function TasksPage() {
           </Link>
         </div>
       ) : null}
-      <div className="flex flex-1 flex-col min-h-0">
-        <TaskInbox
-          tasks={filtered}
-          isLoading={isLoading}
-          isError={isError}
-          error={error}
-          queueHold={diskHoldLine(platform.data?.coordinator.disk)}
-        />
-      </div>
-    </main>
+      <TaskInbox
+        tasks={filtered}
+        isLoading={isLoading}
+        isError={isError}
+        error={error}
+        queueHold={diskHoldLine(platform.data?.coordinator.disk)}
+      />
+    </PageSurface>
   );
 }

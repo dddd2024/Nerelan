@@ -31,6 +31,7 @@ def toolless(review_setup, monkeypatch):
         return SimpleNamespace(model_id="reverse-agent-relay/test", lease_id="fake-lease",
             relay_url="http://127.0.0.1:1234",
             bind_execution_deadline=state["deadlines"].append,
+            verified_openai_chat_usage=state.get("verified_openai_chat_usage", False),
             release=lambda: state["released"].append(True))
     def chat(handle, body):
         state["calls"].append(body)
@@ -692,3 +693,122 @@ def test_a_codex_author_without_models_or_a_host_turn_record_stays_unproved(tool
     _codex_author(s, source_kind="assistant_message", source_id="author-turn")
     result = run(s)
     assert not result.success and result.failure_classification == "review_not_independent"
+
+
+FULL_USAGE = {
+    "prompt_tokens": 123, "completion_tokens": 45,
+    "prompt_tokens_details": {"cached_tokens": 100, "cache_write_tokens": 7},
+    "completion_tokens_details": {"reasoning_tokens": 9},
+}
+UNKNOWN_USAGE = {"input_units": None, "output_units": None, "reasoning_units": None,
+                 "cache_read_units": None, "cache_write_units": None}
+
+
+def test_usage_is_extracted_and_normalized_from_a_full_payload():
+    assert transport._extract_usage({"usage": FULL_USAGE}) == {
+        "input_units": 123, "output_units": 45, "reasoning_units": 9,
+        "cache_read_units": 100, "cache_write_units": 7}
+
+
+def test_partial_usage_keeps_absent_counters_unknown_never_zero():
+    partial = {"prompt_tokens": 10, "completion_tokens": 2,
+               "prompt_tokens_details": {"cached_tokens": 4}}
+    assert transport._extract_usage({"usage": partial}) == {
+        "input_units": 10, "output_units": 2, "reasoning_units": None,
+        "cache_read_units": 4, "cache_write_units": None}
+    only_input = {"prompt_tokens": 0}
+    assert transport._extract_usage({"usage": only_input}) == {
+        "input_units": 0, "output_units": None, "reasoning_units": None,
+        "cache_read_units": None, "cache_write_units": None}
+
+
+@pytest.mark.parametrize("payload", [
+    {}, {"usage": None}, {"usage": []}, {"usage": "bad"}, {"usage": 5},
+    {"usage": {"prompt_tokens": -1, "completion_tokens": True,
+               "prompt_tokens_details": 5,
+               "completion_tokens_details": {"reasoning_tokens": "9"}}},
+    {"usage": {"prompt_tokens": 1.5, "completion_tokens": 3.0,
+               "prompt_tokens_details": {"cached_tokens": False}}}])
+def test_absent_or_malformed_usage_is_explicitly_unknown(payload):
+    assert transport._extract_usage(payload) == UNKNOWN_USAGE
+
+
+def test_gateway_review_without_attestation_does_not_count_unknown_usage(monkeypatch):
+    monkeypatch.setattr(transport, "_post", lambda *args: gateway_reply(usage=FULL_USAGE))
+    reply = transport.review("prompt", gateway(), None)
+    assert reply["usage"] == UNKNOWN_USAGE
+    assert reply["response"] == ACCEPT
+
+
+@pytest.mark.parametrize("usage", [None, [], "bad", -1,
+    {"prompt_tokens": -1, "completion_tokens": "x"}])
+def test_malformed_usage_never_fails_a_valid_review(monkeypatch, usage):
+    payload = gateway_reply()
+    if usage is not None:
+        payload["usage"] = usage
+    monkeypatch.setattr(transport, "_post", lambda *args: payload)
+    reply = transport.review("prompt", gateway(), None)
+    assert reply["usage"] == UNKNOWN_USAGE
+
+
+@pytest.mark.parametrize("changes,reason", [
+    ({"model": "claude/claude-opus-5-5"}, "review_not_independent"),
+    ({"id": ""}, "request_id_missing"),
+    ({"choices": [{"finish_reason": "length",
+                   "message": {"role": "assistant", "content": ACCEPT}}]},
+     "finish_reason_length"),
+    ({"choices": [{"finish_reason": "stop", "message": {
+        "role": "assistant", "content": ACCEPT, "tool_calls": [{"id": "call"}]}}]},
+     "not_plain_assistant_reply")])
+def test_usage_never_relaxes_the_existing_answer_checks(monkeypatch, changes, reason):
+    monkeypatch.setattr(transport, "_post", lambda *args: gateway_reply(usage=FULL_USAGE, **changes))
+    with pytest.raises(TaskStoreError, match=reason):
+        transport.review("prompt", gateway(), None)
+
+
+def test_toolless_review_persists_full_usage_as_observed(toolless):
+    s = toolless
+    s["verified_openai_chat_usage"] = True
+    s["payload"]["usage"] = {
+        **FULL_USAGE, "total_tokens": 168,
+        "prompt_tokens_details": {"cached_tokens": 100, "cache_write_tokens": 0}
+    }
+    result = run(s)
+    assert result.success, result
+    (observation,) = s["store"].list_usage_observations(s["consumer"])
+    assert observation.role == "reviewer" and observation.status == "OBSERVED"
+    assert (observation.input_units, observation.output_units, observation.reasoning_units,
+            observation.cache_read_units, observation.cache_write_units) == (23, 36, 9, 100, 0)
+    assert observation.cost_micro_units is None
+
+
+@pytest.mark.parametrize("usage", [
+    {"prompt_tokens": 11, "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0}},
+    {"completion_tokens": 5, "completion_tokens_details": {"reasoning_tokens": 0}},
+])
+def test_toolless_review_does_not_persist_partial_usage_for_settlement(toolless, usage):
+    s = toolless
+    s["verified_openai_chat_usage"] = True
+    s["payload"]["usage"] = usage
+    result = run(s)
+    assert result.success, result
+    (observation,) = s["store"].list_usage_observations(s["consumer"])
+    assert observation.status == "UNKNOWN"
+    assert (observation.input_units, observation.output_units, observation.reasoning_units,
+            observation.cache_read_units, observation.cache_write_units) == (None,) * 5
+    assert observation.cost_micro_units is None
+
+
+@pytest.mark.parametrize("usage", [None, [], "bad", -1,
+    {"prompt_tokens": -1, "completion_tokens": True}])
+def test_toolless_review_without_usable_usage_stays_unknown(toolless, usage):
+    s = toolless
+    if usage is not None:
+        s["payload"]["usage"] = usage
+    result = run(s)
+    assert result.success, result
+    (observation,) = s["store"].list_usage_observations(s["consumer"])
+    assert observation.status == "UNKNOWN"
+    assert (observation.input_units, observation.output_units, observation.reasoning_units,
+            observation.cache_read_units, observation.cache_write_units) == (None,) * 5
+    assert observation.cost_micro_units is None
