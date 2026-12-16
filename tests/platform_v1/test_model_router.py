@@ -2987,3 +2987,136 @@ def test_binding_resolution_and_lease_refusals_through_execute_review_preserve_s
         assert row.failure_detail.rstrip().endswith(" [dispatch_phase=pre_prompt]")
         stats = host._stall_rate_stats({"binding_id": "cheap"}, kind="review", now=datetime.now(timezone.utc).timestamp())
         assert stats is not None and stats["stalls"] == 3 and stats["attempts"] == 10 and stats["high_stall"] is True
+
+
+def test_pre_dispatch_artifact_admission_and_structured_phase_preserve_review_selection(monkeypatch, tmp_path):
+    from datetime import datetime, timedelta, timezone
+    from unittest.mock import patch
+    from reverse_agent.platform_v1 import model_review, model_review_transport
+    from reverse_agent.platform_v1.control_store import PlatformControlStore
+    from reverse_agent.platform_v1.run_store import TaskStore
+
+    host = fixture_host(monkeypatch, tmp_path)
+    store = TaskStore(tmp_path / "tasks.sqlite3")
+    control = PlatformControlStore(store)
+    host._task_store = store
+    now_dt = datetime.now(timezone.utc)
+
+    # Seed 3 stalls + 7 successes = 3/10 (0.30 -> high_stall=True) on "cheap".
+    base_rows = (
+        [("FAILED", "model_review_abandoned_no_reply", "model_review_abandoned_no_reply:timeout: no reply")] * 3
+        + [("READY_FOR_REVIEW", "", "")] * 7
+    )
+    for idx, (st, cls, det) in enumerate(base_rows):
+        t = store.create_task(title=f"art-seed-{idx}", repository="owner/repo",
+                              executor_kind="opencode", binding_ref="cheap")
+        ts = (now_dt - timedelta(hours=12 - idx)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        store._conn.execute(
+            "UPDATE tasks SET status=?, failure_classification=?, failure_detail=?, "
+            "created_at=?, updated_at=?, failure_at=? WHERE id=?",
+            (st, cls, det, ts, ts, ts if st == "FAILED" else "", t.id),
+        )
+    store._conn.commit()
+
+    # Build a real goal with a READY_FOR_REVIEW producer that lacks verified functional evidence,
+    # then run real model_review.execute_review -> real bind_consumer_input -> artifact_producer_not_verified.
+    from reverse_agent.platform_v1 import artifact_handoff, functional_validation
+
+    goal = control.create_goal(title="g", objective="obj", repository="owner/repo",
+                               executor_kind="opencode", binding_ref="cheap",
+                               idempotency_key="art-test-1")
+    checks = ({"profile_id": "python_pytest", "working_directory": "."},)
+    planned_goal = control.save_goal_plan(
+        goal.id, expected_revision=1, spec_markdown="spec", plan_markdown="plan",
+        acceptance_criteria=["ok"],
+        tasks=[
+            {"id": "T1", "title": "prod", "instruction": "impl", "kind": "implementation",
+             "agent_role": "executor", "capability": "execute_task",
+             "validation_checks": list(checks)},
+            {"id": "T2", "title": "rev", "instruction": "review", "kind": "review",
+             "agent_role": "reviewer", "capability": "validate_task",
+             "dependencies": ["T1"], "artifact_input": {"plan_task_id": "T1"},
+             "validation_checks": list(checks)},
+        ],
+    )
+    approved_goal = control.approve_goal(goal.id, expected_revision=planned_goal.revision)
+    prod = store.create_task(title="prod", repository="owner/repo", executor_kind="opencode", binding_ref="producer-b")
+    for st in ("PREPARING_WORKSPACE", "RUNNING", "VALIDATING", "READY_FOR_REVIEW"):
+        store.transition_to(prod.id, st)
+    rev = store.create_task(title="rev", repository="owner/repo", executor_kind="opencode", binding_ref="cheap")
+    control.link_goal_task(goal.id, goal_revision=approved_goal.revision, plan_task_id="T1", task_id=prod.id, dependencies=(), seq=0)
+    control.link_goal_task(goal.id, goal_revision=approved_goal.revision, plan_task_id="T2", task_id=rev.id, dependencies=("T1",), seq=1)
+    prod_plan = SimpleNamespace(
+        id="T1", kind="implementation", agent_role="executor", capability="execute_task",
+        artifact_input=None, validation_checks=checks, allowed_paths=(),
+    )
+    artifact_handoff.freeze_handoff_contract(
+        store, prod, goal=approved_goal, plan_task=prod_plan, base_commit="a" * 40,
+    )
+    functional_validation.freeze_contract(
+        store, prod, goal=approved_goal, plan_task=prod_plan, base_commit="a" * 40,
+    )
+    rev_plan = SimpleNamespace(
+        id="T2", kind="review", agent_role="reviewer", capability="validate_task",
+        artifact_input={"plan_task_id": "T1"}, validation_checks=checks, allowed_paths=(),
+    )
+    artifact_handoff.freeze_handoff_contract(
+        store, rev, goal=approved_goal, plan_task=rev_plan, base_commit="a" * 40,
+    )
+    functional_validation.freeze_contract(
+        store, rev, goal=approved_goal, plan_task=rev_plan, base_commit="a" * 40,
+    )
+
+    lease = store._acquire_durable_lease(
+        task_id=rev.id, execution_id=rev.execution_id, lease_owner="test-owner",
+    )
+    service = SimpleNamespace(
+        store=store,
+        lease_provider=lambda _r: (_ for _ in ()).throw(AssertionError("no lease")),
+        _build_executor_kwargs=lambda _t: (_ for _ in ()).throw(AssertionError("no executor build")),
+    )
+    with patch.object(model_review_transport, "urlopen_direct", side_effect=AssertionError("no http")):
+        model_review.execute_review(service, rev.id, str(tmp_path), lease)
+
+    persisted = store.get_task(rev.id)
+    assert persisted.status == "FAILED"
+    assert persisted.failure_classification == "artifact_producer_not_verified"
+    events = store.get_events(rev.id)
+    assert any(ev.metadata.get("dispatch_phase") == "pre_prompt" for ev in events)
+
+    # Also verify an unlisted custom pre-dispatch TaskStoreError stays excluded via structured task_events metadata.
+    rev2 = store.create_task(title="rev-custom", repository="owner/repo", executor_kind="opencode", binding_ref="cheap")
+    lease2 = store._acquire_durable_lease(
+        task_id=rev2.id, execution_id=rev2.execution_id, lease_owner="test-owner",
+    )
+    with patch.object(model_review.artifacts, "bind_consumer_input",
+                      side_effect=TaskStoreError("unlisted_custom_pre_dispatch_gate")):
+        model_review.execute_review(service, rev2.id, str(tmp_path), lease2)
+    assert store.get_task(rev2.id).failure_classification == "unlisted_custom_pre_dispatch_gate"
+    assert any(ev.metadata.get("dispatch_phase") == "pre_prompt" for ev in store.get_events(rev2.id))
+
+    now_ts = datetime.now(timezone.utc).timestamp()
+    stats = host._stall_rate_stats({"binding_id": "cheap"}, kind="review", now=now_ts)
+    assert stats is not None
+    assert stats["stalls"] == 3
+    assert stats["attempts"] == 10
+    assert stats["rate"] == 0.3
+    assert stats["high_stall"] is True
+
+    # Confirm review routing still selects the clean reviewer over the stalled cheaper reviewer in both orders.
+    stalled_cand = {
+        **candidate("cheap", "m1", "free", executor="opencode"),
+        "stall_stats": stats,
+        "account_ref": "acct-a",
+    }
+    clean_cand = {
+        **candidate("clean", "m2", "subscription", executor="opencode"),
+        "stall_stats": {"stalls": 0, "attempts": 6, "rate": 0.0, "high_stall": False, "median_stall_seconds": None},
+        "account_ref": "acct-b",
+    }
+    for ordered in ([stalled_cand, clean_cand], [clean_cand, stalled_cand]):
+        chosen = select_model(
+            ordered, difficulty=2, kind="review", author_models=("author/m",),
+            exploration_budget=0, allow_paid=True, now=now_ts,
+        )
+        assert chosen["binding_ref"] == "clean"

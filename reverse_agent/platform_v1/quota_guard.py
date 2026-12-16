@@ -344,6 +344,46 @@ _PRE_EXECUTION_REFUSAL_PREFIXES = frozenset({
     "model_review_artifact_input_required",
     "model_review_terminal_task_requires_new_execution",
     "model_review_evidence_invalid",
+    "artifact_approved_base_invalid",
+    "artifact_approved_base_mismatch",
+    "artifact_approved_plan_changed",
+    "artifact_binding_conflict",
+    "artifact_contract_invalid",
+    "artifact_evidence_invalid",
+    "artifact_functional_contract_mismatch",
+    "artifact_functional_evidence_invalid",
+    "artifact_functional_proof_required",
+    "artifact_goal_binding_changed",
+    "artifact_goal_link_changed",
+    "artifact_input_ancestry_changed",
+    "artifact_input_binding_conflict",
+    "artifact_input_binding_invalid",
+    "artifact_input_invalid",
+    "artifact_input_lease_changed",
+    "artifact_input_not_bound",
+    "artifact_input_requires_real_executor",
+    "artifact_input_requires_run_lease",
+    "artifact_prepared_input_mismatch",
+    "artifact_preview_requires_original_input",
+    "artifact_producer_binding_changed",
+    "artifact_producer_checkpoint_changed",
+    "artifact_producer_missing",
+    "artifact_producer_not_accepted",
+    "artifact_producer_not_verified",
+    "artifact_producer_retention_missing",
+    "artifact_producer_worktree_ambiguous",
+    "artifact_producer_worktree_reclaimed",
+    "artifact_proof_lease_mismatch",
+    "artifact_ref_identity_invalid",
+    "artifact_repair_source_changed",
+    "artifact_repair_source_unverified",
+    "artifact_retained_object_changed",
+    "artifact_retention_ref_conflict",
+    "artifact_retention_tree_mismatch",
+    "artifact_review_not_accepted",
+    "artifact_source_object_store_mismatch",
+    "artifact_terminal_task_requires_new_execution",
+    "artifact_worktree_root_required",
     "binding_disabled",
     "codex_managed_login_unavailable",
     "claude_code_managed_login_unavailable",
@@ -463,8 +503,11 @@ def _is_host_pre_prompt(row: Mapping[str, Any], prefix: str) -> bool:
     """Only recognize structured phase metadata or trusted host-generated pre-prompt formats."""
     if prefix in _POST_EXECUTION_CLASSIFICATIONS:
         return False
-    if row.get("dispatch_phase") == "pre_prompt":
+    phase = row.get("dispatch_phase")
+    if phase == "pre_prompt":
         return True
+    if phase == "post_prompt":
+        return False
     detail = str(row.get("failure_detail") or "").rstrip()
     if not detail.endswith(_HOST_PRE_PROMPT_SUFFIX):
         return False

@@ -1028,6 +1028,7 @@ def execute_review(service, task_id, workspace_root, lease):
         # reads, settlement), first consults the journal of this execution.
         # BaseException crash seams pass through and leave the intent durable.
         unresolved = _unresolved_intent(store, task_id, task, exc)
+        pre_prompt = False
         if unresolved is not None:
             # Unknown completion is not a remote failure: BLOCKED is never retried
             # automatically, so the reviewer cannot be called a second time.
@@ -1042,16 +1043,18 @@ def execute_review(service, task_id, workspace_root, lease):
                     if safe_detail and safe_detail not in reason:
                         reason = f"{reason}: {safe_detail}"
             classification = reason.split(":", 1)[0]
-            if (
+            pre_prompt = (
                 (not rpc_dispatched or getattr(exc, "pre_prompt", False))
                 and classification != "model_review_rejected"
-                and not reason.rstrip().endswith(" [dispatch_phase=pre_prompt]")
-            ):
+            )
+            if pre_prompt and not reason.rstrip().endswith(" [dispatch_phase=pre_prompt]"):
                 reason = f"{reason} [dispatch_phase=pre_prompt]"
         else:
             raise
+        dispatch_phase = "pre_prompt" if pre_prompt else ("post_prompt" if unresolved is None else "")
         store._fenced_classify_failure(lease.run_id, task_id, classification=classification,
-                                      detail=reason, owner=lease.owner, epoch=lease.epoch)
+                                      detail=reason, dispatch_phase=dispatch_phase,
+                                      owner=lease.owner, epoch=lease.epoch)
         outcome_classification = reason.split(":", 1)[0] if unresolved is not None else classification
         return TaskExecutionOutcome(task_id=task_id, execution_id=task.execution_id if task else "", success=False,
             validation_command_id=functional.FUNCTIONAL_COMMAND_ID, validation_exit_code=-1,

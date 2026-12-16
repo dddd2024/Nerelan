@@ -4078,6 +4078,7 @@ class TaskStore:
         classification: str,
         detail: str = "",
         failure_reset_at: str = "",
+        dispatch_phase: str = "",
         owner: str,
         epoch: int,
     ) -> Task:
@@ -4103,6 +4104,9 @@ class TaskStore:
             )
             now = _utc_now()
             event_id = f"event-{task_id}-{_short_uuid()}"
+            event_meta: dict[str, Any] = {"failure_classification": classification, "detail": detail}
+            if dispatch_phase in {"pre_prompt", "post_prompt"}:
+                event_meta["dispatch_phase"] = dispatch_phase
             cur.execute(
                 "INSERT INTO task_events "
                 "(id, task_id, type, timestamp, title, description, raw_log, metadata) "
@@ -4112,7 +4116,7 @@ class TaskStore:
                     "Executor failed",
                     f"failure_classification={classification}",
                     "",
-                    json_dumps_stable({"failure_classification": classification, "detail": detail}),
+                    json_dumps_stable(event_meta),
                 ),
             )
             cur.execute("COMMIT")

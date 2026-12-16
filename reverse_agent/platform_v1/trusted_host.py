@@ -2794,15 +2794,43 @@ class CombinedTrustedHost:
         by_binding: dict[str, list[dict[str, Any]]] = {}
         task_cols = {col[1] for col in conn.execute("PRAGMA table_info(tasks)").fetchall()}
         has_created_at = "created_at" in task_cols
-        select_cols = (
-            "binding_ref, status, failure_classification, failure_detail, created_at, failure_at, updated_at"
-            if has_created_at
-            else "binding_ref, status, failure_classification, failure_detail, failure_at, updated_at"
-        )
-        for row in conn.execute(
-                f"SELECT {select_cols} FROM tasks "
-                "WHERE updated_at >= ? AND status IN ('FAILED', 'READY_FOR_REVIEW', 'BLOCKED') AND binding_ref != ''",
-                (since,)).fetchall():
+        has_id = "id" in task_cols
+        select_fields = ["binding_ref", "status", "failure_classification", "failure_detail", "failure_at", "updated_at"]
+        if has_id:
+            select_fields.insert(0, "id")
+        if has_created_at:
+            select_fields.append("created_at")
+        select_cols = ", ".join(select_fields)
+        rows = conn.execute(
+            f"SELECT {select_cols} FROM tasks "
+            "WHERE updated_at >= ? AND status IN ('FAILED', 'READY_FOR_REVIEW', 'BLOCKED') AND binding_ref != ''",
+            (since,),
+        ).fetchall()
+        phase_by_task: dict[str, str] = {}
+        if has_id:
+            failed_ids = [row["id"] for row in rows if row["status"] == "FAILED" and row["id"]]
+            if failed_ids and conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_events'"
+            ).fetchone() is not None:
+                for start in range(0, len(failed_ids), 500):
+                    chunk = failed_ids[start:start + 500]
+                    placeholders = ",".join("?" for _ in chunk)
+                    for ev in conn.execute(
+                        f"SELECT task_id, metadata FROM task_events "
+                        f"WHERE task_id IN ({placeholders}) "
+                        f"AND type IN ('EXECUTOR_FINISHED', 'EXECUTOR_FAILED') "
+                        f"AND metadata LIKE '%\"dispatch_phase\"%' "
+                        f"ORDER BY seq ASC",
+                        chunk,
+                    ).fetchall():
+                        try:
+                            meta = json.loads(ev["metadata"] or "{}")
+                        except (ValueError, TypeError):
+                            continue
+                        phase = meta.get("dispatch_phase") if isinstance(meta, dict) else None
+                        if phase in {"pre_prompt", "post_prompt"}:
+                            phase_by_task[ev["task_id"]] = phase
+        for row in rows:
             upstream = upstreams.get(row["binding_ref"])
             if upstream is None:
                 continue
@@ -2838,8 +2866,10 @@ class CombinedTrustedHost:
                             duration_seconds = at - created_ts
                 except (KeyError, ValueError, TypeError, AttributeError):
                     duration_seconds = None
+            task_id = row["id"] if has_id else ""
             entry = {"status": status, "failure_classification": classification,
                      "failure_detail": row["failure_detail"] or "", "at": at,
+                     **({"dispatch_phase": phase_by_task[task_id]} if task_id and task_id in phase_by_task else {}),
                      **({"duration_seconds": duration_seconds} if duration_seconds is not None else {})}
             by_binding.setdefault(row["binding_ref"], []).append(entry)
             source = bindings.get(row["binding_ref"])
