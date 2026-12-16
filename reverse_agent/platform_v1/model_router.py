@@ -1048,6 +1048,12 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
     # unless every proven qualifying candidate is degraded (cooling/shortfall/unready)
     # while a clean, ready unmeasured candidate exists.
     proven_pool = [c for c in pool if not c["unproven"] and c["tier"] >= difficulty]
+    has_dispatchable_qualifying = any(
+        c["tier"] >= difficulty and c["quota_wait_rank"] == 0 and not _is_unreliable_unproven(c)
+        for c in pool
+    )
+    if has_dispatchable_qualifying:
+        proven_pool = [c for c in proven_pool if c["quota_wait_rank"] == 0]
     has_healthy_proven = any(
         c["availability_rank"] == 0 and c["liveness_rank"] == 0 and c["quota_penalty"] == 0
         for c in proven_pool

@@ -2204,29 +2204,62 @@ def test_review_preparation_failures_do_not_dilute_stall_threshold(monkeypatch, 
 
 
 def test_review_stall_retry_quota_wait_does_not_beat_dispatchable_shared_upstream_reviewer():
+    from reverse_agent.platform_v1.model_router import upstream_keys
+
     now = 1_800_000_000.0
     clean = [
         {"status": "READY_FOR_REVIEW", "failure_classification": "", "at": now - 600 * (i + 1)}
         for i in range(6)
     ]
     hold = {"decision": "quota_wait", "reason": "quota_capacity", "state": "UNKNOWN"}
-    # rev-failed (avoided) and codex-ready share liveness_upstream="acct-shared"; claude-held is on a separate upstream but quota_wait.
-    pool = [
-        {**candidate("rev-failed", "opus", "free", executor="opencode", liveness_attempts=clean),
-         "liveness_upstream": "acct-shared"},
-        {**candidate("codex-ready", "sonnet", "subscription", executor="codex", liveness_attempts=clean),
-         "liveness_upstream": "acct-shared"},
-        {**candidate("claude-held", "claude-sonnet-4-6", "subscription", executor="claude_code",
-                     quota_admission=hold, liveness_attempts=clean),
-         "liveness_upstream": "acct-claude",
-         "review_connection": {"auth_method": "external_cli_session", "relay_required": False}},
-    ]
+    # rev-failed (avoided) and codex-ready share account_ref="acct-shared"; claude-held is on a distinct upstream ("acct-claude") but quota_wait.
+    rev_failed = {**candidate("rev-failed", "opus", "free", executor="opencode", liveness_attempts=clean),
+                  "account_ref": "acct-shared"}
+    codex_ready = {**candidate("codex-ready", "sonnet", "subscription", executor="codex", liveness_attempts=clean),
+                   "account_ref": "acct-shared"}
+    claude_held = {**candidate("claude-held", "claude-sonnet-4-6", "subscription", executor="claude_code",
+                               quota_admission=hold, liveness_attempts=clean),
+                   "account_ref": "acct-claude",
+                   "review_connection": {"auth_method": "external_cli_session", "relay_required": False}}
+    assert upstream_keys(rev_failed) == upstream_keys(codex_ready)
+    assert upstream_keys(claude_held) != upstream_keys(codex_ready)
+
+    pool = [rev_failed, codex_ready, claude_held]
     res = choose(
         pool, difficulty=5, kind="review",
         author_models=("gpt-6.1-sol",), author_executors=("codex",),
         avoid_bindings=("rev-failed",), stall_tier=5, now=now,
     )
     assert res["binding_ref"] == "codex-ready"
+
+    # Also verify a benchmark-rated (unproven) dispatchable tier-5 Codex reviewer beats a quota_wait proven Claude reviewer.
+    profiles_benchmark_codex = {
+        "rev-failed": {"task_buckets": {"review:5": {"attempts": 3, "success_rate": 1.0, "timeouts": 0}}},
+        "claude-held": {"task_buckets": {"review:5": {"attempts": 3, "success_rate": 1.0, "timeouts": 0}}},
+    }
+    res_unproven = choose(
+        pool, difficulty=5, kind="review",
+        author_models=("gpt-6.1-sol",), author_executors=("codex",),
+        avoid_bindings=("rev-failed",), stall_tier=5,
+        profiles=profiles_benchmark_codex, now=now,
+    )
+    assert res_unproven["binding_ref"] == "codex-ready"
+
+
+def test_toolless_review_lease_failure_marks_pre_prompt():
+    from reverse_agent.platform_v1 import model_review_transport
+
+    resolution = SimpleNamespace(
+        executor_id="opencode", provider_id="p", model_id="p/m",
+        auth_method="api_key", relay_required=True, native_endpoint="/chat/completions",
+        base_url="https://api.example.com/v1",
+    )
+    with pytest.raises(TaskStoreError, match="transport_error") as exc_info:
+        model_review_transport.review(
+            "prompt", resolution,
+            lambda r: (_ for _ in ()).throw(RuntimeError("connection_id_drift_before_lease")),
+        )
+    assert getattr(exc_info.value, "pre_prompt", False) is True
 
 
 def test_goal_service_review_stall_retry_recognizes_agent_role_reviewer(tmp_path):

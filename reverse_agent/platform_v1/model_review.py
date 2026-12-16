@@ -943,7 +943,11 @@ def execute_review(service, task_id, workspace_root, lease):
                     if safe_detail:
                         detail_suffix = f"; cause_detail={safe_detail}"
                 from .quota_guard import _PRE_EXECUTION_REFUSAL_PREFIXES
-                pre_prompt_suffix = " [dispatch_phase=pre_prompt]" if cause in _PRE_EXECUTION_REFUSAL_PREFIXES else ""
+                pre_prompt_suffix = (
+                    " [dispatch_phase=pre_prompt]"
+                    if (cause in _PRE_EXECUTION_REFUSAL_PREFIXES or getattr(exc, "pre_prompt", False))
+                    else ""
+                )
                 raise TaskStoreError(f"{ABANDONED_NO_REPLY}:{cause}: reviewer call {operation.operation_id} "
                     "ended with no reply; its read-only intent is settled as a failure and the review "
                     f"retries in a new execution{detail_suffix}{pre_prompt_suffix}") from exc
@@ -1038,12 +1042,13 @@ def execute_review(service, task_id, workspace_root, lease):
                     if safe_detail and safe_detail not in reason:
                         reason = f"{reason}: {safe_detail}"
             classification = reason.split(":", 1)[0]
-            if not rpc_dispatched and "[dispatch_phase=pre_prompt]" not in reason:
+            if (not rpc_dispatched or getattr(exc, "pre_prompt", False)) and "[dispatch_phase=pre_prompt]" not in reason:
                 reason = f"{reason} [dispatch_phase=pre_prompt]"
         else:
             raise
         store._fenced_classify_failure(lease.run_id, task_id, classification=classification,
                                       detail=reason, owner=lease.owner, epoch=lease.epoch)
+        outcome_classification = reason.split(":", 1)[0] if unresolved is not None else classification
         return TaskExecutionOutcome(task_id=task_id, execution_id=task.execution_id if task else "", success=False,
             validation_command_id=functional.FUNCTIONAL_COMMAND_ID, validation_exit_code=-1,
-            failure_classification=classification, failure_detail=reason)
+            failure_classification=outcome_classification, failure_detail=reason)
