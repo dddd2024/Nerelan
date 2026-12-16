@@ -1,3 +1,4 @@
+import { useGoalDisplayNames } from "@/lib/goal-display-names";
 import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "react-router";
@@ -54,6 +55,7 @@ export function groupGoals(goals: PlatformGoal[]): Record<GoalGroup, Row[]> {
 }
 
 function GoalRow({ goal, older }: Row) {
+  const names = useGoalDisplayNames();
   const state = goalState(goal);
   const issue = issueRef(goal);
   return (
@@ -63,7 +65,7 @@ function GoalRow({ goal, older }: Row) {
         <span aria-hidden="true" className={cn("mt-[7px] h-2 w-2 shrink-0 rounded-full", GOAL_TONE_DOT[state.tone], state.key === "running" && "animate-pulse")} />
         <span className="min-w-0 flex-1">
           <span className="flex min-w-0 items-baseline gap-2">
-            <span className="min-w-0 truncate text-sm font-medium text-ra-text" title={goalTitle(goal, 300)}>{goalTitle(goal)}</span>
+            <span className="min-w-0 truncate text-sm font-medium text-ra-text" title={goalTitle(goal, 300, names.get(goal.id))}>{goalTitle(goal, 80, names.get(goal.id))}</span>
             {issue && <span className="shrink-0 font-mono text-xs text-ra-text-tertiary">#{issue.number}</span>}
           </span>
           <span data-testid={`goal-progress-line-${goal.id}`} className={cn("mt-0.5 block truncate text-sm", GOAL_TONE_TEXT[state.tone])}>
