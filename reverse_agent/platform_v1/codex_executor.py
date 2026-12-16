@@ -909,8 +909,6 @@ class CodexExecutor:
             code_name = limit_cls
         elif terminal_detail and no_credits_error(terminal_detail):
             code_name = "quota_exhausted"
-            if not no_credits_error(safe_detail):
-                safe_detail = _redact_review_text(f"402 Insufficient credits: {raw_terminal}", 300)
         elif terminal_detail:
             marker = model_refusal_error(terminal_detail) or next(
                 (m.replace(" ", "_") for m in MODEL_REFUSAL_MARKERS
@@ -921,6 +919,8 @@ class CodexExecutor:
                 marker = availability_error(terminal_detail)
             if marker:
                 code_name = f"MODEL_UNAVAILABLE:{marker}"
+        if code_name == "quota_exhausted" and terminal_detail and no_credits_error(terminal_detail) and not no_credits_error(safe_detail):
+            safe_detail = _redact_review_text(f"402 Insufficient credits: {raw_terminal}", 300)
         err = ExecutorRuntimeError(code_name)
         if safe_detail:
             err.failure_detail = safe_detail

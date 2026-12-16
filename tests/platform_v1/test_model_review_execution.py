@@ -1316,14 +1316,34 @@ def test_native_review_text_only_api_error_429_and_late_billing_and_multibyte_tr
     claude_err = claude._review_failure(claude_turn.failure_classification, claude_turn.failure_detail)
     assert str(claude_err) == "claude_code_usage_limit"
 
-    # 2. Late billing refusal after byte 300 keeps no_credits_error matchable in persisted failure_detail.
+    # 2. Late billing refusal after byte 300 keeps no_credits_error matchable in persisted failure_detail
+    #    even when the native parser already classified raw_cls == "quota_exhausted" (both Codex and Claude Code).
     late_billing = ("prefix-" * 52) + " 402 Insufficient credits"
     assert len(late_billing) > 350
+    cp_bill = CodexJsonl(None)
+    cp_bill.feed(
+        b'{"type":"thread.started","thread_id":"thr-bill"}\n{"type":"turn.started"}\n'
+        + json.dumps({"type": "turn.failed", "error": {"message": late_billing}}).encode("utf-8") + b"\n"
+    )
+    ct_bill = cp_bill.finish()
+    assert ct_bill.failure_classification == "quota_exhausted"
     codex = codex_executor.CodexExecutor(model_id="gpt-5", sandbox="read-only")
-    bill_err = codex._review_failure("codex_turn_failed", late_billing)
+    bill_err = codex._review_failure(ct_bill.failure_classification, ct_bill.terminal_failure_detail)
     assert str(bill_err) == "quota_exhausted"
     assert no_credits_error(bill_err.failure_detail)
     assert len(bill_err.failure_detail.encode("utf-8")) <= 300
+
+    clp_bill = ClaudeStreamJson(None)
+    clp_bill.feed(
+        b'{"type":"system","subtype":"init","session_id":"s-bill"}\n'
+        + json.dumps({"type": "result", "subtype": "error", "is_error": True, "result": late_billing}).encode("utf-8") + b"\n"
+    )
+    clt_bill = clp_bill.finish()
+    assert clt_bill.failure_classification == "quota_exhausted"
+    cl_bill_err = claude._review_failure(clt_bill.failure_classification, clt_bill.failure_detail)
+    assert str(cl_bill_err) == "quota_exhausted"
+    assert no_credits_error(cl_bill_err.failure_detail)
+    assert len(cl_bill_err.failure_detail.encode("utf-8")) <= 300
 
     # 3. 65,539-byte multibyte UTF-8 response (final 3-byte char crosses 64 KiB) sets final_text_truncated=True in both parsers.
     multibyte_text = ("A" * 65536) + "\u4e2d"
