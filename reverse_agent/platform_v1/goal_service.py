@@ -1428,10 +1428,17 @@ class GoalService:
         prior_review = [ref for ref in self._prior_failed_review_bindings(plan_task, goal.revision, history)
                         if ref not in avoided and ref not in no_change]
         soft_avoid = [*no_change, *prior_review]
-        attempts = [failed] + earlier
+        # Exclude softly avoided non-stall unavailable reviewer attempts from the recorded
+        # tier floor so a prior tier-5 MODEL_UNAVAILABLE does not block a fresh qualifying tier (#1937).
+        prior_review_set = set(prior_review)
+        floor_attempts = [failed] + [
+            attempt for attempt in earlier
+            if not (attempt.binding_ref in prior_review_set
+                    and (attempt.failure_classification or "").split(":", 1)[0] == "MODEL_UNAVAILABLE")
+        ]
         # The floor is the strongest tier this step was routed at: a stall never undoes an
         # escalation or moves the retained tree to a weaker model (#1596 review).
-        tiers = [event.metadata.get("tier") for attempt in attempts for event in self.store.get_events(attempt.id)
+        tiers = [event.metadata.get("tier") for attempt in floor_attempts for event in self.store.get_events(attempt.id)
                  if event.type == "MODEL_SELECTED" and event.metadata.get("binding_ref") == attempt.binding_ref]
         tiers = [tier for tier in tiers if type(tier) is int and 1 <= tier <= 5]
         floor = max(tiers) if tiers else None
