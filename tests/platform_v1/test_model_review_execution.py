@@ -908,8 +908,10 @@ def test_native_review_upstream_failure_preserves_cause_and_redacts_secrets(
         return 1
 
     def factory(**kwargs):
+        monkeypatch.setattr(codex_executor, "resolve_codex_cli", lambda *a, **k: "codex")
         executor = codex_executor.CodexExecutor(
-            binding_resolution=resolution, repo_dir=kwargs["repo_dir"], base_ref=kwargs["base_ref"], sandbox="read-only"
+            codex_exe="codex", binding_resolution=resolution, repo_dir=kwargs["repo_dir"],
+            base_ref=kwargs["base_ref"], sandbox="read-only",
         )
         monkeypatch.setattr(executor, "_verify_workspace", lambda *a: None)
         monkeypatch.setattr(executor, "_stream", _stream_failed.__get__(executor, codex_executor.CodexExecutor))
