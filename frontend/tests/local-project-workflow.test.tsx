@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { screen, waitFor } from "@testing-library/react";
+import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { renderWithProviders } from "./test-utils";
 import { GoalComposer } from "@/components/goal-composer";
@@ -186,6 +186,37 @@ describe("Task detail local delivery", () => {
     renderWithProviders(<Harness />);
     expect(await screen.findByTestId("local-delivery-manifest-path")).toHaveTextContent(DELIVERED.manifest_path);
     expect(screen.queryByTestId("task-local-delivery-action")).not.toBeInTheDocument();
+    expect(deliverBodies).toEqual([]);
+  });
+
+  it.each([
+    { label: "补丁", kind: "patch", rejects: false, message: "已复制补丁路径。" },
+    { label: "交付清单", kind: "manifest", rejects: true, message: "无法自动复制交付清单路径，请选中路径手动复制。" },
+  ])("reports the clipboard outcome for $kind without leaving the local receipt", async ({ label, kind, rejects, message }) => {
+    const user = userEvent.setup();
+    const write = vi.spyOn(navigator.clipboard, "writeText");
+    if (rejects) write.mockRejectedValue(new DOMException("fixture clipboard unavailable", "NotAllowedError"));
+    else write.mockResolvedValue(undefined);
+    const { deliverBodies } = stubHost({
+      task: taskResponse({
+        evidence: [{
+          id: "local-delivery-proof",
+          category: "LocalDelivery",
+          label: DELIVERED.branch,
+          value: DELIVERED.commit_sha,
+          status: "info",
+          detail: JSON.stringify(DELIVERED),
+        }],
+      }),
+    });
+    renderWithProviders(<Harness />);
+    const row = within(await screen.findByTestId(`local-delivery-${kind}-path`));
+    const button = row.getByRole("button", { name: `复制${label}路径` });
+    await user.click(button);
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(write).toHaveBeenCalledWith(kind === "patch" ? DELIVERED.patch_path : DELIVERED.manifest_path);
+    expect(await row.findByRole("status")).toHaveTextContent(message);
+    expect(button).toHaveFocus();
     expect(deliverBodies).toEqual([]);
   });
 
