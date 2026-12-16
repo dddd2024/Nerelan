@@ -814,10 +814,13 @@ class CodexExecutor:
             self._verify_workspace(prepared.worktree, prepared.base_sha)
         except (ExecutorRuntimeError, OSError) as exc:
             persist_unknown_usage()
-            classification = str(exc) if isinstance(exc, ExecutorRuntimeError) else self._e("process_start_failed")
+            classification = (
+                str(exc) if isinstance(exc, ExecutorRuntimeError)
+                else (self._e("process_start_failed") if getattr(exc, "pre_prompt", False) else self._e("process_failed"))
+            )
             if pool_route and classification == "codex_turn_failed" and parser.turn.terminal_pool_no_match:
                 classification = pool_route
-            detail = parser.turn.failure_detail
+            detail = re.sub(r"\[dispatch_phase=[^\]]*\]", "[dispatch_phase_redacted]", parser.turn.failure_detail)
             error = classification if not detail else f"{classification}: {detail}"
             return ExecutorResult(False, -1, "", "", "", error=error,
                 workspace=str(prepared.worktree), execution_id=prepared.execution_id,
@@ -878,34 +881,93 @@ class CodexExecutor:
         # Subclasses have different permission semantics and must opt in explicitly.
         return self.KIND == "codex" and self._sandbox == "read-only"
 
+    def _review_failure(self, raw_cls: str, detail: str) -> ExecutorRuntimeError:
+        """Map a native review failure to its typed cause while keeping redacted detail (#1943)."""
+        from .model_availability import (MODEL_REFUSAL_MARKERS, availability_error,
+                                         model_refusal_error, no_credits_error,
+                                         provider_rate_limit_reply)
+        from .model_review import _redact_review_text
+
+        # Classify only fresh terminal evidence before applying the persistence cap,
+        # and never persist stale Earlier diagnostic text that could poison routing replay.
+        raw_terminal = detail.split("\nEarlier diagnostic:", 1)[0].strip() if detail else ""
+        if raw_terminal.startswith("Terminal:"):
+            raw_terminal = raw_terminal[len("Terminal:"):].strip()
+        classify_limit = max(len(raw_terminal.encode("utf-8", errors="replace")), 500) if raw_terminal else 0
+        terminal_detail = _redact_review_text(raw_terminal, classify_limit) if raw_terminal else ""
+        safe_detail = _redact_review_text(raw_terminal, 300) if raw_terminal else ""
+
+        code_name = "model_review_process_failed"
+        limit_cls = f"{self.KIND}_usage_limit"
+        if raw_cls == limit_cls or raw_cls.endswith(":api_error_429"):
+            code_name = limit_cls
+        elif raw_cls == "quota_exhausted":
+            code_name = "quota_exhausted"
+        elif raw_cls.startswith("MODEL_UNAVAILABLE"):
+            code_name = raw_cls
+        elif terminal_detail and (
+            provider_rate_limit_reply(terminal_detail)
+            or bool(re.search(r"(?i)\bapi\s+error\s*:\s*429\b|\brate_limit_error\b", terminal_detail))
+        ):
+            code_name = limit_cls
+        elif terminal_detail and no_credits_error(terminal_detail):
+            code_name = "quota_exhausted"
+        elif terminal_detail:
+            marker = model_refusal_error(terminal_detail) or next(
+                (m.replace(" ", "_") for m in MODEL_REFUSAL_MARKERS
+                 if m in terminal_detail.lower() or m.replace(" ", "_") in terminal_detail.lower()),
+                None,
+            )
+            if not marker and any(tok in raw_cls for tok in ("api_error_400", "api_error_404")):
+                marker = availability_error(terminal_detail)
+            if marker:
+                code_name = f"MODEL_UNAVAILABLE:{marker}"
+        if code_name == "quota_exhausted" and terminal_detail and no_credits_error(terminal_detail) and not no_credits_error(safe_detail):
+            safe_detail = _redact_review_text(f"402 Insufficient credits: {raw_terminal}", 300)
+        err = ExecutorRuntimeError(code_name)
+        if safe_detail:
+            err.failure_detail = safe_detail
+        return err
+
     def execute_review_prepared(self, prepared, store, *, task_id, prompt):
         """Run only the reviewer with native sandbox enforcement and external scratch."""
-        if not self.enforces_read_only_review():
-            raise ExecutorRuntimeError("model_review_sandbox_unsupported")
-        if (prepared.execution_id != f"exec-{task_id}" or prepared.worktree.name != task_id
-                or prepared.executor_kind != self.KIND):
-            raise ExecutorRuntimeError("model_review_prepared_identity_mismatch")
-        self._verify_workspace(prepared.worktree, prepared.base_sha)
-        if any((prepared.worktree / relative).exists() for relative in self.PROJECT_CONFIG):
-            raise ExecutorRuntimeError("codex_project_configuration_unapproved")
-        if self._binding_resolution is None:
-            raise ExecutorRuntimeError("review_not_independent")
-        parser = self._parser(None)
-        with tempfile.TemporaryDirectory(prefix="nerelan-review-") as runtime:
-            runtime_path = Path(runtime).resolve()
-            if runtime_path == prepared.worktree or prepared.worktree in runtime_path.parents:
-                raise ExecutorRuntimeError("model_review_runtime_inside_product")
-            code = self._stream(prepared, prompt, parser, runtime_path=runtime_path)
-            turn = parser.finish()
+        entered_stream = False
+        try:
+            if not self.enforces_read_only_review():
+                raise ExecutorRuntimeError("model_review_sandbox_unsupported")
+            if (prepared.execution_id != f"exec-{task_id}" or prepared.worktree.name != task_id
+                    or prepared.executor_kind != self.KIND):
+                raise ExecutorRuntimeError("model_review_prepared_identity_mismatch")
+            self._verify_workspace(prepared.worktree, prepared.base_sha)
+            if any((prepared.worktree / relative).exists() for relative in self.PROJECT_CONFIG):
+                raise ExecutorRuntimeError("codex_project_configuration_unapproved")
+            if self._binding_resolution is None:
+                raise ExecutorRuntimeError("review_not_independent")
+            parser = self._parser(None)
+            with tempfile.TemporaryDirectory(prefix="nerelan-review-") as runtime:
+                runtime_path = Path(runtime).resolve()
+                if runtime_path == prepared.worktree or prepared.worktree in runtime_path.parents:
+                    raise ExecutorRuntimeError("model_review_runtime_inside_product")
+                entered_stream = True
+                code = self._stream(prepared, prompt, parser, runtime_path=runtime_path)
+                turn = parser.finish()
+        except Exception as exc:
+            if not entered_stream:
+                try:
+                    exc.pre_prompt = True
+                except (AttributeError, TypeError):
+                    pass
+            raise
         if code != 0 or turn.failed or turn.tool_launch_failed:
-            # A terminal rate limit the parser proved from the provider's own turn
-            # events keeps its typed classification as typed quota evidence; every
-            # other failure (process exit, protocol error, sandbox helper) keeps the
-            # generic class. No provider detail is carried: only the typed cause.
-            if (turn.failed and not turn.tool_launch_failed
-                    and turn.failure_classification == f"{self.KIND}_usage_limit"):
-                raise ExecutorRuntimeError(turn.failure_classification)
-            raise ExecutorRuntimeError("model_review_process_failed")
+            if turn.failed and not turn.tool_launch_failed:
+                detail = (turn.terminal_failure_detail
+                          if turn.terminal_failure_detail or "\nEarlier diagnostic:" in turn.failure_detail
+                          else turn.failure_detail)
+                raw_cls = turn.failure_classification
+            else:
+                detail = ""
+                raw_cls = ""
+            raise self._review_failure(raw_cls, detail)
         self._verify_workspace(prepared.worktree, prepared.base_sha)
         if not turn.thread_id:
             raise ExecutorRuntimeError("review_not_independent")
@@ -929,65 +991,107 @@ class CodexExecutor:
             "reasoning_units": counters["reasoning"],
         }
         single_model = len(actual_models) == 1
-        _persist_usage_observations(store, task_id, [{
-            "observation_id": "usage-review-" + hashlib.sha256((identity + model).encode()).hexdigest(),
-            "execution_id": prepared.execution_id, "role": "reviewer",
-            "model_id": model, "provider_id": self.PROVIDER_ID,
-            "source_kind": "native_summary" if counters is not None and single_model else "assistant_message",
-            "source_id": "review-turn-" + identity,
-            "status": "PARTIAL" if counters is not None and single_model else "UNKNOWN",
-            **(usage_metrics if single_model else {}),
-        } for model in actual_models])
-        return {"response": turn.final_text, "actual_models": actual_models,
-                "model_source": model_source,
-                "request_id": turn.thread_id, "execution_id": prepared.execution_id,
-                "binding_ref": self._binding_resolution.binding_ref,
-                "quota_observations": turn.rate_limits}
+        try:
+            _persist_usage_observations(store, task_id, [{
+                "observation_id": "usage-review-" + hashlib.sha256((identity + model).encode()).hexdigest(),
+                "execution_id": prepared.execution_id, "role": "reviewer",
+                "model_id": model, "provider_id": self.PROVIDER_ID,
+                "source_kind": "native_summary" if counters is not None and single_model else "assistant_message",
+                "source_id": "review-turn-" + identity,
+                "status": "PARTIAL" if counters is not None and single_model else "UNKNOWN",
+                **(usage_metrics if single_model else {}),
+            } for model in actual_models])
+        except Exception as exc:
+            from .model_review import CompletionUnknown
+            from .run_store import TaskStoreError
+            cause = (str(exc).split(":", 1)[0]
+                     if isinstance(exc, (TaskStoreError, ExecutorRuntimeError))
+                     else type(exc).__name__)
+            raise CompletionUnknown(
+                f"model_review_completion_unknown:response_unsaved: native reviewer call "
+                f"{prepared.execution_id} completed but usage persistence failed ({cause}); "
+                "journal stays PENDING, not replayed, reconcile manually"
+            ) from exc
+        result = {"response": turn.final_text, "actual_models": actual_models,
+                  "model_source": model_source,
+                  "request_id": turn.thread_id, "execution_id": prepared.execution_id,
+                  "binding_ref": self._binding_resolution.binding_ref,
+                  "quota_observations": turn.rate_limits}
+        if turn.final_text_raw_bytes is not None:
+            result["response_raw_bytes"] = turn.final_text_raw_bytes
+        if turn.final_text_raw_digest:
+            result["response_raw_digest"] = turn.final_text_raw_digest
+        if turn.final_text_truncated:
+            result["response_truncated"] = True
+        return result
 
     def _stream(self, prepared, prompt, parser, *, runtime_path=None):
         """Run the child CLI, retrying a transient Windows sandbox 1326 launch failure before session start."""
         for attempt in range(_SANDBOX_1326_MAX_RETRIES + 1):
-            code, stderr_tail = self._stream_once(prepared, prompt, parser, runtime_path=runtime_path)
+            code, stderr_tail, saw_stdout = self._stream_once(prepared, prompt, parser, runtime_path=runtime_path)
             if isinstance(code, dict) or code == 0:
                 return code
-            # Only retry if the child CLI never started a session or emitted any event
+            # Only retry if the child CLI never started a session or emitted any output/progress
             # (zero model calls, zero workspace mutation) and stderr proves a 1326 launch error.
-            if (attempt < _SANDBOX_1326_MAX_RETRIES
-                    and not getattr(parser.turn, "thread_id", "")
+            has_pending_stdout = (
+                saw_stdout
+                or int(getattr(parser, "progress_seq", 0)) > 0
+                or bool(bytes(getattr(parser, "_buffer", b"")).strip())
+                or bool(getattr(parser, "_discarding", False))
+                or int(getattr(parser, "_discarded_bytes", 0)) > 0
+            )
+            if (not getattr(parser.turn, "thread_id", "")
                     and getattr(parser, "_events", 0) == 0
+                    and not has_pending_stdout
                     and _is_transient_sandbox_1326(stderr_tail)):
-                time.sleep(_SANDBOX_1326_BACKOFF_SECONDS[min(attempt, len(_SANDBOX_1326_BACKOFF_SECONDS) - 1)])
-                continue
+                if attempt < _SANDBOX_1326_MAX_RETRIES:
+                    time.sleep(_SANDBOX_1326_BACKOFF_SECONDS[min(attempt, len(_SANDBOX_1326_BACKOFF_SECONDS) - 1)])
+                    continue
+                err = ExecutorRuntimeError(self._e("process_start_failed"))
+                err.pre_prompt = True
+                raise err
             return code
         return code
 
     def _stream_once(self, prepared, prompt, parser, *, runtime_path=None):
         from .functional_validation import ProcessCleanupUnconfirmed, _terminate
         from .native_quota import QuotaBoundary
-        environment = _task_temp_env(runtime_path or prepared.worktree, self._child_env())
-        job = _new_job()
+        launched = False
+        job = None
         try:
-            proc = self._process_factory(self._argv(prepared),
-                cwd=str(prepared.worktree), env=environment, stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=False,
-                start_new_session=os.name != "nt",
-                creationflags=(subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW | 4) if job else 0)
-            if job:
-                try:
-                    job.attach_and_resume(proc)
-                except BaseException:
-                    job.close()
+            environment = _task_temp_env(runtime_path or prepared.worktree, self._child_env())
+            job = _new_job()
+            try:
+                proc = self._process_factory(self._argv(prepared),
+                    cwd=str(prepared.worktree), env=environment, stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=False,
+                    start_new_session=os.name != "nt",
+                    creationflags=(subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW | 4) if job else 0)
+                if job:
                     try:
-                        if proc.poll() is None:
-                            proc.kill()
-                        proc.wait(timeout=5)
-                    except (OSError, subprocess.TimeoutExpired) as cleanup_error:
-                        raise ProcessCleanupUnconfirmed(
-                            f"process {proc.pid} not confirmed stopped after attach failure") from cleanup_error
-                    raise
-        except BaseException:
-            if job:
-                job.close()
+                        job.attach_and_resume(proc)
+                    except BaseException:
+                        job.close()
+                        job = None
+                        try:
+                            if proc.poll() is None:
+                                proc.kill()
+                            proc.wait(timeout=5)
+                        except (OSError, subprocess.TimeoutExpired) as cleanup_error:
+                            raise ProcessCleanupUnconfirmed(
+                                f"process {proc.pid} not confirmed stopped after attach failure") from cleanup_error
+                        raise
+                launched = True
+            except BaseException:
+                if job:
+                    job.close()
+                raise
+        except Exception as exc:
+            if not launched and not isinstance(exc, ProcessCleanupUnconfirmed):
+                try:
+                    exc.pre_prompt = True
+                except (AttributeError, TypeError):
+                    pass
             raise
         packets = queue.Queue(maxsize=16)
         stopping = threading.Event()
@@ -1029,6 +1133,7 @@ class CodexExecutor:
         finished = set()
         stderr_bytes = 0
         stderr_tail = bytearray()
+        saw_stdout = False
         quota_boundary = False
         try:
             while len(finished) < 2:
@@ -1052,6 +1157,8 @@ class CodexExecutor:
                 if chunk is None:
                     finished.add(channel)
                 elif channel == "out":
+                    if chunk.strip():
+                        saw_stdout = True
                     parser.feed(chunk)
                     if has_progress_seq:
                         seq = getattr(parser, "progress_seq", 0)
@@ -1068,12 +1175,12 @@ class CodexExecutor:
                     if len(stderr_tail) > 2048:
                         del stderr_tail[:-2048]
             try:
-                return proc.wait(timeout=max(0.001, deadline - time.monotonic())), bytes(stderr_tail)
+                return proc.wait(timeout=max(0.001, deadline - time.monotonic())), bytes(stderr_tail), saw_stdout
             except subprocess.TimeoutExpired as exc:
                 raise CodexProtocolError(self._e("timeout")) from exc
         except QuotaBoundary:
             quota_boundary = True
-            return parser.native_quota.finish(proc, job, parser, prompt), bytes(stderr_tail)
+            return parser.native_quota.finish(proc, job, parser, prompt), bytes(stderr_tail), saw_stdout
         finally:
             stopping.set()
             # Close only this owned process tree, including surviving tool children.

@@ -46,6 +46,7 @@ from .eol_normalization import normalize_executor_line_endings
 from .opencode_server_transport import (
     ManagedOpenCodeServer,
     OpenCodeServerTransportError,
+    ServerToolMilestone,
     run_managed_server_role,
     start_managed_server,
 )
@@ -79,6 +80,8 @@ class ExecutionLeaseHandle:
     model_id: str
     _release_callback: Callable[[], None] | None = None
     _deadline_callback: Callable[[int | float], None] | None = None
+    # Private attestation from the frozen upstream route, not the HTTP payload.
+    verified_openai_chat_usage: bool = False
 
     def bind_execution_deadline(self, timeout_seconds: int | float) -> None:
         """Bind this capability to the executor's validated execution budget.
@@ -2296,8 +2299,9 @@ class OpenCodeExecutor:
             changed_files = _collect_changed_files(worktree)
             nonzero_error = "opencode_nonzero:exit=%d:%s" % (exit_code, fail_class)
             if error_diagnostic:
+                safe_diag = re.sub(r"\[dispatch_phase=[^\]]*\]", "[dispatch_phase_redacted]", error_diagnostic)
                 nonzero_error = "%s %s" % (
-                    nonzero_error, error_diagnostic[:MAX_EVIDENCE_STRING_LEN]
+                    nonzero_error, safe_diag[:MAX_EVIDENCE_STRING_LEN]
                 )
             return ExecutorResult(
                 success=False,
@@ -2408,6 +2412,7 @@ class OpenCodeExecutor:
         binding_metadata = self._binding_event_metadata()
         lease_handle: ExecutionLeaseHandle | None = None
         model_for_server = self._model_id
+        entered_server_run = False
         try:
             if self._binding_resolution is not None and self._binding_resolution.relay_required:
                 lease_handle = self._lease_provider(self._binding_resolution)
@@ -2461,6 +2466,7 @@ class OpenCodeExecutor:
                     event_callback=event_callback,
                     classification="stream_budget_usage_unknown_before_dispatch",
                     abort_state="NOT_REQUESTED",
+                    pre_prompt=True,
                 )
             if enforced and (
                 (token_limit > 0 and observed_tokens >= token_limit)
@@ -2474,6 +2480,7 @@ class OpenCodeExecutor:
                     event_callback=event_callback,
                     classification="stream_budget_exhausted_before_dispatch",
                     abort_state="NOT_REQUESTED",
+                    pre_prompt=True,
                 )
             seen: set[str] = set()
             threshold_emitted = False
@@ -2556,7 +2563,12 @@ class OpenCodeExecutor:
                 except Exception:
                     progress_callback = None
 
-            def _observe_progress(kind: str, observed_at: str) -> None:
+            def _observe_progress(update: str | ServerToolMilestone, observed_at: str) -> None:
+                if isinstance(update, ServerToolMilestone):
+                    kind = "message.part.updated"
+                    tool = {"tool_phase": update.phase, "tool_observation_id": update.observation_id}
+                else:
+                    kind, tool = update, {}
                 _emit(progress_callback, task_id, {
                     "type": "EXECUTOR_PROGRESS",
                     "title": "OpenCode Server",
@@ -2565,7 +2577,7 @@ class OpenCodeExecutor:
                     "metadata": {
                         "executor_kind": "opencode", "transport_kind": "server",
                         "execution_id": execution_id, "role": role,
-                        "progress_kind": "stream", "stream_event": kind,
+                        "progress_kind": "stream", "stream_event": kind, **tool,
                     },
                 })
 
@@ -2585,6 +2597,7 @@ class OpenCodeExecutor:
                     **binding_metadata,
                 },
             })
+            entered_server_run = True
             result = run_managed_server_role(
                 cli_path=cli_path,
                 is_cmd=is_cmd,
@@ -2611,8 +2624,9 @@ class OpenCodeExecutor:
                 event_callback=event_callback,
                 classification=classification,
                 abort_state="NOT_REQUESTED",
+                pre_prompt=bool(getattr(exc, "pre_prompt", False)) or not entered_server_run,
             )
-        except Exception:
+        except Exception as exc:
             return self._server_failure_result(
                 task_id=task_id,
                 worktree=worktree,
@@ -2621,6 +2635,7 @@ class OpenCodeExecutor:
                 event_callback=event_callback,
                 classification="server_transport_internal_failure",
                 abort_state="NOT_REQUESTED",
+                pre_prompt=bool(getattr(exc, "pre_prompt", False)) or not entered_server_run,
             )
         finally:
             if lease_handle is not None:
@@ -2687,6 +2702,7 @@ class OpenCodeExecutor:
         classification: str,
         abort_state: str,
         failure_reset_at: str = "",
+        pre_prompt: bool = False,
     ) -> ExecutorResult:
         _emit(event_callback, task_id, {
             "type": "EXECUTOR_FINISHED",
@@ -2698,6 +2714,7 @@ class OpenCodeExecutor:
                 "role": role,
                 "failure_classification": classification,
                 "abort_state": abort_state,
+                "dispatch_phase": "pre_prompt" if pre_prompt else "post_prompt",
                 "provider_hard_cutoff_claimed": False,
             },
         })
@@ -2708,7 +2725,7 @@ class OpenCodeExecutor:
             validation_output_digest="",
             validation_output_summary="",
             changed_files=_collect_changed_files(worktree),
-            error=f"opencode_server:{classification}",
+            error=f"opencode_server:{classification}" + (" [dispatch_phase=pre_prompt]" if pre_prompt else ""),
             workspace=str(worktree),
             execution_id=execution_id,
             process_exit_code=-1,

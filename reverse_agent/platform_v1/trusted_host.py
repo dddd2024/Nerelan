@@ -845,7 +845,7 @@ class CombinedTrustedHost:
         """Owner-confirmed window over exact Goals. Terminal entry only; never on a router."""
         return self._owner_window_admission.admit(request.pop("goal_ids"), **request)
 
-    def _admit_research_goal(self, goal_id: str, window_id: str) -> Any:
+    def _admit_research_goal(self, goal_id: str, window_id: str, *, expected_revision: int | None = None) -> Any:
         """A research round's Goal joins the Owner's continuous run over its repository (#1939).
 
         The same one-request admission a supervising agent asks for: Owner
@@ -877,7 +877,8 @@ class CombinedTrustedHost:
         if preset is None:
             raise TaskStoreError("research_window_settings_match_no_preset")
         return admission.admit_once_from_supervisor(
-            [goal_id], preset=preset, requested_by="research_loop", append_to_window=window_id)
+            [goal_id], preset=preset, requested_by="research_loop", append_to_window=window_id,
+            expected_revisions={goal_id: expected_revision} if expected_revision is not None else None)
 
     @property
     def store(self) -> ModelProfileStore:
@@ -1001,6 +1002,17 @@ class CombinedTrustedHost:
                 _release_callback=_release,
                 _deadline_callback=lambda seconds: manager.bind_execution_deadline(
                     lease_id, seconds
+                ),
+                # The relay forwards to the exact bound endpoint with no redirects.
+                # A compatibility URL, provider/model string or reply shape alone
+                # does not attest to the upstream's token accounting.
+                verified_openai_chat_usage=(
+                    snapshot.executor_id == "opencode"
+                    and snapshot.auth_method == "api_key"
+                    and snapshot.upstream_provider_id == "openai"
+                    and snapshot.protocol_family == "openai"
+                    and snapshot.base_url == "https://api.openai.com/v1"
+                    and snapshot.native_endpoint == "/chat/completions"
                 ),
             )
 
@@ -1302,7 +1314,15 @@ class CombinedTrustedHost:
                                "credit_multiplier_info": resolve_credit_multiplier(
                                    binding, owner, observed_multipliers=observed_multipliers
                                ),
-                               "cost_class": cost_class, "resources": resources}
+                               "cost_class": cost_class, "resources": resources,
+                               **({"stall_stats": self._stall_rate_stats(
+                                      binding,
+                                      kind="review" if (task.kind == "review" or getattr(task, "agent_role", "") == "reviewer") else task.kind,
+                                      now=allowance_now,
+                                  )}
+                                  if (task.kind in {"code", "review"} or getattr(task, "agent_role", "") == "reviewer")
+                                  and getattr(self, "_task_store", None) is not None
+                                  else {})}
             if role == "planner" and binding["executor_id"] in {"codex", "claude_code"}:
                 # The native planner runs a managed session. Only OpenCode's
                 # planner currently receives gateway or lease binding context.
@@ -2780,28 +2800,87 @@ class CombinedTrustedHost:
         since = datetime.fromtimestamp(time.time() - PERSISTENT_FAULT_LOOKBACK_SECONDS,
                                        timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         grouped: dict[str, list[dict[str, Any]]] = {}
-        for row in conn.execute(
-                "SELECT binding_ref, status, failure_classification, failure_detail, failure_at, updated_at FROM tasks "
-                "WHERE updated_at >= ? AND status IN ('FAILED', 'READY_FOR_REVIEW', 'BLOCKED') AND binding_ref != ''",
-                (since,)).fetchall():
+        by_binding: dict[str, list[dict[str, Any]]] = {}
+        task_cols = {col[1] for col in conn.execute("PRAGMA table_info(tasks)").fetchall()}
+        has_created_at = "created_at" in task_cols
+        has_id = "id" in task_cols
+        select_fields = ["binding_ref", "status", "failure_classification", "failure_detail", "failure_at", "updated_at"]
+        if has_id:
+            select_fields.insert(0, "id")
+        if has_created_at:
+            select_fields.append("created_at")
+        select_cols = ", ".join(select_fields)
+        rows = conn.execute(
+            f"SELECT {select_cols} FROM tasks "
+            "WHERE updated_at >= ? AND status IN ('FAILED', 'READY_FOR_REVIEW', 'BLOCKED') AND binding_ref != ''",
+            (since,),
+        ).fetchall()
+        phase_by_task: dict[str, str] = {}
+        if has_id:
+            failed_ids = [row["id"] for row in rows if row["status"] == "FAILED" and row["id"]]
+            if failed_ids and conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='task_events'"
+            ).fetchone() is not None:
+                for start in range(0, len(failed_ids), 500):
+                    chunk = failed_ids[start:start + 500]
+                    placeholders = ",".join("?" for _ in chunk)
+                    for ev in conn.execute(
+                        f"SELECT task_id, metadata FROM task_events "
+                        f"WHERE task_id IN ({placeholders}) "
+                        f"AND type IN ('EXECUTOR_FINISHED', 'EXECUTOR_FAILED') "
+                        f"AND metadata LIKE '%\"dispatch_phase\"%' "
+                        f"ORDER BY seq ASC",
+                        chunk,
+                    ).fetchall():
+                        try:
+                            meta = json.loads(ev["metadata"] or "{}")
+                        except (ValueError, TypeError):
+                            continue
+                        phase = meta.get("dispatch_phase") if isinstance(meta, dict) else None
+                        if phase in {"pre_prompt", "post_prompt"}:
+                            phase_by_task[ev["task_id"]] = phase
+        for row in rows:
             upstream = upstreams.get(row["binding_ref"])
             if upstream is None:
                 continue
             status, classification = row["status"], row["failure_classification"]
             if status == "BLOCKED":
                 # A routing-retry-budget park hides the failed attempt it settled (#1871);
-                # read it as that attempt, so it still counts as a route fault. Other
-                # parks are policy/blockers, never attempt evidence.
-                if classification != "routing_retry_budget_exhausted":
+                # read it as that attempt, so it still counts as a route fault. A native
+                # reviewer stall kept BLOCKED to preserve the unresolved-operation gate
+                # also carries confirmed post-launch stall evidence (#1937). Other parks
+                # are policy/blockers, never attempt evidence.
+                if classification == "routing_retry_budget_exhausted":
+                    attempt = _parked_attempt_classification(row)
+                    if not attempt:
+                        continue
+                    status, classification = "FAILED", attempt
+                elif (classification == "blocked"
+                      and (row["failure_detail"] or "").startswith(
+                          ("model_review_completion_unknown:executor_stalled:",
+                           "model_review_completion_unknown:server_stream_stalled:"))):
+                    status, classification = "FAILED", (row["failure_detail"] or "").split(":", 2)[1]
+                else:
                     continue
-                attempt = _parked_attempt_classification(row)
-                if not attempt:
-                    continue
-                status, classification = "FAILED", attempt
             try:
                 at = datetime.fromisoformat((row["failure_at"] or row["updated_at"]).replace("Z", "+00:00")).timestamp()
             except (ValueError, TypeError, AttributeError):
                 continue
+            duration_seconds = None
+            if has_created_at:
+                try:
+                    if row["created_at"]:
+                        created_ts = datetime.fromisoformat(row["created_at"].replace("Z", "+00:00")).timestamp()
+                        if at >= created_ts:
+                            duration_seconds = at - created_ts
+                except (KeyError, ValueError, TypeError, AttributeError):
+                    duration_seconds = None
+            task_id = row["id"] if has_id else ""
+            entry = {"status": status, "failure_classification": classification,
+                     "failure_detail": row["failure_detail"] or "", "at": at,
+                     **({"dispatch_phase": phase_by_task[task_id]} if task_id and task_id in phase_by_task else {}),
+                     **({"duration_seconds": duration_seconds} if duration_seconds is not None else {})}
+            by_binding.setdefault(row["binding_ref"], []).append(entry)
             source = bindings.get(row["binding_ref"])
             members = self._group_failure_members(source, row["failure_detail"]) if source and status == "FAILED" else ()
             targets = {self._liveness_upstream(dict(source, model_id=m), connections) for m in members} or {upstream}
@@ -2810,8 +2889,31 @@ class CombinedTrustedHost:
                     {"status": status, "failure_classification": classification, "at": at})
         for attempts in grouped.values():
             attempts.sort(key=lambda item: item["at"], reverse=True)
-        self._liveness_attempts_cache = (key, time.monotonic(), (upstreams, grouped))
+        for attempts in by_binding.values():
+            attempts.sort(key=lambda item: item["at"], reverse=True)
+        now_mono = time.monotonic()
+        self._liveness_attempts_cache = (key, now_mono, (upstreams, grouped))
+        self._liveness_attempts_by_binding_cache = (key, now_mono, by_binding)
         return upstreams, grouped
+
+    def _stall_rate_stats(self, binding: Mapping[str, Any], *, kind: str, now: float) -> dict[str, Any] | None:
+        """7-day executed stall rate for one binding (#1937), reusing _liveness_attempts."""
+        if kind not in {"code", "review"}:
+            return None
+        conn = getattr(getattr(self, "_task_store", None), "_conn", None)
+        if conn is None or not hasattr(conn, "total_changes") or not callable(getattr(conn, "execute", None)):
+            return None
+        from .quota_guard import stall_rate_stats
+        try:
+            self._liveness_attempts()
+        except Exception:  # noqa: BLE001 - optional history lookup must not break routing on partial schemas
+            return None
+        cached = getattr(self, "_liveness_attempts_by_binding_cache", None)
+        by_binding = cached[2] if cached is not None else {}
+        attempts = by_binding.get(binding["binding_id"], ())
+        if not attempts:
+            return None
+        return stall_rate_stats(attempts, now=now, kind=kind)
 
     def _liveness_cooldown(self, binding: Mapping[str, Any]) -> dict[str, Any] | None:
         """The active liveness cool-down of the binding's upstream (#1596), or None."""

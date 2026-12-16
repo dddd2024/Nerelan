@@ -2114,6 +2114,74 @@ class TestSupervisorAdmit:
         assert evidence["requested_by"] == "research_loop"
         assert control.get_window(window.id).max_concurrent_tasks == window.max_concurrent_tasks
 
+    @pytest.mark.parametrize("scope", ["declared", "missing", "replaced"])
+    def test_research_loop_checks_write_scope_before_owner_admission(self, setup, state, tmp_path, scope):
+        import subprocess
+
+        from reverse_agent.platform_v1.functional_validation import load_contract
+        from reverse_agent.platform_v1.research_loop import ResearchLoop
+
+        def git(*args):
+            subprocess.run(["git", "-C", str(tmp_path), *args], check=True)
+
+        git("init", "-b", "main")
+        git("remote", "add", "origin", "https://github.com/owner/repo.git")
+        git("-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
+            "-c", "commit.gpgSign=false", "commit", "--allow-empty", "-m", "base")
+        host = setup.host
+        goals, control = host._goal_service, host._control_store
+        seed = setup.planned("seed", "codex", "pinned")
+        window = host._owner_window_admission.admit_once_from_supervisor(
+            [seed.id], preset="continuous", requested_by="test")
+        host._supervisor_requests._latched()
+        goals.task_resolver = None  # Use the fixture's pinned binding.
+        config = tmp_path / "campaign.json"
+        config.write_text(json.dumps({
+            "campaign_id": "reports", "repository": "owner/repo", "objective": "Document prior evidence",
+            "executor_kind": "codex", "binding_ref": "pinned", "state_dir": str(tmp_path / "state"),
+            "require_write_scope": True,
+        }), encoding="utf-8")
+        loop = ResearchLoop(config, goal_service=goals, planner=None, repo_dir=tmp_path, admit=host._admit_research_goal)
+        path = loop.root / "rounds/1.json"
+        loop.tick()
+        goal_id = json.loads(path.read_text(encoding="utf-8"))["goal_id"]
+        task = {"id": "T001", "title": "Report", "instruction": "Write the report",
+                "validation_checks": [{"profile_id": "python_pytest", "working_directory": "."}]}
+        planned = goals.plan(goal_id, expected_revision=1, tasks=[
+            task if scope == "missing" else dict(task, allowed_paths=["report.md"]),
+            dict(task, id="T002", title="Inspect", instruction="Inspect evidence without edits",
+                 kind="analysis", capability="validate_task"),
+        ]).goal
+        if scope == "replaced":
+            def replace_before_preflight(*args, **kwargs):
+                goals.plan(goal_id, expected_revision=planned.revision, tasks=[task])
+                return host._admit_research_goal(*args, **kwargs)
+
+            loop.admit = replace_before_preflight
+            loop.tick()
+            waiting = json.loads(path.read_text(encoding="utf-8"))["admission"]
+            assert waiting["reason"] == "owner_window_scope_changed"
+        loop.tick()
+        record = json.loads(path.read_text(encoding="utf-8"))
+        goal = control.get_goal(goal_id)
+        links = control.list_goal_tasks(goal_id)
+        if scope == "declared":
+            assert record["admission"]["state"] == "ADMITTED"
+            assert goal.status == "RUNNING" and goal.window_id == window.id
+            assert control._owner_window_receipt_locked(window.id, goal_id)
+            assert load_contract(setup.db.get_task(links[0]["task_id"]))["allowed_paths"] == ["report.md"]
+            assert not load_contract(setup.db.get_task(links[1]["task_id"]))["requires_implementation"]
+        else:
+            assert record["state"] == "FAILED"
+            assert record["plan_rejection"]["goal_revision"] == goal.revision
+            assert record["plan_rejection"]["plan_task_ids"] == ["T001"]
+            assert goal.status == "PLANNED" and not links
+            assert not control._owner_window_receipt_locked(window.id, goal_id)
+            if scope == "replaced":
+                assert record["admission"] == waiting
+            else:
+                assert "admission" not in record
+
     def test_research_admission_refuses_a_run_no_preset_describes(self, setup, state):
         first = setup.planned("seed", "codex", "pinned")
         window = admit(setup.host, (first.id,), **self.RUN)[0]

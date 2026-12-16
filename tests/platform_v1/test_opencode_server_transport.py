@@ -19,6 +19,7 @@ from reverse_agent.platform_v1.opencode_server_transport import (
     _DeadlineSSEStream,
     OpenCodeServerClient,
     OpenCodeServerTransportError,
+    ServerToolMilestone,
     ServerTransportResult,
     run_managed_server_role,
 )
@@ -489,8 +490,8 @@ def test_session_progress_refreshes_idle_without_extending_total_deadline(monkey
 
 def test_session_progress_breadcrumbs_are_sparse_and_session_bound(monkeypatch):
     delta = {"sessionID": "session-exact", "field": "text", "delta": "CONTENT_SENTINEL"}
-    tool = {"id": "tool", "sessionID": "session-exact", "type": "tool",
-            "state": {"status": "running", "input": "INPUT_SENTINEL"}}
+    tool = {"id": "prt_tool", "sessionID": "session-exact", "messageID": "msg_fixture",
+            "type": "tool", "state": {"status": "running", "input": "INPUT_SENTINEL"}}
     first_tool = _event("message.part.updated", {"part": tool})
     updated_tool = _event("message.part.updated", {"part": {**tool, "state": {"status": "completed"}}})
     observed = []
@@ -499,7 +500,7 @@ def test_session_progress_breadcrumbs_are_sparse_and_session_bound(monkeypatch):
     def observe(kind, observed_at):
         assert observed_at.endswith('Z')
         observed.append(kind)
-        if len(observed) == 3:
+        if len(observed) == 4:
             received.set()
 
     run, stream, calls, _ = _timed_role(monkeypatch, [
@@ -517,7 +518,11 @@ def test_session_progress_breadcrumbs_are_sparse_and_session_bound(monkeypatch):
     ], timeout=180, idle_timeout=90, progress_observer=observe)
     assert run().success
     assert received.wait(2)
-    assert observed == ["message.part.delta", "message.updated", "message.part.updated"]
+    assert observed[::2] == ["message.part.delta", "message.updated"]
+    start, terminal = observed[1], observed[3]
+    assert isinstance(start, ServerToolMilestone) and isinstance(terminal, ServerToolMilestone)
+    assert (start.phase, terminal.phase) == ("START_REPORTED", "TERMINAL_REPORTED")
+    assert start.observation_id == terminal.observation_id
     assert stream.closed and calls == []
 
 
@@ -1459,3 +1464,154 @@ def test_fork_resume_skips_replayed_historical_usage_events(monkeypatch):
     assert len(observed) == 1
     assert observed[0]["id"] == "msg-new-turn"
     assert observed[0]["tokens"]["cache"]["read"] == 12000
+
+
+
+@pytest.mark.parametrize(("case", "expected"), [
+    ("bound_sequence", ["REQUESTED", "START_REPORTED", "TERMINAL_REPORTED"]),
+    ("terminal_only", ["TERMINAL_REPORTED"]),
+    ("outer_matches", ["START_REPORTED"]),
+    ("different_messages", ["START_REPORTED", "TERMINAL_REPORTED"]),
+    ("outer_mismatch", []),
+    ("outer_null", []),
+    ("reused_call_only", []),
+    ("part_alias_only", []),
+    ("missing_message_id", []),
+    ("narration", []),
+    ("foreign_session", []),
+    ("missing_part_id", []),
+    ("unknown_state", []),
+    ("disconnect", []),
+    ("expired_lease", []),
+    ("old_role_attempt", []),
+    ("unfenced", []),
+])
+def test_server_tool_phase_durable_run_projection(tmp_path, monkeypatch, case, expected):
+    from reverse_agent.platform_v1 import opencode_executor as executor
+    from reverse_agent.platform_v1.control_store import PlatformControlStore
+    from reverse_agent.platform_v1.durable_execution import _DurableFencedCallback
+    from reverse_agent.platform_v1.run_read_model import RunReadModel
+    from reverse_agent.platform_v1.run_store import TaskStore
+    from reverse_agent.platform_v1.task_execution import TaskExecutionService
+    from reverse_agent.platform_v1.task_runtime import ExecutorRouter
+    from test_opencode_executor import _GuardedParentEnvironment, _init_git_repo
+
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    _init_git_repo(workspace)
+    store = TaskStore(str(tmp_path / "tasks.sqlite3"))
+    task = store.create_task(title="Review a synthetic tool trace",
+                             executor_kind="opencode", model_profile_ref="p/m")
+    lease = store._acquire_durable_lease(task_id=task.id, execution_id=task.execution_id, lease_owner="worker")
+    store._fenced_transition_to(lease.run_id, task.id, "RUNNING", lease.owner, lease.epoch)
+    store._set_role_attempt(lease.run_id, "executor", 1, lease.owner, lease.epoch)
+    cb = _DurableFencedCallback(store, lease.run_id, task.id, lease.owner, lease.epoch)
+    if case == "unfenced":
+        cb = TaskExecutionService(store=store, router=ExecutorRouter())._store_event_callback
+
+    narration = {"id": "text-part", "sessionID": "session-exact", "type": "text",
+                 "text": "PROPOSED_TEXT_SENTINEL"}
+    part = {"id": "prt_PART_ID_SENTINEL", "sessionID": "session-exact", "messageID": "msg_MESSAGE_ID_SENTINEL",
+            "callID": "CALL_ID_SENTINEL", "type": "tool", "tool": "TOOL_NAME_SENTINEL"}
+    prompts = []
+    aborts = []
+    observer_entered, release = Event(), Event()
+
+    def fixture_server(**kwargs):
+        # Do not race the full executor's own SQLite writes: the optional
+        # diagnostic writer legitimately drops rows when the database is busy.
+        def observe(update, stamp):
+            observer_entered.set()
+            assert release.wait(5)
+            kwargs["progress_observer"](update, stamp)
+
+        events = [(0, _event("server.connected")),
+                  (1, _event("message.part.updated", {"part": narration}))]
+        if case not in {"narration", "disconnect"}:
+            statuses = ("pending", "running", "running", "completed") if case == "bound_sequence" else (
+                "completed" if case == "terminal_only" else
+                "unknown-value" if case == "unknown_state" else "running",
+            )
+            if case in {"different_messages", "reused_call_only"}:
+                statuses = ("running", "completed")
+            for index, status in enumerate(statuses):
+                tool = {**part, "state": {
+                    "status": status, "input": {"command": "COMMAND_SENTINEL"},
+                    "output": "OUTPUT_SENTINEL", "title": "TITLE_SENTINEL",
+                }}
+                if case == "foreign_session":
+                    tool["sessionID"] = "foreign"
+                if case in {"different_messages", "reused_call_only"}:
+                    tool["messageID"] = f"msg_MESSAGE_ID_SENTINEL_{index}"
+                if case in {"missing_part_id", "reused_call_only", "part_alias_only"}:
+                    tool.pop("id")
+                if case in {"missing_part_id", "part_alias_only"}:
+                    tool.pop("callID")
+                if case == "part_alias_only":
+                    tool["partID"] = "prt_PART_ID_SENTINEL"
+                if case == "missing_message_id":
+                    tool.pop("messageID")
+                properties = {"part": tool}
+                if case in {"outer_matches", "outer_mismatch", "outer_null"}:
+                    properties.update(sessionID={"outer_matches": "session-exact",
+                                                 "outer_mismatch": "foreign", "outer_null": None}[case],
+                                      time=1.0)
+                events.append((1, _event("message.part.updated", properties)))
+        if case != "disconnect":
+            events.append((1, _event("session.idle", {"sessionID": "session-exact"})))
+        run, _, calls, _ = _timed_role(monkeypatch, events, progress_observer=observe)
+        monkeypatch.setattr(run.client, "prompt_async",
+                            lambda **kw: prompts.append(kw["session_id"]))
+        result = run()
+        aborts.extend(calls)
+        assert observer_entered.wait(2)
+        return result
+
+    monkeypatch.setattr(executor, "run_managed_server_role", fixture_server)
+    try:
+        runtime = executor.OpenCodeExecutor(
+            model_id="p/m", opencode_exe="/fake/opencode", transport_kind="server",
+            parent_env=_GuardedParentEnvironment(),
+        )
+        outcome = runtime._run_executor_core(
+            task_id=task.id, store=store, worktree=workspace, base_sha="fixture-base",
+            execution_id=task.execution_id, cli_path="/fake/opencode", is_cmd=False,
+            event_callback=cb, role_context=executor.RoleContext(
+                role="executor", task_id=task.id, workspace=workspace),
+        )
+        assert outcome.success == (case != "disconnect")
+        assert prompts == ["session-exact"]
+        assert len(aborts) == (1 if case == "disconnect" else 0)
+        if case == "expired_lease":
+            store._conn.execute("UPDATE durable_runs SET lease_expiry_ms=1 WHERE run_id=?", (lease.run_id,))
+        elif case == "old_role_attempt":
+            store._set_role_attempt(lease.run_id, "executor", 2, lease.owner, lease.epoch)
+        release.set()
+        # Drain the existing bounded observer queue, not a wall-clock sampling delay.
+        import reverse_agent.platform_v1.opencode_server_transport as transport
+        drained = Event()
+        Thread(target=lambda: (transport._PROGRESS_QUEUE.join(), drained.set()), daemon=True).start()
+        assert drained.wait(5)
+
+        rows = [e for e in store.get_events(task.id) if e.type == "EXECUTOR_PROGRESS"]
+        model = RunReadModel(store=store, control_store=PlatformControlStore(store))
+        detail = model.run_detail(task.id)
+        projected = [e for e in detail["events"] if e["type"] == "EXECUTOR_PROGRESS"]
+        fallback = [e for e in projected if "tool_phase" not in e]
+        assert bool(fallback) == (case != "old_role_attempt")
+        assert all(e["category"] == "DIAGNOSTIC" for e in projected)
+        assert [e["tool_phase"] for e in projected if "tool_phase" in e] == expected
+        assert all(e["status"] == "UNKNOWN" and e["command"] is None and e["test"] is None
+                   and e["progress_kind"] == "stream" for e in projected)
+        raw = json.dumps([e.metadata for e in rows] + [e.description for e in rows] + projected)
+        assert not any(s + "_SENTINEL" in raw for s in
+                       ("PROPOSED_TEXT", "COMMAND", "OUTPUT", "TITLE", "PART_ID",
+                        "MESSAGE_ID", "CALL_ID", "TOOL_NAME"))
+        assert all(not e.raw_log for e in rows)
+        scoped_ids = [e.metadata["tool_observation_id"] for e in rows if "tool_phase" in e.metadata]
+        assert len(scoped_ids) == len(expected)
+        assert not scoped_ids or len(set(scoped_ids)) == (2 if case == "different_messages" else 1)
+        assert all("tool_observation_id" not in e for e in projected)
+    finally:
+        release.set()
+        store._conn.close()
