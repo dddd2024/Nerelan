@@ -1033,8 +1033,14 @@ class CodexExecutor:
                 return code
             # Only retry if the child CLI never started a session or emitted any event
             # (zero model calls, zero workspace mutation) and stderr proves a 1326 launch error.
+            has_pending_stdout = (
+                bool(bytes(getattr(parser, "_buffer", b"")).strip())
+                or bool(getattr(parser, "_discarding", False))
+                or int(getattr(parser, "_discarded_bytes", 0)) > 0
+            )
             if (not getattr(parser.turn, "thread_id", "")
                     and getattr(parser, "_events", 0) == 0
+                    and not has_pending_stdout
                     and _is_transient_sandbox_1326(stderr_tail)):
                 if attempt < _SANDBOX_1326_MAX_RETRIES:
                     time.sleep(_SANDBOX_1326_BACKOFF_SECONDS[min(attempt, len(_SANDBOX_1326_BACKOFF_SECONDS) - 1)])

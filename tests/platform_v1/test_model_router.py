@@ -3285,7 +3285,17 @@ def test_sandbox_1326_retry_exhaustion_preserves_pre_prompt_while_post_session_c
         )
     store._conn.commit()
 
-    def _run_native_review(stdout_bytes: bytes):
+    def _run_native_review(stdout_seq):
+        if isinstance(stdout_seq, bytes):
+            stdout_seq = [stdout_seq]
+        idx_box = {"i": 0, "calls": 0}
+
+        def _factory(*a, **kw):  # noqa: ARG001
+            idx_box["calls"] += 1
+            out = stdout_seq[min(idx_box["i"], len(stdout_seq) - 1)]
+            idx_box["i"] += 1
+            return _FakeProc(1, stdout=out, stderr=b"CreateProcessWithLogonW failed: os error 1326\n")
+
         task = store.create_task(title="rev-1326", repository="owner/repo",
                                  executor_kind="codex", binding_ref="cheap")
         ws = tmp_path / task.id
@@ -3301,9 +3311,7 @@ def test_sandbox_1326_retry_exhaustion_preserves_pre_prompt_while_post_session_c
         ex = CodexExecutor(
             model_id="gpt-5.4", repo_dir=str(tmp_path), base_ref=base_sha,
             sandbox="read-only",
-            process_factory=lambda *a, **kw: _FakeProc(
-                1, stdout=stdout_bytes, stderr=b"CreateProcessWithLogonW failed: os error 1326\n",
-            ),
+            process_factory=_factory,
             readiness_probe=lambda _cli: "managed_login_ready",
             binding_resolution=res_obj,
         )
@@ -3330,10 +3338,11 @@ def test_sandbox_1326_retry_exhaustion_preserves_pre_prompt_while_post_session_c
              patch.object(model_review, "exact_diff", return_value="diff"), \
              patch.object(model_review, "_base_agents_context", return_value=""):
             model_review.execute_review(service, task.id, str(tmp_path), lease)
-        return store.get_task(task.id)
+        return store.get_task(task.id), idx_box["calls"]
 
     # 1. Exhausted pre-session 1326 retries (zero stdout events) -> pre_prompt, rate stays 1/4 (0.25).
-    pre_row = _run_native_review(b"")
+    pre_row, pre_calls = _run_native_review(b"")
+    assert pre_calls == 3
     assert pre_row.status == "FAILED"
     assert pre_row.failure_classification == "model_review_abandoned_no_reply"
     assert "codex_process_start_failed" in pre_row.failure_detail
@@ -3342,10 +3351,22 @@ def test_sandbox_1326_retry_exhaustion_preserves_pre_prompt_while_post_session_c
     stats_pre = host._stall_rate_stats({"binding_id": "cheap"}, kind="review", now=now_ts)
     assert stats_pre is not None and stats_pre["stalls"] == 1 and stats_pre["attempts"] == 4 and stats_pre["high_stall"] is False
 
-    # 2. Failure AFTER session started (thread.started emitted) -> post_prompt, rate becomes 2/5 (0.40, high_stall=True).
-    started = json.dumps({"type": "thread.started", "thread_id": "thr-1"}).encode() + b"\n"
-    post_row = _run_native_review(started)
-    assert post_row.status == "FAILED"
-    assert any(ev.metadata.get("dispatch_phase") == "post_prompt" for ev in store.get_events(post_row.id))
-    stats_post = host._stall_rate_stats({"binding_id": "cheap"}, kind="review", now=datetime.now(timezone.utc).timestamp())
-    assert stats_post is not None and stats_post["stalls"] == 2 and stats_post["attempts"] == 5 and stats_post["high_stall"] is True
+    # 2. Unterminated thread.started frame (no trailing newline) on 1st attempt must NOT retry and persists post_prompt.
+    unterminated = json.dumps({"type": "thread.started", "thread_id": "thr-unterm-1"}).encode()
+    u1_row, u1_calls = _run_native_review([unterminated])
+    assert u1_calls == 1
+    assert u1_row.status == "FAILED"
+    assert any(ev.metadata.get("dispatch_phase") == "post_prompt" for ev in store.get_events(u1_row.id))
+    stats_u1 = host._stall_rate_stats({"binding_id": "cheap"}, kind="review", now=datetime.now(timezone.utc).timestamp())
+    assert stats_u1 is not None and stats_u1["stalls"] == 2 and stats_u1["attempts"] == 5 and stats_u1["high_stall"] is True
+
+    # 3. Two empty 1326 launches followed by unterminated thread.started on the 3rd (final) attempt
+    #    must persist post_prompt (not codex_process_start_failed) -> 3/6 (0.50, high_stall=True).
+    unterminated_final = json.dumps({"type": "thread.started", "thread_id": "thr-unterm-3"}).encode()
+    u3_row, u3_calls = _run_native_review([b"", b"", unterminated_final])
+    assert u3_calls == 3
+    assert u3_row.status == "FAILED"
+    assert "codex_process_start_failed" not in u3_row.failure_detail
+    assert any(ev.metadata.get("dispatch_phase") == "post_prompt" for ev in store.get_events(u3_row.id))
+    stats_u3 = host._stall_rate_stats({"binding_id": "cheap"}, kind="review", now=datetime.now(timezone.utc).timestamp())
+    assert stats_u3 is not None and stats_u3["stalls"] == 3 and stats_u3["attempts"] == 6 and stats_u3["high_stall"] is True
