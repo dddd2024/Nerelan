@@ -2411,6 +2411,7 @@ class OpenCodeExecutor:
         binding_metadata = self._binding_event_metadata()
         lease_handle: ExecutionLeaseHandle | None = None
         model_for_server = self._model_id
+        entered_server_run = False
         try:
             if self._binding_resolution is not None and self._binding_resolution.relay_required:
                 lease_handle = self._lease_provider(self._binding_resolution)
@@ -2464,6 +2465,7 @@ class OpenCodeExecutor:
                     event_callback=event_callback,
                     classification="stream_budget_usage_unknown_before_dispatch",
                     abort_state="NOT_REQUESTED",
+                    pre_prompt=True,
                 )
             if enforced and (
                 (token_limit > 0 and observed_tokens >= token_limit)
@@ -2477,6 +2479,7 @@ class OpenCodeExecutor:
                     event_callback=event_callback,
                     classification="stream_budget_exhausted_before_dispatch",
                     abort_state="NOT_REQUESTED",
+                    pre_prompt=True,
                 )
             seen: set[str] = set()
             threshold_emitted = False
@@ -2620,9 +2623,9 @@ class OpenCodeExecutor:
                 event_callback=event_callback,
                 classification=classification,
                 abort_state="NOT_REQUESTED",
-                pre_prompt=bool(getattr(exc, "pre_prompt", False)) or not locals().get("entered_server_run", False),
+                pre_prompt=bool(getattr(exc, "pre_prompt", False)) or not entered_server_run,
             )
-        except Exception:
+        except Exception as exc:
             return self._server_failure_result(
                 task_id=task_id,
                 worktree=worktree,
@@ -2631,6 +2634,7 @@ class OpenCodeExecutor:
                 event_callback=event_callback,
                 classification="server_transport_internal_failure",
                 abort_state="NOT_REQUESTED",
+                pre_prompt=bool(getattr(exc, "pre_prompt", False)) or not entered_server_run,
             )
         finally:
             if lease_handle is not None:

@@ -2004,6 +2004,58 @@ def test_pre_prompt_vs_post_prompt_server_transport_failures_in_stall_rate(monke
     assert cheap_post["stall_attempts"] == 11 and cheap_post["stall_rate"] == 0.2727
     assert res_post["binding_ref"] == "cheap"
 
+    # 4. Setup budget expiring during create_session (both idle deadline and role deadline) must fail
+    #    as pre_prompt=True OpenCodeServerTransportError without calling prompt_async or turning into stall.
+    for timeout_val, idle_val in ((60.0, 0.2), (0.2, 60.0)):
+        t_client = transport.OpenCodeServerClient(
+            base_url="http://127.0.0.1:4096", username="u", password="p",
+            timeout=timeout_val, idle_timeout=idle_val,
+        )
+        now_box = {"t": 1000.0}
+        monkeypatch.setattr(transport.time, "monotonic", lambda: now_box["t"])
+        monkeypatch.setattr(t_client, "health", lambda **kw: "1.0.0")
+        monkeypatch.setattr(t_client, "_open_sse", lambda **kw: _DummyStream())
+        monkeypatch.setattr(t_client, "_read_sse_event", lambda *a, **k: {"type": "server.connected"})
+        prompt_called = {"n": 0}
+        def _slow_create(**kw):
+            now_box["t"] += 1.0  # consume setup budget completely
+            return "ses_late_123"
+        def _fail_if_prompt(**kw):
+            prompt_called["n"] += 1
+            raise AssertionError("prompt_async must not be called after setup budget expired")
+        monkeypatch.setattr(t_client, "create_session", _slow_create)
+        monkeypatch.setattr(t_client, "prompt_async", _fail_if_prompt)
+        with pytest.raises(transport.OpenCodeServerTransportError, match="server_event_timeout") as exp_exc:
+            t_client.run_role(
+                directory=str(tmp_path), title="setup-expire", prompt="hi",
+                provider_id="p", model_id="m", agent="", usage_observer=lambda u: False,
+            )
+        assert getattr(exp_exc.value, "pre_prompt", False) is True
+        assert prompt_called["n"] == 0
+
+    # 5. Ordinary setup exception before entered_server_run (e.g. lease provider error) marks [dispatch_phase=pre_prompt].
+    from types import SimpleNamespace as _NS
+    setup_exec = object.__new__(OpenCodeExecutor)
+    setup_exec._model_id = "p/m"
+    setup_exec._timeout = 30
+    setup_exec._binding_resolution = _NS(
+        binding_ref="cheap", connection_id="c1", executor_id="opencode",
+        provider_id="p", model_id="p/m", auth_method="api_key", relay_required=True,
+    )
+    setup_exec._binding_event_metadata = lambda: {}
+    setup_exec._lease_provider = lambda res: (_ for _ in ()).throw(RuntimeError("connection_id_drift_before_lease"))
+    setup_res = setup_exec._run_server_executor_core(
+        task_id="t-lease", store=store, worktree=tmp_path, execution_id="exec-lease",
+        cli_path="opencode", is_cmd=False, event_callback=None,
+        role_context=_NS(role="implementer"), prompt="hi",
+    )
+    assert setup_res.failure_classification == "server_transport_internal_failure"
+    assert "[dispatch_phase=pre_prompt]" in setup_res.error
+    assert is_executed_attempt({
+        "status": "FAILED", "failure_classification": setup_res.failure_classification,
+        "failure_detail": setup_res.error,
+    }) is False
+
 
 def test_goal_service_review_stall_retry_recognizes_agent_role_reviewer(tmp_path):
     from datetime import datetime, timedelta, timezone

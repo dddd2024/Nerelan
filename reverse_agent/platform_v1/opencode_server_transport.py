@@ -821,6 +821,7 @@ class OpenCodeServerClient:
             if not session_id:
                 session_id = self.create_session(directory=directory, title=title,
                                                  timeout=self._remaining(setup_deadline))
+            prompt_timeout = self._remaining(setup_deadline)
             prompt_dispatched = True
             self.prompt_async(
                 directory=directory,
@@ -829,7 +830,7 @@ class OpenCodeServerClient:
                 provider_id=provider_id,
                 model_id=model_id,
                 agent=agent,
-                timeout=self._remaining(setup_deadline),
+                timeout=prompt_timeout,
             )
             progress_deadline = time.monotonic() + self.idle_timeout
             next_breadcrumb_at = 0.0
@@ -1029,6 +1030,13 @@ class OpenCodeServerClient:
                 abort_state="STREAM_ABORT_CONFIRMED" if confirmed else "STREAM_ABORT_UNKNOWN",
                 server_version=version, session_digest=_safe_digest(session_id, "session-"),
                 usage_event_count=usage_count, session_id=session_id)
+        except Exception as exc:
+            if not prompt_dispatched:
+                try:
+                    exc.pre_prompt = True
+                except Exception:
+                    pass
+            raise
         finally:
             try:
                 stream.close()
@@ -1332,8 +1340,10 @@ def start_managed_server(
                     raise OpenCodeServerTransportError("server_health_timeout")
                 time.sleep(0.05)
     except Exception as exc:
-        if isinstance(exc, OpenCodeServerTransportError):
+        try:
             exc.pre_prompt = True
+        except Exception:
+            pass
         managed.close()
         raise
 
