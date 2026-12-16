@@ -1,5 +1,6 @@
 import { functionalTestStatus, normalizeFunctionalValidation } from "@/lib/functional-validation";
 import { linkedGoalId } from "@/lib/task-project";
+import { isCredentialError } from "@/lib/http-errors";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   createTask,
@@ -7,6 +8,7 @@ import {
   fetchTask,
   fetchTaskEvents,
   fetchTasks,
+  TaskListReadError,
 } from "@/lib/task-client";
 import type { ActivityEvent, ActivityEventType, ChangedFile, EvidenceItem, PolicyContract, Task } from "@/types";
 
@@ -278,7 +280,9 @@ export function useTasks({ watch = false }: { watch?: boolean } = {}) {
     refetchIntervalInBackground: false,
     refetchOnWindowFocus: true,
     refetchOnReconnect: true,
-    retry: 1,
+    // A credential refusal is authoritative. A retry's 503 must not mask it.
+    retry: (count, error) => count < 1 &&
+      !(error instanceof TaskListReadError && isCredentialError(error.status)),
   });
 }
 
