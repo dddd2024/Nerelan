@@ -1816,8 +1816,62 @@ class TaskStore:
             ).fetchall()
             return tuple(self._row_to_usage_observation(row) for row in rows)
 
-    def usage_summary(self, task_id: str) -> dict[str, Any]:
+    def usage_summary(self, task_id: str, *, separate_overlapping_sources: bool = False) -> dict[str, Any]:
         observations = self.list_usage_observations(task_id)
+        if separate_overlapping_sources:
+            # An execution ID names a run, not a provider request. A gateway
+            # aggregate may include requests from a reused native session.
+            # Retain both observations without asserting an additive total.
+            native = {
+                o.execution_id for o in observations
+                if o.source_kind == "native_summary" and o.role == "executor"
+            }
+            gateway = {
+                o.execution_id for o in observations
+                if o.source_kind == "magpie_measured" and o.role == "executor"
+            }
+            overlap = native & gateway
+            if overlap:
+                groups: dict[str, list[UsageObservation]] = {
+                    "native_summary": [], "magpie_measured": [], "other": [],
+                }
+                for o in observations:
+                    source = (
+                        o.source_kind if o.execution_id in overlap and o.role == "executor"
+                        and o.source_kind in {"native_summary", "magpie_measured"} else "other"
+                    )
+                    groups[source].append(o)
+                sources = []
+                for source, rows in groups.items():
+                    if not rows:
+                        continue
+                    breakdown = self._summarize_usage_observations(rows)
+                    # Top-level provenance is an existing wire field. Source
+                    # breakdowns need only quantities and roles, not more IDs.
+                    breakdown.pop("provenance_ids")
+                    for role in breakdown["per_role"]:
+                        role.pop("provenance_ids")
+                    sources.append({"source": source, "usage": breakdown})
+                return {
+                    "status": "USAGE_UNKNOWN",
+                    "cost_coverage": "unknown",
+                    **dict.fromkeys((
+                        "input_units", "output_units", "reasoning_units", "cache_read_units",
+                        "cache_write_units", "cost_micro_units", "total_token_units",
+                    )),
+                    "observation_count": len(observations),
+                    # No row can establish a combined numeric total. Legacy
+                    # clients use these counts to decide whether to print it.
+                    # The per-source counts below retain actual completeness.
+                    "unknown_observation_count": len(observations),
+                    "provenance_ids": [o.id for o in observations],
+                    "per_role": [],
+                    "unreconciled_sources": sources,
+                }
+        return self._summarize_usage_observations(observations)
+
+    @staticmethod
+    def _summarize_usage_observations(observations: Sequence[UsageObservation]) -> dict[str, Any]:
         totals = {
             "input_units": 0,
             "output_units": 0,

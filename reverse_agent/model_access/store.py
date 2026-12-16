@@ -586,6 +586,29 @@ class ModelProfileStore:
                         and _native_codex_binding_authority(
                             current, self._routing_catalog_locked(current.connection_id)) == authority)
 
+    def native_codex_admission_authority(self, binding: Mapping[str, Any], connection: Mapping[str, Any]):
+        """Keep account/catalog authority stable through an adjacent local commit."""
+        from contextlib import contextmanager
+
+        @contextmanager
+        def guarded():
+            with self._lock:
+                yield self.native_codex_evidence_matches(binding, connection)
+
+        return guarded()
+
+    def native_codex_hold_current(self, binding_ref: str, account_ref: str, scoped: bool) -> bool:
+        """Recheck a historical hold before using it as current dispatch authority."""
+        with self._lock:
+            binding = self._bindings.get(binding_ref)
+            if binding is None or not binding.native_codex_catalog_binding:
+                return not scoped
+            stored = self._connections.get(binding.connection_id)
+            return bool(self._connection_binding_poison is None and stored
+                        and (stored.connection.account_ref or binding.connection_id) == account_ref
+                        and _native_codex_binding_authority(
+                            binding, self._routing_catalog_locked(binding.connection_id)))
+
     def routing_catalog_metadata(self) -> dict[str, Any]:
         with self._lock:
             metadata: dict[str, Any] = {}

@@ -1234,6 +1234,50 @@ def test_managed_process_uses_transient_auth_without_result_exposure(
     ]
 
 
+@pytest.mark.parametrize("abort_result", [True, False])
+@pytest.mark.parametrize("needs_kill", [False, True])
+def test_stalled_managed_role_aborts_before_bounded_child_cleanup(
+    monkeypatch, abort_result, needs_kill
+) -> None:
+    from subprocess import TimeoutExpired
+    from unittest.mock import Mock, call
+    import reverse_agent.platform_v1.opencode_server_transport as transport
+
+    run, stream, _, _ = _timed_role(monkeypatch, [(0, _event("server.connected"))])
+    trace = Mock()
+    # Exercise both real client methods; disposal alone does not stop this child.
+    monkeypatch.delattr(run.client, "abort")
+    trace.request.side_effect = [abort_result, False]
+    monkeypatch.setattr(run.client, "_json_request", trace.request)
+    trace.close.side_effect = stream.close
+    monkeypatch.setattr(stream, "close", trace.close)
+    trace.child.wait.side_effect = [
+        TimeoutExpired("opencode", 2.0) for _ in range(2 if needs_kill else 1)
+    ] + [0]
+    managed = transport.ManagedOpenCodeServer(trace.child, run.client, ".")
+    monkeypatch.setattr(transport, "start_managed_server", lambda **kw: managed)
+
+    result = run_managed_server_role(
+        cli_path="opencode", is_cmd=False, cwd=".", child_env={}, timeout=100,
+        title="test", prompt="test", provider_id="p", model_id="m", agent="",
+        usage_observer=lambda _: False,
+    )
+
+    assert not result.success and result.failure_classification == "server_stream_stalled"
+    assert result.abort_state == ("STREAM_ABORT_CONFIRMED" if abort_result else "STREAM_ABORT_UNKNOWN")
+    expected = [
+        call.request("POST", "/session/session-exact/abort", query={"directory": "."}, timeout=2.0),
+        call.close(),
+        call.request("POST", "/instance/dispose", query={"directory": "."}, timeout=2.0),
+        call.child.wait(timeout=2.0),
+        call.child.terminate(),
+        call.child.wait(timeout=2.0),
+    ]
+    if needs_kill:
+        expected.extend([call.child.kill(), call.child.wait(timeout=2.0)])
+    assert trace.mock_calls == expected
+
+
 def test_build_role_child_env_sets_pythondontwritebytecode_on_both_branches() -> None:
     from reverse_agent.platform_v1.opencode_executor import build_role_child_env
 
