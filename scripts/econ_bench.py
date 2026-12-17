@@ -514,12 +514,39 @@ def record(task_id: str, arm: str, document: Mapping[str, Any]) -> None:
             staged.unlink(missing_ok=True)
 
 
+def _mark_report_receipt_scope(row: dict[str, Any]) -> None:
+    # Neither native completed turns nor imported rows inventory an arm's attempts.
+    row["usage_scope"] = "reported_receipt"
+    row["whole_arm_accounting_coverage"] = "unverified"
+    usage = row.get("usage")
+    observation_count = row.get("usage_observation_count")
+    if isinstance(usage, dict):
+        for field, metric in usage.items():
+            if not isinstance(metric, dict) or "total" not in metric:
+                continue
+            projected = {**metric, "total": None}
+            unknown = metric.get("unknown_observations")
+            # Old summaries used sum([]) for the known subtotal. Keep a numeric
+            # zero only when the old record shows at least one observed value.
+            if (metric.get("known_total") == 0
+                    and not (type(observation_count) is int and type(unknown) is int
+                             and 0 <= unknown < observation_count)):
+                projected["known_total"] = None
+            usage[field] = projected
+    if "cash_savings_fraction" in row:
+        row["cash_savings_fraction"] = None
+    for flag in ("comparable_cash_cost", "general_savings_claim"):
+        if flag in row:
+            row[flag] = False
+
+
 def report() -> list[dict[str, Any]]:
     rows = []
     for run_file in sorted((BENCH_HOME / "runs").glob("*/*/run.json")):
         row = json.loads(run_file.read_text(encoding="utf-8"))
         verify_file = run_file.with_name("verify.json")
         row["verify"] = json.loads(verify_file.read_text(encoding="utf-8")) if verify_file.exists() else None
+        _mark_report_receipt_scope(row)
         # No OS isolation: an arm can run arbitrary code through the test runner, so the
         # audit can show contamination but never prove its absence.
         row["contamination"] = "suspect" if row.get("outside_paths") else "unverified"
