@@ -42,6 +42,19 @@ def test_last_checked_save_wins_not_last_updated_task_or_head(change, tmp_path):
     assert [v["commit_sha"] for v in data["older"]] == [first]
     assert [(row["kind"], row["task_id"]) for row in data["unfinished"]] == [("unsaved", unconfirmed.id)]
     assert str(tmp_path) not in json.dumps(data)
+
+    # Starting from history must pin that exact version. Opening the new
+    # request must leave the checked current version and the checkout alone.
+    followup = goals.create({
+        "objective": "Make a separate version starting before the latest change",
+        "repository": project.repository, "idempotency_key": "continue-older",
+        "executor_kind": "codex", "orchestration_mode": "single", "binding_ref": "desktop",
+        "continue_from": data["older"][0]["task_id"],
+    })
+    assert control.local_goal_source(followup.id) == {"source_task_id": tid, "base_sha": first, "draft_tree": ""}
+    assert project_versions(goals, registry, project.repository)["current"]["commit_sha"] == second
+    assert git(repo, "status", "--short") == ""
+
     with pytest.raises(RepositoryWorkspaceError):
         project_versions(goals, registry, "other/demo")
 
