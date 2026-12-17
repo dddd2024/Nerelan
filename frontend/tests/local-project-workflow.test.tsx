@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, screen, waitFor } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { renderWithProviders } from "./test-utils";
 import { GoalReviewEditor } from "@/components/goal-review-editor";
@@ -223,6 +223,118 @@ describe("Task detail local delivery", () => {
     expect(screen.getByTestId("local-delivery-manifest-path").closest("details")).toHaveAttribute("open");
     expect(screen.getByTestId("local-delivery-receipt")).toHaveTextContent("src/app.ts");
     expect(deliverBodies).toEqual([]);
+  });
+
+  it.each([
+    { label: "补丁", kind: "patch", path: DELIVERED.patch_path, rejects: false, message: "已复制补丁路径。" },
+    { label: "交付清单", kind: "manifest", path: DELIVERED.manifest_path, rejects: true, message: "无法自动复制交付清单路径，请选中路径手动复制。" },
+  ])("reports the clipboard outcome for $kind only after settlement", async ({ label, kind, path, rejects, message }) => {
+    const user = userEvent.setup();
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve, reject) => {
+      finish = () => rejects ? reject(new DOMException("fixture clipboard unavailable", "NotAllowedError")) : resolve();
+    });
+    const write = vi.spyOn(navigator.clipboard, "writeText").mockReturnValueOnce(pending);
+    const { fetchMock } = stubHost({
+      task: taskResponse({
+        evidence: [{
+          id: "local-delivery-proof",
+          category: "LocalDelivery",
+          label: DELIVERED.branch,
+          value: DELIVERED.commit_sha,
+          status: "info",
+          detail: JSON.stringify(DELIVERED),
+        }],
+      }),
+    });
+    renderWithProviders(<Harness />);
+    await user.click(await screen.findByText("查看保存位置、改动文件和检查记录"));
+    const row = within(screen.getByTestId(`local-delivery-${kind}-path`));
+    const button = row.getByRole("button", { name: `复制${label}路径` });
+    await user.click(button);
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(write).toHaveBeenCalledWith(path);
+    expect(row.getByRole("status")).toBeEmptyDOMElement();
+    expect(button).toHaveFocus();
+    await user.click(button);
+    expect(write).toHaveBeenCalledTimes(1);
+    await act(async () => { finish(); });
+    expect(row.getByRole("status")).toHaveTextContent(message);
+    expect(row.getByText(path)).toHaveClass("select-text");
+    expect(button).toHaveFocus();
+    expect(fetchMock.mock.calls.filter(([, init]) => !["GET", "HEAD"].includes(init?.method ?? "GET"))).toEqual([]);
+  });
+
+  it.each(["task", "receipt"] as const)("does not carry settled or pending clipboard feedback to another %s with identical paths", async (change) => {
+    const otherId = "task-local-copy-next";
+    const otherCommit = "1".repeat(40);
+    const savedTask = (id: string, commit: string) => taskResponse({
+      id,
+      frontend_task: { id, title: "Copy receipt paths", state: "READY_FOR_HUMAN", executor: "opencode" },
+      evidence: [{
+        id: "local-delivery-proof",
+        category: "LocalDelivery",
+        label: DELIVERED.branch,
+        value: commit,
+        status: "info",
+        detail: JSON.stringify({ ...DELIVERED, task_id: id, commit_sha: commit }),
+      }],
+    });
+    let firstTask = savedTask(TASK_ID, DELIVERED.commit_sha);
+    const { fetchMock } = stubHost({ task: () => firstTask, otherTask: savedTask(otherId, otherCommit) });
+    const user = userEvent.setup();
+    let finishA!: () => void;
+    let finishB!: () => void;
+    const write = vi.spyOn(navigator.clipboard, "writeText")
+      .mockResolvedValueOnce(undefined)
+      .mockReturnValueOnce(new Promise<void>((resolve) => { finishA = resolve; }))
+      .mockReturnValueOnce(new Promise<void>((resolve) => { finishB = resolve; }));
+
+    function BothReceipts({ showOther }: { showOther: boolean }) {
+      const first = useTask(TASK_ID);
+      const second = useTask(otherId);
+      if (!first.data || !second.data) return null;
+      return <>
+        <button type="button" onClick={() => void first.refetch()}>Refresh test receipt</button>
+        <TaskDetail task={showOther ? second.data : first.data} isLoading={false} isError={false} error={null} />
+      </>;
+    }
+
+    const { rerender } = renderWithProviders(<BothReceipts showOther={false} />);
+    const openDetails = async () => {
+      const summary = await screen.findByText("查看保存位置、改动文件和检查记录");
+      if (!summary.closest("details")?.open) await user.click(summary);
+    };
+    const patch = () => within(screen.getByTestId("local-delivery-patch-path"));
+    const manifest = () => within(screen.getByTestId("local-delivery-manifest-path"));
+
+    await openDetails();
+    await user.click(manifest().getByRole("button", { name: "复制交付清单路径" }));
+    await waitFor(() => expect(manifest().getByRole("status")).toHaveTextContent("已复制交付清单路径。"));
+    await user.click(patch().getByRole("button", { name: "复制补丁路径" }));
+    expect(patch().getByRole("status")).toBeEmptyDOMElement();
+
+    if (change === "task") {
+      rerender(<BothReceipts showOther />);
+    } else {
+      firstTask = savedTask(TASK_ID, otherCommit);
+      await user.click(screen.getByRole("button", { name: "Refresh test receipt" }));
+    }
+    await waitFor(() => expect(screen.getByTestId("local-delivery-branch")).toHaveTextContent(otherCommit.slice(0, 8)));
+    await openDetails();
+    expect(patch().getByText(DELIVERED.patch_path)).toBeVisible();
+    expect(manifest().getByText(DELIVERED.manifest_path)).toBeVisible();
+    expect(manifest().getByRole("status")).toBeEmptyDOMElement();
+    const buttonB = patch().getByRole("button", { name: "复制补丁路径" });
+    await user.click(buttonB);
+    expect(write.mock.calls).toEqual([[DELIVERED.manifest_path], [DELIVERED.patch_path], [DELIVERED.patch_path]]);
+    await act(async () => { finishA(); });
+    expect(patch().getByRole("status")).toBeEmptyDOMElement();
+    expect(buttonB).toHaveFocus();
+    await act(async () => { finishB(); });
+    expect(patch().getByRole("status")).toHaveTextContent("已复制补丁路径。");
+    expect(buttonB).toHaveFocus();
+    expect(fetchMock.mock.calls.filter(([, init]) => !["GET", "HEAD"].includes(init?.method ?? "GET"))).toEqual([]);
   });
 
   it("takes out either saved version via the desktop without repeating delivery or sending paths", async () => {
