@@ -183,11 +183,15 @@ _JSON_AFTER_4XX = re.compile(r"\b(?:HTTP\s*|status(?:_code)?\s*[=:]\s*)4\d\d\b\s
 # Codex relays a provider error body without its status: "Terminal: {"error": {...,
 # "type": "invalid_request_error"}}". Only that error type counts as a 4xx answer.
 _CODEX_TERMINAL_JSON = re.compile(r"\bTerminal:\s*(?P<body>\{.*)$")
-# A file or path fragment in a CLI error is not a provider refusal. Keep the
-# same token boundaries for adapters, durable replay and routing observations.
+
+
+def provider_error_pattern(pattern: str) -> re.Pattern[str]:
+    """Match provider errors as words, excluding filenames and Windows or POSIX path components."""
+    return re.compile(r"(?<![\w./\\-])(?:" + pattern + r")(?![\w/\\-])(?!\.\w)", re.IGNORECASE)
+
+
 _AVAILABILITY_TOKENS = tuple(
-    (marker.replace(' ', '_'), re.compile(r"(?<![\w./\\-])(?:%s|%s)(?![\w/\\-])(?!\.\w)"
-                                          % (re.escape(marker), re.escape(marker.replace(' ', '_'))), re.IGNORECASE))
+    (marker.replace(' ', '_'), provider_error_pattern(re.escape(marker) + "|" + re.escape(marker.replace(' ', '_'))))
     for marker in UNAVAILABLE_MARKERS)
 MODEL_REFUSAL_CODES = frozenset(marker.replace(' ', '_') for marker in MODEL_REFUSAL_MARKERS)
 _REFUSAL_TOKENS = tuple((code, token) for code, token in _AVAILABILITY_TOKENS if code in MODEL_REFUSAL_CODES)
@@ -278,10 +282,10 @@ def model_refusal_error(value: str) -> str | None:
     return None
 
 
-_LOGIN_REQUIRED = re.compile(
-    r"\b(?:not (?:logged|signed) in|login required|please (?:log|sign) in|run (?:codex login|/login))\b", re.I)
-_AUTH_FAILED = re.compile(r"\b(?:(?:http|status(?:code)?|api error)[ :=]+401|401 unauthorized|"
-                          r"authentication_error|invalid_api_key|invalid_auth_token)\b", re.I)
+_LOGIN_REQUIRED = provider_error_pattern(
+    r"not (?:logged|signed) in|login required|please (?:log|sign) in|run (?:codex login|/login)")
+_AUTH_FAILED = provider_error_pattern(
+    r"(?:http|status(?:code)?|api error)[ :=]+401|401 unauthorized|authentication_error|invalid_api_key|invalid_auth_token")
 
 
 def provider_access_failure(error: Any, *, native: str = "") -> str:

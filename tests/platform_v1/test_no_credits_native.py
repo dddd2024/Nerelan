@@ -47,6 +47,7 @@ def test_a_routing_group_rests_an_hour_and_a_single_upstream_a_week():
 
 
 @pytest.mark.parametrize("result,expected", [
+    ({"result": "permission denied writing authentication_error.md"}, "claude_code_turn_failed:api_error"),
     ({"result": "permission denied writing model_not_supported.md"}, "claude_code_turn_failed:api_error"),
     ({"result": r"permission denied writing C:\docs\model_not_supported"}, "claude_code_turn_failed:api_error"),
     ({"result": "Not logged in · Please run /login"}, "claude_code_managed_login_unavailable"),

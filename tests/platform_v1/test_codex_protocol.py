@@ -603,6 +603,9 @@ def test_a_failure_after_recovery_fails_the_turn_again():
     ({"message": "HTTP 401 Unauthorized"}, "auth_provider_route_failure"),
     ({"message": "HTTP 429 Too Many Requests"}, "codex_usage_limit"),
     ({"message": "Tool could not edit model_not_supported.md"}, "codex_turn_failed"),
+    ({"message": "permission denied writing authentication_error.md"}, "codex_turn_failed"),
+    ({"message": "permission denied writing not logged in.txt"}, "codex_turn_failed"),
+    ({"code": "authentication_error"}, "auth_provider_route_failure"),
 ])
 def test_only_current_terminal_access_errors_identify_unavailable_assistants(error, expected):
     parser = CodexJsonl()
