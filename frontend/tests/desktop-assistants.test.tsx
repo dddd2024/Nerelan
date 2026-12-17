@@ -3,6 +3,7 @@ import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { renderWithProviders } from "./test-utils";
 import { GoalThread } from "@/components/goal-thread";
+import { StopLocalTask } from "@/components/stop-local-task";
 import { GoalComposer } from "@/components/goal-composer";
 import { AssistantRecovery, ContinueVersion } from "@/components/desktop-assistants";
 import { prepareDesktopAssistant, type PlatformGoal } from "@/lib/platform-client";
@@ -225,4 +226,38 @@ it("asks the host for a one-time follow-up from the saved task without activatin
   expect(calls.map(([url]) => new URL(String(url)).pathname)).toEqual(["/api/desktop-assistants/codex", "/api/goals"]);
   expect(JSON.parse(String(calls[1][1]?.body))).toMatchObject({ continue_from: "saved-origin",
     repository: "local/report", objective: "保留原来的查找并显示重点", executor_kind: "codex", orchestration_mode: "single" });
+});
+
+it("stops just this task only after inline confirmation, without repeating the request", async () => {
+  const user = userEvent.setup();
+  const fetch = mock(() => json({ task_id: "local-active", status: "stopping" }, 202));
+  renderWithProviders(<StopLocalTask taskId="local-active" state="available" />);
+  await user.click(screen.getByRole("button", { name: "停止并保留改动" }));
+  await user.click(screen.getByRole("button", { name: "继续运行" }));
+  expect(fetch).not.toHaveBeenCalled();
+  await user.click(screen.getByRole("button", { name: "停止并保留改动" }));
+  await user.click(screen.getByRole("button", { name: "确认停止" }));
+  expect(await screen.findByRole("status")).toHaveTextContent("正在停止");
+  expect(screen.queryByRole("button", { name: "确认停止" })).toBeNull();
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(String(fetch.mock.calls[0][0])).toMatch("/api/tasks/local-active/stop-local");
+  expect(fetch.mock.calls[0][1]?.body).toBe("{}");
+});
+
+it.each(["stopped", "interrupted"] as const)("keeps the exact draft after %s, with no automatic work", async (issue) => {
+  const user = userEvent.setup();
+  const fetch = mock((path) => path.endsWith("/codex")
+    ? json({ executor_kind: "codex", binding_ref: "ok", model_id: "offered" })
+    : json({ ...failed, status: "DRAFT", id: "goal-new" }));
+  const tid = "task-" + issue;
+  renderWithProviders(<AssistantRecovery goal={{ ...failed, executor_kind: "codex", assistant_recovery: {
+    issue, task_id: tid, source_task_id: tid, file_count: 1,
+  } }} status={status} />);
+  expect(screen.getByText(/已保留 1 个文件的改动/)).toBeVisible();
+  expect(fetch).not.toHaveBeenCalled();
+  await user.click(screen.getByRole("button", { name: "继续用 Codex" }));
+  await waitFor(() => expect(fetch.mock.calls.some(([url]) => String(url).endsWith("/api/goals"))).toBe(true));
+  const calls = fetch.mock.calls.filter(([, init]) => init?.method === "POST");
+  expect(calls).toHaveLength(2);
+  expect(JSON.parse(String(calls[1][1]?.body))).toMatchObject({ continue_from: tid, objective: failed.objective });
 });

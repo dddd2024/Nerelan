@@ -1,6 +1,7 @@
 import { ArrowLeft, ExternalLink } from "lucide-react";
 import { useMemo } from "react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
+import { StopLocalTask } from "@/components/stop-local-task";
 import { GoalComposer } from "@/components/goal-composer";
 import { AssistantRecovery } from "@/components/desktop-assistants";
 import { GoalThread } from "@/components/goal-thread";
@@ -83,6 +84,7 @@ export function HomePage() {
   const detailQuery = useGoal(selectedId);
   const timelineQuery = useGoalTimeline(selectedId);
   const detailGoal = detailQuery.data;
+  const activeTask = detailGoal?.task_links?.find((link) => link.desktop_stop);
   const detailState = detailGoal ? goalState(detailGoal) : null;
   const detailIssue = detailGoal ? issueRef(detailGoal) : null;
   const recent = useMemo(() => recentGoals(goals, RECENT_GOAL_LIMIT), [goals]);
@@ -266,6 +268,7 @@ export function HomePage() {
           <div data-testid="active-goal-stream" className="flex min-h-0 flex-1 flex-col">
             <div className="mx-auto w-full max-w-[760px] px-4 sm:px-6 empty:hidden">
               {notices}
+              {activeTask?.desktop_stop && <StopLocalTask key={activeTask.task_id} taskId={activeTask.task_id} state={activeTask.desktop_stop} />}
               <ReadFeedback query={detailQuery} label="目标详情" />
               <ReadFeedback query={timelineQuery} label="执行过程" />
             </div>

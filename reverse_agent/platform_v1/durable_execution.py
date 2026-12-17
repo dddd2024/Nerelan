@@ -338,6 +338,17 @@ class _DurableFencedExecutorStore:
             )
         return self._store.get_task(task_id)
 
+    @property
+    def desktop_stop(self):
+        with self._store._lock:
+            return self._store._desktop_stops.get(self._task_id)
+
+    def finish_desktop_stream(self, signal) -> None:
+        # Serialize the last accepted stop with withdrawal of the control.
+        with self._store._lock:
+            if self._store._desktop_stops.get(self._task_id) is signal:
+                del self._store._desktop_stops[self._task_id]
+
     def executor_context(self, *, task_id: str, workspace: Any, expected_head: str) -> str:
         """Project through the real store without exposing its mutation APIs."""
         from .context_builder import executor_context
@@ -1050,13 +1061,25 @@ class DurableExecutionService:
             expiry_ms=self.expiry_ms,
             heartbeat_window_ms=self.heartbeat_window_ms,
         )
+        desktop = task_id in self.store._desktop_stops
         try:
-            return _hb.heartbeat_during(
+            outcome = _hb.heartbeat_during(
                 lambda: self._execute_single_with_lease(
                     task_id, workspace_root, lease,
                     preprepared_worktree=preprepared_worktree,
                 )
             )
+            # A one-shot task has no automatic resume. Once its own CLI has
+            # stopped and the call settled, release this exact lease. The
+            # coordinator still holds the claim until draft capture finishes.
+            if desktop and not outcome.success:
+                from .goal_service import _explicit_cleanup_uncertainty, _unresolved_external_operations
+                with self.store._lock:
+                    final = self.store.get_task(task_id, event_limit=0)
+                    if (final.status in {"FAILED", "BLOCKED"} and not _explicit_cleanup_uncertainty(final)
+                            and not _unresolved_external_operations(self.store._conn, task_id)):
+                        self.store._release_durable_lease(lease.run_id, lease.owner, lease.epoch)
+            return outcome
         except _CrashSimulated:
             raise
         except Exception as exc:

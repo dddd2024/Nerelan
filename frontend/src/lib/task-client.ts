@@ -289,6 +289,7 @@ function _normalizeTask(raw: Record<string, unknown>) {
     repository: String(raw.repository ?? ""),
     goal_id: raw.goal_id,
     has_local_draft: raw.has_local_draft === true,
+    desktop_stop: raw.desktop_stop,
     // The host's own status; local delivery eligibility is decided on it, not on the display state.
     backendStatus: typeof raw.status === "string" ? raw.status : "",
     executionId: String(source.executionId ?? source.execution_id ?? raw.execution_id ?? ""),

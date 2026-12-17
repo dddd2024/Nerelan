@@ -95,6 +95,9 @@ const reason = {
   access: "助手未能验证账号",
   unavailable: "之前选的助手暂时不可用",
   unfinished: "助手没能完成这次修改",
+  stopped: "你已停止这次任务",
+  interrupted: "上次运行意外中断",
+
 };
 
 export function AssistantRecovery({ goal, status }: { goal: PlatformGoal; status: DesktopAssistantStatus }) {
@@ -127,10 +130,11 @@ export function AssistantRecovery({ goal, status }: { goal: PlatformGoal; status
 
   return (
     <section aria-label="换助手继续">
-      <h3 className="font-medium text-ra-text">{reason[recovery.issue]}，已停止，不会自动重试。</h3>
+      <h3 className="font-medium text-ra-text">{reason[recovery.issue]}{recovery.issue === "stopped" || recovery.issue === "interrupted" ? "。可以接着做。" : "，已停止，不会自动重试。"}</h3>
       <p className="mt-1 leading-6 text-ra-text-secondary">
         {recovery.file_count
-          ? `已保留 ${recovery.file_count} 个文件的改动。新助手会接着这份草稿做，完成后一起检查。`
+          ? `已保留 ${recovery.file_count} 个文件的改动。接着做时会带上这份草稿，完成后一起检查。`
+          : recovery.file_count === 0 ? "中断前还没有写入改动，会从上次选定的版本重新开始。"
           : "换助手会保留原需求和项目，从已保存的版本开始。"}确认后才会运行。
       </p>
       <div className="mt-3 flex flex-wrap gap-2">
@@ -142,7 +146,7 @@ export function AssistantRecovery({ goal, status }: { goal: PlatformGoal; status
               className={cn("inline-flex min-h-10 items-center gap-2 rounded-lg border px-3 focus-visible:ring-2 focus-visible:ring-ra-accent disabled:opacity-60",
                 ready ? "border-ra-accent bg-ra-light text-ra-text" : "border-ra-border text-ra-text-secondary")}>
               {busy && choice.variables === key && <Loader2 aria-hidden className="h-4 w-4 animate-spin" />}
-              {key === failedExecutor ? recovery.file_count && ready && !rejected ? "继续用" : "重新检查" : "换用"} {ASSISTANTS[key]}
+              {key === failedExecutor ? recovery.file_count !== undefined && ready && !rejected ? "继续用" : "重新检查" : "换用"} {ASSISTANTS[key]}
               {!ready && <span className="text-xs">{assistantState(status[key])}</span>}
             </button>
           );

@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { ActivityStream } from "@/components/activity-stream";
 import { Badge } from "@/components/badge";
+import { StopLocalTask } from "@/components/stop-local-task";
 import { ChangesPanel } from "@/components/changes-panel";
 import { CustomPolicyEditor } from "@/components/custom-policy-editor";
 import { ErrorState } from "@/components/error-state";
@@ -277,6 +278,7 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
       data-testid="task-thread-summary"
       className="mb-4 flex flex-col gap-2 rounded-xl border border-ra-border bg-ra-light px-3.5 py-3"
     >
+        {displayTask.desktopStop && <StopLocalTask key={displayTask.id} taskId={displayTask.id} state={displayTask.desktopStop} />}
         {displayTask.hasLocalDraft && <p className="text-sm text-ra-text">
           已保留本次未完成的改动。可在“变更文件”里逐行查看，或返回原需求，让助手接着修改。
         </p>}
