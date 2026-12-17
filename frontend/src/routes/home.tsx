@@ -2,6 +2,9 @@ import { ArrowLeft, ExternalLink } from "lucide-react";
 import { useMemo } from "react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
 import { StopLocalTask } from "@/components/stop-local-task";
+import { taskProjectHref } from "@/lib/task-project";
+import { ProjectLinks, projectName, splitProjects } from "@/components/project-links";
+import { useRegisteredProjects } from "@/hooks/use-projects";
 import { GoalComposer } from "@/components/goal-composer";
 import { AssistantRecovery } from "@/components/desktop-assistants";
 import { GoalThread } from "@/components/goal-thread";
@@ -87,7 +90,10 @@ export function HomePage() {
   const activeTask = detailGoal?.task_links?.find((link) => link.desktop_stop);
   const detailState = detailGoal ? goalState(detailGoal) : null;
   const detailIssue = detailGoal ? issueRef(detailGoal) : null;
-  const recent = useMemo(() => recentGoals(goals, RECENT_GOAL_LIMIT), [goals]);
+  const { data: catalog } = useRegisteredProjects();
+  const { projects, remaining } = useMemo(() => splitProjects(goals, catalog), [goals, catalog]);
+  const recent = recentGoals(remaining, RECENT_GOAL_LIMIT);
+  const localProject = projects.find(project => project.repository === detailGoal?.repository);
   const platform = statusQuery.data;
   // The goal's own window: several continuous runs can be active at once.
   const activeWindow = platform?.autonomy.active_windows?.find((window) => window.id === detailGoal?.window_id)
@@ -157,8 +163,9 @@ export function HomePage() {
           {coordinatorStatus}
           {notices}
           {composer}
+          <ProjectLinks projects={projects} />
 
-          <section
+          {(!projects.length || recent.length > 0 || goalsQuery.isError) && <section
             data-testid="recent-goals-section"
             aria-label="最近目标"
             className="mt-8"
@@ -199,7 +206,7 @@ export function HomePage() {
                 );
               })}
             </div>
-          </section>
+          </section>}
         </div>
       </main>
     );
@@ -235,7 +242,9 @@ export function HomePage() {
                   Issue #{detailIssue.number}<ExternalLink className="h-3 w-3" aria-hidden="true" />
                 </a>
               ) : null}
-              <span className="truncate">{detailGoal.repository}</span>
+              {localProject ? <Link to={taskProjectHref(localProject.repository)!} className="truncate hover:underline">
+                {projectName(localProject)} · 版本和草稿
+              </Link> : <span className="truncate">{detailGoal.repository}</span>}
             </p>
           ) : null}
         </div>

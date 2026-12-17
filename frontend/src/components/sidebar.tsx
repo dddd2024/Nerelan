@@ -12,6 +12,8 @@ import {
   Target,
   Users,
 } from "lucide-react";
+import { useRegisteredProjects } from "@/hooks/use-projects";
+import { ProjectLinks, splitProjects } from "@/components/project-links";
 import { useAccountPool, useGoals, usePlatformStatus } from "@/hooks/use-platform";
 import type { DiskState, PlatformGoal } from "@/lib/platform-client";
 import { NerelanMark, NerelanWordmark } from "@/components/brand-logo";
@@ -214,7 +216,9 @@ export function Sidebar({
     return () => window.removeEventListener("keydown", toggle);
   }, []);
 
-  const recent = useMemo(() => recentGoals(goals), [goals]);
+  const { data: catalog } = useRegisteredProjects();
+  const { projects, remaining } = useMemo(() => splitProjects(goals, catalog), [goals, catalog]);
+  const recent = recentGoals(remaining);
   const [menuOpen, setMenuOpen] = useState(false);
 
   const logo = (
@@ -325,7 +329,8 @@ export function Sidebar({
         首页
       </Link>
 
-      <section aria-label="最近目标">
+      <ProjectLinks projects={projects} compact />
+      {(!projects.length || recent.length > 0 || isError) && <section aria-label="最近目标">
         <SectionLabel testId="sidebar-section-recent">最近目标</SectionLabel>
         {isError && (
           <p role="alert" className="px-2.5 py-1 text-[11px] text-ra-text-secondary">
@@ -370,8 +375,7 @@ export function Sidebar({
             </p>
           ) : null}
         </div>
-      </section>
-
+      </section>}
     </>
   );
 

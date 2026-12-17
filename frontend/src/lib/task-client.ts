@@ -27,6 +27,7 @@ export interface BackendTaskCreateResponse extends Record<string, unknown> {
   created_at: string;
   updated_at: string;
   goal_id?: string;
+  window_id?: string;
   failure_classification?: string;
   failure_detail?: string;
   changed_files?: Array<Record<string, unknown>>;
@@ -288,6 +289,7 @@ function _normalizeTask(raw: Record<string, unknown>) {
       "",
     repository: String(raw.repository ?? ""),
     goal_id: raw.goal_id,
+    window_id: raw.window_id,
     has_local_draft: raw.has_local_draft === true,
     desktop_stop: raw.desktop_stop,
     // The host's own status; local delivery eligibility is decided on it, not on the display state.

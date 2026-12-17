@@ -469,6 +469,13 @@ def test_platform_status_capabilities_and_goal_window_flow(task_server) -> None:
     status, summary = _req(base, "GET", f"/api/windows/{window['id']}/summary")
     assert status == 200
     assert summary["budget"]["tasks_remaining"] == 2
+    task_id = launched["task_links"][0]["task_id"]
+    server.RequestHandlerClass.store._conn.execute("UPDATE tasks SET status='READY_FOR_REVIEW' WHERE id=?", (task_id,))
+    status, done = _req(base, "GET", f"/api/tasks/{task_id}")
+    assert status == 200
+    assert (done["goal_id"], done["window_id"]) == (goal_id, window["id"])
+    status, denied = _req(base, "POST", f"/api/tasks/{task_id}/publish", {"window_id": "other"})
+    assert status == 409 and denied["error"] == "publication_window_mismatch"
 
 
 def test_runs_api_returns_sanitized_numeric_usage_without_raw_event_fields(task_server) -> None:
@@ -3290,3 +3297,24 @@ def test_active_desktop_stop_rejects_fields_and_cannot_cancel_queued_work(task_s
     status, reply = _req(base, "POST", route, {})
     assert status in {400, 409} and reply["error"] == "desktop_stop_unavailable"
     assert server.RequestHandlerClass.store.get_task(task.id).status == "QUEUED"
+
+
+def test_project_versions_accepts_only_one_registered_local_identity(task_server, tmp_path, monkeypatch):
+    from reverse_agent.platform_v1.repository_workspace import register_project_workspace
+    from test_task_diff import git
+    base, _ = task_server
+    registry = tmp_path / "project_workspaces.json"
+    root = tmp_path / "example"
+    root.mkdir()
+    git(root, "init", "-b", "main")
+    register_project_workspace(registry, repository="local/example", repo_dir=root, mode="local")
+    monkeypatch.setenv("REVERSE_AGENT_PROJECT_REGISTRY", str(registry))
+    route = "/api/projects/versions"
+    for query in ("", "?repository=", "?repository=local%2Fexample&path=anything",
+                  "?repository=local%2Fexample&repository=other%2Fexample"):
+        assert _req(base, "GET", route + query)[0] == 400
+    assert _req(base, "GET", route + "?repository=other%2Fexample")[0] == 409
+    code, view = _req(base, "GET", route + "?repository=local%2Fexample")
+    assert code == 200
+    assert view == {"repository": "local/example", "current": None, "older": [],
+                    "original": None, "unfinished": [], "unavailable": 0}

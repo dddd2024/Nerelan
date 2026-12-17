@@ -43,8 +43,11 @@ export function useDeliverLocal() {
       }
       return receipt;
     },
-    onSettled: async (_receipt, _error, { taskId }) => {
-      await queryClient.invalidateQueries({ queryKey: ["tasks", taskId] });
+    onSettled: async (_receipt, _error, { taskId, repository }) => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["tasks", taskId] }),
+        queryClient.invalidateQueries({ queryKey: ["project-versions", repository] }),
+      ]);
     },
   });
 }

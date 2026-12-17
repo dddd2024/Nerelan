@@ -184,13 +184,15 @@ test('the user has time to finish a native project selection or local delivery',
   }
 });
 
-test('owner-window activation can finish after the ordinary request deadline', async () => {
+test('owner-window checks and activation can finish after the ordinary request deadline', async () => {
   const f = await fixture((_, response) => {
     setTimeout(() => response.end('{}'), 10_100);
   });
   try {
-    const request = { ...req(f.api), method: 'POST', url: f.api + '/api/owner-window/activate' };
-    assert.equal((await forwardTaskRequest(request, f.config)).status, 200);
+    await Promise.all(['request', 'preflight', 'activate'].map(async action => {
+      const request = { ...req(f.api), method: 'POST', url: f.api + '/api/owner-window/' + action };
+      assert.equal((await forwardTaskRequest(request, f.config)).status, 200);
+    }));
   } finally {
     await f.close();
   }

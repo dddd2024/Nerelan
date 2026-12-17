@@ -136,6 +136,7 @@ export interface Task {
   /** Backend Task status (e.g. READY_FOR_REVIEW), distinct from the display state. */
   backendStatus?: string;
   goalId?: string;
+  windowId?: string;
   hasLocalDraft?: boolean;
   desktopStop?: "available" | "stopping";
   executionId?: string;
