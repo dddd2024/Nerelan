@@ -1584,6 +1584,13 @@ class TestPreflight:
             {"id": "T001", "title": "Document", "instruction": "Document the archive"},
         ]).goal
 
+    def test_research_does_not_inherit_desktop_single_run(self, setup, research_goal):
+        goal = self.plan_research(setup, research_goal)
+        admission = setup.host._owner_window_admission
+        assert "once" not in admission.card_request([goal.id])["presets"]
+        with pytest.raises(TaskStoreError, match="preset_invalid"):
+            admission.card_request([goal.id], "once")
+
     def test_new_landing_window_refuses_local_research_before_confirmation(self, setup, research_goal):
         host = setup.host
         goal = self.plan_research(setup, research_goal)
@@ -1909,6 +1916,15 @@ class TestCardRequest:
         ended = control.get_window(w.id)
         assert (ended.status, ended.stop_reason, ended.tasks_started) == ("STOPPED", "once_ended", 1)
         assert not control.active_windows()
+
+    def test_cancel_before_dispatch_also_closes_the_one_time_run(self, setup):
+        admission, request, digest = self.single_card(setup)
+        control = setup.host._control_store
+        w = admission.admit_from_card(**request, card_digest=digest)
+        task = control.list_goal_tasks(request["goal_ids"][0])[0]["task_id"]
+        setup.db.cancel_queued_task(task)
+        assert not control.active_windows()
+        assert control.get_window(w.id).stop_reason == "once_ended"
 
     def test_single_expiry_is_not_adopted_into_continuous_work(self, setup):
         admission, request, digest = self.single_card(setup)

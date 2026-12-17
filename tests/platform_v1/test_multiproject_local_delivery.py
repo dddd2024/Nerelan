@@ -422,7 +422,7 @@ def test_profile_delivery_binds_receipt_to_checked_tree(tmp_path: Path, monkeypa
 
 
 @pytest.mark.parametrize("use_picker", [True, False])
-def test_http_projects_and_deliver_local_endpoints(tmp_path: Path, monkeypatch, use_picker: bool):
+def test_http_projects_and_deliver_local_endpoints(tmp_path: Path, tmp_path_factory, monkeypatch, use_picker: bool):
     import threading
     import urllib.error
     import urllib.request
@@ -553,6 +553,41 @@ def test_http_projects_and_deliver_local_endpoints(tmp_path: Path, monkeypatch, 
             assert body["branch"].startswith("nerelan/")
             assert Path(body["patch_path"]).exists()
             assert Path(body["manifest_path"]).name == f"{task.id}.manifest.json"
+
+            # The desktop can take away either tree without changing the project.
+            import os
+            opened = []
+            monkeypatch.setattr(os, "startfile", lambda path, verb: opened.append((path, verb)), raising=False)
+            route = f"/api/tasks/{task.id}/export-local"
+            assert req("POST", route, {"version": "saved"})[0] == 503
+            for forged in ({"version": "saved", "path": "somewhere"}, {"version": "HEAD"}, {},
+                           {"version": "original", "commit_sha": body["commit_sha"]}):
+                assert req("POST", route, forged)[0] == 400
+            assert req("POST", route + "?path=x", {"version": "saved"})[0] == 400
+            handler_cls.version_picker = staticmethod(lambda _: None)
+            assert req("POST", route, {"version": "saved"}) == (200, {"cancelled": True})
+            handler_cls.version_picker = staticmethod(lambda _: str(repo))
+            assert req("POST", route, {"version": "saved"})[1]["error"] == "local_version_destination"
+            destination = tmp_path_factory.mktemp("exports")
+            handler_cls.version_picker = staticmethod(lambda _: str(destination))
+            before = (repo / "app.py").read_bytes()
+            code, copy = req("POST", route, {"version": "saved"})
+            assert code == 200, copy
+            assert copy["commit_sha"] == body["commit_sha"]
+            root = Path(copy["folder"])
+            assert root.parent == destination and not (root / ".git").exists()
+            assert (root / "app.py").read_bytes() == subprocess.check_output(
+                ["git", "show", body["commit_sha"] + ":app.py"], cwd=repo)
+            (root / "app.py").write_bytes(b"user change")
+            assert req("POST", route, {"version": "saved"})[1]["error"] == "local_version_exists"
+            code, old = req("POST", route, {"version": "original"})
+            assert code == 200 and old["folder"] != copy["folder"]
+            assert (Path(old["folder"]) / "app.py").read_bytes() == subprocess.check_output(
+                ["git", "show", "HEAD:app.py"], cwd=repo)
+            assert (root / "app.py").read_bytes() == b"user change"
+            assert (repo / "app.py").read_bytes() == before
+            if os.name == "nt":
+                assert opened == [(copy["folder"], "explore"), (old["folder"], "explore")]
 
             # 5d. HTTP cannot unregister a mode="github" project or a local project with host validation_commands
             gh_repo = _init_repo(tmp_path / "http_gh", origin_url="https://github.com/dddd2024/Nerelan.git")
@@ -863,3 +898,15 @@ def test_retry_recovers_target_branch_after_artifact_write_failure(tmp_path, mon
     assert recovered.commit_sha == first.commit_sha == _git(["rev-parse", "HEAD"], worktree)
     assert recovered.changed_files == ("app.py",)
     assert _git(["status", "--porcelain"], worktree) == "?? check-report.txt"
+
+
+@pytest.mark.parametrize("name,mode", [(".git/config", "100644"), ("link", "120000"), ("notes.txt:extra", "100644")])
+def test_local_copy_rejects_special_files_before_writing(tmp_path, monkeypatch, name, mode):
+    from types import SimpleNamespace
+    from reverse_agent.platform_v1 import local_versions
+    from reverse_agent.platform_v1.repository_workspace import RepositoryWorkspaceError
+
+    monkeypatch.setattr(local_versions, "_base_entries", lambda *_: [SimpleNamespace(path=name, mode=mode)])
+    with pytest.raises(RepositoryWorkspaceError, match="local_version_unsupported"):
+        local_versions._write_version(tmp_path, "1" * 40, tmp_path)
+    assert not list(tmp_path.iterdir())

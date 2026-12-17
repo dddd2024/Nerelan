@@ -212,6 +212,36 @@ describe("Task detail local delivery", () => {
     expect(deliverBodies).toEqual([]);
   });
 
+  it("takes out either saved version via the desktop without repeating delivery or sending paths", async () => {
+    const { deliverBodies, fetchMock } = stubHost({ projects: { ...PROJECTS, can_choose_local: true },
+      task: taskResponse({ evidence: [{ id: "receipt", category: "LocalDelivery", label: DELIVERED.branch,
+        value: DELIVERED.commit_sha, status: "info", detail: JSON.stringify(DELIVERED) }] }) });
+    renderWithProviders(<Harness />);
+    const take = await screen.findByRole("button", { name: "取出新版" });
+    const original = screen.getByRole("button", { name: "取回改动前的版本" });
+    const user = userEvent.setup();
+    const chosen = { task_id: TASK_ID, commit_sha: DELIVERED.commit_sha, folder: "D:/result/新版",
+      opened: true, launcher: "核对提交包.pyw", version: "saved" };
+    fetchMock.mockResolvedValueOnce(jsonResponse(chosen));
+    await user.click(take);
+    expect(await screen.findByText(/双击「核对提交包.pyw」/)).toBeVisible();
+    fetchMock.mockResolvedValueOnce(jsonResponse({ ...chosen, version: "original", opened: false,
+      folder: "D:/result/原版", commit_sha: "9".repeat(40), launcher: "" }));
+    await user.click(original);
+    expect(await screen.findByText(/原版已取出，请打开文件夹/)).toBeVisible();
+    const bodies = fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/export-local"))
+      .map(([, init]) => JSON.parse(String(init?.body)));
+    expect(bodies).toEqual([{ version: "saved" }, { version: "original" }]);
+    expect(deliverBodies).toEqual([]);
+    fetchMock.mockResolvedValueOnce(jsonResponse({ error: "local_version_exists" }, 409));
+    await user.click(take);
+    expect(await screen.findByText(/同名文件夹/)).toBeVisible();
+    fetchMock.mockResolvedValueOnce(jsonResponse({ cancelled: true }));
+    await user.click(original);
+    expect(await screen.findByText(/不会覆盖原文件/)).toBeVisible();
+    expect(screen.queryByText(/同名文件夹/)).toBeNull();
+  });
+
   it("does not infer passing checks from a saved version or hide a failed functional check", async () => {
     const receipt = { ...DELIVERED, validations: [] };
     stubHost({ task: taskResponse({

@@ -33,7 +33,7 @@ export async function forwardTaskRequest(request, config, { timeout } = {}) {
   if (url.origin !== config.api || frame.origin !== config.frontend
       || url.username || url.password || url.hash || !url.pathname.startsWith('/api/')
       || !['GET', 'POST', 'OPTIONS'].includes(request.method)) throw new Error('client_request_denied');
-  const isLocalDelivery = request.method === 'POST' && /^\/api\/tasks\/[^/]+\/deliver-local$/.test(url.pathname);
+  const isLocalDelivery = request.method === 'POST' && /^\/api\/tasks\/[^/]+\/(deliver-local|export-local)$/.test(url.pathname);
   // Activation can legitimately take tens of seconds while the host rereads
   // the scope; a premature client timeout loses the acknowledgement and
   // invites a duplicate Start. Bound it finitely, above the ordinary 10s.

@@ -237,7 +237,7 @@ class OwnerWindowAdmission:
         if workspace.repository != repository:
             raise TaskStoreError("owner_window_repository_changed")
         research_bases = {host._goal_service.research_source_base(goal) for goal in goals}
-        if envelope.get("once") and (any(research_bases) or goals[0].orchestration_mode != "single"):
+        if envelope.get("once") and (any(research_bases) or goals[0].tasks[0].get("capability", "execute_task") != "execute_task"):
             raise TaskStoreError("owner_window_mode_invalid")
         if len(research_bases) != 1:
             raise TaskStoreError("research_goal_source_conflict")
@@ -435,7 +435,7 @@ class OwnerWindowAdmission:
         capabilities = tuple(dict.fromkeys(capabilities))
         if type(once) is not bool or (once and (
                 continuous or len(goal_ids) != 1 or hours != 2 or max_tasks != 1 or max_concurrent != 1
-                or max_retries or max_cost_micro_units or capabilities != ("execute_task", "validate_task"))):
+                or max_retries or max_cost_micro_units or max_token_units or capabilities != ("execute_task", "validate_task"))):
             raise TaskStoreError("owner_window_mode_invalid")
         allowed_capabilities = OWNER_WINDOW_CAPABILITIES
         if terminal or continuous:
@@ -581,13 +581,13 @@ class OwnerWindowAdmission:
         from .quick_start import DEFAULT_PRESET, presets
         options = presets(self._state_dir())
         # Only a desktop confirmation for one ordinary step changes its default.
-        # Existing supervisor presets, research and team runs keep their own scope.
+        # Existing supervisor presets, research and multi-step plans keep their scope.
         if (isinstance(goal_ids, (list, tuple)) and len(goal_ids) == 1
                 and isinstance(goal_ids[0], str) and _GOAL_ID.fullmatch(goal_ids[0])
                 and self.confirmation_mode() == "ui"):
             control = self._host._control_store
             goal = control.get_goal(goal_ids[0])
-            if (goal.orchestration_mode == "single" and len(goal.tasks) == 1
+            if (len(goal.tasks) == 1
                     and goal.tasks[0].get("capability", "execute_task") == "execute_task"
                     and not control.research_goal_source(goal.id)):
                 options = {"once": {"label": "只做这一次", "hours": 2, "max_concurrent": 1,

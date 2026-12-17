@@ -8,13 +8,22 @@ import sys
 
 
 def choose_local_project() -> tuple[str, str] | None:
+    return _pick("project")
+
+
+def choose_version_destination(version: str) -> str | None:
+    choice = _pick(version)
+    return choice[0] if choice else None
+
+
+def _pick(mode: str) -> tuple[str, str] | None:
     # Tk owns its main thread and cannot outlive a timed-out request.
     from .repository_workspace import RepositoryWorkspaceError
     from .trusted_client import client_environment
 
     try:
         result = subprocess.run(
-            [sys.executable, "-I", "-B", str(Path(__file__).resolve())],
+            [sys.executable, "-I", "-B", str(Path(__file__).resolve()), mode],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             env=client_environment(), timeout=180, check=True,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -119,5 +128,21 @@ def _dialog() -> tuple[str, str] | None:
     return selection
 
 
+def _destination(version: str) -> tuple[str, str] | None:
+    import tkinter as tk
+    from tkinter import filedialog
+
+    root = tk.Tk()
+    root.withdraw()
+    root.attributes("-topmost", True)
+    label = "新版" if version == "saved" else "改动前的版本"
+    try:
+        picked = filedialog.askdirectory(parent=root, mustexist=True, title=f"Nerelan · 选择保存{label}的位置（会新建文件夹）")
+        return (picked, "") if picked else None
+    finally:
+        root.destroy()
+
+
 if __name__ == "__main__":
-    print(json.dumps(_dialog()))
+    mode = sys.argv[1] if len(sys.argv) == 2 else "project"
+    print(json.dumps(_destination(mode) if mode in {"saved", "original"} else _dialog()))

@@ -389,6 +389,7 @@ class _TaskHandler(BaseHTTPRequestHandler):
     server_version = "reverse-agent-task-service/1"
     local_client_session = None
     project_picker: Callable | None = None
+    version_picker: Callable | None = None
     desktop_assistants = None
 
     def setup(self) -> None:
@@ -742,6 +743,30 @@ class _TaskHandler(BaseHTTPRequestHandler):
                 if self.desktop_assistants is None:
                     raise TaskStoreError("assistant_unavailable")
                 self._send_json(HTTPStatus.OK, self.desktop_assistants.use(segments[2]))
+                return
+            if len(segments) == 4 and segments[:2] == ["api", "tasks"] and segments[3] == "export-local":
+                from .local_versions import export_local_version
+                from .repository_workspace import RepositoryWorkspaceError
+                payload = self._read_json()
+                if (set(payload) != {"version"} or payload["version"] not in ("saved", "original")
+                        or urlsplit(self.path).query):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "local_version_invalid"})
+                    return
+                if self.version_picker is None:
+                    self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "project_picker_unavailable"})
+                    return
+                if not _PROJECT_PICKER_LOCK.acquire(blocking=False):
+                    self._send_json(HTTPStatus.CONFLICT, {"error": "project_picker_busy"})
+                    return
+                try:
+                    result = export_local_version(self.store.get_task(segments[2]), self._project_registry_path(),
+                                                  payload["version"], self.version_picker)
+                except RepositoryWorkspaceError as exc:
+                    self._send_json(HTTPStatus.CONFLICT, {"error": exc.code})
+                    return
+                finally:
+                    _PROJECT_PICKER_LOCK.release()
+                self._send_json(HTTPStatus.OK, result)
                 return
             if segments == ["api", "projects", "choose-local"]:
                 self._choose_local_project()
@@ -1743,6 +1768,7 @@ def _handler_factory(
     coordinator: Any | None = None,
     local_client_session: Any | None = None,
     project_picker: Callable | None = None,
+    version_picker: Callable | None = None,
     desktop_assistants: Any | None = None,
     magpie_status: Callable | None = None,
     pool_monitor: Any | None = None,
@@ -1763,6 +1789,7 @@ def _handler_factory(
     ConfiguredHandler.local_client_session = local_client_session
     ConfiguredHandler.desktop_assistants = desktop_assistants
     ConfiguredHandler.project_picker = staticmethod(project_picker) if project_picker else None
+    ConfiguredHandler.version_picker = staticmethod(version_picker) if version_picker else None
     ConfiguredHandler.live_enabled = False
     ConfiguredHandler.lease_provider = (
         _CallableWrapper(lease_provider) if lease_provider else None

@@ -1,11 +1,13 @@
 import { useEffect } from "react";
-import { useQueryClient } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { CheckCircle2, Copy, FolderGit2, Loader2, XCircle } from "lucide-react";
 import { useDeliverLocal } from "@/hooks/use-projects";
 import { cn } from "@/lib/cn";
 import {
   LOCAL_DELIVERY_ELIGIBLE_STATUSES,
   LocalDeliveryRefusal,
+  exportLocalVersion,
+  type LocalVersion,
   localProjects,
   type RegisteredProject,
   type LocalDeliveryReceipt,
@@ -64,7 +66,36 @@ function ArtifactPath({ label, path, testId }: { label: string; path: string; te
   );
 }
 
-function DeliveryReceipt({ receipt }: { receipt: LocalDeliveryReceipt }) {
+function VersionActions({ receipt }: { receipt: LocalDeliveryReceipt }) {
+  const save = useMutation({
+    mutationFn: (version: LocalVersion) => exportLocalVersion(receipt, version),
+    retry: false,
+  });
+  const result = save.data;
+  return (
+    <div className="space-y-1.5">
+      <div className="flex flex-wrap items-center gap-2">
+        {(["saved", "original"] as const).map(version => (
+          <button key={version} type="button" disabled={save.isPending} onClick={() => save.mutate(version)}
+            className={cn("min-h-9 rounded-lg px-3 text-sm focus-visible:outline-2 focus-visible:outline-offset-2 disabled:opacity-50",
+              version === "saved" ? "bg-ra-accent text-ra-base hover:bg-ra-accent-hover" : "border border-ra-border text-ra-text hover:bg-ra-tertiary")}>
+            {version === "saved" ? "取出新版" : "取回改动前的版本"}
+          </button>
+        ))}
+      </div>
+      {save.isError ? <p role="alert" className="text-sm text-ra-status-error">{save.error.message}</p> : (
+        <div role="status" className="break-all leading-5 text-ra-text-secondary">
+          {save.isPending ? "请在系统窗口选择位置，等待复制完成。" : result ? <>
+            <p>{result.version === "saved" ? "新版" : "原版"}{result.opened ? "文件夹已打开" : "已取出，请打开文件夹"} · {result.folder}</p>
+            {result.launcher && <p>如果你信任这个项目，可以双击「{result.launcher}」试用。</p>}
+          </> : "选择位置后会把该版本的项目文件放进新文件夹并打开。不会覆盖原文件或自动运行程序。"}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function DeliveryReceipt({ receipt, canExport }: { receipt: LocalDeliveryReceipt; canExport: boolean }) {
   const delivered = receipt.status === "DELIVERED";
   const checksPassed = receipt.validations.length > 0 && receipt.validations.every(check => check.returncode === 0);
   return (
@@ -84,6 +115,7 @@ function DeliveryReceipt({ receipt }: { receipt: LocalDeliveryReceipt }) {
         {checksPassed ? "保存前的项目检查已通过。" : receipt.validations.length ? "保存记录中有未通过的检查，请查看详情。" : "保存记录中没有项目检查结果。"}
         打开原文件夹时，看到的可能仍是旧版本。
       </p>}
+      {delivered && canExport && <VersionActions key={receipt.commitSha} receipt={receipt} />}
       <details key={receipt.status} open={!delivered || !checksPassed} className="space-y-2">
         <summary className="min-h-6 cursor-pointer text-sm">查看保存位置、改动文件和检查记录</summary>
         <dl className="space-y-1">
@@ -133,7 +165,8 @@ function DeliveryReceipt({ receipt }: { receipt: LocalDeliveryReceipt }) {
   );
 }
 
-export function LocalDeliveryPanel({ task, projects, saved, eligible }: {
+export function LocalDeliveryPanel({ task, projects, saved, eligible, canExport }: {
+  canExport: boolean;
   task: Task;
   projects?: RegisteredProject[];
   saved: LocalDeliveryReceipt | null;
@@ -192,7 +225,7 @@ export function LocalDeliveryPanel({ task, projects, saved, eligible }: {
           {error.message}
         </p>
       ) : null}
-      {receipt ? <DeliveryReceipt receipt={receipt} /> : null}
+      {receipt ? <DeliveryReceipt receipt={receipt} canExport={canExport} /> : null}
     </section>
   );
 }

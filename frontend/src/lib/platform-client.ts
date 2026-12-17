@@ -1847,7 +1847,7 @@ const MOCK_PRESETS: Record<string, OwnerWindowPreset> = {
 export async function fetchOwnerWindowCard(goalIds: string[], preset = ""): Promise<OwnerWindowCard> {
   if (isMock()) {
     const single = goalIds.length === 1 ? mockGoals.find((goal) => goal.id === goalIds[0]) : undefined;
-    const once = single?.orchestration_mode === "single" && single.tasks.length === 1;
+    const once = single?.tasks.length === 1 && (single.tasks[0].capability ?? "execute_task") === "execute_task";
     const presets: Record<string, OwnerWindowPreset> = once ? {
       once: { label: "只做这一次", hours: 2, max_concurrent: 1, max_retries: 0, max_token_units: 0 },
       ...MOCK_PRESETS,
