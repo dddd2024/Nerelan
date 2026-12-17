@@ -27,7 +27,7 @@ export async function tryPage(browser, html, request) {
       try {
         const ok = await run();
         results.push(ok == null ? missed(name, '没找到能核对的结果，请打开试用确认。')
-          : item(ok ? 'passed' : 'failed', name, ok ? passed : failed));
+          : item(ok ? 'passed' : 'failed', name, ok ? passed : typeof failed === 'function' ? failed() : failed));
       } catch {
         results.push(missed(name, '没能完成这项操作，请手动试一下。'));
       }
@@ -62,7 +62,7 @@ export async function tryPage(browser, html, request) {
     if (await pageFailed()) results.push(item('failed', '运行过程', '操作时网页发生错误。'));
     results.push(results.length === 1
       ? missed('需求中的功能', '没有可自动核对的例子。请打开网页试用。')
-      : missed('其余要求', '只试了列出的操作。界面是否顺手、其他输入的效果还需你确认。'));
+      : missed('使用体验', '只试了列出的例子。操作是否顺手、其他输入的效果还需你确认。'));
     return results;
   } catch {
     return [missed('打开网页', '试用窗口未能完成加载，请重试。')];
@@ -85,23 +85,26 @@ async function tryTextReview(page, field, start, check, request) {
   if (await all.count() === 1 && await all.isEnabled()) await all.click();
   const phrases = ['作为一个 AI 助手', '当然可以，以下是'];
   const sample = '我在使用 AI 助手。\n' + phrases[0] + '，我能帮你。\n问卷有【待补充】份。\n综上所述，需复查。';
+  const noResults = async () => /未检出|没有发现|未发现/.test(await page.getByRole('status').innerText());
   let detected = false;
+  let falseHits = 0;
   await check('识别对话残留', async () => {
     await run(phrases.join('\n'));
-    if (await list.count() === 0) return null;
+    if (await list.count() === 0) return await noResults() ? false : null;
     detected = await findings.count() === 2 && (await findings.allInnerTexts()).every((line, i) => line.includes(phrases[i]));
     return detected;
   }, '同一行里的两种对话用语都找到了。', '没有准确标出两处对话用语。');
-  await check('换行后不误报', async () => {
+  await check('分行文字', async () => {
     if (!detected) return null;
     await run(phrases.map(s => s.replace(/[ ，]/, '\n')).join('\n'));
-    if (await findings.count()) return false;
-    return await list.count() === 0 && /未检出|没有发现|未发现/.test(await page.getByRole('status').innerText()) ? true : null;
-  }, '把两句分别拆到不同行后，没有误报。', '应为 0 条。把“作为一个”和“AI 助手”等拆到两行后，仍被标为对话残留。');
-  if (/占位符/.test(request)) await check('查找占位符并定位原文', async () => {
+    falseHits = await findings.count();
+    if (falseHits) return false;
+    return await list.count() === 0 && await noResults() ? true : null;
+  }, '把两句分别拆到不同行后，没有误报。', () => '把“作为一个”和“AI 助手”等拆到两行后，应为 0 条，实际误报了 ' + falseHits + ' 条。');
+  if (/占位符/.test(request) && /定位|选中/.test(request)) await check('查找占位符并定位原文', async () => {
     await run(sample);
     const match = list.filter({ hasText: '未填占位符' });
-    if (!await list.count()) return null;
+    if (!await list.count()) return await noResults() ? false : null;
     if (await match.count() !== 1 || !/第\s*3\s*行/.test(await match.innerText())) return false;
     await match.getByRole('button').click();
     return field.evaluate((el, text) => el.value === text && el.value.slice(el.selectionStart, el.selectionEnd) === '【待补充】', sample);
@@ -124,9 +127,9 @@ async function tryTextReview(page, field, start, check, request) {
       const totals = async () => (await page.locator('body').innerText()).replace(/\s/g, '');
       await run(sample);
       const summary = await totals();
-      if (!/优先复核[：:]2.*对话残留[：:]1.*未填占位符[：:]1/.test(summary)) return false;
+      if (!/优先复核[：:]2(?!\d).*对话残留[：:]1(?!\d).*未填占位符[：:]1(?!\d)/.test(summary)) return false;
       await run('我在使用 AI 助手。');
-      return /优先复核[：:]0.*对话残留[：:]0.*未填占位符[：:]0/.test(await totals());
+      return /优先复核[：:]0(?!\d).*对话残留[：:]0(?!\d).*未填占位符[：:]0(?!\d)/.test(await totals());
     }, '两类各 1 条，共 2 条。换成普通句子后，三处计数都归零。', '分类或总数不符，或换成普通句子后仍有旧数字。');
   }
   if (/TXT|Markdown|打开文件/i.test(request) || await button('打开文件').count() === 1) {

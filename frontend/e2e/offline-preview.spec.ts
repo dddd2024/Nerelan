@@ -67,7 +67,7 @@ test("uses working same-line controls before checking the newline boundary", asy
     }</script></body>`;
   const request = "按行检查对话残留";
   const run = async (doc: string) => (await tryPage(browser, doc, request)).find(
-    (r: { name: string }) => r.name === "换行后不误报")?.state;
+    (r: { name: string }) => r.name === "分行文字")?.state;
   expect(await run(html)).toBe("failed");
   expect(await run(html.replace("AI 助手|以下是", "作为一个 AI 助手|当然可以，以下是"))).toBe("passed");
   expect(await run(html.replace("AI 助手|以下是", "never"))).toBe("untested");

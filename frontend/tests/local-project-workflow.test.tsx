@@ -263,7 +263,7 @@ describe("Task detail local delivery", () => {
   it("keeps failures and untested items distinct after reopening the offline task", async () => {
     const trials = [
       { state: "passed", name: "打开网页", detail: "已打开" },
-      { state: "failed", name: "换行后不误报", detail: "拆行仍然误报。" },
+      { state: "failed", name: "分行文字", detail: "拆行仍然误报。" },
       { state: "untested", name: "文件导入", detail: "没有可用的文件按钮。" },
     ];
     stubHost({
