@@ -260,6 +260,28 @@ describe("Task detail local delivery", () => {
     expect(screen.queryByText(/同名文件夹/)).toBeNull();
   });
 
+  it("keeps failures and untested items distinct after reopening the offline task", async () => {
+    const trials = [
+      { state: "passed", name: "打开网页", detail: "已打开" },
+      { state: "failed", name: "换行后不误报", detail: "拆行仍然误报。" },
+      { state: "untested", name: "文件导入", detail: "没有可用的文件按钮。" },
+    ];
+    stubHost({
+      projects: { can_choose_local: true, projects: [{ ...PROJECTS.projects[0], validation_profile: "offline_html" }] },
+      task: taskResponse({ evidence: [{ category: "ValidationCommand", detail: JSON.stringify({ returncode: 1, trials }) }] }),
+    });
+    renderWithProviders(<Harness />);
+    expect(await screen.findByRole("region", { name: "自动试用结果" })).toBeVisible();
+    expect(screen.getByText("通过 1 项")).toBeVisible();
+    expect(screen.getByText("有问题 1 项")).toBeVisible();
+    expect(screen.getByText("未测 1 项")).toBeVisible();
+    expect(screen.getByText(/拆行仍然误报/)).toBeVisible();
+    expect(screen.getByText(/没有可用的文件按钮/)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "取出新版" })).toBeNull();
+    await userEvent.setup().click(screen.getByText("查看通过的项目"));
+    expect(screen.getByText("打开网页")).toBeVisible();
+  });
+
   it("trials the saved web tool and reuses the version editor without an empty original", async () => {
     const { fetchMock, deliverBodies } = stubHost({
       projects: { can_choose_local: true, projects: [{ ...PROJECTS.projects[0], validation_profile: "offline_html" }] },

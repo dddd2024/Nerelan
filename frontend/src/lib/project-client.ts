@@ -17,7 +17,29 @@ export interface RegisteredProject {
   appTitle?: string;
 }
 
+export interface TrialRow {
+  state: "passed" | "failed" | "untested";
+  name: string;
+  detail: string;
+}
+
+export function trialRows(rows: unknown): TrialRow[] {
+  return Array.isArray(rows) ? rows.filter(row =>
+    row && ["passed", "failed", "untested"].includes(row.state)
+    && typeof row.name === "string" && typeof row.detail === "string") : [];
+}
+
+export function lastTrialFailure(task: Task): TrialRow[] {
+  const last = [...task.evidence].reverse().find(row => row.category === "ValidationCommand");
+  if (!last?.detail) return [];
+  try {
+    const check = JSON.parse(last.detail);
+    return check.returncode === 1 ? trialRows(check.trials) : [];
+  } catch { return []; }
+}
+
 export interface LocalDeliveryValidation {
+  trials?: TrialRow[];
   command: string[];
   returncode: number;
   durationMs: number;
@@ -220,6 +242,7 @@ function _receipt(payload: Record<string, unknown>): LocalDeliveryReceipt | null
         durationMs: typeof entry.duration_ms === "number" ? entry.duration_ms : 0,
         stdoutExcerpt: _text(entry.stdout_excerpt),
         stderrExcerpt: _text(entry.stderr_excerpt),
+        ...(Array.isArray(entry.trials) && { trials: trialRows(entry.trials) }),
       })),
   };
 }
@@ -320,6 +343,7 @@ export interface ProjectItem {
   title: string;
   updated_at: string;
   file_count?: number;
+  trials?: TrialRow[];
 }
 
 export interface SavedVersion extends ProjectItem {

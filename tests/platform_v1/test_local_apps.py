@@ -108,6 +108,18 @@ def test_create_from_blank_and_continue_from_same_saved_version(tmp_path, monkey
     from reverse_agent.platform_v1.repository_workspace import resolve_repository_workspace
     from reverse_agent.platform_v1.local_drafts import checked_source
     from reverse_agent.platform_v1.local_versions import project_versions
+    from reverse_agent.platform_v1.local_apps import _page
+
+    # Python CI does not install the browser. Exercise the real runner in offline-preview.spec.ts.
+    inspected = []
+
+    def inspect(repo, tree, request):
+        html = _page(repo, tree)
+        inspected.append(html)
+        return ({"name": "打开网页", "state": "passed", "detail": "已打开"},
+                {"name": "检查结果", "state": "failed" if "broken" in html else "untested", "detail": "示例"})
+
+    monkeypatch.setattr("reverse_agent.platform_v1.local_apps.trial_app", inspect)
     reg = tmp_path / "project_workspaces.json"
     monkeypatch.setenv("REVERSE_AGENT_PROJECT_REGISTRY", str(reg))
     monkeypatch.delenv("REVERSE_AGENT_BASE_REF", raising=False)
@@ -173,6 +185,19 @@ def test_create_from_blank_and_continue_from_same_saved_version(tmp_path, monkey
                     assert refused.status == "FAILED" and not refused.commit_sha
                     assert post(route, {})[0] == 409
                     (wt / "index.html").write_text(value, encoding="utf-8")
+                if i == 2:
+                    (wt / "index.html").write_text(PAGE.replace("试用", "broken"), encoding="utf-8")
+                    failed = deliver_local_workspace(store, task_id=task.id, goal_id=goal.id, worktree_path=wt,
+                        repo_dir=repo, delivery_root=tmp_path / "delivery", validation_profile="offline_html")
+                    assert failed.status == "FAILED" and failed.reason == "app_trial_incomplete"
+                    assert failed.validations[0].trials[1]["state"] == "failed"
+                    assert git(wt, "rev-parse", "HEAD") == base
+                    assert "broken" in (wt / "index.html").read_text(encoding="utf8")
+                    after_failure = project_versions(goals, reg, identity)
+                    assert after_failure["current"]["task_id"] == v1
+                    assert after_failure["unfinished"][0]["trials"][1]["state"] == "failed"
+                    assert post(route, {})[0] == 409
+                    (wt / "index.html").write_text(value, encoding="utf-8")
                 delivery = deliver_local_workspace(store, task_id=task.id, goal_id=goal.id, worktree_path=wt,
                     repo_dir=repo, delivery_root=tmp_path / "delivery", validation_profile="offline_html")
                 assert delivery.status == "DELIVERED", delivery
@@ -184,6 +209,8 @@ def test_create_from_blank_and_continue_from_same_saved_version(tmp_path, monkey
                 assert git(repo, "rev-parse", delivery.commit_sha + "^") == base
                 versions = project_versions(goals, reg, identity)
                 assert versions["current"]["can_try"] and versions["current"]["number"] == i
+                assert inspected[-1] == value
+                assert versions["current"]["trials"][1]["state"] == "untested"
                 assert versions["original"] is None
                 assert len(versions["older"]) == i - 1
                 if i == 1:
@@ -207,7 +234,7 @@ def test_create_from_blank_and_continue_from_same_saved_version(tmp_path, monkey
                     assert "版本1" in preview_app(store.get_task(v1), reg)["html"]
                     assert post(create, request) == (200, result)
                     assert project_versions(goals, reg, identity)["current"]["commit_sha"] == delivery.commit_sha
-            assert store.count_tasks() == 2
+            assert store.count_tasks() == 2 and len(inspected) == 3
         finally:
             server.shutdown()
             worker.join(timeout=3)

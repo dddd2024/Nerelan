@@ -1,5 +1,6 @@
 import { createServer } from "node:http";
 import { test, expect } from "@playwright/test";
+import { tryPage } from "../nerelan-offline-trial.mjs";
 import { openPreview } from "../trusted-client.mjs";
 
 test("opens the saved document in a separate offline window without the app connection", async ({ browser, page }) => {
@@ -36,4 +37,38 @@ test("opens the saved document in a separate offline window without the app conn
   } finally {
     server.close();
   }
+});
+
+test("compares a requested result to the visible output and flags a page error", async ({ browser }) => {
+  const request = '输入“abc”，点“转换”，应看到“ABC”。';
+  const html = '<body><input><button onclick="document.querySelector(\'output\').textContent=document.querySelector(\'input\').value.toUpperCase()">转换</button><output></output></body>';
+  const good = await tryPage(browser, html, request);
+  expect(good.map((r: { state: string }) => r.state)).toEqual(["passed", "passed", "untested"]);
+  const wrong = await tryPage(browser, html.replace("toUpperCase", "toLowerCase"), request);
+  expect(wrong[1].state).toBe("failed");
+  const absent = await tryPage(browser, "<body>页面可以打开</body>", request);
+  expect(absent[1].state).toBe("untested");
+  const broken = await tryPage(browser, "<body>故障<script>throw Error('broken page')</script></body>", request);
+  expect(broken[0].state).toBe("failed");
+});
+
+test("uses working same-line controls before checking the newline boundary", async ({ browser }) => {
+  const html = `<body><textarea></textarea><button>开始检查</button>
+    <ol aria-label="检查结果"></ol><p role="status"></p>
+    <script>document.querySelector('button').onclick=()=>{
+      const lines=document.querySelector('textarea').value.split('\\n');
+      const list=document.querySelector('ol');
+      list.replaceChildren();
+      for (const text of lines) {
+        if (!/AI 助手|以下是/.test(text)) continue;
+        const el=document.createElement('li');el.textContent='对话残留 '+text;list.append(el);
+      }
+      document.querySelector('p').textContent=list.children.length?'有结果':'未检出';
+    }</script></body>`;
+  const request = "按行检查对话残留";
+  const run = async (doc: string) => (await tryPage(browser, doc, request)).find(
+    (r: { name: string }) => r.name === "换行后不误报")?.state;
+  expect(await run(html)).toBe("failed");
+  expect(await run(html.replace("AI 助手|以下是", "作为一个 AI 助手|当然可以，以下是"))).toBe("passed");
+  expect(await run(html.replace("AI 助手|以下是", "never"))).toBe("untested");
 });

@@ -96,7 +96,7 @@ export async function forwardTaskRequest(request, config, { timeout } = {}) {
 
 // The trial has no opener, cookies, task API forwarding or model access.
 // Its single document is fulfilled locally. Never navigate to a project path.
-export async function openPreview(browser, html, viewport = null) {
+export async function openPreview(browser, html, viewport = null, focus = true) {
   const context = await browser.newContext({
     offline: true, serviceWorkers: 'block', acceptDownloads: false, viewport,
   });
@@ -118,7 +118,7 @@ export async function openPreview(browser, html, viewport = null) {
     page.once('close', () => { void context.close().catch(() => {}); });
     await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 8000 });
     if (!served) throw new Error('preview_unavailable');
-    await page.bringToFront();
+    if (focus) await page.bringToFront();
     return page;
   } catch {
     await context.close().catch(() => {});
