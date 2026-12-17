@@ -1,3 +1,5 @@
+> Superseded plan. See [PRODUCT.md](../../PRODUCT.md) for current priorities.
+
 # Reverse Agent Normal-Pace Plan
 
 > **Roadmap material — not execution authority.** Only `project_state/decision_packet.md`

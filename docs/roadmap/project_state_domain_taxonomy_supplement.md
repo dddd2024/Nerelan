@@ -92,6 +92,6 @@ future decision.
 
 ## Relationship to the Normal-Pace Plan
 
-`docs/roadmap/reverse_agent_normal_pace_plan.md` sets the overall phase order.
+`docs/archive/nerelan-normal-pace-plan.md` sets the overall phase order.
 This supplement details the state-taxonomy phases (A–F) that sit inside step 3
 of the normal-pace plan.

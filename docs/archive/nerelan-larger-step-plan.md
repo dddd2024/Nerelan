@@ -1,3 +1,5 @@
+> Superseded plan. See [PRODUCT.md](../../PRODUCT.md) for current priorities.
+
 # reverse-agent Larger Step Roadmap Plan
 
 ## 0. Document Position
