@@ -26,6 +26,8 @@ const CHECK_LABELS: Record<string, string> = {
 const REASONS: Record<string, string> = {
   owner_window_old_active_claims_hold: "上次任务还没有完全结束。请稍等，先别重复点击开始。",
   owner_window_goal_not_admissible: "目标不在可执行状态：只有已生成计划、还没开始执行的目标能启动。",
+  local_source_unavailable: "无法核对之前的版本。请检查原项目是否还在，不会改从其他版本启动。",
+  local_source_requires_once: "接着修改时，请选择只做这一次。",
   owner_window_pool_empty: "没有可用的模型。请回到首页，选择已登录的 Codex 或 Claude Code，再回来检查。",
   owner_window_task_unroutable: "有一步找不到合适的模型。请回到首页，选择已登录且能完成这一步的 Codex 或 Claude Code，再回来检查；仍不通过时请调整计划。",
   owner_window_task_unbound: "有一步没有可用的模型。请回到首页，选择已登录的 Codex 或 Claude Code，再回来检查。",

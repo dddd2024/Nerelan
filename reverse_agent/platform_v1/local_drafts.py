@@ -67,6 +67,10 @@ def preserve_desktop_draft(control, task, workspace_root: str) -> None:
                 or _git_common_dir(repo) != _git_common_dir(root) or prepared_base(task, str(root)) != base
                 or git_output(root, "rev-parse", "HEAD") != base):
             return
+        # Reject protected paths before building the alternate index, including untracked files.
+        pending = _git_bytes(root, "status", "--porcelain=v1", "--no-renames", "-z", "--untracked-files=all")
+        if any(_PRIVATE.search(row[3:]) for row in pending.decode("utf-8").split("\0") if row):
+            return
         _, tree, paths, hygiene = _snapshot_workspace(root, base)
         if hygiene.get("artifact_violations") or len(paths) > 200:
             return
@@ -76,10 +80,16 @@ def preserve_desktop_draft(control, task, workspace_root: str) -> None:
         for path in paths:
             _lines(_blob(root, tree, path))
         if paths:
-            rows = _git_bytes(root, "diff", "--numstat", "--no-renames", "-z", base, tree, "--")
-            for row in rows.rstrip(b"\0").split(b"\0"):
-                added, removed, name = row.decode("utf-8").split("\t", 2)
-                files.append({"path": name, "additions": int(added), "deletions": int(removed)})
+            rows = _git_bytes(root, "diff", "--no-ext-diff", "--no-textconv", "--raw", "--numstat",
+                              "--no-renames", "-z", base, tree, "--")
+            records = iter(rows.decode("utf-8").split("\0"))
+            status = {}
+            for row in records:
+                if row.startswith(":"):
+                    status[next(records)] = {"A": "added", "D": "deleted"}.get(row.split()[-1], "modified")
+                elif row:
+                    added, removed, name = row.split("\t", 2)
+                    files.append({"path": name, "status": status[name], "additions": int(added), "deletions": int(removed)})
             if {row["path"] for row in files} != set(paths):
                 return
             git_output(root, "update-ref", ref, tree, "0" * 40)
@@ -93,8 +103,7 @@ def preserve_desktop_draft(control, task, workspace_root: str) -> None:
                 return
             store._bind_artifact_evidence(task.id, category="LocalDraft", label=task.execution_id, document=record)
             if paths:
-                known = {item["path"]: item["status"] for item in task.changed_files}
-                store.set_changed_files(task.id, [{**row, "status": known.get(row["path"], "modified")} for row in files])
+                store.set_changed_files(task.id, files)
     except Exception:
         # A lost or unsafe workspace must never re-open the claim or turn failure into success.
         logging.getLogger(__name__).warning("Could not retain desktop draft for %s", task.id)

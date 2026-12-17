@@ -1088,7 +1088,7 @@ class _TaskHandler(BaseHTTPRequestHandler):
                 return
             if segments == ["api", "goals"]:
                 goal = self.goal_service.create(self._read_json())
-                self._send_json(HTTPStatus.CREATED, goal_to_dict(goal))
+                self._send_json(HTTPStatus.CREATED, self._goal_change_response(goal))
                 return
             if len(segments) == 4 and segments[:2] == ["api", "goals"]:
                 payload = self._read_json(optional=True)
@@ -1101,7 +1101,7 @@ class _TaskHandler(BaseHTTPRequestHandler):
                         acceptance_criteria=payload.get("acceptance_criteria", ()),
                         tasks=payload.get("tasks", ()),
                     )
-                    response = goal_to_dict(result.goal)
+                    response = self._goal_change_response(result.goal)
                     response["quota_fit"] = result.quota_fit
                     response["planner"] = result.planner
                     response["spec_kit_available"] = result.spec_kit_available
@@ -1112,7 +1112,7 @@ class _TaskHandler(BaseHTTPRequestHandler):
                         segments[2], expected_revision=revision,
                         policy_ref=str(payload.get("policy_ref", "")),
                     )
-                    self._send_json(HTTPStatus.OK, goal_to_dict(goal))
+                    self._send_json(HTTPStatus.OK, self._goal_change_response(goal))
                     return
                 if action == "amend":
                     configuration = {
@@ -1127,7 +1127,7 @@ class _TaskHandler(BaseHTTPRequestHandler):
                         objective=str(payload.get("objective", "")),
                         **configuration,
                     )
-                    self._send_json(HTTPStatus.OK, goal_to_dict(goal))
+                    self._send_json(HTTPStatus.OK, self._goal_change_response(goal))
                     return
                 if action == "agent-plan":
                     if self.agent_planner is None:
@@ -1576,10 +1576,14 @@ class _TaskHandler(BaseHTTPRequestHandler):
             evidence = []
         linked = {}
         if not list_view and task.status in {"BLOCKED", "FAILED"}:
-            if any(item.get("category") == "LocalDraft" for item in task.evidence_refs) and task.changed_files:
-                linked["has_local_draft"] = True
             try:
-                linked["goal_id"] = self.control_store.goal_id_for_task(task.id)
+                goal_id = self.control_store.goal_id_for_task(task.id)
+                goal = self.control_store.get_goal(goal_id)
+                recovery = self.goal_service.desktop_recovery(goal, task)
+                if recovery and recovery.get("file_count"):
+                    linked["has_local_draft"] = True
+                if recovery or frontend_task["nextAction"] != "Check assistant":
+                    linked["goal_id"] = goal_id
             except TaskStoreError:
                 pass
         return {
@@ -1633,6 +1637,14 @@ class _TaskHandler(BaseHTTPRequestHandler):
     def _segments(self) -> list[str]:
         path = urlsplit(self.path).path
         return [unquote(part) for part in path.split("/") if part]
+
+    def _goal_change_response(self, goal):
+        # The client replaces its selected goal with every mutation response.
+        result = goal_to_dict(goal)
+        source = self.control_store.local_goal_source(goal.id)
+        if source:
+            result["local_source"] = source
+        return result
 
     def _read_json(self, *, optional: bool = False) -> dict[str, Any]:
         raw_length = self.headers.get("Content-Length")

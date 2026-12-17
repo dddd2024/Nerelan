@@ -35,6 +35,8 @@ def test_unfinished_files_survive_a_fresh_task_and_a_later_workspace_change(chan
     record = local_drafts.draft_record(saved)
     assert record and len(record["paths"]) == len(saved.changed_files) == 4
     assert saved.status == "FAILED"
+    assert {row["path"]: row["status"] for row in saved.changed_files} == {
+        "清单.txt": "modified", "new.txt": "added", "刚加入.py": "added", "old.txt": "deleted"}
     assert git(repo, "status", "--porcelain") == ""
     (root / failed.id / "new.txt").write_bytes(b"later mutation")
     preview = task_file_diff(saved, record["paths"].index("new.txt"), registry, root)

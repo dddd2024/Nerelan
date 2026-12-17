@@ -3257,3 +3257,25 @@ def test_task_summary_offers_an_assistant_change_instead_of_provider_diagnostics
     from reverse_agent.platform_v1.task_service import _map_task_to_frontend
     view = _map_task_to_frontend({"status": "FAILED", "failure_classification": classification, "failure_detail": detail})
     assert (view["blocker"], view["nextAction"]) == (blocker, "Check assistant")
+
+
+def test_every_followup_response_keeps_the_selected_local_source(task_server, monkeypatch):
+    from reverse_agent.platform_v1 import local_drafts
+
+    base, server = task_server
+    task = server.RequestHandlerClass.store.create_task(title="Saved earlier", repository="local/wording")
+    selected = {"source_task_id": task.id, "base_sha": "f" * 40, "draft_tree": ""}
+    monkeypatch.setattr(local_drafts, "local_source", lambda *_: dict(selected))
+    status, created = _req(base, "POST", "/api/goals", {
+        "objective": "Search the saved report", "repository": task.repository, "executor_kind": "codex",
+        "orchestration_mode": "single", "binding_ref": "desktop", "continue_from": task.id,
+        "idempotency_key": "local-start-snapshot",
+    })
+    assert status == 201 and created["local_source"] == selected
+    url = "/api/goals/" + created["id"]
+    for action, data in [("plan", {}), ("amend", {"objective": "Search the saved report by keyword"}),
+                         ("plan", {}), ("approve", {})]:
+        status, updated = _req(base, "POST", url + "/" + action, {"expected_revision": created["revision"], **data})
+        assert status == 200, updated
+        assert updated["local_source"] == selected
+        created = updated

@@ -105,15 +105,17 @@ export function AssistantRecovery({ goal, status }: { goal: PlatformGoal; status
   if (!recovery || goal.status !== "BLOCKED") return null;
   const busy = choice.isPending || draft.isPending;
   const rejected = recovery.issue === "model";
+  const failedExecutor = recovery.failed_executor ?? goal.executor_kind;
+  const failedBinding = recovery.failed_binding ?? goal.binding_ref;
   const hasAlternative = Object.entries(status).some(([key, state]) =>
-    key !== goal.executor_kind && state === "managed_login_ready");
+    key !== failedExecutor && state === "managed_login_ready");
 
   function choose(executor: DesktopAssistant) {
     if (busy || !recovery) return;
     draft.reset();
     choice.mutate(executor, {
       onSuccess: ({ bindingRef }) => {
-        if (rejected && bindingRef === goal.binding_ref) return;
+        if (rejected && bindingRef === failedBinding) return;
         draft.mutate({
           objective: goal.objective, repository: goal.repository, executorKind: executor,
           continueFrom: recovery.source_task_id,
@@ -133,14 +135,14 @@ export function AssistantRecovery({ goal, status }: { goal: PlatformGoal; status
       </p>
       <div className="mt-3 flex flex-wrap gap-2">
         {(Object.keys(ASSISTANTS) as DesktopAssistant[]).map((key) => {
-          if (!status[key] || (rejected && hasAlternative && key === goal.executor_kind)) return null;
+          if (!status[key] || (rejected && hasAlternative && key === failedExecutor)) return null;
           const ready = status[key] === "managed_login_ready";
           return (
             <button key={key} type="button" disabled={busy} onClick={() => choose(key)}
               className={cn("inline-flex min-h-10 items-center gap-2 rounded-lg border px-3 focus-visible:ring-2 focus-visible:ring-ra-accent disabled:opacity-60",
                 ready ? "border-ra-accent bg-ra-light text-ra-text" : "border-ra-border text-ra-text-secondary")}>
               {busy && choice.variables === key && <Loader2 aria-hidden className="h-4 w-4 animate-spin" />}
-              {key === goal.executor_kind ? recovery.file_count && ready && !rejected ? "继续用" : "重新检查" : "换用"} {ASSISTANTS[key]}
+              {key === failedExecutor ? recovery.file_count && ready && !rejected ? "继续用" : "重新检查" : "换用"} {ASSISTANTS[key]}
               {!ready && <span className="text-xs">{assistantState(status[key])}</span>}
             </button>
           );
@@ -150,7 +152,7 @@ export function AssistantRecovery({ goal, status }: { goal: PlatformGoal; status
         请先登录其他助手，或在设置里换个模型后重新检查。
       </p>}
       {choice.error && <p role="alert" className="mt-2 text-ra-status-error">{explain(choice.error)}</p>}
-      {rejected && choice.data?.bindingRef === goal.binding_ref && <p role="alert">这个选择仍会使用刚才被拒绝的模型，请换一个助手。</p>}
+      {rejected && choice.data?.bindingRef === failedBinding && <p role="alert">这个选择仍会使用刚才被拒绝的模型，请换一个助手。</p>}
       {draft.isError && <p role="alert">没能确认起始版本，已停止。原任务记录还在。</p>}
     </section>
   );
