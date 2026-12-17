@@ -110,7 +110,7 @@ test("handles reversed results and counts without assuming a non-priority findin
 
 function delayedTextReview({
   busy = false, splitOnly = false, transientEmpty = false, prefilled = false,
-  alwaysEmpty = false, noOp = false, noSurface = false,
+  alwaysEmpty = false, noOp = false, noSurface = false, earlyIdle = false, conflictingStatus = false,
 } = {}) {
   const sayings = ["作为一个 AI 助手", "当然可以，以下是"];
   const items = prefilled ? sayings.map(s => "<li>对话残留 " + s + "</li>").join("") : "";
@@ -124,17 +124,20 @@ function delayedTextReview({
     "  const first = submitted++ === 0;",
     "  if (" + noOp + ") return;",
     "  if (" + busy + ") list.setAttribute('aria-busy', 'true');",
-    "  if (" + transientEmpty + " && !first) { list.replaceChildren(); status.textContent = '未检出'; }",
+    "  if (" + transientEmpty + " && !first) {",
+    "    list.replaceChildren(); status.textContent = '未检出';",
+    "    if (" + earlyIdle + ") setTimeout(() => list.setAttribute('aria-busy', 'false'), 50);",
+    "  }",
     "  const show = () => {",
     "    const matches = " + alwaysEmpty + " ? [] : " + transientEmpty +
       " && !first ? sayings : sayings.filter(s => input.split('\\n').some(line => line.includes(s)));",
     "    list.replaceChildren(...matches.map(s => {",
     "      const li = document.createElement('li'); li.textContent = '对话残留 ' + s; return li;",
     "    }));",
-    "    status.textContent = matches.length ? '有结果' : '未检出';",
+    "    status.textContent = matches.length && !" + conflictingStatus + " ? '有结果' : '未检出';",
     "    if (" + busy + ") list.setAttribute('aria-busy', 'false');",
     "  };",
-    "  if (" + splitOnly + " && first) show(); else setTimeout(show, 250);",
+    "  if (" + splitOnly + " && first) show(); else setTimeout(show, " + (earlyIdle ? 550 : 250) + ");",
     "};",
   ].join("\n");
   return "<body><textarea></textarea><button>开始检查</button>" +
@@ -156,8 +159,14 @@ test("does not pass on a transient empty result, real empty result or stalled co
   const wrong = await run({ splitOnly: true, transientEmpty: true });
   expect(wrong[1].state).toBe("passed");
   expect(wrong[2]).toMatchObject({ state: "failed", detail: expect.stringContaining("实际误报了 2 条") });
+  const prematureIdle = await run({ busy: true, transientEmpty: true, earlyIdle: true });
+  expect(prematureIdle[1].state).toBe("passed");
+  expect(prematureIdle[2]).toMatchObject({ state: "failed", detail: expect.stringContaining("实际误报了 2 条") });
   const empty = await run({ busy: true, alwaysEmpty: true });
   expect(empty[1]).toMatchObject({ state: "failed", detail: "没有准确标出两处对话用语。" });
+  const inconsistent = await run({ busy: true, conflictingStatus: true });
+  expect(inconsistent[1].state).toBe("failed");
+  expect(inconsistent[2].state).toBe("untested");
   const stalled = await run({ noOp: true });
   expect(stalled[1]).toMatchObject({ state: "failed", detail: expect.stringContaining("没能确认") });
   const unobservable = await run({ noOp: true, noSurface: true });

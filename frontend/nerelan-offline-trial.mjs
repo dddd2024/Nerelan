@@ -106,7 +106,7 @@ async function tryTextReview(page, field, start, check, request) {
   const chatRows = state => state.rows.filter(line => line.includes('对话残留'));
   const matches = state => {
     const lines = chatRows(state);
-    return lines.length === 2 && phrases.every(phrase => lines.some(line => line.includes(phrase)));
+    return !state.empty && lines.length === 2 && phrases.every(phrase => lines.some(line => line.includes(phrase)));
   };
   const observe = async text => {
     await field.fill(text);
@@ -133,9 +133,9 @@ async function tryTextReview(page, field, start, check, request) {
       const fresh = completed || JSON.stringify(state.rows) !== beforeRows
         || (!state.rows.length && state.empty && !before.empty);
       const ready = fresh && !state.busy && !state.waiting && now - stableSince >= 150;
-      // Without an explicit completion signal, absence is evidence only at the
-      // end of the observation window, after the result has changed and settled.
-      if (now >= deadline || (ready && completed)) return { state, ready, seen };
+      // A busy-to-idle transition makes identical output observable, but it does
+      // not shorten the window: another asynchronous result can still follow.
+      if (now >= deadline) return { state, ready, seen };
       await delay(Math.min(50, deadline - now));
     }
   };
