@@ -35,7 +35,7 @@ export function DiffViewer({ diff, className, defaultExpanded = false }: DiffVie
       inHunk = true;
       return { kind: "hunk", line, left: "", right: "" };
     }
-    if (!inHunk || !/^[ +\-]/.test(line)) {
+    if (!inHunk || !/^[ +-]/.test(line)) {
       return { kind: "meta", line: line === "\\ No newline at end of file" ? "文件末尾没有换行" : line,
         left: "", right: "" };
     }
@@ -45,11 +45,11 @@ export function DiffViewer({ diff, className, defaultExpanded = false }: DiffVie
 
   return (
     <div className={cn("max-w-full overflow-x-auto rounded-lg border border-ra-border bg-ra-input", className)}
-      role="region" aria-label="逐行改动" tabIndex={0} data-testid="diff-viewer" data-expanded={defaultExpanded ? "true" : "false"}>
-      <div className="flex gap-3 border-b border-ra-border px-2 py-1.5 text-xs text-ra-text-secondary">
-        <span>原行号</span><span>新行号</span><span className="text-ra-status-error">− 删除</span><span className="text-ra-status-success">+ 新增</span>
+      role="region" aria-label="逐行改动" data-testid="diff-viewer" data-expanded={defaultExpanded ? "true" : "false"}>
+      <div className="flex flex-wrap items-center border-b border-ra-border py-1.5 text-xs text-ra-text-secondary">
+        <span className="w-12 pr-2 text-right">原行号</span><span className="mr-2 w-12 pr-2 text-right">新行号</span><span className="mr-3 text-ra-status-error">− 删除</span><span className="text-ra-status-success">+ 新增</span>
       </div>
-      <pre className="min-w-full w-max font-mono text-xs leading-6 text-ra-text-secondary">
+      <pre className="min-w-0 font-mono text-xs leading-6 text-ra-text-secondary">
         {lines.map(({ kind, line, left, right }, i) => (
           <span key={i} className={cn(
             "flex whitespace-pre",
@@ -61,10 +61,10 @@ export function DiffViewer({ diff, className, defaultExpanded = false }: DiffVie
             {kind === "hunk" || kind === "meta"
               ? <span className="px-2" title={line}>{kind === "hunk" ? "···" : line}</span>
               : <>
-                <span className="sticky left-0 mr-2 flex select-none border-r border-ra-border bg-ra-input text-right tabular-nums text-ra-text-tertiary">
+                <span className="mr-2 flex shrink-0 select-none border-r border-ra-border bg-ra-input text-right tabular-nums text-ra-text-tertiary">
                   <span className="w-12 pr-2">{left}</span><span className="w-12 pr-2">{right}</span>
                 </span>
-                <span className="pr-3">{line}</span>
+                <span className="min-w-0 whitespace-pre-wrap break-all pr-3">{line}</span>
               </>}
           </span>
         ))}
