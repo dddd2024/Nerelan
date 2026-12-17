@@ -227,8 +227,8 @@ def project_versions(goals, registry: Path, repository: str) -> dict:
                     # The export/continue action rechecks the saved object at use time.
                     older.append(item)
             except (ValueError, KeyError, TypeError, RuntimeError, OSError, subprocess.SubprocessError, TaskStoreError):
+                # An unreadable save does not reopen the draft used to make it.
                 unavailable += 1
-                continue
         elif row["status"] in {"READY_FOR_REVIEW", "COMPLETED"}:
             unfinished.append(dict(item, kind="unsaved"))
         elif row["status"] in {"FAILED", "BLOCKED"}:

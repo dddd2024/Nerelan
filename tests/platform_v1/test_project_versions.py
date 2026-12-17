@@ -91,6 +91,17 @@ def test_continuation_keeps_only_latest_draft_visible_until_saved(change, monkey
     assert len(now["unfinished"]) == 2
     assert any(row["kind"] == "plan" and row["goal_id"] == followup.id for row in now["unfinished"])
 
+    # Even if this save later becomes unreadable, its completed continuation
+    # did consume the source draft. Only the unrelated draft still needs work.
+    saved = store.create_task(title="continued and saved", repository=project.repository)
+    control.link_goal_task(followup.id, goal_revision=1, plan_task_id="T001", task_id=saved.id, dependencies=[], seq=0)
+    store._conn.execute("UPDATE tasks SET status='READY_FOR_REVIEW' WHERE id=?", (saved.id,))
+    store._conn.execute("UPDATE platform_goals SET status='COMPLETED' WHERE id=?", (followup.id,))
+    store.add_evidence(saved.id, category="LocalDelivery", label="saved", value="damaged", status="DELIVERED", detail="{}")
+    after = project_versions(goals, registry, project.repository)
+    assert after["unavailable"] == 1 and after["original"] is None
+    assert [row["task_id"] for row in after["unfinished"]] == [unrelated.id]
+
 
 @pytest.mark.parametrize("corrupt_first", [True, False])
 def test_original_is_bound_to_the_first_delivery_even_if_current_is_not_last(change, tmp_path, corrupt_first):
