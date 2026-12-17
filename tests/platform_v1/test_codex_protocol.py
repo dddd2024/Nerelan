@@ -594,3 +594,18 @@ def test_a_failure_after_recovery_fails_the_turn_again():
     parser.feed(wire(*START, SANDBOX_1326, _command("completed", 0), SANDBOX_1326, MESSAGE, DONE))
     turn = parser.finish()
     assert turn.tool_launch_failed and turn.recovered_launch_failures == 1
+
+
+@pytest.mark.parametrize("error,expected", [
+    ({"code": "model_not_supported"}, "MODEL_UNAVAILABLE:model_not_supported"),
+    ({"message": "The 'x' model is not supported when using Codex with a ChatGPT account."}, "MODEL_UNAVAILABLE:model_is_not_supported"),
+    ({"message": "Not logged in. Run codex login"}, "codex_managed_login_unavailable"),
+    ({"message": "HTTP 401 Unauthorized"}, "auth_provider_route_failure"),
+    ({"message": "HTTP 429 Too Many Requests"}, "codex_usage_limit"),
+    ({"message": "Tool could not edit model_not_supported.md"}, "codex_turn_failed"),
+])
+def test_only_current_terminal_access_errors_identify_unavailable_assistants(error, expected):
+    parser = CodexJsonl()
+    parser.feed(wire(*START, {"type": "error", "error": {"message": "Not logged in"}},
+                     {"type":"turn.failed", "error": error}))
+    assert parser.finish().failure_classification == expected

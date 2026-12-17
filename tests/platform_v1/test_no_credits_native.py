@@ -44,3 +44,15 @@ def test_a_routing_group_rests_an_hour_and_a_single_upstream_a_week():
     assert no_credits_ttl("group/nerelan-glm-5-3") == GROUP_NO_CREDITS_TTL_SECONDS == 3600
     assert no_credits_ttl("raccoon/sn-glm-5-3") == NO_CREDITS_TTL_SECONDS
     assert no_credits_ttl(None) == NO_CREDITS_TTL_SECONDS
+
+
+@pytest.mark.parametrize("result,expected", [
+    ({"result": "Not logged in · Please run /login"}, "claude_code_managed_login_unavailable"),
+    ({"api_error_status": 401}, "auth_provider_route_failure"),
+    ({"result": "API Error: 400 The requested model is not supported."}, "MODEL_UNAVAILABLE:model_is_not_supported"),
+])
+def test_claude_terminal_access_error(result, expected):
+    parser = ClaudeStreamJson()
+    parser.feed((json.dumps({"type": "system", "subtype": "init", "session_id": "s"}) + "\n"
+                 + json.dumps({"type": "result", "subtype": "success", "is_error": True, **result}) + "\n").encode())
+    assert parser.finish().failure_classification == expected

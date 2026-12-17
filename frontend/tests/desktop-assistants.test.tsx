@@ -3,7 +3,8 @@ import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { renderWithProviders } from "./test-utils";
 import { GoalComposer } from "@/components/goal-composer";
-import { prepareDesktopAssistant } from "@/lib/platform-client";
+import { AssistantRecovery } from "@/components/desktop-assistants";
+import { prepareDesktopAssistant, type PlatformGoal } from "@/lib/platform-client";
 import { SettingsPage } from "@/routes/settings";
 
 const status = { codex: "managed_login_ready", claude_code: "managed_login_unavailable" };
@@ -97,4 +98,58 @@ it("starts the account page with sign-in guidance and keeps manual settings avai
   await user.click(screen.getByText("其他服务和手动设置"));
   await waitFor(() => expect(manual.open).toBe(true));
   expect(screen.getByRole("button", { name: "新建连接" })).toBeVisible();
+});
+
+it("never submits an automatic team after an explicit assistant choice failed", async () => {
+  const fetch = mock((path) => path.endsWith("/claude_code")
+    ? json({ error: "assistant_managed_login_unavailable" }, 409)
+    : json({ executor_kind: "codex", binding_ref: "ok", model_id: "offered" }));
+  const user = userEvent.setup();
+  const submit = vi.fn();
+  renderWithProviders(<GoalComposer busy={false} onSubmit={submit} assistantStatus={status} />);
+  await user.type(screen.getByLabelText("描述最终目标"), "检查长文里有没有漏掉的提示");
+  await user.click(screen.getByRole("button", { name: "Claude Code 还没登录" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("换一个已登录的助手");
+  expect(screen.getByRole("button", { name: /下一步/ })).toBeDisabled();
+  expect(fetch.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+  await user.click(screen.getByRole("button", { name: "Codex 已登录" }));
+  await screen.findByRole("button", { name: "Codex 已选用" });
+  await user.click(screen.getByRole("button", { name: /下一步/ }));
+  expect(submit).toHaveBeenCalledWith(expect.objectContaining({
+    objective: "检查长文里有没有漏掉的提示", executorKind: "codex", bindingRef: "ok",
+  }));
+});
+
+const failed = {
+  status: "BLOCKED", id: "goal-old", repository: "local/writing", objective: "在我之前保存的工具上增加查找",
+  executor_kind: "claude_code", binding_ref: "rejected",
+  assistant_recovery: { issue: "model", task_id: "task-original" },
+} as PlatformGoal;
+
+it("keeps the request and project and only opens one new draft after switching", async () => {
+  const user = userEvent.setup();
+  const fetch = mock((path) => path.endsWith("/codex")
+    ? json({ executor_kind: "codex", binding_ref: "ok", model_id: "offered" })
+    : json({ ...failed, status: "DRAFT", id: "goal-new" }));
+  renderWithProviders(<AssistantRecovery goal={failed} status={status} />);
+  expect(screen.getByText(/当前账号用不了所选模型/)).toHaveTextContent("不会自动重试");
+  expect(screen.queryByRole("button", { name: /Claude Code/ })).toBeNull();
+  expect(fetch).not.toHaveBeenCalled();
+  await user.click(screen.getByRole("button", { name: "换用 Codex" }));
+  await waitFor(() => expect(fetch.mock.calls.some(([url]) => String(url).endsWith("/api/goals"))).toBe(true));
+  const posts = fetch.mock.calls.filter(([, init]) => init?.method === "POST");
+  expect(posts.map(([url]) => new URL(String(url)).pathname)).toEqual(["/api/desktop-assistants/codex", "/api/goals"]);
+  expect(JSON.parse(String(posts[1][1]?.body))).toMatchObject({
+    objective: failed.objective, repository: failed.repository, executor_kind: "codex",
+    binding_ref: "ok", orchestration_mode: "single", idempotency_key: "ui-goal-switch-task-original-codex",
+  });
+});
+
+it("rechecks the replacement and never sends a draft on a stale login", async () => {
+  const user = userEvent.setup();
+  const fetch = mock(() => json({ error: "assistant_managed_login_unavailable" }, 409));
+  renderWithProviders(<AssistantRecovery goal={failed} status={status} />);
+  await user.click(screen.getByRole("button", { name: "换用 Codex" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("还没登录");
+  expect(fetch.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
 });

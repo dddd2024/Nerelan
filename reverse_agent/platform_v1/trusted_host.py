@@ -2441,16 +2441,28 @@ class CombinedTrustedHost:
                             "executor_kind": decision["executor_kind"]}
                         task = replace(task, binding_ref=decision["binding_ref"], executor_kind=decision["executor_kind"])
         binding = next((b for b in self._store.list_bindings_public() if b["binding_id"] == task.binding_ref), None)
+
+        def stop_once(reason: str) -> None:
+            if (getattr(task, "status", "") == "QUEUED" and task.executor_kind in {"codex", "claude_code"}
+                    and self._control_store.block_unstarted_single_run(task, reason)):
+                raise TaskStoreError(reason)
+
         if binding is None:
             if task.executor_kind in {"codex", "claude_code"}:
+                stop_once("assistant_binding_unavailable")
                 raise TaskStoreError("QUOTA_WAIT:binding_unknown")
             return
         connection = self._store.get_connection_public(binding["connection_id"])
+        if (getattr(task, "status", "") == "QUEUED" and task.executor_kind in {"codex", "claude_code"}
+                and connection.get("auth_method") == "external_cli_session" and not connection.get("account_ref")
+                and self._store.get_executor_public(task.executor_kind).get("readiness_status") == "managed_login_unavailable"):
+            stop_once(f"{task.executor_kind}_managed_login_unavailable")
         catalog_scoped = "native_codex_catalog_authority" in binding
         catalog_authority = None
         account = connection.get("account_ref") or connection["connection_id"]
         if catalog_scoped:
             if not self._store.native_codex_evidence_matches(binding, connection):
+                stop_once("assistant_binding_unavailable")
                 raise TaskStoreError(NATIVE_CODEX_CATALOG_BLOCKED)
 
             def catalog_authority():

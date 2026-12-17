@@ -2672,13 +2672,17 @@ class OpenCodeExecutor:
             },
         })
         if not result.success:
+            from .model_availability import assistant_access_issue
+            classification = result.failure_classification or "server_transport_failed"
+            if result.abort_state == "STREAM_ABORT_UNKNOWN" and assistant_access_issue(classification):
+                classification = "cleanup_unconfirmed"
             return self._server_failure_result(
                 task_id=task_id,
                 worktree=worktree,
                 execution_id=execution_id,
                 role=role_context.role,
                 event_callback=None,
-                classification=result.failure_classification or "server_transport_failed",
+                classification=classification,
                 abort_state=result.abort_state,
                 failure_reset_at=result.failure_reset_at,
             )
@@ -4005,9 +4009,11 @@ def _classify_exit(
 
         if _QUOTA_EXHAUSTED_RE.search(text):
             return "quota_exhausted"
-        from .model_availability import provider_rate_limit_reply
+        from .model_availability import provider_access_failure, provider_rate_limit_reply
         if provider_rate_limit_reply(text):
             return "api_error_429"
+        if denial := provider_access_failure(payload):
+            return denial
         if _AUTH_ERROR_RE.search(text):
             return "auth_provider_route_failure"
         if _OVERLOAD_ERROR_RE.search(text):

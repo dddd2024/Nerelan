@@ -2981,6 +2981,25 @@ class PlatformControlStore:
         """The newest active window. It is never authorization for another window's task."""
         return next(iter(reversed(self.active_windows(now=now))), None)
 
+    def block_unstarted_single_run(self, task, reason: str) -> bool:
+        """Finish an unusable desktop selection only while it is still safe to cancel."""
+        with self._lock:
+            if self._conn.in_transaction or not self.single_run_for_task(task.id):
+                return False
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                current = self.task_store.get_task(task.id)
+                if (current.binding_ref != task.binding_ref or not self.single_run_for_task(task.id)
+                        or self.task_store._queue_cancel_reason_locked(task.id, current.status) != "QUEUED_UNCLAIMED"):
+                    return False
+                self.task_store.block_model_selection(task.id, decision={"reason": reason})
+                self._close_single_runs(_utc_now())
+                self._conn.execute("COMMIT")
+                return True
+            finally:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+
     def single_run_for_task(self, task_id: str) -> bool:
         with self._lock:
             return self._conn.execute(

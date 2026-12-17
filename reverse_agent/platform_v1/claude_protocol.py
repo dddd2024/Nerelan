@@ -235,14 +235,18 @@ class ClaudeStreamJson:
                 result_text = public_text(event.get("result"), 500)
                 failure_texts = (detail, result_text)
                 detail = public_text("\n".join(text for text in failure_texts if text), 500)
-                from .model_availability import availability_error, provider_overloaded
-                unavailable = availability_error(json.dumps(event))
-                from .model_availability import no_credits_error
+                from .model_availability import availability_error, no_credits_error, provider_access_failure, provider_overloaded
+                access = (provider_access_failure(event.get("error"), native="claude_code")
+                          or provider_access_failure({"status": event.get("api_error_status"), "message": result_text},
+                                                     native="claude_code"))
+                unavailable = availability_error(detail)
                 if any(usage_limit_hit(text) for text in failure_texts):
                     self.turn.failure_classification = "claude_code_usage_limit"
                 elif any(no_credits_error(text) for text in failure_texts):
                     # An upstream out of credits is quota evidence, never a capability failure.
                     self.turn.failure_classification = "quota_exhausted"
+                elif access:
+                    self.turn.failure_classification = access
                 elif unavailable:
                     self.turn.failure_classification = "MODEL_UNAVAILABLE:" + unavailable
                 elif provider_overloaded(detail) or provider_overloaded(reason):

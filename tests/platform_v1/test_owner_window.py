@@ -1904,6 +1904,44 @@ class TestCardRequest:
         assert report["scope"]["envelope"]["once"]
         return admission, req, report["card_digest"]
 
+    def test_desktop_login_lost_before_claim_stops_once_without_dispatch(self, setup):
+        host = setup.host
+        goals = host._goal_service
+        control = host._control_store
+        admission = host._owner_window_admission
+        goal = goals.create({"objective": "Keep the same project when switching", "repository": "owner/repo",
+                             "idempotency_key": "switch1", "executor_kind": "codex", "binding_ref": "pinned",
+                             "orchestration_mode": "single"})
+        goals.plan(goal.id, expected_revision=goal.revision)
+        req = admission.card_request([goal.id])["request"]
+        w = admission.admit_from_card(**req, card_digest=admission.preflight(**req)["card_digest"])
+        task_id = control.list_goal_tasks(goal.id)[0]["task_id"]
+        task = setup.db.get_task(task_id)
+        host._store.set_native_readiness("codex", "managed_login_unavailable")
+        with pytest.raises(TaskStoreError, match="codex_managed_login_unavailable"):
+            host._prepare_task_quota(task)
+        assert not control.block_unstarted_single_run(task, "assistant_binding_unavailable")
+        assert setup.db.get_task(task_id).status == "BLOCKED"
+        ended = control.get_window(w.id)
+        assert (ended.status, ended.stop_reason, ended.tasks_started) == ("STOPPED", "once_ended", 0)
+        assert goals.detail(goal.id)["assistant_recovery"] == {"issue": "login", "task_id": task_id}
+        assert setup.db.count_tasks() == 1
+
+    def test_access_denial_never_replaces_a_claim_or_copies_a_custom_plan(self, setup):
+        admission, req, digest = self.single_card(setup)
+        host = setup.host
+        control = host._control_store
+        once = admission.admit_from_card(**req, card_digest=digest)
+        goal_id = req["goal_ids"][0]
+        task_id = control.list_goal_tasks(goal_id)[0]["task_id"]
+        task = setup.db.get_task(task_id)
+        epoch, _ = control.claim_task(window_id=once.id, task_id=task_id, owner="test", lease_ms=10000)
+        assert not control.block_unstarted_single_run(task, "assistant_binding_unavailable")
+        setup.db.block_model_selection(task_id, decision={"reason": "MODEL_UNAVAILABLE:model_not_supported"})
+        assert "assistant_recovery" not in host._goal_service.detail(goal_id)
+        control.complete_task_claim(window_id=once.id, task_id=task_id, owner="test", epoch=epoch, result="failed")
+        assert "assistant_recovery" not in host._goal_service.detail(goal_id)
+
     def test_single_run_closes_only_after_settlement(self, setup):
         admission, request, digest = self.single_card(setup)
         control = setup.host._control_store

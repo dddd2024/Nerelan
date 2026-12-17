@@ -1615,3 +1615,39 @@ def test_server_tool_phase_durable_run_projection(tmp_path, monkeypatch, case, e
     finally:
         release.set()
         store._conn.close()
+
+
+@pytest.mark.parametrize("confirm", [True,False])
+@pytest.mark.parametrize("detail,expected", [
+    ("The requested model is not supported.", "MODEL_UNAVAILABLE:model_is_not_supported"),
+    ("Not logged in. Please run /login", "auth_provider_route_failure"),
+    ("API Error: 401 Authentication failed", "auth_provider_route_failure"),
+    ("The 'x' model is not supported when using Codex with a ChatGPT account.", "MODEL_UNAVAILABLE:model_is_not_supported"),
+])
+def test_access_denial_aborts_only_the_matching_session_on_first_retry(monkeypatch, detail, expected, confirm):
+    run, stream, calls, clock = _timed_role(monkeypatch, [
+        (0, _event("server.connected")),
+        (1, _event("session.status", {"sessionID": "foreign", "status": {"type": "retry", "message": detail}})),
+        (1, _event("session.status", {"sessionID": "session-exact", "status": {"type": "retry", "message": detail}})),
+        (1, _event("session.idle", {"sessionID": "session-exact"})),
+    ], abort_result=confirm)
+    result = run()
+    assert not result.success
+    assert result.failure_classification == expected
+    assert result.abort_state == ("STREAM_ABORT_CONFIRMED" if confirm else "STREAM_ABORT_UNKNOWN")
+    assert clock[0] == 2 and len(calls) == 1 and stream.closed
+
+
+@pytest.mark.parametrize("error,expected", [
+    ({"data": {"code": "model_not_found"}}, "MODEL_UNAVAILABLE:model_not_found"),
+    ({"data": {"statusCode": 401}}, "auth_provider_route_failure"),
+    ({"message": "Network timeout"}, "server_session_error"),
+    ({"message": "permission denied writing model_not_supported.md"}, "server_session_error"),
+])
+def test_session_error_keeps_access_denial_distinct(monkeypatch, error, expected):
+    run, _, calls, _ = _timed_role(monkeypatch, [
+        (0, _event("server.connected")),
+        (1, _event("session.error", {"sessionID": "session-exact", "error": error})),
+    ])
+    assert run().failure_classification == expected
+    assert not calls

@@ -212,8 +212,13 @@ def _map_task_to_frontend(task: Mapping[str, Any]) -> dict[str, Any]:
         else:
             next_action = "Owner review; functional acceptance evidence still required"
     elif failure_class:
-        blocker = _map_task_field(task, "failure_detail", failure_class) or failure_class
-        next_action = "Investigate failure classification"
+        from .model_availability import assistant_access_issue
+        detail = _map_task_field(task, "failure_detail", failure_class) or failure_class
+        issue = assistant_access_issue(failure_class, detail)
+        blocker = ({"login": "assistant_login_required", "model": "assistant_model_rejected",
+                    "access": "auth_provider_route_failure", "unavailable": "assistant_binding_unavailable"}
+                   .get(issue, detail))
+        next_action = "Check assistant" if issue else "Investigate failure classification"
     elif state == "WAITING_FOR_OWNER":
         next_action = "Waiting for executor dispatch"
     elif state == "RUNNING":
@@ -1563,7 +1568,14 @@ class _TaskHandler(BaseHTTPRequestHandler):
             frontend_task["activity"] = []
             frontend_task["evidence"] = []
             evidence = []
+        linked = {}
+        if not list_view and task.status in {"BLOCKED", "FAILED"}:
+            try:
+                linked["goal_id"] = self.control_store.goal_id_for_task(task.id)
+            except TaskStoreError:
+                pass
         return {
+            **linked,
             "id": task.id,
             "title": task.title,
             "repository": task.repository,

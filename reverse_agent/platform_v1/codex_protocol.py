@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Mapping
 
-from .model_availability import OVERLOADED, no_credits_error, provider_overloaded
+from .model_availability import OVERLOADED, no_credits_error, provider_access_failure, provider_overloaded
 from .opencode_executor import redact_event, redact_secrets
 from .task_runtime import ExecutorRuntimeError
 
@@ -224,6 +224,7 @@ class CodexJsonl:
         self._pre_turn_diagnostics = 0
         self._error_seen = False
         self._error_detail = ""
+        self._error_access = ""
         self._error_fresh = False
         # Counts real forward-progress protocol events (never reconnect errors,
         # blank lines, stderr noise, or discarded frames) for stall detection (#1551).
@@ -338,6 +339,8 @@ class CodexJsonl:
                 detail = self._error_detail if self._error_fresh else ""
                 if usage_limit_hit(detail):
                     self._publish_failure(self._limit_classification, detail)
+                elif self._error_fresh and self._error_access:
+                    self._publish_failure(self._error_access, detail)
                 elif provider_overloaded(detail):
                     self._publish_failure(OVERLOADED, detail)
                 else:
@@ -411,13 +414,20 @@ class CodexJsonl:
             self._error_seen = True
             detail = _usage_limit_message(event)
             self._error_detail = detail
+            self._error_access = provider_access_failure(event.get("error"), native="codex")
             self._error_fresh = True
         elif kind in {"turn.completed", "turn.failed"}:
             if not self._started:
                 raise CodexProtocolError("codex_turn_identity_invalid")
             if kind == "turn.failed":
                 terminal = _usage_limit_message(event)
-                detail = terminal or (self._error_detail if self._error_fresh else "")
+                error = event.get("error")
+                access = provider_access_failure(error, native="codex")
+                fallback = self._error_fresh and not (terminal or access or (
+                    isinstance(error, Mapping) and any(error.get(k) for k in ("code", "type", "status"))))
+                detail = self._error_detail if fallback else terminal
+                if fallback:
+                    access = self._error_access
                 from .model_availability import provider_terminal_pool_no_match
                 self.turn.terminal_pool_no_match = provider_terminal_pool_no_match(terminal)
                 if detail and usage_limit_hit(detail):
@@ -425,6 +435,8 @@ class CodexJsonl:
                 elif detail and no_credits_error(detail):
                     # An upstream out of credits is quota evidence, never a capability failure.
                     self._publish_failure("quota_exhausted", detail, terminal=terminal)
+                elif access:
+                    self._publish_failure(access, detail, terminal=terminal)
                 elif detail and provider_overloaded(detail):
                     self._publish_failure(OVERLOADED, detail, terminal=terminal)
                 else:

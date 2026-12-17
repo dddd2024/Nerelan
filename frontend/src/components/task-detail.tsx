@@ -377,9 +377,9 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
         ) : <span data-testid="task-project-unassigned">未归属</span>}
         <span aria-hidden="true">/</span>
         {displayTask.goalId ? (
-          <Link to={`/approvals?goal=${encodeURIComponent(displayTask.goalId)}`}
+          <Link to={`${displayTask.nextAction === "Check assistant" ? "/" : "/approvals"}?goal=${encodeURIComponent(displayTask.goalId)}`}
                 data-testid="task-goal-link" className="max-w-44 truncate hover:text-ra-text">
-            目标 {displayTask.goalId}
+            {displayTask.nextAction === "Check assistant" ? "回到任务查看可用助手" : `目标 ${displayTask.goalId}`}
           </Link>
         ) : <span data-testid="task-goal-unavailable">目标关联未提供</span>}
       </nav>

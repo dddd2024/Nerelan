@@ -359,10 +359,10 @@ function LandingStatus({ landing }: { landing: NonNullable<PlatformGoalTimeline[
   );
 }
 
-export function GoalThread({ goal, timeline }: {
+export function GoalThread({ goal, timeline, children }: PropsWithChildren<{
   goal: PlatformGoal;
   timeline?: PlatformGoalTimeline;
-}) {
+}>) {
   const thread = useMemo(() => goalThread(goal, timeline), [goal, timeline]);
   const roles = useMemo(() => {
     const map = new Map((timeline?.plan ?? []).map((item) => [item.plan_task_id, item.role]));
@@ -377,7 +377,7 @@ export function GoalThread({ goal, timeline }: {
     onNew: async () => undefined,
   });
   return (
-    <ThreadContext.Provider value={{ goalId: goal.id, retry: timeline?.retry }}>
+    <ThreadContext.Provider value={{ goalId: goal.id, retry: goal.assistant_recovery ? undefined : timeline?.retry }}>
     <AssistantRuntimeProvider runtime={runtime}>
       <div className="flex min-h-0 flex-1" data-testid="goal-thread">
         <ThreadPrimitive.Root className="flex min-h-0 min-w-0 flex-1 flex-col">
@@ -388,6 +388,7 @@ export function GoalThread({ goal, timeline }: {
               <ThreadPrimitive.Messages
                 components={{ UserMessage, AssistantMessage, SystemMessage }}
               />
+              {children}
             </div>
             <ThreadPrimitive.ScrollToBottom
               className="absolute bottom-3 left-1/2 inline-flex h-8 w-8 -translate-x-1/2 items-center justify-center rounded-full border border-ra-border bg-ra-base text-ra-text-secondary shadow-sm hover:text-ra-text disabled:invisible">
