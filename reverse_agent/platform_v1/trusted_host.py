@@ -2241,9 +2241,12 @@ class CombinedTrustedHost:
                     self._task_store._conn.execute("SELECT account_ref, evidence_json FROM platform_quota_observations")}
 
     def _account_task_need(self, binding, task, evidence, records):
-        from . import quota_reservation
         connection = self._store.get_connection_public(binding["connection_id"])
         account = connection.get("account_ref") or connection["connection_id"]
+        return self._estimate_task_need(account, binding, task, evidence, records)
+
+    def _estimate_task_need(self, account, binding, task, evidence, records):
+        from . import quota_reservation
         kind, difficulty = getattr(task, "kind", "code"), getattr(task, "difficulty", "unknown")
         if difficulty == "unknown" and isinstance(self._control_store, PlatformControlStore):
             with self._task_store._lock:
@@ -2298,14 +2301,16 @@ class CombinedTrustedHost:
                 self._aged_account_reading(connection, now=now), now=now) or evidence
         return evidence
 
-    def _desktop_alias_estimable(self, binding: dict) -> bool:
-        """Check whether an unpriced alias can be sized for a new single-step goal."""
+    def _desktop_alias_estimable(self, connection, model: str) -> bool:
+        """Size a proposed alias without persisting an account or enabling a binding."""
+        from dataclasses import asdict
         from .goal_service import PlannedTask
 
-        connection = self._store.get_connection_public(binding["connection_id"])
-        evidence = self._native_quota_evidence(connection)
-        # No spend, reservation or admission here. Actual headroom is rechecked at dispatch.
-        need = self._account_task_need(binding, PlannedTask("T001", "", ""), evidence, ())
+        account = connection.account_ref or connection.connection_id
+        evidence = self._native_quota_evidence(asdict(connection))
+        # Cold start uses no history. Actual headroom is checked again at dispatch.
+        proposal = {"binding_id": "", "model_id": model}
+        need = self._estimate_task_need(account, proposal, PlannedTask("T001", "", ""), evidence, ())
         return all(window["p80"] is not None for window in need["windows"].values())
 
     def _native_quota_need(self, binding, task, evidence, records, pace):

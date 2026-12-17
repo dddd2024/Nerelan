@@ -9,7 +9,7 @@ import pytest
 
 from reverse_agent.model_access.store import ModelProfileStore
 from reverse_agent.platform_v1 import desktop_assistants as desktop
-from reverse_agent.platform_v1.owner_window import resolve_pool
+from reverse_agent.platform_v1.owner_window import live_pool, resolve_pool
 from reverse_agent.platform_v1.project_picker import suggest_check
 from reverse_agent.platform_v1.run_store import TaskStore, TaskStoreError
 from reverse_agent.platform_v1.task_runtime import ExecutorRouter
@@ -25,7 +25,7 @@ def setup(monkeypatch):
         return "managed_login_ready"
     monkeypatch.setattr(desktop, "list_chatgpt_models", lambda **_: ["default", "other"])
     monkeypatch.setattr(desktop.pricing, "lookup_price", lambda model, *args: ("openai", {"input": 1, "output": 2}))
-    return desktop.DesktopAssistants(store, codex=probe, claude=probe, alias_estimable=lambda _: True), store, calls
+    return desktop.DesktopAssistants(store, codex=probe, claude=probe, alias_estimable=lambda *_: True), store, calls
 
 
 @pytest.mark.parametrize(("executor", "provider", "model"), [
@@ -173,8 +173,11 @@ def test_suggestion_needs_an_unambiguous_supported_project(tmp_path):
     assert suggest_check(str(tmp_path)) == ""
 
 
-@pytest.mark.parametrize("calibrated,concrete", [(False, False), (True, False), (True, True)])
-def test_claude_shortcut_through_quota_admission(calibrated, concrete):
+@pytest.mark.parametrize("calibrated,preset", [
+    (True, "empty"), (True, "account"), (True, "alias"), (True, "concrete"),
+    (False, "empty"), (False, "account"), (False, "alias"),
+])
+def test_claude_shortcut_through_quota_admission(calibrated, preset):
     from datetime import datetime, timedelta, timezone
     from types import SimpleNamespace
     from reverse_agent.platform_v1 import quota_reservation
@@ -182,11 +185,14 @@ def test_claude_shortcut_through_quota_admission(calibrated, concrete):
     from reverse_agent.platform_v1.trusted_host import CombinedTrustedHost
 
     store = ModelProfileStore()
-    account = "my-claude"
-    store.upsert_connection({"connection_id": account, "provider": "claude-code", "name": "Local",
-                             "base_url": "https://claude.ai", "auth_method": "external_cli_session"})
-    models = ["sonnet", "claude-sonnet-4-6"] if concrete else ["sonnet"]
-    store.bind_connection_models(account, models, "claude_code")
+    store.set_native_readiness("claude_code", "managed_login_ready")
+    account = "desktop-claude-code" if preset == "empty" else "my-claude"
+    if preset != "empty":
+        store.upsert_connection({"connection_id": account, "provider": "claude-code", "name": "Local",
+                                 "base_url": "https://claude.ai", "auth_method": "external_cli_session"})
+    if preset in {"alias", "concrete"}:
+        models = ["sonnet", "claude-sonnet-4-6"] if preset == "concrete" else ["sonnet"]
+        store.bind_connection_models(account, models, "claude_code")
     now = datetime.now(timezone.utc)
     evidence = {
         "account_ref": account, "state": "OBSERVED", "provenance": "OFFICIAL_VIA_CLI",
@@ -207,16 +213,47 @@ def test_claude_shortcut_through_quota_admission(calibrated, concrete):
         need = host._account_task_need(binding, task, evidence, [])
         return quota_reservation.admission(evidence, need)["decision"]
 
-    if calibrated:
+    if calibrated and before:
         assert admission(before[0]) == "quota_wait"
-    if calibrated and not concrete:
+    if calibrated and preset != "concrete":
+        accounts, pool = store.list_connections_public(), live_pool(store)
         with pytest.raises(TaskStoreError, match="assistant_estimate_unknown"):
             service.use("claude_code")
+        assert live_pool(store) == pool
+        assert store.list_bindings_public() == before
+        assert store.list_connections_public() == accounts
     else:
         chosen = service.use("claude_code")
-        assert chosen["model_id"] == ("claude-sonnet-4-6" if concrete else "sonnet")
+        assert chosen["model_id"] == ("claude-sonnet-4-6" if preset == "concrete" else "sonnet")
         assert admission(store.get_binding_public(chosen["binding_ref"])) == "ok"
-    assert [b["binding_id"] for b in store.list_bindings_public()] == [b["binding_id"] for b in before]
+        assert chosen["binding_ref"] in {entry["binding_ref"] for entry in live_pool(store)}
+        assert len(store.list_bindings_public()) == (len(before) or 1)
+
+
+@pytest.mark.parametrize("change", ["logout", "selection"])
+def test_claude_setup_respects_changes_during_estimate(change):
+    store = ModelProfileStore()
+
+    def during_estimate(connection, model):
+        assert model == "sonnet" and not store.list_connections_public() and not live_pool(store)
+        if change == "logout":
+            store.set_native_readiness("claude_code", "managed_login_unavailable")
+        else:
+            store.upsert_connection({"connection_id": connection.connection_id, "provider": "claude-code",
+                                     "name": "Claude Code", "auth_method": "external_cli_session",
+                                     "base_url": "https://claude.ai"})
+            store.bind_connection_models(connection.connection_id, ["claude-sonnet-4-6"], "claude_code")
+        return True
+
+    service = desktop.DesktopAssistants(store, codex=None, claude=lambda: "managed_login_ready",
+                                        alias_estimable=during_estimate)
+    reason = "assistant_managed_login_unavailable" if change == "logout" else "assistant_account_conflict"
+    with pytest.raises(TaskStoreError, match=reason):
+        service.use("claude_code")
+    if change == "logout":
+        assert not store.list_connections_public() and not live_pool(store)
+    else:
+        assert [item["model_id"] for item in live_pool(store)] == ["claude-sonnet-4-6"]
 
 
 def test_codex_prefers_only_an_offered_default_for_desktop():
