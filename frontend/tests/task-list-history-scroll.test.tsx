@@ -28,6 +28,7 @@ function NavigationFixture() {
 function setup() {
   renderWithProviders(<AppShell><NavigationFixture /></AppShell>, { initialEntries: [project] });
   const outlet = screen.getByTestId("workspace-outlet");
+  Object.defineProperties(outlet, { clientHeight: { value: 600 }, scrollHeight: { value: 4600 } });
   return {
     outlet,
     scrollTo(top: number) {

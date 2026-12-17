@@ -1,3 +1,4 @@
+import type { Page } from "@playwright/test";
 import { expect, open, test } from "./fixtures";
 
 const projectPath = "/tasks?repository=fixture%2Fprimary";
@@ -108,17 +109,26 @@ test("restores the queue layout and the visible row for each task-list history e
   await expectClosedAtTop();
 });
 
-test("restores saved-version and nested task-history positions in separate local-project entries", async ({ appPage, isMobile }) => {
-  test.skip(isMobile, "Desktop saved-version and task-history regression");
-
+async function mockLocalProject(appPage: Page, beforeVersions?: (read: number) => Promise<void>) {
   const repository = "fixture/primary";
   const saved = (id: number, number: number) => ({
     number, title: `Saved version ${number}`, task_id: `history-task-${id}`,
     updated_at: "2026-08-23T12:00:00.000Z", commit_sha: "a".repeat(40),
     base_sha: "b".repeat(40), file_count: 1, checked: true, can_try: false,
   });
-  // Mock only the project catalog and read-only version responses in dev:mock.
-  // The sidebar, TasksPage, version/task links and BrowserRouter are real.
+  const overview = {
+    repository, current: saved(79, 25), original: null,
+    older: Array.from({ length: 24 }, (_, index) => saved(60 - index, 24 - index)),
+    unfinished: [], unavailable: 0,
+  };
+  let reads = 0;
+  await appPage.route("**/__history-project-versions", async (route) => {
+    const read = ++reads;
+    await beforeVersions?.(read);
+    await route.fulfill({ json: overview });
+  });
+  // The catalog and version replies are synthetic, but use the actual route
+  // components, browser history, query client, and scroll container.
   await appPage.route(/\/src\/lib\/project-client\.ts(?:\?t=\d+)?$/, (route) => route.fulfill({
     contentType: "text/javascript",
     body: `export * from "/src/lib/project-client.ts?history-original";
@@ -127,17 +137,22 @@ test("restores saved-version and nested task-history positions in separate local
           { repository, repoDir: "/fixture/History Demo", mode: "local", defaultBranch: "main" },
         ])} };
       }
-      export async function fetchProjectVersions() { return ${JSON.stringify({
-        repository, current: saved(79, 25), original: null,
-        older: Array.from({ length: 24 }, (_, index) => saved(60 - index, 24 - index)),
-        unfinished: [], unavailable: 0,
-      })}; }`,
+      export async function fetchProjectVersions() {
+        return (await fetch("/__history-project-versions")).json();
+      }`,
   }));
   await appPage.route(/\/src\/fixtures\/tasks\.ts(?:\?|$)/, (route) => route.fulfill({
     contentType: "text/javascript",
     body: `export const FIXTURE_TASKS = ${JSON.stringify(taskRows)};
       export const findFixtureTask = (id) => FIXTURE_TASKS.find((task) => task.id === id);`,
   }));
+  return () => reads;
+}
+
+test("restores saved-version and nested task-history positions in separate local-project entries", async ({ appPage, isMobile }) => {
+  test.skip(isMobile, "Desktop saved-version and task-history regression");
+
+  await mockLocalProject(appPage);
 
   await open(appPage, "/tasks");
   await appPage.getByRole("region", { name: "本机项目" }).getByRole("link", { name: "History Demo" }).click();
@@ -194,3 +209,63 @@ test("restores saved-version and nested task-history positions in separate local
   await appPage.goForward();
   await restored(savedLink, savedTop, false);
 });
+
+for (const cancel of [false, true]) {
+  test(cancel ? "does not jump when the user scrolls during a cold Back" : "restores a saved-version link after a cold Back", async ({ appPage, isMobile }) => {
+    test.skip(isMobile, "Desktop saved-version history");
+    await appPage.clock.install();
+    let release!: () => void;
+    const heldResponse = new Promise<void>((resolve) => { release = resolve; });
+    const reads = await mockLocalProject(appPage, async (read) => { if (read === 2) await heldResponse; });
+    try {
+      await open(appPage, "/tasks");
+      await appPage.getByRole("region", { name: "本机项目" }).getByRole("link", { name: "History Demo" }).click();
+      const outlet = appPage.getByTestId("workspace-outlet");
+      const versions = appPage.getByTestId("project-versions");
+      const link = versions.locator('a[href="/tasks/history-task-42"]');
+      await expect(link).toBeVisible();
+      const offset = () => outlet.evaluate((node) => node.scrollTop);
+      await link.evaluate((node) => node.scrollIntoView({ block: "center" }));
+      await link.focus();
+      await expect(link).toBeInViewport({ ratio: 0.9 });
+      await expect.poll(offset).toBeGreaterThan(500);
+      const previous = await offset();
+      await appPage.keyboard.press("Enter");
+      await expect(appPage).toHaveURL(/\/tasks\/history-task-42$/);
+      await expect(appPage.getByTestId("task-detail-header")).toBeVisible();
+
+      // The page has no ProjectVersions subscriber in task detail. Expire the
+      // real QueryClient cache without waiting five minutes on the CI runner.
+      await appPage.clock.fastForward(5 * 60_000 + 1_000);
+      await appPage.goBack();
+      await expect(appPage).toHaveURL((url) => url.pathname + url.search === projectPath);
+      await expect.poll(reads).toBe(2);
+      await expect(appPage.getByText("正在读取本机保存记录…")).toBeVisible();
+      await expect(versions).toHaveCount(0);
+      await expect.poll(offset).toBe(0);
+
+      if (cancel) {
+        await outlet.hover();
+        await outlet.evaluate((node) => {
+          node.addEventListener("wheel", () => node.setAttribute("data-saw-wheel", "yes"), { once: true });
+        });
+        await appPage.mouse.wheel(0, 400);
+        await expect(outlet).toHaveAttribute("data-saw-wheel", "yes");
+      }
+      release();
+      await expect(versions.getByText("当前可用版本")).toBeVisible();
+      await appPage.evaluate(() => new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      ));
+      if (cancel) {
+        await expect.poll(offset).toBe(0);
+        await expect(link).not.toBeInViewport();
+      } else {
+        await expect.poll(async () => Math.abs((await offset()) - previous)).toBeLessThanOrEqual(2);
+        await expect(link).toBeInViewport({ ratio: 0.9 });
+      }
+    } finally {
+      release();
+    }
+  });
+}

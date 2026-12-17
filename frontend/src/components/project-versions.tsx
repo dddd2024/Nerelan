@@ -59,8 +59,8 @@ export function ProjectVersions({ project, desktop }: { project: RegisteredProje
         </button>
       } />
       <p className="-mt-5 mb-6 break-all text-xs text-ra-text-tertiary">{project.offlineApp ? "离线网页 · 保存在这台电脑上" : project.repoDir}</p>
-      {isLoading && <p role="status">正在读取本机保存记录…</p>}
-      {isError ? <p role="alert">暂时无法核对项目版本。请检查项目文件夹后刷新。</p> : data && (
+      {isLoading && <p role="status" data-task-list-layout-incomplete>正在读取本机保存记录…</p>}
+      {isError ? <p role="alert" data-task-list-layout-incomplete>暂时无法核对项目版本。请检查项目文件夹后刷新。</p> : data && (
         <div className="space-y-7" data-testid="project-versions">
           {data.unavailable > 0 && <p role="alert" className="text-sm text-ra-status-warning">有 {data.unavailable} 条保存记录暂时无法核对，已从可用版本中排除。</p>}
           <section aria-label="当前版本" className="rounded-2xl border border-ra-border bg-ra-base p-5 sm:p-6">
