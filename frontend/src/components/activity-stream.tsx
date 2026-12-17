@@ -1,6 +1,6 @@
 import { useState } from "react";
 import type { ActivityEvent, ActivityEventType } from "@/types";
-import { formatRelativeTime } from "@/lib/format";
+import { formatAbsolute, formatRelativeTime } from "@/lib/format";
 import { activityEventLabel } from "@/lib/task-labels";
 import { Timeline } from "@/components/timeline";
 import { CollapsibleSection } from "@/components/collapsible-section";
@@ -22,6 +22,7 @@ import {
 
 interface ActivityStreamProps {
   events: ActivityEvent[];
+  showAllOnOpen?: boolean;
 }
 
 const ICONS: Record<ActivityEventType, { icon: React.ComponentType<React.SVGProps<SVGSVGElement>>; color: string }> = {
@@ -39,6 +40,11 @@ const ICONS: Record<ActivityEventType, { icon: React.ComponentType<React.SVGProp
   DRAFT_PR_OPEN: { icon: GitPullRequest, color: "text-ra-text-tertiary" },
   WORKFLOWS_OBSERVED: { icon: Workflow, color: "text-ra-status-success" },
   READY_FOR_HUMAN: { icon: Flag, color: "text-ra-text-tertiary" },
+  MODEL_SELECTED: { icon: Search, color: "text-ra-text-tertiary" },
+  MODEL_REFUSED: { icon: StopCircle, color: "text-ra-status-warning" },
+  MODEL_SELECTION_FAILED: { icon: StopCircle, color: "text-ra-status-error" },
+  QUEUE_CANCELLED: { icon: StopCircle, color: "text-ra-text-tertiary" },
+  UNKNOWN: { icon: FileText, color: "text-ra-text-tertiary" },
 };
 
 /** Any CJK range: the runtime title already speaks the user's language. */
@@ -90,12 +96,13 @@ function savedDensity(): ActivityDensity {
 }
 
 function rowTitle(event: ActivityEvent): string {
-  return LOCALIZED_TEXT.test(event.title) ? event.title : activityEventLabel(event.type);
+  return event.type !== "UNKNOWN" && LOCALIZED_TEXT.test(event.title) ? event.title : activityEventLabel(event.type);
 }
 
 function hasRuntimeWording(event: ActivityEvent): boolean {
   return (
-    !LOCALIZED_TEXT.test(event.title) ||
+    (event.type === "UNKNOWN" && Boolean(event.title || event.description)) ||
+    (Boolean(event.title) && !LOCALIZED_TEXT.test(event.title)) ||
     (Boolean(event.description) && !LOCALIZED_TEXT.test(event.description))
   );
 }
@@ -118,9 +125,12 @@ function hasRuntimeWording(event: ActivityEvent): boolean {
  * Level 1 is product-language only, runtime wording moves to disclosure.
  * License: MIT (inherited from OpenHands)
  */
-export function ActivityStream({ events }: ActivityStreamProps) {
+export function ActivityStream({ events, showAllOnOpen = false }: ActivityStreamProps) {
   const [expandedRaw, setExpandedRaw] = useState<Record<string, boolean>>({});
-  const [density, setDensity] = useState<ActivityDensity>(savedDensity);
+  const [density, setDensity] = useState<ActivityDensity>(() => {
+    const saved = savedDensity();
+    return showAllOnOpen && saved === "brief" ? "standard" : saved;
+  });
   const visibleEvents = density === "brief" ? briefEvents(events) : events;
   const changeDensity = (next: ActivityDensity) => {
     setDensity(next);
@@ -157,7 +167,8 @@ export function ActivityStream({ events }: ActivityStreamProps) {
       </div>
       <Timeline
         items={visibleEvents.map((e) => {
-          const { icon: Icon, color } = ICONS[e.type];
+          const { icon: Icon, color } = Object.hasOwn(ICONS, e.type)
+            ? ICONS[e.type] : { icon: FileText, color: "text-ra-text-tertiary" };
           const hasRaw = Boolean(e.rawLog);
           const hasRuntime = hasRuntimeWording(e);
           const expandable = hasRaw || hasRuntime;
@@ -175,7 +186,7 @@ export function ActivityStream({ events }: ActivityStreamProps) {
             icon: <Icon aria-hidden="true" className="h-3.5 w-3.5" />,
             iconColor: color,
             title: rowTitle(e),
-            meta: formatRelativeTime(e.timestamp),
+            meta: <time dateTime={e.timestamp} title={e.timestamp}>{formatAbsolute(e.timestamp)}</time>,
             body: (
               <div className="space-y-1">
                 {localizedDescription ? (
@@ -184,7 +195,7 @@ export function ActivityStream({ events }: ActivityStreamProps) {
                 {density === "detail" ? (
                   <p className="font-mono text-xs text-ra-text-tertiary"
                      data-testid={`event-source-${e.id}`}>
-                    {e.type} · {e.id} · {e.timestamp}
+                    {e.sourceType ?? e.type} · {e.id} · {e.timestamp}
                   </p>
                 ) : null}
                 {expandable ? (

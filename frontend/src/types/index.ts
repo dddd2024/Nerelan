@@ -38,11 +38,17 @@ export type ActivityEventType =
   | "PUSHED"
   | "DRAFT_PR_OPEN"
   | "WORKFLOWS_OBSERVED"
-  | "READY_FOR_HUMAN";
+  | "READY_FOR_HUMAN"
+  | "MODEL_SELECTED"
+  | "MODEL_REFUSED"
+  | "MODEL_SELECTION_FAILED"
+  | "QUEUE_CANCELLED"
+  | "UNKNOWN";
 
 export interface ActivityEvent {
   id: string;
   type: ActivityEventType;
+  sourceType?: string;
   timestamp: string;
   title: string;
   description: string;
@@ -124,6 +130,8 @@ export interface Task {
   modelProfileId?: string;
   bindingRef?: string;
   draftPr?: DraftPr;
+  /** Failure reported by persisted draft publication, independent of task state. */
+  draftPublicationFailure?: { classification: string };
   branch: string;
   activity: ActivityEvent[];
   changes: ChangedFile[];

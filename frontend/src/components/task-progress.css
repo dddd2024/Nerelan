@@ -1,0 +1,80 @@
+.folio {--ink:var(--ra-text);--subtle:var(--ra-text-tertiary)}
+.reader.folio #desktop-left-panel > :first-child {display:none}
+.folio[data-panel="closed"] #desktop-left-panel {width:100%!important}
+.folio[data-panel="closed"] [data-testid="desktop-split-container"] > :not(#desktop-left-panel) {display:none}
+.folio-open, .work-files-heading, .work-files-heading h2, .work-files-heading button, .work-files summary, .work-log > button, .work-decision, .work-decision h2, .work-tests summary, .work-meta {display:flex;align-items:center;gap:8px}
+.folio-open, .work-thread button, .work-thread summary {cursor:pointer}
+.folio-open {min-height:32px;padding-left:16px;border-left:1px solid var(--ra-border);font-size:13px}
+.folio-open:hover,.work-thread button:hover,.work-thread summary:hover {text-decoration:underline;text-underline-offset:4px}
+.work-thread {max-width:656px;margin:clamp(24px,5.5vh,60px) auto 30px;overflow-wrap:anywhere;container-type:inline-size;color:var(--ink)}
+.work-thread h1 {font-size:27px;font-weight:650;line-height:1.4;letter-spacing:-.025em;margin:0 0 23px}
+.work-decision {justify-content:space-between;flex-wrap:wrap;gap:5px 16px}
+.work-decision h2 {font-size:15px;font-weight:600;min-height:30px}
+.work-decision h2 span {width:7px;height:7px;border-radius:50%;background:currentColor}
+.work-decision[data-tone="pending"] h2 {color:var(--ra-accent-tone-blue)}
+.work-decision[data-tone="error"] h2 {color:var(--ra-status-error)}
+.work-decision button {font-size:14px;min-height:36px;text-align:left;color:var(--subtle);text-decoration:underline;text-underline-offset:3px}
+.work-report p {font-size:15px;line-height:1.75;margin-top:5px}
+.work-source {color:var(--subtle)}
+.work-report p[data-testid="work-verification"] {color:var(--subtle)}
+.work-files {font-size:13px;margin:24px 0 14px;font-variant-numeric:tabular-nums}
+.work-files-heading {justify-content:space-between;min-height:38px;margin-bottom:4px}
+.work-files-heading h2 {font-size:15px;font-weight:600}
+.work-files-heading h2 span {font-size:13px;font-weight:400;color:var(--subtle)}
+.work-files-heading button {font-size:14px;min-height:36px;color:var(--subtle)}
+.work-files > details {border-top:1px solid var(--ra-border)}
+.work-files > details:last-child {border-bottom:1px solid var(--ra-border)}
+.work-files summary {min-height:41px;list-style:none;gap:13px}
+.work-files summary::-webkit-details-marker,.work-tests summary::-webkit-details-marker {display:none}
+.work-file-icon,.work-files summary svg:last-child {flex-shrink:0;color:var(--subtle)}
+.work-file-name {font-family:ui-monospace,monospace;font-size:13px;flex:1;min-width:0}
+.work-diff {margin:5px 0 12px;max-width:100%;overflow:auto}
+.work-diff p {color:var(--subtle);margin-block:8px}
+.work-log {margin-top:13px}
+.work-log > button,.work-tests summary {color:var(--subtle);min-height:36px;font-size:13px;gap:4px}
+.work-log > button[aria-expanded=true] svg,.work-tests[open] > summary svg {transform:rotate(90deg)}
+.work-files details[open] summary svg:last-child {transform:rotate(180deg)}
+#work-records:not(:empty) {margin:7px 0 8px;padding:4px 0 5px 14px;border-left:2px solid var(--ra-border)}
+.work-meta {margin-top:5px;gap:8px 18px;flex-wrap:wrap;color:var(--subtle);font-size:12px}
+.work-meta > section {margin:0;padding:0}
+.work-meta:has(details[open]) > section,.work-tests[open] {width:100%}
+@container (max-width:480px) {
+  .work-thread h1 {font-size:22px;margin-bottom:15px}
+  .work-files {margin-top:18px}
+  .work-files summary {min-height:44px;gap:10px;font-size:12px}
+  .work-file-name {font-size:12px}
+}
+@media(max-width:767px){.work-thread {margin:5px auto 22px}}
+
+/* Keep the tab treatment local to task detail. */
+.reader.folio #desktop-left-panel > :last-child {
+  padding: 0 28px 32px;
+}
+.reader.folio [aria-label="执行记录显示方式"] {
+  margin: 0 0 18px;
+}
+.reader.folio [role="tablist"] {
+  padding-inline: 12px;
+  height: 52px;
+}
+.reader.folio [role="tab"] {
+  color: var(--ra-text-tertiary);
+  height: 100%;
+  border-radius: 0;
+  border-bottom: 2px solid transparent;
+}
+.reader.folio [role="tab"][aria-selected="true"] {
+  background: transparent;
+  border-color: var(--ra-text);
+  color: var(--ra-text);
+  font-weight: 600;
+}
+@container (width < 300px) {
+  .reader.folio [aria-label="工作区分区"] button {
+    padding-inline: 6px;
+    font-size: 13px;
+  }
+  .reader.folio [aria-label="工作区分区"] button svg {
+    display: none;
+  }
+}

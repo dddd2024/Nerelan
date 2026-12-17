@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { screen, waitFor } from "@testing-library/react";
+import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { TaskDetail } from "@/components/task-detail";
 import { useTask } from "@/hooks/use-task";
@@ -173,7 +173,8 @@ describe("Task Draft PR publication flow", () => {
     const publish = await screen.findByRole("button", { name: "发布草稿 PR" });
     await user.click(publish);
 
-    await screen.findByRole("link", { name: /Draft PR #732/ });
+    const draft = await screen.findByTestId("task-draft-pr");
+    expect(within(draft).getByRole("link", { name: "PR #732" })).toHaveAttribute("href", COMPLETE_PUBLICATION.pr_url);
     expect(screen.queryByRole("button", { name: "发布草稿 PR" })).not.toBeInTheDocument();
     expect(taskReads).toBeGreaterThanOrEqual(2);
     expect(publishBodies).toEqual([
@@ -187,7 +188,11 @@ describe("Task Draft PR publication flow", () => {
     ]);
   });
 
-  it("restores an existing completed Draft PR on the first server read", async () => {
+  it.each([
+    [COMPLETE_PUBLICATION.pr_url, true],
+    ["https://github.com/other/project/pull/732", false],
+    ["https://github.com/dddd2024/Nerelan/pull/733", false],
+  ])("links reviewed file metadata only to the matching GitHub PR: %s", async (prUrl, hasDiffLink) => {
     vi.stubGlobal(
       "fetch",
       vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -195,7 +200,7 @@ describe("Task Draft PR publication flow", () => {
         const method = init?.method ?? "GET";
         if (url.endsWith("/api/platform/status")) return jsonResponse(platformStatus());
         if (url.endsWith(`/api/tasks/${TASK_ID}`) && method === "GET") {
-          return jsonResponse(taskResponse(COMPLETE_PUBLICATION));
+          return jsonResponse(taskResponse({ ...COMPLETE_PUBLICATION, pr_url: prUrl }));
         }
         throw new Error(`unexpected fetch: ${method} ${url}`);
       }),
@@ -203,8 +208,13 @@ describe("Task Draft PR publication flow", () => {
 
     renderWithProviders(<Harness />);
 
-    const link = await screen.findByRole("link", { name: /Draft PR #732/ });
-    expect(link).toHaveAttribute("href", COMPLETE_PUBLICATION.pr_url);
+    const draft = await screen.findByTestId("task-draft-pr");
+    const link = within(draft).getByRole("link", { name: "PR #732" });
+    expect(link).toHaveAttribute("href", prUrl);
+    const note = screen.getByTestId("changes-metadata-only");
+    const files = within(note).queryByRole("link", { name: "在 GitHub 查看差异" });
+    if (hasDiffLink) expect(files).toHaveAttribute("href", prUrl + "/files");
+    else expect(files).not.toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "发布草稿 PR" })).not.toBeInTheDocument();
   });
 
@@ -232,11 +242,14 @@ describe("Task Draft PR publication flow", () => {
 
     renderWithProviders(<Harness />);
 
-    expect(
-      await screen.findByText("Draft PR publication failed: github_draft_pr_failed"),
-    ).toBeInTheDocument();
+    const user = userEvent.setup();
+    const feedback = await screen.findByTestId("task-publication-feedback");
+    expect(within(feedback).getByRole("alert")).toHaveTextContent("上次发布草稿 PR 失败");
+    await user.click(within(feedback).getByText("错误详情", { exact: true }));
+    expect(within(feedback).getByText("github_draft_pr_failed", { exact: true })).toBeVisible();
     expect(screen.queryByTestId("task-draft-pr")).not.toBeInTheDocument();
-    expect(screen.getByRole("button", { name: "发布草稿 PR" })).toBeEnabled();
+    const action = await screen.findByTestId("task-publication-action");
+    expect(within(action).getByRole("button", { name: "重试发布草稿 PR" })).toBeEnabled();
   });
 
   it("disables duplicate submission while publication is pending", async () => {
