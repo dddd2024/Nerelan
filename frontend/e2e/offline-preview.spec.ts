@@ -158,7 +158,7 @@ test("does not pass on a transient empty result, real empty result or stalled co
     tryPage(browser, delayedTextReview(o), "按行检查对话残留");
   const wrong = await run({ splitOnly: true, transientEmpty: true });
   expect(wrong[1].state).toBe("passed");
-  expect(wrong[2]).toMatchObject({ state: "failed", detail: expect.stringContaining("实际误报了 2 条") });
+  expect(wrong[2]).toMatchObject({ state: "failed", detail: expect.stringContaining("没能确认分行检查已更新") });
   const prematureIdle = await run({ busy: true, transientEmpty: true, earlyIdle: true });
   expect(prematureIdle[1].state).toBe("passed");
   expect(prematureIdle[2]).toMatchObject({ state: "failed", detail: expect.stringContaining("实际误报了 2 条") });
