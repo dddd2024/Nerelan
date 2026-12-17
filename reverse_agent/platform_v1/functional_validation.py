@@ -1077,7 +1077,9 @@ def _require_reviewed(root: Path, tree: str, path: Path) -> None:
         raise TaskStoreError(f"functional_runner_config_unreviewed:{relative}")
 
 
-def _require_reviewed_runner_inputs(check: Mapping[str, Any], root: Path, tree: str) -> None:
+def _require_reviewed_runner_inputs(
+    check: Mapping[str, Any], root: Path, tree: str, *, excluded_scratch: tuple[Path, ...] = (),
+) -> None:
     """Refuse a check whose runner would load configuration the review never saw (#1605).
 
     A runner may prefer an untracked file over a tracked one (vitest picks an
@@ -1142,6 +1144,8 @@ def _require_reviewed_runner_inputs(check: Mapping[str, Any], root: Path, tree: 
         )
     for relative in untracked:
         path = root.joinpath(*PurePosixPath(relative.rstrip("/")).parts)
+        if any(path.is_relative_to(scratch) for scratch in excluded_scratch):
+            continue  # Local delivery also passes these exact paths to pytest --ignore.
         if relative.endswith("/"):
             if pytest_may_load(path, directory=True):
                 conftest_candidates.update(
@@ -1172,7 +1176,9 @@ def _require_reviewed_runner_inputs(check: Mapping[str, Any], root: Path, tree: 
                 _require_reviewed(root, tree, setup)
 
 
-def _run_check(check: Mapping[str, str], root: Path) -> dict[str, Any]:
+def _run_check(
+    check: Mapping[str, str], root: Path, *, excluded_scratch: tuple[Path, ...] = (),
+) -> dict[str, Any]:
     profile = check["profile_id"]
     missing = _missing_targets([check], root)
     if missing:
@@ -1192,6 +1198,7 @@ def _run_check(check: Mapping[str, str], root: Path) -> dict[str, Any]:
         report_kind = "junit"
         if profile == "python_pytest":
             argv.extend([f"--rootdir={cwd}", f"--junitxml={report}"])
+            argv.extend(f"--ignore={path}" for path in excluded_scratch)
             for target in check.get("targets", ()):
                 path = cwd.joinpath(*PurePosixPath(target).parts).resolve()
                 if not path.is_relative_to(root) or not path.exists():
@@ -1225,6 +1232,38 @@ def _run_check(check: Mapping[str, str], root: Path) -> dict[str, Any]:
         if result["timed_out"]:
             result["test_report"]["accepted"] = False
         return result
+
+
+def check_local_delivery(profile: str, root: Path, head: str) -> tuple[int, str, str, str]:
+    """Return the checked Git tree only on success, for comparison with the delivery commit."""
+    check = {"profile_id": profile, "working_directory": "."}
+    if profile not in _CATALOG:
+        return -1, "", "project_validation_unavailable", ""
+    try:
+        _, tree, _, hygiene = _snapshot_workspace(root, head)
+        if hygiene["exit_code"]:
+            return -1, "", "functional_patch_hygiene_failed", ""
+        # A restricted Windows worker may leave private pytest temp directories.
+        # Only exclude confirmed, untracked scratch absent from the delivery tree.
+        excluded = ()
+        if profile == "python_pytest":
+            from reverse_agent.executor_neutral.core import _ignored_native_scratch
+            excluded = tuple(p for p in root.iterdir() if _ignored_native_scratch(p)
+                             and not git_output(root, "ls-tree", tree, "--", p.name))
+        _require_reviewed_runner_inputs(check, root, tree, excluded_scratch=excluded)
+        observed = _run_check(check, root, excluded_scratch=excluded)
+        if git_output(root, "rev-parse", "HEAD") != head or _snapshot_workspace(root, head)[1] != tree:
+            return -1, "", "functional_artifact_changed_during_checks", ""
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, TaskStoreError) as exc:
+        reason = str(exc).split(":", 1)[0] if isinstance(exc, TaskStoreError) else "functional_observation_failed"
+        return -1, "", reason, ""
+    report = observed["test_report"]
+    summary = f"通过 {report['passed']}，失败 {report['failed']}，跳过 {report['skipped']}"
+    if observed["timed_out"]:
+        return -1, summary, "check_timeout", ""
+    if observed["exit_code"] or not report["accepted"]:
+        return observed["exit_code"] or 1, summary, "functional_check_failed" if report["failed"] else "functional_check_not_run", ""
+    return 0, summary, "", tree
 
 
 def _failure_item(case: Any, problem: Any) -> dict[str, str]:

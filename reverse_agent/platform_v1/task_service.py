@@ -88,6 +88,7 @@ _WORKFLOW_STATUSES = frozenset(
     {"SUCCESS", "FAILURE", "PENDING", "RUNNING", "NEUTRALIZED", "UNKNOWN"}
 )
 _GOVERNANCE_MISSING = object()
+_PROJECT_PICKER_LOCK = Lock()
 _POLLED_IN_FLIGHT = 4
 _POLLED_SLOTS = {
     path: BoundedSemaphore(_POLLED_IN_FLIGHT)
@@ -387,6 +388,7 @@ class _TaskHandler(BaseHTTPRequestHandler):
 
     server_version = "reverse-agent-task-service/1"
     local_client_session = None
+    project_picker: Callable | None = None
 
     def setup(self) -> None:
         super().setup()
@@ -498,7 +500,8 @@ class _TaskHandler(BaseHTTPRequestHandler):
                     HTTPStatus.OK,
                     {
                         "registry_path": str(reg_path),
-                        "projects": [entry.to_dict() for entry in entries],
+                        "can_choose_local": self.project_picker is not None,
+                        "projects": [{**entry.to_dict(), "validation_label": entry.validation_label} for entry in entries],
                     },
                 )
                 return
@@ -696,6 +699,34 @@ class _TaskHandler(BaseHTTPRequestHandler):
                 {"error": "internal task service error"},
             )
 
+    def _choose_local_project(self) -> None:
+        from .repository_workspace import RepositoryWorkspaceError, register_desktop_project
+
+        if self._read_json() or urlsplit(self.path).query:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "project_selection_host_only"})
+            return
+        if self.project_picker is None:
+            self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "project_picker_unavailable"})
+            return
+        if not _PROJECT_PICKER_LOCK.acquire(blocking=False):
+            self._send_json(HTTPStatus.CONFLICT, {"error": "project_picker_busy"})
+            return
+        try:
+            path = self._project_registry_path()
+            choice = self.project_picker()
+            if choice is None:
+                self._send_json(HTTPStatus.OK, {"project": None})
+                return
+            entry = register_desktop_project(path, *choice)
+        except RepositoryWorkspaceError as exc:
+            self._send_json(HTTPStatus.CONFLICT, {"error": exc.code})
+            return
+        finally:
+            _PROJECT_PICKER_LOCK.release()
+        project = entry.to_dict()
+        project.pop("validation_commands")
+        self._send_json(HTTPStatus.OK, {"project": project, "validation_label": entry.validation_label})
+
     def do_POST(self) -> None:  # noqa: N802
         if not self._check_origin():
             return
@@ -703,10 +734,12 @@ class _TaskHandler(BaseHTTPRequestHandler):
             return
         try:
             segments = self._segments()
+            if segments == ["api", "projects", "choose-local"]:
+                self._choose_local_project()
+                return
             if segments == ["api", "projects"]:
                 from .repository_workspace import (
                     RepositoryWorkspaceError,
-                    load_project_workspaces,
                     normalize_repository_identity,
                     register_project_workspace,
                 )
@@ -716,7 +749,7 @@ class _TaskHandler(BaseHTTPRequestHandler):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_json_object"})
                     return
                 # Never accept arbitrary shell validation_commands from HTTP clients (AGENTS.md).
-                if payload.get("validation_commands"):
+                if payload.get("validation_commands") or "validation_profile" in payload:
                     self._send_json(
                         HTTPStatus.FORBIDDEN,
                         {"error": "validation_commands_host_config_only"},
@@ -725,32 +758,26 @@ class _TaskHandler(BaseHTTPRequestHandler):
                 try:
                     reg_path = self._project_registry_path()
                     repo_id = normalize_repository_identity(str(payload.get("repository") or ""))
-                    if repo_id in load_project_workspaces(reg_path):
-                        self._send_json(
-                            HTTPStatus.CONFLICT,
-                            {"error": "project_already_registered"},
-                        )
-                        return
                     entry = register_project_workspace(
                         reg_path,
                         repository=repo_id,
                         repo_dir=str(payload.get("repo_dir") or ""),
                         mode=str(payload.get("mode") or "local"),
                         default_branch=str(payload.get("default_branch") or ""),
-                        validation_commands=(),
+                        create_only=True,
                     )
                 except ValueError:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "repository_workspace_mismatch"})
                     return
                 except RepositoryWorkspaceError as exc:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": exc.code})
+                    status = HTTPStatus.CONFLICT if exc.code == "project_already_registered" else HTTPStatus.BAD_REQUEST
+                    self._send_json(status, {"error": exc.code})
                     return
                 self._send_json(HTTPStatus.OK, {"project": entry.to_dict()})
                 return
             if segments == ["api", "projects", "unregister"]:
                 from .repository_workspace import (
                     RepositoryWorkspaceError,
-                    load_project_workspaces,
                     normalize_repository_identity,
                     unregister_project_workspace,
                 )
@@ -762,25 +789,13 @@ class _TaskHandler(BaseHTTPRequestHandler):
                 try:
                     reg_path = self._project_registry_path()
                     repo_id = normalize_repository_identity(str(payload.get("repository") or ""))
-                    existing = load_project_workspaces(reg_path).get(repo_id)
-                    if existing is not None and existing.mode == "github":
-                        self._send_json(
-                            HTTPStatus.FORBIDDEN,
-                            {"error": "github_project_unregister_host_config_only"},
-                        )
-                        return
-                    if existing is not None and existing.validation_commands:
-                        self._send_json(
-                            HTTPStatus.FORBIDDEN,
-                            {"error": "host_configured_project_unregister_forbidden"},
-                        )
-                        return
-                    removed = unregister_project_workspace(reg_path, repo_id)
+                    removed = unregister_project_workspace(reg_path, repo_id, from_client=True)
                 except ValueError:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "repository_workspace_mismatch"})
                     return
                 except RepositoryWorkspaceError as exc:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": exc.code})
+                    protected = exc.code in {"github_project_unregister_host_config_only", "host_configured_project_unregister_forbidden"}
+                    self._send_json(HTTPStatus.FORBIDDEN if protected else HTTPStatus.BAD_REQUEST, {"error": exc.code})
                     return
                 self._send_json(HTTPStatus.OK, {"removed": removed})
                 return
@@ -802,7 +817,7 @@ class _TaskHandler(BaseHTTPRequestHandler):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_json_object"})
                     return
                 # Never accept arbitrary worktree_path, validation_commands, or allow_unvalidated from HTTP clients.
-                if payload.get("worktree_path") or payload.get("validation_commands"):
+                if payload.get("worktree_path") or payload.get("validation_commands") or "validation_profile" in payload:
                     self._send_json(
                         HTTPStatus.FORBIDDEN,
                         {"error": "host_derived_delivery_inputs_required"},
@@ -858,6 +873,7 @@ class _TaskHandler(BaseHTTPRequestHandler):
                         repo_dir=binding.repo_dir,
                         delivery_root=delivery_root,
                         validation_commands=val_cmds or (),
+                        validation_profile=reg_entry.validation_profile if reg_entry else "",
                         target_branch=str(payload.get("target_branch") or ""),
                         allow_unvalidated=False,
                     )
@@ -1715,6 +1731,7 @@ def _handler_factory(
     publication_controller: PublicationController | None = None,
     coordinator: Any | None = None,
     local_client_session: Any | None = None,
+    project_picker: Callable | None = None,
     magpie_status: Callable | None = None,
     pool_monitor: Any | None = None,
     goal_quota_resets: Any | None = None,
@@ -1732,6 +1749,7 @@ def _handler_factory(
     ConfiguredHandler.router = router
     ConfiguredHandler.allowed_origin = allowed_origin
     ConfiguredHandler.local_client_session = local_client_session
+    ConfiguredHandler.project_picker = staticmethod(project_picker) if project_picker else None
     ConfiguredHandler.live_enabled = False
     ConfiguredHandler.lease_provider = (
         _CallableWrapper(lease_provider) if lease_provider else None

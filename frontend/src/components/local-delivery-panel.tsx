@@ -14,7 +14,7 @@ import type { Task } from "@/types";
 
 const FAILURE_REASONS: Record<string, string> = {
   validation_command_failed: "主机登记的校验命令没有通过：查看下方校验输出，修复后重新执行任务再交付。",
-  validation_commands_required: "主机没有为这个项目登记校验命令：请在主机的项目登记里配置后再交付。",
+  validation_commands_required: "请回到首页，点“选择本地项目”，重新选中此项目并设置交付检查。",
   no_deliverable_changes: "任务工作区里没有可交付的改动。",
   worktree_missing: "主机上已找不到这个任务的工作区，无法交付。",
   delivery_branch_already_exists: "交付分支已存在且内容不同：请在本地仓库里处理该分支后再交付。",

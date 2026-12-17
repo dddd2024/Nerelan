@@ -11,6 +11,7 @@ export interface RegisteredProject {
   repoDir: string;
   mode: string;
   defaultBranch: string;
+  validationLabel?: string;
 }
 
 export interface LocalDeliveryValidation {
@@ -99,8 +100,13 @@ export function localDeliveryRefusalMessage(status: number, code: string): strin
   return REFUSAL_MESSAGES[code] ?? httpErrorMessage(status, code);
 }
 
-export async function fetchRegisteredProjects(): Promise<RegisteredProject[]> {
-  if (_isMock()) return [];
+export interface RegisteredProjectCatalog {
+  projects: RegisteredProject[];
+  canChooseLocal: boolean;
+}
+
+export async function fetchProjectCatalog(): Promise<RegisteredProjectCatalog> {
+  if (_isMock()) return { projects: [], canChooseLocal: false };
   const response = await fetch(`${API_BASE}/api/projects`, {
     headers: { Accept: "application/json" },
   });
@@ -109,15 +115,67 @@ export async function fetchRegisteredProjects(): Promise<RegisteredProject[]> {
     throw new Error(httpErrorMessage(response.status, _code(payload, "")));
   }
   const projects = Array.isArray(payload.projects) ? payload.projects : [];
-  return projects
+  const registered = projects
     .filter((entry): entry is Record<string, unknown> => Boolean(entry) && typeof entry === "object")
     .map((entry) => ({
       repository: _text(entry.repository),
       repoDir: _text(entry.repo_dir),
       mode: _text(entry.mode),
       defaultBranch: _text(entry.default_branch),
+      ...(typeof entry.validation_label === "string" && { validationLabel: entry.validation_label }),
     }))
     .filter((project) => project.repository.includes("/"));
+  return { canChooseLocal: payload.can_choose_local === true, projects: registered };
+}
+
+export async function fetchRegisteredProjects(): Promise<RegisteredProject[]> {
+  return (await fetchProjectCatalog()).projects;
+}
+
+const PICKER_MESSAGES: Record<string, string> = {
+  project_picker_unavailable: "系统项目选择窗口不可用，请确认正在使用桌面主机，或手动填写已登记的仓库。",
+  project_picker_busy: "已有项目选择窗口打开，请先在系统窗口完成或取消选择。",
+  project_picker_timeout: "项目选择已超时，请关闭旧窗口后重试。",
+  repository_workspace_invalid: "请选择可用的 Git 项目根目录，包含 .git 的那一层。",
+  project_workspace_conflict: "与已有登记冲突。若已设置检查，请重新选择并沿用已有检查。",
+  local_project_head_required: "所选 Git 项目尚无提交，请先创建一次提交后重试。",
+  project_validation_unavailable: "验证配置不可用，请检查本机测试工具。",
+};
+
+export async function chooseLocalProject(): Promise<RegisteredProject | null> {
+  if (_isMock()) throw new Error(PICKER_MESSAGES.project_picker_unavailable);
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE}/api/projects/choose-local`, {
+      method: "POST",
+      headers: { Accept: "application/json", "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+  } catch {
+    throw new Error("无法连接主机，请检查桌面服务后重试。");
+  }
+  const payload = await _json(response).catch(() => {
+    throw new Error("主机响应无法读取，请重试或检查主机版本。");
+  });
+  if (!response.ok) {
+    throw new Error(PICKER_MESSAGES[_code(payload, "")] ?? "选择项目失败，请检查主机状态后重试。");
+  }
+  if (payload.project === null) return null;
+  const project = payload.project;
+  if (!project || typeof project !== "object" || Array.isArray(project)) {
+    throw new Error("主机返回的项目无效，请重试或检查主机版本。");
+  }
+  const entry = project as Record<string, unknown>;
+  if (typeof entry.repository !== "string" || !/^[^\s/]+\/[^\s/]+$/.test(entry.repository)
+      || typeof entry.repo_dir !== "string" || !entry.repo_dir.trim()
+      || entry.mode !== "local" || typeof entry.default_branch !== "string" || !entry.default_branch.trim()
+      || typeof payload.validation_label !== "string" || !payload.validation_label.trim()) {
+    throw new Error("主机返回的项目无效，请重试或检查主机版本。");
+  }
+  return {
+    repository: entry.repository, repoDir: entry.repo_dir, mode: entry.mode, defaultBranch: entry.default_branch,
+    validationLabel: payload.validation_label,
+  };
 }
 
 /** Registered local-mode projects; identity is the exact registered owner/repo. */

@@ -38,7 +38,10 @@ export async function forwardTaskRequest(request, config, { timeout } = {}) {
   // the scope; a premature client timeout loses the acknowledgement and
   // invites a duplicate Start. Bound it finitely, above the ordinary 10s.
   const isActivation = request.method === 'POST' && url.pathname === '/api/owner-window/activate';
-  const timeoutMs = timeout ?? (isLocalDelivery ? 310_000 : isActivation ? 120_000 : 10_000);
+  // The user can spend up to three minutes in the native folder dialog.
+  const isPicker = request.method === 'POST' && url.pathname === '/api/projects/choose-local';
+  // A catalog check can run for 600s. Leave time for Git and the final receipt.
+  const timeoutMs = timeout ?? (isLocalDelivery ? 660_000 : isPicker ? 210_000 : isActivation ? 120_000 : 10_000);
   const body = request.body == null ? Buffer.alloc(0) : Buffer.from(request.body);
   if (body.length > REQUEST_LIMIT) throw new Error('client_request_too_large');
   const type = request.headers?.['content-type'] ?? request.headers?.['Content-Type'];
