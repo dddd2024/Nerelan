@@ -1056,12 +1056,23 @@ class DurableExecutionService:
             heartbeat_window_ms=self.heartbeat_window_ms,
         )
         try:
-            return _hb.heartbeat_during(
+            outcome = _hb.heartbeat_during(
                 lambda: self._execute_single_with_lease(
                     task_id, workspace_root, lease,
                     preprepared_worktree=preprepared_worktree,
                 )
             )
+            # A one-shot task has no automatic resume. Once its own CLI has
+            # stopped and the call settled, release this exact lease. The
+            # coordinator still holds the claim until draft capture finishes.
+            if task_id in self.store._desktop_stops and not outcome.success:
+                from .goal_service import _explicit_cleanup_uncertainty, _unresolved_external_operations
+                with self.store._lock:
+                    final = self.store.get_task(task_id, event_limit=0)
+                    if (final.status in {"FAILED", "BLOCKED"} and not _explicit_cleanup_uncertainty(final)
+                            and not _unresolved_external_operations(self.store._conn, task_id)):
+                        self.store._release_durable_lease(lease.run_id, lease.owner, lease.epoch)
+            return outcome
         except _CrashSimulated:
             raise
         except Exception as exc:

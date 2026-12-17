@@ -1449,7 +1449,8 @@ class UnattendedCoordinator:
             ],
             **({"skipped_task_ids": [str(result.get("task_id", "")) for result in skipped]} if skipped else {}),
         }
-        failed = failures[0] if failures else None
+        # A confirmed stop is not a coordinator fault. Keep its actual unsuccessful result.
+        failed = next((item for item in failures if item.get("failure_classification") != "desktop_stopped"), None)
         if failed is not None and not self._last_error.startswith("goal_escalation_failed:"):
             # Never mask an escalation error raised while refreshing this batch's goals.
             self._last_error = f"task_unsuccessful:{failed.get('task_id', '')}"

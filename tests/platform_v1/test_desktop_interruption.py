@@ -142,3 +142,39 @@ def test_custom_plan_never_gets_the_ordinary_stop_shortcut(active):
     with local_drafts.desktop_execution(a.control, a.tid):
         with pytest.raises(TaskStoreError):
             local_drafts.stop_desktop_task(a.control, a.tid)
+
+
+@pytest.mark.parametrize("reason,pending", [("desktop_stopped", False), ("cleanup_unconfirmed", False),
+                                             ("desktop_stopped", True)])
+def test_only_confirmed_stop_releases_lease_and_offers_immediate_continuation(active, monkeypatch, reason, pending):
+    from reverse_agent.platform_v1 import durable_execution
+    from reverse_agent.platform_v1.task_runtime import ExecutorRouter
+
+    a = active
+    svc = durable_execution.DurableExecutionService(store=a.store, router=ExecutorRouter(),
+        execution_authority_sha="authorized", planning_sha="planned")
+    monkeypatch.setattr(durable_execution, "resolve_repository_workspace", lambda _: a.repo)
+    monkeypatch.setattr(svc, "_acquire_or_find_lease", lambda *args: a.lease)
+
+    def interrupt(*args, **kwargs):
+        if not pending:
+            op = a.store._conn.execute("SELECT operation_id FROM durable_external_operations").fetchone()[0]
+            a.store._reconcile_external_operation(operation_id=op, external_operation_id=op, result_state="failure",
+                run_id=a.lease.run_id, owner=a.owner, epoch=a.lease.epoch)
+        a.store.classify_failure(a.tid, classification=reason)
+        return SimpleNamespace(success=False)
+
+    monkeypatch.setattr(svc, "_execute_single_with_lease", interrupt)
+    with local_drafts.desktop_execution(a.control, a.tid):
+        svc.execute_durable_single(a.tid, workspace_root=str(a.root), lease_owner=a.owner)
+    local_drafts.preserve_desktop_draft(a.control, a.store.get_task(a.tid), str(a.root))
+    assert "assistant_recovery" not in a.goals.detail(a.goal.id)
+    a.control.complete_task_claim(window_id=a.window.id, task_id=a.tid, owner=a.owner, epoch=a.epoch, result="failed")
+    expected = not pending and reason == "desktop_stopped"
+    owner = a.store._conn.execute("SELECT lease_owner FROM durable_runs").fetchone()[0]
+    assert owner == ("" if expected else a.owner)
+    offer = a.goals.detail(a.goal.id).get("assistant_recovery")
+    if expected:
+        assert offer["issue"] == "stopped" and offer["file_count"] == 1
+    else:
+        assert not offer

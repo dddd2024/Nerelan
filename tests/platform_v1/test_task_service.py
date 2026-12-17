@@ -3279,3 +3279,14 @@ def test_every_followup_response_keeps_the_selected_local_source(task_server, mo
         assert status == 200, updated
         assert updated["local_source"] == selected
         created = updated
+
+
+def test_active_desktop_stop_rejects_fields_and_cannot_cancel_queued_work(task_server):
+    base, server = task_server
+    task = server.RequestHandlerClass.store.create_task(title="Not active")
+    route = f"/api/tasks/{task.id}/stop-local"
+    assert _req(base, "POST", route, {"task_id": task.id})[0] == 400
+    assert _req(base, "POST", route + "?force=1", {})[0] == 400
+    status, reply = _req(base, "POST", route, {})
+    assert status in {400, 409} and reply["error"] == "desktop_stop_unavailable"
+    assert server.RequestHandlerClass.store.get_task(task.id).status == "QUEUED"
