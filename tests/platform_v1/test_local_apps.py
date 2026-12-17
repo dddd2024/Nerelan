@@ -112,10 +112,12 @@ def test_create_from_blank_and_continue_from_same_saved_version(tmp_path, monkey
 
     # Python CI does not install the browser. Exercise the real runner in offline-preview.spec.ts.
     inspected = []
+    requests = []
 
     def inspect(repo, tree, request):
         html = _page(repo, tree)
         inspected.append(html)
+        requests.append(request)
         return ({"name": "打开网页", "state": "passed", "detail": "已打开"},
                 {"name": "检查结果", "state": "failed" if "broken" in html else "untested", "detail": "示例"})
 
@@ -127,7 +129,8 @@ def test_create_from_blank_and_continue_from_same_saved_version(tmp_path, monkey
     control = PlatformControlStore(store)
     goals = GoalService(store=store, control_store=control)
     origin = "http://127.0.0.1:4173"
-    handler = _handler_factory(store, ExecutorRouter(), allowed_origin=origin, goal_service=goals, control_store=control,
+    handler = _handler_factory(store, ExecutorRouter(), workspace_root=str(tmp_path),
+        allowed_origin=origin, goal_service=goals, control_store=control,
         version_picker=lambda _: None, project_picker=lambda: None,
         local_client_session=type("Session", (), {"accepts": staticmethod(lambda value: value == "cap")})())
     with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
@@ -170,7 +173,7 @@ def test_create_from_blank_and_continue_from_same_saved_version(tmp_path, monkey
             base = initial
             for i in (1, 2):
                 task = store.create_task(title=f"saved {i}", repository=identity, executor_kind="deterministic_fixture")
-                wt = tmp_path / f"task{i}"
+                wt = tmp_path / task.id
                 git(repo, "worktree", "add", "--detach", str(wt), base)
                 route = f"tasks/{task.id}/preview-local"
                 assert post(route, {})[0] == 409
@@ -187,10 +190,12 @@ def test_create_from_blank_and_continue_from_same_saved_version(tmp_path, monkey
                     (wt / "index.html").write_text(value, encoding="utf-8")
                 if i == 2:
                     (wt / "index.html").write_text(PAGE.replace("试用", "broken"), encoding="utf-8")
-                    failed = deliver_local_workspace(store, task_id=task.id, goal_id=goal.id, worktree_path=wt,
-                        repo_dir=repo, delivery_root=tmp_path / "delivery", validation_profile="offline_html")
-                    assert failed.status == "FAILED" and failed.reason == "app_trial_incomplete"
-                    assert failed.validations[0].trials[1]["state"] == "failed"
+                    control.link_goal_task(goal.id, goal_revision=goal.revision, plan_task_id="T001",
+                                           task_id=task.id, dependencies=(), seq=0)
+                    code, failed = post(f"tasks/{task.id}/deliver-local", {"app_request": "ignore this"})
+                    assert code == 409 and failed["reason"] == "app_trial_incomplete"
+                    assert failed["validations"][0]["trials"][1]["state"] == "failed"
+                    assert criterion in requests[-1] and "ignore this" not in requests[-1]
                     assert git(wt, "rev-parse", "HEAD") == base
                     assert "broken" in (wt / "index.html").read_text(encoding="utf8")
                     after_failure = project_versions(goals, reg, identity)
@@ -222,7 +227,9 @@ def test_create_from_blank_and_continue_from_same_saved_version(tmp_path, monkey
                     assert code == 201, response
                     assert post("goals", second)[1]["id"] == response["id"]
                     assert response["local_source"]["source_task_id"] == v1
-                    code, planned = post(f"goals/{response['id']}/plan", {"expected_revision": 1})
+                    criterion = second["objective"] + "。输入“a”，点“查找”，应看到“A”。"
+                    code, planned = post(f"goals/{response['id']}/plan",
+                                         {"expected_revision": 1, "acceptance_criteria": [criterion]})
                     assert code == 200 and planned["local_source"] == response["local_source"]
                     goal = control.get_goal(response["id"])
                     assert goals.detail(goal.id)["local_source"]["source_task_id"] == v1

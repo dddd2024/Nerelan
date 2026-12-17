@@ -72,3 +72,38 @@ test("uses working same-line controls before checking the newline boundary", asy
   expect(await run(html.replace("AI 助手|以下是", "作为一个 AI 助手|当然可以，以下是"))).toBe("passed");
   expect(await run(html.replace("AI 助手|以下是", "never"))).toBe("untested");
 });
+
+test("checks visible output and counts each requested example only once", async ({ browser }) => {
+  const example = '输入“abc”，点“转换”，应看到“ABC”';
+  const html = '<body><span hidden>ABC</span><input><button onclick="document.querySelector(\'output\').textContent=\'ABC\'">转换</button><output></output></body>';
+  const rows = await tryPage(browser, html, example + "\n" + example);
+  expect(rows.map((row: { state: string }) => row.state)).toEqual(["passed", "passed", "untested"]);
+  const wrong = html.replace("='ABC'", "='BAD'");
+  expect((await tryPage(browser, wrong, example))[1].state).toBe("failed");
+  expect((await tryPage(browser, html.replace(" hidden", ""), example))[1].state).toBe("untested");
+});
+
+test("handles reversed results and counts without assuming a non-priority finding", async ({ browser }) => {
+  const html = `<body><textarea></textarea><button>开始检查</button><button>全部</button><button>只看优先</button>
+    <p id="totals"></p><ol aria-label="检查结果"></ol><p role="status"></p>
+    <script>document.querySelector('button').onclick=()=>{
+      const list=document.querySelector('ol');
+      list.replaceChildren();
+      let dialogue=0, blanks=0;
+      for(const line of document.querySelector('textarea').value.split('\\n')) {
+        const phrase=line.match(/作为一个 AI 助手|当然可以，以下是/);
+        if(!phrase && !line.includes('待补充')) continue;
+        if(phrase) dialogue++; else blanks++;
+        const li=document.createElement('li');
+        li.textContent=(phrase?'对话残留 ':'未填占位符 ')+line;list.prepend(li);
+      }
+      document.getElementById('totals').textContent='未填占位符：'+blanks+'，对话残留：'+dialogue+'，优先复核：'+(dialogue+blanks);
+      document.querySelector('p[role=status]').textContent=list.children.length?'有结果':'未检出';
+    }</script></body>`;
+  const request = "检查对话残留、未填占位符，支持只看优先和优先复核总数。";
+  const results = async (doc: string) => Object.fromEntries((await tryPage(browser, doc, request))
+    .map((row: { name: string; state: string }) => [row.name, row.state]));
+  expect(await results(html)).toMatchObject({ 识别对话残留: "passed", 分行文字: "passed",
+    切换优先和全部: "untested", 优先项计数: "passed" });
+  expect((await results(html.replace("dialogue+blanks", "99"))).优先项计数).toBe("failed");
+});

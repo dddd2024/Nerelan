@@ -992,8 +992,7 @@ class _TaskHandler(BaseHTTPRequestHandler):
                     request = ""
                     if reg_entry and reg_entry.validation_profile == "offline_html" and goal_id != task_id:
                         goal = self.control_store.get_goal(goal_id)
-                        request = "\n".join([goal.objective, *(c for c in goal.acceptance_criteria
-                                                              if goal.objective not in c)])
+                        request = "\n".join((goal.objective, *goal.acceptance_criteria))
                     result = deliver_local_workspace(
                         self.store,
                         task_id=task_id,
