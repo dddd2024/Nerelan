@@ -6,6 +6,7 @@ import {
   activateOwnerWindow,
   fetchGoal,
   fetchOwnerWindowCard,
+  isPlanOnlyFixture,
   preflightOwnerWindow,
   PlatformClientError,
   type OwnerWindowCard,
@@ -103,6 +104,13 @@ function terminalCommand(card: OwnerWindowCard) {
  * not show. In the Owner's strict mode the card shows the terminal command.
  */
 export function StartCard({ goal }: { goal: PlatformGoal }) {
+  if (isPlanOnlyFixture(goal.executor_kind)) {
+    return (
+      <p role="status" className="text-sm text-ra-text-secondary">
+        无模型演练只能审阅计划，不能启动运行。需要执行时，请编辑目标配置并选择其他执行模式。
+      </p>
+    );
+  }
   // Each plan owns its activation and readback callbacks. Unmounting detaches late replies.
   return <PlanStart key={JSON.stringify([goal.id, goal.repository, goal.revision])} goal={goal} />;
 }

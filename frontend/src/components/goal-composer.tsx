@@ -9,6 +9,7 @@ import { useBindings } from "@/hooks/use-model-access";
 import { useRegisteredProjects } from "@/hooks/use-projects";
 import type { StartGoalInput } from "@/lib/goal-start-operation";
 import { cn } from "@/lib/cn";
+import { isPlanOnlyFixture } from "@/lib/platform-client";
 import { localProjects } from "@/lib/project-client";
 
 interface GoalComposerProps {
@@ -179,6 +180,7 @@ export function GoalComposer({
     });
   }
 
+  const planOnly = !draft.teamMode && isPlanOnlyFixture(draft.executorKind);
   const executionSummary = draft.teamMode
     ? "自动选择执行方式和模型"
     : `${{
@@ -305,6 +307,11 @@ export function GoalComposer({
         </button>
       </div>
 
+      {planOnly && (
+        <p role="status" className="px-3 pb-2 text-xs text-ra-text-secondary">
+          无模型演练可以保存草稿、生成和审阅计划，但不能启动运行。
+        </p>
+      )}
       {blockedReason ? (
         <p
           id="goal-composer-blocked"
@@ -407,7 +414,7 @@ export function GoalComposer({
             </div>
           </div>
 
-          <p className="text-xs text-ra-text-secondary">先保存草稿，审阅并批准后再启动。</p>
+          {!planOnly && <p className="text-xs text-ra-text-secondary">先保存草稿，审阅并批准后再启动。</p>}
         </div>
       </div>
     </form>
