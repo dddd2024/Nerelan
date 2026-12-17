@@ -122,6 +122,7 @@ export type GoalStatus =
 
 export interface PlatformGoal {
   id: string;
+  uses_default_plan_text?: boolean;
   title: string;
   objective: string;
   repository: string;
@@ -370,7 +371,11 @@ export interface PlatformBudgetSummary {
   stop_reason: string;
 }
 
+export type DesktopAssistant = "codex" | "claude_code";
+export type DesktopAssistantStatus = Partial<Record<DesktopAssistant, string>>;
+
 export interface PlatformStatus {
+  desktop_assistants?: DesktopAssistantStatus;
   magpie?: { status: string; reason: string; last_probe_at: string | null; model_count: number };
   service: string;
   instance?: { id: string; kind: string };
@@ -1345,6 +1350,17 @@ function mockAccountPool(): AccountPool {
 export async function fetchAccountPool(): Promise<AccountPool> {
   if (isMock()) return mockAccountPool();
   return request<AccountPool>("/api/platform/accounts");
+}
+
+export async function prepareDesktopAssistant(executor: DesktopAssistant) {
+  const result = await request<{ executor_kind: string; binding_ref: string; model_id: string }>(
+    `/api/desktop-assistants/${executor}`, { method: "POST", body: "{}" },
+  );
+  if (result?.executor_kind !== executor || typeof result.binding_ref !== "string" || !result.binding_ref.trim()
+      || typeof result.model_id !== "string" || !result.model_id.trim()) {
+    throw new PlatformClientError(0, "invalid_response");
+  }
+  return { executor, bindingRef: result.binding_ref, model: result.model_id };
 }
 
 export async function fetchPlatformStatus(): Promise<PlatformStatus> {

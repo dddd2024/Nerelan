@@ -1,22 +1,22 @@
 import { useEffect } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { CheckCircle2, Copy, FolderGit2, Loader2, XCircle } from "lucide-react";
-import { useDeliverLocal, useRegisteredProjects } from "@/hooks/use-projects";
+import { useDeliverLocal } from "@/hooks/use-projects";
 import { cn } from "@/lib/cn";
 import {
   LOCAL_DELIVERY_ELIGIBLE_STATUSES,
   LocalDeliveryRefusal,
   localProjects,
-  savedLocalDelivery,
+  type RegisteredProject,
   type LocalDeliveryReceipt,
 } from "@/lib/project-client";
 import type { Task } from "@/types";
 
 const FAILURE_REASONS: Record<string, string> = {
-  validation_command_failed: "主机登记的校验命令没有通过：查看下方校验输出，修复后重新执行任务再交付。",
-  validation_commands_required: "请回到首页，点“选择本地项目”，重新选中此项目并设置交付检查。",
-  no_deliverable_changes: "任务工作区里没有可交付的改动。",
-  worktree_missing: "主机上已找不到这个任务的工作区，无法交付。",
+  validation_command_failed: "项目检查没有通过，未保存新版本。请查看下方的失败原因。",
+  validation_commands_required: "请回到首页，点“选择本地项目”，重新选中此项目并设置保存前的检查。",
+  no_deliverable_changes: "这次任务没有可以保存的改动。",
+  worktree_missing: "这台电脑上找不到本次任务使用的项目副本，无法保存。",
   delivery_branch_already_exists: "交付分支已存在且内容不同：请在本地仓库里处理该分支后再交付。",
   delivery_branch_currently_checked_out: "交付分支正被本地仓库检出：切换到其他分支后再交付。",
   protected_or_invalid_delivery_branch: "交付分支名不可用：请在主机上检查分支设置。",
@@ -66,6 +66,7 @@ function ArtifactPath({ label, path, testId }: { label: string; path: string; te
 
 function DeliveryReceipt({ receipt }: { receipt: LocalDeliveryReceipt }) {
   const delivered = receipt.status === "DELIVERED";
+  const checksPassed = receipt.validations.length > 0 && receipt.validations.every(check => check.returncode === 0);
   return (
     <div data-testid="local-delivery-receipt" data-status={receipt.status} className="mt-2 space-y-2 text-xs">
       <p
@@ -76,64 +77,70 @@ function DeliveryReceipt({ receipt }: { receipt: LocalDeliveryReceipt }) {
           ? <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
           : <XCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />}
         <span title={receipt.reason}>
-          {delivered ? "已交付到本地仓库的新分支，可在本地审查后合并。" : failureText(receipt.reason)}
+          {delivered ? "新版本已单独保存在本机，原版本仍保留。" : failureText(receipt.reason)}
         </span>
       </p>
-      <dl className="space-y-1">
-        {receipt.branch ? (
-          <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1" data-testid="local-delivery-branch">
-            <dt className="text-ra-text-tertiary">分支：</dt>
-            <dd className="min-w-0 max-w-full break-all font-mono text-ra-text-secondary">{receipt.branch}</dd>
-            {receipt.commitSha ? <dd className="font-mono text-ra-text-tertiary">{receipt.commitSha.slice(0, 8)}</dd> : null}
-          </div>
+      {delivered && <p className="text-sm" data-testid="local-save-check">
+        {checksPassed ? "保存前的项目检查已通过。" : receipt.validations.length ? "保存记录中有未通过的检查，请查看详情。" : "保存记录中没有项目检查结果。"}
+        打开原文件夹时，看到的可能仍是旧版本。
+      </p>}
+      <details key={receipt.status} open={!delivered || !checksPassed} className="space-y-2">
+        <summary className="min-h-6 cursor-pointer text-sm">查看保存位置、改动文件和检查记录</summary>
+        <dl className="space-y-1">
+          {receipt.branch ? (
+            <div className="flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-1" data-testid="local-delivery-branch">
+              <dt className="text-ra-text-tertiary">分支：</dt>
+              <dd className="min-w-0 max-w-full break-all font-mono text-ra-text-secondary">{receipt.branch}</dd>
+              {receipt.commitSha ? <dd className="font-mono text-ra-text-tertiary">{receipt.commitSha.slice(0, 8)}</dd> : null}
+            </div>
+          ) : null}
+          {receipt.changedFiles.length ? (
+            <div className="flex items-baseline gap-2">
+              <dt className="shrink-0 text-ra-text-tertiary">变更文件（{receipt.changedFiles.length}）</dt>
+              <dd className="min-w-0 break-all text-ra-text-secondary">{receipt.changedFiles.join("、")}</dd>
+            </div>
+          ) : null}
+          <ArtifactPath label="补丁" path={receipt.patchPath} testId="local-delivery-patch-path" />
+          <ArtifactPath label="交付清单" path={receipt.manifestPath} testId="local-delivery-manifest-path" />
+        </dl>
+        {receipt.patchPath || receipt.manifestPath ? (
+          <p data-testid="local-delivery-open-hint" className="text-ra-text-tertiary">
+            复制路径，在这台电脑的文件管理器或编辑器中打开。
+          </p>
         ) : null}
-        {receipt.changedFiles.length ? (
-          <div className="flex items-baseline gap-2">
-            <dt className="text-ra-text-tertiary">变更文件：</dt>
-            <dd className="text-ra-text-secondary">{receipt.changedFiles.length} 个</dd>
-          </div>
+        {receipt.validations.length ? (
+          <ul data-testid="local-delivery-validations" aria-label="交付校验" className="space-y-1">
+            {receipt.validations.map((validation, index) => {
+              const passed = validation.returncode === 0;
+              return (
+                <li key={`${index}-${validation.command.join(" ")}`} data-testid={`local-delivery-validation-${index}`} className="space-y-0.5">
+                  <p className={cn(passed ? "text-ra-text-secondary" : "text-ra-status-error")}>
+                    {passed ? "通过" : `失败（退出码 ${validation.returncode}）`} ·{" "}
+                    <code className="font-mono">{validation.command.join(" ")}</code> · {validation.durationMs} 毫秒
+                  </p>
+                  {validation.stdoutExcerpt || validation.stderrExcerpt ? (
+                    <pre className="max-h-40 overflow-auto whitespace-pre-wrap rounded border border-ra-border bg-ra-base p-2 font-mono text-ra-text-tertiary">
+                      {passed ? validation.stdoutExcerpt || validation.stderrExcerpt : validation.stderrExcerpt || validation.stdoutExcerpt}
+                    </pre>
+                  ) : null}
+                </li>
+              );
+            })}
+          </ul>
         ) : null}
-        <ArtifactPath label="补丁" path={receipt.patchPath} testId="local-delivery-patch-path" />
-        <ArtifactPath label="交付清单" path={receipt.manifestPath} testId="local-delivery-manifest-path" />
-      </dl>
-      {receipt.patchPath || receipt.manifestPath ? (
-        <p data-testid="local-delivery-open-hint" className="text-ra-text-tertiary">
-          复制路径，在主机的文件管理器或编辑器中打开。
-        </p>
-      ) : null}
-      {receipt.validations.length ? (
-        <ul data-testid="local-delivery-validations" aria-label="交付校验" className="space-y-1">
-          {receipt.validations.map((validation, index) => {
-            const passed = validation.returncode === 0;
-            return (
-              <li key={`${index}-${validation.command.join(" ")}`} data-testid={`local-delivery-validation-${index}`} className="space-y-0.5">
-                <p className={cn(passed ? "text-ra-text-secondary" : "text-ra-status-error")}>
-                  {passed ? "通过" : `失败（退出码 ${validation.returncode}）`} ·{" "}
-                  <code className="font-mono">{validation.command.join(" ")}</code> · {validation.durationMs} 毫秒
-                </p>
-                {!passed && (validation.stderrExcerpt || validation.stdoutExcerpt) ? (
-                  <pre className="max-h-40 overflow-auto whitespace-pre-wrap rounded border border-ra-border bg-ra-base p-2 font-mono text-ra-text-tertiary">
-                    {validation.stderrExcerpt || validation.stdoutExcerpt}
-                  </pre>
-                ) : null}
-              </li>
-            );
-          })}
-        </ul>
-      ) : null}
+      </details>
     </div>
   );
 }
 
-export function LocalDeliveryPanel({ task }: { task: Task }) {
-  return <TaskLocalDelivery key={task.id} task={task} />;
-}
-
-function TaskLocalDelivery({ task }: { task: Task }) {
-  const projectsQuery = useRegisteredProjects();
+export function LocalDeliveryPanel({ task, projects, saved, eligible }: {
+  task: Task;
+  projects?: RegisteredProject[];
+  saved: LocalDeliveryReceipt | null;
+  eligible: boolean;
+}) {
   const delivery = useDeliverLocal();
   const queryClient = useQueryClient();
-  const saved = savedLocalDelivery(task);
   const receipt = saved ?? delivery.data;
   const error = delivery.error;
   const outcomeUnknown = Boolean(error) && !receipt && (
@@ -147,9 +154,8 @@ function TaskLocalDelivery({ task }: { task: Task }) {
     }, 4000);
     return () => window.clearInterval(interval);
   }, [outcomeUnknown, queryClient, task.id]);
-  const eligible = localDeliveryEligible(task, projectsQuery.data);
   if (!eligible && !saved) return null;
-  const project = localProjects(projectsQuery.data).find((entry) => entry.repository === task.repository);
+  const project = localProjects(projects).find((entry) => entry.repository === task.repository);
   return (
     <section data-testid="task-local-delivery" aria-label="交付到本地" className="rounded-lg border border-ra-border bg-ra-tertiary/30 px-3 py-2">
       <div className="flex flex-wrap items-center gap-2">
@@ -167,18 +173,18 @@ function TaskLocalDelivery({ task }: { task: Task }) {
           {delivery.isPending
             ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
             : <FolderGit2 className="h-4 w-4" aria-hidden="true" />}
-          {delivery.isPending ? "正在交付到本地…" : outcomeUnknown ? "重试交付" : "交付到本地仓库"}
+          {delivery.isPending ? "正在检查并保存…" : outcomeUnknown ? "重新尝试保存" : "检查并保存到本机"}
         </button> : null}
-        <span className="min-w-0 truncate text-xs text-ra-text-tertiary" title={project?.repoDir}>
-          {task.repository}{project?.repoDir ? ` · ${project.repoDir}` : ""}
+        <span className="min-w-0 truncate text-xs text-ra-text-tertiary" title={task.repository}>
+          {project?.repoDir || task.repository}
         </span>
       </div>
       {eligible && !saved && !delivery.data ? (
-        <p className="mt-1 text-xs text-ra-text-tertiary">主机校验通过后会创建本地交付分支。</p>
+        <p className="mt-1 text-xs text-ra-text-tertiary">将在这台电脑上运行项目检查，通过后单独保存新版本。</p>
       ) : null}
       {outcomeUnknown ? (
         <p role="status" data-testid="local-delivery-pending-receipt" className="mt-2 text-sm text-ra-status-warning">
-          主机尚未确认交付结果。此处会刷新任务收据。
+          还没收到保存结果，正在自动查询。请先查看任务记录，避免重复保存。
         </p>
       ) : null}
       {error && !outcomeUnknown && !saved ? (

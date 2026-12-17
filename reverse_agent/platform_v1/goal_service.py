@@ -480,6 +480,13 @@ def goal_to_dict(goal: GoalRecord, *, links: Sequence[Mapping[str, Any]] = ()) -
     payload["tasks"] = [dict(item) for item in goal.tasks]
     payload["acceptance_criteria"] = list(goal.acceptance_criteria)
     payload["task_links"] = [dict(item) for item in links]
+    # Only offer a plain-language summary of the unchanged built-in wording.
+    # Keep the stored plan, the user's edits and all execution inputs intact.
+    if (goal.status in {"PLANNED", "APPROVED"} and len(goal.tasks) == 1
+            and tuple(goal.acceptance_criteria) == GoalService._derive_acceptance(goal.objective)):
+        default, = GoalService._derive_tasks(goal, goal.acceptance_criteria)
+        if (goal.tasks[0].get("title"), goal.tasks[0].get("instruction")) == (default.title, default.instruction):
+            payload["uses_default_plan_text"] = True
     # COMPLETED aggregates execution, not functional or remote acceptance.
     payload["completion_scope"] = "EXECUTION_ONLY"
     payload["remote_acceptance"] = "NOT_OBSERVED"
@@ -3497,7 +3504,8 @@ class GoalService:
             "Changed paths and external operations remain inside the active policy.",
         )
 
-    def _derive_tasks(self, goal: GoalRecord, criteria: Sequence[str]) -> tuple[PlannedTask, ...]:
+    @staticmethod
+    def _derive_tasks(goal: GoalRecord, criteria: Sequence[str]) -> tuple[PlannedTask, ...]:
         acceptance = "; ".join(criteria)
         return (
             PlannedTask(

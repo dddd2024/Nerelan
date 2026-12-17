@@ -4,10 +4,10 @@ import { runtimeExplanation } from "@/lib/runtime-labels";
 /** Short user-facing copy over machine status; original identifiers remain in diagnostics. */
 // The host's next-action sentences (task_service._map_task_to_frontend), in the Owner's words.
 const HOST_ACTIONS: Record<string, string> = {
-  "Waiting for executor dispatch": "排队中：等待执行窗口派发",
+  "Waiting for executor dispatch": "排队中，正在等待安排任务",
   "Executor running": "正在执行",
   "Owner review of functionally validated result": "功能检查已通过，等你审查",
-  "Owner review; functional acceptance evidence still required": "等你审查（还缺功能验收证据）",
+  "Owner review; functional acceptance evidence still required": "请查看改动，确认功能是否符合要求",
 };
 
 export function taskActionCopy(value: string | undefined, locale: UiLocale = uiLocale()): string {

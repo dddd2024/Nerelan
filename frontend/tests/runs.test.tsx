@@ -186,7 +186,7 @@ describe("Agent Runs page", () => {
     expect(failure).toHaveTextContent("模型不可用：请检查模型权限或选择其他可用模型。");
     expect(failure).toHaveAttribute("title", run.failure_classification);
     const stop = screen.getByTestId("run-stop-reason-task-http-explained");
-    expect(stop).toHaveTextContent("授权窗口已到期：请由负责人启用新的授权窗口后再继续。");
+    expect(stop).toHaveTextContent("允许运行的时间已到：请先查看进度，需要继续时请负责人重新授权。");
     expect(stop).toHaveAttribute("title", "window_expired");
   });
 

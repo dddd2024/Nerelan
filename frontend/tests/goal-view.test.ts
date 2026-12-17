@@ -82,7 +82,7 @@ describe("goal state", () => {
 describe("review findings on #1493", () => {
   it("calls a PR opened only when one was", () => {
     const ready = (publication?: unknown) => goalState(goal({ status: "COMPLETED", task_links: [link("READY_FOR_REVIEW", { publication } as Partial<PlatformGoalTaskLink>)] }));
-    expect(ready({ status: "PUSHED", pr_number: 0 }).detail).toBe("执行完成，等你审查结果");
+    expect(ready({ status: "PUSHED", pr_number: 0 }).detail).toBe("请打开任务，查看改动和检查结果");
     expect(ready({ status: "COMPLETE", pr_number: 77 }).detail).toBe("已开 Draft PR，等你审查");
   });
 

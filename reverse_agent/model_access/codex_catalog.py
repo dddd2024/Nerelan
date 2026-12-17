@@ -16,7 +16,7 @@ from ..platform_v1.task_runtime import ExecutorRuntimeError
 MAX_FRAME = 256 * 1024
 
 
-def list_chatgpt_models(*, timeout: float = 8, exe: str | None = None) -> list[str] | None:
+def list_chatgpt_models(*, timeout: float = 8, exe: str | None = None, prefer_default: bool = False) -> list[str] | None:
     """Read through the native app-server. An unusable observation returns None."""
     deadline = time.monotonic() + timeout
     job = proc = reader = None
@@ -38,7 +38,7 @@ def list_chatgpt_models(*, timeout: float = 8, exe: str | None = None) -> list[s
         reader = threading.Thread(target=_read_frames, args=(proc, lines),
                                   name="nerelan-codex-catalog-read", daemon=True)
         reader.start()
-        models = _list_models(proc, deadline, lines)
+        models = _list_models(proc, deadline, lines, prefer_default=prefer_default)
     except (ExecutorRuntimeError, OSError, ValueError, queue.Empty):
         pass
     finally:
@@ -90,7 +90,7 @@ def _read_frames(proc: subprocess.Popen[bytes], lines: queue.Queue[bytes | None]
 
 
 def _list_models(proc: subprocess.Popen[bytes], deadline: float,
-                 lines: queue.Queue[bytes | None]) -> list[str] | None:
+                 lines: queue.Queue[bytes | None], *, prefer_default: bool = False) -> list[str] | None:
     def send(message: dict) -> None:
         proc.stdin.write(json.dumps(message).encode() + b"\n")
         proc.stdin.flush()
@@ -117,6 +117,7 @@ def _list_models(proc: subprocess.Popen[bytes], deadline: float,
     if not isinstance(account, dict) or account.get("type") != "chatgpt":
         return None
     ids = []
+    preferred = None
     cursor = None
     for identity in range(2, 5):
         params = {"limit": 100, "includeHidden": False}
@@ -131,10 +132,12 @@ def _list_models(proc: subprocess.Popen[bytes], deadline: float,
                 continue
             try:
                 ids.append(validate_codex_model(row.get("model")))
+                if prefer_default and row.get("isDefault") is True and preferred is None:
+                    preferred = ids[-1]
             except ExecutorRuntimeError:
                 continue
         if not cursor:
-            return list(dict.fromkeys(ids))
+            return list(dict.fromkeys(([preferred] if preferred else []) + ids))
         if not isinstance(cursor, str) or len(cursor) > 200:
             return None
     return None

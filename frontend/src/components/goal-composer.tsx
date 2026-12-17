@@ -1,11 +1,15 @@
 import {
   ArrowUp,
   Bot,
+  FolderOpen,
   GitBranch,
   Settings2,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useBindings } from "@/hooks/use-model-access";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { BINDINGS_QUERY_KEY, CONNECTIONS_QUERY_KEY, EXECUTORS_QUERY_KEY, useBindings } from "@/hooks/use-model-access";
+import { DesktopAssistants } from "@/components/desktop-assistants";
+import { prepareDesktopAssistant, type DesktopAssistantStatus } from "@/lib/platform-client";
 import { useChooseLocalProject, useRegisteredProjects } from "@/hooks/use-projects";
 import type { StartGoalInput } from "@/lib/goal-start-operation";
 import { cn } from "@/lib/cn";
@@ -14,6 +18,7 @@ import { localProjects } from "@/lib/project-client";
 interface GoalComposerProps {
   /** One-line form for the composer docked under a goal thread. */
   compact?: boolean;
+  assistantStatus?: DesktopAssistantStatus;
   placeholder?: string;
   /** Changes when the Owner asks for a new goal: the text box takes focus. */
   focusKey?: unknown;
@@ -22,6 +27,7 @@ interface GoalComposerProps {
 }
 
 interface GoalComposerDraft extends StartGoalInput {
+  desktopChoice?: boolean;
   confirmed: boolean;
 }
 
@@ -85,6 +91,7 @@ function readDraft(): GoalComposerDraft {
       operationId: parsed.operationId,
       confirmed: parsed.confirmed,
       teamMode: parsed.teamMode === true,
+      desktopChoice: parsed.desktopChoice === true,
     };
   } catch {
     try {
@@ -125,6 +132,7 @@ export function GoalComposer({
   busy,
   onSubmit,
   compact = false,
+  assistantStatus,
   placeholder = "让 Nerelan 做点什么…",
   focusKey,
 }: GoalComposerProps) {
@@ -140,6 +148,16 @@ export function GoalComposer({
   const bindingsQuery = useBindings();
   const projectsQuery = useRegisteredProjects();
   const picker = useChooseLocalProject();
+  const queryClient = useQueryClient();
+  const assistant = useMutation({
+    mutationFn: prepareDesktopAssistant,
+    retry: false,
+    onSettled: async () => {
+      await Promise.all([BINDINGS_QUERY_KEY, CONNECTIONS_QUERY_KEY, EXECUTORS_QUERY_KEY, ["platform", "status"]]
+        .map((queryKey) => queryClient.invalidateQueries({ queryKey })));
+    },
+  });
+  const showAssistants = !compact && assistantStatus && Object.keys(assistantStatus).length > 0;
   const pickingRef = useRef(false);
   // Host-registered local projects; picking one keeps its exact owner/repo identity.
   const registeredLocalProjects = useMemo(() => localProjects(projectsQuery.data), [projectsQuery.data]);
@@ -176,6 +194,7 @@ export function GoalComposer({
   function editDraft(patch: Partial<GoalComposerDraft>) {
     replaceDraft({
       ...draftRef.current,
+      ...(patch.bindingRef !== undefined && { desktopChoice: false }),
       ...patch,
       operationId: createOperationId(),
     });
@@ -194,11 +213,12 @@ export function GoalComposer({
   const bindingMissing = needsBinding && draft.bindingRef.trim().length === 0;
   const objectiveLength = draft.objective.trim().length;
   const repositoryReady = draft.repository.includes("/");
+  const selecting = picker.isPending || assistant.isPending;
   const ready =
     objectiveLength >= 8 &&
     repositoryReady &&
     !bindingMissing &&
-    !busy && !picker.isPending;
+    !busy && !selecting;
 
   /*
    * A disabled submit button with no stated reason is a dead end: the user
@@ -275,10 +295,26 @@ export function GoalComposer({
         />
 
       </div>
+      {showAssistants && (
+        <DesktopAssistants
+          status={assistantStatus}
+          selected={draft.desktopChoice && draft.bindingRef ? draft.executorKind : undefined}
+          disabled={busy || selecting}
+          pending={assistant.isPending ? assistant.variables : undefined}
+          error={assistant.error}
+          onChoose={(executor) => assistant.mutate(executor, {
+            onSuccess: ({ executor, bindingRef }) => {
+              setBindingTouched(true);
+              editDraft({ teamMode: false, executorKind: executor, bindingRef, desktopChoice: true });
+            },
+          })}
+        />
+      )}
       {/* One quiet card, as agent chats have it: the details live behind 高级. */}
       <div className="flex items-center gap-1.5 px-2 pb-2">
         <button
           type="button"
+          disabled={selecting}
           aria-expanded={optionsOpen}
           aria-controls="goal-composer-advanced"
           onClick={() => setOptionsOpen((value) => !value)}
@@ -290,8 +326,8 @@ export function GoalComposer({
         {!compact && projectsQuery.canChooseLocal ? (
           <button
             type="button"
-            disabled={busy || picker.isPending}
-            className="h-9 shrink-0 rounded-lg px-2 text-xs text-ra-text-secondary hover:bg-ra-light/60 hover:text-ra-text focus-visible:ring-2 focus-visible:ring-ra-accent disabled:opacity-50"
+            disabled={busy || selecting}
+            className="h-9 shrink-0 rounded-lg px-2 text-sm text-ra-text hover:bg-ra-light/60 focus-visible:ring-2 focus-visible:ring-ra-accent disabled:opacity-50"
             onClick={() => {
               if (busy || pickingRef.current) return;
               pickingRef.current = true;
@@ -304,29 +340,46 @@ export function GoalComposer({
               });
             }}
           >
-            选择本地项目
+            <FolderOpen aria-hidden className="mr-1 inline h-4 w-4" />选择本地项目
           </button>
         ) : null}
-        <span data-testid="goal-composer-execution-summary" className="min-w-0 flex-1 truncate text-xs text-ra-text-tertiary" title={executionSummary}>
-          {draft.repository}{compact ? "" : ` · ${executionSummary}`}
+        <span data-testid="goal-composer-execution-summary" className="min-w-0 flex-1 truncate text-xs text-ra-text-tertiary" title={showAssistants && !optionsOpen ? draft.repository : executionSummary}>
+          {showAssistants && !optionsOpen
+            ? (selectedLocalProject?.repoDir.split(/[\\/]/).pop() || draft.repository)
+            : draft.repository}
+          {showAssistants && !optionsOpen && !draft.desktopChoice && !draft.teamMode && " · 手动设置"}
+          {!compact && (!showAssistants || optionsOpen) && ` · ${executionSummary}`}
         </span>
         <button
           type="submit"
           disabled={!ready}
-          aria-label="创建并审阅目标"
+          aria-label={showAssistants ? "下一步，保存需求并查看计划" : "创建并审阅目标"}
           aria-describedby={blockedReason ? "goal-composer-blocked" : undefined}
-          title={blockedReason ?? "创建并审阅目标"}
+          title={blockedReason ?? (showAssistants ? "保存需求并查看计划" : "创建并审阅目标")}
           className={cn(
-            "inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition",
+            "inline-flex h-9 shrink-0 items-center justify-center rounded-full transition",
+            showAssistants ? "gap-1 px-3 text-sm font-medium" : "w-9",
             ready
               ? "bg-ra-accent text-ra-base hover:bg-ra-accent-hover"
               : "bg-ra-tertiary/60 text-ra-text-tertiary",
           )}
         >
+          {showAssistants && <span>下一步</span>}
           <ArrowUp className="h-4 w-4" aria-hidden="true" />
         </button>
       </div>
 
+      {showAssistants && !optionsOpen && (
+        <div className="px-3 pb-3 text-xs leading-5 text-ra-text-secondary">
+          {selectedLocalProject && (
+            <details>
+              <summary className="cursor-pointer">查看文件夹和保存前的检查</summary>
+              <p className="break-all">{selectedLocalProject.repoDir} · {selectedLocalProject.validationLabel}</p>
+            </details>
+          )}
+          <p>{!selectedLocalProject && "要修改电脑上的文件，请先选择本地项目。"}确认计划后才会开始工作。</p>
+        </div>
+      )}
       {picker.isPending ? (
         <p role="status" className="px-3 pb-2 text-xs text-ra-text-secondary">请在系统窗口选择本地 Git 项目，或取消选择。</p>
       ) : picker.error ? (
@@ -355,7 +408,7 @@ export function GoalComposer({
 
       <div
         data-testid="goal-composer-options"
-        hidden={!optionsOpen && !registeredLocalProjects.length}
+        hidden={!optionsOpen && (showAssistants || !registeredLocalProjects.length)}
         className="border-t border-ra-border/60 px-3 py-2.5"
       >
         <div className="flex flex-col gap-2.5 xl:flex-row xl:items-center xl:justify-between">
@@ -364,7 +417,7 @@ export function GoalComposer({
               <GitBranch className="h-3.5 w-3.5" aria-hidden="true" />
               <input
                 aria-label="仓库"
-                disabled={picker.isPending}
+                disabled={selecting}
                 value={draft.repository}
                 list={registeredLocalProjects.length ? "goal-composer-projects" : undefined}
                 onChange={(event) => editDraft({ repository: event.target.value })}
@@ -391,6 +444,7 @@ export function GoalComposer({
                 <Bot className="h-3.5 w-3.5" aria-hidden="true" />
                 <select
                   aria-label="执行模式"
+                  disabled={selecting}
                   value={draft.teamMode ? "agent_team" : draft.executorKind}
                   onChange={(event) =>
                     editDraft(event.target.value === "agent_team"
@@ -410,6 +464,7 @@ export function GoalComposer({
                 <>
                   <input
                     aria-label="模型绑定"
+                    disabled={selecting}
                     value={draft.bindingRef}
                     list="goal-composer-bindings"
                     onChange={(event) => {
@@ -436,7 +491,7 @@ export function GoalComposer({
             </div>
           </div>
 
-          <p className="text-xs text-ra-text-secondary">先保存草稿，审阅并批准后再启动。</p>
+          <p className="text-xs text-ra-text-secondary">先保存草稿，确认计划后再开始。</p>
         </div>
       </div>
     </form>
