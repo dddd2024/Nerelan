@@ -48,7 +48,9 @@ export function PlanSteps({ goal, deliveryCheck, offlineApp }: { goal: PlatformG
                 ) : null}
                 <ul className="mt-2 space-y-1 text-xs leading-5 text-ra-text-tertiary">
                   <li>{after.length ? `在${after.join("、")}之后进行` : "可以最先开始"}</li>
-                  <li>{checksText(task, deliveryCheck)}</li>
+                  <li>{offlineApp && !task.validation_checks?.length
+                    ? "保存前会在后台打开网页并试用。结果会列出通过、有问题和没测的项目。"
+                    : checksText(task, deliveryCheck)}</li>
                 </ul>
               </li>
             );

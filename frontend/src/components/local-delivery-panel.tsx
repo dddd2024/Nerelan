@@ -9,6 +9,8 @@ import {
   LocalDeliveryRefusal,
   exportLocalVersion,
   previewLocalApp,
+  lastTrialFailure,
+  type TrialRow,
   type LocalVersion,
   type VersionRef,
   localProjects,
@@ -18,6 +20,7 @@ import {
 import type { Task } from "@/types";
 
 const FAILURE_REASONS: Record<string, string> = {
+  app_trial_incomplete: "本次没有保存为可用版本，做好的文件仍在。",
   validation_command_failed: "项目检查没有通过，未保存新版本。请查看下方的失败原因。",
   validation_commands_required: "请回到首页，点“选择本地项目”，重新选中此项目并设置保存前的检查。",
   no_deliverable_changes: "这次任务没有可以保存的改动。",
@@ -116,10 +119,44 @@ export function VersionActions({ receipt, view = "detail", canTry = true, offlin
   );
 }
 
+export function TrialReport({ rows }: { rows: TrialRow[] }) {
+  if (!rows.length) return null;
+  const failed = rows.filter(row => row.state === "failed");
+  const untested = rows.filter(row => row.state === "untested");
+  const passed = rows.filter(row => row.state === "passed");
+  return (
+    <section aria-label="自动试用结果" className="my-3 space-y-2 border-y border-ra-border/70 py-3 text-sm">
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-medium">
+        <h3 className="text-ra-text">自动试用</h3>
+        <span className="text-ra-status-success">通过 {passed.length} 项</span>
+        <span className={failed.length ? "text-ra-status-error" : "text-ra-text-secondary"}>有问题 {failed.length} 项</span>
+        <span className="text-ra-text-secondary">未测 {untested.length} 项</span>
+      </div>
+      {[...failed, ...untested].map((row, index) => (
+        <p key={index} className="break-words leading-5 text-ra-text-secondary">
+          <strong className={cn("mr-2 font-medium", row.state === "failed" ? "text-ra-status-error" : "text-ra-text")}>
+            {row.state === "failed" ? "有问题" : "未测"} · {row.name}
+          </strong>{row.detail}
+        </p>
+      ))}
+      {passed.length > 0 && <details>
+        <summary className="cursor-pointer text-xs text-ra-text-secondary">查看通过的项目</summary>
+        <ul className="mt-2 space-y-1.5">
+          {passed.map((row, index) => <li key={index} className="flex gap-2">
+            <CheckCircle2 aria-hidden className="mt-0.5 size-4 shrink-0 text-ra-status-success" />
+            <span className="break-words text-ra-text-secondary"><span className="mr-2 text-ra-text">{row.name}</span>{row.detail}</span>
+          </li>)}
+        </ul>
+      </details>}
+    </section>
+  );
+}
+
 function DeliveryReceipt({ receipt, canExport, offline }: {
   receipt: LocalDeliveryReceipt; canExport: boolean; offline: boolean;
 }) {
   const delivered = receipt.status === "DELIVERED";
+  const trials = receipt.validations.flatMap(check => check.trials ?? []);
   const checksPassed = receipt.validations.length > 0 && receipt.validations.every(check => check.returncode === 0);
   return (
     <div data-testid="local-delivery-receipt" data-status={receipt.status} className="mt-2 space-y-2 text-xs">
@@ -134,12 +171,13 @@ function DeliveryReceipt({ receipt, canExport, offline }: {
           {delivered ? receipt.firstVersion ? "小工具已保存在本机。" : "新版本已单独保存在本机，原版本仍保留。" : failureText(receipt.reason)}
         </span>
       </p>
-      {delivered && <p className="text-sm" data-testid="local-save-check">
+      <TrialReport rows={trials} />
+      {delivered && !trials.length && <p className="text-sm" data-testid="local-save-check">
         {checksPassed ? offline ? "页面结构和脚本语法检查通过。" : "保存前的项目检查已通过。" : receipt.validations.length ? "保存记录中有未通过的检查，请查看详情。" : "保存记录中没有项目检查结果。"}
         {offline ? "请试用后确认功能是否符合要求。" : "打开原文件夹时，看到的可能仍是旧版本。"}
       </p>}
       {delivered && canExport && <VersionActions key={receipt.commitSha} receipt={receipt} offline={offline} />}
-      <details key={receipt.status} open={!delivered || !checksPassed} className="space-y-2">
+      <details key={receipt.status} open={!trials.length && (!delivered || !checksPassed)} className="space-y-2">
         <summary className="min-h-6 cursor-pointer text-sm">查看保存位置、改动文件和检查记录</summary>
         <dl className="space-y-1">
           {receipt.branch ? (
@@ -199,6 +237,7 @@ export function LocalDeliveryPanel({ task, projects, saved, eligible, canExport 
   const queryClient = useQueryClient();
   const receipt = saved ?? delivery.data;
   const error = delivery.error;
+  const previous = !receipt && !delivery.isPending ? lastTrialFailure(task) : [];
   const outcomeUnknown = Boolean(error) && !receipt && (
     !(error instanceof LocalDeliveryRefusal)
     || [408, 502, 503, 504].includes(error.status) || error.code === "local_delivery_in_progress"
@@ -229,15 +268,20 @@ export function LocalDeliveryPanel({ task, projects, saved, eligible, canExport 
           {delivery.isPending
             ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
             : <FolderGit2 className="h-4 w-4" aria-hidden="true" />}
-          {delivery.isPending ? "正在检查并保存…" : outcomeUnknown ? "重新尝试保存" : "检查并保存到本机"}
+          {delivery.isPending ? (project?.offlineApp ? "正在后台打开网页并试用…" : "正在检查并保存…")
+            : outcomeUnknown ? "重新尝试保存" : "检查并保存到本机"}
         </button> : null}
         <span className="min-w-0 truncate text-xs text-ra-text-tertiary" title={task.repository}>
           {project?.offlineApp ? "本机离线小工具" : project?.repoDir || task.repository}
         </span>
       </div>
-      {eligible && !saved && !delivery.data ? (
+      {!!previous.length && project?.offlineApp && <>
+        <p className="mt-2 text-sm">上次没有保存为可用版本，做好的文件仍在。</p>
+        <TrialReport rows={previous} />
+      </>}
+      {eligible && !saved && !delivery.data && !delivery.isPending && !previous.length ? (
         <p className="mt-1 text-xs text-ra-text-tertiary">{project?.offlineApp
-          ? "保存前会检查网页结构和脚本语法。保存后点“打开试用”，检查功能是否符合要求。"
+          ? "保存前会在后台打开网页，用示例试一遍。发现问题会保留文件，暂不替换可用版本。"
           : "将在这台电脑上运行项目检查，通过后单独保存新版本。"}</p>
       ) : null}
       {outcomeUnknown ? (

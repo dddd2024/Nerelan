@@ -382,7 +382,7 @@ export function GoalComposer({
             </details>
           )}
           <p>{selectedLocalProject?.offlineApp
-            ? "制作一个不联网的小工具。保存后可以直接试用，也可以继续修改。"
+            ? "制作一个不联网的小工具。想让它自动核对结果，可以写「输入“abc”，点“转换”，应看到“ABC”」。"
             : !selectedLocalProject && "要修改电脑上的文件，请先选择本地项目。"}确认计划后才会开始工作。</p>
         </div>
       )}

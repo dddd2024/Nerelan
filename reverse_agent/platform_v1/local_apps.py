@@ -172,3 +172,24 @@ def preview_app(task, registry: Path) -> dict:
         return {"task_id": task.id, "commit_sha": sha, "html": _page(repo, sha)}
     except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as exc:
         raise RepositoryWorkspaceError("app_preview_unavailable") from exc
+
+
+def trial_app(repo: Path, tree: str, request: str) -> tuple[dict, ...]:
+    """Give the trusted runner the exact candidate, never a mutable path or a client-supplied script."""
+    from .trusted_client import client_environment
+
+    runner = Path(__file__).resolve().parents[2] / "frontend" / "nerelan-offline-trial.mjs"
+    try:
+        payload = json.dumps({"html": _page(repo, tree), "request": request}, ensure_ascii=False)
+        result = subprocess.run([shutil.which("node") or "node", str(runner)], cwd=runner.parent,
+                                input=payload.encode("utf-8"), env=client_environment(), capture_output=True,
+                                check=True, timeout=45, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        rows = json.loads(result.stdout)
+        if (isinstance(rows, list) and 0 < len(rows) <= 20 and all(
+                isinstance(row, dict) and row.get("state") in ("passed", "failed", "untested")
+                and all(isinstance(row.get(k), str) and 0 < len(row[k]) <= 240 for k in ("name", "detail"))
+                for row in rows)):
+            return tuple(rows)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return ({"state": "untested", "name": "打开网页", "detail": "未能在后台打开网页，请检查本机浏览器后重试。"},)

@@ -234,6 +234,8 @@ def project_versions(goals, registry: Path, repository: str) -> dict:
                 if checked and current is None:
                     item["can_try"] = (entry.validation_profile == "offline_html"
                                        or len(_launchers(_base_entries(repo, sha))) == 1)
+                    if entry.validation_profile == "offline_html":
+                        item["trials"] = receipt["validations"][0].get("trials", [])
                     current = item
                 else:
                     # The export/continue action rechecks the saved object at use time.
@@ -242,6 +244,14 @@ def project_versions(goals, registry: Path, repository: str) -> dict:
                 # An unreadable save does not reopen the draft used to make it.
                 unavailable += 1
         elif row["status"] in {"READY_FOR_REVIEW", "COMPLETED"}:
+            if entry.validation_profile == "offline_html":
+                task = store.get_task(row["id"], event_limit=0)
+                last = next((e for e in reversed(task.evidence_refs) if e.get("category") == "ValidationCommand"), None)
+                if last and last.get("status") == "FAILED":
+                    try:
+                        item["trials"] = json.loads(last["detail"]).get("trials", [])
+                    except (KeyError, TypeError, ValueError, AttributeError):
+                        pass
             unfinished.append(dict(item, kind="unsaved"))
         elif row["status"] in {"FAILED", "BLOCKED"}:
             if not row["goal_id"]:

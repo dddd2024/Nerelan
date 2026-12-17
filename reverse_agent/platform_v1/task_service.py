@@ -989,6 +989,10 @@ class _TaskHandler(BaseHTTPRequestHandler):
                     self._send_json(HTTPStatus.CONFLICT, {"error": "local_delivery_in_progress"})
                     return
                 try:
+                    request = ""
+                    if reg_entry and reg_entry.validation_profile == "offline_html" and goal_id != task_id:
+                        goal = self.control_store.get_goal(goal_id)
+                        request = "\n".join((goal.objective, *goal.acceptance_criteria))
                     result = deliver_local_workspace(
                         self.store,
                         task_id=task_id,
@@ -998,6 +1002,7 @@ class _TaskHandler(BaseHTTPRequestHandler):
                         delivery_root=delivery_root,
                         validation_commands=val_cmds or (),
                         validation_profile=reg_entry.validation_profile if reg_entry else "",
+                        app_request=request,
                         target_branch=str(payload.get("target_branch") or ""),
                         allow_unvalidated=False,
                     )
