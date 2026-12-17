@@ -425,6 +425,11 @@ class PlatformControlStore:
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS platform_local_goal_sources (
+                    goal_id TEXT PRIMARY KEY REFERENCES platform_goals(id),
+                    task_id TEXT NOT NULL REFERENCES tasks(id),
+                    commit_sha TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS platform_research_goal_sources (
                     goal_id TEXT PRIMARY KEY REFERENCES platform_goals(id),
                     campaign_id TEXT NOT NULL,
@@ -1123,6 +1128,7 @@ class PlatformControlStore:
         binding_ref: str = "",
         policy_ref: str = "",
         window_id: str = "",
+        local_source: tuple[str, str] | None = None,
     ) -> GoalRecord:
         title = title.strip()
         objective = objective.strip()
@@ -1150,29 +1156,46 @@ class PlatformControlStore:
                     and existing["executor_kind"] == executor_kind
                     and existing["orchestration_mode"] == orchestration_mode
                     and existing["binding_ref"] == binding_ref
+                    and self.local_goal_source(existing["id"]) == local_source
                 ):
                     return self._row_to_goal(existing)
                 raise TaskStoreError("goal_idempotency_key_reused_with_different_request")
             now = _utc_now()
             goal_id = _id("goal")
-            self._conn.execute(
-                "INSERT INTO platform_goals VALUES (?, ?, ?, ?, 'DRAFT', 1, '', '', '[]', '[]', '', ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    goal_id,
-                    title,
-                    objective,
-                    repository,
-                    executor_kind,
-                    orchestration_mode,
-                    binding_ref,
-                    policy_ref,
-                    window_id,
-                    idempotency_key,
-                    now,
-                    now,
-                ),
-            )
+            self._conn.execute("SAVEPOINT create_goal")
+            try:
+                self._conn.execute(
+                    "INSERT INTO platform_goals VALUES (?, ?, ?, ?, 'DRAFT', 1, '', '', '[]', '[]', '', ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        goal_id,
+                        title,
+                        objective,
+                        repository,
+                        executor_kind,
+                        orchestration_mode,
+                        binding_ref,
+                        policy_ref,
+                        window_id,
+                        idempotency_key,
+                        now,
+                        now,
+                    ),
+                )
+                if local_source is not None:
+                    self._conn.execute("INSERT INTO platform_local_goal_sources VALUES (?, ?, ?)",
+                                       (goal_id, *local_source))
+            except Exception:
+                self._conn.execute("ROLLBACK TO create_goal")
+                raise
+            finally:
+                self._conn.execute("RELEASE create_goal")
             return self.get_goal(goal_id)
+
+    def local_goal_source(self, goal_id: str) -> tuple[str, str] | None:
+        with self._lock:
+            row = self._conn.execute("SELECT task_id, commit_sha FROM platform_local_goal_sources WHERE goal_id=?",
+                                     (goal_id,)).fetchone()
+            return (row["task_id"], row["commit_sha"]) if row else None
 
     def create_research_goal(
         self, *, campaign_id: str, round_number: int, base_commit: str | None, objective: str,

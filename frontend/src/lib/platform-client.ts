@@ -123,6 +123,7 @@ export type GoalStatus =
 export interface PlatformGoal {
   id: string;
   uses_default_plan_text?: boolean;
+  local_source?: { task_id: string; commit_sha: string };
   title: string;
   objective: string;
   repository: string;

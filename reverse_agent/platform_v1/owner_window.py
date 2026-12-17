@@ -242,9 +242,13 @@ class OwnerWindowAdmission:
         if len(research_bases) != 1:
             raise TaskStoreError("research_goal_source_conflict")
         source = research_bases.pop()
+        local = {host._goal_service.local_source_base(goal) for goal in goals}
+        if len(local) != 1 or (source and any(local)):
+            raise TaskStoreError("local_source_invalid")
+        local_base = local.pop()
         pinned = {goal.binding_ref for goal in goals if goal.binding_ref}
         scope = {"goals": [asdict(goal) for goal in goals], "repository": repository,
-                 "workspace": str(workspace.repo_dir), "base_sha": source or repository_base(repository),
+                 "workspace": str(workspace.repo_dir), "base_sha": source or local_base or repository_base(repository),
                  "envelope": envelope, "paid_api": "excluded",
                  "host_instance": self._instance, "os_user": getpass.getuser()}
         if source:

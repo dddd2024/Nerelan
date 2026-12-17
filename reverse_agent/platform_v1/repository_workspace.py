@@ -22,7 +22,8 @@ _REPOSITORY_TOKEN = re.compile(r"^[A-Za-z0-9_.-]+$")
 _GIT_OUTPUT_LIMIT = 4096
 _GIT_TIMEOUT_SECONDS = 5.0
 _REGISTRY_LOCK = threading.RLock()
-PROJECT_CHECKS = {"python_pytest": "Python · pytest", "npm_test": "JavaScript · npm test"}
+PROJECT_CHECKS = {"python_pytest": "Python · pytest", "npm_test": "JavaScript · npm test",
+                  "offline_html": "离线网页结构和脚本语法"}
 _VALID_MODES = frozenset({"github", "local", "directory"})
 # Environment variables that could redirect Git to another repository, index,
 # object store, external diff program or injected configuration.

@@ -768,6 +768,33 @@ class _TaskHandler(BaseHTTPRequestHandler):
                     _PROJECT_PICKER_LOCK.release()
                 self._send_json(HTTPStatus.OK, result)
                 return
+            if segments == ["api", "projects", "create-app"]:
+                from .local_apps import create_app
+                from .repository_workspace import RepositoryWorkspaceError
+                payload = self._read_json()
+                if set(payload) != {"operation_id"} or urlsplit(self.path).query:
+                    raise TaskStoreError("app_request_invalid")
+                if self.project_picker is None:
+                    raise TaskStoreError("project_picker_unavailable")
+                try:
+                    entry = create_app(self._project_registry_path(), payload["operation_id"])
+                except RepositoryWorkspaceError as exc:
+                    self._send_json(HTTPStatus.CONFLICT, {"error": exc.code})
+                    return
+                self._send_json(HTTPStatus.OK, {"project": entry.to_dict(), "validation_label": entry.validation_label})
+                return
+            if len(segments) == 4 and segments[:2] == ["api", "tasks"] and segments[3] == "preview-local":
+                from .local_apps import preview_app
+                from .repository_workspace import RepositoryWorkspaceError
+                if self._read_json() or urlsplit(self.path).query or self.version_picker is None:
+                    raise TaskStoreError("app_request_invalid")
+                try:
+                    result = preview_app(self.store.get_task(segments[2]), self._project_registry_path())
+                except RepositoryWorkspaceError as exc:
+                    self._send_json(HTTPStatus.CONFLICT, {"error": exc.code})
+                    return
+                self._send_json(HTTPStatus.OK, result)
+                return
             if segments == ["api", "projects", "choose-local"]:
                 self._choose_local_project()
                 return
@@ -925,6 +952,7 @@ class _TaskHandler(BaseHTTPRequestHandler):
                         "repository": result.repository,
                         "branch": result.branch,
                         "commit_sha": result.commit_sha,
+                        **({"first_version": True} if result.first_version else {}),
                         "patch_path": result.patch_path,
                         "manifest_path": result.manifest_path,
                         "changed_files": list(result.changed_files),
@@ -1058,7 +1086,26 @@ class _TaskHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, phase)
                 return
             if segments == ["api", "goals"]:
-                goal = self.goal_service.create(self._read_json())
+                payload = self._read_json()
+                if "continue_from" in payload:
+                    from .local_versions import _saved_version
+                    from .repository_workspace import RepositoryWorkspaceError
+                    source = payload.pop("continue_from")
+                    if (not isinstance(source, str) or not source or self.version_picker is None
+                            or payload.get("deduplicate_active_issue") or payload.get("window_id")
+                            or payload.get("policy_ref") or payload.get("orchestration_mode") != "single"
+                            or payload.get("executor_kind") not in ("codex", "claude_code")):
+                        raise TaskStoreError("local_source_invalid")
+                    prior = self.store.get_task(source)
+                    if prior.repository != payload.get("repository"):
+                        raise TaskStoreError("local_source_invalid")
+                    try:
+                        _, commit = _saved_version(prior, self._project_registry_path(), "saved")
+                    except (RepositoryWorkspaceError, OSError, TypeError, KeyError, ValueError) as exc:
+                        raise TaskStoreError("local_source_invalid") from exc
+                    goal = self.goal_service.create(payload, local_source=(source, commit))
+                else:
+                    goal = self.goal_service.create(payload)
                 self._send_json(HTTPStatus.CREATED, goal_to_dict(goal))
                 return
             if len(segments) == 4 and segments[:2] == ["api", "goals"]:

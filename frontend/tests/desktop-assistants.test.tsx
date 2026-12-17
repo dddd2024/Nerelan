@@ -98,3 +98,32 @@ it("starts the account page with sign-in guidance and keeps manual settings avai
   await waitFor(() => expect(manual.open).toBe(true));
   expect(screen.getByRole("button", { name: "新建连接" })).toBeVisible();
 });
+
+
+it("starts from a blank local project without accepting a browser-supplied path", async () => {
+  const project = { repository: "local/new", repo_dir: "D:/apps/project", mode: "local",
+    default_branch: "main", validation_profile: "offline_html", validation_label: "网页检查" };
+  const fetch = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
+    const path = new URL(String(input)).pathname;
+    if (path === "/api/projects/create-app") return json({ project, validation_label: "网页检查" });
+    if (path === "/api/projects") return json({ projects: fetch.mock.calls.some(([url]) =>
+      String(url).endsWith("/create-app")) ? [project] : [], can_choose_local: true });
+    if (path.endsWith("/codex")) return json({ executor_kind: "codex", binding_ref: "native", model_id: "offered" });
+    return json([]);
+  });
+  vi.stubGlobal("fetch", fetch);
+  const user = userEvent.setup();
+  const submit = vi.fn(async () => {});
+  renderWithProviders(<GoalComposer assistantStatus={status} busy={false} onSubmit={submit} />);
+  await user.type(screen.getByLabelText("描述最终目标"), "做一个离线的文件清单工具");
+  await user.click(await screen.findByRole("button", { name: "从零创建" }));
+  await screen.findByText(/制作一个不联网的小工具/);
+  const body = fetch.mock.calls.find(([url]) => String(url).endsWith("/create-app"))?.[1]?.body;
+  expect(Object.keys(JSON.parse(String(body)))).toEqual(["operation_id"]);
+  const next = screen.getByLabelText("下一步，保存需求并查看计划");
+  expect(next).toBeDisabled();
+  await user.click(screen.getByRole("button", { name: "Codex 已登录" }));
+  await waitFor(() => expect(next).toBeEnabled());
+  await user.click(next);
+  expect(submit).toHaveBeenCalledWith(expect.objectContaining({ repository: "local/new", executorKind: "codex" }));
+});

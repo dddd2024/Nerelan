@@ -186,6 +186,7 @@ function _toTask(raw: Record<string, unknown> | undefined): Task {
     permissionProfile: _permission(
       source.permissionProfile ?? raw.permission_profile ?? "ASK_FOR_APPROVAL",
     ),
+    bindingRef: String(source.bindingRef ?? raw.binding_ref ?? "") || undefined,
     modelProfileId:
       (String(source.modelProfileId ?? raw.model_profile_ref ?? "") ||
         undefined) as Task["modelProfileId"],

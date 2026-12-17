@@ -13,6 +13,7 @@ export interface RegisteredProject {
   defaultBranch: string;
   validationLabel?: string;
   hasDeliveryCheck?: boolean;
+  offlineApp?: boolean;
 }
 
 export interface LocalDeliveryValidation {
@@ -32,6 +33,7 @@ export interface LocalDeliveryReceipt {
   repository: string;
   branch: string;
   commitSha: string;
+  firstVersion?: boolean;
   patchPath: string;
   manifestPath: string;
   changedFiles: string[];
@@ -123,6 +125,7 @@ export async function fetchProjectCatalog(): Promise<RegisteredProjectCatalog> {
       repoDir: _text(entry.repo_dir),
       mode: _text(entry.mode),
       defaultBranch: _text(entry.default_branch),
+      ...(entry.validation_profile === "offline_html" && { offlineApp: true }),
       ...(typeof entry.validation_label === "string" && {
         validationLabel: entry.validation_label,
         hasDeliveryCheck: Boolean(entry.validation_profile || (Array.isArray(entry.validation_commands) && entry.validation_commands.length)),
@@ -142,18 +145,21 @@ const PICKER_MESSAGES: Record<string, string> = {
   project_picker_timeout: "项目选择已超时，请关闭旧窗口后重试。",
   repository_workspace_invalid: "请选择可用的 Git 项目根目录，包含 .git 的那一层。",
   project_workspace_conflict: "与已有登记冲突。若已设置检查，请重新选择并沿用已有检查。",
+  app_create_failed: "无法创建小工具，请检查本机存储空间和 Git 安装情况。",
+  app_location_invalid: "小工具的保存位置不可用。原有文件已保留。",
   local_project_head_required: "所选 Git 项目尚无提交，请先创建一次提交后重试。",
   project_validation_unavailable: "验证配置不可用，请检查本机测试工具。",
 };
 
-export async function chooseLocalProject(): Promise<RegisteredProject | null> {
+export async function chooseLocalProject(createId?: string): Promise<RegisteredProject | null> {
   if (_isMock()) throw new Error(PICKER_MESSAGES.project_picker_unavailable);
   let response: Response;
   try {
-    response = await fetch(`${API_BASE}/api/projects/choose-local`, {
+    const action = createId ? "create-app" : "choose-local";
+    response = await fetch(`${API_BASE}/api/projects/${action}`, {
       method: "POST",
       headers: { Accept: "application/json", "Content-Type": "application/json" },
-      body: JSON.stringify({}),
+      body: JSON.stringify(createId ? { operation_id: createId } : {}),
     });
   } catch {
     throw new Error("无法连接主机，请检查桌面服务后重试。");
@@ -179,6 +185,7 @@ export async function chooseLocalProject(): Promise<RegisteredProject | null> {
   return {
     repository: entry.repository, repoDir: entry.repo_dir, mode: entry.mode, defaultBranch: entry.default_branch,
     validationLabel: payload.validation_label,
+    ...(entry.validation_profile === "offline_html" && { offlineApp: true, hasDeliveryCheck: true }),
   };
 }
 
@@ -199,6 +206,7 @@ function _receipt(payload: Record<string, unknown>): LocalDeliveryReceipt | null
     repository: _text(payload.repository),
     branch: _text(payload.branch),
     commitSha: _text(payload.commit_sha),
+    ...(payload.first_version === true && { firstVersion: true }),
     patchPath: _text(payload.patch_path),
     manifestPath: _text(payload.manifest_path),
     changedFiles: (Array.isArray(payload.changed_files) ? payload.changed_files : [])
@@ -284,4 +292,16 @@ export async function exportLocalVersion(receipt: LocalDeliveryReceipt, version:
     throw new Error(unconfirmed);
   }
   return { folder: _text(payload.folder), opened: payload.opened === true, launcher: _text(payload.launcher), version };
+}
+
+
+export async function previewLocalApp(receipt: LocalDeliveryReceipt) {
+  if (_isMock()) throw new Error("请在桌面应用里打开试用。");
+  const response = await fetch(`${API_BASE}/api/tasks/${encodeURIComponent(receipt.taskId)}/preview-local`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
+  });
+  const result = await _json(response);
+  if (!response.ok || result.opened !== true || result.commit_sha !== receipt.commitSha || result.task_id !== receipt.taskId) {
+    throw new Error("未能确认试用窗口已打开。请检查桌面程序或取出新版。");
+  }
 }

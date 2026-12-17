@@ -646,7 +646,7 @@ class GoalService:
         # Each role agent runs one task on its own; collaboration is across tasks.
         return executor_kind, binding_ref, "single"
 
-    def create(self, payload: Mapping[str, Any]) -> GoalRecord:
+    def create(self, payload: Mapping[str, Any], *, local_source: tuple[str, str] | None = None) -> GoalRecord:
         objective = str(payload.get("objective", "")).strip()
         title = str(payload.get("title", "")).strip() or self._title_from_objective(objective)
         repository = str(payload.get("repository", "dddd2024/reverse-agent")).strip()
@@ -680,6 +680,7 @@ class GoalService:
             binding_ref=str(payload.get("binding_ref", "")),
             policy_ref=str(payload.get("policy_ref", "")),
             window_id=str(payload.get("window_id", "")),
+            local_source=local_source,
         )
 
     def plan(
@@ -790,6 +791,22 @@ class GoalService:
         outcome = self.control_store.rebind_goal_to_window(goal_id, window_id=window_id)
         return {**outcome, "goal": self.detail(goal_id)}
 
+    def local_source_base(self, goal: GoalRecord) -> str:
+        source = self.control_store.local_goal_source(goal.id)
+        if source is None:
+            return ""
+        task_id, commit = source
+        if (self.store.get_task(task_id).repository != goal.repository or goal.orchestration_mode != "single"
+                or goal.executor_kind not in {"codex", "claude_code"} or not re.fullmatch("[0-9a-f]{40}", commit)):
+            raise TaskStoreError("local_source_invalid")
+        try:
+            binding = resolve_repository_workspace(goal.repository)
+            if binding.mode != "local" or git_output(binding.repo_dir, "rev-parse", "--verify", f"{commit}^{{commit}}") != commit:
+                raise TaskStoreError("local_source_invalid")
+        except (RepositoryWorkspaceError, OSError, TaskStoreError) as exc:
+            raise TaskStoreError("local_source_invalid") from exc
+        return commit
+
     def research_source_base(self, goal: GoalRecord) -> str:
         source = self.control_store.research_goal_source(goal.id)
         if source is None:
@@ -868,7 +885,7 @@ class GoalService:
                     str(exc)
                 )
 
-        functional_base = research_base
+        functional_base = research_base or self.local_source_base(goal)
         if not functional_base and (
             any(kind in {"codex", "claude_code"} for kind, _, _ in routes)
             or any(raw.get("validation_checks") for raw in goal.tasks)
@@ -3388,6 +3405,9 @@ class GoalService:
                         # changed a Task during reconciliation on this connection.
                         goal = self.control_store.refresh_goal_status(goal_id)
                 response = goal_to_dict(goal, links=links)
+                local = self.control_store.local_goal_source(goal.id)
+                if local:
+                    response["local_source"] = {"task_id": local[0], "commit_sha": local[1]}
                 outlooks = {link["plan_task_id"]: link["review_outlook"] for link in links if link.get("review_outlook")}
                 if outlooks:
                     response["review_outlook"] = outlooks
@@ -3507,12 +3527,16 @@ class GoalService:
     @staticmethod
     def _derive_tasks(goal: GoalRecord, criteria: Sequence[str]) -> tuple[PlannedTask, ...]:
         acceptance = "; ".join(criteria)
+        app = ""
+        if re.fullmatch(r"local/nerelan-app-[0-9a-f]{24}-[0-9a-f]{12}", goal.repository):
+            from .local_apps import APP_INSTRUCTION
+            app = APP_INSTRUCTION + " "
         return (
             PlannedTask(
                 id="T001",
                 title="Analyze, implement, and verify the goal",
                 instruction=(
-                    f"Inspect {goal.repository} and analyze this objective before editing: {goal.objective}. "
+                    f"Inspect {goal.repository} and analyze this objective before editing: {goal.objective}. {app}"
                     "Implement the smallest complete approved outcome by reusing mature repository capabilities "
                     "and preserving the existing architecture. Keep analysis, implementation, and verification "
                     "inside this same runtime Task and prepared worktree. Verify the exact implementation artifact "

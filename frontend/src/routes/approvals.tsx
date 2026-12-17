@@ -112,7 +112,8 @@ function GoalDetail({
       <dl className="mt-5 grid gap-3 text-sm sm:grid-cols-2">
         <div>
           <dt className="text-xs text-ra-text-tertiary">项目</dt>
-          <dd className="mt-1 break-all text-ra-text-secondary">{localProject?.repoDir || goal.repository}</dd>
+          <dd className="mt-1 break-all text-ra-text-secondary">{localProject?.offlineApp ? "本机离线小工具" : localProject?.repoDir || goal.repository}
+            {goal.local_source && <p className="mt-1 text-xs">基于你选中的保存版本修改，原版仍保留。<span className="font-mono">{goal.local_source.commit_sha.slice(0, 8)}</span></p>}</dd>
         </div>
         <div>
           <dt className="text-xs text-ra-text-tertiary">计划版本</dt>
@@ -141,7 +142,7 @@ function GoalDetail({
           <p className="text-xs font-medium uppercase tracking-[0.16em] text-ra-text-tertiary">
             当前计划
           </p>
-          <PlanSteps goal={goal} deliveryCheck={localProject?.hasDeliveryCheck ? localProject.validationLabel : undefined} />
+          <PlanSteps goal={goal} offlineApp={localProject?.offlineApp} deliveryCheck={localProject?.hasDeliveryCheck ? localProject.validationLabel : undefined} />
         </div>
       )}
 

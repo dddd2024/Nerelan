@@ -2,6 +2,7 @@ import {
   ArrowUp,
   Bot,
   FolderOpen,
+  FilePlus2,
   GitBranch,
   Settings2,
 } from "lucide-react";
@@ -214,8 +215,9 @@ export function GoalComposer({
   const objectiveLength = draft.objective.trim().length;
   const repositoryReady = draft.repository.includes("/");
   const selecting = picker.isPending || assistant.isPending;
+  const needsAssistant = Boolean(selectedLocalProject?.offlineApp && !draft.desktopChoice);
   const ready =
-    objectiveLength >= 8 &&
+    objectiveLength >= 8 && !needsAssistant &&
     repositoryReady &&
     !bindingMissing &&
     !busy && !selecting;
@@ -232,6 +234,7 @@ export function GoalComposer({
    */
   const blockedReason = busy
     ? "正在创建目标…"
+    : needsAssistant ? "请选择已登录的 Codex 或 Claude Code。"
     : objectiveLength === 0
       ? null
       : objectiveLength < 8
@@ -239,6 +242,17 @@ export function GoalComposer({
         : !repositoryReady
           ? "仓库需要写成 owner/name 的形式。"
           : null;
+
+  function pickProject(create: boolean) {
+    if (busy || selecting || pickingRef.current) return;
+    pickingRef.current = true;
+    picker.mutate(create ? draftRef.current.operationId : undefined, {
+      onSuccess: (project) => {
+        if (project) editDraft({ repository: project.repository });
+      },
+      onSettled: () => { pickingRef.current = false; },
+    });
+  }
 
   return (
     <form
@@ -311,7 +325,7 @@ export function GoalComposer({
         />
       )}
       {/* One quiet card, as agent chats have it: the details live behind 高级. */}
-      <div className="flex items-center gap-1.5 px-2 pb-2">
+      <div className="flex flex-wrap items-center gap-1.5 px-2 pb-2">
         <button
           type="button"
           disabled={selecting}
@@ -323,29 +337,23 @@ export function GoalComposer({
           <Settings2 className="h-4 w-4" aria-hidden="true" />
           高级
         </button>
-        {!compact && projectsQuery.canChooseLocal ? (
-          <button
-            type="button"
-            disabled={busy || selecting}
-            className="h-9 shrink-0 rounded-lg px-2 text-sm text-ra-text hover:bg-ra-light/60 focus-visible:ring-2 focus-visible:ring-ra-accent disabled:opacity-50"
-            onClick={() => {
-              if (busy || pickingRef.current) return;
-              pickingRef.current = true;
-              // Observer callbacks expire with this composer. The shared catalog still updates.
-              picker.mutate(undefined, {
-                onSuccess: (project) => {
-                  if (project) editDraft({ repository: project.repository });
-                },
-                onSettled: () => { pickingRef.current = false; },
-              });
-            }}
-          >
-            <FolderOpen aria-hidden className="mr-1 inline h-4 w-4" />选择本地项目
-          </button>
-        ) : null}
+        {!compact && projectsQuery.canChooseLocal && (
+          <>
+            {showAssistants && <button type="button" disabled={busy || selecting || selectedLocalProject?.offlineApp}
+              onClick={() => pickProject(true)} aria-pressed={Boolean(selectedLocalProject?.offlineApp)}
+              className="min-h-9 shrink-0 rounded-lg px-2 text-sm text-ra-text hover:bg-ra-light aria-pressed:bg-ra-light aria-pressed:text-ra-accent">
+              <FilePlus2 aria-hidden className="mr-1 inline h-4 w-4" />从零创建
+            </button>}
+            <button type="button" disabled={busy || selecting}
+              className="min-h-9 shrink-0 rounded-lg px-2 text-sm text-ra-text hover:bg-ra-light/60 focus-visible:ring-2 focus-visible:ring-ra-accent"
+              onClick={() => pickProject(false)}>
+              <FolderOpen aria-hidden className="mr-1 inline h-4 w-4" />选择本地项目
+            </button>
+          </>
+        )}
         <span data-testid="goal-composer-execution-summary" className="min-w-0 flex-1 truncate text-xs text-ra-text-tertiary" title={showAssistants && !optionsOpen ? draft.repository : executionSummary}>
           {showAssistants && !optionsOpen
-            ? (selectedLocalProject?.repoDir.split(/[\\/]/).pop() || draft.repository)
+            ? selectedLocalProject?.offlineApp ? "离线小工具" : (selectedLocalProject?.repoDir.split(/[\\/]/).pop() || draft.repository)
             : draft.repository}
           {showAssistants && !optionsOpen && !draft.desktopChoice && !draft.teamMode && " · 手动设置"}
           {!compact && (!showAssistants || optionsOpen) && ` · ${executionSummary}`}
@@ -377,11 +385,13 @@ export function GoalComposer({
               <p className="break-all">{selectedLocalProject.repoDir} · {selectedLocalProject.validationLabel}</p>
             </details>
           )}
-          <p>{!selectedLocalProject && "要修改电脑上的文件，请先选择本地项目。"}确认计划后才会开始工作。</p>
+          <p>{selectedLocalProject?.offlineApp
+            ? "制作一个不联网的小工具。保存后可以直接试用，也可以继续修改。"
+            : !selectedLocalProject && "要修改电脑上的文件，请先选择本地项目。"}确认计划后才会开始工作。</p>
         </div>
       )}
       {picker.isPending ? (
-        <p role="status" className="px-3 pb-2 text-xs text-ra-text-secondary">请在系统窗口选择本地 Git 项目，或取消选择。</p>
+        <p role="status" className="px-3 pb-2 text-xs text-ra-text-secondary">{picker.variables ? "正在本机准备空白项目…" : "请在系统窗口选择本地 Git 项目，或取消选择。"}</p>
       ) : picker.error ? (
         <p role="alert" className="px-3 pb-2 text-xs text-ra-status-warning">{picker.error.message}</p>
       ) : null}

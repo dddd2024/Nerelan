@@ -242,6 +242,37 @@ describe("Task detail local delivery", () => {
     expect(screen.queryByText(/同名文件夹/)).toBeNull();
   });
 
+  it("trials an existing version and submits changes as a new draft based on that task", async () => {
+    const { fetchMock, deliverBodies } = stubHost({
+      projects: { can_choose_local: true, projects: [{ ...PROJECTS.projects[0], validation_profile: "offline_html" }] },
+      task: taskResponse({ executor_kind: "codex", binding_ref: "native",
+        frontend_task: { id: TASK_ID, title: "Tool", state: "READY_FOR_HUMAN", executor: "codex" },
+        evidence: [{ id: "receipt", category: "LocalDelivery", label: DELIVERED.branch, value: DELIVERED.commit_sha,
+          status: "info", detail: JSON.stringify({ ...DELIVERED, first_version: true }) }] }),
+    });
+    const user = userEvent.setup();
+    renderWithProviders(<Harness />);
+    const preview = await screen.findByRole("button", { name: "打开试用" });
+    expect(screen.queryByText("取回改动前的版本")).toBeNull();
+    fetchMock.mockResolvedValueOnce(jsonResponse({ task_id: TASK_ID, opened: true, commit_sha: DELIVERED.commit_sha }));
+    await user.click(preview);
+    expect(await screen.findByText(/独立的离线窗口/)).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "继续修改" }));
+    const confirm = screen.getByRole("button", { name: "查看修改计划" });
+    expect(confirm).toBeDisabled();
+    await user.type(screen.getByLabelText("还需要怎么改？"), "给已保存的清单增加一列");
+    fetchMock.mockResolvedValueOnce(jsonResponse({ id: "goal-second", status: "DRAFT", repository: LOCAL_REPO }));
+    await user.click(confirm);
+    await waitFor(() => expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith("/api/goals"))).toBe(true));
+    const posts = fetchMock.mock.calls.filter(([, init]) => init?.method === "POST");
+    expect(posts.map(([url]) => new URL(String(url)).pathname)).toEqual(["/api/tasks/" + TASK_ID + "/preview-local", "/api/goals"]);
+    expect(JSON.parse(String(posts[0][1]?.body))).toEqual({});
+    expect(JSON.parse(String(posts[1][1]?.body))).toMatchObject({
+      continue_from: TASK_ID, objective: "给已保存的清单增加一列", executor_kind: "codex", binding_ref: "native",
+    });
+    expect(deliverBodies).toEqual([]);
+  });
+
   it("does not infer passing checks from a saved version or hide a failed functional check", async () => {
     const receipt = { ...DELIVERED, validations: [] };
     stubHost({ task: taskResponse({
