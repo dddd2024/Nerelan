@@ -15,6 +15,7 @@ import threading
 import time
 
 from .agent_planner import is_transient_planner_error
+from .functional_validation import normalize_allowed_paths
 from .repository_workspace import resolve_repository_workspace
 from .remote_jobs import JOB_ID, REQUEST_FIELDS, _atomic_json, _relative
 from .run_store import TaskStoreError
@@ -64,6 +65,18 @@ def load_campaign(path):
         raise ValueError("frozen local research source requires push=false")
     if type(config.setdefault("allow_campaign_done", True)) is not bool:
         raise ValueError("allow_campaign_done must be boolean")
+    brief = config.setdefault("round_brief", None)
+    if brief is not None and not isinstance(brief, str):
+        raise ValueError("round_brief must be a string or null")
+    for name, default in (("stop_file", "CAMPAIGN_DONE.md"), ("log_file", "RESEARCH_LOG.md")):
+        value = config.setdefault(name, default)
+        if value is not None and value != "":
+            try:
+                _relative(value)
+            except ValueError as exc:
+                raise ValueError(f"{name}: {exc}") from exc
+    if type(config.setdefault("require_write_scope", False)) is not bool:
+        raise ValueError("require_write_scope must be boolean")
     return config
 
 
@@ -74,15 +87,17 @@ class ResearchLoop:
     from a second instance; it is released automatically after process death.
     """
 
-    def __init__(self, campaign, *, goal_service, planner, broker_root=None,
+    def __init__(self, campaign, *, goal_service, planner, broker_root=None, remote_profile=None,
                  repo_dir=None, clock=time.time, admit=None):
         self.config = load_campaign(campaign)
         # Owner continuous runs launch only Goals admitted into them (#1939); the
-        # host supplies the admission, ``admit(goal_id, window_id)``.
+        # host supplies admit(goal_id, window_id), also binding expected_revision
+        # when the campaign checks the plan's write scope.
         self.admit = admit
         self.repo = resolve_repository_workspace(
             self.config["repository"], source_dir=repo_dir).repo_dir
         self.goals, self.planner, self.clock = goal_service, planner, clock
+        self.allowed_root = remote_profile.allowed_root if remote_profile is not None else "wjc"
         self.broker_root = Path(broker_root) if broker_root is not None else None
         self.root = Path(self.config["state_dir"]) / self.config["campaign_id"]
         self.root.mkdir(parents=True, exist_ok=True)
@@ -110,7 +125,31 @@ class ResearchLoop:
         path.parent.mkdir(parents=True, exist_ok=True)
         _atomic_json(path, record)
 
+    @staticmethod
+    def _task_outcomes(record):
+        """Report the frozen task statuses, refined only by recorded merge evidence."""
+        outcomes = {}
+        for task in record["tasks"]:
+            task_id = task["task_id"]
+            outcome = task["status"]
+            merge = record["integrations"].get(task_id)
+            if merge is not None:
+                if "error" in merge:
+                    outcome = "INTEGRATION_FAILED"
+                else:
+                    outcome = "INTEGRATED" if merge["integrated"] else "UNCHANGED"
+            outcomes[task.get("plan_task_id") or task_id] = outcome
+        return outcomes
+
+    @staticmethod
+    def _task_detail(record):
+        outcomes = record.get("task_outcomes", {})
+        return "; tasks " + ", ".join(f"{key}={outcomes[key]}" for key in sorted(outcomes)) if outcomes else ""
+
     def _event(self, record, state, detail, path):
+        if "tasks" in record and (state in {"GOAL_DONE", "INTEGRATED"} or state in ROUND_FINAL):
+            record["task_outcomes"] = self._task_outcomes(record)
+            detail += self._task_detail(record)
         record["state"] = state
         record.setdefault("history", []).append(
             {"state": state, "at": self.clock(), "detail": detail})
@@ -143,6 +182,33 @@ class ResearchLoop:
         when = time.strftime("; earliest retry %Y-%m-%dT%H:%MZ", time.gmtime(min(due))) if due else ""
         return f"waiting for a model: {reason} ({', '.join(causes) or 'no candidates'}){when}"
 
+    def _reject_unscoped_plan(self, record, goal, path):
+        # GoalService has already derived validate_task for reviews. Like
+        # freeze_contract, only checked execute_task steps require implementation.
+        unscoped = []
+        for task in goal["tasks"]:
+            if task.get("capability", "execute_task") != "execute_task" or not task.get("validation_checks"):
+                continue
+            try:
+                paths = normalize_allowed_paths(task.get("allowed_paths", ()))
+            except TaskStoreError:
+                paths = ()  # An invalid stored scope cannot authorize a write either.
+            if not paths:
+                unscoped.append(task["id"])
+        if not unscoped:
+            return False
+        # Keep the PLANNED artifact and planner usage intact. A prior admission
+        # attempt, if any, remains separate evidence in the round.
+        record["goal_failed"] = True
+        record["plan_rejection"] = {
+            "phase": record["state"], "reason": "research_write_scope_required",
+            "goal_id": goal["id"], "goal_revision": goal["revision"],
+            "artifact_digest": goal["artifact_digest"], "plan_task_ids": unscoped,
+        }
+        self._event(record, "FAILED", "research_write_scope_required: missing or invalid allowed_paths for "
+                    + ", ".join(unscoped), path)
+        return True
+
     def _owner_window_admit(self, record, goal, window, path):
         """Join an Owner continuous run through its admission, never by a bare launch (#1939).
 
@@ -174,7 +240,10 @@ class ResearchLoop:
             else:
                 self._save(record, path)
             try:
-                self.admit(goal["id"], window.id)
+                if self.config["require_write_scope"]:
+                    self.admit(goal["id"], window.id, expected_revision=goal["revision"])
+                else:
+                    self.admit(goal["id"], window.id)
             except TaskStoreError as exc:
                 reason = str(exc)
             finished_at = self.clock()
@@ -261,6 +330,8 @@ class ResearchLoop:
             self._event(campaign, "RUNNING", "campaign started", self.state_path)
         if campaign["state"] in FINAL:
             return
+        n = campaign["round"]
+        path = self.root / "rounds" / f"{n}.json"
         stop = self._campaign_end(campaign)
         if not stop:
             local_source = self.config["freeze_local_source"] or campaign.get("freeze_local_source", False)
@@ -279,25 +350,22 @@ class ResearchLoop:
                 self._save(campaign, self.state_path)
             # Only a live campaign can settle the queued steps its failed rounds left behind.
             self._settle_failed_rounds(campaign)
-            stop = self._campaign_end(campaign)
+            stop = self._campaign_end(campaign, between_rounds=not path.exists())
         if self._stop.is_set():
+            return
+        if stop == "COMPLETED":
+            stop_file = self.config["stop_file"]
+            detail = "round limit"
+            if self.config["allow_campaign_done"] and stop_file:
+                detail += f" or {stop_file}"
+            self._event(campaign, stop, detail, self.state_path)
             return
         if stop:
             self._record_stopped_round(campaign, stop)
             self._event(campaign, stop, "campaign bound reached", self.state_path)
             return
         local_source = campaign.get("freeze_local_source", False)
-        n = campaign["round"]
-        path = self.root / "rounds" / f"{n}.json"
         if not path.exists():
-            round_cap_hit = self.config["max_rounds"] > 0 and n > self.config["max_rounds"]
-            done_file_hit = (
-                self.config["allow_campaign_done"]
-                and self._git("cat-file", "-e", campaign["branch"] + ":CAMPAIGN_DONE.md", check=False).returncode == 0
-            )
-            if round_cap_hit or done_file_hit:
-                self._event(campaign, "COMPLETED", "round limit or CAMPAIGN_DONE.md", self.state_path)
-                return
             if self.clock() < float(campaign.get("next_round_after", 0)):
                 return
             if self._prior_round_holds(campaign, n):
@@ -337,7 +405,7 @@ class ResearchLoop:
                 next_state = "RUNNING"
             else:
                 next_state = "PAUSED_FAILING" if campaign["failed_rounds"] >= max_failed else "RUNNING"
-            self._event(campaign, next_state, f"round {n} {state}", self.state_path)
+            self._event(campaign, next_state, f"round {n} {state}" + self._task_detail(record), self.state_path)
             return
         if state == "PLANNING":
             # Launch can commit in SQLite just before the phase file is replaced.
@@ -421,6 +489,17 @@ class ResearchLoop:
             goal = self.goals.timeline_snapshot(record["goal_id"])
             if goal["status"] == "DRAFT":
                 status = self.planner.status(goal["id"])
+                if status["status"] == "NONE":
+                    # A restart can lose the in-memory failure between settlement and this tick.
+                    # Recover only definitive plan rejections, never infer an outcome for a live call.
+                    usage = getattr(self.goals.control_store, "list_goal_planning_usage", None)
+                    rows = usage(goal["id"]) if callable(usage) else ()
+                    latest = next((row for row in reversed(rows) if row["goal_revision"] == goal["revision"]), None)
+                    if latest and latest["status"] == "FAILED" and latest["error"] in {
+                        "artifact_input_requires_functional_checks", "artifact_input_not_dependency",
+                        "invalid_task_kind", "invalid_functional_allowed_paths",
+                    }:
+                        status = {"status": "FAILED", "error": latest["error"]}
                 if status["status"] == "FAILED":
                     err = str(status.get("error") or "planning failed")
                     if status.get("transient") is True or is_transient_planner_error(err):
@@ -477,6 +556,9 @@ class ResearchLoop:
             if self._prior_round_holds(campaign, n):
                 return
             if self._stop.is_set() or self._campaign_end(campaign):
+                return
+            if (self.config["require_write_scope"] and goal["status"] == "PLANNED"
+                    and self._reject_unscoped_plan(record, goal, path)):
                 return
             for key in ("planner_wait_attempts", "planner_wait_seen", "planner_retry_after"):
                 record.pop(key, None)
@@ -629,7 +711,8 @@ class ResearchLoop:
             return False
         if record.get("integrations") != {} or record.get("merging"):
             return False
-        snapshot_fields = ("goal_revision", "goal_status_at_snapshot", "goal_failed", "interrupted", "tasks")
+        snapshot_fields = ("goal_revision", "goal_status_at_snapshot", "goal_failed", "interrupted", "tasks",
+                           "task_outcomes")
         if not before_integration:
             # A failed frozen local round can pass these phases with no branch,
             # broker, or publication effects. Keep every effect-bearing round
@@ -780,12 +863,20 @@ class ResearchLoop:
             "repository": self.config["repository"], "base_commit": record["source_commit"],
         }
 
-    def _campaign_end(self, campaign):
+    def _campaign_end(self, campaign, *, between_rounds=False):
         if (self.root / "STOP").exists():
             return "STOPPED"
         hours = self.config["max_hours"]
         if hours > 0 and self.clock() - campaign["started_at"] >= hours * 3600:
             return "EXPIRED"
+        # A marker merged by this round must not interrupt its results import.
+        if between_rounds:
+            stop_file = self.config["stop_file"]
+            if 0 < self.config["max_rounds"] < campaign["round"]:
+                return "COMPLETED"
+            if (self.config["allow_campaign_done"] and stop_file
+                    and self._git("cat-file", "-e", f"{campaign['branch']}:{stop_file}", check=False).returncode == 0):
+                return "COMPLETED"
         return ""
 
     def _prior_round_holds(self, campaign, number):
@@ -1258,6 +1349,27 @@ class ResearchLoop:
                 "for every attempt and never edit a submitted request. Collected results appear in "
                 "results/<job_id>/ for a later round, not in this one. ")
 
+    def _research_brief(self, n):
+        log_file = self.config["log_file"]
+        stop_file = self.config["stop_file"]
+        log = (f"Read {log_file}, results/ and earlier rounds in the repository. "
+               f"Append a section for this round to {log_file}: hypothesis, what was run, "
+               "what the results show, what's next; state uncertainty. " if log_file else "")
+        stop = ""
+        if not self.config["allow_campaign_done"]:
+            stop = ("This is a continuous multi-direction campaign: "
+                    + (f"do not write {stop_file} to end the loop; " if stop_file else "")
+                    + "if one direction fails or stalls, park it with exact evidence"
+                    + (f" in {log_file}" if log_file else "") + " and advance other eligible directions. ")
+        elif stop_file:
+            stop = f"Write {stop_file} with justification when the objective is met or cannot be met. "
+        return (log + "Request remote experiments "
+                f"only through .nerelan-remote/outbox/<job_id>/job.json; prefix job ids {self._job_prefix(n)}. "
+                + self._job_request_guide(n)
+                + f"All server research directories, experiment files and raw data MUST live under ~/{self.allowed_root}; "
+                "write outputs, temporary files and caches inside the broker job directory. "
+                + stop + "Successful CLI execution is not functional or scientific acceptance.")
+
     def _objective(self, n, interrupted):
         previous = self.root / "rounds" / f"{n - 1}.json"
         stale, orphaned = [], []
@@ -1280,7 +1392,9 @@ class ResearchLoop:
             except (OSError, ValueError, AttributeError, TypeError):
                 continue  # missing or unreadable evidence never counts as a completed round
 
-        return (f"{self.config['objective']}\n\nResearch round {completed + 1} (attempt {n}; "
+        brief = self.config["round_brief"]
+        label = "Research round" if brief is None else "Round"
+        return (f"{self.config['objective']}\n\n{label} {completed + 1} (attempt {n}; "
                 f"{completed} earlier round(s) integrated work, {n - 1 - completed} earlier attempt(s) "
                 "produced nothing and do not count as rounds).\n"
                 + ("The previous round was INTERRUPTED; nothing was automatically replayed.\n" if interrupted else "")
@@ -1288,20 +1402,10 @@ class ResearchLoop:
                 + ("ORPHANED jobs (they ran, but their request was never integrated, so no results were "
                    "imported): " + ", ".join(orphaned) + "; request these experiments again with new job ids.\n"
                    if orphaned else "")
-                + "Read RESEARCH_LOG.md, results/ and earlier rounds in the repository. "
-                "Append a section for this round to RESEARCH_LOG.md: hypothesis, what was run, "
-                "what the results show, what's next; state uncertainty. Request remote experiments "
-                f"only through .nerelan-remote/outbox/<job_id>/job.json; prefix job ids {self._job_prefix(n)}. "
-                + self._job_request_guide(n)
-                + "All server research directories, experiment files and raw data MUST live under ~/wjc; "
-                "write outputs, temporary files and caches inside the broker job directory. "
-                + (
-                    "Write CAMPAIGN_DONE.md with justification when the objective is met or cannot be met. "
-                    if self.config["allow_campaign_done"]
-                    else "This is a continuous multi-direction campaign: do not write CAMPAIGN_DONE.md to end the loop; "
-                         "if one direction fails or stalls, park it with exact evidence in RESEARCH_LOG.md and advance other eligible directions. "
-                )
-                + "Successful CLI execution is not functional or scientific acceptance.")
+                + ("For every execute_task with non-empty validation_checks, declare non-empty allowed_paths "
+                   "covering only that task's intended writes. Omit allowed_paths for reviews and unchecked tasks.\n"
+                   if self.config["require_write_scope"] else "")
+                + (self._research_brief(n) if brief is None else brief))
 
     def _checkout(self, campaign, record=None):
         self._self_heal(campaign)
@@ -1433,6 +1537,7 @@ class ResearchLoop:
         return sha
 
     def _integrate(self, campaign, record, path):
+        log_file = self.config["log_file"]
         if record.get("merging"):
             task_id = record["merging"]
             merge_head = self._git("rev-parse", "--verify", "MERGE_HEAD", check=False).stdout.strip()
@@ -1468,8 +1573,7 @@ class ResearchLoop:
                     self._git("merge", "--abort")
                 record["integrations"][task_id] = {"error": result.stderr[-2000:] or result.stdout[-2000:]}
             else:
-                changed_paths = self._git("diff", "--name-only", record[key], "HEAD").stdout.splitlines()
-                if "RESEARCH_LOG.md" in changed_paths:
+                if log_file and log_file in self._git("diff", "--name-only", "-z", record[key], "HEAD").stdout.split("\0"):
                     record["research_log_updated"] = True
                 changed = self._git("diff", "--diff-filter=A", "--name-only", record[key], "HEAD").stdout.splitlines()
                 for name in changed:
@@ -1483,8 +1587,11 @@ class ResearchLoop:
             self._save(record, path)
         record.pop("merging", None)
         record["request_commit"] = self._git("rev-parse", "HEAD").stdout.strip()
-        record["research_log_present"] = self._git("cat-file", "-e", "HEAD:RESEARCH_LOG.md", check=False).returncode == 0
-        log_detail = "" if record.get("research_log_updated") else "; RESEARCH_LOG.md was not updated"
+        log_detail = ""
+        if log_file:
+            record["research_log_present"] = self._git("cat-file", "-e", f"HEAD:{log_file}", check=False).returncode == 0
+            if not record.get("research_log_updated"):
+                log_detail = f"; {log_file} was not updated"
         self._event(record, "INTEGRATED", "local task merges finished" + log_detail, path)
 
     def _import(self, campaign, record, path):
@@ -1645,9 +1752,10 @@ def configured_loop(*, goal_service, planner, broker=None, admit=None):
     paths = [item.strip() for item in raw.split(os.pathsep) if item.strip()]
     if not paths:
         return None
-    broker_root = broker.profile.local_root if broker else None
+    profile = broker.profile if broker else None
     loops = [
-        ResearchLoop(path, goal_service=goal_service, planner=planner, broker_root=broker_root, admit=admit)
+        ResearchLoop(path, goal_service=goal_service, planner=planner, remote_profile=profile,
+                     broker_root=profile.local_root if profile else None, admit=admit)
         for path in paths
     ]
     return loops[0] if len(loops) == 1 else MultiResearchLoop(loops)

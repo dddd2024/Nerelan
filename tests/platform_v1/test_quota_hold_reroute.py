@@ -3,7 +3,7 @@ import json
 
 import pytest
 
-from test_agent_escalation import _launched, _link
+from test_agent_escalation import _fail, _launched, _link
 from reverse_agent.platform_v1.run_store import TaskStoreError
 
 
@@ -885,3 +885,32 @@ def test_a_gateway_with_its_own_anthropic_endpoint_does_not_share(monkeypatch, t
 def test_model_refusal_error_reads_only_the_provider_answer(detail, marker):
     from reverse_agent.platform_v1.model_availability import model_refusal_error
     assert model_refusal_error(detail) == marker
+
+
+def test_automatic_reassignment_cannot_return_a_quota_held_step_to_a_denied_binding(monkeypatch):
+    store, control, goals, goal = _launched(monkeypatch, role="coder")
+    first = _link(control, goal.id, "T001")["task_id"]
+    denied = store.get_task(first).binding_ref
+    _fail(store, first, classification="MODEL_UNAVAILABLE:model_not_supported")
+    control.refresh_goal_status(goal.id)
+    goals.task_resolver = _resolver(ALTERNATIVE, [])
+    [replacement] = goals.escalate_failed_tasks(goal.id)
+    second = replacement["to_task_id"]
+    _hold(store, control, second, binding=ALTERNATIVE["binding_ref"])
+    goals.task_resolver = _resolver(dict(ALTERNATIVE, binding_ref=denied, model_id="denied"), [])
+    assert not goals.reroute_quota_held(goal.id)
+    assert store.get_task(second).binding_ref == ALTERNATIVE["binding_ref"]
+    assert control.quota_hold(second)
+    # An automatic review substitution uses the same atomic update without requiring a hold.
+    assert not control.reroute_held_task(second, expected_binding=ALTERNATIVE["binding_ref"],
+        binding_ref=denied, executor_kind="opencode", branch="", selection={}, require_hold=False)
+    goals.task_resolver = _resolver(dict(ALTERNATIVE, binding_ref="third", model_id="third"), [])
+    [moved] = goals.reroute_quota_held(goal.id)
+    assert moved["to_binding"] == "third"
+
+    # A different plan step is independent. An explicit retry begins a new automatic chain.
+    assert not control.denied_step_binding(_link(control, goal.id, "T002")["task_id"], denied)
+    third = store.create_task(title="Explicit retry", repository=goal.repository, executor_kind="opencode", binding_ref=denied)
+    control.escalate_goal_task(goal.id, goal_revision=goal.revision, plan_task_id="T001",
+        from_task_id=second, to_task_id=third.id, from_role="coder", to_role="coder", reason="owner_retry")
+    assert not control.denied_step_binding(third.id, denied)

@@ -1,3 +1,4 @@
+# Archived v1 form. Inactive test fixture only.
 name: Minimal AI R1 Task
 description: Candidate bounded R1 Work Item. It becomes authority only after owner/maintainer approval and immutable snapshot binding.
 title: "R1: <short task summary>"
