@@ -705,6 +705,9 @@ class CodexExecutor:
         from .context_builder import durable_context_metadata, executor_context
         context = executor_context(store, task_id=task_id, workspace=prepared.worktree,
                                    expected_head=prepared.base_sha)
+        if any(item.get("category") == "LocalStart" for item in getattr(task, "evidence_refs", ())):
+            prompt += ("\nContinue from the selected local version. Inspect existing changes left by "
+                       "the previous attempt, preserve useful work and check the combined result.\n")
         prompt += context
         if hasattr(store, "quota_resume_context"):
             prompt += store.quota_resume_context(task_id)
@@ -796,13 +799,20 @@ class CodexExecutor:
                 auth_method=resolution.auth_method,
             )
 
+        stop = parser.desktop_stop = getattr(store, "desktop_stop", None)
         try:
-            code = self._stream(prepared, prompt, parser)
+            try:
+                code = self._stream(prepared, prompt, parser)
+            finally:
+                if stop is not None and hasattr(store, "finish_desktop_stream"):
+                    store.finish_desktop_stream(stop)
             if isinstance(code, dict) and "checkpoint_id" in code:
                 persist_unknown_usage()
                 return ExecutorResult(False, -1, "", "", "", workspace=str(prepared.worktree),
                     execution_id=prepared.execution_id, quota_pause=code,
                     failure_classification="quota_paused" if code["state"] == "PAUSED" else "quota_checkpoint_failed")
+            if stop is not None and stop.is_set():
+                raise CodexProtocolError("desktop_stopped")
             turn = parser.finish()
             if code != 0 or turn.failed:
                 raise CodexProtocolError(turn.failure_classification or self._e("process_failed"))
@@ -1028,6 +1038,8 @@ class CodexExecutor:
     def _stream(self, prepared, prompt, parser, *, runtime_path=None):
         """Run the child CLI, retrying a transient Windows sandbox 1326 launch failure before session start."""
         for attempt in range(_SANDBOX_1326_MAX_RETRIES + 1):
+            if getattr(parser, "desktop_stop", None) is not None and parser.desktop_stop.is_set():
+                raise CodexProtocolError("desktop_stopped")
             code, stderr_tail, saw_stdout = self._stream_once(prepared, prompt, parser, runtime_path=runtime_path)
             if isinstance(code, dict) or code == 0:
                 return code
@@ -1137,6 +1149,9 @@ class CodexExecutor:
         quota_boundary = False
         try:
             while len(finished) < 2:
+                if getattr(parser, "desktop_stop", None) is not None and parser.desktop_stop.is_set():
+                    # The finally block must still confirm termination of the entire owned job.
+                    raise CodexProtocolError("desktop_stopped")
                 now = time.monotonic()
                 remaining = deadline - now
                 if remaining <= 0:
@@ -1174,10 +1189,17 @@ class CodexExecutor:
                     stderr_tail.extend(chunk)
                     if len(stderr_tail) > 2048:
                         del stderr_tail[:-2048]
-            try:
-                return proc.wait(timeout=max(0.001, deadline - time.monotonic())), bytes(stderr_tail), saw_stdout
-            except subprocess.TimeoutExpired as exc:
-                raise CodexProtocolError(self._e("timeout")) from exc
+            stop = getattr(parser, "desktop_stop", None)
+            while True:
+                if stop is not None and stop.is_set():
+                    raise CodexProtocolError("desktop_stopped")
+                remaining = max(0.001, deadline - time.monotonic())
+                try:
+                    code = proc.wait(timeout=min(0.1, remaining) if stop is not None else remaining)
+                    return code, bytes(stderr_tail), saw_stdout
+                except subprocess.TimeoutExpired as exc:
+                    if stop is None or time.monotonic() >= deadline:
+                        raise CodexProtocolError(self._e("timeout")) from exc
         except QuotaBoundary:
             quota_boundary = True
             return parser.native_quota.finish(proc, job, parser, prompt), bytes(stderr_tail), saw_stdout

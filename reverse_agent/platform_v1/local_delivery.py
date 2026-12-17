@@ -43,6 +43,7 @@ class ValidationCommandOutcome:
     duration_ms: int
     stdout_excerpt: str
     stderr_excerpt: str
+    trials: tuple[dict, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -51,6 +52,7 @@ class ValidationCommandOutcome:
             "duration_ms": self.duration_ms,
             "stdout_excerpt": self.stdout_excerpt,
             "stderr_excerpt": self.stderr_excerpt,
+            **({"trials": list(self.trials)} if self.trials else {}),
         }
 
 
@@ -67,6 +69,7 @@ class LocalDeliveryResult:
     manifest_path: str = ""
     changed_files: tuple[str, ...] = ()
     validations: tuple[ValidationCommandOutcome, ...] = ()
+    first_version: bool = False
 
 
 def _run_git(
@@ -148,6 +151,8 @@ def deliver_local_workspace(
     repo_dir: str | Path,
     delivery_root: str | Path,
     validation_commands: Sequence[Sequence[str]] = (),
+    validation_profile: str = "",
+    app_request: str = "",
     target_branch: str = "",
     validation_timeout_seconds: int = 300,
     allow_unvalidated: bool = False,
@@ -217,6 +222,11 @@ def deliver_local_workspace(
         for raw_cmd in validation_commands
     ]
     normalized_cmds = [cmd for cmd in normalized_cmds if cmd]
+    if validation_profile:
+        from .repository_workspace import PROJECT_CHECKS
+        if normalized_cmds or validation_profile not in PROJECT_CHECKS:
+            return LocalDeliveryResult("FAILED", "project_validation_unavailable", goal_id, task_id, task.repository)
+        normalized_cmds = [(PROJECT_CHECKS[validation_profile],)]
     if not normalized_cmds and not allow_unvalidated:
         return LocalDeliveryResult("FAILED", "validation_commands_required", goal_id, task_id, task.repository)
 
@@ -261,33 +271,47 @@ def deliver_local_workspace(
         return LocalDeliveryResult("FAILED", "no_deliverable_changes", goal_id, task_id, task.repository)
 
     # 1. Run deterministic validation commands and persist ValidationCommand evidence.
+    checked_tree = ""
     for cmd in normalized_cmds if recorded is None else ():
         t0 = time.monotonic()
-        try:
-            proc = subprocess.run(
-                list(cmd),
-                cwd=str(wt),
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=validation_timeout_seconds,
-                check=False,
-            )
-            rc = proc.returncode
-            out_ex = _decode_excerpt(proc.stdout)
-            err_ex = _decode_excerpt(proc.stderr)
-        except subprocess.TimeoutExpired as exc:
-            rc = -1
-            out_ex = _decode_excerpt(exc.stdout, 500)
-            err_ex = f"timeout_after_{validation_timeout_seconds}s"
-        except OSError as exc:
-            rc = -1
-            out_ex = ""
-            err_ex = f"os_error:{type(exc).__name__}"
+        trials = ()
+        if validation_profile == "offline_html":
+            from .local_apps import check_app, trial_app
+            rc, out_ex, err_ex, checked_tree = check_app(wt, head_sha)
+            if rc == 0:
+                trials = trial_app(wt, checked_tree, app_request)
+                if trials[0]["state"] != "passed" or any(t["state"] == "failed" for t in trials):
+                    rc, err_ex = 1, "自动试用发现问题或未能打开网页。"
+                out_ex = "页面结构和脚本语法检查通过。"
+        elif validation_profile:
+            from .functional_validation import check_local_delivery
+            rc, out_ex, err_ex, checked_tree = check_local_delivery(validation_profile, wt, head_sha)
+        else:
+            try:
+                proc = subprocess.run(
+                    list(cmd),
+                    cwd=str(wt),
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=validation_timeout_seconds,
+                    check=False,
+                )
+                rc = proc.returncode
+                out_ex = _decode_excerpt(proc.stdout)
+                err_ex = _decode_excerpt(proc.stderr)
+            except subprocess.TimeoutExpired as exc:
+                rc = -1
+                out_ex = _decode_excerpt(exc.stdout, 500)
+                err_ex = f"timeout_after_{validation_timeout_seconds}s"
+            except OSError as exc:
+                rc = -1
+                out_ex = ""
+                err_ex = f"os_error:{type(exc).__name__}"
         dur_ms = int((time.monotonic() - t0) * 1000)
-        outcome = ValidationCommandOutcome(cmd, rc, dur_ms, out_ex, err_ex)
+        outcome = ValidationCommandOutcome(cmd, rc, dur_ms, out_ex, err_ex, trials)
         outcomes.append(outcome)
         try:
             store.add_evidence(
@@ -310,7 +334,7 @@ def deliver_local_workspace(
         if rc != 0:
             return LocalDeliveryResult(
                 "FAILED",
-                "validation_command_failed",
+                "app_trial_incomplete" if trials else "validation_command_failed",
                 goal_id,
                 task_id,
                 task.repository,
@@ -373,6 +397,16 @@ def deliver_local_workspace(
         if new_head.returncode != 0 or not new_head.stdout.strip():
             return LocalDeliveryResult("FAILED", "commit_sha_unavailable", goal_id, task_id, task.repository)
         commit_sha = new_head.stdout.strip()
+
+    # A hook may have changed staged bytes, or a retry tested uncommitted edits on
+    # top of the saved delivery commit. Never publish either as the tested version.
+    if validation_profile and recorded is None:
+        actual = _run_git(["rev-parse", f"{commit_sha}^{{tree}}"], cwd=wt)
+        if not checked_tree or actual.returncode or actual.stdout.strip() != checked_tree:
+            return LocalDeliveryResult(
+                "FAILED", "delivery_identity_changed", goal_id, task_id, task.repository,
+                commit_sha=commit_sha, validations=tuple(outcomes),
+            )
 
     names_res = _run_git(
         ["diff-tree", "--no-commit-id", "--name-only", "--no-renames", "-r", "-z", commit_sha], cwd=wt,
@@ -443,6 +477,8 @@ def deliver_local_workspace(
         "task_id": task_id,
         "repository": task.repository,
         "base_sha": base_sha,
+        **({"first_version": not _run_git(["ls-tree", base_sha, "--", "index.html"], cwd=repo).stdout}
+           if validation_profile == "offline_html" else {}),
         "commit_sha": commit_sha,
         "branch": branch,
         "changed_files": list(changed),
@@ -489,6 +525,7 @@ def deliver_local_workspace(
     return LocalDeliveryResult(
         status="DELIVERED",
         reason="local_delivery_succeeded",
+        first_version=manifest.get("first_version") is True,
         goal_id=goal_id,
         task_id=task_id,
         repository=task.repository,

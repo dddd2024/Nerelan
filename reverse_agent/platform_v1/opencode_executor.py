@@ -43,6 +43,7 @@ from typing import Any, Callable, Mapping
 
 from .binding_resolver import OpenCodeBindingResolution
 from .eol_normalization import normalize_executor_line_endings
+from .model_availability import provider_error_pattern
 from .opencode_server_transport import (
     ManagedOpenCodeServer,
     OpenCodeServerTransportError,
@@ -2672,13 +2673,17 @@ class OpenCodeExecutor:
             },
         })
         if not result.success:
+            from .model_availability import assistant_access_issue
+            classification = result.failure_classification or "server_transport_failed"
+            if result.abort_state == "STREAM_ABORT_UNKNOWN" and assistant_access_issue(classification):
+                classification = "cleanup_unconfirmed"
             return self._server_failure_result(
                 task_id=task_id,
                 worktree=worktree,
                 execution_id=execution_id,
                 role=role_context.role,
                 event_callback=None,
-                classification=result.failure_classification or "server_transport_failed",
+                classification=classification,
                 abort_state=result.abort_state,
                 failure_reset_at=result.failure_reset_at,
             )
@@ -3689,7 +3694,7 @@ def _artifact_file_is_safe(worktree: Path, path: Path) -> bool:
 def _collect_changed_files(worktree: Path) -> list[dict[str, Any]]:
     try:
         proc = subprocess.run(
-            ["git", "diff", "--numstat", "HEAD"],
+            ["git", "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--raw", "--numstat", "-z", "HEAD", "--"],
             cwd=str(worktree),
             capture_output=True,
             text=True,
@@ -3702,8 +3707,15 @@ def _collect_changed_files(worktree: Path) -> list[dict[str, Any]]:
         return []
     files: list[dict[str, Any]] = []
     seen_paths: set[str] = set()
-    for line in proc.stdout.splitlines():
-        parts = line.split("\t")
+    # With -z both raw status and numstat use the literal UTF-8 path.
+    # A modification that only inserts lines is still a modification.
+    records = iter(proc.stdout.split("\0"))
+    statuses = {}
+    for line in records:
+        if line.startswith(":"):
+            statuses[next(records, "")] = {"A": "added", "D": "deleted"}.get(line.rsplit(" ", 1)[-1], "modified")
+            continue
+        parts = line.split("\t", 2)
         if len(parts) < 3:
             continue
         added, deleted, path = parts[0], parts[1], parts[2]
@@ -3718,7 +3730,7 @@ def _collect_changed_files(worktree: Path) -> list[dict[str, Any]]:
             content_digest = ""
         files.append({
             "path": path,
-            "status": "added" if added != "-" and deleted == "0" else "modified",
+            "status": statuses.get(path, "modified"),
             "additions": 0 if added == "-" else int(added),
             "deletions": 0 if deleted == "-" else int(deleted),
             "diff_digest": "",
@@ -3728,7 +3740,7 @@ def _collect_changed_files(worktree: Path) -> list[dict[str, Any]]:
 
     try:
         untracked = subprocess.run(
-            ["git", "ls-files", "--others", "--exclude-standard"],
+            ["git", "ls-files", "--others", "--exclude-standard", "-z"],
             cwd=str(worktree),
             capture_output=True,
             text=True,
@@ -3737,8 +3749,7 @@ def _collect_changed_files(worktree: Path) -> list[dict[str, Any]]:
             timeout=15,
             check=False,
         )
-        for line in untracked.stdout.splitlines():
-            path = line.strip()
+        for path in untracked.stdout.split("\0"):
             if not path or path in seen_paths:
                 continue
             fpath = worktree / path
@@ -3999,9 +4010,11 @@ def _classify_exit(
 
         if _QUOTA_EXHAUSTED_RE.search(text):
             return "quota_exhausted"
-        from .model_availability import provider_rate_limit_reply
+        from .model_availability import provider_access_failure, provider_rate_limit_reply
         if provider_rate_limit_reply(text):
             return "api_error_429"
+        if denial := provider_access_failure(payload):
+            return denial
         if _AUTH_ERROR_RE.search(text):
             return "auth_provider_route_failure"
         if _OVERLOAD_ERROR_RE.search(text):
@@ -4009,7 +4022,7 @@ def _classify_exit(
         if _NETWORK_ERROR_RE.search(text):
             return "network_provider_failure"
         if (_MODEL_UNAVAILABLE_RE.search(text)
-                or "model" in text and ("not found" in text or "unavailable" in text)):
+                or (_MODEL_WORD.search(text) and ("not found" in text or "unavailable" in text))):
             return "model_provider_unavailable"
 
     return "executor_nonzero"
@@ -4053,11 +4066,9 @@ _PROVIDER_QUOTA_LIMIT_RE = re.compile(
     r"\AzCode\s+did\s+not\s+stream\s*:\s*exceed\s+quota\s+limit\b",
     re.IGNORECASE,
 )
-_AUTH_ERROR_RE = re.compile(
-    r"\b(invalid[_ -]?api[_ -]?key|authentication[_ -]?error|auth(?:entication|orization)?[_ -]?failed|"
-    r"unauthorized|forbidden|api[_ -]?key[_ -]?invalid|missing[_ -]?api[_ -]?key)\b",
-    re.IGNORECASE,
-)
+_AUTH_ERROR_RE = provider_error_pattern(
+    r"invalid[_ -]?api[_ -]?key|authentication[_ -]?error|auth(?:entication|orization)?[_ -]?failed|"
+    r"unauthorized|forbidden|api[_ -]?key[_ -]?invalid|missing[_ -]?api[_ -]?key")
 _OVERLOAD_ERROR_RE = re.compile(
     r"\b(overloaded|server[_ -]?is[_ -]?busy|at[_ -]?capacity|service[_ -]?unavailable)\b",
     re.IGNORECASE,
@@ -4075,10 +4086,10 @@ _NETWORK_ERROR_RE = re.compile(
     r"econnreset|econnrefused|econnaborted|etimedout)\b",
     re.IGNORECASE,
 )
-_MODEL_UNAVAILABLE_RE = re.compile(
-    r"\b(model[_ -]?not[_ -]?(?:found|available|supported)|model[_ -]?unavailable|invalid[_ -]?model|model[_ -]?does[_ -]?not[_ -]?exist)\b",
-    re.IGNORECASE,
-)
+_MODEL_WORD = provider_error_pattern("model")
+_MODEL_UNAVAILABLE_RE = provider_error_pattern(
+    r"model[_ -]?not[_ -]?(?:found|available|supported)|model[_ -]?unavailable|"
+    r"invalid[_ -]?model|model[_ -]?does[_ -]?not[_ -]?exist")
 
 
 # ---------------------------------------------------------------------------

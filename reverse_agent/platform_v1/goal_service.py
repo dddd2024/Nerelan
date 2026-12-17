@@ -19,13 +19,14 @@ import subprocess
 import shutil
 
 from .model_availability import (EXECUTOR_TERMINATED, HOST_RETRY_CLASSES, HOST_VERSION_CHANGED, UPSTREAM_CONNECTION,
-                                 OWNER_WINDOW_POOL_MISROUTE, transient_overload)
+                                 OWNER_WINDOW_POOL_MISROUTE, assistant_access_issue, transient_overload)
 from .goal_source_issue import GoalSourceIssues
 from typing import Any, Callable, Mapping, Sequence
 
 from .control_store import GoalRecord, PlatformControlStore, encode_cursor, reject_sensitive_keys
 from .repository_workspace import (
     RepositoryWorkspaceError,
+    is_offline_app,
     resolve_repository_workspace,
 )
 from .run_store import ORPHANED_PREPARATION, TaskStore, TaskStoreError, _utc_now, pre_dispatch_interruption
@@ -480,6 +481,13 @@ def goal_to_dict(goal: GoalRecord, *, links: Sequence[Mapping[str, Any]] = ()) -
     payload["tasks"] = [dict(item) for item in goal.tasks]
     payload["acceptance_criteria"] = list(goal.acceptance_criteria)
     payload["task_links"] = [dict(item) for item in links]
+    # Only offer a plain-language summary of the unchanged built-in wording.
+    # Keep the stored plan, the user's edits and all execution inputs intact.
+    if (goal.status in {"PLANNED", "APPROVED"} and len(goal.tasks) == 1
+            and tuple(goal.acceptance_criteria) == GoalService._derive_acceptance(goal.objective)):
+        default, = GoalService._derive_tasks(goal, goal.acceptance_criteria)
+        if (goal.tasks[0].get("title"), goal.tasks[0].get("instruction")) == (default.title, default.instruction):
+            payload["uses_default_plan_text"] = True
     # COMPLETED aggregates execution, not functional or remote acceptance.
     payload["completion_scope"] = "EXECUTION_ONLY"
     payload["remote_acceptance"] = "NOT_OBSERVED"
@@ -663,7 +671,16 @@ class GoalService:
                 active = self.active_source_issue_goal(repository, issue_num)
                 if active is not None:
                     return active
+        source = None
+        if "continue_from" in payload:
+            from .local_drafts import local_source
+            if (not isinstance(payload["continue_from"], str) or not payload["continue_from"]
+                    or _resolve_orchestration_mode(payload) != "single"
+                    or payload.get("executor_kind") not in {"codex", "claude_code"}):
+                raise TaskStoreError("local_source_unavailable")
+            source = local_source(self.control_store, payload["continue_from"], repository)
         return self.control_store.create_goal(
+            local_source=source,
             title=title,
             objective=objective,
             repository=repository,
@@ -748,6 +765,11 @@ class GoalService:
         repository: str | None = None, executor_kind: str | None = None,
         orchestration_mode: str | None = None, binding_ref: str | None = None,
     ) -> GoalRecord:
+        if self.control_store.local_goal_source(goal_id) and (
+                (repository is not None and repository != self.control_store.get_goal(goal_id).repository)
+                or (orchestration_mode is not None and orchestration_mode != "single")
+                or (executor_kind is not None and executor_kind not in {"codex", "claude_code"})):
+            raise TaskStoreError("local_source_unavailable")
         return self.control_store.amend_goal(
             goal_id, expected_revision=expected_revision, objective=objective,
             repository=repository, executor_kind=executor_kind,
@@ -861,7 +883,11 @@ class GoalService:
                     str(exc)
                 )
 
-        functional_base = research_base
+        from .local_drafts import checked_source
+        local = checked_source(self.control_store, goal)
+        if local and (not _owner_window_admission or research_base or window.max_tasks != 1 or window.max_retries):
+            raise TaskStoreError("local_source_requires_once")
+        functional_base = local["base_sha"] if local else research_base
         if not functional_base and (
             any(kind in {"codex", "claude_code"} for kind, _, _ in routes)
             or any(raw.get("validation_checks") for raw in goal.tasks)
@@ -899,6 +925,9 @@ class GoalService:
                     self.store.block_model_selection(task.id, decision=decisions[seq])
                 else:
                     self._record_model_selection(task, decisions[seq])
+            if local:
+                self.store._bind_artifact_evidence(task.id, category="LocalStart", label=task.execution_id,
+                                                   document=local)
             freeze_contract(self.store, task, goal=goal, plan_task=plan_task, base_commit=functional_base)
             freeze_required_artifacts(self.store, task, goal=goal, plan_task=plan_task)
             freeze_handoff_contract(self.store, task, goal=goal, plan_task=plan_task, base_commit=functional_base)
@@ -2487,8 +2516,9 @@ class GoalService:
             # The host stopped the agent (shutdown, closed console, stall with no output):
             # like provider overload it is neither the model's failure nor capability
             # evidence, so the same model resumes from the retained tree after a backoff.
-            host_failure = not miss and cause in HOST_RETRY_CLASSES
-            overloaded = not miss and failed.status == "FAILED" and (host_failure or transient_overload(
+            access = assistant_access_issue(failed.failure_classification, failed.failure_detail)
+            host_failure = not access and not miss and cause in HOST_RETRY_CLASSES
+            overloaded = not access and not miss and failed.status == "FAILED" and (host_failure or transient_overload(
                 failed.failure_classification, failed.failure_detail))
             transient_reason = (f"{HOST_RETRY_REASON}:{cause}" if host_failure
                                 else "transient_overload")
@@ -2500,7 +2530,7 @@ class GoalService:
             free_used = _free_retries_used(history, plan_task.id)
             # Continuous run: past the cap, provider/liveness failures wait and retry (#1553).
             patient = window.continuous and free_used >= MAX_TRANSIENT_RETRIES
-            quota_failure = not miss and cause == "quota_or_rate_limit"
+            quota_failure = not access and not miss and cause == "quota_or_rate_limit"
             server_plumbing_failure = not miss and cause in _PLUMBING_RETAIN_CAUSES
             snapshot = None
             if (patient and not overloaded and not miss
@@ -2584,12 +2614,13 @@ class GoalService:
                 continue
             refusal = failed.failure_classification == "MODEL_REFUSED"
             # Durable executors store "MODEL_UNAVAILABLE:<marker>" (#1460).
-            unavailable = (failed.failure_classification or "").split(":", 1)[0] == "MODEL_UNAVAILABLE"
+            unavailable = (access == "model" or
+                           (not access and (failed.failure_classification or "").split(":", 1)[0] == "MODEL_UNAVAILABLE"))
             interrupted = interrupted_dispatch or interrupted_preparation
             if (not miss and not overloaded and not model_review and not refusal and not unavailable
                     and not quota_failure and not interrupted and not host_failure
                     and failed.failure_classification != "server_session_error"
-                    and _NON_AGENT_FAILURE.search(failed.failure_classification or "")):
+                    and (access or _NON_AGENT_FAILURE.search(failed.failure_classification or ""))):
                 # Never retried automatically, but never silently either: the step says why it waits.
                 held = f"automatic_retry_not_allowed:{failed.failure_classification}"
                 if not any(e.type == "MODEL_SELECTION_FAILED" and e.metadata.get("reason") == held
@@ -2747,6 +2778,15 @@ class GoalService:
             if target is None:
                 continue  # no stronger distinct agent: the Goal stays BLOCKED for the Owner
             next_role, executor_kind, binding_ref = target
+            # Router avoidance is a preference. Never spend a retry on a denied
+            # binding, even after another route failed or the cache expired.
+            if ((access and binding_ref == failed.binding_ref)
+                    or (previous and self.control_store.denied_step_binding(failed.id, binding_ref))):
+                if failed.status == "FAILED":
+                    self.store.block_model_selection(failed.id, decision={
+                        "reason": "assistant_binding_unavailable", "attempt_classification": failed.failure_classification})
+                    self.control_store.refresh_goal_status(goal_id)
+                continue
             step = len(previous) + 1
             native = executor_kind in {"codex", "claude_code"}
             try:
@@ -3381,6 +3421,13 @@ class GoalService:
                         # changed a Task during reconciliation on this connection.
                         goal = self.control_store.refresh_goal_status(goal_id)
                 response = goal_to_dict(goal, links=links)
+                local = self.control_store.local_goal_source(goal.id)
+                if local:
+                    response["local_source"] = local
+                if goal.status == "BLOCKED" and len(links) == 1 and not history:
+                    recovery = self.desktop_recovery(goal, self.store.get_task(links[0]["task_id"], event_limit=0))
+                    if recovery:
+                        response["assistant_recovery"] = recovery
                 outlooks = {link["plan_task_id"]: link["review_outlook"] for link in links if link.get("review_outlook")}
                 if outlooks:
                     response["review_outlook"] = outlooks
@@ -3395,6 +3442,39 @@ class GoalService:
                     conn.execute("ROLLBACK TO goal_response_snapshot")
                     conn.execute("RELEASE goal_response_snapshot")
                 raise
+
+    def desktop_recovery(self, goal, task) -> dict | None:
+        """Both the task and goal pages must offer the same settled, one-step handoff."""
+        from .local_drafts import draft_record, settled_desktop_task
+        control = self.control_store
+        with self.store._lock:
+            if (goal.status not in {"RUNNING", "BLOCKED"} or not goal.window_id
+                    or goal.orchestration_mode not in {"single", "agent_team"}
+                    or task.status not in {"BLOCKED", "FAILED"} or task.orchestration_mode != "single"
+                    or task.executor_kind not in {"codex", "claude_code"}
+                    or _explicit_cleanup_uncertainty(task) or not control.single_run_for_task(task.id, settled=True)
+                    or not settled_desktop_task(control, goal.window_id, task.id)
+                    or _stranded_source_refusal(self.store._conn, task.id)
+                    or len(goal.tasks) != 1 or tuple(goal.acceptance_criteria) != self._derive_acceptance(goal.objective)
+                    or self._normalize_tasks(goal.tasks) != self._derive_tasks(goal, goal.acceptance_criteria)):
+                return None
+            issue = assistant_access_issue(task.failure_classification, task.failure_detail)
+            if task.failure_classification in {"desktop_interrupted", "desktop_stopped"}:
+                issue = "stopped" if task.failure_classification == "desktop_stopped" else "interrupted"
+            offer = {"issue": issue or "unfinished", "task_id": task.id}
+            draft = draft_record(task)
+            if draft and (draft["draft_tree"] or issue in {"stopped", "interrupted"}):
+                offer.update(source_task_id=task.id, file_count=len(draft["paths"]))
+            elif issue and not task.changed_files and (draft or not self.store._conn.execute(
+                    "SELECT 1 FROM durable_runs WHERE task_id=? AND worktree_path<>''", (task.id,)).fetchone()):
+                local = control.local_goal_source(goal.id)
+                if local:
+                    offer["source_task_id"] = local["source_task_id"]
+            else:
+                return None
+            if goal.orchestration_mode == "agent_team":
+                offer.update(failed_executor=task.executor_kind, failed_binding=task.binding_ref)
+            return offer
 
     def _failure_view(self, task: Any) -> dict[str, Any] | None:
         """Why a finished task stopped: its class plus the host's own last explanation."""
@@ -3467,8 +3547,11 @@ class GoalService:
                     blocked = "functional_validation_not_accepted"
         selection = next((event.metadata for event in reversed(self.store.get_events(task.id))
                           if event.type == "MODEL_SELECTED" and event.metadata.get("binding_ref") == task.binding_ref), {})
+        from .local_drafts import desktop_stop_state
+        stop = desktop_stop_state(self.store, task) if task.status == "RUNNING" else ""
         return {
             **({"review_outlook": selection["review_outlook"]} if selection.get("review_outlook") else {}),
+            **({"desktop_stop": stop} if stop else {}),
             **link, "executor_kind": task.executor_kind, "binding_ref": task.binding_ref,
             "functional_validation": proof,
             "publication": publication_projection(publication),
@@ -3497,14 +3580,19 @@ class GoalService:
             "Changed paths and external operations remain inside the active policy.",
         )
 
-    def _derive_tasks(self, goal: GoalRecord, criteria: Sequence[str]) -> tuple[PlannedTask, ...]:
+    @staticmethod
+    def _derive_tasks(goal: GoalRecord, criteria: Sequence[str]) -> tuple[PlannedTask, ...]:
         acceptance = "; ".join(criteria)
+        app = ""
+        if is_offline_app(goal.repository):
+            from .local_apps import APP_INSTRUCTION
+            app = APP_INSTRUCTION + " "
         return (
             PlannedTask(
                 id="T001",
                 title="Analyze, implement, and verify the goal",
                 instruction=(
-                    f"Inspect {goal.repository} and analyze this objective before editing: {goal.objective}. "
+                    f"Inspect {goal.repository} and analyze this objective before editing: {goal.objective}. {app}"
                     "Implement the smallest complete approved outcome by reusing mature repository capabilities "
                     "and preserving the existing architecture. Keep analysis, implementation, and verification "
                     "inside this same runtime Task and prepared worktree. Verify the exact implementation artifact "

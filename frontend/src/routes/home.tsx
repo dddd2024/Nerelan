@@ -1,8 +1,12 @@
 import { ArrowLeft, ExternalLink } from "lucide-react";
 import { useMemo } from "react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
-import { NerelanMark } from "@/components/brand-logo";
+import { StopLocalTask } from "@/components/stop-local-task";
+import { taskProjectHref } from "@/lib/task-project";
+import { ProjectLinks, projectName, splitProjects } from "@/components/project-links";
+import { useRegisteredProjects } from "@/hooks/use-projects";
 import { GoalComposer } from "@/components/goal-composer";
+import { AssistantRecovery } from "@/components/desktop-assistants";
 import { GoalThread } from "@/components/goal-thread";
 import { runtimeMessage } from "@/lib/runtime-labels";
 import { ErrorState } from "@/components/error-state";
@@ -49,21 +53,13 @@ function ReadFeedback({ query, label }: {
 
 const RECENT_GOAL_LIMIT = 5;
 
-/** A short greeting by the time of day, the way agent chats open. */
-function greeting(now = new Date()): string {
-  const hour = now.getHours();
-  if (hour < 5) return "夜深了，有什么要做的？";
-  if (hour < 12) return "早上好，今天做点什么？";
-  if (hour < 18) return "下午好，今天做点什么？";
-  return "晚上好，今天做点什么？";
-}
-
-/** "执行窗口：剩 23 小时 · 已开始 1/30 个任务". */
-function windowLine(window: { expires_at: string; tasks_started?: number; tasks_completed: number; max_tasks: number }): string {
+/** "本次运行还剩约 23 小时 · 已开始 1/30 个任务". */
+function windowLine(window: { continuous?: boolean; expires_at: string; tasks_started?: number; tasks_completed: number; max_tasks: number }): string {
+  if (window.continuous) return "持续运行中，直到你停止";
   const hours = Math.max(0, Math.round((new Date(window.expires_at).getTime() - Date.now()) / 3_600_000));
-  const left = hours >= 1 ? `剩 ${hours} 小时` : "即将到期";
+  const left = hours >= 1 ? `还剩约 ${hours} 小时` : "即将到期";
   const started = window.tasks_started ?? window.tasks_completed;
-  return `执行窗口：${left} · 已开始 ${Math.min(started, window.max_tasks)}/${window.max_tasks} 个任务`;
+  return `本次运行${left} · 已开始 ${Math.min(started, window.max_tasks)}/${window.max_tasks} 个任务`;
 }
 
 /** "task_unsuccessful:task-…" reads as a sentence; the raw code stays in the tooltip. */
@@ -91,9 +87,15 @@ export function HomePage() {
   const detailQuery = useGoal(selectedId);
   const timelineQuery = useGoalTimeline(selectedId);
   const detailGoal = detailQuery.data;
+  const activeTask = detailGoal?.task_links?.find((link) => link.desktop_stop);
   const detailState = detailGoal ? goalState(detailGoal) : null;
   const detailIssue = detailGoal ? issueRef(detailGoal) : null;
-  const recent = useMemo(() => recentGoals(goals, RECENT_GOAL_LIMIT), [goals]);
+  const singleResult = detailGoal?.status === "COMPLETED" && detailGoal.task_links?.length === 1
+    && detailGoal.task_links[0].status === "READY_FOR_REVIEW" ? detailGoal.task_links[0].task_id : null;
+  const { data: catalog } = useRegisteredProjects();
+  const { projects, remaining } = useMemo(() => splitProjects(goals, catalog), [goals, catalog]);
+  const recent = recentGoals(remaining, RECENT_GOAL_LIMIT);
+  const localProject = projects.find(project => project.repository === detailGoal?.repository);
   const platform = statusQuery.data;
   // The goal's own window: several continuous runs can be active at once.
   const activeWindow = platform?.autonomy.active_windows?.find((window) => window.id === detailGoal?.window_id)
@@ -109,7 +111,7 @@ export function HomePage() {
           : cn("inline-flex items-center gap-1.5 text-xs", statusQuery.isError ? "text-ra-status-error" : "text-ra-text-secondary"),
       )}
     >
-      {statusQuery.isError ? "平台状态待刷新" : platform.coordinator.enabled ? "协调器在线" : "协调器未运行"}
+      {statusQuery.isError ? "暂时无法读取运行状态" : platform.coordinator.enabled ? "可以接收任务" : "任务服务还没有启动"}
     </span>
   ) : null;
 
@@ -134,6 +136,7 @@ export function HomePage() {
   const composer = (
     <section data-testid="goal-composer-section">
       <GoalComposer
+        assistantStatus={platform?.desktop_assistants}
         busy={startGoal.isPending}
         focusKey={newGoalRequest}
         onSubmit={async (input) => {
@@ -158,19 +161,13 @@ export function HomePage() {
       >
         {platform && <UnattendedStatus status={platform} quietWhenRunning />}
         <div className="mx-auto my-auto w-full max-w-[784px] px-4 py-10 sm:px-8">
-          <header className="mb-7 text-center">
-            <h1 className="inline-flex items-center gap-3 text-[32px] font-normal tracking-[-0.02em] text-ra-text">
-              <NerelanMark className="h-7 w-7 text-ra-accent" />
-              {greeting()}
-            </h1>
-            <p className="sr-only">今天想完成什么？给出最终目标，平台会协调 Agent 完成，并把结果留给你审查。</p>
-            {coordinatorStatus}
-          </header>
-
+          <h1 className="sr-only">新建任务</h1>
+          {coordinatorStatus}
           {notices}
           {composer}
+          <ProjectLinks projects={projects} />
 
-          <section
+          {(!projects.length || recent.length > 0 || goalsQuery.isError) && <section
             data-testid="recent-goals-section"
             aria-label="最近目标"
             className="mt-8"
@@ -211,7 +208,7 @@ export function HomePage() {
                 );
               })}
             </div>
-          </section>
+          </section>}
         </div>
       </main>
     );
@@ -247,7 +244,9 @@ export function HomePage() {
                   Issue #{detailIssue.number}<ExternalLink className="h-3 w-3" aria-hidden="true" />
                 </a>
               ) : null}
-              <span className="truncate">{detailGoal.repository}</span>
+              {localProject ? <Link to={taskProjectHref(localProject.repository)!} className="truncate hover:underline">
+                {projectName(localProject)} · 版本和草稿
+              </Link> : <span className="truncate">{detailGoal.repository}</span>}
             </p>
           ) : null}
         </div>
@@ -261,11 +260,17 @@ export function HomePage() {
               {detailState.label}
             </span>
           ) : null}
+          {singleResult && (
+            <Link to={`/tasks/${encodeURIComponent(singleResult)}`} data-testid="open-task-result"
+              className="inline-flex min-h-9 items-center rounded-lg bg-ra-accent px-3 text-sm text-ra-base hover:bg-ra-accent-hover focus-visible:outline-2">
+              查看成果
+            </Link>
+          )}
           {activeWindow && detailGoal?.window_id === activeWindow.id ? (
             <span
               data-testid="autonomy-status"
               className="hidden text-ra-text-tertiary sm:inline"
-              title="这个目标所在的执行窗口：窗口到期、任务数或 Token 用完就会停下"
+              title="到达本次运行的时间、任务数或用量上限时，系统会停止安排新任务"
             >
               {windowLine(activeWindow)}
             </span>
@@ -280,10 +285,15 @@ export function HomePage() {
           <div data-testid="active-goal-stream" className="flex min-h-0 flex-1 flex-col">
             <div className="mx-auto w-full max-w-[760px] px-4 sm:px-6 empty:hidden">
               {notices}
+              {activeTask?.desktop_stop && <StopLocalTask key={activeTask.task_id} taskId={activeTask.task_id} state={activeTask.desktop_stop} />}
               <ReadFeedback query={detailQuery} label="目标详情" />
               <ReadFeedback query={timelineQuery} label="执行过程" />
             </div>
-            <GoalThread goal={detailGoal} timeline={timelineQuery.data} />
+            <GoalThread goal={detailGoal} timeline={timelineQuery.data}>
+              {detailGoal.assistant_recovery && platform?.desktop_assistants && (
+                <AssistantRecovery key={detailGoal.id} goal={detailGoal} status={platform.desktop_assistants} />
+              )}
+            </GoalThread>
           </div>
         </section>
       ) : (

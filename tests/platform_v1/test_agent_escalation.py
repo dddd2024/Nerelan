@@ -539,3 +539,48 @@ def test_a_capability_failure_still_retries_with_the_failed_model(monkeypatch):
     goals.escalate_failed_tasks(goal.id)
     assert calls[0]["failed_binding"] == store.get_task(first).binding_ref
     assert "avoid_bindings" not in calls[0]
+
+
+@pytest.mark.parametrize("classification,detail", [
+    ("MODEL_UNAVAILABLE:model_not_supported", ""),
+    ("MODEL_UNAVAILABLE", "model_not_supported"),
+    ("codex_turn_failed", 'Terminal: {"error":{"type":"invalid_request_error","code":"model_not_supported"}}'),
+    ("claude_code_turn_failed:api_error_401", ""),
+    ("MODEL_UNAVAILABLE:authentication_error", ""),
+    ("codex_managed_login_unavailable", ""),
+    ("binding_resolution_failed:executor_not_operational", ""),
+])
+def test_access_denial_never_requeues_the_same_binding(monkeypatch, classification, detail):
+    store, control, goals, goal = _launched(monkeypatch, role="coder")
+    first = _link(control, goal.id, "T001")["task_id"]
+    failed = store.get_task(first)
+    _fail(store, first, classification=classification)
+    store._conn.execute("UPDATE tasks SET failure_detail=? WHERE id=?", (detail, first))
+    control.refresh_goal_status(goal.id)
+    calls = []
+    goals.task_resolver = _resolver_spy(calls, {"binding_ref": failed.binding_ref, "executor_kind": failed.executor_kind,
+                                               "model_id": "denied", "tier": 3, "reason": "cheapest_qualifying"})
+    for _ in range(5):
+        assert not goals.escalate_failed_tasks(goal.id)
+    assert len(calls) <= 1
+    assert _link(control, goal.id, "T001")["task_id"] == first
+    assert not control.list_task_escalations(goal.id)
+    assert store.count_tasks() == 2
+
+
+def test_access_denial_cannot_bounce_back_after_a_different_route_fails(monkeypatch):
+    store, control, goals, goal = _launched(monkeypatch, role="coder")
+    first = _link(control, goal.id, "T001")["task_id"]
+    blocked = store.get_task(first).binding_ref
+    _fail(store, first, classification="MODEL_UNAVAILABLE:model_not_found")
+    control.refresh_goal_status(goal.id)
+    goals.task_resolver = _resolver_spy([], {"binding_ref": "other", "executor_kind": "opencode",
+                                             "model_id": "other", "tier": 3, "reason": "cheapest_qualifying"})
+    [step] = goals.escalate_failed_tasks(goal.id)
+    second = step["to_task_id"]
+    _fail(store, second, classification="MODEL_UNAVAILABLE:model_not_supported")
+    control.refresh_goal_status(goal.id)
+    goals.task_resolver = _resolver_spy([], {"binding_ref": blocked, "executor_kind": "opencode",
+                                             "model_id": "first", "tier": 3, "reason": "cheapest_qualifying"})
+    assert not goals.escalate_failed_tasks(goal.id)
+    assert _link(control, goal.id, "T001")["task_id"] == second

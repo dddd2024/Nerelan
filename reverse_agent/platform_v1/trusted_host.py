@@ -298,6 +298,11 @@ class CombinedTrustedHost:
             self._store.set_codex_readiness(codex_readiness_probe())
         if claude_code_readiness_probe is not None:
             self._store.set_native_readiness("claude_code", claude_code_readiness_probe())
+        from .desktop_assistants import DesktopAssistants
+        self._desktop_assistants = DesktopAssistants(
+            self._store, codex=codex_readiness_probe, claude=claude_code_readiness_probe,
+            alias_estimable=self._desktop_alias_estimable,
+        )
         self._relay_manager = relay_manager or CredentialRelayManager()
         self._router = ExecutorRouter()
         self._github_adapter = github_adapter
@@ -2236,9 +2241,12 @@ class CombinedTrustedHost:
                     self._task_store._conn.execute("SELECT account_ref, evidence_json FROM platform_quota_observations")}
 
     def _account_task_need(self, binding, task, evidence, records):
-        from . import quota_reservation
         connection = self._store.get_connection_public(binding["connection_id"])
         account = connection.get("account_ref") or connection["connection_id"]
+        return self._estimate_task_need(account, binding, task, evidence, records)
+
+    def _estimate_task_need(self, account, binding, task, evidence, records):
+        from . import quota_reservation
         kind, difficulty = getattr(task, "kind", "code"), getattr(task, "difficulty", "unknown")
         if difficulty == "unknown" and isinstance(self._control_store, PlatformControlStore):
             with self._task_store._lock:
@@ -2292,6 +2300,18 @@ class CombinedTrustedHost:
             evidence = quota_reservation.aged_evidence(
                 self._aged_account_reading(connection, now=now), now=now) or evidence
         return evidence
+
+    def _desktop_alias_estimable(self, connection, model: str) -> bool:
+        """Size a proposed alias without persisting an account or enabling a binding."""
+        from dataclasses import asdict
+        from .goal_service import PlannedTask
+
+        account = connection.account_ref or connection.connection_id
+        evidence = self._native_quota_evidence(asdict(connection))
+        # Cold start uses no history. Actual headroom is checked again at dispatch.
+        proposal = {"binding_id": "", "model_id": model}
+        need = self._estimate_task_need(account, proposal, PlannedTask("T001", "", ""), evidence, ())
+        return all(window["p80"] is not None for window in need["windows"].values())
 
     def _native_quota_need(self, binding, task, evidence, records, pace):
         from . import quota_reservation
@@ -2421,16 +2441,28 @@ class CombinedTrustedHost:
                             "executor_kind": decision["executor_kind"]}
                         task = replace(task, binding_ref=decision["binding_ref"], executor_kind=decision["executor_kind"])
         binding = next((b for b in self._store.list_bindings_public() if b["binding_id"] == task.binding_ref), None)
+
+        def stop_once(reason: str) -> None:
+            if (getattr(task, "status", "") == "QUEUED" and task.executor_kind in {"codex", "claude_code"}
+                    and self._control_store.block_unstarted_single_run(task, reason)):
+                raise TaskStoreError(reason)
+
         if binding is None:
             if task.executor_kind in {"codex", "claude_code"}:
+                stop_once("assistant_binding_unavailable")
                 raise TaskStoreError("QUOTA_WAIT:binding_unknown")
             return
         connection = self._store.get_connection_public(binding["connection_id"])
+        if (getattr(task, "status", "") == "QUEUED" and task.executor_kind in {"codex", "claude_code"}
+                and connection.get("auth_method") == "external_cli_session" and not connection.get("account_ref")
+                and self._store.get_executor_public(task.executor_kind).get("readiness_status") == "managed_login_unavailable"):
+            stop_once(f"{task.executor_kind}_managed_login_unavailable")
         catalog_scoped = "native_codex_catalog_authority" in binding
         catalog_authority = None
         account = connection.get("account_ref") or connection["connection_id"]
         if catalog_scoped:
             if not self._store.native_codex_evidence_matches(binding, connection):
+                stop_once("assistant_binding_unavailable")
                 raise TaskStoreError(NATIVE_CODEX_CATALOG_BLOCKED)
 
             def catalog_authority():
@@ -2504,6 +2536,21 @@ class CombinedTrustedHost:
         if provider not in NATIVE_CLI_PROVIDERS:
             return feedback_identity  # identity is useful even when this route has no quota windows
         evidence = self._native_quota_evidence(connection, refresh=True)
+        if (catalog_scoped and provider == "codex" and not connection.get("account_ref")
+                and not evidence.get("fresh") and os.environ.get("REVERSE_AGENT_TRUSTED_CLIENT_UI") == "1"
+                and os.environ.get("REVERSE_AGENT_SUBSCRIPTION_QUOTA") != "0"
+                and self._control_store.single_run_for_task(task.id)):
+            # A first desktop task may have no recent session log. Only ask on
+            # dispatch, never at startup. Reuse the existing admission checks.
+            from ..model_access.codex_catalog import current_codex_quota
+            key = (task.id, binding["native_codex_catalog_authority"])
+            last = self.__dict__.get("_desktop_quota_read")
+            if last is None or last[0] != key or time.monotonic() - last[1] > 60:
+                last = (key, time.monotonic(), current_codex_quota())
+                self._desktop_quota_read = last
+            reading = last[2]
+            if reading:
+                evidence = quota_reservation.observation(account, [dict(reading, account_ref=account)])
         try:
             pace = self._weekly_pace_policy()
         except (OSError, ValueError):
@@ -3483,9 +3530,15 @@ class CombinedTrustedHost:
             self._pool_monitor = self._build_pool_monitor()
             if os.environ.get("REVERSE_AGENT_MULTI_ACCOUNT_ENABLED") == "1":
                 self._pool_monitor.start()
+            from .project_picker import choose_local_project, choose_version_destination
+            desktop_picker = os.name == "nt" and os.environ.get("REVERSE_AGENT_TRUSTED_CLIENT_UI") == "1"
             task_handler = _task_handler_factory(
                 self._task_store,
                 self._router,
+                desktop_assistants=(self._desktop_assistants
+                                    if os.environ.get("REVERSE_AGENT_TRUSTED_CLIENT_UI") == "1" else None),
+                project_picker=choose_local_project if desktop_picker else None,
+                version_picker=choose_version_destination if desktop_picker else None,
                 allowed_origin=self._allowed_origin,
                 lease_provider=self._lease_provider_factory(),
                 binding_resolver=binding_resolver,
