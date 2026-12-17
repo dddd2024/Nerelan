@@ -319,6 +319,30 @@ export async function fetchTasks(): Promise<Record<string, unknown>[]> {
   return _array<Record<string, unknown>>(payload.tasks).map(_normalizeTask);
 }
 
+interface FilePreview {
+  task_id: string;
+  path: string;
+  source: "workspace" | "saved" | "";
+  version?: string;
+  diff: string;
+  reason: string;
+  masked?: boolean;
+  truncated?: boolean;
+}
+
+export async function fetchFilePreview(taskId: string, index: number, path: string, signal: AbortSignal): Promise<FilePreview> {
+  if (_isMock()) return { task_id: taskId, path, diff: "", source: "", reason: "unavailable" };
+  const response = await fetch(`${API_BASE}/api/tasks/${encodeURIComponent(taskId)}/changes/${index}`, {
+    headers: { Accept: "application/json" }, cache: "no-store", signal,
+  });
+  if (!response.ok) throw new Error("读取改动失败");
+  const data = await _json<FilePreview>(response);
+  if (data.task_id !== taskId || data.path !== path || typeof data.diff !== "string") {
+    throw new Error("改动列表已更新");
+  }
+  return data;
+}
+
 export async function fetchTask(taskId: string) {
   if (!taskId) throw new Error("taskId is required");
   if (_isMock()) {

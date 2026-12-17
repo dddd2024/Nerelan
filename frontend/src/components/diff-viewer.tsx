@@ -26,45 +26,49 @@ interface DiffViewerProps {
  * License: MIT (inherited from OpenHands)
  */
 export function DiffViewer({ diff, className, defaultExpanded = false }: DiffViewerProps) {
-  const lines = diff.split("\n");
+  let before = 0, after = 0, inHunk = false;
+  const lines = diff.replace(/\r\n/g, "\n").replace(/\n$/, "").split("\n").map((line) => {
+    const header = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
+    if (header) {
+      before = Number(header[1]);
+      after = Number(header[2]);
+      inHunk = true;
+      return { kind: "hunk", line, left: "", right: "" };
+    }
+    if (!inHunk || !/^[ +\-]/.test(line)) {
+      return { kind: "meta", line: line === "\\ No newline at end of file" ? "文件末尾没有换行" : line,
+        left: "", right: "" };
+    }
+    const kind = line[0] === "+" ? "add" : line[0] === "-" ? "del" : "context";
+    return { kind, line, left: kind === "add" ? "" : before++, right: kind === "del" ? "" : after++ };
+  });
 
   return (
-    <pre
-      className={cn(
-        "overflow-x-auto rounded-md border border-ra-border bg-ra-input",
-        "font-mono text-xs leading-5 text-ra-text-secondary",
-        className,
-      )}
-      data-testid="diff-viewer"
-      data-expanded={defaultExpanded ? "true" : "false"}
-    >
-      {lines.map((line, i) => {
-        const kind = lineKind(line);
-        return (
-          <span
-            key={i}
-            className={cn(
-              "block whitespace-pre",
-              kind === "add" && "bg-ra-status-success/15 text-ra-status-success",
-              kind === "del" && "bg-ra-status-error/15 text-ra-status-error",
-              kind === "hunk" && "bg-ra-text-tertiary/15 text-ra-status-warning",
-              kind === "meta" && "text-ra-text-tertiary",
-            )}
-          >
-            {line || " "}
+    <div className={cn("max-w-full overflow-x-auto rounded-lg border border-ra-border bg-ra-input", className)}
+      role="region" aria-label="逐行改动" tabIndex={0} data-testid="diff-viewer" data-expanded={defaultExpanded ? "true" : "false"}>
+      <div className="flex gap-3 border-b border-ra-border px-2 py-1.5 text-xs text-ra-text-secondary">
+        <span>原行号</span><span>新行号</span><span className="text-ra-status-error">− 删除</span><span className="text-ra-status-success">+ 新增</span>
+      </div>
+      <pre className="min-w-full w-max font-mono text-xs leading-6 text-ra-text-secondary">
+        {lines.map(({ kind, line, left, right }, i) => (
+          <span key={i} className={cn(
+            "flex whitespace-pre",
+            kind === "add" && "bg-ra-status-success/15 text-ra-status-success",
+            kind === "del" && "bg-ra-status-error/15 text-ra-status-error",
+            kind === "hunk" && "bg-ra-text-tertiary/15 text-ra-text-tertiary",
+            kind === "meta" && "text-ra-text-tertiary",
+          )}>
+            {kind === "hunk" || kind === "meta"
+              ? <span className="px-2" title={line}>{kind === "hunk" ? "···" : line}</span>
+              : <>
+                <span className="sticky left-0 mr-2 flex select-none border-r border-ra-border bg-ra-input text-right tabular-nums text-ra-text-tertiary">
+                  <span className="w-12 pr-2">{left}</span><span className="w-12 pr-2">{right}</span>
+                </span>
+                <span className="pr-3">{line}</span>
+              </>}
           </span>
-        );
-      })}
-    </pre>
+        ))}
+      </pre>
+    </div>
   );
-}
-
-type LineKind = "add" | "del" | "hunk" | "meta" | "ctx";
-
-function lineKind(line: string): LineKind {
-  if (line.startsWith("+++") || line.startsWith("---")) return "meta";
-  if (line.startsWith("+")) return "add";
-  if (line.startsWith("-")) return "del";
-  if (line.startsWith("@@")) return "hunk";
-  return "ctx";
 }

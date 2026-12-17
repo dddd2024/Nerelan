@@ -316,6 +316,7 @@ def _map_frontend_events(events: list[Mapping[str, Any]]) -> list[dict[str, Any]
 
 
 def _map_frontend_changed_files(files: list[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    from .task_diff import display_path
     status_map = {
         "added": "added",
         "modified": "modified",
@@ -325,11 +326,11 @@ def _map_frontend_changed_files(files: list[Mapping[str, Any]]) -> list[dict[str
     }
     return [
         {
-            "path": f.get("path", ""),
+            "path": display_path(f.get("path", "")),
             "status": status_map.get(f.get("status", "modified"), "modified"),
             "additions": int(f.get("additions", 0)),
             "deletions": int(f.get("deletions", 0)),
-            "diff": "",
+            # Source lines are fetched on expansion, never in list or polling responses.
         }
         for f in files
     ]
@@ -618,6 +619,23 @@ class _TaskHandler(BaseHTTPRequestHandler):
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "window not found"})
                     return
                 self._send_json(HTTPStatus.OK, report)
+                return
+            if (len(segments) == 5 and segments[:2] == ["api", "tasks"] and segments[3] == "changes"):
+                from .repository_workspace import RepositoryWorkspaceError
+                from .task_diff import task_file_diff
+                if urlsplit(self.path).query or not re.fullmatch(r"[0-9]{1,6}", segments[4]):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_change_index"})
+                    return
+                try:
+                    task = self.store.get_task(segments[2])
+                    index = int(segments[4])
+                    if index >= len(task.changed_files):
+                        raise TaskStoreError("change_not_found")
+                    change = task_file_diff(task, index, self._project_registry_path(), self._resolve_workspace_root())
+                except (TaskStoreError, RepositoryWorkspaceError):
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "change_not_found"})
+                    return
+                self._send_json(HTTPStatus.OK, change)
                 return
             if len(segments) == 2 and segments == ["api", "tasks"]:
                 self._send_json(HTTPStatus.OK, self._list_tasks_response())
