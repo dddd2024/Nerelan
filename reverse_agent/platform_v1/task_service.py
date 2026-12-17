@@ -389,6 +389,7 @@ class _TaskHandler(BaseHTTPRequestHandler):
     server_version = "reverse-agent-task-service/1"
     local_client_session = None
     project_picker: Callable | None = None
+    desktop_assistants = None
 
     def setup(self) -> None:
         super().setup()
@@ -734,6 +735,14 @@ class _TaskHandler(BaseHTTPRequestHandler):
             return
         try:
             segments = self._segments()
+            if len(segments) == 3 and segments[:2] == ["api", "desktop-assistants"]:
+                if self._read_json() or urlsplit(self.path).query or segments[2] not in {"codex", "claude_code"}:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "assistant_request_invalid"})
+                    return
+                if self.desktop_assistants is None:
+                    raise TaskStoreError("assistant_unavailable")
+                self._send_json(HTTPStatus.OK, self.desktop_assistants.use(segments[2]))
+                return
             if segments == ["api", "projects", "choose-local"]:
                 self._choose_local_project()
                 return
@@ -1430,6 +1439,7 @@ class _TaskHandler(BaseHTTPRequestHandler):
             "magpie": self.magpie_status() if getattr(self, "magpie_status", None) else {
                 "status": "MAGPIE_DISABLED", "reason": "", "last_probe_at": None, "model_count": 0},
             "service": "reverse-agent-platform-v2",
+            **({"desktop_assistants": self.desktop_assistants.status()} if self.desktop_assistants else {}),
             "instance": _instance_metadata(self.store, self.autonomy_service),
             "autonomy": self.autonomy_service.status(),
             "coordinator": coordinator.status() if coordinator is not None else {
@@ -1732,6 +1742,7 @@ def _handler_factory(
     coordinator: Any | None = None,
     local_client_session: Any | None = None,
     project_picker: Callable | None = None,
+    desktop_assistants: Any | None = None,
     magpie_status: Callable | None = None,
     pool_monitor: Any | None = None,
     goal_quota_resets: Any | None = None,
@@ -1749,6 +1760,7 @@ def _handler_factory(
     ConfiguredHandler.router = router
     ConfiguredHandler.allowed_origin = allowed_origin
     ConfiguredHandler.local_client_session = local_client_session
+    ConfiguredHandler.desktop_assistants = desktop_assistants
     ConfiguredHandler.project_picker = staticmethod(project_picker) if project_picker else None
     ConfiguredHandler.live_enabled = False
     ConfiguredHandler.lease_provider = (

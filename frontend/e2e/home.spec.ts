@@ -26,7 +26,7 @@ test.describe("home workspace", () => {
     await expect(appPage.getByTestId("goal-composer-section")).toHaveCount(0);
     await expect(appPage.getByLabel("描述最终目标")).toHaveCount(0);
     await expect(appPage.getByTestId("autonomy-status")).toContainText(/执行窗口：.*\/12 个任务/);
-    await expect(appPage.getByTestId("coordinator-status")).toContainText("协调器在线");
+    await expect(appPage.getByTestId("coordinator-status")).toContainText("可以接收任务");
     await expect(appPage.getByText(/能力$/)).toHaveCount(0);
     if (await appPage.evaluate(() => window.innerWidth > 500)) {
       await expect(appPage.getByTestId("new-goal-button")).toBeVisible();

@@ -298,6 +298,10 @@ class CombinedTrustedHost:
             self._store.set_codex_readiness(codex_readiness_probe())
         if claude_code_readiness_probe is not None:
             self._store.set_native_readiness("claude_code", claude_code_readiness_probe())
+        from .desktop_assistants import DesktopAssistants
+        self._desktop_assistants = DesktopAssistants(
+            self._store, codex=codex_readiness_probe, claude=claude_code_readiness_probe,
+        )
         self._relay_manager = relay_manager or CredentialRelayManager()
         self._router = ExecutorRouter()
         self._github_adapter = github_adapter
@@ -3487,6 +3491,8 @@ class CombinedTrustedHost:
             task_handler = _task_handler_factory(
                 self._task_store,
                 self._router,
+                desktop_assistants=(self._desktop_assistants
+                                    if os.environ.get("REVERSE_AGENT_TRUSTED_CLIENT_UI") == "1" else None),
                 project_picker=(choose_local_project if os.name == "nt" and
                                 os.environ.get("REVERSE_AGENT_TRUSTED_CLIENT_UI") == "1" else None),
                 allowed_origin=self._allowed_origin,

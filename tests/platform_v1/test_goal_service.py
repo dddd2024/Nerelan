@@ -22,6 +22,22 @@ def _services():
     return store, control, autonomy, GoalService(store=store, control_store=control)
 
 
+def test_default_plan_summary_never_hides_edited_instructions_or_requirements():
+    from dataclasses import replace
+
+    store, _, _, service = _services()
+    try:
+        goal = service.create({"objective": "能搜索项目名称", "idempotency_key": "readable-plan"})
+        planned = service.plan(goal.id, expected_revision=goal.revision).goal
+        assert goal_service_module.goal_to_dict(planned)["uses_default_plan_text"]
+        for custom in (replace(planned, tasks=({**planned.tasks[0], "instruction": "必须保留此项要求"},)),
+                       replace(planned, acceptance_criteria=("单独检查",))):
+            assert "uses_default_plan_text" not in goal_service_module.goal_to_dict(custom)
+    finally:
+        store._conn.close()
+
+
+
 @pytest.mark.parametrize(("paths", "run_only", "editable"), [
     ([], "", ""),
     (["docs/guide.md", "docs/report.md"], "tests/test_report.py, tests/test_summary.py", ""),

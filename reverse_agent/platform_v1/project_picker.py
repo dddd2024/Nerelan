@@ -31,6 +31,25 @@ def choose_local_project() -> tuple[str, str] | None:
     raise RepositoryWorkspaceError("project_picker_unavailable")
 
 
+def suggest_check(folder: str) -> str:
+    """Inspect conventional filenames and a supported npm script, without running the project."""
+    root = Path(folder)
+    if not folder or not root.is_absolute() or not root.is_dir():
+        return ""
+    python = any(p.is_file() for directory in (root, root / "tests")
+                 for pattern in ("test_*.py", "*_test.py") for p in directory.glob(pattern))
+    package = root / "package.json"
+    npm = False
+    if package.is_file() and not package.is_symlink() and package.stat().st_size <= 1_048_576:
+        data = json.loads(package.read_text(encoding="utf-8-sig"))
+        scripts = data.get("scripts") if isinstance(data, dict) else None
+        npm = (isinstance(scripts, dict) and scripts.get("test") in ("node --test", "vitest run")
+               and not scripts.get("pretest") and not scripts.get("posttest"))
+    if python == npm:
+        return ""
+    return "python_pytest" if python else "npm_test"
+
+
 def _dialog() -> tuple[str, str] | None:
     import tkinter as tk
     from tkinter import filedialog, ttk
@@ -45,11 +64,23 @@ def _dialog() -> tuple[str, str] | None:
     folder = tk.StringVar()
     check = tk.StringVar()
     selection = None
+    hint = tk.StringVar()
 
     def browse() -> None:
-        picked = filedialog.askdirectory(parent=window, title="选择已有 Git 项目的根目录", mustexist=True)
+        picked = filedialog.askdirectory(parent=window, title="选择包含整个项目的顶层文件夹", mustexist=True)
         if picked:
             folder.set(picked)
+
+    def suggest() -> None:
+        try:
+            choice = suggest_check(folder.get().strip())
+        except (OSError, ValueError):
+            choice = ""
+        if choice:
+            check.set(choice)
+            hint.set("已根据文件选好一项检查。请确认后再选用项目。")
+        else:
+            hint.set("无法确定用哪一种。可保留原选项，稍后再设置。")
 
     def confirm() -> None:
         nonlocal selection
@@ -57,23 +88,30 @@ def _dialog() -> tuple[str, str] | None:
             selection = folder.get().strip(), check.get()
             window.destroy()
 
-    ttk.Label(panel, text="项目文件夹（已有提交的 Git 根目录）").grid(columnspan=2, sticky="w")
+    ttk.Label(panel, text="选择整个项目的文件夹（需要用 Git 保存过至少一个版本）").grid(columnspan=2, sticky="w")
     entry = ttk.Entry(panel, textvariable=folder, width=52)
     entry.grid(row=1, column=0, sticky="ew", pady=8)
     ttk.Button(panel, text="浏览…", command=browse).grid(row=1, column=1, padx=(8, 0))
-    ttk.Label(panel, text="本地交付前检查").grid(columnspan=2, sticky="w", pady=(8, 4))
-    for caption, key in [("沿用已有检查，未配置时先登记、暂不交付", ""),
-                         ("运行项目根目录的 Python 测试（pytest）", "python_pytest"),
-                         ("运行根目录的 npm test（node --test 或 vitest run）", "npm_test")]:
+    ttk.Label(panel, text="保存结果前，怎么检查改动？").grid(row=2, column=0, sticky="w", pady=(8, 4))
+    ttk.Button(panel, text="帮我判断", command=suggest).grid(row=2, column=1, padx=(8, 0))
+    ttk.Label(panel, textvariable=hint).grid(columnspan=2, sticky="w")
+    for caption, key in [("沿用现有设置，没有就暂时跳过", ""),
+                         ("使用项目自带的 Python 检查（pytest）", "python_pytest"),
+                         ("使用项目自带的网页或脚本检查（npm test）", "npm_test")]:
         ttk.Radiobutton(panel, text=caption, value=key, variable=check).grid(columnspan=2, sticky="w", pady=2)
-    ttk.Label(panel, text="请只选择你信任的项目。交付时会运行项目中的测试代码。\n选择项目不会开始任务，也不会覆盖已有检查。").grid(
+    ttk.Label(panel, text="只选你信任的项目，检查时会运行其中的代码。\n暂时跳过也能开始，保存成果前需回来选好检查。\n选择项目不会开始任务，也不会覆盖已有检查。").grid(
         columnspan=2, sticky="w", pady=(10, 16))
     actions = ttk.Frame(panel)
     actions.grid(columnspan=2, sticky="e")
     ttk.Button(actions, text="取消", command=window.destroy).pack(side="left", padx=8)
     save = ttk.Button(actions, text="选用项目", command=confirm, state="disabled")
     save.pack(side="left")
-    folder.trace_add("write", lambda *_: save.configure(state="normal" if folder.get().strip() else "disabled"))
+    def folder_changed(*_):
+        check.set("")
+        hint.set("")
+        save.configure(state="normal" if folder.get().strip() else "disabled")
+
+    folder.trace_add("write", folder_changed)
     window.bind("<Escape>", lambda _: window.destroy())
     window.lift()
     entry.focus_set()

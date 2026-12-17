@@ -19,13 +19,20 @@ const GOAL = {
 } as unknown as PlatformGoal;
 
 describe("plan steps", () => {
+  it("summarizes the built-in plan without changing the original plan", () => {
+    const task = { ...GOAL.tasks[0], title: "Analyze, implement, and verify the goal" };
+    render(<PlanSteps goal={{ ...GOAL, tasks: [task], uses_default_plan_text: true }} />);
+    expect(screen.getByTestId("plan-step-T001")).toHaveTextContent("完成修改并检查结果");
+    expect(screen.getByTestId("approval-plan-markdown")).toHaveTextContent("# Plan: #9");
+  });
+
   it("numbers the steps in Chinese and keeps the raw plan folded", () => {
     render(<PlanSteps goal={{ ...GOAL, quota_fit: { status: "needs_a_reset", uncertain: true } }} />);
     expect(screen.getByTestId("plan-step-T001")).toHaveTextContent("第 1 步改登录接口");
     expect(screen.getByTestId("plan-step-T001")).toHaveTextContent("可以最先开始");
     expect(screen.getByTestId("plan-step-T001")).toHaveTextContent("python_pytest（在 .，针对 tests/test_login.py）");
     expect(screen.getByTestId("plan-step-T002")).toHaveTextContent("在第 1 步之后进行");
-    expect(screen.getByTestId("plan-step-T002")).toHaveTextContent("没有选择功能检查：只检查补丁格式，不能证明功能正确。");
+    expect(screen.getByTestId("plan-step-T002")).toHaveTextContent("没有选择功能检查。这一步只检查改动的格式，完成后还需要试用功能。");
     expect(screen.getByTestId("approval-quota-fit")).toHaveTextContent("额度要等下一次刷新后才够。（数据不完整，仅供参考） 这只是预测，不会预留额度。");
     expect(screen.getByTestId("approval-plan-markdown").closest("details")).not.toHaveAttribute("open");
     expect(screen.getByTestId("approval-plan")).not.toHaveTextContent("```json");
