@@ -4021,7 +4021,8 @@ def _classify_exit(
         if _NETWORK_ERROR_RE.search(text):
             return "network_provider_failure"
         if (_MODEL_UNAVAILABLE_RE.search(text)
-                or "model" in text and ("not found" in text or "unavailable" in text)):
+                or re.search(r"(?<![\w./\\-])model\b(?!\.\w)", text, re.I)
+                and ("not found" in text or "unavailable" in text)):
             return "model_provider_unavailable"
 
     return "executor_nonzero"
@@ -4088,7 +4089,8 @@ _NETWORK_ERROR_RE = re.compile(
     re.IGNORECASE,
 )
 _MODEL_UNAVAILABLE_RE = re.compile(
-    r"\b(model[_ -]?not[_ -]?(?:found|available|supported)|model[_ -]?unavailable|invalid[_ -]?model|model[_ -]?does[_ -]?not[_ -]?exist)\b",
+    r"(?<![\w./\\-])(?:model[_ -]?not[_ -]?(?:found|available|supported)|model[_ -]?unavailable|"
+    r"invalid[_ -]?model|model[_ -]?does[_ -]?not[_ -]?exist)(?![\w/\\-])(?!\.\w)",
     re.IGNORECASE,
 )
 

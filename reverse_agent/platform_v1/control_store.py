@@ -3194,6 +3194,25 @@ class PlatformControlStore:
                 outcomes.append({"goal_id": row["id"], "status": "DEFERRED", "reason": str(exc)})
         return tuple(outcomes)
 
+    def denied_step_binding(self, task_id: str, binding_ref: str) -> bool:
+        """An automatic replacement must not reuse a denial since the last explicit retry."""
+        from .goal_service import OWNER_RETRY_REASON
+        from .model_availability import assistant_access_issue
+
+        with self._lock:
+            history = self._conn.execute(
+                "SELECT e.reason, t.failure_classification, t.failure_detail FROM platform_goal_task_links l "
+                "JOIN platform_task_escalations e ON e.goal_id=l.goal_id AND e.goal_revision=l.goal_revision "
+                "AND e.plan_task_id=l.plan_task_id JOIN tasks t ON t.id=e.from_task_id "
+                "WHERE l.task_id=? AND (e.reason=? OR t.binding_ref=?) ORDER BY e.step DESC",
+                (task_id, OWNER_RETRY_REASON, binding_ref))
+            for row in history:
+                if row["reason"] == OWNER_RETRY_REASON:
+                    break
+                if assistant_access_issue(row["failure_classification"], row["failure_detail"]):
+                    return True
+        return False
+
     def reroute_held_task(self, task_id: str, *, expected_binding: str, binding_ref: str,
                           executor_kind: str, branch: str, selection: Mapping[str, Any],
                           require_hold: bool = True) -> bool:
@@ -3209,7 +3228,8 @@ class PlatformControlStore:
             started = self._conn.execute(
                 "SELECT 1 FROM platform_coordinator_claims WHERE task_id=? UNION ALL "
                 "SELECT 1 FROM durable_runs WHERE task_id=? LIMIT 1", (task_id, task_id)).fetchone()
-            if started is not None or (require_hold and self.quota_hold(task_id) is None):
+            if (started is not None or (require_hold and self.quota_hold(task_id) is None)
+                    or self.denied_step_binding(task_id, binding_ref)):
                 return False
             moved = self._conn.execute(
                 "UPDATE tasks SET binding_ref=?, executor_kind=?, branch=?, updated_at=? "
@@ -3600,6 +3620,7 @@ class PlatformControlStore:
                             or goal.orchestration_mode != "agent_team" or goal.binding_ref
                             or route["source_binding"] != current.binding_ref
                             or route["binding_ref"] != quota_input["binding_ref"]
+                            or self.denied_step_binding(task_id, route["binding_ref"])
                             or route["executor_kind"] not in {"codex", "claude_code"}
                             or self.is_strict_owner_window(self.get_window(window_id))):
                         raise TaskStoreError("quota_resume_substitution_unauthorized")

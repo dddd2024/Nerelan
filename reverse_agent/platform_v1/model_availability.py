@@ -157,8 +157,7 @@ def transient_overload(classification: str, detail: str) -> bool:
 
 
 def availability_error(value: str) -> str | None:
-    text = (value or '').lower()
-    return next((marker.replace(' ', '_') for marker in UNAVAILABLE_MARKERS if marker in text or marker.replace(' ', '_') in text), None)
+    return next((marker for marker, token in _AVAILABILITY_TOKENS if token.search(value or "")), None)
 
 
 # Markers that name the model itself, so they can be read from any failure's detail,
@@ -184,10 +183,14 @@ _JSON_AFTER_4XX = re.compile(r"\b(?:HTTP\s*|status(?:_code)?\s*[=:]\s*)4\d\d\b\s
 # Codex relays a provider error body without its status: "Terminal: {"error": {...,
 # "type": "invalid_request_error"}}". Only that error type counts as a 4xx answer.
 _CODEX_TERMINAL_JSON = re.compile(r"\bTerminal:\s*(?P<body>\{.*)$")
-_REFUSAL_TOKENS = tuple(
-    (marker.replace(' ', '_'), re.compile(r"(?<![\w./\-])(?:%s|%s)(?![\w-])(?!\.\w)"
+# A file or path fragment in a CLI error is not a provider refusal. Keep the
+# same token boundaries for adapters, durable replay and routing observations.
+_AVAILABILITY_TOKENS = tuple(
+    (marker.replace(' ', '_'), re.compile(r"(?<![\w./\\-])(?:%s|%s)(?![\w/\\-])(?!\.\w)"
                                           % (re.escape(marker), re.escape(marker.replace(' ', '_'))), re.IGNORECASE))
-    for marker in MODEL_REFUSAL_MARKERS)
+    for marker in UNAVAILABLE_MARKERS)
+MODEL_REFUSAL_CODES = frozenset(marker.replace(' ', '_') for marker in MODEL_REFUSAL_MARKERS)
+_REFUSAL_TOKENS = tuple((code, token) for code, token in _AVAILABILITY_TOKENS if code in MODEL_REFUSAL_CODES)
 
 
 def _kv_provider_fields(line: str) -> list[str]:
@@ -237,7 +240,6 @@ def _provider_answer_fields(line: str) -> list[str]:
     return fields
 
 
-MODEL_REFUSAL_CODES = frozenset(marker.replace(' ', '_') for marker in MODEL_REFUSAL_MARKERS)
 _POOL_NO_MATCH = re.compile(r"\bResourcePoolNoMatchingBinding\b")
 
 

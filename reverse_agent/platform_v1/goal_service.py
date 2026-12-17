@@ -2758,15 +2758,8 @@ class GoalService:
             next_role, executor_kind, binding_ref = target
             # Router avoidance is a preference. Never spend a retry on a denied
             # binding, even after another route failed or the cache expired.
-            denied = access and binding_ref == failed.binding_ref
-            if not denied:
-                for row in reversed(previous):
-                    if _retry_kind(row) == "owner":
-                        break
-                    if row.get("denied_binding") == binding_ref:
-                        denied = True
-                        break
-            if denied:
+            if ((access and binding_ref == failed.binding_ref)
+                    or (previous and self.control_store.denied_step_binding(failed.id, binding_ref))):
                 if failed.status == "FAILED":
                     self.store.block_model_selection(failed.id, decision={
                         "reason": "assistant_binding_unavailable", "attempt_classification": failed.failure_classification})
@@ -3261,8 +3254,6 @@ class GoalService:
                 try:
                     attempt = self.store.get_task(row["from_task_id"], event_limit=0)
                     row["cause"] = _attempt_failure_cause(attempt)
-                    if assistant_access_issue(attempt.failure_classification, attempt.failure_detail):
-                        row["denied_binding"] = attempt.binding_ref
                 except (TaskStoreError, KeyError):
                     row["cause"] = ""
             rows.append(row)
