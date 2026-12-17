@@ -771,7 +771,7 @@ class _TaskHandler(BaseHTTPRequestHandler):
                 from .local_versions import export_local_version
                 from .repository_workspace import RepositoryWorkspaceError
                 payload = self._read_json()
-                if (set(payload) != {"version"} or payload["version"] not in ("saved", "original")
+                if (set(payload) != {"version"} or payload["version"] not in ("saved", "original", "try")
                         or urlsplit(self.path).query):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "local_version_invalid"})
                     return
@@ -782,8 +782,14 @@ class _TaskHandler(BaseHTTPRequestHandler):
                     self._send_json(HTTPStatus.CONFLICT, {"error": "project_picker_busy"})
                     return
                 try:
-                    result = export_local_version(self.store.get_task(segments[2]), self._project_registry_path(),
-                                                  payload["version"], self.version_picker)
+                    task = self.store.get_task(segments[2])
+                    if payload["version"] == "try":
+                        from .local_versions import try_local_version
+                        from .project_picker import confirm_trial
+                        result = try_local_version(task, self._project_registry_path(), confirm_trial)
+                    else:
+                        result = export_local_version(task, self._project_registry_path(),
+                                                      payload["version"], self.version_picker)
                 except RepositoryWorkspaceError as exc:
                     self._send_json(HTTPStatus.CONFLICT, {"error": exc.code})
                     return
@@ -1570,6 +1576,8 @@ class _TaskHandler(BaseHTTPRequestHandler):
             evidence = []
         linked = {}
         if not list_view and task.status in {"BLOCKED", "FAILED"}:
+            if any(item.get("category") == "LocalDraft" for item in task.evidence_refs) and task.changed_files:
+                linked["has_local_draft"] = True
             try:
                 linked["goal_id"] = self.control_store.goal_id_for_task(task.id)
             except TaskStoreError:

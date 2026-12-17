@@ -255,17 +255,21 @@ export async function deliverLocalTask(taskId: string): Promise<LocalDeliveryRec
 }
 
 
-export type LocalVersion = "saved" | "original";
+export type LocalVersion = "saved" | "original" | "try";
 
 export async function exportLocalVersion(receipt: LocalDeliveryReceipt, version: LocalVersion) {
   if (_isMock()) throw new Error("演示模式无法取出本机文件。");
-  const unconfirmed = "暂时无法确认是否取出成功。请先查看选择的位置，避免重复操作。";
+  const unconfirmed = version === "try" ? "无法确认是否已启动。请先检查是否已有试用窗口。" : "暂时无法确认是否取出成功。请先查看选择的位置，避免重复操作。";
   const response = await fetch(`${API_BASE}/api/tasks/${encodeURIComponent(receipt.taskId)}/export-local`, {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ version }),
   }).catch(() => { throw new Error(unconfirmed); });
   const payload = await _json(response).catch(() => ({} as Record<string, unknown>));
   if (!response.ok) {
     const reasons: Record<string, string> = {
+      local_trial_unsupported: "只支持项目顶层有一个 .pyw 启动文件的软件。你仍可取出新版，按项目说明打开。",
+      local_trial_failed: "未能打开试用。可以先取出新版，检查电脑上是否安装了程序需要的工具。",
+      local_trial_unverified: "没有通过保存检查的记录，暂时不能直接试用。",
+      local_trial_closed: "程序刚启动就退出了。可以取出新版，检查运行条件。",
       local_version_exists: "这个位置已有同名文件夹，里面的内容已保留。请选其他位置。",
       local_version_destination: "请选择原项目和 Nerelan 工作目录以外的本机文件夹。",
       local_version_unavailable: "无法核对保存记录，请检查项目和保存版本是否仍在这台电脑上。",
@@ -280,7 +284,7 @@ export async function exportLocalVersion(receipt: LocalDeliveryReceipt, version:
   if (payload.cancelled === true) return null;
   const sha = _text(payload.commit_sha);
   if (payload.task_id !== receipt.taskId || payload.version !== version || !_text(payload.folder)
-      || !/^[a-f0-9]{40}$/.test(sha) || (version === "saved" && sha !== receipt.commitSha)) {
+      || !/^[a-f0-9]{40}$/.test(sha) || (version !== "original" && sha !== receipt.commitSha)) {
     throw new Error(unconfirmed);
   }
   return { folder: _text(payload.folder), opened: payload.opened === true, launcher: _text(payload.launcher), version };

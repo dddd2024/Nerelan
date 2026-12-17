@@ -178,3 +178,21 @@ it("does not submit the same rejected model when the other assistant is signed o
   expect(await screen.findByRole("alert")).toHaveTextContent("刚才被拒绝的模型");
   expect(fetch.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
 });
+
+it("continues the frozen draft through the host without supplying a path or Git ref", async () => {
+  const user = userEvent.setup();
+  const fetch = mock((path) => path.endsWith("/codex")
+    ? json({ executor_kind: "codex", binding_ref: "ok", model_id: "offered" })
+    : json({ ...failed, status: "DRAFT", id: "goal-new" }));
+  renderWithProviders(<AssistantRecovery goal={{ ...failed, assistant_recovery: {
+    issue: "unfinished", task_id: "task-retained", source_task_id: "task-retained", file_count: 2,
+  } }} status={status} />);
+  expect(screen.getByText(/已保留 2 个文件的改动/)).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "换用 Codex" }));
+  await waitFor(() => expect(fetch.mock.calls.some(([url]) => String(url).endsWith("/api/goals"))).toBe(true));
+  const body = JSON.parse(String(fetch.mock.calls.find(([url]) => String(url).endsWith("/api/goals"))?.[1]?.body));
+  expect(body.continue_from).toBe("task-retained");
+  expect(body.repository).toBe(failed.repository);
+  expect(body).not.toHaveProperty("base_sha");
+  expect(body).not.toHaveProperty("workspace");
+});

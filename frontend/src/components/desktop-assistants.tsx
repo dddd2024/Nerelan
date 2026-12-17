@@ -1,6 +1,7 @@
+import { useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router";
-import { useCreateGoalDraft } from "@/hooks/use-platform";
+import { useCreateGoalDraft, usePlatformStatus } from "@/hooks/use-platform";
 import { BINDINGS_QUERY_KEY, CONNECTIONS_QUERY_KEY, EXECUTORS_QUERY_KEY } from "@/hooks/use-model-access";
 import { Check, Loader2 } from "lucide-react";
 import { PlatformClientError, prepareDesktopAssistant, type PlatformGoal, type DesktopAssistant, type DesktopAssistantStatus } from "@/lib/platform-client";
@@ -93,6 +94,7 @@ const reason = {
   model: "当前账号用不了所选模型",
   access: "助手未能验证账号",
   unavailable: "之前选的助手暂时不可用",
+  unfinished: "助手没能完成这次修改",
 };
 
 export function AssistantRecovery({ goal, status }: { goal: PlatformGoal; status: DesktopAssistantStatus }) {
@@ -114,7 +116,8 @@ export function AssistantRecovery({ goal, status }: { goal: PlatformGoal; status
         if (rejected && bindingRef === goal.binding_ref) return;
         draft.mutate({
           objective: goal.objective, repository: goal.repository, executorKind: executor,
-          bindingRef, autonomyHours: 2, operationId: `switch-${recovery.task_id}-${executor}`,
+          continueFrom: recovery.source_task_id,
+          bindingRef, autonomyHours: 2, operationId: `${recovery.source_task_id ? "resume" : "switch"}-${recovery.task_id}-${executor}`,
         }, { onSuccess: (next) => navigate(`/approvals?goal=${encodeURIComponent(next.id)}`) });
       },
     });
@@ -124,7 +127,9 @@ export function AssistantRecovery({ goal, status }: { goal: PlatformGoal; status
     <section aria-label="换助手继续">
       <h3 className="font-medium text-ra-text">{reason[recovery.issue]}，已停止，不会自动重试。</h3>
       <p className="mt-1 leading-6 text-ra-text-secondary">
-        换助手会保留原需求和项目，从已保存的版本开始。确认后才会运行。
+        {recovery.file_count
+          ? `已保留 ${recovery.file_count} 个文件的改动。新助手会接着这份草稿做，完成后一起检查。`
+          : "换助手会保留原需求和项目，从已保存的版本开始。"}确认后才会运行。
       </p>
       <div className="mt-3 flex flex-wrap gap-2">
         {(Object.keys(ASSISTANTS) as DesktopAssistant[]).map((key) => {
@@ -135,7 +140,7 @@ export function AssistantRecovery({ goal, status }: { goal: PlatformGoal; status
               className={cn("inline-flex min-h-10 items-center gap-2 rounded-lg border px-3 focus-visible:ring-2 focus-visible:ring-ra-accent disabled:opacity-60",
                 ready ? "border-ra-accent bg-ra-light text-ra-text" : "border-ra-border text-ra-text-secondary")}>
               {busy && choice.variables === key && <Loader2 aria-hidden className="h-4 w-4 animate-spin" />}
-              {key === goal.executor_kind ? "重新检查" : "换用"} {ASSISTANTS[key]}
+              {key === goal.executor_kind ? recovery.file_count && ready && !rejected ? "继续用" : "重新检查" : "换用"} {ASSISTANTS[key]}
               {!ready && <span className="text-xs">{assistantState(status[key])}</span>}
             </button>
           );
@@ -146,7 +151,42 @@ export function AssistantRecovery({ goal, status }: { goal: PlatformGoal; status
       </p>}
       {choice.error && <p role="alert" className="mt-2 text-ra-status-error">{explain(choice.error)}</p>}
       {rejected && choice.data?.bindingRef === goal.binding_ref && <p role="alert">这个选择仍会使用刚才被拒绝的模型，请换一个助手。</p>}
-      {draft.isError && <p role="alert">没能打开确认页。请再选一次，原记录还在。</p>}
+      {draft.isError && <p role="alert">没能确认起始版本，已停止。原任务记录还在。</p>}
     </section>
+  );
+}
+
+export function ContinueVersion({ taskId, repository }: { taskId: string; repository: string }) {
+  const [objective, setObjective] = useState("");
+  const [operation, setOperation] = useState(() => crypto.randomUUID());
+  const assistants = usePlatformStatus().data?.desktop_assistants;
+  const choice = useAssistantChoice();
+  const draft = useCreateGoalDraft();
+  const navigate = useNavigate();
+  const busy = choice.isPending || draft.isPending;
+  const selected = choice.data;
+  return (
+    <div className="mt-2 space-y-3 rounded-lg border border-ra-border bg-ra-base p-3">
+      <label className="block text-sm font-medium text-ra-text">接下来想怎么改？
+        <textarea className="mt-2 block min-h-20 w-full resize-y rounded-lg border border-ra-border bg-ra-base p-2 font-normal"
+          maxLength={20000} value={objective} disabled={busy}
+          onChange={(event) => { setObjective(event.target.value); setOperation(crypto.randomUUID()); }} />
+      </label>
+      <p className="text-ra-text-secondary">从这次保存的版本开始。试用时临时改过的内容不会一起带入，旧版本仍然保留。</p>
+      {assistants ? <DesktopAssistants status={assistants} selected={selected?.executor} error={choice.error}
+        disabled={busy} pending={choice.isPending ? choice.variables : undefined}
+        onChoose={(executor) => { setOperation(crypto.randomUUID()); choice.mutate(executor); }} />
+        : <p>暂时读不到这台电脑上的助手。请检查桌面服务。</p>}
+      <button type="button" disabled={busy || !selected || objective.trim().length < 8}
+        className="min-h-9 rounded-lg bg-ra-accent px-3 text-sm text-ra-base disabled:opacity-50"
+        onClick={() => {
+          if (!selected || busy) return;
+          draft.mutate({ objective: objective.trim(), repository, executorKind: selected.executor,
+            bindingRef: selected.bindingRef, autonomyHours: 2, operationId: operation, continueFrom: taskId },
+          { onSuccess: (result) => navigate(`/approvals?goal=${encodeURIComponent(result.id)}`) });
+        }}>下一步，确认修改</button>
+      {objective.trim().length < 8 && <span className="ml-2">请写至少 8 个字</span>}
+      {draft.isError && <p role="alert">未能确认这个版本，没有开始新任务。请检查项目和保存记录。</p>}
+    </div>
   );
 }

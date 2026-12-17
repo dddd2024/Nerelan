@@ -670,7 +670,16 @@ class GoalService:
                 active = self.active_source_issue_goal(repository, issue_num)
                 if active is not None:
                     return active
+        source = None
+        if "continue_from" in payload:
+            from .local_drafts import local_source
+            if (not isinstance(payload["continue_from"], str) or not payload["continue_from"]
+                    or _resolve_orchestration_mode(payload) != "single"
+                    or payload.get("executor_kind") not in {"codex", "claude_code"}):
+                raise TaskStoreError("local_source_unavailable")
+            source = local_source(self.control_store, payload["continue_from"], repository)
         return self.control_store.create_goal(
+            local_source=source,
             title=title,
             objective=objective,
             repository=repository,
@@ -868,7 +877,11 @@ class GoalService:
                     str(exc)
                 )
 
-        functional_base = research_base
+        from .local_drafts import checked_source
+        local = checked_source(self.control_store, goal)
+        if local and (not _owner_window_admission or research_base or window.max_tasks != 1 or window.max_retries):
+            raise TaskStoreError("local_source_requires_once")
+        functional_base = local["base_sha"] if local else research_base
         if not functional_base and (
             any(kind in {"codex", "claude_code"} for kind, _, _ in routes)
             or any(raw.get("validation_checks") for raw in goal.tasks)
@@ -906,6 +919,9 @@ class GoalService:
                     self.store.block_model_selection(task.id, decision=decisions[seq])
                 else:
                     self._record_model_selection(task, decisions[seq])
+            if local:
+                self.store._bind_artifact_evidence(task.id, category="LocalStart", label=task.execution_id,
+                                                   document=local)
             freeze_contract(self.store, task, goal=goal, plan_task=plan_task, base_commit=functional_base)
             freeze_required_artifacts(self.store, task, goal=goal, plan_task=plan_task)
             freeze_handoff_contract(self.store, task, goal=goal, plan_task=plan_task, base_commit=functional_base)
@@ -3399,16 +3415,28 @@ class GoalService:
                         # changed a Task during reconciliation on this connection.
                         goal = self.control_store.refresh_goal_status(goal_id)
                 response = goal_to_dict(goal, links=links)
+                local = self.control_store.local_goal_source(goal.id)
+                if local:
+                    response["local_source"] = local
                 if (goal.status == "BLOCKED" and goal.orchestration_mode == "single" and goal.window_id
                         and len(links) == 1 and not history
                         and tuple(goal.acceptance_criteria) == self._derive_acceptance(goal.objective)
                         and self._normalize_tasks(goal.tasks) == self._derive_tasks(goal, goal.acceptance_criteria)):
                     task = self.store.get_task(links[0]["task_id"], event_limit=0)
                     issue = assistant_access_issue(task.failure_classification, task.failure_detail)
-                    if (issue and task.status in {"BLOCKED", "FAILED"} and not task.changed_files
+                    from .local_drafts import draft_record
+                    draft = draft_record(task)
+                    if (task.status in {"BLOCKED", "FAILED"} and not _explicit_cleanup_uncertainty(task)
                             and self.control_store.get_window(goal.window_id).stop_reason == "once_ended"
                             and not _stranded_source_refusal(conn, task.id)):
-                        response["assistant_recovery"] = {"issue": issue, "task_id": task.id}
+                        if draft and draft["draft_tree"]:
+                            response["assistant_recovery"] = {"issue": issue or "unfinished", "task_id": task.id,
+                                "source_task_id": task.id, "file_count": len(draft["paths"])}
+                        elif issue and not task.changed_files and (draft or not conn.execute(
+                                "SELECT 1 FROM durable_runs WHERE task_id=? AND worktree_path<>''", (task.id,)).fetchone()):
+                            response["assistant_recovery"] = {"issue": issue, "task_id": task.id}
+                            if local:
+                                response["assistant_recovery"]["source_task_id"] = local["source_task_id"]
                 outlooks = {link["plan_task_id"]: link["review_outlook"] for link in links if link.get("review_outlook")}
                 if outlooks:
                     response["review_outlook"] = outlooks

@@ -112,3 +112,46 @@ def export_local_version(task, registry: Path, version: str, pick_destination) -
             pass
     return {"folder": str(destination), "opened": opened, "launcher": launcher, "version": version,
             "task_id": task.id, "commit_sha": sha}
+
+
+_WINDOWS = os.name == "nt"
+
+
+def try_local_version(task, registry: Path, confirm) -> dict:
+    """Only a checked local delivery and a separate native confirmation may start code."""
+    from .trusted_client import client_environment
+    import sys
+
+    if not _WINDOWS:
+        raise RepositoryWorkspaceError("project_picker_unavailable")
+    try:
+        repo, sha = _saved_version(task, registry, "saved")
+        delivery = next(item for item in task.evidence_refs if item.get("category") == "LocalDelivery")
+        checks = json.loads(delivery["detail"]).get("validations")
+        if not checks or not all(item.get("returncode") == 0 for item in checks):
+            raise RepositoryWorkspaceError("local_trial_unverified")
+        candidates = [item.path for item in _base_entries(repo, sha)
+                      if "/" not in item.path and item.path.lower().endswith(".pyw")]
+        if len(candidates) != 1:
+            raise RepositoryWorkspaceError("local_trial_unsupported")
+        launcher = candidates[0]
+        if not confirm(str(repo), sha[:8], launcher):
+            return {"cancelled": True}
+        # Materialize only after consent. Never execute the editable checkout or an old export.
+        # Keep the private copy: the user may have saved data in it during the trial.
+        parent = registry.parent / "trials"
+        parent.mkdir(exist_ok=True)
+        folder = Path(tempfile.mkdtemp(prefix=f"Nerelan-{sha[:8]}-", dir=parent)).resolve()
+        if _write_version(repo, sha, folder) != launcher:
+            raise RepositoryWorkspaceError("local_trial_unsupported")
+        process = subprocess.Popen([sys.executable, "-E", "-B", str(folder / launcher)], cwd=folder,
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                   creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), env=client_environment())
+        try:
+            process.wait(timeout=0.8)
+        except subprocess.TimeoutExpired:
+            return {"folder": str(folder), "opened": True, "launcher": launcher, "version": "try",
+                    "task_id": task.id, "commit_sha": sha}
+        raise RepositoryWorkspaceError("local_trial_closed")
+    except (ValueError, KeyError, TypeError, AttributeError, OSError, subprocess.SubprocessError) as exc:
+        raise RepositoryWorkspaceError("local_trial_failed") from exc

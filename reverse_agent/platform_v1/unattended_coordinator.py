@@ -1300,6 +1300,9 @@ class UnattendedCoordinator:
                     "READY_FOR_REVIEW", "READY_FOR_REVIEW_FIXTURE"
                 }
                 result = "success" if success else f"terminal:{final.status}"
+                if not success:
+                    from .local_drafts import preserve_desktop_draft
+                    preserve_desktop_draft(self.control_store, final, self.workspace_root)
                 self.control_store.complete_task_claim(
                     window_id=window_id,
                     task_id=task_id,

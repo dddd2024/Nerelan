@@ -1649,7 +1649,7 @@ class TaskStore:
                             "ModelReviewInvalidOutput", "ReviewRepair",
                             "FailedAttemptTree", "ContractFixup", "FailedTreeRestored", "AttemptDisposition",
                             "TimeoutCheckAttempt", "ConflictRepairAttempt", "ConflictRepairResolution",
-                            "ConflictMergeBinding", "FunctionalContract"}:
+                            "ConflictMergeBinding", "FunctionalContract", "LocalDraft", "LocalStart"}:
             raise TaskStoreError("artifact_evidence_category_invalid")
         if category == "FunctionalContract" and label != "approved_goal_checks":
             raise TaskStoreError("functional_contract_conflict")

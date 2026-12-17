@@ -123,7 +123,9 @@ export type GoalStatus =
 export interface PlatformGoal {
   id: string;
   uses_default_plan_text?: boolean;
-  assistant_recovery?: { task_id: string; issue: "login" | "model" | "access" | "unavailable" };
+  assistant_recovery?: { task_id: string; issue: "login" | "model" | "access" | "unavailable" | "unfinished";
+    source_task_id?: string; file_count?: number };
+  local_source?: { source_task_id: string; base_sha: string; draft_tree: string };
   title: string;
   objective: string;
   repository: string;

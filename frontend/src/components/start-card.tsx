@@ -228,7 +228,7 @@ function PlanStart({ goal, localFolder }: StartProps) {
         <>
           {(!card.request.continuous || offerTrial || card.presets.once) && <div role="radiogroup" aria-label="运行时长和额度" className="mt-3 flex flex-wrap gap-2">
             {Object.entries(card.presets).filter(([name]) =>
-              !card.presets.once || name === "once" || name === "continuous").map(([name, values]) => (
+              goal.local_source ? name === "once" : !card.presets.once || name === "once" || name === "continuous").map(([name, values]) => (
               <button key={name} type="button" role="radio" aria-checked={card.preset === name}
                 disabled={locked} data-testid={`start-preset-${name}`}
                 onClick={() => { setNotice(""); setPreset(name); }}

@@ -450,6 +450,12 @@ class PlatformControlStore:
                     PRIMARY KEY(goal_id, goal_revision, plan_task_id),
                     UNIQUE(task_id)
                 );
+                CREATE TABLE IF NOT EXISTS platform_local_goal_sources (
+                    goal_id TEXT PRIMARY KEY REFERENCES platform_goals(id),
+                    source_task_id TEXT NOT NULL REFERENCES tasks(id),
+                    base_sha TEXT NOT NULL,
+                    draft_tree TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS platform_task_escalations (
                     goal_id TEXT NOT NULL REFERENCES platform_goals(id),
                     goal_revision INTEGER NOT NULL,
@@ -1111,6 +1117,13 @@ class PlatformControlStore:
             return tuple(dict(row) for row in self._conn.execute(
                 "SELECT * FROM platform_landing_receipts WHERE identity=? ORDER BY id", (identity,)))
 
+    def local_goal_source(self, goal_id: str) -> dict[str, str] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT source_task_id,base_sha,draft_tree FROM platform_local_goal_sources WHERE goal_id=?",
+                (goal_id,)).fetchone()
+            return dict(row) if row else None
+
     def create_goal(
         self,
         *,
@@ -1123,6 +1136,7 @@ class PlatformControlStore:
         binding_ref: str = "",
         policy_ref: str = "",
         window_id: str = "",
+        local_source: Mapping[str, str] | None = None,
     ) -> GoalRecord:
         title = title.strip()
         objective = objective.strip()
@@ -1150,28 +1164,40 @@ class PlatformControlStore:
                     and existing["executor_kind"] == executor_kind
                     and existing["orchestration_mode"] == orchestration_mode
                     and existing["binding_ref"] == binding_ref
+                    and self.local_goal_source(existing["id"]) == local_source
                 ):
                     return self._row_to_goal(existing)
                 raise TaskStoreError("goal_idempotency_key_reused_with_different_request")
             now = _utc_now()
             goal_id = _id("goal")
-            self._conn.execute(
-                "INSERT INTO platform_goals VALUES (?, ?, ?, ?, 'DRAFT', 1, '', '', '[]', '[]', '', ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    goal_id,
-                    title,
-                    objective,
-                    repository,
-                    executor_kind,
-                    orchestration_mode,
-                    binding_ref,
-                    policy_ref,
-                    window_id,
-                    idempotency_key,
-                    now,
-                    now,
-                ),
-            )
+            self._conn.execute("SAVEPOINT create_local_goal")
+            try:
+                self._conn.execute(
+                    "INSERT INTO platform_goals VALUES (?, ?, ?, ?, 'DRAFT', 1, '', '', '[]', '[]', '', ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        goal_id,
+                        title,
+                        objective,
+                        repository,
+                        executor_kind,
+                        orchestration_mode,
+                        binding_ref,
+                        policy_ref,
+                        window_id,
+                        idempotency_key,
+                        now,
+                        now,
+                    ),
+                )
+                if local_source:
+                    self._conn.execute(
+                        "INSERT INTO platform_local_goal_sources VALUES(?,?,?,?)",
+                        (goal_id, local_source["source_task_id"], local_source["base_sha"], local_source["draft_tree"]))
+            except BaseException:
+                self._conn.execute("ROLLBACK TO create_local_goal")
+                raise
+            finally:
+                self._conn.execute("RELEASE create_local_goal")
             return self.get_goal(goal_id)
 
     def create_research_goal(
@@ -3000,15 +3026,16 @@ class PlatformControlStore:
                 if self._conn.in_transaction:
                     self._conn.execute("ROLLBACK")
 
-    def single_run_for_task(self, task_id: str) -> bool:
+    def single_run_for_task(self, task_id: str, *, settled: bool = False) -> bool:
         with self._lock:
             return self._conn.execute(
                 "SELECT 1 FROM platform_goal_task_links l JOIN platform_goals g "
                 "ON g.id=l.goal_id AND g.revision=l.goal_revision "
                 "JOIN platform_operation_receipts r ON r.window_id=g.window_id AND r.subject_id=g.id "
-                "WHERE l.task_id=? AND g.status='RUNNING' AND r.operation_type=? AND r.confirmation_mode=? "
+                "WHERE l.task_id=? AND (g.status='RUNNING' OR (? AND g.status='BLOCKED')) "
+                "AND r.operation_type=? AND r.confirmation_mode=? "
                 "AND r.decision='allowed' AND json_extract(r.evidence_json,'$.envelope.once')=1 LIMIT 1",
-                (task_id, OWNER_WINDOW_RECEIPT, OWNER_WINDOW_MODE)).fetchone() is not None
+                (task_id, int(settled), OWNER_WINDOW_RECEIPT, OWNER_WINDOW_MODE)).fetchone() is not None
 
     def _expire_windows(self, current: str, *, preserve_claims: bool = False, check_budget: bool = False) -> None:
         # Both activation and the regular coordinator poll may run first after sleep.

@@ -16,14 +16,18 @@ def choose_version_destination(version: str) -> str | None:
     return choice[0] if choice else None
 
 
-def _pick(mode: str) -> tuple[str, str] | None:
+def confirm_trial(repo: str, version: str, launcher: str) -> bool:
+    return bool(_pick("try", repo, version, launcher))
+
+
+def _pick(mode: str, *details: str) -> tuple[str, str] | None:
     # Tk owns its main thread and cannot outlive a timed-out request.
     from .repository_workspace import RepositoryWorkspaceError
     from .trusted_client import client_environment
 
     try:
         result = subprocess.run(
-            [sys.executable, "-I", "-B", str(Path(__file__).resolve()), mode],
+            [sys.executable, "-I", "-B", str(Path(__file__).resolve()), mode, *details],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             env=client_environment(), timeout=180, check=True,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -143,6 +147,25 @@ def _destination(version: str) -> tuple[str, str] | None:
         root.destroy()
 
 
+def _confirm_trial(repo: str, version: str, launcher: str):
+    import tkinter as tk
+    from tkinter import messagebox
+
+    root = tk.Tk()
+    root.withdraw()
+    try:
+        trusted = messagebox.askyesno("Nerelan · 打开试用",
+            f"要运行刚保存的 {launcher} 吗？\n\n项目：{repo}\n版本：{version}\n\n"
+            "程序会从独立副本启动，但能以你的权限读写本机文件和访问网络。只运行你信任的项目。",
+            default="no", parent=root)
+        return ("confirmed", "") if trusted else None
+    finally:
+        root.destroy()
+
+
 if __name__ == "__main__":
-    mode = sys.argv[1] if len(sys.argv) == 2 else "project"
-    print(json.dumps(_destination(mode) if mode in {"saved", "original"} else _dialog()))
+    mode = sys.argv[1] if len(sys.argv) > 1 else "project"
+    if mode == "try":
+        print(json.dumps(_confirm_trial(*sys.argv[2:])))
+    else:
+        print(json.dumps(_destination(mode) if mode in {"saved", "original"} else _dialog()))

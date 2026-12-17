@@ -705,6 +705,9 @@ class CodexExecutor:
         from .context_builder import durable_context_metadata, executor_context
         context = executor_context(store, task_id=task_id, workspace=prepared.worktree,
                                    expected_head=prepared.base_sha)
+        if any(item.get("category") == "LocalStart" for item in getattr(task, "evidence_refs", ())):
+            prompt += ("\nContinue from the selected local version. Inspect existing changes left by "
+                       "the previous attempt, preserve useful work and check the combined result.\n")
         prompt += context
         if hasattr(store, "quota_resume_context"):
             prompt += store.quota_resume_context(task_id)

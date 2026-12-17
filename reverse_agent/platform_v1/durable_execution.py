@@ -1286,6 +1286,8 @@ class DurableExecutionService:
                     )
                     from .contract_recovery import restore_failed_tree
                     restore_failed_tree(self.store, task_id, worktree=prepared.worktree, lease=lease)
+                    from .local_drafts import restore_desktop_draft
+                    restore_desktop_draft(self.store, task_id, worktree=prepared.worktree, lease=lease)
             except Exception as exc:
                 self.store._fenced_classify_failure(
                     lease.run_id, task_id,

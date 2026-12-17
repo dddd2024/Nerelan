@@ -122,12 +122,22 @@ def task_file_diff(task, index: int, registry: Path, workspace_root: Path) -> di
     name = display_path(task.changed_files[index]["path"])
     output = {"task_id": task.id, "path": name, "diff": "", "source": "", "reason": "unavailable"}
     try:
-        if task.status not in {"READY_FOR_REVIEW", "COMPLETED"}:
+        from .local_drafts import draft_record
+        draft = draft_record(task) if task.status in {"FAILED", "BLOCKED"} else None
+        if not draft and task.status not in {"READY_FOR_REVIEW", "COMPLETED"}:
             raise _Unavailable("not_ready")
         if (artifact_path_rule(name) or "\\" in name or any(ntpath.isreserved(p) for p in name.split("/"))
                 or _PRIVATE.search(name) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,119}", task.id)):
             raise _Unavailable("protected")
-        if any(item.get("category") == "LocalDelivery" for item in task.evidence_refs):
+        if draft:
+            from .repository_workspace import load_project_workspaces
+            entry = load_project_workspaces(registry).get(task.repository)
+            if not entry or entry.mode != "local" or name not in draft["paths"]:
+                raise _Unavailable("unavailable")
+            before = _blob(entry.repo_dir, draft["base_sha"], name)
+            after = _blob(entry.repo_dir, draft["draft_tree"], name)
+            output.update(source="draft", version=draft["draft_tree"])
+        elif any(item.get("category") == "LocalDelivery" for item in task.evidence_refs):
             repo, saved = _saved_version(task, registry, "saved")
             base = _git_bytes(repo, "rev-parse", "--verify", saved + "^").decode().strip()
             before, after = _blob(repo, base, name), _blob(repo, saved, name)
