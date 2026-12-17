@@ -12,8 +12,10 @@ from .run_store import TaskStoreError
 
 
 class DesktopAssistants:
-    def __init__(self, store: ModelProfileStore, *, codex: Callable | None, claude: Callable | None):
+    def __init__(self, store: ModelProfileStore, *, codex: Callable | None, claude: Callable | None,
+                 alias_estimable: Callable[[dict], bool]):
         self.store = store
+        self.alias_estimable = alias_estimable
         self.probes = {key: probe for key, probe in (("codex", codex), ("claude_code", claude)) if probe}
         self._busy = Lock()
 
@@ -36,11 +38,23 @@ class DesktopAssistants:
             with store._lock:
                 connection = self._account(executor)
                 if executor == "claude_code":
-                    # The Claude CLI accepts the existing Sonnet alias for a managed account.
-                    return self._select(connection.connection_id, executor, ["sonnet"])
-                authority = store.native_codex_catalog_authority(connection)
-                if not authority:
-                    raise TaskStoreError("assistant_account_conflict")
+                    choice = self._select(connection.connection_id, executor, ["sonnet"])
+                    binding = store.get_binding_public(choice["binding_ref"])
+                else:
+                    authority = store.native_codex_catalog_authority(connection)
+                    if not authority:
+                        raise TaskStoreError("assistant_account_conflict")
+
+            if executor == "claude_code":
+                # A floating alias can use the existing cold-start prior only on
+                # windows where it remains estimable. Never price it as a guessed model.
+                if pricing.lookup_price(choice["model_id"])[1] is None and not self.alias_estimable(binding):
+                    raise TaskStoreError("assistant_estimate_unknown")
+                with store._lock:
+                    if (self._account(executor, create=False) != connection
+                            or store.get_binding_public(choice["binding_ref"]) != binding):
+                        raise TaskStoreError("assistant_account_conflict")
+                return choice
 
             # Only the built-in CLI inventory, never a configurable provider URL or inference.
             models = list_chatgpt_models(timeout=8, prefer_default=True)
@@ -55,7 +69,7 @@ class DesktopAssistants:
         finally:
             self._busy.release()
 
-    def _account(self, executor: str) -> Connection:
+    def _account(self, executor: str, *, create: bool = True) -> Connection:
         provider = NATIVE_CLI_PROVIDER_FOR_EXECUTOR[executor]
         connections = self.store.list_connections_public()
         matches = [c for c in connections if c["executor_provider_id"] == provider
@@ -67,7 +81,7 @@ class DesktopAssistants:
                 raise TaskStoreError("assistant_disabled")
             return Connection.from_mapping(matches[0])
         key = "desktop-" + provider
-        if any(c["connection_id"] == key for c in connections):
+        if not create or any(c["connection_id"] == key for c in connections):
             raise TaskStoreError("assistant_account_conflict")
         codex = executor == "codex"
         created = self.store.upsert_connection({
@@ -97,6 +111,8 @@ class DesktopAssistants:
         if executor == "codex":
             order = {model: index for index, model in enumerate(models)}
             saved.sort(key=lambda b: order.get(b["model_id"], len(order)))
+        else:
+            saved.sort(key=lambda b: pricing.lookup_price(b["model_id"])[1] is None)
         for binding in saved:
             if binding["enabled"] and not binding.get("dispatch_block") and (
                     executor == "claude_code" or binding["model_id"] in models):

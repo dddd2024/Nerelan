@@ -67,6 +67,20 @@ it("keeps a working selection if Claude Code is logged out", async () => {
   expect(screen.getByRole("button", { name: "Codex 已选用" })).toHaveAttribute("aria-pressed", "true");
 });
 
+it("explains an unestimable Claude account before starting any work", async () => {
+  const fetch = mock(() => json({ error: "assistant_estimate_unknown" }, 409));
+  const user = userEvent.setup();
+  const submit = vi.fn();
+  renderWithProviders(<GoalComposer busy={false} onSubmit={submit}
+    assistantStatus={{ claude_code: "managed_login_ready" }} />);
+  await user.click(screen.getByRole("button", { name: "Claude Code 已登录" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("请选择其他助手");
+  expect(screen.getByRole("alert")).toHaveTextContent("具体型号");
+  expect(screen.queryByText("已选用")).toBeNull();
+  expect(submit).not.toHaveBeenCalled();
+  expect(fetch.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+});
+
 it("never accepts the wrong assistant from the host", async () => {
   mock(() => json({ executor_kind: "claude_code", binding_ref: "unrelated", model_id: "sonnet" }));
   await expect(prepareDesktopAssistant("codex")).rejects.toMatchObject({ code: "invalid_response" });

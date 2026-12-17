@@ -301,6 +301,7 @@ class CombinedTrustedHost:
         from .desktop_assistants import DesktopAssistants
         self._desktop_assistants = DesktopAssistants(
             self._store, codex=codex_readiness_probe, claude=claude_code_readiness_probe,
+            alias_estimable=self._desktop_alias_estimable,
         )
         self._relay_manager = relay_manager or CredentialRelayManager()
         self._router = ExecutorRouter()
@@ -2296,6 +2297,16 @@ class CombinedTrustedHost:
             evidence = quota_reservation.aged_evidence(
                 self._aged_account_reading(connection, now=now), now=now) or evidence
         return evidence
+
+    def _desktop_alias_estimable(self, binding: dict) -> bool:
+        """Check whether an unpriced alias can be sized for a new single-step goal."""
+        from .goal_service import PlannedTask
+
+        connection = self._store.get_connection_public(binding["connection_id"])
+        evidence = self._native_quota_evidence(connection)
+        # No spend, reservation or admission here. Actual headroom is rechecked at dispatch.
+        need = self._account_task_need(binding, PlannedTask("T001", "", ""), evidence, ())
+        return all(window["p80"] is not None for window in need["windows"].values())
 
     def _native_quota_need(self, binding, task, evidence, records, pace):
         from . import quota_reservation

@@ -25,7 +25,7 @@ def setup(monkeypatch):
         return "managed_login_ready"
     monkeypatch.setattr(desktop, "list_chatgpt_models", lambda **_: ["default", "other"])
     monkeypatch.setattr(desktop.pricing, "lookup_price", lambda model, *args: ("openai", {"input": 1, "output": 2}))
-    return desktop.DesktopAssistants(store, codex=probe, claude=probe), store, calls
+    return desktop.DesktopAssistants(store, codex=probe, claude=probe, alias_estimable=lambda _: True), store, calls
 
 
 @pytest.mark.parametrize(("executor", "provider", "model"), [
@@ -171,6 +171,52 @@ def test_suggestion_needs_an_unambiguous_supported_project(tmp_path):
     assert suggest_check(str(tmp_path)) == "npm_test"
     package.write_text('{"scripts":{"test":"unknown"}}')
     assert suggest_check(str(tmp_path)) == ""
+
+
+@pytest.mark.parametrize("calibrated,concrete", [(False, False), (True, False), (True, True)])
+def test_claude_shortcut_through_quota_admission(calibrated, concrete):
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+    from reverse_agent.platform_v1 import quota_reservation
+    from reverse_agent.platform_v1.goal_service import PlannedTask
+    from reverse_agent.platform_v1.trusted_host import CombinedTrustedHost
+
+    store = ModelProfileStore()
+    account = "my-claude"
+    store.upsert_connection({"connection_id": account, "provider": "claude-code", "name": "Local",
+                             "base_url": "https://claude.ai", "auth_method": "external_cli_session"})
+    models = ["sonnet", "claude-sonnet-4-6"] if concrete else ["sonnet"]
+    store.bind_connection_models(account, models, "claude_code")
+    now = datetime.now(timezone.utc)
+    evidence = {
+        "account_ref": account, "state": "OBSERVED", "provenance": "OFFICIAL_VIA_CLI",
+        "source": "cli", "observed_at": now.isoformat(),
+        "windows": [{"window": name, "used_percent": 5, "resets_at": (now + timedelta(hours=3)).isoformat(),
+                     **({"capacity_units": {"low": 100}} if calibrated else {})} for name in ("five_hour", "weekly")],
+    }
+    host = CombinedTrustedHost.__new__(CombinedTrustedHost)
+    host._store = store
+    host._control_store = SimpleNamespace(quota_calibration_record=lambda _: ({}, {}))
+    host._native_quota_evidence = lambda _: evidence
+    service = desktop.DesktopAssistants(store, codex=None, claude=lambda: "managed_login_ready",
+                                        alias_estimable=host._desktop_alias_estimable)
+    task = PlannedTask("T001", "Update", "Update")
+    before = store.list_bindings_public()
+
+    def admission(binding):
+        need = host._account_task_need(binding, task, evidence, [])
+        return quota_reservation.admission(evidence, need)["decision"]
+
+    if calibrated:
+        assert admission(before[0]) == "quota_wait"
+    if calibrated and not concrete:
+        with pytest.raises(TaskStoreError, match="assistant_estimate_unknown"):
+            service.use("claude_code")
+    else:
+        chosen = service.use("claude_code")
+        assert chosen["model_id"] == ("claude-sonnet-4-6" if concrete else "sonnet")
+        assert admission(store.get_binding_public(chosen["binding_ref"])) == "ok"
+    assert [b["binding_id"] for b in store.list_bindings_public()] == [b["binding_id"] for b in before]
 
 
 def test_codex_prefers_only_an_offered_default_for_desktop():
