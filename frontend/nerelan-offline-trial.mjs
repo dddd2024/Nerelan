@@ -1,4 +1,5 @@
 // Runs on the trusted host. Only the document and synthetic inputs enter the offline page.
+import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
 import { openPreview } from './trusted-client.mjs';
 
@@ -78,7 +79,8 @@ export async function tryPage(browser, html, request) {
 // Use visible controls and results, never implementation names or version numbers.
 async function tryTextReview(page, field, start, check, request) {
   const button = name => page.getByRole('button', { name, exact: true });
-  const list = page.getByRole('list', { name: '检查结果' }).getByRole('listitem');
+  const resultList = page.getByRole('list', { name: '检查结果' });
+  const list = resultList.getByRole('listitem');
   const findings = list.filter({ hasText: '对话残留' });
   const blanks = list.filter({ hasText: '未填占位符' });
   const all = button('全部');
@@ -90,22 +92,80 @@ async function tryTextReview(page, field, start, check, request) {
   const phrases = ['作为一个 AI 助手', '当然可以，以下是'];
   const sample = '我在使用 AI 助手。\n' + phrases[0] + '，我能帮你。\n问卷有【待补充】份。\n综上所述，需复查。';
   const noResults = async () => /未检出|没有发现|未发现/.test(await page.getByRole('status').innerText());
+  const status = page.getByRole('status');
+  const pending = resultList.and(page.locator('[aria-busy="true"]'));
+  const read = async () => {
+    const [rows, statuses, busy] = await Promise.all([
+      list.allInnerTexts(), status.allInnerTexts(), pending.count(),
+    ]);
+    const text = statuses.length === 1 ? statuses[0] : '';
+    return { rows, busy: !!busy, empty: /未检出|没有发现|未发现/.test(text),
+      waiting: /尚未(?:开始|检查)|正在检查|检查中|正在处理|处理中/.test(text) };
+  };
+  const observable = state => state.busy || state.waiting || state.empty || !!state.rows.length;
+  const chatRows = state => state.rows.filter(line => line.includes('对话残留'));
+  const matches = state => {
+    const lines = chatRows(state);
+    return lines.length === 2 && phrases.every(phrase => lines.some(line => line.includes(phrase)));
+  };
+  const observe = async text => {
+    await field.fill(text);
+    const before = await read();
+    if (before.busy) return { state: before, ready: false, seen: true };
+    const beforeRows = JSON.stringify(before.rows);
+    await start.click();
+    const deadline = performance.now() + 1800;
+    let previous = JSON.stringify(before);
+    let stableSince = performance.now();
+    let sawBusy = false;
+    let seen = observable(before);
+    for (;;) {
+      const state = await read();
+      const now = performance.now();
+      const key = JSON.stringify(state);
+      if (key !== previous) {
+        previous = key;
+        stableSince = now;
+      }
+      sawBusy ||= state.busy;
+      seen ||= observable(state);
+      const completed = sawBusy && !state.busy;
+      const fresh = completed || JSON.stringify(state.rows) !== beforeRows
+        || (!state.rows.length && state.empty && !before.empty);
+      const ready = fresh && !state.busy && !state.waiting && now - stableSince >= 150;
+      // Without an explicit completion signal, absence is evidence only at the
+      // end of the observation window, after the result has changed and settled.
+      if (now >= deadline || (ready && completed)) return { state, ready, seen };
+      await delay(Math.min(50, deadline - now));
+    }
+  };
   let detected = false;
   let falseHits = 0;
+  let positiveIncomplete = false;
+  let splitIncomplete = false;
   await check('识别对话残留', async () => {
-    await run(phrases.join('\n'));
-    if (await list.count() === 0) return await noResults() ? false : null;
-    const lines = await findings.allInnerTexts();
-    detected = lines.length === 2 && phrases.every(phrase => lines.some(line => line.includes(phrase)));
-    return detected;
-  }, '同一行里的两种对话用语都找到了。', '没有准确标出两处对话用语。');
+    const { state, ready, seen } = await observe(phrases.join('\n'));
+    if (!ready) {
+      positiveIncomplete = seen;
+      return positiveIncomplete ? false : null;
+    }
+    detected = matches(state);
+    return detected || (state.rows.length || state.empty ? false : null);
+  }, '同一行里的两种对话用语都找到了。', () => positiveIncomplete
+    ? '在试用时间内没能确认这次检查已更新结果。' : '没有准确标出两处对话用语。');
   await check('分行文字', async () => {
     if (!detected) return null;
-    await run(phrases.map(s => s.replace(/[ ，]/, '\n')).join('\n'));
-    falseHits = await findings.count();
+    const { state, ready, seen } = await observe(phrases.map(s => s.replace(/[ ，]/, '\n')).join('\n'));
+    falseHits = chatRows(state).length;
+    if (!ready) {
+      splitIncomplete = seen;
+      return splitIncomplete ? false : null;
+    }
     if (falseHits) return false;
-    return await list.count() === 0 && await noResults() ? true : null;
-  }, '把两句分别拆到不同行后，没有误报。', () => '把“作为一个”和“AI 助手”等拆到两行后，应为 0 条，实际误报了 ' + falseHits + ' 条。');
+    return !state.rows.length && state.empty ? true : null;
+  }, '把两句分别拆到不同行后，没有误报。', () => splitIncomplete
+    ? '在试用时间内没能确认分行检查已更新结果。'
+    : '把“作为一个”和“AI 助手”等拆到两行后，应为 0 条，实际误报了 ' + falseHits + ' 条。');
   if (/占位符/.test(request) && /定位|选中/.test(request)) await check('查找占位符并定位原文', async () => {
     await run(sample);
     if (!await list.count()) return await noResults() ? false : null;
