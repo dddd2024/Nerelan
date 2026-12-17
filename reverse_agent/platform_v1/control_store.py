@@ -2426,6 +2426,9 @@ class PlatformControlStore:
             if len(source) != 1 or target is None:
                 raise TaskStoreError("owner_window_receipt_missing")
             previous = json.loads(source[0]["evidence_json"])
+            # A generic historical stop reason cannot extend a one-time consent.
+            if previous.get("envelope", {}).get("once"):
+                raise TaskStoreError("continuous_adoption_single_run")
             current = json.loads(target["evidence_json"])
             # The target runs until the Owner stops it, so it uses the live pool when the
             # host provides one (Owner decision 2026-11-17, #1667); else both receipts' overlap.
@@ -2766,17 +2769,7 @@ class PlatformControlStore:
                                             (str(payload["starts_at"]), str(payload["expires_at"]))).fetchone()
                     if sql_dates is None or sql_dates[0] is None or (not continuous and sql_dates[1] is None):
                         raise TaskStoreError("host_atomic_window_time_invalid")
-                cur.execute(
-                    "UPDATE platform_autonomous_windows SET status = 'EXPIRED', "
-                    "stop_reason = 'window_expired', updated_at = ? "
-                    "WHERE status = 'ACTIVE' AND julianday(expires_at) <= julianday(?) "
-                    "AND (? = 0 OR id NOT IN (SELECT window_id FROM platform_coordinator_claims WHERE status = 'ACTIVE')) "
-                    "AND id NOT IN (SELECT json_extract(item.value, '$.claim.window_id') "
-                    "FROM platform_operation_receipts r, "
-                    "json_each(r.evidence_json, '$.unknown_claim_isolation.snapshot.claims') item "
-                    "WHERE r.operation_type='native_goal_admission' AND r.confirmation_mode='NATIVE_OWNER')",
-                    (now, _utc_now_precise(), int(_host_preserve_claim_windows)),
-                )
+                self._expire_windows(_utc_now_precise(), preserve_claims=_host_preserve_claim_windows)
                 existing = cur.execute(
                     "SELECT * FROM platform_autonomous_windows WHERE policy_id = ? AND policy_revision = ?",
                     (str(payload["policy_id"]), int(payload["policy_revision"])),
@@ -2998,29 +2991,11 @@ class PlatformControlStore:
                 "AND r.decision='allowed' AND json_extract(r.evidence_json,'$.envelope.once')=1 LIMIT 1",
                 (task_id, OWNER_WINDOW_RECEIPT, OWNER_WINDOW_MODE)).fetchone() is not None
 
-    def _close_single_runs(self, current: str) -> None:
-        # The signed-off admission receipt, not a guessed task limit, distinguishes
-        # the desktop shortcut. Never adopt these goals into a later continuous run.
-        self._conn.execute(
-            "UPDATE platform_autonomous_windows AS w SET status='STOPPED', updated_at=?, "
-            "stop_reason=CASE WHEN julianday(w.expires_at)<=julianday(?) THEN 'once_expired' ELSE 'once_ended' END "
-            "WHERE w.status='ACTIVE' AND w.confirmation_mode=? AND w.max_tasks=1 AND w.expires_at<>'' "
-            "AND (julianday(w.expires_at)<=julianday(?) OR ("
-            "NOT EXISTS (SELECT 1 FROM platform_coordinator_claims c WHERE c.window_id=w.id AND c.status='ACTIVE') "
-            "AND (w.tasks_started>=1 OR EXISTS (SELECT 1 FROM platform_goals g "
-            "JOIN platform_goal_task_links l ON l.goal_id=g.id AND l.goal_revision=g.revision "
-            "JOIN tasks t ON t.id=l.task_id WHERE g.window_id=w.id AND t.status IN ('CANCELLED','BLOCKED','FAILED'))))) "
-            "AND EXISTS (SELECT 1 FROM platform_operation_receipts r WHERE r.window_id=w.id "
-            "AND r.operation_type=? AND r.confirmation_mode=? AND r.decision='allowed' "
-            "AND json_extract(r.evidence_json,'$.envelope.once')=1)",
-            (_utc_now(), current, OWNER_WINDOW_MODE, current, OWNER_WINDOW_RECEIPT, OWNER_WINDOW_MODE),
-        )
-
-    def active_windows(self, *, now: str | None = None) -> tuple[AutonomousWindowRecord, ...]:
-        """Every window that may dispatch now, oldest first (#1552)."""
-        current = now or _utc_now_precise()
-        with self._lock:
-            self._close_single_runs(current)
+    def _expire_windows(self, current: str, *, preserve_claims: bool = False, check_budget: bool = False) -> None:
+        # Both activation and the regular coordinator poll may run first after sleep.
+        # Use one clock reading for both updates, inside the caller's lock/transaction.
+        self._close_single_runs(current, preserve_claims=preserve_claims)
+        if check_budget:
             # Old bounded Owner runs must state why they cannot admit the next task.
             # Keep an in-flight or uncertain claim on its window until reconciled.
             self._conn.execute(
@@ -3032,15 +3007,41 @@ class PlatformControlStore:
                 "(max_token_units>0 AND observed_token_units>=max_token_units)) AND NOT EXISTS "
                 "(SELECT 1 FROM platform_coordinator_claims c WHERE c.window_id=platform_autonomous_windows.id "
                 "AND c.status='ACTIVE')", (_utc_now(), OWNER_WINDOW_MODE))
-            self._conn.execute(
-                "UPDATE platform_autonomous_windows SET status = 'EXPIRED', stop_reason = 'window_expired', updated_at = ? "
-                "WHERE status = 'ACTIVE' AND julianday(expires_at) <= julianday(?) "
-                "AND id NOT IN (SELECT json_extract(item.value, '$.claim.window_id') "
-                "FROM platform_operation_receipts r, "
-                "json_each(r.evidence_json, '$.unknown_claim_isolation.snapshot.claims') item "
-                "WHERE r.operation_type='native_goal_admission' AND r.confirmation_mode='NATIVE_OWNER')",
-                (_utc_now(), current),
-            )
+        self._conn.execute(
+            "UPDATE platform_autonomous_windows SET status='EXPIRED', stop_reason='window_expired', updated_at=? "
+            "WHERE status='ACTIVE' AND julianday(expires_at)<=julianday(?) "
+            "AND (? = 0 OR id NOT IN (SELECT window_id FROM platform_coordinator_claims WHERE status='ACTIVE')) "
+            "AND id NOT IN (SELECT json_extract(item.value, '$.claim.window_id') "
+            "FROM platform_operation_receipts r, "
+            "json_each(r.evidence_json, '$.unknown_claim_isolation.snapshot.claims') item "
+            "WHERE r.operation_type='native_goal_admission' AND r.confirmation_mode='NATIVE_OWNER')",
+            (_utc_now(), current, int(preserve_claims)),
+        )
+
+    def _close_single_runs(self, current: str, *, preserve_claims: bool = False) -> None:
+        # The signed-off admission receipt, not a guessed task limit, distinguishes
+        # the desktop shortcut. Never adopt these goals into a later continuous run.
+        self._conn.execute(
+            "UPDATE platform_autonomous_windows AS w SET status='STOPPED', updated_at=?, "
+            "stop_reason=CASE WHEN julianday(w.expires_at)<=julianday(?) THEN 'once_expired' ELSE 'once_ended' END "
+            "WHERE w.status='ACTIVE' AND w.confirmation_mode=? AND w.max_tasks=1 AND w.expires_at<>'' "
+            "AND (? = 0 OR w.id NOT IN (SELECT window_id FROM platform_coordinator_claims WHERE status='ACTIVE')) "
+            "AND (julianday(w.expires_at)<=julianday(?) OR ("
+            "NOT EXISTS (SELECT 1 FROM platform_coordinator_claims c WHERE c.window_id=w.id AND c.status='ACTIVE') "
+            "AND (w.tasks_started>=1 OR EXISTS (SELECT 1 FROM platform_goals g "
+            "JOIN platform_goal_task_links l ON l.goal_id=g.id AND l.goal_revision=g.revision "
+            "JOIN tasks t ON t.id=l.task_id WHERE g.window_id=w.id AND t.status IN ('CANCELLED','BLOCKED','FAILED'))))) "
+            "AND EXISTS (SELECT 1 FROM platform_operation_receipts r WHERE r.window_id=w.id "
+            "AND r.operation_type=? AND r.confirmation_mode=? AND r.decision='allowed' "
+            "AND json_extract(r.evidence_json,'$.envelope.once')=1)",
+            (_utc_now(), current, OWNER_WINDOW_MODE, int(preserve_claims), current, OWNER_WINDOW_RECEIPT, OWNER_WINDOW_MODE),
+        )
+
+    def active_windows(self, *, now: str | None = None) -> tuple[AutonomousWindowRecord, ...]:
+        """Every window that may dispatch now, oldest first (#1552)."""
+        current = now or _utc_now_precise()
+        with self._lock:
+            self._expire_windows(current, check_budget=True)
             rows = self._conn.execute(
                 "SELECT * FROM platform_autonomous_windows WHERE status = 'ACTIVE' "
                 "AND julianday(starts_at) <= julianday(?) AND ((confirmation_mode='OWNER_WINDOW' AND expires_at='') OR julianday(expires_at)>julianday(?)) ORDER BY created_at, rowid",
@@ -3486,10 +3487,7 @@ class PlatformControlStore:
             self.check_strict_task_admission(window_id, task_id)
             continuous = self._row_to_window(window).continuous
             if not continuous and datetime.fromisoformat(str(window["expires_at"]).replace("Z", "+00:00")) <= datetime.now(timezone.utc):
-                cur.execute(
-                    "UPDATE platform_autonomous_windows SET status = 'EXPIRED', stop_reason = 'window_expired', updated_at = ? WHERE id = ?",
-                    (_utc_now(), window_id),
-                )
+                # A rejected claim rolls back. Persist expiry in _expire_windows instead.
                 raise TaskStoreError("window_expired")
             active_count = cur.execute(
                 "SELECT COUNT(*) AS c FROM platform_coordinator_claims WHERE window_id = ? AND status = 'ACTIVE' AND expires_at_ms > ?",

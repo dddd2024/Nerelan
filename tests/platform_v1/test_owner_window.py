@@ -1917,6 +1917,17 @@ class TestCardRequest:
         assert (ended.status, ended.stop_reason, ended.tasks_started) == ("STOPPED", "once_ended", 1)
         assert not control.active_windows()
 
+    def test_in_flight_once_claim_can_settle_after_expiry_without_reopening(self, setup):
+        admission, req, digest = self.single_card(setup)
+        control = setup.host._control_store
+        once = admission.admit_from_card(**req, card_digest=digest)
+        task = control.list_goal_tasks(req["goal_ids"][0])[0]["task_id"]
+        epoch, _ = control.claim_task(window_id=once.id, task_id=task, owner="test", lease_ms=10000)
+        assert not control.active_windows(now="2099-01-01T00:00:00Z")
+        control.complete_task_claim(window_id=once.id, task_id=task, owner="test", epoch=epoch, result="done")
+        ended = control.get_window(once.id)
+        assert (ended.status, ended.stop_reason, ended.tasks_completed) == ("STOPPED", "once_expired", 1)
+
     def test_cancel_before_dispatch_also_closes_the_one_time_run(self, setup):
         admission, request, digest = self.single_card(setup)
         control = setup.host._control_store
@@ -1936,6 +1947,42 @@ class TestCardRequest:
         run, _ = admit(setup.host, [other.id], continuous=True, hours=0, max_tasks=0)
         assert not control.adopt_standing_goals(run.id)
         assert control.get_goal(request["goal_ids"][0]).window_id == w.id
+
+    @pytest.mark.parametrize("legacy_reason", [False, True])
+    def test_once_cannot_be_adopted_after_another_activation_wins_the_expiry_race(self, setup, legacy_reason):
+        from datetime import timedelta
+        from reverse_agent.platform_v1.autonomy import AutonomyService
+        from reverse_agent.platform_v1.capability_registry import CapabilityRegistry
+
+        admission, req, digest = self.single_card(setup)
+        control = setup.host._control_store
+        once = admission.admit_from_card(**req, card_digest=digest)
+        goal_id, = req["goal_ids"]
+        now = datetime.now(timezone.utc)
+        # Sleep past expiry, then a separate activation wins before the next coordinator poll.
+        control._conn.execute("UPDATE platform_autonomous_windows SET expires_at=? WHERE id=?",
+                              ((now - timedelta(minutes=1)).isoformat(), once.id))
+        service = AutonomyService(control_store=control, capabilities=CapabilityRegistry())
+        independent = service.activate({
+            "policy_id": "independent", "policy_revision": 1, "owner_identity": "owner",
+            "starts_at": (now - timedelta(seconds=2)).isoformat(),
+            "expires_at": (now + timedelta(hours=1)).isoformat(),
+            "repositories": ["owner/repo"], "capabilities": ["execute_task"],
+            "max_concurrent_tasks": 1, "max_tasks": 4, "max_retries": 1, "confirmation": "ACTIVATE",
+        })
+        control.stop_window(independent.id)
+        if legacy_reason:
+            control._conn.execute("UPDATE platform_autonomous_windows SET status='EXPIRED', "
+                                  "stop_reason='window_expired' WHERE id=?", (once.id,))
+        else:
+            assert control.get_window(once.id).stop_reason == "once_expired"
+        other = setup.planned("unrelated", "codex", "pinned")
+        run, _ = admit(setup.host, [other.id], continuous=True, hours=0, max_tasks=0)
+        assert all(item["status"] != "REBOUND" for item in control.adopt_standing_goals(run.id))
+        assert control.get_goal(goal_id).window_id == once.id
+        with pytest.raises(TaskStoreError, match="continuous_adoption"):
+            control.rebind_goal_to_window(goal_id, window_id=run.id)
+        assert control.list_goal_tasks(goal_id)[0]["task_id"] not in control.ready_window_tasks(run.id)
 
     def test_once_cannot_expand_or_join_other_work(self, setup):
         admission, req, digest = self.single_card(setup)
