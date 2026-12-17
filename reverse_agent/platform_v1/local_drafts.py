@@ -347,7 +347,8 @@ def recover_desktop_drafts(control, workspace_root) -> tuple[str, ...]:
         claims = store._conn.execute(
             "SELECT c.* FROM platform_coordinator_claims c JOIN platform_autonomous_windows w ON c.window_id=w.id "
             "JOIN tasks t ON t.id=c.task_id WHERE w.max_tasks=1 AND w.max_retries=0 AND "
-            "(c.status='ACTIVE' OR (c.status='COMPLETE' AND t.failure_classification='desktop_stopped' "
+            "(c.status='ACTIVE' OR (c.status IN ('COMPLETE','RETIRED') "
+            "AND t.failure_classification IN ('desktop_stopped','desktop_interrupted') "
             "AND t.status='FAILED' AND NOT EXISTS (SELECT 1 FROM task_evidence e WHERE "
             "e.task_id=c.task_id AND e.category='LocalDraft' AND e.label=t.execution_id)))").fetchall()
     for claim in claims:
@@ -355,9 +356,9 @@ def recover_desktop_drafts(control, workspace_root) -> tuple[str, ...]:
         try:
             if not _local_once(control, store.get_task(tid, event_limit=0)):
                 continue
-            if claim["status"] == "COMPLETE":
-                # Execution is already accounted for. A transient snapshot failure
-                # must not force replay of the assistant or a second settlement.
+            if claim["status"] in {"COMPLETE", "RETIRED"}:
+                # A subsequent admission may already have retired the stale claim.
+                # Only retry local storage. Leave its usage and accounting untouched.
                 with store._lock:
                     if held_task(store._conn, tid) or _stranded_source_refusal(store._conn, tid):
                         continue

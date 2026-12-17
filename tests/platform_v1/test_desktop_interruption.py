@@ -258,3 +258,44 @@ def test_manual_stop_with_a_missing_snapshot_retries_storage_only(active):
     assert a.goals.detail(a.goal.id)["assistant_recovery"]["source_task_id"] == a.tid
     assert a.control.get_window(a.window.id) == budget
     assert a.store.count_tasks() == 1
+
+
+def test_expired_storage_retry_survives_unrelated_admission_and_retirement(active, setup, monkeypatch):
+    a = active
+    monkeypatch.setattr(local_drafts, "_host_exited", lambda _: True)
+    a.store._conn.execute("UPDATE durable_runs SET lease_expiry_ms=1")
+    a.store._conn.execute("UPDATE platform_coordinator_claims SET expires_at_ms=1")
+    a.control.active_windows(now="2099-01-01T00:00:00Z")
+
+    def temporary_failure(*args, **kwargs):
+        raise OSError("storage offline")
+
+    with monkeypatch.context() as first:
+        first.setattr(local_drafts, "_snapshot_workspace", temporary_failure)
+        _reconcile_coordinator(a)
+        assert not local_drafts.draft_record(a.store.get_task(a.tid))
+
+    admission = setup.host._owner_window_admission
+    other = setup.planned("unrelated", "codex", "pinned")
+    req = admission.card_request([other.id])["request"]
+    report = admission.preflight(**req)
+    assert report["ok"], report
+    other_window = admission.admit_from_card(**req, card_digest=report["card_digest"])
+
+    def accounting():
+        return tuple(a.store._conn.execute(
+            "SELECT c.status,r.state,r.observed_token_units,r.observed_cost_micro_units "
+            "FROM platform_coordinator_claims c JOIN platform_budget_reservations r "
+            "ON c.task_id=r.task_id AND c.epoch=r.claim_epoch WHERE c.task_id=?", (a.tid,)).fetchone())
+
+    before = accounting()
+    assert before[:2] == ("RETIRED", "UNKNOWN")
+    windows = [a.control.get_window(w.id) for w in (a.window, other_window)]
+    assert local_drafts.recover_desktop_drafts(a.control, a.root) == (a.tid,)
+    assert local_drafts.recover_desktop_drafts(a.control, a.root) == ()
+    assert accounting() == before
+    assert [a.control.get_window(w.id) for w in windows] == windows
+    assert a.store.count_tasks() == 2
+    assert a.goals.detail(a.goal.id)["assistant_recovery"]["file_count"] == 1
+    tree = local_drafts.draft_record(a.store.get_task(a.tid))["draft_tree"]
+    assert git(a.repo, "show", tree + ":partial.txt") == "half written"
