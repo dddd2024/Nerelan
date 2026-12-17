@@ -2988,10 +2988,29 @@ class PlatformControlStore:
         """The newest active window. It is never authorization for another window's task."""
         return next(iter(reversed(self.active_windows(now=now))), None)
 
+    def _close_single_runs(self, current: str) -> None:
+        # The signed-off admission receipt, not a guessed task limit, distinguishes
+        # the desktop shortcut. Never adopt these goals into a later continuous run.
+        self._conn.execute(
+            "UPDATE platform_autonomous_windows AS w SET status='STOPPED', updated_at=?, "
+            "stop_reason=CASE WHEN julianday(w.expires_at)<=julianday(?) THEN 'once_expired' ELSE 'once_ended' END "
+            "WHERE w.status='ACTIVE' AND w.confirmation_mode=? AND w.max_tasks=1 AND w.expires_at<>'' "
+            "AND (julianday(w.expires_at)<=julianday(?) OR ("
+            "NOT EXISTS (SELECT 1 FROM platform_coordinator_claims c WHERE c.window_id=w.id AND c.status='ACTIVE') "
+            "AND (w.tasks_started>=1 OR EXISTS (SELECT 1 FROM platform_goals g "
+            "JOIN platform_goal_task_links l ON l.goal_id=g.id AND l.goal_revision=g.revision "
+            "JOIN tasks t ON t.id=l.task_id WHERE g.window_id=w.id AND t.status IN ('CANCELLED','BLOCKED','FAILED'))))) "
+            "AND EXISTS (SELECT 1 FROM platform_operation_receipts r WHERE r.window_id=w.id "
+            "AND r.operation_type=? AND r.confirmation_mode=? AND r.decision='allowed' "
+            "AND json_extract(r.evidence_json,'$.envelope.once')=1)",
+            (_utc_now(), current, OWNER_WINDOW_MODE, current, OWNER_WINDOW_RECEIPT, OWNER_WINDOW_MODE),
+        )
+
     def active_windows(self, *, now: str | None = None) -> tuple[AutonomousWindowRecord, ...]:
         """Every window that may dispatch now, oldest first (#1552)."""
         current = now or _utc_now_precise()
         with self._lock:
+            self._close_single_runs(current)
             # Old bounded Owner runs must state why they cannot admit the next task.
             # Keep an in-flight or uncertain claim on its window until reconciled.
             self._conn.execute(
@@ -4141,6 +4160,8 @@ class PlatformControlStore:
                     input_payload={"task_id": task_id, "claim_epoch": epoch},
                     result=f"{receipt_result}:{reservation_state}",
                 )
+                if owner_window and window["max_tasks"] == 1 and not unstarted:
+                    self._close_single_runs(_utc_now_precise())
                 if not in_transaction:
                     cur.execute("COMMIT")
                 return reservation_state

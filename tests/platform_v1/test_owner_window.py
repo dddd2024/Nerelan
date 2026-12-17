@@ -1882,6 +1882,54 @@ class TestCardRequest:
         window = admission.admit_from_card([a.id], card_digest=report["card_digest"], **request)
         assert window.status == "ACTIVE" and window.continuous
 
+    def single_card(self, setup):
+        goal = setup.planned("desktop", "codex", "pinned")
+        admission = setup.host._owner_window_admission
+        card = admission.card_request([goal.id])
+        assert card["preset"] == "once"
+        assert "continuous" in card["presets"]
+        req = card["request"]
+        assert req["once"] and req["max_tasks"] == req["max_concurrent"] == 1
+        assert req["capabilities"] == ["execute_task", "validate_task"] and req["max_retries"] == 0
+        assert not req["max_cost_micro_units"] and req["hours"] == 2
+        report = admission.preflight(**req)
+        assert report["ok"], report
+        assert report["scope"]["envelope"]["once"]
+        return admission, req, report["card_digest"]
+
+    def test_single_run_closes_only_after_settlement(self, setup):
+        admission, request, digest = self.single_card(setup)
+        control = setup.host._control_store
+        w = admission.admit_from_card(**request, card_digest=digest)
+        task = control.list_goal_tasks(request["goal_ids"][0])[0]["task_id"]
+        epoch, _ = control.claim_task(window_id=w.id, task_id=task, owner="test", lease_ms=10000)
+        assert control.active_window().id == w.id
+        control.complete_task_claim(window_id=w.id, task_id=task, owner="test", epoch=epoch, result="done")
+        ended = control.get_window(w.id)
+        assert (ended.status, ended.stop_reason, ended.tasks_started) == ("STOPPED", "once_ended", 1)
+        assert not control.active_windows()
+
+    def test_single_expiry_is_not_adopted_into_continuous_work(self, setup):
+        admission, request, digest = self.single_card(setup)
+        control = setup.host._control_store
+        w = admission.admit_from_card(**request, card_digest=digest)
+        assert not control.active_windows(now="2099-01-01T00:00:00Z")
+        assert control.get_window(w.id).stop_reason == "once_expired"
+        other = setup.planned("other", "codex", "pinned")
+        run, _ = admit(setup.host, [other.id], continuous=True, hours=0, max_tasks=0)
+        assert not control.adopt_standing_goals(run.id)
+        assert control.get_goal(request["goal_ids"][0]).window_id == w.id
+
+    def test_once_cannot_expand_or_join_other_work(self, setup):
+        admission, req, digest = self.single_card(setup)
+        for change in [{"max_tasks": 2}, {"max_retries": 1}, {"continuous": True},
+                       {"capabilities": list(ALL) + ["open_draft_pr"]}]:
+            assert not admission.preflight(**{**req, **change})["ok"]
+        with pytest.raises(TaskStoreError, match="owner_window_scope_changed"):
+            admission.admit_from_card(**{**req, "once": False}, card_digest=digest)
+        explicit = admission.card_request(req["goal_ids"], "continuous")
+        assert explicit["request"]["continuous"] and "once" in explicit["presets"]
+
     def test_a_named_preset_changes_the_bounds(self, setup):
         a = setup.planned("a", "codex", "pinned")
         trial = setup.host._owner_window_admission.card_request([a.id], "trial")["request"]

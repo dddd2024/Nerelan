@@ -76,7 +76,7 @@ function WindowStatus({ status, now: fixedNow, quietWhenRunning = false }: {
   const stopped = !active && reason ? runtimeMessage(reason) : null;
   const left = timeLeft >= 90 ? `${Math.round(timeLeft / 60)} 小时` : `${Number.isFinite(timeLeft) ? timeLeft : 0} 分钟`;
   // Nothing running and nothing recently stopped: no banner at all.
-  if (!recent) return null;
+  if (!recent || (!active && reason === "once_ended")) return null;
   if (quietWhenRunning && !warning && !coordinatorRecovering) return null;
   return (
     <div role="status" className={cn(

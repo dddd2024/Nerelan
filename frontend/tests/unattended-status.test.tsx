@@ -94,6 +94,12 @@ describe("UnattendedStatus", () => {
     expect(screen.getByRole("status")).not.toHaveTextContent("运行中");
     expect(screen.getByRole("status")).toHaveTextContent("自动运行已停止");
   });
+  it("does not warn about a settled one-time task or suggest rerunning it", () => {
+    const stopped = status(null);
+    stopped.autonomy.latest_window = { ...window, status: "STOPPED", stop_reason: "once_ended" };
+    render(<UnattendedStatus status={stopped} now={now} />);
+    expect(screen.queryByRole("status")).toBeNull();
+  });
   it("does not keep an old stop notice forever", () => {
     const stopped = status(null);
     stopped.autonomy.latest_window = { ...window, status: "STOPPED", updated_at: "2026-11-09T12:00:00Z" };

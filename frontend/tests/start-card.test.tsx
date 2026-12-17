@@ -42,6 +42,26 @@ describe("start card", () => {
     expect(screen.queryByText(/自动合并到 GitHub/)).toBeNull();
   });
 
+  it("starts one desktop step without retries or publication, leaving continuous work opt-in", async () => {
+    const one = { label: "只做这一次", hours: 2, max_concurrent: 1, max_retries: 0, max_token_units: 0 };
+    const card = { ...CARD, preset: "once", presets: { ...CARD.presets, once: one,
+      continuous: { ...one, label: "持续运行", hours: 0 } },
+      request: { ...CARD.request, once: true, hours: 2, max_tasks: 1, max_retries: 0, max_token_units: 0,
+        capabilities: ["execute_task", "validate_task"] } };
+    vi.spyOn(client, "fetchOwnerWindowCard").mockResolvedValue(card);
+    vi.spyOn(client, "preflightOwnerWindow").mockResolvedValue(PASS);
+    const activate = vi.spyOn(client, "activateOwnerWindow").mockResolvedValue({ id: "win" } as never);
+    renderWithProviders(<StartCard goal={GOAL} />);
+    expect(await screen.findByTestId("start-preset-once")).toHaveAttribute("aria-checked", "true");
+    expect(screen.getByTestId("start-preset-continuous")).toHaveAttribute("aria-checked", "false");
+    expect(screen.getByTestId("start-bounds")).toHaveTextContent("不自动重试");
+    expect(screen.queryByTestId("start-separate-run")).toBeNull();
+    expect(screen.getByText(/不会发布到 GitHub/)).toHaveTextContent("结束后自动停止");
+    await waitFor(() => expect(screen.getByTestId("start-button")).toBeEnabled());
+    await userEvent.click(screen.getByTestId("start-button"));
+    expect(activate).toHaveBeenCalledWith(card.request, PASS.card_digest);
+  });
+
   it("starts a continuous run with concurrency and no window caps or presets", async () => {
     const continuous = { ...CARD, preset: "continuous", request: { ...CARD.request,
       continuous: true, hours: 0, max_tasks: 0, max_token_units: 0, max_concurrent: 3 } };

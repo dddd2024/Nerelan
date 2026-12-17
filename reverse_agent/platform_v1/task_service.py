@@ -1689,7 +1689,8 @@ def owner_window_request(payload: Any) -> dict[str, Any]:
     goal_ids, capabilities = payload.get("goal_ids"), payload.get("capabilities")
     hours = payload.get("hours")
     integers = ("max_tasks", "max_concurrent", "max_retries", "max_token_units", "max_cost_micro_units")
-    if (type(payload.get("continuous", False)) is not bool
+    if (type(payload.get("once", False)) is not bool
+            or type(payload.get("continuous", False)) is not bool
             or type(payload.get("separate_run", False)) is not bool
             or not isinstance(payload.get("append_to_window", ""), str)
             or not isinstance(goal_ids, list) or not all(isinstance(g, str) for g in goal_ids)
@@ -1702,7 +1703,7 @@ def owner_window_request(payload: Any) -> dict[str, Any]:
             or any(payload.get(key, 0) < 0 for key in integers)):
         raise TaskStoreError("owner_window_request_invalid")
     return {"goal_ids": goal_ids, "hours": float(hours), "capabilities": capabilities,
-            **{key: payload[key] for key in ("continuous", "separate_run", "append_to_window") if payload.get(key)},
+            **{key: payload[key] for key in ("once", "continuous", "separate_run", "append_to_window") if payload.get(key)},
             **{key: int(payload.get(key, 0)) for key in integers}}
 
 

@@ -173,8 +173,6 @@ describe("Platform V2 Home Workspace V2", () => {
   beforeEach(() => {
     __setMockGoalStatus(DEMO_ID, { status: "RUNNING", task_links: [...RUNNING_LINKS] });
     vi.spyOn(globalThis.navigator, "onLine", "get").mockReturnValue(true);
-    // The greeting follows the hour; pin it so the heading does not depend on when tests run.
-    vi.spyOn(Date.prototype, "getHours").mockReturnValue(14);
   });
 
   afterEach(() => {
@@ -186,9 +184,8 @@ describe("Platform V2 Home Workspace V2", () => {
 
   it("opens on the composer with recent goals and selects no goal by itself", async () => {
     render(<HomePage />, { factory: () => seededHomeClient(), initialEntries: ["/"] });
-    expect(await screen.findByRole("heading", { name: "下午好，今天做点什么？" })).toBeInTheDocument();
-    // Screen readers keep the original prompt.
-    expect(screen.getByText(/今天想完成什么？/)).toHaveClass("sr-only");
+    expect(await screen.findByRole("heading", { level: 1, name: "新建任务" })).toHaveClass("sr-only");
+    expect(screen.queryByText(/今天.*什么|夜深了|早上好|下午好|晚上好/)).toBeNull();
     expect(screen.getByLabelText("描述最终目标")).toBeInTheDocument();
     expect(screen.queryByTestId("active-goal-header")).not.toBeInTheDocument();
     expect(screen.queryByTestId("current-execution-section")).not.toBeInTheDocument();
@@ -303,16 +300,10 @@ describe("Platform V2 Home Workspace V2", () => {
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
 
-  it("greets late at night without asking what to do today", async () => {
-    vi.spyOn(Date.prototype, "getHours").mockReturnValue(3);
-    render(<HomePage />, { factory: () => seededHomeClient(), initialEntries: ["/"] });
-    expect(await screen.findByRole("heading", { name: "夜深了，有什么要做的？" })).toBeInTheDocument();
-  });
-
   it("creates an inert Goal for review without activating a window", async () => {
     // The composer lives on the empty home; goal pages no longer dock it.
     render(<HomePage />, { factory: () => seededHomeClient(), initialEntries: ["/"] });
-    await screen.findByRole("heading", { name: "下午好，今天做点什么？" });
+    await screen.findByLabelText("描述最终目标");
     const create = vi.spyOn(platformClient, "createGoalDraftRecord");
     const automaticStart = vi.spyOn(platformClient, "startGoal");
     const user = userEvent.setup();

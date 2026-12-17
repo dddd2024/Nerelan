@@ -4,7 +4,8 @@ test.describe("home workspace", () => {
   test("opens on the composer and lists recent goals", async ({ appPage }) => {
     await open(appPage, "/");
     await settle(appPage);
-    await expect(appPage.getByRole("heading", { name: /^(早上|下午|晚上)好，今天做点什么？$/ })).toBeVisible();
+    await expect(appPage.getByRole("textbox", { name: "描述最终目标" })).toBeVisible();
+    await expect(appPage.getByText(/今天.*什么|夜深了|早上好|下午好|晚上好/)).toHaveCount(0);
     await expect(appPage.getByTestId("goal-composer-section")).toBeVisible();
     await expect(appPage.getByTestId("recent-goals-section")).toBeVisible();
     // A normally running window stays quiet on the home page.
@@ -52,7 +53,8 @@ test.describe("home workspace", () => {
       await appPage.getByTestId("mobile-menu-button").click();
       await appPage.getByTestId("mobile-new-goal-button").click();
     }
-    await expect(appPage.getByRole("heading", { name: /^(早上|下午|晚上)好，今天做点什么？$/ })).toBeVisible();
+    await expect(appPage.getByRole("textbox", { name: "描述最终目标" })).toBeVisible();
+    await expect(appPage.getByText(/今天.*什么|夜深了|早上好|下午好|晚上好/)).toHaveCount(0);
     const composer = appPage.getByTestId("goal-composer-section").locator("textarea");
     await expect(composer).toBeFocused();
     await composer.fill("还没提交的新目标");
