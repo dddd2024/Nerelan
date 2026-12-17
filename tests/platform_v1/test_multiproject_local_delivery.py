@@ -344,6 +344,33 @@ def test_delivery_check_requires_real_tests_and_unchanged_result(tmp_path: Path)
     assert check_local_delivery("python_pytest", repo, head)[2] == "functional_artifact_changed_during_checks"
 
 
+def test_local_pytest_excludes_only_verified_native_scratch(tmp_path: Path, monkeypatch):
+    import os
+    from reverse_agent.platform_v1.functional_validation import check_local_delivery
+
+    repo = _init_repo(tmp_path / "app").resolve()
+    head = _git(["rev-parse", "HEAD"], repo)
+    scratch = repo / ".nt-0123456789ab"
+    blocked = scratch / "pytest-of-user"
+    blocked.mkdir(parents=True)
+    (scratch / ".gitignore").write_text("*\n")
+    (scratch / "test_noise.py").write_text("def test_noise(): assert False\n")
+    # Even projects overriding pytest's default hidden directory exclusion must skip scratch.
+    (repo / "pytest.ini").write_text("[pytest]\nnorecursedirs = .git\n")
+    scan = os.scandir
+
+    def windows_temp(path):
+        if not isinstance(path, int) and Path(path) == blocked:
+            raise PermissionError(13, "denied", str(path))
+        return scan(path)
+
+    monkeypatch.setattr(os, "scandir", windows_temp)
+    rc, summary, reason = check_local_delivery("python_pytest", repo, head)
+    assert (rc, summary, reason) == (0, "通过 1，失败 0，跳过 0", "")
+    (scratch / ".gitignore").write_text("pytest-of-user/\n")
+    assert check_local_delivery("python_pytest", repo, head)[0] != 0
+
+
 @pytest.mark.parametrize("use_picker", [True, False])
 def test_http_projects_and_deliver_local_endpoints(tmp_path: Path, monkeypatch, use_picker: bool):
     import threading
