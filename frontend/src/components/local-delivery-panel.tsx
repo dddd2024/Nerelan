@@ -8,6 +8,9 @@ import {
   LOCAL_DELIVERY_ELIGIBLE_STATUSES,
   LocalDeliveryRefusal,
   exportLocalVersion,
+  previewLocalApp,
+  lastTrialFailure,
+  type TrialRow,
   type LocalVersion,
   type VersionRef,
   localProjects,
@@ -17,6 +20,7 @@ import {
 import type { Task } from "@/types";
 
 const FAILURE_REASONS: Record<string, string> = {
+  app_trial_incomplete: "本次没有保存为可用版本，做好的文件仍在。",
   validation_command_failed: "项目检查没有通过，未保存新版本。请查看下方的失败原因。",
   validation_commands_required: "请回到首页，点“选择本地项目”，重新选中此项目并设置保存前的检查。",
   no_deliverable_changes: "这次任务没有可以保存的改动。",
@@ -68,12 +72,14 @@ function ArtifactPath({ label, path, testId }: { label: string; path: string; te
   );
 }
 
-export function VersionActions({ receipt, view = "detail", canTry = true }: {
+export function VersionActions({ receipt, view = "detail", canTry = true, offline = false }: {
   receipt: VersionRef;
   view?: "detail" | "current" | "older" | "original";
   canTry?: boolean;
+  offline?: boolean;
 }) {
   const [editing, setEditing] = useState(false);
+  const preview = useMutation({ mutationFn: () => previewLocalApp(receipt), retry: false });
   const save = useMutation({
     mutationFn: (version: LocalVersion) => exportLocalVersion(receipt, version),
     retry: false,
@@ -83,11 +89,12 @@ export function VersionActions({ receipt, view = "detail", canTry = true }: {
     <div className="space-y-1.5">
       <div className="flex flex-wrap items-center gap-2">
         {canTry && (view === "current" || view === "detail") && <button type="button" className="min-h-9 rounded-lg bg-ra-accent px-3 text-sm font-medium text-ra-base disabled:opacity-50"
-          disabled={save.isPending} onClick={() => save.mutate("try")}>打开试用</button>}
+          disabled={save.isPending || preview.isPending} onClick={() => offline ? preview.mutate() : save.mutate("try")}>
+          {preview.isPending ? "正在打开…" : "打开试用"}</button>}
         {view !== "original" && <button type="button" aria-expanded={editing} className="min-h-9 rounded-lg border border-ra-border px-3 text-sm text-ra-text hover:bg-ra-light"
           onClick={() => setEditing(!editing)}>{editing ? "收起" : view === "older" ? "从这版继续改" : "在这个版本上继续改"}</button>}
         {(["saved", "original"] as const).filter(version =>
-          view === "detail" || (view === "original" ? version === "original" : version === "saved")).map(version => (
+          view === "detail" ? version === "saved" || !receipt.firstVersion : (view === "original" ? version === "original" : version === "saved")).map(version => (
           <button key={version} type="button" disabled={save.isPending} onClick={() => save.mutate(version)}
             className={cn("min-h-9 rounded-lg px-3 text-sm focus-visible:outline-2 focus-visible:outline-offset-2 disabled:opacity-50",
               "text-ra-text-secondary hover:bg-ra-tertiary")}>
@@ -95,6 +102,8 @@ export function VersionActions({ receipt, view = "detail", canTry = true }: {
           </button>
         ))}
       </div>
+      {preview.isError && <p role="alert" className="text-sm text-ra-status-error">打开失败，请重新打开桌面程序，或取出新版后查看。</p>}
+      {preview.isSuccess && <p role="status" className="text-sm">已在独立的离线窗口打开。试用后回到这里继续修改。</p>}
       {save.isError ? <p role="alert" className="text-sm text-ra-status-error">{save.error.message}</p> : (
         <div role="status" className="break-all leading-5 text-ra-text-secondary">
           {save.isPending ? (save.variables === "try" ? "请在电脑上确认是否运行这个项目。" : "请在系统窗口选择位置，等待复制完成。")
@@ -102,7 +111,7 @@ export function VersionActions({ receipt, view = "detail", canTry = true }: {
             : result ? <>
             <p>{view === "older" ? "这个版本" : result.version === "saved" ? "新版" : "原版"}{result.opened ? "文件夹已打开" : "已取出，请打开文件夹"} · {result.folder}</p>
             {result.launcher && <p>如果你信任这个项目，可以双击「{result.launcher}」试用。</p>}
-          </> : save.isSuccess ? "已取消，不会覆盖原文件。" : view === "detail" ? "试用前会请你确认。取出文件时会新建文件夹，不会覆盖原项目。" : null}
+          </> : save.isSuccess ? "已取消，不会覆盖原文件。" : view === "detail" && !offline ? "试用前会请你确认。取出文件时会新建文件夹，不会覆盖原项目。" : null}
         </div>
       )}
       {editing && <ContinueVersion taskId={receipt.taskId} repository={receipt.repository} />}
@@ -110,8 +119,44 @@ export function VersionActions({ receipt, view = "detail", canTry = true }: {
   );
 }
 
-function DeliveryReceipt({ receipt, canExport }: { receipt: LocalDeliveryReceipt; canExport: boolean }) {
+export function TrialReport({ rows }: { rows: TrialRow[] }) {
+  if (!rows.length) return null;
+  const failed = rows.filter(row => row.state === "failed");
+  const untested = rows.filter(row => row.state === "untested");
+  const passed = rows.filter(row => row.state === "passed");
+  return (
+    <section aria-label="自动试用结果" className="my-3 space-y-2 border-y border-ra-border/70 py-3 text-sm">
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 font-medium">
+        <h3 className="text-ra-text">自动试用</h3>
+        <span className="text-ra-status-success">通过 {passed.length} 项</span>
+        <span className={failed.length ? "text-ra-status-error" : "text-ra-text-secondary"}>有问题 {failed.length} 项</span>
+        <span className="text-ra-text-secondary">未测 {untested.length} 项</span>
+      </div>
+      {[...failed, ...untested].map((row, index) => (
+        <p key={index} className="break-words leading-5 text-ra-text-secondary">
+          <strong className={cn("mr-2 font-medium", row.state === "failed" ? "text-ra-status-error" : "text-ra-text")}>
+            {row.state === "failed" ? "有问题" : "未测"} · {row.name}
+          </strong>{row.detail}
+        </p>
+      ))}
+      {passed.length > 0 && <details>
+        <summary className="cursor-pointer text-xs text-ra-text-secondary">查看通过的项目</summary>
+        <ul className="mt-2 space-y-1.5">
+          {passed.map((row, index) => <li key={index} className="flex gap-2">
+            <CheckCircle2 aria-hidden className="mt-0.5 size-4 shrink-0 text-ra-status-success" />
+            <span className="break-words text-ra-text-secondary"><span className="mr-2 text-ra-text">{row.name}</span>{row.detail}</span>
+          </li>)}
+        </ul>
+      </details>}
+    </section>
+  );
+}
+
+function DeliveryReceipt({ receipt, canExport, offline }: {
+  receipt: LocalDeliveryReceipt; canExport: boolean; offline: boolean;
+}) {
   const delivered = receipt.status === "DELIVERED";
+  const trials = receipt.validations.flatMap(check => check.trials ?? []);
   const checksPassed = receipt.validations.length > 0 && receipt.validations.every(check => check.returncode === 0);
   return (
     <div data-testid="local-delivery-receipt" data-status={receipt.status} className="mt-2 space-y-2 text-xs">
@@ -123,15 +168,16 @@ function DeliveryReceipt({ receipt, canExport }: { receipt: LocalDeliveryReceipt
           ? <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
           : <XCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />}
         <span title={receipt.reason}>
-          {delivered ? "新版本已单独保存在本机，原版本仍保留。" : failureText(receipt.reason)}
+          {delivered ? receipt.firstVersion ? "小工具已保存在本机。" : "新版本已单独保存在本机，原版本仍保留。" : failureText(receipt.reason)}
         </span>
       </p>
-      {delivered && <p className="text-sm" data-testid="local-save-check">
-        {checksPassed ? "保存前的项目检查已通过。" : receipt.validations.length ? "保存记录中有未通过的检查，请查看详情。" : "保存记录中没有项目检查结果。"}
-        打开原文件夹时，看到的可能仍是旧版本。
+      <TrialReport rows={trials} />
+      {delivered && !trials.length && <p className="text-sm" data-testid="local-save-check">
+        {checksPassed ? offline ? "页面结构和脚本语法检查通过。" : "保存前的项目检查已通过。" : receipt.validations.length ? "保存记录中有未通过的检查，请查看详情。" : "保存记录中没有项目检查结果。"}
+        {offline ? "请试用后确认功能是否符合要求。" : "打开原文件夹时，看到的可能仍是旧版本。"}
       </p>}
-      {delivered && canExport && <VersionActions key={receipt.commitSha} receipt={receipt} />}
-      <details key={receipt.status} open={!delivered || !checksPassed} className="space-y-2">
+      {delivered && canExport && <VersionActions key={receipt.commitSha} receipt={receipt} offline={offline} />}
+      <details key={receipt.status} open={!trials.length && (!delivered || !checksPassed)} className="space-y-2">
         <summary className="min-h-6 cursor-pointer text-sm">查看保存位置、改动文件和检查记录</summary>
         <dl className="space-y-1">
           {receipt.branch ? (
@@ -191,6 +237,7 @@ export function LocalDeliveryPanel({ task, projects, saved, eligible, canExport 
   const queryClient = useQueryClient();
   const receipt = saved ?? delivery.data;
   const error = delivery.error;
+  const previous = !receipt && !delivery.isPending ? lastTrialFailure(task) : [];
   const outcomeUnknown = Boolean(error) && !receipt && (
     !(error instanceof LocalDeliveryRefusal)
     || [408, 502, 503, 504].includes(error.status) || error.code === "local_delivery_in_progress"
@@ -221,14 +268,21 @@ export function LocalDeliveryPanel({ task, projects, saved, eligible, canExport 
           {delivery.isPending
             ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
             : <FolderGit2 className="h-4 w-4" aria-hidden="true" />}
-          {delivery.isPending ? "正在检查并保存…" : outcomeUnknown ? "重新尝试保存" : "检查并保存到本机"}
+          {delivery.isPending ? (project?.offlineApp ? "正在后台打开网页并试用…" : "正在检查并保存…")
+            : outcomeUnknown ? "重新尝试保存" : "检查并保存到本机"}
         </button> : null}
         <span className="min-w-0 truncate text-xs text-ra-text-tertiary" title={task.repository}>
-          {project?.repoDir || task.repository}
+          {project?.offlineApp ? "本机离线小工具" : project?.repoDir || task.repository}
         </span>
       </div>
-      {eligible && !saved && !delivery.data ? (
-        <p className="mt-1 text-xs text-ra-text-tertiary">将在这台电脑上运行项目检查，通过后单独保存新版本。</p>
+      {!!previous.length && project?.offlineApp && <>
+        <p className="mt-2 text-sm">上次没有保存为可用版本，做好的文件仍在。</p>
+        <TrialReport rows={previous} />
+      </>}
+      {eligible && !saved && !delivery.data && !delivery.isPending && !previous.length ? (
+        <p className="mt-1 text-xs text-ra-text-tertiary">{project?.offlineApp
+          ? "保存前会在后台打开网页，用示例试一遍。发现问题会保留文件，暂不替换可用版本。"
+          : "将在这台电脑上运行项目检查，通过后单独保存新版本。"}</p>
       ) : null}
       {outcomeUnknown ? (
         <p role="status" data-testid="local-delivery-pending-receipt" className="mt-2 text-sm text-ra-status-warning">
@@ -240,7 +294,7 @@ export function LocalDeliveryPanel({ task, projects, saved, eligible, canExport 
           {error.message}
         </p>
       ) : null}
-      {receipt ? <DeliveryReceipt receipt={receipt} canExport={canExport} /> : null}
+      {receipt ? <DeliveryReceipt receipt={receipt} canExport={canExport} offline={Boolean(project?.offlineApp)} /> : null}
     </section>
   );
 }

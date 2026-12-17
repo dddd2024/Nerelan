@@ -43,6 +43,7 @@ class ValidationCommandOutcome:
     duration_ms: int
     stdout_excerpt: str
     stderr_excerpt: str
+    trials: tuple[dict, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -51,6 +52,7 @@ class ValidationCommandOutcome:
             "duration_ms": self.duration_ms,
             "stdout_excerpt": self.stdout_excerpt,
             "stderr_excerpt": self.stderr_excerpt,
+            **({"trials": list(self.trials)} if self.trials else {}),
         }
 
 
@@ -67,6 +69,7 @@ class LocalDeliveryResult:
     manifest_path: str = ""
     changed_files: tuple[str, ...] = ()
     validations: tuple[ValidationCommandOutcome, ...] = ()
+    first_version: bool = False
 
 
 def _run_git(
@@ -149,6 +152,7 @@ def deliver_local_workspace(
     delivery_root: str | Path,
     validation_commands: Sequence[Sequence[str]] = (),
     validation_profile: str = "",
+    app_request: str = "",
     target_branch: str = "",
     validation_timeout_seconds: int = 300,
     allow_unvalidated: bool = False,
@@ -270,7 +274,16 @@ def deliver_local_workspace(
     checked_tree = ""
     for cmd in normalized_cmds if recorded is None else ():
         t0 = time.monotonic()
-        if validation_profile:
+        trials = ()
+        if validation_profile == "offline_html":
+            from .local_apps import check_app, trial_app
+            rc, out_ex, err_ex, checked_tree = check_app(wt, head_sha)
+            if rc == 0:
+                trials = trial_app(wt, checked_tree, app_request)
+                if trials[0]["state"] != "passed" or any(t["state"] == "failed" for t in trials):
+                    rc, err_ex = 1, "自动试用发现问题或未能打开网页。"
+                out_ex = "页面结构和脚本语法检查通过。"
+        elif validation_profile:
             from .functional_validation import check_local_delivery
             rc, out_ex, err_ex, checked_tree = check_local_delivery(validation_profile, wt, head_sha)
         else:
@@ -298,7 +311,7 @@ def deliver_local_workspace(
                 out_ex = ""
                 err_ex = f"os_error:{type(exc).__name__}"
         dur_ms = int((time.monotonic() - t0) * 1000)
-        outcome = ValidationCommandOutcome(cmd, rc, dur_ms, out_ex, err_ex)
+        outcome = ValidationCommandOutcome(cmd, rc, dur_ms, out_ex, err_ex, trials)
         outcomes.append(outcome)
         try:
             store.add_evidence(
@@ -321,7 +334,7 @@ def deliver_local_workspace(
         if rc != 0:
             return LocalDeliveryResult(
                 "FAILED",
-                "validation_command_failed",
+                "app_trial_incomplete" if trials else "validation_command_failed",
                 goal_id,
                 task_id,
                 task.repository,
@@ -464,6 +477,8 @@ def deliver_local_workspace(
         "task_id": task_id,
         "repository": task.repository,
         "base_sha": base_sha,
+        **({"first_version": not _run_git(["ls-tree", base_sha, "--", "index.html"], cwd=repo).stdout}
+           if validation_profile == "offline_html" else {}),
         "commit_sha": commit_sha,
         "branch": branch,
         "changed_files": list(changed),
@@ -510,6 +525,7 @@ def deliver_local_workspace(
     return LocalDeliveryResult(
         status="DELIVERED",
         reason="local_delivery_succeeded",
+        first_version=manifest.get("first_version") is True,
         goal_id=goal_id,
         task_id=task_id,
         repository=task.repository,

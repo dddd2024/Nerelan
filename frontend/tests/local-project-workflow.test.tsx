@@ -260,6 +260,51 @@ describe("Task detail local delivery", () => {
     expect(screen.queryByText(/同名文件夹/)).toBeNull();
   });
 
+  it("keeps failures and untested items distinct after reopening the offline task", async () => {
+    const trials = [
+      { state: "passed", name: "打开网页", detail: "已打开" },
+      { state: "failed", name: "分行文字", detail: "拆行仍然误报。" },
+      { state: "untested", name: "文件导入", detail: "没有可用的文件按钮。" },
+    ];
+    stubHost({
+      projects: { can_choose_local: true, projects: [{ ...PROJECTS.projects[0], validation_profile: "offline_html" }] },
+      task: taskResponse({ evidence: [{ category: "ValidationCommand", detail: JSON.stringify({ returncode: 1, trials }) }] }),
+    });
+    renderWithProviders(<Harness />);
+    expect(await screen.findByRole("region", { name: "自动试用结果" })).toBeVisible();
+    expect(screen.getByText("通过 1 项")).toBeVisible();
+    expect(screen.getByText("有问题 1 项")).toBeVisible();
+    expect(screen.getByText("未测 1 项")).toBeVisible();
+    expect(screen.getByText(/拆行仍然误报/)).toBeVisible();
+    expect(screen.getByText(/没有可用的文件按钮/)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "取出新版" })).toBeNull();
+    await userEvent.setup().click(screen.getByText("查看通过的项目"));
+    expect(screen.getByText("打开网页")).toBeVisible();
+  });
+
+  it("trials the saved web tool and reuses the version editor without an empty original", async () => {
+    const { fetchMock, deliverBodies } = stubHost({
+      projects: { can_choose_local: true, projects: [{ ...PROJECTS.projects[0], validation_profile: "offline_html" }] },
+      task: taskResponse({ executor_kind: "codex", binding_ref: "native",
+        frontend_task: { id: TASK_ID, title: "Tool", state: "READY_FOR_HUMAN", executor: "codex" },
+        evidence: [{ id: "receipt", category: "LocalDelivery", label: DELIVERED.branch, value: DELIVERED.commit_sha,
+          status: "info", detail: JSON.stringify({ ...DELIVERED, first_version: true }) }] }),
+    });
+    const user = userEvent.setup();
+    renderWithProviders(<Harness />);
+    const preview = await screen.findByRole("button", { name: "打开试用" });
+    expect(screen.queryByText("取回改动前的版本")).toBeNull();
+    fetchMock.mockResolvedValueOnce(jsonResponse({ task_id: TASK_ID, opened: true, commit_sha: DELIVERED.commit_sha }));
+    await user.click(preview);
+    expect(await screen.findByText(/独立的离线窗口/)).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "在这个版本上继续改" }));
+    expect(screen.getByLabelText("接下来想怎么改？")).toBeVisible();
+    const posts = fetchMock.mock.calls.filter(([, init]) => init?.method === "POST");
+    expect(posts.map(([url]) => new URL(String(url)).pathname)).toEqual(["/api/tasks/" + TASK_ID + "/preview-local"]);
+    expect(JSON.parse(String(posts[0][1]?.body))).toEqual({});
+    expect(deliverBodies).toEqual([]);
+  });
+
   it("does not infer passing checks from a saved version or hide a failed functional check", async () => {
     const receipt = { ...DELIVERED, validations: [] };
     stubHost({ task: taskResponse({

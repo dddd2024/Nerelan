@@ -32,6 +32,12 @@ def _delivery_receipt(task) -> dict:
     return receipt
 
 
+def _passed_checks(receipt: dict) -> bool:
+    checks = receipt.get("validations")
+    return isinstance(checks, list) and bool(checks) and all(
+        isinstance(v, dict) and type(v.get("returncode")) is int and v["returncode"] == 0 for v in checks)
+
+
 def _saved_version(task, registry: Path, version: str) -> tuple[Path, str]:
     entry = load_project_workspaces(registry).get(task.repository)
     if not entry or entry.mode != "local":
@@ -138,9 +144,7 @@ def try_local_version(task, registry: Path, confirm) -> dict:
         raise RepositoryWorkspaceError("project_picker_unavailable")
     try:
         repo, sha = _saved_version(task, registry, "saved")
-        delivery = next(item for item in task.evidence_refs if item.get("category") == "LocalDelivery")
-        checks = json.loads(delivery["detail"]).get("validations")
-        if not checks or not all(item.get("returncode") == 0 for item in checks):
+        if not _passed_checks(_delivery_receipt(task)):
             raise RepositoryWorkspaceError("local_trial_unverified")
         candidates = _launchers(_base_entries(repo, sha))
         if len(candidates) != 1:
@@ -220,17 +224,18 @@ def project_versions(goals, registry: Path, repository: str) -> dict:
             try:
                 task = store.get_task(row["id"], event_limit=0)
                 receipt = _delivery_receipt(task)
-                checks = receipt.get("validations", [])
-                checked = isinstance(checks, list) and bool(checks) and all(
-                    isinstance(v, dict) and type(v.get("returncode")) is int and v["returncode"] == 0 for v in checks)
+                checked = _passed_checks(receipt)
                 item.update(commit_sha=receipt["commit_sha"], base_sha=receipt["base_sha"], checked=checked,
                             file_count=len(receipt.get("changed_files") or []))
                 if item["number"] == 1 or (checked and current is None):
                     repo, sha = _saved_version(task, registry, "saved")
-                    if item["number"] == 1:
+                    if item["number"] == 1 and entry.validation_profile != "offline_html":
                         original = item
                 if checked and current is None:
-                    item["can_try"] = len(_launchers(_base_entries(repo, sha))) == 1
+                    item["can_try"] = (entry.validation_profile == "offline_html"
+                                       or len(_launchers(_base_entries(repo, sha))) == 1)
+                    if entry.validation_profile == "offline_html":
+                        item["trials"] = receipt["validations"][0].get("trials", [])
                     current = item
                 else:
                     # The export/continue action rechecks the saved object at use time.
@@ -239,6 +244,14 @@ def project_versions(goals, registry: Path, repository: str) -> dict:
                 # An unreadable save does not reopen the draft used to make it.
                 unavailable += 1
         elif row["status"] in {"READY_FOR_REVIEW", "COMPLETED"}:
+            if entry.validation_profile == "offline_html":
+                task = store.get_task(row["id"], event_limit=0)
+                last = next((e for e in reversed(task.evidence_refs) if e.get("category") == "ValidationCommand"), None)
+                if last and last.get("status") == "FAILED":
+                    try:
+                        item["trials"] = json.loads(last["detail"]).get("trials", [])
+                    except (KeyError, TypeError, ValueError, AttributeError):
+                        pass
             unfinished.append(dict(item, kind="unsaved"))
         elif row["status"] in {"FAILED", "BLOCKED"}:
             if not row["goal_id"]:

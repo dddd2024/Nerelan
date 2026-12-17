@@ -26,6 +26,7 @@ from typing import Any, Callable, Mapping, Sequence
 from .control_store import GoalRecord, PlatformControlStore, encode_cursor, reject_sensitive_keys
 from .repository_workspace import (
     RepositoryWorkspaceError,
+    is_offline_app,
     resolve_repository_workspace,
 )
 from .run_store import ORPHANED_PREPARATION, TaskStore, TaskStoreError, _utc_now, pre_dispatch_interruption
@@ -3582,12 +3583,16 @@ class GoalService:
     @staticmethod
     def _derive_tasks(goal: GoalRecord, criteria: Sequence[str]) -> tuple[PlannedTask, ...]:
         acceptance = "; ".join(criteria)
+        app = ""
+        if is_offline_app(goal.repository):
+            from .local_apps import APP_INSTRUCTION
+            app = APP_INSTRUCTION + " "
         return (
             PlannedTask(
                 id="T001",
                 title="Analyze, implement, and verify the goal",
                 instruction=(
-                    f"Inspect {goal.repository} and analyze this objective before editing: {goal.objective}. "
+                    f"Inspect {goal.repository} and analyze this objective before editing: {goal.objective}. {app}"
                     "Implement the smallest complete approved outcome by reusing mature repository capabilities "
                     "and preserving the existing architecture. Keep analysis, implementation, and verification "
                     "inside this same runtime Task and prepared worktree. Verify the exact implementation artifact "

@@ -1,10 +1,10 @@
 import { useQuery } from "@tanstack/react-query";
 import { CheckCircle2, FolderOpen, History, PencilLine, RefreshCw } from "lucide-react";
 import { Link } from "react-router";
-import { VersionActions } from "@/components/local-delivery-panel";
+import { TrialReport, VersionActions } from "@/components/local-delivery-panel";
 import { projectName } from "@/components/project-links";
 import { PageHeader } from "@/components/page-header";
-import { fetchProjectVersions, projectVersionsKey, type ProjectItem, type RegisteredProject, type SavedVersion } from "@/lib/project-client";
+import { fetchProjectVersions, projectVersionsKey, trialRows, type ProjectItem, type RegisteredProject, type SavedVersion } from "@/lib/project-client";
 import { displayTitle } from "@/lib/display-title";
 
 const kinds = {
@@ -58,7 +58,7 @@ export function ProjectVersions({ project, desktop }: { project: RegisteredProje
           <RefreshCw aria-hidden className="size-4" />刷新
         </button>
       } />
-      <p className="-mt-5 mb-6 break-all text-xs text-ra-text-tertiary">{project.repoDir}</p>
+      <p className="-mt-5 mb-6 break-all text-xs text-ra-text-tertiary">{project.offlineApp ? "离线网页 · 保存在这台电脑上" : project.repoDir}</p>
       {isLoading && <p role="status">正在读取本机保存记录…</p>}
       {isError ? <p role="alert">暂时无法核对项目版本。请检查项目文件夹后刷新。</p> : data && (
         <div className="space-y-7" data-testid="project-versions">
@@ -71,8 +71,9 @@ export function ProjectVersions({ project, desktop }: { project: RegisteredProje
               </h2>
               <p className="mt-3 break-words text-lg font-medium leading-7 text-ra-text">{title(current)}</p>
               <VersionLinks item={current} />
-              <p className="mb-4 mt-3 text-sm text-ra-text-secondary">最近一次通过保存检查的版本。{current.can_try ? "试用会打开单独的副本。" : "取出文件后可按项目说明打开。"}</p>
-              {desktop && <VersionActions key={current.task_id} view="current" canTry={current.can_try === true}
+              {trialRows(current.trials).length > 0 ? <TrialReport rows={trialRows(current.trials)} /> :
+              <p className="mb-4 mt-3 text-sm text-ra-text-secondary">{project.offlineApp ? "网页结构和脚本语法已通过检查。打开试用，看看功能是否符合预期。" : current.can_try ? "最近一次通过保存检查的版本。试用会打开单独的副本。" : "最近一次通过保存检查的版本。取出文件后可按项目说明打开。"}</p>}
+              {desktop && <VersionActions key={current.task_id} view="current" offline={project.offlineApp} canTry={current.can_try === true}
                 receipt={versionRef(current, repo)} />}
             </> : <p className="text-sm text-ra-text-secondary">还没有通过检查并保存的版本。</p>}
           </section>
@@ -84,7 +85,10 @@ export function ProjectVersions({ project, desktop }: { project: RegisteredProje
             {!data.unfinished.length && <p className="mt-3 text-sm text-ra-text-tertiary">没有未完成的草稿。</p>}
             <div className="divide-y divide-ra-border/70">
               {data.unfinished.map(item => {
-                const [label, action] = kinds[item.kind];
+                const trials = trialRows(item.trials);
+                const [label, action] = trials.length
+                  ? [trials.some(t => t.state === "failed") ? "试用发现问题，未保存" : "试用没完成，未保存", "查看结果"]
+                  : kinds[item.kind];
                 const href = item.kind === "plan" ? `/approvals?goal=${encodeURIComponent(item.goal_id!)}`
                   : item.kind === "unsaved" ? `/tasks/${encodeURIComponent(item.task_id!)}` : detail(item);
                 return <div key={item.task_id ?? item.goal_id} className="flex flex-wrap items-center gap-3 py-3">

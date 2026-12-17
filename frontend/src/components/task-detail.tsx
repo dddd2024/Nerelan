@@ -21,7 +21,7 @@ import { EvidencePanel } from "@/components/evidence-panel";
 import { LoadingState } from "@/components/loading-state";
 import { LocalDeliveryPanel, localDeliveryEligible } from "@/components/local-delivery-panel";
 import { useRegisteredProjects } from "@/hooks/use-projects";
-import { savedLocalDelivery } from "@/lib/project-client";
+import { lastTrialFailure, savedLocalDelivery } from "@/lib/project-client";
 import { PermissionsPanel } from "@/components/permissions-panel";
 import { useBreakpoint } from "@/hooks/use-breakpoint";
 import { usePlatformStatus } from "@/hooks/use-platform";
@@ -248,6 +248,10 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
   const eligible = localDeliveryEligible(displayTask, projects);
   const taskRepository = displayTask.repository ?? "";
   const localProject = projects?.find((project) => project.mode === "local" && project.repository === taskRepository);
+  const offlineApp = localProject?.offlineApp;
+  const trialRows = offlineApp ? saved?.validations.flatMap(v => v.trials ?? []) ?? lastTrialFailure(displayTask) : [];
+  const trialSummary = trialRows.length ? trialRows.some(row => row.state === "failed") ? "试用发现问题"
+    : trialRows[0].state === "untested" ? "未能试用" : "已试用，详见上方结果" : null;
   const publicationUsesHttp =
     import.meta.env.MODE !== "mock" &&
     !(import.meta.env.MODE === "test" && !import.meta.env.VITE_TASK_CLIENT_USE_HTTP);
@@ -316,7 +320,7 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
           <dd title={displayTask.nextAction} className="text-ra-text-secondary">
             {checkAssistant && goalHref
               ? <Link to={goalHref} className="text-ra-accent underline underline-offset-2">查看可用助手</Link>
-              : taskActionCopy(displayTask.nextAction)}
+              : trialSummary ? (saved ? "打开试用，确认未测的部分" : "查看上次试用结果") : taskActionCopy(displayTask.nextAction)}
           </dd>
         </div>
         <div className="flex items-baseline gap-1.5">
@@ -328,7 +332,7 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
         </div>
         <div className="flex items-baseline gap-1.5">
           <dt className="text-ra-text-tertiary">验证：</dt>
-          <dd className="text-ra-text-secondary">{testStatusLabel(displayTask.testStatus)}</dd>
+          <dd className="text-ra-text-secondary">{trialSummary ?? testStatusLabel(displayTask.testStatus)}</dd>
         </div>
       </dl>
 
@@ -348,6 +352,7 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
           诊断信息
         </summary>
         <dl className="mt-2 grid grid-cols-1 gap-x-5 gap-y-2 sm:grid-cols-2 lg:grid-cols-4">
+          {offlineApp && <Meta label="起始版本" value={displayTask.branch} />}
           <Meta label="执行器" value={displayTask.executor ?? "—"} />
           <Meta label="授权" value={authorityStatusLabel(displayTask.authorityStatus)} />
           <Meta
@@ -369,7 +374,8 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
         </dl>
       </details>
 
-      {displayTask.functionalValidation && !(checkAssistant && displayTask.functionalValidation.status === "UNVERIFIED")
+      {displayTask.functionalValidation && !(offlineApp && displayTask.functionalValidation.status === "UNVERIFIED"
+        && trialSummary) && !(checkAssistant && displayTask.functionalValidation.status === "UNVERIFIED")
         && <FunctionalValidationView evidence={displayTask.functionalValidation} executor={displayTask.executor} localProject={eligible || Boolean(saved)} />}
 
     </section>
@@ -380,7 +386,8 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
       data-testid="task-detail"
       className="flex h-full flex-col gap-3 p-3 md:gap-0 md:p-0"
     >
-      <header className="flex flex-col gap-1.5 md:border-b md:border-ra-border md:px-5 md:py-2.5" data-testid="task-detail-header">
+      <header className={cn("flex flex-col gap-1.5 md:border-b md:border-ra-border md:px-5 md:py-2.5",
+        offlineApp && "max-h-[70vh] shrink-0 overflow-y-auto")} data-testid="task-detail-header">
       <nav aria-label="任务归属" className="flex items-center gap-2 text-xs text-ra-text-tertiary" data-testid="task-project-context">
         <Link to="/tasks" className="hover:text-ra-text focus-visible:ring-2 focus-visible:ring-ra-accent">任务</Link>
         <span aria-hidden="true">/</span>
@@ -396,7 +403,7 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
                 data-testid="task-goal-link" className="max-w-44 truncate hover:text-ra-text">
             返回原需求
           </Link>
-        ) : <span data-testid="task-goal-unavailable">目标关联未提供</span>}
+        ) : !offlineApp && <span data-testid="task-goal-unavailable">目标关联未提供</span>}
       </nav>
       <div className="flex flex-col justify-between gap-2 lg:flex-row lg:items-center">
         <div className="flex items-center gap-3 min-w-0">
@@ -425,9 +432,9 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
                 </span>
               </>
             ) : null}
-            <span className="font-mono text-xs text-ra-text-tertiary truncate">
+            {!offlineApp && <span className="font-mono text-xs text-ra-text-tertiary truncate">
               {displayTask.branch}
-            </span>
+            </span>}
           </div>
         </div>
 
@@ -466,7 +473,7 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
         <h1 title={displayTitle(displayTask.title)} className="truncate text-[15px] font-semibold leading-6 text-ra-text">
           {displayTitle(displayTask.title)}
         </h1>
-        {(displayTask.executor === "codex" || displayTask.executor === "claude_code") && displayTask.state === "READY_FOR_HUMAN" && (
+        {!offlineApp && (displayTask.executor === "codex" || displayTask.executor === "claude_code") && displayTask.state === "READY_FOR_HUMAN" && (
           <p className="mt-2 text-sm text-ra-text-secondary">
             {taskReviewNotice()}
           </p>

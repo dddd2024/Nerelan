@@ -22,7 +22,8 @@ _REPOSITORY_TOKEN = re.compile(r"^[A-Za-z0-9_.-]+$")
 _GIT_OUTPUT_LIMIT = 4096
 _GIT_TIMEOUT_SECONDS = 5.0
 _REGISTRY_LOCK = threading.RLock()
-PROJECT_CHECKS = {"python_pytest": "Python · pytest", "npm_test": "JavaScript · npm test"}
+PROJECT_CHECKS = {"python_pytest": "Python · pytest", "npm_test": "JavaScript · npm test",
+                  "offline_html": "离线网页结构和脚本语法"}
 _VALID_MODES = frozenset({"github", "local", "directory"})
 # Environment variables that could redirect Git to another repository, index,
 # object store, external diff program or injected configuration.
@@ -334,6 +335,13 @@ def register_project_workspace(
     return entry
 
 
+def desktop_repository_id(root: Path) -> str:
+    # A display name alone cannot distinguish equal folder names or non-ASCII paths.
+    slug = re.sub(r"[^A-Za-z0-9_.-]+", "-", root.name).strip("-.")[:40] or "project"
+    suffix = hashlib.sha256(os.path.normcase(str(root)).encode()).hexdigest()[:12]
+    return f"local/{slug}-{suffix}"
+
+
 def register_desktop_project(
     registry_path: Path, folder: str, profile: str,
 ) -> ProjectWorkspaceEntry:
@@ -353,10 +361,7 @@ def register_desktop_project(
     except RepositoryWorkspaceError as exc:
         raise RepositoryWorkspaceError("local_project_head_required") from exc
 
-    # A display name alone cannot distinguish equal folder names or non-ASCII paths.
-    slug = re.sub(r"[^A-Za-z0-9_.-]+", "-", root.name).strip("-.")[:40] or "project"
-    suffix = hashlib.sha256(os.path.normcase(str(root)).encode()).hexdigest()[:12]
-    identity = f"local/{slug}-{suffix}"
+    identity = desktop_repository_id(root)
     with _REGISTRY_LOCK:
         projects = load_project_workspaces(registry_path)
         matches = [p for p in projects.values() if p.repo_dir.resolve() == root]
@@ -420,6 +425,13 @@ def _lookup_registered_entry(
         return None
     entries = load_project_workspaces(reg_raw)
     return entries.get(expected)
+
+
+def is_offline_app(repository: str) -> bool:
+    if not repository.startswith("local/nerelan-app-"):
+        return False
+    entry = _lookup_registered_entry(repository, os.environ)
+    return bool(entry and entry.mode == "local" and entry.validation_profile == "offline_html")
 
 
 def resolve_repository_workspace(

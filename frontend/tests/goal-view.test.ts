@@ -118,3 +118,9 @@ describe("activity in plain words", () => {
     expect(tidyDetail("cat /tmp/data/task_workspaces/task-abc/src/a.ts")).toBe("cat src/a.ts");
   });
 });
+
+
+it("explains the standard step after the stored goal title and step number", () => {
+  expect(stepTitle("[核对报告] T001 Analyze, implement, and verify the goal\n\nInspect...")).toBe("完成修改并检查结果");
+  expect(stepTitle("Analyze, implement, and verify the goal")).toBe("完成修改并检查结果");
+});
