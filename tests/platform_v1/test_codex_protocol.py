@@ -607,5 +607,15 @@ def test_a_failure_after_recovery_fails_the_turn_again():
 def test_only_current_terminal_access_errors_identify_unavailable_assistants(error, expected):
     parser = CodexJsonl()
     parser.feed(wire(*START, {"type": "error", "error": {"message": "Not logged in"}},
-                     {"type":"turn.failed", "error": error}))
+                     {"type": "turn.failed", "error": error}))
     assert parser.finish().failure_classification == expected
+
+
+def test_login_diagnostic_only_applies_if_still_current_at_eof():
+    diagnostic = {"type": "error", "message": "Not logged in. Run codex login"}
+    parser = CodexJsonl()
+    parser.feed(wire(*START, diagnostic))
+    assert parser.finish().failure_classification == "codex_managed_login_unavailable"
+    recovered = CodexJsonl()
+    recovered.feed(wire(*START, diagnostic, MESSAGE, DONE))
+    assert recovered.finish().completed and not recovered.turn.failure_classification

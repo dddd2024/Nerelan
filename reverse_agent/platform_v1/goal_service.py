@@ -2763,9 +2763,7 @@ class GoalService:
                 for row in reversed(previous):
                     if _retry_kind(row) == "owner":
                         break
-                    attempt = self.store.get_task(row["from_task_id"], event_limit=0)
-                    if (attempt.binding_ref == binding_ref
-                            and assistant_access_issue(attempt.failure_classification, attempt.failure_detail)):
+                    if row.get("denied_binding") == binding_ref:
                         denied = True
                         break
             if denied:
@@ -3263,6 +3261,8 @@ class GoalService:
                 try:
                     attempt = self.store.get_task(row["from_task_id"], event_limit=0)
                     row["cause"] = _attempt_failure_cause(attempt)
+                    if assistant_access_issue(attempt.failure_classification, attempt.failure_detail):
+                        row["denied_binding"] = attempt.binding_ref
                 except (TaskStoreError, KeyError):
                     row["cause"] = ""
             rows.append(row)

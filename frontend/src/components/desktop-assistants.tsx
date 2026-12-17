@@ -103,7 +103,8 @@ export function AssistantRecovery({ goal, status }: { goal: PlatformGoal; status
   if (!recovery || goal.status !== "BLOCKED") return null;
   const busy = choice.isPending || draft.isPending;
   const rejected = recovery.issue === "model";
-  const same = rejected && choice.data?.bindingRef === goal.binding_ref;
+  const hasAlternative = Object.entries(status).some(([key, state]) =>
+    key !== goal.executor_kind && state === "managed_login_ready");
 
   function choose(executor: DesktopAssistant) {
     if (busy || !recovery) return;
@@ -120,14 +121,14 @@ export function AssistantRecovery({ goal, status }: { goal: PlatformGoal; status
   }
 
   return (
-    <section aria-label="换助手继续" className="mt-4 rounded-xl border border-ra-border px-4 py-3 text-sm">
+    <section aria-label="换助手继续">
       <h3 className="font-medium text-ra-text">{reason[recovery.issue]}，已停止，不会自动重试。</h3>
       <p className="mt-1 leading-6 text-ra-text-secondary">
         换助手会保留原需求和项目，从已保存的版本开始。确认后才会运行。
       </p>
       <div className="mt-3 flex flex-wrap gap-2">
         {(Object.keys(ASSISTANTS) as DesktopAssistant[]).map((key) => {
-          if (!status[key] || (rejected && key === goal.executor_kind)) return null;
+          if (!status[key] || (rejected && hasAlternative && key === goal.executor_kind)) return null;
           const ready = status[key] === "managed_login_ready";
           return (
             <button key={key} type="button" disabled={busy} onClick={() => choose(key)}
@@ -140,9 +141,11 @@ export function AssistantRecovery({ goal, status }: { goal: PlatformGoal; status
           );
         })}
       </div>
-      {rejected && <p className="mt-2 text-xs text-ra-text-secondary">其他助手还没登录时，请先到对应应用登录，再点上面的按钮。</p>}
+      {rejected && !hasAlternative && <p className="mt-2 text-xs text-ra-text-secondary">
+        请先登录其他助手，或在设置里换个模型后重新检查。
+      </p>}
       {choice.error && <p role="alert" className="mt-2 text-ra-status-error">{explain(choice.error)}</p>}
-      {same && <p role="alert">这个选择仍会使用刚才被拒绝的模型，请换一个助手。</p>}
+      {rejected && choice.data?.bindingRef === goal.binding_ref && <p role="alert">这个选择仍会使用刚才被拒绝的模型，请换一个助手。</p>}
       {draft.isError && <p role="alert">没能打开确认页。请再选一次，原记录还在。</p>}
     </section>
   );

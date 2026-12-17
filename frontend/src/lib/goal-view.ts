@@ -206,13 +206,13 @@ export function taskTitle(raw: string, maxLength = 120): string {
 
 /** "Implement #1488" / "review" → "实现" / "审查"; anything else is the plan's own title. */
 export function stepTitle(raw: string, role?: string): string {
-  if (raw === "Analyze, implement, and verify the goal") return "完成修改并检查结果";
   const roleName = STEP_ROLES[(role ?? "").toLowerCase()];
   const source = (raw ?? "").replace(/\r?\n[\s\S]*$/, "").trim();
   const bracket = leadingBracket(source);
   const rest = bracket ? source.slice(bracket.end).trim() : source;
   // Execution titles repeat the plan id first ("implement Implement #1488"): drop that token only.
   const words = rest.replace(/^(?:(implement|review|test|verify|plan)\s+(?=\1\b)|T\d{2,4}\s+)/i, "").trim();
+  if (words === "Analyze, implement, and verify the goal") return "完成修改并检查结果";
   // Generated steps ("Implement #1488", "review") read as their role; a plan's own title stays.
   const kind = /^(implement|review|test|verify|plan)\b(?:\s*#\d+)?\s*$/i.exec(words)?.[1]?.toLowerCase();
   if (kind && STEP_ROLES[kind]) return STEP_ROLES[kind];

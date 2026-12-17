@@ -1617,7 +1617,7 @@ def test_server_tool_phase_durable_run_projection(tmp_path, monkeypatch, case, e
         store._conn.close()
 
 
-@pytest.mark.parametrize("confirm", [True,False])
+@pytest.mark.parametrize("confirm", [True, False])
 @pytest.mark.parametrize("detail,expected", [
     ("The requested model is not supported.", "MODEL_UNAVAILABLE:model_is_not_supported"),
     ("Not logged in. Please run /login", "auth_provider_route_failure"),

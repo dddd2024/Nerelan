@@ -2,6 +2,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { renderWithProviders } from "./test-utils";
+import { GoalThread } from "@/components/goal-thread";
 import { GoalComposer } from "@/components/goal-composer";
 import { AssistantRecovery } from "@/components/desktop-assistants";
 import { prepareDesktopAssistant, type PlatformGoal } from "@/lib/platform-client";
@@ -151,5 +152,29 @@ it("rechecks the replacement and never sends a draft on a stale login", async ()
   renderWithProviders(<AssistantRecovery goal={failed} status={status} />);
   await user.click(screen.getByRole("button", { name: "换用 Codex" }));
   expect(await screen.findByRole("alert")).toHaveTextContent("还没登录");
+  expect(fetch.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+});
+
+it("shows one action in the stopped step without a raw selection id or English template title", async () => {
+  const goal = {
+    ...failed, tasks: [{ id: "T001", title: "Analyze, implement, and verify the goal", dependencies: [] }],
+    task_links: [{ task_id: "task-original", plan_task_id: "T001", executor_kind: "claude_code" as const,
+      binding_ref: "technical-binding-id", status: "FAILED", title: "[这份报告] T001 Analyze, implement, and verify the goal",
+      failure: { classification: "MODEL_UNAVAILABLE:model_not_supported", detail: "provider detail", message: "" } }],
+  };
+  renderWithProviders(<GoalThread goal={goal}><AssistantRecovery goal={goal} status={status} /></GoalThread>);
+  expect(await screen.findByTestId("thread-stop")).toHaveTextContent("不会自动重试");
+  expect(screen.getByTestId("thread-attempt-header")).toHaveTextContent("完成修改并检查结果");
+  expect(screen.getByTestId("thread-attempt-header")).not.toHaveTextContent("technical-binding-id");
+  expect(screen.queryByText(/Analyze, implement/)).toBeNull();
+  expect(screen.getAllByRole("button", { name: "换用 Codex" })).toHaveLength(1);
+});
+
+it("does not submit the same rejected model when the other assistant is signed out", async () => {
+  const user = userEvent.setup();
+  const fetch = mock(() => json({ executor_kind: "codex", binding_ref: "rejected", model_id: "offered" }));
+  renderWithProviders(<AssistantRecovery goal={{ ...failed, executor_kind: "codex" }} status={status} />);
+  await user.click(screen.getByRole("button", { name: "重新检查 Codex" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("刚才被拒绝的模型");
   expect(fetch.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
 });

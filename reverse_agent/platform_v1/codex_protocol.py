@@ -67,7 +67,9 @@ def _usage_limit_message(event: Mapping[str, Any] | None) -> str:
     """The bounded, redacted error message from an error/turn.failed event, or ''."""
     if not isinstance(event, Mapping):
         return ""
-    error = event.get("error")
+    error = event.get("error", event)
+    if isinstance(error, str):
+        return public_text(error, _FAILURE_DETAIL_LIMIT)
     if not isinstance(error, Mapping):
         return ""
     message = error.get("message")
@@ -414,7 +416,7 @@ class CodexJsonl:
             self._error_seen = True
             detail = _usage_limit_message(event)
             self._error_detail = detail
-            self._error_access = provider_access_failure(event.get("error"), native="codex")
+            self._error_access = provider_access_failure(event.get("error", event), native="codex")
             self._error_fresh = True
         elif kind in {"turn.completed", "turn.failed"}:
             if not self._started:
@@ -422,7 +424,7 @@ class CodexJsonl:
             if kind == "turn.failed":
                 terminal = _usage_limit_message(event)
                 error = event.get("error")
-                access = provider_access_failure(error, native="codex")
+                access = provider_access_failure(event.get("error", event), native="codex")
                 fallback = self._error_fresh and not (terminal or access or (
                     isinstance(error, Mapping) and any(error.get(k) for k in ("code", "type", "status"))))
                 detail = self._error_detail if fallback else terminal
