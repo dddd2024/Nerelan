@@ -1,7 +1,9 @@
 """Retain an unfinished desktop change without accepting it as a delivered version."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 import logging
+from threading import Event
 import os
 from pathlib import Path
 import re
@@ -92,7 +94,13 @@ def preserve_desktop_draft(control, task, workspace_root: str) -> None:
                     files.append({"path": name, "status": status[name], "additions": int(added), "deletions": int(removed)})
             if {row["path"] for row in files} != set(paths):
                 return
-            git_output(root, "update-ref", ref, tree, "0" * 40)
+            # A power loss may have left the ref just before the SQLite write.
+            prior = git_output(root, "rev-parse", "--verify", "--quiet", ref, missing_ref_ok=True)
+            if prior:
+                if prior != tree:
+                    return
+            else:
+                git_output(root, "update-ref", ref, tree, "0" * 40)
         record = {"task_id": task.id, "repository": task.repository, "base_sha": base,
                   "draft_tree": tree if paths else "", "paths": list(paths)}
         with store._lock, store._conn:
@@ -124,11 +132,15 @@ def local_source(control, source_id: str, repository: str) -> dict:
             goal = control.get_goal(control.goal_id_for_task(task.id))
             if (task.status not in {"FAILED", "BLOCKED"} or goal.status != "BLOCKED"
                     or not control.single_run_for_task(task.id, settled=True)
-                    or control.get_window(goal.window_id).stop_reason != "once_ended"
+                    or not settled_desktop_task(control, goal.window_id, task.id)
                     or _stranded_source_refusal(control._conn, task.id)):
                 raise TaskStoreError("local_source_unavailable")
         entry = load_project_workspaces(registry).get(repository)
         record = draft_record(task)
+        if (record and not record["paths"] and not record["draft_tree"] and entry and entry.mode == "local"
+                and _SHA.fullmatch(task.branch) and git_output(entry.repo_dir, "rev-parse", "--verify",
+                                                               task.branch + "^{commit}") == task.branch):
+            return {"source_task_id": task.id, "base_sha": task.branch, "draft_tree": ""}
         if (not entry or entry.mode != "local" or not record or not record["paths"]
                 or not _SHA.fullmatch(record["draft_tree"]) or not _SHA.fullmatch(task.branch)
                 or git_output(entry.repo_dir, "rev-parse", "--verify", _ref(task) + "^{tree}") != record["draft_tree"]):
@@ -161,3 +173,186 @@ def restore_desktop_draft(store, task_id, *, worktree, lease):
         raise TaskStoreError("local_source_unavailable")
     store._validate_durable_lease(lease.run_id, lease.owner, lease.epoch)
     apply_recovery_tree(root, task.branch, draft["draft_tree"])
+
+
+def _local_once(control, task) -> bool:
+    if (task.orchestration_mode != "single" or task.executor_kind not in {"codex", "claude_code"}
+            or not control.single_run_for_task(task.id, settled=True)):
+        return False
+    from .goal_service import GoalService
+    goal = control.get_goal(control.goal_id_for_task(task.id))
+    entry = load_project_workspaces(_registry()).get(task.repository)
+    return bool(entry and entry.mode == "local" and goal.repository == task.repository
+                and goal.orchestration_mode in {"single", "agent_team"}
+                and len(goal.tasks) == 1 and tuple(goal.acceptance_criteria) == GoalService._derive_acceptance(goal.objective)
+                and (GoalService._normalize_task(goal.tasks[0], seq=0),)
+                == GoalService._derive_tasks(goal, goal.acceptance_criteria))
+
+
+@contextmanager
+def desktop_execution(control, task_id):
+    """Offer stop only while our local coordinator owns this once-only native task."""
+    if os.environ.get("REVERSE_AGENT_TRUSTED_CLIENT_UI") != "1":
+        yield
+        return
+    store = control.task_store
+    signal = None
+    try:
+        task = store.get_task(task_id, event_limit=0)
+        if _local_once(control, task):
+            with store._lock:
+                signal = Event()
+                store._desktop_stops[task_id] = signal
+    except (OSError, RuntimeError, ValueError, TaskStoreError):
+        pass
+    try:
+        yield
+    finally:
+        if signal is not None:
+            with store._lock:
+                if store._desktop_stops.get(task_id) is signal:
+                    del store._desktop_stops[task_id]
+
+
+def desktop_stop_state(store, task) -> str:
+    with store._lock:
+        signal = store._desktop_stops.get(task.id)
+        if signal is None or task.status != "RUNNING":
+            return ""
+        return "stopping" if signal.is_set() else "available"
+
+
+def stop_desktop_task(control, task_id: str) -> dict:
+    store = control.task_store
+    with store._lock:
+        task = store.get_task(task_id, event_limit=0)
+        if (not desktop_stop_state(store, task)
+                or not control.single_run_for_task(task_id, settled=True)):
+            raise TaskStoreError("desktop_stop_unavailable")
+        signal = store._desktop_stops[task_id]
+        if not signal.is_set():
+            store.add_event(task_id, event_type="DESKTOP_STOP_REQUESTED", title="Stop and retain changes")
+            signal.set()
+        return {"task_id": task_id, "status": "stopping"}
+
+
+def _host_exited(owner: str) -> bool:
+    """A missed heartbeat or an inaccessible process is not proof that the host exited."""
+    import ctypes
+    from ctypes import wintypes
+
+    match = re.fullmatch(r"coordinator-([1-9][0-9]{0,9})-[0-9a-f]{8}", owner)
+    if os.name != "nt" or not match or int(match[1]) > 0xffffffff or int(match[1]) == os.getpid():
+        return False
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = kernel.OpenProcess(0x00100000, False, int(match[1]))  # SYNCHRONIZE only
+    if not handle:
+        return ctypes.get_last_error() == 87  # ERROR_INVALID_PARAMETER: no such PID
+    try:
+        return kernel.WaitForSingleObject(handle, 0) == 0
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def _close_dead_attempt(control, claim, root) -> bool:
+    """Fence one local job after Windows closed the former host's kill-on-close job object."""
+    from .goal_service import _explicit_cleanup_uncertainty
+    from .run_store import _utc_now
+    from .unknown_claim_isolation import held_task
+
+    store = control.task_store
+    task_id, owner = claim["task_id"], claim["owner"]
+    with store._lock, store._conn:
+        conn = store._conn
+        conn.execute("BEGIN IMMEDIATE")
+        task = store.get_task(task_id)
+        if (task.status not in {"RUNNING", "VALIDATING", "INTERRUPTED", "FAILED", "BLOCKED"}
+                or _explicit_cleanup_uncertainty(task) or held_task(conn, task_id)
+                or not control.single_run_for_task(task_id, settled=True)
+                or not conn.execute(
+                    "SELECT 1 FROM platform_coordinator_claims c JOIN platform_goals g ON g.window_id=c.window_id "
+                    "JOIN platform_goal_task_links l ON l.goal_id=g.id AND l.goal_revision=g.revision "
+                    "WHERE c.task_id=? AND c.window_id=? AND c.owner=? AND c.epoch=? AND c.status='ACTIVE' "
+                    "AND l.task_id=c.task_id AND g.repository=?",
+                    (task_id, claim["window_id"], owner, claim["epoch"], task.repository)).fetchone()):
+            return False
+        runs = conn.execute("SELECT * FROM durable_runs WHERE task_id=?", (task_id,)).fetchall()
+        if len(runs) != 1:
+            return False
+        run = runs[0]
+        released = (task.status in {"FAILED", "BLOCKED"} and not run["lease_owner"]
+                    and not run["lease_expiry_ms"] and run["recovery_classification"] == "normal")
+        if (run["execution_id"] != task.execution_id or run["repository_base_sha"] != task.branch
+                or run["worktree_head_sha"] != task.branch
+                or not _SHA.fullmatch(task.branch) or prepared_base(task, str(root)) != task.branch
+                or Path(run["worktree_path"]).resolve() != root
+                or (not released and (run["lease_owner"], run["recovery_classification"]) not in {
+                    (owner, "normal"), ("", "orphan_stale_lease")})
+                or conn.execute("SELECT 1 FROM quota_partial_checkpoints WHERE run_id=?", (run["run_id"],)).fetchone()):
+            return False
+        ops = conn.execute("SELECT * FROM durable_external_operations WHERE task_id=?", (task_id,)).fetchall()
+        if len(ops) != 1:
+            return False
+        op = ops[0]
+        if (op["run_id"] != run["run_id"] or op["operation_key"] != f"single-exec-{task_id}"
+                or op["state"] not in {"PENDING", "SUCCESS", "RECONCILED"}
+                or (op["state"] == "PENDING" and (released or op["external_operation_id"]))):
+            return False
+        now = _utc_now()
+        if op["state"] == "PENDING":
+            conn.execute("UPDATE durable_external_operations SET state='RECONCILED',result_state='failure',"
+                         "updated_at=? WHERE operation_id=? AND state='PENDING'", (now, op["operation_id"]))
+        conn.execute("UPDATE durable_runs SET lease_owner='',lease_expiry_ms=0,"
+                     "recovery_classification='orphan_stale_lease',interrupted_at=?,updated_at=? WHERE run_id=?",
+                     (now, now, run["run_id"]))
+        if task.status not in {"FAILED", "BLOCKED"}:
+            conn.execute("UPDATE tasks SET status='FAILED',failure_classification='desktop_interrupted',"
+                         "failure_detail='',failure_at=?,updated_at=? WHERE id=?", (now, now, task_id))
+            store._append_event(task_id=task_id, event_type="EXECUTOR_FINISHED", title="Desktop session ended",
+                                description="Execution interrupted before it finished", raw_log="",
+                                metadata={"run_id": run["run_id"], "failure_classification": "desktop_interrupted"})
+        return True
+
+
+def recover_desktop_drafts(control, workspace_root) -> tuple[str, ...]:
+    """Recover only a vanished native desktop worker. Never launch an executor here."""
+    if os.environ.get("REVERSE_AGENT_TRUSTED_CLIENT_UI") != "1" or not os.environ.get("REVERSE_AGENT_PROJECT_REGISTRY"):
+        return ()
+    store = control.task_store
+    recovered = []
+    with store._lock:
+        claims = store._conn.execute(
+            "SELECT c.* FROM platform_coordinator_claims c JOIN platform_autonomous_windows w ON c.window_id=w.id "
+            "WHERE c.status='ACTIVE' AND w.max_tasks=1 AND w.max_retries=0").fetchall()
+    for claim in claims:
+        tid = claim["task_id"]
+        try:
+            if not _host_exited(claim["owner"]) or not _local_once(control, store.get_task(tid, event_limit=0)):
+                continue
+            root = Path(workspace_root).resolve() / tid
+            if not _close_dead_attempt(control, claim, root):
+                continue
+            # Keep the claim until the snapshot is durable. A second interrupted recovery
+            # can repeat this step without dispatching or charging another attempt.
+            preserve_desktop_draft(control, store.get_task(tid), workspace_root)
+            control._finalize_task_claim(
+                window_id=claim["window_id"], task_id=tid, owner=claim["owner"], epoch=claim["epoch"],
+                claim_status="FAILED", count_completion=False, receipt_reason="desktop_session_ended",
+                receipt_result="interrupted")
+            control.refresh_goal_status(control.goal_id_for_task(tid))
+            recovered.append(tid)
+        except (OSError, RuntimeError, ValueError, TaskStoreError):
+            logging.getLogger(__name__).warning("Desktop recovery held for %s", tid)
+    return tuple(recovered)
+
+
+def settled_desktop_task(control, window_id: str, task_id: str) -> bool:
+    # After a long shutdown the original approval may have expired. Continuation
+    # requires a fresh approval, never reuse or extend the original one.
+    return (control.get_window(window_id).stop_reason in {"once_ended", "once_expired"}
+            and not control._conn.execute(
+                "SELECT 1 FROM platform_coordinator_claims WHERE task_id=? AND status='ACTIVE'", (task_id,)).fetchone())

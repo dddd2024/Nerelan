@@ -58,6 +58,8 @@ const FAILURES: Record<string, [string, string]> = {
   "MODEL_UNAVAILABLE:model_not_found": ["找不到所选模型", "请换个助手，或选择账号支持的模型。"],
   codex_managed_login_unavailable: ["Codex 还没登录", "请打开 Codex 登录，或换个已登录的助手。"],
   claude_code_managed_login_unavailable: ["Claude Code 还没登录", "请打开 Claude Code 登录，或换个已登录的助手。"],
+  desktop_stopped: ["你已停止这次任务", "返回原需求查看是否有可继续的改动。"],
+  desktop_interrupted: ["上次运行意外中断", "返回原需求查看是否有可继续的改动。"],
   assistant_login_required: ["助手还没登录", "请先登录，或换一个已登录的助手。"],
   assistant_model_rejected: ["当前账号用不了这个模型", "请换个助手，或选择账号支持的模型。"],
   assistant_binding_unavailable: ["之前选的助手用不了", "请重新选择可用的助手。"],

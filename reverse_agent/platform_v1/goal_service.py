@@ -3444,7 +3444,7 @@ class GoalService:
 
     def desktop_recovery(self, goal, task) -> dict | None:
         """Both the task and goal pages must offer the same settled, one-step handoff."""
-        from .local_drafts import draft_record
+        from .local_drafts import draft_record, settled_desktop_task
         control = self.control_store
         with self.store._lock:
             if (goal.status not in {"RUNNING", "BLOCKED"} or not goal.window_id
@@ -3452,15 +3452,17 @@ class GoalService:
                     or task.status not in {"BLOCKED", "FAILED"} or task.orchestration_mode != "single"
                     or task.executor_kind not in {"codex", "claude_code"}
                     or _explicit_cleanup_uncertainty(task) or not control.single_run_for_task(task.id, settled=True)
-                    or control.get_window(goal.window_id).stop_reason != "once_ended"
+                    or not settled_desktop_task(control, goal.window_id, task.id)
                     or _stranded_source_refusal(self.store._conn, task.id)
                     or len(goal.tasks) != 1 or tuple(goal.acceptance_criteria) != self._derive_acceptance(goal.objective)
                     or self._normalize_tasks(goal.tasks) != self._derive_tasks(goal, goal.acceptance_criteria)):
                 return None
             issue = assistant_access_issue(task.failure_classification, task.failure_detail)
+            if task.failure_classification in {"desktop_interrupted", "desktop_stopped"}:
+                issue = "stopped" if task.failure_classification == "desktop_stopped" else "interrupted"
             offer = {"issue": issue or "unfinished", "task_id": task.id}
             draft = draft_record(task)
-            if draft and draft["draft_tree"]:
+            if draft and (draft["draft_tree"] or issue in {"stopped", "interrupted"}):
                 offer.update(source_task_id=task.id, file_count=len(draft["paths"]))
             elif issue and not task.changed_files and (draft or not self.store._conn.execute(
                     "SELECT 1 FROM durable_runs WHERE task_id=? AND worktree_path<>''", (task.id,)).fetchone()):
@@ -3544,8 +3546,11 @@ class GoalService:
                     blocked = "functional_validation_not_accepted"
         selection = next((event.metadata for event in reversed(self.store.get_events(task.id))
                           if event.type == "MODEL_SELECTED" and event.metadata.get("binding_ref") == task.binding_ref), {})
+        from .local_drafts import desktop_stop_state
+        stop = desktop_stop_state(self.store, task) if task.status == "RUNNING" else ""
         return {
             **({"review_outlook": selection["review_outlook"]} if selection.get("review_outlook") else {}),
+            **({"desktop_stop": stop} if stop else {}),
             **link, "executor_kind": task.executor_kind, "binding_ref": task.binding_ref,
             "functional_validation": proof,
             "publication": publication_projection(publication),

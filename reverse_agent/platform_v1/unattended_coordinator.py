@@ -324,6 +324,8 @@ class UnattendedCoordinator:
             # Runs this process is still executing are not orphans, even if the
             # machine slept past their lease (#1321).
             result = durable.reconcile_expired_runs(live_owner=self.owner, live_task_ids=live)
+            from .local_drafts import recover_desktop_drafts
+            reconciled.extend(recover_desktop_drafts(self.control_store, self.workspace_root))
         except Exception as exc:
             self._last_error = f"reconcile_failed:{type(exc).__name__}"
             if fail_closed_on_durable:
@@ -1239,7 +1241,9 @@ class UnattendedCoordinator:
 
     def _execute_with_claim_renewal(self, window_id: str, task_id: str, epoch: int) -> Any:
         def execute():
-            outcome = self._execute_task(task_id)
+            from .local_drafts import desktop_execution
+            with desktop_execution(self.control_store, task_id):
+                outcome = self._execute_task(task_id)
             # Keep the existing claim heartbeat alive while collecting a large failed change.
             if getattr(outcome, "success", True) is False:
                 from .local_drafts import preserve_desktop_draft

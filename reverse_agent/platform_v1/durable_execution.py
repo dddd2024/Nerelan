@@ -338,6 +338,11 @@ class _DurableFencedExecutorStore:
             )
         return self._store.get_task(task_id)
 
+    @property
+    def desktop_stop(self):
+        with self._store._lock:
+            return self._store._desktop_stops.get(self._task_id)
+
     def executor_context(self, *, task_id: str, workspace: Any, expected_head: str) -> str:
         """Project through the real store without exposing its mutation APIs."""
         from .context_builder import executor_context

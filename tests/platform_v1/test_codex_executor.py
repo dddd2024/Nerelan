@@ -695,3 +695,30 @@ def test_build_codex_argv_includes_output_schema_when_set():
     assert argv[-1] == "-"
     plain = build_codex_argv("native.exe", Path("."), "gpt-6.1-sol", "read-only")
     assert "--output-schema" not in plain
+
+
+def test_desktop_stop_after_edit_ends_only_this_native_child_and_preserves_file(repository, tmp_path):
+    from threading import Event, Thread
+    import time
+
+    repo, base = repository
+    workspace = tmp_path / "workspaces"
+    stop = Event()
+    executor, children = fixture_executor(repo, base,
+        "import sys,time,pathlib;sys.stdin.read();pathlib.Path('partial.txt').write_text('keep');time.sleep(20)", timeout=6)
+    store = SimpleNamespace(get_task=lambda _: SimpleNamespace(title="Fixture"), desktop_stop=stop)
+    edit = workspace / "native-1" / "partial.txt"
+
+    def stop_after_edit():
+        deadline = time.monotonic() + 9
+        while time.monotonic() < deadline and not edit.exists():
+            time.sleep(.02)
+        stop.set()
+
+    worker = Thread(target=stop_after_edit, daemon=True)
+    worker.start()
+    result = executor.execute("native-1", store, workspace_root=str(workspace))
+    worker.join(10)
+    assert not result.success and result.failure_classification == "desktop_stopped"
+    assert edit.read_bytes() == b"keep" and not (repo / "partial.txt").exists()
+    assert len(children) == 1 and children[0].poll() is not None

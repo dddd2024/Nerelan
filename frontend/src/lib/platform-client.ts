@@ -123,7 +123,7 @@ export type GoalStatus =
 export interface PlatformGoal {
   id: string;
   uses_default_plan_text?: boolean;
-  assistant_recovery?: { task_id: string; issue: "login" | "model" | "access" | "unavailable" | "unfinished";
+  assistant_recovery?: { task_id: string; issue: "login" | "model" | "access" | "unavailable" | "unfinished" | "interrupted" | "stopped";
     source_task_id?: string; file_count?: number; failed_executor?: DesktopAssistant; failed_binding?: string };
   local_source?: { source_task_id: string; base_sha: string; draft_tree: string };
   title: string;
@@ -149,6 +149,7 @@ export interface PlatformGoal {
 }
 
 export interface PlatformGoalTaskLink {
+  desktop_stop?: "available" | "stopping";
   task_id: string;
   plan_task_id: string;
   status: string;
@@ -1353,6 +1354,14 @@ function mockAccountPool(): AccountPool {
 export async function fetchAccountPool(): Promise<AccountPool> {
   if (isMock()) return mockAccountPool();
   return request<AccountPool>("/api/platform/accounts");
+}
+
+export async function stopLocalTask(taskId: string) {
+  if (isMock()) throw new Error("演示模式没有正在运行的本机助手。");
+  const result = await request<{ task_id: string; status: string }>(
+    `/api/tasks/${encodeURIComponent(taskId)}/stop-local`, { method: "POST", body: "{}" },
+  );
+  if (result.task_id !== taskId || result.status !== "stopping") throw new PlatformClientError(0, "invalid_response");
 }
 
 export async function prepareDesktopAssistant(executor: DesktopAssistant) {

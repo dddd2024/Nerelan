@@ -799,6 +799,7 @@ class CodexExecutor:
                 auth_method=resolution.auth_method,
             )
 
+        parser.desktop_stop = getattr(store, "desktop_stop", None)
         try:
             code = self._stream(prepared, prompt, parser)
             if isinstance(code, dict) and "checkpoint_id" in code:
@@ -1031,6 +1032,8 @@ class CodexExecutor:
     def _stream(self, prepared, prompt, parser, *, runtime_path=None):
         """Run the child CLI, retrying a transient Windows sandbox 1326 launch failure before session start."""
         for attempt in range(_SANDBOX_1326_MAX_RETRIES + 1):
+            if getattr(parser, "desktop_stop", None) is not None and parser.desktop_stop.is_set():
+                raise CodexProtocolError("desktop_stopped")
             code, stderr_tail, saw_stdout = self._stream_once(prepared, prompt, parser, runtime_path=runtime_path)
             if isinstance(code, dict) or code == 0:
                 return code
@@ -1140,6 +1143,9 @@ class CodexExecutor:
         quota_boundary = False
         try:
             while len(finished) < 2:
+                if getattr(parser, "desktop_stop", None) is not None and parser.desktop_stop.is_set():
+                    # The finally block must still confirm termination of the entire owned job.
+                    raise CodexProtocolError("desktop_stopped")
                 now = time.monotonic()
                 remaining = deadline - now
                 if remaining <= 0:

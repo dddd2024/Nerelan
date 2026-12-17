@@ -137,6 +137,7 @@ export interface Task {
   backendStatus?: string;
   goalId?: string;
   hasLocalDraft?: boolean;
+  desktopStop?: "available" | "stopping";
   executionId?: string;
   failureClassification?: string;
   validationCommandId?: string;

@@ -767,6 +767,13 @@ class _TaskHandler(BaseHTTPRequestHandler):
                     raise TaskStoreError("assistant_unavailable")
                 self._send_json(HTTPStatus.OK, self.desktop_assistants.use(segments[2]))
                 return
+            if len(segments) == 4 and segments[:2] == ["api", "tasks"] and segments[3] == "stop-local":
+                from .local_drafts import stop_desktop_task
+                if self._read_json() or urlsplit(self.path).query:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "desktop_stop_request_invalid"})
+                    return
+                self._send_json(HTTPStatus.ACCEPTED, stop_desktop_task(self.control_store, segments[2]))
+                return
             if len(segments) == 4 and segments[:2] == ["api", "tasks"] and segments[3] == "export-local":
                 from .local_versions import export_local_version
                 from .repository_workspace import RepositoryWorkspaceError
@@ -1575,6 +1582,10 @@ class _TaskHandler(BaseHTTPRequestHandler):
             frontend_task["evidence"] = []
             evidence = []
         linked = {}
+        if not list_view and task.status == "RUNNING":
+            from .local_drafts import desktop_stop_state
+            if stop := desktop_stop_state(self.store, task):
+                linked["desktop_stop"] = stop
         if not list_view and task.status in {"BLOCKED", "FAILED"}:
             try:
                 goal_id = self.control_store.goal_id_for_task(task.id)
@@ -1582,6 +1593,12 @@ class _TaskHandler(BaseHTTPRequestHandler):
                 recovery = self.goal_service.desktop_recovery(goal, task)
                 if recovery and recovery.get("file_count"):
                     linked["has_local_draft"] = True
+                if task.failure_classification in {"desktop_stopped", "desktop_interrupted"} and self.store._conn.execute(
+                        "SELECT 1 FROM platform_coordinator_claims WHERE task_id=? AND status='ACTIVE'", (task.id,)).fetchone():
+                    linked["desktop_stop"] = "stopping"
+                if recovery and recovery.get("issue") in {"stopped", "interrupted"}:
+                    frontend_task["nextAction"] = "Check assistant"
+                    frontend_task["blocker"] = task.failure_classification
                 if recovery or frontend_task["nextAction"] != "Check assistant":
                     linked["goal_id"] = goal_id
             except TaskStoreError:
