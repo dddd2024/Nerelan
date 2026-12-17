@@ -42,7 +42,7 @@ export function ProjectVersions({ project, desktop }: { project: RegisteredProje
   const repo = project.repository;
   const { data, isLoading, isError, refetch, isFetching } = useQuery({
     queryKey: projectVersionsKey(repo),
-    queryFn: () => fetchProjectVersions(repo),
+    queryFn: ({ signal }) => fetchProjectVersions(repo, signal),
     retry: false,
     refetchInterval: query => query.state.data?.unfinished.some(row => row.kind === "active") ? 4000 : false,
   });

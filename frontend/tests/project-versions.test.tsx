@@ -1,10 +1,12 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { render, screen, within } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Link, MemoryRouter, Route, Routes } from "react-router";
 import userEvent from "@testing-library/user-event";
 import { ProjectLinks, splitProjects } from "@/components/project-links";
 import { ProjectVersions } from "@/components/project-versions";
+import { StartCard } from "@/components/start-card";
+import * as platform from "@/lib/platform-client";
 import type { PlatformGoal } from "@/lib/platform-client";
 import { renderWithProviders } from "./test-utils";
 
@@ -148,3 +150,90 @@ it("refreshes the project after creating a continuation draft in the same window
     client.clear();
   }
 });
+
+it.each(["before return", "after return"] as const)(
+  "ignores project GET started before activation when it lands %s", async timing => {
+    const client = new QueryClient({ defaultOptions: {
+      queries: { staleTime: Infinity, gcTime: Infinity, refetchOnWindowFocus: false, retry: false },
+    } });
+    const goal = {
+      id: "goal-projected", status: "PLANNED", repository: project.repository, revision: 2,
+      objective: "重新整理查找结果", orchestration_mode: "single",
+      tasks: [{ id: "T001", title: "整理结果", dependencies: [] }],
+    } as unknown as PlatformGoal;
+    const plan = { kind: "plan", goal_id: goal.id, task_id: null, title: goal.objective };
+    const active = { ...plan, kind: "active", task_id: "synthetic-task" };
+    const stale = { ...catalog, unfinished: [plan] };
+    let started = false;
+    let reads = 0;
+    let delayedSignal: AbortSignal | null | undefined;
+    let finishOldRead: ((value: Response) => void) | undefined;
+    async function releaseOldResponse() {
+      const complete = finishOldRead;
+      finishOldRead = undefined;
+      if (complete) await act(async () => complete(response(stale)));
+    }
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input));
+      if (url.pathname !== "/api/projects/versions") throw new Error("Unexpected request " + url.pathname);
+      expect(url.searchParams.get("repository")).toBe(project.repository);
+      if (++reads === 2) {
+        delayedSignal = init?.signal;
+        // The mock still settles even if transport was aborted.
+        return new Promise<Response>(resolve => { finishOldRead = resolve; });
+      }
+      return response(started ? { ...catalog, unfinished: [active] } : stale);
+    }));
+    vi.spyOn(platform, "fetchOwnerWindowCard").mockResolvedValue({
+      preset: "once", confirmation: "ui",
+      presets: { once: { label: "只做这一次", hours: 2, max_concurrent: 1, max_retries: 0, max_token_units: 0 } },
+      request: { once: true, goal_ids: [goal.id], hours: 2, max_tasks: 1, max_concurrent: 1, max_retries: 0,
+        max_token_units: 0, max_cost_micro_units: 0, capabilities: ["execute_task", "validate_task"] },
+    });
+    vi.spyOn(platform, "preflightOwnerWindow").mockResolvedValue({
+      ok: true, checks: [], preview: [], confirmation: "ui", card_digest: "c".repeat(64),
+      scope: {
+        repository: project.repository, base_sha: newest.commit_sha,
+        goals: [{ id: goal.id, revision: goal.revision, objective: goal.objective, mode: "single",
+          tasks: [{ id: "T001", title: "整理结果" }] }],
+        pool: [], pool_skipped: [], envelope: {}, paid_api: "excluded",
+      },
+    });
+    const start = vi.spyOn(platform, "activateOwnerWindow").mockImplementation(async () => {
+      started = true;
+      return { id: "synthetic-window" } as platform.PlatformWindow;
+    });
+    const user = userEvent.setup();
+    const view = render(<QueryClientProvider client={client}>
+      <MemoryRouter initialEntries={["/project"]}>
+        <Routes>
+          <Route path="/project" element={<ProjectVersions project={project} desktop />} />
+          <Route path="/approvals" element={<StartCard goal={goal} localFolder={project.repoDir} />} />
+          <Route path="/" element={<Link to="/project">返回项目</Link>} />
+        </Routes>
+      </MemoryRouter>
+    </QueryClientProvider>);
+    try {
+      const approval = await screen.findByRole("link", { name: "确认需求" });
+      await user.click(screen.getByRole("button", { name: "刷新" }));
+      await waitFor(() => expect(finishOldRead).toBeTypeOf("function"));
+      await user.click(approval);
+      await waitFor(() => expect(screen.getByTestId("start-button")).toBeEnabled());
+      await user.click(screen.getByTestId("start-button"));
+      const back = await screen.findByRole("link", { name: "返回项目" });
+      if (timing === "before return") await releaseOldResponse();
+      await user.click(back);
+      if (timing === "after return") await releaseOldResponse();
+      expect(await screen.findByRole("link", { name: "查看进度" })).toHaveAttribute("href", "/?goal=" + goal.id);
+      expect(screen.queryByRole("link", { name: "确认需求" })).toBeNull();
+      expect(delayedSignal?.aborted).toBe(true);
+      expect(reads).toBe(3);
+      expect(start).toHaveBeenCalledTimes(1);
+    } finally {
+      await releaseOldResponse();
+      view.unmount();
+      client.clear();
+      vi.restoreAllMocks();
+    }
+  },
+);

@@ -321,9 +321,9 @@ export interface ProjectOverview {
 
 export const projectVersionsKey = (repository: string) => ["project-versions", repository] as const;
 
-export async function fetchProjectVersions(repository: string): Promise<ProjectOverview> {
+export async function fetchProjectVersions(repository: string, signal?: AbortSignal): Promise<ProjectOverview> {
   const response = await fetch(`${API_BASE}/api/projects/versions?repository=${encodeURIComponent(repository)}`,
-    { headers: { Accept: "application/json" }, cache: "no-store" });
+    { headers: { Accept: "application/json" }, cache: "no-store", signal });
   if (!response.ok) throw new Error("暂时读不到项目版本，请检查项目文件夹是否还在。");
   const result = await _json(response);
   if (result.repository !== repository || !Array.isArray(result.older) || !Array.isArray(result.unfinished)) {
