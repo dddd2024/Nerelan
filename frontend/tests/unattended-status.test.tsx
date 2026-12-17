@@ -36,7 +36,7 @@ describe("UnattendedStatus", () => {
   });
   it("shows active progress and remaining time", () => {
     render(<UnattendedStatus status={status()} now={now} />);
-    expect(screen.getByRole("status")).toHaveTextContent("执行窗口运行中 · 剩 60 分钟 · 已结束 2 个任务 · 上次进展：2 分钟前");
+    expect(screen.getByRole("status")).toHaveTextContent("正在运行 · 剩 60 分钟 · 已结束 2 个任务 · 上次进展：2 分钟前");
     expect(screen.getByRole("status")).not.toHaveClass("text-ra-status-warning");
   });
   it("warns at the 15 minute boundary", () => {
@@ -68,18 +68,31 @@ describe("UnattendedStatus", () => {
     expect(screen.getByRole("status")).not.toHaveTextContent("没有进展");
     expect(screen.getByRole("status")).not.toHaveClass("text-ra-status-warning");
   });
-  it.each([["window_expired", "授权窗口已到期"], ["new_reason", "new_reason"]])("explains a stopped window (%s) and the next action", (code, label) => {
+  it.each([
+    ["owner_stopped", "负责人已停止自动运行。可以到“任务”查看已有结果。继续前需由负责人重新确认。"],
+    ["window_expired", "自动运行已停止。允许运行的时间已到。请先查看进度，需要继续时请负责人重新授权。"],
+  ])("explains a stopped window (%s) and the next action", (code, label) => {
     const stopped = status(null);
-    stopped.autonomy.latest_window = { ...window, status: "EXPIRED", stop_reason: code };
+    stopped.autonomy.latest_window = { ...window, status: code === "owner_stopped" ? "STOPPED" : "EXPIRED", stop_reason: code };
     render(<UnattendedStatus status={stopped} now={now} />);
-    expect(screen.getByRole("status")).toHaveTextContent(`执行窗口已停止 · ${label}`);
+    const banner = screen.getByRole("status");
+    expect(banner).toHaveTextContent(label);
+    expect(banner).not.toHaveTextContent(/窗口|重试/);
+    expect(banner).toHaveClass("text-ra-status-warning");
+  });
+  it("keeps unfamiliar codes in expandable details with a readable next step", () => {
+    const stopped = status(null);
+    stopped.autonomy.latest_window = { ...window, status: "STOPPED", stop_reason: "new_reason" };
+    render(<UnattendedStatus status={stopped} now={now} />);
+    expect(screen.getByRole("status")).toHaveTextContent("请到“任务”查看进度和已有结果");
+    expect(screen.getByText("new_reason").closest("details")).not.toHaveAttribute("open");
   });
   it("does not call a window running when the backend no longer reports it active", () => {
     const stale = status(null);
     stale.autonomy.latest_window = { ...window, status: "ACTIVE", stop_reason: "" };
     render(<UnattendedStatus status={stale} now={now} />);
     expect(screen.getByRole("status")).not.toHaveTextContent("运行中");
-    expect(screen.getByRole("status")).toHaveTextContent("执行窗口已停止");
+    expect(screen.getByRole("status")).toHaveTextContent("自动运行已停止");
   });
   it("does not keep an old stop notice forever", () => {
     const stopped = status(null);
@@ -92,7 +105,7 @@ describe("UnattendedStatus", () => {
     stopped.coordinator.enabled = false;
     stopped.coordinator.stranded_goals = [{ goal_id: "goal" }];
     render(<UnattendedStatus status={stopped} now={now} />);
-    expect(screen.getByRole("status")).toHaveTextContent("协调器未在接收任务");
+    expect(screen.getByRole("status")).toHaveTextContent("暂时无法接收新任务");
     expect(screen.getByRole("status")).not.toHaveTextContent("早先的目标");
   });
   it("does not count failed tasks as completed or nag about old goals while running", () => {
@@ -113,12 +126,12 @@ describe("UnattendedStatus", () => {
     };
     render(<UnattendedStatus status={recovering} now={now} quietWhenRunning />);
     const banner = screen.getByRole("status");
-    expect(banner).toHaveTextContent("协调器启动恢复中");
-    expect(banner).not.toHaveTextContent("执行窗口已停止");
-    expect(banner).not.toHaveTextContent("协调器未在接收任务");
+    expect(banner).toHaveTextContent("正在恢复上次的进度");
+    expect(banner).not.toHaveTextContent("自动运行已停止");
+    expect(banner).not.toHaveTextContent("暂时无法接收新任务");
     expect(banner).not.toHaveClass("text-ra-status-warning");
   });
-  it("still treats DRAINING with accepting_work false as stopped", () => {
+  it("explains DRAINING without claiming that existing work has stopped", () => {
     const draining = status();
     draining.coordinator = {
       ...draining.coordinator,
@@ -129,8 +142,8 @@ describe("UnattendedStatus", () => {
     };
     render(<UnattendedStatus status={draining} now={now} />);
     const banner = screen.getByRole("status");
-    expect(banner).toHaveTextContent("执行窗口已停止");
-    expect(banner).toHaveTextContent("协调器未在接收任务");
+    expect(banner).not.toHaveTextContent("自动运行已停止");
+    expect(banner).toHaveTextContent("暂时无法接收新任务");
     expect(banner).toHaveClass("text-ra-status-warning");
   });
 });

@@ -58,13 +58,13 @@ function greeting(now = new Date()): string {
   return "晚上好，今天做点什么？";
 }
 
-/** "执行窗口：剩 23 小时 · 已开始 1/30 个任务". */
+/** "本次运行还剩约 23 小时 · 已开始 1/30 个任务". */
 function windowLine(window: { continuous?: boolean; expires_at: string; tasks_started?: number; tasks_completed: number; max_tasks: number }): string {
   if (window.continuous) return "持续运行中，直到你停止";
   const hours = Math.max(0, Math.round((new Date(window.expires_at).getTime() - Date.now()) / 3_600_000));
-  const left = hours >= 1 ? `剩 ${hours} 小时` : "即将到期";
+  const left = hours >= 1 ? `还剩约 ${hours} 小时` : "即将到期";
   const started = window.tasks_started ?? window.tasks_completed;
-  return `执行窗口：${left} · 已开始 ${Math.min(started, window.max_tasks)}/${window.max_tasks} 个任务`;
+  return `本次运行${left} · 已开始 ${Math.min(started, window.max_tasks)}/${window.max_tasks} 个任务`;
 }
 
 /** "task_unsuccessful:task-…" reads as a sentence; the raw code stays in the tooltip. */
@@ -267,7 +267,7 @@ export function HomePage() {
             <span
               data-testid="autonomy-status"
               className="hidden text-ra-text-tertiary sm:inline"
-              title="这个目标所在的执行窗口：窗口到期、任务数或 Token 用完就会停下"
+              title="到达本次运行的时间、任务数或用量上限时，系统会停止安排新任务"
             >
               {windowLine(activeWindow)}
             </span>
