@@ -8,6 +8,7 @@ gateway clients or inventing heuristic time-window spend splits.
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import logging
 import os
@@ -18,6 +19,7 @@ from ..model_access.magpie_settlement import reconcile_account_interval
 from ..model_access.magpie_usage import correlate_task_usage, fetch_usage_requests
 
 _logger = logging.getLogger(__name__)
+_MAX_IDENTITY_QUERIES = 16
 
 # Pre-dispatch refusals / setup blocks where no executor ever ran a model call.
 PRE_DISPATCH_ZERO_CLASSES = frozenset({
@@ -94,6 +96,15 @@ def task_positive_identities(store: Any, task_id: str) -> tuple[list[str], list[
     return sessions, rids
 
 
+def _accepts_query(fetcher: Callable[..., Mapping[str, Any]]) -> bool:
+    """Check keyword support (including **kwargs) without probing the gateway."""
+    try:
+        inspect.signature(fetcher).bind_partial(query="")
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
 def reconcile_task_usage_from_magpie(
     store: Any,
     task: Any,
@@ -151,20 +162,42 @@ def reconcile_task_usage_from_magpie(
     if not sessions and not rids:
         return {"status": "skipped", "reason": "no_positive_identity"}
 
+    incomplete = {"status": "incomplete", "reason": "incomplete_gateway_coverage"}
     if usage_rows is not None:
         if complete is not True:
-            return {"status": "incomplete", "reason": "incomplete_gateway_coverage"}
+            return incomplete
         fetched_rows = list(usage_rows)
     else:
         url = magpie_url or active_env.get("REVERSE_AGENT_MAGPIE_URL", "http://127.0.0.1:3425")
-        fetcher = usage_fetcher or fetch_usage_requests
-        payload = fetcher(base_url=url)
-        if not isinstance(payload, Mapping) or payload.get("status") != "ok":
-            reason = payload.get("reason") if isinstance(payload, Mapping) else "fetch_failed"
-            return {"status": "unavailable", "reason": str(reason or "fetch_failed")}
-        if payload.get("complete") is not True:
-            return {"status": "incomplete", "reason": "incomplete_gateway_coverage"}
-        fetched_rows = list(payload.get("rows") or ())
+        fetcher = fetch_usage_requests if usage_fetcher is None else usage_fetcher
+        queries: Sequence[str | None] = (None,)  # Legacy fetchers read the ledger once.
+        if _accepts_query(fetcher):
+            queries = list(dict.fromkeys([*sessions, *rids]))
+            if len(queries) > _MAX_IDENTITY_QUERIES:
+                return incomplete
+
+        fetched_rows = []
+        for query in queries:
+            if query is None:
+                payload = fetcher(base_url=url)
+            elif fetcher is fetch_usage_requests:
+                payload = fetcher(base_url=url, query=query, timeout=5.0)
+            else:
+                payload = fetcher(base_url=url, query=query)
+            if not isinstance(payload, Mapping) or payload.get("status") != "ok":
+                reason = payload.get("reason") if isinstance(payload, Mapping) else "fetch_failed"
+                return {"status": "unavailable", "reason": str(reason or "fetch_failed")}
+            if payload.get("complete") is not True:
+                return incomplete
+            fetched_rows.extend(payload.get("rows") or ())
+
+        # A private rid can be scrubbed even when the raw page was complete.
+        # Without it the correlator cannot collapse overlaps between scans.
+        if len(queries) > 1 and any(
+            not isinstance(row, Mapping) or not isinstance(row.get("rid"), str) or not row["rid"]
+            for row in fetched_rows
+        ):
+            return incomplete
 
     correlated = correlate_task_usage(local_dicts, fetched_rows, sessions=sessions, rids=rids)
     if correlated.get("basis") != "magpie_measured" or correlated.get("request_count", 0) <= 0:

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import sqlite3
 import json
+import re
 import time
 import uuid
 from contextlib import closing
@@ -26,11 +27,24 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import wraps
 from pathlib import Path
-from threading import RLock
+from threading import Event, RLock
 from typing import Any, Callable, Mapping, Sequence
 
 from .history_pagination import decode_cursor, encode_cursor, page_limit
 from .usage_ledger import cost_equivalent_units
+
+
+def server_tool_phase(metadata: Mapping[str, Any]) -> str:
+    phase = metadata.get("tool_phase")
+    tool_id = metadata.get("tool_observation_id")
+    if (metadata.get("executor_kind") == "opencode"
+            and metadata.get("transport_kind") == "server"
+            and metadata.get("progress_kind") == "stream"
+            and metadata.get("stream_event") == "message.part.updated"
+            and isinstance(phase, str) and phase in ("REQUESTED", "START_REPORTED", "TERMINAL_REPORTED")
+            and isinstance(tool_id, str) and re.fullmatch(r"tool-[0-9a-f]{64}", tool_id)):
+        return phase
+    return ""
 
 
 TASK_STATUS_ORDER = (
@@ -69,6 +83,7 @@ VALID_EVENT_TYPES = frozenset({
     "LOCAL_VALIDATED",
     "LINE_ENDINGS_NORMALIZED",
     "QUEUE_CANCELLED",
+    "DESKTOP_STOP_REQUESTED",
 })
 
 TRANSITION_RULES: dict[str, tuple[str, ...]] = {
@@ -588,6 +603,8 @@ class TaskStore:
         raw.row_factory = sqlite3.Row
         raw.execute("PRAGMA journal_mode=WAL")
         self._lock = RLock()
+        # Only the coordinator that owns this live local execution can signal it.
+        self._desktop_stops: dict[str, Event] = {}
         self._conn = _LockedConnection(raw, self._lock)
         self._init_schema()
 
@@ -1374,11 +1391,18 @@ class TaskStore:
         if not isinstance(observed_at, str) or not observed_at:
             return True
 
+        # Store only the existing envelope and the optional attested phase.
+        # Unfenced callers can still record a generic progress breadcrumb.
+        retained = {key: metadata[key] for key in (
+            "executor_kind", "transport_kind", "execution_id", "role", "progress_kind", "stream_event",
+        ) if key in metadata}
+        phase = server_tool_phase(metadata) if lease is not None and role_scope is not None else ""
+
         def persist(connection: Any) -> None:
             cur = connection.cursor()
             cur.execute("BEGIN IMMEDIATE")
             try:
-                execution_id = metadata.get("execution_id")
+                execution_id = retained.get("execution_id")
                 if lease is not None:
                     run = self._fenced_validate_lease(cur, *lease)
                     current_scope = (run["current_role"], run["role_attempt"], run["accepted_checkpoint"])
@@ -1387,9 +1411,20 @@ class TaskStore:
                 task = cur.execute("SELECT execution_id, status FROM tasks WHERE id = ?", (task_id,)).fetchone()
                 if (task is not None and task["execution_id"] == execution_id
                         and task["status"] not in TERMINAL_STATUSES | {"INTERRUPTED"}):
+                    observation = retained
+                    if phase:
+                        # The existing owner/epoch fence permits late writes
+                        # before takeover. Only tool evidence also needs a
+                        # live lease; don't change generic diagnostic writes.
+                        expiry = cur.execute(
+                            "SELECT lease_expiry_ms FROM durable_runs WHERE run_id=?", (lease[0],),
+                        ).fetchone()[0]
+                        if expiry > int(time.time() * 1000):
+                            observation = {**retained, "tool_phase": phase,
+                                           "tool_observation_id": metadata["tool_observation_id"]}
                     self._insert_task_event(
                         cur, task_id=task_id, event_type="EXECUTOR_PROGRESS",
-                        title=event["title"], description=event["description"], metadata=metadata,
+                        title=event["title"], description=event["description"], metadata=observation,
                         observed_at=observed_at,
                     )
                 connection.commit()
@@ -1613,10 +1648,11 @@ class TaskStore:
         import hashlib
         import json
 
-        if category not in {"ArtifactContract", "AcceptedArtifact", "ArtifactInput", "ModelReview", "ReviewRepair",
+        if category not in {"ArtifactContract", "AcceptedArtifact", "ArtifactInput", "ModelReview",
+                            "ModelReviewInvalidOutput", "ReviewRepair",
                             "FailedAttemptTree", "ContractFixup", "FailedTreeRestored", "AttemptDisposition",
                             "TimeoutCheckAttempt", "ConflictRepairAttempt", "ConflictRepairResolution",
-                            "ConflictMergeBinding", "FunctionalContract"}:
+                            "ConflictMergeBinding", "FunctionalContract", "LocalDraft", "LocalStart"}:
             raise TaskStoreError("artifact_evidence_category_invalid")
         if category == "FunctionalContract" and label != "approved_goal_checks":
             raise TaskStoreError("functional_contract_conflict")
@@ -1784,8 +1820,62 @@ class TaskStore:
             ).fetchall()
             return tuple(self._row_to_usage_observation(row) for row in rows)
 
-    def usage_summary(self, task_id: str) -> dict[str, Any]:
+    def usage_summary(self, task_id: str, *, separate_overlapping_sources: bool = False) -> dict[str, Any]:
         observations = self.list_usage_observations(task_id)
+        if separate_overlapping_sources:
+            # An execution ID names a run, not a provider request. A gateway
+            # aggregate may include requests from a reused native session.
+            # Retain both observations without asserting an additive total.
+            native = {
+                o.execution_id for o in observations
+                if o.source_kind == "native_summary" and o.role == "executor"
+            }
+            gateway = {
+                o.execution_id for o in observations
+                if o.source_kind == "magpie_measured" and o.role == "executor"
+            }
+            overlap = native & gateway
+            if overlap:
+                groups: dict[str, list[UsageObservation]] = {
+                    "native_summary": [], "magpie_measured": [], "other": [],
+                }
+                for o in observations:
+                    source = (
+                        o.source_kind if o.execution_id in overlap and o.role == "executor"
+                        and o.source_kind in {"native_summary", "magpie_measured"} else "other"
+                    )
+                    groups[source].append(o)
+                sources = []
+                for source, rows in groups.items():
+                    if not rows:
+                        continue
+                    breakdown = self._summarize_usage_observations(rows)
+                    # Top-level provenance is an existing wire field. Source
+                    # breakdowns need only quantities and roles, not more IDs.
+                    breakdown.pop("provenance_ids")
+                    for role in breakdown["per_role"]:
+                        role.pop("provenance_ids")
+                    sources.append({"source": source, "usage": breakdown})
+                return {
+                    "status": "USAGE_UNKNOWN",
+                    "cost_coverage": "unknown",
+                    **dict.fromkeys((
+                        "input_units", "output_units", "reasoning_units", "cache_read_units",
+                        "cache_write_units", "cost_micro_units", "total_token_units",
+                    )),
+                    "observation_count": len(observations),
+                    # No row can establish a combined numeric total. Legacy
+                    # clients use these counts to decide whether to print it.
+                    # The per-source counts below retain actual completeness.
+                    "unknown_observation_count": len(observations),
+                    "provenance_ids": [o.id for o in observations],
+                    "per_role": [],
+                    "unreconciled_sources": sources,
+                }
+        return self._summarize_usage_observations(observations)
+
+    @staticmethod
+    def _summarize_usage_observations(observations: Sequence[UsageObservation]) -> dict[str, Any]:
         totals = {
             "input_units": 0,
             "output_units": 0,
@@ -3463,6 +3553,10 @@ class TaskStore:
                 # machine slept past the lease, not that the run was orphaned (#1321). Its
                 # heartbeat renews the lease on wake.
                 continue
+            if task_status in {"RUNNING", "VALIDATING"}:
+                from .local_drafts import desktop_owns_recovery
+                if desktop_owns_recovery(self, task_id):
+                    continue
             cur = self._conn.cursor()
             try:
                 cur.execute("BEGIN IMMEDIATE")
@@ -3991,6 +4085,7 @@ class TaskStore:
         classification: str,
         detail: str = "",
         failure_reset_at: str = "",
+        dispatch_phase: str = "",
         owner: str,
         epoch: int,
     ) -> Task:
@@ -4016,6 +4111,9 @@ class TaskStore:
             )
             now = _utc_now()
             event_id = f"event-{task_id}-{_short_uuid()}"
+            event_meta: dict[str, Any] = {"failure_classification": classification, "detail": detail}
+            if dispatch_phase in {"pre_prompt", "post_prompt"}:
+                event_meta["dispatch_phase"] = dispatch_phase
             cur.execute(
                 "INSERT INTO task_events "
                 "(id, task_id, type, timestamp, title, description, raw_log, metadata) "
@@ -4025,7 +4123,7 @@ class TaskStore:
                     "Executor failed",
                     f"failure_classification={classification}",
                     "",
-                    json_dumps_stable({"failure_classification": classification, "detail": detail}),
+                    json_dumps_stable(event_meta),
                 ),
             )
             cur.execute("COMMIT")

@@ -1,3 +1,5 @@
+> Archived governance v1 evidence. Historical directions below are retired. Follow [AGENTS.md](../../../AGENTS.md) and [PRODUCT.md](../../../PRODUCT.md).
+
 # Explicit project-state rounds only
 
 Read this reference only when the active task selects the legacy/project-state round contract. It is not the startup order for ordinary R1 engineering and does not grant sample execution.

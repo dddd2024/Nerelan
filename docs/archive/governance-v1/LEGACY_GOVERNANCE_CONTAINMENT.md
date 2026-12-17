@@ -1,8 +1,10 @@
+> Archived governance v1 evidence. Historical directions below are retired. Follow [AGENTS.md](../../../AGENTS.md) and [PRODUCT.md](../../../PRODUCT.md).
+
 # Legacy Governance Containment
 
 ```text
-STATUS: ACTIVE
-AUTHORITY: PLANNING_REFERENCE_ONLY
+STATUS: ARCHIVED
+AUTHORITY: NONE
 ```
 
 This document classifies repository components into containment tiers and defines the lifecycle for legacy governance assets. It does not authorize deletion, refactor, or behavior change in this round.

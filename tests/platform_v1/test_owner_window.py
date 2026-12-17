@@ -1584,6 +1584,13 @@ class TestPreflight:
             {"id": "T001", "title": "Document", "instruction": "Document the archive"},
         ]).goal
 
+    def test_research_does_not_inherit_desktop_single_run(self, setup, research_goal):
+        goal = self.plan_research(setup, research_goal)
+        admission = setup.host._owner_window_admission
+        assert "once" not in admission.card_request([goal.id])["presets"]
+        with pytest.raises(TaskStoreError, match="preset_invalid"):
+            admission.card_request([goal.id], "once")
+
     def test_new_landing_window_refuses_local_research_before_confirmation(self, setup, research_goal):
         host = setup.host
         goal = self.plan_research(setup, research_goal)
@@ -1882,6 +1889,178 @@ class TestCardRequest:
         window = admission.admit_from_card([a.id], card_digest=report["card_digest"], **request)
         assert window.status == "ACTIVE" and window.continuous
 
+    def single_card(self, setup):
+        goal = setup.planned("desktop", "codex", "pinned")
+        admission = setup.host._owner_window_admission
+        card = admission.card_request([goal.id])
+        assert card["preset"] == "once"
+        assert "continuous" in card["presets"]
+        req = card["request"]
+        assert req["once"] and req["max_tasks"] == req["max_concurrent"] == 1
+        assert req["capabilities"] == ["execute_task", "validate_task"] and req["max_retries"] == 0
+        assert not req["max_cost_micro_units"] and req["hours"] == 2
+        report = admission.preflight(**req)
+        assert report["ok"], report
+        assert report["scope"]["envelope"]["once"]
+        return admission, req, report["card_digest"]
+
+    def test_default_automatic_single_step_offers_the_actual_failed_assistant(self, setup, monkeypatch):
+        host = setup.host
+        goals, control = host._goal_service, host._control_store
+        monkeypatch.setattr(goals, "task_resolver", lambda _task, **kwargs: {
+            "executor_kind": "codex", "binding_ref": "pinned", "tier": 3,
+            "model_id": "gpt-test", "reason": "cheapest_qualifying"})
+        admission = host._owner_window_admission
+        goal = goals.create({"objective": "Continue the previous unfinished change", "repository": "owner/repo",
+            "idempotency_key": "auto-desktop-1", "executor_kind": "opencode", "orchestration_mode": "agent_team"})
+        goals.plan(goal.id, expected_revision=goal.revision)
+        req = admission.card_request([goal.id])["request"]
+        assert req["once"]
+        report = admission.preflight(**req)
+        assert report["ok"], report
+        w = admission.admit_from_card(**req, card_digest=report["card_digest"])
+        tid = control.list_goal_tasks(goal.id)[0]["task_id"]
+        task = setup.db.get_task(tid)
+        assert (task.executor_kind, task.orchestration_mode) == ("codex", "single")
+        epoch, _ = control.claim_task(window_id=w.id, task_id=tid, owner="qa", lease_ms=10000)
+        setup.db.classify_failure(tid, classification="MODEL_UNAVAILABLE:model_not_supported")
+        setup.db._bind_artifact_evidence(tid, category="LocalDraft", label=task.execution_id,
+            document={"task_id": tid, "repository": task.repository, "base_sha": task.branch,
+                      "draft_tree": "c" * 40, "paths": ["search.py"]})
+        assert "assistant_recovery" not in goals.detail(goal.id)
+        control.complete_task_claim(window_id=w.id, task_id=tid, owner="qa", epoch=epoch, result="failed")
+        assert goals.detail(goal.id)["assistant_recovery"] == {
+            "issue": "model", "task_id": tid, "source_task_id": tid, "file_count": 1,
+            "failed_executor": "codex", "failed_binding": "pinned"}
+
+    def test_desktop_login_lost_before_claim_stops_once_without_dispatch(self, setup):
+        host = setup.host
+        goals = host._goal_service
+        control = host._control_store
+        admission = host._owner_window_admission
+        goal = goals.create({"objective": "Keep the same project when switching", "repository": "owner/repo",
+                             "idempotency_key": "switch1", "executor_kind": "codex", "binding_ref": "pinned",
+                             "orchestration_mode": "single"})
+        goals.plan(goal.id, expected_revision=goal.revision)
+        req = admission.card_request([goal.id])["request"]
+        w = admission.admit_from_card(**req, card_digest=admission.preflight(**req)["card_digest"])
+        task_id = control.list_goal_tasks(goal.id)[0]["task_id"]
+        task = setup.db.get_task(task_id)
+        host._store.set_native_readiness("codex", "managed_login_unavailable")
+        with pytest.raises(TaskStoreError, match="codex_managed_login_unavailable"):
+            host._prepare_task_quota(task)
+        assert not control.block_unstarted_single_run(task, "assistant_binding_unavailable")
+        assert setup.db.get_task(task_id).status == "BLOCKED"
+        ended = control.get_window(w.id)
+        assert (ended.status, ended.stop_reason, ended.tasks_started) == ("STOPPED", "once_ended", 0)
+        assert goals.detail(goal.id)["assistant_recovery"] == {"issue": "login", "task_id": task_id}
+        assert setup.db.count_tasks() == 1
+
+    def test_access_denial_never_replaces_a_claim_or_copies_a_custom_plan(self, setup):
+        admission, req, digest = self.single_card(setup)
+        host = setup.host
+        control = host._control_store
+        once = admission.admit_from_card(**req, card_digest=digest)
+        goal_id = req["goal_ids"][0]
+        task_id = control.list_goal_tasks(goal_id)[0]["task_id"]
+        task = setup.db.get_task(task_id)
+        epoch, _ = control.claim_task(window_id=once.id, task_id=task_id, owner="test", lease_ms=10000)
+        assert not control.block_unstarted_single_run(task, "assistant_binding_unavailable")
+        setup.db.block_model_selection(task_id, decision={"reason": "MODEL_UNAVAILABLE:model_not_supported"})
+        assert "assistant_recovery" not in host._goal_service.detail(goal_id)
+        control.complete_task_claim(window_id=once.id, task_id=task_id, owner="test", epoch=epoch, result="failed")
+        assert "assistant_recovery" not in host._goal_service.detail(goal_id)
+
+    def test_single_run_closes_only_after_settlement(self, setup):
+        admission, request, digest = self.single_card(setup)
+        control = setup.host._control_store
+        w = admission.admit_from_card(**request, card_digest=digest)
+        task = control.list_goal_tasks(request["goal_ids"][0])[0]["task_id"]
+        assert control.single_run_for_task(task)
+        epoch, _ = control.claim_task(window_id=w.id, task_id=task, owner="test", lease_ms=10000)
+        assert control.active_window().id == w.id
+        control.complete_task_claim(window_id=w.id, task_id=task, owner="test", epoch=epoch, result="done")
+        ended = control.get_window(w.id)
+        assert (ended.status, ended.stop_reason, ended.tasks_started) == ("STOPPED", "once_ended", 1)
+        assert not control.active_windows()
+
+    def test_in_flight_once_claim_can_settle_after_expiry_without_reopening(self, setup):
+        admission, req, digest = self.single_card(setup)
+        control = setup.host._control_store
+        once = admission.admit_from_card(**req, card_digest=digest)
+        task = control.list_goal_tasks(req["goal_ids"][0])[0]["task_id"]
+        epoch, _ = control.claim_task(window_id=once.id, task_id=task, owner="test", lease_ms=10000)
+        assert not control.active_windows(now="2099-01-01T00:00:00Z")
+        control.complete_task_claim(window_id=once.id, task_id=task, owner="test", epoch=epoch, result="done")
+        ended = control.get_window(once.id)
+        assert (ended.status, ended.stop_reason, ended.tasks_completed) == ("STOPPED", "once_expired", 1)
+
+    def test_cancel_before_dispatch_also_closes_the_one_time_run(self, setup):
+        admission, request, digest = self.single_card(setup)
+        control = setup.host._control_store
+        w = admission.admit_from_card(**request, card_digest=digest)
+        task = control.list_goal_tasks(request["goal_ids"][0])[0]["task_id"]
+        setup.db.cancel_queued_task(task)
+        assert not control.active_windows()
+        assert control.get_window(w.id).stop_reason == "once_ended"
+
+    def test_single_expiry_is_not_adopted_into_continuous_work(self, setup):
+        admission, request, digest = self.single_card(setup)
+        control = setup.host._control_store
+        w = admission.admit_from_card(**request, card_digest=digest)
+        assert not control.active_windows(now="2099-01-01T00:00:00Z")
+        assert control.get_window(w.id).stop_reason == "once_expired"
+        other = setup.planned("other", "codex", "pinned")
+        run, _ = admit(setup.host, [other.id], continuous=True, hours=0, max_tasks=0)
+        assert not control.adopt_standing_goals(run.id)
+        assert control.get_goal(request["goal_ids"][0]).window_id == w.id
+
+    @pytest.mark.parametrize("legacy_reason", [False, True])
+    def test_once_cannot_be_adopted_after_another_activation_wins_the_expiry_race(self, setup, legacy_reason):
+        from datetime import timedelta
+        from reverse_agent.platform_v1.autonomy import AutonomyService
+        from reverse_agent.platform_v1.capability_registry import CapabilityRegistry
+
+        admission, req, digest = self.single_card(setup)
+        control = setup.host._control_store
+        once = admission.admit_from_card(**req, card_digest=digest)
+        goal_id, = req["goal_ids"]
+        now = datetime.now(timezone.utc)
+        # Sleep past expiry, then a separate activation wins before the next coordinator poll.
+        control._conn.execute("UPDATE platform_autonomous_windows SET expires_at=? WHERE id=?",
+                              ((now - timedelta(minutes=1)).isoformat(), once.id))
+        service = AutonomyService(control_store=control, capabilities=CapabilityRegistry())
+        independent = service.activate({
+            "policy_id": "independent", "policy_revision": 1, "owner_identity": "owner",
+            "starts_at": (now - timedelta(seconds=2)).isoformat(),
+            "expires_at": (now + timedelta(hours=1)).isoformat(),
+            "repositories": ["owner/repo"], "capabilities": ["execute_task"],
+            "max_concurrent_tasks": 1, "max_tasks": 4, "max_retries": 1, "confirmation": "ACTIVATE",
+        })
+        control.stop_window(independent.id)
+        if legacy_reason:
+            control._conn.execute("UPDATE platform_autonomous_windows SET status='EXPIRED', "
+                                  "stop_reason='window_expired' WHERE id=?", (once.id,))
+        else:
+            assert control.get_window(once.id).stop_reason == "once_expired"
+        other = setup.planned("unrelated", "codex", "pinned")
+        run, _ = admit(setup.host, [other.id], continuous=True, hours=0, max_tasks=0)
+        assert all(item["status"] != "REBOUND" for item in control.adopt_standing_goals(run.id))
+        assert control.get_goal(goal_id).window_id == once.id
+        with pytest.raises(TaskStoreError, match="continuous_adoption"):
+            control.rebind_goal_to_window(goal_id, window_id=run.id)
+        assert control.list_goal_tasks(goal_id)[0]["task_id"] not in control.ready_window_tasks(run.id)
+
+    def test_once_cannot_expand_or_join_other_work(self, setup):
+        admission, req, digest = self.single_card(setup)
+        for change in [{"max_tasks": 2}, {"max_retries": 1}, {"continuous": True},
+                       {"capabilities": list(ALL) + ["open_draft_pr"]}]:
+            assert not admission.preflight(**{**req, **change})["ok"]
+        with pytest.raises(TaskStoreError, match="owner_window_scope_changed"):
+            admission.admit_from_card(**{**req, "once": False}, card_digest=digest)
+        explicit = admission.card_request(req["goal_ids"], "continuous")
+        assert explicit["request"]["continuous"] and "once" in explicit["presets"]
+
     def test_a_named_preset_changes_the_bounds(self, setup):
         a = setup.planned("a", "codex", "pinned")
         trial = setup.host._owner_window_admission.card_request([a.id], "trial")["request"]
@@ -2113,6 +2292,74 @@ class TestSupervisorAdmit:
             (OWNER_WINDOW_RECEIPT, round_goal.id)).fetchone()[0])
         assert evidence["requested_by"] == "research_loop"
         assert control.get_window(window.id).max_concurrent_tasks == window.max_concurrent_tasks
+
+    @pytest.mark.parametrize("scope", ["declared", "missing", "replaced"])
+    def test_research_loop_checks_write_scope_before_owner_admission(self, setup, state, tmp_path, scope):
+        import subprocess
+
+        from reverse_agent.platform_v1.functional_validation import load_contract
+        from reverse_agent.platform_v1.research_loop import ResearchLoop
+
+        def git(*args):
+            subprocess.run(["git", "-C", str(tmp_path), *args], check=True)
+
+        git("init", "-b", "main")
+        git("remote", "add", "origin", "https://github.com/owner/repo.git")
+        git("-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
+            "-c", "commit.gpgSign=false", "commit", "--allow-empty", "-m", "base")
+        host = setup.host
+        goals, control = host._goal_service, host._control_store
+        seed = setup.planned("seed", "codex", "pinned")
+        window = host._owner_window_admission.admit_once_from_supervisor(
+            [seed.id], preset="continuous", requested_by="test")
+        host._supervisor_requests._latched()
+        goals.task_resolver = None  # Use the fixture's pinned binding.
+        config = tmp_path / "campaign.json"
+        config.write_text(json.dumps({
+            "campaign_id": "reports", "repository": "owner/repo", "objective": "Document prior evidence",
+            "executor_kind": "codex", "binding_ref": "pinned", "state_dir": str(tmp_path / "state"),
+            "require_write_scope": True,
+        }), encoding="utf-8")
+        loop = ResearchLoop(config, goal_service=goals, planner=None, repo_dir=tmp_path, admit=host._admit_research_goal)
+        path = loop.root / "rounds/1.json"
+        loop.tick()
+        goal_id = json.loads(path.read_text(encoding="utf-8"))["goal_id"]
+        task = {"id": "T001", "title": "Report", "instruction": "Write the report",
+                "validation_checks": [{"profile_id": "python_pytest", "working_directory": "."}]}
+        planned = goals.plan(goal_id, expected_revision=1, tasks=[
+            task if scope == "missing" else dict(task, allowed_paths=["report.md"]),
+            dict(task, id="T002", title="Inspect", instruction="Inspect evidence without edits",
+                 kind="analysis", capability="validate_task"),
+        ]).goal
+        if scope == "replaced":
+            def replace_before_preflight(*args, **kwargs):
+                goals.plan(goal_id, expected_revision=planned.revision, tasks=[task])
+                return host._admit_research_goal(*args, **kwargs)
+
+            loop.admit = replace_before_preflight
+            loop.tick()
+            waiting = json.loads(path.read_text(encoding="utf-8"))["admission"]
+            assert waiting["reason"] == "owner_window_scope_changed"
+        loop.tick()
+        record = json.loads(path.read_text(encoding="utf-8"))
+        goal = control.get_goal(goal_id)
+        links = control.list_goal_tasks(goal_id)
+        if scope == "declared":
+            assert record["admission"]["state"] == "ADMITTED"
+            assert goal.status == "RUNNING" and goal.window_id == window.id
+            assert control._owner_window_receipt_locked(window.id, goal_id)
+            assert load_contract(setup.db.get_task(links[0]["task_id"]))["allowed_paths"] == ["report.md"]
+            assert not load_contract(setup.db.get_task(links[1]["task_id"]))["requires_implementation"]
+        else:
+            assert record["state"] == "FAILED"
+            assert record["plan_rejection"]["goal_revision"] == goal.revision
+            assert record["plan_rejection"]["plan_task_ids"] == ["T001"]
+            assert goal.status == "PLANNED" and not links
+            assert not control._owner_window_receipt_locked(window.id, goal_id)
+            if scope == "replaced":
+                assert record["admission"] == waiting
+            else:
+                assert "admission" not in record
 
     def test_research_admission_refuses_a_run_no_preset_describes(self, setup, state):
         first = setup.planned("seed", "codex", "pinned")

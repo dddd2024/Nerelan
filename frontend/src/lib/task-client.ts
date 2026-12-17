@@ -26,6 +26,8 @@ export interface BackendTaskCreateResponse extends Record<string, unknown> {
   execution_id: string;
   created_at: string;
   updated_at: string;
+  goal_id?: string;
+  window_id?: string;
   failure_classification?: string;
   failure_detail?: string;
   changed_files?: Array<Record<string, unknown>>;
@@ -286,6 +288,10 @@ function _normalizeTask(raw: Record<string, unknown>) {
       (raw.executor_kind as string | undefined) ??
       "",
     repository: String(raw.repository ?? ""),
+    goal_id: raw.goal_id,
+    window_id: raw.window_id,
+    has_local_draft: raw.has_local_draft === true,
+    desktop_stop: raw.desktop_stop,
     // The host's own status; local delivery eligibility is decided on it, not on the display state.
     backendStatus: typeof raw.status === "string" ? raw.status : "",
     executionId: String(source.executionId ?? source.execution_id ?? raw.execution_id ?? ""),
@@ -332,6 +338,30 @@ export async function fetchTasks(): Promise<Record<string, unknown>[]> {
     unknown
   >;
   return _array<Record<string, unknown>>(payload.tasks).map(_normalizeTask);
+}
+
+interface FilePreview {
+  task_id: string;
+  path: string;
+  source: "workspace" | "saved" | "draft" | "";
+  version?: string;
+  diff: string;
+  reason: string;
+  masked?: boolean;
+  truncated?: boolean;
+}
+
+export async function fetchFilePreview(taskId: string, index: number, path: string, signal: AbortSignal): Promise<FilePreview> {
+  if (_isMock()) return { task_id: taskId, path, diff: "", source: "", reason: "unavailable" };
+  const response = await fetch(`${API_BASE}/api/tasks/${encodeURIComponent(taskId)}/changes/${index}`, {
+    headers: { Accept: "application/json" }, cache: "no-store", signal,
+  });
+  if (!response.ok) throw new Error("读取改动失败");
+  const data = await _json<FilePreview>(response);
+  if (data.task_id !== taskId || data.path !== path || typeof data.diff !== "string") {
+    throw new Error("改动列表已更新");
+  }
+  return data;
 }
 
 export async function fetchTask(taskId: string) {

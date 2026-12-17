@@ -1,3 +1,4 @@
+import { GitBranch } from "lucide-react";
 import { Link } from "react-router";
 import type { Task } from "@/types";
 import { cn } from "@/lib/cn";
@@ -43,99 +44,108 @@ interface TaskCardProps {
 export function TaskCard({ task }: TaskCardProps) {
   const state = runStateStyle(task.state);
   const risk = riskTierStyle(task.riskTier);
+  // A finished run still needs a decision in the inbox. Use a hollow
+  // marker here so "waiting for review" does not look like approval.
+  const marker = task.state === "READY_FOR_HUMAN"
+    ? "border-[1.5px] border-ra-status-warning"
+    : state.dot;
   // Same product copy as the detail header; the raw code stays in the
   // tooltip and in the detail page's diagnostics disclosure.
   const blocker = task.blocker || task.failureClassification;
   const rawNote = blocker || task.nextAction;
   const note = blocker ? taskBlockerCopy(blocker) : task.nextAction ? taskActionCopy(task.nextAction) : undefined;
 
-  /*
-   * Row shape follows `#448` §7 (high-density / low-noise rows): identity and
-   * the one exceptional fact stay on the left, bounded secondary metadata is
-   * pushed to the right edge of the same line instead of being stacked into
-   * three short lines. The previous version rendered four stacked rows, which
-   * measured 76px per task and left the right half of every line empty.
-   *
-   * The card sits inside a bordered section container, so it carries only a
-   * hairline separator: a second full-strength border read as a double frame.
-   */
+  // Use the space left by the sidebar, not the viewport: at tablet widths
+  // a desktop shell can still have a phone-sized task list.
   return (
     <Link
       to={`/tasks/${task.id}`}
       data-testid={`task-card-${task.id}`}
       className={cn(
-        "relative block w-full border-b border-ra-border/60 px-3.5 py-2.5 last:border-b-0",
-        "text-left transition-colors hover:bg-ra-tertiary focus:outline-none",
+        "@container block border-b border-ra-border/70 px-1 py-3 last:border-b-0 sm:px-3",
+        "transition-colors hover:bg-ra-tertiary focus:outline-none",
         "focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ra-accent",
       )}
     >
-      <div className="flex items-center gap-2">
+      <div
+        className={cn(
+          "grid grid-cols-[minmax(0,1fr)_auto] items-baseline gap-x-3 gap-y-1 text-xs text-ra-text-tertiary",
+          "@min-[50rem]:grid-cols-[minmax(0,1fr)_6rem_30%_7rem] @min-[50rem]:gap-x-6",
+        )}
+      >
         <span
-          className={cn("h-1.5 w-1.5 shrink-0 rounded-full", state.dot)}
-          aria-label={state.label}
-          title={runtimeTitle(task.state)}
-        />
-        <span
-          className="min-w-0 flex-1 truncate text-[13px] font-medium leading-5 text-ra-text"
+          className="line-clamp-2 text-[15px] font-medium leading-5 text-ra-text [overflow-wrap:anywhere]"
           title={displayTitle(task.title, 160)}
         >
           {taskTitle(task.title)}
         </span>
-        <span title={runtimeTitle(task.state)} className="shrink-0 text-xs text-ra-text-secondary">{state.label}</span>
-        <span className="shrink-0 text-xs tabular-nums text-ra-text-tertiary">
+        <span
+          title={runtimeTitle(task.state)}
+          className="col-start-2 row-start-1 flex items-center justify-end gap-1.5 text-ra-text-secondary @min-[50rem]:justify-start"
+        >
+          <span className={cn("size-1.5 shrink-0 rounded-full", marker)} aria-hidden="true" />
+          {state.label}
+        </span>
+        {note ? (
+          <p
+            className="col-span-2 line-clamp-2 text-[13px] leading-[18px] text-ra-text-secondary [overflow-wrap:anywhere] @min-[50rem]:col-span-1 @min-[50rem]:row-start-2"
+            title={rawNote}
+          >
+            {note}
+          </p>
+        ) : null}
+
+        <div
+          className={cn(
+            "col-span-2 flex flex-wrap items-center gap-x-3 gap-y-1 [overflow-wrap:anywhere]",
+            "@min-[50rem]:col-span-1 @min-[50rem]:col-start-3 @min-[50rem]:row-span-2 @min-[50rem]:row-start-1",
+          )}
+        >
+          <span
+            data-testid={`task-project-${task.id}`}
+            title={task.repository?.trim() || "未归属"}
+          >
+            项目：{taskProjectName(task.repository)}
+          </span>
+          {task.draftPr ? <span className="font-mono">#{task.draftPr.number}</span> : null}
+          {task.executor ? (
+            <span data-testid="task-executor-badge" title={`executor=${task.executor}`}>
+              {task.executor === "fixture/provider-free" ? "fixture / provider-free" : task.executor}
+            </span>
+          ) : null}
+          {task.branch ? (
+            <span
+              className="flex min-w-0 items-center gap-1 font-mono text-[11px] @min-[50rem]:w-full @min-[50rem]:text-xs"
+              title={task.branch}
+            >
+              <GitBranch className="size-3.5 shrink-0" aria-hidden="true" />
+              {task.branch}
+            </span>
+          ) : null}
+        </div>
+
+        <div
+          className={cn(
+            "flex flex-wrap items-center gap-x-3 gap-y-1 [overflow-wrap:anywhere]",
+            "@min-[50rem]:col-start-4 @min-[50rem]:row-span-2 @min-[50rem]:row-start-1",
+            "@min-[50rem]:flex-col @min-[50rem]:items-start",
+          )}
+        >
+          <span>{permissionModeLabel(task.permissionProfile)}</span>
+          {task.riskTier && task.riskTier !== "UNKNOWN" ? (
+            <span className={cn(
+              "border-l border-ra-border-strong pl-3 @min-[50rem]:border-0 @min-[50rem]:pl-0",
+              task.riskTier === "R2" && "text-ra-status-warning",
+              task.riskTier === "R3" && "text-ra-status-error",
+            )}>
+              {risk.label}
+            </span>
+          ) : null}
+        </div>
+        <span className="justify-self-end tabular-nums @min-[50rem]:col-start-2 @min-[50rem]:row-start-2 @min-[50rem]:justify-self-start @min-[50rem]:pl-3">
           {formatRelativeTime(task.updatedAt)}
         </span>
       </div>
-
-      <div className="mt-1 flex items-center gap-2 pl-3.5 text-xs text-ra-text-tertiary">
-        <span className="max-w-40 shrink-0 truncate text-ra-text-secondary"
-              data-testid={`task-project-${task.id}`} title={task.repository?.trim() || "未归属"}>
-          项目：{taskProjectName(task.repository)}
-        </span>
-        <span className="min-w-0 truncate font-mono text-ra-text-secondary">
-          {task.branch}
-        </span>
-        {task.draftPr ? <span className="shrink-0 font-mono">#{task.draftPr.number}</span> : null}
-        <span className="shrink-0">{permissionModeLabel(task.permissionProfile)}</span>
-        {task.executor ? (
-          /*
-           * Executor identity is healthy context, so it stays quiet. It was
-           * previously tinted accent/green, which made a normal fact compete
-           * with the exceptional ones (`#448` §10).
-           */
-          <span
-            className="shrink-0 truncate rounded-full bg-ra-light px-1.5 py-0.5 text-ra-text-secondary"
-            data-testid="task-executor-badge"
-            title={`executor=${task.executor}`}
-          >
-            {task.executor === "fixture/provider-free" ? "fixture / provider-free" : task.executor}
-          </span>
-        ) : null}
-        {task.riskTier && task.riskTier !== "UNKNOWN" ? (
-          <span className="ml-auto shrink-0">
-            {/* Healthy/unknown tiers stay implicit on the list surface: the API
-                currently returns no risk field, so rendering the neutral
-                "风险未提供" chip here repeated the same zero-information pill on
-                every row. Elevated tiers (R2/R3) are the only ones that carry
-                signal, matching the intent recorded in riskTierStyle. */}
-            <span
-              className={cn(
-                "inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-xs font-medium",
-                risk.badge,
-              )}
-            >
-              <span className={cn("h-1 w-1 rounded-full", risk.dot)} />
-              {risk.label}
-            </span>
-          </span>
-        ) : null}
-      </div>
-
-      {note ? (
-        <p className="mt-1 truncate pl-3.5 text-xs leading-4 text-ra-text-secondary" title={rawNote}>
-          {note}
-        </p>
-      ) : null}
     </Link>
   );
 }

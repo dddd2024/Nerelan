@@ -9,6 +9,7 @@ import {
   useSaveGoalConfiguration,
   useSaveGoalPlan,
 } from "@/hooks/use-goal-continuation";
+import { useRegisteredProjects } from "@/hooks/use-projects";
 import { useGoal, useGoals } from "@/hooks/use-platform";
 import { StartCard } from "@/components/start-card";
 import { cn } from "@/lib/cn";
@@ -71,6 +72,9 @@ function GoalDetail({
     setConfigurationReady(ready);
     setConfigurationIssue(issue ?? "");
   }, []);
+  const localProject = useRegisteredProjects().data?.find(
+    (item) => item.mode === "local" && item.repository === goal.repository,
+  );
   const canPlan = goal.status === "DRAFT";
   const cardStart = goal.status === "PLANNED";
   const issue = issueRef(goal);
@@ -79,7 +83,7 @@ function GoalDetail({
   return (
     <section
       data-testid="approval-goal-detail"
-      className="min-w-0 rounded-2xl border border-ra-border bg-ra-base p-5"
+      className="min-w-0 break-words rounded-2xl border border-ra-border bg-ra-base p-5"
     >
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
@@ -91,6 +95,10 @@ function GoalDetail({
             ) : "目标"}
           </p>
           <h2 className="mt-1 text-xl font-semibold text-ra-text" title={goal.title}>{goalTitle(goal, 160)}</h2>
+          {goal.local_source && <p className="mt-2 text-sm text-ra-text" data-testid="local-start">
+            {goal.local_source.draft_tree ? "继续未完成的草稿，之前的改动也会一起检查。" : "在之前保存的版本上继续修改。"}
+            原版本会保留。<span className="ml-2 text-xs text-ra-text-tertiary">版本 {goal.local_source.base_sha.slice(0, 8)}</span>
+          </p>}
           <details className="group mt-2">
             <summary className="cursor-pointer list-none focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent [&::-webkit-details-marker]:hidden">
               <p className="ra-measure line-clamp-6 whitespace-pre-line text-sm leading-6 text-ra-text-secondary group-open:line-clamp-none">
@@ -107,21 +115,21 @@ function GoalDetail({
 
       <dl className="mt-5 grid gap-3 text-sm sm:grid-cols-2">
         <div>
-          <dt className="text-xs text-ra-text-tertiary">仓库</dt>
-          <dd className="mt-1 break-all text-ra-text-secondary">{goal.repository}</dd>
+          <dt className="text-xs text-ra-text-tertiary">项目</dt>
+          <dd className="mt-1 break-all text-ra-text-secondary">{localProject?.offlineApp ? "本机离线小工具" : localProject?.repoDir || goal.repository}</dd>
         </div>
         <div>
-          <dt className="text-xs text-ra-text-tertiary">修订</dt>
+          <dt className="text-xs text-ra-text-tertiary">计划版本</dt>
           <dd className="mt-1 text-ra-text-secondary">{goal.revision}</dd>
         </div>
         <div>
-          <dt className="text-xs text-ra-text-tertiary">执行模式</dt>
+          <dt className="text-xs text-ra-text-tertiary">由谁完成</dt>
           <dd className="mt-1 text-ra-text-secondary" title={`${goal.executor_kind} · ${goal.orchestration_mode}`}>{executionModeLabel(goal)}</dd>
         </div>
         <div>
-          <dt className="text-xs text-ra-text-tertiary">模型绑定</dt>
+          <dt className="text-xs text-ra-text-tertiary">使用的模型</dt>
           <dd className="mt-1 break-all text-ra-text-secondary" title={goal.binding_ref || undefined}>
-            {bindingLabel(goal)}
+            {goal.binding_ref?.startsWith("codex-auto-") ? "由本机 Codex 提供" : bindingLabel(goal)}
           </dd>
         </div>
       </dl>
@@ -129,7 +137,7 @@ function GoalDetail({
       <GoalReviewEditor goal={goal} busy={pending} onEditingChange={setEditing}
         onConfigurationReady={onConfigurationReady} onSaveConfiguration={onSaveConfiguration} onSavePlan={onSavePlan} />
       {!configurationReady && canPlan && <p className="mt-3 text-sm text-ra-text-secondary">
-        {configurationIssue || "当前执行配置尚不可用，请编辑目标配置并核对仓库和模型绑定。"}
+        {configurationIssue || "暂时无法开始。请确认选好了项目和助手。"}
       </p>}
 
       {goal.status !== "DRAFT" && (
@@ -137,17 +145,21 @@ function GoalDetail({
           <p className="text-xs font-medium uppercase tracking-[0.16em] text-ra-text-tertiary">
             当前计划
           </p>
-          <PlanSteps goal={goal} />
+          <PlanSteps goal={goal} offlineApp={localProject?.offlineApp} deliveryCheck={localProject?.hasDeliveryCheck ? localProject.validationLabel : undefined} />
         </div>
       )}
 
       {goal.acceptance_criteria.length > 0 && goal.status !== "DRAFT" && (
         <div className="mt-5">
           <p className="text-xs font-medium uppercase tracking-[0.16em] text-ra-text-tertiary">
-            验收标准
+            怎么确认做完了
           </p>
           <ul className="mt-2 space-y-2 text-sm text-ra-text-secondary">
-            {goal.acceptance_criteria.map((criterion) => (
+            {(goal.uses_default_plan_text ? [
+              "能演示你提出的需求已经实现。",
+              "在本次实际修改的版本上通过相关检查。",
+              "只改允许改的文件，只做你授权的操作。",
+            ] : goal.acceptance_criteria).map((criterion) => (
               <li key={criterion} className="flex gap-2">
                 <span aria-hidden="true">•</span>
                 <span>{criterion}</span>
@@ -167,7 +179,7 @@ function GoalDetail({
         </p>
       )}
 
-      {cardStart && !editing ? <StartCard goal={goal} /> : null}
+      {cardStart && !editing ? <StartCard goal={goal} localFolder={localProject?.offlineApp ? "本机离线小工具" : localProject?.repoDir} /> : null}
 
       <div className="mt-6 flex flex-wrap items-end gap-3">
         {canPlan && (
@@ -243,7 +255,7 @@ export function ApprovalsPage() {
       <PageHeader
         title="审批与继续"
         icon={ShieldCheck}
-        description="在这里核对目标计划，然后确认并启动无人值守窗口。"
+        description="先看要做什么、怎样检查和允许哪些操作。确认后点击“开始”。"
       />
 
         {goalsQuery.isLoading && (
@@ -289,12 +301,12 @@ export function ApprovalsPage() {
           ) : (
           <div
             className={cn(
-              "grid gap-5",
+              "grid min-w-0 grid-cols-1 gap-5",
               hasPendingGoals && "lg:grid-cols-[280px_minmax(0,1fr)]",
             )}
           >
             {hasPendingGoals && (
-            <aside className="rounded-2xl border border-ra-border bg-ra-light/20 p-3">
+            <aside className="min-w-0 rounded-2xl border border-ra-border bg-ra-light/20 p-3">
               <div className="flex items-center justify-between px-2 py-1">
                 <h2 className="text-sm font-medium text-ra-text">待处理</h2>
                 <span className="text-xs text-ra-text-tertiary">
