@@ -274,3 +274,39 @@ describe("Task Draft PR publication flow", () => {
     releasePublish?.(jsonResponse(COMPLETE_PUBLICATION));
   });
 });
+
+describe("completed task ownership", () => {
+  afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
+  function renderTask(goal: string, windowId: string, extra: string[] = []) {
+    vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "true");
+    const posts: string[] = [];
+    const status = platformStatus();
+    const latest = status.autonomy.active_window;
+    const active_windows = [latest, ...extra.map(id => ({ ...latest, id }))];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/api/platform/status")) return jsonResponse({ ...status, autonomy: { ...status.autonomy, active_windows } });
+      if (url.endsWith("/api/projects")) return jsonResponse({ projects: [] });
+      if (url.endsWith("/publish")) {
+        posts.push(JSON.parse(String(init?.body)).window_id);
+        return jsonResponse(COMPLETE_PUBLICATION);
+      }
+      return jsonResponse({ ...taskResponse(posts.length ? COMPLETE_PUBLICATION : null), goal_id: goal, window_id: windowId });
+    }));
+    renderWithProviders(<Harness />);
+    return posts;
+  }
+
+  it("uses the task's own older window even for two active windows on the same project", async () => {
+    const posts = renderTask("goal-selected", "older", ["older"]);
+    await userEvent.click(await screen.findByRole("button", { name: "发布草稿 PR" }));
+    await waitFor(() => expect(posts).toEqual(["older"]));
+    expect(screen.getByTestId("task-goal-link")).toHaveAttribute("href", "/?goal=goal-selected");
+  });
+
+  it.each([["goal-bound", "ended"], ["", ""]])("never substitutes another window for %s", async (goal, id) => {
+    renderTask(goal, id, ["another"]);
+    await screen.findByTestId("task-detail");
+    expect(screen.queryByRole("button", { name: "发布草稿 PR" })).toBeNull();
+  });
+});

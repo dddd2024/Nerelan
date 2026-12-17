@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { ActivityStream } from "@/components/activity-stream";
 import { Badge } from "@/components/badge";
+import { projectName } from "@/components/project-links";
 import { StopLocalTask } from "@/components/stop-local-task";
 import { ChangesPanel } from "@/components/changes-panel";
 import { CustomPolicyEditor } from "@/components/custom-policy-editor";
@@ -238,34 +239,35 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
   const state = runStateStyle(displayTask.state);
   const risk = riskTierStyle(displayTask.riskTier);
   const policy = profileToPolicy(displayTask.permissionProfile);
-  const activeWindow = platformStatus.data?.autonomy?.active_window ?? null;
+  const autonomy = platformStatus.data?.autonomy;
+  const windows = autonomy?.active_windows ?? (autonomy?.active_window ? [autonomy.active_window] : []);
   const changedPaths = Array.from(
     new Set(displayTask.changes.map((change) => change.path).filter(Boolean)),
   );
   const saved = savedLocalDelivery(displayTask);
   const eligible = localDeliveryEligible(displayTask, projects);
   const taskRepository = displayTask.repository ?? "";
+  const localProject = projects?.find((project) => project.mode === "local" && project.repository === taskRepository);
   const publicationUsesHttp =
     import.meta.env.MODE !== "mock" &&
     !(import.meta.env.MODE === "test" && !import.meta.env.VITE_TASK_CLIENT_USE_HTTP);
-  const windowCanPublish = Boolean(
-    activeWindow &&
-      activeWindow.status === "ACTIVE" &&
-      activeWindow.capabilities.includes("open_draft_pr") &&
-      activeWindow.repositories.includes(taskRepository),
-  );
+  const eligibleWindows = windows.filter((item) => item.status === "ACTIVE"
+    && item.capabilities.includes("open_draft_pr") && item.repositories.includes(taskRepository));
+  const activeWindow = displayTask.windowId
+    ? eligibleWindows.find((item) => item.id === displayTask.windowId)
+    : !displayTask.goalId && eligibleWindows.length === 1 ? eligibleWindows[0] : undefined;
   const canPublish =
     publicationUsesHttp &&
     displayTask.state === "READY_FOR_HUMAN" &&
     changedPaths.length > 0 &&
     !displayTask.draftPr &&
-    windowCanPublish;
+    activeWindow && !platformStatus.isError && !localProject;
 
   const stateDotColor = state.dot;
   const objective = displayObjective(displayTask.title);
   const checkAssistant = displayTask.hasLocalDraft || displayTask.nextAction === "Check assistant";
   const goalHref = displayTask.goalId
-    ? `${checkAssistant ? "/" : "/approvals"}?goal=${encodeURIComponent(displayTask.goalId)}` : undefined;
+    ? `/?goal=${encodeURIComponent(displayTask.goalId)}` : undefined;
 
   /*
    * Thread opening: what was asked and where it stands, ahead of the activity
@@ -385,14 +387,14 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
         {taskProjectHref(displayTask.repository) ? (
           <Link to={taskProjectHref(displayTask.repository)!} title={displayTask.repository}
                 data-testid="task-project-link" className="max-w-60 truncate hover:text-ra-text focus-visible:ring-2 focus-visible:ring-ra-accent">
-            {taskProjectName(displayTask.repository)}
+            {localProject ? projectName(localProject) + " · 版本和草稿" : taskProjectName(displayTask.repository)}
           </Link>
         ) : <span data-testid="task-project-unassigned">未归属</span>}
         <span aria-hidden="true">/</span>
         {goalHref ? (
           <Link to={goalHref}
                 data-testid="task-goal-link" className="max-w-44 truncate hover:text-ra-text">
-            {checkAssistant ? "返回原需求" : `目标 ${displayTask.goalId}`}
+            返回原需求
           </Link>
         ) : <span data-testid="task-goal-unavailable">目标关联未提供</span>}
       </nav>

@@ -257,7 +257,9 @@ export async function deliverLocalTask(taskId: string): Promise<LocalDeliveryRec
 
 export type LocalVersion = "saved" | "original" | "try";
 
-export async function exportLocalVersion(receipt: LocalDeliveryReceipt, version: LocalVersion) {
+export type VersionRef = Pick<LocalDeliveryReceipt, "taskId" | "repository" | "commitSha">;
+
+export async function exportLocalVersion(receipt: VersionRef, version: LocalVersion) {
   if (_isMock()) throw new Error("演示模式无法取出本机文件。");
   const unconfirmed = version === "try" ? "无法确认是否已启动。请先检查是否已有试用窗口。" : "暂时无法确认是否取出成功。请先查看选择的位置，避免重复操作。";
   const response = await fetch(`${API_BASE}/api/tasks/${encodeURIComponent(receipt.taskId)}/export-local`, {
@@ -288,4 +290,39 @@ export async function exportLocalVersion(receipt: LocalDeliveryReceipt, version:
     throw new Error(unconfirmed);
   }
   return { folder: _text(payload.folder), opened: payload.opened === true, launcher: _text(payload.launcher), version };
+}
+
+export interface ProjectItem {
+  task_id: string | null;
+  goal_id: string | null;
+  title: string;
+  updated_at: string;
+  file_count?: number;
+}
+
+export interface SavedVersion extends ProjectItem {
+  task_id: string;
+  commit_sha: string;
+  base_sha: string;
+  can_try?: boolean;
+  checked: boolean;
+}
+
+export interface ProjectOverview {
+  repository: string;
+  current: SavedVersion | null;
+  older: SavedVersion[];
+  unfinished: Array<ProjectItem & { kind: "draft" | "plan" | "active" | "unsaved"; can_continue?: boolean }>;
+  unavailable: number;
+}
+
+export async function fetchProjectVersions(repository: string): Promise<ProjectOverview> {
+  const response = await fetch(`${API_BASE}/api/projects/versions?repository=${encodeURIComponent(repository)}`,
+    { headers: { Accept: "application/json" }, cache: "no-store" });
+  if (!response.ok) throw new Error("暂时读不到项目版本，请检查项目文件夹是否还在。");
+  const result = await _json(response);
+  if (result.repository !== repository || !Array.isArray(result.older) || !Array.isArray(result.unfinished)) {
+    throw new Error("无法核对此项目的保存记录。");
+  }
+  return result as unknown as ProjectOverview;
 }

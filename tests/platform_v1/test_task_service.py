@@ -469,6 +469,13 @@ def test_platform_status_capabilities_and_goal_window_flow(task_server) -> None:
     status, summary = _req(base, "GET", f"/api/windows/{window['id']}/summary")
     assert status == 200
     assert summary["budget"]["tasks_remaining"] == 2
+    task_id = launched["task_links"][0]["task_id"]
+    server.RequestHandlerClass.store._conn.execute("UPDATE tasks SET status='READY_FOR_REVIEW' WHERE id=?", (task_id,))
+    status, done = _req(base, "GET", f"/api/tasks/{task_id}")
+    assert status == 200
+    assert (done["goal_id"], done["window_id"]) == (goal_id, window["id"])
+    status, denied = _req(base, "POST", f"/api/tasks/{task_id}/publish", {"window_id": "other"})
+    assert status == 409 and denied["error"] == "publication_window_mismatch"
 
 
 def test_runs_api_returns_sanitized_numeric_usage_without_raw_event_fields(task_server) -> None:

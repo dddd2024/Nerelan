@@ -495,6 +495,22 @@ class _TaskHandler(BaseHTTPRequestHandler):
             if segments == ["api", "capabilities"]:
                 self._send_json(HTTPStatus.OK, self.capability_registry.response())
                 return
+            if segments == ["api", "projects", "versions"]:
+                from urllib.parse import parse_qs
+                from .local_versions import project_versions
+                from .repository_workspace import RepositoryWorkspaceError
+
+                query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+                if set(query) != {"repository"} or len(query["repository"]) != 1 or not query["repository"][0]:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "local_project_required"})
+                    return
+                try:
+                    versions = project_versions(self.goal_service, self._project_registry_path(), query["repository"][0])
+                except RepositoryWorkspaceError as exc:
+                    self._send_json(HTTPStatus.CONFLICT, {"error": exc.code})
+                    return
+                self._send_json(HTTPStatus.OK, versions)
+                return
             if segments == ["api", "projects"]:
                 from .repository_workspace import RepositoryWorkspaceError, list_project_workspaces
 
@@ -1240,9 +1256,14 @@ class _TaskHandler(BaseHTTPRequestHandler):
                 and segments[3] == "publish"
             ):
                 payload = self._read_json()
+                window_id = str(payload.get("window_id", ""))
+                goal, bound_window = self._task_owner(segments[2])
+                if (goal or bound_window) and (not bound_window or window_id != bound_window):
+                    self._send_json(HTTPStatus.CONFLICT, {"error": "publication_window_mismatch"})
+                    return
                 publication = self.publication_controller.publish(
                     segments[2],
-                    window_id=str(payload.get("window_id", "")),
+                    window_id=window_id,
                     base_branch=str(payload.get("base_branch", "")),
                     allowed_paths=payload.get("allowed_paths", ()),
                     title=str(payload.get("title", "")),
@@ -1551,6 +1572,20 @@ class _TaskHandler(BaseHTTPRequestHandler):
             pass
         return view
 
+    def _task_owner(self, task_id: str):
+        """Keep the task's own goal and authorization together, including after completion."""
+        control = self.control_store
+        with control._lock:
+            try:
+                goal = control.get_goal(control.goal_id_for_task(task_id))
+                return goal, goal.window_id
+            except TaskStoreError as exc:
+                if not str(exc).startswith("goal_link_not_found:"):
+                    raise
+            claim = control._conn.execute(
+                "SELECT window_id FROM platform_coordinator_claims WHERE task_id=?", (task_id,)).fetchone()
+            return None, claim["window_id"] if claim else ""
+
     def _task_response(self, task: Any, *, list_view: bool = False) -> dict[str, Any]:
         events = task.events
         if events and isinstance(events[0], Mapping):
@@ -1586,10 +1621,13 @@ class _TaskHandler(BaseHTTPRequestHandler):
             from .local_drafts import desktop_stop_state
             if stop := desktop_stop_state(self.store, task):
                 linked["desktop_stop"] = stop
-        if not list_view and task.status in {"BLOCKED", "FAILED"}:
-            try:
-                goal_id = self.control_store.goal_id_for_task(task.id)
-                goal = self.control_store.get_goal(goal_id)
+        if not list_view:
+            goal, window_id = self._task_owner(task.id)
+            if window_id:
+                linked["window_id"] = window_id
+            if goal:
+                linked["goal_id"] = goal.id
+            if goal and task.status in {"BLOCKED", "FAILED"}:
                 recovery = self.goal_service.desktop_recovery(goal, task)
                 if recovery and recovery.get("file_count"):
                     linked["has_local_draft"] = True
@@ -1599,10 +1637,8 @@ class _TaskHandler(BaseHTTPRequestHandler):
                 if recovery and recovery.get("issue") in {"stopped", "interrupted"}:
                     frontend_task["nextAction"] = "Check assistant"
                     frontend_task["blocker"] = task.failure_classification
-                if recovery or frontend_task["nextAction"] != "Check assistant":
-                    linked["goal_id"] = goal_id
-            except TaskStoreError:
-                pass
+                if not recovery and frontend_task["nextAction"] == "Check assistant":
+                    frontend_task["nextAction"] = "Investigate failure classification"
         return {
             **linked,
             "id": task.id,

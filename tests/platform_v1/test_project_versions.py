@@ -1,0 +1,92 @@
+"""A view of existing local receipts. No publication, provider or desktop required."""
+import json
+
+import pytest
+
+from test_task_diff import change, git
+from reverse_agent.platform_v1.control_store import PlatformControlStore
+from reverse_agent.platform_v1.goal_service import GoalService
+from reverse_agent.platform_v1.local_delivery import deliver_local_workspace
+from reverse_agent.platform_v1.local_versions import project_versions
+from reverse_agent.platform_v1.repository_workspace import RepositoryWorkspaceError
+
+
+def deliver(store, task_id, root, repo, entry, target):
+    result = deliver_local_workspace(store, task_id=task_id, goal_id="demo-" + task_id,
+        worktree_path=root / task_id, repo_dir=repo, delivery_root=target,
+        validation_commands=entry.validation_commands)
+    assert result.status == "DELIVERED", result
+    return result.commit_sha
+
+
+def test_last_checked_save_wins_not_last_updated_task_or_head(change, tmp_path):
+    store, tid, registry, root, repo, project = change
+    control = PlatformControlStore(store)
+    goals = GoalService(store=store, control_store=control)
+    first = deliver(store, tid, root, repo, project, tmp_path / "saved")
+    other = store.create_task(title="another revision", repository=project.repository)
+    git(repo, "worktree", "add", "--detach", str(root / other.id), first)
+    (root / other.id / "second.txt").write_bytes(b"more\n")
+    store._conn.execute("UPDATE tasks SET status='READY_FOR_REVIEW' WHERE id=?", (other.id,))
+    second = deliver(store, other.id, root, repo, project, tmp_path / "saved")
+    store._conn.execute("UPDATE tasks SET updated_at='2099-01-01T00:00:00Z' WHERE id=?", (tid,))
+    assert git(repo, "rev-parse", "HEAD") not in {first, second}
+    unconfirmed = store.create_task(title="not delivered", repository=project.repository)
+    store._conn.execute("UPDATE tasks SET status='READY_FOR_REVIEW' WHERE id=?", (unconfirmed.id,))
+    store.create_task(title="other project", repository="other/demo")
+    before = store._conn.total_changes
+    data = project_versions(goals, registry, project.repository)
+    assert store._conn.total_changes == before
+    assert data["current"]["commit_sha"] == second
+    assert not data["current"]["can_try"]
+    assert [v["commit_sha"] for v in data["older"]] == [first]
+    assert [(row["kind"], row["task_id"]) for row in data["unfinished"]] == [("unsaved", unconfirmed.id)]
+    assert str(tmp_path) not in json.dumps(data)
+    with pytest.raises(RepositoryWorkspaceError):
+        project_versions(goals, registry, "other/demo")
+
+    store._conn.execute("UPDATE task_evidence SET value=? WHERE task_id=? AND category='LocalDelivery'",
+                        ("0"*40, other.id))
+    after = project_versions(goals, registry, project.repository)
+    assert after["current"]["commit_sha"] == first and after["unavailable"] == 1
+
+
+def test_unverified_save_never_becomes_the_current_version(change, tmp_path):
+    store, tid, registry, root, repo, project = change
+    goals = GoalService(store=store, control_store=PlatformControlStore(store))
+    deliver(store, tid, root, repo, project, tmp_path / "saved")
+    store._conn.execute("UPDATE task_evidence SET detail=json_set(detail,'$.validations',json('[]')) "
+                        "WHERE category='LocalDelivery'")
+    data = project_versions(goals, registry, project.repository)
+    assert data["current"] is None and data["older"][0]["checked"] is False
+
+
+def test_continuation_keeps_only_latest_draft_visible_until_saved(change, monkeypatch):
+    store, tid, registry, root, repo, project = change
+    control = PlatformControlStore(store)
+    goals = GoalService(store=store, control_store=control)
+    monkeypatch.setattr(goals, "desktop_recovery", lambda *_: {"issue": "stopped"})
+    def draft(task, source=None):
+        goal = control.create_goal(title="Same request", objective="Same request", repository=task.repository,
+            executor_kind="codex", orchestration_mode="single", idempotency_key="draft-" + task.id,
+            local_source=source)
+        control.link_goal_task(goal.id, goal_revision=1, plan_task_id="T001", task_id=task.id, dependencies=[], seq=0)
+        store._conn.execute("UPDATE tasks SET status='FAILED' WHERE id=?", (task.id,))
+        store._conn.execute("UPDATE platform_goals SET status='BLOCKED' WHERE id=?", (goal.id,))
+        store._bind_artifact_evidence(task.id, category="LocalDraft", label=task.execution_id, document={
+            "task_id": task.id, "repository": task.repository, "base_sha": task.branch,
+            "draft_tree": "d"*40, "paths": ["unfinished.txt"]})
+        return {"source_task_id": task.id, "base_sha": task.branch, "draft_tree": "d"*40}
+    source = draft(store.get_task(tid))
+    next_task = store.create_task(title="again", repository=project.repository)
+    source = draft(next_task, source)
+    unrelated = store.create_task(title="independent", repository=project.repository)
+    draft(unrelated)
+    current = project_versions(goals, registry, project.repository)
+    assert {row["task_id"] for row in current["unfinished"]} == {next_task.id, unrelated.id}
+    assert all(row["kind"] == "draft" for row in current["unfinished"])
+    followup = control.create_goal(title="continue", objective="continue", repository=project.repository,
+        idempotency_key="latest-draft", executor_kind="codex", orchestration_mode="single", local_source=source)
+    now = project_versions(goals, registry, project.repository)
+    assert len(now["unfinished"]) == 2
+    assert any(row["kind"] == "plan" and row["goal_id"] == followup.id for row in now["unfinished"])

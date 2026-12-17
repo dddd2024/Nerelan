@@ -9,6 +9,7 @@ import {
   LocalDeliveryRefusal,
   exportLocalVersion,
   type LocalVersion,
+  type VersionRef,
   localProjects,
   type RegisteredProject,
   type LocalDeliveryReceipt,
@@ -67,7 +68,11 @@ function ArtifactPath({ label, path, testId }: { label: string; path: string; te
   );
 }
 
-function VersionActions({ receipt }: { receipt: LocalDeliveryReceipt }) {
+export function VersionActions({ receipt, view = "detail", canTry = true }: {
+  receipt: VersionRef;
+  view?: "detail" | "current" | "older" | "original";
+  canTry?: boolean;
+}) {
   const [editing, setEditing] = useState(false);
   const save = useMutation({
     mutationFn: (version: LocalVersion) => exportLocalVersion(receipt, version),
@@ -77,15 +82,16 @@ function VersionActions({ receipt }: { receipt: LocalDeliveryReceipt }) {
   return (
     <div className="space-y-1.5">
       <div className="flex flex-wrap items-center gap-2">
-        <button type="button" className="min-h-9 rounded-lg bg-ra-accent px-3 text-sm font-medium text-ra-base disabled:opacity-50"
-          disabled={save.isPending} onClick={() => save.mutate("try")}>打开试用</button>
-        <button type="button" aria-expanded={editing} className="min-h-9 rounded-lg border border-ra-border px-3 text-sm text-ra-text hover:bg-ra-light"
-          onClick={() => setEditing(!editing)}>在这个版本上继续改</button>
-        {(["saved", "original"] as const).map(version => (
+        {canTry && (view === "current" || view === "detail") && <button type="button" className="min-h-9 rounded-lg bg-ra-accent px-3 text-sm font-medium text-ra-base disabled:opacity-50"
+          disabled={save.isPending} onClick={() => save.mutate("try")}>打开试用</button>}
+        {view !== "original" && <button type="button" aria-expanded={editing} className="min-h-9 rounded-lg border border-ra-border px-3 text-sm text-ra-text hover:bg-ra-light"
+          onClick={() => setEditing(!editing)}>{editing ? "收起" : view === "older" ? "从这版继续改" : "在这个版本上继续改"}</button>}
+        {(["saved", "original"] as const).filter(version =>
+          view === "detail" || (view === "original" ? version === "original" : version === "saved")).map(version => (
           <button key={version} type="button" disabled={save.isPending} onClick={() => save.mutate(version)}
             className={cn("min-h-9 rounded-lg px-3 text-sm focus-visible:outline-2 focus-visible:outline-offset-2 disabled:opacity-50",
               "text-ra-text-secondary hover:bg-ra-tertiary")}>
-            {version === "saved" ? "取出新版" : "取回改动前的版本"}
+            {view === "older" ? "取回这版" : view === "original" ? "取回原版" : version === "saved" ? "取出新版" : "取回改动前的版本"}
           </button>
         ))}
       </div>
@@ -94,9 +100,9 @@ function VersionActions({ receipt }: { receipt: LocalDeliveryReceipt }) {
           {save.isPending ? (save.variables === "try" ? "请在电脑上确认是否运行这个项目。" : "请在系统窗口选择位置，等待复制完成。")
             : result?.version === "try" ? <>已启动「{result.launcher}」。试用的是单独的副本。</>
             : result ? <>
-            <p>{result.version === "saved" ? "新版" : "原版"}{result.opened ? "文件夹已打开" : "已取出，请打开文件夹"} · {result.folder}</p>
+            <p>{view === "older" ? "这个版本" : result.version === "saved" ? "新版" : "原版"}{result.opened ? "文件夹已打开" : "已取出，请打开文件夹"} · {result.folder}</p>
             {result.launcher && <p>如果你信任这个项目，可以双击「{result.launcher}」试用。</p>}
-          </> : save.isSuccess ? "已取消，不会覆盖原文件。" : "试用前会请你确认。取出文件时会新建文件夹，不会覆盖原项目。"}
+          </> : save.isSuccess ? "已取消，不会覆盖原文件。" : view === "detail" ? "试用前会请你确认。取出文件时会新建文件夹，不会覆盖原项目。" : null}
         </div>
       )}
       {editing && <ContinueVersion taskId={receipt.taskId} repository={receipt.repository} />}

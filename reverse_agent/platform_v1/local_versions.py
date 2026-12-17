@@ -14,9 +14,8 @@ from .repository_workspace import RepositoryWorkspaceError, git_identity_environ
 from .workspace_drift import _base_entries, _git_bytes
 
 
-def _saved_version(task, registry: Path, version: str) -> tuple[Path, str]:
-    entry = load_project_workspaces(registry).get(task.repository)
-    if not entry or entry.mode != "local" or task.status not in {"READY_FOR_REVIEW", "COMPLETED"}:
+def _delivery_receipt(task) -> dict:
+    if task.status not in {"READY_FOR_REVIEW", "COMPLETED"}:
         raise RepositoryWorkspaceError("local_version_unavailable")
     rows = [item for item in task.evidence_refs if item.get("category") == "LocalDelivery"]
     if len(rows) != 1 or rows[0].get("status") != "DELIVERED":
@@ -30,11 +29,24 @@ def _saved_version(task, registry: Path, version: str) -> tuple[Path, str]:
             or saved != rows[0].get("value")
             or not all(isinstance(sha, str) and re.fullmatch("[a-f0-9]{40}", sha) for sha in (saved, base))):
         raise RepositoryWorkspaceError("local_version_unavailable")
+    return receipt
+
+
+def _saved_version(task, registry: Path, version: str) -> tuple[Path, str]:
+    entry = load_project_workspaces(registry).get(task.repository)
+    if not entry or entry.mode != "local":
+        raise RepositoryWorkspaceError("local_version_unavailable")
+    receipt = _delivery_receipt(task)
+    saved, base = receipt["commit_sha"], receipt["base_sha"]
     repo = entry.repo_dir.resolve(strict=True)
     # Commit identities come solely from the durable receipt, never HEAD or a mutable file.
     if _git_bytes(repo, "rev-list", "--parents", "-1", saved, "--").decode().split() != [saved, base]:
         raise RepositoryWorkspaceError("local_version_unavailable")
     return repo, saved if version == "saved" else base
+
+
+def _launchers(files):
+    return [item.path for item in files if "/" not in item.path and item.path.lower().endswith(".pyw")]
 
 
 def _write_version(repo: Path, sha: str, folder: Path) -> str:
@@ -72,7 +84,7 @@ def _write_version(repo: Path, sha: str, folder: Path) -> str:
                     out.write(chunk)
             if digest.hexdigest() != item.object_id or blobs.read(1) != b"\n":
                 raise ValueError("invalid content")
-    launchers = [f.path for f in files if "/" not in f.path and f.path.lower().endswith(".pyw")]
+    launchers = _launchers(files)
     return launchers[0] if len(launchers) == 1 else ""
 
 
@@ -130,8 +142,7 @@ def try_local_version(task, registry: Path, confirm) -> dict:
         checks = json.loads(delivery["detail"]).get("validations")
         if not checks or not all(item.get("returncode") == 0 for item in checks):
             raise RepositoryWorkspaceError("local_trial_unverified")
-        candidates = [item.path for item in _base_entries(repo, sha)
-                      if "/" not in item.path and item.path.lower().endswith(".pyw")]
+        candidates = _launchers(_base_entries(repo, sha))
         if len(candidates) != 1:
             raise RepositoryWorkspaceError("local_trial_unsupported")
         launcher = candidates[0]
@@ -155,3 +166,90 @@ def try_local_version(task, registry: Path, confirm) -> dict:
         raise RepositoryWorkspaceError("local_trial_closed")
     except (ValueError, KeyError, TypeError, AttributeError, OSError, subprocess.SubprocessError) as exc:
         raise RepositoryWorkspaceError("local_trial_failed") from exc
+
+
+def project_versions(goals, registry: Path, repository: str) -> dict:
+    """Read one registered local project's deliveries and unfinished work from the task store."""
+    from .local_drafts import draft_record
+    from .run_store import TaskStoreError
+
+    entry = load_project_workspaces(registry).get(repository)
+    if not entry or entry.mode != "local":
+        raise RepositoryWorkspaceError("local_project_unavailable")
+    store = goals.store
+    # The order of successful saves is authoritative. A later task update (or
+    # continuation of an older version) must not promote the wrong checkout.
+    with store._lock:
+        rows = store._conn.execute(
+            "SELECT t.id,t.status,t.updated_at,coalesce(g.title,substr(t.title,1,100)) AS title,"
+            "g.id AS goal_id,s.source_task_id, e.seq AS saved "
+            "FROM tasks t LEFT JOIN platform_goal_task_links l ON l.task_id=t.id "
+            "LEFT JOIN platform_goals g ON l.goal_id=g.id AND g.revision=l.goal_revision AND g.repository=t.repository "
+            "LEFT JOIN platform_local_goal_sources s ON s.goal_id=g.id "
+            "LEFT JOIN task_evidence e ON e.task_id=t.id AND e.category='LocalDelivery' AND e.status='DELIVERED' "
+            "WHERE t.repository=? AND (e.seq IS NOT NULL OR t.status IN "
+            "('QUEUED','PREPARING_WORKSPACE','RUNNING','VALIDATING','READY_FOR_REVIEW','COMPLETED') "
+            "OR EXISTS (SELECT 1 FROM task_evidence d WHERE d.task_id=t.id AND d.category='LocalDraft')) "
+            "ORDER BY e.seq DESC,t.updated_at DESC,t.rowid DESC", (repository,)).fetchall()
+        pending = store._conn.execute(
+            "SELECT g.id,g.title,g.updated_at,s.source_task_id FROM platform_goals g "
+            "LEFT JOIN platform_local_goal_sources s ON s.goal_id=g.id "
+            "WHERE g.repository=? AND g.status IN ('DRAFT','PLANNED','APPROVED') AND g.window_id='' "
+            "ORDER BY g.updated_at DESC", (repository,)).fetchall()
+
+    current, older, unfinished = None, [], []
+    continued = set()
+    unavailable = 0
+    for row in rows:
+        item = {"task_id": row["id"], "goal_id": row["goal_id"], "title": row["title"].partition("\n")[0][:100],
+                "updated_at": row["updated_at"]}
+        if row["saved"] is not None:
+            try:
+                task = store.get_task(row["id"], event_limit=0)
+                receipt = _delivery_receipt(task)
+                checks = receipt.get("validations", [])
+                checked = bool(checks) and all(isinstance(v, dict) and v.get("returncode") == 0 for v in checks)
+                item.update(commit_sha=receipt["commit_sha"], base_sha=receipt["base_sha"], checked=checked,
+                            file_count=len(receipt.get("changed_files") or []))
+                if checked and current is None:
+                    repo, sha = _saved_version(task, registry, "saved")
+                    item["can_try"] = len(_launchers(_base_entries(repo, sha))) == 1
+                    current = item
+                else:
+                    # The export/continue action rechecks the saved object at use time.
+                    older.append(item)
+            except (ValueError, KeyError, TypeError, RuntimeError, OSError, subprocess.SubprocessError, TaskStoreError):
+                unavailable += 1
+                continue
+        elif row["status"] in {"READY_FOR_REVIEW", "COMPLETED"}:
+            unfinished.append(dict(item, kind="unsaved"))
+        elif row["status"] in {"FAILED", "BLOCKED"}:
+            if not row["goal_id"]:
+                continue
+            try:
+                task = store.get_task(row["id"], event_limit=0)
+                record = draft_record(task)
+                if not record or not record["paths"]:
+                    continue
+                goal = goals.control_store.get_goal(row["goal_id"])
+                offer = goals.desktop_recovery(goal, task)
+                unfinished.append(dict(item, kind="draft", file_count=len(record["paths"]), can_continue=bool(offer)))
+            except (TaskStoreError, ValueError, KeyError, TypeError):
+                unavailable += 1
+                continue
+        else:
+            unfinished.append(dict(item, kind="active"))
+        if row["source_task_id"]:
+            continued.add(row["source_task_id"])
+
+    for goal in pending:
+        unfinished.append({"kind": "plan", "task_id": None, "goal_id": goal["id"],
+                           "title": goal["title"], "updated_at": goal["updated_at"]})
+        if goal["source_task_id"]:
+            continued.add(goal["source_task_id"])
+    # Keep earlier attempts in task history. A single chain gets just its latest
+    # actionable draft, even if it was interrupted and handed off several times.
+    unfinished = [row for row in unfinished if row["task_id"] not in continued]
+    unfinished.sort(key=lambda row: row["updated_at"], reverse=True)
+    return {"repository": repository, "current": current, "older": older,
+            "unfinished": unfinished, "unavailable": unavailable}
