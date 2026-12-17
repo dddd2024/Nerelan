@@ -2524,6 +2524,21 @@ class CombinedTrustedHost:
         if provider not in NATIVE_CLI_PROVIDERS:
             return feedback_identity  # identity is useful even when this route has no quota windows
         evidence = self._native_quota_evidence(connection, refresh=True)
+        if (catalog_scoped and provider == "codex" and not connection.get("account_ref")
+                and not evidence.get("fresh") and os.environ.get("REVERSE_AGENT_TRUSTED_CLIENT_UI") == "1"
+                and os.environ.get("REVERSE_AGENT_SUBSCRIPTION_QUOTA") != "0"
+                and self._control_store.single_run_for_task(task.id)):
+            # A first desktop task may have no recent session log. Only ask on
+            # dispatch, never at startup. Reuse the existing admission checks.
+            from ..model_access.codex_catalog import current_codex_quota
+            key = (task.id, binding["native_codex_catalog_authority"])
+            last = self.__dict__.get("_desktop_quota_read")
+            if last is None or last[0] != key or time.monotonic() - last[1] > 60:
+                last = (key, time.monotonic(), current_codex_quota())
+                self._desktop_quota_read = last
+            reading = last[2]
+            if reading:
+                evidence = quota_reservation.observation(account, [dict(reading, account_ref=account)])
         try:
             pace = self._weekly_pace_policy()
         except (OSError, ValueError):

@@ -274,3 +274,45 @@ def test_codex_prefers_only_an_offered_default_for_desktop():
 
     assert listing(True) == ["preferred", "first"]
     assert listing(False) == ["first", "preferred"]
+
+
+@pytest.mark.parametrize("change", ["valid", "denied", "different_pool", "spent", "missing_reset", "unknown_window"])
+def test_codex_account_read_is_a_bounded_observation_not_an_inference(change):
+    from io import BytesIO
+    from queue import Queue
+    from time import monotonic, time
+    from types import SimpleNamespace
+
+    from reverse_agent.model_access.codex_catalog import _read_quota
+    from reverse_agent.platform_v1 import quota_reservation
+
+    week = {"windowDurationMins": 10080, "usedPercent": 12, "resetsAt": int(time()) + 86400}
+    limits = {"limitId": "codex", "planType": "pro", "primary": week, "spendControlReached": False}
+    reply = {"ordinaryUsageAllowed": True, "rateLimits": limits, "accountId": "not-retained"}
+    if change == "denied":
+        reply["ordinaryUsageAllowed"] = False
+    if change == "different_pool":
+        limits["limitId"] = "another"
+    if change == "spent":
+        limits["spendControlReached"] = True
+    if change == "missing_reset":
+        week.pop("resetsAt")
+    if change == "unknown_window":
+        week["windowDurationMins"] = 123
+    proc, frames = SimpleNamespace(stdin=BytesIO()), Queue()
+    for i, result in enumerate([{}, {"account": {"type": "chatgpt"}}, reply]):
+        frames.put(json.dumps({"id": i, "result": result}).encode())
+    read = _read_quota(proc, monotonic() + 5, frames)
+    assert [json.loads(line)["method"] for line in proc.stdin.getvalue().splitlines()] == [
+        "initialize", "initialized", "account/read", "account/rateLimits/read"]
+    if change != "valid":
+        assert read is None
+        return
+    assert "not-retained" not in json.dumps(read)
+    assert read["source"] == "codex_app_server"
+    need = {"windows": {"weekly": {"p80": 5}}}
+    observed = dict(read, account_ref="desktop")
+    assert quota_reservation.admission(observed, need)["decision"] == "ok"
+    assert quota_reservation.admission(observed, need, now=time() + 900)["decision"] == "quota_wait"
+    observed["windows"][0]["used_percent"] = 97
+    assert quota_reservation.admission(observed, need)["decision"] == "quota_wait"

@@ -1902,6 +1902,7 @@ class TestCardRequest:
         control = setup.host._control_store
         w = admission.admit_from_card(**request, card_digest=digest)
         task = control.list_goal_tasks(request["goal_ids"][0])[0]["task_id"]
+        assert control.single_run_for_task(task)
         epoch, _ = control.claim_task(window_id=w.id, task_id=task, owner="test", lease_ms=10000)
         assert control.active_window().id == w.id
         control.complete_task_claim(window_id=w.id, task_id=task, owner="test", epoch=epoch, result="done")

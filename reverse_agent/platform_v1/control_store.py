@@ -2988,6 +2988,16 @@ class PlatformControlStore:
         """The newest active window. It is never authorization for another window's task."""
         return next(iter(reversed(self.active_windows(now=now))), None)
 
+    def single_run_for_task(self, task_id: str) -> bool:
+        with self._lock:
+            return self._conn.execute(
+                "SELECT 1 FROM platform_goal_task_links l JOIN platform_goals g "
+                "ON g.id=l.goal_id AND g.revision=l.goal_revision "
+                "JOIN platform_operation_receipts r ON r.window_id=g.window_id AND r.subject_id=g.id "
+                "WHERE l.task_id=? AND g.status='RUNNING' AND r.operation_type=? AND r.confirmation_mode=? "
+                "AND r.decision='allowed' AND json_extract(r.evidence_json,'$.envelope.once')=1 LIMIT 1",
+                (task_id, OWNER_WINDOW_RECEIPT, OWNER_WINDOW_MODE)).fetchone() is not None
+
     def _close_single_runs(self, current: str) -> None:
         # The signed-off admission receipt, not a guessed task limit, distinguishes
         # the desktop shortcut. Never adopt these goals into a later continuous run.
