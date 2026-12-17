@@ -7,16 +7,20 @@ import { taskCopy, type UiLocale } from "@/lib/ui-locale";
  * developer audits keep exact access (#1200). Gates are unchanged: anything
  * short of host-bound VERIFIED still renders as a non-success.
  */
-export function FunctionalValidationView({ evidence, executor, locale }: { evidence: unknown; executor?: string; locale?: UiLocale }) {
+export function FunctionalValidationView({ evidence, executor, locale, localProject }: {
+  evidence: unknown; executor?: string; locale?: UiLocale; localProject?: boolean;
+}) {
   const proof = normalizeFunctionalValidation(evidence, executor);
   const copy = taskCopy(locale).functional;
-  const label = functionalStatusLabel(proof.status, locale);
-  const body = proof.status === "VERIFIED" ? copy.verifiedBody
+  // Saving a local version and verifying the requested behavior are distinct.
+  const needsTrial = localProject && proof.status === "UNVERIFIED" && !proof.contract_digest && !proof.checks?.length;
+  const label = needsTrial ? copy.localTitle : functionalStatusLabel(proof.status, locale);
+  const body = needsTrial ? copy.localBody : proof.status === "VERIFIED" ? copy.verifiedBody
     : proof.status === "FIXTURE_VERIFIED" ? copy.fixtureBody
       : proof.status === "FAILED" ? copy.failedBody : copy.missingBody;
   // Only point at an operation the product actually offers (choosing checks in
   // the goal plan); otherwise say plainly that results are pending.
-  const next = proof.status === "VERIFIED" ? undefined
+  const next = needsTrial ? copy.localNext : proof.status === "VERIFIED" ? undefined
     : proof.status === "FAILED" ? copy.nextFixFailure
       : proof.contract_digest ? copy.nextWait : copy.nextChooseChecks;
   return <section aria-label={copy.sectionLabel} className="mt-3 space-y-2 rounded-xl border border-ra-border p-3 text-sm">

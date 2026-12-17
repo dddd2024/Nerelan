@@ -943,3 +943,25 @@ def test_two_coordinators_only_one_can_readmit_and_recover_saved_run(reserved, m
     finally:
         r.store._conn.close()
         second._conn.close()
+
+
+def test_quota_resume_does_not_substitute_a_previously_denied_binding(reserved, monkeypatch):
+    n = reserved
+    park_for_resume(n, monkeypatch)
+    r = coordinator_recovery(n, monkeypatch, alternative=True)
+    launches, _ = resume_transport(n, r, monkeypatch)
+    try:
+        previous = r.store.create_task(title="Denied attempt", repository=n.task.repository,
+            executor_kind="claude_code", binding_ref="alternative", idempotency_key="previous-attempt")
+        r.store.classify_failure(previous.id, classification="MODEL_UNAVAILABLE:model_not_supported")
+        r.store._conn.execute(
+            "INSERT INTO platform_task_escalations VALUES(?,1,'T1',1,?,?,'coder','coder',?,?)",
+            (r.goal.id, previous.id, n.task.id, "failed:MODEL_UNAVAILABLE:model_not_supported", previous.created_at))
+        before = r.control.get_window(n.window.id).retries_used
+        assert r.coordinator.tick() == 0
+        assert launches == []
+        assert r.store.get_task(n.task.id).status == "QUOTA_WAIT"
+        assert r.store.get_task(n.task.id).binding_ref == "fake-binding"
+        assert r.control.get_window(n.window.id).retries_used == before
+    finally:
+        r.store._conn.close()

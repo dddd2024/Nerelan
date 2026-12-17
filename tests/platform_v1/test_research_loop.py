@@ -38,7 +38,7 @@ class Goals:
             prior_research_work=lambda **_: None,
             list_goal_tasks=lambda goal_id: [
                 {**link, "goal_revision": link.get("goal_revision", self.records[goal_id]["revision"])}
-                for link in self.detail(goal_id).get("task_links", [])
+                for link in self._snapshot(goal_id).get("task_links", [])
                 if link.get("goal_revision", self.records[goal_id]["revision"]) == self.records[goal_id]["revision"]
             ],
         )
@@ -52,10 +52,13 @@ class Goals:
         return SimpleNamespace(**self.records[key])
 
     def detail(self, goal_id):
-        return dict(self.records[goal_id])
+        raise AssertionError("research polling must not request Goal detail and its quota forecast")
 
     def timeline_snapshot(self, goal_id):
-        return self.detail(goal_id)
+        return self._snapshot(goal_id)
+
+    def _snapshot(self, goal_id):
+        return dict(self.records[goal_id])
 
     def goal(self, goal_id):
         """The Goal behind a round, as the control store reports it."""
@@ -107,7 +110,7 @@ class StoreBackedGoals(Goals):
         super().__init__()
         self.store = store
 
-    def detail(self, goal_id):
+    def _snapshot(self, goal_id):
         record = dict(self.records[goal_id])
         links = []
         for link in record.get("task_links", []):
@@ -287,6 +290,109 @@ class ResearchLoopTests(unittest.TestCase):
         self.assertEqual(self.round()["state"], "RESULTS_IMPORTED")
         return job
 
+    def test_default_round_brief_matches_legacy_objective_exactly(self):
+        expected = (
+            "Find evidence\n\nResearch round 1 (attempt 1; 0 earlier round(s) integrated work, "
+            "0 earlier attempt(s) produced nothing and do not count as rounds).\n"
+            "Read RESEARCH_LOG.md, results/ and earlier rounds in the repository. "
+            "Append a section for this round to RESEARCH_LOG.md: hypothesis, what was run, "
+            "what the results show, what's next; state uncertainty. Request remote experiments "
+            "only through .nerelan-remote/outbox/<job_id>/job.json; prefix job ids campaign-r1-. "
+            "Job request format: put the input files in that outbox directory, then write job.json LAST "
+            "with exactly these fields (job_id, command, files, outputs, max_wall_seconds, gpu, purpose), "
+            'for example {"job_id": "campaign-r1-baseline", "command": "python3 run.py --seed 0", '
+            '"files": ["run.py"], "outputs": ["results/*.json"], "max_wall_seconds": 900, '
+            '"gpu": false, "purpose": "One sentence on what this run measures"}. '
+            "files are paths relative to the outbox directory; the command runs in the job's own server "
+            "directory with those files; outputs are relative glob patterns collected after the run; "
+            "gpu false hides all GPUs. A job id is never run twice: use a new id for every attempt and "
+            "never edit a submitted request. Collected results appear in results/<job_id>/ for a later "
+            "round, not in this one. All server research directories, experiment files and raw data "
+            "MUST live under ~/wjc; write outputs, temporary files and caches inside the broker job directory. "
+            "Write CAMPAIGN_DONE.md with justification when the objective is met or cannot be met. "
+            "Successful CLI execution is not functional or scientific acceptance.")
+        self.assertEqual(self.loop()._objective(1, False), expected)
+        write_json(self.file, dict(self.config, round_brief=None))
+        self.assertEqual(self.loop()._objective(1, False), expected)
+
+    def test_default_brief_uses_configured_broker_allowed_root(self):
+        from reverse_agent.platform_v1.remote_jobs import ENV_PROFILE, configured_broker
+
+        default = self.loop()._objective(1, False)
+        profile = self.root / "profile.json"
+        env = {ENV_PROFILE: str(profile), research_loop.ENV_CAMPAIGN: str(self.file)}
+        for allowed in ("wjc", "custom/root"):
+            write_json(profile, dict(ssh_alias="lab", allowed_root=allowed, remote_root=f"{allowed}/jobs",
+                                     local_root=str(self.broker), scan_roots=[str(self.repo)]))
+            with self.subTest(allowed=allowed), patch.dict(os.environ, env), patch.object(
+                    research_loop, "resolve_repository_workspace", return_value=SimpleNamespace(repo_dir=self.repo)):
+                loop = configured_loop(goal_service=self.goals, planner=self.planner, broker=configured_broker())
+                self.assertEqual(loop.broker_root, self.broker)
+                self.assertEqual(loop._objective(1, False), default.replace("~/wjc", f"~/{allowed}"))
+
+    def test_maintenance_campaign_disables_research_brief_stop_and_log(self):
+        brief = "Execute the planned maintenance tasks."
+        write_json(self.file, dict(self.config, round_brief=brief, stop_file="", log_file=""))
+        self.launch()
+        self.complete([self.task("maintenance", {"CAMPAIGN_DONE.md": "ignored\n"})])
+        for _ in range(7):
+            self.tick()
+        record = self.round()
+        self.assertEqual(record["state"], "DONE")
+        self.assertEqual(self.round(2)["state"], "PLANNING")
+        self.assertNotIn("research_log_updated", record)
+        self.assertNotIn("research_log_present", record)
+        self.assertTrue(self.goals.requests[0]["objective"].endswith("\n" + brief))
+        for text in (record["objective"], json.dumps(record["history"]), json.dumps(self.state()["history"])):
+            self.assertNotRegex(text, r"RESEARCH_LOG|CAMPAIGN_DONE|~/wjc")
+
+    def test_empty_brief_keeps_write_scope_and_null_files_disable_checks(self):
+        write_json(self.file, dict(self.config, round_brief="", stop_file=None, log_file=None,
+                                   require_write_scope=True, max_rounds=1))
+        self.tick()
+        self.goals.records["campaign-round-1"]["tasks"] = []
+        self.launch()
+        objective = self.goals.requests[0]["objective"]
+        self.assertTrue(objective.endswith("Omit allowed_paths for reviews and unchecked tasks.\n"))
+        self.complete([self.task("maintenance", {"report.md": "done\n"})])
+        for _ in range(7):
+            self.tick()
+        self.assertNotIn("research_log_present", self.round())
+        self.assertEqual(self.state()["state"], "COMPLETED")
+        self.assertEqual(self.state()["history"][-1]["detail"], "round limit")
+
+    def test_custom_campaign_files_track_updates_and_stop_only_between_rounds(self):
+        log, stop = "notes/progress.md", "notes/done.md"
+        write_json(self.file, dict(self.config, log_file=log, stop_file=stop))
+        self.launch()
+        self.assertIn(f"Read {log}", self.round()["objective"])
+        self.assertIn(f"Write {stop}", self.round()["objective"])
+        self.complete([self.task("first", {"CAMPAIGN_DONE.md": "ignored\n"})])
+        for _ in range(6):
+            self.tick()
+        self.assertFalse(self.round()["research_log_present"])
+        self.assertIn(f"{log} was not updated", json.dumps(self.round()["history"]))
+        self.launch()
+        self.complete([self.task("second", {log: "done\n", stop: "finished\n"})], 2)
+        for _ in range(7):
+            self.tick()
+        record = self.round(2)
+        self.assertTrue(record["research_log_updated"])
+        self.assertTrue(record["research_log_present"])
+        self.assertEqual(record["state"], "DONE")
+        self.assertEqual(self.state()["state"], "COMPLETED")
+        self.assertIn(stop, self.state()["history"][-1]["detail"])
+
+    def test_campaign_policy_rejects_invalid_types_and_unsafe_paths(self):
+        for name in ("round_brief", "stop_file", "log_file"):
+            invalid = [False, 0, [], {}]
+            if name != "round_brief":
+                invalid.extend(["/absolute", "C:/absolute", "../escape", "dir/../escape", r"dir\file", "."])
+            for value in invalid:
+                with self.subTest(name=name, value=value), self.assertRaisesRegex(ValueError, name):
+                    write_json(self.file, {**self.config, name: value})
+                    research_loop.load_campaign(self.file)
+
     def test_three_rounds_and_restarts(self):
         for n in range(1, 4):
             self.launch()
@@ -365,6 +471,7 @@ class ResearchLoopTests(unittest.TestCase):
         self.assertTrue(integrations["first"]["integrated"])
         self.assertIn("error", integrations["conflict"])
         self.assertTrue(integrations["other"]["integrated"])
+        self.assertEqual(self.round()["task_outcomes"]["conflict"], "INTEGRATION_FAILED")
         self.assertEqual(self.git("status", "--porcelain"), "")
 
     def test_restart_aborts_only_the_campaigns_conflicting_merge(self):
@@ -532,7 +639,7 @@ class ResearchLoopTests(unittest.TestCase):
 
     def test_owner_window_admission_return_without_commit_is_unconfirmed(self):
         admits, _ = self.owner_window()
-        original_detail = self.goals.detail
+        snapshot = self.goals.timeline_snapshot
         returned = []
 
         def no_commit(goal_id, window_id):
@@ -542,9 +649,9 @@ class ResearchLoopTests(unittest.TestCase):
         def read_goal(goal_id):
             if (self.round(1).get("admission") or {}).get("state") == "RETURNED":
                 returned.append(self.round(1)["admission"])
-            return original_detail(goal_id)
+            return snapshot(goal_id)
 
-        with patch.object(self.goals, "detail", side_effect=read_goal):
+        with patch.object(self.goals, "timeline_snapshot", side_effect=read_goal):
             for _ in range(4):
                 self.owner_loop(no_commit).tick()
         self.assertEqual(len(returned), 1)
@@ -553,7 +660,7 @@ class ResearchLoopTests(unittest.TestCase):
         self.assertEqual(self.round(1)["admission"], {**returned[0], "state": "UNCONFIRMED"})
         self.assertEqual(self.round(1)["state"], "LAUNCHED")
         self.assertEqual(self.round(1)["history"][-1]["detail"], "owner window admission unconfirmed")
-        self.assertEqual(original_detail("campaign-round-1")["status"], "PLANNED")
+        self.assertEqual(snapshot("campaign-round-1")["status"], "PLANNED")
         self.assertEqual(admits, [("campaign-round-1", "owner-run")])
 
     def test_owner_window_admission_approval_without_launch_persists_unconfirmed(self):
@@ -621,6 +728,11 @@ class ResearchLoopTests(unittest.TestCase):
         self.assertEqual(waiting["admission"]["state"], "WAITING")
         self.assertEqual(waiting["admission"]["reason"], refusal[0])
         self.assertEqual(waiting["admission"]["finished_at"], self.now)
+        with patch.object(self.goals, "timeline_snapshot", wraps=self.goals.timeline_snapshot) as snapshot:
+            self.owner_loop(admit).tick()
+        snapshot.assert_any_call(waiting["goal_id"])
+        self.assertEqual(self.round()["admission"], waiting["admission"])
+        self.assertEqual(len(admits), 1)
         self.now += research_loop.ADMIT_RETRY_SECONDS
         self.owner_loop(admit).tick()
         self.assertEqual(self.round(1)["history"], waiting["history"])
@@ -630,6 +742,7 @@ class ResearchLoopTests(unittest.TestCase):
         refusal.clear()
         self.owner_loop(admit).tick()
         self.assertEqual(self.round(1)["state"], "LAUNCHED")
+        self.assertEqual(self.round(1)["admission"]["state"], "ADMITTED")
         self.assertEqual(len(admits), 3)
         self.assertEqual(self.state()["state"], "RUNNING")
 
@@ -1344,6 +1457,26 @@ class ResearchLoopTests(unittest.TestCase):
         self.assertEqual(self.state()["round"], 2)
         self.assertEqual(self.state()["state"], "RUNNING")
 
+    def test_partial_integration_reports_each_task_without_changing_blocked_goal(self):
+        self.launch()
+        ready = dict(self.task("work", {"report.md": "result\n"}), plan_task_id="T001")
+        failed = dict(task_id="check", plan_task_id="T002", status="FAILED")
+        self.complete([failed, ready], status="BLOCKED")
+        self.tick()
+        self.assertEqual(self.round()["task_outcomes"], {"T001": "READY_FOR_REVIEW", "T002": "FAILED"})
+        self.assertIn("T001=READY_FOR_REVIEW, T002=FAILED", self.round()["history"][-1]["detail"])
+        for _ in range(5):
+            self.tick()
+        record = self.round()
+        self.assertEqual(self.goals.records[record["goal_id"]]["status"], "BLOCKED")
+        self.assertEqual(record["state"], "FAILED")
+        self.assertEqual(self.state()["failed_rounds"], 1)
+        self.assertTrue(record["integrations"]["work"]["integrated"])
+        self.assertEqual(record["task_outcomes"], {"T001": "INTEGRATED", "T002": "FAILED"})
+        details = {event["state"]: event["detail"] for event in record["history"]}
+        for detail in (details["INTEGRATED"], details["FAILED"], self.state()["history"][-1]["detail"]):
+            self.assertIn("T001=INTEGRATED, T002=FAILED", detail)
+
     def test_failed_goal_with_queued_dependents_finishes(self):
         self.launch()
         self.complete([{ "task_id": "failed", "status": "FAILED"},
@@ -1353,16 +1486,16 @@ class ResearchLoopTests(unittest.TestCase):
         self.assertEqual(self.round()["state"], "FAILED")
 
     def test_round_launch_reads_timeline_without_rebuilding_quota_forecast(self):
-        read_snapshot = self.goals.detail
-        with patch.object(self.goals, "detail", side_effect=AssertionError("quota forecast in launch polling")), \
-                patch.object(self.goals, "timeline_snapshot", side_effect=read_snapshot):
+        with patch.object(self.goals, "timeline_snapshot", wraps=self.goals.timeline_snapshot) as snapshot:
             self.launch()
+        snapshot.assert_any_call("campaign-round-1")
+        self.assertEqual(self.planner.starts, ["campaign-round-1"])
         self.assertEqual(self.goals.launches, ["campaign-round-1"])
 
     def test_uses_timeline_for_launched_round_instead_of_quota_forecast(self):
         self.launch()
         goal_id = "campaign-round-1"
-        live = self.goals.detail(goal_id)
+        live = self.goals.timeline_snapshot(goal_id)
         response = {**live, "status": "RUNNING", "task_links": [
             {"plan_task_id": "T001", "task_id": "active-repair", "status": "QUEUED"},
             {"plan_task_id": "T002", "task_id": "rejected-review", "status": "FAILED"},
@@ -1370,8 +1503,7 @@ class ResearchLoopTests(unittest.TestCase):
         for repair_status in ("QUEUED", "READY_FOR_REVIEW"):
             with self.subTest(repair_status=repair_status):
                 response["task_links"][0]["status"] = repair_status
-                with patch.object(self.goals, "detail", side_effect=AssertionError("quota forecast in round poll")), \
-                        patch.object(self.goals, "timeline_snapshot", return_value=response):
+                with patch.object(self.goals, "timeline_snapshot", return_value=response):
                     self.tick()
                 self.assertEqual(self.round()["state"], "LAUNCHED")
                 self.assertNotIn("tasks", self.round())
@@ -1392,6 +1524,8 @@ class ResearchLoopTests(unittest.TestCase):
         result = self.round()
         self.assertEqual(result["state"], "LAUNCHED")
         self.assertEqual(result["superseded_task_snapshots"][0]["tasks"], frozen["tasks"])
+        self.assertEqual(result["superseded_task_snapshots"][0]["task_outcomes"], frozen["task_outcomes"])
+        self.assertNotIn("task_outcomes", result)
         self.assertEqual(result["integrations"], {})
         self.assertEqual(self.git("rev-parse", "main"), self.base)
         self.assertFalse((self.repo / "draft.md").exists())
@@ -1653,7 +1787,7 @@ class ResearchLoopTests(unittest.TestCase):
         self.assertEqual(store.get_task(stale.id).status, "QUEUED")
         self.assertEqual(store.get_task(later.id).status, "QUEUED")
         self.assertEqual(store.get_task(unrelated.id).status, "QUEUED")
-        self.assertEqual(self.goals.detail("other-goal")["task_links"][0]["status"], "QUEUED")
+        self.assertEqual(self.goals.timeline_snapshot("other-goal")["task_links"][0]["status"], "QUEUED")
         # The failed attempt keeps its own evidence.
         self.assertEqual(store.get_task(failed.id).status, "FAILED")
         self.assertEqual(store.get_task(failed.id).failure_classification, "executor_failed")
@@ -2127,6 +2261,23 @@ with control.research_planning_dispatch_lock(sys.argv[2]) as lock_ref:
         self.assertEqual(list(self.round()["queue_settlement"]["cancelled"]), [queued.id])
         self.assertEqual([event.type for event in store.get_events(queued.id)].count("QUEUE_CANCELLED"), 1)
         self.assertEqual(self.state()["round"], 2)
+
+    def test_failed_round_recovery_checks_timeline_ownership_without_a_goal_getter(self):
+        store = self.store_backed_goals()
+        queued = self.store_task(store, "queued")
+        self.launch()
+        self.complete([{"task_id": queued.id, "goal_revision": 1}], status="BLOCKED")
+        self.tick()
+        failed = {**self.round(), "state": "FAILED", "goal_failed": True}
+        write_json(self.root / "state/campaign/rounds/1.json", failed)
+
+        # Without the direct control-store read, settlement still needs the exact Goal revision.
+        self.goals.control_store.get_goal = None
+        with patch.object(self.goals, "timeline_snapshot", wraps=self.goals.timeline_snapshot) as snapshot:
+            self.tick()
+        snapshot.assert_any_call(failed["goal_id"])
+        self.assertEqual(store.get_task(queued.id).status, "CANCELLED")
+        self.assertEqual(self.round()["queue_settlement"]["goal_revision"], failed["goal_revision"])
 
     def test_old_failed_round_settles_the_steps_it_left_queued(self):
         store = self.store_backed_goals()
@@ -2771,7 +2922,7 @@ with control.research_planning_dispatch_lock(sys.argv[2]) as lock_ref:
             for _ in range(4):
                 self.tick()
 
-    def test_real_goal_service_and_agent_planner_with_fake_runner(self):
+    def _real_campaign(self, tasks):
         from reverse_agent.platform_v1.agent_planner import AgentPlanner
         from reverse_agent.platform_v1.autonomy import AutonomyService
         from reverse_agent.platform_v1.capability_registry import CapabilityRegistry
@@ -2793,21 +2944,164 @@ with control.research_planning_dispatch_lock(sys.argv[2]) as lock_ref:
         calls = []
         def runner(**kwargs):
             calls.append(kwargs)
-            return json.dumps({"acceptance_criteria": ["Document evidence"], "tasks": [
-                {"id": "T001", "title": "Research", "instruction": "Document evidence"}]})
+            return json.dumps({"acceptance_criteria": ["Document evidence"], "tasks": tasks})
         self.planner = AgentPlanner(goal_service=self.goals,
             roster_resolver=lambda role: ("codex", "binding"), binding_model=lambda ref: "fake",
             repo_dir_for=lambda repository: str(self.repo), runner=runner)
         # Complete synchronously to remove scheduling timing from this API test.
         start = self.planner.start
-        with patch.dict(os.environ, {"REVERSE_AGENT_REPO_DIR": str(self.repo)}), patch.object(
-                self.planner, "start", side_effect=lambda *a, **kw: start(*a, **kw, background=False)):
+        self.enterContext(patch.dict(os.environ, {"REVERSE_AGENT_REPO_DIR": str(self.repo)}))
+        self.enterContext(patch.object(
+            self.planner, "start", side_effect=lambda *a, **kw: start(*a, **kw, background=False)))
+        return control, calls
+
+    def test_real_goal_service_and_agent_planner_with_fake_runner(self):
+        control, calls = self._real_campaign([
+            {"id": "T001", "title": "Research", "instruction": "Document evidence",
+             "validation_checks": [{"profile_id": "python_pytest", "working_directory": "."}]}])
+        with (
+            patch.object(self.goals, "detail", side_effect=AssertionError("unexpected Goal detail read")),
+            patch.object(self.goals, "_quota_fit", wraps=self.goals._quota_fit) as forecast,
+        ):
             self.launch()
+            # Only the plan write forecasts. Approval, launch and subsequent polls reuse the timeline.
+            forecast.assert_called_once()
+            self.assertEqual(forecast.call_args.args[0].status, "DRAFT")
+            forecast.reset_mock()
+            self.tick()
+            forecast.assert_not_called()
         self.assertEqual(len(calls), 1)
         goal = control.get_goal(self.round()["goal_id"])
         self.assertEqual(goal.status, "RUNNING")
         self.assertEqual(goal.idempotency_key, "campaign-round-1")
         self.assertEqual(len(control.list_goal_tasks(goal.id)), 1)
+
+    def test_require_write_scope_is_strictly_boolean(self):
+        self.assertFalse(self.loop().config["require_write_scope"])
+        for value in (0, 1, None, "false", "true"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "require_write_scope must be boolean"):
+                write_json(self.file, dict(self.config, require_write_scope=value))
+                research_loop.load_campaign(self.file)
+
+    def test_checked_write_scope_preserves_review_and_validation_authority(self):
+        from reverse_agent.platform_v1.functional_validation import load_contract
+
+        write_json(self.file, dict(self.config, require_write_scope=True))
+        checks = [{"profile_id": "python_pytest", "working_directory": ".", "targets": ["tests/test_report.py"]}]
+        control, calls = self._real_campaign([
+            {"id": "T001", "title": "Inspect", "instruction": "Read the archive", "kind": "analysis"},
+            {"id": "T002", "title": "Report", "instruction": "Write the report", "kind": "analysis",
+             "validation_checks": checks, "allowed_paths": ["reports/**", "index.md"]},
+            {"id": "T003", "title": "Review", "instruction": "Review the report", "agent_role": "reviewer",
+             "dependencies": ["T002"], "artifact_input": {"plan_task_id": "T002"}, "validation_checks": checks},
+        ])
+        self.launch()
+        self.assertIn("declare non-empty allowed_paths", calls[0]["prompt"])
+        goal = control.get_goal(self.round()["goal_id"])
+        contracts = {link["plan_task_id"]: load_contract(self.goals.store.get_task(link["task_id"]))
+                     for link in control.list_goal_tasks(goal.id)}
+        self.assertIsNone(contracts["T001"])
+        self.assertEqual(contracts["T002"]["allowed_paths"], ["index.md", "reports/**"])
+        self.assertEqual(contracts["T002"]["goal_artifact_digest"], goal.artifact_digest)
+        self.assertTrue(contracts["T002"]["requires_implementation"])
+        self.assertFalse(contracts["T003"]["requires_implementation"])
+        self.assertNotIn("allowed_paths", contracts["T003"])
+
+    def test_missing_write_scope_fails_before_approval_and_preserves_the_planned_goal(self):
+        write_json(self.file, dict(self.config, require_write_scope=True))
+        task = {"title": "Report", "instruction": "Only write results.json. Leave RESEARCH_LOG.md unchanged.",
+                "validation_checks": [{"profile_id": "python_pytest", "working_directory": "."}]}
+        control, calls = self._real_campaign([
+            dict(task, id="T001", allowed_paths=["reports/**"]),
+            # A planner-supplied capability cannot turn an implementation into a validation.
+            dict(task, id="T002", allowed_paths=None, capability="validate_task"),
+            dict(task, id="T003", allowed_paths=[]),
+            dict(task, id="T004", kind="analysis", dependencies=["T001"], artifact_input={"plan_task_id": "T001"}),
+        ])
+        self.tick()
+        self.tick()
+        before = self.round()
+        planned = control.get_goal(before["goal_id"])
+        self.assertEqual(planned.status, "PLANNED")
+        self.tick()
+        failed = self.round()
+        self.assertEqual(failed["state"], "FAILED")
+        self.assertTrue(failed["goal_failed"])
+        self.assertEqual(failed["history"][:-1], before["history"])
+        self.assertIn("allowed_paths", failed["history"][-1]["detail"])
+        self.assertEqual(failed["plan_rejection"], {
+            "phase": "PLANNING", "reason": "research_write_scope_required", "goal_id": planned.id,
+            "goal_revision": planned.revision, "artifact_digest": planned.artifact_digest,
+            "plan_task_ids": ["T002", "T003", "T004"],
+        })
+        self.tick()
+        self.assertEqual(self.state()["failed_rounds"], 1)
+        self.assertEqual(self.round(), failed)
+        self.assertEqual(control.get_goal(planned.id), planned)
+        self.assertFalse(control.list_goal_tasks(planned.id))
+        self.assertEqual([row["status"] for row in control.list_goal_planning_usage(planned.id)], ["PLANNED"])
+        self.assertEqual(len(calls), 1)
+
+    def test_invalid_write_paths_still_fail_in_plan_validation(self):
+        write_json(self.file, dict(self.config, require_write_scope=True))
+        task = {"id": "T001", "title": "Report", "instruction": "Write the report",
+                "validation_checks": [{"profile_id": "python_pytest", "working_directory": "."}]}
+        control, _ = self._real_campaign([task])
+        for n, invalid in enumerate(("   ", "reports/*.md"), 1):
+            with self.subTest(invalid=invalid):
+                task["allowed_paths"] = ["reports/**", invalid]
+                for _ in range(4):
+                    self.tick()
+                failed = self.round(n)
+                self.assertEqual(failed["state"], "FAILED")
+                self.assertEqual(failed["history"][-1]["detail"], "invalid_functional_allowed_paths")
+                self.assertFalse(control.list_goal_tasks(failed["goal_id"]))
+
+    def test_invalid_stored_pattern_cannot_pass_admission_on_list_presence(self):
+        write_json(self.file, dict(self.config, require_write_scope=True))
+        control, calls = self._real_campaign([])
+        self.tick()
+        goal_id = self.round()["goal_id"]
+        # Simulate an existing plan that did not pass through today's GoalService.
+        planned = control.save_goal_plan(goal_id, expected_revision=1, spec_markdown="Spec", plan_markdown="Plan",
+            acceptance_criteria=["Report"], tasks=[{
+                "id": "T001", "title": "Report", "instruction": "Write the report",
+                "validation_checks": [{"profile_id": "python_pytest", "working_directory": "."}],
+                "allowed_paths": ["../other/**"],
+            }])
+        self.tick()
+        self.assertEqual(self.round()["plan_rejection"]["plan_task_ids"], ["T001"])
+        self.assertEqual(control.get_goal(goal_id), planned)
+        self.assertFalse(calls)
+
+    def test_enabling_write_scope_does_not_recheck_an_existing_launch(self):
+        from reverse_agent.platform_v1.functional_validation import load_contract
+
+        control, calls = self._real_campaign([{
+            "id": "T001", "title": "Report", "instruction": "Write the report",
+            "validation_checks": [{"profile_id": "python_pytest", "working_directory": "."}],
+        }])
+        self.tick()
+        self.tick()
+        self.assertNotIn("declare non-empty allowed_paths", calls[0]["prompt"])
+        write_json(self.file, dict(self.config, require_write_scope=False))
+        launch = self.goals.launch
+
+        def crash_after_launch(*args, **kwargs):
+            launch(*args, **kwargs)
+            raise SystemExit
+
+        with patch.object(self.goals, "launch", side_effect=crash_after_launch), self.assertRaises(SystemExit):
+            self.tick()
+        self.assertEqual(self.round()["state"], "PLANNING")
+        goal = control.get_goal(self.round()["goal_id"])
+        links = control.list_goal_tasks(goal.id)
+        self.assertEqual(goal.status, "RUNNING")
+        self.assertNotIn("allowed_paths", load_contract(self.goals.store.get_task(links[0]["task_id"])))
+        write_json(self.file, dict(self.config, require_write_scope=True))
+        self.tick()
+        self.assertEqual(self.round()["state"], "LAUNCHED")
+        self.assertEqual(control.list_goal_tasks(goal.id), links)
 
     def test_local_source_is_frozen_across_loop_restart_planning_and_retry(self):
         from reverse_agent.platform_v1.agent_planner import AgentPlanner

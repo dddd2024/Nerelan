@@ -31,6 +31,8 @@ import { ResourceOverview } from "@/components/resource-overview";
 import { SettingsMigrationStatus } from "@/components/settings-migration-status";
 import { BindingList } from "@/components/binding-list";
 import { ModelCatalog } from "@/components/model-catalog";
+import { usePlatformStatus } from "@/hooks/use-platform";
+import { assistantState } from "@/components/desktop-assistants";
 
 type EditorView = "connection" | "binding";
 
@@ -48,6 +50,48 @@ const SECTION_HEADINGS: Record<SettingsSection, string> = {
 };
 
 export function SettingsPage({ section = "all" }: { section?: SettingsSection }) {
+  if (section === "resources") return <AssistantSettings />;
+  return <ManualSettings section={section} />;
+}
+
+function AssistantSettings() {
+  const { data, isPending } = usePlatformStatus();
+  const status = data?.desktop_assistants;
+  if (isPending) return <p role="status" className="p-5">正在查看本机助手…</p>;
+  if (!status || !Object.keys(status).length) return <ManualSettings section="resources" />;
+  return (
+    <main data-testid="settings-page" className="h-full overflow-auto bg-ra-workspace px-5 py-6">
+      <div className="mx-auto max-w-2xl">
+        <Link to="/settings" className={NOTE_LINK}>← 返回设置</Link>
+        <h1 className="mt-5 text-xl font-semibold text-ra-text">本机 AI 助手</h1>
+        <p className="mt-2 text-sm leading-6 text-ra-text-secondary">
+          已经在这台电脑上登录过？回到首页，点击想用的助手。无需在这里输入密码或密钥。
+        </p>
+        <ul className="my-5 divide-y divide-ra-border border-y border-ra-border">
+          {(["codex", "claude_code"] as const).map((key) => status[key] && (
+            <li key={key} className="py-4">
+              <h2 className="font-medium text-ra-text">{key === "codex" ? "Codex" : "Claude Code"}</h2>
+              <p className="mt-1 text-sm text-ra-text-secondary">{assistantState(status[key])}</p>
+              {status[key] === "managed_login_unavailable" && (
+                <p className="mt-1 text-sm text-ra-text-secondary">
+                  {key === "codex" ? "先用 ChatGPT 账号登录 Codex。" : "先打开 Claude Code，用 Claude 账号登录。"}
+                  登录后在首页点一次助手即可重新检查。
+                </p>
+              )}
+            </li>
+          ))}
+        </ul>
+        <Link to="/" className={NOTE_LINK}>回首页选择助手</Link>
+        <details className="mt-8">
+          <summary className="cursor-pointer text-sm text-ra-text-secondary">其他服务和手动设置</summary>
+          <ManualSettings section="resources" embedded />
+        </details>
+      </div>
+    </main>
+  );
+}
+
+function ManualSettings({ section, embedded = false }: { section: SettingsSection; embedded?: boolean }) {
   const lockedView: EditorView | null =
     section === "resources" ? "connection" : section === "models" ? "binding" : null;
   /* The model section is a read-only catalog: the host still stores
@@ -315,10 +359,11 @@ export function SettingsPage({ section = "all" }: { section?: SettingsSection })
   }
 
   const editorBusy = busy || accountAuthPending;
+  const Container = embedded ? "section" : "main";
 
   return (
-    <main
-      data-testid="settings-page"
+    <Container
+      data-testid={embedded ? "manual-settings" : "settings-page"}
       className={cn(
         "h-full overflow-auto bg-ra-workspace px-4 py-4 custom-scrollbar",
         "lg:px-7 lg:py-7",
@@ -333,7 +378,7 @@ export function SettingsPage({ section = "all" }: { section?: SettingsSection })
        * as if it were de-emphasised metadata.
        */}
       <div className="mx-auto flex w-full max-w-5xl flex-col gap-4">
-        {section !== "all" ? (
+        {section !== "all" && !embedded ? (
           <Link to="/settings" className="self-start text-sm text-ra-text-tertiary hover:text-ra-text hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent">
             ← 返回设置
           </Link>
@@ -576,7 +621,7 @@ export function SettingsPage({ section = "all" }: { section?: SettingsSection })
         {section === "all" ? <ResourceOverview /> : null}
         {section === "all" ? <AgentTeamEditor bindings={bindings} /> : null}
       </div>
-    </main>
+    </Container>
   );
 }
 

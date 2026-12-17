@@ -488,7 +488,8 @@ def admission(evidence, need, outstanding=(), *, now=None, freshness=600,
                          or selected.get("provenance") == "OFFICIAL_VIA_CLI")
     uncertain = not selected["fresh"]
     policy_source = (selected.get("source"), selected.get("provenance"))
-    verified_pro_plan = (policy_source == ("codex_session_log", "OFFICIAL_VIA_CLI") or (
+    verified_pro_plan = (policy_source in {("codex_session_log", "OFFICIAL_VIA_CLI"),
+                                           ("codex_app_server", "OFFICIAL_VIA_CLI")} or (
         policy_source == ("magpie", "EXTERNAL_MAGPIE") and selected.get("account_identified") is True
     ))
     weekly_only = (selected["fresh"] and verified_pro_plan and set(windows) == {"weekly"}
