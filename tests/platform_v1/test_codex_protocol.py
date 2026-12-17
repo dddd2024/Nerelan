@@ -612,10 +612,27 @@ def test_only_current_terminal_access_errors_identify_unavailable_assistants(err
 
 
 def test_login_diagnostic_only_applies_if_still_current_at_eof():
-    diagnostic = {"type": "error", "message": "Not logged in. Run codex login"}
-    parser = CodexJsonl()
+    diagnostic = {"type": "error", "message": "Not logged in. Run codex login. fixture-only-note"}
+    seen = []
+    parser = CodexJsonl(seen.append)
     parser.feed(wire(*START, diagnostic))
-    assert parser.finish().failure_classification == "codex_managed_login_unavailable"
+    turn = parser.finish()
+    assert turn.failure_classification == "codex_managed_login_unavailable"
+    assert "fixture-only-note" not in repr(turn) + repr(seen)
     recovered = CodexJsonl()
     recovered.feed(wire(*START, diagnostic, MESSAGE, DONE))
     assert recovered.finish().completed and not recovered.turn.failure_classification
+
+
+@pytest.mark.parametrize("event", [
+    {"type": "turn.failed", "message": "Temporary interruption fixture-only-note"},
+    {"type": "turn.failed", "error": "Temporary interruption fixture-only-note"},
+    {"type": "turn.failed", "error": {"statusCode": 503}},
+])
+def test_untyped_terminal_never_persists_free_text_or_borrows_a_stale_login_error(event):
+    seen = []
+    parser = CodexJsonl(seen.append)
+    parser.feed(wire(*START, {"type": "error", "message": "Not logged in"}, event))
+    turn = parser.finish()
+    assert turn.failure_classification == "codex_turn_failed"
+    assert "fixture-only-note" not in repr(turn) + repr(seen)

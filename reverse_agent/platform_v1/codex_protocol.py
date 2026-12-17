@@ -67,9 +67,7 @@ def _usage_limit_message(event: Mapping[str, Any] | None) -> str:
     """The bounded, redacted error message from an error/turn.failed event, or ''."""
     if not isinstance(event, Mapping):
         return ""
-    error = event.get("error", event)
-    if isinstance(error, str):
-        return public_text(error, _FAILURE_DETAIL_LIMIT)
+    error = event.get("error")
     if not isinstance(error, Mapping):
         return ""
     message = error.get("message")
@@ -416,6 +414,8 @@ class CodexJsonl:
             self._error_seen = True
             detail = _usage_limit_message(event)
             self._error_detail = detail
+            # A top-level CLI diagnostic may supply a fixed category only.
+            # Its arbitrary text stays out of the turn, events and stored failure.
             self._error_access = provider_access_failure(event.get("error", event), native="codex")
             self._error_fresh = True
         elif kind in {"turn.completed", "turn.failed"}:
@@ -425,11 +425,11 @@ class CodexJsonl:
                 terminal = _usage_limit_message(event)
                 error = event.get("error")
                 access = provider_access_failure(event.get("error", event), native="codex")
-                fallback = self._error_fresh and not (terminal or access or (
-                    isinstance(error, Mapping) and any(error.get(k) for k in ("code", "type", "status"))))
-                detail = self._error_detail if fallback else terminal
-                if fallback:
-                    access = self._error_access
+                detail = terminal
+                empty_error = not error or (isinstance(error, Mapping) and not any(error.values()))
+                if (self._error_fresh and empty_error and not access
+                        and not any(event.get(key) for key in ("message", "msg", "code", "status", "statusCode", "status_code"))):
+                    detail, access = self._error_detail, self._error_access
                 from .model_availability import provider_terminal_pool_no_match
                 self.turn.terminal_pool_no_match = provider_terminal_pool_no_match(terminal)
                 if detail and usage_limit_hit(detail):
