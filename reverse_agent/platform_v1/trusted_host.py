@@ -3483,9 +3483,12 @@ class CombinedTrustedHost:
             self._pool_monitor = self._build_pool_monitor()
             if os.environ.get("REVERSE_AGENT_MULTI_ACCOUNT_ENABLED") == "1":
                 self._pool_monitor.start()
+            from .project_picker import choose_local_project
             task_handler = _task_handler_factory(
                 self._task_store,
                 self._router,
+                project_picker=(choose_local_project if os.name == "nt" and
+                                os.environ.get("REVERSE_AGENT_TRUSTED_CLIENT_UI") == "1" else None),
                 allowed_origin=self._allowed_origin,
                 lease_provider=self._lease_provider_factory(),
                 binding_resolver=binding_resolver,

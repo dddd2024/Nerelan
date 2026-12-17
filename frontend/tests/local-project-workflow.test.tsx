@@ -2,10 +2,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { renderWithProviders } from "./test-utils";
+import { GoalReviewEditor } from "@/components/goal-review-editor";
+import type { PlatformGoal } from "@/lib/platform-client";
 import { GoalComposer } from "@/components/goal-composer";
 import { TaskDetail } from "@/components/task-detail";
 import { useTask } from "@/hooks/use-task";
 import {
+  chooseLocalProject,
+  fetchProjectCatalog,
   deliverLocalTask,
   fetchRegisteredProjects,
   LocalDeliveryRefusal,
@@ -15,6 +19,10 @@ vi.mock("@/hooks/use-model-access", () => {
   const data = [{ bindingId: "available-opencode", name: "Available model", executorId: "opencode", enabled: true }];
   return { useBindings: () => ({ data, isLoading: false }) };
 });
+
+vi.mock("@/hooks/use-repositories", () => ({
+  useRepositories: () => ({ data: [], isError: true }),
+}));
 
 const TASK_ID = "task-local-1858";
 const LOCAL_REPO = "local-owner/app";
@@ -76,14 +84,20 @@ interface HostOptions {
   task?: Record<string, unknown> | (() => Record<string, unknown>);
   delivery?: Response | (() => Response | Promise<Response>);
   otherTask?: Record<string, unknown>;
+  projects?: Record<string, unknown>;
+  choose?: () => Response | Promise<Response>;
 }
 
-function stubHost({ task = taskResponse(), delivery, otherTask }: HostOptions = {}) {
+function stubHost({ task = taskResponse(), delivery, otherTask, projects = PROJECTS, choose }: HostOptions = {}) {
   const deliverBodies: unknown[] = [];
   const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = String(input);
     const method = init?.method ?? "GET";
-    if (url.endsWith("/api/projects") && method === "GET") return jsonResponse(PROJECTS);
+    if (url.endsWith("/api/projects") && method === "GET") return jsonResponse(projects);
+    if (url.endsWith("/api/projects/choose-local") && method === "POST") {
+      if (!choose) throw new Error("unexpected picker");
+      return choose();
+    }
     if (url.endsWith(`/api/tasks/${TASK_ID}/deliver-local`) && method === "POST") {
       deliverBodies.push(JSON.parse(String(init?.body ?? "null")));
       if (!delivery) throw new Error("unexpected delivery");
@@ -297,5 +311,130 @@ describe("Task detail local delivery", () => {
     // Let the project list settle into the render before asserting absence.
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(screen.queryByTestId("task-local-delivery")).not.toBeInTheDocument();
+  });
+});
+
+const CHOSEN = {
+  project: { repository: "LocalOwner/ExactName", repo_dir: "D:/work/chosen", mode: "local", default_branch: "main" },
+  validation_label: "npm test",
+};
+
+describe("local project picker", () => {
+  it.each([undefined, false, "true", true])("requires boolean capability %s", async (capability) => {
+    stubHost({ projects: { ...PROJECTS, can_choose_local: capability } });
+    expect((await fetchProjectCatalog()).canChooseLocal).toBe(capability === true);
+  });
+
+  it.each([{}, { can_choose_local: false }, { can_choose_local: "true" }])("hides unavailable capability %j", async (capability) => {
+    const { fetchMock } = stubHost({ projects: { projects: [], ...capability } });
+    renderWithProviders(<GoalComposer busy={false} onSubmit={vi.fn()} />);
+    await waitFor(() => expect(fetchMock).toHaveBeenCalled());
+    expect(screen.queryByRole("button", { name: "选择本地项目" })).not.toBeInTheDocument();
+  });
+
+  it("keeps mock mode offline and without picker capability", async () => {
+    vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "");
+    const { fetchMock } = stubHost();
+    expect(await fetchProjectCatalog()).toEqual({ projects: [], canChooseLocal: false });
+    await expect(chooseLocalProject()).rejects.toThrow("系统项目选择窗口不可用");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("hides the picker in compact mode even when available", async () => {
+    stubHost({ projects: { ...PROJECTS, can_choose_local: true } });
+    renderWithProviders(<GoalComposer compact busy={false} onSubmit={vi.fn()} />);
+    await screen.findByTestId("goal-composer-projects");
+    expect(screen.queryByRole("button", { name: "选择本地项目" })).not.toBeInTheDocument();
+  });
+
+  it("posts only {}, prevents duplicate operations and selects the exact identity without submitting", async () => {
+    let finish!: (response: Response) => void;
+    const pending = new Promise<Response>((resolve) => { finish = resolve; });
+    const projects = { ...PROJECTS, can_choose_local: true };
+    const { fetchMock } = stubHost({ projects, choose: () => pending });
+    const onSubmit = vi.fn(async () => {});
+    const onConfigurationReady = vi.fn();
+    const goal: PlatformGoal = {
+      id: "goal-chosen", title: "Chosen project", objective: "Keep the objective", repository: CHOSEN.project.repository,
+      status: "DRAFT", revision: 1, spec_markdown: "", plan_markdown: "", tasks: [], acceptance_criteria: [],
+      artifact_digest: "", executor_kind: "opencode", orchestration_mode: "agent_team", binding_ref: "",
+      task_links: [], window_id: "", created_at: "now", updated_at: "now",
+    };
+    const user = userEvent.setup();
+    renderWithProviders(<>
+      <GoalComposer busy={false} onSubmit={onSubmit} />
+      <GoalReviewEditor goal={goal} busy={false} onEditingChange={vi.fn()}
+        onConfigurationReady={onConfigurationReady} onSaveConfiguration={vi.fn()} onSavePlan={vi.fn()} />
+    </>);
+    await user.type(screen.getByLabelText("描述最终目标"), "保留用户输入的项目需求");
+    const button = await screen.findByRole("button", { name: "选择本地项目" });
+    await user.dblClick(button);
+    expect(button).toBeDisabled();
+    expect(screen.getByRole("status")).toHaveTextContent("请在系统窗口选择");
+    expect(screen.getByLabelText("创建并审阅目标")).toBeDisabled();
+    const registered = { ...CHOSEN.project, validation_commands: [], validation_label: CHOSEN.validation_label };
+    projects.projects = [...PROJECTS.projects, registered];
+    finish(jsonResponse(CHOSEN));
+    await waitFor(() => expect(screen.getByLabelText("仓库")).toHaveValue(CHOSEN.project.repository));
+    expect(screen.getByLabelText("描述最终目标")).toHaveValue("保留用户输入的项目需求");
+    expect(screen.getByTestId("goal-composer-local-project")).toHaveTextContent(CHOSEN.project.repo_dir);
+    expect(screen.getByTestId("goal-composer-local-project")).toHaveTextContent(CHOSEN.validation_label);
+    expect(screen.getByTestId("goal-composer-projects").querySelectorAll("option")).toHaveLength(2);
+    const calls = fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/choose-local"));
+    expect(calls).toHaveLength(1);
+    expect(calls[0][1]).toEqual({ method: "POST", headers: { Accept: "application/json", "Content-Type": "application/json" }, body: "{}" });
+    expect(fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/api/projects")).length).toBeGreaterThan(1);
+    expect(onSubmit).not.toHaveBeenCalled();
+    await waitFor(() => expect(onConfigurationReady).toHaveBeenLastCalledWith(true, ""));
+    await user.click(screen.getByLabelText("创建并审阅目标"));
+    expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ repository: CHOSEN.project.repository, objective: "保留用户输入的项目需求" }));
+  });
+
+  it("leaves the persisted draft unchanged on cancellation", async () => {
+    stubHost({ projects: { ...PROJECTS, can_choose_local: true }, choose: () => jsonResponse({ project: null }) });
+    const user = userEvent.setup();
+    renderWithProviders(<GoalComposer busy={false} onSubmit={vi.fn()} />);
+    await user.type(screen.getByLabelText("描述最终目标"), "取消后仍保留这个需求");
+    const before = window.sessionStorage.getItem("nerelan.goal-composer.draft.v1");
+    await user.click(await screen.findByRole("button", { name: "选择本地项目" }));
+    await waitFor(() => expect(screen.getByRole("button", { name: "选择本地项目" })).toBeEnabled());
+    expect(window.sessionStorage.getItem("nerelan.goal-composer.draft.v1")).toBe(before);
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+  });
+
+  it.each([
+    ["project_picker_unavailable", "系统项目选择窗口不可用"],
+    ["project_picker_busy", "已有项目选择窗口打开"],
+    ["project_picker_timeout", "项目选择已超时"],
+    ["repository_workspace_invalid", "可用的 Git 项目"],
+    ["project_workspace_conflict", "已有登记冲突"],
+    ["local_project_head_required", "尚无提交"],
+    ["project_validation_unavailable", "验证配置"],
+    ["unknown_error", "检查主机状态后重试"],
+  ])("shows actionable %s without changing the draft", async (error, message) => {
+    stubHost({ projects: { ...PROJECTS, can_choose_local: true }, choose: () => jsonResponse({ error }, 409) });
+    const user = userEvent.setup();
+    renderWithProviders(<GoalComposer busy={false} onSubmit={vi.fn()} />);
+    await user.type(screen.getByLabelText("描述最终目标"), "错误后保留用户需求");
+    const before = window.sessionStorage.getItem("nerelan.goal-composer.draft.v1");
+    await user.click(await screen.findByRole("button", { name: "选择本地项目" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(message);
+    expect(window.sessionStorage.getItem("nerelan.goal-composer.draft.v1")).toBe(before);
+  });
+
+  it.each([
+    {}, { project: [] }, { ...CHOSEN, validation_label: undefined },
+    { ...CHOSEN, project: { ...CHOSEN.project, mode: "github" } },
+    { ...CHOSEN, project: { ...CHOSEN.project, repository: "invalid" } },
+    { ...CHOSEN, project: { ...CHOSEN.project, repo_dir: "" } },
+    { ...CHOSEN, project: { ...CHOSEN.project, default_branch: "" } },
+  ])("rejects malformed success %j", async (payload) => {
+    stubHost({ choose: () => jsonResponse(payload) });
+    await expect(chooseLocalProject()).rejects.toThrow("主机返回的项目无效");
+  });
+
+  it("reports a transport failure with a retry instruction", async () => {
+    stubHost({ choose: () => { throw new TypeError("network"); } });
+    await expect(chooseLocalProject()).rejects.toThrow("检查桌面服务后重试");
   });
 });

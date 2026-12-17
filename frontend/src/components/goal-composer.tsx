@@ -6,7 +6,7 @@ import {
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useBindings } from "@/hooks/use-model-access";
-import { useRegisteredProjects } from "@/hooks/use-projects";
+import { useChooseLocalProject, useRegisteredProjects } from "@/hooks/use-projects";
 import type { StartGoalInput } from "@/lib/goal-start-operation";
 import { cn } from "@/lib/cn";
 import { localProjects } from "@/lib/project-client";
@@ -139,6 +139,8 @@ export function GoalComposer({
 
   const bindingsQuery = useBindings();
   const projectsQuery = useRegisteredProjects();
+  const picker = useChooseLocalProject();
+  const pickingRef = useRef(false);
   // Host-registered local projects; picking one keeps its exact owner/repo identity.
   const registeredLocalProjects = useMemo(() => localProjects(projectsQuery.data), [projectsQuery.data]);
   const selectedLocalProject = registeredLocalProjects.find(
@@ -196,7 +198,7 @@ export function GoalComposer({
     objectiveLength >= 8 &&
     repositoryReady &&
     !bindingMissing &&
-    !busy;
+    !busy && !picker.isPending;
 
   /*
    * A disabled submit button with no stated reason is a dead end: the user
@@ -285,6 +287,27 @@ export function GoalComposer({
           <Settings2 className="h-4 w-4" aria-hidden="true" />
           高级
         </button>
+        {!compact && projectsQuery.canChooseLocal ? (
+          <button
+            type="button"
+            disabled={busy || picker.isPending}
+            className="h-9 shrink-0 rounded-lg px-2 text-xs text-ra-text-secondary hover:bg-ra-light/60 hover:text-ra-text focus-visible:ring-2 focus-visible:ring-ra-accent disabled:opacity-50"
+            onClick={async () => {
+              if (busy || pickingRef.current) return;
+              pickingRef.current = true;
+              try {
+                const result = await picker.mutateAsync();
+                if (result) editDraft({ repository: result.repository });
+              } catch {
+                // The mutation exposes an actionable error below without changing the draft.
+              } finally {
+                pickingRef.current = false;
+              }
+            }}
+          >
+            选择本地项目
+          </button>
+        ) : null}
         <span data-testid="goal-composer-execution-summary" className="min-w-0 flex-1 truncate text-xs text-ra-text-tertiary" title={executionSummary}>
           {draft.repository}{compact ? "" : ` · ${executionSummary}`}
         </span>
@@ -305,6 +328,11 @@ export function GoalComposer({
         </button>
       </div>
 
+      {picker.isPending ? (
+        <p role="status" className="px-3 pb-2 text-xs text-ra-text-secondary">请在系统窗口选择本地 Git 项目，或取消选择。</p>
+      ) : picker.error ? (
+        <p role="alert" className="px-3 pb-2 text-xs text-ra-status-warning">{picker.error.message}</p>
+      ) : null}
       {blockedReason ? (
         <p
           id="goal-composer-blocked"
@@ -337,6 +365,7 @@ export function GoalComposer({
               <GitBranch className="h-3.5 w-3.5" aria-hidden="true" />
               <input
                 aria-label="仓库"
+                disabled={picker.isPending}
                 value={draft.repository}
                 list={registeredLocalProjects.length ? "goal-composer-projects" : undefined}
                 onChange={(event) => editDraft({ repository: event.target.value })}
@@ -355,6 +384,7 @@ export function GoalComposer({
             {selectedLocalProject ? (
               <span data-testid="goal-composer-local-project" className="min-w-0 max-w-full break-all text-xs text-ra-text-tertiary" title={selectedLocalProject.repoDir}>
                 本地项目：{selectedLocalProject.repoDir}
+                {selectedLocalProject.validationLabel && <> · {selectedLocalProject.validationLabel}</>}
               </span>
             ) : null}
             <div id="goal-composer-advanced" hidden={!optionsOpen} className={cn("flex-wrap items-center gap-2", optionsOpen ? "flex" : "hidden")}>

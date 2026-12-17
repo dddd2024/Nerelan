@@ -148,6 +148,7 @@ def deliver_local_workspace(
     repo_dir: str | Path,
     delivery_root: str | Path,
     validation_commands: Sequence[Sequence[str]] = (),
+    validation_profile: str = "",
     target_branch: str = "",
     validation_timeout_seconds: int = 300,
     allow_unvalidated: bool = False,
@@ -217,6 +218,11 @@ def deliver_local_workspace(
         for raw_cmd in validation_commands
     ]
     normalized_cmds = [cmd for cmd in normalized_cmds if cmd]
+    if validation_profile:
+        from .repository_workspace import PROJECT_CHECKS
+        if normalized_cmds or validation_profile not in PROJECT_CHECKS:
+            return LocalDeliveryResult("FAILED", "project_validation_unavailable", goal_id, task_id, task.repository)
+        normalized_cmds = [(PROJECT_CHECKS[validation_profile],)]
     if not normalized_cmds and not allow_unvalidated:
         return LocalDeliveryResult("FAILED", "validation_commands_required", goal_id, task_id, task.repository)
 
@@ -263,29 +269,33 @@ def deliver_local_workspace(
     # 1. Run deterministic validation commands and persist ValidationCommand evidence.
     for cmd in normalized_cmds if recorded is None else ():
         t0 = time.monotonic()
-        try:
-            proc = subprocess.run(
-                list(cmd),
-                cwd=str(wt),
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=validation_timeout_seconds,
-                check=False,
-            )
-            rc = proc.returncode
-            out_ex = _decode_excerpt(proc.stdout)
-            err_ex = _decode_excerpt(proc.stderr)
-        except subprocess.TimeoutExpired as exc:
-            rc = -1
-            out_ex = _decode_excerpt(exc.stdout, 500)
-            err_ex = f"timeout_after_{validation_timeout_seconds}s"
-        except OSError as exc:
-            rc = -1
-            out_ex = ""
-            err_ex = f"os_error:{type(exc).__name__}"
+        if validation_profile:
+            from .functional_validation import check_local_delivery
+            rc, out_ex, err_ex = check_local_delivery(validation_profile, wt, head_sha)
+        else:
+            try:
+                proc = subprocess.run(
+                    list(cmd),
+                    cwd=str(wt),
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=validation_timeout_seconds,
+                    check=False,
+                )
+                rc = proc.returncode
+                out_ex = _decode_excerpt(proc.stdout)
+                err_ex = _decode_excerpt(proc.stderr)
+            except subprocess.TimeoutExpired as exc:
+                rc = -1
+                out_ex = _decode_excerpt(exc.stdout, 500)
+                err_ex = f"timeout_after_{validation_timeout_seconds}s"
+            except OSError as exc:
+                rc = -1
+                out_ex = ""
+                err_ex = f"os_error:{type(exc).__name__}"
         dur_ms = int((time.monotonic() - t0) * 1000)
         outcome = ValidationCommandOutcome(cmd, rc, dur_ms, out_ex, err_ex)
         outcomes.append(outcome)

@@ -1227,6 +1227,31 @@ def _run_check(check: Mapping[str, str], root: Path) -> dict[str, Any]:
         return result
 
 
+def check_local_delivery(profile: str, root: Path, head: str) -> tuple[int, str, str]:
+    """Run a project-selected catalog check without claiming plan-level verification."""
+    check = {"profile_id": profile, "working_directory": "."}
+    if profile not in _CATALOG:
+        return -1, "", "project_validation_unavailable"
+    try:
+        _, tree, _, hygiene = _snapshot_workspace(root, head)
+        if hygiene["exit_code"]:
+            return -1, "", "functional_patch_hygiene_failed"
+        _require_reviewed_runner_inputs(check, root, tree)
+        observed = _run_check(check, root)
+        if git_output(root, "rev-parse", "HEAD") != head or _snapshot_workspace(root, head)[1] != tree:
+            return -1, "", "functional_artifact_changed_during_checks"
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, TaskStoreError) as exc:
+        reason = str(exc).split(":", 1)[0] if isinstance(exc, TaskStoreError) else "functional_observation_failed"
+        return -1, "", reason
+    report = observed["test_report"]
+    summary = f"通过 {report['passed']}，失败 {report['failed']}，跳过 {report['skipped']}"
+    if observed["timed_out"]:
+        return -1, summary, "check_timeout"
+    if observed["exit_code"] or not report["accepted"]:
+        return observed["exit_code"] or 1, summary, "functional_check_failed" if report["failed"] else "functional_check_not_run"
+    return 0, summary, ""
+
+
 def _failure_item(case: Any, problem: Any) -> dict[str, str]:
     name = "::".join(part for part in (case.get("classname", ""), case.get("name", "")) if part)
     lines = (problem.text or "").strip().splitlines()

@@ -13,6 +13,7 @@ from reverse_agent.platform_v1.repository_workspace import (
     RepositoryWorkspaceError,
     list_project_workspaces,
     register_project_workspace,
+    register_desktop_project,
     resolve_repository_workspace,
     unregister_project_workspace,
 )
@@ -294,7 +295,57 @@ def test_security_guards_downgrade_confinement_traversal_and_missing_validator(t
         _git(["worktree", "remove", "--force", str(wt)], other_repo)
 
 
-def test_http_projects_and_deliver_local_endpoints(tmp_path: Path, monkeypatch):
+def test_native_selection_preserves_identity_and_existing_checks(tmp_path: Path):
+    reg = tmp_path / "projects.json"
+    a, b = (_init_repo(tmp_path / name / "练习") for name in ("a", "b"))
+    first = register_desktop_project(reg, str(a), "")
+    second = register_desktop_project(reg, str(b), "npm_test")
+    assert first.repository.startswith("local/") and second.repository != first.repository
+    assert register_desktop_project(reg, str(a), "python_pytest").repository == first.repository
+    assert register_desktop_project(reg, str(a), "").validation_profile == "python_pytest"
+    before = reg.read_bytes()
+    with pytest.raises(RepositoryWorkspaceError, match="project_workspace_conflict"):
+        register_desktop_project(reg, str(a), "npm_test")
+    with pytest.raises(RepositoryWorkspaceError, match="project_already_registered"):
+        register_project_workspace(reg, repository=first.repository, repo_dir=b, create_only=True)
+    with pytest.raises(RepositoryWorkspaceError, match="project_validation_unavailable"):
+        register_desktop_project(reg, str(a), "custom")
+    (a / "sub").mkdir()
+    with pytest.raises(RepositoryWorkspaceError, match="repository_workspace_invalid"):
+        register_desktop_project(reg, str(a / "sub"), "")
+    _git(["init", "empty"], tmp_path)
+    with pytest.raises(RepositoryWorkspaceError, match="local_project_head_required"):
+        register_desktop_project(reg, str(tmp_path / "empty"), "")
+    assert reg.read_bytes() == before
+
+
+def test_native_selection_does_not_repurpose_registered_projects(tmp_path: Path):
+    reg = tmp_path / "projects.json"
+    a = _init_repo(tmp_path / "github", origin_url="https://github.com/test/demo.git")
+    b = _init_repo(tmp_path / "app")
+    register_project_workspace(reg, repository="test/demo", repo_dir=a, mode="github")
+    existing = register_project_workspace(reg, repository="me/app", repo_dir=b, validation_commands=[["my-check"]])
+    before = reg.read_bytes()
+    for root in (a, b):
+        with pytest.raises(RepositoryWorkspaceError, match="project_workspace_conflict"):
+            register_desktop_project(reg, str(root), "python_pytest")
+    assert register_desktop_project(reg, str(b), "") == existing
+    assert reg.read_bytes() == before
+
+
+def test_delivery_check_requires_real_tests_and_unchanged_result(tmp_path: Path):
+    from reverse_agent.platform_v1.functional_validation import check_local_delivery
+
+    repo = _init_repo(tmp_path / "app")
+    head = _git(["rev-parse", "HEAD"], repo)
+    (repo / "test_app.py").write_text("def test_skip():\n    import pytest\n    pytest.skip()\n")
+    assert check_local_delivery("python_pytest", repo, head)[0] != 0
+    (repo / "test_app.py").write_text("def test_edit():\n    open('app.py', 'w').close()\n")
+    assert check_local_delivery("python_pytest", repo, head)[2] == "functional_artifact_changed_during_checks"
+
+
+@pytest.mark.parametrize("use_picker", [True, False])
+def test_http_projects_and_deliver_local_endpoints(tmp_path: Path, monkeypatch, use_picker: bool):
     import threading
     import urllib.error
     import urllib.request
@@ -340,6 +391,18 @@ def test_http_projects_and_deliver_local_endpoints(tmp_path: Path, monkeypatch):
             return err.code, json.loads(err.read().decode("utf-8"))
 
     try:
+        picker = "/api/projects/choose-local"
+        assert req("GET", "/api/projects")[1]["can_choose_local"] is False
+        assert req("POST", picker, {})[0] == 503
+        choices = iter([None, (str(repo), "python_pytest")])
+        handler_cls.project_picker = staticmethod(lambda: next(choices))
+        assert req("GET", "/api/projects")[1]["can_choose_local"] is True
+        for key in ("repo_dir", "repository", "validation_profile", "validation_commands", "allow_unvalidated"):
+            assert req("POST", picker, {key: "anything"})[0] == 400
+        assert req("POST", picker, {}) == (200, {"project": None})
+        assert not reg.exists()
+        assert req("POST", "/api/projects", {"validation_profile": "python_pytest"})[0] == 403
+
         # 1. POST /api/projects rejects shell validation_commands from HTTP (403)
         code, body = req("POST", "/api/projects", {
             "repository": "local/httpproj",
@@ -382,16 +445,34 @@ def test_http_projects_and_deliver_local_endpoints(tmp_path: Path, monkeypatch):
             code, body = req("POST", f"/api/tasks/{task.id}/deliver-local", {})
             assert code == 409 and body["reason"] == "validation_commands_required", (code, body)
 
-            # 5c. Host configures validation_commands -> HTTP deliver-local runs them and returns 200 DELIVERED
-            register_project_workspace(
-                reg,
-                repository="local/httpproj",
-                repo_dir=repo,
-                mode="local",
-                validation_commands=[[sys.executable, "-c", "print('http-ok')"]],
-            )
+            if use_picker:
+                # Native selection can finish configuring an existing local registration.
+                code, result = req("POST", picker, {})
+                assert code == 200 and result["project"]["repository"] == "local/httpproj"
+                assert "validation_commands" not in result["project"]
+                assert "pytest" in result["validation_label"]
+                assert req("POST", "/api/projects/unregister", {"repository": "local/httpproj"})[0] == 403
+                route = f"/api/tasks/{task.id}/deliver-local"
+                assert req("POST", route, {"validation_profile": ""})[0] == 403
+                code, result = req("POST", route, {})
+                assert code == 409 and result["reason"] == "validation_command_failed", result
+                assert result["validations"][0]["returncode"] != 0
+                (wt / "app.py").write_text("def add(a, b):\n    return b + a\n", encoding="utf-8")
+            else:
+                # 5c. Host configures validation_commands -> HTTP deliver-local runs them and returns 200 DELIVERED
+                register_project_workspace(
+                    reg,
+                    repository="local/httpproj",
+                    repo_dir=repo,
+                    mode="local",
+                    validation_commands=[[sys.executable, "-c", "print('http-ok')"]],
+                )
             code, body = req("POST", f"/api/tasks/{task.id}/deliver-local", {})
             assert code == 200 and body["status"] == "DELIVERED", (code, body)
+            if use_picker:
+                assert "通过 1" in body["validations"][0]["stdout_excerpt"]
+            else:
+                assert "http-ok" in body["validations"][0]["stdout_excerpt"]
             assert body["branch"].startswith("nerelan/")
             assert Path(body["patch_path"]).exists()
             assert Path(body["manifest_path"]).name == f"{task.id}.manifest.json"
