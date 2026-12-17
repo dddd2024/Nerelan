@@ -189,6 +189,24 @@ def _local_once(control, task) -> bool:
                 == GoalService._derive_tasks(goal, goal.acceptance_criteria))
 
 
+def desktop_owns_recovery(store, task_id: str) -> bool:
+    """A timer must not erase a desktop worker's identity before the exit check."""
+    if os.environ.get("REVERSE_AGENT_TRUSTED_CLIENT_UI") != "1":
+        return False
+    task = store.get_task(task_id, event_limit=0)
+    if task.executor_kind not in {"codex", "claude_code"} or task.orchestration_mode != "single":
+        return False
+    control = store._research_lease_control()
+    if not control or not store._conn.execute(
+            "SELECT 1 FROM platform_coordinator_claims WHERE task_id=? AND status='ACTIVE'", (task_id,)).fetchone():
+        return False
+    try:
+        return _local_once(control, task)
+    except (ValueError, RuntimeError, OSError, TaskStoreError):
+        # Preserve the owner on a temporary registry read failure.
+        return control.single_run_for_task(task_id, settled=True)
+
+
 @contextmanager
 def desktop_execution(control, task_id):
     """Offer stop only while our local coordinator owns this once-only native task."""
@@ -285,13 +303,12 @@ def _close_dead_attempt(control, claim, root) -> bool:
             return False
         run = runs[0]
         released = (task.status in {"FAILED", "BLOCKED"} and not run["lease_owner"]
-                    and not run["lease_expiry_ms"] and run["recovery_classification"] == "normal")
+                    and not run["lease_expiry_ms"] and run["recovery_classification"] in {"normal", "orphan_stale_lease"})
         if (run["execution_id"] != task.execution_id or run["repository_base_sha"] != task.branch
                 or run["worktree_head_sha"] != task.branch
                 or not _SHA.fullmatch(task.branch) or prepared_base(task, str(root)) != task.branch
                 or Path(run["worktree_path"]).resolve() != root
-                or (not released and (run["lease_owner"], run["recovery_classification"]) not in {
-                    (owner, "normal"), ("", "orphan_stale_lease")})
+                or (not released and (run["lease_owner"] != owner or run["recovery_classification"] != "normal"))
                 or conn.execute("SELECT 1 FROM quota_partial_checkpoints WHERE run_id=?", (run["run_id"],)).fetchone()):
             return False
         ops = conn.execute("SELECT * FROM durable_external_operations WHERE task_id=?", (task_id,)).fetchall()
@@ -319,7 +336,9 @@ def _close_dead_attempt(control, claim, root) -> bool:
 
 
 def recover_desktop_drafts(control, workspace_root) -> tuple[str, ...]:
-    """Recover only a vanished native desktop worker. Never launch an executor here."""
+    """Recover vanished jobs or missing stop snapshots. Never launch an executor here."""
+    from .goal_service import _stranded_source_refusal
+    from .unknown_claim_isolation import held_task
     if os.environ.get("REVERSE_AGENT_TRUSTED_CLIENT_UI") != "1" or not os.environ.get("REVERSE_AGENT_PROJECT_REGISTRY"):
         return ()
     store = control.task_store
@@ -327,22 +346,34 @@ def recover_desktop_drafts(control, workspace_root) -> tuple[str, ...]:
     with store._lock:
         claims = store._conn.execute(
             "SELECT c.* FROM platform_coordinator_claims c JOIN platform_autonomous_windows w ON c.window_id=w.id "
-            "WHERE c.status='ACTIVE' AND w.max_tasks=1 AND w.max_retries=0").fetchall()
+            "JOIN tasks t ON t.id=c.task_id WHERE w.max_tasks=1 AND w.max_retries=0 AND "
+            "(c.status='ACTIVE' OR (c.status='COMPLETE' AND t.failure_classification='desktop_stopped' "
+            "AND t.status='FAILED' AND NOT EXISTS (SELECT 1 FROM task_evidence e WHERE "
+            "e.task_id=c.task_id AND e.category='LocalDraft' AND e.label=t.execution_id)))").fetchall()
     for claim in claims:
         tid = claim["task_id"]
         try:
-            if not _host_exited(claim["owner"]) or not _local_once(control, store.get_task(tid, event_limit=0)):
+            if not _local_once(control, store.get_task(tid, event_limit=0)):
                 continue
-            root = Path(workspace_root).resolve() / tid
-            if not _close_dead_attempt(control, claim, root):
+            if claim["status"] == "COMPLETE":
+                # Execution is already accounted for. A transient snapshot failure
+                # must not force replay of the assistant or a second settlement.
+                with store._lock:
+                    if held_task(store._conn, tid) or _stranded_source_refusal(store._conn, tid):
+                        continue
+            elif (not _host_exited(claim["owner"])
+                  or not _close_dead_attempt(control, claim, Path(workspace_root).resolve() / tid)):
                 continue
             # Keep the claim until the snapshot is durable. A second interrupted recovery
             # can repeat this step without dispatching or charging another attempt.
             preserve_desktop_draft(control, store.get_task(tid), workspace_root)
-            control._finalize_task_claim(
-                window_id=claim["window_id"], task_id=tid, owner=claim["owner"], epoch=claim["epoch"],
-                claim_status="FAILED", count_completion=False, receipt_reason="desktop_session_ended",
-                receipt_result="interrupted")
+            if draft_record(store.get_task(tid, event_limit=0)) is None:
+                continue
+            if claim["status"] == "ACTIVE":
+                control._finalize_task_claim(
+                    window_id=claim["window_id"], task_id=tid, owner=claim["owner"], epoch=claim["epoch"],
+                    claim_status="FAILED", count_completion=False, receipt_reason="desktop_session_ended",
+                    receipt_result="interrupted")
             control.refresh_goal_status(control.goal_id_for_task(tid))
             recovered.append(tid)
         except (OSError, RuntimeError, ValueError, TaskStoreError):

@@ -722,3 +722,22 @@ def test_desktop_stop_after_edit_ends_only_this_native_child_and_preserves_file(
     assert not result.success and result.failure_classification == "desktop_stopped"
     assert edit.read_bytes() == b"keep" and not (repo / "partial.txt").exists()
     assert len(children) == 1 and children[0].poll() is not None
+
+
+def test_accepted_stop_at_native_eof_cannot_turn_into_success(repository, tmp_path, monkeypatch):
+    from threading import Event
+    repo, base = repository
+    executor, launched = fixture_executor(repo, base, SUCCESS_SCRIPT)
+    signal = Event()
+    store = SimpleNamespace(get_task=lambda _: SimpleNamespace(title="Fixture"), desktop_stop=signal)
+    original = executor._stream
+
+    def stop_at_eof(*args, **kwargs):
+        code = original(*args, **kwargs)
+        signal.set()
+        return code
+
+    monkeypatch.setattr(executor, "_stream", stop_at_eof)
+    result = executor.execute("native-1", store, workspace_root=str(tmp_path / "workspaces"))
+    assert result.failure_classification == "desktop_stopped" and not result.success
+    assert launched[0].poll() is not None

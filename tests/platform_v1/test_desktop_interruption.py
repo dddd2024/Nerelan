@@ -81,7 +81,8 @@ def test_recovery_after_host_exit_or_simulated_reboot_never_redelivers(active, e
         a.store._conn.execute("UPDATE platform_coordinator_claims SET expires_at_ms=1")
         a.store._reconcile_expired_runs(now_ms=10, max_age_ms=5)
         a.control.active_windows(now="2099-01-01T00:00:00Z")
-        assert a.store.get_task(a.tid).status == "INTERRUPTED"
+        assert a.store.get_task(a.tid).status == "RUNNING"
+        assert a.store._conn.execute("SELECT lease_owner FROM durable_runs").fetchone()[0] == a.owner
     assert local_drafts.recover_desktop_drafts(a.control, a.root) == (a.tid,)
     assert not local_drafts.recover_desktop_drafts(a.control, a.root)
     assert a.store.count_tasks() == 1
@@ -178,3 +179,82 @@ def test_only_confirmed_stop_releases_lease_and_offers_immediate_continuation(ac
         assert offer["issue"] == "stopped" and offer["file_count"] == 1
     else:
         assert not offer
+
+
+def _reconcile_coordinator(a):
+    from reverse_agent.platform_v1.task_runtime import ExecutorRouter
+    from reverse_agent.platform_v1.unattended_coordinator import UnattendedCoordinator
+    coordinator = UnattendedCoordinator(store=a.store, control_store=a.control, autonomy=None,
+                                        router=ExecutorRouter(), workspace_root=a.root)
+    return coordinator.reconcile(fail_closed_on_durable=True)
+
+
+@pytest.mark.parametrize("owner", ["alive", "unknown", "different"])
+def test_full_reconciliation_preserves_original_owner_on_an_expired_unproven_run(active, monkeypatch, owner):
+    a = active
+    durable_owner = "coordinator-98765-99999999" if owner == "different" else a.owner
+    a.store._conn.execute("UPDATE durable_runs SET lease_owner=?,lease_expiry_ms=1", (durable_owner,))
+    a.store._conn.execute("UPDATE platform_coordinator_claims SET expires_at_ms=1")
+    if owner == "unknown":
+        a.store._conn.execute("UPDATE platform_coordinator_claims SET owner='unknown'")
+    monkeypatch.setattr(local_drafts, "_host_exited", lambda candidate: owner == "different" and candidate == a.owner)
+    _reconcile_coordinator(a)
+    assert a.store.get_task(a.tid).status == "RUNNING"
+    row = a.store._conn.execute("SELECT lease_owner,recovery_classification FROM durable_runs").fetchone()
+    assert tuple(row) == (durable_owner, "normal")
+    assert a.store._conn.execute("SELECT state FROM durable_external_operations").fetchone()[0] == "PENDING"
+    assert a.store._conn.execute("SELECT status FROM platform_coordinator_claims").fetchone()[0] == "ACTIVE"
+
+
+@pytest.mark.parametrize("fault", ["git", "sqlite"])
+def test_transient_capture_failure_keeps_the_recovery_point_and_retries_only_capture(active, monkeypatch, fault):
+    a = active
+    monkeypatch.setattr(local_drafts, "_host_exited", lambda _: True)
+
+    def fail(*args, **kwargs):
+        raise OSError("temporary storage error")
+
+    with monkeypatch.context() as first:
+        if fault == "git":
+            first.setattr(local_drafts, "_snapshot_workspace", fail)
+        else:
+            first.setattr(a.store, "_bind_artifact_evidence", fail)
+        assert not local_drafts.recover_desktop_drafts(a.control, a.root)
+        assert not local_drafts.draft_record(a.store.get_task(a.tid))
+        assert a.store._conn.execute("SELECT status FROM platform_coordinator_claims").fetchone()[0] == "ACTIVE"
+        assert "assistant_recovery" not in a.goals.detail(a.goal.id)
+    assert local_drafts.recover_desktop_drafts(a.control, a.root) == (a.tid,)
+    assert not local_drafts.recover_desktop_drafts(a.control, a.root)
+    assert local_drafts.draft_record(a.store.get_task(a.tid))["paths"] == ["partial.txt"]
+    assert a.store.count_tasks() == 1
+    assert a.store._conn.execute("SELECT COUNT(*) FROM durable_external_operations").fetchone()[0] == 1
+
+
+def test_confirmation_is_closed_before_post_stream_validation(active):
+    from reverse_agent.platform_v1.durable_execution import _DurableFencedExecutorStore
+    a = active
+    with local_drafts.desktop_execution(a.control, a.tid):
+        facade = _DurableFencedExecutorStore(a.store, a.lease.run_id, a.tid, a.owner, a.lease.epoch)
+        signal = facade.desktop_stop
+        assert signal and not signal.is_set()
+        facade.finish_desktop_stream(signal)
+        assert not local_drafts.desktop_stop_state(a.store, a.store.get_task(a.tid))
+        with pytest.raises(TaskStoreError):
+            local_drafts.stop_desktop_task(a.control, a.tid)
+
+
+def test_manual_stop_with_a_missing_snapshot_retries_storage_only(active):
+    a = active
+    op = a.store._conn.execute("SELECT operation_id FROM durable_external_operations").fetchone()[0]
+    a.store._reconcile_external_operation(operation_id=op, external_operation_id=op, result_state="failure",
+        run_id=a.lease.run_id, owner=a.owner, epoch=a.lease.epoch)
+    a.store.classify_failure(a.tid, classification="desktop_stopped")
+    a.store._release_durable_lease(a.lease.run_id, a.owner, a.lease.epoch)
+    a.control.complete_task_claim(window_id=a.window.id, task_id=a.tid, owner=a.owner, epoch=a.epoch, result="failed")
+    assert "assistant_recovery" not in a.goals.detail(a.goal.id)
+    budget = a.control.get_window(a.window.id)
+    assert local_drafts.recover_desktop_drafts(a.control, a.root) == (a.tid,)
+    assert local_drafts.recover_desktop_drafts(a.control, a.root) == ()
+    assert a.goals.detail(a.goal.id)["assistant_recovery"]["source_task_id"] == a.tid
+    assert a.control.get_window(a.window.id) == budget
+    assert a.store.count_tasks() == 1

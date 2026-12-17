@@ -3553,6 +3553,10 @@ class TaskStore:
                 # machine slept past the lease, not that the run was orphaned (#1321). Its
                 # heartbeat renews the lease on wake.
                 continue
+            if task_status in {"RUNNING", "VALIDATING"}:
+                from .local_drafts import desktop_owns_recovery
+                if desktop_owns_recovery(self, task_id):
+                    continue
             cur = self._conn.cursor()
             try:
                 cur.execute("BEGIN IMMEDIATE")

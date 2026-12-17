@@ -799,14 +799,20 @@ class CodexExecutor:
                 auth_method=resolution.auth_method,
             )
 
-        parser.desktop_stop = getattr(store, "desktop_stop", None)
+        stop = parser.desktop_stop = getattr(store, "desktop_stop", None)
         try:
-            code = self._stream(prepared, prompt, parser)
+            try:
+                code = self._stream(prepared, prompt, parser)
+            finally:
+                if stop is not None and hasattr(store, "finish_desktop_stream"):
+                    store.finish_desktop_stream(stop)
             if isinstance(code, dict) and "checkpoint_id" in code:
                 persist_unknown_usage()
                 return ExecutorResult(False, -1, "", "", "", workspace=str(prepared.worktree),
                     execution_id=prepared.execution_id, quota_pause=code,
                     failure_classification="quota_paused" if code["state"] == "PAUSED" else "quota_checkpoint_failed")
+            if stop is not None and stop.is_set():
+                raise CodexProtocolError("desktop_stopped")
             turn = parser.finish()
             if code != 0 or turn.failed:
                 raise CodexProtocolError(turn.failure_classification or self._e("process_failed"))
@@ -1183,10 +1189,17 @@ class CodexExecutor:
                     stderr_tail.extend(chunk)
                     if len(stderr_tail) > 2048:
                         del stderr_tail[:-2048]
-            try:
-                return proc.wait(timeout=max(0.001, deadline - time.monotonic())), bytes(stderr_tail), saw_stdout
-            except subprocess.TimeoutExpired as exc:
-                raise CodexProtocolError(self._e("timeout")) from exc
+            stop = getattr(parser, "desktop_stop", None)
+            while True:
+                if stop is not None and stop.is_set():
+                    raise CodexProtocolError("desktop_stopped")
+                remaining = max(0.001, deadline - time.monotonic())
+                try:
+                    code = proc.wait(timeout=min(0.1, remaining) if stop is not None else remaining)
+                    return code, bytes(stderr_tail), saw_stdout
+                except subprocess.TimeoutExpired as exc:
+                    if stop is None or time.monotonic() >= deadline:
+                        raise CodexProtocolError(self._e("timeout")) from exc
         except QuotaBoundary:
             quota_boundary = True
             return parser.native_quota.finish(proc, job, parser, prompt), bytes(stderr_tail), saw_stdout

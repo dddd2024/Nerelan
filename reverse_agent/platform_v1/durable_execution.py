@@ -343,6 +343,12 @@ class _DurableFencedExecutorStore:
         with self._store._lock:
             return self._store._desktop_stops.get(self._task_id)
 
+    def finish_desktop_stream(self, signal) -> None:
+        # Serialize the last accepted stop with withdrawal of the control.
+        with self._store._lock:
+            if self._store._desktop_stops.get(self._task_id) is signal:
+                del self._store._desktop_stops[self._task_id]
+
     def executor_context(self, *, task_id: str, workspace: Any, expected_head: str) -> str:
         """Project through the real store without exposing its mutation APIs."""
         from .context_builder import executor_context
@@ -1055,6 +1061,7 @@ class DurableExecutionService:
             expiry_ms=self.expiry_ms,
             heartbeat_window_ms=self.heartbeat_window_ms,
         )
+        desktop = task_id in self.store._desktop_stops
         try:
             outcome = _hb.heartbeat_during(
                 lambda: self._execute_single_with_lease(
@@ -1065,7 +1072,7 @@ class DurableExecutionService:
             # A one-shot task has no automatic resume. Once its own CLI has
             # stopped and the call settled, release this exact lease. The
             # coordinator still holds the claim until draft capture finishes.
-            if task_id in self.store._desktop_stops and not outcome.success:
+            if desktop and not outcome.success:
                 from .goal_service import _explicit_cleanup_uncertainty, _unresolved_external_operations
                 with self.store._lock:
                     final = self.store.get_task(task_id, event_limit=0)
