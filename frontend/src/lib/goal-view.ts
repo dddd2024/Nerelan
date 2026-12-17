@@ -206,6 +206,7 @@ export function taskTitle(raw: string, maxLength = 120): string {
 
 /** "Implement #1488" / "review" → "实现" / "审查"; anything else is the plan's own title. */
 export function stepTitle(raw: string, role?: string): string {
+  if (raw === "Analyze, implement, and verify the goal") return "完成修改并检查结果";
   const roleName = STEP_ROLES[(role ?? "").toLowerCase()];
   const source = (raw ?? "").replace(/\r?\n[\s\S]*$/, "").trim();
   const bracket = leadingBracket(source);

@@ -26,6 +26,12 @@ describe("plan steps", () => {
     expect(screen.getByTestId("approval-plan-markdown")).toHaveTextContent("# Plan: #9");
   });
 
+  it("keeps the project check separate from the checks done during execution", () => {
+    render(<PlanSteps goal={GOAL} deliveryCheck="Python · pytest" />);
+    expect(screen.getByTestId("plan-step-T002")).toHaveTextContent("保存到本地时再运行：Python · pytest");
+    expect(screen.getByTestId("plan-step-T001")).toHaveTextContent("tests/test_login.py");
+  });
+
   it("numbers the steps in Chinese and keeps the raw plan folded", () => {
     render(<PlanSteps goal={{ ...GOAL, quota_fit: { status: "needs_a_reset", uncertain: true } }} />);
     expect(screen.getByTestId("plan-step-T001")).toHaveTextContent("第 1 步改登录接口");

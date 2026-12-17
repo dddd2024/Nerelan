@@ -20,6 +20,7 @@ function explain(error: Error) {
     case "assistant_managed_login_unavailable": return "还没检测到登录。请在对应的应用里登录后再选。已选的助手不会改变。";
     case "assistant_disabled": return "你之前停用了这个账号。需要使用时，请先在设置里启用。";
     case "assistant_account_conflict": return "无法确定要用哪个账号。请到设置里确认，或在高级选项中指定。";
+    case "assistant_estimate_unknown": return "暂时无法估算这个账号可用模型的用量。请换一个助手，或在高级设置中检查。";
     case "assistant_catalog_unavailable": return "暂时读不到 Codex 可用的模型，请确认 Codex 已登录后重试。";
     case "assistant_binding_unavailable": return "之前保存的模型当前不可用。请在设置里检查，或换一个助手。";
     case "assistant_busy": return "还在检查上一次选择，请稍等。";

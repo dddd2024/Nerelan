@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from threading import Lock
 
+from ..model_access import pricing
 from ..model_access.codex_catalog import list_chatgpt_models
 from ..model_access.contracts import Connection, NATIVE_CLI_PROVIDER_FOR_EXECUTOR
 from ..model_access.store import ModelProfileStore
@@ -80,12 +81,22 @@ class DesktopAssistants:
         store = self.store
         saved = [b for b in store.list_bindings_public()
                  if b["connection_id"] == connection_id and b["executor_id"] == executor]
+        # Cold Codex tasks with a calibrated window cannot reserve unknown units.
+        # Keep the CLI order among estimable choices. Actual quota admission still
+        # runs at dispatch, and no catalog entry or account setting is rewritten.
+        if executor == "codex":
+            models = [model for model in models if pricing.lookup_price(model)[1] is not None]
+            if not models:
+                raise TaskStoreError("assistant_estimate_unknown")
         # Never enable an excluded choice or silently replace a user's explicit setup.
         if not saved:
             store.bind_connection_models(connection_id, [models[0]], executor,
                                          _native_codex_catalog_binding=executor == "codex")
             saved = [b for b in store.list_bindings_public()
                      if b["connection_id"] == connection_id and b["executor_id"] == executor]
+        if executor == "codex":
+            order = {model: index for index, model in enumerate(models)}
+            saved.sort(key=lambda b: order.get(b["model_id"], len(order)))
         for binding in saved:
             if binding["enabled"] and not binding.get("dispatch_block") and (
                     executor == "claude_code" or binding["model_id"] in models):

@@ -12,6 +12,7 @@ export interface RegisteredProject {
   mode: string;
   defaultBranch: string;
   validationLabel?: string;
+  hasDeliveryCheck?: boolean;
 }
 
 export interface LocalDeliveryValidation {
@@ -122,7 +123,10 @@ export async function fetchProjectCatalog(): Promise<RegisteredProjectCatalog> {
       repoDir: _text(entry.repo_dir),
       mode: _text(entry.mode),
       defaultBranch: _text(entry.default_branch),
-      ...(typeof entry.validation_label === "string" && { validationLabel: entry.validation_label }),
+      ...(typeof entry.validation_label === "string" && {
+        validationLabel: entry.validation_label,
+        hasDeliveryCheck: Boolean(entry.validation_profile || (Array.isArray(entry.validation_commands) && entry.validation_commands.length)),
+      }),
     }))
     .filter((project) => project.repository.includes("/"));
   return { canChooseLocal: payload.can_choose_local === true, projects: registered };

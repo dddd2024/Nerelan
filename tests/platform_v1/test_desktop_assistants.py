@@ -24,6 +24,7 @@ def setup(monkeypatch):
         calls.append(1)
         return "managed_login_ready"
     monkeypatch.setattr(desktop, "list_chatgpt_models", lambda **_: ["default", "other"])
+    monkeypatch.setattr(desktop.pricing, "lookup_price", lambda model, *args: ("openai", {"input": 1, "output": 2}))
     return desktop.DesktopAssistants(store, codex=probe, claude=probe), store, calls
 
 
@@ -92,6 +93,19 @@ def test_discovery_never_guesses_a_model_or_uses_stale_membership(setup, monkeyp
     with pytest.raises(TaskStoreError, match="assistant_account_conflict"):
         service.use("codex")
     assert not store.list_bindings_public()
+
+
+def test_quick_choice_skips_unknown_cost_in_cli_order_without_changing_limits(setup, monkeypatch):
+    service, store, _ = setup
+    monkeypatch.setattr(desktop.pricing, "lookup_price", lambda model: ("openai", None if model == "default" else {}))
+    assert service.use("codex")["model_id"] == "other"
+    store.bind_discovered_catalog("desktop-codex")
+    assert service.use("codex")["model_id"] == "other"
+    before = store.list_bindings_public()
+    monkeypatch.setattr(desktop.pricing, "lookup_price", lambda model: ("openai", None))
+    with pytest.raises(TaskStoreError, match="assistant_estimate_unknown"):
+        service.use("codex")
+    assert store.list_bindings_public() == before
 
 
 def test_no_automatic_reenable_or_overwrite(setup):

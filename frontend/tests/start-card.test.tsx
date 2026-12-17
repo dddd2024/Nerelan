@@ -36,7 +36,7 @@ describe("start card", () => {
   it("identifies a registered local project without promising a GitHub merge", async () => {
     vi.spyOn(client, "fetchOwnerWindowCard").mockResolvedValue(CARD);
     vi.spyOn(client, "preflightOwnerWindow").mockResolvedValue(PASS);
-    renderWithProviders(<StartCard goal={GOAL} localFolder="D:/专用/我的程序" />);
+    renderWithProviders(<StartCard goal={{ ...GOAL, repository: "local/app" }} localFolder="D:/专用/我的程序" />);
     expect(await screen.findByText(/只在本机保存/)).toBeInTheDocument();
     expect(screen.getByTestId("start-repository")).toHaveTextContent("D:/专用/我的程序");
     expect(screen.queryByText(/自动合并到 GitHub/)).toBeNull();

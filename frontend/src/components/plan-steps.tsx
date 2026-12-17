@@ -4,8 +4,9 @@ import { stepTitle } from "@/lib/goal-view";
 
 type PlanTask = PlatformGoal["tasks"][number];
 
-function checksText(task: PlanTask): string {
+function checksText(task: PlanTask, deliveryCheck?: string): string {
   const checks = task.validation_checks ?? [];
+  if (checks.length === 0 && deliveryCheck) return `这一步只检查改动格式。保存到本地时再运行：${deliveryCheck}。仍需亲自试用功能。`;
   if (checks.length === 0) return "没有选择功能检查。这一步只检查改动的格式，完成后还需要试用功能。";
   return `功能检查：${checks.map((check) => {
     const targets = check.targets?.length ? `，针对 ${check.targets.join("、")}` : "";
@@ -18,7 +19,7 @@ function checksText(task: PlanTask): string {
  * structured tasks. The stored Markdown stays the approved artifact; it is
  * shown folded underneath for anyone who wants the exact text.
  */
-export function PlanSteps({ goal }: { goal: PlatformGoal & { quota_fit?: QuotaFit | null } }) {
+export function PlanSteps({ goal, deliveryCheck }: { goal: PlatformGoal & { quota_fit?: QuotaFit | null }; deliveryCheck?: string }) {
   const order = new Map(goal.tasks.map((task, index) => [task.id, index + 1]));
   const quota = quotaFitText(goal.quota_fit);
   const simple = goal.uses_default_plan_text === true && goal.tasks.length === 1;
@@ -44,7 +45,7 @@ export function PlanSteps({ goal }: { goal: PlatformGoal & { quota_fit?: QuotaFi
                 ) : null}
                 <ul className="mt-2 space-y-1 text-xs leading-5 text-ra-text-tertiary">
                   <li>{after.length ? `在${after.join("、")}之后进行` : "可以最先开始"}</li>
-                  <li>{checksText(task)}</li>
+                  <li>{checksText(task, deliveryCheck)}</li>
                 </ul>
               </li>
             );

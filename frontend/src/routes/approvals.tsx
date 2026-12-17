@@ -141,7 +141,7 @@ function GoalDetail({
           <p className="text-xs font-medium uppercase tracking-[0.16em] text-ra-text-tertiary">
             当前计划
           </p>
-          <PlanSteps goal={goal} />
+          <PlanSteps goal={goal} deliveryCheck={localProject?.hasDeliveryCheck ? localProject.validationLabel : undefined} />
         </div>
       )}
 
