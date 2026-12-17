@@ -237,6 +237,8 @@ class OwnerWindowAdmission:
         if workspace.repository != repository:
             raise TaskStoreError("owner_window_repository_changed")
         research_bases = {host._goal_service.research_source_base(goal) for goal in goals}
+        if envelope.get("once") and (any(research_bases) or goals[0].tasks[0].get("capability", "execute_task") != "execute_task"):
+            raise TaskStoreError("owner_window_mode_invalid")
         if len(research_bases) != 1:
             raise TaskStoreError("research_goal_source_conflict")
         source = research_bases.pop()
@@ -408,7 +410,7 @@ class OwnerWindowAdmission:
     def _prepare(self, goal_ids: Sequence[str], *, hours: float, max_tasks: int, max_concurrent: int,
                  max_retries: int, capabilities: Sequence[str], max_token_units: int = 0,
                  max_cost_micro_units: int = 0, continuous: bool = False, separate_run: bool = False,
-                 append_to_window: str = "", terminal: bool = False) -> tuple[tuple[str, ...], dict[str, Any]]:
+                 append_to_window: str = "", terminal: bool = False, once: bool = False) -> tuple[tuple[str, ...], dict[str, Any]]:
         """Validate the request and fix the envelope; binds discovered models first."""
         host = self._host
         goal_ids = tuple(goal_ids)
@@ -431,6 +433,10 @@ class OwnerWindowAdmission:
         if continuous and (hours != 0 or max_token_units != 0):
             raise TaskStoreError("continuous_run_has_window_bounds")
         capabilities = tuple(dict.fromkeys(capabilities))
+        if type(once) is not bool or (once and (
+                continuous or len(goal_ids) != 1 or hours != 2 or max_tasks != 1 or max_concurrent != 1
+                or max_retries or max_cost_micro_units or max_token_units or capabilities != ("execute_task", "validate_task"))):
+            raise TaskStoreError("owner_window_mode_invalid")
         allowed_capabilities = OWNER_WINDOW_CAPABILITIES
         if terminal or continuous:
             allowed_capabilities |= {OWNER_LANDING_CAPABILITY}
@@ -463,6 +469,8 @@ class OwnerWindowAdmission:
                     "per_task_token_reservation": max_token_units // max(max_tasks, 1),
                     "per_task_cost_reservation": max_cost_micro_units // max(max_tasks, 1),
                     "provider_quota_state": "UNKNOWN", "enforcement_class": "HARD_ADMISSION_ENFORCED"}
+        if once:
+            envelope["once"] = True
         if continuous:
             envelope["continuous"] = True
             runs = [window for window in host._control_store.active_windows() if window.continuous]
@@ -572,8 +580,25 @@ class OwnerWindowAdmission:
         """
         from .quick_start import DEFAULT_PRESET, presets
         options = presets(self._state_dir())
-        chosen = preset or DEFAULT_PRESET
-        request = self.supervisor_request(goal_ids, chosen)
+        # Only a desktop confirmation for one ordinary step changes its default.
+        # Existing supervisor presets, research and multi-step plans keep their scope.
+        if (isinstance(goal_ids, (list, tuple)) and len(goal_ids) == 1
+                and isinstance(goal_ids[0], str) and _GOAL_ID.fullmatch(goal_ids[0])
+                and self.confirmation_mode() == "ui"):
+            control = self._host._control_store
+            goal = control.get_goal(goal_ids[0])
+            if (len(goal.tasks) == 1
+                    and goal.tasks[0].get("capability", "execute_task") == "execute_task"
+                    and not control.research_goal_source(goal.id)):
+                options = {"once": {"label": "只做这一次", "hours": 2, "max_concurrent": 1,
+                                    "max_retries": 0, "max_token_units": 0}, **options}
+        chosen = preset or ("once" if "once" in options else DEFAULT_PRESET)
+        if chosen == "once" and chosen in options:
+            request = {"once": True, "hours": 2, "max_tasks": 1, "max_concurrent": 1, "max_retries": 0,
+                       "max_token_units": 0, "max_cost_micro_units": 0,
+                       "capabilities": ["execute_task", "validate_task"]}
+        else:
+            request = self.supervisor_request(goal_ids, chosen)
         return {"preset": chosen, "request": {"goal_ids": list(goal_ids), **request},
                 "presets": {name: dict(values) for name, values in options.items()},
                 "confirmation": self.confirmation_mode()}
@@ -766,6 +791,8 @@ class OwnerWindowAdmission:
                 "paid_api": scope["paid_api"]}
             if scope.get("research_local_only"):
                 result["scope"]["research_local_only"] = True
+            if env.get("once"):
+                result["scope"]["envelope"]["once"] = True
             result["scope"]["envelope"]["continuous"] = bool(env.get("continuous"))
             result["scope"]["envelope"]["separate_run"] = bool(env.get("separate_run"))
             result["scope"]["envelope"]["append_to_window"] = env.get("append_to_window", "")
@@ -778,7 +805,7 @@ class OwnerWindowAdmission:
               max_retries: int, capabilities: Sequence[str], confirm: Callable[..., bool],
               max_token_units: int = 0, max_cost_micro_units: int = 0, surface: str = "terminal",
               requested_by: str = "", continuous: bool = False, separate_run: bool = False,
-              append_to_window: str = "", resume_parked_landing: bool = False,
+              append_to_window: str = "", resume_parked_landing: bool = False, once: bool = False,
               _prepared: tuple[tuple[str, ...], dict[str, Any], str, list[str]] | None = None) -> Any:
         if surface not in _MECHANISMS:
             raise TaskStoreError("owner_window_surface_invalid")
@@ -795,7 +822,7 @@ class OwnerWindowAdmission:
                 goal_ids, hours=hours, max_tasks=max_tasks, max_concurrent=max_concurrent,
                 max_retries=max_retries, capabilities=capabilities, max_token_units=max_token_units,
                 max_cost_micro_units=max_cost_micro_units, continuous=continuous, separate_run=separate_run,
-                append_to_window=append_to_window, terminal=surface == "terminal")
+                append_to_window=append_to_window, terminal=surface == "terminal", once=once)
             with host._task_store._lock, host._store._lock:
                 goal = host._control_store.get_goal(goal_ids[0])
                 envelope["repositories"] = [goal.repository]

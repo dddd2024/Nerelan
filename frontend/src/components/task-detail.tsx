@@ -163,7 +163,7 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
   const isDesktop = breakpoint === "desktop";
   const splitContainerRef = useRef<HTMLDivElement>(null);
   const platformStatus = usePlatformStatus();
-  const projects = useRegisteredProjects().data;
+  const { data: projects, canChooseLocal } = useRegisteredProjects();
   const publication = usePublishTask(task?.id ?? "");
 
   useEffect(() => {
@@ -513,7 +513,7 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
         </p>
       ) : null}
 
-      <LocalDeliveryPanel key={displayTask.id} task={displayTask} projects={projects} saved={saved} eligible={eligible} />
+      <LocalDeliveryPanel key={displayTask.id} task={displayTask} projects={projects} saved={saved} eligible={eligible} canExport={canChooseLocal} />
 
       </header>
 

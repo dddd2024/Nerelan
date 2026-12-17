@@ -2524,6 +2524,21 @@ class CombinedTrustedHost:
         if provider not in NATIVE_CLI_PROVIDERS:
             return feedback_identity  # identity is useful even when this route has no quota windows
         evidence = self._native_quota_evidence(connection, refresh=True)
+        if (catalog_scoped and provider == "codex" and not connection.get("account_ref")
+                and not evidence.get("fresh") and os.environ.get("REVERSE_AGENT_TRUSTED_CLIENT_UI") == "1"
+                and os.environ.get("REVERSE_AGENT_SUBSCRIPTION_QUOTA") != "0"
+                and self._control_store.single_run_for_task(task.id)):
+            # A first desktop task may have no recent session log. Only ask on
+            # dispatch, never at startup. Reuse the existing admission checks.
+            from ..model_access.codex_catalog import current_codex_quota
+            key = (task.id, binding["native_codex_catalog_authority"])
+            last = self.__dict__.get("_desktop_quota_read")
+            if last is None or last[0] != key or time.monotonic() - last[1] > 60:
+                last = (key, time.monotonic(), current_codex_quota())
+                self._desktop_quota_read = last
+            reading = last[2]
+            if reading:
+                evidence = quota_reservation.observation(account, [dict(reading, account_ref=account)])
         try:
             pace = self._weekly_pace_policy()
         except (OSError, ValueError):
@@ -3503,14 +3518,15 @@ class CombinedTrustedHost:
             self._pool_monitor = self._build_pool_monitor()
             if os.environ.get("REVERSE_AGENT_MULTI_ACCOUNT_ENABLED") == "1":
                 self._pool_monitor.start()
-            from .project_picker import choose_local_project
+            from .project_picker import choose_local_project, choose_version_destination
+            desktop_picker = os.name == "nt" and os.environ.get("REVERSE_AGENT_TRUSTED_CLIENT_UI") == "1"
             task_handler = _task_handler_factory(
                 self._task_store,
                 self._router,
                 desktop_assistants=(self._desktop_assistants
                                     if os.environ.get("REVERSE_AGENT_TRUSTED_CLIENT_UI") == "1" else None),
-                project_picker=(choose_local_project if os.name == "nt" and
-                                os.environ.get("REVERSE_AGENT_TRUSTED_CLIENT_UI") == "1" else None),
+                project_picker=choose_local_project if desktop_picker else None,
+                version_picker=choose_version_destination if desktop_picker else None,
                 allowed_origin=self._allowed_origin,
                 lease_provider=self._lease_provider_factory(),
                 binding_resolver=binding_resolver,

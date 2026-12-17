@@ -1,7 +1,6 @@
 import { ArrowLeft, ExternalLink } from "lucide-react";
 import { useMemo } from "react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
-import { NerelanMark } from "@/components/brand-logo";
 import { GoalComposer } from "@/components/goal-composer";
 import { GoalThread } from "@/components/goal-thread";
 import { runtimeMessage } from "@/lib/runtime-labels";
@@ -48,15 +47,6 @@ function ReadFeedback({ query, label }: {
 }
 
 const RECENT_GOAL_LIMIT = 5;
-
-/** A short greeting by the time of day, the way agent chats open. */
-function greeting(now = new Date()): string {
-  const hour = now.getHours();
-  if (hour < 5) return "夜深了，有什么要做的？";
-  if (hour < 12) return "早上好，今天做点什么？";
-  if (hour < 18) return "下午好，今天做点什么？";
-  return "晚上好，今天做点什么？";
-}
 
 /** "本次运行还剩约 23 小时 · 已开始 1/30 个任务". */
 function windowLine(window: { continuous?: boolean; expires_at: string; tasks_started?: number; tasks_completed: number; max_tasks: number }): string {
@@ -160,15 +150,8 @@ export function HomePage() {
       >
         {platform && <UnattendedStatus status={platform} quietWhenRunning />}
         <div className="mx-auto my-auto w-full max-w-[784px] px-4 py-10 sm:px-8">
-          <header className="mb-7 text-center">
-            <h1 className="inline-flex items-center gap-3 text-[32px] font-normal tracking-[-0.02em] text-ra-text">
-              <NerelanMark className="h-7 w-7 text-ra-accent" />
-              {greeting()}
-            </h1>
-            <p className="sr-only">今天想完成什么？写下想做的改动，确认计划后再开始。</p>
-            {coordinatorStatus}
-          </header>
-
+          <h1 className="sr-only">新建任务</h1>
+          {coordinatorStatus}
           {notices}
           {composer}
 

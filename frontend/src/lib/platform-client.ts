@@ -1807,6 +1807,7 @@ export interface OwnerWindowPreflightResult {
 }
 
 export interface OwnerWindowPreflightRequest {
+  once?: boolean;
   continuous?: boolean;
   /** Open a run beside the active continuous runs instead of joining one. */
   separate_run?: boolean;
@@ -1845,15 +1846,22 @@ const MOCK_PRESETS: Record<string, OwnerWindowPreset> = {
 
 export async function fetchOwnerWindowCard(goalIds: string[], preset = ""): Promise<OwnerWindowCard> {
   if (isMock()) {
-    const chosen = preset || "continuous";
-    const values = MOCK_PRESETS[chosen];
+    const single = goalIds.length === 1 ? mockGoals.find((goal) => goal.id === goalIds[0]) : undefined;
+    const once = single?.tasks.length === 1 && (single.tasks[0].capability ?? "execute_task") === "execute_task";
+    const presets: Record<string, OwnerWindowPreset> = once ? {
+      once: { label: "只做这一次", hours: 2, max_concurrent: 1, max_retries: 0, max_token_units: 0 },
+      ...MOCK_PRESETS,
+    } : MOCK_PRESETS;
+    const chosen = preset || (once ? "once" : "continuous");
+    const values = presets[chosen];
     if (!values) throw new PlatformClientError(409, "owner_window_preset_invalid");
     const tasks = goalIds.reduce((sum, id) => sum + (mockGoals.find((goal) => goal.id === id)?.tasks.length ?? 0), 0);
-    return { preset: chosen, presets: MOCK_PRESETS, confirmation: "ui", request: {
+    return { preset: chosen, presets, confirmation: "ui", request: {
+      ...(chosen === "once" ? { once: true } : {}),
       goal_ids: goalIds, hours: values.hours, max_tasks: chosen === "continuous" ? 0 : Math.max(tasks, 1) * (1 + values.max_retries),
       ...(chosen === "continuous" ? { continuous: true } : {}),
       max_concurrent: values.max_concurrent, max_retries: values.max_retries,
-      capabilities: [
+      capabilities: chosen === "once" ? ["execute_task", "validate_task"] : [
         "execute_task", "resume_task", "reconcile_task", "validate_task", "open_draft_pr",
         ...(chosen === "continuous" ? ["land_reviewed_pr"] : []),
       ],

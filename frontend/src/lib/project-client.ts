@@ -253,3 +253,35 @@ export async function deliverLocalTask(taskId: string): Promise<LocalDeliveryRec
   const code = _code(payload, response.ok ? "invalid_response" : "local_delivery_failed");
   throw new LocalDeliveryRefusal(response.status, code, localDeliveryRefusalMessage(response.status, code));
 }
+
+
+export type LocalVersion = "saved" | "original";
+
+export async function exportLocalVersion(receipt: LocalDeliveryReceipt, version: LocalVersion) {
+  if (_isMock()) throw new Error("演示模式无法取出本机文件。");
+  const unconfirmed = "暂时无法确认是否取出成功。请先查看选择的位置，避免重复操作。";
+  const response = await fetch(`${API_BASE}/api/tasks/${encodeURIComponent(receipt.taskId)}/export-local`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ version }),
+  }).catch(() => { throw new Error(unconfirmed); });
+  const payload = await _json(response).catch(() => ({} as Record<string, unknown>));
+  if (!response.ok) {
+    const reasons: Record<string, string> = {
+      local_version_exists: "这个位置已有同名文件夹，里面的内容已保留。请选其他位置。",
+      local_version_destination: "请选择原项目和 Nerelan 工作目录以外的本机文件夹。",
+      local_version_unavailable: "无法核对保存记录，请检查项目和保存版本是否仍在这台电脑上。",
+      local_version_unsupported: "这个版本包含暂不支持的文件类型，无法完整取出。",
+      local_version_failed: "未能取出完整版本。请检查项目文件、保存位置和剩余空间。",
+      project_picker_busy: "请先完成已打开的文件夹选择。",
+      project_picker_timeout: "选择文件夹已超时，请重新选择。",
+      project_picker_unavailable: "请通过 Windows 桌面启动 Nerelan 后再试。",
+    };
+    throw new Error(reasons[_code(payload, "")] ?? unconfirmed);
+  }
+  if (payload.cancelled === true) return null;
+  const sha = _text(payload.commit_sha);
+  if (payload.task_id !== receipt.taskId || payload.version !== version || !_text(payload.folder)
+      || !/^[a-f0-9]{40}$/.test(sha) || (version === "saved" && sha !== receipt.commitSha)) {
+    throw new Error(unconfirmed);
+  }
+  return { folder: _text(payload.folder), opened: payload.opened === true, launcher: _text(payload.launcher), version };
+}

@@ -61,6 +61,7 @@ function tokens(value: number) {
 
 function boundsText(card: OwnerWindowCard) {
   const r = card.request;
+  if (r.once) return "只做这一次 · 2 小时内有效 · 不自动重试";
   if (r.continuous) return `持续运行，直到你停止 · 同时 ${r.max_concurrent} 个任务`;
   const hours = r.hours >= 48 ? `${Math.round(r.hours / 24)} 天` : `${r.hours} 小时`;
   return [`时长 ${hours}`, `最多 ${r.max_tasks} 个任务`, `每步最多重试 ${r.max_retries} 次`, `同时执行 ${r.max_concurrent} 个任务`,
@@ -187,6 +188,7 @@ function PlanStart({ goal, localFolder }: StartProps) {
     && failed.length === 1 && failed[0].reason === "research_goal_local_only"
     && report?.warnings?.some((warning) => warning.warning === "research_goal_local_only"));
   const canPublish = report?.ok && card?.request.capabilities.includes("open_draft_pr");
+  const alreadyActive = failed.some((check) => check.reason.startsWith("active_window_already_exists"));
   const repositoryBlocked = failed.some((check) => check.reason.split(":", 1)[0] === "owner_window_requires_one_repository");
   const terminal = card?.confirmation === "terminal" || report?.confirmation === "terminal";
   const stale = Boolean(report?.scope) && !scopeMatchesGoal(report, goal);
@@ -201,12 +203,14 @@ function PlanStart({ goal, localFolder }: StartProps) {
     <section data-testid="start-card" aria-label="开始执行" className="mt-6 rounded-2xl border border-ra-border bg-ra-light/30 p-4">
       <h3 className="text-sm font-medium text-ra-text">开始执行</h3>
       <p className="mt-1 text-xs text-ra-text-secondary">
-        {card?.request.continuous
+        {card?.request.once
+          ? "只执行这项任务，结束后自动停止。不会发布到 GitHub。"
+          : card?.request.continuous
           ? "开始后持续处理任务，直到你停止。账户额度不足时会等待或换用可用账户。"
           : "检查通过后点「开始」。运行时间到期、任务次数或文字处理额度（Token）用完就会停下。"}
         {report?.scope?.research_local_only
           ? "本地科研结果只保存到本地，不会开 PR。"
-          : localFolder ? "这个项目只在本机保存，不会发布到 GitHub。"
+          : localFolder && !card?.request.once ? "这个项目只在本机保存，不会发布到 GitHub。"
           : canPublish && (card?.request.capabilities.includes("land_reviewed_pr")
             ? "符合发布条件的改动通过独立审查和所有必要检查后，会自动合并到 GitHub 主分支。"
             : "符合发布条件时只在 GitHub 创建草稿，不自动合并。")}
@@ -222,8 +226,9 @@ function PlanStart({ goal, localFolder }: StartProps) {
 
       {card ? (
         <>
-          {(!card.request.continuous || offerTrial) && <div role="radiogroup" aria-label="运行时长和额度" className="mt-3 flex flex-wrap gap-2">
-            {Object.entries(card.presets).map(([name, values]) => (
+          {(!card.request.continuous || offerTrial || card.presets.once) && <div role="radiogroup" aria-label="运行时长和额度" className="mt-3 flex flex-wrap gap-2">
+            {Object.entries(card.presets).filter(([name]) =>
+              !card.presets.once || name === "once" || name === "continuous").map(([name, values]) => (
               <button key={name} type="button" role="radio" aria-checked={card.preset === name}
                 disabled={locked} data-testid={`start-preset-${name}`}
                 onClick={() => { setNotice(""); setPreset(name); }}
@@ -285,6 +290,9 @@ function PlanStart({ goal, localFolder }: StartProps) {
               ))}
             </ul>
           )}
+          {alreadyActive && card?.request.once && <p className="text-sm text-ra-status-warning">
+            还有其他任务在运行。请等它结束，或在确认可以停止后再试。本次任务不会加入已有运行。
+          </p>}
           {repositoryBlocked ? (
             <p role="status" data-testid="start-blocked-one-repository" className="text-xs text-ra-status-warning">
               {goal.repository || "这个仓库"} 的目标无法加入其他仓库的运行。
@@ -308,7 +316,9 @@ function PlanStart({ goal, localFolder }: StartProps) {
             </p>
           ) : null}
           {!card?.request.continuous && report.scope?.pool?.length ? (
-            <div data-testid="start-pool" className="text-xs text-ra-text-secondary">
+            <details data-testid="start-pool" open={!card?.request.once} className="text-xs text-ra-text-secondary">
+              <summary className="cursor-pointer">可用助手和用量详情</summary>
+              {card?.request.once && <p>不另设文字用量上限，仍受账号额度限制。</p>}
               <p>本次可以用这些模型（{report.scope.pool.length} 个），执行时会在其中挑选：</p>
               <ul className="mt-1 space-y-0.5">
                 {report.scope.pool.map((entry) => (
@@ -322,7 +332,7 @@ function PlanStart({ goal, localFolder }: StartProps) {
                   不会使用：{explainPaidGateway(report.scope.pool_skipped.join("、"))}
                 </p>
               ) : null}
-            </div>
+            </details>
           ) : null}
           {!card?.request.continuous && report.preview.length > 0 ? (
             <details className="text-xs text-ra-text-tertiary">

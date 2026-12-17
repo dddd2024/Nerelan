@@ -46,6 +46,7 @@ const FAILURES: Record<string, [string, string]> = {
   usage_unknown_budget_reached: ["未知用量已达预算上限", "请补齐用量证据并核对预算后再继续。"],
   usage_unknown: ["用量未知", "请检查用量记录，确认消耗后再继续派发。"],
   receipt_persistence_failed: ["执行凭据保存失败", "请检查本地存储并核对已有执行记录后再继续。"],
+  once_expired: ["本次允许运行的时间已到", "请先查看任务进度，系统不会自动重试。"],
   window_expired: ["允许运行的时间已到", "请先查看进度，需要继续时请负责人重新授权。"],
   renew_until_reached: ["已到自动续期的截止时间", "请由负责人重新确认是否继续运行。"],
   owner_stopped: ["负责人已停止自动运行", "可以到“任务”查看已有结果。继续前需由负责人重新确认。"],
