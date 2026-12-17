@@ -105,7 +105,10 @@ def _preview(before: bytes, after: bytes) -> dict:
         if len(result) >= MAX_PREVIEW_LINES or length > MAX_PREVIEW_BYTES:
             truncated = True
             break
-        safe = public_text(line, MAX_PREVIEW_BYTES)
+        # A leading +/- is diff syntax. Passing it into an email matcher
+        # turns Python decorators such as +@pytest.mark into an address,
+        # loses the marker and shifts all later line numbers.
+        safe = line[:1] + public_text(line[1:], MAX_PREVIEW_BYTES)
         masked |= safe != line
         result.append(safe.rstrip("\n"))
         if not line.endswith("\n"):

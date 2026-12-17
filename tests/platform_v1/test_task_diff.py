@@ -138,3 +138,7 @@ def test_preview_limits_and_markers():
     assert "No newline at end of file" in _preview(b"last\n", b"last")["diff"]
     masked = _preview(b"", b"mail: placeholder@example.invalid\n")
     assert masked["masked"] and "placeholder@" not in masked["diff"]
+    assert masked["diff"].splitlines()[1].startswith("+")
+    decorator = _preview(b"@pytest.fixture\n", b"@pytest.mark.parametrize\n")
+    assert not decorator["masked"]
+    assert decorator["diff"].splitlines()[1:] == ["-@pytest.fixture", "+@pytest.mark.parametrize"]
