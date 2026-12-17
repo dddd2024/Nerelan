@@ -332,6 +332,13 @@ def test_native_selection_does_not_repurpose_registered_projects(tmp_path: Path)
     assert register_desktop_project(reg, str(b), "") == existing
     assert reg.read_bytes() == before
 
+    # Old records can omit the branch. Resolve it for the chooser without changing host settings.
+    old = json.loads(reg.read_text(encoding="utf-8"))
+    del old["projects"]["me/app"]["default_branch"]
+    reg.write_text(json.dumps(old), encoding="utf-8")
+    assert register_desktop_project(reg, str(b), "") == existing
+    assert json.loads(reg.read_text(encoding="utf-8")) == old
+
 
 def test_delivery_check_requires_real_tests_and_unchanged_result(tmp_path: Path):
     from reverse_agent.platform_v1.functional_validation import check_local_delivery
@@ -365,10 +372,53 @@ def test_local_pytest_excludes_only_verified_native_scratch(tmp_path: Path, monk
         return scan(path)
 
     monkeypatch.setattr(os, "scandir", windows_temp)
-    rc, summary, reason = check_local_delivery("python_pytest", repo, head)
+    rc, summary, reason, tree = check_local_delivery("python_pytest", repo, head)
+    assert len(tree) == 40
     assert (rc, summary, reason) == (0, "通过 1，失败 0，跳过 0", "")
     (scratch / ".gitignore").write_text("pytest-of-user/\n")
     assert check_local_delivery("python_pytest", repo, head)[0] != 0
+
+
+@pytest.mark.parametrize("phase", ["after_validation", "dirty_resume", "clean_resume"])
+def test_profile_delivery_binds_receipt_to_checked_tree(tmp_path: Path, monkeypatch, phase):
+    repo = _init_repo(tmp_path / "app")
+    store = TaskStore(tmp_path / "tasks.db")
+    task = store.create_task(title="Fix sum", repository="local/sum", executor_kind="deterministic_fixture")
+    wt = tmp_path / "work" / task.id
+    _git(["worktree", "add", "--detach", str(wt), "HEAD"], repo)
+    branch = "nerelan/verified"
+    valid = "def add(a, b): return b + a\n"
+    invalid = "def add(a, b): return a - b\n"
+    (wt / "app.py").write_text(valid, encoding="utf-8")
+    if phase == "after_validation":
+        persist = store.add_evidence
+
+        def mutate(*args, **kwargs):
+            result = persist(*args, **kwargs)
+            if kwargs.get("category") == "ValidationCommand":
+                (wt / "app.py").write_text(invalid, encoding="utf-8")
+            return result
+
+        monkeypatch.setattr(store, "add_evidence", mutate)
+    else:
+        if phase == "dirty_resume":
+            (wt / "app.py").write_text(invalid, encoding="utf-8")
+        _git(["commit", "-am", f"nerelan(g1): deliver task {task.id}",
+              "-m", f"Nerelan-Delivery-Branch: {branch}"], wt)
+        (wt / "app.py").write_text(valid, encoding="utf-8")
+
+    result = deliver_local_workspace(store, task_id=task.id, goal_id="g1", worktree_path=wt, repo_dir=repo,
+                                     delivery_root=tmp_path / "deliveries", target_branch=branch,
+                                     validation_profile="python_pytest")
+    if phase == "clean_resume":
+        assert result.status == "DELIVERED"
+        assert result.commit_sha == _git(["rev-parse", "HEAD"], wt)
+        assert Path(result.manifest_path).is_file()
+    else:
+        assert result.status == "FAILED" and result.reason == "delivery_identity_changed"
+        assert not _git(["branch", "--list", branch], repo)
+        assert not (tmp_path / "deliveries").exists()
+        assert not any(r["category"] == "LocalDelivery" for r in store.get_task(task.id).evidence_refs)
 
 
 @pytest.mark.parametrize("use_picker", [True, False])

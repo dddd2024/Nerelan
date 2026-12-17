@@ -5,7 +5,7 @@ GitHub workspaces retain their origin checks. No discovery, checkout or executio
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import json
 import os
@@ -364,6 +364,8 @@ def register_desktop_project(
             raise RepositoryWorkspaceError("project_workspace_conflict")
         if matches:
             entry = matches[0]
+            if not entry.default_branch:
+                entry = replace(entry, default_branch=_run_git(root, ("rev-parse", "--abbrev-ref", "HEAD")))
             if not profile or entry.validation_profile == profile:
                 return entry
             if entry.validation_commands or entry.validation_profile:

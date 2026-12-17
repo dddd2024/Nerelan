@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { screen, waitFor } from "@testing-library/react";
+import { act, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { renderWithProviders } from "./test-utils";
 import { GoalReviewEditor } from "@/components/goal-review-editor";
@@ -388,6 +388,35 @@ describe("local project picker", () => {
     await waitFor(() => expect(onConfigurationReady).toHaveBeenLastCalledWith(true, ""));
     await user.click(screen.getByLabelText("创建并审阅目标"));
     expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ repository: CHOSEN.project.repository, objective: "保留用户输入的项目需求" }));
+  });
+
+  it("never writes a late selection from an unmounted composer over a newer draft", async () => {
+    let finish!: (response: Response) => void;
+    const delayed = new Promise<Response>((resolve) => { finish = resolve; });
+    const projects = { ...PROJECTS, can_choose_local: true };
+    const { fetchMock } = stubHost({ projects, choose: () => jsonResponse(CHOSEN) });
+    const user = userEvent.setup();
+    const composer = (id: number) => <GoalComposer key={id} busy={false} onSubmit={vi.fn()} />;
+    const view = renderWithProviders(composer(1));
+    const choose = await screen.findByRole("button", { name: "选择本地项目" });
+    await user.type(screen.getByLabelText("描述最终目标"), "旧草稿");
+    fetchMock.mockImplementationOnce(async () => jsonResponse(CHOSEN))
+      .mockImplementationOnce(async () => delayed);
+    await user.click(choose);
+    await waitFor(() => expect(fetchMock.mock.calls.filter(([u]) => String(u).endsWith("/api/projects"))).toHaveLength(2));
+    view.rerender(composer(2));
+    await user.clear(screen.getByLabelText("描述最终目标"));
+    await user.type(screen.getByLabelText("描述最终目标"), "新的任务草稿");
+    await user.clear(screen.getByLabelText("仓库"));
+    await user.type(screen.getByLabelText("仓库"), LOCAL_REPO);
+    await act(async () => {
+      finish(jsonResponse({ ...projects, projects: [...PROJECTS.projects, CHOSEN.project] }));
+      await delayed;
+    });
+    await waitFor(() => expect(screen.getByTestId("goal-composer-projects").querySelectorAll("option")).toHaveLength(2));
+    view.rerender(composer(3));
+    expect(screen.getByLabelText("描述最终目标")).toHaveValue("新的任务草稿");
+    expect(screen.getByLabelText("仓库")).toHaveValue(LOCAL_REPO);
   });
 
   it("leaves the persisted draft unchanged on cancellation", async () => {

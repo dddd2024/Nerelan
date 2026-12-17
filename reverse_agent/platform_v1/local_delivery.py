@@ -267,11 +267,12 @@ def deliver_local_workspace(
         return LocalDeliveryResult("FAILED", "no_deliverable_changes", goal_id, task_id, task.repository)
 
     # 1. Run deterministic validation commands and persist ValidationCommand evidence.
+    checked_tree = ""
     for cmd in normalized_cmds if recorded is None else ():
         t0 = time.monotonic()
         if validation_profile:
             from .functional_validation import check_local_delivery
-            rc, out_ex, err_ex = check_local_delivery(validation_profile, wt, head_sha)
+            rc, out_ex, err_ex, checked_tree = check_local_delivery(validation_profile, wt, head_sha)
         else:
             try:
                 proc = subprocess.run(
@@ -383,6 +384,16 @@ def deliver_local_workspace(
         if new_head.returncode != 0 or not new_head.stdout.strip():
             return LocalDeliveryResult("FAILED", "commit_sha_unavailable", goal_id, task_id, task.repository)
         commit_sha = new_head.stdout.strip()
+
+    # A hook may have changed staged bytes, or a retry tested uncommitted edits on
+    # top of the saved delivery commit. Never publish either as the tested version.
+    if validation_profile and recorded is None:
+        actual = _run_git(["rev-parse", f"{commit_sha}^{{tree}}"], cwd=wt)
+        if not checked_tree or actual.returncode or actual.stdout.strip() != checked_tree:
+            return LocalDeliveryResult(
+                "FAILED", "delivery_identity_changed", goal_id, task_id, task.repository,
+                commit_sha=commit_sha, validations=tuple(outcomes),
+            )
 
     names_res = _run_git(
         ["diff-tree", "--no-commit-id", "--name-only", "--no-renames", "-r", "-z", commit_sha], cwd=wt,

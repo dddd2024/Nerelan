@@ -292,17 +292,16 @@ export function GoalComposer({
             type="button"
             disabled={busy || picker.isPending}
             className="h-9 shrink-0 rounded-lg px-2 text-xs text-ra-text-secondary hover:bg-ra-light/60 hover:text-ra-text focus-visible:ring-2 focus-visible:ring-ra-accent disabled:opacity-50"
-            onClick={async () => {
+            onClick={() => {
               if (busy || pickingRef.current) return;
               pickingRef.current = true;
-              try {
-                const result = await picker.mutateAsync();
-                if (result) editDraft({ repository: result.repository });
-              } catch {
-                // The mutation exposes an actionable error below without changing the draft.
-              } finally {
-                pickingRef.current = false;
-              }
+              // Observer callbacks expire with this composer. The shared catalog still updates.
+              picker.mutate(undefined, {
+                onSuccess: (project) => {
+                  if (project) editDraft({ repository: project.repository });
+                },
+                onSettled: () => { pickingRef.current = false; },
+              });
             }}
           >
             选择本地项目
