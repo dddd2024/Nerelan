@@ -301,7 +301,10 @@ describe("Task detail local delivery", () => {
   });
 
   it("renders a FAILED receipt with the failing validation output", async () => {
-    stubHost({ delivery: () => jsonResponse(VALIDATION_FAILED, 409) });
+    stubHost({
+      task: taskResponse({ functionalValidation: { status: "UNVERIFIED", verified: false } }),
+      delivery: () => jsonResponse(VALIDATION_FAILED, 409),
+    });
     const user = userEvent.setup();
     renderWithProviders(<Harness />);
 
@@ -311,6 +314,7 @@ describe("Task detail local delivery", () => {
     expect(receipt.querySelector("details")).toHaveAttribute("open");
     expect(screen.queryByTestId("local-save-check")).not.toBeInTheDocument();
     expect(receipt).toHaveTextContent("项目检查没有通过，未保存新版本");
+    expect(screen.getByTestId("functional-next-action")).toHaveTextContent("确认保存成功后，再试用新版本");
     expect(screen.getByTestId("local-delivery-validation-0")).toHaveTextContent("失败（退出码 1）");
     expect(screen.getByTestId("local-delivery-validation-0")).toHaveTextContent("1 failing test");
     expect(screen.queryByTestId("local-delivery-branch")).not.toBeInTheDocument();
