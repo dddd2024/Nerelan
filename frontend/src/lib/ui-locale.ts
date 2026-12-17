@@ -49,6 +49,9 @@ export interface TaskCopy {
     verifiedBody: string;
     missingTitle: string;
     missingBody: string;
+    localTitle: string;
+    localBody: string;
+    localNext: string;
     failedTitle: string;
     failedBody: string;
     fixtureTitle: string;
@@ -87,6 +90,9 @@ const ZH: TaskCopy = {
     verifiedTitle: "功能已验证",
     verifiedBody: "测试结果已绑定到本次任务的代码修改。",
     missingTitle: "尚未完成测试",
+    localTitle: "新功能还需要确认",
+    localBody: "保存前运行的项目检查可能没有覆盖你这次提出的要求。",
+    localNext: "查看改动，试用新版本，确认它能解决你的问题。",
     missingBody: "尚无足够的功能测试结果证明修改有效。",
     failedTitle: "测试未通过",
     failedBody: "功能测试没有通过，修改尚不能视为有效。",
@@ -126,6 +132,9 @@ const EN: TaskCopy = {
     verifiedTitle: "Functionally verified",
     verifiedBody: "Test results are bound to this task's code changes.",
     missingTitle: "Testing not finished",
+    localTitle: "The requested change still needs verification",
+    localBody: "The checks run before saving may not cover your request.",
+    localNext: "Review the changes and try the new version against your request.",
     missingBody: "There are not yet enough functional test results to show the change works.",
     failedTitle: "Tests failed",
     failedBody: "Functional tests did not pass, so the change cannot be treated as working yet.",

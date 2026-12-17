@@ -17,7 +17,9 @@ import { CustomPolicyEditor } from "@/components/custom-policy-editor";
 import { ErrorState } from "@/components/error-state";
 import { EvidencePanel } from "@/components/evidence-panel";
 import { LoadingState } from "@/components/loading-state";
-import { LocalDeliveryPanel } from "@/components/local-delivery-panel";
+import { LocalDeliveryPanel, localDeliveryEligible } from "@/components/local-delivery-panel";
+import { useRegisteredProjects } from "@/hooks/use-projects";
+import { savedLocalDelivery } from "@/lib/project-client";
 import { PermissionsPanel } from "@/components/permissions-panel";
 import { useBreakpoint } from "@/hooks/use-breakpoint";
 import { usePlatformStatus } from "@/hooks/use-platform";
@@ -161,6 +163,7 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
   const isDesktop = breakpoint === "desktop";
   const splitContainerRef = useRef<HTMLDivElement>(null);
   const platformStatus = usePlatformStatus();
+  const projects = useRegisteredProjects().data;
   const publication = usePublishTask(task?.id ?? "");
 
   useEffect(() => {
@@ -237,6 +240,8 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
   const changedPaths = Array.from(
     new Set(displayTask.changes.map((change) => change.path).filter(Boolean)),
   );
+  const saved = savedLocalDelivery(displayTask);
+  const eligible = localDeliveryEligible(displayTask, projects);
   const taskRepository = displayTask.repository ?? "";
   const publicationUsesHttp =
     import.meta.env.MODE !== "mock" &&
@@ -349,7 +354,7 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
         </dl>
       </details>
 
-      {displayTask.functionalValidation && <FunctionalValidationView evidence={displayTask.functionalValidation} executor={displayTask.executor} />}
+      {displayTask.functionalValidation && <FunctionalValidationView evidence={displayTask.functionalValidation} executor={displayTask.executor} localProject={eligible || Boolean(saved)} />}
 
     </section>
   );
@@ -508,7 +513,7 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
         </p>
       ) : null}
 
-      <LocalDeliveryPanel task={displayTask} />
+      <LocalDeliveryPanel key={displayTask.id} task={displayTask} projects={projects} saved={saved} eligible={eligible} />
 
       </header>
 

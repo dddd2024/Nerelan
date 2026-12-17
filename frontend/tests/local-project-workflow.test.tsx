@@ -187,6 +187,7 @@ describe("Task detail local delivery", () => {
   it("shows the saved delivery after reopening the task without sending another request", async () => {
     const { deliverBodies } = stubHost({
       task: taskResponse({
+        functionalValidation: { status: "UNVERIFIED", verified: false },
         evidence: [{
           id: "local-delivery-proof",
           category: "LocalDelivery",
@@ -200,7 +201,30 @@ describe("Task detail local delivery", () => {
     renderWithProviders(<Harness />);
     expect(await screen.findByTestId("local-delivery-manifest-path")).toHaveTextContent(DELIVERED.manifest_path);
     expect(screen.queryByTestId("task-local-delivery-action")).not.toBeInTheDocument();
+    expect(screen.getByTestId("local-save-check")).toHaveTextContent("保存前的项目检查已通过");
+    expect(screen.getByText("新功能还需要确认")).toBeVisible();
+    expect(screen.getByTestId("functional-next-action")).toHaveTextContent("试用新版本");
+    expect(screen.queryByText(/尚未完成测试|功能已验证/)).not.toBeInTheDocument();
+    expect(screen.getByTestId("local-delivery-manifest-path").closest("details")).not.toHaveAttribute("open");
+    await userEvent.click(screen.getByText("查看保存位置、改动文件和检查记录"));
+    expect(screen.getByTestId("local-delivery-manifest-path").closest("details")).toHaveAttribute("open");
+    expect(screen.getByTestId("local-delivery-receipt")).toHaveTextContent("src/app.ts");
     expect(deliverBodies).toEqual([]);
+  });
+
+  it("does not infer passing checks from a saved version or hide a failed functional check", async () => {
+    const receipt = { ...DELIVERED, validations: [] };
+    stubHost({ task: taskResponse({
+      functionalValidation: { status: "FAILED", verified: false },
+      evidence: [{
+        id: "receipt", category: "LocalDelivery", label: receipt.branch, value: receipt.commit_sha,
+        status: "info", detail: JSON.stringify(receipt),
+      }],
+    }) });
+    renderWithProviders(<Harness />);
+    expect(await screen.findByTestId("local-save-check")).toHaveTextContent("没有项目检查结果");
+    expect(screen.queryByText(/项目检查已通过|新功能还需要确认/)).not.toBeInTheDocument();
+    expect(screen.getByText("测试未通过")).toBeVisible();
   });
 
   it("keeps a pending delivery and its receipt attached to the originating task", async () => {
@@ -270,9 +294,10 @@ describe("Task detail local delivery", () => {
     expect(screen.getByTestId("local-delivery-branch")).toHaveTextContent("nerelan/goal-1858-task-local-1858");
     expect(screen.getByTestId("local-delivery-branch")).toHaveTextContent("01234567");
     expect(screen.getByTestId("local-delivery-validation-0")).toHaveTextContent("通过 · npm test");
+    expect(screen.getByTestId("local-delivery-validation-0")).toHaveTextContent("ok");
     expect(screen.getByTestId("local-delivery-patch-path")).toHaveTextContent(DELIVERED.patch_path);
     expect(screen.getByTestId("local-delivery-manifest-path")).toHaveTextContent(DELIVERED.manifest_path);
-    expect(screen.getByTestId("local-delivery-open-hint")).toHaveTextContent("在主机的文件管理器或编辑器中打开");
+    expect(screen.getByTestId("local-delivery-open-hint")).toHaveTextContent("在这台电脑的文件管理器或编辑器中打开");
   });
 
   it("renders a FAILED receipt with the failing validation output", async () => {
@@ -283,7 +308,9 @@ describe("Task detail local delivery", () => {
     await user.click(await screen.findByTestId("task-local-delivery-action"));
     const receipt = await screen.findByTestId("local-delivery-receipt");
     expect(receipt).toHaveAttribute("data-status", "FAILED");
-    expect(receipt).toHaveTextContent("校验命令没有通过");
+    expect(receipt.querySelector("details")).toHaveAttribute("open");
+    expect(screen.queryByTestId("local-save-check")).not.toBeInTheDocument();
+    expect(receipt).toHaveTextContent("项目检查没有通过，未保存新版本");
     expect(screen.getByTestId("local-delivery-validation-0")).toHaveTextContent("失败（退出码 1）");
     expect(screen.getByTestId("local-delivery-validation-0")).toHaveTextContent("1 failing test");
     expect(screen.queryByTestId("local-delivery-branch")).not.toBeInTheDocument();
