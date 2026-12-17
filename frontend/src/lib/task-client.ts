@@ -26,6 +26,7 @@ export interface BackendTaskCreateResponse extends Record<string, unknown> {
   execution_id: string;
   created_at: string;
   updated_at: string;
+  goal_id?: string;
   failure_classification?: string;
   failure_detail?: string;
   changed_files?: Array<Record<string, unknown>>;
@@ -286,6 +287,7 @@ function _normalizeTask(raw: Record<string, unknown>) {
       (raw.executor_kind as string | undefined) ??
       "",
     repository: String(raw.repository ?? ""),
+    goal_id: raw.goal_id,
     // The host's own status; local delivery eligibility is decided on it, not on the display state.
     backendStatus: typeof raw.status === "string" ? raw.status : "",
     executionId: String(source.executionId ?? source.execution_id ?? raw.execution_id ?? ""),
