@@ -257,7 +257,7 @@ export async function deliverLocalTask(taskId: string): Promise<LocalDeliveryRec
 
 export type LocalVersion = "saved" | "original" | "try";
 
-export type VersionRef = Pick<LocalDeliveryReceipt, "taskId" | "repository" | "commitSha">;
+export type VersionRef = Pick<LocalDeliveryReceipt, "taskId" | "repository" | "commitSha"> & { baseSha?: string };
 
 export async function exportLocalVersion(receipt: VersionRef, version: LocalVersion) {
   if (_isMock()) throw new Error("演示模式无法取出本机文件。");
@@ -286,7 +286,8 @@ export async function exportLocalVersion(receipt: VersionRef, version: LocalVers
   if (payload.cancelled === true) return null;
   const sha = _text(payload.commit_sha);
   if (payload.task_id !== receipt.taskId || payload.version !== version || !_text(payload.folder)
-      || !/^[a-f0-9]{40}$/.test(sha) || (version !== "original" && sha !== receipt.commitSha)) {
+      || !/^[a-f0-9]{40}$/.test(sha) || (version !== "original" && sha !== receipt.commitSha)
+      || (version === "original" && receipt.baseSha && sha !== receipt.baseSha)) {
     throw new Error(unconfirmed);
   }
   return { folder: _text(payload.folder), opened: payload.opened === true, launcher: _text(payload.launcher), version };
@@ -305,14 +306,16 @@ export interface SavedVersion extends ProjectItem {
   commit_sha: string;
   base_sha: string;
   can_try?: boolean;
+  number: number;
   checked: boolean;
 }
 
 export interface ProjectOverview {
   repository: string;
   current: SavedVersion | null;
+  original: SavedVersion | null;
   older: SavedVersion[];
-  unfinished: Array<ProjectItem & { kind: "draft" | "plan" | "active" | "unsaved"; can_continue?: boolean }>;
+  unfinished: Array<ProjectItem & { kind: "draft" | "plan" | "active" | "unsaved" | "retry"; can_continue?: boolean }>;
   unavailable: number;
 }
 

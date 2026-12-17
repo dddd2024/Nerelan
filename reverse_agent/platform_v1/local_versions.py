@@ -101,7 +101,7 @@ def export_local_version(task, registry: Path, version: str, pick_destination) -
         if (not parent.is_dir() or parent.is_relative_to(repo) or parent.is_relative_to(registry.parent)
                 or str(parent).startswith("\\\\")):
             raise RepositoryWorkspaceError("local_version_destination")
-        label = "新版" if version == "saved" else "原版"
+        label = "版本" if version == "saved" else "原版"
         destination = parent / f"Nerelan-{label}-{sha[:8]}"
         if os.path.lexists(destination):
             raise RepositoryWorkspaceError("local_version_exists")
@@ -188,8 +188,7 @@ def project_versions(goals, registry: Path, repository: str) -> dict:
             "LEFT JOIN platform_local_goal_sources s ON s.goal_id=g.id "
             "LEFT JOIN task_evidence e ON e.task_id=t.id AND e.category='LocalDelivery' AND e.status='DELIVERED' "
             "WHERE t.repository=? AND (e.seq IS NOT NULL OR t.status IN "
-            "('QUEUED','PREPARING_WORKSPACE','RUNNING','VALIDATING','READY_FOR_REVIEW','COMPLETED') "
-            "OR EXISTS (SELECT 1 FROM task_evidence d WHERE d.task_id=t.id AND d.category='LocalDraft')) "
+            "('QUEUED','PREPARING_WORKSPACE','RUNNING','VALIDATING','READY_FOR_REVIEW','COMPLETED','BLOCKED','FAILED')) "
             "ORDER BY e.seq DESC,t.updated_at DESC,t.rowid DESC", (repository,)).fetchall()
         pending = store._conn.execute(
             "SELECT g.id,g.title,g.updated_at,s.source_task_id FROM platform_goals g "
@@ -197,22 +196,31 @@ def project_versions(goals, registry: Path, repository: str) -> dict:
             "WHERE g.repository=? AND g.status IN ('DRAFT','PLANNED','APPROVED') AND g.window_id='' "
             "ORDER BY g.updated_at DESC", (repository,)).fetchall()
 
-    current, older, unfinished = None, [], []
+    current, original, older, unfinished = None, None, [], []
+    # Count in receipt order before any filtering. Never infer the original
+    # from the last visible item if the earliest receipt cannot be checked.
+    number = sum(row["saved"] is not None for row in rows)
     continued = set()
     unavailable = 0
     for row in rows:
         item = {"task_id": row["id"], "goal_id": row["goal_id"], "title": row["title"].partition("\n")[0][:100],
                 "updated_at": row["updated_at"]}
         if row["saved"] is not None:
+            item["number"] = number
+            number -= 1
             try:
                 task = store.get_task(row["id"], event_limit=0)
                 receipt = _delivery_receipt(task)
                 checks = receipt.get("validations", [])
-                checked = bool(checks) and all(isinstance(v, dict) and v.get("returncode") == 0 for v in checks)
+                checked = isinstance(checks, list) and bool(checks) and all(
+                    isinstance(v, dict) and type(v.get("returncode")) is int and v["returncode"] == 0 for v in checks)
                 item.update(commit_sha=receipt["commit_sha"], base_sha=receipt["base_sha"], checked=checked,
                             file_count=len(receipt.get("changed_files") or []))
-                if checked and current is None:
+                if item["number"] == 1 or (checked and current is None):
                     repo, sha = _saved_version(task, registry, "saved")
+                    if item["number"] == 1:
+                        original = item
+                if checked and current is None:
                     item["can_try"] = len(_launchers(_base_entries(repo, sha))) == 1
                     current = item
                 else:
@@ -229,11 +237,14 @@ def project_versions(goals, registry: Path, repository: str) -> dict:
             try:
                 task = store.get_task(row["id"], event_limit=0)
                 record = draft_record(task)
-                if not record or not record["paths"]:
-                    continue
                 goal = goals.control_store.get_goal(row["goal_id"])
                 offer = goals.desktop_recovery(goal, task)
-                unfinished.append(dict(item, kind="draft", file_count=len(record["paths"]), can_continue=bool(offer)))
+                if record and record["paths"]:
+                    unfinished.append(dict(item, kind="draft", file_count=len(record["paths"]), can_continue=bool(offer)))
+                elif offer:
+                    unfinished.append(dict(item, kind="retry"))
+                else:
+                    continue
             except (TaskStoreError, ValueError, KeyError, TypeError):
                 unavailable += 1
                 continue
@@ -251,5 +262,5 @@ def project_versions(goals, registry: Path, repository: str) -> dict:
     # actionable draft, even if it was interrupted and handed off several times.
     unfinished = [row for row in unfinished if row["task_id"] not in continued]
     unfinished.sort(key=lambda row: row["updated_at"], reverse=True)
-    return {"repository": repository, "current": current, "older": older,
+    return {"repository": repository, "current": current, "older": older, "original": original,
             "unfinished": unfinished, "unavailable": unavailable}

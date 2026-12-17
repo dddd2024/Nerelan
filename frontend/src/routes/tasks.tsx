@@ -54,13 +54,13 @@ export function TasksPage() {
   }, [refetch]);
 
   const inbox = (
-      <TaskInbox
-        tasks={filtered}
-        isLoading={isLoading}
-        isError={isError}
-        error={error}
-        queueHold={diskHoldLine(platform.data?.coordinator.disk)}
-      />
+    <TaskInbox
+      tasks={filtered}
+      isLoading={isLoading}
+      isError={isError}
+      error={error}
+      queueHold={diskHoldLine(platform.data?.coordinator.disk)}
+    />
   );
   if (local) return (
     <PageSurface data-testid="tasks-page" measureClassName="max-w-[820px]">

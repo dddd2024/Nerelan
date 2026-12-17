@@ -11,6 +11,7 @@ const kinds = {
   draft: ["未完成的草稿", "接着做"],
   unsaved: ["已做完，还没保存", "查看并保存"],
   active: ["正在处理", "查看进度"],
+  retry: ["还没写入改动", "选择助手继续"],
   plan: ["还没开始", "确认需求"],
 } as const;
 
@@ -19,11 +20,13 @@ function detail(item: ProjectItem) {
 }
 
 function title(item: ProjectItem) {
-  return displayTitle(item.title, 92) || "本地修改";
+  const text = displayTitle(item.title, 56);
+  const first = text.split(/[。！？]/, 1)[0].trim();
+  return (first.length >= 6 ? first : text) || "本地修改";
 }
 
 function versionRef(item: SavedVersion, repository: string) {
-  return { taskId: item.task_id, repository, commitSha: item.commit_sha };
+  return { taskId: item.task_id, repository, commitSha: item.commit_sha, baseSha: item.base_sha };
 }
 
 function VersionLinks({ item }: { item: SavedVersion }) {
@@ -44,8 +47,9 @@ export function ProjectVersions({ project, desktop }: { project: RegisteredProje
     refetchInterval: query => query.state.data?.unfinished.some(row => row.kind === "active") ? 4000 : false,
   });
   const current = data?.current;
-  const versions = [...(current ? [current] : []), ...(data?.older ?? [])];
-  const original = versions.at(-1);
+  const original = data?.original;
+  const older = data?.older.filter(item => item.checked) ?? [];
+  const unverified = data?.older.filter(item => !item.checked) ?? [];
   return (
     <>
       <PageHeader title={projectName(project)} icon={FolderOpen} actions={
@@ -62,7 +66,8 @@ export function ProjectVersions({ project, desktop }: { project: RegisteredProje
           <section aria-label="当前版本" className="rounded-2xl border border-ra-border bg-ra-base p-5 sm:p-6">
             {current ? <>
               <h2 className="flex items-center gap-2 text-sm font-medium text-ra-status-success">
-                <CheckCircle2 aria-hidden className="size-4" />当前可用版本
+                <CheckCircle2 aria-hidden className="size-4" /><span>当前可用版本</span>
+                <span className="border-l border-ra-border pl-2 text-xs text-ra-text-secondary">第 {current.number} 版</span>
               </h2>
               <p className="mt-3 break-words text-lg font-medium leading-7 text-ra-text">{title(current)}</p>
               <VersionLinks item={current} />
@@ -96,21 +101,32 @@ export function ProjectVersions({ project, desktop }: { project: RegisteredProje
             </div>
           </section>
 
-          {original && <section aria-label="旧版本">
+          {unverified.length > 0 && <section aria-label="未核验的保存记录">
+            <h2 className="text-sm font-medium text-ra-text">没有检查结果的保存记录</h2>
+            {unverified.map(item => <div key={item.task_id} className="flex flex-wrap gap-3 py-3 text-sm">
+              <span className="text-ra-text-tertiary">第 {item.number} 版</span>
+              <span className="min-w-0 flex-1 break-words">{title(item)}</span>
+              <Link className="hover:underline" to={`/tasks/${encodeURIComponent(item.task_id)}`}>查看记录</Link>
+            </div>)}
+          </section>}
+          {(original || older.length > 0) && <section aria-label="旧版本">
             <h2 className="flex items-center gap-2 text-sm font-medium text-ra-text">
               <History aria-hidden className="size-4 text-ra-text-secondary" />旧版本
             </h2>
             <p className="mt-1 text-xs text-ra-text-tertiary">取回时会新建文件夹，不覆盖当前版本。</p>
             <div className="divide-y divide-ra-border/70">
-              {data.older.map(item => <div key={item.task_id} className="space-y-3 py-4">
-                <p className="break-words text-sm font-medium">{title(item)}{!item.checked && " · 没有通过检查的记录"}</p>
+              {older.map(item => <div key={item.task_id} className="space-y-3 py-4">
+                <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+                  <span className="text-xs text-ra-text-tertiary">第 {item.number} 版</span>
+                  <p className="min-w-0 break-words text-sm font-medium">{title(item)}</p>
+                </div>
                 <VersionLinks item={item} />
                 {desktop && <VersionActions view="older" receipt={versionRef(item, repo)} />}
               </div>)}
-              <div className="flex flex-wrap items-center justify-between gap-3 py-3">
+              {original && <div className="flex flex-wrap items-center justify-between gap-3 py-3">
                 <span className="text-sm text-ra-text-secondary">首次保存前的原版</span>
-                {desktop && <VersionActions view="original" receipt={versionRef(original, repo)} />}
-              </div>
+                {desktop && <VersionActions key={original.task_id} view="original" receipt={versionRef(original, repo)} />}
+              </div>}
             </div>
           </section>}
           {!desktop && <p className="text-sm text-ra-text-secondary">请通过 Nerelan 桌面窗口打开，才能试用、修改或取回项目文件。</p>}

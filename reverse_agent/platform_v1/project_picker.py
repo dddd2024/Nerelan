@@ -139,7 +139,7 @@ def _destination(version: str) -> tuple[str, str] | None:
     root = tk.Tk()
     root.withdraw()
     root.attributes("-topmost", True)
-    label = "新版" if version == "saved" else "改动前的版本"
+    label = "所选版本" if version == "saved" else "改动前的版本"
     try:
         picked = filedialog.askdirectory(parent=root, mustexist=True, title=f"Nerelan · 选择保存{label}的位置（会新建文件夹）")
         return (picked, "") if picked else None

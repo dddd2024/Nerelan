@@ -90,3 +90,53 @@ def test_continuation_keeps_only_latest_draft_visible_until_saved(change, monkey
     now = project_versions(goals, registry, project.repository)
     assert len(now["unfinished"]) == 2
     assert any(row["kind"] == "plan" and row["goal_id"] == followup.id for row in now["unfinished"])
+
+
+@pytest.mark.parametrize("corrupt_first", [True, False])
+def test_original_is_bound_to_the_first_delivery_even_if_current_is_not_last(change, tmp_path, corrupt_first):
+    store, tid, registry, root, repo, project = change
+    goals = GoalService(store=store, control_store=PlatformControlStore(store))
+    base = git(repo, "rev-parse", "HEAD")
+    first = deliver(store, tid, root, repo, project, tmp_path / "saved")
+    other = store.create_task(title="second", repository=project.repository)
+    git(repo, "worktree", "add", "--detach", str(root / other.id), first)
+    (root / other.id / "later.txt").write_bytes(b"more\n")
+    store._conn.execute("UPDATE tasks SET status='READY_FOR_REVIEW' WHERE id=?", (other.id,))
+    second = deliver(store, other.id, root, repo, project, tmp_path / "saved")
+    if corrupt_first:
+        store._conn.execute("UPDATE task_evidence SET value=? WHERE task_id=? AND category='LocalDelivery'",
+                            ("0"*40, tid))
+    else:
+        store._conn.execute("UPDATE task_evidence SET detail=json_set(detail,'$.validations',json('[]')) "
+                            "WHERE task_id=? AND category='LocalDelivery'", (other.id,))
+    data = project_versions(goals, registry, project.repository)
+    assert data["current"]["commit_sha"] == (second if corrupt_first else first)
+    if corrupt_first:
+        assert data["original"] is None
+    else:
+        assert data["original"]["task_id"] == tid and data["original"]["base_sha"] == base
+
+
+@pytest.mark.parametrize("case", ["sign-in", "empty", "no-offer"])
+def test_unstarted_recovery_is_visible_only_when_actionable(change, case, monkeypatch):
+    store, tid, registry, root, repo, project = change
+    control = PlatformControlStore(store)
+    goals = GoalService(store=store, control_store=control)
+    goal = control.create_goal(title="My change", objective="My change", repository=project.repository,
+        executor_kind="codex", orchestration_mode="single", idempotency_key="unfinished")
+    control.link_goal_task(goal.id, goal_revision=1, plan_task_id="T001", task_id=tid, dependencies=[], seq=0)
+    store._conn.execute("UPDATE platform_goals SET status='BLOCKED' WHERE id=?", (goal.id,))
+    store._conn.execute("UPDATE tasks SET status='BLOCKED' WHERE id=?", (tid,))
+    store.set_changed_files(tid, [])
+    if case == "empty":
+        task = store.get_task(tid)
+        store._bind_artifact_evidence(tid, category="LocalDraft", label=task.execution_id, document={
+            "task_id": tid, "repository": task.repository, "base_sha": task.branch, "draft_tree": "", "paths": []})
+    offer = None if case == "no-offer" else {"issue": "login" if case == "sign-in" else "stopped", "task_id": tid}
+    monkeypatch.setattr(goals, "desktop_recovery", lambda *_: offer)
+    rows = project_versions(goals, registry, project.repository)["unfinished"]
+    if not offer:
+        assert not rows
+    else:
+        assert [row["kind"] for row in rows] == ["retry"]
+        assert rows[0]["goal_id"] == goal.id and not rows[0].get("file_count")

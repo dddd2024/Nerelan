@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { TaskDetail } from "@/components/task-detail";
+import { usePlatformStatus } from "@/hooks/use-platform";
 import { useTask } from "@/hooks/use-task";
 import { renderWithProviders } from "./test-utils";
 
@@ -277,6 +278,10 @@ describe("Task Draft PR publication flow", () => {
 
 describe("completed task ownership", () => {
   afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
+  function LoadedTask() {
+    const status = usePlatformStatus();
+    return status.isSuccess ? <Harness /> : null;
+  }
   function renderTask(goal: string, windowId: string, extra: string[] = []) {
     vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "true");
     const posts: string[] = [];
@@ -293,7 +298,7 @@ describe("completed task ownership", () => {
       }
       return jsonResponse({ ...taskResponse(posts.length ? COMPLETE_PUBLICATION : null), goal_id: goal, window_id: windowId });
     }));
-    renderWithProviders(<Harness />);
+    renderWithProviders(<LoadedTask />);
     return posts;
   }
 
