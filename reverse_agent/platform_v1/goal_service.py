@@ -26,6 +26,7 @@ from typing import Any, Callable, Mapping, Sequence
 from .control_store import GoalRecord, PlatformControlStore, encode_cursor, reject_sensitive_keys
 from .repository_workspace import (
     RepositoryWorkspaceError,
+    is_offline_app,
     resolve_repository_workspace,
 )
 from .run_store import ORPHANED_PREPARATION, TaskStore, TaskStoreError, _utc_now, pre_dispatch_interruption
@@ -3583,7 +3584,7 @@ class GoalService:
     def _derive_tasks(goal: GoalRecord, criteria: Sequence[str]) -> tuple[PlannedTask, ...]:
         acceptance = "; ".join(criteria)
         app = ""
-        if re.fullmatch(r"local/nerelan-app-[0-9a-f]{24}-[0-9a-f]{12}", goal.repository):
+        if is_offline_app(goal.repository):
             from .local_apps import APP_INSTRUCTION
             app = APP_INSTRUCTION + " "
         return (

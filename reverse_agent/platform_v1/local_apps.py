@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 from html.parser import HTMLParser
+import json
 import os
 from pathlib import Path
 import re
@@ -12,7 +13,7 @@ import tempfile
 
 from .local_versions import _delivery_receipt, _passed_checks, _saved_version
 from .repository_workspace import (RepositoryWorkspaceError, git_identity_environment, load_project_workspaces,
-                                   register_desktop_project, _REGISTRY_LOCK)
+                                   desktop_repository_id, register_desktop_project, _REGISTRY_LOCK)
 from .workspace_drift import _base_entries, _git_bytes
 
 APP_PROFILE = "offline_html"
@@ -23,6 +24,25 @@ APP_INSTRUCTION = (
     "Read user files only when selected. Keep earlier features unless the user changes them. "
     "Check the behavior with local examples. Do not commit or publish."
 )
+
+
+def app_seed(root: Path, repository: str) -> str:
+    """The host keeps the initial checkout empty. Delivered versions live on separate refs."""
+    try:
+        git = root / ".git"
+        if (root.resolve() != root or desktop_repository_id(root) != repository
+                or not git.is_dir() or git.resolve() != git or (git / "commondir").exists()
+                or any(child != git for child in root.iterdir())):
+            raise RepositoryWorkspaceError("app_location_invalid")
+        head, parents, message = _git_bytes(root, "log", "-1", "--format=%H%n%P%n%s", "HEAD").decode().splitlines()
+        if (parents or message != "New local app " + root.name or not re.fullmatch("[0-9a-f]{40}", head)
+                or _git_bytes(root, "symbolic-ref", "HEAD").strip() != b"refs/heads/main"
+                or _git_bytes(root, "ls-tree", head) or _git_bytes(root, "ls-files")
+                or _git_bytes(root, "remote")):
+            raise RepositoryWorkspaceError("app_location_invalid")
+        return head
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        raise RepositoryWorkspaceError("app_location_invalid") from exc
 
 
 def create_app(registry: Path, operation: str):
@@ -37,21 +57,30 @@ def create_app(registry: Path, operation: str):
             parent.mkdir(exist_ok=True, parents=True)
             if parent.resolve() != parent or root.resolve() != root:
                 raise RepositoryWorkspaceError("app_location_invalid")
-            if not root.exists():
+            identity = desktop_repository_id(root)
+            matches = [p for p in load_project_workspaces(registry).values()
+                       if p.repository == identity or p.repo_dir.resolve() == root]
+            if matches:
+                prior = matches[0]
+                if (len(matches) != 1 or prior.repository != identity or prior.repo_dir != root
+                        or prior.mode != "local" or prior.validation_profile != APP_PROFILE
+                        or prior.default_branch != "main"):
+                    raise RepositoryWorkspaceError("app_location_invalid")
+            if matches or root.exists():
+                # A lost response or an interruption between rename and registration.
+                app_seed(root, identity)
+            else:
                 with tempfile.TemporaryDirectory(dir=parent) as tmp:
                     seed = Path(tmp) / "project"
                     seed.mkdir()
                     for cmd in (["init", "--template=", "-b", "main", "."],
                                 ["-c", "user.name=Nerelan", "-c", "user.email=local@nerelan.invalid",
-                                 "commit", "--allow-empty", "--no-gpg-sign", "-m", "New local app"]):
+                                 "commit", "--allow-empty", "--no-gpg-sign", "-m", "New local app " + root.name]):
                         subprocess.run(["git", "-c", "core.hooksPath=/dev/null", *cmd], cwd=seed,
                                        env=git_identity_environment(), check=True, timeout=15, capture_output=True,
                                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
                     seed.rename(root)
-            entry = register_desktop_project(registry, str(root), APP_PROFILE)
-            if entry.validation_profile != APP_PROFILE:
-                raise RepositoryWorkspaceError("app_location_invalid")
-            return entry
+            return register_desktop_project(registry, str(root), APP_PROFILE)
         except (OSError, subprocess.SubprocessError) as exc:
             raise RepositoryWorkspaceError("app_create_failed") from exc
 
@@ -118,7 +147,10 @@ def check_app(root: Path, head: str) -> tuple[int, str, str, str]:
             node = shutil.which("node")
             if not node:
                 return 1, "", "无法找到用于检查页面脚本的 Node.js。", ""
-            subprocess.run([node, "--check", "-"], input="\n".join(page.scripts).encode("utf-8"),
+            # A browser parses each classic script separately. Compile, never run, the page code.
+            parse = ("const {Script}=require('node:vm');"
+                     "for (const source of JSON.parse(require('node:fs').readFileSync(0,'utf8'))) new Script(source);")
+            subprocess.run([node, "-e", parse], input=json.dumps(page.scripts).encode("utf-8"),
                            env={k: v for k, v in os.environ.items() if not k.upper().startswith("NODE_")},
                            capture_output=True, timeout=10, check=True,
                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))

@@ -24,7 +24,7 @@ import xml.etree.ElementTree as ET
 from typing import Any, Mapping, Sequence
 
 from reverse_agent.executor_neutral.core import _snapshot_workspace, SnapshotIndirectionError
-from .repository_workspace import git_identity_environment, resolve_repository_workspace
+from .repository_workspace import git_identity_environment, is_offline_app, resolve_repository_workspace
 from .run_store import TaskStoreError
 from .required_review_artifact import validate_required_artifacts
 
@@ -468,6 +468,10 @@ def git_output(root: Path, *args: str, missing_ref_ok: bool = False, env: Mappin
 def repository_base(repository: str) -> str:
     """Freeze the configured base ref, locally fetched main, or HEAD in an unfetched checkout."""
     binding = resolve_repository_workspace(repository)
+    if is_offline_app(repository):
+        # A new tool starts at the empty seed. Follow-ups already pin the selected save.
+        from .local_apps import app_seed
+        return app_seed(binding.repo_dir, repository)
     env = git_identity_environment()
     base_ref = os.environ.get("REVERSE_AGENT_BASE_REF", "").strip()
     if base_ref:

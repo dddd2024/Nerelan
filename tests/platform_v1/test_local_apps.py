@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from http.server import ThreadingHTTPServer
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -14,6 +15,9 @@ from reverse_agent.platform_v1.control_store import PlatformControlStore
 from reverse_agent.platform_v1.goal_service import GoalService
 from reverse_agent.platform_v1.local_apps import check_app, create_app, preview_app
 from reverse_agent.platform_v1.local_delivery import deliver_local_workspace
+from reverse_agent.platform_v1.repository_workspace import (
+    RepositoryWorkspaceError, register_desktop_project,
+)
 from reverse_agent.platform_v1.run_store import TaskStore
 from reverse_agent.platform_v1.task_runtime import ExecutorRouter
 from reverse_agent.platform_v1.task_service import _handler_factory
@@ -32,6 +36,72 @@ def test_page_check_rejects_incomplete_artifacts(tmp_path, html):
     (entry.repo_dir / "index.html").write_text(html, encoding="utf-8")
     code, _, _, checked = check_app(entry.repo_dir, git(entry.repo_dir, "rev-parse", "HEAD"))
     assert code != 0 and not checked
+
+
+def test_scripts_are_checked_separately_without_running_them(tmp_path):
+    entry = create_app(tmp_path / "projects.json", "script-check")
+    head = git(entry.repo_dir, "rev-parse", "HEAD")
+    doc = entry.repo_dir / "index.html"
+    doc.write_text("<body>A<script>const count =</script><script>1;</script></body>", encoding="utf-8")
+    assert check_app(entry.repo_dir, head)[0] != 0
+    doc.write_text("<body>A<script>throw Error('never run')</script><script>1;</script></body>", encoding="utf-8")
+    assert check_app(entry.repo_dir, head)[0] == 0
+
+
+@pytest.mark.parametrize("conflict", ["missing", "nonempty", "extra_file", "existing_registration", "unrelated"])
+def test_create_cannot_replace_or_adopt_existing_work(tmp_path, conflict):
+    reg = tmp_path / "projects.json"
+    operation = "create-and-retry"
+    key = hashlib.sha256(operation.encode()).hexdigest()[:24]
+    root = tmp_path / "apps" / ("nerelan-app-" + key)
+    if conflict == "unrelated":
+        root.mkdir(parents=True)
+        git(root, "init", "-b", "main")
+        git(root, "-c", "user.name=Test", "-c", "user.email=t@example.org",
+            "commit", "-m", "Unrelated", "--allow-empty", "--no-gpg-sign")
+    elif conflict == "existing_registration":
+        create_app(tmp_path / "other.json", operation)
+        register_desktop_project(reg, str(root), "")
+    else:
+        create_app(reg, operation)
+        if conflict == "missing":
+            root.rename(tmp_path / "moved")
+        else:
+            (root / "mine.txt").write_text("keep me", encoding="utf-8")
+            if conflict == "nonempty":
+                git(root, "add", "mine.txt")
+                git(root, "-c", "user.name=Test", "-c", "user.email=t@example.org",
+                    "commit", "-m", "User files", "--no-gpg-sign")
+    before = reg.read_bytes() if reg.exists() else None
+    with pytest.raises(RepositoryWorkspaceError):
+        create_app(reg, operation)
+    assert (reg.read_bytes() if reg.exists() else None) == before
+    assert root.exists() == (conflict != "missing")
+    if conflict in ("nonempty", "extra_file"):
+        assert (root / "mine.txt").read_text(encoding="utf-8") == "keep me"
+
+
+def test_retry_after_seed_rename_preserves_commit_and_normal_projects_keep_their_plan(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from reverse_agent.platform_v1.functional_validation import repository_base
+    operation = "retry-after-rename"
+    seeded = create_app(tmp_path / "first.json", operation)
+    head = git(seeded.repo_dir, "rev-parse", "HEAD")
+    reg = tmp_path / "projects.json"
+    monkeypatch.setenv("REVERSE_AGENT_PROJECT_REGISTRY", str(reg))
+    assert create_app(reg, operation) == seeded
+    assert git(seeded.repo_dir, "rev-parse", "HEAD") == head
+    goal = SimpleNamespace(repository=seeded.repository, objective="修改已有项目")
+    assert "index.html" in GoalService._derive_tasks(goal, ())[0].instruction
+    monkeypatch.setenv("REVERSE_AGENT_BASE_REF", "unrelated-project-base")
+    assert repository_base(seeded.repository) == head
+    (seeded.repo_dir / "extra.txt").write_text("late change", encoding="utf-8")
+    with pytest.raises(RepositoryWorkspaceError, match="app_location_invalid"):
+        repository_base(seeded.repository)
+    regular = tmp_path / "normal.json"
+    register_desktop_project(regular, str(seeded.repo_dir), "python_pytest")
+    monkeypatch.setenv("REVERSE_AGENT_PROJECT_REGISTRY", str(regular))
+    assert "index.html" not in GoalService._derive_tasks(goal, ())[0].instruction
 
 
 def test_create_from_blank_and_continue_from_same_saved_version(tmp_path, monkeypatch):
@@ -95,6 +165,14 @@ def test_create_from_blank_and_continue_from_same_saved_version(tmp_path, monkey
                 value = PAGE.replace("试用", f"版本{i}")
                 (wt / "index.html").write_text(value, encoding="utf-8")
                 store._conn.execute("UPDATE tasks SET status='READY_FOR_REVIEW' WHERE id=?", (task.id,))
+                if i == 1:
+                    (wt / "index.html").write_text(
+                        "<body>A<script>const x =</script><script>1;</script></body>", encoding="utf-8")
+                    refused = deliver_local_workspace(store, task_id=task.id, goal_id=goal.id, worktree_path=wt,
+                        repo_dir=repo, delivery_root=tmp_path / "delivery", validation_profile="offline_html")
+                    assert refused.status == "FAILED" and not refused.commit_sha
+                    assert post(route, {})[0] == 409
+                    (wt / "index.html").write_text(value, encoding="utf-8")
                 delivery = deliver_local_workspace(store, task_id=task.id, goal_id=goal.id, worktree_path=wt,
                     repo_dir=repo, delivery_root=tmp_path / "delivery", validation_profile="offline_html")
                 assert delivery.status == "DELIVERED", delivery
@@ -127,6 +205,8 @@ def test_create_from_blank_and_continue_from_same_saved_version(tmp_path, monkey
                     assert checked_source(control, goal)["base_sha"] == base
                     assert post("goals", dict(second, continue_from=task.id))[0] >= 400
                     assert "版本1" in preview_app(store.get_task(v1), reg)["html"]
+                    assert post(create, request) == (200, result)
+                    assert project_versions(goals, reg, identity)["current"]["commit_sha"] == delivery.commit_sha
             assert store.count_tasks() == 2
         finally:
             server.shutdown()
