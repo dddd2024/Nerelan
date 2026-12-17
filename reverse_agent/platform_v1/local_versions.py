@@ -182,16 +182,16 @@ def project_versions(goals, registry: Path, repository: str) -> dict:
     with store._lock:
         rows = store._conn.execute(
             "SELECT t.id,t.status,t.updated_at,coalesce(g.title,substr(t.title,1,100)) AS title,"
-            "g.id AS goal_id,s.source_task_id, e.seq AS saved "
+            "g.id AS goal_id,g.idempotency_key,g.executor_kind,s.source_task_id,e.seq AS saved "
             "FROM tasks t LEFT JOIN platform_goal_task_links l ON l.task_id=t.id "
             "LEFT JOIN platform_goals g ON l.goal_id=g.id AND g.revision=l.goal_revision AND g.repository=t.repository "
             "LEFT JOIN platform_local_goal_sources s ON s.goal_id=g.id "
-            "LEFT JOIN task_evidence e ON e.task_id=t.id AND e.category='LocalDelivery' AND e.status='DELIVERED' "
+            "LEFT JOIN task_evidence e ON e.task_id=t.id AND e.category='LocalDelivery' "
             "WHERE t.repository=? AND (e.seq IS NOT NULL OR t.status IN "
             "('QUEUED','PREPARING_WORKSPACE','RUNNING','VALIDATING','READY_FOR_REVIEW','COMPLETED','BLOCKED','FAILED')) "
             "ORDER BY e.seq DESC,t.updated_at DESC,t.rowid DESC", (repository,)).fetchall()
         pending = store._conn.execute(
-            "SELECT g.id,g.title,g.updated_at,s.source_task_id FROM platform_goals g "
+            "SELECT g.id,g.title,g.updated_at,g.idempotency_key,g.executor_kind,s.source_task_id FROM platform_goals g "
             "LEFT JOIN platform_local_goal_sources s ON s.goal_id=g.id "
             "WHERE g.repository=? AND g.status IN ('DRAFT','PLANNED','APPROVED') AND g.window_id='' "
             "ORDER BY g.updated_at DESC", (repository,)).fetchall()
@@ -201,6 +201,15 @@ def project_versions(goals, registry: Path, repository: str) -> dict:
     # from the last visible item if the earliest receipt cannot be checked.
     number = sum(row["saved"] is not None for row in rows)
     continued = set()
+    replacements = set()
+    retries = {}
+
+    def note_continuation(row):
+        if row["source_task_id"]:
+            continued.add(row["source_task_id"])
+        if row["idempotency_key"]:
+            replacements.add((row["idempotency_key"], row["executor_kind"], row["source_task_id"]))
+
     unavailable = 0
     for row in rows:
         item = {"task_id": row["id"], "goal_id": row["goal_id"], "title": row["title"].partition("\n")[0][:100],
@@ -242,6 +251,7 @@ def project_versions(goals, registry: Path, repository: str) -> dict:
                 if record and record["paths"]:
                     unfinished.append(dict(item, kind="draft", file_count=len(record["paths"]), can_continue=bool(offer)))
                 elif offer:
+                    retries[row["id"]] = offer.get("source_task_id")
                     unfinished.append(dict(item, kind="retry"))
                 else:
                     continue
@@ -250,14 +260,22 @@ def project_versions(goals, registry: Path, repository: str) -> dict:
                 continue
         else:
             unfinished.append(dict(item, kind="active"))
-        if row["source_task_id"]:
-            continued.add(row["source_task_id"])
+        note_continuation(row)
 
     for goal in pending:
         unfinished.append({"kind": "plan", "task_id": None, "goal_id": goal["id"],
                            "title": goal["title"], "updated_at": goal["updated_at"]})
-        if goal["source_task_id"]:
-            continued.add(goal["source_task_id"])
+        note_continuation(goal)
+
+    # A sign-in failure may have no edits. Its replacement inherits the
+    # earlier file source, not the failed task. Match the exact existing
+    # AssistantRecovery request key, executor and source for display only.
+    for task_id, source in retries.items():
+        action = "resume" if source else "switch"
+        if any((f"ui-goal-{action}-{task_id}-{executor}", executor, source) in replacements
+               for executor in ("codex", "claude_code")):
+            continued.add(task_id)
+
     # Keep earlier attempts in task history. A single chain gets just its latest
     # actionable draft, even if it was interrupted and handed off several times.
     unfinished = [row for row in unfinished if row["task_id"] not in continued]

@@ -116,7 +116,7 @@ def test_continuation_keeps_only_latest_draft_visible_until_saved(change, monkey
     assert [row["task_id"] for row in after["unfinished"]] == [unrelated.id]
 
 
-@pytest.mark.parametrize("corrupt_first", [True, False])
+@pytest.mark.parametrize("corrupt_first", [True, False, "status"])
 def test_original_is_bound_to_the_first_delivery_even_if_current_is_not_last(change, tmp_path, corrupt_first):
     store, tid, registry, root, repo, project = change
     goals = GoalService(store=store, control_store=PlatformControlStore(store))
@@ -127,7 +127,9 @@ def test_original_is_bound_to_the_first_delivery_even_if_current_is_not_last(cha
     (root / other.id / "later.txt").write_bytes(b"more\n")
     store._conn.execute("UPDATE tasks SET status='READY_FOR_REVIEW' WHERE id=?", (other.id,))
     second = deliver(store, other.id, root, repo, project, tmp_path / "saved")
-    if corrupt_first:
+    if corrupt_first == "status":
+        store._conn.execute("UPDATE task_evidence SET status='UNKNOWN' WHERE task_id=? AND category='LocalDelivery'", (tid,))
+    elif corrupt_first:
         store._conn.execute("UPDATE task_evidence SET value=? WHERE task_id=? AND category='LocalDelivery'",
                             ("0"*40, tid))
     else:
@@ -136,7 +138,8 @@ def test_original_is_bound_to_the_first_delivery_even_if_current_is_not_last(cha
     data = project_versions(goals, registry, project.repository)
     assert data["current"]["commit_sha"] == (second if corrupt_first else first)
     if corrupt_first:
-        assert data["original"] is None
+        assert data["original"] is None and data["current"]["number"] == 2
+        assert data["unfinished"] == []
     else:
         assert data["original"]["task_id"] == tid and data["original"]["base_sha"] == base
 
@@ -164,3 +167,46 @@ def test_unstarted_recovery_is_visible_only_when_actionable(change, case, monkey
     else:
         assert [row["kind"] for row in rows] == ["retry"]
         assert rows[0]["goal_id"] == goal.id and not rows[0].get("file_count")
+
+
+@pytest.mark.parametrize("inherited", [False, True])
+def test_switching_assistants_finishes_the_no_edit_request_with_or_without_inherited_files(
+        change, tmp_path, monkeypatch, inherited):
+    store, tid, registry, root, repo, project = change
+    control = PlatformControlStore(store)
+    goals = GoalService(store=store, control_store=control)
+    source = None
+    if inherited:
+        first = deliver(store, tid, root, repo, project, tmp_path / "saved")
+        source = {"source_task_id": tid, "base_sha": first, "draft_tree": ""}
+
+    def link(task_id, key, status, executor):
+        goal = control.create_goal(title="Search", objective="Search the same report", repository=project.repository,
+            executor_kind=executor, orchestration_mode="single", idempotency_key=key, local_source=source)
+        control.link_goal_task(goal.id, goal_revision=1, plan_task_id="T001", task_id=task_id, dependencies=[], seq=0)
+        store._conn.execute("UPDATE platform_goals SET status=? WHERE id=?", (status, goal.id))
+
+    failed = store.create_task(title="Search", repository=project.repository)
+    store._conn.execute("UPDATE tasks SET status='BLOCKED' WHERE id=?", (failed.id,))
+    link(failed.id, "sign-in", "BLOCKED", "claude_code")
+    offer = {"task_id": failed.id, "issue": "login"}
+    if inherited:
+        offer["source_task_id"] = tid
+    monkeypatch.setattr(goals, "desktop_recovery", lambda *_: offer)
+    assert any(row["task_id"] == failed.id for row in project_versions(goals, registry, project.repository)["unfinished"])
+    if inherited:
+        replacement = store.create_task(title="Search", repository=project.repository)
+        git(repo, "worktree", "add", "--detach", str(root / replacement.id), first)
+        (root / replacement.id / "later.txt").write_bytes(b"more\n")
+    else:
+        replacement = store.get_task(tid)
+    command = "resume" if inherited else "switch"
+    link(replacement.id, f"ui-goal-{command}-{failed.id}-codex", "COMPLETED", "codex")
+    store._conn.execute("UPDATE tasks SET status='READY_FOR_REVIEW' WHERE id=?", (replacement.id,))
+    after = project_versions(goals, registry, project.repository)["unfinished"]
+    assert replacement.id in [row["task_id"] for row in after]
+    assert failed.id not in [row["task_id"] for row in after]
+    final = deliver(store, replacement.id, root, repo, project, tmp_path / "saved")
+    saved = project_versions(goals, registry, project.repository)
+    assert saved["current"]["commit_sha"] == final
+    assert saved["unfinished"] == []
