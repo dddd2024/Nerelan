@@ -1,8 +1,10 @@
+> Archived governance v1 evidence. Historical directions below are retired. Follow [AGENTS.md](../../../AGENTS.md) and [PRODUCT.md](../../../PRODUCT.md).
+
 # Architecture Spine Reuse Inventory
 
 ```text
-STATUS: ACTIVE
-AUTHORITY: PLANNING_REFERENCE_ONLY
+STATUS: ARCHIVED
+AUTHORITY: NONE
 ```
 
 Per-module disposition for the Architecture Spine v1 codebase. Each module receives exactly one disposition: `KEEP`, `ADAPT`, `DEFER`, or `ARCHIVE_CANDIDATE`. No module deletion or production refactor belongs to the current round (Issue #26 / Issue #28).

@@ -122,6 +122,10 @@ export type GoalStatus =
 
 export interface PlatformGoal {
   id: string;
+  uses_default_plan_text?: boolean;
+  assistant_recovery?: { task_id: string; issue: "login" | "model" | "access" | "unavailable" | "unfinished" | "interrupted" | "stopped";
+    source_task_id?: string; file_count?: number; failed_executor?: DesktopAssistant; failed_binding?: string };
+  local_source?: { source_task_id: string; base_sha: string; draft_tree: string };
   title: string;
   objective: string;
   repository: string;
@@ -145,6 +149,7 @@ export interface PlatformGoal {
 }
 
 export interface PlatformGoalTaskLink {
+  desktop_stop?: "available" | "stopping";
   task_id: string;
   plan_task_id: string;
   status: string;
@@ -370,7 +375,11 @@ export interface PlatformBudgetSummary {
   stop_reason: string;
 }
 
+export type DesktopAssistant = "codex" | "claude_code";
+export type DesktopAssistantStatus = Partial<Record<DesktopAssistant, string>>;
+
 export interface PlatformStatus {
+  desktop_assistants?: DesktopAssistantStatus;
   magpie?: { status: string; reason: string; last_probe_at: string | null; model_count: number };
   service: string;
   instance?: { id: string; kind: string };
@@ -1347,6 +1356,25 @@ export async function fetchAccountPool(): Promise<AccountPool> {
   return request<AccountPool>("/api/platform/accounts");
 }
 
+export async function stopLocalTask(taskId: string) {
+  if (isMock()) throw new Error("演示模式没有正在运行的本机助手。");
+  const result = await request<{ task_id: string; status: string }>(
+    `/api/tasks/${encodeURIComponent(taskId)}/stop-local`, { method: "POST", body: "{}" },
+  );
+  if (result.task_id !== taskId || result.status !== "stopping") throw new PlatformClientError(0, "invalid_response");
+}
+
+export async function prepareDesktopAssistant(executor: DesktopAssistant) {
+  const result = await request<{ executor_kind: string; binding_ref: string; model_id: string }>(
+    `/api/desktop-assistants/${executor}`, { method: "POST", body: "{}" },
+  );
+  if (result?.executor_kind !== executor || typeof result.binding_ref !== "string" || !result.binding_ref.trim()
+      || typeof result.model_id !== "string" || !result.model_id.trim()) {
+    throw new PlatformClientError(0, "invalid_response");
+  }
+  return { executor, bindingRef: result.binding_ref, model: result.model_id };
+}
+
 export async function fetchPlatformStatus(): Promise<PlatformStatus> {
   if (isMock()) return {
     service: "reverse-agent-platform-v2",
@@ -1791,6 +1819,7 @@ export interface OwnerWindowPreflightResult {
 }
 
 export interface OwnerWindowPreflightRequest {
+  once?: boolean;
   continuous?: boolean;
   /** Open a run beside the active continuous runs instead of joining one. */
   separate_run?: boolean;
@@ -1829,15 +1858,22 @@ const MOCK_PRESETS: Record<string, OwnerWindowPreset> = {
 
 export async function fetchOwnerWindowCard(goalIds: string[], preset = ""): Promise<OwnerWindowCard> {
   if (isMock()) {
-    const chosen = preset || "continuous";
-    const values = MOCK_PRESETS[chosen];
+    const single = goalIds.length === 1 ? mockGoals.find((goal) => goal.id === goalIds[0]) : undefined;
+    const once = single?.tasks.length === 1 && (single.tasks[0].capability ?? "execute_task") === "execute_task";
+    const presets: Record<string, OwnerWindowPreset> = once ? {
+      once: { label: "只做这一次", hours: 2, max_concurrent: 1, max_retries: 0, max_token_units: 0 },
+      ...MOCK_PRESETS,
+    } : MOCK_PRESETS;
+    const chosen = preset || (once ? "once" : "continuous");
+    const values = presets[chosen];
     if (!values) throw new PlatformClientError(409, "owner_window_preset_invalid");
     const tasks = goalIds.reduce((sum, id) => sum + (mockGoals.find((goal) => goal.id === id)?.tasks.length ?? 0), 0);
-    return { preset: chosen, presets: MOCK_PRESETS, confirmation: "ui", request: {
+    return { preset: chosen, presets, confirmation: "ui", request: {
+      ...(chosen === "once" ? { once: true } : {}),
       goal_ids: goalIds, hours: values.hours, max_tasks: chosen === "continuous" ? 0 : Math.max(tasks, 1) * (1 + values.max_retries),
       ...(chosen === "continuous" ? { continuous: true } : {}),
       max_concurrent: values.max_concurrent, max_retries: values.max_retries,
-      capabilities: [
+      capabilities: chosen === "once" ? ["execute_task", "validate_task"] : [
         "execute_task", "resume_task", "reconcile_task", "validate_task", "open_draft_pr",
         ...(chosen === "continuous" ? ["land_reviewed_pr"] : []),
       ],

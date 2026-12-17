@@ -1,8 +1,10 @@
+> Archived governance v1 evidence. Historical directions below are retired. Follow [AGENTS.md](../../../AGENTS.md) and [PRODUCT.md](../../../PRODUCT.md).
+
 # Source-of-Truth Matrix
 
 ```text
-STATUS: ACTIVE
-AUTHORITY: PLANNING_REFERENCE_ONLY
+STATUS: ARCHIVED
+AUTHORITY: NONE
 ```
 
 This matrix identifies the authoritative source for each fact class. It does not itself authorize commands, file changes, closeout, or merge.

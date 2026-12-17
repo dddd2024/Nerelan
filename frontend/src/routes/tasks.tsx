@@ -1,6 +1,8 @@
 import { Link, useSearchParams } from "react-router";
 import { useEffect, useMemo } from "react";
 import { ListChecks } from "lucide-react";
+import { useRegisteredProjects } from "@/hooks/use-projects";
+import { ProjectVersions } from "@/components/project-versions";
 import { useTasks } from "@/hooks/use-tasks";
 import { usePlatformStatus } from "@/hooks/use-platform";
 import { diskHoldLine } from "@/lib/disk-status";
@@ -10,16 +12,13 @@ import { taskCopy } from "@/lib/ui-locale";
 
 export const TASK_LIST_REFRESH_INTERVAL_MS = 2_500;
 
-/**
- * Task collection surface. Repository filtering is presentation-only and uses
- * the same authoritative task list; it does not introduce a second project
- * store or backend query contract.
- */
 export function TasksPage() {
   const { data, isLoading, isError, error, refetch } = useTasks();
   const platform = usePlatformStatus();
   const [searchParams] = useSearchParams();
   const repository = searchParams.get("repository")?.trim() ?? "";
+  const { data: projects, canChooseLocal } = useRegisteredProjects();
+  const local = projects?.find((project) => project.mode === "local" && project.repository === repository);
   const filtered = useMemo(
     () =>
       repository && data
@@ -54,14 +53,30 @@ export function TasksPage() {
     };
   }, [refetch]);
 
+  const inbox = (
+    <TaskInbox
+      tasks={filtered}
+      isLoading={isLoading}
+      isError={isError}
+      error={error}
+      onRetry={() => {
+        void refetch({ cancelRefetch: false }).catch(() => undefined);
+      }}
+      queueHold={diskHoldLine(platform.data?.coordinator.disk)}
+    />
+  );
+  if (local) return (
+    <PageSurface data-testid="tasks-page" measureClassName="max-w-[820px]">
+      <ProjectVersions key={local.repository} project={local} desktop={canChooseLocal} />
+      <details className="mt-8 border-t border-ra-border pt-4">
+        <summary className="mb-3 w-fit cursor-pointer text-sm text-ra-text-secondary">查看这个项目的任务记录</summary>
+        {inbox}
+      </details>
+    </PageSurface>
+  );
+
   return (
     <PageSurface data-testid="tasks-page">
-      {/*
-       * The task collection previously rendered with no heading at all: this
-       * was the only top-level surface without an `h1` or a page header.
-       */}
-      {/* No helper line: the grouped list explains itself, and the previous
-          sentence described the surface to evaluators rather than users (#1200). */}
       <PageHeader title={taskCopy().tasksTitle} icon={ListChecks} className="mb-5" />
       {repository ? (
         <div
@@ -77,16 +92,7 @@ export function TasksPage() {
           </Link>
         </div>
       ) : null}
-      <TaskInbox
-        tasks={filtered}
-        isLoading={isLoading}
-        isError={isError}
-        error={error}
-        onRetry={() => {
-          void refetch({ cancelRefetch: false }).catch(() => undefined);
-        }}
-        queueHold={diskHoldLine(platform.data?.coordinator.disk)}
-      />
+      {inbox}
     </PageSurface>
   );
 }

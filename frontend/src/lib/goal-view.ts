@@ -84,7 +84,7 @@ const STOPPED = new Set(["FAILED", "BLOCKED", "INTERRUPTED"]);
 const BEFORE_RUN: Record<string, [string, string]> = {
   DRAFT: ["草稿", "等你生成计划"],
   PLANNED: ["待审阅", "计划已生成，等你审阅后开始"],
-  APPROVED: ["待开始", "已批准，等你开启执行窗口"],
+  APPROVED: ["待开始", "已确认计划，等待开始运行"],
 };
 
 /** The one state every view shows for a goal. */
@@ -120,7 +120,7 @@ export function goalState(goal: Pick<PlatformGoal, "status" | "task_links">): Go
     const published = live.some((link) => link.publication?.status === "COMPLETE" && (link.publication.pr_number ?? 0) > 0);
     return {
       key: "needs_you", group: "needs_you", label: "待审查",
-      detail: published ? "已开 Draft PR，等你审查" : "执行完成，等你审查结果", tone: "done",
+      detail: published ? "已开 Draft PR，等你审查" : "请打开任务，查看改动和检查结果", tone: "done",
     };
   }
   if (live.length > 0) {
@@ -128,10 +128,10 @@ export function goalState(goal: Pick<PlatformGoal, "status" | "task_links">): Go
     return { key: "queued", group: "active", label: "排队中", detail: `已完成 ${ready}/${live.length} 步，等待执行`, tone: "waiting" };
   }
   if (goal.status === "COMPLETED") {
-    return { key: "needs_you", group: "needs_you", label: "待审查", detail: "执行完成，等你审查结果", tone: "done" };
+    return { key: "needs_you", group: "needs_you", label: "待审查", detail: "请打开任务，查看改动和检查结果", tone: "done" };
   }
   if (goal.status === "RUNNING") {
-    return { key: "queued", group: "active", label: "排队中", detail: "等待执行窗口派发", tone: "waiting" };
+    return { key: "queued", group: "active", label: "排队中", detail: "正在等待安排任务", tone: "waiting" };
   }
   if (goal.status === "BLOCKED") {
     return { key: "stopped", group: "stopped", label: "已停下", detail: "执行受阻", tone: "stopped" };
@@ -212,6 +212,7 @@ export function stepTitle(raw: string, role?: string): string {
   const rest = bracket ? source.slice(bracket.end).trim() : source;
   // Execution titles repeat the plan id first ("implement Implement #1488"): drop that token only.
   const words = rest.replace(/^(?:(implement|review|test|verify|plan)\s+(?=\1\b)|T\d{2,4}\s+)/i, "").trim();
+  if (words === "Analyze, implement, and verify the goal") return "完成修改并检查结果";
   // Generated steps ("Implement #1488", "review") read as their role; a plan's own title stays.
   const kind = /^(implement|review|test|verify|plan)\b(?:\s*#\d+)?\s*$/i.exec(words)?.[1]?.toLowerCase();
   if (kind && STEP_ROLES[kind]) return STEP_ROLES[kind];

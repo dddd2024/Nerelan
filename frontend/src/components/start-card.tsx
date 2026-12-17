@@ -16,31 +16,33 @@ import { cn } from "@/lib/cn";
 import { explainPaidGateway } from "@/lib/runtime-labels";
 
 const CHECK_LABELS: Record<string, string> = {
-  request: "窗口参数",
-  leftover_claims: "没有残留的执行占用",
-  goals: "目标可以执行",
-  model_pool: "有可用的模型",
-  routing: "每一步都选得到模型",
+  request: "本次运行设置",
+  leftover_claims: "上次任务",
+  goals: "要做的事",
+  model_pool: "可用助手",
+  routing: "工作安排",
 };
 
 const REASONS: Record<string, string> = {
-  owner_window_old_active_claims_hold: "上一个窗口还留着执行占用：等它结束，或在终端里先清理。",
+  owner_window_old_active_claims_hold: "上次任务还没有完全结束。请稍等，先别重复点击开始。",
   owner_window_goal_not_admissible: "目标不在可执行状态：只有已生成计划、还没开始执行的目标能启动。",
-  owner_window_pool_empty: "没有一个模型绑定可用：请在设置里启用至少一个。",
-  owner_window_task_unroutable: "有一步找不到合适的模型：请启用更强的模型，或改计划。",
-  owner_window_task_unbound: "有一步没有可用的模型绑定。",
-  owner_window_pinned_binding_outside_pool: "目标指定的模型不在本窗口可用的模型里。",
+  local_source_unavailable: "无法核对之前的版本。请检查原项目是否还在，不会改从其他版本启动。",
+  local_source_requires_once: "接着修改时，请选择只做这一次。",
+  owner_window_pool_empty: "没有可用的模型。请回到首页，选择已登录的 Codex 或 Claude Code，再回来检查。",
+  owner_window_task_unroutable: "有一步找不到合适的模型。请回到首页，选择已登录且能完成这一步的 Codex 或 Claude Code，再回来检查；仍不通过时请调整计划。",
+  owner_window_task_unbound: "有一步没有可用的模型。请回到首页，选择已登录的 Codex 或 Claude Code，再回来检查。",
+  owner_window_pinned_binding_outside_pool: "这个计划指定的助手当前不能使用。请确认它已登录，或在“编辑目标配置”中换一个。",
   owner_window_max_tasks_below_planned_tasks: "任务上限小于计划的步数。",
-  owner_window_requires_one_repository: "一次只能启动同一个仓库的目标。",
-  research_goal_source_conflict: "目标的来源不一致，不能放在同一个执行窗口。",
-  owner_window_capability_missing: "计划里有一步需要的能力不在窗口里。",
+  owner_window_requires_one_repository: "一次只能启动同一个项目的目标。",
+  research_goal_source_conflict: "目标的来源不一致，不能一起运行。",
+  owner_window_capability_missing: "本次没有授权执行计划中的某一步。",
   owner_window_scope_too_large: "一次启动的范围太大。",
   separate_run_cost_cap_mismatch: "同时进行的运行共用一个费用上限：请用相同的上限。",
 };
 
 function reasonText(reason: string): string {
   const code = reason.split(":", 1)[0];
-  return REASONS[code] ?? reason;
+  return REASONS[code] ?? "这项检查未通过，请展开技术详情查看原因。";
 }
 
 function isAmbiguousActivationError(error: unknown): boolean {
@@ -61,10 +63,11 @@ function tokens(value: number) {
 
 function boundsText(card: OwnerWindowCard) {
   const r = card.request;
+  if (r.once) return "只做这一次 · 2 小时内有效 · 不自动重试";
   if (r.continuous) return `持续运行，直到你停止 · 同时 ${r.max_concurrent} 个任务`;
   const hours = r.hours >= 48 ? `${Math.round(r.hours / 24)} 天` : `${r.hours} 小时`;
-  return [`时长 ${hours}`, `最多 ${r.max_tasks} 个任务`, `每步最多重试 ${r.max_retries} 次`, `同时 ${r.max_concurrent} 个`,
-    r.max_token_units ? `Token 上限 ${tokens(r.max_token_units)}` : "Token 不设上限"].join(" · ");
+  return [`时长 ${hours}`, `最多 ${r.max_tasks} 个任务`, `每步最多重试 ${r.max_retries} 次`, `同时执行 ${r.max_concurrent} 个任务`,
+    r.max_token_units ? `文字处理额度上限 ${tokens(r.max_token_units)}（Token）` : "文字处理额度不设上限（Token）"].join(" · ");
 }
 
 /** "- goal T001: free (provider/model, reason)" → "T001 → provider/model（免费）". */
@@ -102,12 +105,14 @@ function terminalCommand(card: OwnerWindowCard) {
  * digest against the scope it rereads; Start never sends anything the card did
  * not show. In the Owner's strict mode the card shows the terminal command.
  */
-export function StartCard({ goal }: { goal: PlatformGoal }) {
+type StartProps = { goal: PlatformGoal; localFolder?: string };
+
+export function StartCard({ goal, localFolder }: StartProps) {
   // Each plan owns its activation and readback callbacks. Unmounting detaches late replies.
-  return <PlanStart key={JSON.stringify([goal.id, goal.repository, goal.revision])} goal={goal} />;
+  return <PlanStart key={JSON.stringify([goal.id, goal.repository, goal.revision])} goal={goal} localFolder={localFolder} />;
 }
 
-function PlanStart({ goal }: { goal: PlatformGoal }) {
+function PlanStart({ goal, localFolder }: StartProps) {
   const [preset, setPreset] = useState("");
   const [concurrency, setConcurrency] = useState<number | null>(null);
   const [separateRun, setSeparateRun] = useState(false);
@@ -185,6 +190,7 @@ function PlanStart({ goal }: { goal: PlatformGoal }) {
     && failed.length === 1 && failed[0].reason === "research_goal_local_only"
     && report?.warnings?.some((warning) => warning.warning === "research_goal_local_only"));
   const canPublish = report?.ok && card?.request.capabilities.includes("open_draft_pr");
+  const alreadyActive = failed.some((check) => check.reason.startsWith("active_window_already_exists"));
   const repositoryBlocked = failed.some((check) => check.reason.split(":", 1)[0] === "owner_window_requires_one_repository");
   const terminal = card?.confirmation === "terminal" || report?.confirmation === "terminal";
   const stale = Boolean(report?.scope) && !scopeMatchesGoal(report, goal);
@@ -199,18 +205,21 @@ function PlanStart({ goal }: { goal: PlatformGoal }) {
     <section data-testid="start-card" aria-label="开始执行" className="mt-6 rounded-2xl border border-ra-border bg-ra-light/30 p-4">
       <h3 className="text-sm font-medium text-ra-text">开始执行</h3>
       <p className="mt-1 text-xs text-ra-text-secondary">
-        {card?.request.continuous
+        {card?.request.once
+          ? "只执行这项任务，结束后自动停止。不会发布到 GitHub。"
+          : card?.request.continuous
           ? "开始后持续处理任务，直到你停止。账户额度不足时会等待或换用可用账户。"
-          : "预检通过后点「开始」。窗口到期、任务数或 Token 用完就会停下。"}
+          : "检查通过后点「开始」。运行时间到期、任务次数或文字处理额度（Token）用完就会停下。"}
         {report?.scope?.research_local_only
           ? "本地科研结果只保存到本地，不会开 PR。"
+          : localFolder && !card?.request.once ? "这个项目只在本机保存，不会发布到 GitHub。"
           : canPublish && (card?.request.capabilities.includes("land_reviewed_pr")
-            ? "符合发布条件的变更在独立审查与门禁通过后自动合并。"
-            : "符合发布条件时只开 Draft PR。")}
-        不用付费 API。
+            ? "符合发布条件的改动通过独立审查和所有必要检查后，会自动合并到 GitHub 主分支。"
+            : "符合发布条件时只在 GitHub 创建草稿，不自动合并。")}
+        不会使用按量付费的接口，仍会消耗账号额度。
       </p>
       {goal.repository ? (
-        <p data-testid="start-repository" className="mt-1 text-xs text-ra-text-tertiary">仓库：{goal.repository}</p>
+        <p data-testid="start-repository" className="mt-1 text-xs text-ra-text-tertiary">项目：{localFolder || goal.repository}</p>
       ) : null}
 
       {cardQuery.isError ? (
@@ -219,8 +228,9 @@ function PlanStart({ goal }: { goal: PlatformGoal }) {
 
       {card ? (
         <>
-          {(!card.request.continuous || offerTrial) && <div role="radiogroup" aria-label="执行窗口" className="mt-3 flex flex-wrap gap-2">
-            {Object.entries(card.presets).map(([name, values]) => (
+          {(!card.request.continuous || offerTrial || card.presets.once) && <div role="radiogroup" aria-label="运行时长和额度" className="mt-3 flex flex-wrap gap-2">
+            {Object.entries(card.presets).filter(([name]) =>
+              goal.local_source ? name === "once" : !card.presets.once || name === "once" || name === "continuous").map(([name, values]) => (
               <button key={name} type="button" role="radio" aria-checked={card.preset === name}
                 disabled={locked} data-testid={`start-preset-${name}`}
                 onClick={() => { setNotice(""); setPreset(name); }}
@@ -242,19 +252,22 @@ function PlanStart({ goal }: { goal: PlatformGoal }) {
           {card.request.continuous && <label className="mt-2 flex items-center gap-2 text-sm text-ra-text-secondary">
             <input type="checkbox" data-testid="start-separate-run" disabled={locked} checked={separateRun}
               onChange={(event) => { setNotice(""); setSeparateRun(event.target.checked); }} />
-            另开一个独立的运行（不加入已有运行，并发总数和费用上限共用）
+            另开一个独立的运行（不加入已有运行，同时执行的任务总数和费用上限共用）
           </label>}
           <p data-testid="start-bounds" className="mt-2 text-xs text-ra-text-secondary">{boundsText(card)}</p>
         </>
       ) : cardQuery.isPending ? (
-        <p className="mt-3 flex items-center gap-2 text-xs text-ra-text-tertiary"><Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />正在读取执行窗口选项…</p>
+        <p className="mt-3 flex items-center gap-2 text-xs text-ra-text-tertiary"><Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />正在读取运行选项…</p>
       ) : null}
 
       {preflightQuery.isFetching && !report ? (
-        <p className="mt-3 flex items-center gap-2 text-xs text-ra-text-tertiary"><Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />主机正在检查能不能启动…</p>
+        <p className="mt-3 flex items-center gap-2 text-xs text-ra-text-tertiary"><Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />正在检查能不能开始…</p>
       ) : null}
       {preflightQuery.isError ? (
-        <p role="alert" className="mt-3 text-sm text-ra-status-error">{(preflightQuery.error as Error).message}</p>
+        <div role="alert" className="mt-3 text-sm text-ra-status-error">
+          <p>暂时无法完成启动前检查。请检查本机服务是否运行，再重试。</p>
+          <details className="text-xs"><summary className="cursor-pointer">技术详情</summary>{(preflightQuery.error as Error).message}</details>
+        </div>
       ) : null}
 
       {report ? (
@@ -266,27 +279,36 @@ function PlanStart({ goal }: { goal: PlatformGoal }) {
           ) : (
             <ul className="space-y-1">
               {failed.map((check) => (
-                <li key={check.check} data-testid={`start-check-${check.check}`} className="flex items-start gap-2 text-sm text-ra-status-error" title={check.reason}>
+                <li key={check.check} data-testid={`start-check-${check.check}`} className="flex items-start gap-2 text-sm text-ra-status-error">
                   <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
-                  <span>{check.reason === "research_goal_local_only"
-                    ? "本地科研目标不能新开带自动合并权限的窗口。"
-                    : `${CHECK_LABELS[check.check] ?? check.check}：${reasonText(check.reason)}`}</span>
+                  <div>{check.reason === "research_goal_local_only"
+                    ? "本地科研目标不能另开允许运行后自动合并改动的任务。"
+                    : `${CHECK_LABELS[check.check] ?? "启动前检查"}：${reasonText(check.reason)}`}
+                    <details className="mt-1 text-xs"><summary className="cursor-pointer">技术详情</summary>
+                      <p>{check.reason}</p><p>{check.detail}</p>
+                    </details>
+                  </div>
                 </li>
               ))}
             </ul>
           )}
+          {alreadyActive && card?.request.once && <p className="text-sm text-ra-status-warning">
+            还有其他任务在运行。请等它结束，或在确认可以停止后再试。本次任务不会加入已有运行。
+          </p>}
           {repositoryBlocked ? (
             <p role="status" data-testid="start-blocked-one-repository" className="text-xs text-ra-status-warning">
               {goal.repository || "这个仓库"} 的目标无法加入其他仓库的运行。
               {card?.request.continuous && !separateRun
-                ? "可勾选「另开一个独立的运行」，与现有运行共用并发和费用上限。"
+                ? "可勾选「另开一个独立的运行」，与现有运行共用同时执行的任务总数和费用上限。"
                 : "请检查运行范围，或等当前运行结束后再试。"}
             </p>
           ) : null}
           {report.warnings?.filter((warning) => warning.warning !== "research_goal_local_only" || offerTrial).map((warning) => (
             <p key={`${warning.warning}-${warning.goal_id ?? ""}`} className="text-xs text-ra-status-warning">
-              {warning.warning === "goal_unpublishable"
-                ? "注意：计划里没有把检查过的结果交给审查的步骤，完成后不会自动开 Draft PR。"
+              {warning.warning === "goal_unpublishable" && localFolder
+                ? "完成后请打开任务，查看检查结果并选择是否保存到本地。"
+                : warning.warning === "goal_unpublishable"
+                ? "当前计划没有安排独立审查这份改动，完成后不会自动向 GitHub 提交草稿。"
                 : warning.detail ?? warning.warning}
             </p>
           ))}
@@ -296,8 +318,10 @@ function PlanStart({ goal }: { goal: PlatformGoal }) {
             </p>
           ) : null}
           {!card?.request.continuous && report.scope?.pool?.length ? (
-            <div data-testid="start-pool" className="text-xs text-ra-text-secondary">
-              <p>本窗口可以用这些模型（{report.scope.pool.length} 个），执行时会在其中挑选：</p>
+            <details data-testid="start-pool" open={!card?.request.once} className="text-xs text-ra-text-secondary">
+              <summary className="cursor-pointer">可用助手和用量详情</summary>
+              {card?.request.once && <p>不另设文字用量上限，仍受账号额度限制。</p>}
+              <p>本次可以用这些模型（{report.scope.pool.length} 个），执行时会在其中挑选：</p>
               <ul className="mt-1 space-y-0.5">
                 {report.scope.pool.map((entry) => (
                   <li key={entry.binding}>
@@ -310,7 +334,7 @@ function PlanStart({ goal }: { goal: PlatformGoal }) {
                   不会使用：{explainPaidGateway(report.scope.pool_skipped.join("、"))}
                 </p>
               ) : null}
-            </div>
+            </details>
           ) : null}
           {!card?.request.continuous && report.preview.length > 0 ? (
             <details className="text-xs text-ra-text-tertiary">
