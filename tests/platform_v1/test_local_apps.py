@@ -36,6 +36,8 @@ def test_page_check_rejects_incomplete_artifacts(tmp_path, html):
 
 def test_create_from_blank_and_continue_from_same_saved_version(tmp_path, monkeypatch):
     from reverse_agent.platform_v1.repository_workspace import resolve_repository_workspace
+    from reverse_agent.platform_v1.local_drafts import checked_source
+    from reverse_agent.platform_v1.local_versions import project_versions
     reg = tmp_path / "project_workspaces.json"
     monkeypatch.setenv("REVERSE_AGENT_PROJECT_REGISTRY", str(reg))
     monkeypatch.delenv("REVERSE_AGENT_BASE_REF", raising=False)
@@ -82,7 +84,7 @@ def test_create_from_blank_and_continue_from_same_saved_version(tmp_path, monkey
             assert code == 201
             goal = goals.plan(first["id"], expected_revision=1).goal
             assert "index.html" in goal.tasks[0]["instruction"]
-            assert not goals.local_source_base(goal)
+            assert not checked_source(control, goal)
             base = initial
             for i in (1, 2):
                 task = store.create_task(title=f"saved {i}", repository=identity, executor_kind="deterministic_fixture")
@@ -102,6 +104,10 @@ def test_create_from_blank_and_continue_from_same_saved_version(tmp_path, monkey
                 assert post(route, {}) == (200, {"task_id": task.id, "commit_sha": delivery.commit_sha, "html": value})
                 assert git(repo, "rev-parse", "HEAD") == initial
                 assert git(repo, "rev-parse", delivery.commit_sha + "^") == base
+                versions = project_versions(goals, reg, identity)
+                assert versions["current"]["can_try"] and versions["current"]["number"] == i
+                assert versions["original"] is None
+                assert len(versions["older"]) == i - 1
                 if i == 1:
                     v1 = task.id
                     second = dict(draft, continue_from=v1, objective="给原来的结果加搜索", idempotency_key="second")
@@ -110,15 +116,15 @@ def test_create_from_blank_and_continue_from_same_saved_version(tmp_path, monkey
                     code, response = post("goals", second)
                     assert code == 201, response
                     assert post("goals", second)[1]["id"] == response["id"]
-                    assert response["local_source"]["task_id"] == v1
+                    assert response["local_source"]["source_task_id"] == v1
                     code, planned = post(f"goals/{response['id']}/plan", {"expected_revision": 1})
                     assert code == 200 and planned["local_source"] == response["local_source"]
                     goal = control.get_goal(response["id"])
-                    assert goals.detail(goal.id)["local_source"]["task_id"] == v1
-                    base = goals.local_source_base(goal)
+                    assert goals.detail(goal.id)["local_source"]["source_task_id"] == v1
+                    base = checked_source(control, goal)["base_sha"]
                     assert base == delivery.commit_sha
                 else:
-                    assert goals.local_source_base(goal) == base
+                    assert checked_source(control, goal)["base_sha"] == base
                     assert post("goals", dict(second, continue_from=task.id))[0] >= 400
                     assert "版本1" in preview_app(store.get_task(v1), reg)["html"]
             assert store.count_tasks() == 2

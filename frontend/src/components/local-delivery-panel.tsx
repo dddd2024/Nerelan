@@ -1,6 +1,5 @@
 import { useEffect, useState } from "react";
-import { useNavigate } from "react-router";
-import { useCreateGoalDraft } from "@/hooks/use-platform";
+import { ContinueVersion } from "@/components/desktop-assistants";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { CheckCircle2, Copy, FolderGit2, Loader2, XCircle } from "lucide-react";
 import { useDeliverLocal } from "@/hooks/use-projects";
@@ -11,6 +10,7 @@ import {
   exportLocalVersion,
   previewLocalApp,
   type LocalVersion,
+  type VersionRef,
   localProjects,
   type RegisteredProject,
   type LocalDeliveryReceipt,
@@ -69,21 +69,14 @@ function ArtifactPath({ label, path, testId }: { label: string; path: string; te
   );
 }
 
-function VersionActions({ receipt, task, offline }: { receipt: LocalDeliveryReceipt; task: Task; offline: boolean }) {
-  const navigate = useNavigate();
-  const followup = useCreateGoalDraft();
+export function VersionActions({ receipt, view = "detail", canTry = true, offline = false }: {
+  receipt: VersionRef;
+  view?: "detail" | "current" | "older" | "original";
+  canTry?: boolean;
+  offline?: boolean;
+}) {
   const [editing, setEditing] = useState(false);
-  const [change, setChange] = useState("");
-  const [operation, setOperation] = useState("");
-  const assistant = task.executor === "codex" || task.executor === "claude_code" ? task.executor : null;
   const preview = useMutation({ mutationFn: () => previewLocalApp(receipt), retry: false });
-  function continueEditing() {
-    if (!assistant || !task.bindingRef || change.trim().length < 8 || followup.isPending) return;
-    followup.mutate({
-      objective: change.trim(), continueFrom: task.id, repository: receipt.repository,
-      operationId: operation, autonomyHours: 2, executorKind: assistant, bindingRef: task.bindingRef,
-    }, { onSuccess: goal => navigate("/approvals?goal=" + encodeURIComponent(goal.id)) });
-  }
   const save = useMutation({
     mutationFn: (version: LocalVersion) => exportLocalVersion(receipt, version),
     retry: false,
@@ -92,56 +85,39 @@ function VersionActions({ receipt, task, offline }: { receipt: LocalDeliveryRece
   return (
     <div className="space-y-1.5">
       <div className="flex flex-wrap items-center gap-2">
-        {offline && <button type="button" disabled={preview.isPending} onClick={() => preview.mutate()}
-          className="min-h-9 rounded-lg bg-ra-accent px-3 text-sm font-medium text-ra-base hover:bg-ra-accent-hover disabled:opacity-50">
-          {preview.isPending ? "正在打开…" : "打开试用"}
-        </button>}
-        {assistant && task.bindingRef && <button type="button" aria-expanded={editing} disabled={followup.isPending}
-          onClick={() => setEditing(value => !value)}
-          className="min-h-9 rounded-lg border border-ra-border px-3 text-sm text-ra-text hover:bg-ra-tertiary">
-          {editing ? "收起修改" : "继续修改"}
-        </button>}
-        {(["saved", "original"] as const).filter(version => version === "saved" || !receipt.firstVersion).map(version => (
+        {canTry && (view === "current" || view === "detail") && <button type="button" className="min-h-9 rounded-lg bg-ra-accent px-3 text-sm font-medium text-ra-base disabled:opacity-50"
+          disabled={save.isPending || preview.isPending} onClick={() => offline ? preview.mutate() : save.mutate("try")}>
+          {preview.isPending ? "正在打开…" : "打开试用"}</button>}
+        {view !== "original" && <button type="button" aria-expanded={editing} className="min-h-9 rounded-lg border border-ra-border px-3 text-sm text-ra-text hover:bg-ra-light"
+          onClick={() => setEditing(!editing)}>{editing ? "收起" : view === "older" ? "从这版继续改" : "在这个版本上继续改"}</button>}
+        {(["saved", "original"] as const).filter(version =>
+          view === "detail" ? version === "saved" || !receipt.firstVersion : (view === "original" ? version === "original" : version === "saved")).map(version => (
           <button key={version} type="button" disabled={save.isPending} onClick={() => save.mutate(version)}
             className={cn("min-h-9 rounded-lg px-3 text-sm focus-visible:outline-2 focus-visible:outline-offset-2 disabled:opacity-50",
-              version === "saved" && !offline ? "bg-ra-accent text-ra-base hover:bg-ra-accent-hover" : "border border-ra-border text-ra-text hover:bg-ra-tertiary")}>
-            {version === "saved" ? "取出新版" : "取回改动前的版本"}
+              "text-ra-text-secondary hover:bg-ra-tertiary")}>
+            {view === "older" ? "取回这版" : view === "original" ? "取回原版" : version === "saved" ? "取出新版" : "取回改动前的版本"}
           </button>
         ))}
       </div>
       {preview.isError && <p role="alert" className="text-sm text-ra-status-error">打开失败，请重新打开桌面程序，或取出新版后查看。</p>}
       {preview.isSuccess && <p role="status" className="text-sm">已在独立的离线窗口打开。试用后回到这里继续修改。</p>}
-      {editing && <div className="space-y-2 pt-1 text-sm">
-        <label className="block">还需要怎么改？
-          <textarea className="mt-1 block w-full rounded-lg border border-ra-border bg-ra-input px-3 py-2"
-            rows={3} maxLength={20000} value={change} disabled={followup.isPending}
-            placeholder="写下你试用后想调整的地方，至少 8 个字。"
-            onChange={event => { setChange(event.target.value); setOperation(crypto.randomUUID()); }} />
-        </label>
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <p className="text-xs text-ra-text-secondary">用上次的 {assistant === "codex" ? "Codex" : "Claude Code"} 从此版本继续。确认计划后才会执行。</p>
-          <button type="button" disabled={followup.isPending || change.trim().length < 8}
-            className="min-h-9 rounded-lg bg-ra-accent px-3 text-ra-base disabled:opacity-50" onClick={continueEditing}>
-            查看修改计划
-          </button>
-        </div>
-        {followup.isError && <p role="alert" className="text-ra-status-error">未能确认新需求是否保存，请先检查最近目标。</p>}
-      </div>}
       {save.isError ? <p role="alert" className="text-sm text-ra-status-error">{save.error.message}</p> : (
         <div role="status" className="break-all leading-5 text-ra-text-secondary">
-          {save.isPending ? "请在系统窗口选择位置，等待复制完成。" : result ? <>
-            <p>{result.version === "saved" ? "新版" : "原版"}{result.opened ? "文件夹已打开" : "已取出，请打开文件夹"} · {result.folder}</p>
-            {offline && <p>在文件夹里双击 index.html 即可使用。</p>}
+          {save.isPending ? (save.variables === "try" ? "请在电脑上确认是否运行这个项目。" : "请在系统窗口选择位置，等待复制完成。")
+            : result?.version === "try" ? <>已启动「{result.launcher}」。试用的是单独的副本。</>
+            : result ? <>
+            <p>{view === "older" ? "这个版本" : result.version === "saved" ? "新版" : "原版"}{result.opened ? "文件夹已打开" : "已取出，请打开文件夹"} · {result.folder}</p>
             {result.launcher && <p>如果你信任这个项目，可以双击「{result.launcher}」试用。</p>}
-          </> : offline ? "试用时只选择愿意交给这个工具处理的文件。需要保留副本时，请点“取出新版”。" : "选择位置后会把该版本的项目文件放进新文件夹并打开。不会覆盖原文件或自动运行程序。"}
+          </> : save.isSuccess ? "已取消，不会覆盖原文件。" : view === "detail" && !offline ? "试用前会请你确认。取出文件时会新建文件夹，不会覆盖原项目。" : null}
         </div>
       )}
+      {editing && <ContinueVersion taskId={receipt.taskId} repository={receipt.repository} />}
     </div>
   );
 }
 
-function DeliveryReceipt({ receipt, canExport, task, offline }: {
-  receipt: LocalDeliveryReceipt; canExport: boolean; task: Task; offline: boolean;
+function DeliveryReceipt({ receipt, canExport, offline }: {
+  receipt: LocalDeliveryReceipt; canExport: boolean; offline: boolean;
 }) {
   const delivered = receipt.status === "DELIVERED";
   const checksPassed = receipt.validations.length > 0 && receipt.validations.every(check => check.returncode === 0);
@@ -162,7 +138,7 @@ function DeliveryReceipt({ receipt, canExport, task, offline }: {
         {checksPassed ? offline ? "页面结构和脚本语法检查通过。" : "保存前的项目检查已通过。" : receipt.validations.length ? "保存记录中有未通过的检查，请查看详情。" : "保存记录中没有项目检查结果。"}
         {offline ? "请试用后确认功能是否符合要求。" : "打开原文件夹时，看到的可能仍是旧版本。"}
       </p>}
-      {delivered && canExport && <VersionActions key={receipt.commitSha} receipt={receipt} task={task} offline={offline} />}
+      {delivered && canExport && <VersionActions key={receipt.commitSha} receipt={receipt} offline={offline} />}
       <details key={receipt.status} open={!delivered || !checksPassed} className="space-y-2">
         <summary className="min-h-6 cursor-pointer text-sm">查看保存位置、改动文件和检查记录</summary>
         <dl className="space-y-1">
@@ -274,7 +250,7 @@ export function LocalDeliveryPanel({ task, projects, saved, eligible, canExport 
           {error.message}
         </p>
       ) : null}
-      {receipt ? <DeliveryReceipt receipt={receipt} canExport={canExport} task={task} offline={Boolean(project?.offlineApp)} /> : null}
+      {receipt ? <DeliveryReceipt receipt={receipt} canExport={canExport} offline={Boolean(project?.offlineApp)} /> : null}
     </section>
   );
 }

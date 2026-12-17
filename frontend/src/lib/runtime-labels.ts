@@ -53,6 +53,17 @@ const FAILURES: Record<string, [string, string]> = {
   owner_revoked: ["负责人已撤销授权", "请由负责人重新确认授权后再继续。"],
   executor_dispatch_failed: ["执行器派发失败", "请检查执行器配置和执行记录后重试。"],
   MODEL_UNAVAILABLE: ["模型不可用", "请检查模型权限或选择其他可用模型。"],
+  "MODEL_UNAVAILABLE:model_is_not_supported": ["当前账号不支持这个模型", "请选择其他助手或账号支持的模型。"],
+  "MODEL_UNAVAILABLE:model_not_supported": ["当前账号不支持这个模型", "请选择其他助手或账号支持的模型。"],
+  "MODEL_UNAVAILABLE:model_not_found": ["找不到所选模型", "请换个助手，或选择账号支持的模型。"],
+  codex_managed_login_unavailable: ["Codex 还没登录", "请打开 Codex 登录，或换个已登录的助手。"],
+  claude_code_managed_login_unavailable: ["Claude Code 还没登录", "请打开 Claude Code 登录，或换个已登录的助手。"],
+  desktop_stopped: ["你已停止这次任务", "返回原需求查看是否有可继续的改动。"],
+  desktop_interrupted: ["上次运行意外中断", "返回原需求查看是否有可继续的改动。"],
+  assistant_login_required: ["助手还没登录", "请先登录，或换一个已登录的助手。"],
+  assistant_model_rejected: ["当前账号用不了这个模型", "请换个助手，或选择账号支持的模型。"],
+  assistant_binding_unavailable: ["之前选的助手用不了", "请重新选择可用的助手。"],
+  "binding_resolution_failed:executor_not_operational": ["助手暂时无法启动", "请检查安装和登录状态，或换个助手。"],
   MODEL_REFUSED: ["模型拒绝执行", "请检查任务范围和拒绝原因，必要时调整任务。"],
   policy_refusal: ["模型因策略拒绝执行", "请核对任务范围与拒绝原因后调整请求。"],
   api_error_429: ["请求受到限流", "请稍后重试并检查服务方的请求限制。"],
@@ -71,7 +82,7 @@ const FAILURES: Record<string, [string, string]> = {
   pinned_model_unavailable: ["指定模型不可用", "请检查指定模型的权限、额度和配置。"],
   cli_unavailable: ["执行工具不可用", "请检查本地执行工具是否已安装并可用。"],
   executor_unavailable: ["执行工具未安装", "这个模型需要的执行工具（如 OpenCode、Codex 或 Claude Code）在本机没有找到，安装后重启 Nerelan。"],
-  auth_provider_route_failure: ["认证或服务路由失败", "请检查连接的登录状态和服务地址。"],
+  auth_provider_route_failure: ["助手未能验证账号", "请检查登录状态和连接设置，或换个助手。"],
   network_provider_failure: ["服务连接失败", "请检查网络和服务连接后重试。"],
   model_provider_unavailable: ["模型服务不可用", "请检查服务配置或选择其他可用模型。"],
   cleanup_unconfirmed: ["无法确认执行器已退出", "请核对本地进程和执行记录，确认结束后再重试。"],
@@ -152,7 +163,8 @@ for (const executor of ["codex", "claude_code"]) {
 export function runtimeMessage(code: string): RuntimeMessage {
   const lookup = (key: string) => Object.hasOwn(STATUSES, key) ? STATUSES[key]
     : Object.hasOwn(FAILURES, key) ? FAILURES[key] : undefined;
-  const entry = lookup(code) ?? lookup(code.split(":", 1)[0]);
+  const cause = code.replace(/^worktree_preparation_failed:/, "");
+  const entry = lookup(cause) ?? lookup(code) ?? lookup(code.split(":", 1)[0]);
   return entry ? { label: entry[0], nextStep: entry[1] } : { label: code, nextStep: "" };
 }
 

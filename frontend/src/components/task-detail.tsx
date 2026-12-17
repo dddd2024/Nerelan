@@ -12,6 +12,8 @@ import {
 } from "lucide-react";
 import { ActivityStream } from "@/components/activity-stream";
 import { Badge } from "@/components/badge";
+import { projectName } from "@/components/project-links";
+import { StopLocalTask } from "@/components/stop-local-task";
 import { ChangesPanel } from "@/components/changes-panel";
 import { CustomPolicyEditor } from "@/components/custom-policy-editor";
 import { ErrorState } from "@/components/error-state";
@@ -73,7 +75,8 @@ function renderWorkspacePane(
     case "activity":
       return <ActivityStream events={task.activity} />;
     case "changes":
-      return <ChangesPanel changes={task.changes} />;
+      return <ChangesPanel key={task.id} changes={task.changes} taskId={task.id}
+        version={savedLocalDelivery(task)?.commitSha ?? task.updatedAt} />;
     case "evidence":
       return <EvidencePanel evidence={task.evidence} />;
     case "authority":
@@ -236,32 +239,36 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
   const state = runStateStyle(displayTask.state);
   const risk = riskTierStyle(displayTask.riskTier);
   const policy = profileToPolicy(displayTask.permissionProfile);
-  const activeWindow = platformStatus.data?.autonomy?.active_window ?? null;
+  const autonomy = platformStatus.data?.autonomy;
+  const windows = autonomy?.active_windows ?? (autonomy?.active_window ? [autonomy.active_window] : []);
   const changedPaths = Array.from(
     new Set(displayTask.changes.map((change) => change.path).filter(Boolean)),
   );
-  const offlineApp = projects?.some(project => project.repository === displayTask.repository && project.offlineApp);
   const saved = savedLocalDelivery(displayTask);
   const eligible = localDeliveryEligible(displayTask, projects);
   const taskRepository = displayTask.repository ?? "";
+  const localProject = projects?.find((project) => project.mode === "local" && project.repository === taskRepository);
+  const offlineApp = localProject?.offlineApp;
   const publicationUsesHttp =
     import.meta.env.MODE !== "mock" &&
     !(import.meta.env.MODE === "test" && !import.meta.env.VITE_TASK_CLIENT_USE_HTTP);
-  const windowCanPublish = Boolean(
-    activeWindow &&
-      activeWindow.status === "ACTIVE" &&
-      activeWindow.capabilities.includes("open_draft_pr") &&
-      activeWindow.repositories.includes(taskRepository),
-  );
+  const eligibleWindows = windows.filter((item) => item.status === "ACTIVE"
+    && item.capabilities.includes("open_draft_pr") && item.repositories.includes(taskRepository));
+  const activeWindow = displayTask.windowId
+    ? eligibleWindows.find((item) => item.id === displayTask.windowId)
+    : !displayTask.goalId && eligibleWindows.length === 1 ? eligibleWindows[0] : undefined;
   const canPublish =
     publicationUsesHttp &&
     displayTask.state === "READY_FOR_HUMAN" &&
     changedPaths.length > 0 &&
     !displayTask.draftPr &&
-    windowCanPublish;
+    activeWindow && !platformStatus.isError && !localProject;
 
   const stateDotColor = state.dot;
   const objective = displayObjective(displayTask.title);
+  const checkAssistant = displayTask.hasLocalDraft || displayTask.nextAction === "Check assistant";
+  const goalHref = displayTask.goalId
+    ? `/?goal=${encodeURIComponent(displayTask.goalId)}` : undefined;
 
   /*
    * Thread opening: what was asked and where it stands, ahead of the activity
@@ -274,6 +281,10 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
       data-testid="task-thread-summary"
       className="mb-4 flex flex-col gap-2 rounded-xl border border-ra-border bg-ra-light px-3.5 py-3"
     >
+        {displayTask.desktopStop && <StopLocalTask key={displayTask.id} taskId={displayTask.id} state={displayTask.desktopStop} />}
+        {displayTask.hasLocalDraft && <p className="text-sm text-ra-text">
+          已保留本次未完成的改动。可在“变更文件”里逐行查看，或返回原需求，让助手接着修改。
+        </p>}
         {objective ? (
           <details className="group" data-testid="task-objective-disclosure">
             <summary
@@ -303,7 +314,11 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
       >
         <div className="flex items-baseline gap-1.5">
           <dt className="text-ra-text-tertiary">下一步：</dt>
-          <dd title={displayTask.nextAction} className="text-ra-text-secondary">{taskActionCopy(displayTask.nextAction)}</dd>
+          <dd title={displayTask.nextAction} className="text-ra-text-secondary">
+            {checkAssistant && goalHref
+              ? <Link to={goalHref} className="text-ra-accent underline underline-offset-2">查看可用助手</Link>
+              : taskActionCopy(displayTask.nextAction)}
+          </dd>
         </div>
         <div className="flex items-baseline gap-1.5">
           {/* The 6px dt/dd gap read as a fused "阻塞无" next to the 20px group
@@ -356,7 +371,8 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
         </dl>
       </details>
 
-      {displayTask.functionalValidation && <FunctionalValidationView evidence={displayTask.functionalValidation} executor={displayTask.executor} localProject={eligible || Boolean(saved)} />}
+      {displayTask.functionalValidation && !(checkAssistant && displayTask.functionalValidation.status === "UNVERIFIED")
+        && <FunctionalValidationView evidence={displayTask.functionalValidation} executor={displayTask.executor} localProject={eligible || Boolean(saved)} />}
 
     </section>
   );
@@ -373,14 +389,14 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
         {taskProjectHref(displayTask.repository) ? (
           <Link to={taskProjectHref(displayTask.repository)!} title={displayTask.repository}
                 data-testid="task-project-link" className="max-w-60 truncate hover:text-ra-text focus-visible:ring-2 focus-visible:ring-ra-accent">
-            {offlineApp ? "本机离线小工具" : taskProjectName(displayTask.repository)}
+            {localProject ? projectName(localProject) + " · 版本和草稿" : taskProjectName(displayTask.repository)}
           </Link>
         ) : <span data-testid="task-project-unassigned">未归属</span>}
-        {(displayTask.goalId || !offlineApp) && <span aria-hidden="true">/</span>}
-        {displayTask.goalId ? (
-          <Link to={`/approvals?goal=${encodeURIComponent(displayTask.goalId)}`}
+        <span aria-hidden="true">/</span>
+        {goalHref ? (
+          <Link to={goalHref}
                 data-testid="task-goal-link" className="max-w-44 truncate hover:text-ra-text">
-            目标 {displayTask.goalId}
+            返回原需求
           </Link>
         ) : !offlineApp && <span data-testid="task-goal-unavailable">目标关联未提供</span>}
       </nav>

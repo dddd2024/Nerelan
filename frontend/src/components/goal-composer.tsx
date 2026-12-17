@@ -7,10 +7,9 @@ import {
   Settings2,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { BINDINGS_QUERY_KEY, CONNECTIONS_QUERY_KEY, EXECUTORS_QUERY_KEY, useBindings } from "@/hooks/use-model-access";
-import { DesktopAssistants } from "@/components/desktop-assistants";
-import { prepareDesktopAssistant, type DesktopAssistantStatus } from "@/lib/platform-client";
+import { useBindings } from "@/hooks/use-model-access";
+import { DesktopAssistants, useAssistantChoice } from "@/components/desktop-assistants";
+import type { DesktopAssistantStatus } from "@/lib/platform-client";
 import { useChooseLocalProject, useRegisteredProjects } from "@/hooks/use-projects";
 import type { StartGoalInput } from "@/lib/goal-start-operation";
 import { cn } from "@/lib/cn";
@@ -149,15 +148,7 @@ export function GoalComposer({
   const bindingsQuery = useBindings();
   const projectsQuery = useRegisteredProjects();
   const picker = useChooseLocalProject();
-  const queryClient = useQueryClient();
-  const assistant = useMutation({
-    mutationFn: prepareDesktopAssistant,
-    retry: false,
-    onSettled: async () => {
-      await Promise.all([BINDINGS_QUERY_KEY, CONNECTIONS_QUERY_KEY, EXECUTORS_QUERY_KEY, ["platform", "status"]]
-        .map((queryKey) => queryClient.invalidateQueries({ queryKey })));
-    },
-  });
+  const assistant = useAssistantChoice();
   const showAssistants = !compact && assistantStatus && Object.keys(assistantStatus).length > 0;
   const pickingRef = useRef(false);
   // Host-registered local projects; picking one keeps its exact owner/repo identity.
@@ -216,10 +207,14 @@ export function GoalComposer({
   const repositoryReady = draft.repository.includes("/");
   const selecting = picker.isPending || assistant.isPending;
   const needsAssistant = Boolean(selectedLocalProject?.offlineApp && !draft.desktopChoice);
+  // A failed explicit choice must never fall through to automatic team dispatch.
+  const choiceFailed = assistant.isError && (!draft.desktopChoice || draft.executorKind === assistant.variables);
+  const signedOut = draft.desktopChoice && (draft.executorKind === "codex" || draft.executorKind === "claude_code")
+    && assistantStatus?.[draft.executorKind] === "managed_login_unavailable";
   const ready =
     objectiveLength >= 8 && !needsAssistant &&
     repositoryReady &&
-    !bindingMissing &&
+    !bindingMissing && !choiceFailed && !signedOut &&
     !busy && !selecting;
 
   /*
@@ -316,6 +311,7 @@ export function GoalComposer({
           disabled={busy || selecting}
           pending={assistant.isPending ? assistant.variables : undefined}
           error={assistant.error}
+          signedOut={signedOut}
           onChoose={(executor) => assistant.mutate(executor, {
             onSuccess: ({ executor, bindingRef }) => {
               setBindingTouched(true);
@@ -456,11 +452,12 @@ export function GoalComposer({
                   aria-label="执行模式"
                   disabled={selecting}
                   value={draft.teamMode ? "agent_team" : draft.executorKind}
-                  onChange={(event) =>
+                  onChange={(event) => {
+                    assistant.reset();
                     editDraft(event.target.value === "agent_team"
                       ? { executorKind: "opencode", teamMode: true, bindingRef: "" }
-                      : { executorKind: event.target.value as StartGoalInput["executorKind"], teamMode: false, bindingRef: "" })
-                  }
+                      : { executorKind: event.target.value as StartGoalInput["executorKind"], teamMode: false, bindingRef: "" });
+                  }}
                   className="bg-transparent text-ra-text focus:outline-none"
                 >
                   <option value="agent_team">自动（按任务选择 Agent 和模型）</option>

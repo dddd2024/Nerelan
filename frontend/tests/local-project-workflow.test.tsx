@@ -184,6 +184,19 @@ describe("Quick Start keeps a registered local project's identity", () => {
 });
 
 describe("Task detail local delivery", () => {
+  it("keeps the host's goal link for assistant failures without asking for unrelated checks", async () => {
+    stubHost({ task: taskResponse({
+      status: "FAILED", goal_id: "goal-one", changed_files: [],
+      frontend_task: { id: TASK_ID, title: "Update the app", state: "FAILED_TERMINAL",
+        nextAction: "Check assistant", blocker: "assistant_model_rejected" },
+      functionalValidation: { status: "UNVERIFIED", verified: false },
+    }) });
+    renderWithProviders(<Harness />);
+    expect(await screen.findByRole("link", { name: "查看可用助手" })).toHaveAttribute("href", "/?goal=goal-one");
+    expect(screen.getByTestId("task-level-one-meta")).toHaveTextContent("当前账号用不了这个模型");
+    expect(screen.queryByText("尚未完成测试")).not.toBeInTheDocument();
+  });
+
   it("shows the saved delivery after reopening the task without sending another request", async () => {
     const { deliverBodies } = stubHost({
       task: taskResponse({
@@ -232,6 +245,11 @@ describe("Task detail local delivery", () => {
     const bodies = fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/export-local"))
       .map(([, init]) => JSON.parse(String(init?.body)));
     expect(bodies).toEqual([{ version: "saved" }, { version: "original" }]);
+    fetchMock.mockResolvedValueOnce(jsonResponse({ ...chosen, version: "try" }));
+    await user.click(screen.getByRole("button", { name: "打开试用" }));
+    expect(await screen.findByText(/已启动「核对提交包.pyw」/)).toBeVisible();
+    const trial = fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/export-local")).at(-1);
+    expect(JSON.parse(String(trial?.[1]?.body))).toEqual({ version: "try" });
     expect(deliverBodies).toEqual([]);
     fetchMock.mockResolvedValueOnce(jsonResponse({ error: "local_version_exists" }, 409));
     await user.click(take);
@@ -242,7 +260,7 @@ describe("Task detail local delivery", () => {
     expect(screen.queryByText(/同名文件夹/)).toBeNull();
   });
 
-  it("trials an existing version and submits changes as a new draft based on that task", async () => {
+  it("trials the saved web tool and reuses the version editor without an empty original", async () => {
     const { fetchMock, deliverBodies } = stubHost({
       projects: { can_choose_local: true, projects: [{ ...PROJECTS.projects[0], validation_profile: "offline_html" }] },
       task: taskResponse({ executor_kind: "codex", binding_ref: "native",
@@ -257,19 +275,11 @@ describe("Task detail local delivery", () => {
     fetchMock.mockResolvedValueOnce(jsonResponse({ task_id: TASK_ID, opened: true, commit_sha: DELIVERED.commit_sha }));
     await user.click(preview);
     expect(await screen.findByText(/独立的离线窗口/)).toBeVisible();
-    await user.click(screen.getByRole("button", { name: "继续修改" }));
-    const confirm = screen.getByRole("button", { name: "查看修改计划" });
-    expect(confirm).toBeDisabled();
-    await user.type(screen.getByLabelText("还需要怎么改？"), "给已保存的清单增加一列");
-    fetchMock.mockResolvedValueOnce(jsonResponse({ id: "goal-second", status: "DRAFT", repository: LOCAL_REPO }));
-    await user.click(confirm);
-    await waitFor(() => expect(fetchMock.mock.calls.some(([url]) => String(url).endsWith("/api/goals"))).toBe(true));
+    await user.click(screen.getByRole("button", { name: "在这个版本上继续改" }));
+    expect(screen.getByLabelText("接下来想怎么改？")).toBeVisible();
     const posts = fetchMock.mock.calls.filter(([, init]) => init?.method === "POST");
-    expect(posts.map(([url]) => new URL(String(url)).pathname)).toEqual(["/api/tasks/" + TASK_ID + "/preview-local", "/api/goals"]);
+    expect(posts.map(([url]) => new URL(String(url)).pathname)).toEqual(["/api/tasks/" + TASK_ID + "/preview-local"]);
     expect(JSON.parse(String(posts[0][1]?.body))).toEqual({});
-    expect(JSON.parse(String(posts[1][1]?.body))).toMatchObject({
-      continue_from: TASK_ID, objective: "给已保存的清单增加一列", executor_kind: "codex", binding_ref: "native",
-    });
     expect(deliverBodies).toEqual([]);
   });
 

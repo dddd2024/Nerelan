@@ -14,6 +14,7 @@ export interface RegisteredProject {
   validationLabel?: string;
   hasDeliveryCheck?: boolean;
   offlineApp?: boolean;
+  appTitle?: string;
 }
 
 export interface LocalDeliveryValidation {
@@ -125,7 +126,7 @@ export async function fetchProjectCatalog(): Promise<RegisteredProjectCatalog> {
       repoDir: _text(entry.repo_dir),
       mode: _text(entry.mode),
       defaultBranch: _text(entry.default_branch),
-      ...(entry.validation_profile === "offline_html" && { offlineApp: true }),
+      ...(entry.validation_profile === "offline_html" && { offlineApp: true, appTitle: _text(entry.app_title) }),
       ...(typeof entry.validation_label === "string" && {
         validationLabel: entry.validation_label,
         hasDeliveryCheck: Boolean(entry.validation_profile || (Array.isArray(entry.validation_commands) && entry.validation_commands.length)),
@@ -263,17 +264,23 @@ export async function deliverLocalTask(taskId: string): Promise<LocalDeliveryRec
 }
 
 
-export type LocalVersion = "saved" | "original";
+export type LocalVersion = "saved" | "original" | "try";
 
-export async function exportLocalVersion(receipt: LocalDeliveryReceipt, version: LocalVersion) {
+export type VersionRef = Pick<LocalDeliveryReceipt, "taskId" | "repository" | "commitSha"> & { baseSha?: string; firstVersion?: boolean };
+
+export async function exportLocalVersion(receipt: VersionRef, version: LocalVersion) {
   if (_isMock()) throw new Error("演示模式无法取出本机文件。");
-  const unconfirmed = "暂时无法确认是否取出成功。请先查看选择的位置，避免重复操作。";
+  const unconfirmed = version === "try" ? "无法确认是否已启动。请先检查是否已有试用窗口。" : "暂时无法确认是否取出成功。请先查看选择的位置，避免重复操作。";
   const response = await fetch(`${API_BASE}/api/tasks/${encodeURIComponent(receipt.taskId)}/export-local`, {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ version }),
   }).catch(() => { throw new Error(unconfirmed); });
   const payload = await _json(response).catch(() => ({} as Record<string, unknown>));
   if (!response.ok) {
     const reasons: Record<string, string> = {
+      local_trial_unsupported: "只支持项目顶层有一个 .pyw 启动文件的软件。你仍可取出新版，按项目说明打开。",
+      local_trial_failed: "未能打开试用。可以先取出新版，检查电脑上是否安装了程序需要的工具。",
+      local_trial_unverified: "没有通过保存检查的记录，暂时不能直接试用。",
+      local_trial_closed: "程序刚启动就退出了。可以取出新版，检查运行条件。",
       local_version_exists: "这个位置已有同名文件夹，里面的内容已保留。请选其他位置。",
       local_version_destination: "请选择原项目和 Nerelan 工作目录以外的本机文件夹。",
       local_version_unavailable: "无法核对保存记录，请检查项目和保存版本是否仍在这台电脑上。",
@@ -288,14 +295,15 @@ export async function exportLocalVersion(receipt: LocalDeliveryReceipt, version:
   if (payload.cancelled === true) return null;
   const sha = _text(payload.commit_sha);
   if (payload.task_id !== receipt.taskId || payload.version !== version || !_text(payload.folder)
-      || !/^[a-f0-9]{40}$/.test(sha) || (version === "saved" && sha !== receipt.commitSha)) {
+      || !/^[a-f0-9]{40}$/.test(sha) || (version !== "original" && sha !== receipt.commitSha)
+      || (version === "original" && receipt.baseSha && sha !== receipt.baseSha)) {
     throw new Error(unconfirmed);
   }
   return { folder: _text(payload.folder), opened: payload.opened === true, launcher: _text(payload.launcher), version };
 }
 
 
-export async function previewLocalApp(receipt: LocalDeliveryReceipt) {
+export async function previewLocalApp(receipt: VersionRef) {
   if (_isMock()) throw new Error("请在桌面应用里打开试用。");
   const response = await fetch(`${API_BASE}/api/tasks/${encodeURIComponent(receipt.taskId)}/preview-local`, {
     method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
@@ -304,4 +312,41 @@ export async function previewLocalApp(receipt: LocalDeliveryReceipt) {
   if (!response.ok || result.opened !== true || result.commit_sha !== receipt.commitSha || result.task_id !== receipt.taskId) {
     throw new Error("未能确认试用窗口已打开。请检查桌面程序或取出新版。");
   }
+}
+
+export interface ProjectItem {
+  task_id: string | null;
+  goal_id: string | null;
+  title: string;
+  updated_at: string;
+  file_count?: number;
+}
+
+export interface SavedVersion extends ProjectItem {
+  task_id: string;
+  commit_sha: string;
+  base_sha: string;
+  can_try?: boolean;
+  number: number;
+  checked: boolean;
+}
+
+export interface ProjectOverview {
+  repository: string;
+  current: SavedVersion | null;
+  original: SavedVersion | null;
+  older: SavedVersion[];
+  unfinished: Array<ProjectItem & { kind: "draft" | "plan" | "active" | "unsaved" | "retry"; can_continue?: boolean }>;
+  unavailable: number;
+}
+
+export async function fetchProjectVersions(repository: string): Promise<ProjectOverview> {
+  const response = await fetch(`${API_BASE}/api/projects/versions?repository=${encodeURIComponent(repository)}`,
+    { headers: { Accept: "application/json" }, cache: "no-store" });
+  if (!response.ok) throw new Error("暂时读不到项目版本，请检查项目文件夹是否还在。");
+  const result = await _json(response);
+  if (result.repository !== repository || !Array.isArray(result.older) || !Array.isArray(result.unfinished)) {
+    throw new Error("无法核对此项目的保存记录。");
+  }
+  return result as unknown as ProjectOverview;
 }

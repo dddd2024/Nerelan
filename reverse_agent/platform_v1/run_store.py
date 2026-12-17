@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from functools import wraps
 from pathlib import Path
-from threading import RLock
+from threading import Event, RLock
 from typing import Any, Callable, Mapping, Sequence
 
 from .history_pagination import decode_cursor, encode_cursor, page_limit
@@ -83,6 +83,7 @@ VALID_EVENT_TYPES = frozenset({
     "LOCAL_VALIDATED",
     "LINE_ENDINGS_NORMALIZED",
     "QUEUE_CANCELLED",
+    "DESKTOP_STOP_REQUESTED",
 })
 
 TRANSITION_RULES: dict[str, tuple[str, ...]] = {
@@ -602,6 +603,8 @@ class TaskStore:
         raw.row_factory = sqlite3.Row
         raw.execute("PRAGMA journal_mode=WAL")
         self._lock = RLock()
+        # Only the coordinator that owns this live local execution can signal it.
+        self._desktop_stops: dict[str, Event] = {}
         self._conn = _LockedConnection(raw, self._lock)
         self._init_schema()
 
@@ -1649,7 +1652,7 @@ class TaskStore:
                             "ModelReviewInvalidOutput", "ReviewRepair",
                             "FailedAttemptTree", "ContractFixup", "FailedTreeRestored", "AttemptDisposition",
                             "TimeoutCheckAttempt", "ConflictRepairAttempt", "ConflictRepairResolution",
-                            "ConflictMergeBinding", "FunctionalContract"}:
+                            "ConflictMergeBinding", "FunctionalContract", "LocalDraft", "LocalStart"}:
             raise TaskStoreError("artifact_evidence_category_invalid")
         if category == "FunctionalContract" and label != "approved_goal_checks":
             raise TaskStoreError("functional_contract_conflict")
@@ -3550,6 +3553,10 @@ class TaskStore:
                 # machine slept past the lease, not that the run was orphaned (#1321). Its
                 # heartbeat renews the lease on wake.
                 continue
+            if task_status in {"RUNNING", "VALIDATING"}:
+                from .local_drafts import desktop_owns_recovery
+                if desktop_owns_recovery(self, task_id):
+                    continue
             cur = self._conn.cursor()
             try:
                 cur.execute("BEGIN IMMEDIATE")

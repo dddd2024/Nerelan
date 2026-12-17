@@ -10,7 +10,7 @@ import shutil
 import subprocess
 import tempfile
 
-from .local_versions import _saved_version
+from .local_versions import _delivery_receipt, _passed_checks, _saved_version
 from .repository_workspace import (RepositoryWorkspaceError, git_identity_environment, load_project_workspaces,
                                    register_desktop_project, _REGISTRY_LOCK)
 from .workspace_drift import _base_entries, _git_bytes
@@ -135,6 +135,8 @@ def preview_app(task, registry: Path) -> dict:
         entry = load_project_workspaces(registry).get(task.repository)
         if not entry or entry.validation_profile != APP_PROFILE or entry.repo_dir.resolve() != repo:
             raise RepositoryWorkspaceError("app_preview_unavailable")
+        if not _passed_checks(_delivery_receipt(task)):
+            raise RepositoryWorkspaceError("local_trial_unverified")
         return {"task_id": task.id, "commit_sha": sha, "html": _page(repo, sha)}
-    except (OSError, ValueError, TypeError, KeyError) as exc:
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError) as exc:
         raise RepositoryWorkspaceError("app_preview_unavailable") from exc
