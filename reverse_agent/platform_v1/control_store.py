@@ -2981,6 +2981,25 @@ class PlatformControlStore:
         """The newest active window. It is never authorization for another window's task."""
         return next(iter(reversed(self.active_windows(now=now))), None)
 
+    def block_unstarted_single_run(self, task, reason: str) -> bool:
+        """Finish an unusable desktop selection only while it is still safe to cancel."""
+        with self._lock:
+            if self._conn.in_transaction or not self.single_run_for_task(task.id):
+                return False
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                current = self.task_store.get_task(task.id)
+                if (current.binding_ref != task.binding_ref or not self.single_run_for_task(task.id)
+                        or self.task_store._queue_cancel_reason_locked(task.id, current.status) != "QUEUED_UNCLAIMED"):
+                    return False
+                self.task_store.block_model_selection(task.id, decision={"reason": reason})
+                self._close_single_runs(_utc_now())
+                self._conn.execute("COMMIT")
+                return True
+            finally:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+
     def single_run_for_task(self, task_id: str) -> bool:
         with self._lock:
             return self._conn.execute(
@@ -3175,6 +3194,25 @@ class PlatformControlStore:
                 outcomes.append({"goal_id": row["id"], "status": "DEFERRED", "reason": str(exc)})
         return tuple(outcomes)
 
+    def denied_step_binding(self, task_id: str, binding_ref: str) -> bool:
+        """An automatic replacement must not reuse a denial since the last explicit retry."""
+        from .goal_service import OWNER_RETRY_REASON
+        from .model_availability import assistant_access_issue
+
+        with self._lock:
+            history = self._conn.execute(
+                "SELECT e.reason, t.failure_classification, t.failure_detail FROM platform_goal_task_links l "
+                "JOIN platform_task_escalations e ON e.goal_id=l.goal_id AND e.goal_revision=l.goal_revision "
+                "AND e.plan_task_id=l.plan_task_id JOIN tasks t ON t.id=e.from_task_id "
+                "WHERE l.task_id=? AND (e.reason=? OR t.binding_ref=?) ORDER BY e.step DESC",
+                (task_id, OWNER_RETRY_REASON, binding_ref))
+            for row in history:
+                if row["reason"] == OWNER_RETRY_REASON:
+                    break
+                if assistant_access_issue(row["failure_classification"], row["failure_detail"]):
+                    return True
+        return False
+
     def reroute_held_task(self, task_id: str, *, expected_binding: str, binding_ref: str,
                           executor_kind: str, branch: str, selection: Mapping[str, Any],
                           require_hold: bool = True) -> bool:
@@ -3190,7 +3228,8 @@ class PlatformControlStore:
             started = self._conn.execute(
                 "SELECT 1 FROM platform_coordinator_claims WHERE task_id=? UNION ALL "
                 "SELECT 1 FROM durable_runs WHERE task_id=? LIMIT 1", (task_id, task_id)).fetchone()
-            if started is not None or (require_hold and self.quota_hold(task_id) is None):
+            if (started is not None or (require_hold and self.quota_hold(task_id) is None)
+                    or self.denied_step_binding(task_id, binding_ref)):
                 return False
             moved = self._conn.execute(
                 "UPDATE tasks SET binding_ref=?, executor_kind=?, branch=?, updated_at=? "
@@ -3581,6 +3620,7 @@ class PlatformControlStore:
                             or goal.orchestration_mode != "agent_team" or goal.binding_ref
                             or route["source_binding"] != current.binding_ref
                             or route["binding_ref"] != quota_input["binding_ref"]
+                            or self.denied_step_binding(task_id, route["binding_ref"])
                             or route["executor_kind"] not in {"codex", "claude_code"}
                             or self.is_strict_owner_window(self.get_window(window_id))):
                         raise TaskStoreError("quota_resume_substitution_unauthorized")

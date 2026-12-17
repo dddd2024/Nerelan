@@ -262,6 +262,9 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
 
   const stateDotColor = state.dot;
   const objective = displayObjective(displayTask.title);
+  const checkAssistant = displayTask.nextAction === "Check assistant";
+  const goalHref = displayTask.goalId
+    ? `${checkAssistant ? "/" : "/approvals"}?goal=${encodeURIComponent(displayTask.goalId)}` : undefined;
 
   /*
    * Thread opening: what was asked and where it stands, ahead of the activity
@@ -303,7 +306,11 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
       >
         <div className="flex items-baseline gap-1.5">
           <dt className="text-ra-text-tertiary">下一步：</dt>
-          <dd title={displayTask.nextAction} className="text-ra-text-secondary">{taskActionCopy(displayTask.nextAction)}</dd>
+          <dd title={displayTask.nextAction} className="text-ra-text-secondary">
+            {checkAssistant && goalHref
+              ? <Link to={goalHref} className="text-ra-accent underline underline-offset-2">查看可用助手</Link>
+              : taskActionCopy(displayTask.nextAction)}
+          </dd>
         </div>
         <div className="flex items-baseline gap-1.5">
           {/* The 6px dt/dd gap read as a fused "阻塞无" next to the 20px group
@@ -355,7 +362,8 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
         </dl>
       </details>
 
-      {displayTask.functionalValidation && <FunctionalValidationView evidence={displayTask.functionalValidation} executor={displayTask.executor} localProject={eligible || Boolean(saved)} />}
+      {displayTask.functionalValidation && !(checkAssistant && displayTask.functionalValidation.status === "UNVERIFIED")
+        && <FunctionalValidationView evidence={displayTask.functionalValidation} executor={displayTask.executor} localProject={eligible || Boolean(saved)} />}
 
     </section>
   );
@@ -376,10 +384,10 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
           </Link>
         ) : <span data-testid="task-project-unassigned">未归属</span>}
         <span aria-hidden="true">/</span>
-        {displayTask.goalId ? (
-          <Link to={`/approvals?goal=${encodeURIComponent(displayTask.goalId)}`}
+        {goalHref ? (
+          <Link to={goalHref}
                 data-testid="task-goal-link" className="max-w-44 truncate hover:text-ra-text">
-            目标 {displayTask.goalId}
+            {checkAssistant ? "返回原需求" : `目标 ${displayTask.goalId}`}
           </Link>
         ) : <span data-testid="task-goal-unavailable">目标关联未提供</span>}
       </nav>

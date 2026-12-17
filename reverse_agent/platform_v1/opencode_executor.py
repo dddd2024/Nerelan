@@ -43,6 +43,7 @@ from typing import Any, Callable, Mapping
 
 from .binding_resolver import OpenCodeBindingResolution
 from .eol_normalization import normalize_executor_line_endings
+from .model_availability import provider_error_pattern
 from .opencode_server_transport import (
     ManagedOpenCodeServer,
     OpenCodeServerTransportError,
@@ -2672,13 +2673,17 @@ class OpenCodeExecutor:
             },
         })
         if not result.success:
+            from .model_availability import assistant_access_issue
+            classification = result.failure_classification or "server_transport_failed"
+            if result.abort_state == "STREAM_ABORT_UNKNOWN" and assistant_access_issue(classification):
+                classification = "cleanup_unconfirmed"
             return self._server_failure_result(
                 task_id=task_id,
                 worktree=worktree,
                 execution_id=execution_id,
                 role=role_context.role,
                 event_callback=None,
-                classification=result.failure_classification or "server_transport_failed",
+                classification=classification,
                 abort_state=result.abort_state,
                 failure_reset_at=result.failure_reset_at,
             )
@@ -4005,9 +4010,11 @@ def _classify_exit(
 
         if _QUOTA_EXHAUSTED_RE.search(text):
             return "quota_exhausted"
-        from .model_availability import provider_rate_limit_reply
+        from .model_availability import provider_access_failure, provider_rate_limit_reply
         if provider_rate_limit_reply(text):
             return "api_error_429"
+        if denial := provider_access_failure(payload):
+            return denial
         if _AUTH_ERROR_RE.search(text):
             return "auth_provider_route_failure"
         if _OVERLOAD_ERROR_RE.search(text):
@@ -4015,7 +4022,7 @@ def _classify_exit(
         if _NETWORK_ERROR_RE.search(text):
             return "network_provider_failure"
         if (_MODEL_UNAVAILABLE_RE.search(text)
-                or "model" in text and ("not found" in text or "unavailable" in text)):
+                or (_MODEL_WORD.search(text) and ("not found" in text or "unavailable" in text))):
             return "model_provider_unavailable"
 
     return "executor_nonzero"
@@ -4059,11 +4066,9 @@ _PROVIDER_QUOTA_LIMIT_RE = re.compile(
     r"\AzCode\s+did\s+not\s+stream\s*:\s*exceed\s+quota\s+limit\b",
     re.IGNORECASE,
 )
-_AUTH_ERROR_RE = re.compile(
-    r"\b(invalid[_ -]?api[_ -]?key|authentication[_ -]?error|auth(?:entication|orization)?[_ -]?failed|"
-    r"unauthorized|forbidden|api[_ -]?key[_ -]?invalid|missing[_ -]?api[_ -]?key)\b",
-    re.IGNORECASE,
-)
+_AUTH_ERROR_RE = provider_error_pattern(
+    r"invalid[_ -]?api[_ -]?key|authentication[_ -]?error|auth(?:entication|orization)?[_ -]?failed|"
+    r"unauthorized|forbidden|api[_ -]?key[_ -]?invalid|missing[_ -]?api[_ -]?key")
 _OVERLOAD_ERROR_RE = re.compile(
     r"\b(overloaded|server[_ -]?is[_ -]?busy|at[_ -]?capacity|service[_ -]?unavailable)\b",
     re.IGNORECASE,
@@ -4081,10 +4086,10 @@ _NETWORK_ERROR_RE = re.compile(
     r"econnreset|econnrefused|econnaborted|etimedout)\b",
     re.IGNORECASE,
 )
-_MODEL_UNAVAILABLE_RE = re.compile(
-    r"\b(model[_ -]?not[_ -]?(?:found|available|supported)|model[_ -]?unavailable|invalid[_ -]?model|model[_ -]?does[_ -]?not[_ -]?exist)\b",
-    re.IGNORECASE,
-)
+_MODEL_WORD = provider_error_pattern("model")
+_MODEL_UNAVAILABLE_RE = provider_error_pattern(
+    r"model[_ -]?not[_ -]?(?:found|available|supported)|model[_ -]?unavailable|"
+    r"invalid[_ -]?model|model[_ -]?does[_ -]?not[_ -]?exist")
 
 
 # ---------------------------------------------------------------------------

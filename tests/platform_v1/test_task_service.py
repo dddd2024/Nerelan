@@ -3244,3 +3244,16 @@ def test_a_file_backed_store_keeps_its_existing_workspace_location(tmp_path, mon
     store = TaskStore(relative)
     # The resolver keeps its prior un-normalized dirname join for a file-backed store.
     assert _resolve_workspace_root(store) == os.path.join(os.path.dirname(relative), "task_workspaces")
+
+
+@pytest.mark.parametrize("classification,detail,blocker", [
+    ("blocked", "worktree_preparation_failed:claude_code_managed_login_unavailable", "assistant_login_required"),
+    ("MODEL_UNAVAILABLE", "model_not_supported", "assistant_model_rejected"),
+    ("codex_turn_failed", 'Terminal: {"error":{"type":"invalid_request_error","code":"model_not_supported"}}',
+     "assistant_model_rejected"),
+    ("auth_provider_route_failure", "API Error: 401", "auth_provider_route_failure"),
+])
+def test_task_summary_offers_an_assistant_change_instead_of_provider_diagnostics(classification, detail, blocker):
+    from reverse_agent.platform_v1.task_service import _map_task_to_frontend
+    view = _map_task_to_frontend({"status": "FAILED", "failure_classification": classification, "failure_detail": detail})
+    assert (view["blocker"], view["nextAction"]) == (blocker, "Check assistant")

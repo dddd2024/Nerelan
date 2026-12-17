@@ -2,6 +2,7 @@ import { ArrowLeft, ExternalLink } from "lucide-react";
 import { useMemo } from "react";
 import { Link, useLocation, useNavigate, useSearchParams } from "react-router";
 import { GoalComposer } from "@/components/goal-composer";
+import { AssistantRecovery } from "@/components/desktop-assistants";
 import { GoalThread } from "@/components/goal-thread";
 import { runtimeMessage } from "@/lib/runtime-labels";
 import { ErrorState } from "@/components/error-state";
@@ -268,7 +269,11 @@ export function HomePage() {
               <ReadFeedback query={detailQuery} label="目标详情" />
               <ReadFeedback query={timelineQuery} label="执行过程" />
             </div>
-            <GoalThread goal={detailGoal} timeline={timelineQuery.data} />
+            <GoalThread goal={detailGoal} timeline={timelineQuery.data}>
+              {detailGoal.assistant_recovery && platform?.desktop_assistants && (
+                <AssistantRecovery key={detailGoal.id} goal={detailGoal} status={platform.desktop_assistants} />
+              )}
+            </GoalThread>
           </div>
         </section>
       ) : (

@@ -184,6 +184,19 @@ describe("Quick Start keeps a registered local project's identity", () => {
 });
 
 describe("Task detail local delivery", () => {
+  it("keeps the host's goal link for assistant failures without asking for unrelated checks", async () => {
+    stubHost({ task: taskResponse({
+      status: "FAILED", goal_id: "goal-one", changed_files: [],
+      frontend_task: { id: TASK_ID, title: "Update the app", state: "FAILED_TERMINAL",
+        nextAction: "Check assistant", blocker: "assistant_model_rejected" },
+      functionalValidation: { status: "UNVERIFIED", verified: false },
+    }) });
+    renderWithProviders(<Harness />);
+    expect(await screen.findByRole("link", { name: "查看可用助手" })).toHaveAttribute("href", "/?goal=goal-one");
+    expect(screen.getByTestId("task-level-one-meta")).toHaveTextContent("当前账号用不了这个模型");
+    expect(screen.queryByText("尚未完成测试")).not.toBeInTheDocument();
+  });
+
   it("shows the saved delivery after reopening the task without sending another request", async () => {
     const { deliverBodies } = stubHost({
       task: taskResponse({

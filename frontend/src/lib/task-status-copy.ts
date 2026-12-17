@@ -4,6 +4,7 @@ import { runtimeExplanation } from "@/lib/runtime-labels";
 /** Short user-facing copy over machine status; original identifiers remain in diagnostics. */
 // The host's next-action sentences (task_service._map_task_to_frontend), in the Owner's words.
 const HOST_ACTIONS: Record<string, string> = {
+  "Check assistant": "请检查登录状态或换个助手",
   "Waiting for executor dispatch": "排队中，正在等待安排任务",
   "Executor running": "正在执行",
   "Owner review of functionally validated result": "功能检查已通过，等你审查",

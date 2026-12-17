@@ -31,7 +31,7 @@ from urllib.request import (
     build_opener,
 )
 
-from .model_availability import no_credits_error, provider_rate_limit_reply
+from .model_availability import no_credits_error, provider_access_failure, provider_rate_limit_reply
 
 
 MAX_JSON_BYTES = 1_048_576
@@ -965,23 +965,20 @@ class OpenCodeServerClient:
                 bound_session = properties.get("sessionID")
                 if event_type == "session.status" and bound_session == session_id:
                     status = properties.get("status")
+                    denial = ""
+                    reset_at = ""
                     if _account_no_credits_retry(status):
-                        confirmed = self._abort_stream_confirmed(directory=directory, session_id=session_id)
-                        return ServerTransportResult(
-                            success=False,
-                            failure_classification="provider_no_credits",
-                            abort_state="STREAM_ABORT_CONFIRMED" if confirmed else "STREAM_ABORT_UNKNOWN",
-                            server_version=version,
-                            session_digest=_safe_digest(session_id, "session-"),
-                            usage_event_count=usage_count,
-                            session_id=session_id,
-                        )
-                    if _account_rate_limit_retry(status):
+                        denial = "provider_no_credits"
+                    elif _account_rate_limit_retry(status):
+                        denial = "api_error_429"
                         reset_at = _extract_rate_limit_reset_at((status.get("message", ""),))
+                    elif isinstance(status, Mapping) and status.get("type") == "retry":
+                        denial = provider_access_failure(status)
+                    if denial:
                         confirmed = self._abort_stream_confirmed(directory=directory, session_id=session_id)
                         return ServerTransportResult(
                             success=False,
-                            failure_classification="api_error_429",
+                            failure_classification=denial,
                             abort_state="STREAM_ABORT_CONFIRMED" if confirmed else "STREAM_ABORT_UNKNOWN",
                             server_version=version,
                             session_digest=_safe_digest(session_id, "session-"),
@@ -1004,7 +1001,7 @@ class OpenCodeServerClient:
                         if _session_error_no_credits(properties)
                         else "api_error_429"
                         if _session_error_rate_limit(properties)
-                        else "server_session_error"
+                        else provider_access_failure(properties.get("error")) or "server_session_error"
                     )
                     reset_at = (
                         _extract_rate_limit_reset_at(_session_error_texts(properties))

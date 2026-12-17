@@ -19,7 +19,7 @@ import subprocess
 import shutil
 
 from .model_availability import (EXECUTOR_TERMINATED, HOST_RETRY_CLASSES, HOST_VERSION_CHANGED, UPSTREAM_CONNECTION,
-                                 OWNER_WINDOW_POOL_MISROUTE, transient_overload)
+                                 OWNER_WINDOW_POOL_MISROUTE, assistant_access_issue, transient_overload)
 from .goal_source_issue import GoalSourceIssues
 from typing import Any, Callable, Mapping, Sequence
 
@@ -2494,8 +2494,9 @@ class GoalService:
             # The host stopped the agent (shutdown, closed console, stall with no output):
             # like provider overload it is neither the model's failure nor capability
             # evidence, so the same model resumes from the retained tree after a backoff.
-            host_failure = not miss and cause in HOST_RETRY_CLASSES
-            overloaded = not miss and failed.status == "FAILED" and (host_failure or transient_overload(
+            access = assistant_access_issue(failed.failure_classification, failed.failure_detail)
+            host_failure = not access and not miss and cause in HOST_RETRY_CLASSES
+            overloaded = not access and not miss and failed.status == "FAILED" and (host_failure or transient_overload(
                 failed.failure_classification, failed.failure_detail))
             transient_reason = (f"{HOST_RETRY_REASON}:{cause}" if host_failure
                                 else "transient_overload")
@@ -2507,7 +2508,7 @@ class GoalService:
             free_used = _free_retries_used(history, plan_task.id)
             # Continuous run: past the cap, provider/liveness failures wait and retry (#1553).
             patient = window.continuous and free_used >= MAX_TRANSIENT_RETRIES
-            quota_failure = not miss and cause == "quota_or_rate_limit"
+            quota_failure = not access and not miss and cause == "quota_or_rate_limit"
             server_plumbing_failure = not miss and cause in _PLUMBING_RETAIN_CAUSES
             snapshot = None
             if (patient and not overloaded and not miss
@@ -2591,12 +2592,13 @@ class GoalService:
                 continue
             refusal = failed.failure_classification == "MODEL_REFUSED"
             # Durable executors store "MODEL_UNAVAILABLE:<marker>" (#1460).
-            unavailable = (failed.failure_classification or "").split(":", 1)[0] == "MODEL_UNAVAILABLE"
+            unavailable = (access == "model" or
+                           (not access and (failed.failure_classification or "").split(":", 1)[0] == "MODEL_UNAVAILABLE"))
             interrupted = interrupted_dispatch or interrupted_preparation
             if (not miss and not overloaded and not model_review and not refusal and not unavailable
                     and not quota_failure and not interrupted and not host_failure
                     and failed.failure_classification != "server_session_error"
-                    and _NON_AGENT_FAILURE.search(failed.failure_classification or "")):
+                    and (access or _NON_AGENT_FAILURE.search(failed.failure_classification or ""))):
                 # Never retried automatically, but never silently either: the step says why it waits.
                 held = f"automatic_retry_not_allowed:{failed.failure_classification}"
                 if not any(e.type == "MODEL_SELECTION_FAILED" and e.metadata.get("reason") == held
@@ -2754,6 +2756,15 @@ class GoalService:
             if target is None:
                 continue  # no stronger distinct agent: the Goal stays BLOCKED for the Owner
             next_role, executor_kind, binding_ref = target
+            # Router avoidance is a preference. Never spend a retry on a denied
+            # binding, even after another route failed or the cache expired.
+            if ((access and binding_ref == failed.binding_ref)
+                    or (previous and self.control_store.denied_step_binding(failed.id, binding_ref))):
+                if failed.status == "FAILED":
+                    self.store.block_model_selection(failed.id, decision={
+                        "reason": "assistant_binding_unavailable", "attempt_classification": failed.failure_classification})
+                    self.control_store.refresh_goal_status(goal_id)
+                continue
             step = len(previous) + 1
             native = executor_kind in {"codex", "claude_code"}
             try:
@@ -3388,6 +3399,16 @@ class GoalService:
                         # changed a Task during reconciliation on this connection.
                         goal = self.control_store.refresh_goal_status(goal_id)
                 response = goal_to_dict(goal, links=links)
+                if (goal.status == "BLOCKED" and goal.orchestration_mode == "single" and goal.window_id
+                        and len(links) == 1 and not history
+                        and tuple(goal.acceptance_criteria) == self._derive_acceptance(goal.objective)
+                        and self._normalize_tasks(goal.tasks) == self._derive_tasks(goal, goal.acceptance_criteria)):
+                    task = self.store.get_task(links[0]["task_id"], event_limit=0)
+                    issue = assistant_access_issue(task.failure_classification, task.failure_detail)
+                    if (issue and task.status in {"BLOCKED", "FAILED"} and not task.changed_files
+                            and self.control_store.get_window(goal.window_id).stop_reason == "once_ended"
+                            and not _stranded_source_refusal(conn, task.id)):
+                        response["assistant_recovery"] = {"issue": issue, "task_id": task.id}
                 outlooks = {link["plan_task_id"]: link["review_outlook"] for link in links if link.get("review_outlook")}
                 if outlooks:
                     response["review_outlook"] = outlooks
