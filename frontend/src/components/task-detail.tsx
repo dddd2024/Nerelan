@@ -73,7 +73,8 @@ function renderWorkspacePane(
     case "activity":
       return <ActivityStream events={task.activity} />;
     case "changes":
-      return <ChangesPanel changes={task.changes} />;
+      return <ChangesPanel key={task.id} changes={task.changes} taskId={task.id}
+        version={savedLocalDelivery(task)?.commitSha ?? task.updatedAt} />;
     case "evidence":
       return <EvidencePanel evidence={task.evidence} />;
     case "authority":

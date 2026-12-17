@@ -3689,7 +3689,7 @@ def _artifact_file_is_safe(worktree: Path, path: Path) -> bool:
 def _collect_changed_files(worktree: Path) -> list[dict[str, Any]]:
     try:
         proc = subprocess.run(
-            ["git", "diff", "--numstat", "HEAD"],
+            ["git", "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--raw", "--numstat", "-z", "HEAD", "--"],
             cwd=str(worktree),
             capture_output=True,
             text=True,
@@ -3702,8 +3702,15 @@ def _collect_changed_files(worktree: Path) -> list[dict[str, Any]]:
         return []
     files: list[dict[str, Any]] = []
     seen_paths: set[str] = set()
-    for line in proc.stdout.splitlines():
-        parts = line.split("\t")
+    # With -z both raw status and numstat use the literal UTF-8 path.
+    # A modification that only inserts lines is still a modification.
+    records = iter(proc.stdout.split("\0"))
+    statuses = {}
+    for line in records:
+        if line.startswith(":"):
+            statuses[next(records, "")] = {"A": "added", "D": "deleted"}.get(line.rsplit(" ", 1)[-1], "modified")
+            continue
+        parts = line.split("\t", 2)
         if len(parts) < 3:
             continue
         added, deleted, path = parts[0], parts[1], parts[2]
@@ -3718,7 +3725,7 @@ def _collect_changed_files(worktree: Path) -> list[dict[str, Any]]:
             content_digest = ""
         files.append({
             "path": path,
-            "status": "added" if added != "-" and deleted == "0" else "modified",
+            "status": statuses.get(path, "modified"),
             "additions": 0 if added == "-" else int(added),
             "deletions": 0 if deleted == "-" else int(deleted),
             "diff_digest": "",
@@ -3728,7 +3735,7 @@ def _collect_changed_files(worktree: Path) -> list[dict[str, Any]]:
 
     try:
         untracked = subprocess.run(
-            ["git", "ls-files", "--others", "--exclude-standard"],
+            ["git", "ls-files", "--others", "--exclude-standard", "-z"],
             cwd=str(worktree),
             capture_output=True,
             text=True,
@@ -3737,8 +3744,7 @@ def _collect_changed_files(worktree: Path) -> list[dict[str, Any]]:
             timeout=15,
             check=False,
         )
-        for line in untracked.stdout.splitlines():
-            path = line.strip()
+        for path in untracked.stdout.split("\0"):
             if not path or path in seen_paths:
                 continue
             fpath = worktree / path
