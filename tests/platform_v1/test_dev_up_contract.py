@@ -19,7 +19,7 @@ DEV_DOWN = ROOT / "dev-down.ps1"
 _WINDOWS_PS_HOST = os.environ.get("NERELAN_TEST_POWERSHELL", "powershell")
 COMPOSER = ROOT / "frontend/src/components/new-task-composer.tsx"
 FRONTEND_TEST = ROOT / "frontend/tests/real-executor-task-plane.test.tsx"
-LAUNCHER = ROOT / "launch_reverse_agent.bat"
+LAUNCHER = ROOT / "launch_nerelan.bat"
 
 _PWSH = shutil.which(_WINDOWS_PS_HOST) or shutil.which("pwsh")
 requires_powershell = pytest.mark.skipif(
