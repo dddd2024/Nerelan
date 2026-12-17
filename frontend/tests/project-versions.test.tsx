@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { screen, within } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { Link, MemoryRouter, Route, Routes } from "react-router";
 import userEvent from "@testing-library/user-event";
 import { ProjectLinks, splitProjects } from "@/components/project-links";
 import { ProjectVersions } from "@/components/project-versions";
@@ -86,4 +88,63 @@ it("does not call a newer unchecked save an older working release", async () => 
   expect(within(await screen.findByRole("region", { name: "未核验的保存记录" })).getByText(newest.title)).toBeVisible();
   expect(within(screen.getByRole("region", { name: "旧版本" })).queryByText(newest.title)).toBeNull();
   expect(within(screen.getByRole("region", { name: "当前版本" })).getByText(older.title)).toBeVisible();
+});
+
+it("refreshes the project after creating a continuation draft in the same window", async () => {
+  const client = new QueryClient({ defaultOptions: {
+    queries: { staleTime: Infinity, gcTime: Infinity, refetchOnWindowFocus: false, retry: false },
+  } });
+  const other = ["project-versions", "local/another-project"];
+  client.setQueryData(other, { marker: "unrelated" });
+  let created = false;
+  const posts: string[] = [];
+  const goalId = "newly-created-draft";
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input));
+    if (init?.method === "POST") {
+      posts.push(url.pathname);
+      if (url.pathname === "/api/desktop-assistants/codex") {
+        return response({ executor_kind: "codex", binding_ref: "native-ref", model_id: "ordinary" });
+      }
+      if (url.pathname !== "/api/goals") throw new Error("Unexpected write " + url.pathname);
+      expect(JSON.parse(String(init.body))).toMatchObject({
+        repository: project.repository, continue_from: newest.task_id,
+      });
+      created = true;
+      return response({ id: goalId, status: "DRAFT", repository: project.repository });
+    }
+    if (url.pathname === "/api/platform/status") {
+      return response({ desktop_assistants: { codex: "managed_login_ready" } });
+    }
+    if (url.pathname !== "/api/projects/versions") throw new Error("Unexpected read " + url.pathname);
+    expect(url.searchParams.get("repository")).toBe(project.repository);
+    return response({ ...catalog, unfinished: created ? [{
+      kind: "plan", title: "调整查找结果的排序", goal_id: goalId,
+    }] : [] });
+  }));
+  const user = userEvent.setup();
+  try {
+    render(<QueryClientProvider client={client}>
+      <MemoryRouter initialEntries={["/project"]}>
+        <Routes>
+          <Route path="/project" element={<ProjectVersions project={project} desktop />} />
+          <Route path="/approvals" element={<Link to="/project">返回项目</Link>} />
+        </Routes>
+      </MemoryRouter>
+    </QueryClientProvider>);
+    const current = within(await screen.findByRole("region", { name: "当前版本" }));
+    expect(screen.queryByRole("link", { name: "确认需求" })).toBeNull();
+    await user.click(current.getByRole("button", { name: "在这个版本上继续改" }));
+    await user.type(screen.getByLabelText("接下来想怎么改？"), "调整查找结果的排序");
+    await user.click(await screen.findByRole("button", { name: "Codex 已登录" }));
+    await screen.findByRole("button", { name: "Codex 已选用" });
+    await user.click(screen.getByRole("button", { name: "下一步，确认修改" }));
+    await user.click(await screen.findByRole("link", { name: "返回项目" }));
+    expect(await screen.findByRole("link", { name: "确认需求" })).toHaveAttribute("href", "/approvals?goal=" + goalId);
+    expect(within(screen.getByRole("region", { name: "当前版本" })).getByText(newest.title)).toBeVisible();
+    expect(client.getQueryState(other)?.isInvalidated).toBe(false);
+    expect(posts).toEqual(["/api/desktop-assistants/codex", "/api/goals"]);
+  } finally {
+    client.clear();
+  }
 });

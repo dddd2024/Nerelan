@@ -319,6 +319,8 @@ export interface ProjectOverview {
   unavailable: number;
 }
 
+export const projectVersionsKey = (repository: string) => ["project-versions", repository] as const;
+
 export async function fetchProjectVersions(repository: string): Promise<ProjectOverview> {
   const response = await fetch(`${API_BASE}/api/projects/versions?repository=${encodeURIComponent(repository)}`,
     { headers: { Accept: "application/json" }, cache: "no-store" });
