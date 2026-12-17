@@ -131,6 +131,7 @@ function VersionActions({ receipt, task, offline }: { receipt: LocalDeliveryRece
         <div role="status" className="break-all leading-5 text-ra-text-secondary">
           {save.isPending ? "请在系统窗口选择位置，等待复制完成。" : result ? <>
             <p>{result.version === "saved" ? "新版" : "原版"}{result.opened ? "文件夹已打开" : "已取出，请打开文件夹"} · {result.folder}</p>
+            {offline && <p>在文件夹里双击 index.html 即可使用。</p>}
             {result.launcher && <p>如果你信任这个项目，可以双击「{result.launcher}」试用。</p>}
           </> : offline ? "试用时只选择愿意交给这个工具处理的文件。需要保留副本时，请点“取出新版”。" : "选择位置后会把该版本的项目文件放进新文件夹并打开。不会覆盖原文件或自动运行程序。"}
         </div>
@@ -158,7 +159,7 @@ function DeliveryReceipt({ receipt, canExport, task, offline }: {
         </span>
       </p>
       {delivered && <p className="text-sm" data-testid="local-save-check">
-        {checksPassed ? "保存前的项目检查已通过。" : receipt.validations.length ? "保存记录中有未通过的检查，请查看详情。" : "保存记录中没有项目检查结果。"}
+        {checksPassed ? offline ? "页面结构和脚本语法检查通过。" : "保存前的项目检查已通过。" : receipt.validations.length ? "保存记录中有未通过的检查，请查看详情。" : "保存记录中没有项目检查结果。"}
         {offline ? "请试用后确认功能是否符合要求。" : "打开原文件夹时，看到的可能仍是旧版本。"}
       </p>}
       {delivered && canExport && <VersionActions key={receipt.commitSha} receipt={receipt} task={task} offline={offline} />}
@@ -259,7 +260,9 @@ export function LocalDeliveryPanel({ task, projects, saved, eligible, canExport 
         </span>
       </div>
       {eligible && !saved && !delivery.data ? (
-        <p className="mt-1 text-xs text-ra-text-tertiary">将在这台电脑上运行项目检查，通过后单独保存新版本。</p>
+        <p className="mt-1 text-xs text-ra-text-tertiary">{project?.offlineApp
+          ? "保存前会检查网页结构和脚本语法。保存后点“打开试用”，检查功能是否符合要求。"
+          : "将在这台电脑上运行项目检查，通过后单独保存新版本。"}</p>
       ) : null}
       {outcomeUnknown ? (
         <p role="status" data-testid="local-delivery-pending-receipt" className="mt-2 text-sm text-ra-status-warning">

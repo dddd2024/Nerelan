@@ -84,6 +84,8 @@ export function HomePage() {
   const detailGoal = detailQuery.data;
   const detailState = detailGoal ? goalState(detailGoal) : null;
   const detailIssue = detailGoal ? issueRef(detailGoal) : null;
+  const singleResult = detailGoal?.status === "COMPLETED" && detailGoal.task_links?.length === 1
+    && detailGoal.task_links[0].status === "READY_FOR_REVIEW" ? detailGoal.task_links[0].task_id : null;
   const recent = useMemo(() => recentGoals(goals, RECENT_GOAL_LIMIT), [goals]);
   const platform = statusQuery.data;
   // The goal's own window: several continuous runs can be active at once.
@@ -232,7 +234,7 @@ export function HomePage() {
                   Issue #{detailIssue.number}<ExternalLink className="h-3 w-3" aria-hidden="true" />
                 </a>
               ) : null}
-              <span className="truncate">{detailGoal.repository}</span>
+              <span className="truncate" title={detailGoal.repository}>{detailGoal.repository.startsWith("local/nerelan-app-") ? "本机离线小工具" : detailGoal.repository}</span>
             </p>
           ) : null}
         </div>
@@ -246,6 +248,12 @@ export function HomePage() {
               {detailState.label}
             </span>
           ) : null}
+          {singleResult && (
+            <Link to={`/tasks/${encodeURIComponent(singleResult)}`} data-testid="open-task-result"
+              className="inline-flex min-h-9 items-center rounded-lg bg-ra-accent px-3 text-sm text-ra-base hover:bg-ra-accent-hover focus-visible:outline-2">
+              查看成果
+            </Link>
+          )}
           {activeWindow && detailGoal?.window_id === activeWindow.id ? (
             <span
               data-testid="autonomy-status"

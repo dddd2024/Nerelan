@@ -475,8 +475,11 @@ class GoalPlan:
     quota_fit: dict[str, Any] | None = None
 
 
-def goal_to_dict(goal: GoalRecord, *, links: Sequence[Mapping[str, Any]] = ()) -> dict[str, Any]:
+def goal_to_dict(goal: GoalRecord, *, links: Sequence[Mapping[str, Any]] = (),
+                 local_source: tuple[str, str] | None = None) -> dict[str, Any]:
     payload = asdict(goal)
+    if local_source:
+        payload["local_source"] = {"task_id": local_source[0], "commit_sha": local_source[1]}
     payload["tasks"] = [dict(item) for item in goal.tasks]
     payload["acceptance_criteria"] = list(goal.acceptance_criteria)
     payload["task_links"] = [dict(item) for item in links]
@@ -3404,10 +3407,7 @@ class GoalService:
                         # Preserve coherence if an enclosing in-process operation
                         # changed a Task during reconciliation on this connection.
                         goal = self.control_store.refresh_goal_status(goal_id)
-                response = goal_to_dict(goal, links=links)
-                local = self.control_store.local_goal_source(goal.id)
-                if local:
-                    response["local_source"] = {"task_id": local[0], "commit_sha": local[1]}
+                response = goal_to_dict(goal, links=links, local_source=self.control_store.local_goal_source(goal.id))
                 outlooks = {link["plan_task_id"]: link["review_outlook"] for link in links if link.get("review_outlook")}
                 if outlooks:
                     response["review_outlook"] = outlooks

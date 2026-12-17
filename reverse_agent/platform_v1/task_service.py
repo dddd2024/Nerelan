@@ -434,6 +434,11 @@ class _TaskHandler(BaseHTTPRequestHandler):
         finally:
             slot.release()
 
+    def _desktop_goal(self, goal):
+        # Mutating replies populate the same UI cache as the later detail read.
+        source = self.control_store.local_goal_source(goal.id) if self.control_store else None
+        return goal_to_dict(goal, local_source=source)
+
     def _project_registry_path(self):
         from pathlib import Path
         from .repository_workspace import RepositoryWorkspaceError
@@ -1106,7 +1111,7 @@ class _TaskHandler(BaseHTTPRequestHandler):
                     goal = self.goal_service.create(payload, local_source=(source, commit))
                 else:
                     goal = self.goal_service.create(payload)
-                self._send_json(HTTPStatus.CREATED, goal_to_dict(goal))
+                self._send_json(HTTPStatus.CREATED, self._desktop_goal(goal))
                 return
             if len(segments) == 4 and segments[:2] == ["api", "goals"]:
                 payload = self._read_json(optional=True)
@@ -1119,7 +1124,7 @@ class _TaskHandler(BaseHTTPRequestHandler):
                         acceptance_criteria=payload.get("acceptance_criteria", ()),
                         tasks=payload.get("tasks", ()),
                     )
-                    response = goal_to_dict(result.goal)
+                    response = self._desktop_goal(result.goal)
                     response["quota_fit"] = result.quota_fit
                     response["planner"] = result.planner
                     response["spec_kit_available"] = result.spec_kit_available
@@ -1130,7 +1135,7 @@ class _TaskHandler(BaseHTTPRequestHandler):
                         segments[2], expected_revision=revision,
                         policy_ref=str(payload.get("policy_ref", "")),
                     )
-                    self._send_json(HTTPStatus.OK, goal_to_dict(goal))
+                    self._send_json(HTTPStatus.OK, self._desktop_goal(goal))
                     return
                 if action == "amend":
                     configuration = {
@@ -1145,7 +1150,7 @@ class _TaskHandler(BaseHTTPRequestHandler):
                         objective=str(payload.get("objective", "")),
                         **configuration,
                     )
-                    self._send_json(HTTPStatus.OK, goal_to_dict(goal))
+                    self._send_json(HTTPStatus.OK, self._desktop_goal(goal))
                     return
                 if action == "agent-plan":
                     if self.agent_planner is None:

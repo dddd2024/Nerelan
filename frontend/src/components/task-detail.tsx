@@ -240,6 +240,7 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
   const changedPaths = Array.from(
     new Set(displayTask.changes.map((change) => change.path).filter(Boolean)),
   );
+  const offlineApp = projects?.some(project => project.repository === displayTask.repository && project.offlineApp);
   const saved = savedLocalDelivery(displayTask);
   const eligible = localDeliveryEligible(displayTask, projects);
   const taskRepository = displayTask.repository ?? "";
@@ -333,6 +334,7 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
           诊断信息
         </summary>
         <dl className="mt-2 grid grid-cols-1 gap-x-5 gap-y-2 sm:grid-cols-2 lg:grid-cols-4">
+          {offlineApp && <Meta label="起始版本" value={displayTask.branch} />}
           <Meta label="执行器" value={displayTask.executor ?? "—"} />
           <Meta label="授权" value={authorityStatusLabel(displayTask.authorityStatus)} />
           <Meta
@@ -371,16 +373,16 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
         {taskProjectHref(displayTask.repository) ? (
           <Link to={taskProjectHref(displayTask.repository)!} title={displayTask.repository}
                 data-testid="task-project-link" className="max-w-60 truncate hover:text-ra-text focus-visible:ring-2 focus-visible:ring-ra-accent">
-            {taskProjectName(displayTask.repository)}
+            {offlineApp ? "本机离线小工具" : taskProjectName(displayTask.repository)}
           </Link>
         ) : <span data-testid="task-project-unassigned">未归属</span>}
-        <span aria-hidden="true">/</span>
+        {(displayTask.goalId || !offlineApp) && <span aria-hidden="true">/</span>}
         {displayTask.goalId ? (
           <Link to={`/approvals?goal=${encodeURIComponent(displayTask.goalId)}`}
                 data-testid="task-goal-link" className="max-w-44 truncate hover:text-ra-text">
             目标 {displayTask.goalId}
           </Link>
-        ) : <span data-testid="task-goal-unavailable">目标关联未提供</span>}
+        ) : !offlineApp && <span data-testid="task-goal-unavailable">目标关联未提供</span>}
       </nav>
       <div className="flex flex-col justify-between gap-2 lg:flex-row lg:items-center">
         <div className="flex items-center gap-3 min-w-0">
@@ -409,9 +411,9 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
                 </span>
               </>
             ) : null}
-            <span className="font-mono text-xs text-ra-text-tertiary truncate">
+            {!offlineApp && <span className="font-mono text-xs text-ra-text-tertiary truncate">
               {displayTask.branch}
-            </span>
+            </span>}
           </div>
         </div>
 
@@ -450,7 +452,7 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
         <h1 title={displayTitle(displayTask.title)} className="truncate text-[15px] font-semibold leading-6 text-ra-text">
           {displayTitle(displayTask.title)}
         </h1>
-        {(displayTask.executor === "codex" || displayTask.executor === "claude_code") && displayTask.state === "READY_FOR_HUMAN" && (
+        {!offlineApp && (displayTask.executor === "codex" || displayTask.executor === "claude_code") && displayTask.state === "READY_FOR_HUMAN" && (
           <p className="mt-2 text-sm text-ra-text-secondary">
             {taskReviewNotice()}
           </p>

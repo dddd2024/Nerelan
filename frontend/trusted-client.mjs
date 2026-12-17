@@ -96,9 +96,9 @@ export async function forwardTaskRequest(request, config, { timeout } = {}) {
 
 // The trial has no opener, cookies, task API forwarding or model access.
 // Its single document is fulfilled locally. Never navigate to a project path.
-export async function openPreview(browser, html) {
+export async function openPreview(browser, html, viewport = null) {
   const context = await browser.newContext({
-    offline: true, serviceWorkers: 'block', acceptDownloads: false, viewport: null,
+    offline: true, serviceWorkers: 'block', acceptDownloads: false, viewport,
   });
   const url = 'https://preview.nerelan.invalid/';
   const policy = "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; base-uri 'none'; form-action 'none'";

@@ -343,6 +343,18 @@ describe("Platform V2 Home Workspace V2", () => {
     expect(goalSpy).toHaveBeenCalledTimes(1);
   });
 
+  it("links the single finished step directly to its saved result actions", async () => {
+    vi.useFakeTimers();
+    const { client } = seedPollingClientFull();
+    render(<HomePage />, { factory: () => client });
+    expect(screen.queryByTestId("open-task-result")).toBeNull();
+    __setMockGoalStatus(DEMO_ID, { status: "COMPLETED", task_links: [
+      { task_id: "task-exact", plan_task_id: "T001", status: "READY_FOR_REVIEW", title: "制作小工具" },
+    ] });
+    await act(async () => { await vi.advanceTimersByTimeAsync(2_600); });
+    expect(screen.getByRole("link", { name: "查看成果" })).toHaveAttribute("href", "/tasks/task-exact");
+  });
+
   it("advances RUNNING to BLOCKED state via React Query polling without manual cache writes", async () => {
     vi.useFakeTimers();
     const { client, goalSpy } = seedPollingClientFull();

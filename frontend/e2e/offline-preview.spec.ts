@@ -2,7 +2,7 @@ import { test, expect } from "@playwright/test";
 import { openPreview } from "../trusted-client.mjs";
 
 test("opens the saved document in a separate offline window without the app connection", async ({ browser, page }) => {
-  const preview = await openPreview(browser, '<!doctype html><html><body><button onclick="this.innerText=42">试用</button></body></html>');
+  const preview = await openPreview(browser, '<!doctype html><html><body><button onclick="this.innerText=42">试用</button></body></html>', page.viewportSize());
   try {
     expect(preview.context()).not.toBe(page.context());
     expect(await preview.evaluate(() => [navigator.onLine, window.opener, window.origin])).toEqual([false, null, "null"]);

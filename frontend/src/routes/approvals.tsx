@@ -113,7 +113,7 @@ function GoalDetail({
         <div>
           <dt className="text-xs text-ra-text-tertiary">项目</dt>
           <dd className="mt-1 break-all text-ra-text-secondary">{localProject?.offlineApp ? "本机离线小工具" : localProject?.repoDir || goal.repository}
-            {goal.local_source && <p className="mt-1 text-xs">基于你选中的保存版本修改，原版仍保留。<span className="font-mono">{goal.local_source.commit_sha.slice(0, 8)}</span></p>}</dd>
+            {goal.local_source && <p className="mt-1 text-xs">基于你选中的保存版本修改，原版仍保留。<span className="inline-block font-mono" title="起始版本">{goal.local_source.commit_sha.slice(0, 8)}</span></p>}</dd>
         </div>
         <div>
           <dt className="text-xs text-ra-text-tertiary">计划版本</dt>
@@ -176,7 +176,7 @@ function GoalDetail({
         </p>
       )}
 
-      {cardStart && !editing ? <StartCard goal={goal} localFolder={localProject?.repoDir} /> : null}
+      {cardStart && !editing ? <StartCard goal={goal} localFolder={localProject?.offlineApp ? "本机离线小工具" : localProject?.repoDir} /> : null}
 
       <div className="mt-6 flex flex-wrap items-end gap-3">
         {canPlan && (

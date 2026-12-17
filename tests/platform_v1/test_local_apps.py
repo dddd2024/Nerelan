@@ -14,7 +14,6 @@ from reverse_agent.platform_v1.control_store import PlatformControlStore
 from reverse_agent.platform_v1.goal_service import GoalService
 from reverse_agent.platform_v1.local_apps import check_app, create_app, preview_app
 from reverse_agent.platform_v1.local_delivery import deliver_local_workspace
-from reverse_agent.platform_v1.repository_workspace import RepositoryWorkspaceError
 from reverse_agent.platform_v1.run_store import TaskStore
 from reverse_agent.platform_v1.task_runtime import ExecutorRouter
 from reverse_agent.platform_v1.task_service import _handler_factory
@@ -111,7 +110,10 @@ def test_create_from_blank_and_continue_from_same_saved_version(tmp_path, monkey
                     code, response = post("goals", second)
                     assert code == 201, response
                     assert post("goals", second)[1]["id"] == response["id"]
-                    goal = goals.plan(response["id"], expected_revision=1).goal
+                    assert response["local_source"]["task_id"] == v1
+                    code, planned = post(f"goals/{response['id']}/plan", {"expected_revision": 1})
+                    assert code == 200 and planned["local_source"] == response["local_source"]
+                    goal = control.get_goal(response["id"])
                     assert goals.detail(goal.id)["local_source"]["task_id"] == v1
                     base = goals.local_source_base(goal)
                     assert base == delivery.commit_sha
