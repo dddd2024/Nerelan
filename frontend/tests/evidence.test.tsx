@@ -31,7 +31,73 @@ const evidence: EvidenceItem[] = [
   },
 ];
 
+const INVALID_REVIEW: EvidenceItem = {
+  id: "invalid-review",
+  category: "ModelReviewInvalidOutput",
+  label: "fixture-execution-private",
+  value: "ab".repeat(32),
+  status: "info",
+  rawJson: "synthetic opaque raw JSON",
+};
+const REVIEW_DOCUMENT = {
+  version: 1,
+  evidence_kind: INVALID_REVIEW.category,
+  execution_id: INVALID_REVIEW.label,
+  reason: "model_review_invalid_output:schema_mismatch",
+  run_id: "fixture-run-private",
+  raw_response: "synthetic provider reply body",
+};
+
 describe("evidence panel", () => {
+  it("shows only a readable reason when the review group is opened with Enter", async () => {
+    const user = userEvent.setup();
+    const { container } = renderWithProviders(
+      <EvidencePanel evidence={[{ ...INVALID_REVIEW, detail: JSON.stringify(REVIEW_DOCUMENT) }]} />,
+    );
+    const trigger = screen.getByRole("button", { name: /审查回复诊断/ });
+    expect(trigger).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByText("审查回复缺少必要信息，或格式不符合要求。")).not.toBeInTheDocument();
+    await user.tab();
+    expect(trigger).toHaveFocus();
+    await user.keyboard("{Enter}");
+    expect(trigger).toHaveFocus();
+    expect(trigger).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByText("审查回复缺少必要信息，或格式不符合要求。")).toBeInTheDocument();
+    for (const hidden of [REVIEW_DOCUMENT.raw_response, REVIEW_DOCUMENT.reason, REVIEW_DOCUMENT.run_id,
+      INVALID_REVIEW.category, INVALID_REVIEW.label, INVALID_REVIEW.value, INVALID_REVIEW.rawJson!]) {
+      expect(container).not.toHaveTextContent(hidden);
+    }
+    expect(screen.getAllByRole("button")).toEqual([trigger]);
+  });
+
+  it.each([
+    "unstructured synthetic legacy reply",
+    JSON.stringify({ reason: REVIEW_DOCUMENT.reason }),
+    JSON.stringify({ ...REVIEW_DOCUMENT, execution_id: "other-execution" }),
+    JSON.stringify({ ...REVIEW_DOCUMENT, reason: "constructor" }),
+    JSON.stringify({ ...REVIEW_DOCUMENT, reason: "model_review_invalid_output:unexpected" }),
+  ])("uses only generic copy for an unrecognized or unreliable record", async (detail) => {
+    const user = userEvent.setup();
+    renderWithProviders(<EvidencePanel evidence={[{ ...INVALID_REVIEW, detail }]} />);
+    const trigger = screen.getByRole("button", { name: /审查回复诊断/ });
+    await user.click(trigger);
+    expect(screen.getByRole("region")).toHaveTextContent(/^未保留可识别的审查回复诊断。$/);
+    expect(screen.getAllByRole("button")).toEqual([trigger]);
+  });
+
+  it("keeps a valid review rejection and its finding distinct", async () => {
+    const user = userEvent.setup();
+    renderWithProviders(<EvidencePanel evidence={[{
+      id: "valid-review", category: "ModelReview", label: "审查意见",
+      value: "REJECT", status: "fail", detail: "测试覆盖不足。",
+    }]} />);
+    await user.click(screen.getByRole("button", { name: /ModelReview/ }));
+    expect(screen.getByText("1 失败")).toBeInTheDocument();
+    expect(screen.getByText("REJECT")).toBeInTheDocument();
+    expect(screen.getByText(/测试覆盖不足/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /审查回复诊断/ })).not.toBeInTheDocument();
+  });
+
   it("shows summary counts", () => {
     renderWithProviders(<EvidencePanel evidence={evidence} />);
     expect(screen.getByText("2 通过")).toBeInTheDocument();
@@ -54,113 +120,6 @@ describe("evidence panel", () => {
     expect(screen.getByTestId("evidence-raw-e1").textContent).toContain(
       "body_digest_sha256",
     );
-  });
-
-
-  it("shows malformed review metadata before the explicit redacted-reply disclosure", async () => {
-    const user = userEvent.setup();
-    const excerpt = "Synthetic review content: missing the expected verdict structure.";
-    const replyDigest = "ab".repeat(32);
-    const item: EvidenceItem = {
-      id: "invalid-review",
-      category: "ModelReviewInvalidOutput",
-      label: "fixture execution",
-      value: "cd".repeat(32),
-      status: "info",
-      detail: JSON.stringify({
-        version: 1,
-        evidence_kind: "ModelReviewInvalidOutput",
-        run_id: "fixture run",
-        execution_id: "fixture execution",
-        binding_ref: "fixture binding",
-        selected_model: "fixture model",
-        reason: "model_review_invalid_output:schema_mismatch",
-        raw_response: excerpt,
-        raw_response_bytes: 107,
-        truncated: true,
-        raw_response_digest: replyDigest,
-      }),
-    };
-    const {container} = renderWithProviders(<EvidencePanel evidence={[item, ...evidence]} />);
-    await user.click(screen.getByRole("button", {name: /ModelReviewInvalidOutput/}));
-    expect(screen.getByText(/原因：model_review_invalid_output:schema_mismatch/)).toBeInTheDocument();
-    expect(screen.getByText(/原始回复大小：107 字节/)).toBeInTheDocument();
-    expect(screen.getByText(/保留记录已截断/)).toBeInTheDocument();
-    expect(screen.getByText(new RegExp(replyDigest))).toBeInTheDocument();
-    expect(container).not.toHaveTextContent(excerpt);
-
-    const show = screen.getByRole("button", {name: "显示脱敏的审查回复"});
-    expect(show).toHaveAttribute("aria-expanded", "false");
-    await user.click(show);
-    expect(screen.getByTestId("evidence-raw-invalid-review")).toHaveTextContent(excerpt);
-    const hide = screen.getByRole("button", {name: "隐藏脱敏的审查回复"});
-    expect(hide).toHaveAttribute("aria-expanded", "true");
-    await user.click(hide);
-    expect(container).not.toHaveTextContent(excerpt);
-
-    await user.click(screen.getByRole("button", {name: /审计/}));
-    expect(screen.getByText(/缺少来源信息/)).toBeInTheDocument();
-    expect(screen.getByText("1 失败")).toBeInTheDocument();
-  });
-
-
-  it.each([
-    ["body-only", {raw_response: "Partially retained: 2 < 3."}, "Partially retained: 2 < 3."],
-    ["digest-only", {raw_response_digest: "ab".repeat(32)}, ""],
-    ["older text", "Legacy reviewer note: 2 < 3.", "Legacy reviewer note: 2 < 3."],
-  ] as const)("does not make strong provenance claims for %s evidence", async (_name, detail, body) => {
-    const user = userEvent.setup();
-    const ambiguousDigest = "cd".repeat(32);
-    const {container} = renderWithProviders(<EvidencePanel evidence={[{
-      id: "partial",
-      category: "ModelReviewInvalidOutput",
-      label: "unbound legacy row",
-      value: ambiguousDigest,
-      status: "info",
-      detail: typeof detail === "string" ? detail : JSON.stringify(detail),
-      rawJson: ambiguousDigest,
-    }]} />);
-    await user.click(screen.getByRole("button", {name: /ModelReviewInvalidOutput/}));
-    expect(screen.getByText(/诊断元数据不完整/)).toBeInTheDocument();
-    expect(container).not.toHaveTextContent(/脱敏|原始回复大小|SHA-256/);
-    expect(container).not.toHaveTextContent(ambiguousDigest);
-    expect(container).not.toHaveTextContent("ab".repeat(32));
-    if (body) {
-      expect(container).not.toHaveTextContent(body);
-      await user.click(screen.getByRole("button", {name: "显示保留的审查记录"}));
-      expect(screen.getByTestId("evidence-raw-partial")).toHaveTextContent(body);
-      expect(screen.getByTestId("evidence-raw-partial").childElementCount).toBe(0);
-    } else {
-      expect(screen.queryByRole("button", {name: "显示保留的审查记录"})).not.toBeInTheDocument();
-    }
-  });
-
-  it("reports a valid zero-byte record without a body disclosure", async () => {
-    const user = userEvent.setup();
-    renderWithProviders(<EvidencePanel evidence={[{
-      id: "empty-reply",
-      category: "ModelReviewInvalidOutput",
-      label: "fixture execution",
-      value: "cd".repeat(32),
-      status: "info",
-      detail: JSON.stringify({
-        version: 1,
-        evidence_kind: "ModelReviewInvalidOutput",
-        run_id: "fixture run",
-        execution_id: "fixture execution",
-        binding_ref: "fixture binding",
-        selected_model: "fixture model",
-        reason: "model_review_invalid_output:response_empty",
-        raw_response: "",
-        raw_response_bytes: 0,
-        truncated: false,
-        raw_response_digest: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
-      }),
-    }]} />);
-    await user.click(screen.getByRole("button", {name: /ModelReviewInvalidOutput/}));
-    expect(screen.getByText(/原始回复大小：0 字节/)).toBeInTheDocument();
-    expect(screen.getByText(/宿主记录的原始回复 SHA-256/)).toBeInTheDocument();
-    expect(screen.queryByRole("button", {name: /显示.*审查/})).not.toBeInTheDocument();
   });
 
   it("shows empty state with no evidence", () => {

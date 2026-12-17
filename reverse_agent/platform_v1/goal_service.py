@@ -19,13 +19,14 @@ import subprocess
 import shutil
 
 from .model_availability import (EXECUTOR_TERMINATED, HOST_RETRY_CLASSES, HOST_VERSION_CHANGED, UPSTREAM_CONNECTION,
-                                 OWNER_WINDOW_POOL_MISROUTE, transient_overload)
+                                 OWNER_WINDOW_POOL_MISROUTE, assistant_access_issue, transient_overload)
 from .goal_source_issue import GoalSourceIssues
 from typing import Any, Callable, Mapping, Sequence
 
 from .control_store import GoalRecord, PlatformControlStore, encode_cursor, reject_sensitive_keys
 from .repository_workspace import (
     RepositoryWorkspaceError,
+    is_offline_app,
     resolve_repository_workspace,
 )
 from .run_store import ORPHANED_PREPARATION, TaskStore, TaskStoreError, _utc_now, pre_dispatch_interruption
@@ -480,6 +481,13 @@ def goal_to_dict(goal: GoalRecord, *, links: Sequence[Mapping[str, Any]] = ()) -
     payload["tasks"] = [dict(item) for item in goal.tasks]
     payload["acceptance_criteria"] = list(goal.acceptance_criteria)
     payload["task_links"] = [dict(item) for item in links]
+    # Only offer a plain-language summary of the unchanged built-in wording.
+    # Keep the stored plan, the user's edits and all execution inputs intact.
+    if (goal.status in {"PLANNED", "APPROVED"} and len(goal.tasks) == 1
+            and tuple(goal.acceptance_criteria) == GoalService._derive_acceptance(goal.objective)):
+        default, = GoalService._derive_tasks(goal, goal.acceptance_criteria)
+        if (goal.tasks[0].get("title"), goal.tasks[0].get("instruction")) == (default.title, default.instruction):
+            payload["uses_default_plan_text"] = True
     # COMPLETED aggregates execution, not functional or remote acceptance.
     payload["completion_scope"] = "EXECUTION_ONLY"
     payload["remote_acceptance"] = "NOT_OBSERVED"
@@ -663,7 +671,16 @@ class GoalService:
                 active = self.active_source_issue_goal(repository, issue_num)
                 if active is not None:
                     return active
+        source = None
+        if "continue_from" in payload:
+            from .local_drafts import local_source
+            if (not isinstance(payload["continue_from"], str) or not payload["continue_from"]
+                    or _resolve_orchestration_mode(payload) != "single"
+                    or payload.get("executor_kind") not in {"codex", "claude_code"}):
+                raise TaskStoreError("local_source_unavailable")
+            source = local_source(self.control_store, payload["continue_from"], repository)
         return self.control_store.create_goal(
+            local_source=source,
             title=title,
             objective=objective,
             repository=repository,
@@ -748,6 +765,11 @@ class GoalService:
         repository: str | None = None, executor_kind: str | None = None,
         orchestration_mode: str | None = None, binding_ref: str | None = None,
     ) -> GoalRecord:
+        if self.control_store.local_goal_source(goal_id) and (
+                (repository is not None and repository != self.control_store.get_goal(goal_id).repository)
+                or (orchestration_mode is not None and orchestration_mode != "single")
+                or (executor_kind is not None and executor_kind not in {"codex", "claude_code"})):
+            raise TaskStoreError("local_source_unavailable")
         return self.control_store.amend_goal(
             goal_id, expected_revision=expected_revision, objective=objective,
             repository=repository, executor_kind=executor_kind,
@@ -861,7 +883,11 @@ class GoalService:
                     str(exc)
                 )
 
-        functional_base = research_base
+        from .local_drafts import checked_source
+        local = checked_source(self.control_store, goal)
+        if local and (not _owner_window_admission or research_base or window.max_tasks != 1 or window.max_retries):
+            raise TaskStoreError("local_source_requires_once")
+        functional_base = local["base_sha"] if local else research_base
         if not functional_base and (
             any(kind in {"codex", "claude_code"} for kind, _, _ in routes)
             or any(raw.get("validation_checks") for raw in goal.tasks)
@@ -899,6 +925,9 @@ class GoalService:
                     self.store.block_model_selection(task.id, decision=decisions[seq])
                 else:
                     self._record_model_selection(task, decisions[seq])
+            if local:
+                self.store._bind_artifact_evidence(task.id, category="LocalStart", label=task.execution_id,
+                                                   document=local)
             freeze_contract(self.store, task, goal=goal, plan_task=plan_task, base_commit=functional_base)
             freeze_required_artifacts(self.store, task, goal=goal, plan_task=plan_task)
             freeze_handoff_contract(self.store, task, goal=goal, plan_task=plan_task, base_commit=functional_base)
@@ -1359,7 +1388,7 @@ class GoalService:
         One fact for every reroute path: a step never moves back onto a binding it
         already stalled on while another route qualifies (#1596, #1533).
         """
-        from .quota_guard import LIVENESS_STALL_CLASSES
+        from .quota_guard import LIVENESS_STALL_CLASSES, is_stall_outcome
         stalled: list[str] = []
         attempts: list[Any] = []
         for row in history:
@@ -1371,6 +1400,7 @@ class GoalService:
                 continue
             attempts.append(attempt)
             if ((attempt.failure_classification in LIVENESS_STALL_CLASSES
+                 or is_stall_outcome(attempt.failure_classification, kind="review")
                  or _attempt_failure_cause(attempt) == UPSTREAM_CONNECTION)
                     and attempt.binding_ref not in stalled):
                 stalled.append(attempt.binding_ref)
@@ -1390,6 +1420,26 @@ class GoalService:
             and attempt.failure_detail in {"functional_implementation_missing", "artifact_consumer_implementation_missing"}
         ))
 
+    def _prior_failed_review_bindings(self, plan_task: PlannedTask, goal_revision: int,
+                                      history: Sequence[Mapping[str, Any]]) -> list[str]:
+        """Prior failed reviewer bindings for this step in the current goal revision (#1937)."""
+        from .artifact_handoff import _review_identity
+        if not _review_identity(plan_task.kind, getattr(plan_task, "agent_role", "")):
+            return []
+        refs: list[str] = []
+        for row in history:
+            if (row["plan_task_id"] != plan_task.id
+                    or int(row.get("goal_revision", goal_revision)) != goal_revision
+                    or not row.get("from_task_id")):
+                continue
+            try:
+                attempt = self.store.get_task(row["from_task_id"])
+            except TaskStoreError:
+                continue
+            if attempt.binding_ref and attempt.binding_ref not in refs:
+                refs.append(attempt.binding_ref)
+        return refs
+
     def _stall_reroute(self, plan_task: PlannedTask, goal: Any, planned: Mapping[str, PlannedTask],
                        failed: Any, history: Sequence[Mapping[str, Any]]) -> tuple[dict[str, Any] | None, str]:
         """Another eligible binding for a stalled step, or None with the reason (#1596).
@@ -1404,19 +1454,29 @@ class GoalService:
         avoided = [failed.binding_ref] + [ref for ref in stalled if ref != failed.binding_ref]
         no_change = [ref for ref in self._no_change_step_bindings(plan_task.id, goal.revision, history, earlier)
                      if ref not in avoided]
-        attempts = [failed] + earlier
+        prior_review = [ref for ref in self._prior_failed_review_bindings(plan_task, goal.revision, history)
+                        if ref not in avoided and ref not in no_change]
+        soft_avoid = [*no_change, *prior_review]
+        # Exclude softly avoided non-stall unavailable reviewer attempts from the recorded
+        # tier floor so a prior tier-5 MODEL_UNAVAILABLE does not block a fresh qualifying tier (#1937).
+        prior_review_set = set(prior_review)
+        floor_attempts = [failed] + [
+            attempt for attempt in earlier
+            if not (attempt.binding_ref in prior_review_set
+                    and (attempt.failure_classification or "").split(":", 1)[0] == "MODEL_UNAVAILABLE")
+        ]
         # The floor is the strongest tier this step was routed at: a stall never undoes an
         # escalation or moves the retained tree to a weaker model (#1596 review).
-        tiers = [event.metadata.get("tier") for attempt in attempts for event in self.store.get_events(attempt.id)
+        tiers = [event.metadata.get("tier") for attempt in floor_attempts for event in self.store.get_events(attempt.id)
                  if event.type == "MODEL_SELECTED" and event.metadata.get("binding_ref") == attempt.binding_ref]
         tiers = [tier for tier in tiers if type(tier) is int and 1 <= tier <= 5]
         floor = max(tiers) if tiers else None
         try:
             review_args = self._review_authors(plan_task, goal, planned)
-            floor_args = {"stall_floor_bindings": tuple(avoided)} if no_change else {}
-            decision = self._resolve_with_review(plan_task, goal=goal, avoid_bindings=tuple(avoided + no_change),
+            floor_args = {"stall_floor_bindings": tuple(avoided)} if soft_avoid else {}
+            decision = self._resolve_with_review(plan_task, goal=goal, avoid_bindings=tuple(avoided + soft_avoid),
                                                  stall_tier=floor, **review_args, **floor_args)
-            if no_change and (decision.get("liveness") or {}).get("fallback"):
+            if soft_avoid and (decision.get("liveness") or {}).get("fallback"):
                 # Restore the original stall preference when soft avoidance left
                 # only fallback candidates. This pass cannot trigger a probe.
                 decision = self._resolve_with_review(plan_task, goal=goal, avoid_bindings=tuple(avoided),
@@ -1468,7 +1528,13 @@ class GoalService:
             held_tier = selected.get("tier")
             if history is None:
                 history = self._escalations(goal.id)
-            stalled = [ref for ref in self._stalled_step_bindings(plan_task.id, history)[0] if ref != task.binding_ref]
+            stalled = [
+                ref for ref in dict.fromkeys([
+                    *self._stalled_step_bindings(plan_task.id, history)[0],
+                    *self._prior_failed_review_bindings(plan_task, goal.revision, history),
+                ])
+                if ref != task.binding_ref
+            ]
             # Avoid the step's stalled bindings with the task's own floor: stall-tier rules stay with stall retries.
             avoid = {"avoid_bindings": tuple(stalled), "stall_tier": plan_task.difficulty} if stalled else {}
             try:
@@ -2450,8 +2516,9 @@ class GoalService:
             # The host stopped the agent (shutdown, closed console, stall with no output):
             # like provider overload it is neither the model's failure nor capability
             # evidence, so the same model resumes from the retained tree after a backoff.
-            host_failure = not miss and cause in HOST_RETRY_CLASSES
-            overloaded = not miss and failed.status == "FAILED" and (host_failure or transient_overload(
+            access = assistant_access_issue(failed.failure_classification, failed.failure_detail)
+            host_failure = not access and not miss and cause in HOST_RETRY_CLASSES
+            overloaded = not access and not miss and failed.status == "FAILED" and (host_failure or transient_overload(
                 failed.failure_classification, failed.failure_detail))
             transient_reason = (f"{HOST_RETRY_REASON}:{cause}" if host_failure
                                 else "transient_overload")
@@ -2463,7 +2530,7 @@ class GoalService:
             free_used = _free_retries_used(history, plan_task.id)
             # Continuous run: past the cap, provider/liveness failures wait and retry (#1553).
             patient = window.continuous and free_used >= MAX_TRANSIENT_RETRIES
-            quota_failure = not miss and cause == "quota_or_rate_limit"
+            quota_failure = not access and not miss and cause == "quota_or_rate_limit"
             server_plumbing_failure = not miss and cause in _PLUMBING_RETAIN_CAUSES
             snapshot = None
             if (patient and not overloaded and not miss
@@ -2547,12 +2614,13 @@ class GoalService:
                 continue
             refusal = failed.failure_classification == "MODEL_REFUSED"
             # Durable executors store "MODEL_UNAVAILABLE:<marker>" (#1460).
-            unavailable = (failed.failure_classification or "").split(":", 1)[0] == "MODEL_UNAVAILABLE"
+            unavailable = (access == "model" or
+                           (not access and (failed.failure_classification or "").split(":", 1)[0] == "MODEL_UNAVAILABLE"))
             interrupted = interrupted_dispatch or interrupted_preparation
             if (not miss and not overloaded and not model_review and not refusal and not unavailable
                     and not quota_failure and not interrupted and not host_failure
                     and failed.failure_classification != "server_session_error"
-                    and _NON_AGENT_FAILURE.search(failed.failure_classification or "")):
+                    and (access or _NON_AGENT_FAILURE.search(failed.failure_classification or ""))):
                 # Never retried automatically, but never silently either: the step says why it waits.
                 held = f"automatic_retry_not_allowed:{failed.failure_classification}"
                 if not any(e.type == "MODEL_SELECTION_FAILED" and e.metadata.get("reason") == held
@@ -2625,23 +2693,44 @@ class GoalService:
                 # evidence (#1533): it routes like a fresh selection at the task's own floor,
                 # avoiding the faulted binding and the step's stalled ones without excluding
                 # them, never as a capability retry that must reach a higher or proven tier.
+                from .artifact_handoff import _review_identity
+                from .quota_guard import is_stall_outcome
+                is_review_step = _review_identity(plan_task.kind, getattr(plan_task, "agent_role", ""))
                 channel_fault = kind != "model" and not (refusal or refused_models or unavailable or no_reply)
+                review_stall_retry = (
+                    is_review_step
+                    and (no_reply or is_stall_outcome(failed.failure_classification, kind="review"))
+                )
+                prior_failed_reviewers = self._prior_failed_review_bindings(plan_task, goal.revision, history)
                 avoid = {}
-                if channel_fault:
+                if channel_fault or review_stall_retry:
                     stalled_refs, earlier = self._stalled_step_bindings(plan_task.id, history)
                     no_change = self._no_change_step_bindings(plan_task.id, goal.revision, history, earlier)
                     avoid = {"avoid_bindings": tuple(dict.fromkeys([
-                        failed.binding_ref, *stalled_refs, *no_change,
+                        failed.binding_ref, *stalled_refs, *prior_failed_reviewers, *no_change,
                     ])), "stall_tier": plan_task.difficulty}
+                elif is_review_step:
+                    stalled_refs, _ = self._stalled_step_bindings(plan_task.id, history)
+                    avoid_refs = tuple(dict.fromkeys([
+                        *([failed.binding_ref] if unavailable else ()),
+                        *stalled_refs,
+                        *prior_failed_reviewers,
+                    ]))
+                    if avoid_refs:
+                        if unavailable or refusal or refused_models:
+                            avoid = {"avoid_bindings": avoid_refs, "stall_tier": plan_task.difficulty}
+                        else:
+                            avoid = {"avoid_bindings": avoid_refs, "stall_floor_bindings": ()}
                 try:
                     retry_args = {"refused_models": refused_models} if refused_models else {}
                     retry_args.update(self._review_authors(plan_task, goal, planned))
-                    # Non-model failures say nothing about capability: do not raise the tier floor.
+                    # Non-model and review-stall failures avoid earlier faulted reviewers at the
+                    # task's own floor rather than bouncing back via higher-tier escalation (#1937).
                     decision = self._resolve_with_review(plan_task, goal=goal,
                                                   failed_binding="" if (refusal or refused_models or unavailable
-                                                                        or no_reply or channel_fault)
+                                                                        or no_reply or channel_fault or review_stall_retry)
                                                   else failed.binding_ref,
-                                                  failed_tier=failed_tier if kind == "model" and not unavailable else 0,
+                                                  failed_tier=failed_tier if kind == "model" and not unavailable and not review_stall_retry else 0,
                                                   **avoid, **retry_args)
                 except TaskStoreError as exc:
                     if str(exc) == "review_not_independent":
@@ -2689,6 +2778,15 @@ class GoalService:
             if target is None:
                 continue  # no stronger distinct agent: the Goal stays BLOCKED for the Owner
             next_role, executor_kind, binding_ref = target
+            # Router avoidance is a preference. Never spend a retry on a denied
+            # binding, even after another route failed or the cache expired.
+            if ((access and binding_ref == failed.binding_ref)
+                    or (previous and self.control_store.denied_step_binding(failed.id, binding_ref))):
+                if failed.status == "FAILED":
+                    self.store.block_model_selection(failed.id, decision={
+                        "reason": "assistant_binding_unavailable", "attempt_classification": failed.failure_classification})
+                    self.control_store.refresh_goal_status(goal_id)
+                continue
             step = len(previous) + 1
             native = executor_kind in {"codex", "claude_code"}
             try:
@@ -3323,6 +3421,13 @@ class GoalService:
                         # changed a Task during reconciliation on this connection.
                         goal = self.control_store.refresh_goal_status(goal_id)
                 response = goal_to_dict(goal, links=links)
+                local = self.control_store.local_goal_source(goal.id)
+                if local:
+                    response["local_source"] = local
+                if goal.status == "BLOCKED" and len(links) == 1 and not history:
+                    recovery = self.desktop_recovery(goal, self.store.get_task(links[0]["task_id"], event_limit=0))
+                    if recovery:
+                        response["assistant_recovery"] = recovery
                 outlooks = {link["plan_task_id"]: link["review_outlook"] for link in links if link.get("review_outlook")}
                 if outlooks:
                     response["review_outlook"] = outlooks
@@ -3337,6 +3442,39 @@ class GoalService:
                     conn.execute("ROLLBACK TO goal_response_snapshot")
                     conn.execute("RELEASE goal_response_snapshot")
                 raise
+
+    def desktop_recovery(self, goal, task) -> dict | None:
+        """Both the task and goal pages must offer the same settled, one-step handoff."""
+        from .local_drafts import draft_record, settled_desktop_task
+        control = self.control_store
+        with self.store._lock:
+            if (goal.status not in {"RUNNING", "BLOCKED"} or not goal.window_id
+                    or goal.orchestration_mode not in {"single", "agent_team"}
+                    or task.status not in {"BLOCKED", "FAILED"} or task.orchestration_mode != "single"
+                    or task.executor_kind not in {"codex", "claude_code"}
+                    or _explicit_cleanup_uncertainty(task) or not control.single_run_for_task(task.id, settled=True)
+                    or not settled_desktop_task(control, goal.window_id, task.id)
+                    or _stranded_source_refusal(self.store._conn, task.id)
+                    or len(goal.tasks) != 1 or tuple(goal.acceptance_criteria) != self._derive_acceptance(goal.objective)
+                    or self._normalize_tasks(goal.tasks) != self._derive_tasks(goal, goal.acceptance_criteria)):
+                return None
+            issue = assistant_access_issue(task.failure_classification, task.failure_detail)
+            if task.failure_classification in {"desktop_interrupted", "desktop_stopped"}:
+                issue = "stopped" if task.failure_classification == "desktop_stopped" else "interrupted"
+            offer = {"issue": issue or "unfinished", "task_id": task.id}
+            draft = draft_record(task)
+            if draft and (draft["draft_tree"] or issue in {"stopped", "interrupted"}):
+                offer.update(source_task_id=task.id, file_count=len(draft["paths"]))
+            elif issue and not task.changed_files and (draft or not self.store._conn.execute(
+                    "SELECT 1 FROM durable_runs WHERE task_id=? AND worktree_path<>''", (task.id,)).fetchone()):
+                local = control.local_goal_source(goal.id)
+                if local:
+                    offer["source_task_id"] = local["source_task_id"]
+            else:
+                return None
+            if goal.orchestration_mode == "agent_team":
+                offer.update(failed_executor=task.executor_kind, failed_binding=task.binding_ref)
+            return offer
 
     def _failure_view(self, task: Any) -> dict[str, Any] | None:
         """Why a finished task stopped: its class plus the host's own last explanation."""
@@ -3409,8 +3547,11 @@ class GoalService:
                     blocked = "functional_validation_not_accepted"
         selection = next((event.metadata for event in reversed(self.store.get_events(task.id))
                           if event.type == "MODEL_SELECTED" and event.metadata.get("binding_ref") == task.binding_ref), {})
+        from .local_drafts import desktop_stop_state
+        stop = desktop_stop_state(self.store, task) if task.status == "RUNNING" else ""
         return {
             **({"review_outlook": selection["review_outlook"]} if selection.get("review_outlook") else {}),
+            **({"desktop_stop": stop} if stop else {}),
             **link, "executor_kind": task.executor_kind, "binding_ref": task.binding_ref,
             "functional_validation": proof,
             "publication": publication_projection(publication),
@@ -3439,14 +3580,19 @@ class GoalService:
             "Changed paths and external operations remain inside the active policy.",
         )
 
-    def _derive_tasks(self, goal: GoalRecord, criteria: Sequence[str]) -> tuple[PlannedTask, ...]:
+    @staticmethod
+    def _derive_tasks(goal: GoalRecord, criteria: Sequence[str]) -> tuple[PlannedTask, ...]:
         acceptance = "; ".join(criteria)
+        app = ""
+        if is_offline_app(goal.repository):
+            from .local_apps import APP_INSTRUCTION
+            app = APP_INSTRUCTION + " "
         return (
             PlannedTask(
                 id="T001",
                 title="Analyze, implement, and verify the goal",
                 instruction=(
-                    f"Inspect {goal.repository} and analyze this objective before editing: {goal.objective}. "
+                    f"Inspect {goal.repository} and analyze this objective before editing: {goal.objective}. {app}"
                     "Implement the smallest complete approved outcome by reusing mature repository capabilities "
                     "and preserving the existing architecture. Keep analysis, implementation, and verification "
                     "inside this same runtime Task and prepared worktree. Verify the exact implementation artifact "
@@ -3565,12 +3711,37 @@ class GoalService:
         from .functional_validation import validation_guidance
         guidance = validation_guidance(task.validation_checks)
         paths = getattr(task, "allowed_paths", ())
-        targets = ", ".join(guidance["targets"])
+
+        def target_names(items: Sequence[str]) -> str:
+            return ", ".join("the repository root" if item == "." else item for item in items)
+
+        targets = target_names(guidance["targets"])
         validation = ""
         if targets:
             if paths:
-                validation = (f"\n\nRun the approved validation using {targets}. "
-                              "Leave validation files outside the approved write paths unchanged.")
+                from reverse_agent.executor_neutral.core import _path_allowed
+                run_only, editable, partial = [], [], []
+                for target in guidance["targets"]:
+                    if _path_allowed(target, paths):
+                        editable.append(target)
+                    elif target.endswith(".py"):
+                        # A descendant rule never grants edits to the test file itself.
+                        run_only.append(target)
+                    elif f"{target}/**" in paths:
+                        editable.append(f"files under {target}")
+                    elif target == "." or any(path.startswith(f"{target}/") for path in paths):
+                        partial.append(target)
+                    else:
+                        run_only.append(target)
+                validation = f"\n\nRun the approved validation using {targets}."
+                if run_only:
+                    validation += ("\nOutside allowed_paths, run existing tests only. "
+                                   f"Leave {', '.join(run_only)} unchanged.")
+                if editable:
+                    validation += f"\nInside allowed_paths, you may edit or create {', '.join(editable)}."
+                if partial:
+                    validation += (f"\nUnder {target_names(partial)}, you may edit or create only files covered by "
+                                   "allowed_paths. Leave files outside allowed_paths unchanged.")
             elif getattr(task, "capability", "") == "validate_task":
                 validation = (f"\n\nRun the approved validation using {targets}. "
                               "Do not modify any files.")

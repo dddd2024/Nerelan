@@ -92,7 +92,8 @@ describe("Approvals continuation page", () => {
     );
     expect(screen.queryByTestId("approval-approve-button")).not.toBeInTheDocument();
 
-    await waitFor(() => expect(screen.getByTestId("start-bounds")).toHaveTextContent("持续运行，直到你停止"));
+    await waitFor(() => expect(screen.getByTestId("start-bounds")).toHaveTextContent("只做这一次"));
+    expect(screen.getByTestId("start-preset-continuous")).toHaveAttribute("aria-checked", "false");
     expect(screen.queryByTestId("start-preset-week")).not.toBeInTheDocument();
     await waitFor(() => expect(screen.getByTestId("start-button")).toBeEnabled());
     expect(screen.getByTestId("start-preflight")).toHaveTextContent("检查通过，可以开始。");

@@ -469,6 +469,13 @@ def test_platform_status_capabilities_and_goal_window_flow(task_server) -> None:
     status, summary = _req(base, "GET", f"/api/windows/{window['id']}/summary")
     assert status == 200
     assert summary["budget"]["tasks_remaining"] == 2
+    task_id = launched["task_links"][0]["task_id"]
+    server.RequestHandlerClass.store._conn.execute("UPDATE tasks SET status='READY_FOR_REVIEW' WHERE id=?", (task_id,))
+    status, done = _req(base, "GET", f"/api/tasks/{task_id}")
+    assert status == 200
+    assert (done["goal_id"], done["window_id"]) == (goal_id, window["id"])
+    status, denied = _req(base, "POST", f"/api/tasks/{task_id}/publish", {"window_id": "other"})
+    assert status == 409 and denied["error"] == "publication_window_mismatch"
 
 
 def test_runs_api_returns_sanitized_numeric_usage_without_raw_event_fields(task_server) -> None:
@@ -3244,3 +3251,70 @@ def test_a_file_backed_store_keeps_its_existing_workspace_location(tmp_path, mon
     store = TaskStore(relative)
     # The resolver keeps its prior un-normalized dirname join for a file-backed store.
     assert _resolve_workspace_root(store) == os.path.join(os.path.dirname(relative), "task_workspaces")
+
+
+@pytest.mark.parametrize("classification,detail,blocker", [
+    ("blocked", "worktree_preparation_failed:claude_code_managed_login_unavailable", "assistant_login_required"),
+    ("MODEL_UNAVAILABLE", "model_not_supported", "assistant_model_rejected"),
+    ("codex_turn_failed", 'Terminal: {"error":{"type":"invalid_request_error","code":"model_not_supported"}}',
+     "assistant_model_rejected"),
+    ("auth_provider_route_failure", "API Error: 401", "auth_provider_route_failure"),
+])
+def test_task_summary_offers_an_assistant_change_instead_of_provider_diagnostics(classification, detail, blocker):
+    from reverse_agent.platform_v1.task_service import _map_task_to_frontend
+    view = _map_task_to_frontend({"status": "FAILED", "failure_classification": classification, "failure_detail": detail})
+    assert (view["blocker"], view["nextAction"]) == (blocker, "Check assistant")
+
+
+def test_every_followup_response_keeps_the_selected_local_source(task_server, monkeypatch):
+    from reverse_agent.platform_v1 import local_drafts
+
+    base, server = task_server
+    task = server.RequestHandlerClass.store.create_task(title="Saved earlier", repository="local/wording")
+    selected = {"source_task_id": task.id, "base_sha": "f" * 40, "draft_tree": ""}
+    monkeypatch.setattr(local_drafts, "local_source", lambda *_: dict(selected))
+    status, created = _req(base, "POST", "/api/goals", {
+        "objective": "Search the saved report", "repository": task.repository, "executor_kind": "codex",
+        "orchestration_mode": "single", "binding_ref": "desktop", "continue_from": task.id,
+        "idempotency_key": "local-start-snapshot",
+    })
+    assert status == 201 and created["local_source"] == selected
+    url = "/api/goals/" + created["id"]
+    for action, data in [("plan", {}), ("amend", {"objective": "Search the saved report by keyword"}),
+                         ("plan", {}), ("approve", {})]:
+        status, updated = _req(base, "POST", url + "/" + action, {"expected_revision": created["revision"], **data})
+        assert status == 200, updated
+        assert updated["local_source"] == selected
+        created = updated
+
+
+def test_active_desktop_stop_rejects_fields_and_cannot_cancel_queued_work(task_server):
+    base, server = task_server
+    task = server.RequestHandlerClass.store.create_task(title="Not active")
+    route = f"/api/tasks/{task.id}/stop-local"
+    assert _req(base, "POST", route, {"task_id": task.id})[0] == 400
+    assert _req(base, "POST", route + "?force=1", {})[0] == 400
+    status, reply = _req(base, "POST", route, {})
+    assert status in {400, 409} and reply["error"] == "desktop_stop_unavailable"
+    assert server.RequestHandlerClass.store.get_task(task.id).status == "QUEUED"
+
+
+def test_project_versions_accepts_only_one_registered_local_identity(task_server, tmp_path, monkeypatch):
+    from reverse_agent.platform_v1.repository_workspace import register_project_workspace
+    from test_task_diff import git
+    base, _ = task_server
+    registry = tmp_path / "project_workspaces.json"
+    root = tmp_path / "example"
+    root.mkdir()
+    git(root, "init", "-b", "main")
+    register_project_workspace(registry, repository="local/example", repo_dir=root, mode="local")
+    monkeypatch.setenv("REVERSE_AGENT_PROJECT_REGISTRY", str(registry))
+    route = "/api/projects/versions"
+    for query in ("", "?repository=", "?repository=local%2Fexample&path=anything",
+                  "?repository=local%2Fexample&repository=other%2Fexample"):
+        assert _req(base, "GET", route + query)[0] == 400
+    assert _req(base, "GET", route + "?repository=other%2Fexample")[0] == 409
+    code, view = _req(base, "GET", route + "?repository=local%2Fexample")
+    assert code == 200
+    assert view == {"repository": "local/example", "current": None, "older": [],
+                    "original": None, "unfinished": [], "unavailable": 0}

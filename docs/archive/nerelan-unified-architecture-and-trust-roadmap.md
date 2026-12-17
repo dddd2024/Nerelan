@@ -1,3 +1,5 @@
+> Superseded plan. See [PRODUCT.md](../../PRODUCT.md) for current priorities.
+
 # reverse-agent 统一架构与可信敌对二进制长期路线图
 
 ## 0. 文档定位

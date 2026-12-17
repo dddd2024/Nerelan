@@ -15,6 +15,7 @@ import {
 
 export interface StartGoalInput extends PlatformStartGoalInput {
   operationId: string;
+  continueFrom?: string;
   /** Requested draft configuration from a displayed host template; never authority. */
   checkerDraft?: { idempotencyKey: string; executorKind: "opencode"; orchestrationMode: "single"; bindingRef: "" };
 }
@@ -84,6 +85,7 @@ function fingerprintInput(input: StartGoalInput): string {
     // Only team starts add a field, so starts journaled before team mode keep their fingerprint.
     ...(input.teamMode ? ["agent_team"] : []),
   ];
+  if (input.continueFrom) fields.push(["continue_from", input.continueFrom]);
   if (input.checkerDraft) {
     const descriptor = input.checkerDraft;
     if (Object.keys(descriptor).sort().join(",") !== "bindingRef,executorKind,idempotencyKey,orchestrationMode"
@@ -311,6 +313,7 @@ async function runGoalStart(
       body: JSON.stringify({
         objective: input.objective,
         repository: input.repository,
+        ...(input.continueFrom ? { continue_from: input.continueFrom } : {}),
         idempotency_key: checkerDraft?.idempotencyKey ?? (checkerPlan ? template!.goal_idempotency_key : journal.idempotency_key),
         executor_kind: checkerDraft?.executorKind ?? (checkerPlan || input.teamMode ? "opencode" : input.executorKind),
         orchestration_mode:

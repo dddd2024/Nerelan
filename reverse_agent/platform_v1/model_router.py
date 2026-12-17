@@ -14,7 +14,7 @@ from ..model_access.contracts import NATIVE_CODEX_CATALOG_BLOCKED
 from . import model_review_transport
 from .run_store import TaskStoreError
 
-from .quota_guard import CONFIRMED_EXHAUSTION_REASONS
+from .quota_guard import CONFIRMED_EXHAUSTION_REASONS, STALL_RATE_MIN_ATTEMPTS, STALL_RATE_THRESHOLD, stall_rate_stats
 from .routing_inputs import effective_pool_limit_for, requirements, reset_decision, routing_group_id, upstream_namespace
 from .resource_allowances import urgency
 import re
@@ -828,8 +828,35 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
                                           -0.4 * math.log2(max(0.5, offer_ratio)))
         success = bucket.get("success_rate")
         reliability_penalty = measured_reliability_penalty(bucket)
+        raw_stall = None
+        stall_kind = "review" if reviewing else kind
+        if stall_kind in {"code", "review"}:
+            if isinstance(candidate.get("stall_stats"), Mapping):
+                raw_stall = candidate["stall_stats"]
+            elif candidate.get("liveness_attempts") is not None:
+                raw_stall = stall_rate_stats(candidate["liveness_attempts"], now=now, kind=stall_kind)
+        stall_attempts = int(raw_stall.get("attempts") or 0) if raw_stall else 0
+        stall_count = int(raw_stall.get("stalls") or 0) if raw_stall else 0
+        stall_rate = round(float(raw_stall.get("rate") or 0.0), 4) if raw_stall else 0.0
+        high_stall = (
+            bool(raw_stall.get("high_stall"))
+            if raw_stall and "high_stall" in raw_stall
+            else (stall_attempts >= STALL_RATE_MIN_ATTEMPTS and stall_rate >= STALL_RATE_THRESHOLD)
+        )
+        stall_rate_rank = 1 if (stall_kind in {"code", "review"} and high_stall) else 0
+        stall_rate_penalty = 0.0
+        if stall_rate_rank:
+            expected_cost = cost / max(0.05, 1.0 - min(0.95, stall_rate))
+            wall_seconds = raw_stall.get("median_stall_seconds") if raw_stall else None
+            wall_penalty = (
+                stall_rate * (float(wall_seconds) / 600.0)
+                if type(wall_seconds) in (int, float) and math.isfinite(wall_seconds) and wall_seconds > 0
+                else stall_rate * 0.5
+            )
+            stall_rate_penalty = round((expected_cost - cost) + wall_penalty, 4)
         adjusted = (cost + tool_penalty + refusal_penalty + latency_penalty + throughput_penalty + availability_penalty
                     + pace_penalty + reliability_penalty + credit_cost_penalty + credit_cost_uncertainty_penalty
+                    + stall_rate_penalty
                     - context_bonus - resource_urgency - free_channel_fit_bonus - catalog_rate_preference)
         breakdown = {"availability_rank": avail_rank_val,
                      "base_cost": base_cost, "tool_penalty": tool_penalty, "availability_penalty": availability_penalty,
@@ -842,6 +869,11 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
                      "latency_penalty": latency_penalty, "reset_adjustment": cost - base_cost,
                      "throughput_penalty": throughput_penalty, "throughput": throughput,
                      "quota_pressure": 1. - headroom if observed_headroom is not None else None, "quota_penalty": quota_penalty}
+        if stall_attempts > 0:
+            breakdown["stall_rate"] = stall_rate
+            breakdown["stall_attempts"] = stall_attempts
+            breakdown["stall_count"] = stall_count
+            breakdown["stall_rate_penalty"] = stall_rate_penalty
         if offer_ratio is not None:
             breakdown["catalog_credit_rate_ratio"] = offer_ratio
             breakdown["catalog_rate_preference"] = catalog_rate_preference
@@ -858,11 +890,15 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
                            cost=cost, quota_penalty=quota_penalty, success_rate=success, speed=speed,
                            reset=reset, characteristics=characteristics, quota_headroom=observed_headroom,
                            score_breakdown=breakdown, refusal_risk=refusal_risk,
+                           stall_rate_rank=stall_rate_rank, stall_rate=stall_rate,
+                           stall_attempts=stall_attempts, stall_count=stall_count,
+                           stall_rate_penalty=stall_rate_penalty,
                            liveness_rank=(LIVENESS_AVOIDED if candidate["binding_id"] in avoid_bindings
                                           else LIVENESS_COOLING if quota.get("reason") == "liveness_cooldown"
                                           else LIVENESS_SAME_UPSTREAM if upstream_keys(candidate).intersection(avoid_upstreams)
                                           else LIVENESS_CLEAN),
                            availability_rank=int(candidate.get("availability", {}).get("state") not in {"AVAILABLE", "READY"}),
+                           quota_wait_rank=int((candidate.get("quota_admission") or {}).get("decision") == "quota_wait"),
                            score=[quota_penalty, adjusted, -(success if success is not None else -1),
                                   speed if speed is not None else float("inf")],
                            **({"execution_reliability": reliability} if reliability is not None else {})))
@@ -872,7 +908,7 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
             apply_routing_feedback(ranked, account_feedback, now=now)
         except Exception:  # noqa: BLE001 - measured advice cannot replace hard admission
             pass
-    ranked.sort(key=lambda c: (c["availability_rank"], *c["score"], c["binding_id"]))
+    ranked.sort(key=lambda c: (c["availability_rank"], c["quota_wait_rank"], c["stall_rate_rank"], *c["score"], c["binding_id"]))
     if not ranked:
         error = _review_error(
             "review_not_independent" if artifact_review else "no_willing_model" if refused_models or "security_simulation" in needs else "no_runnable_model",
@@ -924,7 +960,10 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
         ranked_top = max(c["tier"] for c in ranked)
         stall_eligible = {c["binding_id"] for c in ranked if c["tier"] >= floor} or {
             c["binding_id"] for c in ranked if c["tier"] == ranked_top}
-        best = min(c["liveness_rank"] for c in ranked if c["binding_id"] in eligible)
+        eligible_items = [c for c in ranked if c["binding_id"] in eligible]
+        dispatchable_eligible = [c for c in eligible_items if c["quota_wait_rank"] == 0]
+        liveness_pool = dispatchable_eligible or eligible_items
+        best = min(c["liveness_rank"] for c in liveness_pool)
         kept = []
         for item in ranked:
             below_floor = bool(stall_tier) and item["binding_id"] not in stall_eligible
@@ -960,7 +999,7 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
                      and c["availability_rank"] == 0 and c["liveness_rank"] == LIVENESS_CLEAN]
         pool = preferred or pool
     if refused_models:
-        pool = sorted(pool, key=lambda c: (c["availability_rank"], c["refusal_risk"], *c["score"], c["binding_id"]))
+        pool = sorted(pool, key=lambda c: (c["availability_rank"], c["quota_wait_rank"], c["stall_rate_rank"], c["refusal_risk"], *c["score"], c["binding_id"]))
         pinned = None  # a refusal never sends the task back to its pinned author
     downgrade_fallback = False
     if failed_model and not pinned and not refused_models:
@@ -981,9 +1020,14 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
             pool = [c for c in candidate_pool if c["tier"] == max(item["tier"] for item in candidate_pool)]
     if artifact_review and codex_authored and not pinned:
         review_pool = [c for c in pool if not _is_unreliable_unproven(c)] or pool
-        best_availability = min(c["availability_rank"] for c in review_pool)
+        if strict_quality_floor:
+            review_pool = [c for c in review_pool if not c["unproven"] and c["tier"] >= difficulty] or review_pool
+        best_review_rank = min(
+            (c["availability_rank"], c["quota_wait_rank"], c["stall_rate_rank"])
+            for c in review_pool
+        )
         independent_toolless = [c for c in review_pool if c["review_transport"] in {"toolless", "claude_code"}
-                                and c["availability_rank"] == best_availability]
+                                and (c["availability_rank"], c["quota_wait_rank"], c["stall_rate_rank"]) == best_review_rank]
         pool = independent_toolless or pool
     def expiring(c: Mapping[str, Any]) -> float:
         # Only a clean, admitted route may spend an expiring allowance on exploration.
@@ -1006,16 +1050,38 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
     # unless every proven qualifying candidate is degraded (cooling/shortfall/unready)
     # while a clean, ready unmeasured candidate exists.
     proven_pool = [c for c in pool if not c["unproven"] and c["tier"] >= difficulty]
+    qualifying_reliable = [
+        c for c in pool if c["tier"] >= difficulty and not _is_unreliable_unproven(c)
+    ]
+    best_avail = min((c["availability_rank"] for c in qualifying_reliable), default=0)
+    has_dispatchable_qualifying = any(c["quota_wait_rank"] == 0 for c in qualifying_reliable)
+    has_dispatchable_proven = any(c["quota_wait_rank"] == 0 for c in proven_pool)
+    has_low_stall_qualifying = any(
+        c["quota_wait_rank"] == 0 and c["stall_rate_rank"] == 0 and c["availability_rank"] == best_avail
+        for c in qualifying_reliable
+    )
+    has_low_stall_proven = any(
+        c["quota_wait_rank"] == 0 and c["stall_rate_rank"] == 0 and c["availability_rank"] == best_avail
+        for c in proven_pool
+    )
     has_healthy_proven = any(
         c["availability_rank"] == 0 and c["liveness_rank"] == 0 and c["quota_penalty"] == 0
+        and c["stall_rate_rank"] == 0
         for c in proven_pool
+    )
+    proven_preserves_best_eligibility = (
+        (not has_dispatchable_qualifying or has_dispatchable_proven)
+        and (not has_low_stall_qualifying or has_low_stall_proven)
     )
     clean_unproven = [
         c for c in pool
         if c["unproven"] and c["availability_rank"] == 0 and c["liveness_rank"] == 0 and c["quota_penalty"] == 0
            and c.get("execution_reliability", {}).get("reliable", True)
     ]
-    if proven_pool and (has_healthy_proven or not clean_unproven or bool(failed_model) or strict_quality_floor):
+    if proven_pool and (
+        strict_quality_floor
+        or (proven_preserves_best_eligibility and (has_healthy_proven or not clean_unproven or bool(failed_model)))
+    ):
         pool = proven_pool
     qualifying = [c for c in pool if c["tier"] >= difficulty]
     reliable_qualifying = [c for c in qualifying if c.get("execution_reliability", {}).get("reliable", True)]
@@ -1171,7 +1237,15 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
                 # Execution reliability of an unproven route decides whether it was a
                 # clean unproven pick or a bounded exploration retry (#1890); audit it.
                 | ({"execution_reliability": item["execution_reliability"]} if "execution_reliability" in item else {})
+                | ({"stall_rate": item["stall_rate"], "stall_attempts": item["stall_attempts"],
+                    "stall_count": item["stall_count"]} if item.get("stall_attempts", 0) > 0 else {})
                 for item in top]
+    demoted_stalled = [
+        {"binding_id": item["binding_id"], "stall_rate": item["stall_rate"], "stall_attempts": item["stall_attempts"]}
+        for item in ranked
+        if item["tier"] >= difficulty and item["stall_rate_rank"] > 0
+    ]
+    stall_affected = chosen["stall_rate_rank"] > 0 or bool(demoted_stalled)
     return {"difficulty": difficulty, "kind": kind, "binding_ref": chosen["binding_id"],
             "model_id": chosen["model_id"], "executor_kind": chosen["executor_id"], "tier": chosen["tier"], "reason": reason,
             "underpowered": chosen["tier"] < difficulty, "candidates": evidence,
@@ -1193,6 +1267,9 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
             **({"verifiability": norm_verifiability} if norm_verifiability else {}),
             **({"change_risk": norm_change_risk} if norm_change_risk else {}),
             **({"strict_quality_floor": True} if strict_quality_floor else {}),
+            **({"stall_rate": chosen["stall_rate"], "stall_attempts": chosen["stall_attempts"]}
+               if stall_affected else {}),
+            **({"stall_rate_demoted": demoted_stalled} if demoted_stalled else {}),
             **({"liveness": {"avoided_bindings": list(avoid_bindings), "avoided_upstreams": sorted(avoid_upstreams),
                              "rank": chosen["liveness_rank"], "fallback": liveness_fallback,
                              "stall_tier": stall_tier}}
@@ -1241,7 +1318,7 @@ def _native_subscription_tie(current, alternative, overrides, profiles, *, now):
                 or row["score_breakdown"].get("credit_multiplier_source") not in {"default", "unknown"}):
             return None
     if any(current.get(k) != alternative.get(k) for k in
-           ("account_ref", "connection_id", "score", "tier", "refusal_risk")):
+           ("account_ref", "connection_id", "score", "tier", "refusal_risk", "stall_rate_rank")):
         return None
     if current["model_id"] == "gpt-6.2-astra":
         return {"reason": "included_usage_vs_gpt_6_2_astra", "included_usage_ratio": 3,
