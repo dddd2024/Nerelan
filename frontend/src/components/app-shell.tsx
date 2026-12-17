@@ -17,7 +17,7 @@ const DRAWER_ID = "mobile-nav-drawer";
 const DRAWER_LABEL = "导航";
 const TASK_LIST_HISTORY_LIMIT = 40;
 
-type TaskListView = { scrollTop: number; queueOpen: boolean };
+type TaskListView = { scrollTop: number; historyOpen: boolean; queueOpen: boolean };
 
 const SIDEBAR_ITEMS: { to: string; label: string }[] = [
   { to: "/", label: "首页" },
@@ -67,19 +67,23 @@ export function AppShell({ children }: { children: ReactNode }) {
     const entry = location.key;
     const views = taskListViews.current;
     const saved = navigationType === "POP" ? views.get(entry) : undefined;
+    const history = () => outlet.querySelector<HTMLDetailsElement>('details[data-testid="project-task-history"]');
     const queue = () => outlet.querySelector<HTMLDetailsElement>('details[data-testid="section-queued"]');
-    const disclosure = queue();
-    // Restore the native disclosure first: folding it moves every recent row
-    // and can hide the queued row, even when the saved pixel offset still fits.
-    if (disclosure) disclosure.open = saved?.queueOpen ?? false;
+    const historyDisclosure = history();
+    const queueDisclosure = queue();
+    // Restore the history and its queue before applying the old offset: folding
+    // either changes which rows exist in the visible scroll area.
+    if (historyDisclosure) historyDisclosure.open = saved?.historyOpen ?? false;
+    if (queueDisclosure) queueDisclosure.open = saved?.queueOpen ?? false;
     outlet.scrollTop = saved?.scrollTop ?? 0;
     views.delete(entry);
     const remember = () => views.set(entry, {
       scrollTop: outlet.scrollTop,
+      historyOpen: history()?.open ?? false,
       queueOpen: queue()?.open ?? false,
     });
-    const rememberQueue = (event: Event) => {
-      if (event.target === queue()) remember();
+    const rememberDisclosure = (event: Event) => {
+      if (event.target === history() || event.target === queue()) remember();
     };
     remember();
     if (views.size > TASK_LIST_HISTORY_LIMIT) {
@@ -90,11 +94,11 @@ export function AppShell({ children }: { children: ReactNode }) {
     // clamp the shared outlet's scrollTop during route teardown. Native
     // disclosure toggles do not bubble, so listen in the capture phase.
     outlet.addEventListener("scroll", remember, { passive: true });
-    outlet.addEventListener("toggle", rememberQueue, true);
+    outlet.addEventListener("toggle", rememberDisclosure, true);
     outlet.addEventListener("click", remember, true);
     return () => {
       outlet.removeEventListener("scroll", remember);
-      outlet.removeEventListener("toggle", rememberQueue, true);
+      outlet.removeEventListener("toggle", rememberDisclosure, true);
       outlet.removeEventListener("click", remember, true);
     };
   }, [location.key, navigationType, taskListActive]);

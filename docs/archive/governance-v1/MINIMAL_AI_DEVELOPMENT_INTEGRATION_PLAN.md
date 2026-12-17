@@ -1,13 +1,15 @@
+> Archived governance v1 evidence. Historical directions below are retired. Follow [AGENTS.md](../../../AGENTS.md) and [PRODUCT.md](../../../PRODUCT.md).
+
 # Governed Unattended Multi-Agent Platform Plan
 
 ```text
-STATUS: ACTIVE
-AUTHORITY: PLANNING_REFERENCE_ONLY
+STATUS: ARCHIVED
+AUTHORITY: NONE
 EXECUTION_AUTHORITY: NONE
 SUPERSEDES_AS_TOP_LEVEL_PLAN: #18, #25
 ```
 
-This is the single active top-level roadmap for `reverse-agent`. It is planning reference only and never authorizes commands, file changes, closeout, or merge. The active product outcome is a local-first, unattended multi-Agent platform built as a thin trust layer around mature projects.
+This was the v1 integration roadmap. It is planning reference only and never authorizes commands, file changes, closeout, or merge. The active product outcome is a local-first, unattended multi-Agent platform built as a thin trust layer around mature projects.
 
 ## Active development stack
 
@@ -100,9 +102,9 @@ All earlier roadmaps are non-active and classified as `HISTORICAL_REFERENCE`, `C
 | `next_step_after_fast_close_round_key_fix_audit.md` | HISTORICAL_REFERENCE |
 | `next_step_after_scoped_metadata_foundation.md` | HISTORICAL_REFERENCE |
 | `project_state_domain_taxonomy_supplement.md` | HISTORICAL_REFERENCE |
-| `reverse_agent_larger_step_plan.md` | SUPERSEDED |
-| `reverse_agent_normal_pace_plan.md` | SUPERSEDED |
-| `reverse_agent_unified_architecture_and_trust_roadmap.md` | SUPERSEDED |
+| `docs/archive/nerelan-larger-step-plan.md` | SUPERSEDED |
+| `docs/archive/nerelan-normal-pace-plan.md` | SUPERSEDED |
+| `docs/archive/nerelan-unified-architecture-and-trust-roadmap.md` | SUPERSEDED |
 | `trustworthy_hostile_binary_analysis_long_term_plan.md` | EXTENSION_CANDIDATE |
 
 ## Extension candidates (deferred)

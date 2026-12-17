@@ -1,0 +1,26 @@
+name: Nerelan product task
+description: Describe a user problem and how to check the result.
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Check [PRODUCT.md](https://github.com/dddd2024/Nerelan/blob/main/PRODUCT.md) for priorities and [AGENTS.md](https://github.com/dddd2024/Nerelan/blob/main/AGENTS.md) for authorization. Filing a request grants no permissions.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What is the user trying to do, and where does it fail?
+      description: Give a reproducible example without private data.
+    validations:
+      required: true
+  - type: textarea
+    id: scope
+    attributes:
+      label: What is the smallest change that would help?
+      description: Include anything that must stay unchanged.
+  - type: textarea
+    id: outcome
+    attributes:
+      label: How can someone verify the result?
+      description: Describe what a user should be able to do with the delivered version.
+    validations:
+      required: true

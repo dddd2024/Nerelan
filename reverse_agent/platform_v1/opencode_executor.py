@@ -43,9 +43,11 @@ from typing import Any, Callable, Mapping
 
 from .binding_resolver import OpenCodeBindingResolution
 from .eol_normalization import normalize_executor_line_endings
+from .model_availability import provider_error_pattern
 from .opencode_server_transport import (
     ManagedOpenCodeServer,
     OpenCodeServerTransportError,
+    ServerToolMilestone,
     run_managed_server_role,
     start_managed_server,
 )
@@ -79,6 +81,8 @@ class ExecutionLeaseHandle:
     model_id: str
     _release_callback: Callable[[], None] | None = None
     _deadline_callback: Callable[[int | float], None] | None = None
+    # Private attestation from the frozen upstream route, not the HTTP payload.
+    verified_openai_chat_usage: bool = False
 
     def bind_execution_deadline(self, timeout_seconds: int | float) -> None:
         """Bind this capability to the executor's validated execution budget.
@@ -2296,8 +2300,9 @@ class OpenCodeExecutor:
             changed_files = _collect_changed_files(worktree)
             nonzero_error = "opencode_nonzero:exit=%d:%s" % (exit_code, fail_class)
             if error_diagnostic:
+                safe_diag = re.sub(r"\[dispatch_phase=[^\]]*\]", "[dispatch_phase_redacted]", error_diagnostic)
                 nonzero_error = "%s %s" % (
-                    nonzero_error, error_diagnostic[:MAX_EVIDENCE_STRING_LEN]
+                    nonzero_error, safe_diag[:MAX_EVIDENCE_STRING_LEN]
                 )
             return ExecutorResult(
                 success=False,
@@ -2408,6 +2413,7 @@ class OpenCodeExecutor:
         binding_metadata = self._binding_event_metadata()
         lease_handle: ExecutionLeaseHandle | None = None
         model_for_server = self._model_id
+        entered_server_run = False
         try:
             if self._binding_resolution is not None and self._binding_resolution.relay_required:
                 lease_handle = self._lease_provider(self._binding_resolution)
@@ -2461,6 +2467,7 @@ class OpenCodeExecutor:
                     event_callback=event_callback,
                     classification="stream_budget_usage_unknown_before_dispatch",
                     abort_state="NOT_REQUESTED",
+                    pre_prompt=True,
                 )
             if enforced and (
                 (token_limit > 0 and observed_tokens >= token_limit)
@@ -2474,6 +2481,7 @@ class OpenCodeExecutor:
                     event_callback=event_callback,
                     classification="stream_budget_exhausted_before_dispatch",
                     abort_state="NOT_REQUESTED",
+                    pre_prompt=True,
                 )
             seen: set[str] = set()
             threshold_emitted = False
@@ -2556,7 +2564,12 @@ class OpenCodeExecutor:
                 except Exception:
                     progress_callback = None
 
-            def _observe_progress(kind: str, observed_at: str) -> None:
+            def _observe_progress(update: str | ServerToolMilestone, observed_at: str) -> None:
+                if isinstance(update, ServerToolMilestone):
+                    kind = "message.part.updated"
+                    tool = {"tool_phase": update.phase, "tool_observation_id": update.observation_id}
+                else:
+                    kind, tool = update, {}
                 _emit(progress_callback, task_id, {
                     "type": "EXECUTOR_PROGRESS",
                     "title": "OpenCode Server",
@@ -2565,7 +2578,7 @@ class OpenCodeExecutor:
                     "metadata": {
                         "executor_kind": "opencode", "transport_kind": "server",
                         "execution_id": execution_id, "role": role,
-                        "progress_kind": "stream", "stream_event": kind,
+                        "progress_kind": "stream", "stream_event": kind, **tool,
                     },
                 })
 
@@ -2585,6 +2598,7 @@ class OpenCodeExecutor:
                     **binding_metadata,
                 },
             })
+            entered_server_run = True
             result = run_managed_server_role(
                 cli_path=cli_path,
                 is_cmd=is_cmd,
@@ -2611,8 +2625,9 @@ class OpenCodeExecutor:
                 event_callback=event_callback,
                 classification=classification,
                 abort_state="NOT_REQUESTED",
+                pre_prompt=bool(getattr(exc, "pre_prompt", False)) or not entered_server_run,
             )
-        except Exception:
+        except Exception as exc:
             return self._server_failure_result(
                 task_id=task_id,
                 worktree=worktree,
@@ -2621,6 +2636,7 @@ class OpenCodeExecutor:
                 event_callback=event_callback,
                 classification="server_transport_internal_failure",
                 abort_state="NOT_REQUESTED",
+                pre_prompt=bool(getattr(exc, "pre_prompt", False)) or not entered_server_run,
             )
         finally:
             if lease_handle is not None:
@@ -2657,13 +2673,17 @@ class OpenCodeExecutor:
             },
         })
         if not result.success:
+            from .model_availability import assistant_access_issue
+            classification = result.failure_classification or "server_transport_failed"
+            if result.abort_state == "STREAM_ABORT_UNKNOWN" and assistant_access_issue(classification):
+                classification = "cleanup_unconfirmed"
             return self._server_failure_result(
                 task_id=task_id,
                 worktree=worktree,
                 execution_id=execution_id,
                 role=role_context.role,
                 event_callback=None,
-                classification=result.failure_classification or "server_transport_failed",
+                classification=classification,
                 abort_state=result.abort_state,
                 failure_reset_at=result.failure_reset_at,
             )
@@ -2687,6 +2707,7 @@ class OpenCodeExecutor:
         classification: str,
         abort_state: str,
         failure_reset_at: str = "",
+        pre_prompt: bool = False,
     ) -> ExecutorResult:
         _emit(event_callback, task_id, {
             "type": "EXECUTOR_FINISHED",
@@ -2698,6 +2719,7 @@ class OpenCodeExecutor:
                 "role": role,
                 "failure_classification": classification,
                 "abort_state": abort_state,
+                "dispatch_phase": "pre_prompt" if pre_prompt else "post_prompt",
                 "provider_hard_cutoff_claimed": False,
             },
         })
@@ -2708,7 +2730,7 @@ class OpenCodeExecutor:
             validation_output_digest="",
             validation_output_summary="",
             changed_files=_collect_changed_files(worktree),
-            error=f"opencode_server:{classification}",
+            error=f"opencode_server:{classification}" + (" [dispatch_phase=pre_prompt]" if pre_prompt else ""),
             workspace=str(worktree),
             execution_id=execution_id,
             process_exit_code=-1,
@@ -3672,7 +3694,7 @@ def _artifact_file_is_safe(worktree: Path, path: Path) -> bool:
 def _collect_changed_files(worktree: Path) -> list[dict[str, Any]]:
     try:
         proc = subprocess.run(
-            ["git", "diff", "--numstat", "HEAD"],
+            ["git", "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--raw", "--numstat", "-z", "HEAD", "--"],
             cwd=str(worktree),
             capture_output=True,
             text=True,
@@ -3685,8 +3707,15 @@ def _collect_changed_files(worktree: Path) -> list[dict[str, Any]]:
         return []
     files: list[dict[str, Any]] = []
     seen_paths: set[str] = set()
-    for line in proc.stdout.splitlines():
-        parts = line.split("\t")
+    # With -z both raw status and numstat use the literal UTF-8 path.
+    # A modification that only inserts lines is still a modification.
+    records = iter(proc.stdout.split("\0"))
+    statuses = {}
+    for line in records:
+        if line.startswith(":"):
+            statuses[next(records, "")] = {"A": "added", "D": "deleted"}.get(line.rsplit(" ", 1)[-1], "modified")
+            continue
+        parts = line.split("\t", 2)
         if len(parts) < 3:
             continue
         added, deleted, path = parts[0], parts[1], parts[2]
@@ -3701,7 +3730,7 @@ def _collect_changed_files(worktree: Path) -> list[dict[str, Any]]:
             content_digest = ""
         files.append({
             "path": path,
-            "status": "added" if added != "-" and deleted == "0" else "modified",
+            "status": statuses.get(path, "modified"),
             "additions": 0 if added == "-" else int(added),
             "deletions": 0 if deleted == "-" else int(deleted),
             "diff_digest": "",
@@ -3711,7 +3740,7 @@ def _collect_changed_files(worktree: Path) -> list[dict[str, Any]]:
 
     try:
         untracked = subprocess.run(
-            ["git", "ls-files", "--others", "--exclude-standard"],
+            ["git", "ls-files", "--others", "--exclude-standard", "-z"],
             cwd=str(worktree),
             capture_output=True,
             text=True,
@@ -3720,8 +3749,7 @@ def _collect_changed_files(worktree: Path) -> list[dict[str, Any]]:
             timeout=15,
             check=False,
         )
-        for line in untracked.stdout.splitlines():
-            path = line.strip()
+        for path in untracked.stdout.split("\0"):
             if not path or path in seen_paths:
                 continue
             fpath = worktree / path
@@ -3982,9 +4010,11 @@ def _classify_exit(
 
         if _QUOTA_EXHAUSTED_RE.search(text):
             return "quota_exhausted"
-        from .model_availability import provider_rate_limit_reply
+        from .model_availability import provider_access_failure, provider_rate_limit_reply
         if provider_rate_limit_reply(text):
             return "api_error_429"
+        if denial := provider_access_failure(payload):
+            return denial
         if _AUTH_ERROR_RE.search(text):
             return "auth_provider_route_failure"
         if _OVERLOAD_ERROR_RE.search(text):
@@ -3992,7 +4022,7 @@ def _classify_exit(
         if _NETWORK_ERROR_RE.search(text):
             return "network_provider_failure"
         if (_MODEL_UNAVAILABLE_RE.search(text)
-                or "model" in text and ("not found" in text or "unavailable" in text)):
+                or (_MODEL_WORD.search(text) and ("not found" in text or "unavailable" in text))):
             return "model_provider_unavailable"
 
     return "executor_nonzero"
@@ -4036,11 +4066,9 @@ _PROVIDER_QUOTA_LIMIT_RE = re.compile(
     r"\AzCode\s+did\s+not\s+stream\s*:\s*exceed\s+quota\s+limit\b",
     re.IGNORECASE,
 )
-_AUTH_ERROR_RE = re.compile(
-    r"\b(invalid[_ -]?api[_ -]?key|authentication[_ -]?error|auth(?:entication|orization)?[_ -]?failed|"
-    r"unauthorized|forbidden|api[_ -]?key[_ -]?invalid|missing[_ -]?api[_ -]?key)\b",
-    re.IGNORECASE,
-)
+_AUTH_ERROR_RE = provider_error_pattern(
+    r"invalid[_ -]?api[_ -]?key|authentication[_ -]?error|auth(?:entication|orization)?[_ -]?failed|"
+    r"unauthorized|forbidden|api[_ -]?key[_ -]?invalid|missing[_ -]?api[_ -]?key")
 _OVERLOAD_ERROR_RE = re.compile(
     r"\b(overloaded|server[_ -]?is[_ -]?busy|at[_ -]?capacity|service[_ -]?unavailable)\b",
     re.IGNORECASE,
@@ -4058,10 +4086,10 @@ _NETWORK_ERROR_RE = re.compile(
     r"econnreset|econnrefused|econnaborted|etimedout)\b",
     re.IGNORECASE,
 )
-_MODEL_UNAVAILABLE_RE = re.compile(
-    r"\b(model[_ -]?not[_ -]?(?:found|available|supported)|model[_ -]?unavailable|invalid[_ -]?model|model[_ -]?does[_ -]?not[_ -]?exist)\b",
-    re.IGNORECASE,
-)
+_MODEL_WORD = provider_error_pattern("model")
+_MODEL_UNAVAILABLE_RE = provider_error_pattern(
+    r"model[_ -]?not[_ -]?(?:found|available|supported)|model[_ -]?unavailable|"
+    r"invalid[_ -]?model|model[_ -]?does[_ -]?not[_ -]?exist")
 
 
 # ---------------------------------------------------------------------------

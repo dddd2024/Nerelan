@@ -660,24 +660,57 @@ def resume_transport(n, recovered, monkeypatch, *, crash=False):
     return launches, Crash
 
 
-@pytest.mark.parametrize("alternative", [False, True])
+@pytest.mark.parametrize("alternative", [False, True, "catalog", "stale_catalog"])
 def test_coordinator_restart_readmits_saved_native_work_with_new_reservation(reserved, monkeypatch, alternative):
     n = reserved
     park_for_resume(n, monkeypatch)
     old = reservation_row(n)
     checkpoint_id = n.quota.checkpoint_id
-    r = coordinator_recovery(n, monkeypatch, alternative=alternative)
+    r = coordinator_recovery(n, monkeypatch, alternative=bool(alternative))
+    catalog_ref = None
+    if isinstance(alternative, str):
+        from reverse_agent.model_access.service import discover_connection_models
+        from reverse_agent.model_access.store import ModelProfileStore
+
+        profiles = r.host._store = ModelProfileStore()
+        connection = {"connection_id": "replacement", "name": "Replacement", "provider": "codex",
+                      "base_url": "https://example.invalid", "auth_method": "external_cli_session",
+                      "account_ref": "other-account"}
+        profiles.upsert_connection(connection)
+        assert discover_connection_models(store=profiles, connection_id="replacement", live_enabled=True,
+                                          native_codex_listing=lambda: ["gpt-6.3-astra"])["status"] == "discovered"
+        profiles.bind_discovered_catalog("replacement")
+        catalog_ref = profiles.list_bindings_public()[0]["binding_id"]
+        r.host._resolve_task_model = lambda *_a, **_kw: {"binding_ref": catalog_ref, "executor_kind": "codex"}
+        if alternative == "stale_catalog":
+            write = r.control._write_quota_admission
+
+            def remap_during_claim(**kwargs):
+                write(**kwargs)
+                profiles.upsert_connection(dict(connection, account_ref="new-account"))
+
+            monkeypatch.setattr(r.control, "_write_quota_admission", remap_during_claim)
     launches, _ = resume_transport(n, r, monkeypatch)
     try:
+        if alternative == "stale_catalog":
+            before = r.control.get_window(n.window.id).retries_used
+            prior = r.host._forecast_evidence()
+            assert r.coordinator.tick() == 0
+            assert launches == []
+            assert r.store.get_task(n.task.id).status == "QUOTA_WAIT"
+            assert r.store.get_task(n.task.id).binding_ref == "fake-binding"
+            assert r.control.get_window(n.window.id).retries_used == before
+            assert r.host._forecast_evidence() == prior and reservation_row(n) == old
+            return
         assert r.coordinator.tick() == 1, (r.coordinator._last_error, r.coordinator._last_batch)
         assert len(launches) == 1, (r.coordinator._last_batch, r.store.get_task(n.task.id).failure_detail)
-        assert launches[0][0] == ("claude_code" if alternative else "codex")
+        assert launches[0][0] == ("claude_code" if alternative is True else "codex")
         assert all(c["operation"] == "resume_task" for c in r.permissions.calls)
         reservations = [dict(row) for row in r.store._conn.execute(
             "SELECT * FROM platform_budget_reservations WHERE task_id=? ORDER BY claim_epoch", (n.task.id,))]
         assert len(reservations) == 2 and reservations[0] == old
         assert reservations[1]["claim_epoch"] == 2
-        assert reservations[1]["binding_ref"] == ("alternative" if alternative else "fake-binding")
+        assert reservations[1]["binding_ref"] == (catalog_ref or ("alternative" if alternative else "fake-binding"))
         assert reservations[1]["account_ref"] == ("other-account" if alternative else "account")
         assert r.store.quota_checkpoint(n.lease.run_id, checkpoint_id,
             "resumed-coordinator", n.lease.epoch+1)["state"] == "RESUMED"
@@ -910,3 +943,25 @@ def test_two_coordinators_only_one_can_readmit_and_recover_saved_run(reserved, m
     finally:
         r.store._conn.close()
         second._conn.close()
+
+
+def test_quota_resume_does_not_substitute_a_previously_denied_binding(reserved, monkeypatch):
+    n = reserved
+    park_for_resume(n, monkeypatch)
+    r = coordinator_recovery(n, monkeypatch, alternative=True)
+    launches, _ = resume_transport(n, r, monkeypatch)
+    try:
+        previous = r.store.create_task(title="Denied attempt", repository=n.task.repository,
+            executor_kind="claude_code", binding_ref="alternative", idempotency_key="previous-attempt")
+        r.store.classify_failure(previous.id, classification="MODEL_UNAVAILABLE:model_not_supported")
+        r.store._conn.execute(
+            "INSERT INTO platform_task_escalations VALUES(?,1,'T1',1,?,?,'coder','coder',?,?)",
+            (r.goal.id, previous.id, n.task.id, "failed:MODEL_UNAVAILABLE:model_not_supported", previous.created_at))
+        before = r.control.get_window(n.window.id).retries_used
+        assert r.coordinator.tick() == 0
+        assert launches == []
+        assert r.store.get_task(n.task.id).status == "QUOTA_WAIT"
+        assert r.store.get_task(n.task.id).binding_ref == "fake-binding"
+        assert r.control.get_window(n.window.id).retries_used == before
+    finally:
+        r.store._conn.close()

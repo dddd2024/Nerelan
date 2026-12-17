@@ -90,7 +90,7 @@ describe("GoalComposer compact progressive disclosure", () => {
     await user.click(options);
     expect(screen.getByLabelText("执行模式")).not.toBeVisible();
     expect(screen.getByLabelText("模型绑定")).not.toBeVisible();
-    expect(screen.getByText("先保存草稿，审阅并批准后再启动。")).toBeInTheDocument();
+    expect(screen.getByText("先保存草稿，确认计划后再开始。")).toBeInTheDocument();
   });
 
   it("submits a new draft as an unpinned automatically routed team", async () => {

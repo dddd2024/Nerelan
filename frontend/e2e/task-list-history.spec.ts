@@ -107,3 +107,90 @@ test("restores the queue layout and the visible row for each task-list history e
   await expect(filter).toHaveCount(0);
   await expectClosedAtTop();
 });
+
+test("restores saved-version and nested task-history positions in separate local-project entries", async ({ appPage, isMobile }) => {
+  test.skip(isMobile, "Desktop saved-version and task-history regression");
+
+  const repository = "fixture/primary";
+  const saved = (id: number, number: number) => ({
+    number, title: `Saved version ${number}`, task_id: `history-task-${id}`,
+    updated_at: "2026-08-23T12:00:00.000Z", commit_sha: "a".repeat(40),
+    base_sha: "b".repeat(40), file_count: 1, checked: true, can_try: false,
+  });
+  // Mock only the project catalog and read-only version responses in dev:mock.
+  // The sidebar, TasksPage, version/task links and BrowserRouter are real.
+  await appPage.route(/\/src\/lib\/project-client\.ts(?:\?t=\d+)?$/, (route) => route.fulfill({
+    contentType: "text/javascript",
+    body: `export * from "/src/lib/project-client.ts?history-original";
+      export async function fetchProjectCatalog() {
+        return { canChooseLocal: true, projects: ${JSON.stringify([
+          { repository, repoDir: "/fixture/History Demo", mode: "local", defaultBranch: "main" },
+        ])} };
+      }
+      export async function fetchProjectVersions() { return ${JSON.stringify({
+        repository, current: saved(79, 25), original: null,
+        older: Array.from({ length: 24 }, (_, index) => saved(60 - index, 24 - index)),
+        unfinished: [], unavailable: 0,
+      })}; }`,
+  }));
+  await appPage.route(/\/src\/fixtures\/tasks\.ts(?:\?|$)/, (route) => route.fulfill({
+    contentType: "text/javascript",
+    body: `export const FIXTURE_TASKS = ${JSON.stringify(taskRows)};
+      export const findFixtureTask = (id) => FIXTURE_TASKS.find((task) => task.id === id);`,
+  }));
+
+  await open(appPage, "/tasks");
+  await appPage.getByRole("region", { name: "本机项目" }).getByRole("link", { name: "History Demo" }).click();
+  const outlet = appPage.getByTestId("workspace-outlet");
+  const versions = appPage.getByTestId("project-versions");
+  const history = appPage.getByTestId("project-task-history");
+  const queue = history.getByTestId("section-queued");
+  const queuedRow = history.getByTestId("task-card-history-task-27");
+  const savedLink = versions.locator('a[href="/tasks/history-task-42"]');
+  const scrollTop = () => outlet.evaluate((node) => node.scrollTop);
+  const restored = async (row: typeof queuedRow, top: number, expanded: boolean) => {
+    await expect(appPage).toHaveURL((url) => url.pathname + url.search === projectPath);
+    await expect.poll(() => history.evaluate((node) => (node as HTMLDetailsElement).open)).toBe(expanded);
+    await expect.poll(() => queue.evaluate((node) => (node as HTMLDetailsElement).open)).toBe(expanded);
+    await expect.poll(async () => Math.abs((await scrollTop()) - top)).toBeLessThanOrEqual(2);
+    await expect(row).toBeInViewport({ ratio: 0.9 });
+  };
+  const navigateVia = async (row: typeof queuedRow, id: number) => {
+    await row.evaluate((node) => node.scrollIntoView({ block: "center" }));
+    await row.focus();
+    await expect(row).toBeInViewport({ ratio: 0.9 });
+    await expect.poll(scrollTop).toBeGreaterThan(500);
+    const top = await scrollTop();
+    await appPage.keyboard.press("Enter");
+    await expect(appPage).toHaveURL(new RegExp(`/tasks/history-task-${id}$`));
+    await expect(appPage.getByTestId("task-detail-header")).toBeVisible();
+    return top;
+  };
+
+  await expect(versions.getByText("当前可用版本")).toBeVisible();
+  await expect(queuedRow).toBeHidden();
+  await history.locator(":scope > summary").click();
+  await queue.locator(":scope > summary").click();
+  const queuedTop = await navigateVia(queuedRow, 27);
+  await appPage.goBack();
+  await restored(queuedRow, queuedTop, true);
+  await appPage.goForward();
+  await expect(appPage).toHaveURL(/\/tasks\/history-task-27$/);
+
+  // Entry B has the same URL as entry A, but the history is collapsed.
+  await appPage.getByTestId("task-project-link").click();
+  await expect(versions.getByText("当前可用版本")).toBeVisible();
+  await expect(queuedRow).toBeHidden();
+  await expect.poll(scrollTop).toBe(0);
+  const savedTop = await navigateVia(savedLink, 42);
+  await appPage.goBack();
+  await restored(savedLink, savedTop, false);
+  await appPage.goBack();
+  await expect(appPage).toHaveURL(/\/tasks\/history-task-27$/);
+  await appPage.goBack();
+  await restored(queuedRow, queuedTop, true);
+  await appPage.goForward();
+  await expect(appPage).toHaveURL(/\/tasks\/history-task-27$/);
+  await appPage.goForward();
+  await restored(savedLink, savedTop, false);
+});
