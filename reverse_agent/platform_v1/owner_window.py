@@ -242,11 +242,17 @@ class OwnerWindowAdmission:
         if len(research_bases) != 1:
             raise TaskStoreError("research_goal_source_conflict")
         source = research_bases.pop()
+        from .local_drafts import checked_source
+        local = [start for goal in goals if (start := checked_source(control, goal))]
+        if local and (not envelope.get("once") or source or len(goals) != 1):
+            raise TaskStoreError("local_source_requires_once")
         pinned = {goal.binding_ref for goal in goals if goal.binding_ref}
         scope = {"goals": [asdict(goal) for goal in goals], "repository": repository,
-                 "workspace": str(workspace.repo_dir), "base_sha": source or repository_base(repository),
+                 "workspace": str(workspace.repo_dir), "base_sha": local[0]["base_sha"] if local else source or repository_base(repository),
                  "envelope": envelope, "paid_api": "excluded",
                  "host_instance": self._instance, "os_user": getpass.getuser()}
+        if local:
+            scope["local_source"] = local[0]
         if source:
             scope["research_local_only"] = True
         if appending:

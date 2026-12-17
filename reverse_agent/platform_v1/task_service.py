@@ -771,7 +771,7 @@ class _TaskHandler(BaseHTTPRequestHandler):
                 from .local_versions import export_local_version
                 from .repository_workspace import RepositoryWorkspaceError
                 payload = self._read_json()
-                if (set(payload) != {"version"} or payload["version"] not in ("saved", "original")
+                if (set(payload) != {"version"} or payload["version"] not in ("saved", "original", "try")
                         or urlsplit(self.path).query):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "local_version_invalid"})
                     return
@@ -782,8 +782,14 @@ class _TaskHandler(BaseHTTPRequestHandler):
                     self._send_json(HTTPStatus.CONFLICT, {"error": "project_picker_busy"})
                     return
                 try:
-                    result = export_local_version(self.store.get_task(segments[2]), self._project_registry_path(),
-                                                  payload["version"], self.version_picker)
+                    task = self.store.get_task(segments[2])
+                    if payload["version"] == "try":
+                        from .local_versions import try_local_version
+                        from .project_picker import confirm_trial
+                        result = try_local_version(task, self._project_registry_path(), confirm_trial)
+                    else:
+                        result = export_local_version(task, self._project_registry_path(),
+                                                      payload["version"], self.version_picker)
                 except RepositoryWorkspaceError as exc:
                     self._send_json(HTTPStatus.CONFLICT, {"error": exc.code})
                     return
@@ -1082,7 +1088,7 @@ class _TaskHandler(BaseHTTPRequestHandler):
                 return
             if segments == ["api", "goals"]:
                 goal = self.goal_service.create(self._read_json())
-                self._send_json(HTTPStatus.CREATED, goal_to_dict(goal))
+                self._send_json(HTTPStatus.CREATED, self._goal_change_response(goal))
                 return
             if len(segments) == 4 and segments[:2] == ["api", "goals"]:
                 payload = self._read_json(optional=True)
@@ -1095,7 +1101,7 @@ class _TaskHandler(BaseHTTPRequestHandler):
                         acceptance_criteria=payload.get("acceptance_criteria", ()),
                         tasks=payload.get("tasks", ()),
                     )
-                    response = goal_to_dict(result.goal)
+                    response = self._goal_change_response(result.goal)
                     response["quota_fit"] = result.quota_fit
                     response["planner"] = result.planner
                     response["spec_kit_available"] = result.spec_kit_available
@@ -1106,7 +1112,7 @@ class _TaskHandler(BaseHTTPRequestHandler):
                         segments[2], expected_revision=revision,
                         policy_ref=str(payload.get("policy_ref", "")),
                     )
-                    self._send_json(HTTPStatus.OK, goal_to_dict(goal))
+                    self._send_json(HTTPStatus.OK, self._goal_change_response(goal))
                     return
                 if action == "amend":
                     configuration = {
@@ -1121,7 +1127,7 @@ class _TaskHandler(BaseHTTPRequestHandler):
                         objective=str(payload.get("objective", "")),
                         **configuration,
                     )
-                    self._send_json(HTTPStatus.OK, goal_to_dict(goal))
+                    self._send_json(HTTPStatus.OK, self._goal_change_response(goal))
                     return
                 if action == "agent-plan":
                     if self.agent_planner is None:
@@ -1571,7 +1577,13 @@ class _TaskHandler(BaseHTTPRequestHandler):
         linked = {}
         if not list_view and task.status in {"BLOCKED", "FAILED"}:
             try:
-                linked["goal_id"] = self.control_store.goal_id_for_task(task.id)
+                goal_id = self.control_store.goal_id_for_task(task.id)
+                goal = self.control_store.get_goal(goal_id)
+                recovery = self.goal_service.desktop_recovery(goal, task)
+                if recovery and recovery.get("file_count"):
+                    linked["has_local_draft"] = True
+                if recovery or frontend_task["nextAction"] != "Check assistant":
+                    linked["goal_id"] = goal_id
             except TaskStoreError:
                 pass
         return {
@@ -1625,6 +1637,14 @@ class _TaskHandler(BaseHTTPRequestHandler):
     def _segments(self) -> list[str]:
         path = urlsplit(self.path).path
         return [unquote(part) for part in path.split("/") if part]
+
+    def _goal_change_response(self, goal):
+        # The client replaces its selected goal with every mutation response.
+        result = goal_to_dict(goal)
+        source = self.control_store.local_goal_source(goal.id)
+        if source:
+            result["local_source"] = source
+        return result
 
     def _read_json(self, *, optional: bool = False) -> dict[str, Any]:
         raw_length = self.headers.get("Content-Length")

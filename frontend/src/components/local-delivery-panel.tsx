@@ -1,4 +1,5 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
+import { ContinueVersion } from "@/components/desktop-assistants";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { CheckCircle2, Copy, FolderGit2, Loader2, XCircle } from "lucide-react";
 import { useDeliverLocal } from "@/hooks/use-projects";
@@ -67,6 +68,7 @@ function ArtifactPath({ label, path, testId }: { label: string; path: string; te
 }
 
 function VersionActions({ receipt }: { receipt: LocalDeliveryReceipt }) {
+  const [editing, setEditing] = useState(false);
   const save = useMutation({
     mutationFn: (version: LocalVersion) => exportLocalVersion(receipt, version),
     retry: false,
@@ -75,22 +77,29 @@ function VersionActions({ receipt }: { receipt: LocalDeliveryReceipt }) {
   return (
     <div className="space-y-1.5">
       <div className="flex flex-wrap items-center gap-2">
+        <button type="button" className="min-h-9 rounded-lg bg-ra-accent px-3 text-sm font-medium text-ra-base disabled:opacity-50"
+          disabled={save.isPending} onClick={() => save.mutate("try")}>打开试用</button>
+        <button type="button" aria-expanded={editing} className="min-h-9 rounded-lg border border-ra-border px-3 text-sm text-ra-text hover:bg-ra-light"
+          onClick={() => setEditing(!editing)}>在这个版本上继续改</button>
         {(["saved", "original"] as const).map(version => (
           <button key={version} type="button" disabled={save.isPending} onClick={() => save.mutate(version)}
             className={cn("min-h-9 rounded-lg px-3 text-sm focus-visible:outline-2 focus-visible:outline-offset-2 disabled:opacity-50",
-              version === "saved" ? "bg-ra-accent text-ra-base hover:bg-ra-accent-hover" : "border border-ra-border text-ra-text hover:bg-ra-tertiary")}>
+              "text-ra-text-secondary hover:bg-ra-tertiary")}>
             {version === "saved" ? "取出新版" : "取回改动前的版本"}
           </button>
         ))}
       </div>
       {save.isError ? <p role="alert" className="text-sm text-ra-status-error">{save.error.message}</p> : (
         <div role="status" className="break-all leading-5 text-ra-text-secondary">
-          {save.isPending ? "请在系统窗口选择位置，等待复制完成。" : result ? <>
+          {save.isPending ? (save.variables === "try" ? "请在电脑上确认是否运行这个项目。" : "请在系统窗口选择位置，等待复制完成。")
+            : result?.version === "try" ? <>已启动「{result.launcher}」。试用的是单独的副本。</>
+            : result ? <>
             <p>{result.version === "saved" ? "新版" : "原版"}{result.opened ? "文件夹已打开" : "已取出，请打开文件夹"} · {result.folder}</p>
             {result.launcher && <p>如果你信任这个项目，可以双击「{result.launcher}」试用。</p>}
-          </> : "选择位置后会把该版本的项目文件放进新文件夹并打开。不会覆盖原文件或自动运行程序。"}
+          </> : save.isSuccess ? "已取消，不会覆盖原文件。" : "试用前会请你确认。取出文件时会新建文件夹，不会覆盖原项目。"}
         </div>
       )}
+      {editing && <ContinueVersion taskId={receipt.taskId} repository={receipt.repository} />}
     </div>
   );
 }

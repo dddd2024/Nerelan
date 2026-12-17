@@ -72,7 +72,7 @@ function FileChanges({ taskId, index, path, version }: {
   </p>;
   return <div className="min-w-0 space-y-2">
     <p className="text-xs text-ra-text-secondary">
-      {result.source === "saved" ? "保存时的改动" : "当前任务副本与开始时的对照，保存前仍可能变化"}
+      {result.source === "saved" ? "保存时的改动" : result.source === "draft" ? "中断时保留的草稿，尚未通过检查" : "当前任务副本与开始时的对照，保存前仍可能变化"}
       {result.masked && " · 部分敏感文字已隐藏"}
     </p>
     {result.truncated && <p role="status" className="text-sm text-ra-status-warning">仅展示部分改动。其余内容请在本机查看。</p>}

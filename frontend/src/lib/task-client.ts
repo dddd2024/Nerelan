@@ -288,6 +288,7 @@ function _normalizeTask(raw: Record<string, unknown>) {
       "",
     repository: String(raw.repository ?? ""),
     goal_id: raw.goal_id,
+    has_local_draft: raw.has_local_draft === true,
     // The host's own status; local delivery eligibility is decided on it, not on the display state.
     backendStatus: typeof raw.status === "string" ? raw.status : "",
     executionId: String(source.executionId ?? source.execution_id ?? raw.execution_id ?? ""),
@@ -324,7 +325,7 @@ export async function fetchTasks(): Promise<Record<string, unknown>[]> {
 interface FilePreview {
   task_id: string;
   path: string;
-  source: "workspace" | "saved" | "";
+  source: "workspace" | "saved" | "draft" | "";
   version?: string;
   diff: string;
   reason: string;

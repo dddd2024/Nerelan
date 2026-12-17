@@ -4,7 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { renderWithProviders } from "./test-utils";
 import { GoalThread } from "@/components/goal-thread";
 import { GoalComposer } from "@/components/goal-composer";
-import { AssistantRecovery } from "@/components/desktop-assistants";
+import { AssistantRecovery, ContinueVersion } from "@/components/desktop-assistants";
 import { prepareDesktopAssistant, type PlatformGoal } from "@/lib/platform-client";
 import { SettingsPage } from "@/routes/settings";
 
@@ -177,4 +177,52 @@ it("does not submit the same rejected model when the other assistant is signed o
   await user.click(screen.getByRole("button", { name: "重新检查 Codex" }));
   expect(await screen.findByRole("alert")).toHaveTextContent("刚才被拒绝的模型");
   expect(fetch.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+});
+
+it("continues the frozen draft through the host without supplying a path or Git ref", async () => {
+  const user = userEvent.setup();
+  const fetch = mock((path) => path.endsWith("/codex")
+    ? json({ executor_kind: "codex", binding_ref: "ok", model_id: "offered" })
+    : json({ ...failed, status: "DRAFT", id: "goal-new" }));
+  renderWithProviders(<AssistantRecovery goal={{ ...failed, assistant_recovery: {
+    issue: "unfinished", task_id: "task-retained", source_task_id: "task-retained", file_count: 2,
+  } }} status={status} />);
+  expect(screen.getByText(/已保留 2 个文件的改动/)).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "换用 Codex" }));
+  await waitFor(() => expect(fetch.mock.calls.some(([url]) => String(url).endsWith("/api/goals"))).toBe(true));
+  const body = JSON.parse(String(fetch.mock.calls.find(([url]) => String(url).endsWith("/api/goals"))?.[1]?.body));
+  expect(body.continue_from).toBe("task-retained");
+  expect(body.repository).toBe(failed.repository);
+  expect(body).not.toHaveProperty("base_sha");
+  expect(body).not.toHaveProperty("workspace");
+});
+
+it("offers the other assistant for an automatically assigned desktop draft", async () => {
+  const user = userEvent.setup();
+  const fetch = mock(() => json({ executor_kind: "codex", binding_ref: "denied", model_id: "offered" }));
+  const auto = { ...failed, executor_kind: "opencode" as const, binding_ref: "", orchestration_mode: "agent_team" as const,
+    assistant_recovery: { issue: "model" as const, task_id: "task-auto", failed_executor: "codex" as const,
+      failed_binding: "denied", source_task_id: "task-auto", file_count: 1 } };
+  renderWithProviders(<AssistantRecovery goal={auto} status={status} />);
+  expect(screen.getByRole("button", { name: /换用 Claude Code/ })).toBeVisible();
+  await user.click(screen.getByRole("button", { name: "重新检查 Codex" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("刚才被拒绝的模型");
+  expect(fetch.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+});
+
+it("asks the host for a one-time follow-up from the saved task without activating it", async () => {
+  const user = userEvent.setup();
+  const fetch = mock((path) => path.endsWith("/codex")
+    ? json({ executor_kind: "codex", binding_ref: "ok", model_id: "offered" })
+    : json({ ...failed, status: "DRAFT", id: "goal-new" }));
+  renderWithProviders(<ContinueVersion taskId="saved-origin" repository="local/report" />);
+  await user.type(screen.getByRole("textbox", { name: /接下来想怎么改/ }), "保留原来的查找并显示重点");
+  await user.click(await screen.findByRole("button", { name: "Codex 已登录" }));
+  await screen.findByRole("button", { name: "Codex 已选用" });
+  await user.click(screen.getByRole("button", { name: "下一步，确认修改" }));
+  await waitFor(() => expect(fetch.mock.calls.some(([url]) => String(url).endsWith("/api/goals"))).toBe(true));
+  const calls = fetch.mock.calls.filter(([, init]) => init?.method === "POST");
+  expect(calls.map(([url]) => new URL(String(url)).pathname)).toEqual(["/api/desktop-assistants/codex", "/api/goals"]);
+  expect(JSON.parse(String(calls[1][1]?.body))).toMatchObject({ continue_from: "saved-origin",
+    repository: "local/report", objective: "保留原来的查找并显示重点", executor_kind: "codex", orchestration_mode: "single" });
 });

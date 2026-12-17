@@ -1238,11 +1238,19 @@ class UnattendedCoordinator:
         )
 
     def _execute_with_claim_renewal(self, window_id: str, task_id: str, epoch: int) -> Any:
+        def execute():
+            outcome = self._execute_task(task_id)
+            # Keep the existing claim heartbeat alive while collecting a large failed change.
+            if getattr(outcome, "success", True) is False:
+                from .local_drafts import preserve_desktop_draft
+                preserve_desktop_draft(self.control_store, self.store.get_task(task_id), self.workspace_root)
+            return outcome
+
         self._claim_local.claim = (window_id, task_id, epoch)
         try:
             return execute_with_claim_heartbeat(
                 self.control_store, window_id=window_id, task_id=task_id, owner=self.owner,
-                epoch=epoch, lease_ms=self.claim_lease_ms, execute=lambda: self._execute_task(task_id),
+                epoch=epoch, lease_ms=self.claim_lease_ms, execute=execute,
             )
         finally:
             self._claim_local.claim = None

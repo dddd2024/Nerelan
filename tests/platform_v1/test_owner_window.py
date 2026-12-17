@@ -1904,6 +1904,35 @@ class TestCardRequest:
         assert report["scope"]["envelope"]["once"]
         return admission, req, report["card_digest"]
 
+    def test_default_automatic_single_step_offers_the_actual_failed_assistant(self, setup, monkeypatch):
+        host = setup.host
+        goals, control = host._goal_service, host._control_store
+        monkeypatch.setattr(goals, "task_resolver", lambda _task, **kwargs: {
+            "executor_kind": "codex", "binding_ref": "pinned", "tier": 3,
+            "model_id": "gpt-test", "reason": "cheapest_qualifying"})
+        admission = host._owner_window_admission
+        goal = goals.create({"objective": "Continue the previous unfinished change", "repository": "owner/repo",
+            "idempotency_key": "auto-desktop-1", "executor_kind": "opencode", "orchestration_mode": "agent_team"})
+        goals.plan(goal.id, expected_revision=goal.revision)
+        req = admission.card_request([goal.id])["request"]
+        assert req["once"]
+        report = admission.preflight(**req)
+        assert report["ok"], report
+        w = admission.admit_from_card(**req, card_digest=report["card_digest"])
+        tid = control.list_goal_tasks(goal.id)[0]["task_id"]
+        task = setup.db.get_task(tid)
+        assert (task.executor_kind, task.orchestration_mode) == ("codex", "single")
+        epoch, _ = control.claim_task(window_id=w.id, task_id=tid, owner="qa", lease_ms=10000)
+        setup.db.classify_failure(tid, classification="MODEL_UNAVAILABLE:model_not_supported")
+        setup.db._bind_artifact_evidence(tid, category="LocalDraft", label=task.execution_id,
+            document={"task_id": tid, "repository": task.repository, "base_sha": task.branch,
+                      "draft_tree": "c" * 40, "paths": ["search.py"]})
+        assert "assistant_recovery" not in goals.detail(goal.id)
+        control.complete_task_claim(window_id=w.id, task_id=tid, owner="qa", epoch=epoch, result="failed")
+        assert goals.detail(goal.id)["assistant_recovery"] == {
+            "issue": "model", "task_id": tid, "source_task_id": tid, "file_count": 1,
+            "failed_executor": "codex", "failed_binding": "pinned"}
+
     def test_desktop_login_lost_before_claim_stops_once_without_dispatch(self, setup):
         host = setup.host
         goals = host._goal_service

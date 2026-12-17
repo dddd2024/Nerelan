@@ -95,6 +95,10 @@ function GoalDetail({
             ) : "目标"}
           </p>
           <h2 className="mt-1 text-xl font-semibold text-ra-text" title={goal.title}>{goalTitle(goal, 160)}</h2>
+          {goal.local_source && <p className="mt-2 text-sm text-ra-text" data-testid="local-start">
+            {goal.local_source.draft_tree ? "继续未完成的草稿，之前的改动也会一起检查。" : "在之前保存的版本上继续修改。"}
+            原版本会保留。<span className="ml-2 text-xs text-ra-text-tertiary">版本 {goal.local_source.base_sha.slice(0, 8)}</span>
+          </p>}
           <details className="group mt-2">
             <summary className="cursor-pointer list-none focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent [&::-webkit-details-marker]:hidden">
               <p className="ra-measure line-clamp-6 whitespace-pre-line text-sm leading-6 text-ra-text-secondary group-open:line-clamp-none">

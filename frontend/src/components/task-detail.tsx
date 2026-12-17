@@ -262,7 +262,7 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
 
   const stateDotColor = state.dot;
   const objective = displayObjective(displayTask.title);
-  const checkAssistant = displayTask.nextAction === "Check assistant";
+  const checkAssistant = displayTask.hasLocalDraft || displayTask.nextAction === "Check assistant";
   const goalHref = displayTask.goalId
     ? `${checkAssistant ? "/" : "/approvals"}?goal=${encodeURIComponent(displayTask.goalId)}` : undefined;
 
@@ -277,6 +277,9 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
       data-testid="task-thread-summary"
       className="mb-4 flex flex-col gap-2 rounded-xl border border-ra-border bg-ra-light px-3.5 py-3"
     >
+        {displayTask.hasLocalDraft && <p className="text-sm text-ra-text">
+          已保留本次未完成的改动。可在“变更文件”里逐行查看，或返回原需求，让助手接着修改。
+        </p>}
         {objective ? (
           <details className="group" data-testid="task-objective-disclosure">
             <summary

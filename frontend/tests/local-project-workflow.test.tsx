@@ -245,6 +245,11 @@ describe("Task detail local delivery", () => {
     const bodies = fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/export-local"))
       .map(([, init]) => JSON.parse(String(init?.body)));
     expect(bodies).toEqual([{ version: "saved" }, { version: "original" }]);
+    fetchMock.mockResolvedValueOnce(jsonResponse({ ...chosen, version: "try" }));
+    await user.click(screen.getByRole("button", { name: "打开试用" }));
+    expect(await screen.findByText(/已启动「核对提交包.pyw」/)).toBeVisible();
+    const trial = fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/export-local")).at(-1);
+    expect(JSON.parse(String(trial?.[1]?.body))).toEqual({ version: "try" });
     expect(deliverBodies).toEqual([]);
     fetchMock.mockResolvedValueOnce(jsonResponse({ error: "local_version_exists" }, 409));
     await user.click(take);
