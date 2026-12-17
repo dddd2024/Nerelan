@@ -517,6 +517,14 @@ class _TaskHandler(BaseHTTPRequestHandler):
                 try:
                     reg_path = self._project_registry_path()
                     entries = list_project_workspaces(reg_path)
+                    titles = {}
+                    if any(entry.validation_profile == "offline_html" for entry in entries):
+                        # Keep the first request as the label, even after later edits.
+                        with self.store._lock:
+                            titles = dict(self.store._conn.execute(
+                                "SELECT repository,substr(title,1,64) FROM platform_goals WHERE rowid IN "
+                                "(SELECT min(rowid) FROM platform_goals WHERE repository LIKE 'local/nerelan-app-%' "
+                                "GROUP BY repository)"))
                 except RepositoryWorkspaceError as exc:
                     self._send_json(HTTPStatus.CONFLICT, {"error": exc.code})
                     return
@@ -525,7 +533,10 @@ class _TaskHandler(BaseHTTPRequestHandler):
                     {
                         "registry_path": str(reg_path),
                         "can_choose_local": self.project_picker is not None,
-                        "projects": [{**entry.to_dict(), "validation_label": entry.validation_label} for entry in entries],
+                        "projects": [{**entry.to_dict(), "validation_label": entry.validation_label,
+                                      **({"app_title": titles.get(entry.repository, "")}
+                                         if entry.validation_profile == "offline_html" else {})}
+                                     for entry in entries],
                     },
                 )
                 return
@@ -820,6 +831,33 @@ class _TaskHandler(BaseHTTPRequestHandler):
                     _PROJECT_PICKER_LOCK.release()
                 self._send_json(HTTPStatus.OK, result)
                 return
+            if segments == ["api", "projects", "create-app"]:
+                from .local_apps import create_app
+                from .repository_workspace import RepositoryWorkspaceError
+                payload = self._read_json()
+                if set(payload) != {"operation_id"} or urlsplit(self.path).query:
+                    raise TaskStoreError("app_request_invalid")
+                if self.project_picker is None:
+                    raise TaskStoreError("project_picker_unavailable")
+                try:
+                    entry = create_app(self._project_registry_path(), payload["operation_id"])
+                except RepositoryWorkspaceError as exc:
+                    self._send_json(HTTPStatus.CONFLICT, {"error": exc.code})
+                    return
+                self._send_json(HTTPStatus.OK, {"project": entry.to_dict(), "validation_label": entry.validation_label})
+                return
+            if len(segments) == 4 and segments[:2] == ["api", "tasks"] and segments[3] == "preview-local":
+                from .local_apps import preview_app
+                from .repository_workspace import RepositoryWorkspaceError
+                if self._read_json() or urlsplit(self.path).query or self.version_picker is None:
+                    raise TaskStoreError("app_request_invalid")
+                try:
+                    result = preview_app(self.store.get_task(segments[2]), self._project_registry_path())
+                except RepositoryWorkspaceError as exc:
+                    self._send_json(HTTPStatus.CONFLICT, {"error": exc.code})
+                    return
+                self._send_json(HTTPStatus.OK, result)
+                return
             if segments == ["api", "projects", "choose-local"]:
                 self._choose_local_project()
                 return
@@ -977,6 +1015,7 @@ class _TaskHandler(BaseHTTPRequestHandler):
                         "repository": result.repository,
                         "branch": result.branch,
                         "commit_sha": result.commit_sha,
+                        **({"first_version": True} if result.first_version else {}),
                         "patch_path": result.patch_path,
                         "manifest_path": result.manifest_path,
                         "changed_files": list(result.changed_files),

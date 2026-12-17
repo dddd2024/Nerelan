@@ -116,7 +116,7 @@ function GoalDetail({
       <dl className="mt-5 grid gap-3 text-sm sm:grid-cols-2">
         <div>
           <dt className="text-xs text-ra-text-tertiary">项目</dt>
-          <dd className="mt-1 break-all text-ra-text-secondary">{localProject?.repoDir || goal.repository}</dd>
+          <dd className="mt-1 break-all text-ra-text-secondary">{localProject?.offlineApp ? "本机离线小工具" : localProject?.repoDir || goal.repository}</dd>
         </div>
         <div>
           <dt className="text-xs text-ra-text-tertiary">计划版本</dt>
@@ -145,7 +145,7 @@ function GoalDetail({
           <p className="text-xs font-medium uppercase tracking-[0.16em] text-ra-text-tertiary">
             当前计划
           </p>
-          <PlanSteps goal={goal} deliveryCheck={localProject?.hasDeliveryCheck ? localProject.validationLabel : undefined} />
+          <PlanSteps goal={goal} offlineApp={localProject?.offlineApp} deliveryCheck={localProject?.hasDeliveryCheck ? localProject.validationLabel : undefined} />
         </div>
       )}
 
@@ -179,7 +179,7 @@ function GoalDetail({
         </p>
       )}
 
-      {cardStart && !editing ? <StartCard goal={goal} localFolder={localProject?.repoDir} /> : null}
+      {cardStart && !editing ? <StartCard goal={goal} localFolder={localProject?.offlineApp ? "本机离线小工具" : localProject?.repoDir} /> : null}
 
       <div className="mt-6 flex flex-wrap items-end gap-3">
         {canPlan && (

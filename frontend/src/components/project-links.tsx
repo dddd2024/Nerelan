@@ -6,12 +6,13 @@ import { taskProjectHref } from "@/lib/task-project";
 import { cn } from "@/lib/cn";
 
 export function projectName(project: RegisteredProject) {
+  if (project.offlineApp) return project.appTitle?.split(/[。！？\n]/, 1)[0].trim().slice(0, 30) || "新建离线小工具";
   return project.repoDir.split(/[\\/]/).filter(Boolean).at(-1) ?? project.repository;
 }
 
 /** Only group a host-registered local identity. Identical folder names stay distinct. */
 export function splitProjects(goals: PlatformGoal[], catalog?: RegisteredProject[]) {
-  const projects = localProjects(catalog);
+  const projects = localProjects(catalog).filter(project => !project.offlineApp || project.appTitle || goals.some(goal => goal.repository === project.repository));
   const ids = new Set(projects.map(project => project.repository));
   const recent = new Map<string, number>();
   for (const goal of goals) {
@@ -41,7 +42,7 @@ export function ProjectLinks({ projects, compact = false }: { projects: Register
               <Folder aria-hidden className={cn("shrink-0 text-ra-accent", compact ? "size-4" : "size-5")} />
               <span className="min-w-0 flex-1">
                 <span className="block truncate font-medium">{name}</span>
-                {(!compact || duplicate) && <span className="block truncate text-xs text-ra-text-tertiary">{project.repoDir}</span>}
+                {(!compact || duplicate) && <span className="block truncate text-xs text-ra-text-tertiary">{project.offlineApp && !duplicate ? "离线网页" : project.repoDir}</span>}
               </span>
               {!compact && <span className="text-xs text-ra-text-secondary">版本和草稿</span>}
               <ChevronRight aria-hidden className="size-3.5 shrink-0 text-ra-text-tertiary" />

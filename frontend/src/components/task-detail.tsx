@@ -248,6 +248,7 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
   const eligible = localDeliveryEligible(displayTask, projects);
   const taskRepository = displayTask.repository ?? "";
   const localProject = projects?.find((project) => project.mode === "local" && project.repository === taskRepository);
+  const offlineApp = localProject?.offlineApp;
   const publicationUsesHttp =
     import.meta.env.MODE !== "mock" &&
     !(import.meta.env.MODE === "test" && !import.meta.env.VITE_TASK_CLIENT_USE_HTTP);
@@ -348,6 +349,7 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
           诊断信息
         </summary>
         <dl className="mt-2 grid grid-cols-1 gap-x-5 gap-y-2 sm:grid-cols-2 lg:grid-cols-4">
+          {offlineApp && <Meta label="起始版本" value={displayTask.branch} />}
           <Meta label="执行器" value={displayTask.executor ?? "—"} />
           <Meta label="授权" value={authorityStatusLabel(displayTask.authorityStatus)} />
           <Meta
@@ -396,7 +398,7 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
                 data-testid="task-goal-link" className="max-w-44 truncate hover:text-ra-text">
             返回原需求
           </Link>
-        ) : <span data-testid="task-goal-unavailable">目标关联未提供</span>}
+        ) : !offlineApp && <span data-testid="task-goal-unavailable">目标关联未提供</span>}
       </nav>
       <div className="flex flex-col justify-between gap-2 lg:flex-row lg:items-center">
         <div className="flex items-center gap-3 min-w-0">
@@ -425,9 +427,9 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
                 </span>
               </>
             ) : null}
-            <span className="font-mono text-xs text-ra-text-tertiary truncate">
+            {!offlineApp && <span className="font-mono text-xs text-ra-text-tertiary truncate">
               {displayTask.branch}
-            </span>
+            </span>}
           </div>
         </div>
 
@@ -466,7 +468,7 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
         <h1 title={displayTitle(displayTask.title)} className="truncate text-[15px] font-semibold leading-6 text-ra-text">
           {displayTitle(displayTask.title)}
         </h1>
-        {(displayTask.executor === "codex" || displayTask.executor === "claude_code") && displayTask.state === "READY_FOR_HUMAN" && (
+        {!offlineApp && (displayTask.executor === "codex" || displayTask.executor === "claude_code") && displayTask.state === "READY_FOR_HUMAN" && (
           <p className="mt-2 text-sm text-ra-text-secondary">
             {taskReviewNotice()}
           </p>

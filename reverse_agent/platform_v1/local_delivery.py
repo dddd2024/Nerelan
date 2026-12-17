@@ -67,6 +67,7 @@ class LocalDeliveryResult:
     manifest_path: str = ""
     changed_files: tuple[str, ...] = ()
     validations: tuple[ValidationCommandOutcome, ...] = ()
+    first_version: bool = False
 
 
 def _run_git(
@@ -270,7 +271,10 @@ def deliver_local_workspace(
     checked_tree = ""
     for cmd in normalized_cmds if recorded is None else ():
         t0 = time.monotonic()
-        if validation_profile:
+        if validation_profile == "offline_html":
+            from .local_apps import check_app
+            rc, out_ex, err_ex, checked_tree = check_app(wt, head_sha)
+        elif validation_profile:
             from .functional_validation import check_local_delivery
             rc, out_ex, err_ex, checked_tree = check_local_delivery(validation_profile, wt, head_sha)
         else:
@@ -464,6 +468,8 @@ def deliver_local_workspace(
         "task_id": task_id,
         "repository": task.repository,
         "base_sha": base_sha,
+        **({"first_version": not _run_git(["ls-tree", base_sha, "--", "index.html"], cwd=repo).stdout}
+           if validation_profile == "offline_html" else {}),
         "commit_sha": commit_sha,
         "branch": branch,
         "changed_files": list(changed),
@@ -510,6 +516,7 @@ def deliver_local_workspace(
     return LocalDeliveryResult(
         status="DELIVERED",
         reason="local_delivery_succeeded",
+        first_version=manifest.get("first_version") is True,
         goal_id=goal_id,
         task_id=task_id,
         repository=task.repository,

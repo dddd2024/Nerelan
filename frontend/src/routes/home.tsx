@@ -90,6 +90,8 @@ export function HomePage() {
   const activeTask = detailGoal?.task_links?.find((link) => link.desktop_stop);
   const detailState = detailGoal ? goalState(detailGoal) : null;
   const detailIssue = detailGoal ? issueRef(detailGoal) : null;
+  const singleResult = detailGoal?.status === "COMPLETED" && detailGoal.task_links?.length === 1
+    && detailGoal.task_links[0].status === "READY_FOR_REVIEW" ? detailGoal.task_links[0].task_id : null;
   const { data: catalog } = useRegisteredProjects();
   const { projects, remaining } = useMemo(() => splitProjects(goals, catalog), [goals, catalog]);
   const recent = recentGoals(remaining, RECENT_GOAL_LIMIT);
@@ -258,6 +260,12 @@ export function HomePage() {
               {detailState.label}
             </span>
           ) : null}
+          {singleResult && (
+            <Link to={`/tasks/${encodeURIComponent(singleResult)}`} data-testid="open-task-result"
+              className="inline-flex min-h-9 items-center rounded-lg bg-ra-accent px-3 text-sm text-ra-base hover:bg-ra-accent-hover focus-visible:outline-2">
+              查看成果
+            </Link>
+          )}
           {activeWindow && detailGoal?.window_id === activeWindow.id ? (
             <span
               data-testid="autonomy-status"
