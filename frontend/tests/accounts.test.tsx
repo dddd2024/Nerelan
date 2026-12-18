@@ -30,7 +30,10 @@ afterEach(() => vi.restoreAllMocks());
 describe("Accounts page", () => {
   it("summarizes the pool and states where the data came from", async () => {
     mount(pool({ summary: { total_accounts: 11, dispatchable_accounts: 6, cooling_accounts: 2, best_headroom_pct: 99.6, earliest_capacity_at: null } }));
-    expect(await screen.findByTestId("pool-dispatchable")).toHaveTextContent("6 / 11");
+    const summary = await screen.findByTestId("pool-dispatchable");
+    expect(summary).toHaveTextContent("6 / 11");
+    expect(summary.parentElement).toHaveTextContent("健康筛查通过");
+    expect(summary.parentElement).not.toHaveTextContent("可派发账户");
     expect(screen.getByText("2 个冷却中")).toBeInTheDocument();
     expect(screen.getByTestId("pool-best-headroom")).toHaveTextContent("100%");
     expect(screen.getByText("数据来自 Magpie")).toBeInTheDocument();

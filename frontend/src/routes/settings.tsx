@@ -393,7 +393,7 @@ function ManualSettings({ section, embedded = false }: { section: SettingsSectio
             </div>
             <p className="mt-2 max-w-2xl text-sm leading-6 text-ra-text-secondary">
               {section === "models"
-                ? "主机当前可以派发的模型，以及它自己观测到的执行结果。手动编辑绑定在「高级配置」里。"
+                ? "查看主机已配置的模型绑定，以及历史执行观测。"
                 : executors.some((executor) => executor.executorId === "codex" || executor.executorId === "claude_code")
                 ? "管理 Model Control 连接与 OpenCode / Codex / Claude Code 绑定；ChatGPT 与 Claude 账号由各自 CLI 持久登录。"
                 : "管理 Model Control 连接与 OpenCode 绑定。"}API Key 仅通过模型控制服务传输，
@@ -640,11 +640,11 @@ function SectionNote({ section }: { section: SettingsSection }) {
   if (section === "models") {
     return (
       <p data-testid="settings-section-note" className="max-w-3xl text-sm leading-6 text-ra-text-secondary">
-        这里显示主机当前可派发的模型和它自己的观测结果。绑定仍然保存在主机上，
-        但手工新建或编辑绑定是兼容性维护工作，放在
-        <Link to="/settings/advanced" className={NOTE_LINK}>高级配置</Link>里。
+        绑定就绪不代表当前账户有额度。可<Link to="/accounts" className={NOTE_LINK}>查看账户额度</Link>；
+        具体任务仍需通过派发检查。手工编辑绑定请打开
+        <Link to="/settings/advanced" className={NOTE_LINK}>高级配置</Link>。
         连接和账号登录在<Link to="/settings/resources" className={NOTE_LINK}>AI 资源与账号</Link>中管理。
-        某一次任务实际使用的模型以运行记录为准，这里不做推断。
+        某一次任务实际使用的模型以运行记录为准。
       </p>
     );
   }

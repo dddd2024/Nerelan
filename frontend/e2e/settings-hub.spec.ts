@@ -40,7 +40,7 @@ test("settings hub opens independent sections without mixing their controls", as
   await appPage.getByTestId("settings-section-note").getByRole("link", { name: "模型与路由" }).click();
   await expect(appPage).toHaveURL(/\/settings\/models$/);
   const catalog = appPage.getByTestId("model-catalog");
-  await expect(catalog.getByRole("heading", { name: "可用模型目录" })).toBeVisible();
+  await expect(catalog.getByRole("heading", { name: "模型绑定目录" })).toBeVisible();
   await expect(connectionsHeading).toHaveCount(0);
   await expect(bindingsHeading).toHaveCount(0);
   await expect(appPage.getByTestId("connection-binding-editor")).toHaveCount(0);
@@ -61,4 +61,28 @@ test("settings hub opens independent sections without mixing their controls", as
   await expect(appPage).toHaveURL(/\/settings\/resources$/);
   await expect(connectionsHeading).toBeVisible();
   await expect(appPage.getByTestId("settings-migration-status")).toBeVisible();
+});
+
+test("keyboard checks account quota separately from model binding readiness", async ({ appPage, isMobile }) => {
+  test.skip(isMobile, "Desktop account handoff");
+  await open(appPage, "/settings");
+  const models = appPage.getByRole("link", { name: /模型与路由/ });
+  await models.focus();
+  await expect(models).toBeFocused();
+  await appPage.keyboard.press("Enter");
+  await expect(appPage).toHaveURL(/\/settings\/models$/);
+  const note = appPage.getByTestId("settings-section-note");
+  await expect(note).toContainText("绑定就绪不代表当前账户有额度");
+  const accounts = note.getByRole("link", { name: "查看账户额度" });
+  await accounts.focus();
+  await expect(accounts).toBeFocused();
+  await appPage.keyboard.press("Enter");
+  await expect(appPage).toHaveURL(/\/accounts$/);
+  await expect(appPage.getByText("健康筛查通过")).toBeVisible();
+  await expect(appPage.getByTestId("pool-account-codex")).toContainText("暂停派发");
+  const unknown = appPage.getByTestId("pool-account-openrouter");
+  await expect(unknown).toContainText("未知");
+  await expect(unknown).not.toContainText("0%");
+  await appPage.goBack();
+  await expect(note).toBeVisible();
 });

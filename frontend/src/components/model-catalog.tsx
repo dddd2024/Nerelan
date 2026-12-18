@@ -23,9 +23,8 @@ function costText(cost: ResourceOverview["equivalentCost"]): string {
 /**
  * The model and routing catalog (#1269, deliverables C and E).
  *
- * It is a read-only view of what the host can actually dispatch to: the
- * executor, the model id, whether the route is usable now, the host's own
- * outcome observation and the usage it recorded.
+ * It reports binding readiness and historical observations. Readiness is not
+ * a quota, account entitlement, or per-task admission verdict.
  *
  * Show sample counts, without treating raw outcomes as calibrated tiers.
  */
@@ -42,10 +41,10 @@ export function ModelCatalog() {
       <header className="flex flex-wrap items-start justify-between gap-2">
         <div className="min-w-0">
           <h2 id="model-catalog-heading" className="text-sm font-semibold text-ra-text">
-            可用模型目录
+            模型绑定目录
           </h2>
           <p className="mt-1 max-w-2xl text-xs leading-5 text-ra-text-secondary">
-            下面是主机当前可以派发的模型，以及它自己观测到的执行结果。
+            这里列出主机已配置的模型绑定及其历史执行结果。
             这里仅列出原始执行结果，不能据此推断不同任务类型的能力分级，
             所以这里不显示任何能力评分。
           </p>
@@ -67,7 +66,7 @@ export function ModelCatalog() {
 
       {overview && overview.resources.length === 0 && (
         <p className="mt-3 text-sm text-ra-text-tertiary" data-testid="model-catalog-empty">
-          主机还没有报告任何连接，所以没有可派发的模型。
+          主机还没有报告任何连接，暂无模型绑定。
         </p>
       )}
 
@@ -111,7 +110,7 @@ export function ModelCatalog() {
                             binding.usable ? "text-ra-accent" : "text-ra-text-tertiary",
                           )}
                         >
-                          {binding.usable ? "可派发" : "暂不可派发"}
+                          {binding.usable ? "绑定就绪" : "绑定未就绪"}
                         </span>
                         <span
                           data-testid={`catalog-evidence-${binding.bindingId}`}

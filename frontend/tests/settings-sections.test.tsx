@@ -90,7 +90,7 @@ describe("modular settings navigation", () => {
     }
   });
 
-  it("model page is a read-only dispatchable catalog and does not infer the executed model", async () => {
+  it("model page is a read-only binding catalog and does not infer actual eligibility", async () => {
     renderWithProviders(<SettingsPage section="models" />);
     expect(await screen.findByTestId("model-catalog")).toBeInTheDocument();
     expect(await screen.findByTestId("catalog-binding-coding-binding")).toBeInTheDocument();
@@ -102,6 +102,8 @@ describe("modular settings navigation", () => {
     expect(screen.queryByRole("button", { name: /新建绑定/ })).not.toBeInTheDocument();
     expect(screen.queryByRole("region", { name: "Magpie" })).not.toBeInTheDocument();
     expect(screen.getByTestId("settings-section-note")).toHaveTextContent("以运行记录为准");
+    expect(screen.getByRole("link", { name: "查看账户额度" })).toHaveAttribute("href", "/accounts");
+    expect(screen.getByTestId("settings-page")).not.toHaveTextContent("主机当前可以派发的模型");
     expect(screen.getByRole("link", { name: "高级：编辑绑定" })).toHaveAttribute("href", "/settings/advanced");
   });
 

@@ -94,12 +94,15 @@ describe("the usage diagnostics view", () => {
 });
 
 describe("the model catalog", () => {
-  it("shows what the host can dispatch and the evidence behind it", async () => {
+  it("keeps binding readiness separate from usage and outcome evidence", async () => {
     renderWithProviders(<ModelCatalog />);
 
     expect(screen.getByTestId("model-catalog")).toBeInTheDocument();
     const row = await screen.findByTestId("catalog-binding-coding-binding");
     expect(row).toHaveAttribute("data-evidence", "unproven");
+    expect(row).toHaveTextContent("绑定就绪");
+    expect(row).toHaveTextContent("Token 未知");
+    expect(row).not.toHaveTextContent("可派发");
     expect(screen.getByTestId("catalog-evidence-coding-binding")).toHaveTextContent(
       "未验证",
     );
