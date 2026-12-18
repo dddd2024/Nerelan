@@ -12,6 +12,7 @@ import pytest
 from reverse_agent.platform_v1.context_builder import (
     ContextBuilderError,
     build_context_packet,
+    executor_prompt_parts,
     render_context_packet,
 )
 from reverse_agent.platform_v1.control_store import PlatformControlStore
@@ -352,6 +353,134 @@ def test_native_goal_context_survives_reopen_and_reaches_real_subprocess(tmp_pat
     assert 'measured_context_packet_tokens' not in context
     assert records[-1].metadata['final_text']=='context verified'
     reopened._conn.close()
+
+
+@pytest.fixture
+def single_goal(tmp_path, repo):
+    from reverse_agent.platform_v1.functional_validation import freeze_contract
+    from reverse_agent.platform_v1.goal_service import GoalService
+
+    store = TaskStore(str(tmp_path / "single.db"))
+    control = PlatformControlStore(store)
+    service = GoalService(store=store, control_store=control)
+
+    def create(kind="codex", *, mode="single", criteria=(), edit=None, title=""):
+        goal = service.create({"objective": "Search 中文 and HTML.\nKeep the original links.",
+                               "title": title, "repository": REPO, "idempotency_key": "single",
+                               "executor_kind": kind, "orchestration_mode": mode})
+        goal = service.plan(goal.id, expected_revision=goal.revision, acceptance_criteria=criteria).goal
+        if edit:
+            goal = service.plan(goal.id, expected_revision=goal.revision, acceptance_criteria=criteria,
+                                tasks=[{**goal.tasks[0], **edit}]).goal
+        step = service._normalize_task(goal.tasks[0], seq=0)
+        task = store.create_task(title=service._execution_title(goal, step), repository=REPO,
+                                 executor_kind=kind, orchestration_mode="single", binding_ref="fixture")
+        control.link_goal_task(goal.id, goal_revision=goal.revision, plan_task_id=step.id,
+                               task_id=task.id, dependencies=(), seq=0)
+        freeze_contract(store, task, goal=goal, plan_task=step, base_commit=_head(repo))
+        return store, goal, task
+
+    yield create
+    store._conn.close()
+
+
+@pytest.mark.parametrize("kind", ["codex", "claude_code"])
+def test_single_native_prompt_reaches_stdin_once_with_constraints(single_goal, repo, tmp_path, monkeypatch, kind):
+    from reverse_agent.platform_v1 import goal_service
+    from reverse_agent.platform_v1.context_builder import durable_context_metadata
+    from reverse_agent.platform_v1.local_apps import APP_INSTRUCTION
+    from reverse_agent.platform_v1.opencode_executor import RoleContext, output_language_rule
+    if kind == "codex":
+        from test_codex_executor import fixture_executor, SUCCESS_SCRIPT
+    else:
+        from test_claude_executor import fixture_executor, SUCCESS_SCRIPT
+
+    monkeypatch.setattr(goal_service, "is_offline_app", lambda _: True)
+    store, goal, task = single_goal(kind)
+    store.add_evidence(task.id, category="LocalStart", label=task.execution_id, value="draft", status="APPROVED")
+    # Only the already approved instruction can determine what the agent must deliver.
+    monkeypatch.setattr(goal_service, "is_offline_app", lambda _: False)
+    capture = tmp_path / "stdin.txt"
+    script = ("import sys; from pathlib import Path; "
+              f"Path({str(capture)!r}).write_bytes(sys.stdin.buffer.read()); "
+              "Path('a.txt').write_bytes(b'updated\\n'); " + SUCCESS_SCRIPT)
+    executor, _ = fixture_executor(repo, _head(repo), script)
+    prepared = executor.prepare_worktree_once(task.id, tmp_path / "workspaces")
+    records = []
+    result = executor.execute_role_prepared(prepared, store, role_context=RoleContext("executor", task.id, prepared.worktree),
+                                            event_callback=lambda _, event: records.append(event))
+    assert result.success
+    prompt = capture.read_bytes().decode()
+    assert prompt.count(goal.objective) == 1 and prompt.count(APP_INSTRUCTION) == 1
+    assert "Continue from the selected local version" in prompt and "verify the actual diff" in prompt
+    assert output_language_rule() in prompt and "Do not commit, push, merge, access credentials" in prompt
+    assert all(key not in prompt for key in (task.id, goal.id, "plan_markdown", "spec_markdown", "history"))
+    context = prompt[prompt.index("\n\nDurable Context Packet"):]
+    assert json.loads(context.splitlines()[-1]) == {
+        "repository": REPO, "authority": "NONE", "acceptance_criteria": list(goal.acceptance_criteria[1:]),
+    }
+    [event] = [e for e in records if e["title"] == "Durable context rebuilt"]
+    assert event["metadata"] == durable_context_metadata(context, _head(repo))
+    assert store.get_task(task.id).title == task.title
+    assert PlatformControlStore(store).get_goal(goal.id) == goal
+
+
+def test_single_prompt_keeps_manual_criteria_scope_and_check_targets(single_goal, repo, monkeypatch):
+    from reverse_agent.platform_v1.durable_execution import _DurableFencedExecutorStore
+    from reverse_agent.platform_v1.opencode_executor import OpenCodeExecutor, RoleContext, build_prompt
+    checks = [{"profile_id": "python_pytest", "working_directory": "tests", "targets": ["test_search.py"]}]
+    criteria = ["清空后恢复全部结果", "Case insensitive for HTML"]
+    store, goal, task = single_goal("opencode", title="Offline list", criteria=criteria,
+                                   edit={"validation_checks": checks, "allowed_paths": ["search.py"]})
+    head = _head(repo)
+    lease = store._acquire_durable_lease(task_id=task.id, execution_id=task.execution_id, lease_owner="test")
+    store._set_worktree_identity(lease.run_id, str(repo), head, lease.owner, lease.epoch)
+    facade = _DurableFencedExecutorStore(store, lease.run_id, task.id, lease.owner, lease.epoch)
+    title, context = executor_prompt_parts(facade, task_id=task.id, workspace=repo, expected_head=head, title=task.title)
+    assert goal.title in title and title.count(goal.objective) == 1
+    assert "Leave tests/test_search.py unchanged" in title and "Modify only the approved paths search.py." in title
+    packet = json.loads(context.splitlines()[-1])
+    assert packet["acceptance_criteria"] == criteria
+    assert packet["focused_checks"] == [{"working_directory": "tests", "command": "python -m pytest test_search.py"}]
+    executor = OpenCodeExecutor(model_id="fixture/test", transport_kind="server")
+    monkeypatch.setattr(executor, "_run_server_executor_core", lambda **kwargs: kwargs["prompt"])
+    prompt = executor._run_executor_core(
+        task_id=task.id, store=facade, worktree=repo, base_sha=head, execution_id=task.execution_id,
+        cli_path="unused", is_cmd=False, event_callback=None, role_context=RoleContext("executor", task.id, repo),
+    )
+    assert prompt == build_prompt(title, str(repo)) + context
+    full = build_context_packet(store, task_id=task.id, workspace=repo, expected_head=head)
+    assert full["goal"]["plan_markdown"] == goal.plan_markdown and full["task"]["title"] == task.title
+
+
+@pytest.mark.parametrize("case", ["edited", "plan", "team", "retry", "research", "handoff"])
+def test_nonordinary_prompt_retains_complete_context(single_goal, repo, case):
+    from reverse_agent.platform_v1.context_builder import executor_context
+    store, goal, task = single_goal(mode="agent_team" if case == "team" else "single",
+                                   edit={"instruction": "Preserve this instruction"} if case == "edited" else None)
+    if case == "plan":
+        store._conn.execute("UPDATE platform_goals SET plan_markdown=plan_markdown || ? WHERE id=?",
+                            ("\nCustom plan requirement", goal.id))
+    elif case == "research":
+        store._conn.execute("INSERT INTO platform_research_goal_sources VALUES (?, ?, ?, ?, ?)",
+                            (goal.id, "campaign", REPO, 1, _head(repo)))
+    elif case == "retry":
+        store.add_event(task.id, event_type="VALIDATED", title="Original failure", metadata={"source_task_id": "prior"})
+    elif case == "handoff":
+        store.add_evidence(task.id, category="ContextHandoff", label="prior", value="handoff", status="APPROVED")
+    args = dict(task_id=task.id, workspace=repo, expected_head=_head(repo))
+    title, context = executor_prompt_parts(store, title=task.title, **args)
+    assert title == task.title and context == executor_context(store, **args)
+    assert goal.id in context and "plan_markdown" in context
+
+
+def test_single_prompt_still_checks_the_context_window(single_goal, repo):
+    from reverse_agent.platform_v1.task_runtime import ExecutorRuntimeError
+    store, _, task = single_goal()
+    store.add_event(task.id, event_type="MODEL_SELECTED", title="Small window",
+                    metadata={"context_window": 100, "context_need": 0})
+    with pytest.raises(ExecutorRuntimeError, match="model_context_window_exceeded"):
+        executor_prompt_parts(store, task_id=task.id, workspace=repo, expected_head=_head(repo), title=task.title)
 
 
 def test_durable_context_packet_blob_excludes_trailing_feedback():

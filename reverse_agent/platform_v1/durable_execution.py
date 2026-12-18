@@ -305,7 +305,7 @@ class _DurableFencedExecutorStore:
     - add_evidence(...)  : fenced evidence persistence
     - append_usage_observation(...) : fenced sanitized usage persistence
     - active_usage_reservation(...) : fenced reservation observation
-    - executor_context(...) : read-only, lease-bound context projection
+    - executor_context(...), executor_prompt_parts(...) : read-only, lease-bound projections
     - resume_chain(task_id) : read-only identity/session facts of the retry chain
 
     NO __getattr__ passthrough. All other TaskStore methods
@@ -350,8 +350,13 @@ class _DurableFencedExecutorStore:
                 del self._store._desktop_stops[self._task_id]
 
     def executor_context(self, *, task_id: str, workspace: Any, expected_head: str) -> str:
+        return self.executor_prompt_parts(task_id=task_id, workspace=workspace,
+                                          expected_head=expected_head, title="")[1]
+
+    def executor_prompt_parts(self, *, task_id: str, workspace: Any, expected_head: str,
+                              title: str) -> tuple[str, str]:
         """Project through the real store without exposing its mutation APIs."""
-        from .context_builder import executor_context
+        from .context_builder import executor_prompt_parts
         if task_id != self._task_id:
             raise TaskStoreError("durable_context_task_mismatch")
         with self._store._lock:
@@ -370,10 +375,10 @@ class _DurableFencedExecutorStore:
                         or expected_head != row["worktree_head_sha"]):
                     raise TaskStoreError("durable_context_lease_invalid")
             check()
-            text = executor_context(self._store, task_id=task_id, workspace=workspace,
-                                    expected_head=expected_head)
+            parts = executor_prompt_parts(self._store, task_id=task_id, workspace=workspace,
+                                          expected_head=expected_head, title=title)
             check()
-            return text
+            return parts
 
     def add_evidence(
         self,
