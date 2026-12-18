@@ -9,6 +9,7 @@ delivery_manifest.json, and persists a LocalDelivery evidence record.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -16,9 +17,10 @@ import re
 import subprocess
 import time
 import uuid
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
-from .run_store import TaskStore, TaskStoreError
+from .repository_workspace import git_identity_environment
+from .run_store import Task, TaskStore, TaskStoreError
 
 _PROTECTED_BRANCHES = frozenset({"main", "master"})
 _BRANCH_SAFE = re.compile(r"[^A-Za-z0-9._/-]+")
@@ -74,6 +76,7 @@ class LocalDeliveryResult:
 
 def _run_git(
     args: Sequence[str], *, cwd: Path, timeout: int = 60, text: bool = True,
+    env: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]:
     return subprocess.run(
         ["git", *args],
@@ -85,6 +88,7 @@ def _run_git(
         errors="replace" if text else None,
         timeout=timeout,
         check=False,
+        env=env,
     )
 
 
@@ -142,6 +146,136 @@ def _decode_excerpt(value: Any, limit: int = 1000) -> str:
     return str(value or "")[-limit:]
 
 
+def _valid_delivery_branch(branch: str) -> bool:
+    return (
+        bool(branch)
+        and branch not in _PROTECTED_BRANCHES
+        and not branch.startswith(("-", "refs/"))
+        and branch.startswith("nerelan/")
+        and ".." not in branch
+    )
+
+
+def _patch_matches_digest(path: Path, expected: str) -> bool:
+    try:
+        if path.is_symlink() or not path.is_file():
+            return False
+        with path.open("rb") as patch_file:
+            return hashlib.file_digest(patch_file, "sha256").hexdigest() == expected
+    except OSError:
+        return False
+
+
+def _replay_reclaimed_delivery(
+    store: TaskStore,
+    task: Task,
+    *,
+    goal_id: str,
+    worktree: Path,
+    repo: Path,
+    patch_path: Path,
+    manifest_path: Path,
+    branch: str,
+    validation_commands: Sequence[Sequence[str]],
+) -> LocalDeliveryResult | None:
+    """Read back a completed delivery only when its exact artifacts still exist."""
+    from .workspace_reclaim import PRESERVE_PREFIX
+
+    if task.status not in {"READY_FOR_REVIEW", "COMPLETED"} or worktree.name != task.id:
+        return None
+    if not _valid_delivery_branch(branch):
+        return None
+    receipts = [e for e in task.evidence_refs if e.get("category") == "LocalDelivery"]
+    if len(receipts) != 1:
+        return None
+    receipt = receipts[0]
+    commit = receipt.get("value")
+    if (receipt.get("status") != "DELIVERED" or receipt.get("label") != branch
+            or not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit)):
+        return None
+
+    try:
+        document = json.loads(receipt["detail"])
+        if not isinstance(document, dict) or any(document.get(key) != expected for key, expected in {
+            "task_id": task.id, "goal_id": goal_id, "repository": task.repository,
+            "branch": branch, "commit_sha": commit, "patch_path": str(patch_path),
+            "manifest_path": str(manifest_path),
+        }.items()):
+            return None
+        # Legacy receipts cannot attest to the original export. Do not infer the
+        # digest from the file or a fresh Git export after the checkout is gone.
+        patch_sha256 = document.pop("patch_sha256", None)
+        if not isinstance(patch_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", patch_sha256):
+            return None
+        if manifest_path.is_symlink() or not manifest_path.is_file():
+            return None
+        if json.loads(manifest_path.read_text(encoding="utf-8")) != document:
+            return None
+        required = [tuple(str(token) for token in row if str(token).strip())
+                    for row in validation_commands]
+        required = [row for row in required if row]
+        outcomes = tuple(ValidationCommandOutcome(**outcome) for outcome in document["validations"])
+        if (not required or any(not isinstance(outcome.command, list)
+                    or type(outcome.returncode) is not int or outcome.returncode != 0
+                    or type(outcome.duration_ms) is not int or outcome.duration_ms < 0
+                    or not isinstance(outcome.stdout_excerpt, str) or not isinstance(outcome.stderr_excerpt, str)
+                    for outcome in outcomes)
+                or [tuple(outcome.command) for outcome in outcomes] != required):
+            return None
+
+        env = {**git_identity_environment(), "GIT_NO_LAZY_FETCH": "1"}
+
+        def observe(*args: str) -> str:
+            result = _run_git(args, cwd=repo, env=env)
+            if result.returncode:
+                raise ValueError("delivery observation failed")
+            return result.stdout.rstrip("\n")
+
+        if (Path(observe("rev-parse", "--show-toplevel")).resolve() != repo
+                or observe("check-ref-format", "--branch", branch) != branch
+                or observe("rev-parse", "--verify", f"refs/heads/{branch}^{{commit}}") != commit):
+            return None
+        registered = observe("worktree", "list", "--porcelain", "-z").split("\0")
+        if any(Path(field[9:]).resolve() == worktree for field in registered if field.startswith("worktree ")):
+            return None
+        base, title, trailer = observe(
+            "show", "-s", "--format=%P%x00%s%x00%(trailers:key=Nerelan-Delivery-Branch,valueonly)", commit,
+        ).split("\0")
+        if (base != document["base_sha"] or title != f"nerelan({goal_id}): deliver task {task.id}"
+                or trailer != branch):
+            return None
+        reclaim_prefix = f"{PRESERVE_PREFIX}{task.id}/"
+        preserved = observe(
+            "for-each-ref", "--format=%(refname)%00%(objectname)%00%(parent)%00%(subject)", reclaim_prefix,
+        )
+        if not any(
+            ref == f"{reclaim_prefix}{oid[:12]}" and parents.split(" ", 1)[0] == commit
+            and subject == f"workspace reclaim: {task.id}"
+            for ref, oid, parents, subject in (line.split("\0") for line in preserved.splitlines())
+        ):
+            return None
+        changed = tuple(name for name in observe(
+            "diff-tree", "--no-commit-id", "--name-only", "--no-renames", "-r", "-z", commit,
+        ).split("\0") if name)
+        if not changed or list(changed) != document["changed_files"]:
+            return None
+        if not _patch_matches_digest(patch_path, patch_sha256):
+            return None
+        current = store.get_task(task.id)
+        if (current.status != task.status or current.repository != task.repository
+                or current.execution_id != task.execution_id
+                or [e for e in current.evidence_refs if e.get("category") == "LocalDelivery"] != receipts):
+            return None
+    except (OSError, RuntimeError, KeyError, ValueError, TypeError, subprocess.SubprocessError, TaskStoreError):
+        return None
+    return LocalDeliveryResult(
+        "DELIVERED", "local_delivery_succeeded", goal_id, task.id, task.repository,
+        branch, commit, str(patch_path), str(manifest_path), changed,
+        tuple(ValidationCommandOutcome(tuple(x.command), x.returncode, x.duration_ms,
+                                       x.stdout_excerpt, x.stderr_excerpt) for x in outcomes),
+    )
+
+
 def deliver_local_workspace(
     store: TaskStore,
     *,
@@ -180,6 +314,15 @@ def deliver_local_workspace(
     manifest_path = delivery_dir / f"{task_id}.manifest.json"
 
     if not wt.exists() or not wt.is_dir():
+        if not wt.exists() and not Path(worktree_path).is_symlink() and not (out_root / goal_id).is_symlink():
+            replay = _replay_reclaimed_delivery(
+                store, task, goal_id=goal_id, worktree=wt, repo=repo,
+                patch_path=patch_path, manifest_path=manifest_path,
+                branch=(target_branch or _default_delivery_branch(goal_id, task_id)).strip(),
+                validation_commands=validation_commands,
+            )
+            if replay is not None:
+                return replay
         return LocalDeliveryResult("FAILED", "worktree_missing", goal_id, task_id, task.repository)
 
     # Confine worktree_path: must be a detached linked worktree of repo_dir, never main checkout (or subdir) or unrelated repo.
@@ -199,14 +342,7 @@ def deliver_local_workspace(
 
     # Restrict delivery branches strictly to the nerelan/ namespace and validate ref format.
     branch = (target_branch or _default_delivery_branch(goal_id, task_id)).strip()
-    if (
-        not branch
-        or branch in _PROTECTED_BRANCHES
-        or branch.startswith("-")
-        or branch.startswith("refs/")
-        or not branch.startswith("nerelan/")
-        or ".." in branch
-    ):
+    if not _valid_delivery_branch(branch):
         return LocalDeliveryResult("FAILED", "protected_or_invalid_delivery_branch", goal_id, task_id, task.repository)
     ref_ok = _run_git(["check-ref-format", "--branch", branch], cwd=repo)
     if ref_ok.returncode != 0:
@@ -238,6 +374,7 @@ def deliver_local_workspace(
 
     recorded = next((ev for ev in task.evidence_refs if ev.get("category") == "LocalDelivery"), None)
     prior_manifest = None
+    patch_sha256: str | None = None
     outcomes: list[ValidationCommandOutcome] = []
     if recorded is not None or manifest_path.exists():
         try:
@@ -250,6 +387,12 @@ def deliver_local_workspace(
             }.items()):
                 return LocalDeliveryResult("FAILED", "delivery_identity_changed", goal_id, task_id, task.repository)
             if recorded is not None:
+                if "patch_sha256" in prior_manifest:
+                    patch_sha256 = prior_manifest.pop("patch_sha256")
+                    if not isinstance(patch_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", patch_sha256):
+                        return LocalDeliveryResult(
+                            "FAILED", "delivery_manifest_invalid", goal_id, task_id, task.repository,
+                        )
                 outcomes = [ValidationCommandOutcome(**item) for item in prior_manifest["validations"]]
         except (AttributeError, KeyError, OSError, TypeError, ValueError):
             return LocalDeliveryResult("FAILED", "delivery_manifest_invalid", goal_id, task_id, task.repository)
@@ -457,20 +600,28 @@ def deliver_local_workspace(
                 validations=tuple(outcomes),
             )
 
-    # 4. Export unified patch + per-task manifest atomically (never overwrites sibling tasks).
-    patch_res = _run_git(["format-patch", "-1", commit_sha, "--stdout"], cwd=wt, text=False)
-    if patch_res.returncode != 0:
-        return LocalDeliveryResult(
-            "FAILED",
-            "patch_export_failed",
-            goal_id,
-            task_id,
-            task.repository,
-            branch=branch,
-            commit_sha=commit_sha,
-            changed_files=changed,
-            validations=tuple(outcomes),
-        )
+    # 4. Preserve a recorded export. With a checkout present, a missing or
+    # changed patch can be restored only if Git reproduces the attested bytes.
+    # A legacy receipt keeps the prior export behavior, without digest backfill.
+    patch_bytes: bytes | None = None
+    if patch_sha256 is None or not _patch_matches_digest(patch_path, patch_sha256):
+        patch_res = _run_git(["format-patch", "-1", commit_sha, "--stdout"], cwd=wt, text=False)
+        exported_sha256 = hashlib.sha256(patch_res.stdout).hexdigest()
+        if (patch_res.returncode or not patch_res.stdout
+                or (patch_sha256 is not None and exported_sha256 != patch_sha256)):
+            return LocalDeliveryResult(
+                "FAILED",
+                "patch_export_failed",
+                goal_id,
+                task_id,
+                task.repository,
+                branch=branch,
+                commit_sha=commit_sha,
+                changed_files=changed,
+                validations=tuple(outcomes),
+            )
+        patch_bytes = patch_res.stdout
+        patch_sha256 = exported_sha256
 
     manifest = prior_manifest if recorded is not None else {
         "goal_id": goal_id,
@@ -488,7 +639,8 @@ def deliver_local_workspace(
     }
     manifest_bytes = (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
     try:
-        _atomic_write_bytes(patch_path, patch_res.stdout)
+        if patch_bytes is not None:
+            _atomic_write_bytes(patch_path, patch_bytes)
         _atomic_write_bytes(manifest_path, manifest_bytes)
     except OSError:
         return LocalDeliveryResult(
@@ -505,7 +657,8 @@ def deliver_local_workspace(
                 label=branch,
                 value=commit_sha,
                 status="DELIVERED",
-                detail=json.dumps(manifest, ensure_ascii=False),
+                # Keep the attestation in the durable receipt, not the exported manifest.
+                detail=json.dumps({**manifest, "patch_sha256": patch_sha256}, ensure_ascii=False),
             )
         except TaskStoreError:
             return LocalDeliveryResult(
