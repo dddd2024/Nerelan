@@ -186,7 +186,7 @@ def _governance_enum(
 
 def _map_task_to_frontend(task: Mapping[str, Any]) -> dict[str, Any]:
     from .functional_validation import functional_evidence
-    functional = functional_evidence(task)
+    functional = functional_evidence(task, include_check_targets=True)
     state = _map_task_status_to_frontend_state(str(_map_task_field(task, "status", "")))
     failure_class = str(_map_task_field(task, "failure_classification", "") or "")
     validation_exit_code = _map_task_field(task, "validation_exit_code", None)
