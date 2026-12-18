@@ -197,7 +197,17 @@ def _guard_entries(source: Callable[[], Any] | None) -> list[dict[str, Any]]:
     except Exception:  # noqa: BLE001 - the log is an extra
         return []
     keys = ("at", "role", "binding_id", "decision", "reason", "window", "switched_to")
-    return [{key: entry.get(key) for key in keys} for entry in (entries or [])[:20] if isinstance(entry, Mapping)]
+    extra_keys = ("until", "limit_kind", "owner_notice")
+    result = []
+    for entry in (entries or [])[:20]:
+        if not isinstance(entry, Mapping):
+            continue
+        row = {key: entry.get(key) for key in keys}
+        for key in extra_keys:
+            if entry.get(key):
+                row[key] = entry[key]
+        result.append(row)
+    return result
 
 
 def _correlation(resources: list[dict[str, Any]],

@@ -35,18 +35,30 @@ OVERLOAD_RE = re.compile(r"at capacity|overloaded|server (?:is )?busy|api_error_
 _NOT_OVERLOAD_CLASS = re.compile(r"limit|quota|rate|429|unavailable|refus|no_willing|policy", re.I)
 OVERLOADED = "provider_overloaded"
 
+# Shared rate-limit/quota/restriction refusal patterns reused by quota_guard (#1944)
+# and OpenCode/probe rate-limit detection (#1937, #1942).
+SHORT_WINDOW_LIMIT_PATTERN = (
+    r"\b(?:rpm|tpm)(?:/(?:rpm|tpm))?\s*(?:exhausted|limit)"
+    r"|inference\s+exceeds\s+(?:tpm|rpm)(?:/(?:tpm|rpm))?\s+limit"
+    r"|请求频率超限|频率超限|超出频率限制|调用频率超限|并发(?:数)?超限"
+)
+PERIODIC_QUOTA_PATTERN = (
+    r"\b(?:free\s+)?usage\s+limit\s+reached\b|\bout\s+of\s+its\s+allowance\b"
+    r"|\brequests?\s+(?:have\s+|has\s+)?exceeded\s+(?:the\s+|your\s+)?quota\b"
+)
+ACCOUNT_RESTRICTED_PATTERN = r"调用功能已暂时受限|账号存在异常调用"
+
 # Recognize an account's rate-limit reply in an executor error or an OpenCode
 # retry event, including Magpie's generic exit diagnostics and bilingual CN/EN RPM/TPM limits.
 _PROVIDER_RATE_LIMIT_REPLY_RE = re.compile(
     r"^(?:too many requests\b|rate[ _-]limit(?:ed)?\b|(?:(?:http|status)[ :=]+)?429\b)"
-    r"|status=429\b|\(429\b|\b(?:rpm|tpm)(?:/(?:rpm|tpm))? (?:exhausted|limit)"
-    r"|\b(?:free\s+)?usage\s+limit\s+reached\b|\bout\s+of\s+its\s+allowance\b"
-    r"|inference\s+exceeds\s+(?:tpm|rpm)(?:/(?:tpm|rpm))?\s+limit"
+    r"|status=429\b|\(429\b|\(http\s+429\b"
     # Wordings seen behind 35-min "stalls" on prod (#1937): OpenCode retried them
     # silently because none matched. Trae CN quota, the gateway's "(HTTP 429, ...)"
     # suffix, and a provider's temporary account restriction.
-    r"|\(http\s+429\b|\brequests?\s+(?:have\s+|has\s+)?exceeded\s+(?:the\s+|your\s+)?quota\b"
-    r"|请求频率超限|频率超限|超出频率限制|调用频率超限|并发(?:数)?超限|调用功能已暂时受限|账号存在异常调用",
+    + "|" + SHORT_WINDOW_LIMIT_PATTERN
+    + "|" + PERIODIC_QUOTA_PATTERN
+    + "|" + ACCOUNT_RESTRICTED_PATTERN,
     re.IGNORECASE,
 )
 
