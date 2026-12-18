@@ -1,9 +1,9 @@
 {
-  "name": "reverse-agent-frontend",
+  "name": "nerelan-frontend",
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "reverse-agent Frontend V1 — OpenHands-adapted permission policy prototype",
+  "description": "Nerelan desktop interface for local coding tasks, verification and saved versions",
   "license": "MIT",
   "engines": {
     "node": ">=22.22.0"

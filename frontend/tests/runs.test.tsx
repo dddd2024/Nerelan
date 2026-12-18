@@ -218,7 +218,7 @@ describe("Agent Runs page", () => {
     const pr = screen.getByTestId("run-pr-task-demo-1");
     expect(pr).toHaveAttribute(
       "href",
-      "https://github.com/dddd2024/reverse-agent/pull/97",
+      "https://github.com/dddd2024/Nerelan/pull/97",
     );
     expect(pr.textContent).toContain("#97");
 
