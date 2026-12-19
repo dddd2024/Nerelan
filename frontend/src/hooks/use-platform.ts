@@ -18,6 +18,7 @@ import {
   createGoalDraft,
   type StartGoalInput,
 } from "@/lib/goal-start-operation";
+import { projectVersionsKey } from "@/lib/project-client";
 
 export function usePlatformStatus() {
   return useQuery({
@@ -176,6 +177,7 @@ function useGoalSubmission(submit: typeof startGoal) {
       void queryClient.invalidateQueries({ queryKey: ["goals"] });
       void queryClient.invalidateQueries({ queryKey: ["goals", goal.id] });
       void queryClient.invalidateQueries({ queryKey: ["platform", "status"] });
+      void queryClient.invalidateQueries({ queryKey: projectVersionsKey(goal.repository), exact: true });
       // Starting a Goal can materialize new Tasks outside the current route.
       void queryClient.invalidateQueries({ queryKey: ["tasks"] });
     },

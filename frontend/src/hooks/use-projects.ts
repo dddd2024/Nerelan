@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   deliverLocalTask,
   fetchProjectCatalog,
+  projectVersionsKey,
   chooseLocalProject,
   type RegisteredProjectCatalog,
   LocalDeliveryRefusal,
@@ -46,7 +47,7 @@ export function useDeliverLocal() {
     onSettled: async (_receipt, _error, { taskId, repository }) => {
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ["tasks", taskId] }),
-        queryClient.invalidateQueries({ queryKey: ["project-versions", repository] }),
+        queryClient.invalidateQueries({ queryKey: projectVersionsKey(repository), exact: true }),
       ]);
     },
   });

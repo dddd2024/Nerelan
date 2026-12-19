@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { useLocation } from "react-router";
-import { act, screen, waitFor } from "@testing-library/react";
+import { MemoryRouter, useLocation } from "react-router";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { renderWithProviders } from "./test-utils";
 import * as client from "@/lib/platform-client";
@@ -433,4 +434,41 @@ describe("owner window acknowledgement", () => {
     expect(screen.getByTestId("location")).toHaveTextContent("/approvals");
     expect(screen.queryByTestId("start-pending")).not.toBeInTheDocument();
   });
+});
+
+it.each(["activation", "confirmed readback"] as const)("refreshes only the owning project after %s", async mode => {
+  const queryClient = new QueryClient({ defaultOptions: {
+    queries: { staleTime: Infinity, gcTime: Infinity, retry: false },
+  } });
+  const own = ["project-versions", LOCAL.repository];
+  const other = ["project-versions", "local/other"];
+  queryClient.setQueryData(own, { unfinished: ["planned"] });
+  queryClient.setQueryData(other, { unfinished: [] });
+  const activate = lostReply();
+  if (mode === "activation") activate.mockResolvedValue({ id: "window-1" } as client.PlatformWindow);
+  const read = vi.spyOn(client, "fetchGoal").mockResolvedValueOnce(LOCAL).mockResolvedValueOnce(RUNNING);
+  const view = render(<QueryClientProvider client={queryClient}>
+    <MemoryRouter initialEntries={["/approvals"]}><Confirmation goal={LOCAL} /></MemoryRouter>
+  </QueryClientProvider>);
+  try {
+    await waitFor(() => expect(screen.getByTestId("start-button")).toBeEnabled());
+    expect(queryClient.getQueryState(own)?.isInvalidated).toBe(false);
+    await userEvent.click(screen.getByTestId("start-button"));
+    if (mode === "confirmed readback") {
+      await screen.findByTestId("start-pending");
+      expect(queryClient.getQueryState(own)?.isInvalidated).toBe(false);
+      await userEvent.click(screen.getByTestId("start-check"));
+      await screen.findByTestId("start-check-notice");
+      expect(queryClient.getQueryState(own)?.isInvalidated).toBe(false);
+      await userEvent.click(screen.getByTestId("start-check"));
+    }
+    await waitFor(() => expect(screen.getByTestId("location")).toHaveTextContent("/?goal=goal-x"));
+    expect(queryClient.getQueryState(own)?.isInvalidated).toBe(true);
+    expect(queryClient.getQueryState(other)?.isInvalidated).toBe(false);
+    expect(activate).toHaveBeenCalledTimes(1);
+    expect(read).toHaveBeenCalledTimes(mode === "activation" ? 0 : 2);
+  } finally {
+    view.unmount();
+    queryClient.clear();
+  }
 });

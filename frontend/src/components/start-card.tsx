@@ -1,3 +1,4 @@
+import { projectVersionsKey } from "@/lib/project-client";
 import { useEffect, useState } from "react";
 import { useQuery, useMutation, useMutationState, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router";
@@ -145,8 +146,12 @@ function PlanStart({ goal, localFolder }: StartProps) {
     filters: { mutationKey: activationKey, exact: true },
     select: ({ state }) => isAmbiguousActivationError(state.error) ? "unconfirmed" : state.status,
   }).at(-1);
+  const refreshProjectVersions = () => {
+    void queryClient.invalidateQueries({ queryKey: projectVersionsKey(goal.repository), exact: true });
+  };
   const start = useMutation({
     mutationKey: activationKey,
+    onSuccess: refreshProjectVersions,
     mutationFn: async () => {
       const window = await activateOwnerWindow(card!.request, report!.card_digest!);
       if (typeof window?.id !== "string" || !window.id.trim()) {
@@ -169,7 +174,11 @@ function PlanStart({ goal, localFolder }: StartProps) {
   const pending = last === "unconfirmed" || isAmbiguousActivationError(start.error);
   const locked = pending || last === "pending" || last === "success" || start.isPending || start.isSuccess;
   // A manual GET must not reuse a cached Goal or an in-flight read from before Start.
-  const check = useMutation({ mutationFn: () => fetchGoal(goal.id), retry: false });
+  const check = useMutation({
+    mutationFn: () => fetchGoal(goal.id),
+    retry: false,
+    onSuccess: (fresh) => { if (confirmsLaunch(fresh, goal)) refreshProjectVersions(); },
+  });
   const openGoal = () => {
     void queryClient.invalidateQueries({ queryKey: ["goals"] });
     void queryClient.invalidateQueries({ queryKey: ["platform"] });
