@@ -1,6 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { act, screen, waitFor } from "@testing-library/react";
+import { act, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter, Route, Routes } from "react-router";
+import { TasksPage } from "@/routes/tasks";
+import { TaskDetailPage } from "@/routes/task-detail";
 import { renderWithProviders } from "./test-utils";
 import { GoalReviewEditor } from "@/components/goal-review-editor";
 import type { PlatformGoal } from "@/lib/platform-client";
@@ -281,6 +285,86 @@ describe("Task detail local delivery", () => {
     await userEvent.setup().click(screen.getByText("查看通过的项目"));
     expect(screen.getByText("打开网页")).toBeVisible();
   });
+
+  it("reopens the same saved task after a warm inbox read fails", async () => {
+    const client = new QueryClient({ defaultOptions: {
+      queries: { retry: false, retryDelay: 0, staleTime: Infinity, refetchOnWindowFocus: false },
+    } });
+    const saved = { ...DELIVERED, first_version: true };
+    const task = taskResponse({ evidence: [{
+      id: "saved", category: "LocalDelivery", label: saved.branch,
+      value: saved.commit_sha, status: "info", detail: JSON.stringify(saved),
+    }] });
+    const other = taskResponse({ id: "task-other", repository: "local-owner/other",
+      frontend_task: { id: "task-other", title: "Other project task", state: "READY_FOR_HUMAN" } });
+    const current = { task_id: TASK_ID, goal_id: null, title: "Saved offline page",
+      commit_sha: saved.commit_sha, base_sha: "b".repeat(40), checked: true,
+      number: 1, file_count: 1, updated_at: "2026-12-16T02:00:00Z" };
+    let fail = false;
+    const writes: string[] = [];
+    const reads: number[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(String(input));
+      if ((init?.method ?? "GET") !== "GET") {
+        writes.push(url.pathname);
+        throw new Error("unexpected write");
+      }
+      switch (url.pathname) {
+        case "/api/tasks":
+          reads.push(fail ? 503 : 200);
+          return fail ? jsonResponse({}, 503) : jsonResponse({ tasks: [task, other] });
+        case "/api/tasks/" + TASK_ID: return jsonResponse(task);
+        case "/api/projects": return jsonResponse({ ...PROJECTS, can_choose_local: true });
+        case "/api/projects/versions": return jsonResponse({
+          repository: LOCAL_REPO, current, original: null, older: [], unfinished: [], unavailable: 0,
+        });
+        case "/api/platform/status": return jsonResponse({}, 503);
+        default: throw new Error("unexpected GET " + url.pathname);
+      }
+    }));
+    const user = userEvent.setup();
+    const view = render(<QueryClientProvider client={client}>
+      <MemoryRouter initialEntries={["/tasks?repository=" + encodeURIComponent(LOCAL_REPO)]}>
+        <Routes>
+          <Route path="/tasks" element={<TasksPage />} />
+          <Route path="/tasks/:taskId" element={<TaskDetailPage />} />
+        </Routes>
+      </MemoryRouter>
+    </QueryClientProvider>);
+    try {
+      const version = within(await screen.findByRole("region", { name: "当前版本" }));
+      const href = "/tasks/" + TASK_ID;
+      expect(version.getByRole("link", { name: "查看改动" })).toHaveAttribute("href", href);
+      const summary = screen.getByText("查看这个项目的任务记录");
+      await user.click(summary);
+      await screen.findByTestId("task-card-" + TASK_ID);
+      fail = true;
+      await act(async () => { await client.invalidateQueries({ queryKey: ["tasks"], exact: true }); });
+      const inbox = within(screen.getByTestId("task-inbox"));
+      expect(await inbox.findByRole("alert")).toHaveTextContent("HTTP 503");
+      expect(inbox.queryByTestId("task-card-" + TASK_ID)).toBeNull();
+      expect(version.getByRole("link", { name: "查看改动" })).toHaveAttribute("href", href);
+      const retry = inbox.getByRole("button", { name: "重试" });
+      fail = false;
+      summary.focus();
+      await user.tab();
+      expect(retry).toHaveFocus();
+      await user.keyboard("{Enter}");
+      const card = await inbox.findByTestId("task-card-" + TASK_ID);
+      expect(card).toHaveAttribute("href", href);
+      expect(inbox.queryByTestId("task-card-task-other")).toBeNull();
+      await user.click(card);
+      expect(await screen.findByTestId("local-delivery-receipt")).toHaveAttribute("data-status", "DELIVERED");
+      expect(screen.getByTestId("local-delivery-branch")).toHaveTextContent(saved.commit_sha.slice(0, 8));
+      expect(screen.getByTestId("local-delivery-manifest-path")).toHaveTextContent(saved.manifest_path);
+      expect(reads).toEqual([200, 503, 503, 200]);
+      expect(writes).toEqual([]);
+    } finally {
+      view.unmount();
+      client.clear();
+    }
+  });
+
 
   it("trials the saved web tool and reuses the version editor without an empty original", async () => {
     const { fetchMock, deliverBodies } = stubHost({
