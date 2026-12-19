@@ -107,3 +107,78 @@ test("handles reversed results and counts without assuming a non-priority findin
     切换优先和全部: "untested", 优先项计数: "passed" });
   expect((await results(html.replace("dialogue+blanks", "99"))).优先项计数).toBe("failed");
 });
+
+function delayedTextReview({
+  busy = false, splitOnly = false, transientEmpty = false, prefilled = false,
+  alwaysEmpty = false, noOp = false, noSurface = false, earlyIdle = false, conflictingStatus = false,
+} = {}) {
+  const sayings = ["作为一个 AI 助手", "当然可以，以下是"];
+  const items = prefilled ? sayings.map(s => "<li>对话残留 " + s + "</li>").join("") : "";
+  const script = [
+    "const sayings = " + JSON.stringify(sayings) + ";",
+    "const list = document.querySelector('ol');",
+    "const status = document.querySelector('p');",
+    "let submitted = 0;",
+    "document.querySelector('button').onclick = () => {",
+    "  const input = document.querySelector('textarea').value;",
+    "  const first = submitted++ === 0;",
+    "  if (" + noOp + ") return;",
+    "  if (" + busy + ") list.setAttribute('aria-busy', 'true');",
+    "  if (" + transientEmpty + " && !first) {",
+    "    list.replaceChildren(); status.textContent = '未检出';",
+    "    if (" + earlyIdle + ") setTimeout(() => list.setAttribute('aria-busy', 'false'), 50);",
+    "  }",
+    "  const show = () => {",
+    "    const matches = " + alwaysEmpty + " ? [] : " + transientEmpty +
+      " && !first ? sayings : sayings.filter(s => input.split('\\n').some(line => line.includes(s)));",
+    "    list.replaceChildren(...matches.map(s => {",
+    "      const li = document.createElement('li'); li.textContent = '对话残留 ' + s; return li;",
+    "    }));",
+    "    status.textContent = matches.length && !" + conflictingStatus + " ? '有结果' : '未检出';",
+    "    if (" + busy + ") list.setAttribute('aria-busy', 'false');",
+    "  };",
+    "  if (" + splitOnly + " && first) show(); else setTimeout(show, " + (earlyIdle ? 550 : 250) + ");",
+    "};",
+  ].join("\n");
+  return "<body><textarea></textarea><button>开始检查</button>" +
+    "<ol" + (noSurface ? "" : ' aria-label="检查结果"') + ">" + items + "</ol>" +
+    "<p" + (noSurface ? "" : ' role="status"') + ">" + (prefilled ? "有结果" : "未检出") + "</p>" +
+    "<script>" + script + "</script></body>";
+}
+
+test("waits for asynchronous same-line and split-line evidence", async ({ browser }) => {
+  for (const options of [{ busy: true }, { splitOnly: true }, {}]) {
+    const result = await tryPage(browser, delayedTextReview(options), "按行检查对话残留");
+    expect(result.slice(1, 3).map((r: { state: string }) => r.state)).toEqual(["passed", "passed"]);
+  }
+});
+
+test("does not pass on a transient empty result, real empty result or stalled control", async ({ browser }) => {
+  const run = (o: Parameters<typeof delayedTextReview>[0]) =>
+    tryPage(browser, delayedTextReview(o), "按行检查对话残留");
+  const wrong = await run({ splitOnly: true, transientEmpty: true });
+  expect(wrong[1].state).toBe("passed");
+  expect(wrong[2]).toMatchObject({ state: "failed", detail: expect.stringContaining("没能确认分行检查已更新") });
+  const prematureIdle = await run({ busy: true, transientEmpty: true, earlyIdle: true });
+  expect(prematureIdle[1].state).toBe("passed");
+  expect(prematureIdle[2]).toMatchObject({ state: "failed", detail: expect.stringContaining("实际误报了 2 条") });
+  const empty = await run({ busy: true, alwaysEmpty: true });
+  expect(empty[1]).toMatchObject({ state: "failed", detail: "没有准确标出两处对话用语。" });
+  const inconsistent = await run({ busy: true, conflictingStatus: true });
+  expect(inconsistent[1].state).toBe("failed");
+  expect(inconsistent[2].state).toBe("untested");
+  const stalled = await run({ noOp: true });
+  expect(stalled[1]).toMatchObject({ state: "failed", detail: expect.stringContaining("没能确认") });
+  const unobservable = await run({ noOp: true, noSurface: true });
+  expect(unobservable.slice(1, 3).map((r: { state: string }) => r.state)).toEqual(["untested", "untested"]);
+});
+
+test("credits an identical visible result only after an observable completion", async ({ browser }) => {
+  const run = (busy: boolean) =>
+    tryPage(browser, delayedTextReview({ busy, prefilled: true }), "按行检查对话残留");
+  const confirmed = await run(true);
+  expect(confirmed.slice(1, 3).map((r: { state: string }) => r.state)).toEqual(["passed", "passed"]);
+  const unconfirmed = await run(false);
+  expect(unconfirmed[1]).toMatchObject({ state: "failed", detail: expect.stringContaining("没能确认") });
+  expect(unconfirmed[2].state).toBe("untested");
+});
