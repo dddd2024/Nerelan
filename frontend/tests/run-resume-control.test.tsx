@@ -76,6 +76,37 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+it.each([
+  ["SINGLE_DISPATCH_RECEIPT_EXISTS", "这次调用已有记录，当前无法手动再次派发。"],
+  ["QUOTA_RESUME_REQUIRES_READMISSION", "这次运行在等待重新通过额度检查，暂不支持手动恢复。"],
+  ["QUOTA_RESUME_ALREADY_STARTED", "上次额度恢复已开始，结果尚未核对，不能手动再发一次。"],
+  ["RESUME_ARTIFACT_CONTRACT_INVALID", "保存的任务交付约定无法核对，暂不能恢复。"],
+])("explains the trusted resume blocker %s without posting", async (reason, explanation) => {
+  vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "true");
+  const run = resumeRunFixture("task-resume-blocker");
+  run.status = "INTERRUPTED";
+  run.controls.resume.availability = "UNAVAILABLE";
+  run.controls.resume.reason_code = reason;
+  const post = vi.fn();
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (init?.method === "POST") post();
+    if (url.endsWith("/api/runs")) return jsonResponse({ runs: [run] });
+    if (url.endsWith("/api/runs/task-resume-blocker")) return jsonResponse(run);
+    return jsonResponse({ error: "not found" }, 404);
+  }));
+
+  const user = userEvent.setup();
+  renderWithProviders(<RunsPage />);
+  await user.click(await screen.findByTestId("run-toggle-task-resume-blocker"));
+  await user.click(await screen.findByText("恢复运行 · 不可用"));
+  const resume = screen.getByRole("button", { name: "恢复运行" });
+  expect(resume).toBeDisabled();
+  expect(resume).toHaveAccessibleDescription(explanation);
+  await user.click(resume);
+  expect(post).not.toHaveBeenCalled();
+});
+
 describe("Agent Runs durable Resume control", () => {
   it("trusts only the server descriptor, requires confirmation, and never posts early", async () => {
     vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "true");
