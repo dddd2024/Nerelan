@@ -1010,6 +1010,67 @@ def test_dev_up_five_consecutive_runs_are_idempotent(tmp_path: Path) -> None:
 
 
 @requires_windows_powershell
+@pytest.mark.parametrize("trailing_separator", [False, True])
+def test_desktop_shortcut_passes_spaced_unicode_checkout_to_dev_up(
+    tmp_path: Path, trailing_separator: bool,
+) -> None:
+    # Run the shortcut's real process invocation, without its WinForms startup.
+    starter = ROOT / "scripts/windows/Start-Nerelan.ps1"
+    repo = tmp_path / "Nerelan repo 启动"
+    repo.mkdir()
+    dev_up = repo / "dev-up.ps1"
+    dev_up.write_text(
+        "param([Parameter(Mandatory=$true)][string]$RepoDir)\n"
+        "@{script_path=$PSCommandPath; repo_dir=$RepoDir} | ConvertTo-Json -Compress | "
+        "Set-Content -LiteralPath (Join-Path $PSScriptRoot 'received.json') -Encoding UTF8\n",
+        encoding="ascii",
+    )
+    harness = tmp_path / "shortcut-process.ps1"
+    harness.write_text(
+        r"""
+param([string]$Starter, [string]$RepoDir)
+$ErrorActionPreference = 'Stop'
+$tokens = $null; $errors = $null
+$tree = [System.Management.Automation.Language.Parser]::ParseFile(
+    $Starter, [ref]$tokens, [ref]$errors)
+if ($errors.Count) { throw 'Start-Nerelan parse failed' }
+$assignment = @($tree.EndBlock.Statements | Where-Object {
+    $_ -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+    $_.Left.Extent.Text -eq '$process' -and
+    $_.Right.PipelineElements.Count -eq 1 -and
+    $_.Right.PipelineElements[0].GetCommandName() -eq 'Start-Process'
+})
+if ($assignment.Count -ne 1) { throw 'expected one launcher child invocation' }
+$devUp = Join-Path $RepoDir 'dev-up.ps1'
+$log = Join-Path $RepoDir 'launcher.log'
+. ([scriptblock]::Create($assignment[0].Extent.Text))
+$null = $process.Handle
+if (-not $process.WaitForExit(15000)) {
+    $process.Kill()
+    throw 'launcher child timed out'
+}
+if ($process.ExitCode -ne 0) {
+    Get-Content -LiteralPath "$log.err" -ErrorAction SilentlyContinue | Write-Output
+    throw "launcher child exited $($process.ExitCode)"
+}
+""",
+        encoding="ascii",
+    )
+    repo_arg = str(repo) + ("\\" if trailing_separator else "")
+    result = subprocess.run(
+        [
+            _WINDOWS_PS_HOST, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+            "-File", str(harness), str(starter), repo_arg,
+        ],
+        capture_output=True, text=True, encoding="oem", errors="replace", timeout=30,
+    )
+    assert result.returncode == 0, f"{result.stdout}\n{result.stderr}"
+    assert json.loads((repo / "received.json").read_text(encoding="utf-8-sig")) == {
+        "script_path": str(dev_up), "repo_dir": repo_arg,
+    }
+
+
+@requires_windows_powershell
 def test_desktop_launcher_five_runs_from_spaced_unicode_path(tmp_path: Path) -> None:
     """The real .bat entrypoint must work repeatedly from a realistic Windows path."""
     repo, env, ports = _setup_stub_stack(tmp_path, repo_name="repo space 启动")
