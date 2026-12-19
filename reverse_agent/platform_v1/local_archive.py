@@ -54,11 +54,7 @@ def archive_stale_items(
 
     for dirpath, dirnames, filenames in os.walk(root_path, followlinks=False):
         current = Path(dirpath)
-        rel_dir = current.relative_to(root_path)
-        if not rel_dir.parts:
-            dirnames[:] = [d for d in dirnames if d not in _SKIP_TOP_DIRS and not (current / d).is_symlink()]
-        else:
-            dirnames[:] = [d for d in dirnames if d != ARCHIVE_DIR_NAME and not (current / d).is_symlink()]
+        dirnames[:] = [d for d in dirnames if d not in _SKIP_TOP_DIRS and not (current / d).is_symlink()]
         for name in filenames:
             src = current / name
             if src.is_symlink() or not src.is_file():

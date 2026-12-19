@@ -31,10 +31,22 @@ def test_archive_moves_only_stale_files_and_restores_safely(tmp_path: Path) -> N
     fresh_file.write_text("fresh note", encoding="utf-8")
     os.utime(fresh_file, (now - 5 * 86_400, now - 5 * 86_400))
 
+    # Nested protected directories (.git, node_modules) must never be archived.
+    nested_git = tmp_path / "child" / ".git" / "config"
+    nested_git.parent.mkdir(parents=True)
+    nested_git.write_text("[core]\n", encoding="utf-8")
+    os.utime(nested_git, (old_ts, old_ts))
+    nested_nm = tmp_path / "frontend" / "node_modules" / "pkg.js"
+    nested_nm.parent.mkdir(parents=True)
+    nested_nm.write_text("module.exports = {}\n", encoding="utf-8")
+    os.utime(nested_nm, (old_ts, old_ts))
+
     moved = archive_stale_items(tmp_path, max_age_days=30, now=now)
     assert moved == ["drafts/old_note.md"]
     assert not old_file.exists()
     assert fresh_file.exists()
+    assert nested_git.exists()
+    assert nested_nm.exists()
 
     archived = list_archived_items(tmp_path)
     assert [item["path"] for item in archived] == ["drafts/old_note.md"]
@@ -76,6 +88,9 @@ def test_cheatsheet_enforces_25_line_cap_and_blocks_secrets(tmp_path: Path) -> N
         "GITHUB_TOKEN=ghp_1234567890abcdefghijklmnop",
         "Authorization: Bearer abcdefghijklmnop123",
         "AWS key AKIA1234567890ABCDEF",
+        "DB_PASSWORD=supersecret",
+        "TOKEN=my_plain_token",
+        '"PASSWORD": "json-secret-value"',
         "-----BEGIN PRIVATE KEY-----",
     ):
         assert contains_secret(secret) is True
