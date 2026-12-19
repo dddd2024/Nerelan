@@ -146,6 +146,7 @@ describe("Approvals continuation page", () => {
      */
     expect(await screen.findByTestId("approval-goal-detail")).toBeInTheDocument();
     expect(screen.getAllByText("运行中").length).toBeGreaterThan(0);
+    expect(screen.queryByRole("link", { name: "查看执行记录" })).not.toBeInTheDocument();
     expect(screen.queryByTestId("approval-empty")).not.toBeInTheDocument();
     expect(screen.getByText(/该目标当前不在待处理队列中/)).toBeInTheDocument();
     expect(screen.getByText(/当前状态只读/)).toBeInTheDocument();
@@ -176,6 +177,29 @@ describe("Approvals continuation page", () => {
     expect(
       screen.getByTestId("approval-pending-list").querySelectorAll("button").length,
     ).toBeGreaterThanOrEqual(2);
+  });
+
+  it("links a read-only Goal with an execution to its exact history and hides the link after access is denied", async () => {
+    const goal = {
+      ...goalFixture("BLOCKED"),
+      id: "goal/a&b",
+      task_links: [{ task_id: "task-1", plan_task_id: "step-1", status: "FAILED", title: "Check" }],
+    };
+    const read = vi.spyOn(platformClient, "fetchGoal").mockResolvedValue(goal);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter initialEntries={["/approvals?goal=goal%2Fa%26b"]}><ApprovalsPage /></MemoryRouter>
+      </QueryClientProvider>,
+    );
+    const link = { name: "查看执行记录" };
+    expect(await screen.findByRole("link", link)).toHaveAttribute("href", "/?goal=goal%2Fa%26b");
+
+    read.mockRejectedValue(new platformClient.PlatformClientError(403, "forbidden"));
+    await act(async () => { await client.invalidateQueries({ queryKey: ["goals", goal.id] }); });
+    expect(await screen.findByRole("alert")).toBeInTheDocument();
+    expect(screen.queryByRole("link", link)).not.toBeInTheDocument();
+    expect(screen.queryByTestId("approval-goal-detail")).not.toBeInTheDocument();
   });
 
   it("keeps terminal Goals read-only and labels completion as awaiting review", async () => {
