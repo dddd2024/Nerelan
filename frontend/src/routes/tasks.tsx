@@ -65,7 +65,7 @@ export function TasksPage() {
   if (local) return (
     <PageSurface data-testid="tasks-page" measureClassName="max-w-[820px]">
       <ProjectVersions key={local.repository} project={local} desktop={canChooseLocal} />
-      <details className="mt-8 border-t border-ra-border pt-4">
+      <details data-testid="project-task-history" className="mt-8 border-t border-ra-border pt-4">
         <summary className="mb-3 w-fit cursor-pointer text-sm text-ra-text-secondary">查看这个项目的任务记录</summary>
         {inbox}
       </details>
