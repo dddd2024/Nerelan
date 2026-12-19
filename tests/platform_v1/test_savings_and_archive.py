@@ -123,3 +123,13 @@ def test_repeated_actions_prompts_only_safe_actions_at_least_3_times(tmp_path: P
     assert item["count"] == 3
     assert item["prompt"] == "你最近做了 3 次类似操作，以后常用吗？"
     assert item["options"] == ["以后常用", "这次就算了"]
+
+
+def test_context_builder_skips_archived_paths(tmp_path: Path) -> None:
+    from reverse_agent.platform_v1.context_builder import _validate_visible_paths
+
+    (tmp_path / "live.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "archive" / "old").mkdir(parents=True)
+    (tmp_path / "archive" / "old" / "stale.py").write_text("y = 2\n", encoding="utf-8")
+    visible = _validate_visible_paths(["live.py", "archive/old/stale.py"], tmp_path.resolve())
+    assert visible == ("live.py",)
