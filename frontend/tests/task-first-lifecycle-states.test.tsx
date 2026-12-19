@@ -60,7 +60,7 @@ describe("task-first lifecycle-state convergence before R3 visual acceptance", (
 
     const state = await screen.findByTestId("goal-state-label");
     expect(state).toHaveTextContent("待审查");
-    expect(state).toHaveClass("text-ra-status-running");
+    expect(state).toHaveClass("text-ra-text-secondary");
     expect(state).not.toHaveTextContent("进行中");
 
     // Every step's turn reads done; nothing claims verification.
