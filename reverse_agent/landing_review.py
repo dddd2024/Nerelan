@@ -110,7 +110,7 @@ GH_TIMEOUT_SECONDS = 60
 GH_MAX_PAGES = 50
 GH_ENDPOINT_RE = re.compile(
     r"repos/[A-Za-z0-9_][A-Za-z0-9_.-]*/[A-Za-z0-9_][A-Za-z0-9_.-]*/"
-    r"(?:pulls/[0-9]+(?:/reviews)?|issues/[0-9]+/comments)")
+    r"(?:pulls/[0-9]+(?:/reviews|/files)?|issues/[0-9]+/comments)")
 
 
 @dataclass(frozen=True)
@@ -210,6 +210,50 @@ def _excluded_carry_path(path: bytes) -> bool:
     # carry over pure merge-main steps; these three never do.
     return (path in {b"AGENTS.md", b"reverse_agent/landing_review.py"}
             or path.startswith(b".github/workflows/"))
+
+
+_EXCLUDED_DOC_NAMES = frozenset({"AGENTS.md", "CLAUDE.md", "GEMINI.md"})
+_EXCLUDED_DOC_PREFIXES = ("docs/agents/", ".github/")
+
+
+def is_non_governance_doc_path(path: str) -> bool:
+    """True only for plain markdown docs outside governance, workflows, code and scripts."""
+    if not isinstance(path, str) or not path or path != path.strip():
+        return False
+    if "\\" in path or any(ord(ch) < 32 for ch in path):
+        return False
+    parts = path.split("/")
+    if any(part in {"", ".", ".."} for part in parts):
+        return False
+    lowered = path.lower()
+    if not lowered.endswith(".md"):
+        return False
+    if path in _EXCLUDED_DOC_NAMES or any(lowered.startswith(prefix.lower()) for prefix in _EXCLUDED_DOC_PREFIXES):
+        return False
+    if "magpie" in lowered or "multi_account" in lowered:
+        return False
+    # Strict allowlist: root-level *.md or docs/**/*.md only.
+    return len(parts) == 1 or parts[0] == "docs"
+
+
+def non_governance_docs_only(paths: Sequence[str]) -> bool:
+    """True when a non-empty change touches exclusively safe non-governance markdown docs."""
+    return bool(paths) and not check_paths(paths) and all(is_non_governance_doc_path(p) for p in paths)
+
+
+def fetch_pr_changed_paths(repository: str, number: int, token: str | GhCli,
+                           api_url: str = "https://api.github.com") -> list[str]:
+    """Return every changed path (including previous_filename for renames) for a PR."""
+    url = f"{api_url.rstrip('/')}/repos/{repository}/pulls/{number}/files"
+    paths: list[str] = []
+    for item in _api_get_all(url, token):
+        filename = item.get("filename")
+        if isinstance(filename, str) and filename:
+            paths.append(filename)
+        previous = item.get("previous_filename")
+        if isinstance(previous, str) and previous:
+            paths.append(previous)
+    return paths
 
 
 def _carry_diff(main: str, head: str) -> tuple[bytes, frozenset[bytes]]:
@@ -455,7 +499,13 @@ def run_verdict(repository: str, number: int, expected_head: str, token: str | G
         return {**base, "passed": False, "reason": "draft_pull_request"}
     if (pr.get("base") or {}).get("ref") != "main":
         return {**base, "passed": False, "reason": "base_is_not_main"}
-    found = evaluate_review_with_carry_over(head, fetch_review_entries(repository, number, token, api_url))
+    entries = fetch_review_entries(repository, number, token, api_url)
+    found = evaluate_review_with_carry_over(head, entries)
+    if not found.accepted and found.reason == "no_review_verdict_for_exact_head" and not unresolved_rejects(entries):
+        changed = fetch_pr_changed_paths(repository, number, token, api_url)
+        if non_governance_docs_only(changed):
+            return {**base, "passed": True, "reason": "non_governance_docs_auto_pass",
+                    "changed_files": sorted(set(changed))}
     return {**base, "passed": found.accepted, **found.to_dict()}
 
 
@@ -502,6 +552,11 @@ def run_review(event: Mapping[str, Any], repository: str, token: str) -> dict[st
         return {"gate": "review", "head": head, "passed": False, "reason": "base_is_not_main"}
     entries = fetch_review_entries(repository, int(pr["number"]), token)
     verdict = evaluate_review_with_carry_over(head, entries)
+    if not verdict.accepted and verdict.reason == "no_review_verdict_for_exact_head" and not unresolved_rejects(entries):
+        changed = fetch_pr_changed_paths(repository, int(pr["number"]), token)
+        if non_governance_docs_only(changed):
+            return {"gate": "review", "head": head, "passed": True,
+                    "reason": "non_governance_docs_auto_pass", "changed_files": sorted(set(changed))}
     return {"gate": "review", "head": head, "passed": verdict.accepted, **verdict.to_dict()}
 
 
