@@ -1884,14 +1884,14 @@ class OpenCodeExecutor:
         validation. ``role_context`` carries the role-specific instruction
         that is merged into the authority envelope.
         """
-        task_title = self._task_title(store, task_id)
+        from .context_builder import durable_context_metadata, executor_prompt_parts
+        task_title, context = executor_prompt_parts(store, task_id=task_id, workspace=worktree,
+                                                   expected_head=base_sha, title=self._task_title(store, task_id))
         prompt = build_role_prompt(
             task_title,
             str(worktree),
             role_context,
         )
-        from .context_builder import durable_context_metadata, executor_context
-        context = executor_context(store, task_id=task_id, workspace=worktree, expected_head=base_sha)
         prompt += context
         if context:
             _emit(event_callback, task_id, {"type":"EXECUTOR_RUNNING", "title":"Durable context rebuilt",

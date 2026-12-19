@@ -3582,24 +3582,26 @@ class GoalService:
 
     @staticmethod
     def _derive_tasks(goal: GoalRecord, criteria: Sequence[str]) -> tuple[PlannedTask, ...]:
+        return (GoalService._default_task(goal, criteria, is_offline_app(goal.repository)),)
+
+    @staticmethod
+    def _default_task(goal: GoalRecord, criteria: Sequence[str], offline: bool) -> PlannedTask:
         acceptance = "; ".join(criteria)
         app = ""
-        if is_offline_app(goal.repository):
+        if offline:
             from .local_apps import APP_INSTRUCTION
             app = APP_INSTRUCTION + " "
-        return (
-            PlannedTask(
-                id="T001",
-                title="Analyze, implement, and verify the goal",
-                instruction=(
-                    f"Inspect {goal.repository} and analyze this objective before editing: {goal.objective}. {app}"
-                    "Implement the smallest complete approved outcome by reusing mature repository capabilities "
-                    "and preserving the existing architecture. Keep analysis, implementation, and verification "
-                    "inside this same runtime Task and prepared worktree. Verify the exact implementation artifact "
-                    "and diff produced by the coder; do not reconstruct or validate an independent repository "
-                    "baseline. Run the relevant deterministic checks and produce reviewable evidence against these "
-                    f"acceptance criteria: {acceptance}"
-                ),
+        return PlannedTask(
+            id="T001",
+            title="Analyze, implement, and verify the goal",
+            instruction=(
+                f"Inspect {goal.repository} and analyze this objective before editing: {goal.objective}. {app}"
+                "Implement the smallest complete approved outcome by reusing mature repository capabilities "
+                "and preserving the existing architecture. Keep analysis, implementation, and verification "
+                "inside this same runtime Task and prepared worktree. Verify the exact implementation artifact "
+                "and diff produced by the coder; do not reconstruct or validate an independent repository "
+                "baseline. Run the relevant deterministic checks and produce reviewable evidence against these "
+                f"acceptance criteria: {acceptance}"
             ),
         )
 
@@ -3708,6 +3710,11 @@ class GoalService:
                          "in the Owner research environment. No third-party system is targeted. "
                          "Perform only the authorized scope described below."
                          if "security_simulation" in task.needs else "")
+        return (f"[{goal.title}] {task.id} {task.title}{authorization}\n\n{task.instruction}"
+                + GoalService._execution_scope(task))
+
+    @staticmethod
+    def _execution_scope(task: PlannedTask) -> str:
         from .functional_validation import validation_guidance
         guidance = validation_guidance(task.validation_checks)
         paths = getattr(task, "allowed_paths", ())
@@ -3748,7 +3755,7 @@ class GoalService:
             else:
                 validation = f"\n\nyour tests must be in exactly these files: {targets}"
         scope = "\n\nModify only the approved paths " + ", ".join(paths) + "." if paths else ""
-        return f"[{goal.title}] {task.id} {task.title}{authorization}\n\n{task.instruction}{validation}{scope}"
+        return validation + scope
 
     @staticmethod
     def _render_spec(goal: GoalRecord, criteria: Sequence[str]) -> str:

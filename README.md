@@ -1,6 +1,8 @@
 # Nerelan
 
-Nerelan helps people describe a change, run an existing coding agent in a separate workspace and inspect the result. The [product goal and acceptance criteria](PRODUCT.md) describe where we are going. The steps below describe the current desktop build.
+Nerelan helps people describe a change, try it in a separate workspace and keep a verified version. The goal is to spend less quota than direct Codex for the same accepted result, with less rework and less human intervention.
+
+**接手开发**　先读 [AGENTS.md 工作规则](AGENTS.md)、[CURRENT.md 当前进度与下一步](CURRENT.md) 和 [PRODUCT.md 产品目标](PRODUCT.md)。查看进度无需启动服务。使用桌面应用请看下方快速入门。
 
 ## Quick start
 
@@ -41,7 +43,7 @@ Nerelan helps people describe a change, run an existing coding agent in a separa
 
 ### Architecture
 
-The Python package `reverse_agent` and `REVERSE_AGENT_*` environment keys support existing installations and research tooling. Use Nerelan for new files and user-facing names.
+Use **Nerelan** for the project, new files and user-facing names. The Python distribution `reverse-agent`, imports under `reverse_agent` and `REVERSE_AGENT_*` environment keys keep existing installations and research tooling working. Use the `nerelan-iteration` skill for this project if installed. The older `reverse-agent-iteration` skill describes a different workflow.
 
 The host reuses native coding agents, Git worktrees and a single SQLite TaskStore. GitHub remains authoritative for remote checks and publication. Keep project goals, task execution, verification evidence and delivery receipts distinct.
 
@@ -80,7 +82,3 @@ git diff --check
 ```
 
 Renovate proposes dependency updates without automerge. The freshness registry records the owner, upstream source, pinned/compatible version, evidence path, and review age for mature platform components.
-
-### Working on Nerelan
-
-Read [AGENTS.md](AGENTS.md) and [PRODUCT.md](PRODUCT.md). Follow only the relevant [operating details](docs/agents/governance-reference.md). Archived plans, issue forms and historical audits do not authorize development.
