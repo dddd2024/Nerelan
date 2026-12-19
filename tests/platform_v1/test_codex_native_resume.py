@@ -172,6 +172,52 @@ def test_only_the_canonical_rollout_file_counts(tmp_path):
     assert codex_resume_plan(store_for(), "new", binding_ref="gw", codex_home=str(home)) is None
 
 
+def test_resumed_native_turn_sends_minimal_continuation_prompt(tmp_path, monkeypatch):
+    from reverse_agent.platform_v1.codex_executor import CodexExecutor, CodexPreparedContext
+    from reverse_agent.platform_v1.codex_protocol import CodexTurn
+
+    home = codex_home(tmp_path)
+    old_ws = tmp_path / "old-ws"
+    new_ws = tmp_path / "task-new"
+    old_ws.mkdir()
+    new_ws.mkdir()
+    tasks = {
+        "task-new": SimpleNamespace(executor_kind="codex", binding_ref="gw", repository="o/r",
+                                    title="Finish step 2 and step 3.", evidence_refs=()),
+        "old": SimpleNamespace(executor_kind="codex", binding_ref="gw", repository="o/r",
+                               title="Step 1", evidence_refs=()),
+    }
+    events = {
+        "task-new": [event("VALIDATED", source_task_id="old")],
+        "old": [event("WORKSPACE_READY", workspace=str(old_ws)),
+                event("EXECUTOR_RUNNING", agent_session_id=THREAD)],
+    }
+    store = Store(tasks, events)
+    executor = object.__new__(CodexExecutor)
+    executor._model_id = "gpt-6.1-sol"
+    executor._binding_resolution = None
+    executor._parent_env = {"CODEX_HOME": home}
+    seen_prompts = []
+
+    monkeypatch.setattr(executor, "_verify_workspace", lambda *a: None)
+    monkeypatch.setattr(executor, "_parser", lambda *a: SimpleNamespace(
+        turn=CodexTurn(completed=True), finish=lambda: CodexTurn(completed=True)))
+    monkeypatch.setattr(executor, "_stream", lambda prepared, prompt, parser: seen_prompts.append(prompt) or 0)
+    prepared = CodexPreparedContext(worktree=new_ws, base_sha="a" * 40, execution_id="exec-task-new",
+                                    cli_path="codex", executor_kind="codex")
+    monkeypatch.setattr("reverse_agent.platform_v1.context_builder.executor_prompt_parts",
+                        lambda *a, **kw: ("Finish step 2 and step 3.", "\nREBUILT_CONTEXT_SHOULD_NOT_APPEAR\n"))
+    executor.execute_role_prepared(prepared, store, role_context=SimpleNamespace(role="executor", task_id="task-new", workspace=new_ws))
+    assert len(seen_prompts) == 1
+    sent = seen_prompts[0]
+    assert sent.startswith(f"Workspace path is now {new_ws}.\nContinue and complete the remaining steps:\n")
+    assert "Finish step 2 and step 3." in sent
+    for unwanted in ("earlier edits are not present", "Nerelan resumed this session",
+                     "Perform only this admitted task", "OUTPUT LANGUAGE:",
+                     "REBUILT_CONTEXT_SHOULD_NOT_APPEAR"):
+        assert unwanted not in sent
+
+
 def test_the_decision_names_why_a_retry_starts_fresh(tmp_path):
     from reverse_agent.platform_v1.codex_executor import codex_resume_decision
     home = codex_home(tmp_path)

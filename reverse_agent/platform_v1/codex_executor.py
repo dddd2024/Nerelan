@@ -740,7 +740,17 @@ class CodexExecutor:
                                     if decision.get("source_task_id") else {})}})
         if plan is not None:
             self._resume_thread = plan["thread_id"]
-            prompt = resume_note(plan, prepared.worktree) + prompt
+            # Resumed native sessions already have the boilerplate, language rule and
+            # prior context; send only a concise continuation (plus one path line if moved).
+            prompt = f"Continue and complete the remaining steps:\n{title}"
+            previous_ws = plan.get("previous_workspace") or ""
+            if previous_ws:
+                try:
+                    moved = Path(previous_ws).resolve() != prepared.worktree.resolve()
+                except OSError:
+                    moved = str(previous_ws) != str(prepared.worktree)
+                if moved:
+                    prompt = f"Workspace path is now {prepared.worktree}.\n" + prompt
             _emit(event_callback, task_id, {"type": "EXECUTOR_RUNNING", "title": "Native session resumed",
                 "description": "Continuing the previous attempt's agent session in this workspace",
                 "metadata": {"executor_kind": self.KIND, "agent_session_id": plan["thread_id"],
