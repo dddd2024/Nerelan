@@ -712,8 +712,8 @@ class CodexExecutor:
             prompt += ("\nContinue from the selected local version. Inspect existing changes left by "
                        "the previous attempt, preserve useful work and check the combined result.\n")
         prompt += context
-        if hasattr(store, "quota_resume_context"):
-            prompt += store.quota_resume_context(task_id)
+        quota_context = store.quota_resume_context(task_id) if hasattr(store, "quota_resume_context") else ""
+        prompt += quota_context
         if context:
             _emit(event_callback, task_id, {"type":"EXECUTOR_RUNNING", "title":"Durable context rebuilt",
                 "description":"Non-authoritative projection from current TaskStore and Git",
@@ -741,8 +741,17 @@ class CodexExecutor:
         if plan is not None:
             self._resume_thread = plan["thread_id"]
             # Resumed native sessions already have the boilerplate, language rule and
-            # prior context; send only a concise continuation (plus one path line if moved).
+            # prior context; send only a concise continuation (plus one path line if moved)
+            # and keep newly attached repair feedback that cannot exist in prior history.
             prompt = f"Continue and complete the remaining steps:\n{title}"
+            has_repair_feedback = any(
+                isinstance(item, Mapping) and item.get("category") in {"ContractFixup", "ReviewRepair"}
+                for item in getattr(task, "evidence_refs", ())
+            )
+            if has_repair_feedback and context:
+                prompt += context
+            if quota_context:
+                prompt += quota_context
             previous_ws = plan.get("previous_workspace") or ""
             if previous_ws:
                 try:

@@ -217,6 +217,16 @@ def test_resumed_native_turn_sends_minimal_continuation_prompt(tmp_path, monkeyp
                      "REBUILT_CONTEXT_SHOULD_NOT_APPEAR"):
         assert unwanted not in sent
 
+    # When a retry carries new ContractFixup/ReviewRepair feedback, keep it on resume.
+    tasks["task-new"].evidence_refs = ({"category": "ReviewRepair", "detail": "Fix failing check"},)
+    seen_prompts.clear()
+    executor.execute_role_prepared(prepared, store, role_context=SimpleNamespace(role="executor", task_id="task-new", workspace=new_ws))
+    assert len(seen_prompts) == 1
+    repaired = seen_prompts[0]
+    assert "REBUILT_CONTEXT_SHOULD_NOT_APPEAR" in repaired
+    assert "Perform only this admitted task" not in repaired
+    assert "OUTPUT LANGUAGE:" not in repaired
+
 
 def test_the_decision_names_why_a_retry_starts_fresh(tmp_path):
     from reverse_agent.platform_v1.codex_executor import codex_resume_decision
