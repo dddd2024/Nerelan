@@ -246,7 +246,7 @@ describe("Platform V2 Home Workspace V2", () => {
 
     await waitFor(() => expect(screen.getByTestId("goal-state-label")).toBeInTheDocument());
     expect(screen.getByTestId("goal-state-label")).toHaveTextContent("待审查");
-    expect(screen.getByTestId("goal-state-label")).toHaveClass("text-ra-status-running");
+    expect(screen.getByTestId("goal-state-label")).toHaveClass("text-ra-text-secondary");
     for (const header of screen.getAllByTestId("thread-attempt-header")) expect(header).toHaveTextContent("完成");
     expect(screen.queryByText("结果已验证")).not.toBeInTheDocument();
   });
@@ -523,7 +523,7 @@ describe("Platform V2 Home Workspace V2", () => {
     const live = within(recentSection).getByTestId("goal-progress-line-goal-running");
     const stopped = within(recentSection).getByTestId("goal-progress-line-goal-blocked");
     expect(done).toHaveTextContent(/^待审查：/);
-    expect(done).toHaveClass("text-ra-status-running");
+    expect(done).toHaveClass("text-ra-text-secondary");
     expect(live).toHaveTextContent(/^进行中：/);
     expect(live).toHaveClass("text-ra-accent");
     expect(stopped).toHaveTextContent(/^已停下：/);

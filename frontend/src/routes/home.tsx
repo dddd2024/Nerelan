@@ -12,10 +12,11 @@ import { runtimeMessage } from "@/lib/runtime-labels";
 import { ErrorState } from "@/components/error-state";
 import { LoadingState } from "@/components/loading-state";
 import { UnattendedStatus } from "@/components/unattended-status";
-import { useGoal, useGoalTimeline, useGoals, usePlatformStatus, useCreateGoalDraft } from "@/hooks/use-platform";
+import { useAccountPool, useGoal, useGoalTimeline, useGoals, usePlatformStatus, useCreateGoalDraft } from "@/hooks/use-platform";
 import { cn } from "@/lib/cn";
 import { recentGoals } from "@/components/sidebar";
 import { GOAL_TONE_DOT, GOAL_TONE_TEXT, goalState, goalTitle, issueRef } from "@/lib/goal-view";
+import { homeResetSignalLine } from "@/lib/home-reset-signal";
 import { PlatformClientError } from "@/lib/platform-client";
 
 function relativeTime(value: string) {
@@ -97,6 +98,7 @@ export function HomePage() {
   const recent = recentGoals(remaining, RECENT_GOAL_LIMIT);
   const localProject = projects.find(project => project.repository === detailGoal?.repository);
   const platform = statusQuery.data;
+  const accountPool = useAccountPool().data;
   // The goal's own window: several continuous runs can be active at once.
   const activeWindow = platform?.autonomy.active_windows?.find((window) => window.id === detailGoal?.window_id)
     ?? platform?.autonomy.active_window;
@@ -165,6 +167,12 @@ export function HomePage() {
           {coordinatorStatus}
           {notices}
           {composer}
+          <p
+            data-testid="home-reset-signal"
+            className="mt-2 px-1 text-xs text-ra-text-tertiary"
+          >
+            {homeResetSignalLine(accountPool)}
+          </p>
           <ProjectLinks projects={projects} />
 
           {(!projects.length || recent.length > 0 || goalsQuery.isError) && <section
