@@ -876,6 +876,9 @@ def test_non_governance_doc_paths_allowed(path: str) -> None:
     "AGENTS.md",
     "CLAUDE.md",
     "GEMINI.md",
+    "docs/AGENTS.md",
+    "docs/sub/claude.md",
+    "docs/benchmarks/native-agent-capabilities-20261129/fixture/AGENTS.md",
     "docs/agents/governance-reference.md",
     ".github/workflows/state-gate.yml",
     ".github/README.md",
@@ -917,3 +920,22 @@ def test_run_review_and_verdict_auto_pass_pure_docs_only_without_rejects(monkeyp
     monkeypatch.setattr(landing_review, "fetch_pr_changed_paths", lambda *a: ["CURRENT.md", "AGENTS.md"])
     assert landing_review.run_review({"pull_request": pr}, "o/r", "t")["passed"] is False
     assert landing_review.run_verdict("o/r", 2144, HEAD, "t")["passed"] is False
+
+
+def test_gh_backend_auto_passes_nonempty_pure_docs_files(monkeypatch: pytest.MonkeyPatch) -> None:
+    use_gh(monkeypatch, gh_routes(files=[
+        {"filename": "PRODUCT.md"},
+        {"filename": "CURRENT.md", "previous_filename": "docs/old-current.md"},
+    ]))
+    result = gh_verdict()
+    assert result["passed"] is True
+    assert result["reason"] == "non_governance_docs_auto_pass"
+    assert result["changed_files"] == ["CURRENT.md", "PRODUCT.md", "docs/old-current.md"]
+
+    # A rename from an excluded instruction filename blocks auto-pass.
+    use_gh(monkeypatch, gh_routes(files=[
+        {"filename": "docs/renamed.md", "previous_filename": "docs/AGENTS.md"},
+    ]))
+    blocked = gh_verdict()
+    assert blocked["passed"] is False
+    assert blocked["reason"] == "no_review_verdict_for_exact_head"

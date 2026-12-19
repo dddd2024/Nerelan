@@ -212,7 +212,7 @@ def _excluded_carry_path(path: bytes) -> bool:
             or path.startswith(b".github/workflows/"))
 
 
-_EXCLUDED_DOC_NAMES = frozenset({"AGENTS.md", "CLAUDE.md", "GEMINI.md"})
+_EXCLUDED_DOC_NAMES = frozenset({"AGENTS.MD", "CLAUDE.MD", "GEMINI.MD"})
 _EXCLUDED_DOC_PREFIXES = ("docs/agents/", ".github/")
 
 
@@ -228,7 +228,7 @@ def is_non_governance_doc_path(path: str) -> bool:
     lowered = path.lower()
     if not lowered.endswith(".md"):
         return False
-    if path in _EXCLUDED_DOC_NAMES or any(lowered.startswith(prefix.lower()) for prefix in _EXCLUDED_DOC_PREFIXES):
+    if parts[-1].upper() in _EXCLUDED_DOC_NAMES or any(lowered.startswith(prefix.lower()) for prefix in _EXCLUDED_DOC_PREFIXES):
         return False
     if "magpie" in lowered or "multi_account" in lowered:
         return False
@@ -461,8 +461,20 @@ def _gh_pull_request(payload: Any) -> Mapping[str, Any]:
     return payload
 
 
+def _gh_file_entry(item: Any) -> Mapping[str, Any]:
+    if not isinstance(item, dict):
+        raise ValueError("gh API file entry is not an object")
+    _gh_field(item, "filename", (str,))
+    if not item["filename"]:
+        raise ValueError("gh API file entry has an empty filename")
+    if "previous_filename" in item:
+        _gh_field(item, "previous_filename", (str, type(None)))
+    return item
+
+
 def _gh_list(endpoint: str) -> list[Mapping[str, Any]]:
     """Read pages in order until the first empty page; hitting the limit fails, never truncates."""
+    files = endpoint.endswith("/files")
     review = endpoint.endswith("/reviews")
     items: list[Mapping[str, Any]] = []
     for page in range(1, GH_MAX_PAGES + 1):
@@ -471,7 +483,10 @@ def _gh_list(endpoint: str) -> list[Mapping[str, Any]]:
             raise ValueError("gh API list is not an array")
         if not payload:
             return items
-        items.extend(_gh_entry(item, review=review) for item in payload)
+        if files:
+            items.extend(_gh_file_entry(item) for item in payload)
+        else:
+            items.extend(_gh_entry(item, review=review) for item in payload)
     raise RuntimeError("gh API pagination limit exceeded")
 
 
