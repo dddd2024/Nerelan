@@ -110,7 +110,7 @@ describe("task-first lifecycle-state convergence before R3 visual acceptance", (
     const { rerender } = renderWithProviders(<GoalProgress goal={completed} />);
 
     expect(screen.getByTestId("goal-progress-bar").firstElementChild).toHaveClass(
-      "bg-ra-status-running",
+      "bg-ra-status-warning",
     );
     expect(screen.getByText("执行完成，待审查")).toBeInTheDocument();
     expect(screen.queryByText("结果已验证")).not.toBeInTheDocument();

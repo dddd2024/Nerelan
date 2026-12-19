@@ -20,12 +20,25 @@ MODEL = "group/nerelan-glm-5-3"
 THREAD = "01a22c0d-761c-7bd0-8a2e-a8063add66ba"
 
 
-def test_gateway_sessions_persist_and_login_sessions_stay_ephemeral(tmp_path):
+def test_gateway_and_login_sessions_persist_only_when_opted_in(tmp_path):
     gateway = build_codex_argv("codex", tmp_path, MODEL, "workspace-write", gateway_base=GATEWAY, persist=True)
     login = build_codex_argv("codex", tmp_path, "gpt-6.1-sol", "workspace-write", persist=True)
     assert "--ephemeral" not in gateway
-    assert "--ephemeral" in login  # the Owner's own CODEX_HOME never collects task sessions
+    assert "--ephemeral" not in login  # Option A: opted-in login runs persist for task-isolated resume
+    assert "--ephemeral" in build_codex_argv("codex", tmp_path, "gpt-6.1-sol", "workspace-write")
     assert "--ephemeral" in build_codex_argv("codex", tmp_path, MODEL, "workspace-write", gateway_base=GATEWAY)
+
+
+def test_login_resume_argv_pins_model_sandbox_and_openai_provider():
+    argv = build_codex_resume_argv("codex", "gpt-6.1-sol", "workspace-write", THREAD, gateway_base=None)
+    assert argv[:3] == ["codex", "exec", "resume"]
+    assert argv[argv.index("--model") + 1] == "gpt-6.1-sol"
+    assert 'sandbox_mode="workspace-write"' in argv
+    assert 'approval_policy="never"' in argv
+    assert 'model_provider="openai"' in argv
+    assert "--ignore-user-config" in argv and "--ephemeral" not in argv
+    assert argv[-2:] == [THREAD, "-"]
+    assert "--cd" not in argv
 
 
 def test_resume_argv_pins_model_sandbox_and_provider():
