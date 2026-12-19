@@ -204,8 +204,9 @@ def probe_codex_readiness(exe: str | None = None) -> str:
 _THREAD_ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 
-def build_codex_resume_argv(cli: str, model: str, sandbox: str, thread_id: str, *, gateway_base: str) -> list[str]:
-    """Continue a persisted gateway session in the process cwd (the new task worktree).
+def build_codex_resume_argv(cli: str, model: str, sandbox: str, thread_id: str, *,
+                            gateway_base: str | None = None) -> list[str]:
+    """Continue a persisted Codex session in the process cwd (the new task worktree).
 
     ``codex exec resume`` has no --cd or --sandbox: the working directory is the
     process cwd and the sandbox comes from config, so writes stay confined to the
@@ -216,7 +217,8 @@ def build_codex_resume_argv(cli: str, model: str, sandbox: str, thread_id: str, 
         raise ExecutorRuntimeError("codex_resume_session_invalid")
     if sandbox not in {"read-only", "workspace-write"}:
         raise ExecutorRuntimeError("codex_sandbox_invalid")
-    return [cli, "exec", "resume", "--ignore-user-config", "--json", "--model", validate_gateway_model(model),
+    validated_model = validate_codex_model(model) if gateway_base is None else validate_gateway_model(model)
+    return [cli, "exec", "resume", "--ignore-user-config", "--json", "--model", validated_model,
             "-c", f'sandbox_mode="{sandbox}"', *_codex_config_flags(gateway_base), thread_id, "-"]
 
 
@@ -247,8 +249,8 @@ def build_codex_argv(cli: str, cwd: Path, model: str, sandbox: str, *, gateway_b
     if sandbox not in {"read-only", "workspace-write"}:
         raise ExecutorRuntimeError("codex_sandbox_invalid")
     model = validate_codex_model(model) if gateway_base is None else validate_gateway_model(model)
-    # Only a Nerelan-owned CODEX_HOME (gateway runs) keeps sessions; the Owner's stays ephemeral.
-    persistence = [] if persist and gateway_base is not None else ["--ephemeral"]
+    # Keep sessions only when the caller opts in (CodexExecutor opts in to support task-isolated resume).
+    persistence = [] if persist else ["--ephemeral"]
     schema_flags = ["--output-schema", output_schema] if output_schema else []
     return [cli, "exec", "--ignore-user-config", *persistence, "--json", "--color", "never",
             "--sandbox", sandbox, "--model", model, "--cd", str(cwd), *_codex_config_flags(gateway_base),
@@ -559,7 +561,8 @@ class CodexExecutor:
             return build_codex_resume_argv(prepared.cli_path, self._model_id, self._sandbox, resume,
                                            gateway_base=self.gateway_base)
         return build_codex_argv(prepared.cli_path, prepared.worktree, self._model_id, self._sandbox,
-                                gateway_base=self.gateway_base, persist=self.gateway_base is not None,
+                                gateway_base=self.gateway_base,
+                                persist=(self.KIND == "codex" or self.gateway_base is not None),
                                 output_schema=getattr(self, "_output_schema", ""))
 
     def _child_env(self) -> dict[str, str]:
@@ -709,16 +712,21 @@ class CodexExecutor:
             prompt += ("\nContinue from the selected local version. Inspect existing changes left by "
                        "the previous attempt, preserve useful work and check the combined result.\n")
         prompt += context
-        if hasattr(store, "quota_resume_context"):
-            prompt += store.quota_resume_context(task_id)
+        quota_context = store.quota_resume_context(task_id) if hasattr(store, "quota_resume_context") else ""
+        prompt += quota_context
         if context:
             _emit(event_callback, task_id, {"type":"EXECUTOR_RUNNING", "title":"Durable context rebuilt",
                 "description":"Non-authoritative projection from current TaskStore and Git",
                 "metadata": durable_context_metadata(context, prepared.base_sha)})
         self._resume_thread = ""
         plan = None
-        if self.gateway_base is not None and self.KIND in {"codex", "claude_code"}:
-            home = self._child_env().get("CLAUDE_CONFIG_DIR" if self.KIND == "claude_code" else "CODEX_HOME")
+        if self.KIND == "codex" or (self.gateway_base is not None and self.KIND == "claude_code"):
+            child_env = self._child_env() if hasattr(self, "_parent_env") else {}
+            home = child_env.get("CLAUDE_CONFIG_DIR" if self.KIND == "claude_code" else "CODEX_HOME")
+            if not home and self.KIND == "codex":
+                profile_home = child_env.get("USERPROFILE") or child_env.get("HOME")
+                if profile_home:
+                    home = str(Path(profile_home) / ".codex")
             decision = codex_resume_decision(store, task_id, binding_ref=getattr(task, "binding_ref", ""),
                                              codex_home=home, executor_kind=self.KIND)
             if "thread_id" in decision:
@@ -732,7 +740,26 @@ class CodexExecutor:
                                     if decision.get("source_task_id") else {})}})
         if plan is not None:
             self._resume_thread = plan["thread_id"]
-            prompt = resume_note(plan, prepared.worktree) + prompt
+            # Resumed native sessions already have the boilerplate, language rule and
+            # prior context; send only a concise continuation (plus one path line if moved)
+            # and keep newly attached repair feedback that cannot exist in prior history.
+            prompt = f"Continue and complete the remaining steps:\n{title}"
+            has_repair_feedback = any(
+                isinstance(item, Mapping) and item.get("category") in {"ContractFixup", "ReviewRepair"}
+                for item in getattr(task, "evidence_refs", ())
+            )
+            if has_repair_feedback and context:
+                prompt += context
+            if quota_context:
+                prompt += quota_context
+            previous_ws = plan.get("previous_workspace") or ""
+            if previous_ws:
+                try:
+                    moved = Path(previous_ws).resolve() != prepared.worktree.resolve()
+                except OSError:
+                    moved = str(previous_ws) != str(prepared.worktree)
+                if moved:
+                    prompt = f"Workspace path is now {prepared.worktree}.\n" + prompt
             _emit(event_callback, task_id, {"type": "EXECUTOR_RUNNING", "title": "Native session resumed",
                 "description": "Continuing the previous attempt's agent session in this workspace",
                 "metadata": {"executor_kind": self.KIND, "agent_session_id": plan["thread_id"],
@@ -743,7 +770,7 @@ class CodexExecutor:
                 "description": f"{self.LABEL} session id recorded",
                 "metadata": {"executor_kind": self.KIND, "agent_session_id": thread_id,
                              "resumed": bool(getattr(self, "_resume_thread", "")),
-                             "persistent": self.gateway_base is not None, "model": self._model_id}})
+                             "persistent": self.KIND == "codex" or self.gateway_base is not None, "model": self._model_id}})
         def progress(item):
             if quota is not None:
                 quota.observe(item)

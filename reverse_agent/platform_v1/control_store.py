@@ -2204,9 +2204,11 @@ class PlatformControlStore:
         the Goal was routed. Cost spans every attempt of the revision,
         including failed and escalated ones, so retry waste stays in the price.
         One outcome per revision: a later BLOCKED or COMPLETED replaces an
-        earlier failure, never an accepted result.
+        earlier failure, never an accepted result. A COMPLETED goal counts as
+        accepted only when every executing task has verified functional evidence.
         """
         try:
+            from .functional_validation import functional_evidence
             from .multi_account.dispatch import record_goal_outcome
             review_ids = {
                 str(task.get("id")) for task in prior_goal.tasks
@@ -2229,10 +2231,18 @@ class PlatformControlStore:
                 total_wall = total_wall + float(wall) if total_wall is not None and known_wall else None
             if not executing:
                 return
+            executing_task_ids = [
+                str(row["task_id"]) for row in links
+                if str(row["plan_task_id"]) in executing
+            ]
+            verified = status == "COMPLETED" and bool(executing_task_ids) and all(
+                functional_evidence(self.task_store.get_task(tid)).get("verified") is True
+                for tid in executing_task_ids
+            )
             record_goal_outcome({
                 "outcome_id": f"goal:{prior_goal.id}:r{revision}",
                 "mode": "single" if len(executing) == 1 else "agent_team",
-                "accepted": status == "COMPLETED",
+                "accepted": verified,
                 "cost_units": None if total_cost is None else round(total_cost, 6),
                 "task_count": len(executing),
                 "wall_seconds": None if total_wall is None else round(total_wall, 3),

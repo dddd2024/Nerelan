@@ -35,7 +35,8 @@ def repository(tmp_path):
 def fixture_executor(repo, base, script, *, timeout=5):
     launched = []
     def factory(argv, **kwargs):
-        assert argv[1:5] == ["exec", "--ignore-user-config", "--ephemeral", "--json"]
+        assert argv[1:5] == ["exec", "--ignore-user-config", "--json", "--color"]
+        assert "--ephemeral" not in argv
         assert argv[-1] == "-" and kwargs["shell"] is False
         assert "OPENAI_API_KEY" not in kwargs["env"]
         proc = subprocess.Popen([sys.executable, "-u", "-c", script], **kwargs)
