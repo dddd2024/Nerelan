@@ -16,6 +16,7 @@ import { useGoal, useGoalTimeline, useGoals, usePlatformStatus, useCreateGoalDra
 import { cn } from "@/lib/cn";
 import { recentGoals } from "@/components/sidebar";
 import { GOAL_TONE_DOT, GOAL_TONE_TEXT, goalState, goalTitle, issueRef } from "@/lib/goal-view";
+import { homeResetSignalLine } from "@/lib/home-reset-signal";
 import { PlatformClientError } from "@/lib/platform-client";
 
 function relativeTime(value: string) {
@@ -165,6 +166,12 @@ export function HomePage() {
           {coordinatorStatus}
           {notices}
           {composer}
+          <p
+            data-testid="home-reset-signal"
+            className="mt-2 px-1 text-xs text-ra-text-tertiary"
+          >
+            {homeResetSignalLine(platform?.pool)}
+          </p>
           <ProjectLinks projects={projects} />
 
           {(!projects.length || recent.length > 0 || goalsQuery.isError) && <section
