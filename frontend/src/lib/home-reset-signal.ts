@@ -30,6 +30,10 @@ function headroomHint(pct: number | null | undefined): string {
   return "，额度适中";
 }
 
+function isFreshAccount(account: PoolAccount): boolean {
+  return account.health !== "STALE" && account.health !== "UNKNOWN";
+}
+
 function pickAccount(accounts: PoolAccount[], predicate: (a: PoolAccount) => boolean): PoolAccount | undefined {
   return accounts.find(predicate);
 }
@@ -37,16 +41,18 @@ function pickAccount(accounts: PoolAccount[], predicate: (a: PoolAccount) => boo
 /**
  * Plain-language read-only reset signal line for the Home landing view.
  * Reads only the already-fetched `/api/status` pool snapshot; never probes,
- * never reads credentials, and reports "暂无重置信息" when no live future
- * reset timestamp is available.
+ * never reads credentials, ignores stale/unknown readings and synthesized
+ * assumed deadlines, and reports "暂无重置信息" when no live future reset
+ * timestamp is available.
  */
 export function homeResetSignalLine(pool: AccountPool | null | undefined, nowMs: number = Date.now()): string {
   if (!pool) return "暂无重置信息";
-  const accounts = Array.isArray(pool.accounts) ? pool.accounts : [];
+  const accounts = (Array.isArray(pool.accounts) ? pool.accounts : []).filter(isFreshAccount);
 
-  // 1. Prefer an explicit Codex reset announcement when it points to the future.
-  const announced = pool.codex_reset?.expected_reset_at;
-  if (announced) {
+  // 1. Prefer an explicit (non-assumed) Codex reset announcement pointing to the future.
+  const codexReset = pool.codex_reset;
+  const announced = codexReset?.expected_reset_at;
+  if (announced && codexReset?.assumed !== true) {
     const parsedMs = Date.parse(announced);
     if (Number.isFinite(parsedMs) && parsedMs > nowMs) {
       const codexAccount = pickAccount(accounts, (a) => (a.provider ?? "").toLowerCase() === "codex");
@@ -54,7 +60,7 @@ export function homeResetSignalLine(pool: AccountPool | null | undefined, nowMs:
     }
   }
 
-  // 2. Otherwise pick the soonest upcoming per-account reset timestamp.
+  // 2. Otherwise pick the soonest upcoming reset timestamp from fresh accounts.
   let soonest: { account: PoolAccount; resetMs: number } | null = null;
   for (const account of accounts) {
     const ts = account.next_reset_at;
@@ -65,6 +71,16 @@ export function homeResetSignalLine(pool: AccountPool | null | undefined, nowMs:
       soonest = { account, resetMs };
     }
   }
-  if (!soonest) return "暂无重置信息";
-  return `${providerLabel(soonest.account.provider)} ${formatWait(soonest.resetMs - nowMs)}${headroomHint(soonest.account.headroom_pct)}`;
+  if (soonest) {
+    return `${providerLabel(soonest.account.provider)} ${formatWait(soonest.resetMs - nowMs)}${headroomHint(soonest.account.headroom_pct)}`;
+  }
+
+  // 3. If only an assumed announcement exists without a fresh account timestamp, say time is uncertain.
+  if (codexReset?.assumed === true && announced) {
+    const parsedMs = Date.parse(announced);
+    if (Number.isFinite(parsedMs) && parsedMs > nowMs) {
+      return "Codex 已宣布重置，具体时间待确认";
+    }
+  }
+  return "暂无重置信息";
 }

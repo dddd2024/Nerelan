@@ -73,4 +73,35 @@ describe("homeResetSignalLine", () => {
     }), NOW);
     expect(text).toBe("Codex 约 2 小时后重置，额度偏紧");
   });
+
+  it("ignores assumed deadlines in favor of observed account times or marks time uncertain", () => {
+    const inOneHour = Math.floor((NOW + 3_600_000) / 1000);
+    const withObserved = homeResetSignalLine(pool({
+      codex_reset: { state: "announced", expected_reset_at: "2026-12-20T12:00:00Z", source_url: null, assumed: true },
+      accounts: [account({ headroom_pct: 70, next_reset_at: inOneHour })],
+    }), NOW);
+    expect(withObserved).toBe("Codex 约 1 小时后重置，还有富余");
+
+    const withoutObserved = homeResetSignalLine(pool({
+      codex_reset: { state: "announced", expected_reset_at: "2026-12-20T12:00:00Z", source_url: null, assumed: true },
+      accounts: [],
+    }), NOW);
+    expect(withoutObserved).toBe("Codex 已宣布重置，具体时间待确认");
+  });
+
+  it("excludes STALE and UNKNOWN accounts from both reset timing and headroom hints", () => {
+    const inTwoHours = Math.floor((NOW + 2 * 3_600_000) / 1000);
+    expect(homeResetSignalLine(pool({
+      accounts: [
+        account({ health: "STALE", headroom_pct: 90, next_reset_at: inTwoHours }),
+        account({ account_ref: "codex:2", health: "UNKNOWN", headroom_pct: 80, next_reset_at: inTwoHours }),
+      ],
+    }), NOW)).toBe("暂无重置信息");
+
+    const announcedWithStaleHeadroom = homeResetSignalLine(pool({
+      codex_reset: { state: "announced", expected_reset_at: "2026-12-19T14:00:00Z", source_url: null, assumed: false },
+      accounts: [account({ health: "STALE", headroom_pct: 95 })],
+    }), NOW);
+    expect(announcedWithStaleHeadroom).toBe("Codex 约 2 小时后重置");
+  });
 });
