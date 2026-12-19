@@ -59,7 +59,8 @@ export function timelineStatusLine(timeline: PlatformGoalTimeline): { tone: "liv
   }
   const stopped = timeline.steps.find((step) => STOPPED.has(latestAttempt(step)?.status ?? ""));
   if (stopped) {
-    const reason = failureText(latestAttempt(stopped)?.failure);
+    const attempt = latestAttempt(stopped);
+    const reason = failureText(attempt?.failure, attempt?.status);
     return { tone: "stopped", text: `已停下：${reason.label}${reason.nextStep ? `。${reason.nextStep}` : ""}` };
   }
   if (timeline.steps.length > 0 && timeline.steps.every((step) => isReviewReady(statusFor(latestAttempt(step)?.status ?? step.status)))) {
