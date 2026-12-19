@@ -184,8 +184,11 @@ def _is_link_like(st: os.stat_result) -> bool:
 def _validate_visible_paths(visible_paths: Any, root: Path) -> tuple[str, ...]:
     if isinstance(visible_paths, (str, bytes)) or not isinstance(visible_paths, Sequence):
         raise ContextBuilderError("context_path_invalid")
+    from .local_archive import is_archived_path
     accepted: set[str] = set()
     for raw in visible_paths:
+        if isinstance(raw, str) and is_archived_path(raw):
+            continue
         if not isinstance(raw, str) or not raw:
             raise ContextBuilderError("context_path_invalid")
         if (
