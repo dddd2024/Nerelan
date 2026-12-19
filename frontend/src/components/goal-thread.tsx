@@ -13,6 +13,7 @@ import {
   MessagePrimitive,
   ThreadPrimitive,
   useAuiState,
+  useThreadViewport,
   useExternalStoreRuntime,
   type DataMessagePartProps,
   type TextMessagePartProps,
@@ -211,8 +212,10 @@ function StopPart(props: DataMessagePartProps) {
 }
 
 function AssistantMessage() {
+  // Native scroll anchoring should preserve a reader's position, never fight bottom follow.
+  const atBottom = useThreadViewport((state) => state.isAtBottom);
   return (
-    <MessagePrimitive.Root className="mb-10" data-testid="thread-assistant-message">
+    <MessagePrimitive.Root style={{ overflowAnchor: atBottom ? "none" : "auto" }} className="mb-10" data-testid="thread-assistant-message">
       <MessagePrimitive.Parts
         components={{
           Text: Prose,
