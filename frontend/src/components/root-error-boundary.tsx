@@ -5,7 +5,8 @@ interface RootErrorBoundaryProps {
 }
 
 interface RootErrorBoundaryState {
-  error: Error | null;
+  hasError: boolean;
+  error: unknown;
 }
 
 /**
@@ -13,19 +14,23 @@ interface RootErrorBoundaryState {
  * readable recovery screen instead of a blank white page.
  */
 export class RootErrorBoundary extends Component<RootErrorBoundaryProps, RootErrorBoundaryState> {
-  state: RootErrorBoundaryState = { error: null };
+  state: RootErrorBoundaryState = { hasError: false, error: null };
 
-  static getDerivedStateFromError(error: Error): RootErrorBoundaryState {
-    return { error };
+  static getDerivedStateFromError(error: unknown): RootErrorBoundaryState {
+    return { hasError: true, error };
   }
 
-  componentDidCatch(error: Error, info: ErrorInfo): void {
+  componentDidCatch(error: unknown, info: ErrorInfo): void {
     console.error("Nerelan root render error:", error, info.componentStack);
   }
 
   render(): ReactNode {
-    const { error } = this.state;
-    if (!error) return this.props.children;
+    if (!this.state.hasError) return this.props.children;
+    const message = this.state.error instanceof Error
+      ? this.state.error.message
+      : typeof this.state.error === "string"
+        ? this.state.error
+        : "";
 
     return (
       <div
@@ -58,7 +63,7 @@ export class RootErrorBoundary extends Component<RootErrorBoundaryProps, RootErr
           <p style={{ margin: "0 0 12px", fontSize: "14px", color: "var(--ra-text-secondary, #5a574f)" }}>
             控制台渲染时发生未预期的错误，已阻止整页白屏。请刷新重试；如果持续出现，请检查控制台日志或通过 Nerelan 启动器重新打开。
           </p>
-          {error.message ? (
+          {message ? (
             <pre
               style={{
                 margin: "0 0 16px",
@@ -70,7 +75,7 @@ export class RootErrorBoundary extends Component<RootErrorBoundaryProps, RootErr
                 background: "var(--ra-tertiary, #f0eee7)",
               }}
             >
-              {error.message}
+              {message}
             </pre>
           ) : null}
           <button
@@ -81,7 +86,7 @@ export class RootErrorBoundary extends Component<RootErrorBoundaryProps, RootErr
               borderRadius: "8px",
               border: "1px solid var(--ra-border, #d8d5cc)",
               background: "var(--ra-accent, #b45309)",
-              color: "#ffffff",
+              color: "var(--ra-base, #ffffff)",
               fontSize: "14px",
               cursor: "pointer",
             }}

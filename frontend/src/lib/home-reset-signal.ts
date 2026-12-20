@@ -31,7 +31,7 @@ function headroomHint(pct: number | null | undefined): string {
 }
 
 function isFreshAccount(account: PoolAccount | null | undefined): account is PoolAccount {
-  if (!account || typeof account !== "object") return false;
+  if (!account || typeof account !== "object" || Array.isArray(account)) return false;
   return account.health !== "STALE" && account.health !== "UNKNOWN";
 }
 
