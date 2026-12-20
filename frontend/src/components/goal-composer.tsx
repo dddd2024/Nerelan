@@ -1,9 +1,6 @@
 import {
   ArrowUp,
   FolderOpen,
-  FilePlus2,
-  GitBranch,
-  Settings2,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useBindings, useExecutors } from "@/hooks/use-model-access";
@@ -137,7 +134,6 @@ export function GoalComposer({
   focusKey,
 }: GoalComposerProps) {
   const [draft, setDraft] = useState<GoalComposerDraft>(readDraft);
-  const [optionsOpen, setOptionsOpen] = useState(false);
   const [bindingTouched, setBindingTouched] = useState(false);
   const draftRef = useRef(draft);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -319,7 +315,6 @@ export function GoalComposer({
         const next = freshDraft();
         clearPersistedDraft();
         replaceDraft(next, false);
-        setOptionsOpen(false);
         if (textareaRef.current) textareaRef.current.style.height = "auto";
       }}
     >
@@ -365,19 +360,7 @@ export function GoalComposer({
           onChoose={chooseExecutor}
         />
       )}
-      {/* One quiet card, as agent chats have it: the details live behind 高级. */}
       <div className="flex flex-wrap items-center gap-1.5 px-2 pb-2">
-        <button
-          type="button"
-          disabled={selecting}
-          aria-expanded={optionsOpen}
-          aria-controls="goal-composer-advanced"
-          onClick={() => setOptionsOpen((value) => !value)}
-          className="inline-flex h-9 shrink-0 items-center justify-center gap-1 rounded-lg px-2 text-xs text-ra-text-tertiary transition hover:bg-ra-light/60 hover:text-ra-text-secondary focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent"
-        >
-          <Settings2 className="h-4 w-4" aria-hidden="true" />
-          高级
-        </button>
         {!compact && (
           <select
             aria-label="模型"
@@ -414,34 +397,29 @@ export function GoalComposer({
           </select>
         )}
         {!compact && projectsQuery.canChooseLocal && (
-          <>
-            {showAssistants && <button type="button" disabled={busy || selecting || selectedLocalProject?.offlineApp}
-              onClick={() => pickProject(true)} aria-pressed={Boolean(selectedLocalProject?.offlineApp)}
-              className="min-h-9 shrink-0 rounded-lg px-2 text-sm text-ra-text hover:bg-ra-light aria-pressed:bg-ra-light aria-pressed:text-ra-accent">
-              <FilePlus2 aria-hidden className="mr-1 inline h-4 w-4" />从零创建
-            </button>}
-            <button type="button" disabled={busy || selecting}
-              aria-label="选择本地项目"
-              title={selectedLocalProject ? selectedLocalProject.repoDir : draft.repository}
-              className="inline-flex min-h-9 max-w-[140px] shrink-0 items-center gap-1 rounded-lg px-2 text-xs text-ra-text hover:bg-ra-light/60 focus-visible:ring-2 focus-visible:ring-ra-accent"
-              onClick={() => pickProject(false)}>
-              <FolderOpen aria-hidden className="h-4 w-4 shrink-0" />
-              <span className="truncate">
-                {selectedLocalProject?.offlineApp
-                  ? "离线小工具"
-                  : (selectedLocalProject?.repoDir.split(/[\\/]/).pop()
-                    || draft.repository.split("/").pop()
-                    || "选择项目")}
-              </span>
-            </button>
-          </>
+          <button type="button" disabled={busy || selecting}
+            aria-label="选择本地项目"
+            title={selectedLocalProject ? selectedLocalProject.repoDir : draft.repository}
+            className="inline-flex min-h-9 max-w-[140px] shrink-0 items-center gap-1 rounded-lg px-2 text-xs text-ra-text hover:bg-ra-light/60 focus-visible:ring-2 focus-visible:ring-ra-accent"
+            onClick={() => pickProject(false)}>
+            <FolderOpen aria-hidden className="h-4 w-4 shrink-0" />
+            <span className="truncate">
+              {selectedLocalProject?.offlineApp
+                ? "离线小工具"
+                : (selectedLocalProject?.repoDir.split(/[\\/]/).pop()
+                  || draft.repository.split("/").pop()
+                  || "选择项目")}
+            </span>
+          </button>
         )}
-        <span data-testid="goal-composer-execution-summary" className="min-w-0 flex-1 truncate text-xs text-ra-text-tertiary" title={showAssistants && !optionsOpen ? draft.repository : executionSummary}>
-          {showAssistants && !optionsOpen
-            ? (projectsQuery.canChooseLocal
-                ? (draft.desktopChoice ? "" : draft.teamMode ? "自动" : "手动")
-                : `${draft.repository}${draft.desktopChoice ? "" : draft.teamMode ? " · 自动" : " · 手动"}`)
-            : `${draft.repository}${!compact ? ` · ${executionSummary}` : ""}`}
+        <span
+          data-testid="goal-composer-execution-summary"
+          className="min-w-0 flex-1 truncate text-xs text-ra-text-tertiary"
+          title={executionSummary}
+        >
+          {(!compact && !projectsQuery.canChooseLocal)
+            ? `${draft.repository.split("/").pop() || draft.repository}`
+            : ""}
         </span>
         <button
           type="submit"
@@ -462,20 +440,15 @@ export function GoalComposer({
         </button>
       </div>
 
-      {showAssistants && !optionsOpen && selectedLocalProject && (
+      {showAssistants && selectedLocalProject && (
         <div className="px-3 pb-3 text-xs leading-5 text-ra-text-secondary">
           <details>
             <summary className="cursor-pointer">查看文件夹和保存前的检查</summary>
             <p className="break-all">{selectedLocalProject.repoDir} · {selectedLocalProject.validationLabel}</p>
           </details>
-          {selectedLocalProject.offlineApp && (
-            <p>制作一个不联网的小工具。想让它自动核对结果，可以写「输入“abc”，点“转换”，应看到“ABC”」。</p>
-          )}
         </div>
       )}
-      {picker.isPending ? (
-        <p role="status" className="px-3 pb-2 text-xs text-ra-text-secondary">{picker.variables ? "正在本机准备空白项目…" : "请在系统窗口选择本地 Git 项目，或取消选择。"}</p>
-      ) : picker.error ? (
+      {picker.error ? (
         <p role="alert" className="px-3 pb-2 text-xs text-ra-status-warning">{picker.error.message}</p>
       ) : null}
       {blockedReason ? (
@@ -499,81 +472,9 @@ export function GoalComposer({
               ? "请点击上方 Codex 以确认并准备模型绑定。"
               : draft.executorKind === "claude_code"
                 ? "请点击上方 Claude Code 以确认并准备模型绑定。"
-                : "没有可用的 OpenCode 绑定。请先在设置页创建连接与绑定，或直接填写绑定名称。"}
+                : "没有可用的 OpenCode 绑定。请先在设置页创建连接与绑定。"}
         </p>
       ) : null}
-
-      <div
-        data-testid="goal-composer-options"
-        hidden={!optionsOpen && (showAssistants || !registeredLocalProjects.length)}
-        className="border-t border-ra-border/60 px-3 py-2.5"
-      >
-        <div className="flex flex-col gap-2.5 xl:flex-row xl:items-center xl:justify-between">
-          <div className="flex flex-wrap items-center gap-2">
-            <label className="inline-flex items-center gap-2 rounded-lg border border-ra-border/70 bg-ra-base/30 px-2.5 py-1.5 text-xs text-ra-text-secondary">
-              <GitBranch className="h-3.5 w-3.5" aria-hidden="true" />
-              <input
-                aria-label="仓库"
-                disabled={selecting}
-                value={draft.repository}
-                list={registeredLocalProjects.length ? "goal-composer-projects" : undefined}
-                onChange={(event) => editDraft({ repository: event.target.value })}
-                className="w-44 bg-transparent text-ra-text focus:outline-none"
-              />
-            </label>
-            {registeredLocalProjects.length ? (
-              <datalist id="goal-composer-projects" data-testid="goal-composer-projects">
-                {registeredLocalProjects.map((project) => (
-                  <option key={project.repository} value={project.repository}>
-                    {`本地项目 · ${project.repoDir}`}
-                  </option>
-                ))}
-              </datalist>
-            ) : null}
-            {selectedLocalProject ? (
-              <span data-testid="goal-composer-local-project" className="min-w-0 max-w-full break-all text-xs text-ra-text-tertiary" title={selectedLocalProject.repoDir}>
-                本地项目：{selectedLocalProject.repoDir}
-                {selectedLocalProject.validationLabel && <> · {selectedLocalProject.validationLabel}</>}
-              </span>
-            ) : null}
-            <div id="goal-composer-advanced" hidden={!optionsOpen} className={cn("flex-wrap items-center gap-2", optionsOpen ? "flex" : "hidden")}>
-              {needsBinding && (
-                <>
-                  <input
-                    aria-label="模型绑定"
-                    disabled={selecting}
-                    value={draft.bindingRef}
-                    list="goal-composer-bindings"
-                    onChange={(event) => {
-                      setBindingTouched(true);
-                      editDraft({
-                        bindingRef: event.target.value,
-                        ...(showAssistants ? { desktopChoice: draft.desktopChoice } : {}),
-                      });
-                    }}
-                    placeholder="模型绑定"
-                    className={cn(
-                      "w-36 rounded-lg border bg-ra-base/30 px-2.5 py-1.5 text-xs text-ra-text focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent",
-                      bindingMissing
-                        ? "border-ra-status-warning/60"
-                        : "border-ra-border/70",
-                    )}
-                  />
-                  <datalist id="goal-composer-bindings">
-                    {usableBindings.map((binding) => (
-                      <option key={binding.bindingId} value={binding.bindingId}>
-                        {binding.name}
-                      </option>
-                    ))}
-                  </datalist>
-                </>
-              )}
-            </div>
-          </div>
-
-          <p className="text-xs text-ra-text-secondary">先保存草稿，确认计划后再开始。</p>
-        </div>
-      </div>
     </form>
   );
 }

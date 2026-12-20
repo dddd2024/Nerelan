@@ -63,55 +63,78 @@ def suggest_check(folder: str) -> str:
     return "python_pytest" if python else "npm_test"
 
 
+def _git_output(folder: Path, *args: str) -> str | None:
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(folder), *args],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, encoding="utf-8", errors="replace", timeout=10, check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+def _ensure_git_ready(folder: str, parent) -> bool:
+    """Confirm and initialize Git boundary for a non-Git folder without staging user files."""
+    from tkinter import messagebox
+
+    root = Path(folder).resolve()
+    toplevel = _git_output(root, "rev-parse", "--show-toplevel")
+    is_repo_root = False
+    if toplevel:
+        try:
+            is_repo_root = Path(toplevel).resolve() == root
+        except OSError:
+            is_repo_root = False
+    has_commit = is_repo_root and _git_output(root, "rev-parse", "--verify", "HEAD^{commit}") is not None
+    if is_repo_root and has_commit:
+        return True
+
+    confirmed = messagebox.askyesno(
+        "Nerelan · 初始化项目",
+        "该文件夹尚未启用 Git 版本记录。\n"
+        "是否在这里初始化 Git（不会自动提交你的现有文件），以便安全跟踪改动？",
+        default="yes",
+        parent=parent,
+    )
+    if not confirmed:
+        return False
+    if not is_repo_root and _git_output(root, "init") is None:
+        return False
+    if not has_commit and _git_output(
+        root, "-c", "user.name=Nerelan", "-c", "user.email=nerelan@local",
+        "commit", "--allow-empty", "-m", "chore: initialize Nerelan project",
+    ) is None:
+        return False
+    return True
+
+
 def _dialog() -> tuple[str, str] | None:
     import tkinter as tk
-    from tkinter import filedialog, ttk
+    from tkinter import filedialog
 
-    window = tk.Tk()
-    window.title("Nerelan · 选择本地项目")
-    window.resizable(True, False)
-    window.columnconfigure(0, weight=1)
-    panel = ttk.Frame(window, padding=20)
-    panel.grid(sticky="ew")
-    panel.columnconfigure(0, weight=1)
-    folder = tk.StringVar()
-    selection = None
-
-    def browse() -> None:
-        picked = filedialog.askdirectory(parent=window, title="选择包含整个项目的顶层文件夹", mustexist=True)
-        if picked:
-            folder.set(picked)
-
-    def confirm() -> None:
-        nonlocal selection
-        value = folder.get().strip()
-        if value:
-            try:
-                detected = suggest_check(value)
-            except (OSError, ValueError):
-                detected = ""
-            selection = value, detected
-            window.destroy()
-
-    ttk.Label(panel, text="选择 Git 项目文件夹").grid(columnspan=2, sticky="w")
-    entry = ttk.Entry(panel, textvariable=folder, width=52)
-    entry.grid(row=1, column=0, sticky="ew", pady=(8, 16))
-    ttk.Button(panel, text="浏览…", command=browse).grid(row=1, column=1, padx=(8, 0), pady=(8, 16))
-    actions = ttk.Frame(panel)
-    actions.grid(columnspan=2, sticky="e")
-    ttk.Button(actions, text="取消", command=window.destroy).pack(side="left", padx=8)
-    save = ttk.Button(actions, text="选用项目", command=confirm, state="disabled")
-    save.pack(side="left")
-
-    def folder_changed(*_):
-        save.configure(state="normal" if folder.get().strip() else "disabled")
-
-    folder.trace_add("write", folder_changed)
-    window.bind("<Escape>", lambda _: window.destroy())
-    window.lift()
-    entry.focus_set()
-    window.mainloop()
-    return selection
+    root = tk.Tk()
+    root.withdraw()
+    root.attributes("-topmost", True)
+    try:
+        picked = filedialog.askdirectory(
+            parent=root,
+            mustexist=True,
+            title="Nerelan · 选择项目文件夹",
+        )
+        if not picked:
+            return None
+        if not _ensure_git_ready(picked, root):
+            return None
+        try:
+            detected = suggest_check(picked)
+        except (OSError, ValueError):
+            detected = ""
+        return picked, detected
+    finally:
+        root.destroy()
 
 
 def _destination(version: str) -> tuple[str, str] | None:

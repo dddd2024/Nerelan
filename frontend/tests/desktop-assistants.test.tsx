@@ -43,7 +43,7 @@ it.each(["codex", "claude_code"] as const)("selects %s only on request and keeps
   expect(fetch.mock.calls.every(([, init]) => init?.method !== "POST")).toBe(true);
   await user.click(screen.getByRole("button", { name: new RegExp("^" + name) }));
   expect(await screen.findByRole("button", { name: name + " 已选用" })).toHaveAttribute("aria-pressed", "true");
-  expect(screen.queryByLabelText("模型绑定")).not.toBeVisible();
+  expect(screen.queryByLabelText("模型绑定")).not.toBeInTheDocument();
   expect(screen.getByTestId("goal-composer-execution-summary")).not.toHaveTextContent("native-ref");
   const calls = fetch.mock.calls.filter(([, init]) => init?.method === "POST");
   expect(calls).toHaveLength(1);
@@ -157,31 +157,11 @@ it("starts the account page with sign-in guidance and keeps manual settings avai
 });
 
 
-it("starts from a blank local project without accepting a browser-supplied path", async () => {
-  const project = { repository: "local/new", repo_dir: "D:/apps/project", mode: "local",
-    default_branch: "main", validation_profile: "offline_html", validation_label: "网页检查" };
-  const fetch = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
-    const path = new URL(String(input)).pathname;
-    if (path === "/api/projects/create-app") return json({ project, validation_label: "网页检查" });
-    if (path === "/api/projects") return json({ projects: fetch.mock.calls.some(([url]) =>
-      String(url).endsWith("/create-app")) ? [project] : [], can_choose_local: true });
-    if (path.endsWith("/codex")) return json({ executor_kind: "codex", binding_ref: "native", model_id: "offered" });
-    return json([]);
-  });
-  vi.stubGlobal("fetch", fetch);
-  const user = userEvent.setup();
-  const submit = vi.fn(async () => {});
-  renderWithProviders(<GoalComposer assistantStatus={status} busy={false} onSubmit={submit} />);
-  await user.type(screen.getByLabelText("描述最终目标"), "做一个离线的文件清单工具");
-  await user.click(await screen.findByRole("button", { name: "从零创建" }));
-  await screen.findByText(/制作一个不联网的小工具/);
-  const body = fetch.mock.calls.find(([url]) => String(url).endsWith("/create-app"))?.[1]?.body;
-  expect(Object.keys(JSON.parse(String(body)))).toEqual(["operation_id"]);
-  const next = screen.getByLabelText("下一步，保存需求并查看计划");
-  await user.click(screen.getByRole("button", { name: /^Codex/ }));
-  await waitFor(() => expect(next).toBeEnabled());
-  await user.click(next);
-  expect(submit).toHaveBeenCalledWith(expect.objectContaining({ repository: "local/new", executorKind: "codex" }));
+it("removes the create-from-scratch button from Home composer", async () => {
+  mock(() => json({}));
+  renderWithProviders(<GoalComposer assistantStatus={status} busy={false} onSubmit={vi.fn()} />);
+  expect(screen.queryByRole("button", { name: "从零创建" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "高级" })).toBeNull();
 });
 
 it("never submits an automatic team after an explicit assistant choice failed", async () => {
