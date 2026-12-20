@@ -138,7 +138,7 @@ it("refreshes the project after creating a continuation draft in the same window
     expect(screen.queryByRole("link", { name: "确认需求" })).toBeNull();
     await user.click(current.getByRole("button", { name: "在这个版本上继续改" }));
     await user.type(screen.getByLabelText("接下来想怎么改？"), "调整查找结果的排序");
-    await user.click(await screen.findByRole("button", { name: "Codex 已登录" }));
+    await user.click(await screen.findByRole("button", { name: "Codex" }));
     await screen.findByRole("button", { name: "Codex 已选用" });
     await user.click(screen.getByRole("button", { name: "下一步，确认修改" }));
     await user.click(await screen.findByRole("link", { name: "返回项目" }));

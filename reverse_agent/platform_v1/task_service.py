@@ -769,7 +769,22 @@ class _TaskHandler(BaseHTTPRequestHandler):
             if choice is None:
                 self._send_json(HTTPStatus.OK, {"project": None})
                 return
-            entry = register_desktop_project(path, *choice)
+            folder, profile = choice
+            if profile:
+                from .repository_workspace import load_project_workspaces
+                from pathlib import Path as _Path
+                try:
+                    resolved = _Path(folder).resolve(strict=True)
+                    existing = load_project_workspaces(path)
+                    if any(
+                        item.repo_dir.resolve() == resolved
+                        and (item.validation_commands or item.validation_profile)
+                        for item in existing.values()
+                    ):
+                        profile = ""
+                except OSError:
+                    pass
+            entry = register_desktop_project(path, folder, profile)
         except RepositoryWorkspaceError as exc:
             self._send_json(HTTPStatus.CONFLICT, {"error": exc.code})
             return

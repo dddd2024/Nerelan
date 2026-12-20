@@ -229,14 +229,16 @@ export function GoalComposer({
    */
   const blockedReason = busy
     ? "正在创建目标…"
-    : needsAssistant ? "请选择已登录的 Codex 或 Claude Code。"
+    : needsAssistant ? "请选择执行器（Codex 或 Claude Code）。"
     : objectiveLength === 0
       ? null
-      : objectiveLength < 8
-        ? `目标描述至少需要 8 个字，当前 ${objectiveLength} 个。`
-        : !repositoryReady
-          ? "仓库需要写成 owner/name 的形式。"
-          : null;
+      : (choiceFailed || signedOut)
+        ? "当前通道不可用，请换一个执行器或到设置里检查。"
+        : objectiveLength < 8
+          ? `目标描述至少需要 8 个字，当前 ${objectiveLength} 个。`
+          : !repositoryReady
+            ? "仓库需要写成 owner/name 的形式。"
+            : null;
 
   function pickProject(create: boolean) {
     if (busy || selecting || pickingRef.current) return;
@@ -310,8 +312,6 @@ export function GoalComposer({
           selected={draft.desktopChoice && draft.bindingRef ? draft.executorKind : undefined}
           disabled={busy || selecting}
           pending={assistant.isPending ? assistant.variables : undefined}
-          error={assistant.error}
-          signedOut={signedOut}
           onChoose={(executor) => assistant.mutate(executor, {
             onSuccess: ({ executor, bindingRef }) => {
               setBindingTouched(true);
@@ -333,6 +333,33 @@ export function GoalComposer({
           <Settings2 className="h-4 w-4" aria-hidden="true" />
           高级
         </button>
+        {!compact && (
+          <select
+            aria-label="模型"
+            data-testid="goal-composer-model-select"
+            disabled={busy || selecting || draft.executorKind === "deterministic_fixture"}
+            value={draft.teamMode ? "" : usableBindings.some((b) => b.bindingId === draft.bindingRef) ? draft.bindingRef : ""}
+            onChange={(event) => {
+              assistant.reset();
+              const value = event.target.value;
+              if (!value) {
+                setBindingTouched(false);
+                editDraft({ executorKind: "opencode", teamMode: true, bindingRef: "", desktopChoice: false });
+              } else {
+                setBindingTouched(true);
+                editDraft({ teamMode: false, bindingRef: value, desktopChoice: false });
+              }
+            }}
+            className="h-9 max-w-[168px] shrink-0 truncate rounded-lg border border-ra-border/70 bg-ra-base/40 px-2 text-xs text-ra-text focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent disabled:opacity-60"
+          >
+            <option value="">默认</option>
+            {usableBindings.map((binding) => (
+              <option key={binding.bindingId} value={binding.bindingId}>
+                {binding.name || binding.bindingId}
+              </option>
+            ))}
+          </select>
+        )}
         {!compact && projectsQuery.canChooseLocal && (
           <>
             {showAssistants && <button type="button" disabled={busy || selecting || selectedLocalProject?.offlineApp}
