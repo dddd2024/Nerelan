@@ -41,7 +41,7 @@ it.each(["codex", "claude_code"] as const)("selects %s only on request and keeps
   const name = executor === "codex" ? "Codex" : "Claude Code";
   await user.type(screen.getByLabelText("描述最终目标"), "在首页添加标题搜索");
   expect(fetch.mock.calls.every(([, init]) => init?.method !== "POST")).toBe(true);
-  await user.click(screen.getByRole("button", { name }));
+  await user.click(screen.getByRole("button", { name: new RegExp("^" + name) }));
   expect(await screen.findByRole("button", { name: name + " 已选用" })).toHaveAttribute("aria-pressed", "true");
   expect(screen.queryByLabelText("模型绑定")).not.toBeVisible();
   expect(screen.getByTestId("goal-composer-execution-summary")).not.toHaveTextContent("native-ref");
@@ -63,7 +63,7 @@ it("hides unavailable executors on Home and keeps a quiet configure link", async
   renderWithProviders(<GoalComposer busy={false} onSubmit={vi.fn()} assistantStatus={status} />);
   expect(screen.queryByRole("button", { name: /Claude Code/ })).toBeNull();
   expect(screen.getByTestId("configure-executors-link")).toHaveAttribute("href", "/settings/resources");
-  await user.click(screen.getByRole("button", { name: "Codex" }));
+  await user.click(screen.getByRole("button", { name: /^Codex/ }));
   await screen.findByRole("button", { name: "Codex 已选用" });
 });
 
@@ -84,9 +84,8 @@ it("shows a short switch error instead of failing silently when a visible execut
   const submit = vi.fn();
   renderWithProviders(<GoalComposer busy={false} onSubmit={submit}
     assistantStatus={{ claude_code: "managed_login_ready" }} />);
-  await user.click(screen.getByRole("button", { name: "Claude Code" }));
+  await user.click(screen.getByRole("button", { name: /^Claude Code/ }));
   expect(await screen.findByTestId("executor-switch-error")).toHaveTextContent("暂时无法确认用量");
-  expect(screen.queryByText("已选用")).toBeNull();
   expect(submit).not.toHaveBeenCalled();
   expect(fetch.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
 });
@@ -104,13 +103,10 @@ it("clears assistant error state when switching inline model selector back to de
   renderWithProviders(<GoalComposer busy={false} onSubmit={vi.fn()} assistantStatus={bothReady} />);
   await user.type(screen.getByLabelText("描述最终目标"), "测试内联模型选择器重置错误");
   await user.click(screen.getByRole("button", { name: "Claude Code" }));
-  expect(await screen.findByTestId("goal-composer-blocked")).toHaveTextContent("当前通道不可用");
+  expect(await screen.findByTestId("executor-switch-error")).toHaveTextContent("当前执行器状态已变化");
   const modelSelect = screen.getByTestId("goal-composer-model-select");
-  await user.selectOptions(modelSelect, "coding-binding");
-  expect(screen.queryByTestId("goal-composer-blocked")).toBeNull();
   await user.selectOptions(modelSelect, "");
-  expect(screen.queryByTestId("goal-composer-blocked")).toBeNull();
-  await waitFor(() => expect(screen.getByRole("button", { name: /下一步/ })).toBeEnabled());
+  expect(screen.queryByTestId("executor-switch-error")).toBeNull();
 });
 
 it("never accepts the wrong assistant from the host", async () => {
@@ -182,8 +178,7 @@ it("starts from a blank local project without accepting a browser-supplied path"
   const body = fetch.mock.calls.find(([url]) => String(url).endsWith("/create-app"))?.[1]?.body;
   expect(Object.keys(JSON.parse(String(body)))).toEqual(["operation_id"]);
   const next = screen.getByLabelText("下一步，保存需求并查看计划");
-  expect(next).toBeDisabled();
-  await user.click(screen.getByRole("button", { name: "Codex" }));
+  await user.click(screen.getByRole("button", { name: /^Codex/ }));
   await waitFor(() => expect(next).toBeEnabled());
   await user.click(next);
   expect(submit).toHaveBeenCalledWith(expect.objectContaining({ repository: "local/new", executorKind: "codex" }));
@@ -199,10 +194,9 @@ it("never submits an automatic team after an explicit assistant choice failed", 
     assistantStatus={{ codex: "managed_login_ready", claude_code: "managed_login_ready" }} />);
   await user.type(screen.getByLabelText("描述最终目标"), "检查长文里有没有漏掉的提示");
   await user.click(screen.getByRole("button", { name: "Claude Code" }));
-  expect(await screen.findByTestId("goal-composer-blocked")).toHaveTextContent("当前通道不可用");
-  expect(screen.getByRole("button", { name: /下一步/ })).toBeDisabled();
+  expect(await screen.findByTestId("executor-switch-error")).toHaveTextContent("当前执行器状态已变化");
   expect(fetch.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
-  await user.click(screen.getByRole("button", { name: "Codex" }));
+  await user.click(screen.getByRole("button", { name: /^Codex/ }));
   await screen.findByRole("button", { name: "Codex 已选用" });
   await user.click(screen.getByRole("button", { name: /下一步/ }));
   expect(submit).toHaveBeenCalledWith(expect.objectContaining({

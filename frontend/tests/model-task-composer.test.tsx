@@ -62,13 +62,16 @@ describe("Connection/Binding-aware task composer", () => {
       { bindingId: "other-binding", name: "Other executor", executorId: "opencode", connectionId: "other", modelId: "other", enabled: true },
       ...(available ? [{ bindingId: "native-binding", name: "Native model", executorId: "codex", connectionId: "native-login", modelId: "gpt-5.4", enabled: true }] : []),
     ]);
-    renderWithProviders(<QueryClientProvider client={queryClient}><GoalComposer busy={false} onSubmit={submit} /></QueryClientProvider>);
+    renderWithProviders(
+      <QueryClientProvider client={queryClient}>
+        <GoalComposer busy={false} onSubmit={submit} assistantStatus={{ codex: "managed_login_ready" }} />
+      </QueryClientProvider>,
+    );
     await user.type(screen.getByLabelText("描述最终目标"), "Native bounded Goal request");
-    await user.selectOptions(screen.getByLabelText("执行模式"), "codex");
-    expect(screen.getByLabelText("模型绑定")).not.toHaveTextContent("Other executor");
-    const button = screen.getByLabelText("创建并审阅目标");
+    expect(screen.getByTestId("goal-composer-model-select")).not.toHaveTextContent("Other executor");
+    const button = screen.getByLabelText("下一步，保存需求并查看计划");
     if (available) {
-      await waitFor(() => expect(screen.getByLabelText("模型绑定")).toHaveValue("native-binding"));
+      await waitFor(() => expect(screen.getByTestId("goal-composer-model-select")).toHaveValue("native-binding"));
       await user.click(button);
       expect(submit).toHaveBeenCalledWith(expect.objectContaining({ executorKind: "codex", bindingRef: "native-binding" }));
     } else {

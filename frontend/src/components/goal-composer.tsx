@@ -1,15 +1,15 @@
 import {
   ArrowUp,
-  Bot,
   FolderOpen,
   FilePlus2,
   GitBranch,
   Settings2,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useBindings } from "@/hooks/use-model-access";
+import { useBindings, useExecutors } from "@/hooks/use-model-access";
 import { DesktopAssistants, useAssistantChoice } from "@/components/desktop-assistants";
 import type { DesktopAssistantStatus } from "@/lib/platform-client";
+import { listUsableExecutors, type UsableExecutorId } from "@/lib/usable-executors";
 import { useChooseLocalProject, useRegisteredProjects } from "@/hooks/use-projects";
 import type { StartGoalInput } from "@/lib/goal-start-operation";
 import { cn } from "@/lib/cn";
@@ -146,25 +146,48 @@ export function GoalComposer({
   }, [focusKey]);
 
   const bindingsQuery = useBindings();
+  const executorsQuery = useExecutors();
   const projectsQuery = useRegisteredProjects();
   const picker = useChooseLocalProject();
   const assistant = useAssistantChoice();
-  const showAssistants = !compact && assistantStatus && Object.keys(assistantStatus).length > 0;
+  const usableExecutors = useMemo(
+    () => listUsableExecutors(assistantStatus, executorsQuery.data),
+    [assistantStatus, executorsQuery.data],
+  );
+  const showAssistants = !compact && (
+    (assistantStatus && Object.keys(assistantStatus).length > 0) || usableExecutors.length > 0
+  );
   const pickingRef = useRef(false);
   // Host-registered local projects; picking one keeps its exact owner/repo identity.
   const registeredLocalProjects = useMemo(() => localProjects(projectsQuery.data), [projectsQuery.data]);
   const selectedLocalProject = registeredLocalProjects.find(
     (project) => project.repository === draft.repository.trim(),
   );
-  const usableBindings = useMemo(
-    () =>
-      (bindingsQuery.data ?? []).filter(
-        // Fixture drafts retain the existing display binding; native CLI executors never borrow it.
-        (binding) => binding.enabled && !binding.dispatchBlock && binding.executorId === (
-          draft.executorKind === "codex" || draft.executorKind === "claude_code" ? draft.executorKind : "opencode"),
-      ),
-    [bindingsQuery.data, draft.executorKind],
+  const allBindings = useMemo(
+    () => (bindingsQuery.data ?? []).filter((binding) => binding.enabled && !binding.dispatchBlock),
+    [bindingsQuery.data],
   );
+  const usableBindings = useMemo(
+    () => allBindings.filter((binding) => binding.executorId === (
+      draft.executorKind === "codex" || draft.executorKind === "claude_code" ? draft.executorKind : "opencode")),
+    [allBindings, draft.executorKind],
+  );
+
+  // Auto-select the first usable executor on Home so users never hit an empty-selection error.
+  useEffect(() => {
+    if (!showAssistants || usableExecutors.length === 0) return;
+    const currentValid = draft.desktopChoice && usableExecutors.some((item) => item.id === draft.executorKind);
+    if (currentValid) return;
+    const first = usableExecutors[0].id;
+    const firstBinding = allBindings.find((binding) => binding.executorId === first);
+    replaceDraft({
+      ...draftRef.current,
+      executorKind: first,
+      teamMode: first === "opencode" && !firstBinding,
+      bindingRef: firstBinding?.bindingId ?? "",
+      desktopChoice: true,
+    });
+  }, [showAssistants, usableExecutors, allBindings, draft.desktopChoice, draft.executorKind]);
 
   /*
    * Default the binding to one that exists rather than to a remembered name.
@@ -251,6 +274,27 @@ export function GoalComposer({
     });
   }
 
+  function chooseExecutor(executor: UsableExecutorId) {
+    if (executor === "opencode") {
+      assistant.reset();
+      const firstBinding = allBindings.find((binding) => binding.executorId === "opencode");
+      setBindingTouched(false);
+      editDraft({
+        executorKind: "opencode",
+        teamMode: !firstBinding,
+        bindingRef: firstBinding?.bindingId ?? "",
+        desktopChoice: true,
+      });
+      return;
+    }
+    assistant.mutate(executor, {
+      onSuccess: ({ executor: chosen, bindingRef }) => {
+        setBindingTouched(true);
+        editDraft({ teamMode: false, executorKind: chosen, bindingRef, desktopChoice: true });
+      },
+    });
+  }
+
   return (
     <form
       className="rounded-3xl border border-ra-border/70 bg-ra-input shadow-[var(--ra-shadow-2)] transition-[border-color,box-shadow] focus-within:border-ra-border-strong"
@@ -308,17 +352,13 @@ export function GoalComposer({
       </div>
       {showAssistants && (
         <DesktopAssistants
-          status={assistantStatus}
-          selected={draft.desktopChoice && draft.bindingRef ? draft.executorKind : undefined}
+          status={assistantStatus ?? {}}
+          executors={usableExecutors}
+          selected={draft.desktopChoice && usableExecutors.some((item) => item.id === draft.executorKind) ? draft.executorKind : undefined}
           disabled={busy || selecting}
           pending={assistant.isPending ? assistant.variables : undefined}
           error={assistant.error}
-          onChoose={(executor) => assistant.mutate(executor, {
-            onSuccess: ({ executor, bindingRef }) => {
-              setBindingTouched(true);
-              editDraft({ teamMode: false, executorKind: executor, bindingRef, desktopChoice: true });
-            },
-          })}
+          onChoose={chooseExecutor}
         />
       )}
       {/* One quiet card, as agent chats have it: the details live behind 高级. */}
@@ -345,13 +385,21 @@ export function GoalComposer({
               const value = event.target.value;
               if (!value) {
                 setBindingTouched(false);
-                editDraft({ executorKind: "opencode", teamMode: true, bindingRef: "", desktopChoice: false });
+                editDraft({
+                  teamMode: draft.executorKind === "opencode",
+                  bindingRef: "",
+                  desktopChoice: showAssistants ? draft.desktopChoice : false,
+                });
               } else {
                 setBindingTouched(true);
-                editDraft({ teamMode: false, bindingRef: value, desktopChoice: false });
+                editDraft({
+                  teamMode: false,
+                  bindingRef: value,
+                  desktopChoice: showAssistants ? draft.desktopChoice : false,
+                });
               }
             }}
-            className="h-9 max-w-[168px] shrink-0 truncate rounded-lg border border-ra-border/70 bg-ra-base/40 px-2 text-xs text-ra-text focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent disabled:opacity-60"
+            className="h-9 max-w-[180px] shrink-0 truncate rounded-lg border border-ra-border/70 bg-ra-base/40 px-2 text-xs text-ra-text focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent disabled:opacity-60"
           >
             <option value="">默认</option>
             {usableBindings.map((binding) => (
@@ -481,27 +529,6 @@ export function GoalComposer({
               </span>
             ) : null}
             <div id="goal-composer-advanced" hidden={!optionsOpen} className={cn("flex-wrap items-center gap-2", optionsOpen ? "flex" : "hidden")}>
-              <label className="inline-flex items-center gap-2 rounded-lg border border-ra-border/70 bg-ra-base/30 px-2.5 py-1.5 text-xs text-ra-text-secondary">
-                <Bot className="h-3.5 w-3.5" aria-hidden="true" />
-                <select
-                  aria-label="执行模式"
-                  disabled={selecting}
-                  value={draft.teamMode ? "agent_team" : draft.executorKind}
-                  onChange={(event) => {
-                    assistant.reset();
-                    editDraft(event.target.value === "agent_team"
-                      ? { executorKind: "opencode", teamMode: true, bindingRef: "" }
-                      : { executorKind: event.target.value as StartGoalInput["executorKind"], teamMode: false, bindingRef: "" });
-                  }}
-                  className="bg-transparent text-ra-text focus:outline-none"
-                >
-                  <option value="agent_team">自动（按任务选择 Agent 和模型）</option>
-                  <option value="opencode">OpenCode：规划 → 编码 → 审查</option>
-                  <option value="claude_code">Claude Code 单任务（Claude 账号）</option>
-                  <option value="codex">Codex 单任务（ChatGPT 账号）</option>
-                  <option value="deterministic_fixture">无模型演练（只验证平台流程）</option>
-                </select>
-              </label>
               {needsBinding && (
                 <>
                   <input
