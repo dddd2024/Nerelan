@@ -6,6 +6,7 @@ import { BINDINGS_QUERY_KEY, CONNECTIONS_QUERY_KEY, EXECUTORS_QUERY_KEY } from "
 import { Check, Loader2 } from "lucide-react";
 import { PlatformClientError, prepareDesktopAssistant, type PlatformGoal, type DesktopAssistant, type DesktopAssistantStatus } from "@/lib/platform-client";
 import type { UsableExecutor, UsableExecutorId } from "@/lib/usable-executors";
+import { listUsableExecutors } from "@/lib/usable-executors";
 import { cn } from "@/lib/cn";
 
 const ASSISTANTS = { codex: "Codex", claude_code: "Claude Code" } as const;
@@ -69,9 +70,7 @@ export function DesktopAssistants({ status, executors, selected, pending, disabl
   error?: Error | null;
   onChoose: (executor: UsableExecutorId) => void;
 }) {
-  const usableExecutors: UsableExecutor[] = executors ?? (Object.keys(ASSISTANTS) as DesktopAssistant[])
-    .filter((key) => status[key] === "managed_login_ready")
-    .map((key) => ({ id: key, name: ASSISTANTS[key] }));
+  const usableExecutors: UsableExecutor[] = executors ?? listUsableExecutors(status, undefined);
 
   if (usableExecutors.length === 0) {
     return (

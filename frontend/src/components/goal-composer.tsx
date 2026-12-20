@@ -154,9 +154,7 @@ export function GoalComposer({
     () => listUsableExecutors(assistantStatus, executorsQuery.data),
     [assistantStatus, executorsQuery.data],
   );
-  const showAssistants = !compact && (
-    (assistantStatus && Object.keys(assistantStatus).length > 0) || usableExecutors.length > 0
-  );
+  const showAssistants = !compact && Boolean(assistantStatus && Object.keys(assistantStatus).length > 0);
   const pickingRef = useRef(false);
   // Host-registered local projects; picking one keeps its exact owner/repo identity.
   const registeredLocalProjects = useMemo(() => localProjects(projectsQuery.data), [projectsQuery.data]);
@@ -354,7 +352,13 @@ export function GoalComposer({
         <DesktopAssistants
           status={assistantStatus ?? {}}
           executors={usableExecutors}
-          selected={draft.desktopChoice && usableExecutors.some((item) => item.id === draft.executorKind) ? draft.executorKind : undefined}
+          selected={
+            draft.desktopChoice
+            && usableExecutors.some((item) => item.id === draft.executorKind)
+            && (draft.executorKind === "opencode" || Boolean(draft.bindingRef))
+              ? draft.executorKind
+              : undefined
+          }
           disabled={busy || selecting}
           pending={assistant.isPending ? assistant.variables : undefined}
           error={assistant.error}
@@ -491,7 +495,11 @@ export function GoalComposer({
         >
           {bindingsQuery.isLoading
             ? "正在获取可用的模型绑定…"
-            : "没有可用的 OpenCode 绑定。请先在设置页创建连接与绑定，或直接填写绑定名称。"}
+            : draft.executorKind === "codex"
+              ? "请点击上方 Codex 以确认并准备模型绑定。"
+              : draft.executorKind === "claude_code"
+                ? "请点击上方 Claude Code 以确认并准备模型绑定。"
+                : "没有可用的 OpenCode 绑定。请先在设置页创建连接与绑定，或直接填写绑定名称。"}
         </p>
       ) : null}
 
@@ -538,7 +546,10 @@ export function GoalComposer({
                     list="goal-composer-bindings"
                     onChange={(event) => {
                       setBindingTouched(true);
-                      editDraft({ bindingRef: event.target.value });
+                      editDraft({
+                        bindingRef: event.target.value,
+                        ...(showAssistants ? { desktopChoice: draft.desktopChoice } : {}),
+                      });
                     }}
                     placeholder="模型绑定"
                     className={cn(
