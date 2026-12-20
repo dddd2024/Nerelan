@@ -448,11 +448,35 @@ def sync_connection_models(
         native_codex_listing=native_codex_listing,
     )
     if auto_bind and result.get("ok"):
-        auto_bound = store.bind_discovered_catalog(
-            connection_id, opencode_only=True, skip_blocked=True,
+        try:
+            connection = store.get_connection_public(connection_id)
+        except KeyError:
+            connection = {}
+        is_managed_codex = (
+            connection.get("executor_provider_id") == "codex"
+            and connection.get("auth_method") == "external_cli_session"
         )
-        if isinstance(auto_bound, dict):
-            result["auto_bound"] = auto_bound
+        if is_managed_codex:
+            before_ids = {
+                b["binding_id"] for b in store.list_bindings_public()
+                if b.get("connection_id") == connection_id and b.get("executor_id") == "codex"
+            }
+            store.bind_discovered_catalog(connection_id)
+            after_ids = {
+                b["binding_id"] for b in store.list_bindings_public()
+                if b.get("connection_id") == connection_id and b.get("executor_id") == "codex"
+            }
+            result["auto_bound"] = {
+                "created": sorted(after_ids - before_ids),
+                "reused": sorted(before_ids & after_ids),
+                "skipped_blocked": [],
+            }
+        else:
+            auto_bound = store.bind_discovered_catalog(
+                connection_id, opencode_only=True, skip_blocked=True,
+            )
+            if isinstance(auto_bound, dict):
+                result["auto_bound"] = auto_bound
     return result
 
 
@@ -480,20 +504,28 @@ class _ModelControlHandler(BaseHTTPRequestHandler):
     server_version = "reverse-agent-model-control/1"
 
     def _maybe_auto_sync_gateways(self) -> None:
-        """Debounced background sync for enabled keyless local gateways (e.g. Magpie)."""
+        """Debounced background sync for enabled keyless local gateways and managed Codex."""
         if not self.live_enabled:
             return
         now = monotonic()
-        due: list[str] = []
+        due: list[tuple[str, float]] = []
         try:
             connections = self.store.list_connections_public()
         except Exception:  # best-effort background hook
             return
         with self._auto_sync_lock:
             for conn in connections:
-                if not conn.get("enabled") or conn.get("auth_method") != "none":
+                if not conn.get("enabled"):
                     continue
-                if keyless_gateway_base(conn) is None:
+                is_gateway = (
+                    conn.get("auth_method") == "none"
+                    and keyless_gateway_base(conn) is not None
+                )
+                is_managed_codex = (
+                    conn.get("executor_provider_id") == "codex"
+                    and conn.get("auth_method") == "external_cli_session"
+                )
+                if not is_gateway and not is_managed_codex:
                     continue
                 cid = str(conn.get("connection_id") or "")
                 if not cid:
@@ -501,17 +533,17 @@ class _ModelControlHandler(BaseHTTPRequestHandler):
                 last = self._auto_sync_last_at.get(cid, -float("inf"))
                 if now - last >= self.auto_sync_interval_seconds:
                     self._auto_sync_last_at[cid] = now
-                    due.append(cid)
+                    due.append((cid, 15.0 if is_managed_codex else 5.0))
         if not due:
             return
         store = self.store
 
         def _worker() -> None:
-            for cid in due:
+            for cid, sync_timeout in due:
                 try:
                     sync_connection_models(
                         store=store, connection_id=cid, live_enabled=True,
-                        timeout=5.0, auto_bind=True,
+                        timeout=sync_timeout, auto_bind=True,
                     )
                 except Exception:  # best-effort background sync
                     continue

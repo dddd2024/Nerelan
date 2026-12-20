@@ -201,7 +201,8 @@ export async function chooseLocalProject(createId?: string): Promise<RegisteredP
   const entry = project as Record<string, unknown>;
   if (typeof entry.repository !== "string" || !/^[^\s/]+\/[^\s/]+$/.test(entry.repository)
       || typeof entry.repo_dir !== "string" || !entry.repo_dir.trim()
-      || entry.mode !== "local" || typeof entry.default_branch !== "string" || !entry.default_branch.trim()
+      || (entry.mode !== "local" && entry.mode !== "directory")
+      || typeof entry.default_branch !== "string" || !entry.default_branch.trim()
       || typeof payload.validation_label !== "string" || !payload.validation_label.trim()) {
     throw new Error("主机返回的项目无效，请重试或检查主机版本。");
   }
@@ -212,9 +213,9 @@ export async function chooseLocalProject(createId?: string): Promise<RegisteredP
   };
 }
 
-/** Registered local-mode projects; identity is the exact registered owner/repo. */
+/** Registered local-mode or non-Git directory-mode projects; identity is the exact registered owner/repo. */
 export function localProjects<T extends Pick<RegisteredProject, "mode">>(projects: T[] | undefined): T[] {
-  return (projects ?? []).filter((project) => project.mode === "local");
+  return (projects ?? []).filter((project) => project.mode === "local" || project.mode === "directory");
 }
 
 function _receipt(payload: Record<string, unknown>): LocalDeliveryReceipt | null {
