@@ -63,55 +63,107 @@ def suggest_check(folder: str) -> str:
     return "python_pytest" if python else "npm_test"
 
 
+def _git_output(folder: Path, *args: str) -> str | None:
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(folder), *args],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, encoding="utf-8", errors="replace", timeout=10, check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return result.stdout.strip() if result.returncode == 0 else None
+
+
+EMPTY_TREE_OID = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+
+def _ensure_git_ready(folder: str, parent) -> bool:
+    """Confirm and initialize a Git boundary for a non-Git folder without staging or committing user files."""
+    from tkinter import messagebox
+
+    root = Path(folder).resolve()
+    toplevel = _git_output(root, "rev-parse", "--show-toplevel")
+    if toplevel:
+        try:
+            top_path = Path(toplevel).resolve()
+        except OSError:
+            top_path = None
+        if top_path is None:
+            messagebox.showerror("Nerelan · 无法读取项目", "无法确认该文件夹的 Git 根目录，请重试。", parent=parent)
+            return False
+        if top_path != root:
+            messagebox.showwarning(
+                "Nerelan · 请选择仓库根目录",
+                f"该文件夹位于已有 Git 仓库内部，请直接选择仓库根目录：\n{top_path}",
+                parent=parent,
+            )
+            return False
+        if _git_output(root, "rev-parse", "--verify", "HEAD^{commit}") is not None:
+            return True
+        is_repo_root = True
+    else:
+        if (root / ".git").exists():
+            messagebox.showerror(
+                "Nerelan · 无法读取 Git 仓库",
+                "检测到 .git 目录，但当前无法读取该仓库状态（请检查权限或 Git safe.directory 设置）。",
+                parent=parent,
+            )
+            return False
+        is_repo_root = False
+
+    prompt = (
+        "该 Git 仓库尚未创建首个提交。\n是否创建一个空初始提交（不会提交你已暂存或现有的任何文件）？"
+        if is_repo_root
+        else "该文件夹尚未启用 Git 版本记录。\n是否在这里初始化 Git 并创建空初始提交（不会提交你的现有文件）？"
+    )
+    confirmed = messagebox.askyesno(
+        "Nerelan · 初始化项目",
+        prompt,
+        default="no",
+        parent=parent,
+    )
+    if not confirmed:
+        return False
+    if not is_repo_root and _git_output(root, "init") is None:
+        messagebox.showerror("Nerelan · 初始化失败", "无法在此文件夹执行 git init，请检查目录权限。", parent=parent)
+        return False
+    # Use commit-tree with the empty tree so already-staged files in index are never committed.
+    empty_commit = _git_output(
+        root, "-c", "user.name=Nerelan", "-c", "user.email=nerelan@local", "-c", "commit.gpgsign=false",
+        "commit-tree", EMPTY_TREE_OID, "-m", "chore: initialize Nerelan project",
+    )
+    if not empty_commit or _git_output(root, "update-ref", "HEAD", empty_commit) is None:
+        messagebox.showerror("Nerelan · 初始化失败", "无法创建空初始提交，请检查 Git 配置或目录权限。", parent=parent)
+        return False
+    return True
+
+
 def _dialog() -> tuple[str, str] | None:
     import tkinter as tk
-    from tkinter import filedialog, ttk
+    from tkinter import filedialog
 
-    window = tk.Tk()
-    window.title("Nerelan · 选择本地项目")
-    window.resizable(True, False)
-    window.columnconfigure(0, weight=1)
-    panel = ttk.Frame(window, padding=20)
-    panel.grid(sticky="ew")
-    panel.columnconfigure(0, weight=1)
-    folder = tk.StringVar()
-    selection = None
-
-    def browse() -> None:
-        picked = filedialog.askdirectory(parent=window, title="选择包含整个项目的顶层文件夹", mustexist=True)
-        if picked:
-            folder.set(picked)
-
-    def confirm() -> None:
-        nonlocal selection
-        value = folder.get().strip()
-        if value:
-            try:
-                detected = suggest_check(value)
-            except (OSError, ValueError):
-                detected = ""
-            selection = value, detected
-            window.destroy()
-
-    ttk.Label(panel, text="选择 Git 项目文件夹").grid(columnspan=2, sticky="w")
-    entry = ttk.Entry(panel, textvariable=folder, width=52)
-    entry.grid(row=1, column=0, sticky="ew", pady=(8, 16))
-    ttk.Button(panel, text="浏览…", command=browse).grid(row=1, column=1, padx=(8, 0), pady=(8, 16))
-    actions = ttk.Frame(panel)
-    actions.grid(columnspan=2, sticky="e")
-    ttk.Button(actions, text="取消", command=window.destroy).pack(side="left", padx=8)
-    save = ttk.Button(actions, text="选用项目", command=confirm, state="disabled")
-    save.pack(side="left")
-
-    def folder_changed(*_):
-        save.configure(state="normal" if folder.get().strip() else "disabled")
-
-    folder.trace_add("write", folder_changed)
-    window.bind("<Escape>", lambda _: window.destroy())
-    window.lift()
-    entry.focus_set()
-    window.mainloop()
-    return selection
+    root = tk.Tk()
+    root.withdraw()
+    root.attributes("-topmost", True)
+    try:
+        picked = filedialog.askdirectory(
+            parent=root,
+            mustexist=True,
+            title="Nerelan · 选择项目文件夹",
+        )
+        if not picked:
+            return None
+        if not _ensure_git_ready(picked, root):
+            return None
+        try:
+            detected = suggest_check(picked)
+        except (OSError, ValueError):
+            detected = ""
+        return picked, detected
+    finally:
+        root.destroy()
 
 
 def _destination(version: str) -> tuple[str, str] | None:
