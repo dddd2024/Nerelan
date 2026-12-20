@@ -32,6 +32,7 @@ import { SettingsMigrationStatus } from "@/components/settings-migration-status"
 import { BindingList } from "@/components/binding-list";
 import { ModelCatalog } from "@/components/model-catalog";
 import { usePlatformStatus } from "@/hooks/use-platform";
+import { prepareDesktopAssistant } from "@/lib/platform-client";
 import { assistantState } from "@/components/desktop-assistants";
 
 type EditorView = "connection" | "binding";
@@ -67,13 +68,21 @@ function executorStatusLabel(raw: string | undefined): string {
 function AssistantSettings() {
   const statusQuery = usePlatformStatus();
   const executorsQuery = useExecutors();
+  const [rechecking, setRechecking] = useState(false);
   const status = statusQuery.data?.desktop_assistants;
   const opencode = executorsQuery.data?.find((item) => item.executorId === "opencode");
-  const checking = statusQuery.isFetching || executorsQuery.isFetching;
   if (statusQuery.isPending) return <p role="status" className="p-5">正在查看本机助手…</p>;
   if (!status || !Object.keys(status).length) return <ManualSettings section="resources" />;
-  const recheck = () => {
-    void Promise.all([statusQuery.refetch(), executorsQuery.refetch()]);
+  const recheck = async () => {
+    if (rechecking) return;
+    setRechecking(true);
+    try {
+      const targets = (["codex", "claude_code"] as const).filter((key) => Boolean(status[key]));
+      await Promise.allSettled(targets.map((key) => prepareDesktopAssistant(key)));
+      await Promise.all([statusQuery.refetch(), executorsQuery.refetch()]);
+    } finally {
+      setRechecking(false);
+    }
   };
   return (
     <main data-testid="settings-page" className="h-full overflow-auto bg-ra-workspace px-5 py-6">
@@ -84,12 +93,12 @@ function AssistantSettings() {
           <button
             type="button"
             data-testid="recheck-executors"
-            disabled={checking}
-            onClick={recheck}
+            disabled={rechecking}
+            onClick={() => void recheck()}
             className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-ra-border bg-ra-base px-3 text-xs font-medium text-ra-text hover:bg-ra-light/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent disabled:opacity-60"
           >
-            <RefreshCw className={`h-3.5 w-3.5 ${checking ? "animate-spin" : ""}`} aria-hidden="true" />
-            {checking ? "检测中…" : "重新检测"}
+            <RefreshCw className={`h-3.5 w-3.5 ${rechecking ? "animate-spin" : ""}`} aria-hidden="true" />
+            {rechecking ? "检测中…" : "重新检测"}
           </button>
         </div>
         <p className="mt-2 text-sm leading-6 text-ra-text-secondary">
@@ -123,14 +132,16 @@ function AssistantSettings() {
               <span className="text-xs text-ra-text-secondary">
                 {executorsQuery.isPending
                   ? "检测中…"
-                  : opencode?.operational
-                    ? "可用"
-                    : "未安装或不可用"}
+                  : executorsQuery.isError
+                    ? "状态读取失败"
+                    : opencode?.operational
+                      ? "可用"
+                      : "未安装或不可用"}
               </span>
             </div>
-            {!executorsQuery.isPending && !opencode?.operational && (
+            {!executorsQuery.isPending && !executorsQuery.isError && !opencode?.operational && (
               <p className="mt-1 text-sm text-ra-text-secondary">
-                请确认本机已安装 OpenCode 并在下方配置可用连接/绑定后点击“重新检测”。
+                请确认本机已安装 OpenCode CLI 后重启 Nerelan 重新检测。
               </p>
             )}
           </li>

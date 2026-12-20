@@ -386,7 +386,9 @@ export function GoalComposer({
         )}
         <span data-testid="goal-composer-execution-summary" className="min-w-0 flex-1 truncate text-xs text-ra-text-tertiary" title={showAssistants && !optionsOpen ? draft.repository : executionSummary}>
           {showAssistants && !optionsOpen
-            ? (draft.desktopChoice ? "" : draft.teamMode ? "自动" : "手动")
+            ? (projectsQuery.canChooseLocal
+                ? (draft.desktopChoice ? "" : draft.teamMode ? "自动" : "手动")
+                : `${draft.repository}${draft.desktopChoice ? "" : draft.teamMode ? " · 自动" : " · 手动"}`)
             : `${draft.repository}${!compact ? ` · ${executionSummary}` : ""}`}
         </span>
         <button

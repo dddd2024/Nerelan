@@ -93,15 +93,11 @@ it("shows a short switch error instead of failing silently when a visible execut
 
 it("clears assistant error state when switching inline model selector back to default or a real binding", async () => {
   const bothReady = { codex: "managed_login_ready", claude_code: "managed_login_ready" };
-  const realBindings = [
-    { binding_id: "b-real-1", name: "real-model-1", executor_id: "opencode", enabled: true },
-  ];
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(String(input));
     if (init?.method === "POST") return json({ error: "assistant_managed_login_unavailable" }, 409);
     if (url.pathname === "/api/projects") return json({ projects: [], can_choose_local: true });
     if (url.pathname === "/api/platform/status") return json({ desktop_assistants: bothReady });
-    if (url.pathname === "/api/bindings") return json(realBindings);
     return json([]);
   }));
   const user = userEvent.setup();
@@ -123,13 +119,25 @@ it("never accepts the wrong assistant from the host", async () => {
 });
 
 it("starts the account page with sign-in guidance and keeps manual settings available", async () => {
-  mock(() => json({}));
+  const fetch = mock((path) => path.endsWith("/codex")
+    ? json({ executor_kind: "codex", binding_ref: "working", model_id: "offered" })
+    : json({ error: "assistant_managed_login_unavailable" }, 409));
   const user = userEvent.setup();
   renderWithProviders(<SettingsPage section="resources" />);
   await screen.findByRole("heading", { name: "本机 AI 助手" });
-  expect(screen.getByTestId("recheck-executors")).toBeVisible();
+  const recheckBtn = screen.getByTestId("recheck-executors");
+  expect(recheckBtn).toBeVisible();
   expect(screen.getByRole("heading", { name: "OpenCode" })).toBeVisible();
   expect(screen.getByText(/先打开 Claude Code/)).toBeVisible();
+  await user.click(recheckBtn);
+  await waitFor(() => {
+    const posts = fetch.mock.calls.filter(([, init]) => init?.method === "POST")
+      .map(([url]) => new URL(String(url)).pathname);
+    expect(posts).toEqual(expect.arrayContaining([
+      "/api/desktop-assistants/codex",
+      "/api/desktop-assistants/claude_code",
+    ]));
+  });
   const manual = screen.getByText("其他服务和手动设置").closest("details")!;
   expect(manual.open).toBe(false);
   await user.click(screen.getByText("其他服务和手动设置"));

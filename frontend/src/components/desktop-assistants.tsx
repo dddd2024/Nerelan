@@ -73,17 +73,24 @@ export function DesktopAssistants({ status, selected, pending, disabled, error, 
 
   if (usableKeys.length === 0) {
     return (
-      <div
-        data-testid="executor-empty-guide"
-        className="mx-3 mb-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-ra-border/70 bg-ra-base/50 px-3 py-2 text-xs text-ra-text-secondary"
-      >
-        <span>暂无可用执行器，请先完成本机配置。</span>
-        <Link
-          to="/settings/resources"
-          className="font-medium text-ra-accent hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent"
+      <div className="mx-3 mb-2 min-w-0">
+        <div
+          data-testid="executor-empty-guide"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-ra-border/70 bg-ra-base/50 px-3 py-2 text-xs text-ra-text-secondary"
         >
-          去配置执行器
-        </Link>
+          <span>暂无可用执行器，请先完成本机配置。</span>
+          <Link
+            to="/settings/resources"
+            className="inline-flex min-h-8 items-center font-medium text-ra-accent hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent"
+          >
+            去配置执行器
+          </Link>
+        </div>
+        {error ? (
+          <p role="alert" data-testid="executor-switch-error" className="mt-2 text-xs leading-5 text-ra-status-error">
+            {explainShort(error)}
+          </p>
+        ) : null}
       </div>
     );
   }
