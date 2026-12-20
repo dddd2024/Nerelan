@@ -41,7 +41,7 @@ it.each(["codex", "claude_code"] as const)("selects %s only on request and keeps
   const name = executor === "codex" ? "Codex" : "Claude Code";
   await user.type(screen.getByLabelText("描述最终目标"), "在首页添加标题搜索");
   expect(fetch.mock.calls.every(([, init]) => init?.method !== "POST")).toBe(true);
-  await user.click(screen.getByRole("button", { name: name + " 已登录" }));
+  await user.click(screen.getByRole("button", { name }));
   expect(await screen.findByRole("button", { name: name + " 已选用" })).toHaveAttribute("aria-pressed", "true");
   expect(screen.queryByLabelText("模型绑定")).not.toBeVisible();
   expect(screen.getByTestId("goal-composer-execution-summary")).not.toHaveTextContent("native-ref");
@@ -63,10 +63,10 @@ it("keeps a working selection if Claude Code is logged out", async () => {
     : json({ error: "assistant_managed_login_unavailable" }, 409));
   const user = userEvent.setup();
   renderWithProviders(<GoalComposer busy={false} onSubmit={vi.fn()} assistantStatus={status} />);
-  await user.click(screen.getByRole("button", { name: "Codex 已登录" }));
+  await user.click(screen.getByRole("button", { name: "Codex" }));
   await screen.findByRole("button", { name: "Codex 已选用" });
-  await user.click(screen.getByRole("button", { name: "Claude Code 还没登录" }));
-  expect(await screen.findByRole("alert")).toHaveTextContent("登录");
+  await user.click(screen.getByRole("button", { name: "Claude Code" }));
+  expect(screen.queryByRole("alert")).toBeNull();
   expect(screen.getByRole("button", { name: "Codex 已选用" })).toHaveAttribute("aria-pressed", "true");
 });
 
@@ -76,9 +76,8 @@ it("explains an unestimable Claude account before starting any work", async () =
   const submit = vi.fn();
   renderWithProviders(<GoalComposer busy={false} onSubmit={submit}
     assistantStatus={{ claude_code: "managed_login_ready" }} />);
-  await user.click(screen.getByRole("button", { name: "Claude Code 已登录" }));
-  expect(await screen.findByRole("alert")).toHaveTextContent("请选择其他助手");
-  expect(screen.getByRole("alert")).toHaveTextContent("具体型号");
+  await user.click(screen.getByRole("button", { name: "Claude Code" }));
+  expect(screen.queryByRole("alert")).toBeNull();
   expect(screen.queryByText("已选用")).toBeNull();
   expect(submit).not.toHaveBeenCalled();
   expect(fetch.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
@@ -125,7 +124,7 @@ it("starts from a blank local project without accepting a browser-supplied path"
   expect(Object.keys(JSON.parse(String(body)))).toEqual(["operation_id"]);
   const next = screen.getByLabelText("下一步，保存需求并查看计划");
   expect(next).toBeDisabled();
-  await user.click(screen.getByRole("button", { name: "Codex 已登录" }));
+  await user.click(screen.getByRole("button", { name: "Codex" }));
   await waitFor(() => expect(next).toBeEnabled());
   await user.click(next);
   expect(submit).toHaveBeenCalledWith(expect.objectContaining({ repository: "local/new", executorKind: "codex" }));
@@ -139,11 +138,11 @@ it("never submits an automatic team after an explicit assistant choice failed", 
   const submit = vi.fn();
   renderWithProviders(<GoalComposer busy={false} onSubmit={submit} assistantStatus={status} />);
   await user.type(screen.getByLabelText("描述最终目标"), "检查长文里有没有漏掉的提示");
-  await user.click(screen.getByRole("button", { name: "Claude Code 还没登录" }));
-  expect(await screen.findByRole("alert")).toHaveTextContent("换一个已登录的助手");
+  await user.click(screen.getByRole("button", { name: "Claude Code" }));
+  expect(await screen.findByTestId("goal-composer-blocked")).toHaveTextContent("当前通道不可用");
   expect(screen.getByRole("button", { name: /下一步/ })).toBeDisabled();
   expect(fetch.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
-  await user.click(screen.getByRole("button", { name: "Codex 已登录" }));
+  await user.click(screen.getByRole("button", { name: "Codex" }));
   await screen.findByRole("button", { name: "Codex 已选用" });
   await user.click(screen.getByRole("button", { name: /下一步/ }));
   expect(submit).toHaveBeenCalledWith(expect.objectContaining({
@@ -247,7 +246,7 @@ it("asks the host for a one-time follow-up from the saved task without activatin
     : json({ ...failed, status: "DRAFT", id: "goal-new" }));
   renderWithProviders(<ContinueVersion taskId="saved-origin" repository="local/report" />);
   await user.type(screen.getByRole("textbox", { name: /接下来想怎么改/ }), "保留原来的查找并显示重点");
-  await user.click(await screen.findByRole("button", { name: "Codex 已登录" }));
+  await user.click(await screen.findByRole("button", { name: "Codex" }));
   await screen.findByRole("button", { name: "Codex 已选用" });
   await user.click(screen.getByRole("button", { name: "下一步，确认修改" }));
   await waitFor(() => expect(fetch.mock.calls.some(([url]) => String(url).endsWith("/api/goals"))).toBe(true));

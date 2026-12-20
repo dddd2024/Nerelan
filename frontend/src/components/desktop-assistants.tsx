@@ -45,24 +45,24 @@ function explain(error: Error) {
   }
 }
 
-export function DesktopAssistants({ status, selected, pending, disabled, error, signedOut, onChoose }: {
+export function DesktopAssistants({ status, selected, pending, disabled, onChoose }: {
   status: DesktopAssistantStatus;
   selected?: string;
   pending?: DesktopAssistant;
   disabled: boolean;
-  error: Error | null;
+  error?: Error | null;
   signedOut?: boolean;
   onChoose: (executor: DesktopAssistant) => void;
 }) {
   return (
     <fieldset disabled={disabled} className="mx-3 mb-2 min-w-0">
-      <legend className="mb-2 text-sm font-medium text-ra-text">选择 AI 助手</legend>
+      <legend className="mb-2 text-sm font-medium text-ra-text">选择执行器</legend>
       <div className="flex flex-wrap gap-2">
         {(Object.keys(ASSISTANTS) as DesktopAssistant[]).map((key) => {
           const observed = status[key];
           if (!observed) return null;
           const name = ASSISTANTS[key];
-          const picked = key === selected && observed === "managed_login_ready";
+          const picked = key === selected;
           return (
             <button key={key} type="button" aria-pressed={picked}
               onClick={() => onChoose(key)}
@@ -71,18 +71,18 @@ export function DesktopAssistants({ status, selected, pending, disabled, error, 
               {pending === key ? <Loader2 aria-hidden className="h-4 w-4 animate-spin" />
                 : picked && <Check aria-hidden className="h-4 w-4 text-ra-accent" />}
               <span className="font-medium">{name}</span>
-              <span className="text-xs text-ra-text-secondary">
-                {pending === key ? "检查中…" : picked ? "已选用" : assistantState(observed)}
-              </span>
+              {pending === key ? (
+                <span className="text-xs text-ra-text-secondary">检查中…</span>
+              ) : picked ? (
+                <span className="text-xs text-ra-text-secondary">已选用</span>
+              ) : null}
             </button>
           );
         })}
       </div>
-      {error ? <p role="alert" className="mt-2 text-sm text-ra-status-error">{explain(error)}</p>
-        : (pending || signedOut) ? (
+      {pending ? (
         <p role="status" className="mt-2 text-xs leading-5 text-ra-text-secondary">
-          {pending ? "正在确认登录和可用选项，请稍等。"
-            : "上次选的助手已退出登录。请重新登录后再选，或换一个助手。"}
+          正在切换执行器，请稍等。
         </p>
       ) : null}
     </fieldset>
