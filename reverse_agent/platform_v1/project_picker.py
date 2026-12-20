@@ -75,7 +75,6 @@ def _dialog() -> tuple[str, str] | None:
     panel.grid(sticky="ew")
     panel.columnconfigure(0, weight=1)
     folder = tk.StringVar()
-    check = tk.StringVar()
     selection = None
 
     def browse() -> None:
@@ -105,7 +104,6 @@ def _dialog() -> tuple[str, str] | None:
     save.pack(side="left")
 
     def folder_changed(*_):
-        check.set("")
         save.configure(state="normal" if folder.get().strip() else "disabled")
 
     folder.trace_add("write", folder_changed)

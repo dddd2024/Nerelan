@@ -776,7 +776,11 @@ class _TaskHandler(BaseHTTPRequestHandler):
                 try:
                     resolved = _Path(folder).resolve(strict=True)
                     existing = load_project_workspaces(path)
-                    if any(item.repo_dir.resolve() == resolved for item in existing.values()):
+                    if any(
+                        item.repo_dir.resolve() == resolved
+                        and (item.validation_commands or item.validation_profile)
+                        for item in existing.values()
+                    ):
                         profile = ""
                 except OSError:
                     pass
