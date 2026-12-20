@@ -104,4 +104,15 @@ describe("homeResetSignalLine", () => {
     }), NOW);
     expect(announcedWithStaleHeadroom).toBe("Codex 约 2 小时后重置");
   });
+
+  it("ignores null or malformed entries in pool.accounts without throwing", () => {
+    const inTwoHours = Math.floor((NOW + 2 * 3_600_000) / 1000);
+    const malformed = [
+      null,
+      undefined,
+      "bad-entry",
+      account({ provider: "codex", next_reset_at: inTwoHours }),
+    ] as unknown as PoolAccount[];
+    expect(homeResetSignalLine(pool({ accounts: malformed }), NOW)).toBe("Codex 约 2 小时后重置");
+  });
 });
