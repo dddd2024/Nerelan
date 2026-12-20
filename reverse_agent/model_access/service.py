@@ -355,7 +355,11 @@ def discover_connection_models(
         if authority is None:
             return _ambiguous_codex_account()
         from .codex_catalog import list_chatgpt_models
-        listed = native_codex_listing() if native_codex_listing is not None else list_chatgpt_models(timeout=timeout)
+        listed = (
+            native_codex_listing()
+            if native_codex_listing is not None
+            else list_chatgpt_models(timeout=timeout, prefer_default=True)
+        )
         if listed is None:
             return _discovery("native_catalog_unavailable", "Codex ChatGPT account did not return a model catalog")
         # The CLI read may take seconds. Recheck the exact same account under

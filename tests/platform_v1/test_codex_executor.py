@@ -742,3 +742,25 @@ def test_accepted_stop_at_native_eof_cannot_turn_into_success(repository, tmp_pa
     result = executor.execute("native-1", store, workspace_root=str(tmp_path / "workspaces"))
     assert result.failure_classification == "desktop_stopped" and not result.success
     assert launched[0].poll() is not None
+
+
+def test_build_codex_argv_omits_model_when_empty_in_native_mode(tmp_path):
+    from reverse_agent.platform_v1.codex_executor import build_codex_argv, build_codex_resume_argv
+
+    argv = build_codex_argv("codex", tmp_path, "", "workspace-write")
+    assert "--model" not in argv
+    resume = build_codex_resume_argv("codex", "", "workspace-write", "00000000-0000-4000-8000-000000000001")
+    assert "--model" not in resume
+
+    # Explicit model still passes --model in native mode.
+    explicit = build_codex_argv("codex", tmp_path, "gpt-6.1-sol", "workspace-write")
+    assert explicit[explicit.index("--model") + 1] == "gpt-6.1-sol"
+
+    # Gateway mode still requires a valid non-empty model ID.
+    with pytest.raises(ExecutorRuntimeError):
+        build_codex_argv("codex", tmp_path, "", "workspace-write", gateway_base="http://127.0.0.1:3425/v1")
+    with pytest.raises(ExecutorRuntimeError):
+        build_codex_resume_argv(
+            "codex", "", "workspace-write", "00000000-0000-4000-8000-000000000001",
+            gateway_base="http://127.0.0.1:3425/v1",
+        )

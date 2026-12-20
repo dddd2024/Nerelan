@@ -53,7 +53,7 @@ describe("Connection/Binding-aware task composer", () => {
     resetDefaultModelControlClientForTests();
   });
 
-  it.each([true, false])("native Goal requires its own binding (available=%s)", async (available) => {
+  it.each([true, false])("native Codex Goal defaults to empty bindingRef and allows submit (available=%s)", async (available) => {
     window.sessionStorage.clear();
     const user = userEvent.setup();
     const submit = vi.fn(async () => {});
@@ -69,15 +69,12 @@ describe("Connection/Binding-aware task composer", () => {
     );
     await user.type(screen.getByLabelText("描述最终目标"), "Native bounded Goal request");
     expect(screen.getByTestId("goal-composer-model-select")).not.toHaveTextContent("Other executor");
+    // Default stays empty ("默认") instead of locking onto usableBindings[0].
+    expect(screen.getByTestId("goal-composer-model-select")).toHaveValue("");
     const button = screen.getByLabelText("下一步，保存需求并查看计划");
-    if (available) {
-      await waitFor(() => expect(screen.getByTestId("goal-composer-model-select")).toHaveValue("native-binding"));
-      await user.click(button);
-      expect(submit).toHaveBeenCalledWith(expect.objectContaining({ executorKind: "codex", bindingRef: "native-binding" }));
-    } else {
-      expect(button).toBeDisabled();
-      expect(submit).not.toHaveBeenCalled();
-    }
+    expect(button).toBeEnabled();
+    await user.click(button);
+    expect(submit).toHaveBeenCalledWith(expect.objectContaining({ executorKind: "codex", bindingRef: "" }));
     window.sessionStorage.clear();
   });
 
