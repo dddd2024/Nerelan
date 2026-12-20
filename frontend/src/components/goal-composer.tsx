@@ -312,8 +312,6 @@ export function GoalComposer({
           selected={draft.desktopChoice && draft.bindingRef ? draft.executorKind : undefined}
           disabled={busy || selecting}
           pending={assistant.isPending ? assistant.variables : undefined}
-          error={assistant.error}
-          signedOut={signedOut}
           onChoose={(executor) => assistant.mutate(executor, {
             onSuccess: ({ executor, bindingRef }) => {
               setBindingTouched(true);
@@ -339,13 +337,14 @@ export function GoalComposer({
           <select
             aria-label="模型"
             data-testid="goal-composer-model-select"
-            disabled={busy || selecting}
-            value={draft.teamMode ? "" : draft.bindingRef}
+            disabled={busy || selecting || draft.executorKind === "deterministic_fixture"}
+            value={draft.teamMode ? "" : usableBindings.some((b) => b.bindingId === draft.bindingRef) ? draft.bindingRef : ""}
             onChange={(event) => {
+              assistant.reset();
               const value = event.target.value;
               if (!value) {
                 setBindingTouched(false);
-                editDraft({ teamMode: true, bindingRef: "", desktopChoice: false });
+                editDraft({ executorKind: "opencode", teamMode: true, bindingRef: "", desktopChoice: false });
               } else {
                 setBindingTouched(true);
                 editDraft({ teamMode: false, bindingRef: value, desktopChoice: false });

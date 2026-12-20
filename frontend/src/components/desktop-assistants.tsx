@@ -50,8 +50,6 @@ export function DesktopAssistants({ status, selected, pending, disabled, onChoos
   selected?: string;
   pending?: DesktopAssistant;
   disabled: boolean;
-  error?: Error | null;
-  signedOut?: boolean;
   onChoose: (executor: DesktopAssistant) => void;
 }) {
   return (
@@ -179,10 +177,11 @@ export function ContinueVersion({ taskId, repository }: { taskId: string; reposi
           onChange={(event) => { setObjective(event.target.value); setOperation(crypto.randomUUID()); }} />
       </label>
       <p className="text-ra-text-secondary">从这次保存的版本开始。试用时临时改过的内容不会一起带入，旧版本仍然保留。</p>
-      {assistants ? <DesktopAssistants status={assistants} selected={selected?.executor} error={choice.error}
+      {assistants ? <DesktopAssistants status={assistants} selected={selected?.executor}
         disabled={busy} pending={choice.isPending ? choice.variables : undefined}
         onChoose={(executor) => { setOperation(crypto.randomUUID()); choice.mutate(executor); }} />
         : <p>暂时读不到这台电脑上的助手。请检查桌面服务。</p>}
+      {choice.error && <p role="alert" className="text-sm text-ra-status-error">{explain(choice.error)}</p>}
       <button type="button" disabled={busy || !selected || objective.trim().length < 8}
         className="min-h-9 rounded-lg bg-ra-accent px-3 text-sm text-ra-base disabled:opacity-50"
         onClick={() => {

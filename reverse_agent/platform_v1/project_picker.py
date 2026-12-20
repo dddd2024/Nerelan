@@ -85,8 +85,13 @@ def _dialog() -> tuple[str, str] | None:
 
     def confirm() -> None:
         nonlocal selection
-        if folder.get().strip():
-            selection = folder.get().strip(), check.get()
+        value = folder.get().strip()
+        if value:
+            try:
+                detected = suggest_check(value)
+            except (OSError, ValueError):
+                detected = ""
+            selection = value, detected
             window.destroy()
 
     ttk.Label(panel, text="选择 Git 项目文件夹").grid(columnspan=2, sticky="w")
@@ -100,16 +105,8 @@ def _dialog() -> tuple[str, str] | None:
     save.pack(side="left")
 
     def folder_changed(*_):
-        value = folder.get().strip()
-        if value:
-            try:
-                detected = suggest_check(value)
-            except (OSError, ValueError):
-                detected = ""
-        else:
-            detected = ""
-        check.set(detected)
-        save.configure(state="normal" if value else "disabled")
+        check.set("")
+        save.configure(state="normal" if folder.get().strip() else "disabled")
 
     folder.trace_add("write", folder_changed)
     window.bind("<Escape>", lambda _: window.destroy())

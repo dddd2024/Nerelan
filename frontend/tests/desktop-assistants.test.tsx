@@ -70,7 +70,7 @@ it("keeps a working selection if Claude Code is logged out", async () => {
   expect(screen.getByRole("button", { name: "Codex 已选用" })).toHaveAttribute("aria-pressed", "true");
 });
 
-it("explains an unestimable Claude account before starting any work", async () => {
+it("does not show login preach alert when selecting Claude Code fails with estimate_unknown", async () => {
   const fetch = mock(() => json({ error: "assistant_estimate_unknown" }, 409));
   const user = userEvent.setup();
   const submit = vi.fn();
@@ -81,6 +81,29 @@ it("explains an unestimable Claude account before starting any work", async () =
   expect(screen.queryByText("已选用")).toBeNull();
   expect(submit).not.toHaveBeenCalled();
   expect(fetch.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+});
+
+it("clears assistant error state when switching inline model selector back to default or a real binding", async () => {
+  const realBindings = [
+    { binding_id: "b-real-1", name: "real-model-1", executor_id: "opencode", enabled: true },
+  ];
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input));
+    if (init?.method === "POST") return json({ error: "assistant_managed_login_unavailable" }, 409);
+    if (url.pathname === "/api/projects") return json({ projects: [], can_choose_local: true });
+    if (url.pathname === "/api/platform/status") return json({ desktop_assistants: status });
+    if (url.pathname === "/api/bindings") return json(realBindings);
+    return json([]);
+  }));
+  const user = userEvent.setup();
+  renderWithProviders(<GoalComposer busy={false} onSubmit={vi.fn()} assistantStatus={status} />);
+  await user.type(screen.getByLabelText("描述最终目标"), "测试内联模型选择器重置错误");
+  await user.click(screen.getByRole("button", { name: "Claude Code" }));
+  expect(await screen.findByTestId("goal-composer-blocked")).toHaveTextContent("当前通道不可用");
+  const modelSelect = screen.getByTestId("goal-composer-model-select");
+  await user.selectOptions(modelSelect, "");
+  expect(screen.queryByTestId("goal-composer-blocked")).toBeNull();
+  await waitFor(() => expect(screen.getByRole("button", { name: /下一步/ })).toBeEnabled());
 });
 
 it("never accepts the wrong assistant from the host", async () => {
