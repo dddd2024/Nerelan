@@ -370,8 +370,8 @@ def register_desktop_project(
         try:
             _run_git(root, ("rev-parse", "--verify", "HEAD^{commit}"))
             is_git = True
-        except RepositoryWorkspaceError:
-            is_git = False
+        except RepositoryWorkspaceError as exc:
+            raise RepositoryWorkspaceError("local_project_head_required") from exc
 
     target_mode = "local" if is_git else "directory"
     target_profile = profile if is_git else ""
