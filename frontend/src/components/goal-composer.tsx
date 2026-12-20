@@ -10,6 +10,11 @@ import { listUsableExecutors, type UsableExecutorId } from "@/lib/usable-executo
 import { useChooseLocalProject, useRegisteredProjects } from "@/hooks/use-projects";
 import type { StartGoalInput } from "@/lib/goal-start-operation";
 import { cn } from "@/lib/cn";
+import {
+  formatModelGroupLabel,
+  formatProviderOptionLabel,
+  groupBindingsByModel,
+} from "@/lib/model-binding-groups";
 import { localProjects } from "@/lib/project-client";
 
 interface GoalComposerProps {
@@ -178,6 +183,18 @@ export function GoalComposer({
       draft.executorKind === "codex" || draft.executorKind === "claude_code" ? draft.executorKind : "opencode")),
     [allBindings, draft.executorKind],
   );
+
+  const isOpenCode = draft.executorKind !== "codex" && draft.executorKind !== "claude_code";
+  const modelGroups = useMemo(
+    () => (isOpenCode ? groupBindingsByModel(usableBindings) : []),
+    [isOpenCode, usableBindings],
+  );
+  const activeModelGroup = useMemo(() => {
+    if (!isOpenCode || draft.teamMode || !draft.bindingRef) return undefined;
+    return modelGroups.find((group) =>
+      group.providers.some((option) => option.binding.bindingId === draft.bindingRef),
+    );
+  }, [isOpenCode, draft.teamMode, draft.bindingRef, modelGroups]);
 
   // Auto-select the first usable executor on Home so users never hit an empty-selection error.
   useEffect(() => {
@@ -373,7 +390,73 @@ export function GoalComposer({
         />
       )}
       <div className="flex flex-wrap items-center gap-1.5 px-2 pb-2">
-        {!compact && (
+        {!compact && isOpenCode && (
+          <>
+            <select
+              aria-label="模型"
+              data-testid="goal-composer-model-select"
+              disabled={busy || selecting || draft.executorKind === "deterministic_fixture"}
+              value={activeModelGroup?.key ?? ""}
+              onChange={(event) => {
+                assistant.reset();
+                const value = event.target.value;
+                if (!value) {
+                  setBindingTouched(false);
+                  editDraft({
+                    teamMode: draft.executorKind === "opencode",
+                    bindingRef: "",
+                    desktopChoice: showAssistants ? draft.desktopChoice : false,
+                  });
+                  return;
+                }
+                const group = modelGroups.find((item) => item.key === value);
+                const firstProvider = group?.providers[0];
+                if (!firstProvider) return;
+                setBindingTouched(true);
+                editDraft({
+                  teamMode: false,
+                  bindingRef: firstProvider.binding.bindingId,
+                  desktopChoice: showAssistants ? draft.desktopChoice : false,
+                });
+              }}
+              className="h-9 max-w-[190px] shrink-0 truncate rounded-lg border border-ra-border/70 bg-ra-base/40 px-2 text-xs text-ra-text focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent disabled:opacity-60"
+            >
+              <option value="">默认</option>
+              {modelGroups.map((group) => (
+                <option key={group.key} value={group.key}>
+                  {formatModelGroupLabel(group)}
+                </option>
+              ))}
+            </select>
+            {activeModelGroup && (
+              <select
+                aria-label="供应商"
+                data-testid="goal-composer-provider-select"
+                disabled={busy || selecting || draft.executorKind === "deterministic_fixture"}
+                value={draft.bindingRef}
+                onChange={(event) => {
+                  assistant.reset();
+                  const value = event.target.value;
+                  if (!value) return;
+                  setBindingTouched(true);
+                  editDraft({
+                    teamMode: false,
+                    bindingRef: value,
+                    desktopChoice: showAssistants ? draft.desktopChoice : false,
+                  });
+                }}
+                className="h-9 max-w-[175px] shrink-0 truncate rounded-lg border border-ra-border/70 bg-ra-base/40 px-2 text-xs text-ra-text focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent disabled:opacity-60"
+              >
+                {activeModelGroup.providers.map((option) => (
+                  <option key={option.binding.bindingId} value={option.binding.bindingId}>
+                    {formatProviderOptionLabel(option)}
+                  </option>
+                ))}
+              </select>
+            )}
+          </>
+        )}
+        {!compact && !isOpenCode && (
           <select
             aria-label="模型"
             data-testid="goal-composer-model-select"
@@ -385,7 +468,7 @@ export function GoalComposer({
               if (!value) {
                 setBindingTouched(false);
                 editDraft({
-                  teamMode: draft.executorKind === "opencode",
+                  teamMode: false,
                   bindingRef: "",
                   desktopChoice: showAssistants ? draft.desktopChoice : false,
                 });
