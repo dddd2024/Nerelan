@@ -39,6 +39,18 @@ function createOperationId() {
   return `goal-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
 }
 
+function bindingOptionLabel(binding: {
+  bindingId: string;
+  name?: string;
+  freeStatus?: "free" | "unconfirmed_free" | "paid" | "unknown";
+}): string {
+  const base = binding.name || binding.bindingId;
+  if (binding.freeStatus === "free") return `${base} · 免费`;
+  if (binding.freeStatus === "unconfirmed_free") return `${base} · 待确认免费`;
+  if (binding.freeStatus === "unknown") return `${base} · 未知`;
+  return base;
+}
+
 function freshDraft(): GoalComposerDraft {
   return {
     objective: "",
@@ -391,7 +403,7 @@ export function GoalComposer({
             <option value="">默认</option>
             {usableBindings.map((binding) => (
               <option key={binding.bindingId} value={binding.bindingId}>
-                {binding.name || binding.bindingId}
+                {bindingOptionLabel(binding)}
               </option>
             ))}
           </select>

@@ -174,7 +174,13 @@ export function useBindConnectionModels() {
 
 export function useListConnectionModels() {
   const client = getDefaultModelControlClient();
+  const queryClient = useQueryClient();
   return useMutation<ConnectionModelsResult, Error, string>({
     mutationFn: (connectionId) => client.listConnectionModels(connectionId),
+    onSuccess: (result) => {
+      if (result.ok) {
+        void queryClient.invalidateQueries({ queryKey: BINDINGS_QUERY_KEY });
+      }
+    },
   });
 }
