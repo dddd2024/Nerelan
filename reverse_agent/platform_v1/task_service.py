@@ -1169,7 +1169,19 @@ class _TaskHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, phase)
                 return
             if segments == ["api", "goals"]:
-                goal = self.goal_service.create(self._read_json())
+                payload = self._read_json()
+                if (
+                    isinstance(payload, dict)
+                    and payload.get("executor_kind") == "codex"
+                    and not str(payload.get("binding_ref") or "").strip()
+                    and not str(payload.get("model_profile_ref") or "").strip()
+                    and self.desktop_assistants is not None
+                ):
+                    chosen = self.desktop_assistants.use("codex")
+                    ref = str(chosen.get("binding_ref") or "").strip() if isinstance(chosen, dict) else ""
+                    if ref:
+                        payload = {**payload, "binding_ref": ref}
+                goal = self.goal_service.create(payload)
                 self._send_json(HTTPStatus.CREATED, self._goal_change_response(goal))
                 return
             if len(segments) == 4 and segments[:2] == ["api", "goals"]:

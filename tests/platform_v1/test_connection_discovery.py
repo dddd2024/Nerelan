@@ -440,8 +440,8 @@ def test_codex_catalog_poll_reuses_routing_observation(monkeypatch, tmp_path):
     store.set_native_readiness("codex", "managed_login_ready")
     seen = []
 
-    def listing(*, timeout):
-        seen.append(timeout)
+    def listing(*, timeout, prefer_default=False):
+        seen.append((timeout, prefer_default))
         return ["gpt-6.3-astra"]
 
     task_store = TaskStore(db_path=str(tmp_path / "tasks.sqlite3"))
@@ -454,7 +454,7 @@ def test_codex_catalog_poll_reuses_routing_observation(monkeypatch, tmp_path):
     monkeypatch.setenv("REVERSE_AGENT_CODEX_ENABLED", "1")
     host._refresh_native_codex_catalog()
     host._refresh_native_codex_catalog()
-    assert seen == [8]
+    assert seen == [(8, True)]
     host._routing_bind_discovered()
     assert any(b["model_id"] == "gpt-6.3-astra" and b["executor_id"] == "codex"
                for b in store.list_bindings_public())

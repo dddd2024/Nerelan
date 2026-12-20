@@ -202,7 +202,9 @@ export function GoalComposer({
     const currentValid = draft.desktopChoice && usableExecutors.some((item) => item.id === draft.executorKind);
     if (currentValid) return;
     const first = usableExecutors[0].id;
-    const firstBinding = allBindings.find((binding) => binding.executorId === first);
+    const firstBinding = first === "codex"
+      ? undefined
+      : allBindings.find((binding) => binding.executorId === first);
     replaceDraft({
       ...draftRef.current,
       executorKind: first,
@@ -217,7 +219,7 @@ export function GoalComposer({
    * Runs once, and never overwrites a binding the user typed themselves.
    */
   useEffect(() => {
-    if (draft.teamMode || draft.executorKind === "deterministic_fixture" || bindingTouched || bindingsQuery.data === undefined) return;
+    if (draft.teamMode || draft.executorKind === "deterministic_fixture" || draft.executorKind === "codex" || bindingTouched || bindingsQuery.data === undefined) return;
     const usable = usableBindings[0];
     if (!usable || draftRef.current.bindingRef) return;
     replaceDraft({ ...draftRef.current, bindingRef: usable.bindingId });
@@ -247,7 +249,7 @@ export function GoalComposer({
           deterministic_fixture: "无模型演练（只验证平台流程）",
         }[draft.executorKind]}${draft.executorKind !== "deterministic_fixture"
           ? ` · 模型绑定：${draft.bindingRef || "未选择"}` : ""}`;
-  const needsBinding = draft.executorKind !== "deterministic_fixture" && !draft.teamMode;
+  const needsBinding = draft.executorKind !== "deterministic_fixture" && draft.executorKind !== "codex" && !draft.teamMode;
   const bindingMissing = needsBinding && draft.bindingRef.trim().length === 0;
   const objectiveLength = draft.objective.trim().length;
   const repositoryReady = draft.repository.includes("/");
@@ -312,8 +314,13 @@ export function GoalComposer({
     }
     assistant.mutate(executor, {
       onSuccess: ({ executor: chosen, bindingRef }) => {
-        setBindingTouched(true);
-        editDraft({ teamMode: false, executorKind: chosen, bindingRef, desktopChoice: true });
+        setBindingTouched(chosen !== "codex");
+        editDraft({
+          teamMode: false,
+          executorKind: chosen,
+          bindingRef: chosen === "codex" ? "" : bindingRef,
+          desktopChoice: true,
+        });
       },
     });
   }
@@ -379,7 +386,7 @@ export function GoalComposer({
           selected={
             draft.desktopChoice
             && usableExecutors.some((item) => item.id === draft.executorKind)
-            && (draft.executorKind === "opencode" || Boolean(draft.bindingRef))
+            && (draft.executorKind === "opencode" || draft.executorKind === "codex" || Boolean(draft.bindingRef))
               ? draft.executorKind
               : undefined
           }

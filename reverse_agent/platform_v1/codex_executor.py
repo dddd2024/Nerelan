@@ -217,8 +217,11 @@ def build_codex_resume_argv(cli: str, model: str, sandbox: str, thread_id: str, 
         raise ExecutorRuntimeError("codex_resume_session_invalid")
     if sandbox not in {"read-only", "workspace-write"}:
         raise ExecutorRuntimeError("codex_sandbox_invalid")
-    validated_model = validate_codex_model(model) if gateway_base is None else validate_gateway_model(model)
-    return [cli, "exec", "resume", "--ignore-user-config", "--json", "--model", validated_model,
+    if gateway_base is None:
+        model_flags = ["--model", validate_codex_model(model)] if model != "" else []
+    else:
+        model_flags = ["--model", validate_gateway_model(model)]
+    return [cli, "exec", "resume", "--ignore-user-config", "--json", *model_flags,
             "-c", f'sandbox_mode="{sandbox}"', *_codex_config_flags(gateway_base), thread_id, "-"]
 
 
@@ -248,12 +251,15 @@ def build_codex_argv(cli: str, cwd: Path, model: str, sandbox: str, *, gateway_b
                      persist: bool = False, output_schema: str = "") -> list[str]:
     if sandbox not in {"read-only", "workspace-write"}:
         raise ExecutorRuntimeError("codex_sandbox_invalid")
-    model = validate_codex_model(model) if gateway_base is None else validate_gateway_model(model)
+    if gateway_base is None:
+        model_flags = ["--model", validate_codex_model(model)] if model != "" else []
+    else:
+        model_flags = ["--model", validate_gateway_model(model)]
     # Keep sessions only when the caller opts in (CodexExecutor opts in to support task-isolated resume).
     persistence = [] if persist else ["--ephemeral"]
     schema_flags = ["--output-schema", output_schema] if output_schema else []
     return [cli, "exec", "--ignore-user-config", *persistence, "--json", "--color", "never",
-            "--sandbox", sandbox, "--model", model, "--cd", str(cwd), *_codex_config_flags(gateway_base),
+            "--sandbox", sandbox, *model_flags, "--cd", str(cwd), *_codex_config_flags(gateway_base),
             *schema_flags, "-"]
 
 

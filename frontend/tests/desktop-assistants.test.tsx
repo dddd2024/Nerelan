@@ -52,7 +52,9 @@ it.each(["codex", "claude_code"] as const)("selects %s only on request and keeps
   expect(submit).not.toHaveBeenCalled();
   await user.click(screen.getByRole("button", { name: /下一步/ }));
   expect(submit).toHaveBeenCalledWith(expect.objectContaining({
-    bindingRef: "native-ref", executorKind: executor, objective: "在首页添加标题搜索",
+    bindingRef: executor === "codex" ? "" : "native-ref",
+    executorKind: executor,
+    objective: "在首页添加标题搜索",
   }));
   expect(submit.mock.calls[0]).not.toContainEqual(expect.objectContaining({ teamMode: true }));
 });
@@ -180,7 +182,7 @@ it("never submits an automatic team after an explicit assistant choice failed", 
   await screen.findByRole("button", { name: "Codex 已选用" });
   await user.click(screen.getByRole("button", { name: /下一步/ }));
   expect(submit).toHaveBeenCalledWith(expect.objectContaining({
-    objective: "检查长文里有没有漏掉的提示", executorKind: "codex", bindingRef: "ok",
+    objective: "检查长文里有没有漏掉的提示", executorKind: "codex", bindingRef: "",
   }));
 });
 
