@@ -7,9 +7,11 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler
 from ipaddress import ip_address
 import json
+import math
 import os
 import re
-from time import perf_counter
+import threading
+from time import monotonic, perf_counter
 from typing import Any, Callable
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, unquote, urlsplit
@@ -18,7 +20,7 @@ from urllib.request import Request
 from .exclusive_server import ExclusiveThreadingHTTPServer
 from .account_auth import AccountAuthManager
 from .http_safe import urlopen  # never follows redirects with the provider key
-from .contracts import Connection, ModelProfile, ProbeResult
+from .contracts import Connection, ModelProfile, ProbeResult, keyless_gateway_base
 from .magpie import fetch_magpie_snapshot, magpie_enabled
 from .os_vault import VaultUnavailableError
 from .resources import RESOURCE_VIEW_MODES, _read_external, build_resource_view
@@ -269,6 +271,57 @@ def probe_saved_connection(
 NATIVE_MODEL_CATALOG: dict[str, tuple[str, ...]] = {"claude-code": ("opus", "sonnet", "haiku")}
 _MAX_DISCOVERED_MODELS = 300
 _MODEL_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/@+-]{0,199}")
+_FREE_NAME_RE = re.compile(r"(?:^|[-_/:.])free(?:$|[-_/:.])", re.IGNORECASE)
+_AUTO_SYNC_INTERVAL_SECONDS = 300.0
+_VALID_FREE_STATUSES = frozenset({"free", "unconfirmed_free", "paid", "unknown"})
+
+
+def _parse_non_negative_price(value: Any) -> float | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    try:
+        parsed = float(value) if isinstance(value, (int, float, str)) else None
+    except ValueError:
+        return None
+    if parsed is None or not math.isfinite(parsed) or parsed < 0:
+        return None
+    return parsed
+
+
+def classify_model_free_status(raw: Mapping[str, Any]) -> str:
+    """Conservatively classify whether an upstream model listing row is free.
+
+    Returns one of ``"free"``, ``"paid"``, ``"unconfirmed_free"``, or ``"unknown"``.
+    Never guesses ``"free"`` from a model name alone or missing pricing fields.
+    """
+    free_flag = raw.get("free")
+    if free_flag is True:
+        return "free"
+    if free_flag is False:
+        return "paid"
+
+    rate = _parse_non_negative_price(raw.get("rate"))
+    if rate is not None:
+        return "free" if rate == 0 else "paid"
+
+    pricing = raw.get("pricing")
+    if isinstance(pricing, Mapping):
+        prompt = _parse_non_negative_price(pricing.get("prompt"))
+        completion = _parse_non_negative_price(pricing.get("completion"))
+        cache_read = _parse_non_negative_price(pricing.get("input_cache_read"))
+        if ((prompt is not None and prompt > 0)
+                or (completion is not None and completion > 0)
+                or (cache_read is not None and cache_read > 0)):
+            return "paid"
+        if prompt == 0 and completion == 0:
+            return "free"
+
+    model_id = raw.get("id") or raw.get("model_id") or ""
+    display_name = raw.get("display_name") or ""
+    if ((isinstance(model_id, str) and _FREE_NAME_RE.search(model_id))
+            or (isinstance(display_name, str) and _FREE_NAME_RE.search(display_name))):
+        return "unconfirmed_free"
+    return "unknown"
 
 
 def discover_connection_models(
@@ -342,8 +395,9 @@ def discover_connection_models(
                 model_ids.append(value)
                 from .magpie import parse_models
                 parsed = parse_models({"object": "list", "data": [row]})
-                if parsed:
-                    metadata[value] = parsed[0]
+                entry_meta = dict(parsed[0]) if parsed else {}
+                entry_meta["free_status"] = classify_model_free_status(row)
+                metadata[value] = entry_meta
     else:
         return _discovery("unsupported_auth_method", "Listing models is not supported for this connection")
     return _record_discovery(store, connection_id, model_ids, metadata)
@@ -363,8 +417,43 @@ def _record_discovery(store: ModelProfileStore, connection_id: str,
                 {"binding_id": binding.get("binding_id", ""), "executor_id": binding.get("executor_id", "")})
     store.record_model_catalog(connection_id, model_ids, metadata, native_codex_authority=native_codex_authority)
     message = f"{len(model_ids)} models listed" if native_codex_authority else f"{len(model_ids)} models available"
+    free_status = {
+        model_id: metadata[model_id]["free_status"]
+        for model_id in model_ids
+        if isinstance(metadata.get(model_id), Mapping)
+        and metadata[model_id].get("free_status") in _VALID_FREE_STATUSES
+    }
     return {**_discovery("discovered", message, ok=True), "models": model_ids,
-            "bound": {model_id: bound[model_id] for model_id in model_ids if model_id in bound}}
+            "bound": {model_id: bound[model_id] for model_id in model_ids if model_id in bound},
+            "free_status": free_status}
+
+
+def sync_connection_models(
+    *,
+    store: ModelProfileStore,
+    connection_id: str,
+    live_enabled: bool,
+    transport: ProbeTransport | None = None,
+    timeout: float = 10.0,
+    native_codex_listing: Callable[[], list[str] | None] | None = None,
+    auto_bind: bool = True,
+) -> dict[str, Any]:
+    """Discover models and incrementally bind unblocked OpenCode models without overwriting."""
+    result = discover_connection_models(
+        store=store,
+        connection_id=connection_id,
+        live_enabled=live_enabled,
+        transport=transport,
+        timeout=timeout,
+        native_codex_listing=native_codex_listing,
+    )
+    if auto_bind and result.get("ok"):
+        auto_bound = store.bind_discovered_catalog(
+            connection_id, opencode_only=True, skip_blocked=True,
+        )
+        if isinstance(auto_bound, dict):
+            result["auto_bound"] = auto_bound
+    return result
 
 
 def _discovery(status: str, message: str, *, ok: bool = False) -> dict[str, Any]:
@@ -384,8 +473,50 @@ class _ModelControlHandler(BaseHTTPRequestHandler):
     subscription_quotas: Callable[[], Mapping[str, Any]] = staticmethod(lambda: {})
     quota_guard_log: Callable[[], list[Any]] = staticmethod(lambda: [])
     claude_reset_status: Callable[[], Mapping[str, Any]] = staticmethod(lambda: {"enabled": False, "provider": "claude-code", "status": "UNKNOWN"})
+    _auto_sync_lock = threading.Lock()
+    _auto_sync_last_at: dict[str, float] = {}
+    auto_sync_interval_seconds: float = _AUTO_SYNC_INTERVAL_SECONDS
 
     server_version = "reverse-agent-model-control/1"
+
+    def _maybe_auto_sync_gateways(self) -> None:
+        """Debounced background sync for enabled keyless local gateways (e.g. Magpie)."""
+        if not self.live_enabled:
+            return
+        now = monotonic()
+        due: list[str] = []
+        try:
+            connections = self.store.list_connections_public()
+        except Exception:  # best-effort background hook
+            return
+        with self._auto_sync_lock:
+            for conn in connections:
+                if not conn.get("enabled") or conn.get("auth_method") != "none":
+                    continue
+                if keyless_gateway_base(conn) is None:
+                    continue
+                cid = str(conn.get("connection_id") or "")
+                if not cid:
+                    continue
+                last = self._auto_sync_last_at.get(cid, -float("inf"))
+                if now - last >= self.auto_sync_interval_seconds:
+                    self._auto_sync_last_at[cid] = now
+                    due.append(cid)
+        if not due:
+            return
+        store = self.store
+
+        def _worker() -> None:
+            for cid in due:
+                try:
+                    sync_connection_models(
+                        store=store, connection_id=cid, live_enabled=True,
+                        timeout=5.0, auto_bind=True,
+                    )
+                except Exception:  # best-effort background sync
+                    continue
+
+        threading.Thread(target=_worker, name="magpie-model-auto-sync", daemon=True).start()
 
     def log_message(self, format: str, *args: object) -> None:
         # Do not log request bodies, headers or secrets. The method/route/status
@@ -440,6 +571,7 @@ class _ModelControlHandler(BaseHTTPRequestHandler):
                 )
                 return
             if segments == ["api", "bindings"]:
+                self._maybe_auto_sync_gateways()
                 self._send_json(HTTPStatus.OK, self.store.list_bindings_public())
                 return
             if segments == ["api", "magpie"]:
@@ -608,8 +740,9 @@ class _ModelControlHandler(BaseHTTPRequestHandler):
                 return
             if len(segments) == 4 and segments[:2] == ["api", "connections"] and segments[3] == "models":
                 _require_empty_payload(self._read_json(optional=True))
-                self._send_json(HTTPStatus.OK, discover_connection_models(
-                    store=self.store, connection_id=segments[2], live_enabled=self.live_enabled))
+                self._send_json(HTTPStatus.OK, sync_connection_models(
+                    store=self.store, connection_id=segments[2], live_enabled=self.live_enabled,
+                    auto_bind=True))
                 return
             if len(segments) == 4 and segments[:2] == ["api", "connections"] and segments[3] == "bind-models":
                 payload = self._read_json(optional=True)
@@ -803,6 +936,8 @@ def _handler_factory(
     ConfiguredHandler.subscription_quotas = staticmethod(subscription_quotas or (lambda: {}))
     ConfiguredHandler.quota_guard_log = staticmethod(quota_guard_log or (lambda: []))
     ConfiguredHandler.claude_reset_status = staticmethod(claude_reset_status or (lambda: {"provider": "claude-code", "enabled": False, "status": "UNKNOWN"}))
+    ConfiguredHandler._auto_sync_lock = threading.Lock()
+    ConfiguredHandler._auto_sync_last_at = {}
     return ConfiguredHandler
 
 

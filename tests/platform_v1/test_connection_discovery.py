@@ -878,3 +878,125 @@ def test_coordinator_claim_respects_native_catalog_account(tmp_path, monkeypatch
         if scenario not in {"stale_rediscovered", "aba"}:
             with pytest.raises(BindingResolutionError, match=NATIVE_CODEX_CATALOG_BLOCKED):
                 profiles.resolve_execution_snapshot(old_ref)
+
+
+def test_classify_model_free_status_is_conservative():
+    from reverse_agent.model_access.service import classify_model_free_status
+
+    # Explicit free / zero rate / zero pricing
+    assert classify_model_free_status({"id": "m/a", "free": True}) == "free"
+    assert classify_model_free_status({"id": "m/b", "rate": 0}) == "free"
+    assert classify_model_free_status({"id": "m/c", "pricing": {"prompt": "0", "completion": "0"}}) == "free"
+    # Explicit paid / positive rate / positive pricing (including cache read)
+    assert classify_model_free_status({"id": "m/free", "free": False}) == "paid"
+    assert classify_model_free_status({"id": "m/free", "rate": 0.15}) == "paid"
+    assert classify_model_free_status({"id": "m/d", "pricing": {"prompt": "0.000001", "completion": "0"}}) == "paid"
+    assert classify_model_free_status(
+        {"id": "m/e", "pricing": {"prompt": "0", "completion": "0", "input_cache_read": "0.000001"}}
+    ) == "paid"
+    # Name-only hint never marked as confirmed free
+    assert classify_model_free_status({"id": "vendor/demo-free"}) == "unconfirmed_free"
+    # Missing pricing / free fields MUST be unknown (never assumed free)
+    assert classify_model_free_status({"id": "vendor/demo-pro"}) == "unknown"
+    assert classify_model_free_status({"id": "vendor/demo", "pricing": {}}) == "unknown"
+
+
+def test_sync_connection_models_incremental_bind_preserves_existing_and_skips_blocked(monkeypatch):
+    from reverse_agent.model_access.service import sync_connection_models
+
+    store = ModelProfileStore()
+    store.upsert_connection({
+        "connection_id": "magpie-local",
+        "name": "Magpie",
+        "executor_provider_id": "openai-compatible",
+        "upstream_provider_id": "custom",
+        "base_url": "http://127.0.0.1:3425/v1",
+        "auth_method": "none",
+        "protocol_family": "openai",
+        "enabled": True,
+    })
+    store.upsert_binding({
+        "binding_id": "user-custom-binding",
+        "name": "我的自定义绑定",
+        "connection_id": "magpie-local",
+        "executor_id": "opencode",
+        "model_id": "vendor/existing",
+        "enabled": False,
+    })
+
+    monkeypatch.setattr(
+        "reverse_agent.platform_v1.subscription_gateway.block_cause",
+        lambda model_id, *_args, **_kwargs: "blocked_by_policy" if model_id == "vendor/blocked" else "",
+    )
+
+    payload = {
+        "object": "list",
+        "data": [
+            {"id": "vendor/existing", "free": True, "rate": 0},
+            {"id": "vendor/new-free", "pricing": {"prompt": "0", "completion": "0"}},
+            {"id": "vendor/new-unknown"},
+            {"id": "vendor/name-free"},
+            {"id": "vendor/blocked", "free": True},
+        ],
+    }
+    result = sync_connection_models(
+        store=store,
+        connection_id="magpie-local",
+        live_enabled=True,
+        transport=lambda *_args: (200, json.dumps(payload).encode("utf-8")),
+        auto_bind=True,
+    )
+    assert result["ok"] is True
+    assert result["free_status"] == {
+        "vendor/existing": "free",
+        "vendor/new-free": "free",
+        "vendor/new-unknown": "unknown",
+        "vendor/name-free": "unconfirmed_free",
+        "vendor/blocked": "free",
+    }
+    assert result["auto_bound"]["reused"] == ["user-custom-binding"]
+    assert result["auto_bound"]["skipped_blocked"] == ["vendor/blocked"]
+    assert len(result["auto_bound"]["created"]) == 3
+
+    by_model = {b["model_id"]: b for b in store.list_bindings_public()}
+    # Existing binding was neither overwritten nor re-enabled
+    assert by_model["vendor/existing"]["binding_id"] == "user-custom-binding"
+    assert by_model["vendor/existing"]["name"] == "我的自定义绑定"
+    assert by_model["vendor/existing"]["enabled"] is False
+    assert by_model["vendor/existing"]["free_status"] == "free"
+    # Newly auto-bound models carry conservative free_status
+    assert by_model["vendor/new-free"]["free_status"] == "free"
+    assert by_model["vendor/new-unknown"]["free_status"] == "unknown"
+    assert by_model["vendor/name-free"]["free_status"] == "unconfirmed_free"
+    assert "vendor/blocked" not in by_model
+
+
+def test_handler_auto_sync_debounces_gateway_refresh(monkeypatch):
+    from reverse_agent.model_access.service import _handler_factory
+
+    store = ModelProfileStore()
+    store.upsert_connection({
+        "connection_id": "magpie-local",
+        "name": "Magpie",
+        "executor_provider_id": "openai-compatible",
+        "upstream_provider_id": "custom",
+        "base_url": "http://127.0.0.1:3425/v1",
+        "auth_method": "none",
+        "protocol_family": "openai",
+        "enabled": True,
+    })
+    calls: list[str] = []
+
+    def fake_sync(**kwargs):
+        calls.append(kwargs["connection_id"])
+        return {"ok": True, "models": []}
+
+    monkeypatch.setattr("reverse_agent.model_access.service.sync_connection_models", fake_sync)
+    handler_cls = _handler_factory(store, live_enabled=True, allowed_origin="http://127.0.0.1:4173")
+    handler = object.__new__(handler_cls)
+    handler._maybe_auto_sync_gateways()
+    handler._maybe_auto_sync_gateways()
+    deadline = time.time() + 2.0
+    while not calls and time.time() < deadline:
+        time.sleep(0.02)
+    assert calls == ["magpie-local"]
