@@ -1,6 +1,6 @@
 import { MagpieSettingsEditor } from "@/components/magpie-settings";
 import { useEffect, useMemo, useState } from "react";
-import { Plus, Settings } from "lucide-react";
+import { Plus, RefreshCw, Settings } from "lucide-react";
 import { Link } from "react-router";
 import { ConnectionBindingEditor, executorManagedAuth, externalSessionStatusLabel } from "@/components/connection-binding-editor";
 import {
@@ -32,6 +32,7 @@ import { SettingsMigrationStatus } from "@/components/settings-migration-status"
 import { BindingList } from "@/components/binding-list";
 import { ModelCatalog } from "@/components/model-catalog";
 import { usePlatformStatus } from "@/hooks/use-platform";
+import { prepareDesktopAssistant } from "@/lib/platform-client";
 import { assistantState } from "@/components/desktop-assistants";
 
 type EditorView = "connection" | "binding";
@@ -54,32 +55,102 @@ export function SettingsPage({ section = "all" }: { section?: SettingsSection })
   return <ManualSettings section={section} />;
 }
 
+function executorStatusLabel(raw: string | undefined): string {
+  switch (raw) {
+    case "managed_login_ready": return "可用";
+    case "managed_login_unavailable": return "未登录";
+    case "cli_unavailable": return "未安装";
+    case "cli_incompatible": return "版本不兼容";
+    default: return "暂不可用";
+  }
+}
+
 function AssistantSettings() {
-  const { data, isPending } = usePlatformStatus();
-  const status = data?.desktop_assistants;
-  if (isPending) return <p role="status" className="p-5">正在查看本机助手…</p>;
+  const statusQuery = usePlatformStatus();
+  const executorsQuery = useExecutors();
+  const [rechecking, setRechecking] = useState(false);
+  const status = statusQuery.data?.desktop_assistants;
+  const opencode = executorsQuery.data?.find((item) => item.executorId === "opencode");
+  if (statusQuery.isPending) return <p role="status" className="p-5">正在查看本机助手…</p>;
   if (!status || !Object.keys(status).length) return <ManualSettings section="resources" />;
+  const recheck = async () => {
+    if (rechecking) return;
+    setRechecking(true);
+    try {
+      const targets = (["codex", "claude_code"] as const).filter((key) => Boolean(status[key]));
+      for (const key of targets) {
+        try {
+          await prepareDesktopAssistant(key);
+        } catch {
+          // Host still records the updated readiness observation before returning 409.
+        }
+      }
+      await Promise.all([statusQuery.refetch(), executorsQuery.refetch()]);
+    } finally {
+      setRechecking(false);
+    }
+  };
   return (
     <main data-testid="settings-page" className="h-full overflow-auto bg-ra-workspace px-5 py-6">
       <div className="mx-auto max-w-2xl">
         <Link to="/settings" className={NOTE_LINK}>← 返回设置</Link>
-        <h1 className="mt-5 text-xl font-semibold text-ra-text">本机 AI 助手</h1>
+        <div className="mt-5 flex flex-wrap items-center justify-between gap-3">
+          <h1 className="text-xl font-semibold text-ra-text">本机 AI 助手</h1>
+          <button
+            type="button"
+            data-testid="recheck-executors"
+            disabled={rechecking}
+            onClick={() => void recheck()}
+            className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-ra-border bg-ra-base px-3 text-xs font-medium text-ra-text hover:bg-ra-light/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent disabled:opacity-60"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${rechecking ? "animate-spin" : ""}`} aria-hidden="true" />
+            {rechecking ? "检测中…" : "重新检测"}
+          </button>
+        </div>
         <p className="mt-2 text-sm leading-6 text-ra-text-secondary">
-          已经在这台电脑上登录过？回到首页，点击想用的助手。无需在这里输入密码或密钥。
+          这里集中显示各执行器的真实检测状态；首页只展示当前可用的执行器。无需在这里输入密码或密钥。
         </p>
         <ul className="my-5 divide-y divide-ra-border border-y border-ra-border">
           {(["codex", "claude_code"] as const).map((key) => status[key] && (
             <li key={key} className="py-4">
-              <h2 className="font-medium text-ra-text">{key === "codex" ? "Codex" : "Claude Code"}</h2>
+              <div className="flex items-center justify-between gap-2">
+                <h2 className="font-medium text-ra-text">{key === "codex" ? "Codex" : "Claude Code"}</h2>
+                <span className="text-xs text-ra-text-secondary">{executorStatusLabel(status[key])}</span>
+              </div>
               <p className="mt-1 text-sm text-ra-text-secondary">{assistantState(status[key])}</p>
               {status[key] === "managed_login_unavailable" && (
                 <p className="mt-1 text-sm text-ra-text-secondary">
                   {key === "codex" ? "先用 ChatGPT 账号登录 Codex。" : "先打开 Claude Code，用 Claude 账号登录。"}
-                  登录后在首页点一次助手即可重新检查。
+                  登录后点击上方“重新检测”。
+                </p>
+              )}
+              {status[key] === "cli_unavailable" && (
+                <p className="mt-1 text-sm text-ra-text-secondary">
+                  {key === "codex" ? "请先安装 Codex CLI。" : "请先安装 Claude Code CLI。"}
+                  安装完成后点击上方“重新检测”。
                 </p>
               )}
             </li>
           ))}
+          <li key="opencode" className="py-4">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="font-medium text-ra-text">OpenCode</h2>
+              <span className="text-xs text-ra-text-secondary">
+                {executorsQuery.isPending
+                  ? "检测中…"
+                  : executorsQuery.isError
+                    ? "状态读取失败"
+                    : opencode?.operational
+                      ? "可用"
+                      : "未安装或不可用"}
+              </span>
+            </div>
+            {!executorsQuery.isPending && !executorsQuery.isError && !opencode?.operational && (
+              <p className="mt-1 text-sm text-ra-text-secondary">
+                请确认本机已安装 OpenCode CLI 后重启 Nerelan 重新检测。
+              </p>
+            )}
+          </li>
         </ul>
         <Link to="/" className={NOTE_LINK}>回首页选择助手</Link>
         <details className="mt-8">

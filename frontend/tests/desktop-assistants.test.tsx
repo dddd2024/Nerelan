@@ -57,50 +57,57 @@ it.each(["codex", "claude_code"] as const)("selects %s only on request and keeps
   expect(submit.mock.calls[0]).not.toContainEqual(expect.objectContaining({ teamMode: true }));
 });
 
-it("keeps a working selection if Claude Code is logged out", async () => {
-  mock((path) => path.endsWith("/codex")
-    ? json({ executor_kind: "codex", binding_ref: "working", model_id: "offered" })
-    : json({ error: "assistant_managed_login_unavailable" }, 409));
+it("hides unavailable executors on Home and keeps a quiet configure link", async () => {
+  mock(() => json({ executor_kind: "codex", binding_ref: "working", model_id: "offered" }));
   const user = userEvent.setup();
   renderWithProviders(<GoalComposer busy={false} onSubmit={vi.fn()} assistantStatus={status} />);
+  expect(screen.queryByRole("button", { name: /Claude Code/ })).toBeNull();
+  expect(screen.getByTestId("configure-executors-link")).toHaveAttribute("href", "/settings/resources");
   await user.click(screen.getByRole("button", { name: "Codex" }));
   await screen.findByRole("button", { name: "Codex 已选用" });
-  await user.click(screen.getByRole("button", { name: "Claude Code" }));
-  expect(screen.queryByRole("alert")).toBeNull();
-  expect(screen.getByRole("button", { name: "Codex 已选用" })).toHaveAttribute("aria-pressed", "true");
 });
 
-it("does not show login preach alert when selecting Claude Code fails with estimate_unknown", async () => {
+it("shows a minimal first-run guide when zero executors are usable", () => {
+  mock(() => json({}));
+  renderWithProviders(<GoalComposer busy={false} onSubmit={vi.fn()}
+    assistantStatus={{ codex: "cli_unavailable", claude_code: "managed_login_unavailable" }} />);
+  const guide = screen.getByTestId("executor-empty-guide");
+  expect(guide).toHaveTextContent("暂无可用执行器");
+  expect(screen.getByRole("link", { name: "去配置执行器" })).toHaveAttribute("href", "/settings/resources");
+  expect(screen.queryByRole("button", { name: /Codex/ })).toBeNull();
+  expect(screen.queryByRole("button", { name: /Claude Code/ })).toBeNull();
+});
+
+it("shows a short switch error instead of failing silently when a visible executor fails", async () => {
   const fetch = mock(() => json({ error: "assistant_estimate_unknown" }, 409));
   const user = userEvent.setup();
   const submit = vi.fn();
   renderWithProviders(<GoalComposer busy={false} onSubmit={submit}
     assistantStatus={{ claude_code: "managed_login_ready" }} />);
   await user.click(screen.getByRole("button", { name: "Claude Code" }));
-  expect(screen.queryByRole("alert")).toBeNull();
+  expect(await screen.findByTestId("executor-switch-error")).toHaveTextContent("暂时无法确认用量");
   expect(screen.queryByText("已选用")).toBeNull();
   expect(submit).not.toHaveBeenCalled();
   expect(fetch.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
 });
 
 it("clears assistant error state when switching inline model selector back to default or a real binding", async () => {
-  const realBindings = [
-    { binding_id: "b-real-1", name: "real-model-1", executor_id: "opencode", enabled: true },
-  ];
+  const bothReady = { codex: "managed_login_ready", claude_code: "managed_login_ready" };
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(String(input));
     if (init?.method === "POST") return json({ error: "assistant_managed_login_unavailable" }, 409);
     if (url.pathname === "/api/projects") return json({ projects: [], can_choose_local: true });
-    if (url.pathname === "/api/platform/status") return json({ desktop_assistants: status });
-    if (url.pathname === "/api/bindings") return json(realBindings);
+    if (url.pathname === "/api/platform/status") return json({ desktop_assistants: bothReady });
     return json([]);
   }));
   const user = userEvent.setup();
-  renderWithProviders(<GoalComposer busy={false} onSubmit={vi.fn()} assistantStatus={status} />);
+  renderWithProviders(<GoalComposer busy={false} onSubmit={vi.fn()} assistantStatus={bothReady} />);
   await user.type(screen.getByLabelText("描述最终目标"), "测试内联模型选择器重置错误");
   await user.click(screen.getByRole("button", { name: "Claude Code" }));
   expect(await screen.findByTestId("goal-composer-blocked")).toHaveTextContent("当前通道不可用");
   const modelSelect = screen.getByTestId("goal-composer-model-select");
+  await user.selectOptions(modelSelect, "coding-binding");
+  expect(screen.queryByTestId("goal-composer-blocked")).toBeNull();
   await user.selectOptions(modelSelect, "");
   expect(screen.queryByTestId("goal-composer-blocked")).toBeNull();
   await waitFor(() => expect(screen.getByRole("button", { name: /下一步/ })).toBeEnabled());
@@ -112,11 +119,40 @@ it("never accepts the wrong assistant from the host", async () => {
 });
 
 it("starts the account page with sign-in guidance and keeps manual settings available", async () => {
-  mock(() => json({}));
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input));
+    if (init?.method === "POST") {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      try {
+        await Promise.resolve();
+        return url.pathname.endsWith("/codex")
+          ? json({ executor_kind: "codex", binding_ref: "working", model_id: "offered" })
+          : json({ error: "assistant_managed_login_unavailable" }, 409);
+      } finally {
+        inFlight -= 1;
+      }
+    }
+    if (url.pathname === "/api/projects") return json({ projects: [], can_choose_local: true });
+    if (url.pathname === "/api/platform/status") return json({ desktop_assistants: status });
+    return json([]);
+  });
+  vi.stubGlobal("fetch", fetch);
   const user = userEvent.setup();
   renderWithProviders(<SettingsPage section="resources" />);
   await screen.findByRole("heading", { name: "本机 AI 助手" });
+  const recheckBtn = screen.getByTestId("recheck-executors");
+  expect(recheckBtn).toBeVisible();
+  expect(screen.getByRole("heading", { name: "OpenCode" })).toBeVisible();
   expect(screen.getByText(/先打开 Claude Code/)).toBeVisible();
+  await user.click(recheckBtn);
+  await waitFor(() => expect(recheckBtn).toBeEnabled());
+  const posts = fetch.mock.calls.filter(([, init]) => init?.method === "POST")
+    .map(([url]) => new URL(String(url)).pathname);
+  expect(posts).toEqual(["/api/desktop-assistants/codex", "/api/desktop-assistants/claude_code"]);
+  expect(maxInFlight).toBe(1);
   const manual = screen.getByText("其他服务和手动设置").closest("details")!;
   expect(manual.open).toBe(false);
   await user.click(screen.getByText("其他服务和手动设置"));
@@ -159,7 +195,8 @@ it("never submits an automatic team after an explicit assistant choice failed", 
     : json({ executor_kind: "codex", binding_ref: "ok", model_id: "offered" }));
   const user = userEvent.setup();
   const submit = vi.fn();
-  renderWithProviders(<GoalComposer busy={false} onSubmit={submit} assistantStatus={status} />);
+  renderWithProviders(<GoalComposer busy={false} onSubmit={submit}
+    assistantStatus={{ codex: "managed_login_ready", claude_code: "managed_login_ready" }} />);
   await user.type(screen.getByLabelText("描述最终目标"), "检查长文里有没有漏掉的提示");
   await user.click(screen.getByRole("button", { name: "Claude Code" }));
   expect(await screen.findByTestId("goal-composer-blocked")).toHaveTextContent("当前通道不可用");

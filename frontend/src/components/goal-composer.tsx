@@ -312,6 +312,7 @@ export function GoalComposer({
           selected={draft.desktopChoice && draft.bindingRef ? draft.executorKind : undefined}
           disabled={busy || selecting}
           pending={assistant.isPending ? assistant.variables : undefined}
+          error={assistant.error}
           onChoose={(executor) => assistant.mutate(executor, {
             onSuccess: ({ executor, bindingRef }) => {
               setBindingTouched(true);
@@ -368,18 +369,27 @@ export function GoalComposer({
               <FilePlus2 aria-hidden className="mr-1 inline h-4 w-4" />从零创建
             </button>}
             <button type="button" disabled={busy || selecting}
-              className="min-h-9 shrink-0 rounded-lg px-2 text-sm text-ra-text hover:bg-ra-light/60 focus-visible:ring-2 focus-visible:ring-ra-accent"
+              aria-label="选择本地项目"
+              title={selectedLocalProject ? selectedLocalProject.repoDir : draft.repository}
+              className="inline-flex min-h-9 max-w-[140px] shrink-0 items-center gap-1 rounded-lg px-2 text-xs text-ra-text hover:bg-ra-light/60 focus-visible:ring-2 focus-visible:ring-ra-accent"
               onClick={() => pickProject(false)}>
-              <FolderOpen aria-hidden className="mr-1 inline h-4 w-4" />选择本地项目
+              <FolderOpen aria-hidden className="h-4 w-4 shrink-0" />
+              <span className="truncate">
+                {selectedLocalProject?.offlineApp
+                  ? "离线小工具"
+                  : (selectedLocalProject?.repoDir.split(/[\\/]/).pop()
+                    || draft.repository.split("/").pop()
+                    || "选择项目")}
+              </span>
             </button>
           </>
         )}
         <span data-testid="goal-composer-execution-summary" className="min-w-0 flex-1 truncate text-xs text-ra-text-tertiary" title={showAssistants && !optionsOpen ? draft.repository : executionSummary}>
           {showAssistants && !optionsOpen
-            ? selectedLocalProject?.offlineApp ? "离线小工具" : (selectedLocalProject?.repoDir.split(/[\\/]/).pop() || draft.repository)
-            : draft.repository}
-          {showAssistants && !optionsOpen && !draft.desktopChoice && !draft.teamMode && " · 手动设置"}
-          {!compact && (!showAssistants || optionsOpen) && ` · ${executionSummary}`}
+            ? (projectsQuery.canChooseLocal
+                ? (draft.desktopChoice ? "" : draft.teamMode ? "自动" : "手动")
+                : `${draft.repository}${draft.desktopChoice ? "" : draft.teamMode ? " · 自动" : " · 手动"}`)
+            : `${draft.repository}${!compact ? ` · ${executionSummary}` : ""}`}
         </span>
         <button
           type="submit"
