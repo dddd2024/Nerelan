@@ -7,7 +7,26 @@ import type { StartGoalInput } from "@/lib/goal-start-operation";
 import * as platformClient from "@/lib/platform-client";
 
 vi.mock("@/hooks/use-model-access", () => {
-  const data = [{ bindingId: "available-opencode", name: "Available model", executorId: "opencode", enabled: true }];
+  const data = [
+    {
+      bindingId: "available-opencode",
+      name: "Available model",
+      executorId: "opencode",
+      connectionId: "magpie",
+      modelId: "workbuddy/available-model",
+      enabled: true,
+      freeStatus: "free" as const,
+    },
+    {
+      bindingId: "paid-opencode",
+      name: "Paid model",
+      executorId: "opencode",
+      connectionId: "magpie",
+      modelId: "trae-cn/available-model",
+      enabled: true,
+      freeStatus: "paid" as const,
+    },
+  ];
   return {
     useBindings: () => ({ data, isLoading: false }),
     useExecutors: () => ({ data: undefined, isPending: false, isError: false }),
@@ -101,11 +120,16 @@ describe("GoalComposer compact progressive disclosure", () => {
     renderWithProviders(<GoalComposer busy={false} onSubmit={onSubmit} />);
 
     await user.type(screen.getByLabelText("描述最终目标"), "使用指定绑定完成这个目标");
-    await user.selectOptions(screen.getByTestId("goal-composer-model-select"), "available-opencode");
-    expect(screen.getByTestId("goal-composer-model-select")).toHaveValue("available-opencode");
+    await user.selectOptions(screen.getByTestId("goal-composer-model-select"), "available-model");
+    expect(screen.getByTestId("goal-composer-model-select")).toHaveValue("available-model");
+    const providerSelect = screen.getByTestId("goal-composer-provider-select");
+    expect(providerSelect).toHaveValue("available-opencode");
+    expect(providerSelect).toHaveTextContent("workbuddy · 免费");
+    expect(providerSelect).toHaveTextContent("trae-cn · 付费");
+    await user.selectOptions(providerSelect, "paid-opencode");
     await user.click(screen.getByLabelText("创建并审阅目标"));
     expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({
-      executorKind: "opencode", bindingRef: "available-opencode",
+      executorKind: "opencode", bindingRef: "paid-opencode",
     }));
     expect(onSubmit.mock.calls[0][0]).not.toHaveProperty("teamMode");
   });
