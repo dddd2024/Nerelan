@@ -78,13 +78,13 @@ export function DesktopAssistants({ status, selected, pending, disabled, error, 
           );
         })}
       </div>
-      {error ? <p role="alert" className="mt-2 text-sm text-ra-status-error">{explain(error)}</p> : (
+      {error ? <p role="alert" className="mt-2 text-sm text-ra-status-error">{explain(error)}</p>
+        : (pending || signedOut) ? (
         <p role="status" className="mt-2 text-xs leading-5 text-ra-text-secondary">
           {pending ? "正在确认登录和可用选项，请稍等。"
-            : signedOut ? "上次选的助手已退出登录。请重新登录后再选，或换一个助手。"
-            : "点选后会确认登录并保存设置。还没登录？请先在对应的应用里登录。"}
+            : "上次选的助手已退出登录。请重新登录后再选，或换一个助手。"}
         </p>
-      )}
+      ) : null}
     </fieldset>
   );
 }

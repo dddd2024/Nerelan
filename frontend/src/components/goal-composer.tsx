@@ -373,17 +373,15 @@ export function GoalComposer({
         </button>
       </div>
 
-      {showAssistants && !optionsOpen && (
+      {showAssistants && !optionsOpen && selectedLocalProject && (
         <div className="px-3 pb-3 text-xs leading-5 text-ra-text-secondary">
-          {selectedLocalProject && (
-            <details>
-              <summary className="cursor-pointer">查看文件夹和保存前的检查</summary>
-              <p className="break-all">{selectedLocalProject.repoDir} · {selectedLocalProject.validationLabel}</p>
-            </details>
+          <details>
+            <summary className="cursor-pointer">查看文件夹和保存前的检查</summary>
+            <p className="break-all">{selectedLocalProject.repoDir} · {selectedLocalProject.validationLabel}</p>
+          </details>
+          {selectedLocalProject.offlineApp && (
+            <p>制作一个不联网的小工具。想让它自动核对结果，可以写「输入“abc”，点“转换”，应看到“ABC”」。</p>
           )}
-          <p>{selectedLocalProject?.offlineApp
-            ? "制作一个不联网的小工具。想让它自动核对结果，可以写「输入“abc”，点“转换”，应看到“ABC”」。"
-            : !selectedLocalProject && "要修改电脑上的文件，请先选择本地项目。"}确认计划后才会开始工作。</p>
         </div>
       )}
       {picker.isPending ? (
