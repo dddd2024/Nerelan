@@ -76,37 +76,66 @@ def _git_output(folder: Path, *args: str) -> str | None:
     return result.stdout.strip() if result.returncode == 0 else None
 
 
+EMPTY_TREE_OID = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+
+
 def _ensure_git_ready(folder: str, parent) -> bool:
-    """Confirm and initialize Git boundary for a non-Git folder without staging user files."""
+    """Confirm and initialize a Git boundary for a non-Git folder without staging or committing user files."""
     from tkinter import messagebox
 
     root = Path(folder).resolve()
     toplevel = _git_output(root, "rev-parse", "--show-toplevel")
-    is_repo_root = False
     if toplevel:
         try:
-            is_repo_root = Path(toplevel).resolve() == root
+            top_path = Path(toplevel).resolve()
         except OSError:
-            is_repo_root = False
-    has_commit = is_repo_root and _git_output(root, "rev-parse", "--verify", "HEAD^{commit}") is not None
-    if is_repo_root and has_commit:
-        return True
+            top_path = None
+        if top_path is None:
+            messagebox.showerror("Nerelan · 无法读取项目", "无法确认该文件夹的 Git 根目录，请重试。", parent=parent)
+            return False
+        if top_path != root:
+            messagebox.showwarning(
+                "Nerelan · 请选择仓库根目录",
+                f"该文件夹位于已有 Git 仓库内部，请直接选择仓库根目录：\n{top_path}",
+                parent=parent,
+            )
+            return False
+        if _git_output(root, "rev-parse", "--verify", "HEAD^{commit}") is not None:
+            return True
+        is_repo_root = True
+    else:
+        if (root / ".git").exists():
+            messagebox.showerror(
+                "Nerelan · 无法读取 Git 仓库",
+                "检测到 .git 目录，但当前无法读取该仓库状态（请检查权限或 Git safe.directory 设置）。",
+                parent=parent,
+            )
+            return False
+        is_repo_root = False
 
+    prompt = (
+        "该 Git 仓库尚未创建首个提交。\n是否创建一个空初始提交（不会提交你已暂存或现有的任何文件）？"
+        if is_repo_root
+        else "该文件夹尚未启用 Git 版本记录。\n是否在这里初始化 Git 并创建空初始提交（不会提交你的现有文件）？"
+    )
     confirmed = messagebox.askyesno(
         "Nerelan · 初始化项目",
-        "该文件夹尚未启用 Git 版本记录。\n"
-        "是否在这里初始化 Git（不会自动提交你的现有文件），以便安全跟踪改动？",
-        default="yes",
+        prompt,
+        default="no",
         parent=parent,
     )
     if not confirmed:
         return False
     if not is_repo_root and _git_output(root, "init") is None:
+        messagebox.showerror("Nerelan · 初始化失败", "无法在此文件夹执行 git init，请检查目录权限。", parent=parent)
         return False
-    if not has_commit and _git_output(
-        root, "-c", "user.name=Nerelan", "-c", "user.email=nerelan@local",
-        "commit", "--allow-empty", "-m", "chore: initialize Nerelan project",
-    ) is None:
+    # Use commit-tree with the empty tree so already-staged files in index are never committed.
+    empty_commit = _git_output(
+        root, "-c", "user.name=Nerelan", "-c", "user.email=nerelan@local", "-c", "commit.gpgsign=false",
+        "commit-tree", EMPTY_TREE_OID, "-m", "chore: initialize Nerelan project",
+    )
+    if not empty_commit or _git_output(root, "update-ref", "HEAD", empty_commit) is None:
+        messagebox.showerror("Nerelan · 初始化失败", "无法创建空初始提交，请检查 Git 配置或目录权限。", parent=parent)
         return False
     return True
 
