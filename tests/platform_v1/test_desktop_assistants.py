@@ -328,7 +328,8 @@ def test_ensure_git_ready_non_git_cancel_and_confirm(tmp_path):
     (plain / "hello.txt").write_text("hi", encoding="utf-8")
 
     with patch("tkinter.messagebox.askyesno", return_value=False) as ask:
-        assert project_picker._ensure_git_ready(str(plain), None) is False
+        # Clicking "No" keeps the folder selected without creating .git.
+        assert project_picker._ensure_git_ready(str(plain), None) is True
         assert ask.call_args.kwargs.get("default") == "no"
         assert not (plain / ".git").exists()
 
@@ -348,6 +349,28 @@ def test_ensure_git_ready_non_git_cancel_and_confirm(tmp_path):
     with patch("tkinter.messagebox.askyesno") as ask_again:
         assert project_picker._ensure_git_ready(str(plain), None) is True
         ask_again.assert_not_called()
+
+
+def test_register_desktop_project_allows_non_git_directory_without_dot_git(tmp_path):
+    from reverse_agent.platform_v1.repository_workspace import register_desktop_project
+
+    folder = tmp_path / "web开发"
+    folder.mkdir()
+    (folder / "index.html").write_text("<h1>hi</h1>", encoding="utf-8")
+    registry = tmp_path / "projects.json"
+
+    entry = register_desktop_project(registry, str(folder), "python_pytest")
+    assert entry.mode == "directory"
+    assert entry.default_branch == "directory"
+    assert entry.validation_profile == ""
+    assert entry.repo_dir == folder.resolve()
+    assert not (folder / ".git").exists()
+
+    # Re-selecting the same non-Git directory keeps it idempotent.
+    again = register_desktop_project(registry, str(folder), "")
+    assert again.repository == entry.repository
+    assert again.mode == "directory"
+    assert not (folder / ".git").exists()
 
 
 def test_ensure_git_ready_no_head_with_staged_file_keeps_root_commit_empty(tmp_path):

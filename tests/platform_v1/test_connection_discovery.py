@@ -1000,3 +1000,42 @@ def test_handler_auto_sync_debounces_gateway_refresh(monkeypatch):
     while not calls and time.time() < deadline:
         time.sleep(0.02)
     assert calls == ["magpie-local"]
+
+
+def test_sync_connection_models_managed_codex_binds_all_without_overwriting():
+    from reverse_agent.model_access.service import sync_connection_models
+
+    store = ModelProfileStore()
+    store.upsert_connection({
+        "connection_id": "chatgpt-account",
+        "name": "ChatGPT",
+        "provider": "codex",
+        "base_url": "https://chatgpt.com",
+        "auth_method": "external_cli_session",
+        "account_ref": "acct-1",
+        "enabled": True,
+    })
+    store.upsert_binding({
+        "binding_id": "chatgpt-gpt",
+        "name": "ChatGPT · gpt-6.1-sol",
+        "connection_id": "chatgpt-account",
+        "executor_id": "codex",
+        "model_id": "gpt-6.1-sol",
+        "enabled": True,
+    })
+
+    result = sync_connection_models(
+        store=store,
+        connection_id="chatgpt-account",
+        live_enabled=True,
+        native_codex_listing=lambda: ["gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-luna"],
+        auto_bind=True,
+    )
+    assert result["ok"] is True
+    assert result["auto_bound"]["reused"] == ["chatgpt-gpt"]
+    assert len(result["auto_bound"]["created"]) == 2
+    by_model = {b["model_id"]: b for b in store.list_bindings_public()}
+    assert by_model["gpt-6.1-sol"]["binding_id"] == "chatgpt-gpt"
+    assert by_model["gpt-6.1-sol"]["name"] == "ChatGPT · gpt-6.1-sol"
+    assert by_model["gpt-6.1-terra"]["free_status"] == "unknown"
+    assert by_model["gpt-6-luna"]["free_status"] == "unknown"

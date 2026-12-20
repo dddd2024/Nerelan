@@ -345,43 +345,59 @@ def desktop_repository_id(root: Path) -> str:
 def register_desktop_project(
     registry_path: Path, folder: str, profile: str,
 ) -> ProjectWorkspaceEntry:
-    """Register an explicit native selection. Reselecting a root preserves its identity and checks."""
+    """Register an explicit native selection. Non-Git folders register as ``directory`` mode without writing ``.git``."""
     if profile and profile not in PROJECT_CHECKS:
         raise RepositoryWorkspaceError("project_validation_unavailable")
     try:
         if not folder or not Path(folder).is_absolute():
             raise RepositoryWorkspaceError("repository_workspace_invalid")
         root = Path(folder).resolve(strict=True)
-        if not root.is_dir() or root != Path(_run_git(root, ("rev-parse", "--show-toplevel"))).resolve(strict=True):
+        if not root.is_dir():
             raise RepositoryWorkspaceError("repository_workspace_invalid")
     except OSError as exc:
         raise RepositoryWorkspaceError("repository_workspace_invalid") from exc
-    try:
-        _run_git(root, ("rev-parse", "--verify", "HEAD^{commit}"))
-    except RepositoryWorkspaceError as exc:
-        raise RepositoryWorkspaceError("local_project_head_required") from exc
 
+    is_git = False
+    try:
+        toplevel = Path(_run_git(root, ("rev-parse", "--show-toplevel"))).resolve(strict=True)
+        if toplevel != root:
+            raise RepositoryWorkspaceError("repository_workspace_invalid")
+        _run_git(root, ("rev-parse", "--verify", "HEAD^{commit}"))
+        is_git = True
+    except RepositoryWorkspaceError:
+        is_git = False
+    except OSError as exc:
+        raise RepositoryWorkspaceError("repository_workspace_invalid") from exc
+
+    target_mode = "local" if is_git else "directory"
+    target_profile = profile if is_git else ""
     identity = desktop_repository_id(root)
     with _REGISTRY_LOCK:
         projects = load_project_workspaces(registry_path)
         matches = [p for p in projects.values() if p.repo_dir.resolve() == root]
-        if len(matches) > 1 or (matches and matches[0].mode != "local"):
+        if len(matches) > 1 or (matches and matches[0].mode not in {"local", "directory"}):
             raise RepositoryWorkspaceError("project_workspace_conflict")
         if matches:
             entry = matches[0]
-            if not entry.default_branch:
-                entry = replace(entry, default_branch=_run_git(root, ("rev-parse", "--abbrev-ref", "HEAD")))
-            if not profile or entry.validation_profile == profile:
-                return entry
-            if entry.validation_commands or entry.validation_profile:
-                raise RepositoryWorkspaceError("project_workspace_conflict")
-            identity = entry.repository
-            branch = entry.default_branch
+            if is_git:
+                branch = entry.default_branch if (entry.mode == "local" and entry.default_branch) else _run_git(root, ("rev-parse", "--abbrev-ref", "HEAD"))
+                if entry.mode == "local" and (not target_profile or entry.validation_profile == target_profile):
+                    if not entry.default_branch:
+                        entry = replace(entry, default_branch=branch)
+                    return entry
+                if entry.validation_commands or (entry.validation_profile and entry.validation_profile != target_profile):
+                    raise RepositoryWorkspaceError("project_workspace_conflict")
+                identity = entry.repository
+            else:
+                if entry.mode == "directory":
+                    return entry
+                # Existing local Git entry with missing/unreadable HEAD: never silently downgrade it.
+                raise RepositoryWorkspaceError("local_project_head_required")
         else:
             if identity in projects:
                 raise RepositoryWorkspaceError("project_workspace_conflict")
-            branch = _run_git(root, ("rev-parse", "--abbrev-ref", "HEAD"))
-        entry = ProjectWorkspaceEntry(identity, root, "local", branch, validation_profile=profile)
+            branch = _run_git(root, ("rev-parse", "--abbrev-ref", "HEAD")) if is_git else "directory"
+        entry = ProjectWorkspaceEntry(identity, root, target_mode, branch, validation_profile=target_profile)
         projects[identity] = entry
         _write_project_workspaces(registry_path, projects)
         return entry

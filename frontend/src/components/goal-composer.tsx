@@ -535,6 +535,11 @@ export function GoalComposer({
         </button>
       </div>
 
+      {showAssistants && selectedLocalProject?.mode === "directory" && (
+        <p data-testid="non-git-directory-notice" className="px-3 pb-2 text-xs text-ra-text-tertiary">
+          当前为普通文件夹（未启用 Git），不会向原目录写入 .git；Git 草稿与回滚功能需先启用 Git。
+        </p>
+      )}
       {showAssistants && selectedLocalProject && (
         <div className="px-3 pb-3 text-xs leading-5 text-ra-text-secondary">
           <details>

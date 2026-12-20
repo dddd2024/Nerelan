@@ -114,9 +114,9 @@ def _ensure_git_ready(folder: str, parent) -> bool:
         is_repo_root = False
 
     prompt = (
-        "该 Git 仓库尚未创建首个提交。\n是否创建一个空初始提交（不会提交你已暂存或现有的任何文件）？"
+        "该 Git 仓库尚未创建首个提交。\n是否创建一个空初始提交（不会提交你已暂存或现有的任何文件）？\n\n选择“否”仍会选中该文件夹（以普通目录模式打开，不会修改你的文件）。"
         if is_repo_root
-        else "该文件夹尚未启用 Git 版本记录。\n是否在这里初始化 Git 并创建空初始提交（不会提交你的现有文件）？"
+        else "该文件夹尚未启用 Git 版本记录。\n是否在这里初始化 Git 并创建空初始提交（不会提交你的现有文件）？\n\n选择“否”仍会选中该文件夹，且不会向原目录写入 .git。"
     )
     confirmed = messagebox.askyesno(
         "Nerelan · 初始化项目",
@@ -125,7 +125,8 @@ def _ensure_git_ready(folder: str, parent) -> bool:
         parent=parent,
     )
     if not confirmed:
-        return False
+        # Keep the user's selected folder in non-Git directory mode without touching it.
+        return True
     if not is_repo_root and _git_output(root, "init") is None:
         messagebox.showerror("Nerelan · 初始化失败", "无法在此文件夹执行 git init，请检查目录权限。", parent=parent)
         return False
