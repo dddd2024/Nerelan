@@ -78,7 +78,13 @@ function AssistantSettings() {
     setRechecking(true);
     try {
       const targets = (["codex", "claude_code"] as const).filter((key) => Boolean(status[key]));
-      await Promise.allSettled(targets.map((key) => prepareDesktopAssistant(key)));
+      for (const key of targets) {
+        try {
+          await prepareDesktopAssistant(key);
+        } catch {
+          // Host still records the updated readiness observation before returning 409.
+        }
+      }
       await Promise.all([statusQuery.refetch(), executorsQuery.refetch()]);
     } finally {
       setRechecking(false);

@@ -119,9 +119,27 @@ it("never accepts the wrong assistant from the host", async () => {
 });
 
 it("starts the account page with sign-in guidance and keeps manual settings available", async () => {
-  const fetch = mock((path) => path.endsWith("/codex")
-    ? json({ executor_kind: "codex", binding_ref: "working", model_id: "offered" })
-    : json({ error: "assistant_managed_login_unavailable" }, 409));
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input));
+    if (init?.method === "POST") {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      try {
+        await Promise.resolve();
+        return url.pathname.endsWith("/codex")
+          ? json({ executor_kind: "codex", binding_ref: "working", model_id: "offered" })
+          : json({ error: "assistant_managed_login_unavailable" }, 409);
+      } finally {
+        inFlight -= 1;
+      }
+    }
+    if (url.pathname === "/api/projects") return json({ projects: [], can_choose_local: true });
+    if (url.pathname === "/api/platform/status") return json({ desktop_assistants: status });
+    return json([]);
+  });
+  vi.stubGlobal("fetch", fetch);
   const user = userEvent.setup();
   renderWithProviders(<SettingsPage section="resources" />);
   await screen.findByRole("heading", { name: "本机 AI 助手" });
@@ -130,14 +148,11 @@ it("starts the account page with sign-in guidance and keeps manual settings avai
   expect(screen.getByRole("heading", { name: "OpenCode" })).toBeVisible();
   expect(screen.getByText(/先打开 Claude Code/)).toBeVisible();
   await user.click(recheckBtn);
-  await waitFor(() => {
-    const posts = fetch.mock.calls.filter(([, init]) => init?.method === "POST")
-      .map(([url]) => new URL(String(url)).pathname);
-    expect(posts).toEqual(expect.arrayContaining([
-      "/api/desktop-assistants/codex",
-      "/api/desktop-assistants/claude_code",
-    ]));
-  });
+  await waitFor(() => expect(recheckBtn).toBeEnabled());
+  const posts = fetch.mock.calls.filter(([, init]) => init?.method === "POST")
+    .map(([url]) => new URL(String(url)).pathname);
+  expect(posts).toEqual(["/api/desktop-assistants/codex", "/api/desktop-assistants/claude_code"]);
+  expect(maxInFlight).toBe(1);
   const manual = screen.getByText("其他服务和手动设置").closest("details")!;
   expect(manual.open).toBe(false);
   await user.click(screen.getByText("其他服务和手动设置"));
