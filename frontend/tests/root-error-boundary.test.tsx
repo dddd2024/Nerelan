@@ -20,7 +20,7 @@ describe("RootErrorBoundary", () => {
     expect(screen.getByText("normal content")).toBeInTheDocument();
   });
 
-  it("shows a readable fallback with theme-aware button contrast when a child throws", () => {
+  it("shows a readable fallback with theme-token button classes when a child throws", () => {
     const spy = vi.spyOn(console, "error").mockImplementation(() => {});
     try {
       render(
@@ -33,10 +33,7 @@ describe("RootErrorBoundary", () => {
       expect(screen.getByText("页面加载遇到问题")).toBeInTheDocument();
       expect(screen.getByText("boom from child")).toBeInTheDocument();
       const button = screen.getByRole("button", { name: "刷新页面" });
-      expect(button).toHaveStyle({
-        background: "var(--ra-accent, #b45309)",
-        color: "var(--ra-base, #ffffff)",
-      });
+      expect(button).toHaveClass("bg-ra-accent", "text-ra-base");
     } finally {
       spy.mockRestore();
     }

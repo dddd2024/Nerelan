@@ -36,60 +36,24 @@ export class RootErrorBoundary extends Component<RootErrorBoundaryProps, RootErr
       <div
         role="alert"
         data-testid="root-error-fallback"
-        style={{
-          minHeight: "100vh",
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "center",
-          padding: "24px",
-          fontFamily: "system-ui, -apple-system, sans-serif",
-          background: "var(--ra-workspace, #f7f6f2)",
-          color: "var(--ra-text, #1f1e1a)",
-        }}
+        className="flex min-h-screen items-center justify-center bg-ra-workspace p-6 text-ra-text"
       >
-        <div
-          style={{
-            maxWidth: "480px",
-            width: "100%",
-            border: "1px solid var(--ra-border, #d8d5cc)",
-            borderRadius: "12px",
-            padding: "20px",
-            background: "var(--ra-base, #ffffff)",
-          }}
-        >
-          <h1 style={{ margin: "0 0 8px", fontSize: "18px", fontWeight: 600 }}>
+        <div className="w-full max-w-[480px] rounded-xl border border-ra-border bg-ra-base p-5">
+          <h1 className="mb-2 text-lg font-semibold text-ra-text">
             页面加载遇到问题
           </h1>
-          <p style={{ margin: "0 0 12px", fontSize: "14px", color: "var(--ra-text-secondary, #5a574f)" }}>
+          <p className="mb-3 text-sm text-ra-text-secondary">
             控制台渲染时发生未预期的错误，已阻止整页白屏。请刷新重试；如果持续出现，请检查控制台日志或通过 Nerelan 启动器重新打开。
           </p>
           {message ? (
-            <pre
-              style={{
-                margin: "0 0 16px",
-                padding: "10px",
-                borderRadius: "8px",
-                fontSize: "12px",
-                whiteSpace: "pre-wrap",
-                wordBreak: "break-word",
-                background: "var(--ra-tertiary, #f0eee7)",
-              }}
-            >
+            <pre className="mb-4 whitespace-pre-wrap break-words rounded-lg bg-ra-tertiary p-2.5 text-xs text-ra-text">
               {message}
             </pre>
           ) : null}
           <button
             type="button"
             onClick={() => window.location.reload()}
-            style={{
-              padding: "8px 14px",
-              borderRadius: "8px",
-              border: "1px solid var(--ra-border, #d8d5cc)",
-              background: "var(--ra-accent, #b45309)",
-              color: "var(--ra-base, #ffffff)",
-              fontSize: "14px",
-              cursor: "pointer",
-            }}
+            className="cursor-pointer rounded-lg border border-ra-border bg-ra-accent px-3.5 py-2 text-sm text-ra-base hover:bg-ra-accent-hover focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent"
           >
             刷新页面
           </button>
