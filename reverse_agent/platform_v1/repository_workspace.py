@@ -360,14 +360,18 @@ def register_desktop_project(
     is_git = False
     try:
         toplevel = Path(_run_git(root, ("rev-parse", "--show-toplevel"))).resolve(strict=True)
-        if toplevel != root:
-            raise RepositoryWorkspaceError("repository_workspace_invalid")
-        _run_git(root, ("rev-parse", "--verify", "HEAD^{commit}"))
-        is_git = True
     except RepositoryWorkspaceError:
-        is_git = False
+        toplevel = None
     except OSError as exc:
         raise RepositoryWorkspaceError("repository_workspace_invalid") from exc
+    if toplevel is not None:
+        if toplevel != root:
+            raise RepositoryWorkspaceError("repository_workspace_invalid")
+        try:
+            _run_git(root, ("rev-parse", "--verify", "HEAD^{commit}"))
+            is_git = True
+        except RepositoryWorkspaceError:
+            is_git = False
 
     target_mode = "local" if is_git else "directory"
     target_profile = profile if is_git else ""

@@ -373,6 +373,21 @@ def test_register_desktop_project_allows_non_git_directory_without_dot_git(tmp_p
     assert not (folder / ".git").exists()
 
 
+def test_register_desktop_project_rejects_git_subdirectory(tmp_path):
+    import subprocess
+    import pytest
+    from reverse_agent.platform_v1.repository_workspace import RepositoryWorkspaceError, register_desktop_project
+
+    repo = tmp_path / "repo"
+    sub = repo / "nested"
+    sub.mkdir(parents=True)
+    subprocess.run(["git", "-C", str(repo), "init"], check=True)
+    registry = tmp_path / "projects.json"
+
+    with pytest.raises(RepositoryWorkspaceError, match="repository_workspace_invalid"):
+        register_desktop_project(registry, str(sub), "")
+
+
 def test_ensure_git_ready_no_head_with_staged_file_keeps_root_commit_empty(tmp_path):
     from unittest.mock import patch
     import subprocess
