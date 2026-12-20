@@ -8,7 +8,10 @@ import * as platformClient from "@/lib/platform-client";
 
 vi.mock("@/hooks/use-model-access", () => {
   const data = [{ bindingId: "available-opencode", name: "Available model", executorId: "opencode", enabled: true }];
-  return { useBindings: () => ({ data, isLoading: false }) };
+  return {
+    useBindings: () => ({ data, isLoading: false }),
+    useExecutors: () => ({ data: undefined, isPending: false, isError: false }),
+  };
 });
 
 function deferred() {
@@ -71,10 +74,8 @@ describe("GoalComposer compact progressive disclosure", () => {
     expect(summary).toHaveTextContent("自动选择执行方式和模型");
     expect(summary.textContent).toMatch(/\S+\/\S+ · /);
     expect(screen.getByLabelText("仓库")).not.toBeVisible();
-    expect(screen.getByLabelText("执行模式")).not.toBeVisible();
-    expect(screen.queryByRole("combobox", { name: "执行模式" })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("执行模式")).not.toBeInTheDocument();
     await user.type(objective, "完成自动路由目标测试");
-    expect(screen.getByLabelText("执行模式")).not.toBeVisible();
 
     const options = screen.getByRole("button", { name: "高级" });
     expect(options).toHaveAttribute("aria-expanded", "false");
@@ -83,13 +84,9 @@ describe("GoalComposer compact progressive disclosure", () => {
     expect(options).toHaveAttribute("aria-expanded", "true");
     expect(screen.getByTestId("goal-composer-options")).toBeInTheDocument();
     expect(screen.getByLabelText("仓库")).toBeVisible();
-    expect(screen.getByLabelText("执行模式")).toBeVisible();
-    expect(screen.getByLabelText("执行模式")).toHaveValue("agent_team");
-    await user.selectOptions(screen.getByLabelText("执行模式"), "opencode");
-    expect(screen.getByLabelText("模型绑定")).toBeVisible();
+    expect(screen.queryByLabelText("执行模式")).not.toBeInTheDocument();
     await user.click(options);
-    expect(screen.getByLabelText("执行模式")).not.toBeVisible();
-    expect(screen.getByLabelText("模型绑定")).not.toBeVisible();
+    expect(screen.getByLabelText("仓库")).not.toBeVisible();
     expect(screen.getByText("先保存草稿，确认计划后再开始。")).toBeInTheDocument();
   });
 
@@ -105,7 +102,6 @@ describe("GoalComposer compact progressive disclosure", () => {
       executorKind: "opencode", teamMode: true, bindingRef: "",
     }));
     await waitFor(() => expect(screen.getByLabelText("描述最终目标")).toHaveValue(""));
-    expect(screen.getByLabelText("执行模式")).toHaveValue("agent_team");
     expect(screen.getByRole("button", { name: "高级" })).toHaveAttribute("aria-expanded", "false");
   });
 
@@ -115,19 +111,19 @@ describe("GoalComposer compact progressive disclosure", () => {
     renderWithProviders(<GoalComposer busy={false} onSubmit={onSubmit} />);
 
     await user.type(screen.getByLabelText("描述最终目标"), "使用指定绑定完成这个目标");
+    await user.selectOptions(screen.getByTestId("goal-composer-model-select"), "available-opencode");
     await user.click(screen.getByRole("button", { name: "高级" }));
-    await user.selectOptions(screen.getByLabelText("执行模式"), "codex");
     await user.clear(screen.getByLabelText("模型绑定"));
-    await user.type(screen.getByLabelText("模型绑定"), "my-codex-binding");
+    await user.type(screen.getByLabelText("模型绑定"), "my-custom-binding");
     await user.click(screen.getByRole("button", { name: "高级" }));
 
     const summary = screen.getByTestId("goal-composer-execution-summary");
     expect(summary).toBeVisible();
-    expect(summary).toHaveTextContent("Codex 单任务（ChatGPT 账号） · 模型绑定：my-codex-binding");
+    expect(summary).toHaveTextContent("模型绑定：my-custom-binding");
     expect(screen.getByLabelText("模型绑定")).not.toBeVisible();
     await user.click(screen.getByLabelText("创建并审阅目标"));
     expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({
-      executorKind: "codex", bindingRef: "my-codex-binding",
+      executorKind: "opencode", bindingRef: "my-custom-binding",
     }));
     expect(onSubmit.mock.calls[0][0]).not.toHaveProperty("teamMode");
   });
@@ -142,11 +138,6 @@ describe("GoalComposer compact progressive disclosure", () => {
     const submit = screen.getByLabelText("创建并审阅目标");
 
     await user.type(objective, "完成 provider-free 多 Agent 验证");
-    await user.click(screen.getByRole("button", { name: "高级" }));
-    await user.selectOptions(
-      screen.getByLabelText("执行模式"),
-      "deterministic_fixture",
-    );
 
     await user.click(submit);
 
@@ -155,7 +146,8 @@ describe("GoalComposer compact progressive disclosure", () => {
     expect(sent).toMatchObject({
       objective: "完成 provider-free 多 Agent 验证",
       repository: "dddd2024/Nerelan",
-      executorKind: "deterministic_fixture",
+      executorKind: "opencode",
+      teamMode: true,
       autonomyHours: 2,
     });
     expect(sent.bindingRef).toBe("");
@@ -175,7 +167,6 @@ describe("GoalComposer compact progressive disclosure", () => {
     expect(secondSent.operationId).not.toBe(sent.operationId);
     second.resolve();
     await waitFor(() => expect(objective).toHaveValue(""));
-    expect(screen.getByLabelText("执行模式")).not.toBeVisible();
   });
 
   it("retains failed draft and operation identity across remount, then rotates identity after editing", async () => {
@@ -188,11 +179,6 @@ describe("GoalComposer compact progressive disclosure", () => {
     await user.type(
       screen.getByLabelText("描述最终目标"),
       "恢复同一个 Goal 启动操作",
-    );
-    await user.click(screen.getByRole("button", { name: "高级" }));
-    await user.selectOptions(
-      screen.getByLabelText("执行模式"),
-      "deterministic_fixture",
     );
 
     await user.click(screen.getByLabelText("创建并审阅目标"));
@@ -211,11 +197,6 @@ describe("GoalComposer compact progressive disclosure", () => {
     expect(screen.getByLabelText("描述最终目标")).toHaveValue(
       "恢复同一个 Goal 启动操作",
     );
-    expect(screen.getByLabelText("执行模式")).toHaveValue(
-      "deterministic_fixture",
-    );
-    expect(screen.getByLabelText("执行模式")).not.toBeVisible();
-    expect(screen.getByTestId("goal-composer-execution-summary")).toHaveTextContent("无模型演练");
     expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
 
     await user.click(screen.getByLabelText("创建并审阅目标"));

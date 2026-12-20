@@ -5,6 +5,8 @@ import { useCreateGoalDraft, usePlatformStatus } from "@/hooks/use-platform";
 import { BINDINGS_QUERY_KEY, CONNECTIONS_QUERY_KEY, EXECUTORS_QUERY_KEY } from "@/hooks/use-model-access";
 import { Check, Loader2 } from "lucide-react";
 import { PlatformClientError, prepareDesktopAssistant, type PlatformGoal, type DesktopAssistant, type DesktopAssistantStatus } from "@/lib/platform-client";
+import type { UsableExecutor, UsableExecutorId } from "@/lib/usable-executors";
+import { listUsableExecutors } from "@/lib/usable-executors";
 import { cn } from "@/lib/cn";
 
 const ASSISTANTS = { codex: "Codex", claude_code: "Claude Code" } as const;
@@ -59,19 +61,18 @@ function explainShort(error: Error) {
   }
 }
 
-export function DesktopAssistants({ status, selected, pending, disabled, error, onChoose }: {
+export function DesktopAssistants({ status, executors, selected, pending, disabled, error, onChoose }: {
   status: DesktopAssistantStatus;
+  executors?: UsableExecutor[];
   selected?: string;
-  pending?: DesktopAssistant;
+  pending?: UsableExecutorId;
   disabled: boolean;
   error?: Error | null;
-  onChoose: (executor: DesktopAssistant) => void;
+  onChoose: (executor: UsableExecutorId) => void;
 }) {
-  const usableKeys = (Object.keys(ASSISTANTS) as DesktopAssistant[]).filter(
-    (key) => status[key] === "managed_login_ready",
-  );
+  const usableExecutors: UsableExecutor[] = executors ?? listUsableExecutors(status, undefined);
 
-  if (usableKeys.length === 0) {
+  if (usableExecutors.length === 0) {
     return (
       <div className="mx-3 mb-2 min-w-0">
         <div
@@ -99,18 +100,17 @@ export function DesktopAssistants({ status, selected, pending, disabled, error, 
     <fieldset disabled={disabled} className="mx-3 mb-2 min-w-0">
       <legend className="mb-2 text-sm font-medium text-ra-text">选择执行器</legend>
       <div className="flex flex-wrap items-center gap-2">
-        {usableKeys.map((key) => {
-          const name = ASSISTANTS[key];
-          const picked = key === selected && status[key] === "managed_login_ready";
+        {usableExecutors.map(({ id, name }) => {
+          const picked = id === selected;
           return (
-            <button key={key} type="button" aria-pressed={picked}
-              onClick={() => onChoose(key)}
+            <button key={id} type="button" aria-pressed={picked}
+              onClick={() => onChoose(id)}
               className={cn("inline-flex min-h-10 max-w-full flex-wrap items-center gap-x-2 rounded-lg border px-3 py-1.5 text-left text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent disabled:opacity-70",
                 picked ? "border-ra-accent bg-ra-light text-ra-text" : "border-ra-border text-ra-text hover:bg-ra-light/60")}>
-              {pending === key ? <Loader2 aria-hidden className="h-4 w-4 animate-spin" />
+              {pending === id ? <Loader2 aria-hidden className="h-4 w-4 animate-spin" />
                 : picked && <Check aria-hidden className="h-4 w-4 text-ra-accent" />}
               <span className="font-medium">{name}</span>
-              {pending === key ? (
+              {pending === id ? (
                 <span className="text-xs text-ra-text-secondary">切换中…</span>
               ) : picked ? (
                 <span className="text-xs text-ra-text-secondary">已选用</span>
@@ -232,7 +232,11 @@ export function ContinueVersion({ taskId, repository }: { taskId: string; reposi
       {assistants ? <DesktopAssistants status={assistants} selected={selected?.executor}
         error={choice.error}
         disabled={busy} pending={choice.isPending ? choice.variables : undefined}
-        onChoose={(executor) => { setOperation(crypto.randomUUID()); choice.mutate(executor); }} />
+        onChoose={(executor) => {
+          if (executor === "opencode") return;
+          setOperation(crypto.randomUUID());
+          choice.mutate(executor);
+        }} />
         : <p>暂时读不到这台电脑上的助手。请检查桌面服务。</p>}
       <button type="button" disabled={busy || !selected || objective.trim().length < 8}
         className="min-h-9 rounded-lg bg-ra-accent px-3 text-sm text-ra-base disabled:opacity-50"

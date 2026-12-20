@@ -17,7 +17,10 @@ import {
 
 vi.mock("@/hooks/use-model-access", () => {
   const data = [{ bindingId: "available-opencode", name: "Available model", executorId: "opencode", enabled: true }];
-  return { useBindings: () => ({ data, isLoading: false }) };
+  return {
+    useBindings: () => ({ data, isLoading: false }),
+    useExecutors: () => ({ data: undefined, isPending: false, isError: false }),
+  };
 });
 
 vi.mock("@/hooks/use-repositories", () => ({

@@ -34,6 +34,7 @@ import { ModelCatalog } from "@/components/model-catalog";
 import { usePlatformStatus } from "@/hooks/use-platform";
 import { prepareDesktopAssistant } from "@/lib/platform-client";
 import { assistantState } from "@/components/desktop-assistants";
+import { listUsableExecutors } from "@/lib/usable-executors";
 
 type EditorView = "connection" | "binding";
 
@@ -70,7 +71,7 @@ function AssistantSettings() {
   const executorsQuery = useExecutors();
   const [rechecking, setRechecking] = useState(false);
   const status = statusQuery.data?.desktop_assistants;
-  const opencode = executorsQuery.data?.find((item) => item.executorId === "opencode");
+  const usableSet = new Set(listUsableExecutors(status, executorsQuery.data).map((item) => item.id));
   if (statusQuery.isPending) return <p role="status" className="p-5">正在查看本机助手…</p>;
   if (!status || !Object.keys(status).length) return <ManualSettings section="resources" />;
   const recheck = async () => {
@@ -115,7 +116,9 @@ function AssistantSettings() {
             <li key={key} className="py-4">
               <div className="flex items-center justify-between gap-2">
                 <h2 className="font-medium text-ra-text">{key === "codex" ? "Codex" : "Claude Code"}</h2>
-                <span className="text-xs text-ra-text-secondary">{executorStatusLabel(status[key])}</span>
+                <span className="text-xs text-ra-text-secondary">
+                  {usableSet.has(key) ? "可用" : executorStatusLabel(status[key])}
+                </span>
               </div>
               <p className="mt-1 text-sm text-ra-text-secondary">{assistantState(status[key])}</p>
               {status[key] === "managed_login_unavailable" && (
@@ -140,12 +143,12 @@ function AssistantSettings() {
                   ? "检测中…"
                   : executorsQuery.isError
                     ? "状态读取失败"
-                    : opencode?.operational
+                    : usableSet.has("opencode")
                       ? "可用"
                       : "未安装或不可用"}
               </span>
             </div>
-            {!executorsQuery.isPending && !executorsQuery.isError && !opencode?.operational && (
+            {!executorsQuery.isPending && !executorsQuery.isError && !usableSet.has("opencode") && (
               <p className="mt-1 text-sm text-ra-text-secondary">
                 请确认本机已安装 OpenCode CLI 后重启 Nerelan 重新检测。
               </p>

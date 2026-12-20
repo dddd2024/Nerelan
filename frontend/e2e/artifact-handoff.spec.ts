@@ -4,9 +4,19 @@ import { test, expect, open, settle } from "./fixtures";
 test("does not infer an artifact input for a task with no dependencies", async ({ appPage }) => {
   await open(appPage, "/");
   await settle(appPage);
-  await appPage.getByLabel("描述最终目标").fill("Review explicit accepted artifact input");
-  await appPage.locator("[aria-controls=\"goal-composer-advanced\"]").click();
-  await appPage.getByLabel("执行模式").selectOption("deterministic_fixture");
+  await appPage.evaluate(() => {
+    window.sessionStorage.setItem("nerelan.goal-composer.draft.v1", JSON.stringify({
+      objective: "Review explicit accepted artifact input",
+      repository: "dddd2024/Nerelan",
+      executorKind: "deterministic_fixture",
+      teamMode: false,
+      bindingRef: "",
+      autonomyHours: 2,
+      operationId: "e2e-artifact-handoff-op-1",
+      confirmed: false,
+    }));
+  });
+  await appPage.reload();
   await appPage.getByRole("button", { name: "创建并审阅目标" }).click();
   await appPage.getByTestId("approval-plan-button").click();
   await appPage.getByRole("button", { name: "编辑当前计划" }).click();
