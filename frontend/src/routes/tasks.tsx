@@ -59,6 +59,9 @@ export function TasksPage() {
       isLoading={isLoading}
       isError={isError}
       error={error}
+      onRetry={() => {
+        void refetch({ cancelRefetch: false }).catch(() => undefined);
+      }}
       queueHold={diskHoldLine(platform.data?.coordinator.disk)}
     />
   );

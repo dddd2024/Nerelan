@@ -11,6 +11,7 @@ interface TaskInboxProps {
   isLoading: boolean;
   isError: boolean;
   error?: unknown;
+  onRetry?: () => void;
   /** Why queued tasks are not dispatched right now, e.g. a nearly full disk. */
   queueHold?: string;
 }
@@ -39,7 +40,7 @@ interface TaskInboxProps {
  * categories map to reverse-agent RunState groups.
  * License: MIT (inherited from OpenHands)
  */
-export function TaskInbox({ tasks, isLoading, isError, error, queueHold }: TaskInboxProps) {
+export function TaskInbox({ tasks, isLoading, isError, error, onRetry, queueHold }: TaskInboxProps) {
   if (isLoading) {
     return (
       <div data-testid="task-inbox">
@@ -51,7 +52,7 @@ export function TaskInbox({ tasks, isLoading, isError, error, queueHold }: TaskI
   if (isError) {
     return (
       <div data-testid="task-inbox">
-        <ErrorState title="任务加载失败" error={error} />
+        <ErrorState title="任务加载失败" error={error} onRetry={onRetry} />
       </div>
     );
   }
