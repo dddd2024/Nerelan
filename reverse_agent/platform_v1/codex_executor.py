@@ -584,6 +584,39 @@ def _is_transient_sandbox_1326(stderr_tail: bytes) -> bool:
     return bool(_SANDBOX_1326_RE.search(stderr_tail.decode("utf-8", errors="replace")))
 
 
+# Conservative read-only analysis detection so explicit inspection requests with
+# complete prose output and an empty diff succeed instead of failing as
+# no_product_changes, while code-change tasks still require a real diff.
+# Only strip explicit prohibitions (never bare "不", which could match "能不能修改").
+_NEGATED_EDIT_RE = re.compile(
+    r"(?:不要|勿|请勿)\s*(?:修改|改动|编辑|改代码|写文件|删除|提交|新增|实现|修复|重构)"
+    r"|(?:do\s+not|don't|without)\s+(?:edit|modify|change|write|commit|delete|implement|refactor|create)(?:ing|s)?",
+    re.IGNORECASE,
+)
+_READ_ONLY_MARKER_RE = re.compile(
+    r"只读\s*(?:查看|检查|分析|梳理|排查|审查|审计|浏览|阅读|调研|了解|评估|说明|解释)"
+    r"|仅\s*(?:查看|检查|分析|梳理|排查|审查|审计|浏览|阅读|调研|了解|评估|说明|解释)"
+    r"|只\s*(?:查看|检查|分析|梳理|排查|审查|审计)"
+    r"|^\s*(?:read[- ]?only|inspect\s+only|analysis\s+only|review\s+only)\b",
+    re.IGNORECASE,
+)
+_MUTATION_INTENT_RE = re.compile(
+    r"修复|修掉|实现|新增|重构|修改|改动|编辑|删除|提交|创建|添加|增加|加上|更新|调整|优化|完善|补充|移除|去掉|替换|改成|改为|重命名|移动|合并"
+    r"|\b(?:fix|implement|refactor|modify|edit|create|delete|patch|rewrite|update|add|change|write|remove|rename|move|replace|revert|support|make|allow|enable|disable|migrate|upgrade|bump|extract|wire|ensure)\b",
+    re.IGNORECASE,
+)
+
+
+def is_read_only_analysis_request(text: str) -> bool:
+    """Return True only for explicit read-only/inspection requests without edit intent."""
+    if not isinstance(text, str) or not text.strip():
+        return False
+    if not _READ_ONLY_MARKER_RE.search(text):
+        return False
+    cleaned = _NEGATED_EDIT_RE.sub(" ", text)
+    return _MUTATION_INTENT_RE.search(cleaned) is None
+
+
 class CodexExecutor:
     """Native Codex CLI executor. Subclasses override only the CLI-specific hooks."""
 
@@ -929,20 +962,6 @@ class CodexExecutor:
                 **({"reasoning_output_tokens": int(recorded_counters["reasoning"])}
                    if recorded_counters.get("reasoning") is not None else {}),
             }
-        _emit(event_callback, task_id, {"type": "EXECUTOR_COMPLETED", "title": f"{self.LABEL} response",
-            "description": public_text(turn.final_text), "metadata": {"executor_kind": self.KIND,
-                "final_text": turn.final_text, "usage_status": "observed_tokens" if completed_usage is not None else "unknown",
-                "token_usage": completed_usage, "cost_status": "unknown", "process_exit_code": code,
-                **({"codex_pool_route": pool_route, "execution_id": prepared.execution_id} if pool_route else {}),
-                **({"prior_session_usage_deducted": True} if usage_deducted else {}),
-                **({"cumulative_usage_underflow": True} if usage_underflow else {}),
-                # The agent's own session id is the only key that can join this
-                # attempt to its upstream requests (Magpie reports the same id).
-                **({"agent_session_id": turn.thread_id} if turn.thread_id else {}),
-                **_reported_models(turn.models, self.KIND, self._model_id),
-                **({"rate_limits": turn.rate_limits} if turn.rate_limits else {}),
-                **({"cli_reported_cost_usd": turn.reported_cost_usd}
-                   if turn.reported_cost_usd is not None else {})}})
         normalize_executor_line_endings(
             prepared.worktree,
             prepared.base_sha,
@@ -957,15 +976,40 @@ class CodexExecutor:
                          if not _is_task_temp(f["path"])]
         # git diff --check returns zero for an unchanged worktree. That proves
         # only patch hygiene, not that an implementation task produced work.
-        # An empty result must never be promoted to READY_FOR_REVIEW.
+        # An empty result must never be promoted to READY_FOR_REVIEW for
+        # code-change tasks; explicit read-only analysis requests with a
+        # complete reply and clean workspace pass cleanly instead.
         no_product_changes = exit_code == 0 and not changed_files
-        return ExecutorResult(exit_code == 0 and not no_product_changes, exit_code,
+        read_only_pass = (
+            no_product_changes
+            and is_read_only_analysis_request(getattr(task, "title", ""))
+            and bool((turn.final_text or "").strip())
+        )
+        _emit(event_callback, task_id, {"type": "EXECUTOR_COMPLETED", "title": f"{self.LABEL} response",
+            "description": public_text(turn.final_text), "metadata": {"executor_kind": self.KIND,
+                "final_text": turn.final_text, "usage_status": "observed_tokens" if completed_usage is not None else "unknown",
+                "token_usage": completed_usage, "cost_status": "unknown", "process_exit_code": code,
+                **({"read_only_analysis": True} if read_only_pass else {}),
+                **({"codex_pool_route": pool_route, "execution_id": prepared.execution_id} if pool_route else {}),
+                **({"prior_session_usage_deducted": True} if usage_deducted else {}),
+                **({"cumulative_usage_underflow": True} if usage_underflow else {}),
+                # The agent's own session id is the only key that can join this
+                # attempt to its upstream requests (Magpie reports the same id).
+                **({"agent_session_id": turn.thread_id} if turn.thread_id else {}),
+                **_reported_models(turn.models, self.KIND, self._model_id),
+                **({"rate_limits": turn.rate_limits} if turn.rate_limits else {}),
+                **({"cli_reported_cost_usd": turn.reported_cost_usd}
+                   if turn.reported_cost_usd is not None else {})}})
+        missing_changes = no_product_changes and not read_only_pass
+        return ExecutorResult(exit_code == 0 and not missing_changes, exit_code,
             "git_diff_check", digest,
-            "No product changes were produced; patch hygiene is not functional acceptance."
-            if no_product_changes else summary,
+            ("Read-only analysis completed with no workspace modifications."
+             if read_only_pass else
+             "No product changes were produced; patch hygiene is not functional acceptance."
+             if missing_changes else summary),
             changed_files=changed_files, workspace=str(prepared.worktree),
             execution_id=prepared.execution_id, process_exit_code=code,
-            failure_classification=(self._e("no_product_changes") if no_product_changes
+            failure_classification=(self._e("no_product_changes") if missing_changes
                                     else ("" if exit_code == 0 else "patch_hygiene_failed")))
 
     def enforces_read_only_review(self):

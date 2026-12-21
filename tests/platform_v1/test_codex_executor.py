@@ -98,6 +98,47 @@ def test_native_noop_turn_is_not_accepted_as_implementation(repository, tmp_path
     assert len(launched) == 1 and launched[0].poll() == 0
 
 
+@pytest.mark.parametrize("title,expected", [
+    ("只读查看现在系统的记忆系统是怎么设计的", True),
+    ("仅分析登录流程，不要修改任何代码", True),
+    ("Read-only audit of auth flow, do not edit files", True),
+    ("只读检查然后修复登录 bug", False),
+    ("Change fixture.txt so the requested regression passes", False),
+    ("Implement new settlement card", False),
+    ("Change fixture.txt so read-only mode passes", False),
+    ("Add a read-only mode toggle to settings", False),
+    ("Without modifying existing API, write a new parser", False),
+    ("Allow read-only analysis tasks to succeed", False),
+    ("在登录页增加只读提示", False),
+    ("不要修改旧逻辑，改为直接返回新结果", False),
+    ("能不能修改一下只读检查？", False),
+])
+def test_is_read_only_analysis_request(title, expected):
+    from reverse_agent.platform_v1.codex_executor import is_read_only_analysis_request
+    assert is_read_only_analysis_request(title) is expected
+
+
+def test_native_read_only_analysis_passes_without_diff(repository, tmp_path):
+    repo, base = repository
+    executor, launched = fixture_executor(repo, base, SUCCESS_SCRIPT)
+    seen = []
+    store = SimpleNamespace(get_task=lambda _: SimpleNamespace(
+        title="只读查看现在系统的记忆系统是怎么设计的"))
+    result = executor.execute("native-readonly", store,
+        workspace_root=str(tmp_path / "workspaces"),
+        event_callback=lambda _, event: seen.append(event))
+    assert result.success
+    assert result.failure_classification == ""
+    assert result.validation_command_id == "git_diff_check"
+    assert result.validation_exit_code == 0
+    assert not result.changed_files
+    assert "Read-only analysis completed" in result.validation_output_summary
+    final = [e for e in seen if e["type"] == "EXECUTOR_COMPLETED"][-1]
+    assert final["metadata"]["read_only_analysis"] is True
+    assert git(Path(result.workspace), "status", "--short") == ""
+    assert len(launched) == 1 and launched[0].poll() == 0
+
+
 @pytest.mark.parametrize("write_product", [False, True])
 def test_native_bytecode_only_cannot_mask_no_product_changes(repository, tmp_path, write_product):
     repo, base = repository
