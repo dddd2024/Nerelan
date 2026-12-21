@@ -67,14 +67,12 @@ describe("Connection/Binding-aware task composer", () => {
         <GoalComposer busy={false} onSubmit={submit} assistantStatus={{ codex: "managed_login_ready" }} />
       </QueryClientProvider>,
     );
-    await user.type(screen.getByLabelText("描述最终目标"), "Native bounded Goal request");
-    expect(screen.getByTestId("goal-composer-model-select")).not.toHaveTextContent("Other executor");
-    // Default stays empty ("默认") instead of locking onto usableBindings[0].
-    expect(screen.getByTestId("goal-composer-model-select")).toHaveValue("");
+    await user.type(screen.getByLabelText("描述最终目标"), "看看");
+    expect(screen.queryByTestId("goal-composer-blocked")).not.toBeInTheDocument();
     const button = screen.getByLabelText("开始，直接创建并启动单任务");
     expect(button).toBeEnabled();
     await user.click(button);
-    expect(submit).toHaveBeenCalledWith(expect.objectContaining({ executorKind: "codex", bindingRef: "" }));
+    expect(submit).toHaveBeenCalledWith(expect.objectContaining({ executorKind: "codex", bindingRef: "", objective: "看看" }));
     window.sessionStorage.clear();
   });
 
