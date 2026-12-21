@@ -784,4 +784,3 @@ class TrustedHostQuotaMixin:
             return executor_id, binding_id
         picked = best_pairing(cached_agent_profiles(self._task_store), binding_id, siblings)
         return bindings[picked]["executor_id"], picked
-
