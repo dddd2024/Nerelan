@@ -412,9 +412,12 @@ async function runGoalStart(
         // Reuse the verified StartCard "once" activation flow (card -> preflight -> activate
         // with card_digest) instead of legacy /api/windows/activate without a digest.
         const tWin = nowMs();
-        const card = await fetchOwnerWindowCard([goal.id], "once");
+        let card = await fetchOwnerWindowCard([goal.id]);
         if (card.confirmation === "terminal") {
           throw new PlatformClientError(409, "owner_selection_confirmation_unavailable");
+        }
+        if (card.preset !== "once" && Object.hasOwn(card.presets ?? {}, "once")) {
+          card = await fetchOwnerWindowCard([goal.id], "once");
         }
         const report = await preflightOwnerWindow(card.request);
         if (!report.ok || !report.card_digest) {

@@ -115,10 +115,10 @@ describe("resumable Goal start operation", () => {
       if (path.endsWith("/plan")) return json(goal("PLANNED"));
       if (path === "/api/owner-window/request") {
         const body = JSON.parse(String(init?.body ?? "{}"));
-        expect(body).toEqual({ goal_ids: ["goal-recovery-1"], preset: "once" });
+        expect(body.goal_ids).toEqual(["goal-recovery-1"]);
         return json({
-          preset: "once",
-          presets: {},
+          preset: body.preset || "once",
+          presets: { once: { label: "只做这一次" } },
           confirmation: "ui",
           request: {
             goal_ids: ["goal-recovery-1"],
@@ -126,7 +126,8 @@ describe("resumable Goal start operation", () => {
             max_tasks: 1,
             max_concurrent: 1,
             max_retries: 0,
-            capabilities: ["execute_task"],
+            capabilities: ["execute_task", "validate_task"],
+            once: true,
             max_token_units: 0,
             max_cost_micro_units: 0,
           },
