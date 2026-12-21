@@ -1,5 +1,6 @@
 import {
   ArrowUp,
+  ChevronDown,
   FolderOpen,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -140,6 +141,31 @@ function resizeObjectiveTextarea(element: HTMLTextAreaElement) {
   if (element.scrollHeight > 0) {
     element.style.height = `${Math.min(element.scrollHeight, MAX_TEXTAREA_HEIGHT)}px`;
   }
+}
+
+function ComposerSelect({
+  wrapperClassName,
+  children,
+  ...props
+}: React.SelectHTMLAttributes<HTMLSelectElement> & { wrapperClassName?: string }) {
+  return (
+    <div className={cn("relative min-w-[84px] flex-initial", wrapperClassName)}>
+      <select
+        {...props}
+        className={cn(
+          "h-9 w-full appearance-none truncate rounded-lg border border-ra-border/70 bg-ra-base/40 py-0 pl-2.5 pr-7 text-xs leading-[34px] text-ra-text",
+          "focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent disabled:opacity-60",
+          props.className,
+        )}
+      >
+        {children}
+      </select>
+      <ChevronDown
+        aria-hidden="true"
+        className="pointer-events-none absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ra-text-tertiary"
+      />
+    </div>
+  );
 }
 
 export function GoalComposer({
@@ -399,9 +425,11 @@ export function GoalComposer({
       <div className="flex flex-wrap items-center gap-1.5 px-2 pb-2">
         {!compact && isOpenCode && (
           <>
-            <select
+            <ComposerSelect
               aria-label="模型"
               data-testid="goal-composer-model-select"
+              wrapperClassName="max-w-[180px]"
+              title={activeModelGroup ? formatModelGroupLabel(activeModelGroup) : "默认"}
               disabled={busy || selecting || draft.executorKind === "deterministic_fixture"}
               value={activeModelGroup?.key ?? ""}
               onChange={(event) => {
@@ -426,7 +454,6 @@ export function GoalComposer({
                   desktopChoice: showAssistants ? draft.desktopChoice : false,
                 });
               }}
-              className="h-9 max-w-[190px] shrink-0 truncate rounded-lg border border-ra-border/70 bg-ra-base/40 px-2 text-xs text-ra-text focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent disabled:opacity-60"
             >
               <option value="">默认</option>
               {modelGroups.map((group) => (
@@ -434,11 +461,18 @@ export function GoalComposer({
                   {formatModelGroupLabel(group)}
                 </option>
               ))}
-            </select>
+            </ComposerSelect>
             {activeModelGroup && (
-              <select
+              <ComposerSelect
                 aria-label="供应商"
                 data-testid="goal-composer-provider-select"
+                wrapperClassName="max-w-[155px]"
+                title={(() => {
+                  const activeProvider = activeModelGroup.providers.find(
+                    (option) => option.binding.bindingId === draft.bindingRef,
+                  );
+                  return activeProvider ? formatProviderOptionLabel(activeProvider) : undefined;
+                })()}
                 disabled={busy || selecting || draft.executorKind === "deterministic_fixture"}
                 value={draft.bindingRef}
                 onChange={(event) => {
@@ -452,21 +486,26 @@ export function GoalComposer({
                     desktopChoice: showAssistants ? draft.desktopChoice : false,
                   });
                 }}
-                className="h-9 max-w-[175px] shrink-0 truncate rounded-lg border border-ra-border/70 bg-ra-base/40 px-2 text-xs text-ra-text focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent disabled:opacity-60"
               >
                 {activeModelGroup.providers.map((option) => (
                   <option key={option.binding.bindingId} value={option.binding.bindingId}>
                     {formatProviderOptionLabel(option)}
                   </option>
                 ))}
-              </select>
+              </ComposerSelect>
             )}
           </>
         )}
         {!compact && !isOpenCode && (
-          <select
+          <ComposerSelect
             aria-label="模型"
             data-testid="goal-composer-model-select"
+            wrapperClassName="max-w-[180px]"
+            title={(() => {
+              if (draft.teamMode) return "默认";
+              const current = usableBindings.find((b) => b.bindingId === draft.bindingRef);
+              return current ? bindingOptionLabel(current) : "默认";
+            })()}
             disabled={busy || selecting || draft.executorKind === "deterministic_fixture"}
             value={draft.teamMode ? "" : usableBindings.some((b) => b.bindingId === draft.bindingRef) ? draft.bindingRef : ""}
             onChange={(event) => {
@@ -488,7 +527,6 @@ export function GoalComposer({
                 });
               }
             }}
-            className="h-9 max-w-[180px] shrink-0 truncate rounded-lg border border-ra-border/70 bg-ra-base/40 px-2 text-xs text-ra-text focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent disabled:opacity-60"
           >
             <option value="">默认</option>
             {usableBindings.map((binding) => (
@@ -496,13 +534,13 @@ export function GoalComposer({
                 {bindingOptionLabel(binding)}
               </option>
             ))}
-          </select>
+          </ComposerSelect>
         )}
         {!compact && projectsQuery.canChooseLocal && (
           <button type="button" disabled={busy || selecting}
             aria-label="选择本地项目"
             title={selectedLocalProject ? selectedLocalProject.repoDir : draft.repository}
-            className="inline-flex min-h-9 max-w-[140px] shrink-0 items-center gap-1 rounded-lg px-2 text-xs text-ra-text hover:bg-ra-light/60 focus-visible:ring-2 focus-visible:ring-ra-accent"
+            className="inline-flex min-h-9 max-w-[160px] shrink-0 items-center gap-1 rounded-lg px-2 text-xs text-ra-text hover:bg-ra-light/60 focus-visible:ring-2 focus-visible:ring-ra-accent"
             onClick={() => pickProject(false)}>
             <FolderOpen aria-hidden className="h-4 w-4 shrink-0" />
             <span className="truncate">
@@ -516,7 +554,12 @@ export function GoalComposer({
         )}
         <span
           data-testid="goal-composer-execution-summary"
-          className="min-w-0 flex-1 truncate text-xs text-ra-text-tertiary"
+          className={cn(
+            "flex-1 text-xs text-ra-text-tertiary",
+            !compact && !projectsQuery.canChooseLocal
+              ? "min-w-fit whitespace-nowrap"
+              : "min-w-0 truncate",
+          )}
           title={executionSummary}
         >
           {(!compact && !projectsQuery.canChooseLocal)
