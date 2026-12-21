@@ -341,6 +341,17 @@ code {
     width: 1rem;
     height: 1rem;
   }
+
+  select.appearance-none {
+    -webkit-appearance: none;
+    -moz-appearance: none;
+    appearance: none;
+    background-image: none;
+  }
+
+  select.appearance-none::-ms-expand {
+    display: none;
+  }
 }
 
 /*

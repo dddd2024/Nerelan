@@ -37,6 +37,10 @@ vi.mock("@/hooks/use-tasks", () => ({
   }),
 }));
 
+vi.mock("@/hooks/use-projects", () => ({
+  useRegisteredProjects: () => ({ data: [], canChooseLocal: false }),
+}));
+
 type MockResponse = {
   ok: boolean;
   status: number;

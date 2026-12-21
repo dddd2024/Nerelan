@@ -1,3 +1,5 @@
+import { useEffect, useRef, useState } from "react";
+import { useLocation, useNavigationType } from "react-router";
 import type { Task } from "@/types";
 import { TaskCard } from "@/components/task-card";
 import { LoadingState } from "@/components/loading-state";
@@ -5,6 +7,44 @@ import { EmptyState } from "@/components/empty-state";
 import { ErrorState } from "@/components/error-state";
 import { cn } from "@/lib/cn";
 import { Clock, PlayCircle, Flag, ChevronRight } from "lucide-react";
+
+const VIEW_STATE_PREFIX = "nerelan.task-inbox.view.v1:";
+
+interface StoredInboxViewState {
+  scrollTop: number;
+  queuedOpen: boolean;
+  lastTaskId?: string;
+}
+
+function readInboxViewState(key: string): StoredInboxViewState | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const raw = window.sessionStorage.getItem(`${VIEW_STATE_PREFIX}${key}`);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<StoredInboxViewState>;
+    return {
+      scrollTop: typeof parsed.scrollTop === "number" && Number.isFinite(parsed.scrollTop) ? Math.max(0, parsed.scrollTop) : 0,
+      queuedOpen: parsed.queuedOpen === true,
+      lastTaskId: typeof parsed.lastTaskId === "string" ? parsed.lastTaskId : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeInboxViewState(key: string, next: StoredInboxViewState) {
+  if (typeof window === "undefined") return;
+  try {
+    window.sessionStorage.setItem(`${VIEW_STATE_PREFIX}${key}`, JSON.stringify(next));
+  } catch {
+    // Best-effort UI restoration only.
+  }
+}
+
+function scrollContainer(): HTMLElement | null {
+  if (typeof document === "undefined") return null;
+  return document.querySelector<HTMLElement>('[data-testid="workspace-outlet"]');
+}
 
 interface TaskInboxProps {
   tasks: Task[] | undefined;
@@ -41,6 +81,48 @@ interface TaskInboxProps {
  * License: MIT (inherited from OpenHands)
  */
 export function TaskInbox({ tasks, isLoading, isError, error, onRetry, queueHold }: TaskInboxProps) {
+  const location = useLocation();
+  const navigationType = useNavigationType();
+  const viewKey = `${location.pathname}${location.search}`;
+  const [queuedOpen, setQueuedOpen] = useState(() => readInboxViewState(viewKey)?.queuedOpen ?? false);
+  const restoredRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    setQueuedOpen(readInboxViewState(viewKey)?.queuedOpen ?? false);
+  }, [viewKey]);
+
+  useEffect(() => {
+    if (isLoading || isError || !tasks || tasks.length === 0) return;
+    if (restoredRef.current === viewKey) return;
+    restoredRef.current = viewKey;
+    if (navigationType !== "POP") return;
+    const saved = readInboxViewState(viewKey);
+    if (!saved) return;
+    const frame = window.requestAnimationFrame(() => {
+      const container = scrollContainer();
+      if (container && saved.scrollTop > 0) {
+        container.scrollTop = saved.scrollTop;
+      }
+      if (saved.lastTaskId) {
+        const escaped = typeof CSS !== "undefined" && typeof CSS.escape === "function"
+          ? CSS.escape(saved.lastTaskId)
+          : saved.lastTaskId.replace(/"/g, '\\"');
+        const row = document.querySelector<HTMLElement>(`[data-testid="task-card-${escaped}"]`);
+        row?.focus({ preventScroll: true });
+      }
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [isError, isLoading, navigationType, tasks, viewKey]);
+
+  const rememberTaskOpen = (taskId: string) => {
+    const container = scrollContainer();
+    writeInboxViewState(viewKey, {
+      scrollTop: container ? container.scrollTop : 0,
+      queuedOpen,
+      lastTaskId: taskId,
+    });
+  };
+
   if (isLoading) {
     return (
       <div data-testid="task-inbox">
@@ -92,7 +174,7 @@ export function TaskInbox({ tasks, isLoading, isError, error, onRetry, queueHold
         icon={<Flag className="h-4 w-4 text-ra-text-tertiary" />}
         count={needsAttention.length}
       >
-        <Cards tasks={needsAttention} />
+        <Cards tasks={needsAttention} onOpenTask={rememberTaskOpen} />
       </Section>
       <Section
         title="运行中"
@@ -100,10 +182,24 @@ export function TaskInbox({ tasks, isLoading, isError, error, onRetry, queueHold
         icon={<PlayCircle className="h-4 w-4 text-ra-text-tertiary" />}
         count={running.length}
       >
-        <Cards tasks={running} />
+        <Cards tasks={running} onOpenTask={rememberTaskOpen} />
       </Section>
       {queued.length > 0 ? (
-        <details data-testid="section-queued" className="group">
+        <details
+          data-testid="section-queued"
+          className="group"
+          open={queuedOpen}
+          onToggle={(event) => {
+            const nextOpen = event.currentTarget.open;
+            setQueuedOpen(nextOpen);
+            const saved = readInboxViewState(viewKey);
+            writeInboxViewState(viewKey, {
+              scrollTop: scrollContainer()?.scrollTop ?? saved?.scrollTop ?? 0,
+              queuedOpen: nextOpen,
+              lastTaskId: saved?.lastTaskId,
+            });
+          }}
+        >
           <summary
             className={cn(
               sectionHeading,
@@ -120,7 +216,7 @@ export function TaskInbox({ tasks, isLoading, isError, error, onRetry, queueHold
               {queueHold || "执行窗口开启后会自动派发"}
             </span>
           </summary>
-          <Cards tasks={queued} />
+          <Cards tasks={queued} onOpenTask={rememberTaskOpen} />
         </details>
       ) : null}
       <Section
@@ -129,7 +225,7 @@ export function TaskInbox({ tasks, isLoading, isError, error, onRetry, queueHold
         icon={<Clock className="h-4 w-4 text-ra-text-tertiary" />}
         count={recent.length}
       >
-        <Cards tasks={recent} />
+        <Cards tasks={recent} onOpenTask={rememberTaskOpen} />
       </Section>
     </div>
   );
@@ -169,8 +265,8 @@ function Section({
   );
 }
 
-function Cards({ tasks }: { tasks: Task[] }) {
+function Cards({ tasks, onOpenTask }: { tasks: Task[]; onOpenTask: (taskId: string) => void }) {
   return tasks.map((t) => (
-    <TaskCard key={t.id} task={t} />
+    <TaskCard key={t.id} task={t} onSelect={onOpenTask} />
   ));
 }

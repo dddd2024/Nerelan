@@ -104,7 +104,8 @@ export function HomePage() {
   const singleResult = detailGoal?.status === "COMPLETED" && detailGoal.task_links?.length === 1
     && detailGoal.task_links[0].status === "READY_FOR_REVIEW" ? detailGoal.task_links[0].task_id : null;
   const settlementCard = useMemo(() => {
-    if (!detailGoal || !["COMPLETED", "BLOCKED", "INVALIDATED"].includes(detailGoal.status)) return null;
+    const isCancelledGoal = detailState?.key === "cancelled";
+    if (!detailGoal || (!isCancelledGoal && !["COMPLETED", "BLOCKED", "INVALIDATED"].includes(detailGoal.status))) return null;
     const steps = timelineQuery.data?.steps ?? [];
     const lastStep = [...steps].reverse().find((s) => s.attempts.length > 0) ?? steps[steps.length - 1];
     const lastAttempt = lastStep?.attempts[lastStep.attempts.length - 1];
@@ -136,26 +137,52 @@ export function HomePage() {
               ? "未通过"
               : "未验证"
         }`
-        : "未运行";
-    const isOk = detailGoal.status === "COMPLETED";
+        : "未运行（无结构化测试记录）";
+    const isOk = !isCancelledGoal && detailGoal.status === "COMPLETED";
     const failureInfo = lastAttempt?.failure ? failureText(lastAttempt.failure) : null;
-    const whatTitle = isOk
-      ? (changedCount > 0
-        ? `完成：改了 ${changedCount} 个文件`
-        : readOnly
-          ? "只读分析完成（未修改工作区文件）"
-          : "已完成（无文件改动）")
-      : failureInfo?.label
-        ? `停下了：${failureInfo.label}`
-        : (detailState?.label || "已停下");
-    const whatDetail = isOk
-      ? (readOnly && changedCount === 0 ? "已输出分析结果，工作区保持干净。" : undefined)
-      : failureInfo?.nextStep;
+    const noExpectedChangeStop = !isCancelledGoal && !isOk && readOnly && changedCount === 0 && Boolean(
+      lastAttempt?.failure?.classification === "no_expected_changes"
+      || /no_expected_changes|expected.*change|没有产生预期.*修改/i.test(`${lastAttempt?.failure?.classification ?? ""} ${lastAttempt?.failure?.message ?? ""}`),
+    );
+    const unverifiedEmptyOk = isOk && changedCount === 0 && (!proof || proof.status === "UNVERIFIED");
+
+    const whatTitle = isCancelledGoal
+      ? `${detailState?.label || "已取消"}：目标不会再自动执行`
+      : noExpectedChangeStop
+        ? "只读目标未修改文件（运行按“缺少预期改动”停止）"
+        : isOk
+          ? (changedCount > 0
+            ? `步骤完成：改了 ${changedCount} 个文件`
+            : readOnly
+              ? "只读分析完成（未修改工作区文件）"
+              : "步骤完成（无文件改动）")
+          : failureInfo?.label
+            ? `停下了：${failureInfo.label}`
+            : (detailState?.label || "已停下");
+
+    const whatDetail = isCancelledGoal
+      ? (failureInfo?.label
+        ? `历史运行结果：取消前最近一次执行为“${failureInfo.label}”。下方保留历史证据，如需重新执行请新建目标。`
+        : "当前目标已结束，不会自动恢复。如需继续，请新建目标。")
+      : noExpectedChangeStop
+        ? "该请求是只读分析，缺少文件修改本身不代表分析失败。请结合下方报告与验证记录核实结果。"
+        : isOk
+          ? (unverifiedEmptyOk
+            ? "这仅表示执行步骤已结束，尚未记录结构化测试通过；请结合下方报告与证据确认是否满足目标。"
+            : readOnly && changedCount === 0
+              ? "已输出分析结果，工作区保持干净。"
+              : undefined)
+          : failureInfo?.nextStep;
+
+    const evidenceHref = lastAttempt?.task_id
+      ? `/runs?task=${encodeURIComponent(lastAttempt.task_id)}`
+      : undefined;
+
     return (
       <SettlementCard
         testId="goal-settlement-card"
         className="mb-3 mt-3"
-        tone={isOk ? "ok" : "error"}
+        tone={isCancelledGoal || noExpectedChangeStop ? "warn" : isOk ? "ok" : "error"}
         whatTitle={whatTitle}
         whatDetail={whatDetail}
         verification={verification}
@@ -163,15 +190,15 @@ export function HomePage() {
         model={model}
         durationLabel={durationLabel}
         tokens={null}
-        acceptHref={singleResult ? `/tasks/${encodeURIComponent(singleResult)}` : undefined}
-        acceptLabel="接受结果"
+        acceptHref={singleResult ? `/tasks/${encodeURIComponent(singleResult)}` : evidenceHref}
+        acceptLabel={singleResult ? "接受结果" : "查看运行证据"}
         retryHref="/"
-        retryLabel="换模型新开"
+        retryLabel={isCancelledGoal ? "新建目标" : "换模型新开"}
         backHref="/goals"
         backLabel="返回目标列表"
       />
     );
-  }, [detailGoal, detailState?.label, singleResult, timelineQuery.data?.steps]);
+  }, [detailGoal, detailState?.key, detailState?.label, singleResult, timelineQuery.data?.steps]);
   const { data: catalog } = useRegisteredProjects();
   const { projects, remaining } = useMemo(() => splitProjects(goals, catalog), [goals, catalog]);
   const recent = recentGoals(remaining, RECENT_GOAL_LIMIT);
@@ -262,12 +289,17 @@ export function HomePage() {
           {coordinatorStatus}
           {notices}
           {composer}
-          <p
-            data-testid="home-reset-signal"
-            className="mt-2 px-1 text-xs text-ra-text-tertiary"
-          >
-            {homeResetSignalLine(accountPool)}
-          </p>
+          {(() => {
+            const signal = homeResetSignalLine(accountPool);
+            return signal !== "暂无重置信息" ? (
+              <p
+                data-testid="home-reset-signal"
+                className="mt-2 px-1 text-xs text-ra-text-tertiary"
+              >
+                {signal}
+              </p>
+            ) : null;
+          })()}
           <ProjectLinks projects={projects} />
 
           {(!projects.length || recent.length > 0 || goalsQuery.isError) && <section
@@ -280,7 +312,18 @@ export function HomePage() {
               <Link to="/goals" className="inline-flex min-h-6 items-center rounded px-1 text-xs text-ra-text-tertiary hover:text-ra-text focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent">所有目标</Link>
             </div>
 
-            <ReadFeedback query={goalsQuery} label="目标列表" />
+            {(() => {
+              const statusCode = statusQuery.error instanceof PlatformClientError ? statusQuery.error.code : "";
+              const goalsCode = goalsQuery.error instanceof PlatformClientError ? goalsQuery.error.code : "";
+              const sameErrorAsStatus = Boolean(
+                statusQuery.isError && goalsQuery.isError && statusCode && statusCode === goalsCode,
+              );
+              return sameErrorAsStatus ? (
+                <p className="px-2.5 py-2 text-xs text-ra-text-tertiary">目标列表暂未加载（与上方平台状态提示相同）。</p>
+              ) : (
+                <ReadFeedback query={goalsQuery} label="目标列表" />
+              );
+            })()}
             {goalsQuery.isSuccess && recent.length === 0 && (
               <p className="px-2.5 py-3 text-sm text-ra-text-tertiary">还没有目标。</p>
             )}

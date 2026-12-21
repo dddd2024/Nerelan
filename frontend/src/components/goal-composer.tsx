@@ -1,6 +1,5 @@
 import {
   ArrowUp,
-  ChevronDown,
   FolderOpen,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -158,25 +157,36 @@ function resizeObjectiveTextarea(element: HTMLTextAreaElement) {
 
 function ComposerSelect({
   wrapperClassName,
+  label,
+  id,
   children,
   ...props
-}: React.SelectHTMLAttributes<HTMLSelectElement> & { wrapperClassName?: string }) {
+}: React.SelectHTMLAttributes<HTMLSelectElement> & { wrapperClassName?: string; label?: string }) {
   return (
-    <div className={cn("relative min-w-[84px] flex-initial", wrapperClassName)}>
-      <select
-        {...props}
-        className={cn(
-          "h-9 w-full appearance-none truncate rounded-lg border border-ra-border/70 bg-ra-base/40 py-0 pl-2.5 pr-7 text-xs leading-[34px] text-ra-text",
-          "focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent disabled:opacity-60",
-          props.className,
-        )}
-      >
-        {children}
-      </select>
-      <ChevronDown
-        aria-hidden="true"
-        className="pointer-events-none absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ra-text-tertiary"
-      />
+    <div className={cn("relative flex min-w-0 flex-initial items-center gap-1.5", wrapperClassName)}>
+      {label ? (
+        <label
+          htmlFor={id}
+          className="shrink-0 text-[11px] font-medium text-ra-text-tertiary"
+        >
+          {label}
+        </label>
+      ) : null}
+      <div className="relative min-w-[84px] flex-1">
+        <select
+          id={id}
+          {...props}
+          className={cn(
+            "h-9 w-full appearance-none truncate rounded-lg border border-ra-border/70 bg-ra-base/50 py-0 pl-2.5 pr-7 text-xs leading-[34px] text-ra-text",
+            "[-webkit-appearance:none] [&::-ms-expand]:hidden",
+            "hover:border-ra-border-strong focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent disabled:opacity-60",
+            props.className,
+          )}
+          style={{ WebkitAppearance: "none", appearance: "none", ...props.style }}
+        >
+          {children}
+        </select>
+      </div>
     </div>
   );
 }
@@ -449,9 +459,12 @@ export function GoalComposer({
         {!compact && isOpenCode && (
           <>
             <ComposerSelect
+              id="goal-composer-model-select"
+              label="模型"
               aria-label="模型"
+              aria-describedby="goal-composer-selector-help"
               data-testid="goal-composer-model-select"
-              wrapperClassName="max-w-[180px]"
+              wrapperClassName="max-w-full sm:max-w-[260px]"
               title={activeModelGroup ? formatModelGroupLabel(activeModelGroup) : "默认"}
               disabled={busy || selecting || draft.executorKind === "deterministic_fixture"}
               value={activeModelGroup?.key ?? ""}
@@ -487,9 +500,12 @@ export function GoalComposer({
             </ComposerSelect>
             {activeModelGroup && (
               <ComposerSelect
+                id="goal-composer-provider-select"
+                label="供应商"
                 aria-label="供应商"
+                aria-describedby="goal-composer-selector-help"
                 data-testid="goal-composer-provider-select"
-                wrapperClassName="max-w-[155px]"
+                wrapperClassName="max-w-full sm:max-w-[240px]"
                 title={(() => {
                   const activeProvider = activeModelGroup.providers.find(
                     (option) => option.binding.bindingId === draft.bindingRef,
@@ -521,9 +537,12 @@ export function GoalComposer({
         )}
         {!compact && !isOpenCode && (
           <ComposerSelect
+            id="goal-composer-model-select"
+            label="模型"
             aria-label="模型"
+            aria-describedby="goal-composer-selector-help"
             data-testid="goal-composer-model-select"
-            wrapperClassName="max-w-[180px]"
+            wrapperClassName="max-w-full sm:max-w-[260px]"
             title={(() => {
               if (draft.teamMode) return "默认";
               const current = usableBindings.find((b) => b.bindingId === draft.bindingRef);
@@ -580,14 +599,17 @@ export function GoalComposer({
           className={cn(
             "flex-1 text-xs text-ra-text-tertiary",
             !compact && !projectsQuery.canChooseLocal
-              ? "min-w-fit whitespace-nowrap"
+              ? "inline-flex min-w-fit items-center gap-1 whitespace-nowrap rounded-md px-1.5 py-1 text-ra-text-secondary"
               : "min-w-0 truncate",
           )}
           title={executionSummary}
         >
-          {(!compact && !projectsQuery.canChooseLocal)
-            ? `${draft.repository.split("/").pop() || draft.repository}`
-            : ""}
+          {(!compact && !projectsQuery.canChooseLocal) ? (
+            <>
+              <FolderOpen aria-hidden className="h-3.5 w-3.5 shrink-0 text-ra-text-tertiary" />
+              <span>{draft.repository.split("/").pop() || draft.repository}</span>
+            </>
+          ) : ""}
         </span>
         <button
           type="submit"
@@ -620,6 +642,24 @@ export function GoalComposer({
         </button>
       </div>
 
+      {!compact && (
+        <p
+          id="goal-composer-selector-help"
+          data-testid="goal-composer-selector-help"
+          className="px-3 pb-2 text-[11px] leading-4 text-ra-text-tertiary"
+        >
+          {isOpenCode
+            ? activeModelGroup
+              ? `当前：${formatModelGroupLabel(activeModelGroup)} · 供应商决定具体调用通道（“免费”已确认免费，“待确认免费”尚未核实，“未知”表示缺少价格信息）`
+              : "“默认”会自动选择执行方式与模型；选定模型后可继续选择对应供应商。"
+            : draft.bindingRef
+              ? `当前指定模型：${(() => {
+                const current = usableBindings.find((b) => b.bindingId === draft.bindingRef);
+                return current ? bindingOptionLabel(current, true) : draft.bindingRef;
+              })()}`
+              : `“默认”使用本地 ${draft.executorKind === "claude_code" ? "Claude Code" : "Codex"} CLI 的默认模型。`}
+        </p>
+      )}
       {showAssistants && selectedLocalProject?.mode === "directory" && (
         <p data-testid="non-git-directory-notice" className="px-3 pb-2 text-xs text-ra-text-tertiary">
           当前为普通文件夹（未启用 Git），不会向原目录写入 .git；Git 草稿与回滚功能需先启用 Git。

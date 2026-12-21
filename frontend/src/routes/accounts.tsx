@@ -1,5 +1,7 @@
+import { useState } from "react";
+import { Link } from "react-router";
 import { quotaResetKey, quotaResetText } from "@/lib/quota-reset";
-import { AlertTriangle, CheckCircle2, Info, Users } from "lucide-react";
+import { AlertTriangle, Check, CheckCircle2, ChevronRight, Copy, Info, Users } from "lucide-react";
 import { ErrorState } from "@/components/error-state";
 import { LoadingState } from "@/components/loading-state";
 import { PageHeader } from "@/components/page-header";
@@ -54,14 +56,107 @@ function Stat({ label, value, hint, testId }: { label: string; value: string; hi
   );
 }
 
+const SEVERITY_LABEL: Record<PoolAlert["severity"], string> = {
+  critical: "严重",
+  warning: "警告",
+  info: "提示",
+};
+
+interface AlertPresentation {
+  summary: string;
+  impact: string;
+  nextStep: string;
+  actionHref?: string;
+  actionLabel?: string;
+  hasRawDetail: boolean;
+}
+
+function presentAlert(alert: PoolAlert): AlertPresentation {
+  const detail = alert.detail ?? "";
+  const code = alert.code ?? "";
+  if (code === "failed_fresh_token_share" || /failed_fresh_token_share/i.test(detail)) {
+    return {
+      summary: "近期新增调用中失败占比较高",
+      impact: "较多 Token 消耗在失败尝试上，可能影响可用额度和任务完成速度。",
+      nextStep: "查看近期失败运行与模型连接状态，必要时切换更稳定的模型。",
+      actionHref: "/runs",
+      actionLabel: "查看运行记录",
+      hasRawDetail: true,
+    };
+  }
+  if (code === "goal_hygiene" || /goal_hygiene/i.test(detail)) {
+    return {
+      summary: "部分目标存在积压或待整理状态",
+      impact: "长时间未推进的目标可能占用调度注意力或需要人工确认。",
+      nextStep: "打开目标列表检查停下、过期或待处理的目标。",
+      actionHref: "/goals",
+      actionLabel: "查看目标列表",
+      hasRawDetail: true,
+    };
+  }
+  if (code === "unpriced_usage_obs_ratio" || /unpriced_usage_obs_ratio/i.test(detail)) {
+    return {
+      summary: "部分用量记录缺少价格信息",
+      impact: "费用统计只能作为不完整参考，不影响实际可用额度。",
+      nextStep: "前往用量与额度页核对各连接的计价与观测来源。",
+      actionHref: "/settings/usage",
+      actionLabel: "查看用量与额度",
+      hasRawDetail: true,
+    };
+  }
+  if (code === "pool_no_usable_account") {
+    return {
+      summary: detail || "没有可派发账户",
+      impact: "新任务暂时无法自动派发，正在等待可用额度或连接恢复。",
+      nextStep: "前往设置检查模型连接、登录状态或额度重置时间。",
+      actionHref: "/settings",
+      actionLabel: "检查连接与设置",
+      hasRawDetail: Boolean(detail),
+    };
+  }
+  if (code === "goals_stranded") {
+    return {
+      summary: detail || "部分目标还有未完成的任务",
+      impact: "这些目标暂时没有继续推进。",
+      nextStep: "打开目标列表查看卡住的步骤并决定是否重试。",
+      actionHref: "/goals",
+      actionLabel: "查看目标列表",
+      hasRawDetail: false,
+    };
+  }
+  const looksRaw = /[a-z0-9_]+=|\{.*\}|failed_|unpriced_|_ratio|_share/i.test(detail);
+  return {
+    summary: looksRaw ? "检测到一项需要关注的运行指标" : (detail || "检测到账户或调度提示"),
+    impact: looksRaw ? "原始诊断信息已折叠保存，展开可查看完整字段。" : "",
+    nextStep: "如问题持续，请检查设置中的连接状态或最近运行记录。",
+    actionHref: "/settings",
+    actionLabel: "前往设置",
+    hasRawDetail: Boolean(detail) && (looksRaw || detail.length > 80),
+  };
+}
+
 function AlertRow({ alert }: { alert: PoolAlert }) {
+  const [copied, setCopied] = useState(false);
   const Icon = alert.severity === "info" ? Info : AlertTriangle;
+  const info = presentAlert(alert);
+  const rawText = [alert.code, alert.subject ? `subject=${alert.subject}` : "", alert.detail].filter(Boolean).join("\n");
+
+  const copyDiagnostic = async () => {
+    try {
+      await navigator.clipboard.writeText(rawText);
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1800);
+    } catch {
+      // Clipboard may be unavailable in restricted contexts.
+    }
+  };
+
   return (
     <li
       data-testid={`pool-alert-${alert.code}`}
       data-severity={alert.severity}
       title={alert.code}
-      className="flex items-start gap-2.5 px-3.5 py-2.5 text-sm"
+      className="flex items-start gap-2.5 px-3.5 py-3 text-sm"
     >
       <Icon
         aria-hidden="true"
@@ -72,7 +167,56 @@ function AlertRow({ alert }: { alert: PoolAlert }) {
           alert.severity === "info" && "text-ra-text-tertiary",
         )}
       />
-      <span className="min-w-0 flex-1 text-ra-text">{alert.detail}</span>
+      <div className="min-w-0 flex-1 space-y-1">
+        <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+          <span
+            className={cn(
+              "inline-flex shrink-0 rounded-full px-1.5 py-0.5 text-[11px] font-medium",
+              alert.severity === "critical" && "bg-ra-status-error/15 text-ra-status-error",
+              alert.severity === "warning" && "bg-ra-status-warning/15 text-ra-status-warning",
+              alert.severity === "info" && "bg-ra-tertiary text-ra-text-secondary",
+            )}
+          >
+            {SEVERITY_LABEL[alert.severity]}
+          </span>
+          <span className="min-w-0 break-words font-medium text-ra-text">{info.summary}</span>
+        </div>
+        {info.impact ? (
+          <p className="text-xs leading-5 text-ra-text-secondary">{info.impact}</p>
+        ) : null}
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-ra-text-tertiary">
+          <span>下一步：{info.nextStep}</span>
+          {info.actionHref && info.actionLabel ? (
+            <Link
+              to={info.actionHref}
+              className="font-medium text-ra-accent hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent"
+            >
+              {info.actionLabel}
+            </Link>
+          ) : null}
+        </div>
+        {info.hasRawDetail && alert.detail ? (
+          <details className="group pt-0.5 text-xs">
+            <summary className="inline-flex min-h-6 w-fit cursor-pointer list-none items-center gap-1 text-ra-text-tertiary hover:text-ra-text-secondary focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent [&::-webkit-details-marker]:hidden">
+              <ChevronRight className="h-3 w-3 transition-transform group-open:rotate-90" aria-hidden="true" />
+              原始诊断详情
+            </summary>
+            <div className="mt-1.5 rounded-lg border border-ra-border bg-ra-light/60 p-2.5">
+              <pre className="whitespace-pre-wrap break-all font-mono text-[11px] leading-5 text-ra-text-secondary">
+                {alert.detail}
+              </pre>
+              <button
+                type="button"
+                onClick={() => void copyDiagnostic()}
+                className="mt-2 inline-flex min-h-7 items-center gap-1 rounded-md border border-ra-border bg-ra-base px-2 py-1 text-[11px] text-ra-text-secondary hover:text-ra-text focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent"
+              >
+                {copied ? <Check className="h-3 w-3 text-ra-status-success" aria-hidden="true" /> : <Copy className="h-3 w-3" aria-hidden="true" />}
+                {copied ? "已复制诊断信息" : "复制诊断信息"}
+              </button>
+            </div>
+          </details>
+        ) : null}
+      </div>
     </li>
   );
 }
@@ -188,16 +332,16 @@ function AccountRow({ account, now, feedback }: { account: PoolAccount; now: num
           </span>
         ) : null}
       </td>
-      <td className="px-3.5 py-2.5 text-ra-text-secondary"><Headroom value={account.headroom_pct} /></td>
-      <td className="px-3.5 py-2.5 text-ra-text-secondary">
+      <td className="whitespace-nowrap px-3.5 py-2.5 text-ra-text-secondary"><Headroom value={account.headroom_pct} /></td>
+      <td className="whitespace-nowrap px-3.5 py-2.5 text-ra-text-secondary">
         {untilLabel(account.next_reset_at, now)}
         {account.weekly_pace?.held_until && account.next_reset_at && account.next_reset_at < account.weekly_pace.held_until ? (
-          <span data-testid={`pool-reset-note-${account.provider ?? account.account_ref}`} className="block text-xs text-ra-text-tertiary">
+          <span data-testid={`pool-reset-note-${account.provider ?? account.account_ref}`} className="block whitespace-normal text-xs text-ra-text-tertiary">
             短周期额度先重置，但要等本周配速回落才恢复派发
           </span>
         ) : null}
       </td>
-      {feedback ? <td className="px-3.5 py-2.5 text-ra-text-secondary">{feedbackLabel(account)}</td> : null}
+      {feedback ? <td className="whitespace-nowrap px-3.5 py-2.5 text-ra-text-secondary">{feedbackLabel(account)}</td> : null}
     </tr>
   );
 }
@@ -329,6 +473,28 @@ export function AccountsPage() {
                     </li>
                   ))}
                 </ul>
+              </section>
+            ) : null}
+
+            {(pool.source === "unavailable" || pool.summary?.dispatchable_accounts === 0) ? (
+              <section
+                aria-label="恢复建议"
+                data-testid="pool-recovery-hint"
+                className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-ra-status-warning/35 bg-ra-status-warning/10 px-3.5 py-2.5 text-xs text-ra-text"
+              >
+                <span className="min-w-0 flex-1 leading-5">
+                  {pool.source === "unavailable"
+                    ? "当前无法读取最新账户状态；列表可能包含过期或未知数据，不代表账户已耗尽。"
+                    : "当前没有可派发账户。请等待额度重置或冷却结束，或前往设置检查连接与模型绑定。"}
+                </span>
+                <div className="flex shrink-0 items-center gap-3">
+                  <Link to="/settings" className="font-medium text-ra-accent hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent">
+                    检查连接设置
+                  </Link>
+                  <Link to="/settings/usage" className="font-medium text-ra-accent hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent">
+                    查看用量与额度
+                  </Link>
+                </div>
               </section>
             ) : null}
 

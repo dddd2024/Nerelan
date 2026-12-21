@@ -222,6 +222,10 @@ export function Sidebar({
   const [menuOpen, setMenuOpen] = useState(false);
 
   useEffect(() => {
+    if (conversationPanelOpen) setMenuOpen(false);
+  }, [conversationPanelOpen]);
+
+  useEffect(() => {
     if (!menuOpen) return;
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
@@ -440,12 +444,15 @@ export function Sidebar({
               <span className={cn(sidebarNavLabelClassName(false), "flex-1")}>更多</span>
             </>
           )}
-          {urgentAlerts > 0 && (
+          {(urgentAlerts > 0 || (collapsed && host.tone !== "ok")) && (
             <span
-              data-testid="sidebar-alert-count"
+              data-testid={urgentAlerts > 0 ? "sidebar-alert-count" : "sidebar-host-dot"}
               aria-hidden="true"
-              className={cn("h-1.5 w-1.5 shrink-0 rounded-full", criticalAlert ? "bg-ra-status-error" : "bg-ra-status-warning",
-                collapsed && "absolute right-3 top-2")}
+              className={cn(
+                "h-1.5 w-1.5 shrink-0 rounded-full",
+                (criticalAlert || (collapsed && host.tone === "error")) ? "bg-ra-status-error" : "bg-ra-status-warning",
+                collapsed && "absolute right-3 top-2",
+              )}
             />
           )}
         </summary>

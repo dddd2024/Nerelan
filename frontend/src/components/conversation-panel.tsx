@@ -5,6 +5,7 @@ import {
   AlertCircle,
   Bot,
   Flag,
+  Folder,
   Gauge,
   Home,
   Inbox,
@@ -21,6 +22,10 @@ import {
 import type { Task } from "@/types";
 import { useTasks } from "@/hooks/use-tasks";
 import { useGoals } from "@/hooks/use-platform";
+import { useRegisteredProjects } from "@/hooks/use-projects";
+import { projectName } from "@/components/project-links";
+import { localProjects, type RegisteredProject } from "@/lib/project-client";
+import { taskProjectHref } from "@/lib/task-project";
 import { recentGoals } from "@/components/sidebar";
 import { goalProgressLine } from "@/lib/goal-progress-line";
 import type { PlatformGoal } from "@/lib/platform-client";
@@ -66,6 +71,12 @@ function searchableGoalText(goal: PlatformGoal) {
   return [goal.title, goal.objective, goal.repository].join(" ").toLocaleLowerCase();
 }
 
+function searchableProjectText(project: RegisteredProject) {
+  return [projectName(project), project.repository, project.repoDir, project.appTitle ?? ""]
+    .join(" ")
+    .toLocaleLowerCase();
+}
+
 function taskMeta(task: Task) {
   return [task.repository, task.branch].filter(Boolean).join(" · ");
 }
@@ -85,6 +96,7 @@ function resolvedDark() {
 export function ConversationPanel({ open, onClose, onNewTask }: ConversationPanelProps) {
   const { data: tasks, isLoading, isError } = useTasks();
   const { data: goals } = useGoals();
+  const { data: catalog } = useRegisteredProjects();
   const location = useLocation();
   const navigate = useNavigate();
   const inputRef = useRef<HTMLInputElement>(null);
@@ -120,6 +132,14 @@ export function ConversationPanel({ open, onClose, onNewTask }: ConversationPane
     return source.filter((goal) => searchableGoalText(goal).includes(normalized)).slice(0, 8);
   }, [goals, normalized]);
 
+  const registeredLocal = useMemo(() => localProjects(catalog), [catalog]);
+  const filteredProjects = useMemo(() => {
+    if (!normalized) return registeredLocal.slice(0, 5);
+    return registeredLocal
+      .filter((project) => searchableProjectText(project).includes(normalized))
+      .slice(0, 8);
+  }, [normalized, registeredLocal]);
+
   const commands = useMemo<PaletteCommand[]>(() => {
     const dark = open && resolvedDark();
     const all: PaletteCommand[] = [
@@ -152,6 +172,12 @@ export function ConversationPanel({ open, onClose, onNewTask }: ConversationPane
 
   const handleGoalClick = (goalId: string) => {
     navigate(`/?goal=${encodeURIComponent(goalId)}`);
+    onClose();
+  };
+
+  const handleProjectClick = (repository: string) => {
+    const href = taskProjectHref(repository);
+    if (href) navigate(href);
     onClose();
   };
 
@@ -228,6 +254,32 @@ export function ConversationPanel({ open, onClose, onNewTask }: ConversationPane
               </Command.Group>
             ) : null}
 
+            {filteredProjects.length > 0 ? (
+              <Command.Group heading="项目" data-testid="conversation-panel-projects">
+                {filteredProjects.map((project) => {
+                  const name = projectName(project);
+                  const duplicate = registeredLocal.some((other) => other !== project && projectName(other) === name);
+                  return (
+                    <Command.Item
+                      key={project.repository}
+                      value={`project-${project.repository}`}
+                      data-testid={`conversation-project-${project.repository}`}
+                      onSelect={() => handleProjectClick(project.repository)}
+                      className="flex min-h-[42px] w-full cursor-pointer items-center gap-2.5 rounded-md px-2.5 py-1.5 text-left text-ra-text-secondary"
+                    >
+                      <Folder className="h-4 w-4 shrink-0 text-ra-accent" aria-hidden="true" />
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate text-[13px] font-medium leading-5 text-ra-text">{name}</span>
+                        <span className="block truncate text-[11px] leading-4 text-ra-text-tertiary">
+                          {project.offlineApp && !duplicate ? "离线网页" : project.repoDir}
+                        </span>
+                      </span>
+                    </Command.Item>
+                  );
+                })}
+              </Command.Group>
+            ) : null}
+
             {filteredGoals.length > 0 ? (
               <Command.Group heading="目标" data-testid="conversation-panel-goals">
                 {filteredGoals.map((goal) => (
@@ -256,12 +308,12 @@ export function ConversationPanel({ open, onClose, onNewTask }: ConversationPane
                 无法加载任务列表。
               </div>
             ) : filteredTasks.length === 0 ? (
-              filteredGoals.length === 0 ? (
+              filteredGoals.length === 0 && filteredProjects.length === 0 ? (
                 <div
                   data-testid="conversation-panel-empty"
                   className="px-4 py-8 text-center text-xs text-ra-text-tertiary"
                 >
-                  {normalized ? "没有匹配的目标或任务。" : "还没有任务。"}
+                  {normalized ? "没有匹配的项目、目标或任务。" : "还没有任务。"}
                 </div>
               ) : null
             ) : (
@@ -305,7 +357,11 @@ export function ConversationPanel({ open, onClose, onNewTask }: ConversationPane
           </Command.List>
 
           <div className="flex items-center justify-between border-t border-ra-border px-3 py-1.5 text-[11px] text-ra-text-tertiary">
-            <span>{normalized ? `${filteredTasks.length} 个匹配任务` : "最近任务"}</span>
+            <span>
+              {normalized
+                ? `${filteredProjects.length} 个项目 · ${filteredGoals.length} 个目标 · ${filteredTasks.length} 个任务`
+                : "最近项目、目标与任务"}
+            </span>
             <span>↑↓ 选择 · Enter 打开 · Esc 关闭</span>
           </div>
         </Command>
