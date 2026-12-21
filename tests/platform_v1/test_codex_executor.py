@@ -105,6 +105,13 @@ def test_native_noop_turn_is_not_accepted_as_implementation(repository, tmp_path
     ("只读检查然后修复登录 bug", False),
     ("Change fixture.txt so the requested regression passes", False),
     ("Implement new settlement card", False),
+    ("Change fixture.txt so read-only mode passes", False),
+    ("Add a read-only mode toggle to settings", False),
+    ("Without modifying existing API, write a new parser", False),
+    ("Allow read-only analysis tasks to succeed", False),
+    ("在登录页增加只读提示", False),
+    ("不要修改旧逻辑，改为直接返回新结果", False),
+    ("能不能修改一下只读检查？", False),
 ])
 def test_is_read_only_analysis_request(title, expected):
     from reverse_agent.platform_v1.codex_executor import is_read_only_analysis_request

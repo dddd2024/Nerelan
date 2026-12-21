@@ -65,7 +65,7 @@ export function SettlementCard({
       ? "text-ra-status-error"
       : "text-ra-text-secondary";
 
-  const tokenText = typeof tokens === "number" && Number.isFinite(tokens)
+  const tokenText = typeof tokens === "number" && Number.isFinite(tokens) && tokens >= 0
     ? `${tokens.toLocaleString("en-US")} tokens`
     : "未记录";
   const costParts = [

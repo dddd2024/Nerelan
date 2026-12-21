@@ -124,7 +124,13 @@ export function HomePage() {
     const verification = proof
       ? functionalStatusLabel(proof.status)
       : lastAttempt?.validation
-        ? `${lastAttempt.validation.command_id} · ${lastAttempt.validation.status}`
+        ? `${lastAttempt.validation.command_id} · ${
+          lastAttempt.validation.status === "SUCCESS" || lastAttempt.validation.status === "PASSED"
+            ? "通过"
+            : lastAttempt.validation.status === "FAILURE" || lastAttempt.validation.status === "FAILED"
+              ? "未通过"
+              : "未验证"
+        }`
         : "未运行";
     const isOk = detailGoal.status === "COMPLETED";
     const failureInfo = lastAttempt?.failure ? failureText(lastAttempt.failure) : null;
@@ -152,10 +158,10 @@ export function HomePage() {
         tokens={null}
         acceptHref={singleResult ? `/tasks/${encodeURIComponent(singleResult)}` : undefined}
         acceptLabel="接受结果"
-        retryHref={`/approvals?goal=${encodeURIComponent(detailGoal.id)}`}
-        retryLabel="换模型重试"
-        backHref="/"
-        backLabel="返回"
+        retryHref="/"
+        retryLabel="换模型新开"
+        backHref="/goals"
+        backLabel="返回目标列表"
       />
     );
   }, [detailGoal, detailState?.label, singleResult, timelineQuery.data?.steps]);

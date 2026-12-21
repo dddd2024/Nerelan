@@ -279,7 +279,9 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
     "READY_FOR_REVIEW",
     "COMPLETED",
     "FAILED",
+    "FAILED_TERMINAL",
     "BLOCKED",
+    "BLOCKED_EXTERNAL",
     "INTERRUPTED",
   ].includes(displayTask.state) || displayTask.backendStatus === "CANCELLED";
   const readOnlyTask = isReadOnlyAnalysisRequest(displayTask.title);
@@ -319,10 +321,10 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
             tokens={null}
             acceptHref={goalHref}
             acceptLabel="返回原目标"
-            retryHref={displayTask.goalId ? `/approvals?goal=${encodeURIComponent(displayTask.goalId)}` : undefined}
-            retryLabel="换模型重试"
+            retryHref="/"
+            retryLabel="换模型新开"
             backHref="/tasks"
-            backLabel="返回任务列表"
+            backLabel="返回列表"
           />
         )}
         {displayTask.desktopStop && <StopLocalTask key={displayTask.id} taskId={displayTask.id} state={displayTask.desktopStop} />}
