@@ -418,11 +418,8 @@ describe("Agent Runs page", () => {
 
     const runningToggle = await screen.findByTestId("run-toggle-task-demo-2");
     await user.click(runningToggle);
-    const runningCancel = await screen.findByTestId("run-cancel-task-demo-2");
-    expect(runningCancel).toBeDisabled();
-    expect(screen.getByTestId("run-cancel-help-task-demo-2").textContent).toContain(
-      "当前状态不支持取消",
-    );
+    await waitFor(() => expect(screen.queryByTestId("run-cancel-task-demo-2")).not.toBeInTheDocument());
+    expect(screen.queryByTestId("run-control-task-demo-2")).not.toBeInTheDocument();
   });
 
   it("requires inline confirmation and refetches the mock run after queue cancellation", async () => {
@@ -437,9 +434,8 @@ describe("Agent Runs page", () => {
     expect(screen.getByText(/不会停止正在运行的 Agent/)).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "确认取消" }));
-    await waitFor(() => expect(screen.getByTestId("run-cancel-task-demo-queued")).toBeDisabled());
-    expect(screen.getByTestId("run-cancel-help-task-demo-queued").textContent).toContain("任务已取消");
-    expect(screen.getByTestId("run-state-task-demo-queued").textContent).toBe("已取消");
+    await waitFor(() => expect(screen.getByTestId("run-state-task-demo-queued").textContent).toBe("已取消"));
+    expect(screen.queryByTestId("run-cancel-task-demo-queued")).not.toBeInTheDocument();
   });
 
   it("uses the real 409 error path, refetches run and list, then shows the fixed conflict", async () => {
@@ -704,24 +700,13 @@ describe("Agent Runs page", () => {
     const user = userEvent.setup();
     renderWithProviders(<RunsPage />);
 
-    // An unavailable control collapses into a native details so the expanded
-    // card no longer leads with two large unavailable panels; the disabled
-    // button and server-authoritative reason remain reachable.
+    // Unavailable cancel/resume controls are omitted entirely so the expanded
+    // card does not show permanently disabled disclosures.
     await user.click(await screen.findByTestId("run-toggle-task-disc-unavailable"));
-    await waitFor(() => expect(screen.getByTestId("run-cancel-help-task-disc-unavailable").textContent).toContain("当前状态不支持取消"));
-    const cancelDetails = screen.getByTestId("run-control-task-disc-unavailable");
-    expect(cancelDetails.tagName).toBe("DETAILS");
-    expect(cancelDetails).not.toHaveAttribute("open");
-    expect(screen.getByTestId("run-cancel-task-disc-unavailable")).toBeDisabled();
+    await waitFor(() => expect(screen.queryByTestId("run-control-task-disc-unavailable")).not.toBeInTheDocument());
+    expect(screen.queryByTestId("run-resume-control-task-disc-unavailable")).not.toBeInTheDocument();
 
-    // Resume is unavailable here too: same compact disclosure, truthful reason.
-    const resumeDetails = screen.getByTestId("run-resume-control-task-disc-unavailable");
-    expect(resumeDetails.tagName).toBe("DETAILS");
-    expect(resumeDetails).not.toHaveAttribute("open");
-    expect(screen.getByTestId("run-resume-task-disc-unavailable")).toBeDisabled();
-    expect(screen.getByTestId("run-resume-help-task-disc-unavailable").textContent).toContain("服务器未提供");
-
-    // An applicable control stays a prominent section, not a collapsed disclosure.
+    // An applicable control stays a prominent section.
     await user.click(await screen.findByTestId("run-toggle-task-disc-available"));
     const availableCancel = await screen.findByTestId("run-cancel-task-disc-available");
     await waitFor(() => expect(availableCancel).toBeEnabled());
@@ -837,11 +822,10 @@ describe("Agent Runs page", () => {
 
     await user.click(retryButton);
     await waitFor(() => expect(screen.queryByTestId("run-cancel-error-task-focus-409")).not.toBeInTheDocument());
-    // The retry removed the error button; the control is unavailable, so focus
-    // must land on the stable run disclosure, not a disabled control or body.
+    // The retry removed the error button; the control is now unavailable and
+    // hidden, so focus must land on the stable run disclosure, not body.
     expect(document.activeElement).toBe(toggle);
-    expect(screen.getByTestId("run-control-task-focus-409").tagName).toBe("DETAILS");
-    expect(screen.getByTestId("run-cancel-help-task-focus-409").textContent).toContain("任务已取消");
+    expect(screen.queryByTestId("run-control-task-focus-409")).not.toBeInTheDocument();
   });
 
   it("distinguishes same nonempty title and state runs by public task id in name and visible id", async () => {
