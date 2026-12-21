@@ -705,8 +705,9 @@ class CombinedTrustedHost:
         from .multi_account import MultiAccountConfig
         from .multi_account.dispatch import get_orchestrator
         from .multi_account.pool_monitor import PoolMonitor
+        config = MultiAccountConfig.from_env().model_copy(update={"alert_notify": ""})
         return PoolMonitor(
-            config=MultiAccountConfig.from_env(),
+            config=config,
             fetch_snapshot=self._pool_snapshot,
             stored_statuses=self._goal_account_status_provider,
             runtime_status=self._pool_runtime_status,

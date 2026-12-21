@@ -168,8 +168,56 @@ def _new_job():
     return _WindowsJob() if os.name == "nt" else None
 
 
+def _resolve_npm_codex_native_exe(shim_path: Path) -> Path | None:
+    """Resolve an npm `@openai/codex` shim (e.g. `codex.cmd`) to its bundled native `codex.exe`."""
+    pkg_root = shim_path.parent / "node_modules" / "@openai" / "codex"
+    if not pkg_root.is_dir():
+        return None
+    import platform
+    machine = platform.machine().casefold()
+    preferred_arch = "arm64" if "arm" in machine or "aarch64" in machine else "x64"
+    matches = sorted(
+        path for path in pkg_root.glob("node_modules/@openai/codex-win32-*/vendor/*/bin/codex.exe")
+        if path.is_file()
+    )
+    for path in matches:
+        if f"codex-win32-{preferred_arch}" in path.parts:
+            return path
+    if matches:
+        return matches[0]
+    fallback = sorted(path for path in pkg_root.rglob("codex.exe") if path.is_file())
+    return fallback[0] if fallback else None
+
+
 def resolve_codex_cli(exe: str | None = None) -> str:
-    candidate = exe or os.environ.get("REVERSE_AGENT_CODEX_EXE") or shutil.which("codex.exe" if os.name == "nt" else "codex")
+    explicit = exe or os.environ.get("REVERSE_AGENT_CODEX_EXE")
+    candidate = explicit
+    if not candidate:
+        if os.name == "nt":
+            # Walk PATH directories in order so whichever valid codex comes first wins
+            # (e.g. npm's codex.cmd unwrapped to its bundled native codex.exe vs a standalone codex.exe).
+            for raw_entry in os.environ.get("PATH", "").split(os.pathsep):
+                entry = raw_entry.strip().strip('"')
+                if not entry:
+                    continue
+                directory = Path(entry)
+                try:
+                    if not directory.is_dir():
+                        continue
+                    exe_path = directory / "codex.exe"
+                    if exe_path.is_file():
+                        candidate = str(exe_path.resolve())
+                        break
+                    cmd_path = directory / "codex.cmd"
+                    if cmd_path.is_file():
+                        native = _resolve_npm_codex_native_exe(cmd_path.resolve())
+                        if native is not None:
+                            candidate = str(native.resolve())
+                            break
+                except OSError:
+                    continue
+        else:
+            candidate = shutil.which("codex")
     if not candidate:
         raise ExecutorRuntimeError("codex_cli_missing")
     path = Path(candidate).resolve()
