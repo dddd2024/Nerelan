@@ -61,5 +61,13 @@ describe("isReadOnlyAnalysisRequest", () => {
     expect(isReadOnlyAnalysisRequest("在登录页增加只读提示")).toBe(false);
     expect(isReadOnlyAnalysisRequest("不要修改旧逻辑，改为直接返回新结果")).toBe(false);
     expect(isReadOnlyAnalysisRequest("能不能修改一下只读检查？")).toBe(false);
+    expect(isReadOnlyAnalysisRequest("排查并修好登录超时")).toBe(false);
+    expect(isReadOnlyAnalysisRequest("检查代码并改一下颜色")).toBe(false);
+    expect(isReadOnlyAnalysisRequest("分析并清理无用代码")).toBe(false);
+    expect(isReadOnlyAnalysisRequest("排查并重写解析器")).toBe(false);
+    expect(isReadOnlyAnalysisRequest("分析需求并编写单元测试")).toBe(false);
+    expect(isReadOnlyAnalysisRequest("给出方案并落地")).toBe(false);
+    expect(isReadOnlyAnalysisRequest("对比两个分支并解决冲突")).toBe(false);
+    expect(isReadOnlyAnalysisRequest("查看登录逻辑为什么报错，然后处理一下")).toBe(false);
   });
 });
