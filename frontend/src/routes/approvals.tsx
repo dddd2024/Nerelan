@@ -2,6 +2,7 @@ import { useCallback, useState } from "react";
 import { ShieldCheck } from "lucide-react";
 import { Link, useSearchParams } from "react-router";
 import { GoalReviewEditor } from "@/components/goal-review-editor";
+import { ErrorState } from "@/components/error-state";
 import { PageHeader, PageSurface } from "@/components/page-header";
 import type { GoalConfigurationInput, GoalPlanInput } from "@/lib/goal-continuation-operation";
 import {
@@ -262,9 +263,11 @@ export function ApprovalsPage() {
           <p className="text-sm text-ra-text-tertiary">正在读取待处理目标…</p>
         )}
         {goalsQuery.error && (
-          <p role="alert" className="text-sm text-ra-status-error">
-            {mutationMessage(goalsQuery.error)}
-          </p>
+          <ErrorState
+            title="待处理目标加载失败"
+            error={goalsQuery.error}
+            onRetry={() => void goalsQuery.refetch()}
+          />
         )}
 
         {!goalsQuery.isLoading && (goalsQuery.data !== undefined || !goalsQuery.error)
@@ -347,9 +350,11 @@ export function ApprovalsPage() {
                 <p className="text-sm text-ra-text-tertiary">正在读取目标…</p>
               )}
               {selectedGoalQuery.error && (
-                <p role="alert" className="text-sm text-ra-status-error">
-                  {mutationMessage(selectedGoalQuery.error)}
-                </p>
+                <ErrorState
+                  title="目标详情加载失败"
+                  error={selectedGoalQuery.error}
+                  onRetry={() => void selectedGoalQuery.refetch()}
+                />
               )}
               {selectedGoal && (
                 <GoalDetail
