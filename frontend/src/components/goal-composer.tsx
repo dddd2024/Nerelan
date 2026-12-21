@@ -47,7 +47,7 @@ function createOperationId() {
 
 function stripCodexLabelPrefix(raw: string): string {
   return raw
-    .replace(/^ChatGPT\s*账号\s*\(Codex\s*CLI\s*登录\)\s*·\s*/i, "")
+    .replace(/^ChatGPT\s*账号\s*[（(]Codex\s*CLI\s*登录[）)]\s*·\s*/i, "")
     .replace(/^ChatGPT\s*·\s*/i, "")
     .trim();
 }
