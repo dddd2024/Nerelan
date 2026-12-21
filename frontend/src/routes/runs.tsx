@@ -977,7 +977,7 @@ export function RunsPage() {
           {selectedRun && <ul><RunCard key={selectedRun.task_id} run={selectedRun} defaultOpen /></ul>}
         </section>
       )}
-      {!runsQuery.isError && (
+      {!(runsQuery.isError && runsQuery.data === undefined && !navigation.hasPrevious) && (
         <HistoryPagination navigation={navigation} count={runsQuery.data?.items.length} total={runsQuery.data?.total} nextCursor={runsQuery.data?.next_cursor} loading={runsQuery.isFetching} />
       )}
       {runsQuery.isError && <ErrorState

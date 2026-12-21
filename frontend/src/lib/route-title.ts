@@ -22,8 +22,7 @@ const EXACT_TITLES: Record<string, string> = {
 export function getRouteTitle(pathname: string): string {
   const normalized = pathname !== "/" ? pathname.replace(/\/+$/, "") : "/";
   if (EXACT_TITLES[normalized]) return EXACT_TITLES[normalized];
-  if (normalized.startsWith("/tasks/")) return "任务详情 — Nerelan";
-  if (normalized.startsWith("/settings/")) return "设置 — Nerelan";
+  if (/^\/tasks\/[^/]+$/.test(normalized)) return "任务详情 — Nerelan";
   return "页面未找到 — Nerelan";
 }
 
