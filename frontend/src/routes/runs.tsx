@@ -935,6 +935,15 @@ export function RunsPage() {
 
   return (
     <PageSurface data-testid="runs-page">
+      <div className="mb-3">
+        <Link
+          to={requestedGoalId ? `/?goal=${encodeURIComponent(requestedGoalId)}` : "/"}
+          data-testid="runs-back-button"
+          className="inline-flex min-h-8 items-center rounded-md px-1.5 text-sm font-medium text-ra-text-secondary hover:bg-ra-tertiary hover:text-ra-text focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent"
+        >
+          {requestedGoalId ? "← 返回目标" : "← 返回"}
+        </Link>
+      </div>
       <PageHeader
         title="运行记录"
         icon={PlayCircle}

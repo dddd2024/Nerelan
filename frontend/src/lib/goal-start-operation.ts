@@ -317,8 +317,7 @@ async function runGoalStart(
         idempotency_key: checkerDraft?.idempotencyKey ?? (checkerPlan ? template!.goal_idempotency_key : journal.idempotency_key),
         executor_kind: checkerDraft?.executorKind ?? (checkerPlan || input.teamMode ? "opencode" : input.executorKind),
         orchestration_mode:
-          checkerDraft?.orchestrationMode ?? (checkerPlan ? "single" : input.teamMode ? "agent_team"
-            : input.executorKind === "opencode" ? "sequential_team" : "single"),
+          checkerDraft?.orchestrationMode ?? (checkerPlan ? "single" : input.teamMode ? "agent_team" : "single"),
         binding_ref: checkerDraft?.bindingRef ?? (checkerPlan || input.teamMode ? ""
           : input.executorKind !== "deterministic_fixture" ? input.bindingRef : ""),
       }),
