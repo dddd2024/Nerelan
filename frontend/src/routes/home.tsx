@@ -101,7 +101,7 @@ export function HomePage() {
   const settlementCard = useMemo(() => {
     if (!detailGoal || !["COMPLETED", "BLOCKED", "INVALIDATED"].includes(detailGoal.status)) return null;
     const steps = timelineQuery.data?.steps ?? [];
-    const lastStep = steps[steps.length - 1];
+    const lastStep = [...steps].reverse().find((s) => s.attempts.length > 0) ?? steps[steps.length - 1];
     const lastAttempt = lastStep?.attempts[lastStep.attempts.length - 1];
     const changedSet = new Set<string>();
     for (const step of steps) {
