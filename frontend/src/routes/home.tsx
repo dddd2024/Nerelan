@@ -221,7 +221,10 @@ export function HomePage() {
         busy={startBusy}
         focusKey={newGoalRequest}
         onSubmit={async (input) => {
-          if (!input.teamMode) {
+          const directLaunch = Boolean(platform?.desktop_assistants)
+            && !input.teamMode
+            && input.executorKind !== "deterministic_fixture";
+          if (directLaunch) {
             const goal = await startDirectGoal.mutateAsync(input);
             setSelectedId(goal.id);
             return;

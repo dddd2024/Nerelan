@@ -330,19 +330,21 @@ async function runGoalStart(
     if (goal.status === "BLOCKED") throw new GoalStartOperationError("goal_start_blocked", goal.id);
     if (goal.status === "INVALIDATED") throw new GoalStartOperationError("goal_start_invalidated", goal.id);
   }
-  let platform: Awaited<ReturnType<typeof fetchPlatformStatus>> | null = null;
   if (!draftOnly) {
     const t0 = nowMs();
-    const needsPlatformStatus = !goal;
-    [template, platform] = await Promise.all([
-      fetchApprovedPolicyIfConfigured(),
-      needsPlatformStatus ? fetchPlatformStatus() : Promise.resolve(null),
-    ]);
+    template = await fetchApprovedPolicyIfConfigured();
     timings.preflight_ms = Math.round(nowMs() - t0);
   }
   const checkerPlan = approvedCheckerPlan(template);
   const checkerDraft = draftOnly ? input.checkerDraft : undefined;
   if (template && template.policy.repository !== input.repository) throw new GoalStartOperationError("active_window_repository_conflict", journal.goal_id);
+
+  let platform: Awaited<ReturnType<typeof fetchPlatformStatus>> | null = null;
+  if (!goal && !draftOnly) {
+    const tStatus = nowMs();
+    platform = await fetchPlatformStatus();
+    timings.preflight_ms += Math.round(nowMs() - tStatus);
+  }
 
   if (!goal) {
     if (!draftOnly && platform) {
