@@ -33,6 +33,20 @@ function StateIcon({ state }: { state: DiagnosticState }) {
   return <Info className="h-3.5 w-3.5" aria-hidden="true" />;
 }
 
+function formatLocalTimestamp(value: string): string {
+  const parsed = Date.parse(value);
+  if (!Number.isFinite(parsed)) return value;
+  return new Date(parsed).toLocaleString("zh-CN", {
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  });
+}
+
 function DiagnosticRow({ diagnostic }: { diagnostic: SourceDiagnostic }) {
   return (
     <li
@@ -47,8 +61,8 @@ function DiagnosticRow({ diagnostic }: { diagnostic: SourceDiagnostic }) {
         </span>
         <span className="text-xs font-medium text-ra-text">{diagnostic.label}</span>
         {diagnostic.observedAt && (
-          <span className="ml-auto text-[11px] text-ra-text-tertiary">
-            读数时间 {diagnostic.observedAt}
+          <span className="ml-auto text-[11px] text-ra-text-tertiary" title={diagnostic.observedAt}>
+            读数时间 {formatLocalTimestamp(diagnostic.observedAt)}
           </span>
         )}
       </div>
@@ -86,6 +100,16 @@ export function ResourceDiagnostics({ overview }: ResourceDiagnosticsProps) {
     instance: status.data?.instance,
   });
 
+  const originParts = [
+    `Model Control · ${diagnostics.origin.apiBase}`,
+    ...(diagnostics.origin.service && diagnostics.origin.service !== "unknown"
+      ? [`任务服务 · ${diagnostics.origin.service}`]
+      : []),
+    ...(diagnostics.origin.instanceId && diagnostics.origin.instanceId !== "unknown"
+      ? [diagnostics.origin.instanceId]
+      : []),
+  ];
+
   return (
     <section
       aria-labelledby="resource-diagnostics-heading"
@@ -100,7 +124,7 @@ export function ResourceDiagnostics({ overview }: ResourceDiagnosticsProps) {
           className="text-[11px] text-ra-text-tertiary"
           data-testid="diagnostics-origin"
         >
-          Model Control · {diagnostics.origin.apiBase} · 任务服务 · {diagnostics.origin.service} · {diagnostics.origin.instanceId}
+          {originParts.join(" · ")}
         </p>
       </header>
       <ul className="mt-2 flex flex-col">

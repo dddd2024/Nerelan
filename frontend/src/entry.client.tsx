@@ -17,6 +17,7 @@ import { GoalsPage } from "@/routes/goals";
 import { AccountsPage } from "@/routes/accounts";
 import { NotFoundPage } from "@/routes/not-found";
 import { RootErrorBoundary } from "@/components/root-error-boundary";
+import { RouteDocumentTitle } from "@/lib/route-title";
 import { initializeAppearance } from "@/lib/theme";
 
 initializeAppearance();
@@ -41,6 +42,7 @@ createRoot(rootEl).render(
     <RootErrorBoundary>
       <QueryClientProvider client={queryClient}>
         <BrowserRouter>
+          <RouteDocumentTitle />
           <AppShell>
             <Routes>
               <Route path="/" element={<HomePage />} />
