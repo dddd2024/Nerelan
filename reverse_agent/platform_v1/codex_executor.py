@@ -168,8 +168,44 @@ def _new_job():
     return _WindowsJob() if os.name == "nt" else None
 
 
+def _resolve_npm_codex_native_exe(shim_path: Path) -> Path | None:
+    """Resolve an npm `@openai/codex` shim (e.g. `codex.cmd`) to its bundled native `codex.exe`."""
+    pkg_root = shim_path.parent / "node_modules" / "@openai" / "codex"
+    if not pkg_root.is_dir():
+        return None
+    matches = sorted(
+        path for path in pkg_root.glob("node_modules/@openai/codex-win32-*/vendor/*/bin/codex.exe")
+        if path.is_file()
+    )
+    if matches:
+        return matches[0]
+    fallback = sorted(path for path in pkg_root.rglob("codex.exe") if path.is_file())
+    return fallback[0] if fallback else None
+
+
 def resolve_codex_cli(exe: str | None = None) -> str:
-    candidate = exe or os.environ.get("REVERSE_AGENT_CODEX_EXE") or shutil.which("codex.exe" if os.name == "nt" else "codex")
+    explicit = exe or os.environ.get("REVERSE_AGENT_CODEX_EXE")
+    candidate = explicit
+    if not candidate:
+        if os.name == "nt":
+            # Respect PATH order so an npm-installed codex.cmd (newer) is not
+            # silently skipped in favor of a stale standalone codex.exe later on PATH.
+            for name in ("codex.cmd", "codex.exe"):
+                found = shutil.which(name)
+                if not found:
+                    continue
+                found_path = Path(found).resolve()
+                if found_path.suffix.casefold() == ".exe" and found_path.is_file():
+                    candidate = str(found_path)
+                    break
+                native = _resolve_npm_codex_native_exe(found_path)
+                if native is not None:
+                    candidate = str(native)
+                    break
+            if not candidate:
+                candidate = shutil.which("codex.exe")
+        else:
+            candidate = shutil.which("codex")
     if not candidate:
         raise ExecutorRuntimeError("codex_cli_missing")
     path = Path(candidate).resolve()

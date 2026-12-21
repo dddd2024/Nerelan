@@ -45,12 +45,25 @@ function createOperationId() {
   return `goal-${Date.now()}-${Math.random().toString(36).slice(2, 12)}`;
 }
 
+function stripCodexLabelPrefix(raw: string): string {
+  return raw
+    .replace(/^ChatGPT\s*账号\s*\(Codex\s*CLI\s*登录\)\s*·\s*/i, "")
+    .replace(/^ChatGPT\s*·\s*/i, "")
+    .trim();
+}
+
 function bindingOptionLabel(binding: {
   bindingId: string;
   name?: string;
+  modelId?: string;
   freeStatus?: "free" | "unconfirmed_free" | "paid" | "unknown";
-}): string {
-  const base = binding.name || binding.bindingId;
+}, compactSubscription = false): string {
+  const raw = (compactSubscription ? (binding.modelId || binding.name || binding.bindingId) : (binding.name || binding.bindingId));
+  const base = compactSubscription ? stripCodexLabelPrefix(raw) : raw;
+  if (compactSubscription) {
+    if (binding.freeStatus === "free") return `${base} · 免费`;
+    return base;
+  }
   if (binding.freeStatus === "free") return `${base} · 免费`;
   if (binding.freeStatus === "unconfirmed_free") return `${base} · 待确认免费`;
   if (binding.freeStatus === "unknown") return `${base} · 未知`;
@@ -211,6 +224,18 @@ export function GoalComposer({
   );
 
   const isOpenCode = draft.executorKind !== "codex" && draft.executorKind !== "claude_code";
+  const displayedNonOpenCodeBindings = useMemo(() => {
+    if (isOpenCode) return [];
+    const seen = new Map<string, typeof usableBindings[number]>();
+    for (const binding of usableBindings) {
+      const key = bindingOptionLabel(binding, true).toLowerCase();
+      const existing = seen.get(key);
+      if (!existing || binding.bindingId === draft.bindingRef) {
+        seen.set(key, binding);
+      }
+    }
+    return [...seen.values()];
+  }, [isOpenCode, usableBindings, draft.bindingRef]);
   const modelGroups = useMemo(
     () => (isOpenCode ? groupBindingsByModel(usableBindings) : []),
     [isOpenCode, usableBindings],
@@ -504,7 +529,7 @@ export function GoalComposer({
             title={(() => {
               if (draft.teamMode) return "默认";
               const current = usableBindings.find((b) => b.bindingId === draft.bindingRef);
-              return current ? bindingOptionLabel(current) : "默认";
+              return current ? bindingOptionLabel(current, true) : "默认";
             })()}
             disabled={busy || selecting || draft.executorKind === "deterministic_fixture"}
             value={draft.teamMode ? "" : usableBindings.some((b) => b.bindingId === draft.bindingRef) ? draft.bindingRef : ""}
@@ -529,9 +554,9 @@ export function GoalComposer({
             }}
           >
             <option value="">默认</option>
-            {usableBindings.map((binding) => (
+            {displayedNonOpenCodeBindings.map((binding) => (
               <option key={binding.bindingId} value={binding.bindingId}>
-                {bindingOptionLabel(binding)}
+                {bindingOptionLabel(binding, true)}
               </option>
             ))}
           </ComposerSelect>
