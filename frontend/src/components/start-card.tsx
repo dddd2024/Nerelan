@@ -39,7 +39,24 @@ const REASONS: Record<string, string> = {
   owner_window_capability_missing: "本次没有授权执行计划中的某一步。",
   owner_window_scope_too_large: "一次启动的范围太大。",
   separate_run_cost_cap_mismatch: "同时进行的运行共用一个费用上限：请用相同的上限。",
+  functional_git_observation_failed: "无法读取该项目 Git 状态；普通文件夹请确认目录存在后重试。",
 };
+
+function formatRepoLabel(repository: string, localFolder?: string): string {
+  if (localFolder) {
+    return localFolder.split(/[\\/]/).filter(Boolean).pop() || localFolder;
+  }
+  return repository.replace(/^local\//, "").replace(/-[0-9a-f]{12}$/i, "") || repository;
+}
+
+function formatCardError(error: unknown): { summary: string; detail: string } {
+  const raw = error instanceof Error ? error.message : String(error ?? "");
+  const code = error instanceof PlatformClientError ? error.code : raw.split(":", 1)[0];
+  return {
+    summary: REASONS[code] ?? "无法读取运行选项，请稍后重试。",
+    detail: raw || code,
+  };
+}
 
 function reasonText(reason: string): string {
   const code = reason.split(":", 1)[0];
@@ -228,12 +245,18 @@ function PlanStart({ goal, localFolder }: StartProps) {
         不会使用按量付费的接口，仍会消耗账号额度。
       </p>
       {goal.repository ? (
-        <p data-testid="start-repository" className="mt-1 text-xs text-ra-text-tertiary">项目：{localFolder || goal.repository}</p>
+        <p data-testid="start-repository" className="mt-1 text-xs text-ra-text-tertiary">项目：{localFolder || formatRepoLabel(goal.repository)}</p>
       ) : null}
 
-      {cardQuery.isError ? (
-        <p role="alert" className="mt-3 text-sm text-ra-status-error">{(cardQuery.error as Error).message}</p>
-      ) : null}
+      {cardQuery.isError ? (() => {
+        const formatted = formatCardError(cardQuery.error);
+        return (
+          <div role="alert" className="mt-3 text-sm text-ra-status-error">
+            <p>{formatted.summary}</p>
+            <details className="mt-1 text-xs"><summary className="cursor-pointer">技术详情</summary>{formatted.detail}</details>
+          </div>
+        );
+      })() : null}
 
       {card ? (
         <>
@@ -313,13 +336,20 @@ function PlanStart({ goal, localFolder }: StartProps) {
             </p>
           ) : null}
           {report.warnings?.filter((warning) => warning.warning !== "research_goal_local_only" || offerTrial).map((warning) => (
-            <p key={`${warning.warning}-${warning.goal_id ?? ""}`} className="text-xs text-ra-status-warning">
-              {warning.warning === "goal_unpublishable" && localFolder
-                ? "完成后请打开任务，查看检查结果并选择是否保存到本地。"
-                : warning.warning === "goal_unpublishable"
-                ? "当前计划没有安排独立审查这份改动，完成后不会自动向 GitHub 提交草稿。"
-                : warning.detail ?? warning.warning}
-            </p>
+            warning.warning === "stale_claims_retired" ? (
+              <details key={`${warning.warning}-${warning.goal_id ?? ""}`} data-testid="start-warning-stale-claims" className="text-xs text-ra-text-tertiary">
+                <summary className="cursor-pointer select-none">已清理历史过期占用，不会影响本次启动（技术详情）</summary>
+                <p className="mt-1 break-all">{warning.detail ?? warning.warning}</p>
+              </details>
+            ) : (
+              <p key={`${warning.warning}-${warning.goal_id ?? ""}`} className="text-xs text-ra-status-warning">
+                {warning.warning === "goal_unpublishable" && localFolder
+                  ? "完成后请打开任务，查看检查结果并选择是否保存到本地。"
+                  : warning.warning === "goal_unpublishable"
+                  ? "当前计划没有安排独立审查这份改动，完成后不会自动向 GitHub 提交草稿。"
+                  : warning.detail ?? warning.warning}
+              </p>
+            )
           ))}
           {stale ? (
             <p role="status" data-testid="start-stale" className="text-xs text-ra-status-warning">
