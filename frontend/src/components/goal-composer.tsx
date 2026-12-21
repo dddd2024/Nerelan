@@ -311,7 +311,7 @@ export function GoalComposer({
   const signedOut = draft.desktopChoice && (draft.executorKind === "codex" || draft.executorKind === "claude_code")
     && assistantStatus?.[draft.executorKind] === "managed_login_unavailable";
   const ready =
-    objectiveLength >= 8 && !needsAssistant &&
+    objectiveLength >= 1 && !needsAssistant &&
     repositoryReady &&
     !bindingMissing && !choiceFailed && !signedOut &&
     !busy && !selecting;
@@ -333,11 +333,9 @@ export function GoalComposer({
       ? null
       : (choiceFailed || signedOut)
         ? "当前通道不可用，请换一个执行器或到设置里检查。"
-        : objectiveLength < 8
-          ? `目标描述至少需要 8 个字，当前 ${objectiveLength} 个。`
-          : !repositoryReady
-            ? "仓库需要写成 owner/name 的形式。"
-            : null;
+        : !repositoryReady
+          ? "仓库需要写成 owner/name 的形式。"
+          : null;
 
   function pickProject(create: boolean) {
     if (busy || selecting || pickingRef.current) return;

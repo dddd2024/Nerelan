@@ -1,10 +1,13 @@
 import {
   PlatformClientError,
+  activateOwnerWindow,
   createGoalDraftRecord,
   fetchGoal,
+  fetchOwnerWindowCard,
   fetchPlatformStatus,
   ensureApprovedWindow,
   fetchApprovedPolicyIfConfigured,
+  preflightOwnerWindow,
   approvedCheckerPlan,
   type ApprovedPolicyTemplate,
   startGoal as legacyStartGoal,
@@ -405,6 +408,33 @@ async function runGoalStart(
       continue;
     }
     if (goal.status === "PLANNED") {
+      if (!template) {
+        // Reuse the verified StartCard "once" activation flow (card -> preflight -> activate
+        // with card_digest) instead of legacy /api/windows/activate without a digest.
+        const tWin = nowMs();
+        const card = await fetchOwnerWindowCard([goal.id], "once");
+        if (card.confirmation === "terminal") {
+          throw new PlatformClientError(409, "owner_selection_confirmation_unavailable");
+        }
+        const report = await preflightOwnerWindow(card.request);
+        if (!report.ok || !report.card_digest) {
+          throw new GoalStartOperationError("goal_start_blocked", goal.id);
+        }
+        timings.window_ms += Math.round(nowMs() - tWin);
+        const tLaunch = nowMs();
+        await activateOwnerWindow(card.request, report.card_digest);
+        timings.launch_ms += Math.round(nowMs() - tLaunch);
+        const tRec = nowMs();
+        goal = await fetchGoal(goal.id);
+        timings.reconcile_ms += Math.round(nowMs() - tRec);
+        if (goal.status === "RUNNING" || goal.status === "COMPLETED") {
+          clearJournal(input.operationId);
+          timings.total_ms = Math.round(nowMs() - startedAt);
+          lastTimings = timings;
+          return goal;
+        }
+        continue;
+      }
       const tApprove = nowMs();
       goal = await request<PlatformGoal>(
         `/api/goals/${encodeURIComponent(goal.id)}/approve`,
