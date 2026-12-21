@@ -594,9 +594,21 @@ export function GoalComposer({
         <button
           type="submit"
           disabled={!ready}
-          aria-label={showAssistants ? "下一步，保存需求并查看计划" : "创建并审阅目标"}
+          aria-label={
+            showAssistants
+              ? draft.teamMode
+                ? "下一步，保存需求并查看计划"
+                : "开始，直接创建并启动单任务"
+              : "创建并审阅目标"
+          }
           aria-describedby={blockedReason ? "goal-composer-blocked" : undefined}
-          title={blockedReason ?? (showAssistants ? "保存需求并查看计划" : "创建并审阅目标")}
+          title={
+            blockedReason ?? (showAssistants
+              ? draft.teamMode
+                ? "保存需求并查看计划"
+                : "直接创建并启动单任务"
+              : "创建并审阅目标")
+          }
           className={cn(
             "inline-flex h-9 shrink-0 items-center justify-center rounded-full transition",
             showAssistants ? "gap-1 px-3 text-sm font-medium" : "w-9",
@@ -605,7 +617,7 @@ export function GoalComposer({
               : "bg-ra-tertiary/60 text-ra-text-tertiary",
           )}
         >
-          {showAssistants && <span>下一步</span>}
+          {showAssistants && <span>{draft.teamMode ? "下一步" : "开始"}</span>}
           <ArrowUp className="h-4 w-4" aria-hidden="true" />
         </button>
       </div>

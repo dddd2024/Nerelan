@@ -1,7 +1,7 @@
 import { render, screen } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { describe, expect, it } from "vitest";
-import { SettlementCard, formatDurationMs } from "@/components/settlement-card";
+import { SettlementCard, formatDurationMs, formatModelLabel } from "@/components/settlement-card";
 import { isReadOnlyAnalysisRequest } from "@/lib/read-only-intent";
 
 describe("SettlementCard", () => {
@@ -34,16 +34,22 @@ describe("SettlementCard", () => {
     expect(screen.getByTestId("settlement-card-back")).toHaveAttribute("href", "/");
   });
 
-  it("formats observed duration and token counts", () => {
+  it("formats observed duration and maps opaque auto-binding hashes to 默认", () => {
     expect(formatDurationMs(42_000)).toBe("42 秒");
     expect(formatDurationMs(125_000)).toBe("2 分 5 秒");
     expect(formatDurationMs(undefined)).toBe("未记录");
+    expect(formatModelLabel("codex-auto-116210531848fbbaecfe599b44c3d227d3fed7083e2cecabb3d")).toBe("默认");
+    expect(formatModelLabel("gpt-6.2-sol")).toBe("gpt-6.2-sol");
+    expect(formatModelLabel(undefined)).toBe("未记录");
   });
 });
 
 describe("isReadOnlyAnalysisRequest", () => {
   it("recognizes explicit read-only analysis requests and excludes mutation tasks", () => {
     expect(isReadOnlyAnalysisRequest("只读查看现在系统的记忆系统是怎么设计的")).toBe(true);
+    expect(isReadOnlyAnalysisRequest("结合现在的项目给出下一步的重点")).toBe(true);
+    expect(isReadOnlyAnalysisRequest("分析一下现在的架构有什么问题")).toBe(true);
+    expect(isReadOnlyAnalysisRequest("盘点当前未完成的工作并总结结论")).toBe(true);
     expect(isReadOnlyAnalysisRequest("仅分析登录流程，不要修改任何代码")).toBe(true);
     expect(isReadOnlyAnalysisRequest("Read-only audit of auth flow, do not edit files")).toBe(true);
     expect(isReadOnlyAnalysisRequest("只读检查然后修复登录 bug")).toBe(false);

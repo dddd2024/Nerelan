@@ -180,13 +180,34 @@ function FilesPart(props: DataMessagePartProps) {
 }
 
 /** The goal and its retry options, for parts that act on a step (the stop card's retry). */
-const ThreadContext = createContext<{ goalId: string; retry?: PlatformRetryOptions; recovery?: ReactNode }>({ goalId: "" });
+const ThreadContext = createContext<{
+  goalId: string;
+  retry?: PlatformRetryOptions;
+  recovery?: ReactNode;
+  hideStopCard?: boolean;
+}>({ goalId: "" });
 
 function StopPart(props: DataMessagePartProps) {
   const data = props.data as AttemptStop;
-  const { goalId, retry, recovery } = useContext(ThreadContext);
+  const { goalId, retry, recovery, hideStopCard } = useContext(ThreadContext);
   if (data.superseded) {
     return <p className="my-2 text-xs text-ra-text-tertiary" data-testid="thread-stop">这次因“{data.label}”停下，之后已重试。</p>;
+  }
+  if (hideStopCard && !recovery) {
+    // The top SettlementCard already surfaces the primary stop error.
+    // Keep only technical details and inline retry controls here to avoid duplicate red boxes.
+    if (!data.detail && !retry) return null;
+    return (
+      <div className="my-2 text-xs text-ra-text-tertiary" data-testid="thread-stop-details">
+        {data.detail && (
+          <details className="mt-1">
+            <summary className="w-fit cursor-pointer hover:text-ra-text-secondary">技术细节</summary>
+            <p className="mt-1 break-words font-mono">{data.detail}</p>
+          </details>
+        )}
+        {retry && <StepRetry goalId={goalId} planTaskId={data.planTaskId} options={retry} />}
+      </div>
+    );
   }
   return (
     <div role="alert" className="my-2 flex items-start gap-2 rounded-xl bg-ra-status-error/5 px-3 py-2.5" data-testid="thread-stop">
@@ -361,9 +382,10 @@ function LandingStatus({ landing }: { landing: NonNullable<PlatformGoalTimeline[
   );
 }
 
-export function GoalThread({ goal, timeline, children }: PropsWithChildren<{
+export function GoalThread({ goal, timeline, hideStopCard, children }: PropsWithChildren<{
   goal: PlatformGoal;
   timeline?: PlatformGoalTimeline;
+  hideStopCard?: boolean;
 }>) {
   const thread = useMemo(() => goalThread(goal, timeline), [goal, timeline]);
   const roles = useMemo(() => {
@@ -379,7 +401,7 @@ export function GoalThread({ goal, timeline, children }: PropsWithChildren<{
     onNew: async () => undefined,
   });
   return (
-    <ThreadContext.Provider value={{ goalId: goal.id, retry: goal.assistant_recovery ? undefined : timeline?.retry, recovery: children }}>
+    <ThreadContext.Provider value={{ goalId: goal.id, retry: goal.assistant_recovery ? undefined : timeline?.retry, recovery: children, hideStopCard }}>
     <AssistantRuntimeProvider runtime={runtime}>
       <div className="flex min-h-0 flex-1" data-testid="goal-thread">
         <ThreadPrimitive.Root className="flex min-h-0 min-w-0 flex-1 flex-col">

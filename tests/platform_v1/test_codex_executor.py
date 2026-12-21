@@ -100,6 +100,9 @@ def test_native_noop_turn_is_not_accepted_as_implementation(repository, tmp_path
 
 @pytest.mark.parametrize("title,expected", [
     ("只读查看现在系统的记忆系统是怎么设计的", True),
+    ("结合现在的项目给出下一步的重点", True),
+    ("分析一下现在的架构有什么问题", True),
+    ("盘点当前未完成的工作并总结结论", True),
     ("仅分析登录流程，不要修改任何代码", True),
     ("Read-only audit of auth flow, do not edit files", True),
     ("只读检查然后修复登录 bug", False),

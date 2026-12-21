@@ -71,7 +71,7 @@ describe("Connection/Binding-aware task composer", () => {
     expect(screen.getByTestId("goal-composer-model-select")).not.toHaveTextContent("Other executor");
     // Default stays empty ("默认") instead of locking onto usableBindings[0].
     expect(screen.getByTestId("goal-composer-model-select")).toHaveValue("");
-    const button = screen.getByLabelText("下一步，保存需求并查看计划");
+    const button = screen.getByLabelText("开始，直接创建并启动单任务");
     expect(button).toBeEnabled();
     await user.click(button);
     expect(submit).toHaveBeenCalledWith(expect.objectContaining({ executorKind: "codex", bindingRef: "" }));

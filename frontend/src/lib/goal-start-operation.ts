@@ -273,11 +273,45 @@ async function ensureWindow(input: StartGoalInput, goalId: string): Promise<Plat
   }
 }
 
+export interface GoalStartTimings {
+  preflight_ms: number;
+  create_goal_ms: number;
+  plan_ms: number;
+  approve_ms: number;
+  window_ms: number;
+  launch_ms: number;
+  reconcile_ms: number;
+  total_ms: number;
+}
+
+let lastTimings: GoalStartTimings | null = null;
+
+export function lastGoalStartTimings(): GoalStartTimings | null {
+  return lastTimings;
+}
+
+function nowMs(): number {
+  return typeof performance !== "undefined" && typeof performance.now === "function"
+    ? performance.now()
+    : Date.now();
+}
+
 async function runGoalStart(
   input: StartGoalInput,
   fingerprint: string,
   draftOnly = false,
 ): Promise<PlatformGoal> {
+  const startedAt = nowMs();
+  const timings: GoalStartTimings = {
+    preflight_ms: 0,
+    create_goal_ms: 0,
+    plan_ms: 0,
+    approve_ms: 0,
+    window_ms: 0,
+    launch_ms: 0,
+    reconcile_ms: 0,
+    total_ms: 0,
+  };
   let journal = ensureJournal(input, fingerprint);
   let goal: PlatformGoal | undefined;
   let template: ApprovedPolicyTemplate | null = null;
@@ -296,19 +330,28 @@ async function runGoalStart(
     if (goal.status === "BLOCKED") throw new GoalStartOperationError("goal_start_blocked", goal.id);
     if (goal.status === "INVALIDATED") throw new GoalStartOperationError("goal_start_invalidated", goal.id);
   }
-  if (!draftOnly) template = await fetchApprovedPolicyIfConfigured();
+  let platform: Awaited<ReturnType<typeof fetchPlatformStatus>> | null = null;
+  if (!draftOnly) {
+    const t0 = nowMs();
+    const needsPlatformStatus = !goal;
+    [template, platform] = await Promise.all([
+      fetchApprovedPolicyIfConfigured(),
+      needsPlatformStatus ? fetchPlatformStatus() : Promise.resolve(null),
+    ]);
+    timings.preflight_ms = Math.round(nowMs() - t0);
+  }
   const checkerPlan = approvedCheckerPlan(template);
   const checkerDraft = draftOnly ? input.checkerDraft : undefined;
   if (template && template.policy.repository !== input.repository) throw new GoalStartOperationError("active_window_repository_conflict", journal.goal_id);
 
   if (!goal) {
-    if (!draftOnly) {
-      const platform = await fetchPlatformStatus();
+    if (!draftOnly && platform) {
       const active = platform.autonomy.active_window;
       if (active && !active.repositories.includes(input.repository)) {
         throw new GoalStartOperationError("active_window_repository_conflict");
       }
     }
+    const tCreate = nowMs();
     goal = await request<PlatformGoal>("/api/goals", {
       method: "POST",
       body: JSON.stringify({
@@ -323,14 +366,21 @@ async function runGoalStart(
           : input.executorKind !== "deterministic_fixture" ? input.bindingRef : ""),
       }),
     });
+    timings.create_goal_ms = Math.round(nowMs() - tCreate);
     journal = updateJournalGoal(journal, goal);
   }
 
-  if (draftOnly) return goal;
+  if (draftOnly) {
+    timings.total_ms = Math.round(nowMs() - startedAt);
+    lastTimings = timings;
+    return goal;
+  }
 
   for (let step = 0; step < 8; step += 1) {
     if (goal.status === "RUNNING" || goal.status === "COMPLETED") {
       clearJournal(input.operationId);
+      timings.total_ms = Math.round(nowMs() - startedAt);
+      lastTimings = timings;
       return goal;
     }
     if (goal.status === "BLOCKED") {
@@ -340,6 +390,7 @@ async function runGoalStart(
       throw new GoalStartOperationError("goal_start_invalidated", goal.id);
     }
     if (goal.status === "DRAFT") {
+      const tPlan = nowMs();
       goal = await request<PlatformGoal>(
         `/api/goals/${encodeURIComponent(goal.id)}/plan`,
         {
@@ -347,10 +398,12 @@ async function runGoalStart(
           body: JSON.stringify({ ...checkerPlan, expected_revision: goal.revision }),
         },
       );
+      timings.plan_ms += Math.round(nowMs() - tPlan);
       journal = updateJournalGoal(journal, goal);
       continue;
     }
     if (goal.status === "PLANNED") {
+      const tApprove = nowMs();
       goal = await request<PlatformGoal>(
         `/api/goals/${encodeURIComponent(goal.id)}/approve`,
         {
@@ -358,12 +411,16 @@ async function runGoalStart(
           body: JSON.stringify({ expected_revision: goal.revision }),
         },
       );
+      timings.approve_ms += Math.round(nowMs() - tApprove);
       journal = updateJournalGoal(journal, goal);
       continue;
     }
     if (goal.status === "APPROVED") {
+      const tWin = nowMs();
       const window = await ensureWindow(input, goal.id);
-      await request<PlatformGoal>(
+      timings.window_ms += Math.round(nowMs() - tWin);
+      const tLaunch = nowMs();
+      const launched: PlatformGoal = await request<PlatformGoal>(
         `/api/goals/${encodeURIComponent(goal.id)}/launch`,
         {
           method: "POST",
@@ -373,7 +430,14 @@ async function runGoalStart(
           }),
         },
       );
-      goal = await fetchGoal(goal.id);
+      timings.launch_ms += Math.round(nowMs() - tLaunch);
+      if (launched && (launched.status === "RUNNING" || launched.status === "COMPLETED")) {
+        goal = launched;
+      } else {
+        const tRec = nowMs();
+        goal = await fetchGoal(goal.id);
+        timings.reconcile_ms += Math.round(nowMs() - tRec);
+      }
       continue;
     }
   }

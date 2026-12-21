@@ -17,7 +17,8 @@ import { runtimeMessage } from "@/lib/runtime-labels";
 import { ErrorState } from "@/components/error-state";
 import { LoadingState } from "@/components/loading-state";
 import { UnattendedStatus } from "@/components/unattended-status";
-import { useAccountPool, useGoal, useGoalTimeline, useGoals, usePlatformStatus, useCreateGoalDraft } from "@/hooks/use-platform";
+import { useAccountPool, useGoal, useGoalTimeline, useGoals, usePlatformStatus, useCreateGoalDraft, useStartGoal } from "@/hooks/use-platform";
+import { GoalStartOperationError } from "@/lib/goal-start-operation";
 import { cn } from "@/lib/cn";
 import { recentGoals } from "@/components/sidebar";
 import { GOAL_TONE_DOT, GOAL_TONE_TEXT, goalState, goalTitle, issueRef } from "@/lib/goal-view";
@@ -77,7 +78,11 @@ function coordinatorNotice(code: string): string {
 export function HomePage() {
   const statusQuery = usePlatformStatus();
   const goalsQuery = useGoals();
-  const startGoal = useCreateGoalDraft();
+  const createDraft = useCreateGoalDraft();
+  const startDirectGoal = useStartGoal();
+  const startBusy = createDraft.isPending || startDirectGoal.isPending;
+  const startError = startDirectGoal.error ?? createDraft.error;
+  const failedGoalId = startError instanceof GoalStartOperationError ? startError.goalId : "";
   const navigate = useNavigate();
   const location = useLocation();
   const newGoalRequest = (location.state as { newGoal?: number } | null)?.newGoal;
@@ -140,7 +145,9 @@ export function HomePage() {
         : readOnly
           ? "只读分析完成（未修改工作区文件）"
           : "已完成（无文件改动）")
-      : `停下了：${failureInfo?.label ?? (detailState?.label || detailGoal.status)}`;
+      : failureInfo?.label
+        ? `停下了：${failureInfo.label}`
+        : (detailState?.label || "已停下");
     const whatDetail = isOk
       ? (readOnly && changedCount === 0 ? "已输出分析结果，工作区保持干净。" : undefined)
       : failureInfo?.nextStep;
@@ -211,18 +218,31 @@ export function HomePage() {
     <section data-testid="goal-composer-section">
       <GoalComposer
         assistantStatus={platform?.desktop_assistants}
-        busy={startGoal.isPending}
+        busy={startBusy}
         focusKey={newGoalRequest}
         onSubmit={async (input) => {
-          const goal = await startGoal.mutateAsync(input);
+          if (!input.teamMode) {
+            const goal = await startDirectGoal.mutateAsync(input);
+            setSelectedId(goal.id);
+            return;
+          }
+          const goal = await createDraft.mutateAsync(input);
           setSelectedId(goal.id);
           navigate(`/approvals?goal=${encodeURIComponent(goal.id)}`);
         }}
       />
-      {startGoal.isError && (
-        <p role="alert" className="mt-2 text-sm text-ra-status-error">
-          {startGoal.error.message}
-        </p>
+      {startError && (
+        <div role="alert" className="mt-2 flex flex-wrap items-center gap-2 text-sm text-ra-status-error">
+          <span>{startError.message}</span>
+          {failedGoalId && (
+            <Link
+              to={`/approvals?goal=${encodeURIComponent(failedGoalId)}`}
+              className="text-xs underline underline-offset-2 hover:text-ra-text"
+            >
+              前往目标详情处理
+            </Link>
+          )}
+        </div>
       )}
     </section>
   );
@@ -370,7 +390,11 @@ export function HomePage() {
               <ReadFeedback query={timelineQuery} label="执行过程" />
               {settlementCard}
             </div>
-            <GoalThread goal={detailGoal} timeline={timelineQuery.data}>
+            <GoalThread
+              goal={detailGoal}
+              timeline={timelineQuery.data}
+              hideStopCard={Boolean(settlementCard && detailGoal.status !== "COMPLETED")}
+            >
               {detailGoal.assistant_recovery && platform?.desktop_assistants && (
                 <AssistantRecovery key={detailGoal.id} goal={detailGoal} status={platform.desktop_assistants} />
               )}

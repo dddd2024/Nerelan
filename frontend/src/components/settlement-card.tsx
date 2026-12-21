@@ -26,6 +26,15 @@ export interface SettlementCardProps {
   className?: string;
 }
 
+export function formatModelLabel(raw: string | undefined | null): string {
+  if (!raw || !raw.trim()) return "未记录";
+  const value = raw.trim();
+  if (/^[a-z0-9_-]+-auto-[a-f0-9]{16,}$/i.test(value) || /^[a-f0-9]{24,}$/i.test(value)) {
+    return "默认";
+  }
+  return value;
+}
+
 export function formatDurationMs(ms: number | null | undefined): string {
   if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) return "未记录";
   const seconds = Math.round(ms / 1000);
@@ -70,7 +79,7 @@ export function SettlementCard({
     : "未记录";
   const costParts = [
     executor || "未记录",
-    model || "未记录",
+    formatModelLabel(model),
     durationLabel || "未记录",
     tokenText,
   ];
@@ -78,6 +87,7 @@ export function SettlementCard({
   return (
     <section
       aria-label="结算单"
+      role={tone === "error" ? "alert" : undefined}
       data-testid={testId}
       className={cn("rounded-2xl border px-4 py-3.5 sm:px-5", toneBorder, className)}
     >
@@ -100,9 +110,13 @@ export function SettlementCard({
           <dt className="text-ra-text-tertiary">验证结果</dt>
           <dd className="text-ra-text" data-testid={`${testId}-verification`}>{verification}</dd>
         </div>
-        <div className="flex flex-col gap-0.5">
+        <div className="flex min-w-0 flex-col gap-0.5">
           <dt className="text-ra-text-tertiary">模型与成本</dt>
-          <dd className="text-ra-text tabular-nums" data-testid={`${testId}-cost`}>
+          <dd
+            className="min-w-0 break-all text-ra-text tabular-nums"
+            title={model && model.trim() ? model : undefined}
+            data-testid={`${testId}-cost`}
+          >
             {costParts.join(" · ")}
           </dd>
         </div>
