@@ -1611,9 +1611,9 @@ export async function startGoal(input: StartGoalInput): Promise<PlatformGoal> {
       objective: input.objective,
       repository: input.repository,
       idempotency_key: idempotencyKey,
-      executor_kind: checkerPlan ? "opencode" : input.executorKind,
-      orchestration_mode: checkerPlan ? "single" : input.executorKind === "opencode" ? "sequential_team" : "single",
-      binding_ref: checkerPlan ? "" : input.executorKind !== "deterministic_fixture" ? input.bindingRef : "",
+      executor_kind: checkerPlan || input.teamMode ? "opencode" : input.executorKind,
+      orchestration_mode: checkerPlan ? "single" : input.teamMode ? "agent_team" : "single",
+      binding_ref: checkerPlan || input.teamMode ? "" : input.executorKind !== "deterministic_fixture" ? input.bindingRef : "",
     }),
   });
   await request<PlatformGoal>(`/api/goals/${created.id}/plan`, {

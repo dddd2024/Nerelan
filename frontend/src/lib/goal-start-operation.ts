@@ -68,6 +68,7 @@ function legacyInput(input: StartGoalInput): PlatformStartGoalInput {
     executorKind: input.executorKind,
     bindingRef: input.bindingRef,
     autonomyHours: input.autonomyHours,
+    ...(input.teamMode ? { teamMode: true } : {}),
   };
 }
 
