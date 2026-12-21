@@ -1,6 +1,6 @@
 import { MagpieSettingsEditor } from "@/components/magpie-settings";
 import { useEffect, useMemo, useState } from "react";
-import { Plus, RefreshCw, Settings } from "lucide-react";
+import { Plus, Settings } from "lucide-react";
 import { Link } from "react-router";
 import { ConnectionBindingEditor, executorManagedAuth, externalSessionStatusLabel } from "@/components/connection-binding-editor";
 import {
@@ -31,10 +31,8 @@ import { ResourceOverview } from "@/components/resource-overview";
 import { SettingsMigrationStatus } from "@/components/settings-migration-status";
 import { BindingList } from "@/components/binding-list";
 import { ModelCatalog } from "@/components/model-catalog";
+import { ExecutorStatusPanel } from "@/components/executor-status-panel";
 import { usePlatformStatus } from "@/hooks/use-platform";
-import { prepareDesktopAssistant } from "@/lib/platform-client";
-import { assistantState } from "@/components/desktop-assistants";
-import { listUsableExecutors } from "@/lib/usable-executors";
 
 type EditorView = "connection" | "binding";
 
@@ -56,105 +54,22 @@ export function SettingsPage({ section = "all" }: { section?: SettingsSection })
   return <ManualSettings section={section} />;
 }
 
-function executorStatusLabel(raw: string | undefined): string {
-  switch (raw) {
-    case "managed_login_ready": return "可用";
-    case "managed_login_unavailable": return "未登录";
-    case "cli_unavailable": return "未安装";
-    case "cli_incompatible": return "版本不兼容";
-    default: return "暂不可用";
-  }
-}
-
 function AssistantSettings() {
   const statusQuery = usePlatformStatus();
-  const executorsQuery = useExecutors();
-  const [rechecking, setRechecking] = useState(false);
   const status = statusQuery.data?.desktop_assistants;
-  const usableSet = new Set(listUsableExecutors(status, executorsQuery.data).map((item) => item.id));
   if (statusQuery.isPending) return <p role="status" className="p-5">正在查看本机助手…</p>;
   if (!status || !Object.keys(status).length) return <ManualSettings section="resources" />;
-  const recheck = async () => {
-    if (rechecking) return;
-    setRechecking(true);
-    try {
-      const targets = (["codex", "claude_code"] as const).filter((key) => Boolean(status[key]));
-      for (const key of targets) {
-        try {
-          await prepareDesktopAssistant(key);
-        } catch {
-          // Host still records the updated readiness observation before returning 409.
-        }
-      }
-      await Promise.all([statusQuery.refetch(), executorsQuery.refetch()]);
-    } finally {
-      setRechecking(false);
-    }
-  };
   return (
     <main data-testid="settings-page" className="h-full overflow-auto bg-ra-workspace px-5 py-6">
       <div className="mx-auto max-w-2xl">
         <Link to="/settings" className={NOTE_LINK}>← 返回设置</Link>
-        <div className="mt-5 flex flex-wrap items-center justify-between gap-3">
+        <div className="mt-5">
           <h1 className="text-xl font-semibold text-ra-text">本机 AI 助手</h1>
-          <button
-            type="button"
-            data-testid="recheck-executors"
-            disabled={rechecking}
-            onClick={() => void recheck()}
-            className="inline-flex min-h-9 items-center gap-1.5 rounded-lg border border-ra-border bg-ra-base px-3 text-xs font-medium text-ra-text hover:bg-ra-light/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent disabled:opacity-60"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${rechecking ? "animate-spin" : ""}`} aria-hidden="true" />
-            {rechecking ? "检测中…" : "重新检测"}
-          </button>
+          <p className="mt-2 text-sm leading-6 text-ra-text-secondary">
+            这里集中显示各执行器的真实检测状态；首页只展示当前可用的执行器。无需在这里输入密码或密钥。
+          </p>
         </div>
-        <p className="mt-2 text-sm leading-6 text-ra-text-secondary">
-          这里集中显示各执行器的真实检测状态；首页只展示当前可用的执行器。无需在这里输入密码或密钥。
-        </p>
-        <ul className="my-5 divide-y divide-ra-border border-y border-ra-border">
-          {(["codex", "claude_code"] as const).map((key) => status[key] && (
-            <li key={key} className="py-4">
-              <div className="flex items-center justify-between gap-2">
-                <h2 className="font-medium text-ra-text">{key === "codex" ? "Codex" : "Claude Code"}</h2>
-                <span className="text-xs text-ra-text-secondary">
-                  {usableSet.has(key) ? "可用" : executorStatusLabel(status[key])}
-                </span>
-              </div>
-              <p className="mt-1 text-sm text-ra-text-secondary">{assistantState(status[key])}</p>
-              {status[key] === "managed_login_unavailable" && (
-                <p className="mt-1 text-sm text-ra-text-secondary">
-                  {key === "codex" ? "先用 ChatGPT 账号登录 Codex。" : "先打开 Claude Code，用 Claude 账号登录。"}
-                  登录后点击上方“重新检测”。
-                </p>
-              )}
-              {status[key] === "cli_unavailable" && (
-                <p className="mt-1 text-sm text-ra-text-secondary">
-                  {key === "codex" ? "请先安装 Codex CLI。" : "请先安装 Claude Code CLI。"}
-                  安装完成后点击上方“重新检测”。
-                </p>
-              )}
-            </li>
-          ))}
-          <li key="opencode" className="py-4">
-            <div className="flex items-center justify-between gap-2">
-              <h2 className="font-medium text-ra-text">OpenCode</h2>
-              <span className="text-xs text-ra-text-secondary">
-                {executorsQuery.isPending
-                  ? "检测中…"
-                  : executorsQuery.isError
-                    ? "状态读取失败"
-                    : usableSet.has("opencode")
-                      ? "可用"
-                      : "未安装或不可用"}
-              </span>
-            </div>
-            {!executorsQuery.isPending && !executorsQuery.isError && !usableSet.has("opencode") && (
-              <p className="mt-1 text-sm text-ra-text-secondary">
-                请确认本机已安装 OpenCode CLI 后重启 Nerelan 重新检测。
-              </p>
-            )}
-          </li>
-        </ul>
+        <ExecutorStatusPanel className="my-5" />
         <Link to="/" className={NOTE_LINK}>回首页选择助手</Link>
         <details className="mt-8">
           <summary className="cursor-pointer text-sm text-ra-text-secondary">其他服务和手动设置</summary>
@@ -551,6 +466,7 @@ function ManualSettings({ section, embedded = false }: { section: SettingsSectio
         )}
 
         {section === "all" ? <ThemeSelector /> : null}
+        {!embedded && (section === "resources" || section === "models") ? <ExecutorStatusPanel /> : null}
 
         {showLegacyEditor ? (
         <div
@@ -565,18 +481,27 @@ function ManualSettings({ section, embedded = false }: { section: SettingsSectio
             <h2 className="px-2 text-xs font-semibold text-ra-text-tertiary">
               连接
             </h2>
-            {(connectionsQuery.isLoading || executorsQuery.isLoading) && (
-              <p className="px-2 py-2 text-sm text-ra-text-tertiary">正在加载…</p>
-            )}
             {connectionsQuery.isError ? (
-              <p
+              <div
                 data-testid="settings-connections-error"
                 role="alert"
-                className="px-2 py-2 text-sm text-ra-status-error"
+                className="flex flex-col items-start gap-1 px-2 py-2 text-sm text-ra-status-error"
               >
-                无法读取连接：{errorMessage(connectionsQuery.error)}
+                <span>无法读取连接：{errorMessage(connectionsQuery.error)}</span>
+                <button
+                  type="button"
+                  data-testid="settings-connections-retry"
+                  onClick={() => void connectionsQuery.refetch()}
+                  className="inline-flex min-h-6 items-center rounded text-xs font-medium text-ra-accent underline underline-offset-2 hover:text-ra-accent-hover focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent"
+                >
+                  重试
+                </button>
+              </div>
+            ) : connectionsQuery.isLoading && connections.length === 0 ? (
+              <p data-testid="settings-connections-loading" role="status" className="px-2 py-2 text-sm text-ra-text-tertiary">
+                正在加载连接…
               </p>
-            ) : connections.length === 0 && !connectionsQuery.isLoading ? (
+            ) : connections.length === 0 ? (
               <p className="px-2 py-2 text-sm text-ra-text-tertiary">
                 还没有连接。
               </p>
@@ -633,14 +558,26 @@ function ManualSettings({ section, embedded = false }: { section: SettingsSectio
               绑定
             </h2>
             {bindingsQuery.isError ? (
-              <p
+              <div
                 data-testid="settings-bindings-error"
                 role="alert"
-                className="px-2 py-2 text-sm text-ra-status-error"
+                className="flex flex-col items-start gap-1 px-2 py-2 text-sm text-ra-status-error"
               >
-                无法读取绑定：{errorMessage(bindingsQuery.error)}
+                <span>无法读取绑定：{errorMessage(bindingsQuery.error)}</span>
+                <button
+                  type="button"
+                  data-testid="settings-bindings-retry"
+                  onClick={() => void bindingsQuery.refetch()}
+                  className="inline-flex min-h-6 items-center rounded text-xs font-medium text-ra-accent underline underline-offset-2 hover:text-ra-accent-hover focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent"
+                >
+                  重试
+                </button>
+              </div>
+            ) : bindingsQuery.isLoading && bindings.length === 0 ? (
+              <p data-testid="settings-bindings-loading" role="status" className="px-2 py-2 text-sm text-ra-text-tertiary">
+                正在加载绑定…
               </p>
-            ) : bindings.length === 0 && !bindingsQuery.isLoading ? (
+            ) : bindings.length === 0 ? (
               <p className="px-2 py-2 text-sm text-ra-text-tertiary">
                 还没有绑定。
               </p>
@@ -688,7 +625,12 @@ function ManualSettings({ section, embedded = false }: { section: SettingsSectio
         </div>
         ) : null}
         {section === "resources" || section === "advanced" ? (
-          <SettingsMigrationStatus connections={connections} connectionsFailed={connectionsQuery.isError} />
+          <SettingsMigrationStatus
+            connections={connections}
+            connectionsFailed={connectionsQuery.isError}
+            connectionsLoading={connectionsQuery.isLoading}
+            onRetryConnections={() => void connectionsQuery.refetch()}
+          />
         ) : null}
         {section === "models" ? <ModelCatalog /> : null}
         {section === "all" || section === "resources" ? <MagpieSettingsEditor /> : null}
