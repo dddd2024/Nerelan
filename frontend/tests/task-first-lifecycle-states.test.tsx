@@ -93,7 +93,8 @@ describe("task-first lifecycle-state convergence before R3 visual acceptance", (
     // One error treatment: the stopped attempt's alert, and no turn still running.
     await waitFor(() => expect(screen.getAllByTestId("thread-attempt-header")).toHaveLength(3));
     expect(screen.getAllByRole("alert")).toHaveLength(1);
-    expect(screen.getByTestId("thread-stop")).toHaveAttribute("role", "alert");
+    expect(screen.getByTestId("goal-settlement-card")).toHaveAttribute("role", "alert");
+    expect(screen.queryByTestId("thread-stop")).not.toBeInTheDocument();
     const states = screen.getAllByTestId("thread-attempt-header").map((header) => header.lastElementChild?.textContent);
     expect(states).not.toContain("进行中");
     expect(states).toContain("停下");

@@ -264,7 +264,8 @@ describe("Platform V2 Home Workspace V2", () => {
     expect(screen.getByTestId("goal-state-label")).toHaveClass("text-ra-status-error");
     // One alert, on the attempt that stopped.
     expect(screen.getAllByRole("alert")).toHaveLength(1);
-    expect(screen.getByTestId("thread-stop")).toHaveAttribute("role", "alert");
+    expect(screen.getByTestId("goal-settlement-card")).toHaveAttribute("role", "alert");
+    expect(screen.queryByTestId("thread-stop")).not.toBeInTheDocument();
   });
 
   it("distinguishes selected-detail loading from the empty state", async () => {
@@ -372,7 +373,8 @@ describe("Platform V2 Home Workspace V2", () => {
 
     expect(getGoalDetailCacheData(client)?.status).toBe("BLOCKED");
     expect(goalStateLabel()).toHaveTextContent("已停下");
-    expect(screen.getByTestId("thread-stop")).toHaveAttribute("role", "alert");
+    expect(screen.getByTestId("goal-settlement-card")).toHaveAttribute("role", "alert");
+    expect(screen.queryByTestId("thread-stop")).not.toBeInTheDocument();
     expect(goalSpy).toHaveBeenCalledTimes(1);
   });
 
@@ -433,7 +435,8 @@ describe("Platform V2 Home Workspace V2", () => {
       const detailCache = getGoalDetailCacheData(client);
       expect(detailCache?.status).toBe("BLOCKED");
       expect(goalStateLabel()).toHaveTextContent("已停下");
-      expect(screen.getByTestId("thread-stop")).toHaveAttribute("role", "alert");
+      expect(screen.getByTestId("goal-settlement-card")).toHaveAttribute("role", "alert");
+    expect(screen.queryByTestId("thread-stop")).not.toBeInTheDocument();
       expect(goalSpy).toHaveBeenCalledTimes(1);
     }, { timeout: 4000 });
   });

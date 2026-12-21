@@ -2345,6 +2345,12 @@ class OpenCodeExecutor:
 
         val_output_redacted = redact_secrets(_sanitize_output(val_output, 2048))
 
+        from .codex_executor import is_read_only_analysis_request
+        read_only_pass = (
+            val_exit == 0
+            and not changed_files
+            and is_read_only_analysis_request(self._task_title(store, task_id))
+        )
         _emit(event_callback, task_id, {
             "type": "LOCAL_VALIDATED",
             "title": "Local validation",
@@ -2354,6 +2360,7 @@ class OpenCodeExecutor:
                 "validation_command_id": "git_diff_check",
                 "validation_exit_code": val_exit,
                 "role": role_context.role,
+                **({"read_only_analysis": True} if read_only_pass else {}),
             },
         })
 

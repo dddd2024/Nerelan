@@ -50,7 +50,7 @@ it.each(["codex", "claude_code"] as const)("selects %s only on request and keeps
   expect(String(calls[0][0])).toMatch("/api/desktop-assistants/" + executor);
   expect(calls[0][1]?.body).toBe("{}");
   expect(submit).not.toHaveBeenCalled();
-  await user.click(screen.getByRole("button", { name: /下一步/ }));
+  await user.click(screen.getByRole("button", { name: /开始|下一步/ }));
   expect(submit).toHaveBeenCalledWith(expect.objectContaining({
     bindingRef: executor === "codex" ? "" : "native-ref",
     executorKind: executor,
@@ -180,7 +180,7 @@ it("never submits an automatic team after an explicit assistant choice failed", 
   expect(fetch.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
   await user.click(screen.getByRole("button", { name: /^Codex/ }));
   await screen.findByRole("button", { name: "Codex 已选用" });
-  await user.click(screen.getByRole("button", { name: /下一步/ }));
+  await user.click(screen.getByRole("button", { name: /开始|下一步/ }));
   expect(submit).toHaveBeenCalledWith(expect.objectContaining({
     objective: "检查长文里有没有漏掉的提示", executorKind: "codex", bindingRef: "",
   }));

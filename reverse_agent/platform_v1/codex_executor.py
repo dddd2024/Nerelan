@@ -594,15 +594,20 @@ _NEGATED_EDIT_RE = re.compile(
     re.IGNORECASE,
 )
 _READ_ONLY_MARKER_RE = re.compile(
-    r"只读\s*(?:查看|检查|分析|梳理|排查|审查|审计|浏览|阅读|调研|了解|评估|说明|解释)"
-    r"|仅\s*(?:查看|检查|分析|梳理|排查|审查|审计|浏览|阅读|调研|了解|评估|说明|解释)"
-    r"|只\s*(?:查看|检查|分析|梳理|排查|审查|审计)"
+    r"只读\s*(?:查看|检查|分析|梳理|排查|审查|审计|浏览|阅读|调研|了解|评估|说明|解释|盘点|总结)"
+    r"|仅\s*(?:查看|检查|分析|梳理|排查|审查|审计|浏览|阅读|调研|了解|评估|说明|解释|盘点|总结)"
+    r"|只\s*(?:查看|检查|分析|梳理|排查|审查|审计|盘点|总结)"
+    r"|^\s*(?:分析|评估|梳理|排查|盘点|总结|解释|说明|介绍|汇报|回顾|对比|解读|查看|检查)"
+    r"|给出.{0,12}(?:重点|建议|方案|思路|方向|结论|总结|报告|清单)"
+    r"|给点?.{0,8}(?:建议|重点|方案|思路)"
+    r"|下一步.{0,8}(?:重点|做什么|怎么走|建议|方向)"
+    r"|(?:有什么问题|有哪些风险|怎么设计|是如何设计|是怎么设计)"
     r"|^\s*(?:read[- ]?only|inspect\s+only|analysis\s+only|review\s+only)\b",
     re.IGNORECASE,
 )
 _MUTATION_INTENT_RE = re.compile(
-    r"修复|修掉|实现|新增|重构|修改|改动|编辑|删除|提交|创建|添加|增加|加上|更新|调整|优化|完善|补充|移除|去掉|替换|改成|改为|重命名|移动|合并"
-    r"|\b(?:fix|implement|refactor|modify|edit|create|delete|patch|rewrite|update|add|change|write|remove|rename|move|replace|revert|support|make|allow|enable|disable|migrate|upgrade|bump|extract|wire|ensure)\b",
+    r"修复|修掉|修好|修一下|就修|实现|实施|部署|执行|发布|上线|安装|配置|运行|跑一下|生成|开发|改造|新增|重构|修改|改一下|改好|改动|编辑|删除|删掉|提交|创建|添加|增加|加上|加个|更新|调整|优化|完善|补充|补上|补齐|补全|移除|去掉|替换|改成|改为|重命名|移动|合并|重写|编写|写个|写进|升级|迁移|清理|拆分|落地|解决|重做|处理一下"
+    r"|\b(?:fix|implement|refactor|modify|edit|create|delete|patch|rewrite|update|add|change|write|remove|rename|move|replace|revert|support|make|allow|enable|disable|migrate|upgrade|bump|extract|wire|ensure|deploy|execute|publish|release|install|configure|run|generate|build)\b",
     re.IGNORECASE,
 )
 
