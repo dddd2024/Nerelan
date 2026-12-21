@@ -412,13 +412,15 @@ describe("Agent Runs page", () => {
     expect(api).toHaveBeenCalledTimes(callsBeforeExpansion);
   });
 
-  it("renders the finite cancel contract and keeps unsupported controls disabled", async () => {
+  it("renders the finite cancel contract and omits unsupported controls", async () => {
     const user = userEvent.setup();
     renderWithProviders(<RunsPage />);
 
     const runningToggle = await screen.findByTestId("run-toggle-task-demo-2");
     await user.click(runningToggle);
-    await waitFor(() => expect(screen.queryByTestId("run-cancel-task-demo-2")).not.toBeInTheDocument());
+    await waitFor(() => expect(runningToggle).toHaveAttribute("aria-expanded", "true"));
+    expect(document.getElementById("run-detail-task-demo-2")).toBeInTheDocument();
+    expect(screen.queryByTestId("run-cancel-task-demo-2")).not.toBeInTheDocument();
     expect(screen.queryByTestId("run-control-task-demo-2")).not.toBeInTheDocument();
   });
 
@@ -702,8 +704,11 @@ describe("Agent Runs page", () => {
 
     // Unavailable cancel/resume controls are omitted entirely so the expanded
     // card does not show permanently disabled disclosures.
-    await user.click(await screen.findByTestId("run-toggle-task-disc-unavailable"));
-    await waitFor(() => expect(screen.queryByTestId("run-control-task-disc-unavailable")).not.toBeInTheDocument());
+    const unavailableToggle = await screen.findByTestId("run-toggle-task-disc-unavailable");
+    await user.click(unavailableToggle);
+    await waitFor(() => expect(unavailableToggle).toHaveAttribute("aria-expanded", "true"));
+    expect(document.getElementById("run-detail-task-disc-unavailable")).toBeInTheDocument();
+    expect(screen.queryByTestId("run-control-task-disc-unavailable")).not.toBeInTheDocument();
     expect(screen.queryByTestId("run-resume-control-task-disc-unavailable")).not.toBeInTheDocument();
 
     // An applicable control stays a prominent section.
