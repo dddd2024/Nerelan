@@ -69,5 +69,8 @@ describe("isReadOnlyAnalysisRequest", () => {
     expect(isReadOnlyAnalysisRequest("给出方案并落地")).toBe(false);
     expect(isReadOnlyAnalysisRequest("对比两个分支并解决冲突")).toBe(false);
     expect(isReadOnlyAnalysisRequest("查看登录逻辑为什么报错，然后处理一下")).toBe(false);
+    expect(isReadOnlyAnalysisRequest("给出方案并实施")).toBe(false);
+    expect(isReadOnlyAnalysisRequest("给出建议并部署")).toBe(false);
+    expect(isReadOnlyAnalysisRequest("分析一下并执行")).toBe(false);
   });
 });

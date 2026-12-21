@@ -123,6 +123,9 @@ def test_native_noop_turn_is_not_accepted_as_implementation(repository, tmp_path
     ("给出方案并落地", False),
     ("对比两个分支并解决冲突", False),
     ("查看登录逻辑为什么报错，然后处理一下", False),
+    ("给出方案并实施", False),
+    ("给出建议并部署", False),
+    ("分析一下并执行", False),
 ])
 def test_is_read_only_analysis_request(title, expected):
     from reverse_agent.platform_v1.codex_executor import is_read_only_analysis_request
