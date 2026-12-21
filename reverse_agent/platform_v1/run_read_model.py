@@ -14,6 +14,7 @@ import math
 import re
 from typing import Any, Callable, Mapping, Sequence
 
+from .artifact_handoff import model_review_input, validation_only_input
 from .control_store import PlatformControlStore
 from .run_store import TaskStore, TaskStoreError, server_tool_phase
 
@@ -786,8 +787,7 @@ class RunReadModel:
         except TaskStoreError:
             return None
 
-    @staticmethod
-    def _resume_control(task: Any, durable_run: Any | None) -> dict[str, str]:
+    def _resume_control(self, task: Any, durable_run: Any | None) -> dict[str, str]:
         mode = _safe_text(getattr(task, "orchestration_mode", ""), limit=32)
         status = _safe_text(getattr(task, "status", ""), limit=64)
         if mode not in {"single", "sequential_team"}:
@@ -800,8 +800,18 @@ class RunReadModel:
             availability = "UNAVAILABLE"
             reason_code = "NO_DURABLE_RUN"
         else:
-            availability = "AVAILABLE"
-            reason_code = "INTERRUPTED_DURABLE_READY"
+            blocker = ""
+            if (mode == "single" and durable_run.accepted_checkpoint == "PRE_PLANNER"
+                    and durable_run.execution_id == task.execution_id):
+                blocker = self.store.single_dispatch_resume_blocker(task.id, durable_run)
+                if blocker == "SINGLE_DISPATCH_RECEIPT_EXISTS":
+                    try:
+                        if model_review_input(task) or validation_only_input(task):
+                            blocker = ""  # The ordinary executor key is not their resume route.
+                    except TaskStoreError:
+                        blocker = "RESUME_ARTIFACT_CONTRACT_INVALID"
+            availability = "UNAVAILABLE" if blocker else "AVAILABLE"
+            reason_code = blocker or "INTERRUPTED_DURABLE_READY"
         return {
             "action": "RESUME",
             "scope": "DURABLE_RECOVERY",
