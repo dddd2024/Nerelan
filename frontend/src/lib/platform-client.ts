@@ -1545,7 +1545,7 @@ export async function createGoalDraftRecord(input: StartGoalInput, idempotencyKe
       ...mockGoal, id, title: input.objective.slice(0, 48), objective: input.objective,
       repository: input.repository, status: "DRAFT", revision: 1,
       executor_kind: input.executorKind,
-      orchestration_mode: input.executorKind === "opencode" ? "sequential_team" : "single",
+      orchestration_mode: input.teamMode ? "agent_team" : "single",
       binding_ref: input.executorKind !== "deterministic_fixture" ? input.bindingRef : "",
       spec_markdown: "", plan_markdown: "", tasks: [], acceptance_criteria: [],
       artifact_digest: "", task_links: [], window_id: "", created_at: timestamp, updated_at: timestamp,
@@ -1556,7 +1556,7 @@ export async function createGoalDraftRecord(input: StartGoalInput, idempotencyKe
   return request<PlatformGoal>("/api/goals", { method: "POST", body: JSON.stringify({
     objective: input.objective, repository: input.repository, idempotency_key: idempotencyKey,
     executor_kind: input.executorKind,
-    orchestration_mode: input.executorKind === "opencode" ? "sequential_team" : "single",
+    orchestration_mode: input.teamMode ? "agent_team" : "single",
     binding_ref: input.executorKind !== "deterministic_fixture" ? input.bindingRef : "",
   }) });
 }
@@ -1587,7 +1587,7 @@ export async function startGoal(input: StartGoalInput): Promise<PlatformGoal> {
       status: "RUNNING",
       revision: 1,
       executor_kind: input.executorKind,
-      orchestration_mode: input.executorKind === "opencode" ? "sequential_team" : "single",
+      orchestration_mode: input.teamMode ? "agent_team" : "single",
       binding_ref: input.bindingRef,
       created_at: timestamp,
       updated_at: timestamp,
@@ -1611,9 +1611,9 @@ export async function startGoal(input: StartGoalInput): Promise<PlatformGoal> {
       objective: input.objective,
       repository: input.repository,
       idempotency_key: idempotencyKey,
-      executor_kind: checkerPlan ? "opencode" : input.executorKind,
-      orchestration_mode: checkerPlan ? "single" : input.executorKind === "opencode" ? "sequential_team" : "single",
-      binding_ref: checkerPlan ? "" : input.executorKind !== "deterministic_fixture" ? input.bindingRef : "",
+      executor_kind: checkerPlan || input.teamMode ? "opencode" : input.executorKind,
+      orchestration_mode: checkerPlan ? "single" : input.teamMode ? "agent_team" : "single",
+      binding_ref: checkerPlan || input.teamMode ? "" : input.executorKind !== "deterministic_fixture" ? input.bindingRef : "",
     }),
   });
   await request<PlatformGoal>(`/api/goals/${created.id}/plan`, {

@@ -73,6 +73,10 @@ const FAILURES: Record<string, [string, string]> = {
   provider_quota_limit: ["服务方容量受限", "请稍后重试或选择其他可用服务。"],
   provider_overloaded: ["服务方繁忙", "请稍后重试或选择其他可用服务。"],
   timeout: ["执行超时", "请查看执行记录，确认已有结果后再决定是否重试。"],
+  planner_failed: ["规划步骤失败", "请查看执行记录；单模型简单任务建议使用「单 Agent」模式直接执行。"],
+  "planner_failed:opencode_timeout": ["规划步骤超时（OpenCode 无响应或限流等待过久）", "常见原因是上游模型触发 429 限流或长时间无输出。请切换其他可用模型，或使用「单 Agent」模式重试。"],
+  "planner_failed:opencode_stalled": ["规划步骤长时间无输出，已自动停止", "请检查模型可用性或切换其他模型后重试。"],
+  lease_gone_during_rate_limit_wait: ["等待上游限流恢复时任务已超时结束", "该模型当前可能受 429 限流影响，请切换其他可用模型或稍后重试。"],
   executor_nonzero: ["执行器异常退出", "请查看执行记录中的退出原因并处理后重试。"],
   malformed_executor_output: ["执行器输出格式无效", "请检查执行记录和执行器配置后重试。"],
   deterministic_validation_failure: ["确定性检查未通过", "请查看检查结果并修复问题后重新验证。"],
@@ -164,7 +168,8 @@ export function runtimeMessage(code: string): RuntimeMessage {
   const lookup = (key: string) => Object.hasOwn(STATUSES, key) ? STATUSES[key]
     : Object.hasOwn(FAILURES, key) ? FAILURES[key] : undefined;
   const cause = code.replace(/^worktree_preparation_failed:/, "");
-  const entry = lookup(cause) ?? lookup(code) ?? lookup(code.split(":", 1)[0]);
+  const pair = cause.split(":", 2).join(":");
+  const entry = lookup(cause) ?? lookup(pair) ?? lookup(code) ?? lookup(code.split(":", 1)[0]);
   return entry ? { label: entry[0], nextStep: entry[1] } : { label: code, nextStep: "" };
 }
 
