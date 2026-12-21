@@ -472,6 +472,10 @@ def repository_base(repository: str) -> str:
         # A new tool starts at the empty seed. Follow-ups already pin the selected save.
         from .local_apps import app_seed
         return app_seed(binding.repo_dir, repository)
+    if binding.mode == "directory":
+        # Non-Git plain directories have no commit SHA; do not fail admission/start
+        # with functional_git_observation_failed.
+        return ""
     env = git_identity_environment()
     base_ref = os.environ.get("REVERSE_AGENT_BASE_REF", "").strip()
     if base_ref:

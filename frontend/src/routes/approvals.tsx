@@ -46,9 +46,35 @@ const STATUS_LABELS: Record<GoalStatus, string> = {
   SUPERSEDED: "来源 Issue 已关闭",
 };
 
-function mutationMessage(error: unknown) {
-  if (error instanceof Error) return error.message;
-  return "目标操作未完成，请读取最新状态后重试。";
+function formatProjectName(
+  repository: string,
+  localProject?: { offlineApp?: boolean; repoDir?: string },
+): string {
+  if (localProject?.offlineApp) return "本机离线小工具";
+  if (localProject?.repoDir) {
+    const base = localProject.repoDir.split(/[\\/]/).filter(Boolean).pop();
+    if (base) return base;
+  }
+  return repository.replace(/^local\//, "").replace(/-[0-9a-f]{12}$/i, "") || repository;
+}
+
+function compactExecutorLabel(goal: PlatformGoal): string {
+  switch (goal.executor_kind) {
+    case "codex": return "Codex";
+    case "claude_code": return "Claude Code";
+    case "deterministic_fixture": return "确定性演练";
+    default: return goal.orchestration_mode === "agent_team" ? "OpenCode 团队" : "OpenCode";
+  }
+}
+
+function compactModelLabel(goal: PlatformGoal): string {
+  if (goal.binding_ref?.startsWith("codex-auto-")) return "本机 Codex";
+  if (goal.executor_kind === "codex" && !goal.binding_ref) return "默认模型";
+  return bindingLabel(goal);
+}
+
+function isSameText(a: string, b: string): boolean {
+  return a.replace(/\s+/g, " ").trim() === b.replace(/\s+/g, " ").trim();
 }
 
 function GoalDetail({
@@ -81,6 +107,11 @@ function GoalDetail({
   const issue = issueRef(goal);
   const legacyApproved = goal.status === "APPROVED";
 
+  const displayTitle = goalTitle(goal, 160);
+  const fullObjective = (objectiveText(goal) || goal.objective || "").trim();
+  const showObjective = Boolean(fullObjective) && !isSameText(fullObjective, displayTitle) && !isSameText(fullObjective, goal.title || "");
+  const projectDisplayName = formatProjectName(goal.repository, localProject);
+
   return (
     <section
       data-testid="approval-goal-detail"
@@ -88,52 +119,41 @@ function GoalDetail({
     >
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
-          <p className="text-xs font-medium text-ra-text-tertiary">
-            {issue ? (
+          {issue ? (
+            <p className="text-xs font-medium text-ra-text-tertiary">
               <a href={issue.url} target="_blank" rel="noreferrer" className="hover:text-ra-text focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent">
                 目标 · 来自 Issue #{issue.number}
               </a>
-            ) : "目标"}
-          </p>
-          <h2 className="mt-1 text-xl font-semibold text-ra-text" title={goal.title}>{goalTitle(goal, 160)}</h2>
+            </p>
+          ) : null}
+          <h2 className="mt-0.5 text-xl font-semibold text-ra-text" title={goal.title}>{displayTitle}</h2>
           {goal.local_source && <p className="mt-2 text-sm text-ra-text" data-testid="local-start">
             {goal.local_source.draft_tree ? "继续未完成的草稿，之前的改动也会一起检查。" : "在之前保存的版本上继续修改。"}
             原版本会保留。<span className="ml-2 text-xs text-ra-text-tertiary">版本 {goal.local_source.base_sha.slice(0, 8)}</span>
           </p>}
-          <details className="group mt-2">
-            <summary className="cursor-pointer list-none focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent [&::-webkit-details-marker]:hidden">
-              <p className="ra-measure line-clamp-6 whitespace-pre-line text-sm leading-6 text-ra-text-secondary group-open:line-clamp-none">
-                {objectiveText(goal) || goal.objective}
-              </p>
-              <span className="mt-1 inline-block text-xs text-ra-text-tertiary group-open:hidden">展开全文</span>
-            </summary>
-          </details>
+          {showObjective ? (
+            <details className="group mt-2">
+              <summary className="cursor-pointer list-none focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent [&::-webkit-details-marker]:hidden">
+                <p className="ra-measure line-clamp-6 whitespace-pre-line text-sm leading-6 text-ra-text-secondary group-open:line-clamp-none">
+                  {fullObjective}
+                </p>
+                <span className="mt-1 inline-block text-xs text-ra-text-tertiary group-open:hidden">展开全文</span>
+              </summary>
+            </details>
+          ) : null}
         </div>
         <span className="rounded-full bg-ra-light px-2.5 py-1 text-xs text-ra-text-secondary">
           {STATUS_LABELS[goal.status]}
         </span>
       </div>
 
-      <dl className="mt-5 grid gap-3 text-sm sm:grid-cols-2">
-        <div>
-          <dt className="text-xs text-ra-text-tertiary">项目</dt>
-          <dd className="mt-1 break-all text-ra-text-secondary">{localProject?.offlineApp ? "本机离线小工具" : localProject?.repoDir || goal.repository}</dd>
-        </div>
-        <div>
-          <dt className="text-xs text-ra-text-tertiary">计划版本</dt>
-          <dd className="mt-1 text-ra-text-secondary">{goal.revision}</dd>
-        </div>
-        <div>
-          <dt className="text-xs text-ra-text-tertiary">由谁完成</dt>
-          <dd className="mt-1 text-ra-text-secondary" title={`${goal.executor_kind} · ${goal.orchestration_mode}`}>{executionModeLabel(goal)}</dd>
-        </div>
-        <div>
-          <dt className="text-xs text-ra-text-tertiary">使用的模型</dt>
-          <dd className="mt-1 break-all text-ra-text-secondary" title={goal.binding_ref || undefined}>
-            {goal.binding_ref?.startsWith("codex-auto-") ? "由本机 Codex 提供" : bindingLabel(goal)}
-          </dd>
-        </div>
-      </dl>
+      <p
+        data-testid="approval-compact-summary"
+        className="mt-3 text-xs text-ra-text-secondary"
+        title={`${executionModeLabel(goal)} · ${goal.binding_ref || "default"} · ${localProject?.repoDir || goal.repository}`}
+      >
+        {compactExecutorLabel(goal)} · {compactModelLabel(goal)} · {projectDisplayName}
+      </p>
 
       <GoalReviewEditor goal={goal} busy={pending} onEditingChange={setEditing}
         onConfigurationReady={onConfigurationReady} onSaveConfiguration={onSaveConfiguration} onSavePlan={onSavePlan} />
@@ -214,6 +234,11 @@ function GoalDetail({
  * Server-truth continuation surface for Inbox-promoted and other existing Goals.
  * The browser selects a Goal identity; lifecycle state stays owned by TaskStore.
  */
+function mutationMessage(error: unknown) {
+  if (error instanceof Error) return error.message;
+  return "目标操作未完成，请读取最新状态后重试。";
+}
+
 export function ApprovalsPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const goalsQuery = useGoals();
@@ -235,6 +260,7 @@ export function ApprovalsPage() {
    * the queue still owns a right-hand pane with live server state.
    */
   const hasPendingGoals = pendingGoals.length > 0;
+  const showPendingSidebar = hasPendingGoals && !requestedGoalId;
   const hasNothingToShow = !hasPendingGoals && !selectedGoalId;
   const pending = planMutation.isPending || configurationMutation.isPending || editPlanMutation.isPending;
   const error =
@@ -256,7 +282,6 @@ export function ApprovalsPage() {
       <PageHeader
         title="审批与继续"
         icon={ShieldCheck}
-        description="先看要做什么、怎样检查和允许哪些操作。确认后点击“开始”。"
       />
 
         {goalsQuery.isLoading && (
@@ -305,10 +330,10 @@ export function ApprovalsPage() {
           <div
             className={cn(
               "grid min-w-0 grid-cols-1 gap-5",
-              hasPendingGoals && "lg:grid-cols-[280px_minmax(0,1fr)]",
+              showPendingSidebar && "lg:grid-cols-[280px_minmax(0,1fr)]",
             )}
           >
-            {hasPendingGoals && (
+            {showPendingSidebar && (
             <aside className="min-w-0 rounded-2xl border border-ra-border bg-ra-light/20 p-3">
               <div className="flex items-center justify-between px-2 py-1">
                 <h2 className="text-sm font-medium text-ra-text">待处理</h2>
