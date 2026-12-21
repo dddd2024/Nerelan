@@ -416,8 +416,17 @@ async function runGoalStart(
         if (card.confirmation === "terminal") {
           throw new PlatformClientError(409, "owner_selection_confirmation_unavailable");
         }
-        if (card.preset !== "once" && Object.hasOwn(card.presets ?? {}, "once")) {
+        if (card.preset !== "once") {
+          if (!Object.hasOwn(card.presets ?? {}, "once")) {
+            throw new PlatformClientError(409, "owner_window_preset_invalid");
+          }
           card = await fetchOwnerWindowCard([goal.id], "once");
+        }
+        if (card.confirmation === "terminal") {
+          throw new PlatformClientError(409, "owner_selection_confirmation_unavailable");
+        }
+        if (card.preset !== "once" || card.request.once !== true) {
+          throw new PlatformClientError(409, "owner_window_preset_invalid");
         }
         const report = await preflightOwnerWindow(card.request);
         if (!report.ok || !report.card_digest) {
