@@ -46,13 +46,12 @@ test("presents truthful usage for observed and all-unknown runs", async ({ appPa
   await expect(unknown).toContainText("UNKNOWN 不是 0");
 });
 
-test("keeps unavailable controls compactly disclosed in an expanded run", async ({ appPage }) => {
+test("omits unavailable controls in an expanded run", async ({ appPage }) => {
   await open(appPage, "/runs");
   await settle(appPage);
   const run = appPage.getByTestId("run-task-demo-2");
   await run.getByTestId("run-toggle-task-demo-2").click();
-  const cancelDetails = run.getByTestId("run-control-task-demo-2");
-  await expect(cancelDetails).not.toHaveAttribute("open");
-  await expect(cancelDetails).toContainText("取消排队任务 · 不可用");
-  await expect(run.getByTestId("run-cancel-task-demo-2")).toBeDisabled();
+  await expect(run.locator("#run-detail-task-demo-2")).toBeVisible();
+  await expect(run.getByTestId("run-control-task-demo-2")).toHaveCount(0);
+  await expect(run.getByTestId("run-resume-control-task-demo-2")).toHaveCount(0);
 });

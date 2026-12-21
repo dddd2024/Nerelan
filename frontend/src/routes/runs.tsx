@@ -335,13 +335,7 @@ function RunCancelControl({
 
   const compact = !available && !confirming && !pending && !error;
   if (compact) {
-    return (
-      <details data-testid={`run-control-${taskId}`} className="rounded-lg border border-ra-border/60 bg-ra-light/30 px-3 py-2 text-xs">
-        <summary className="cursor-pointer font-medium text-ra-text-secondary">取消排队任务 · 不可用</summary>
-        <p id={`run-cancel-help-${taskId}`} data-testid={`run-cancel-help-${taskId}`} className="mt-1 text-ra-text-tertiary">{reason}</p>
-        <button type="button" ref={cancelButtonRef} data-testid={`run-cancel-${taskId}`} disabled aria-describedby={`run-cancel-help-${taskId}`} onClick={onRequest} className="mt-2 inline-flex min-h-10 items-center justify-center rounded-lg border border-ra-border px-3 py-2 font-medium text-ra-text-secondary disabled:cursor-not-allowed disabled:opacity-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent">取消排队任务</button>
-      </details>
-    );
+    return null;
   }
 
   return (
@@ -431,13 +425,7 @@ function RunResumeControl({
 
   const compact = !available && !confirming && !pending && !error;
   if (compact) {
-    return (
-      <details data-testid={`run-resume-control-${taskId}`} className="rounded-lg border border-ra-border/60 bg-ra-light/30 px-3 py-2 text-xs">
-        <summary className="cursor-pointer font-medium text-ra-text-secondary">恢复运行 · 不可用</summary>
-        <p id={`run-resume-help-${taskId}`} data-testid={`run-resume-help-${taskId}`} className="mt-1 text-ra-text-tertiary">{reason}</p>
-        <button type="button" ref={resumeButtonRef} data-testid={`run-resume-${taskId}`} disabled aria-describedby={`run-resume-help-${taskId}`} onClick={onRequest} className="mt-2 inline-flex min-h-10 items-center justify-center rounded-lg border border-ra-border px-3 py-2 font-medium text-ra-text-secondary disabled:cursor-not-allowed disabled:opacity-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent">恢复运行</button>
-      </details>
-    );
+    return null;
   }
 
   return (
