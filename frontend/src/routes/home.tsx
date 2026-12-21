@@ -8,6 +8,11 @@ import { useRegisteredProjects } from "@/hooks/use-projects";
 import { GoalComposer } from "@/components/goal-composer";
 import { AssistantRecovery } from "@/components/desktop-assistants";
 import { GoalThread } from "@/components/goal-thread";
+import { SettlementCard, formatDurationMs } from "@/components/settlement-card";
+import { EXECUTOR_LABELS } from "@/components/goal-progress";
+import { functionalStatusLabel, normalizeFunctionalValidation } from "@/lib/functional-validation";
+import { isReadOnlyAnalysisRequest } from "@/lib/read-only-intent";
+import { failureText } from "@/lib/run-explain";
 import { runtimeMessage } from "@/lib/runtime-labels";
 import { ErrorState } from "@/components/error-state";
 import { LoadingState } from "@/components/loading-state";
@@ -93,6 +98,67 @@ export function HomePage() {
   const detailIssue = detailGoal ? issueRef(detailGoal) : null;
   const singleResult = detailGoal?.status === "COMPLETED" && detailGoal.task_links?.length === 1
     && detailGoal.task_links[0].status === "READY_FOR_REVIEW" ? detailGoal.task_links[0].task_id : null;
+  const settlementCard = useMemo(() => {
+    if (!detailGoal || !["COMPLETED", "BLOCKED", "INVALIDATED"].includes(detailGoal.status)) return null;
+    const steps = timelineQuery.data?.steps ?? [];
+    const lastStep = steps[steps.length - 1];
+    const lastAttempt = lastStep?.attempts[lastStep.attempts.length - 1];
+    const changedSet = new Set<string>();
+    for (const step of steps) {
+      const withFiles = [...step.attempts].reverse().find((a) => (a.changed_files ?? []).length > 0);
+      for (const file of withFiles?.changed_files ?? []) if (file.path) changedSet.add(file.path);
+    }
+    const changedCount = changedSet.size;
+    const readOnly = isReadOnlyAnalysisRequest(detailGoal.title || detailGoal.objective);
+    const executorRaw = lastAttempt?.executor_kind ?? detailGoal.executor_kind;
+    const executor = EXECUTOR_LABELS[executorRaw] ?? executorRaw;
+    const model = lastAttempt?.binding_ref || detailGoal.binding_ref || undefined;
+    const startedMs = lastAttempt?.started_at ? Date.parse(lastAttempt.started_at) : NaN;
+    const endedMs = lastAttempt?.updated_at ? Date.parse(lastAttempt.updated_at) : NaN;
+    const durationLabel = Number.isFinite(startedMs) && Number.isFinite(endedMs) && endedMs >= startedMs
+      ? formatDurationMs(endedMs - startedMs)
+      : undefined;
+    const proof = lastStep?.functional_validation
+      ? normalizeFunctionalValidation(lastStep.functional_validation, executorRaw)
+      : null;
+    const verification = proof
+      ? functionalStatusLabel(proof.status)
+      : lastAttempt?.validation
+        ? `${lastAttempt.validation.command_id} · ${lastAttempt.validation.status}`
+        : "未运行";
+    const isOk = detailGoal.status === "COMPLETED";
+    const failureInfo = lastAttempt?.failure ? failureText(lastAttempt.failure) : null;
+    const whatTitle = isOk
+      ? (changedCount > 0
+        ? `完成：改了 ${changedCount} 个文件`
+        : readOnly
+          ? "只读分析完成（未修改工作区文件）"
+          : "已完成（无文件改动）")
+      : `停下了：${failureInfo?.label ?? (detailState?.label || detailGoal.status)}`;
+    const whatDetail = isOk
+      ? (readOnly && changedCount === 0 ? "已输出分析结果，工作区保持干净。" : undefined)
+      : failureInfo?.nextStep;
+    return (
+      <SettlementCard
+        testId="goal-settlement-card"
+        className="mb-3 mt-3"
+        tone={isOk ? "ok" : "error"}
+        whatTitle={whatTitle}
+        whatDetail={whatDetail}
+        verification={verification}
+        executor={executor}
+        model={model}
+        durationLabel={durationLabel}
+        tokens={null}
+        acceptHref={singleResult ? `/tasks/${encodeURIComponent(singleResult)}` : undefined}
+        acceptLabel="接受结果"
+        retryHref={`/approvals?goal=${encodeURIComponent(detailGoal.id)}`}
+        retryLabel="换模型重试"
+        backHref="/"
+        backLabel="返回"
+      />
+    );
+  }, [detailGoal, detailState?.label, singleResult, timelineQuery.data?.steps]);
   const { data: catalog } = useRegisteredProjects();
   const { projects, remaining } = useMemo(() => splitProjects(goals, catalog), [goals, catalog]);
   const recent = recentGoals(remaining, RECENT_GOAL_LIMIT);
@@ -296,6 +362,7 @@ export function HomePage() {
               {activeTask?.desktop_stop && <StopLocalTask key={activeTask.task_id} taskId={activeTask.task_id} state={activeTask.desktop_stop} />}
               <ReadFeedback query={detailQuery} label="目标详情" />
               <ReadFeedback query={timelineQuery} label="执行过程" />
+              {settlementCard}
             </div>
             <GoalThread goal={detailGoal} timeline={timelineQuery.data}>
               {detailGoal.assistant_recovery && platform?.desktop_assistants && (
