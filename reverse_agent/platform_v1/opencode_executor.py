@@ -2799,6 +2799,8 @@ def _is_handoff_path(path: str) -> bool:
 
 
 from .opencode_evidence import (
+    MAX_PROGRESS_EVENTS,
+    PROGRESS_TEXT_INTERVAL_SECONDS,
     _handoff_file_under_worktree,
     _handoff_file_size_ok,
     _validate_handoff_file,

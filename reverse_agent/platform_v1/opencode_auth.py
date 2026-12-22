@@ -192,11 +192,11 @@ def _parse_opencode_auth_list_text(stdout: str) -> dict[str, str]:
       - Terminal glyphs (bullets, box-drawing characters) are stripped.
       - Each non-empty line is split on whitespace into tokens.
       - The last token is the candidate auth type; it must be an
-        exact member of _oe()._ALLOWED_AUTH_TYPES (case-insensitive match,
+        exact member of _ALLOWED_AUTH_TYPES (case-insensitive match,
         stored lowercase).
       - All preceding tokens joined by a single space form the candidate
         provider label; it must exactly match the safe identifier regex
-        _oe()._SAFE_PROVIDER_ID_RE. No slugification, no case guessing, no
+        _SAFE_PROVIDER_ID_RE. No slugification, no case guessing, no
         space-to-hyphen replacement, no fuzzy matching.
       - Headers ("Credentials ..."), file paths, total-count lines,
         environment sections, empty lines, and unrecognized lines are

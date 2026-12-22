@@ -117,7 +117,7 @@ def _collect_product_diff(worktree: Path) -> tuple[dict[str, Any], ...]:
     """
     return tuple(
         f
-        for f in _collect_changed_files(worktree)
+        for f in _oe()._collect_changed_files(worktree)
         if f.get("path") and not _oe()._is_handoff_path(f["path"])
     )
 
@@ -130,7 +130,7 @@ def _untracked_python_bytecode(worktree: Path) -> set[str]:
     it as a deliberate repository artifact.
     """
     try:
-        result = subprocess.run(
+        result = _oe().subprocess.run(
             ["git", "ls-files", "--others", "--exclude-standard", "-z"],
             cwd=str(worktree), stdin=subprocess.DEVNULL, capture_output=True,
             timeout=15, check=False,
@@ -145,7 +145,7 @@ def _untracked_python_bytecode(worktree: Path) -> set[str]:
     # worktree as "untracked" (git rm --cached). Such a path is still a real
     # tracked product change relative to HEAD and must remain in evidence.
     try:
-        tracked_diff = subprocess.run(
+        tracked_diff = _oe().subprocess.run(
             ["git", "diff", "--no-renames", "--name-only", "-z", "HEAD"],
             cwd=str(worktree), stdin=subprocess.DEVNULL, capture_output=True,
             timeout=15, check=False,
@@ -180,7 +180,7 @@ def _collect_final_product_files(worktree: Path) -> list[dict[str, Any]]:
     generated = _untracked_python_bytecode(worktree)
     return [
         f
-        for f in _collect_changed_files(worktree)
+        for f in _oe()._collect_changed_files(worktree)
         if f.get("path") and not _oe()._is_handoff_path(f["path"])
         and f["path"] not in generated
     ]
@@ -652,7 +652,7 @@ def _artifact_file_is_safe(worktree: Path, path: Path) -> bool:
 
 def _collect_changed_files(worktree: Path) -> list[dict[str, Any]]:
     try:
-        proc = subprocess.run(
+        proc = _oe().subprocess.run(
             ["git", "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--raw", "--numstat", "-z", "HEAD", "--"],
             cwd=str(worktree),
             capture_output=True,
@@ -698,7 +698,7 @@ def _collect_changed_files(worktree: Path) -> list[dict[str, Any]]:
         seen_paths.add(path)
 
     try:
-        untracked = subprocess.run(
+        untracked = _oe().subprocess.run(
             ["git", "ls-files", "--others", "--exclude-standard", "-z"],
             cwd=str(worktree),
             capture_output=True,
@@ -1135,7 +1135,7 @@ def _progress_sink(
         if summary is None:
             return
         with guard:
-            if state["count"] >= MAX_PROGRESS_EVENTS:
+            if state["count"] >= _oe().MAX_PROGRESS_EVENTS:
                 return
             now = time.monotonic()
             if summary["kind"] == "text":
