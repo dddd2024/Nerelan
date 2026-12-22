@@ -479,7 +479,7 @@ class GoalEscalationMixin:
             overloaded = not access and not miss and failed.status == "FAILED" and (host_failure or _gs().transient_overload(
                 failed.failure_classification, failed.failure_detail))
             transient_reason = (f"{_gs().HOST_RETRY_REASON}:{cause}" if host_failure
-                                else "_gs().transient_overload")
+                                else "transient_overload")
             from .quota_guard import LIVENESS_STALL_CLASSES
             # A broken upstream connection also moves to another binding at once.
             stalled = host_failure and (cause in LIVENESS_STALL_CLASSES or cause == _gs().UPSTREAM_CONNECTION)
@@ -499,7 +499,7 @@ class GoalEscalationMixin:
                 # seconds (e.g. a full disk at preparation) can retry on every tick.
                 failed_at = _gs()._parse_utc(failed.updated_at)
                 wait = _gs()._patient_backoff_seconds(free_used, quota_failure=quota_failure)
-                now_wall = time.time()
+                now_wall = _gs().time.time()
                 # The account reset after this refusal: its wait is over.
                 released = (quota_failure and failed_at is not None and self.quota_reset_released is not None
                             and self.quota_reset_released(failed.binding_ref, failed_at,
@@ -516,7 +516,7 @@ class GoalEscalationMixin:
                 else:
                     failed_at = _gs()._parse_utc(failed.updated_at)
                     wait = _gs()._patient_backoff_seconds(transient, quota_failure=False)
-                    now_wall = time.time()
+                    now_wall = _gs().time.time()
                     in_backoff = failed_at is not None and now_wall < failed_at + wait
                     checked = self._stall_routes_checked
                     # Inside the free cap a stall may move to another binding at once (#1596).
