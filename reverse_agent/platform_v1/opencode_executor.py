@@ -2841,3 +2841,8 @@ from .opencode_evidence import (
     _progress_sink,
     _emit,
 )
+
+# Bind extracted instance methods so callers on `OpenCodeExecutor` keep working
+# without requiring import-time mutation back from `opencode_evidence`.
+OpenCodeExecutor._parse_json_lines = _parse_json_lines
+OpenCodeExecutor._classify_exit = _classify_exit

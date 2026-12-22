@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 import subprocess
 import time
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
+
+from .model_availability import provider_error_pattern
 
 
 def _oe() -> Any:
@@ -473,7 +474,7 @@ def redact_event(event: dict[str, Any]) -> dict[str, Any]:
 
 
 def _parse_json_lines(
-    self: "_oe().OpenCodeExecutor", text: str
+    self: "OpenCodeExecutor", text: str
 ) -> tuple[list[dict[str, Any]], bool]:
     events: list[dict[str, Any]] = []
     malformed = False
@@ -918,7 +919,7 @@ def _has_provider_quota_limit(payload: dict[str, Any]) -> bool:
 
 
 def _classify_exit(
-    self: "_oe().OpenCodeExecutor",
+    self: "OpenCodeExecutor",
     exit_code: int,
     events_raw: list[dict[str, Any]],
 ) -> str:
@@ -1025,7 +1026,7 @@ _PROVIDER_QUOTA_LIMIT_RE = re.compile(
     r"\AzCode\s+did\s+not\s+stream\s*:\s*exceed\s+quota\s+limit\b",
     re.IGNORECASE,
 )
-_AUTH_ERROR_RE = _oe().provider_error_pattern(
+_AUTH_ERROR_RE = provider_error_pattern(
     r"invalid[_ -]?api[_ -]?key|authentication[_ -]?error|auth(?:entication|orization)?[_ -]?failed|"
     r"unauthorized|forbidden|api[_ -]?key[_ -]?invalid|missing[_ -]?api[_ -]?key")
 _OVERLOAD_ERROR_RE = re.compile(
@@ -1045,8 +1046,8 @@ _NETWORK_ERROR_RE = re.compile(
     r"econnreset|econnrefused|econnaborted|etimedout)\b",
     re.IGNORECASE,
 )
-_MODEL_WORD = _oe().provider_error_pattern("model")
-_MODEL_UNAVAILABLE_RE = _oe().provider_error_pattern(
+_MODEL_WORD = provider_error_pattern("model")
+_MODEL_UNAVAILABLE_RE = provider_error_pattern(
     r"model[_ -]?not[_ -]?(?:found|available|supported)|model[_ -]?unavailable|"
     r"invalid[_ -]?model|model[_ -]?does[_ -]?not[_ -]?exist")
 
@@ -1139,7 +1140,7 @@ def _progress_sink(
                 return
             now = time.monotonic()
             if summary["kind"] == "text":
-                if now - state["last_text"] < PROGRESS_TEXT_INTERVAL_SECONDS:
+                if now - state["last_text"] < _oe().PROGRESS_TEXT_INTERVAL_SECONDS:
                     return
                 state["last_text"] = now
             state["count"] += 1
@@ -1166,10 +1167,3 @@ def _emit(
         callback(task_id, event)
     except Exception:
         pass
-
-
-# Bind the instance methods that use `self` for compatibility with existing
-# test code that calls `executor._parse_json_lines(text)` and
-# `executor._classify_exit(exit_code, events)`.
-_oe().OpenCodeExecutor._parse_json_lines = _parse_json_lines
-_oe().OpenCodeExecutor._classify_exit = _classify_exit

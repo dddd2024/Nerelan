@@ -6,8 +6,7 @@ import json
 import os
 import re
 import subprocess
-from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Mapping
 
 
 def _oe() -> Any:
