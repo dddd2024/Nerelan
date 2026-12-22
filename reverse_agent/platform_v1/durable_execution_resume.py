@@ -80,7 +80,7 @@ class DurableResumeMixin:
 
         if stored_task.executor_kind in {"opencode", "codex", "claude_code"}:
             try:
-                resolve_repository_workspace(stored_task.repository)
+                _de().resolve_repository_workspace(stored_task.repository)
             except RepositoryWorkspaceError as exc:
                 raise _de().DurableResumeError(
                     str(exc)
@@ -306,7 +306,7 @@ class DurableResumeMixin:
 
         if stored_task.executor_kind in {"opencode", "codex", "claude_code"}:
             try:
-                resolve_repository_workspace(stored_task.repository)
+                _de().resolve_repository_workspace(stored_task.repository)
             except RepositoryWorkspaceError as exc:
                 raise _de().DurableResumeError(
                     str(exc)
