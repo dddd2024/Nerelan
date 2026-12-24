@@ -116,12 +116,24 @@ describe("goalThread", () => {
     ] })] }]);
     const content = parts(goalThread(g, t).messages[1]);
     expect(content.map((part) => part.type)).toEqual(["data-attempt", "text", "tool-call", "tool-call", "data-note"]);
-    expect(content[1]).toEqual({ type: "text", text: "I'll read the code." });
+    expect(content[1]).toEqual({ type: "text", id: "s1", text: "I'll read the code." });
     const read = content[2] as unknown as { toolCallId: string; toolName: string; args: ToolArgs };
     expect(read).toMatchObject({ toolCallId: "e1", toolName: "read", args: { category: "READ", detail: "src/a.py" } });
     const command = content[3] as unknown as { toolName: string; args: ToolArgs };
     expect(command).toMatchObject({ toolName: "command", args: { category: "COMMAND", detail: "pytest -q" } });
     expect((content[4] as { data: { text: string } }).data.text).toContain("codex/gpt-6.1-sol");
+  });
+
+  it("keeps speech keyed by event when a rolling window shifts identical lines", () => {
+    const g = goal([{ task_id: "a", plan_task_id: "T001", status: "RUNNING", title: "Read" }]);
+    function windowParts(ids: string[]) {
+      const events = ids.map((id) => event(id, "PLAN", { progress_kind: "text", description: "正在检查" }));
+      const t = timeline([{ plan_task_id: "T001", title: "Read", status: "RUNNING",
+        attempts: [attempt(1, "a", "RUNNING", { events, events_truncated: true, events_total: 247 })] }]);
+      return parts(goalThread(g, t).messages[1]).filter((part) => part.type === "text").map((part) => part.id);
+    }
+    expect(windowParts(["a", "b", "c"])).toEqual(["a", "b", "c"]);
+    expect(windowParts(["b", "c", "d"])).toEqual(["b", "c", "d"]);
   });
 
   it("shows a stream observation as a note without turning it into a tool result", () => {
