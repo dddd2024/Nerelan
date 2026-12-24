@@ -270,6 +270,9 @@ function _toTask(raw: Record<string, unknown> | undefined): Task {
     repository: String(raw.repository ?? ""),
     backendStatus: (String(raw.backendStatus ?? raw.status ?? "") || undefined) as Task["backendStatus"],
     goalId: linkedGoalId(raw.goal_id),
+    windowId: typeof raw.window_id === "string" ? raw.window_id : undefined,
+    hasLocalDraft: raw.has_local_draft === true,
+    desktopStop: raw.desktop_stop === "available" || raw.desktop_stop === "stopping" ? raw.desktop_stop : undefined,
     executionId:
       (String(source.executionId ?? source.execution_id ?? raw.execution_id ?? "") ||
         undefined) as Task["executionId"],
@@ -291,6 +294,12 @@ export function useTask(taskId: string | undefined) {
       return _toTask(raw);
     },
     enabled: Boolean(taskId),
+    refetchInterval: ({ state }) => {
+      const item = state.data;
+      if (item?.desktopStop === "stopping") return 1000;
+      return item && ["QUEUED", "PREPARING_WORKSPACE", "RUNNING", "VALIDATING", "INTERRUPTED"].includes(item.backendStatus ?? "")
+        ? 2500 : false;
+    },
     staleTime: 1000,
     retry: 1,
   });

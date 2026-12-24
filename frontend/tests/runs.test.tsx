@@ -3,7 +3,8 @@ import { screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { renderWithProviders } from "./test-utils";
 import { RunsPage } from "@/routes/runs";
-import type { PlatformRunCurrentActivity } from "@/lib/platform-client";
+import type { PlatformRunCurrentActivity, PlatformUsageSummary } from "@/lib/platform-client";
+import { deriveUsagePresentation } from "@/lib/usage-presentation";
 
 function httpRun(taskId: string) {
   return {
@@ -73,6 +74,52 @@ afterEach(() => {
 
 
 describe("Agent Runs page", () => {
+
+  it.each([true, false])("keeps unresolved source amounts separate (gateway priced: %s)", async (priced) => {
+    vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "true");
+    const run = httpRun("unreconciled");
+    const native = {
+      ...run.usage, input_units: 100, output_units: 20, cache_read_units: 20,
+      total_token_units: 140, observation_count: 1, unknown_observation_count: 1,
+    };
+    const gateway = {
+      ...native, status: "OBSERVED", cost_coverage: priced ? "observed" : "unknown",
+      cost_micro_units: priced ? 5000 : 0, unknown_observation_count: 0,
+    };
+    const other = {
+      ...gateway, input_units: 10, output_units: 10, cache_read_units: 0,
+      total_token_units: 20, cost_coverage: "observed", cost_micro_units: 2000,
+      per_role: [{ role: "reviewer" }],
+    };
+    const usage = {
+      ...run.usage, input_units: null, output_units: null, cache_read_units: null,
+      cache_write_units: null, reasoning_units: null, total_token_units: null, cost_micro_units: null,
+      cost_coverage: "unknown", observation_count: 3, unknown_observation_count: 3,
+      unreconciled_sources: [
+        { source: "native_summary", usage: native },
+        { source: "magpie_measured", usage: gateway },
+        { source: "other", usage: other },
+      ],
+    };
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) =>
+      String(input).endsWith("/api/runs")
+        ? jsonResponse({ runs: [{ ...run, usage }] })
+        : jsonResponse({ error: "not found" }, 404),
+    ));
+    renderWithProviders(<RunsPage />);
+    const legacy = deriveUsagePresentation(usage as unknown as PlatformUsageSummary);
+    expect(legacy).toMatchObject({
+      kind: "all-unknown", show_totals: false, show_tokens: false, cost_coverage: "unknown",
+    });
+    const usageSection = await screen.findByTestId("run-usage-unreconciled-unreconciled");
+    expect(usageSection).toHaveTextContent("总用量和总费用尚未核对");
+    expect(usageSection).toHaveTextContent("原生执行器记录：140 tokens（部分），费用未知");
+    expect(usageSection).toHaveTextContent(`Magpie 网关记录（未确认归属）：140 tokens，费用${priced ? " $0.0050" : "未知"}`);
+    expect(usageSection).toHaveTextContent("审查记录：20 tokens，费用 $0.0020");
+    expect(usageSection).not.toHaveTextContent("300 tokens");
+    expect(usageSection).not.toHaveTextContent("$0.0070");
+  });
+
   it.each([
     [140, 2500, "partial", "费用 $0.0025（部分）"],
     [140, 0, "unknown", "费用未知"],
@@ -139,7 +186,7 @@ describe("Agent Runs page", () => {
     expect(failure).toHaveTextContent("模型不可用：请检查模型权限或选择其他可用模型。");
     expect(failure).toHaveAttribute("title", run.failure_classification);
     const stop = screen.getByTestId("run-stop-reason-task-http-explained");
-    expect(stop).toHaveTextContent("授权窗口已到期：请由负责人启用新的授权窗口后再继续。");
+    expect(stop).toHaveTextContent("允许运行的时间已到：请先查看进度，需要继续时请负责人重新授权。");
     expect(stop).toHaveAttribute("title", "window_expired");
   });
 
@@ -171,7 +218,7 @@ describe("Agent Runs page", () => {
     const pr = screen.getByTestId("run-pr-task-demo-1");
     expect(pr).toHaveAttribute(
       "href",
-      "https://github.com/dddd2024/reverse-agent/pull/97",
+      "https://github.com/dddd2024/Nerelan/pull/97",
     );
     expect(pr.textContent).toContain("#97");
 
@@ -365,17 +412,16 @@ describe("Agent Runs page", () => {
     expect(api).toHaveBeenCalledTimes(callsBeforeExpansion);
   });
 
-  it("renders the finite cancel contract and keeps unsupported controls disabled", async () => {
+  it("renders the finite cancel contract and omits unsupported controls", async () => {
     const user = userEvent.setup();
     renderWithProviders(<RunsPage />);
 
     const runningToggle = await screen.findByTestId("run-toggle-task-demo-2");
     await user.click(runningToggle);
-    const runningCancel = await screen.findByTestId("run-cancel-task-demo-2");
-    expect(runningCancel).toBeDisabled();
-    expect(screen.getByTestId("run-cancel-help-task-demo-2").textContent).toContain(
-      "当前状态不支持取消",
-    );
+    await waitFor(() => expect(runningToggle).toHaveAttribute("aria-expanded", "true"));
+    expect(document.getElementById("run-detail-task-demo-2")).toBeInTheDocument();
+    expect(screen.queryByTestId("run-cancel-task-demo-2")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("run-control-task-demo-2")).not.toBeInTheDocument();
   });
 
   it("requires inline confirmation and refetches the mock run after queue cancellation", async () => {
@@ -390,9 +436,8 @@ describe("Agent Runs page", () => {
     expect(screen.getByText(/不会停止正在运行的 Agent/)).toBeInTheDocument();
 
     await user.click(screen.getByRole("button", { name: "确认取消" }));
-    await waitFor(() => expect(screen.getByTestId("run-cancel-task-demo-queued")).toBeDisabled());
-    expect(screen.getByTestId("run-cancel-help-task-demo-queued").textContent).toContain("任务已取消");
-    expect(screen.getByTestId("run-state-task-demo-queued").textContent).toBe("已取消");
+    await waitFor(() => expect(screen.getByTestId("run-state-task-demo-queued").textContent).toBe("已取消"));
+    expect(screen.queryByTestId("run-cancel-task-demo-queued")).not.toBeInTheDocument();
   });
 
   it("uses the real 409 error path, refetches run and list, then shows the fixed conflict", async () => {
@@ -657,24 +702,16 @@ describe("Agent Runs page", () => {
     const user = userEvent.setup();
     renderWithProviders(<RunsPage />);
 
-    // An unavailable control collapses into a native details so the expanded
-    // card no longer leads with two large unavailable panels; the disabled
-    // button and server-authoritative reason remain reachable.
-    await user.click(await screen.findByTestId("run-toggle-task-disc-unavailable"));
-    await waitFor(() => expect(screen.getByTestId("run-cancel-help-task-disc-unavailable").textContent).toContain("当前状态不支持取消"));
-    const cancelDetails = screen.getByTestId("run-control-task-disc-unavailable");
-    expect(cancelDetails.tagName).toBe("DETAILS");
-    expect(cancelDetails).not.toHaveAttribute("open");
-    expect(screen.getByTestId("run-cancel-task-disc-unavailable")).toBeDisabled();
+    // Unavailable cancel/resume controls are omitted entirely so the expanded
+    // card does not show permanently disabled disclosures.
+    const unavailableToggle = await screen.findByTestId("run-toggle-task-disc-unavailable");
+    await user.click(unavailableToggle);
+    await waitFor(() => expect(unavailableToggle).toHaveAttribute("aria-expanded", "true"));
+    expect(document.getElementById("run-detail-task-disc-unavailable")).toBeInTheDocument();
+    expect(screen.queryByTestId("run-control-task-disc-unavailable")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("run-resume-control-task-disc-unavailable")).not.toBeInTheDocument();
 
-    // Resume is unavailable here too: same compact disclosure, truthful reason.
-    const resumeDetails = screen.getByTestId("run-resume-control-task-disc-unavailable");
-    expect(resumeDetails.tagName).toBe("DETAILS");
-    expect(resumeDetails).not.toHaveAttribute("open");
-    expect(screen.getByTestId("run-resume-task-disc-unavailable")).toBeDisabled();
-    expect(screen.getByTestId("run-resume-help-task-disc-unavailable").textContent).toContain("服务器未提供");
-
-    // An applicable control stays a prominent section, not a collapsed disclosure.
+    // An applicable control stays a prominent section.
     await user.click(await screen.findByTestId("run-toggle-task-disc-available"));
     const availableCancel = await screen.findByTestId("run-cancel-task-disc-available");
     await waitFor(() => expect(availableCancel).toBeEnabled());
@@ -790,11 +827,10 @@ describe("Agent Runs page", () => {
 
     await user.click(retryButton);
     await waitFor(() => expect(screen.queryByTestId("run-cancel-error-task-focus-409")).not.toBeInTheDocument());
-    // The retry removed the error button; the control is unavailable, so focus
-    // must land on the stable run disclosure, not a disabled control or body.
+    // The retry removed the error button; the control is now unavailable and
+    // hidden, so focus must land on the stable run disclosure, not body.
     expect(document.activeElement).toBe(toggle);
-    expect(screen.getByTestId("run-control-task-focus-409").tagName).toBe("DETAILS");
-    expect(screen.getByTestId("run-cancel-help-task-focus-409").textContent).toContain("任务已取消");
+    expect(screen.queryByTestId("run-control-task-focus-409")).not.toBeInTheDocument();
   });
 
   it("distinguishes same nonempty title and state runs by public task id in name and visible id", async () => {

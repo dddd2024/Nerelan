@@ -7,7 +7,7 @@
  * - a read-only execution thread; new requests start from the New Goal action;
  * - a side panel (Codex) with the steps, what changed and the checks.
  */
-import { createContext, useContext, useMemo, useState, type PropsWithChildren } from "react";
+import { createContext, useContext, useMemo, useState, type PropsWithChildren, type ReactNode } from "react";
 import {
   AssistantRuntimeProvider,
   MessagePrimitive,
@@ -180,21 +180,44 @@ function FilesPart(props: DataMessagePartProps) {
 }
 
 /** The goal and its retry options, for parts that act on a step (the stop card's retry). */
-const ThreadContext = createContext<{ goalId: string; retry?: PlatformRetryOptions }>({ goalId: "" });
+const ThreadContext = createContext<{
+  goalId: string;
+  retry?: PlatformRetryOptions;
+  recovery?: ReactNode;
+  hideStopCard?: boolean;
+}>({ goalId: "" });
 
 function StopPart(props: DataMessagePartProps) {
   const data = props.data as AttemptStop;
-  const { goalId, retry } = useContext(ThreadContext);
+  const { goalId, retry, recovery, hideStopCard } = useContext(ThreadContext);
   if (data.superseded) {
     return <p className="my-2 text-xs text-ra-text-tertiary" data-testid="thread-stop">这次因“{data.label}”停下，之后已重试。</p>;
+  }
+  if (hideStopCard && !recovery) {
+    // The top SettlementCard already surfaces the primary stop error.
+    // Keep only technical details and inline retry controls here to avoid duplicate red boxes.
+    if (!data.detail && !retry) return null;
+    return (
+      <div className="my-2 text-xs text-ra-text-tertiary" data-testid="thread-stop-details">
+        {data.detail && (
+          <details className="mt-1">
+            <summary className="w-fit cursor-pointer hover:text-ra-text-secondary">技术细节</summary>
+            <p className="mt-1 break-words font-mono">{data.detail}</p>
+          </details>
+        )}
+        {retry && <StepRetry goalId={goalId} planTaskId={data.planTaskId} options={retry} />}
+      </div>
+    );
   }
   return (
     <div role="alert" className="my-2 flex items-start gap-2 rounded-xl bg-ra-status-error/5 px-3 py-2.5" data-testid="thread-stop">
       <CircleAlert className="mt-0.5 h-4 w-4 shrink-0 text-ra-status-error" aria-hidden="true" />
       <div className="min-w-0 text-sm">
-        <p className="font-medium text-ra-text">停下了：{data.label}</p>
-        {data.checks && <p className="mt-0.5 text-ra-text">{data.checks}</p>}
-        {data.nextStep && <p className="mt-0.5 text-ra-text-secondary">{data.nextStep}</p>}
+        {recovery ?? <>
+          <p className="font-medium text-ra-text">停下了：{data.label}</p>
+          {data.checks && <p className="mt-0.5 text-ra-text">{data.checks}</p>}
+          {data.nextStep && <p className="mt-0.5 text-ra-text-secondary">{data.nextStep}</p>}
+        </>}
         {data.detail && (
           <details className="mt-1 text-xs text-ra-text-tertiary">
             <summary className="w-fit cursor-pointer hover:text-ra-text-secondary">技术细节</summary>
@@ -359,10 +382,11 @@ function LandingStatus({ landing }: { landing: NonNullable<PlatformGoalTimeline[
   );
 }
 
-export function GoalThread({ goal, timeline }: {
+export function GoalThread({ goal, timeline, hideStopCard, children }: PropsWithChildren<{
   goal: PlatformGoal;
   timeline?: PlatformGoalTimeline;
-}) {
+  hideStopCard?: boolean;
+}>) {
   const thread = useMemo(() => goalThread(goal, timeline), [goal, timeline]);
   const roles = useMemo(() => {
     const map = new Map((timeline?.plan ?? []).map((item) => [item.plan_task_id, item.role]));
@@ -377,7 +401,7 @@ export function GoalThread({ goal, timeline }: {
     onNew: async () => undefined,
   });
   return (
-    <ThreadContext.Provider value={{ goalId: goal.id, retry: timeline?.retry }}>
+    <ThreadContext.Provider value={{ goalId: goal.id, retry: goal.assistant_recovery ? undefined : timeline?.retry, recovery: children, hideStopCard }}>
     <AssistantRuntimeProvider runtime={runtime}>
       <div className="flex min-h-0 flex-1" data-testid="goal-thread">
         <ThreadPrimitive.Root className="flex min-h-0 min-w-0 flex-1 flex-col">

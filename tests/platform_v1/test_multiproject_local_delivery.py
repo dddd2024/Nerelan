@@ -13,6 +13,7 @@ from reverse_agent.platform_v1.repository_workspace import (
     RepositoryWorkspaceError,
     list_project_workspaces,
     register_project_workspace,
+    register_desktop_project,
     resolve_repository_workspace,
     unregister_project_workspace,
 )
@@ -294,8 +295,134 @@ def test_security_guards_downgrade_confinement_traversal_and_missing_validator(t
         _git(["worktree", "remove", "--force", str(wt)], other_repo)
 
 
-@pytest.mark.parametrize("validator_rc", [0, 1])
-def test_http_projects_and_deliver_local_endpoints(tmp_path: Path, monkeypatch, validator_rc):
+def test_native_selection_preserves_identity_and_existing_checks(tmp_path: Path):
+    reg = tmp_path / "projects.json"
+    a, b = (_init_repo(tmp_path / name / "练习") for name in ("a", "b"))
+    first = register_desktop_project(reg, str(a), "")
+    second = register_desktop_project(reg, str(b), "npm_test")
+    assert first.repository.startswith("local/") and second.repository != first.repository
+    assert register_desktop_project(reg, str(a), "python_pytest").repository == first.repository
+    assert register_desktop_project(reg, str(a), "").validation_profile == "python_pytest"
+    before = reg.read_bytes()
+    with pytest.raises(RepositoryWorkspaceError, match="project_workspace_conflict"):
+        register_desktop_project(reg, str(a), "npm_test")
+    with pytest.raises(RepositoryWorkspaceError, match="project_already_registered"):
+        register_project_workspace(reg, repository=first.repository, repo_dir=b, create_only=True)
+    with pytest.raises(RepositoryWorkspaceError, match="project_validation_unavailable"):
+        register_desktop_project(reg, str(a), "custom")
+    (a / "sub").mkdir()
+    with pytest.raises(RepositoryWorkspaceError, match="repository_workspace_invalid"):
+        register_desktop_project(reg, str(a / "sub"), "")
+    _git(["init", "empty"], tmp_path)
+    with pytest.raises(RepositoryWorkspaceError, match="local_project_head_required"):
+        register_desktop_project(reg, str(tmp_path / "empty"), "")
+    assert reg.read_bytes() == before
+
+
+def test_native_selection_does_not_repurpose_registered_projects(tmp_path: Path):
+    reg = tmp_path / "projects.json"
+    a = _init_repo(tmp_path / "github", origin_url="https://github.com/test/demo.git")
+    b = _init_repo(tmp_path / "app")
+    register_project_workspace(reg, repository="test/demo", repo_dir=a, mode="github")
+    existing = register_project_workspace(reg, repository="me/app", repo_dir=b, validation_commands=[["my-check"]])
+    before = reg.read_bytes()
+    for root in (a, b):
+        with pytest.raises(RepositoryWorkspaceError, match="project_workspace_conflict"):
+            register_desktop_project(reg, str(root), "python_pytest")
+    assert register_desktop_project(reg, str(b), "") == existing
+    assert reg.read_bytes() == before
+
+    # Old records can omit the branch. Resolve it for the chooser without changing host settings.
+    old = json.loads(reg.read_text(encoding="utf-8"))
+    del old["projects"]["me/app"]["default_branch"]
+    reg.write_text(json.dumps(old), encoding="utf-8")
+    assert register_desktop_project(reg, str(b), "") == existing
+    assert json.loads(reg.read_text(encoding="utf-8")) == old
+
+
+def test_delivery_check_requires_real_tests_and_unchanged_result(tmp_path: Path):
+    from reverse_agent.platform_v1.functional_validation import check_local_delivery
+
+    repo = _init_repo(tmp_path / "app")
+    head = _git(["rev-parse", "HEAD"], repo)
+    (repo / "test_app.py").write_text("def test_skip():\n    import pytest\n    pytest.skip()\n")
+    assert check_local_delivery("python_pytest", repo, head)[0] != 0
+    (repo / "test_app.py").write_text("def test_edit():\n    open('app.py', 'w').close()\n")
+    assert check_local_delivery("python_pytest", repo, head)[2] == "functional_artifact_changed_during_checks"
+
+
+def test_local_pytest_excludes_only_verified_native_scratch(tmp_path: Path, monkeypatch):
+    import os
+    from reverse_agent.platform_v1.functional_validation import check_local_delivery
+
+    repo = _init_repo(tmp_path / "app").resolve()
+    head = _git(["rev-parse", "HEAD"], repo)
+    scratch = repo / ".nt-0123456789ab"
+    blocked = scratch / "pytest-of-user"
+    blocked.mkdir(parents=True)
+    (scratch / ".gitignore").write_text("*\n")
+    (scratch / "test_noise.py").write_text("def test_noise(): assert False\n")
+    # Even projects overriding pytest's default hidden directory exclusion must skip scratch.
+    (repo / "pytest.ini").write_text("[pytest]\nnorecursedirs = .git\n")
+    scan = os.scandir
+
+    def windows_temp(path):
+        if not isinstance(path, int) and Path(path) == blocked:
+            raise PermissionError(13, "denied", str(path))
+        return scan(path)
+
+    monkeypatch.setattr(os, "scandir", windows_temp)
+    rc, summary, reason, tree = check_local_delivery("python_pytest", repo, head)
+    assert len(tree) == 40
+    assert (rc, summary, reason) == (0, "通过 1，失败 0，跳过 0", "")
+    (scratch / ".gitignore").write_text("pytest-of-user/\n")
+    assert check_local_delivery("python_pytest", repo, head)[0] != 0
+
+
+@pytest.mark.parametrize("phase", ["after_validation", "dirty_resume", "clean_resume"])
+def test_profile_delivery_binds_receipt_to_checked_tree(tmp_path: Path, monkeypatch, phase):
+    repo = _init_repo(tmp_path / "app")
+    store = TaskStore(tmp_path / "tasks.db")
+    task = store.create_task(title="Fix sum", repository="local/sum", executor_kind="deterministic_fixture")
+    wt = tmp_path / "work" / task.id
+    _git(["worktree", "add", "--detach", str(wt), "HEAD"], repo)
+    branch = "nerelan/verified"
+    valid = "def add(a, b): return b + a\n"
+    invalid = "def add(a, b): return a - b\n"
+    (wt / "app.py").write_text(valid, encoding="utf-8")
+    if phase == "after_validation":
+        persist = store.add_evidence
+
+        def mutate(*args, **kwargs):
+            result = persist(*args, **kwargs)
+            if kwargs.get("category") == "ValidationCommand":
+                (wt / "app.py").write_text(invalid, encoding="utf-8")
+            return result
+
+        monkeypatch.setattr(store, "add_evidence", mutate)
+    else:
+        if phase == "dirty_resume":
+            (wt / "app.py").write_text(invalid, encoding="utf-8")
+        _git(["commit", "-am", f"nerelan(g1): deliver task {task.id}",
+              "-m", f"Nerelan-Delivery-Branch: {branch}"], wt)
+        (wt / "app.py").write_text(valid, encoding="utf-8")
+
+    result = deliver_local_workspace(store, task_id=task.id, goal_id="g1", worktree_path=wt, repo_dir=repo,
+                                     delivery_root=tmp_path / "deliveries", target_branch=branch,
+                                     validation_profile="python_pytest")
+    if phase == "clean_resume":
+        assert result.status == "DELIVERED"
+        assert result.commit_sha == _git(["rev-parse", "HEAD"], wt)
+        assert Path(result.manifest_path).is_file()
+    else:
+        assert result.status == "FAILED" and result.reason == "delivery_identity_changed"
+        assert not _git(["branch", "--list", branch], repo)
+        assert not (tmp_path / "deliveries").exists()
+        assert not any(r["category"] == "LocalDelivery" for r in store.get_task(task.id).evidence_refs)
+
+
+@pytest.mark.parametrize("use_picker", [True, False])
+def test_http_projects_and_deliver_local_endpoints(tmp_path: Path, tmp_path_factory, monkeypatch, use_picker: bool):
     import threading
     import urllib.error
     import urllib.request
@@ -341,6 +468,18 @@ def test_http_projects_and_deliver_local_endpoints(tmp_path: Path, monkeypatch, 
             return err.code, json.loads(err.read().decode("utf-8"))
 
     try:
+        picker = "/api/projects/choose-local"
+        assert req("GET", "/api/projects")[1]["can_choose_local"] is False
+        assert req("POST", picker, {})[0] == 503
+        choices = iter([None, (str(repo), "python_pytest")])
+        handler_cls.project_picker = staticmethod(lambda: next(choices))
+        assert req("GET", "/api/projects")[1]["can_choose_local"] is True
+        for key in ("repo_dir", "repository", "validation_profile", "validation_commands", "allow_unvalidated"):
+            assert req("POST", picker, {key: "anything"})[0] == 400
+        assert req("POST", picker, {}) == (200, {"project": None})
+        assert not reg.exists()
+        assert req("POST", "/api/projects", {"validation_profile": "python_pytest"})[0] == 403
+
         # 1. POST /api/projects rejects shell validation_commands from HTTP (403)
         code, body = req("POST", "/api/projects", {
             "repository": "local/httpproj",
@@ -383,43 +522,72 @@ def test_http_projects_and_deliver_local_endpoints(tmp_path: Path, monkeypatch, 
             code, body = req("POST", f"/api/tasks/{task.id}/deliver-local", {})
             assert code == 409 and body["reason"] == "validation_commands_required", (code, body)
 
-            # The task detail starts without a command result. Host-configured
-            # validation then runs through the same route as local delivery.
-            detail_path = f"/api/tasks/{task.id}"
-            code, before = req("GET", detail_path)
-            assert code == 200
-            assert not [e for e in before["frontend_task"]["evidence"] if e["category"] == "ValidationCommand"]
-            register_project_workspace(
-                reg,
-                repository="local/httpproj",
-                repo_dir=repo,
-                mode="local",
-                validation_commands=[[sys.executable, "-c", f"raise SystemExit({validator_rc})"]],
-            )
-            code, body = req("POST", f"{detail_path}/deliver-local", {})
-            if validator_rc:
-                assert code == 409 and body["reason"] == "validation_command_failed", (code, body)
+            if use_picker:
+                # Native selection can finish configuring an existing local registration.
+                code, result = req("POST", picker, {})
+                assert code == 200 and result["project"]["repository"] == "local/httpproj"
+                assert "validation_commands" not in result["project"]
+                assert "pytest" in result["validation_label"]
+                assert req("POST", "/api/projects/unregister", {"repository": "local/httpproj"})[0] == 403
+                route = f"/api/tasks/{task.id}/deliver-local"
+                assert req("POST", route, {"validation_profile": ""})[0] == 403
+                code, result = req("POST", route, {})
+                assert code == 409 and result["reason"] == "validation_command_failed", result
+                assert result["validations"][0]["returncode"] != 0
+                (wt / "app.py").write_text("def add(a, b):\n    return b + a\n", encoding="utf-8")
             else:
-                assert code == 200 and body["status"] == "DELIVERED", (code, body)
-                assert body["branch"].startswith("nerelan/")
-                assert Path(body["patch_path"]).exists()
-                assert Path(body["manifest_path"]).name == f"{task.id}.manifest.json"
+                # 5c. Host configures validation_commands -> HTTP deliver-local runs them and returns 200 DELIVERED
+                register_project_workspace(
+                    reg,
+                    repository="local/httpproj",
+                    repo_dir=repo,
+                    mode="local",
+                    validation_commands=[[sys.executable, "-c", "print('http-ok')"]],
+                )
+            code, body = req("POST", f"/api/tasks/{task.id}/deliver-local", {})
+            assert code == 200 and body["status"] == "DELIVERED", (code, body)
+            if use_picker:
+                assert "通过 1" in body["validations"][0]["stdout_excerpt"]
+            else:
+                assert "http-ok" in body["validations"][0]["stdout_excerpt"]
+            assert body["branch"].startswith("nerelan/")
+            assert Path(body["patch_path"]).exists()
+            assert Path(body["manifest_path"]).name == f"{task.id}.manifest.json"
 
-            # Reload through the desktop detail read path, not the delivery response.
-            store.add_evidence(task.id, category="Info", label="note", value="", status="FAILED")
-            code, detail = req("GET", detail_path)
-            assert code == 200
-            raw = [e for e in detail["evidence"] if e["category"] == "ValidationCommand"]
-            projected = {e["category"]: e for e in detail["frontend_task"]["evidence"]}
-            assert [e["status"] for e in raw] == ["FAILED" if validator_rc else "PASSED"]
-            assert projected["ValidationCommand"]["status"] == ("fail" if validator_rc else "pass")
-            assert projected["ValidationCommand"]["id"] == raw[0]["id"]
-            assert projected["Info"]["status"] == "info"
-            assert detail["frontend_task"]["testStatus"] == before["frontend_task"]["testStatus"]
-            if validator_rc:
-                assert "LocalDelivery" not in projected
-            else:
-                assert projected["LocalDelivery"]["status"] == "info"
+            # The desktop can take away either tree without changing the project.
+            import os
+            opened = []
+            monkeypatch.setattr(os, "startfile", lambda path, verb: opened.append((path, verb)), raising=False)
+            route = f"/api/tasks/{task.id}/export-local"
+            assert req("POST", route, {"version": "saved"})[0] == 503
+            for forged in ({"version": "saved", "path": "somewhere"}, {"version": "HEAD"}, {},
+                           {"version": "original", "commit_sha": body["commit_sha"]}):
+                assert req("POST", route, forged)[0] == 400
+            assert req("POST", route + "?path=x", {"version": "saved"})[0] == 400
+            handler_cls.version_picker = staticmethod(lambda _: None)
+            assert req("POST", route, {"version": "saved"}) == (200, {"cancelled": True})
+            handler_cls.version_picker = staticmethod(lambda _: str(repo))
+            assert req("POST", route, {"version": "saved"})[1]["error"] == "local_version_destination"
+            destination = tmp_path_factory.mktemp("exports")
+            handler_cls.version_picker = staticmethod(lambda _: str(destination))
+            before = (repo / "app.py").read_bytes()
+            code, copy = req("POST", route, {"version": "saved"})
+            assert code == 200, copy
+            assert copy["commit_sha"] == body["commit_sha"]
+            root = Path(copy["folder"])
+            assert root.parent == destination and not (root / ".git").exists()
+            assert (root / "app.py").read_bytes() == subprocess.check_output(
+                ["git", "show", body["commit_sha"] + ":app.py"], cwd=repo)
+            (root / "app.py").write_bytes(b"user change")
+            assert req("POST", route, {"version": "saved"})[1]["error"] == "local_version_exists"
+            code, old = req("POST", route, {"version": "original"})
+            assert code == 200 and old["folder"] != copy["folder"]
+            assert (Path(old["folder"]) / "app.py").read_bytes() == subprocess.check_output(
+                ["git", "show", "HEAD:app.py"], cwd=repo)
+            assert (root / "app.py").read_bytes() == b"user change"
+            assert (repo / "app.py").read_bytes() == before
+            if os.name == "nt":
+                assert opened == [(copy["folder"], "explore"), (old["folder"], "explore")]
 
             # 5d. HTTP cannot unregister a mode="github" project or a local project with host validation_commands
             gh_repo = _init_repo(tmp_path / "http_gh", origin_url="https://github.com/dddd2024/Nerelan.git")
@@ -730,3 +898,15 @@ def test_retry_recovers_target_branch_after_artifact_write_failure(tmp_path, mon
     assert recovered.commit_sha == first.commit_sha == _git(["rev-parse", "HEAD"], worktree)
     assert recovered.changed_files == ("app.py",)
     assert _git(["status", "--porcelain"], worktree) == "?? check-report.txt"
+
+
+@pytest.mark.parametrize("name,mode", [(".git/config", "100644"), ("link", "120000"), ("notes.txt:extra", "100644")])
+def test_local_copy_rejects_special_files_before_writing(tmp_path, monkeypatch, name, mode):
+    from types import SimpleNamespace
+    from reverse_agent.platform_v1 import local_versions
+    from reverse_agent.platform_v1.repository_workspace import RepositoryWorkspaceError
+
+    monkeypatch.setattr(local_versions, "_base_entries", lambda *_: [SimpleNamespace(path=name, mode=mode)])
+    with pytest.raises(RepositoryWorkspaceError, match="local_version_unsupported"):
+        local_versions._write_version(tmp_path, "1" * 40, tmp_path)
+    assert not list(tmp_path.iterdir())
