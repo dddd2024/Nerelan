@@ -454,3 +454,45 @@ def test_durable_partial_startup_releases_directory_without_disrupting_port_owne
             assert _update(replacement, "after-start-failure")["account_ref"] == "after-start-failure"
         finally:
             replacement.stop()
+
+
+def test_attached_store_restart_after_overlapping_stamp_refresh(tmp_path, monkeypatch):
+    state = tmp_path / "model_setup_state.json"
+    captured, resume = Event(), Event()
+    with ProfileDirectoryWriter(state) as first:
+        store = ModelProfileStore(state, profile_writer=first)
+        stamp = store._configuration_stamp
+
+        def pause_first_snapshot():
+            value = stamp()
+            if not captured.is_set():
+                captured.set()
+                assert resume.wait(10)
+            return value
+
+        def edit(name):
+            store.upsert_connection(dict(_NATIVE, connection_id=name, account_ref=name))
+
+        with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=2) as pool:
+            patch.setattr(store, "_configuration_stamp", pause_first_snapshot)
+            earlier = pool.submit(edit, "first")
+            try:
+                assert captured.wait(5)
+                # If the stamp is outside the mutation lock, force the newer
+                # edit to finish before allowing the older stamp to publish.
+                unlocked = store._lock.acquire(blocking=False)
+                if unlocked:
+                    store._lock.release()
+                later = pool.submit(edit, "second")
+                if unlocked:
+                    later.result(timeout=5)
+            finally:
+                resume.set()
+            earlier.result(timeout=5)
+            later.result(timeout=5)
+
+    with ProfileDirectoryWriter(state) as successor:
+        store.attach_profile_writer(successor, previous=first)
+        for name in ("first", "second"):
+            assert store.get_connection_public(name)["account_ref"] == name
+            assert ModelProfileStore(state).get_connection_public(name)["account_ref"] == name

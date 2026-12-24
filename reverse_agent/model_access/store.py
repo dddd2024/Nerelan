@@ -529,7 +529,10 @@ class ModelProfileStore:
                 try:
                     yield
                 finally:
-                    self._configuration_version = self._configuration_stamp()
+                    # Capture and publish together under the mutation lock.
+                    # A later edit must not finish between these two operations.
+                    with self._lock:
+                        self._configuration_version = self._configuration_stamp()
             return
         # Low-level standalone writers still observe the host's guard. Check
         # the snapshot after taking ownership so an older open store cannot
