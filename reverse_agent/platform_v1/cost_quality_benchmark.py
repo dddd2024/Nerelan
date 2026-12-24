@@ -70,11 +70,12 @@ def _non_additive(rows: Sequence[Any]) -> bool:
         if status not in ('OBSERVED', 'PARTIAL'):
             return True
         kind, source = getattr(row, 'source_kind', None), getattr(row, 'source_id', None)
-        if kind not in {'native_summary', 'magpie_measured', 'assistant_message', 'step_finish'} or not source:
+        if kind not in {'native_summary', 'magpie_measured', 'assistant_message', 'step_finish'} or not isinstance(source, str) or not source:
             return True
         if not getattr(row, 'role', None):
             return True
-        key = (row.role, kind, source)
+        # Roles do not establish independent usage for the same producer receipt.
+        key = (kind, source)
         if key in identities:
             return True
         identities.add(key)
@@ -82,10 +83,18 @@ def _non_additive(rows: Sequence[Any]) -> bool:
     # Aggregate meters may already include every other receipt in this execution.
     if kinds & {'native_summary', 'magpie_measured'} and len(identities) > 1:
         return True
-    for role, kind, source in identities:
+    for kind, source in identities:
+        # Numeric fingerprints can change for one call. A lone row needs no addition.
+        if len(identities) > 1 and source.startswith('derived-'):
+            return True
         if kind == 'step_finish':
             message, _, part = source.rpartition(':')
-            if not message or not part or (role, 'assistant_message', message) in identities:
+            if not message or not part or ('assistant_message', message) in identities:
+                return True
+            # Without messageID the producer can hash the part ID for both fields.
+            if len(identities) > 1 and (part.startswith('derived-') or (
+                message.startswith('msg-') and part == 'part-' + message[4:]
+            )):
                 return True
     return False
 

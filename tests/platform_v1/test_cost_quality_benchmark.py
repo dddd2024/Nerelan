@@ -281,3 +281,50 @@ def test_absent_counter_is_not_priced_zero():
                            delivery_task_id="task", wall_seconds=1, verification_seconds=0, coordination_seconds=0)
     assert report["usage"]["cost_micro_units"]["known_total"] is None
     assert report["usage"]["input_units"]["known_total"] == 0
+
+
+@pytest.mark.parametrize("first, second, role, separate, expected", [
+    ({}, {}, "executor", False, None),
+    ({"messageID": "a"}, {"messageID": "b"}, "executor", False, None),
+    ({"id": "p1"}, {"id": "p2"}, "executor", False, None),
+    ("a", "a", "reviewer", False, None),
+    ("a", {"messageID": "a", "id": "p2"}, "reviewer", False, None),
+    ({"messageID": "a", "id": "p1"}, {"messageID": "a", "id": "p1"}, "reviewer", False, None),
+    ("a", "b", "reviewer", False, 50),
+    ("a", "a", "executor", True, 50),
+    ({"messageID": "a", "id": "p1"}, {"messageID": "a", "id": "p2"}, "executor", False, 50),
+], ids=["derived-message", "derived-part", "part-as-message", "cross-role-message",
+        "cross-role-summary-step", "cross-role-step", "distinct-messages", "distinct-executions", "distinct-parts"])
+def test_producer_receipt_independence(first, second, role, separate, expected):
+    from reverse_agent.platform_v1.opencode_evidence import _usage_candidate
+    from reverse_agent.platform_v1.run_store import TaskStore
+
+    store = TaskStore(":memory:")
+    tasks = []
+    try:
+        for units, identity, actor in [(20, first, "executor"), (30, second, role)]:
+            if not tasks or separate:
+                tasks.append(store.create_task(title="fixture", executor_kind="opencode", branch=CONTRACT.base_commit,
+                                               repository="o/r", binding_ref="fixture"))
+            message = isinstance(identity, str) or identity == {}
+            value = {"id": identity} if isinstance(identity, str) else dict(identity)
+            value.update(tokens={"input": units, "output": 0, "reasoning": 0, "cache": {"read": 0, "write": 0}},
+                         cost=0.000001)
+            receipt = _usage_candidate(value, source_kind="assistant_message" if message else "step_finish",
+                                       fallback_model_id="fixture/model")
+            receipt.pop("message_identity")
+            task = tasks[-1]
+            store.append_usage_observation(task.id, observation_id=f"obs-{units}", execution_id=task.execution_id,
+                                           role=actor, **receipt)
+        store._conn.execute("PRAGMA query_only=ON")
+        report = summarize_arm(store, contract=CONTRACT, arm="A", task_ids=[t.id for t in tasks],
+                               delivery_task_id=task.id, wall_seconds=1, verification_seconds=0, coordination_seconds=0)
+    finally:
+        store._conn.close()
+    assert sorted(r["input_units"] for r in report["usage_rows"]) == [20, 30]
+    assert report["usage"]["input_units"]["known_total"] == expected
+    assert report["usage"]["input_units"]["listed_observations_total"] == expected
+    assert report["usage"]["cost_micro_units"]["known_total"] == (2 if expected else None)
+    assert report["non_additive_tasks"] == ([] if expected else [task.id])
+    assert all(metric["total"] is None for metric in report["usage"].values())
+    assert report["cash_cost"] is report["quota_units"] is None
