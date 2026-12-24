@@ -1,4 +1,6 @@
 """Benign relocation of temporary linked worktrees at Save boundaries."""
+import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -36,6 +38,17 @@ def test_worktree_relocation(tmp_path, monkeypatch, boundary):
     wt = tmp_path / "wt"
     args = ["worktree", "add", "--detach"]
     if boundary == "relative":
+        help_result = subprocess.run(
+            ["git", "worktree", "add", "-h"], cwd=repo, env={**os.environ, "LC_ALL": "C"},
+            capture_output=True, timeout=10,
+        )
+        # Git 2.52 exits 129 for help, while 2.56 exits 0.
+        assert help_result.returncode in (0, 129) and not help_result.stderr, help_result
+        usage = help_result.stdout
+        assert usage.startswith(b"usage: git worktree add "), usage
+        assert b"--detach" in usage and b"--checkout" in usage, usage
+        if b"--relative-paths" not in usage.replace(b"--[no-]", b"--").split():
+            pytest.skip("git worktree add does not support --relative-paths")
         args.append("--relative-paths")
     _git([*args, str(wt), "HEAD"], repo)
     if boundary == "relative":
