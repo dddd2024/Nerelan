@@ -16,7 +16,7 @@ import re
 import subprocess
 import time
 import uuid
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 from .run_store import TaskStore, TaskStoreError
 
@@ -70,6 +70,7 @@ class LocalDeliveryResult:
     changed_files: tuple[str, ...] = ()
     validations: tuple[ValidationCommandOutcome, ...] = ()
     first_version: bool = False
+    not_updated_digest: str = ""
 
 
 def _run_git(
@@ -123,6 +124,138 @@ def _status_paths(worktree: Path) -> list[str]:
     return paths
 
 
+def _detached_at(wt: Path, head: str) -> bool:
+    current = _run_git(["rev-parse", "HEAD"], cwd=wt)
+    return (current.returncode == 0 and current.stdout.strip() == head
+            and _run_git(["symbolic-ref", "-q", "HEAD"], cwd=wt).returncode == 1)
+
+
+def _automatic_commit_supported(wt: Path) -> bool:
+    """Do not silently bypass the project's Git workflow with plumbing."""
+    hooks = ("pre-commit", "prepare-commit-msg", "commit-msg", "post-commit", "post-index-change")
+    try:
+        version = _run_git(["--version"], cwd=wt)
+        match = re.match(r"git version (\d+)\.(\d+)", version.stdout)
+        if version.returncode or not match:
+            return False
+        release = tuple(map(int, match.groups()))
+        if release < (2, 27):
+            return False
+        signing = _run_git(["config", "--bool", "--get", "commit.gpgsign"], cwd=wt)
+        if signing.returncode != 1 and (signing.returncode or signing.stdout.strip() != "false"):
+            return False
+        paths = ["hooks/" + name for name in hooks] + [
+            "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer", "index.lock",
+        ]
+        resolved = _run_git(["rev-parse", *(arg for path in paths for arg in ("--git-path", path))],
+                            cwd=wt, text=False)
+        lines = resolved.stdout.splitlines()
+        if resolved.returncode or len(lines) != len(paths):
+            return False
+        for i, raw in enumerate(lines):
+            path = wt / os.fsdecode(raw)
+            try:
+                path.stat()
+            except FileNotFoundError:
+                continue
+            if i >= len(hooks) or os.name == "nt" or os.access(path, os.X_OK):
+                return False
+        if release >= (2, 54):
+            for name in hooks:
+                configured = _run_git(["hook", "list", name], cwd=wt)
+                if configured.returncode or configured.stdout.strip():
+                    return False
+        return True
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return False
+
+
+def _publish_detached(wt: Path, old: str, new: str) -> str:
+    """Prepare locks HEAD; check its type under that lock, then decide once."""
+    # A file permits bounded polling on Windows without select() on pipes.
+    # Do not wait for a hook's inherited output pipe to close.
+    import tempfile
+
+    requested = False
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "acks"
+            with path.open("wb") as output, path.open("rb") as ack:
+                proc = subprocess.Popen(["git", "update-ref", "--stdin"], cwd=wt,
+                                        stdin=subprocess.PIPE, stdout=output, stderr=subprocess.DEVNULL)
+                assert proc.stdin is not None
+                try:
+                    proc.stdin.write(f"start\noption no-deref\nupdate HEAD {new} {old}\nprepare\n".encode("ascii"))
+                    proc.stdin.flush()
+                    deadline = time.monotonic() + 10
+                    expected = b"start: ok\nprepare: ok\n"
+                    received = b""
+                    while received != expected:
+                        received += ack.read(128)
+                        if not expected.startswith(received) or time.monotonic() >= deadline or proc.poll() is not None:
+                            return "delivery_ref_not_updated"
+                        if received != expected:
+                            time.sleep(0.02)
+                    requested = _detached_at(wt, old)
+                    proc.stdin.write(b"commit\n" if requested else b"abort\n")
+                    proc.stdin.close()
+                    rc = proc.wait(timeout=10)
+                    if not requested:
+                        return "delivery_ref_not_updated"
+                    if rc or ack.read() != b"commit: ok\n" or not _detached_at(wt, new):
+                        return "delivery_ref_uncertain"
+                    return ""
+                finally:
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait(timeout=5)
+                    proc.stdin.close()
+    except (OSError, subprocess.SubprocessError):
+        return "delivery_ref_uncertain" if requested else "delivery_ref_not_updated"
+
+
+def _delivery_tree(wt: Path, head: str, changed: Sequence[str]) -> str:
+    """Project literal paths without touching the task index or adding new reports."""
+    import tempfile
+
+    try:
+        with tempfile.TemporaryDirectory() as scratch:
+            env = {**os.environ, "GIT_INDEX_FILE": str(Path(scratch) / "index")}
+
+            def git(*args: str) -> bytes:
+                return subprocess.run(
+                    ["git", *args], cwd=wt, env=env, stdin=subprocess.DEVNULL,
+                    capture_output=True, timeout=60, check=True,
+                ).stdout
+
+            if not _detached_at(wt, head):
+                return ""
+            git("read-tree", head)
+            if changed:
+                # update-index takes literal file names, including ignored
+                # additions, symlinks and gitlinks. It never adds a subtree.
+                git("update-index", "--add", "--remove", "--", *changed)
+            # Also reject edits outside the original path list: a later check
+            # could otherwise pass against tracked inputs absent from the commit.
+            other = git("diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z")
+            if other:  # Even a runtime file already in HEAD is part of the checked tree.
+                return ""
+            return git("write-tree").decode("ascii").strip()
+    except (OSError, UnicodeError, subprocess.SubprocessError):
+        return ""
+
+
+def _record_check(store: TaskStore, task_id: str, outcome: ValidationCommandOutcome) -> None:
+    store.add_evidence(
+        task_id,
+        category="ValidationCommand",
+        label=" ".join(outcome.command)[:120],
+        value=f"rc={outcome.returncode} ({outcome.duration_ms}ms)",
+        status="PASSED" if outcome.returncode == 0 else "FAILED",
+        detail=json.dumps(outcome.to_dict(), ensure_ascii=False),
+    )
+
+
 def _git_common_dir(path: Path) -> Path | None:
     res = _run_git(["rev-parse", "--git-common-dir"], cwd=path)
     if res.returncode != 0 or not res.stdout.strip():
@@ -142,6 +275,67 @@ def _decode_excerpt(value: Any, limit: int = 1000) -> str:
     return str(value or "")[-limit:]
 
 
+def _committed_paths(wt: Path, commit_sha: str) -> tuple[str, ...]:
+    result = _run_git([
+        "--no-replace-objects", "diff-tree", "--no-commit-id", "--name-only",
+        "--no-renames", "-r", "-z", commit_sha,
+    ], cwd=wt)
+    if result.returncode or not result.stdout.endswith("\x00"):
+        return ()
+    return tuple(result.stdout[:-1].split("\x00"))
+
+
+def _resume_index_matches(wt: Path, commit_sha: str, paths: Sequence[str]) -> bool:
+    try:
+        return bool(paths) and _detached_at(wt, commit_sha) and _run_git([
+            "--no-replace-objects", "--literal-pathspecs", "diff", "--cached", "--quiet",
+            "--no-ext-diff", "--no-textconv", "--no-renames", "--ignore-submodules=none",
+            commit_sha, "--", *paths,
+        ], cwd=wt).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _location_digest(repo, wt, registered):
+    """Private host identity. Refuse aliases to a subdirectory or another checkout."""
+    from .delivery_intent import _digest
+
+    from .repository_workspace import _run_git as read_identity
+
+    def directories(root):
+        output = read_identity(root, ("rev-parse", "--show-toplevel", "--absolute-git-dir", "--git-common-dir"))
+        lines = output.splitlines()
+        if len(lines) != 3 or "\ufffd" in output:
+            raise ValueError("invalid_git_directory")
+        return tuple((root / line).resolve(strict=True) for line in lines)
+
+    def identity(path):
+        info = path.stat()
+        if not info.st_ino or not path.is_dir():
+            raise ValueError("missing_directory_identity")
+        return str(path), info.st_dev, info.st_ino
+
+    registration = registered()
+    if not registration or repo == wt:
+        raise ValueError("invalid_registered_workspace")
+    repo_root, repo_gitdir, common = directories(repo)
+    wt_root, gitdir, wt_common = directories(wt)
+    if repo_root != repo or wt_root != wt or common != wt_common or gitdir in (common, repo_gitdir):
+        raise ValueError("invalid_worktree_binding")
+    # Relative worktree backlinks are relative to their own metadata directory.
+    for root, metadata in ((wt, gitdir), (repo, repo_gitdir)):
+        if metadata != common:
+            link = (metadata / "gitdir").read_text(encoding="utf8").rstrip("\r\n")
+            if (metadata / link).resolve(strict=True) != (root / ".git").resolve(strict=True):
+                raise ValueError("invalid_worktree_binding")
+    # Main checkouts already bind their metadata via common. A registered
+    # linked checkout also needs its distinct private metadata identity.
+    paths = (repo, wt, common, gitdir)
+    if repo_gitdir != common:
+        paths += (repo_gitdir,)
+    return _digest([registration, *(identity(path) for path in paths)])
+
+
 def deliver_local_workspace(
     store: TaskStore,
     *,
@@ -156,14 +350,37 @@ def deliver_local_workspace(
     target_branch: str = "",
     validation_timeout_seconds: int = 300,
     allow_unvalidated: bool = False,
+    save_attempt_id: str = "",
+    after_not_updated: str = "",
+    registration_identity: Callable[[], tuple[str, ...]] = lambda: ("direct",),
 ) -> LocalDeliveryResult:
     """Validate an isolated detached task worktree and deliver it locally without GitHub.
 
-    Idempotent & crash-recoverable: if a prior attempt already committed this exact
-    (goal_id, task_id) delivery commit inside the detached worktree and crashed before
-    branch/patch/manifest/evidence completed, re-running resumes from that commit without
-    failing on a clean worktree or duplicating LocalDelivery evidence.
+    Replay completed receipts only. Unresolved publication needs owner reconciliation.
     """
+    from .delivery_writer import delivery_writer
+
+    with delivery_writer(store, task_id) as (error, writer):
+        if error:
+            return LocalDeliveryResult("FAILED", error, goal_id, task_id, "")
+        return _deliver_local_locked(
+            store, writer=writer, task_id=task_id, goal_id=goal_id, worktree_path=worktree_path, repo_dir=repo_dir,
+            delivery_root=delivery_root, validation_commands=validation_commands,
+            validation_profile=validation_profile, app_request=app_request, target_branch=target_branch,
+            validation_timeout_seconds=validation_timeout_seconds, allow_unvalidated=allow_unvalidated,
+            save_attempt_id=save_attempt_id, after_not_updated=after_not_updated,
+            registration_identity=registration_identity,
+        )
+
+
+def _deliver_local_locked(
+    store, *, writer, task_id, goal_id, worktree_path, repo_dir, delivery_root, validation_commands,
+    validation_profile, app_request, target_branch, allow_unvalidated, save_attempt_id,
+    after_not_updated, registration_identity, validation_timeout_seconds=300, recovery=None,
+) -> LocalDeliveryResult:
+    """Caller holds delivery_writer until all synchronous work has returned."""
+    from . import delivery_intent
+
     task = store.get_task(task_id)
     wt = Path(worktree_path).resolve()
     repo = Path(repo_dir).resolve()
@@ -237,6 +454,76 @@ def deliver_local_workspace(
     commit_msg = f"nerelan({goal_id}): deliver task {task_id}"
 
     recorded = next((ev for ev in task.evidence_refs if ev.get("category") == "LocalDelivery"), None)
+    def refused(reason, digest=""):
+        return LocalDeliveryResult("FAILED", reason, goal_id, task_id, task.repository,
+                                   not_updated_digest=digest)
+
+    def location_now():
+        try:
+            return _location_digest(repo, wt, registration_identity)
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            return None
+
+    if not delivery_intent.valid_request(save_attempt_id, after_not_updated):
+        return refused("invalid_save_attempt")
+    location = location_now()
+    if not location:
+        return refused("delivery_identity_changed")
+    policy_digest = delivery_intent._digest([normalized_cmds, validation_profile, app_request,
+                                      allow_unvalidated, validation_timeout_seconds, str(out_root)])
+    history = {}
+    stage, intent = delivery_intent.inspect_publication(store, task, history)
+    if recovery:
+        attempt, recovery_request, verify, expected_patch = recovery
+        if (stage != "HEAD_PUBLISHED" or not intent or delivery_intent._digest(intent) != attempt
+                or intent.get("writer") != writer or intent.get("location") != location
+                or intent.get("policy") != policy_digest or intent.get("attempt_id") != save_attempt_id
+                or intent["candidate"] != head_sha or recorded is not None):
+            return refused("delivery_recovery_unverified")
+    elif intent and "location" in intent:
+        if intent["location"] != location or intent["goal_id"] != goal_id:
+            return refused("delivery_identity_changed")
+        previous = history.get(save_attempt_id)
+        if previous:
+            outcome, prior = previous
+            if (prior["previous"] != after_not_updated or prior["ref"] != "refs/heads/" + branch
+                    # A completed no-ID legacy replay reuses its recorded checks.
+                    or ((save_attempt_id or outcome != "RECORDED") and prior["policy"] != policy_digest)):
+                return refused("delivery_identity_changed")
+            if outcome == "NOT_UPDATED":
+                if prior == intent and not _detached_at(wt, prior["old"]):
+                    return refused("delivery_identity_changed")
+                return refused("delivery_ref_not_updated" if save_attempt_id else "delivery_ref_uncertain",
+                               delivery_intent._digest(prior))
+            if outcome == "RECORDED":
+                tree_at_head = _run_git(["--no-replace-objects", "rev-parse", "HEAD^{tree}"], cwd=wt)
+                if (not _detached_at(wt, prior["candidate"]) or tree_at_head.returncode
+                        or tree_at_head.stdout.strip() != prior["tree"]):
+                    return refused("delivery_identity_changed")
+        elif (stage == "NOT_UPDATED" and save_attempt_id
+              and after_not_updated == delivery_intent._digest(intent)):
+            if not _detached_at(wt, intent["old"]):
+                return refused("delivery_identity_changed")
+            # Fresh, explicit Save only. The transaction checks this predecessor again.
+            stage = "NO_INTENT"
+        else:
+            return refused("delivery_ref_uncertain")
+    elif after_not_updated or (save_attempt_id and stage != "NO_INTENT"):
+        return refused("delivery_ref_uncertain")
+
+    if stage == "HEAD_PUBLISHED" and intent is not None:
+        if intent["goal_id"] != goal_id or intent["ref"] != "refs/heads/" + branch:
+            return LocalDeliveryResult("FAILED", "delivery_identity_changed", goal_id, task_id, task.repository)
+        if intent["candidate"] == head_sha:
+            try:
+                paths = _committed_paths(wt, head_sha)
+            except (OSError, subprocess.SubprocessError):
+                paths = ()
+            if not _resume_index_matches(wt, head_sha, paths):
+                return LocalDeliveryResult("FAILED", "delivery_index_uncertain", goal_id, task_id, task.repository)
+    if not recovery and (stage not in ("NO_INTENT", "LEGACY", "RECORDED")
+                         or (recorded is None) != (stage == "NO_INTENT")):
+        return LocalDeliveryResult("FAILED", "delivery_ref_uncertain", goal_id, task_id, task.repository)
     prior_manifest = None
     outcomes: list[ValidationCommandOutcome] = []
     if recorded is not None or manifest_path.exists():
@@ -255,24 +542,56 @@ def deliver_local_workspace(
             return LocalDeliveryResult("FAILED", "delivery_manifest_invalid", goal_id, task_id, task.repository)
 
     # The commit binds the target branch before any refs or exported files are written.
-    subject = _run_git(["log", "-1", "--format=%s", "HEAD"], cwd=wt)
+    subject = _run_git(["--no-replace-objects", "log", "-1", "--format=%s", head_sha], cwd=wt)
     if subject.returncode != 0:
         return LocalDeliveryResult("FAILED", "worktree_head_unavailable", goal_id, task_id, task.repository)
     resuming_commit = subject.stdout.rstrip("\n") == commit_msg
     if resuming_commit:
-        trailer = _run_git(["log", "-1", "--format=%(trailers:key=Nerelan-Delivery-Branch,valueonly)", "HEAD"], cwd=wt)
+        trailer = _run_git(["--no-replace-objects", "log", "-1", "--format=%(trailers:key=Nerelan-Delivery-Branch,valueonly)", head_sha], cwd=wt)
         original_branch = trailer.stdout.strip()
         if trailer.returncode != 0 or (not original_branch and prior_manifest is None):
             return LocalDeliveryResult("FAILED", "delivery_branch_unconfirmed", goal_id, task_id, task.repository)
         if original_branch and original_branch != branch:
             return LocalDeliveryResult("FAILED", "delivery_identity_changed", goal_id, task_id, task.repository)
+    if recovery:
+        if not resuming_commit or prior_manifest is not None:
+            return refused("delivery_recovery_unverified")
+    elif (resuming_commit or prior_manifest is not None) and recorded is None:
+        # Pre-upgrade delivery without a binding cannot authorize fresh publication.
+        return LocalDeliveryResult("FAILED", "delivery_ref_uncertain", goal_id, task_id, task.repository)
+    if recorded is not None and not resuming_commit:
+        return LocalDeliveryResult("FAILED", "delivery_identity_changed", goal_id, task_id, task.repository)
+    if recorded is None and not _automatic_commit_supported(wt):
+        return LocalDeliveryResult("FAILED", "delivery_git_manual_required", goal_id, task_id, task.repository)
     changed = () if resuming_commit else tuple(_status_paths(wt))
     if not resuming_commit and not changed:
         return LocalDeliveryResult("FAILED", "no_deliverable_changes", goal_id, task_id, task.repository)
 
+    resume_paths: tuple[str, ...] = ()
+    if resuming_commit and recorded is None:
+        # Publication may have succeeded while the path-limited index reset failed.
+        # Never rerun a configured command just to discover that uncertainty.
+        try:
+            parent = _run_git(["--no-replace-objects", "show", "-s", "--format=%P", head_sha], cwd=wt)
+            base_sha = parent.stdout.strip()
+            resume_paths = _committed_paths(wt, head_sha)
+        except (OSError, subprocess.SubprocessError):
+            return LocalDeliveryResult("FAILED", "delivery_index_uncertain", goal_id, task_id, task.repository)
+        if (parent.returncode or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", base_sha)
+                or not resume_paths or any(not path or _is_runtime_ignored_path(path) for path in resume_paths)
+                or not _resume_index_matches(wt, head_sha, resume_paths)):
+            return LocalDeliveryResult("FAILED", "delivery_index_uncertain", goal_id, task_id, task.repository)
+
     # 1. Run deterministic validation commands and persist ValidationCommand evidence.
-    checked_tree = ""
+    legacy = recorded is None and not validation_profile and bool(normalized_cmds)
+    checked_tree = _delivery_tree(wt, head_sha, changed) if legacy else ""
+    if legacy and not checked_tree:
+        return LocalDeliveryResult("FAILED", "delivery_identity_changed", goal_id, task_id, task.repository)
     for cmd in normalized_cmds if recorded is None else ():
+        if recovery:
+            verify()
+        if resume_paths and outcomes and not _resume_index_matches(wt, head_sha, resume_paths):
+            return LocalDeliveryResult("FAILED", "delivery_index_uncertain", goal_id, task_id, task.repository)
         t0 = time.monotonic()
         trials = ()
         if validation_profile == "offline_html":
@@ -313,15 +632,26 @@ def deliver_local_workspace(
         dur_ms = int((time.monotonic() - t0) * 1000)
         outcome = ValidationCommandOutcome(cmd, rc, dur_ms, out_ex, err_ex, trials)
         outcomes.append(outcome)
+        # Stop on a successful command that changed the checked inputs.
+        # Defer an all-pass batch until commit and index verification.
+        if rc == 0 and not _automatic_commit_supported(wt):
+            return LocalDeliveryResult("FAILED", "delivery_git_manual_required", goal_id, task_id, task.repository)
+        if rc == 0 and resuming_commit and validation_profile:
+            # A retried profile pass also waits for index verification.
+            continue
+        if legacy and rc == 0:
+            if _delivery_tree(wt, head_sha, changed) != checked_tree:
+                return LocalDeliveryResult("FAILED", "delivery_identity_changed", goal_id, task_id, task.repository)
+            continue
         try:
-            store.add_evidence(
-                task_id,
-                category="ValidationCommand",
-                label=" ".join(cmd)[:120],
-                value=f"rc={rc} ({dur_ms}ms)",
-                status="PASSED" if rc == 0 else "FAILED",
-                detail=json.dumps(outcome.to_dict(), ensure_ascii=False),
-            )
+            if legacy and rc != 0:
+                # Individual exit results only. A failed batch certifies no tree
+                # and cannot create a LocalDelivery receipt.
+                with store._validation_evidence_batch():
+                    for check in outcomes:
+                        _record_check(store, task_id, check)
+            else:
+                _record_check(store, task_id, outcome)
         except TaskStoreError:
             return LocalDeliveryResult(
                 "FAILED",
@@ -332,6 +662,12 @@ def deliver_local_workspace(
                 validations=tuple(outcomes),
             )
         if rc != 0:
+            # Keep the observed exits, but a failed command cannot clear index uncertainty.
+            if resume_paths and not _resume_index_matches(wt, head_sha, resume_paths):
+                return LocalDeliveryResult(
+                    "FAILED", "delivery_index_uncertain", goal_id, task_id, task.repository,
+                    validations=tuple(outcomes),
+                )
             return LocalDeliveryResult(
                 "FAILED",
                 "app_trial_incomplete" if trials else "validation_command_failed",
@@ -344,24 +680,26 @@ def deliver_local_workspace(
     # 2. Commit new changes (or reuse the already-committed delivery commit on crash recovery).
     if resuming_commit:
         commit_sha = head_sha
-        parent_res = _run_git(["rev-parse", "HEAD~1"], cwd=wt)
-        base_sha = parent_res.stdout.strip() if parent_res.returncode == 0 else ""
+        if recorded is not None:
+            parent_res = _run_git(["--no-replace-objects", "rev-parse", f"{commit_sha}~1"], cwd=wt)
+            base_sha = parent_res.stdout.strip() if parent_res.returncode == 0 else ""
     else:
         base_sha = head_sha
-        add_res = _run_git(["--literal-pathspecs", "add", "-A", "--", *changed], cwd=wt)
-        if add_res.returncode != 0:
-            return LocalDeliveryResult(
-                "FAILED",
-                "git_stage_failed",
-                goal_id,
-                task_id,
-                task.repository,
-                changed_files=changed,
-                validations=tuple(outcomes),
-            )
-
-        diff_check = _run_git(["--literal-pathspecs", "diff", "--cached", "--check", "--", *changed], cwd=wt)
-        if diff_check.returncode != 0:
+        tree = _delivery_tree(wt, head_sha, changed)
+        if not tree or ((legacy or validation_profile) and tree != checked_tree):
+            return LocalDeliveryResult("FAILED", "delivery_identity_changed", goal_id, task_id, task.repository)
+        # Treat CR as part of CRLF only when Git has no configured whitespace policy.
+        # Keep the override local to this check so path attributes still take precedence.
+        try:
+            policy = _run_git(["config", "--get", "core.whitespace"], cwd=wt)
+            extra = ["-c", "core.whitespace=cr-at-eol"] if policy.returncode == 1 else []
+            clean = policy.returncode in (0, 1) and _run_git(
+                [*extra, "diff", "--check", head_sha, tree],
+                cwd=wt,
+            ).returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            clean = False
+        if not clean:
             return LocalDeliveryResult(
                 "FAILED",
                 "git_diff_check_failed",
@@ -377,44 +715,26 @@ def deliver_local_workspace(
             commit_args += ["-c", "user.name=Nerelan"]
         if _run_git(["config", "--get", "user.email"], cwd=wt).returncode != 0:
             commit_args += ["-c", "user.email=nerelan@local"]
-        commit_res = _run_git(
-            ["--literal-pathspecs", *commit_args, "commit", "--only", "-m", commit_msg,
-             "-m", f"Nerelan-Delivery-Branch: {branch}", "--", *changed],
-            cwd=wt,
-        )
-        if commit_res.returncode != 0:
-            return LocalDeliveryResult(
-                "FAILED",
-                "git_commit_failed",
-                goal_id,
-                task_id,
-                task.repository,
-                changed_files=changed,
-                validations=tuple(outcomes),
-            )
+        # Build and verify an unreachable object. No commit hooks or branch
+        # dereference can occur between checking its tree and publishing it.
+        trailer_text = f"Nerelan-Delivery-Branch: {branch}"
+        candidate = _run_git([*commit_args, "commit-tree", tree, "-p", head_sha,
+                              "-m", commit_msg, "-m", trailer_text], cwd=wt)
+        commit_sha = candidate.stdout.strip()
+        if candidate.returncode or not re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", commit_sha):
+            return LocalDeliveryResult("FAILED", "git_commit_failed", goal_id, task_id, task.repository)
+        metadata = _run_git(["--no-replace-objects", "show", "-s", "--format=%T%n%P%n%B", commit_sha], cwd=wt)
+        if metadata.returncode or metadata.stdout.rstrip("\n") != f"{tree}\n{head_sha}\n{commit_msg}\n\n{trailer_text}":
+            return LocalDeliveryResult("FAILED", "delivery_identity_changed", goal_id, task_id, task.repository)
 
-        new_head = _run_git(["rev-parse", "HEAD"], cwd=wt)
-        if new_head.returncode != 0 or not new_head.stdout.strip():
-            return LocalDeliveryResult("FAILED", "commit_sha_unavailable", goal_id, task_id, task.repository)
-        commit_sha = new_head.stdout.strip()
-
-    # A hook may have changed staged bytes, or a retry tested uncommitted edits on
-    # top of the saved delivery commit. Never publish either as the tested version.
-    if validation_profile and recorded is None:
-        actual = _run_git(["rev-parse", f"{commit_sha}^{{tree}}"], cwd=wt)
+    if resuming_commit and (validation_profile or legacy) and recorded is None:
+        actual = _run_git(["--no-replace-objects", "rev-parse", f"{commit_sha}^{{tree}}"], cwd=wt)
         if not checked_tree or actual.returncode or actual.stdout.strip() != checked_tree:
-            return LocalDeliveryResult(
-                "FAILED", "delivery_identity_changed", goal_id, task_id, task.repository,
-                commit_sha=commit_sha, validations=tuple(outcomes),
-            )
+            return LocalDeliveryResult("FAILED", "delivery_identity_changed", goal_id, task_id, task.repository)
 
-    names_res = _run_git(
-        ["diff-tree", "--no-commit-id", "--name-only", "--no-renames", "-r", "-z", commit_sha], cwd=wt,
-    )
-    committed_paths = tuple(path for path in names_res.stdout.split("\x00") if path)
+    committed_paths = resume_paths or _committed_paths(wt, commit_sha)
     if (
-        names_res.returncode != 0
-        or not base_sha
+        not base_sha
         or not committed_paths
         or any(_is_runtime_ignored_path(path) for path in committed_paths)
         or (not resuming_commit and not set(committed_paths).issubset(changed))
@@ -427,10 +747,65 @@ def deliver_local_workspace(
             "FAILED", "invalid_delivery_commit_paths", goal_id, task_id, task.repository,
             commit_sha=commit_sha, validations=tuple(outcomes),
         )
+    if resuming_commit and recorded is None:
+        # A check may have changed staging since preflight.
+        if not _resume_index_matches(wt, commit_sha, committed_paths):
+            return LocalDeliveryResult("FAILED", "delivery_index_uncertain", goal_id, task_id, task.repository)
+    def published_here():
+        # Boundary checks only. Never reset or roll back a replacement tree.
+        try:
+            return location_now() == location and _detached_at(wt, commit_sha)
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    if not resuming_commit:
+        if location_now() != location or not _detached_at(wt, head_sha):
+            return refused("delivery_identity_changed")
+        attempt = store._reserve_local_delivery(
+            task, goal_id=goal_id, branch=branch, old=head_sha, candidate=commit_sha, tree=tree,
+            location=location, writer=writer, attempt_id=save_attempt_id, previous=after_not_updated, policy=policy_digest,
+        )
+        if not attempt:
+            return LocalDeliveryResult("FAILED", "delivery_ref_uncertain", goal_id, task_id, task.repository)
+        # On drift after reservation leave the intent unresolved, never publish.
+        if location_now() != location:
+            return refused("delivery_identity_changed")
+        reason = _publish_detached(wt, head_sha, commit_sha)
+        if not delivery_intent.observe(store, task, attempt, reason):
+            return LocalDeliveryResult("FAILED", "delivery_ref_uncertain", goal_id, task_id, task.repository)
+        if reason:
+            return refused(reason, attempt if reason == "delivery_ref_not_updated" else "")
+        if not published_here():
+            return refused("delivery_identity_changed")
+        # Path-limited reset updates only these index entries, never HEAD or
+        # files. Preserve unrelated staged runtime files. Never rewind a ref.
+        try:
+            synced = _run_git(["--literal-pathspecs", "reset", "-q", commit_sha, "--", *changed], cwd=wt)
+            if synced.returncode:
+                return LocalDeliveryResult("FAILED", "delivery_index_uncertain", goal_id, task_id, task.repository)
+        except (OSError, subprocess.SubprocessError):
+            return LocalDeliveryResult("FAILED", "delivery_index_uncertain", goal_id, task_id, task.repository)
+    if not published_here():
+        return refused("delivery_identity_changed")
     changed = committed_paths
+
+    if recovery:
+        verify()
+    if legacy or (resuming_commit and recorded is None and validation_profile):
+        try:
+            for outcome in outcomes:
+                _record_check(store, task_id, outcome)
+        except TaskStoreError:
+            return LocalDeliveryResult(
+                "FAILED", "validation_evidence_persist_failed", goal_id, task_id, task.repository,
+                commit_sha=commit_sha, validations=tuple(outcomes),
+            )
 
     # 3. Create non-destructive local delivery branch in repo_dir (never clobber an existing branch).
     existing_ref = _run_git(["rev-parse", "--verify", "--quiet", f"refs/heads/{branch}"], cwd=repo)
+    explicit_replay = recorded is not None and bool(save_attempt_id)
+    if explicit_replay and (existing_ref.returncode or existing_ref.stdout.strip() != commit_sha):
+        return refused("delivery_identity_changed")
     if existing_ref.returncode == 0 and existing_ref.stdout.strip():
         if existing_ref.stdout.strip() != commit_sha:
             return LocalDeliveryResult(
@@ -444,7 +819,11 @@ def deliver_local_workspace(
                 validations=tuple(outcomes),
             )
     else:
-        branch_res = _run_git(["branch", branch, commit_sha], cwd=repo)
+        if not published_here():
+            return refused("delivery_identity_changed")
+        if recovery:
+            verify()
+        branch_res = _run_git(["update-ref", "--no-deref", f"refs/heads/{branch}", commit_sha, "0" * len(commit_sha)], cwd=repo)
         if branch_res.returncode != 0:
             return LocalDeliveryResult(
                 "FAILED",
@@ -486,11 +865,31 @@ def deliver_local_workspace(
         "manifest_path": str(manifest_path),
         "validations": [o.to_dict() for o in outcomes],
     }
+    if recovery:
+        manifest["recovery_request"] = recovery_request
     manifest_bytes = (json.dumps(manifest, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
     try:
-        _atomic_write_bytes(patch_path, patch_res.stdout)
-        _atomic_write_bytes(manifest_path, manifest_bytes)
+        if recovery:
+            from .delivery_recovery import install, _file
+            verify(True)
+            if patch_res.stdout != expected_patch:
+                return refused("delivery_identity_changed")
+            install(patch_path, expected_patch)
+            verify(True)
+            install(manifest_path, manifest_bytes)
+        elif explicit_replay:
+            if patch_path.read_bytes() != patch_res.stdout or manifest_path.read_bytes() != manifest_bytes:
+                return refused("delivery_identity_changed")
+        else:
+            if not published_here():
+                return refused("delivery_identity_changed")
+            _atomic_write_bytes(patch_path, patch_res.stdout)
+            if not published_here():
+                return refused("delivery_identity_changed")
+            _atomic_write_bytes(manifest_path, manifest_bytes)
     except OSError:
+        if explicit_replay:
+            return refused("delivery_identity_changed")
         return LocalDeliveryResult(
             "FAILED", "delivery_artifact_write_failed", goal_id, task_id, task.repository,
             branch=branch, commit_sha=commit_sha, changed_files=changed, validations=tuple(outcomes),
@@ -499,14 +898,13 @@ def deliver_local_workspace(
     # 5. Persist durable LocalDelivery evidence on TaskStore (idempotent, NEVER swallowed on error).
     if recorded is None:
         try:
-            store.add_evidence(
-                task_id,
-                category="LocalDelivery",
-                label=branch,
-                value=commit_sha,
-                status="DELIVERED",
-                detail=json.dumps(manifest, ensure_ascii=False),
-            )
+            if not published_here():
+                return refused("delivery_identity_changed")
+            if recovery:
+                verify(True)
+                if _file(patch_path) != expected_patch or _file(manifest_path) != manifest_bytes:
+                    return refused("delivery_identity_changed")
+            delivery_intent.finish(store, task, attempt, manifest)
         except TaskStoreError:
             return LocalDeliveryResult(
                 "FAILED",
