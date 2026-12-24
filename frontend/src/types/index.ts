@@ -138,6 +138,7 @@ export interface Task {
   goalId?: string;
   windowId?: string;
   hasLocalDraft?: boolean;
+  draftCapture?: "captured_empty" | "captured_partial" | "unknown";
   desktopStop?: "available" | "stopping";
   executionId?: string;
   failureClassification?: string;
