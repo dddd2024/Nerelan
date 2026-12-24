@@ -3,13 +3,13 @@ from __future__ import annotations
 import subprocess
 import sys
 
-from reverse_agent.platform_v1 import claude_protocol, codex_protocol, opencode_executor
+from reverse_agent.platform_v1 import claude_protocol, codex_protocol, opencode_evidence, opencode_executor
 from reverse_agent.platform_v1 import executor_output_redaction as redaction
 
 
 def test_existing_adapter_imports_still_use_the_same_redaction() -> None:
     assert opencode_executor.redact_secrets is codex_protocol.redact_secrets is redaction.redact_secrets
-    assert opencode_executor.redact_event is redaction.redact_event
+    assert opencode_executor.redact_event is opencode_evidence.redact_event is redaction.redact_event
     assert codex_protocol.redact_event is claude_protocol.redact_event is redaction.redact_event
     assert codex_protocol.public_text is claude_protocol.public_text is redaction.public_text
     assert opencode_executor.MAX_EVIDENCE_STRING_LEN == redaction.MAX_EVIDENCE_STRING_LEN
@@ -40,6 +40,19 @@ prefix = "reverse_agent.platform_v1."
 for adapter in ("opencode_executor", "opencode_server_transport", "codex_protocol",
                 "codex_executor", "claude_protocol", "claude_executor"):
     assert prefix + adapter not in sys.modules, adapter
+"""
+    result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=20)
+    assert result.returncode == 0, result.stderr
+
+
+def test_protocol_redaction_does_not_import_opencode() -> None:
+    code = """
+import sys
+from reverse_agent.platform_v1 import claude_protocol, codex_protocol, opencode_evidence
+for source in (claude_protocol, codex_protocol, opencode_evidence):
+    assert source.redact_event({"cookie": "fixture"}) == {"cookie": "[REDACTED]"}
+for name in ("opencode_executor", "opencode_server_transport"):
+    assert "reverse_agent.platform_v1." + name not in sys.modules
 """
     result = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=20)
     assert result.returncode == 0, result.stderr

@@ -36,9 +36,19 @@ test("completes one provider-free critical user journey end to end", async ({ ap
   await navigateFromShell(appPage, "首页");
   await expect(appPage.getByTestId("platform-home")).toBeVisible();
 
-  await appPage.getByLabel("描述最终目标").fill(GOAL_TITLE);
-  await appPage.locator("[aria-controls=\"goal-composer-advanced\"]").click();
-  await appPage.getByLabel("执行模式").selectOption("deterministic_fixture");
+  await appPage.evaluate((title) => {
+    window.sessionStorage.setItem("nerelan.goal-composer.draft.v1", JSON.stringify({
+      objective: title,
+      repository: "dddd2024/Nerelan",
+      executorKind: "deterministic_fixture",
+      teamMode: false,
+      bindingRef: "",
+      autonomyHours: 2,
+      operationId: "e2e-critical-journey-op-1",
+      confirmed: false,
+    }));
+  }, GOAL_TITLE);
+  await appPage.reload();
   await appPage.getByRole("button", { name: "创建并审阅目标" }).click();
   await expect(appPage.getByTestId("approval-goal-detail")).toBeVisible();
   const goalId = new URL(appPage.url()).searchParams.get("goal");

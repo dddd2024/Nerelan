@@ -10,6 +10,7 @@ subscription usage is never converted into an invented dollar cost.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from typing import Any, Callable
 
@@ -211,7 +212,19 @@ class ClaudeStreamJson:
                 raw_result = event.get("result")
                 if not raw_result and isinstance(event.get("structured_output"), (dict, list)):
                     raw_result = json.dumps(event["structured_output"])
-                self.turn.final_text = public_text(raw_result, 64 * 1024)
+                redacted_plus = public_text(raw_result, 64 * 1024 + 4)
+                redacted_bytes = redacted_plus.encode("utf-8")
+                was_truncated = len(redacted_bytes) > 64 * 1024
+                self.turn.final_text = (redacted_bytes[:64 * 1024].decode("utf-8", errors="ignore")
+                                        if was_truncated else redacted_plus)
+                self.turn.final_text_truncated = was_truncated
+                if isinstance(raw_result, str):
+                    raw_bytes = raw_result.encode("utf-8", errors="replace")
+                    self.turn.final_text_raw_bytes = len(raw_bytes)
+                    self.turn.final_text_raw_digest = hashlib.sha256(raw_bytes).hexdigest()
+                else:
+                    self.turn.final_text_raw_bytes = None
+                    self.turn.final_text_raw_digest = ""
             else:
                 reason = subtype if isinstance(subtype, str) and subtype.replace("_", "").isalnum() else "error"
                 if reason == "success":
@@ -222,14 +235,18 @@ class ClaudeStreamJson:
                 result_text = public_text(event.get("result"), 500)
                 failure_texts = (detail, result_text)
                 detail = public_text("\n".join(text for text in failure_texts if text), 500)
-                from .model_availability import availability_error, provider_overloaded
-                unavailable = availability_error(json.dumps(event))
-                from .model_availability import no_credits_error
+                from .model_availability import availability_error, no_credits_error, provider_access_failure, provider_overloaded
+                access = (provider_access_failure(event.get("error"), native="claude_code")
+                          or provider_access_failure({"status": event.get("api_error_status"), "message": result_text},
+                                                     native="claude_code"))
+                unavailable = availability_error(detail)
                 if any(usage_limit_hit(text) for text in failure_texts):
                     self.turn.failure_classification = "claude_code_usage_limit"
                 elif any(no_credits_error(text) for text in failure_texts):
                     # An upstream out of credits is quota evidence, never a capability failure.
                     self.turn.failure_classification = "quota_exhausted"
+                elif access:
+                    self.turn.failure_classification = access
                 elif unavailable:
                     self.turn.failure_classification = "MODEL_UNAVAILABLE:" + unavailable
                 elif provider_overloaded(detail) or provider_overloaded(reason):

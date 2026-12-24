@@ -354,10 +354,13 @@ class CredentialRelayManager:
 # minute-scale (e.g. SenseNova "inference exceeds tpm/rpm limit"), while OpenCode ends the
 # whole attempt on a 429 it cannot retry long enough. Before any byte reaches the client
 # the relay waits what the upstream asks for, inside OpenCode's 120 s header timeout.
-RATE_LIMIT_MAX_RETRIES = 2
-RATE_LIMIT_WAIT_BUDGET_SECONDS = 60.0
-RATE_LIMIT_DEFAULT_WAIT_SECONDS = 20.0
-RATE_LIMIT_MIN_WAIT_SECONDS = 5.0
+# Fast-fail budget for upstream 429s: allow at most one brief retry inside a
+# tight wall-clock cap so free/rate-limited models surface api_error_429 quickly
+# instead of stalling a task until the 600 s executor timeout.
+RATE_LIMIT_MAX_RETRIES = 1
+RATE_LIMIT_WAIT_BUDGET_SECONDS = 20.0
+RATE_LIMIT_DEFAULT_WAIT_SECONDS = 8.0
+RATE_LIMIT_MIN_WAIT_SECONDS = 2.0
 # OpenCode's headerTimeout is 120 s; a retried request must answer before it.
 CLIENT_HEADER_DEADLINE_SECONDS = 115.0
 
