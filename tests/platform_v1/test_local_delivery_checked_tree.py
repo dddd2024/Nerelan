@@ -19,6 +19,49 @@ def git(root, *args):
     return subprocess.check_output(["git", *args], cwd=root, text=True).strip()
 
 
+@pytest.mark.parametrize(("code", "out", "err", "allowed"), [
+    (1, "", "warning: no hooks found for event 'post-index-change'\n", True),
+    (0, "configured\n", "", False),
+    (0, "disabled\tconfigured\n", "", False),
+    (0, "", "", False),
+    (1, "", "", False),
+    (1, "", "warning: no hooks found for event 'pre-commit'\n", False),
+    (1, "", "warning: no hooks found for event 'post-index-change'\nextra\n", False),
+    (1, " ", "warning: no hooks found for event 'post-index-change'\n", False),
+    (128, "", "warning: no hooks found for event 'post-index-change'\n", False),
+])
+def test_hook_list_requires_exact_absence(tmp_path, monkeypatch, code, out, err, allowed):
+    from reverse_agent.platform_v1 import local_delivery
+
+    git(tmp_path, "init")
+    run = local_delivery._run_git
+    seen = []
+
+    def probe(args, **kwargs):
+        if args == ["--version"]:
+            return subprocess.CompletedProcess(args, 0, "git version 2.56.1\n", "")
+        if args[:2] != ["hook", "list"]:
+            return run(args, **kwargs)
+        name = args[2]
+        seen.append(name)
+        if name == "post-index-change":
+            return subprocess.CompletedProcess(args, code, out, err)
+        return subprocess.CompletedProcess(args, 1, "", f"warning: no hooks found for event '{name}'\n")
+
+    monkeypatch.setattr(local_delivery, "_run_git", probe)
+    assert local_delivery._automatic_commit_supported(tmp_path) is allowed
+    assert seen == ["pre-commit", "prepare-commit-msg", "commit-msg", "post-commit", "post-index-change"]
+
+
+def test_index_lock_prevents_automatic_commit(tmp_path):
+    from reverse_agent.platform_v1 import local_delivery
+
+    git(tmp_path, "init")
+    assert local_delivery._automatic_commit_supported(tmp_path)
+    (tmp_path / ".git" / "index.lock").touch()
+    assert not local_delivery._automatic_commit_supported(tmp_path)
+
+
 @pytest.mark.parametrize("case", [
     "clean", "report", "edit", "other", "restore", "hook", "dirty_resume",
     "pre-commit", "commit-msg", "prepare-commit-msg", "post-commit", "post-index-change",

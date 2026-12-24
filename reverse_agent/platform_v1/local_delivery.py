@@ -75,10 +75,12 @@ class LocalDeliveryResult:
 
 def _run_git(
     args: Sequence[str], *, cwd: Path, timeout: int = 60, text: bool = True,
+    env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str] | subprocess.CompletedProcess[bytes]:
     return subprocess.run(
         ["git", *args],
         cwd=str(cwd),
+        env=env,
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=text,
@@ -161,9 +163,12 @@ def _automatic_commit_supported(wt: Path) -> bool:
             if i >= len(hooks) or os.name == "nt" or os.access(path, os.X_OK):
                 return False
         if release >= (2, 54):
+            # Git reports an empty list as status 1 with an event-specific warning.
+            env = {**os.environ, "LC_ALL": "C", "LANGUAGE": "C"}
             for name in hooks:
-                configured = _run_git(["hook", "list", name], cwd=wt)
-                if configured.returncode or configured.stdout.strip():
+                configured = _run_git(["hook", "list", name], cwd=wt, env=env)
+                if (configured.returncode != 1 or configured.stdout != ""
+                        or configured.stderr != f"warning: no hooks found for event '{name}'\n"):
                     return False
         return True
     except (OSError, subprocess.SubprocessError, ValueError):
