@@ -863,7 +863,7 @@ def _rate_limited(retry_after=None):
     return HTTPError("http://upstream", 429, "Too Many Requests", headers, io.BytesIO(b'{"error":"tpm"}'))
 
 
-@pytest.mark.parametrize("retry_after,expected_waits", [("7", [7.0]), (None, [20.0])])
+@pytest.mark.parametrize("retry_after,expected_waits", [("7", [7.0]), (None, [8.0])])
 def test_relay_waits_out_one_rate_limit_then_returns_the_answer(monkeypatch, retry_after, expected_waits):
     from reverse_agent.model_access import credential_relay as relay_module
     answers = [_rate_limited(retry_after), "ok"]
@@ -883,9 +883,9 @@ def test_relay_waits_out_one_rate_limit_then_returns_the_answer(monkeypatch, ret
 def test_relay_returns_the_429_past_its_wait_budget_or_retries(monkeypatch):
     from urllib.error import HTTPError
     from reverse_agent.model_access import credential_relay as relay_module
-    monkeypatch.setattr(relay_module, "urlopen", lambda request, timeout: (_ for _ in ()).throw(_rate_limited("90")))
+    monkeypatch.setattr(relay_module, "urlopen", lambda request, timeout: (_ for _ in ()).throw(_rate_limited("30")))
     waits = []
-    with pytest.raises(HTTPError) as error:  # longer than the budget: answered at once
+    with pytest.raises(HTTPError) as error:  # longer than the 20 s budget: answered at once
         relay_module._urlopen_waiting_out_rate_limits(object, 5.0, sleep=waits.append)
     assert error.value.code == 429 and waits == []
     monkeypatch.setattr(relay_module, "urlopen", lambda request, timeout: (_ for _ in ()).throw(_rate_limited("1")))
@@ -968,12 +968,12 @@ def test_relay_wait_budget_counts_upstream_time_not_only_sleeps(monkeypatch):
         now[0] += seconds
     with pytest.raises(HTTPError):
         relay_module._urlopen_waiting_out_rate_limits(object, 120.0, sleep=sleep, clock=lambda: now[0])
-    assert waits == [20.0]  # 35 + 20 + 35 = 90 s: a second 40 s wait would pass the 60 s budget
+    assert waits == []  # 35 s already exceeded the 20 s fast-fail budget
 
 
 def test_relay_fallback_waits_fit_the_budget_and_retries_get_the_remaining_deadline(monkeypatch):
-    # Review of #1814 (bot P2): without Retry-After the second fallback wait must fit what
-    # is left of the budget, and a retry must not get the full upstream timeout again.
+    # Review of #1814 (bot P2): without Retry-After the retry wait fits the budget,
+    # and the retry gets half of the remaining client deadline instead of the full timeout.
     from urllib.error import HTTPError
     from reverse_agent.model_access import credential_relay as relay_module
     now = [0.0]
@@ -989,9 +989,9 @@ def test_relay_fallback_waits_fit_the_budget_and_retries_get_the_remaining_deadl
         now[0] += seconds
     with pytest.raises(HTTPError):
         relay_module._urlopen_waiting_out_rate_limits(object, 120.0, sleep=sleep, clock=lambda: now[0])
-    assert waits == [20.0, 38.0]  # 1 + 20 + 1 = 22 s spent, 38 s left of the 60 s budget
-    # Half of what is left of the 115 s client deadline: connect plus header read stay inside it.
-    assert timeouts == [120.0, 47.0, 27.5]
+    assert waits == [8.0]  # 1 retry with 8 s default wait inside the 20 s budget
+    # Half of what is left of the 115 s client deadline: (115 - 9) / 2 = 53.0
+    assert timeouts == [120.0, 53.0]
 
 
 def test_relay_never_raises_a_small_configured_timeout(monkeypatch):
@@ -1004,4 +1004,4 @@ def test_relay_never_raises_a_small_configured_timeout(monkeypatch):
     monkeypatch.setattr(relay_module, "urlopen", refuse)
     with pytest.raises(HTTPError):
         relay_module._urlopen_waiting_out_rate_limits(object, 0.5, sleep=lambda s: None)
-    assert timeouts == [0.5, 0.5, 0.5]
+    assert timeouts == [0.5] * (relay_module.RATE_LIMIT_MAX_RETRIES + 1)

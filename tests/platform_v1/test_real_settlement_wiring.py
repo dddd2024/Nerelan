@@ -2,8 +2,12 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from io import BytesIO
 import json
 from pathlib import Path
+from urllib.response import addinfourl
+
+import pytest
 
 from reverse_agent.platform_v1.autonomy import AutonomyService
 from reverse_agent.platform_v1.capability_registry import CapabilityRegistry
@@ -225,6 +229,133 @@ def test_magpie_disabled_performs_zero_network_calls(tmp_path: Path, monkeypatch
     res = reconcile_task_usage_from_magpie(store, task, env={})
     assert res == {"status": "skipped", "reason": "magpie_disabled"}
     store._conn.close()
+
+
+@pytest.fixture
+def identity_task():
+    store = TaskStore(":memory:")
+    task = store.create_task(title="filtered usage", executor_kind="opencode")
+    store.add_event(
+        task.id, event_type="EXECUTOR_COMPLETED", title="done",
+        metadata={"agent_session_id": "sess-1", "request_ids": ["rid-1", "rid-2", "sess-1"]},
+    )
+    try:
+        yield store, task
+    finally:
+        store._conn.close()
+
+
+def test_default_fetcher_queries_each_distinct_identity_with_five_second_timeout(identity_task, monkeypatch):
+    store, task = identity_task
+    calls = []
+    receipt = {
+        "rid": "rid-1", "session": "sess-1", "t": "2026-11-26T10:01:00Z", "cost": 0.045, "priced": True,
+        "in": 1000, "out": 250, "cache_read": 4000, "cache_write": 100, "reasoning": 50,
+    }
+
+    def open_request(request, timeout):
+        calls.append((request.selector, timeout))
+        if request.selector == "/api/hello":
+            payload = {"name": "magpie", "version": "fixture"}
+        else:
+            rows = [receipt] if request.selector.endswith(("&q=sess-1", "&q=rid-1")) else []
+            payload = {"offset": 0, "total": len(rows), "rows": rows}
+        return addinfourl(BytesIO(json.dumps(payload).encode()), {}, request.full_url, 200)
+
+    monkeypatch.setattr("reverse_agent.model_access.http_safe.urlopen", open_request)
+    result = reconcile_task_usage_from_magpie(store, task, env={"REVERSE_AGENT_MAGPIE": "1"})
+
+    assert calls == [
+        (path, 5.0)
+        for query in ("sess-1", "rid-1", "rid-2")
+        for path in ("/api/hello", f"/v1/magpie/usage/requests?offset=0&limit=50&q={query}")
+    ]
+    assert result["status"] == "reconciled" and result["observation_status"] == "OBSERVED"
+    assert result["requests"] == 1 and result["cost_micro_units"] == 45_000
+
+
+@pytest.mark.parametrize("priced, expected_cost", [(True, 75_000), (False, None)])
+def test_identity_queries_deduplicate_overlaps_and_require_exact_matches(identity_task, priced, expected_cost):
+    store, task = identity_task
+    calls = []
+    shared = _magpie_row()
+    rows = {
+        "sess-1": [shared, _magpie_row(rid="session-only", cost=0.01),
+                   _magpie_row(rid="unrelated", session="sess-10", cost=10.0)],
+        "rid-1": [shared],
+        "rid-2": [_magpie_row(rid="rid-2", session="other", cost=0.02, priced=priced)],
+    }
+
+    def fetch(*, base_url, query):
+        calls.append((base_url, query))
+        return {"status": "ok", "complete": True, "rows": rows[query]}
+
+    url = "http://localhost:1234"
+    result = reconcile_task_usage_from_magpie(store, task, magpie_url=url, usage_fetcher=fetch)
+    assert calls == [(url, "sess-1"), (url, "rid-1"), (url, "rid-2")]
+    assert result["status"] == "reconciled" and result["requests"] == 3
+    observation, = store.list_usage_observations(task.id)
+    assert observation.source_kind == "magpie_measured"
+    assert observation.input_units == 3000 and observation.cost_micro_units == expected_cost
+
+
+@pytest.mark.parametrize("failure, expected", [
+    ({"status": "ok", "complete": False}, {"status": "incomplete", "reason": "incomplete_gateway_coverage"}),
+    ({"status": "ok", "complete": 1}, {"status": "incomplete", "reason": "incomplete_gateway_coverage"}),
+    ({"status": "unavailable", "reason": "request_timeout"}, {"status": "unavailable", "reason": "request_timeout"}),
+    ({"status": "refused", "reason": "invalid_query"}, {"status": "unavailable", "reason": "invalid_query"}),
+])
+def test_failed_second_identity_scan_discards_first_scan(identity_task, failure, expected):
+    store, task = identity_task
+    calls = []
+
+    def fetch(**kwargs):
+        calls.append(kwargs["query"])
+        if kwargs["query"] == "sess-1":
+            return {"status": "ok", "complete": True, "rows": [_magpie_row()]}
+        return failure
+
+    assert reconcile_task_usage_from_magpie(store, task, usage_fetcher=fetch) == expected
+    assert calls == ["sess-1", "rid-1"]
+    assert store.list_usage_observations(task.id) == ()
+
+
+def test_scrubbed_rid_cannot_be_counted_across_queries(identity_task):
+    store, task = identity_task
+
+    def fetch(*, base_url, query):
+        row = _magpie_row()
+        if query == "sess-1":
+            row["rid"] = None
+        return {"status": "ok", "complete": True, "rows": [row]}
+
+    result = reconcile_task_usage_from_magpie(store, task, usage_fetcher=fetch)
+    assert result == {"status": "incomplete", "reason": "incomplete_gateway_coverage"}
+    assert store.list_usage_observations(task.id) == ()
+
+
+def test_identity_query_cap_refuses_partial_coverage_before_fetch(identity_task):
+    store, task = identity_task
+    store.add_event(task.id, event_type="EXECUTOR_COMPLETED", title="more requests",
+                    metadata={"request_ids": [f"rid-{i}" for i in range(1, 17)]})
+    result = reconcile_task_usage_from_magpie(
+        store, task, usage_fetcher=lambda **kwargs: pytest.fail("too many identities"),
+    )
+    assert result == {"status": "incomplete", "reason": "incomplete_gateway_coverage"}
+    assert store.list_usage_observations(task.id) == ()
+
+
+def test_legacy_base_url_fetcher_is_called_once_for_all_identities(identity_task):
+    store, task = identity_task
+    calls = []
+
+    def fetch(base_url):
+        calls.append(base_url)
+        return {"status": "ok", "complete": True, "rows": [_magpie_row()]}
+
+    result = reconcile_task_usage_from_magpie(store, task, env={}, usage_fetcher=fetch)
+    assert calls == ["http://127.0.0.1:3425"]
+    assert result["status"] == "reconciled" and result["cost_micro_units"] == 45_000
 
 
 def test_pool_monitor_alerts_on_exhausted_stop_reason_and_unknown_usage() -> None:
