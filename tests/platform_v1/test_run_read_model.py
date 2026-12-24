@@ -1085,3 +1085,105 @@ def test_zero_cost_requires_every_counter_to_be_measured_zero(read_model, field)
         assert summary["cost_coverage"] == "unknown"
         assert summary["total_token_units"] == (value or 0)
         assert getattr(store.list_usage_observations(task.id)[0], field) == value
+
+
+@pytest.mark.parametrize(
+    "priced,review_status", [(True, "OBSERVED"), (False, "OBSERVED"), (True, "PARTIAL")],
+)
+def test_run_keeps_reused_thread_source_records_separate(read_model, priced, review_status):
+    from reverse_agent.platform_v1.real_settlement import reconcile_task_usage_from_magpie
+
+    model, store, _ = read_model
+    old = store.create_task(title="Earlier turn", executor_kind="codex", binding_ref="fixture")
+    new = store.create_task(title="Resumed turn", executor_kind="codex", binding_ref="fixture")
+    for task in (old, new):
+        store.add_event(
+            task.id, event_type="EXECUTOR_COMPLETED", title="done",
+            metadata={
+                "agent_session_id": "shared-native-thread",
+                **({"prior_session_usage_deducted": True} if task == new else {}),
+            },
+        )
+        store.append_usage_observation(
+            task.id, observation_id=f"native-{task.id}", execution_id=task.execution_id,
+            role="executor", model_id="fixture", provider_id="fixture", source_kind="native_summary",
+            source_id=f"opaque-native-{task.id}", status="PARTIAL",
+            input_units=100, output_units=20, cache_read_units=20,
+        )
+    # Only the prior turn reported a gateway request. Its counters happen to
+    # match the new turn's native delta, and the upstream thread was reused.
+    prior_gateway_row = {
+        "rid": "earlier-request", "session": "shared-native-thread", "t_epoch": 1,
+        "input": 100, "output": 20, "cache_read": 20, "cache_write": 0, "reasoning": 0,
+        "priced": priced, "cost_usd": 0.005 if priced else None,
+    }
+    result = reconcile_task_usage_from_magpie(store, new, env={}, usage_rows=[prior_gateway_row])
+    assert result["status"] == "reconciled"
+    # Preserve an actually separate paid reviewer on the same execution.
+    store.append_usage_observation(
+        new.id, observation_id="independent-review", execution_id=new.execution_id,
+        role="reviewer", model_id="fixture", provider_id="fixture", source_kind="assistant_message",
+        source_id="different-request", status=review_status, input_units=10, output_units=10,
+        cache_read_units=0, cache_write_units=0,
+        reasoning_units=0 if review_status == "OBSERVED" else None, cost_micro_units=2000,
+    )
+    raw = store.list_usage_observations(new.id)
+    before = store._conn.total_changes
+    detail = model.run_detail(new.id)
+    usage = detail["usage"]
+    listed = {row["task_id"]: row["usage"] for row in model.list_runs()["runs"]}
+    assert listed[new.id] == usage
+    assert usage["status"] == "USAGE_UNKNOWN"
+    assert usage["cost_coverage"] == "unknown"
+    assert usage["total_token_units"] is None and usage["cost_micro_units"] is None
+    assert usage["input_units"] is None and usage["per_role"] == []
+    assert usage["observation_count"] == usage["unknown_observation_count"] == len(raw) == 3
+    assert set(usage["provenance_ids"]) == {obs.id for obs in raw}
+    evidence = detail["usage_evidence"]
+    assert evidence["state"] == "USAGE_UNRECONCILED" and evidence["positive_token_units"] is None
+    assert evidence["task_usage_records"] == 3
+    assert evidence["confirmed_numeric_records"] == (2 if review_status == "OBSERVED" else 1)
+    sources = {item["source"]: item["usage"] for item in usage["unreconciled_sources"]}
+    assert sources["native_summary"]["total_token_units"] == 140
+    assert sources["native_summary"]["cost_coverage"] == "unknown"
+    assert sources["magpie_measured"]["total_token_units"] == 140
+    assert sources["magpie_measured"]["cost_coverage"] == ("observed" if priced else "unknown")
+    assert sources["magpie_measured"]["cost_micro_units"] == (5000 if priced else 0)
+    assert sources["other"]["total_token_units"] == 20
+    assert sources["other"]["cost_micro_units"] == 2000
+    assert sources["other"]["per_role"][0]["role"] == "reviewer"
+    assert sources["other"]["cost_coverage"] == ("observed" if review_status == "OBSERVED" else "partial")
+    for breakdown in sources.values():
+        assert "provenance_ids" not in breakdown
+        assert all("provenance_ids" not in role for role in breakdown["per_role"])
+    assert "earlier-request" not in json.dumps(usage) and "shared-native-thread" not in json.dumps(usage)
+    assert store.list_usage_observations(new.id) == raw and store._conn.total_changes == before
+    assert store.usage_summary(new.id)["total_token_units"] == 300
+    assert listed[old.id]["total_token_units"] == 140
+    assert listed[old.id]["cost_coverage"] == "unknown"
+
+
+@pytest.mark.parametrize("case,tokens", [("gateway-only", 140), ("different-execution", 160), ("reviewer", 160)])
+def test_run_keeps_normal_totals_without_overlapping_executor_sources(read_model, case, tokens):
+    model, store, _ = read_model
+    task = store.create_task(title="separate observations", executor_kind="codex", binding_ref="fixture")
+    store.append_usage_observation(
+        task.id, observation_id="gateway", execution_id=task.execution_id, role="executor",
+        model_id="fixture", provider_id="fixture", source_kind="magpie_measured", source_id="opaque-gateway",
+        status="OBSERVED", input_units=100, output_units=20, cache_read_units=20,
+        cache_write_units=0, reasoning_units=0, cost_micro_units=5000,
+    )
+    if case != "gateway-only":
+        store.append_usage_observation(
+            task.id, observation_id="different", execution_id=(
+                task.execution_id if case == "reviewer" else "different-attempt"
+            ), role="reviewer" if case == "reviewer" else "executor",
+            model_id="fixture", provider_id="fixture", source_kind="native_summary", source_id="opaque-native",
+            status="OBSERVED", input_units=10, output_units=10, cache_read_units=0,
+            cache_write_units=0, reasoning_units=0, cost_micro_units=2000,
+        )
+    usage = model.run_detail(task.id)["usage"]
+    assert "unreconciled_sources" not in usage
+    assert usage["total_token_units"] == tokens
+    assert usage["cost_micro_units"] == (5000 if case == "gateway-only" else 7000)
+    assert usage["cost_coverage"] == "observed"

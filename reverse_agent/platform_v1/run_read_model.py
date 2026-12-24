@@ -15,7 +15,7 @@ import re
 from typing import Any, Callable, Mapping, Sequence
 
 from .control_store import PlatformControlStore
-from .run_store import TaskStore, TaskStoreError
+from .run_store import TaskStore, TaskStoreError, server_tool_phase
 
 MAX_RUNS = 100
 MAX_ACTIVITY = 5
@@ -78,7 +78,7 @@ _METADATA_KEYS = frozenset({
     "validation_exit_code", "exit_code", "changed_file_count", "failure_classification",
     "waiting_reason", "checkpoint", "recovery_classification", "mutation_command_id",
     "fixture_path", "binding_ref", "model_id", "excluded_candidates", "difficulty", "kind", "reason", "candidates",
-    "progress_kind",
+    "progress_kind", "executor_kind", "transport_kind", "stream_event", "tool_phase", "tool_observation_id",
 })
 
 
@@ -381,6 +381,7 @@ def _event_projection(event: Mapping[str, Any], *, task: Any) -> dict[str, Any]:
     metadata = _metadata(event)
     event_type = _safe_text(event.get("type"), limit=64)
     category = _category_for_event(event_type, metadata)
+    tool_phase = server_tool_phase(metadata) if category == "DIAGNOSTIC" and event_type == "EXECUTOR_PROGRESS" else ""
     worker_originated = event_type in WORKER_EVENT_TYPES
     role = _safe_role(metadata.get("role"))
     persisted_agent_identity = metadata.get(
@@ -441,6 +442,8 @@ def _event_projection(event: Mapping[str, Any], *, task: Any) -> dict[str, Any]:
         # "text" marks the agent speaking (live progress), so a timeline can show it as prose.
         "progress_kind": (_safe_text(metadata.get("progress_kind"), limit=16)
                           if event_type == "EXECUTOR_PROGRESS" else ""),
+        # A historical observation, not current process/command state.
+        **({"tool_phase": tool_phase} if tool_phase else {}),
         "status": _status_for_event(category, metadata, event_type),
         "stage": _event_stage(event_type, category, metadata),
         "agent_id": agent_id,
@@ -580,6 +583,8 @@ def _usage_evidence(usage: Mapping[str, Any]) -> dict[str, Any]:
     Usage observations are task-attributed local receipts; they do not prove a
     specific Magpie gateway session/served model or upstream provider billing.
     """
+    sources = usage.get("unreconciled_sources") or ()
+    unresolved = bool(sources)
     count = usage.get("observation_count", 0)
     unknown = usage.get("unknown_observation_count", 0)
     if type(count) is not int or type(unknown) is not int or count < 0 or unknown < 0 or unknown > count:
@@ -587,7 +592,13 @@ def _usage_evidence(usage: Mapping[str, Any]) -> dict[str, Any]:
         known = 0
     else:
         known = count - unknown
-        if count == 0:
+        if unresolved:
+            state = "USAGE_UNRECONCILED"
+            known = sum(
+                item["usage"]["observation_count"] - item["usage"]["unknown_observation_count"]
+                for item in sources
+            )
+        elif count == 0:
             state = "NO_USAGE_RECEIPT"
         elif known == 0:
             state = "USAGE_UNKNOWN"
@@ -605,7 +616,7 @@ def _usage_evidence(usage: Mapping[str, Any]) -> dict[str, Any]:
         "state": state,
         "task_usage_records": count if type(count) is int and count >= 0 else 0,
         "confirmed_numeric_records": known,
-        "positive_token_units": (
+        "positive_token_units": None if unresolved else (
             usage.get("total_token_units") if type(usage.get("total_token_units")) is int
             and usage["total_token_units"] > 0 else 0
         ),
@@ -828,7 +839,7 @@ class RunReadModel:
         )
         current_activity = projected_events[-1] if projected_events else None
         validation = self._validation(task)
-        usage = self.store.usage_summary(task.id)
+        usage = self.store.usage_summary(task.id, separate_overlapping_sources=True)
         return {
             "task_id": task.id,
             "title": _safe_text(task.title),

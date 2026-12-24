@@ -95,7 +95,7 @@ def build_planner_prompt(*, objective: str, repository: str) -> str:
         "focused test files (unit tests for the modules the task changes), not large integration suites. "
         "Do not list slow existing suites or untargeted whole-suite checks. "
         "Name each task's validation targets. Run existing validation targets outside the approved write "
-        "paths without editing them. "
+        "paths without editing them. Identify which targets inside allowed_paths may be edited or created. "
         "Only add allowed_paths to a task with capability \"execute_task\" and non-empty validation_checks; "
         "omit allowed_paths from any task without validation_checks. "
         "Each allowed_paths entry must be a relative file path or dir/** (never *.py globs, trailing /, or ./). "
@@ -164,6 +164,13 @@ class PlannerTaskSchema(BaseModel):
     allowed_paths: list[str] | None = None
 
 
+# Native structured output requires every key. A nullable field represents
+# omission for the host; the other fields still arrive as non-null wire values.
+_NULLABLE_PLANNER_TASK_FIELDS = frozenset({
+    "agent_role", "validation_checks", "artifact_input", "context_need", "needs", "allowed_paths",
+})
+
+
 class PlannerPlanSchema(BaseModel):
     model_config = ConfigDict(extra="ignore")
     tasks: list[Any]
@@ -182,39 +189,38 @@ def planner_output_json_schema() -> dict[str, Any]:
             "targets": {"type": ["array", "null"], "items": {"type": "string"}},
         },
     }
-    task_schema = {
-        "type": "object",
-        "additionalProperties": False,
-        "required": [
-            "id", "title", "instruction", "agent_role", "difficulty", "kind",
-            "dependencies", "validation_checks", "artifact_input",
-            "context_need", "needs", "allowed_paths",
-        ],
-        "properties": {
-            "id": {"type": "string"},
-            "title": {"type": "string"},
-            "instruction": {"type": "string"},
-            "agent_role": {"type": ["string", "null"]},
-            "difficulty": {"type": "integer", "minimum": 1, "maximum": 5},
-            "kind": {"type": "string", "enum": ["code", "analysis", "writing", "research_design", "review"]},
-            "dependencies": {"type": "array", "items": {"type": "string"}},
-            "validation_checks": {"type": ["array", "null"], "items": check_schema},
-            "artifact_input": {
-                "anyOf": [
-                    {
-                        "type": "object",
-                        "additionalProperties": False,
-                        "required": ["plan_task_id"],
-                        "properties": {"plan_task_id": {"type": "string"}},
-                    },
-                    {"type": "null"},
-                ]
-            },
-            "context_need": {"type": ["integer", "null"], "minimum": 0},
-            "needs": {"type": ["array", "null"], "items": {"type": "string"}},
-            "allowed_paths": {"type": ["array", "null"], "items": {"type": "string"}},
+    # Keep explicit wire overrides only where the host has a compatibility
+    # type or validates these nested contracts later. Other types and the
+    # required field names come from the same model the host parses.
+    wire_overrides = {
+        "difficulty": {"type": "integer", "minimum": 1, "maximum": 5},
+        "kind": {"type": "string", "enum": ["code", "analysis", "writing", "research_design", "review"]},
+        "validation_checks": {"type": ["array", "null"], "items": check_schema},
+        "artifact_input": {
+            "anyOf": [
+                {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["plan_task_id"],
+                    "properties": {"plan_task_id": {"type": "string"}},
+                },
+                {"type": "null"},
+            ],
         },
+        "context_need": {"type": ["integer", "null"], "minimum": 0},
+        "needs": {"type": ["array", "null"], "items": {"type": "string"}},
     }
+    properties = {}
+    for name, schema in PlannerTaskSchema.model_json_schema()["properties"].items():
+        if name in wire_overrides:
+            properties[name] = wire_overrides[name]
+            continue
+        value_schema, = (item for item in schema["anyOf"] if item != {"type": "null"})
+        if name in _NULLABLE_PLANNER_TASK_FIELDS:
+            value_schema = {**value_schema, "type": [value_schema["type"], "null"]}
+        properties[name] = value_schema
+    task_schema = {"type": "object", "additionalProperties": False,
+                   "required": list(properties), "properties": properties}
     return {
         "type": "object",
         "additionalProperties": False,
@@ -244,9 +250,6 @@ def extract_plan(text: str) -> dict[str, Any]:
         raise TaskStoreError("agent_plan_tasks_required") from exc
     # Approved checks and predecessor artifacts let a chain build on earlier work; GoalService
     # validation still requires catalog profiles and an artifact from a declared dependency.
-    allowed = {"id", "title", "instruction", "agent_role", "difficulty", "kind", "dependencies",
-               "validation_checks", "artifact_input", "context_need", "needs", "allowed_paths"}
-    nullable_optional = {"agent_role", "validation_checks", "artifact_input", "context_need", "needs", "allowed_paths"}
     tasks = []
     for raw in validated_plan.tasks:
         if not isinstance(raw, dict):
@@ -260,8 +263,8 @@ def extract_plan(text: str) -> dict[str, Any]:
         # validate_task (the host rejects any tree change); everything else stays execute_task.
         task = {
             key: raw[key]
-            for key in allowed
-            if key in raw and not (key in nullable_optional and raw[key] is None)
+            for key in PlannerTaskSchema.model_fields
+            if key in raw and not (key in _NULLABLE_PLANNER_TASK_FIELDS and raw[key] is None)
         }
         try:
             task["difficulty"], task["kind"] = task_traits(task)
