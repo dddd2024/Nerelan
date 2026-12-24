@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { useLocation } from "react-router";
-import { act, screen, waitFor } from "@testing-library/react";
+import { MemoryRouter, useLocation } from "react-router";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { renderWithProviders } from "./test-utils";
 import * as client from "@/lib/platform-client";
@@ -33,6 +34,35 @@ beforeEach(() => {
 });
 
 describe("start card", () => {
+  it("identifies a registered local project without promising a GitHub merge", async () => {
+    vi.spyOn(client, "fetchOwnerWindowCard").mockResolvedValue(CARD);
+    vi.spyOn(client, "preflightOwnerWindow").mockResolvedValue(PASS);
+    renderWithProviders(<StartCard goal={{ ...GOAL, repository: "local/app" }} localFolder="D:/专用/我的程序" />);
+    expect(await screen.findByText(/只在本机保存/)).toBeInTheDocument();
+    expect(screen.getByTestId("start-repository")).toHaveTextContent("D:/专用/我的程序");
+    expect(screen.queryByText(/自动合并到 GitHub/)).toBeNull();
+  });
+
+  it("starts one desktop step without retries or publication, leaving continuous work opt-in", async () => {
+    const one = { label: "只做这一次", hours: 2, max_concurrent: 1, max_retries: 0, max_token_units: 0 };
+    const card = { ...CARD, preset: "once", presets: { ...CARD.presets, once: one,
+      continuous: { ...one, label: "持续运行", hours: 0 } },
+      request: { ...CARD.request, once: true, hours: 2, max_tasks: 1, max_retries: 0, max_token_units: 0,
+        capabilities: ["execute_task", "validate_task"] } };
+    vi.spyOn(client, "fetchOwnerWindowCard").mockResolvedValue(card);
+    vi.spyOn(client, "preflightOwnerWindow").mockResolvedValue(PASS);
+    const activate = vi.spyOn(client, "activateOwnerWindow").mockResolvedValue({ id: "win" } as never);
+    renderWithProviders(<StartCard goal={GOAL} />);
+    expect(await screen.findByTestId("start-preset-once")).toHaveAttribute("aria-checked", "true");
+    expect(screen.getByTestId("start-preset-continuous")).toHaveAttribute("aria-checked", "false");
+    expect(screen.getByTestId("start-bounds")).toHaveTextContent("不自动重试");
+    expect(screen.queryByTestId("start-separate-run")).toBeNull();
+    expect(screen.getByText(/不会发布到 GitHub/)).toHaveTextContent("结束后自动停止");
+    await waitFor(() => expect(screen.getByTestId("start-button")).toBeEnabled());
+    await userEvent.click(screen.getByTestId("start-button"));
+    expect(activate).toHaveBeenCalledWith(card.request, PASS.card_digest);
+  });
+
   it("starts a continuous run with concurrency and no window caps or presets", async () => {
     const continuous = { ...CARD, preset: "continuous", request: { ...CARD.request,
       continuous: true, hours: 0, max_tasks: 0, max_token_units: 0, max_concurrent: 3 } };
@@ -56,7 +86,7 @@ describe("start card", () => {
     vi.spyOn(client, "preflightOwnerWindow").mockResolvedValue(PASS);
     const activate = vi.spyOn(client, "activateOwnerWindow").mockResolvedValue({ id: "window-1" } as client.PlatformWindow);
     renderWithProviders(<StartCard goal={GOAL} />);
-    expect(await screen.findByTestId("start-bounds")).toHaveTextContent("时长 24 小时 · 最多 3 个任务 · 每步最多重试 2 次 · 同时 1 个 · Token 上限 2M");
+    expect(await screen.findByTestId("start-bounds")).toHaveTextContent("时长 24 小时 · 最多 3 个任务 · 每步最多重试 2 次 · 同时执行 1 个任务 · 文字处理额度上限 2M（Token）");
     await waitFor(() => expect(screen.getByTestId("start-button")).toBeEnabled());
     expect(screen.getByTestId("start-preview")).toHaveTextContent("T001 → token-sensenova/glm-5.2（免费）");
     await userEvent.click(screen.getByTestId("start-button"));
@@ -68,7 +98,43 @@ describe("start card", () => {
     vi.spyOn(client, "preflightOwnerWindow").mockResolvedValue({ ...PASS, ok: false, checks: [
       { check: "leftover_claims", ok: false, reason: "owner_window_old_active_claims_hold", detail: "1 active" }] });
     renderWithProviders(<StartCard goal={GOAL} />);
-    expect(await screen.findByTestId("start-check-leftover_claims")).toHaveTextContent("上一个窗口还留着执行占用");
+    expect(await screen.findByTestId("start-check-leftover_claims")).toHaveTextContent("上次任务还没有完全结束");
+    expect(screen.getByTestId("start-button")).toBeDisabled();
+  });
+
+  it.each(["owner_window_pool_empty", "owner_window_task_unroutable", "owner_window_task_unbound",
+    "owner_window_pinned_binding_outside_pool"])("explains how to choose a signed-in model (%s)", async (reason) => {
+    vi.spyOn(client, "fetchOwnerWindowCard").mockResolvedValue(CARD);
+    vi.spyOn(client, "preflightOwnerWindow").mockResolvedValue({ ...PASS, ok: false, checks: [
+      { check: "model_pool", ok: false, reason, detail: "model unavailable" }] });
+    const activate = vi.spyOn(client, "activateOwnerWindow");
+    renderWithProviders(<StartCard goal={GOAL} />);
+    const failure = await screen.findByTestId("start-check-model_pool");
+    if (reason === "owner_window_pinned_binding_outside_pool") {
+      expect(failure).toHaveTextContent("编辑目标配置");
+    } else {
+      expect(failure).toHaveTextContent("请回到首页，选择已登录");
+      expect(failure).toHaveTextContent("Codex 或 Claude Code");
+    }
+    expect(failure).not.toHaveAttribute("title");
+    const details = failure.querySelector("details")!;
+    expect(details).not.toHaveAttribute("open");
+    expect(details).toHaveTextContent(reason);
+    expect(details).toHaveTextContent("model unavailable");
+    expect(failure.textContent?.replace(details.textContent!, "")).not.toContain(reason);
+    await userEvent.click(screen.getByTestId("start-button"));
+    expect(activate).not.toHaveBeenCalled();
+  });
+
+  it("keeps preflight request errors in collapsed technical details", async () => {
+    vi.spyOn(client, "fetchOwnerWindowCard").mockResolvedValue(CARD);
+    vi.spyOn(client, "preflightOwnerWindow").mockRejectedValue(new PlatformClientError(409, "owner_window_pool_empty"));
+    renderWithProviders(<StartCard goal={GOAL} />);
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent("请检查本机服务是否运行");
+    const details = alert.querySelector("details")!;
+    expect(details).not.toHaveAttribute("open");
+    expect(details).toHaveTextContent("owner_window_pool_empty");
     expect(screen.getByTestId("start-button")).toBeDisabled();
   });
 
@@ -78,9 +144,9 @@ describe("start card", () => {
       { check: "goals", ok: false, reason: "owner_window_requires_one_repository", detail: "" }] });
     const activate = vi.spyOn(client, "activateOwnerWindow").mockResolvedValue({ id: "window-1" } as client.PlatformWindow);
     renderWithProviders(<StartCard goal={{ ...GOAL, repository: "local-owner/app" } as PlatformGoal} />);
-    expect(screen.getByTestId("start-repository")).toHaveTextContent("仓库：local-owner/app");
+    expect(screen.getByTestId("start-repository")).toHaveTextContent("项目：local-owner/app");
     expect(await screen.findByTestId("start-blocked-one-repository")).toHaveTextContent("local-owner/app");
-    expect(screen.getByTestId("start-check-goals")).toHaveTextContent("一次只能启动同一个仓库的目标");
+    expect(screen.getByTestId("start-check-goals")).toHaveTextContent("一次只能启动同一个项目的目标");
     expect(screen.getByTestId("start-button")).toBeDisabled();
     expect(activate).not.toHaveBeenCalled();
   });
@@ -149,7 +215,7 @@ describe("start card", () => {
     const cmd = await screen.findByTestId("start-terminal");
     expect(cmd).toHaveTextContent("--continuous --max-concurrent 3 --max-retries 2 --capability execute_task --capability validate_task --capability open_draft_pr --land-reviewed-pr");
     expect(cmd).not.toHaveTextContent("--capability land_reviewed_pr");
-    expect(await screen.findByText(/独立审查与门禁通过后自动合并/)).toBeInTheDocument();
+    expect(await screen.findByText(/独立审查和所有必要检查后，会自动合并/)).toBeInTheDocument();
   });
 
   it("shows every model Start authorizes and the ones left out", async () => {
@@ -157,7 +223,7 @@ describe("start card", () => {
     vi.spyOn(client, "preflightOwnerWindow").mockResolvedValue(PASS);
     renderWithProviders(<StartCard goal={GOAL} />);
     const pool = await screen.findByTestId("start-pool");
-    expect(pool).toHaveTextContent("本窗口可以用这些模型（2 个）");
+    expect(pool).toHaveTextContent("本次可以用这些模型（2 个）");
     expect(pool).toHaveTextContent("glm-5.2 · opencode（免费）");
     expect(pool).toHaveTextContent("gpt-6.1 · codex（订阅额度，按周配额节奏）");
     expect(screen.getByTestId("start-pool-skipped")).toHaveTextContent("不会使用：copilot-x (ValueError)");
@@ -192,7 +258,7 @@ describe("start card", () => {
     await waitFor(() => expect(preflight).toHaveBeenLastCalledWith(trial.request));
     await waitFor(() => expect(screen.getByTestId("start-button")).toBeEnabled());
     expect(screen.getByText(/不会开 PR/)).toBeInTheDocument();
-    expect(screen.queryByText(/只开 Draft PR/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/只在 GitHub 创建草稿/)).not.toBeInTheDocument();
     expect(activate).not.toHaveBeenCalled();
     await userEvent.click(screen.getByTestId("start-button"));
     await waitFor(() => expect(activate).toHaveBeenCalledWith(trial.request, PASS.card_digest));
@@ -221,8 +287,8 @@ describe("start card", () => {
     vi.spyOn(client, "preflightOwnerWindow").mockResolvedValue({ ...PASS,
       scope: { ...SCOPE, research_local_only: local, envelope: local ? { append_to_window: "w" } : {} } });
     renderWithProviders(<StartCard goal={GOAL} />);
-    expect(await screen.findByText(local ? /不会开 PR/ : /独立审查与门禁通过后自动合并/)).toBeInTheDocument();
-    if (local) expect(screen.queryByText(/自动合并|只开 Draft PR/)).not.toBeInTheDocument();
+    expect(await screen.findByText(local ? /不会开 PR/ : /独立审查和所有必要检查后，会自动合并/)).toBeInTheDocument();
+    if (local) expect(screen.queryByText(/自动合并|只在 GitHub 创建草稿/)).not.toBeInTheDocument();
     await waitFor(() => expect(screen.getByTestId("start-button")).toBeEnabled());
   });
 
@@ -368,4 +434,41 @@ describe("owner window acknowledgement", () => {
     expect(screen.getByTestId("location")).toHaveTextContent("/approvals");
     expect(screen.queryByTestId("start-pending")).not.toBeInTheDocument();
   });
+});
+
+it.each(["activation", "confirmed readback"] as const)("refreshes only the owning project after %s", async mode => {
+  const queryClient = new QueryClient({ defaultOptions: {
+    queries: { staleTime: Infinity, gcTime: Infinity, retry: false },
+  } });
+  const own = ["project-versions", LOCAL.repository];
+  const other = ["project-versions", "local/other"];
+  queryClient.setQueryData(own, { unfinished: ["planned"] });
+  queryClient.setQueryData(other, { unfinished: [] });
+  const activate = lostReply();
+  if (mode === "activation") activate.mockResolvedValue({ id: "window-1" } as client.PlatformWindow);
+  const read = vi.spyOn(client, "fetchGoal").mockResolvedValueOnce(LOCAL).mockResolvedValueOnce(RUNNING);
+  const view = render(<QueryClientProvider client={queryClient}>
+    <MemoryRouter initialEntries={["/approvals"]}><Confirmation goal={LOCAL} /></MemoryRouter>
+  </QueryClientProvider>);
+  try {
+    await waitFor(() => expect(screen.getByTestId("start-button")).toBeEnabled());
+    expect(queryClient.getQueryState(own)?.isInvalidated).toBe(false);
+    await userEvent.click(screen.getByTestId("start-button"));
+    if (mode === "confirmed readback") {
+      await screen.findByTestId("start-pending");
+      expect(queryClient.getQueryState(own)?.isInvalidated).toBe(false);
+      await userEvent.click(screen.getByTestId("start-check"));
+      await screen.findByTestId("start-check-notice");
+      expect(queryClient.getQueryState(own)?.isInvalidated).toBe(false);
+      await userEvent.click(screen.getByTestId("start-check"));
+    }
+    await waitFor(() => expect(screen.getByTestId("location")).toHaveTextContent("/?goal=goal-x"));
+    expect(queryClient.getQueryState(own)?.isInvalidated).toBe(true);
+    expect(queryClient.getQueryState(other)?.isInvalidated).toBe(false);
+    expect(activate).toHaveBeenCalledTimes(1);
+    expect(read).toHaveBeenCalledTimes(mode === "activation" ? 0 : 2);
+  } finally {
+    view.unmount();
+    queryClient.clear();
+  }
 });

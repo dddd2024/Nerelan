@@ -1,13 +1,12 @@
 import { useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import { RotateCcw } from "lucide-react";
-import { useRetryGoalStep } from "@/hooks/use-platform";
-import { cn } from "@/lib/cn";
+import { isGoalRetryRevisionConflict, useRejectedGoalRetryRevision, useRetryGoalStep } from "@/hooks/use-platform";
 import { httpErrorMessage } from "@/lib/http-errors";
 import { PlatformClientError, type PlatformGoalTimeline, type PlatformRetryOptions } from "@/lib/platform-client";
 
 const RETRY_ERRORS: Record<string, string> = {
-  owner_retry_no_active_window: "执行窗口已结束，先开一个新窗口再重试。",
+  owner_retry_no_active_window: "这个目标当前未获准运行。请重新确认运行范围后再重试。",
   owner_retry_not_agent_team: "只有按计划分步执行的目标能单独重试一步。",
   owner_retry_step_not_stopped: "这一步已经在跑了。",
   owner_retry_step_not_found: "计划里找不到这一步，刷新后再试。",
@@ -15,11 +14,11 @@ const RETRY_ERRORS: Record<string, string> = {
   owner_retry_review_unresolved: "上一次审查结果还没确定，先等它结束。",
   owner_retry_step_recovering: "主机还在收尾上一次尝试，稍后再试。",
   owner_retry_cleanup_unconfirmed: "上一次尝试的清理还没确认，先在运行详情里处理。",
-  owner_retry_model_outside_window: "这个模型不在本窗口确认过的模型里。",
-  owner_retry_model_choice_unavailable: "这个窗口没有确认过的模型列表，只能自动选模型。",
+  owner_retry_model_outside_window: "这次运行没有获准使用这个模型。",
+  owner_retry_model_choice_unavailable: "这次运行没有指定可用模型，只能自动选模型。",
   owner_retry_model_unavailable: "这个模型现在不可用，换一个或自动选择。",
-  owner_retry_no_model_in_window: "本窗口确认过的模型现在都不可用。",
-  owner_retry_window_receipt_invalid: "找不到这个窗口的确认记录，不能重试。",
+  owner_retry_no_model_in_window: "这次获准使用的模型现在都不可用。",
+  owner_retry_window_receipt_invalid: "找不到这次运行的确认记录，不能重试。",
 };
 
 function retryError(error: unknown): string {
@@ -40,12 +39,6 @@ export function poolLabel(entry: PlatformRetryOptions["pool"][number]): string {
  */
 type StepRetryProps = { goalId: string; planTaskId: string; options?: PlatformRetryOptions };
 
-function isRevisionConflict(error: unknown) {
-  return error instanceof PlatformClientError
-    && error.status === 409
-    && error.code === "goal_revision_conflict";
-}
-
 export function StepRetry(props: StepRetryProps) {
   // A late result belongs to the goal and step that submitted it, never the next view.
   return <StepRetryControls key={JSON.stringify([props.goalId, props.planTaskId])} {...props} />;
@@ -53,6 +46,7 @@ export function StepRetry(props: StepRetryProps) {
 
 function StepRetryControls({ goalId, planTaskId, options }: StepRetryProps) {
   const mutation = useRetryGoalStep(goalId);
+  const rejectedRevision = useRejectedGoalRetryRevision(goalId);
   const queryClient = useQueryClient();
   const [binding, setBinding] = useState("");
   const [refreshing, setRefreshing] = useState(false);
@@ -75,25 +69,23 @@ function StepRetryControls({ goalId, planTaskId, options }: StepRetryProps) {
   if (!options.available) {
     return (
       <p data-testid={`goal-retry-unavailable-${planTaskId}`} className="ml-7 mt-2 text-xs text-ra-text-secondary">
-        {options.reason === "owner_retry_no_active_window"
-          ? "要重试这一步，先开一个执行窗口。"
-          : RETRY_ERRORS[options.reason] ?? "这一步现在不能重试。"}
+        {RETRY_ERRORS[options.reason] ?? "这一步现在不能重试。"}
       </p>
     );
   }
-  const conflictRevision = isRevisionConflict(mutation.error) ? mutation.variables?.revision : undefined;
+  const ownConflict = isGoalRetryRevisionConflict(mutation.error);
   const currentTimeline = queryClient.getQueryData<PlatformGoalTimeline>(timelineKey);
   const fresh = currentTimeline?.goal?.id === goalId
     && currentTimeline.retry?.revision === options.revision
     && Number.isSafeInteger(options.revision)
-    && conflictRevision !== undefined && options.revision > conflictRevision;
-  const awaitingRevision = conflictRevision !== undefined && (refreshing || !fresh);
+    && rejectedRevision !== undefined && options.revision > rejectedRevision;
+  const awaitingRevision = rejectedRevision !== undefined && (refreshing || !fresh);
   const disabled = mutation.isPending || awaitingRevision;
   const selectedBinding = options.pool.some((entry) => entry.binding_ref === binding) ? binding : "";
   const retry = (bindingRef: string) => {
     if (disabled) return;
     mutation.mutate({ planTaskId, revision: options.revision, bindingRef }, {
-      onError: (error) => { if (isRevisionConflict(error)) refreshRevision(); },
+      onError: (error) => { if (isGoalRetryRevisionConflict(error)) refreshRevision(); },
     });
   };
   return (
@@ -122,7 +114,10 @@ function StepRetryControls({ goalId, planTaskId, options }: StepRetryProps) {
           </>
         )}
       </div>
-      {conflictRevision !== undefined ? (
+      {mutation.isError && !ownConflict && (
+        <p role="alert" className="text-ra-status-error">{retryError(mutation.error)}</p>
+      )}
+      {awaitingRevision || ownConflict ? (
         <>
           <p role="status" className="text-ra-text-secondary">
             {refreshing ? "目标刚被修改过，正在读取最新状态。"
@@ -135,10 +130,9 @@ function StepRetryControls({ goalId, planTaskId, options }: StepRetryProps) {
             刷新目标状态
           </button>}
         </>
-      ) : (
-        <p className={cn("text-ra-text-tertiary", mutation.isError && "text-ra-status-error")} role={mutation.isError ? "alert" : undefined}>
-          {mutation.isError ? retryError(mutation.error)
-            : `重试算进窗口的任务数和 Token。${typeof left === "number" ? `这一步出现非模型原因的失败时，还会自动重试 ${left} 次。` : ""}`}
+      ) : !mutation.isError && (
+        <p className="text-ra-text-tertiary">
+          {`重试会占用本次任务数和用量额度。${typeof left === "number" ? `这一步出现非模型原因的失败时，还会自动重试 ${left} 次。` : ""}`}
         </p>
       )}
     </div>

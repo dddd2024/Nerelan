@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "reverse-agent"
 version = "0.1.0"
-description = "Reverse-agent governance and control-plane tooling"
+description = "Nerelan desktop host for local coding tasks, verification and version recovery"
 requires-python = ">=3.13"
 dependencies = ["langgraph==1.0.10", "langgraph-checkpoint-sqlite==3.1.0", "markdown-it-py==4.0.0"]
 

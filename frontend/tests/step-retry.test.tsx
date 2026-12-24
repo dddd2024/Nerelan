@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { StepRetry, poolLabel } from "@/components/step-retry";
 import { useGoalTimeline } from "@/hooks/use-platform";
@@ -33,7 +33,7 @@ afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
 describe("StepRetry", () => {
   it("asks for a window when none is active", () => {
     mount({ ...OPTIONS, available: false, reason: "owner_retry_no_active_window", pool: [] });
-    expect(screen.getByTestId("goal-retry-unavailable-T001").textContent).toBe("要重试这一步，先开一个执行窗口。");
+    expect(screen.getByTestId("goal-retry-unavailable-T001").textContent).toBe("这个目标当前未获准运行。请重新确认运行范围后再重试。");
     expect(screen.queryByRole("button")).toBeNull();
   });
 
@@ -69,7 +69,7 @@ describe("StepRetry", () => {
     stubFetch(409, { error: "owner_retry_model_outside_window" });
     mount(OPTIONS);
     fireEvent.click(screen.getByRole("button", { name: /重试（自动选模型）/ }));
-    expect((await screen.findByRole("alert")).textContent).toBe("这个模型不在本窗口确认过的模型里。");
+    expect((await screen.findByRole("alert")).textContent).toBe("这次运行没有获准使用这个模型。");
   });
 
   it("says a missing credential plainly instead of a generic failure", async () => {
@@ -176,6 +176,168 @@ describe("StepRetry goal-revision conflict", () => {
     await waitFor(() => expect(button.disabled).toBe(false));
     expect(reads).toBe(4);
     expect(sent).toEqual([4]);
+  });
+
+  it("retains an already rejected revision after a warm A–B–A navigation", async () => {
+    const submitted: number[] = [];
+    const reads: string[] = [];
+    let latestA = 4;
+    vi.stubGlobal("fetch", vi.fn((url: string, init?: RequestInit) => {
+      if (init?.method === "POST") {
+        const revision = JSON.parse(String(init.body)).expected_revision;
+        submitted.push(revision);
+        return Promise.resolve(revision === 4 ? conflict() : new Response(JSON.stringify({ id: "goal-1" })));
+      }
+      const id = url.includes("/goal-1/") ? "goal-1" : "goal-2";
+      reads.push(id);
+      return Promise.resolve(timeline(id === "goal-1" ? latestA : 4, id));
+    }));
+    const { moveTo } = readbackFixture("goal-1");
+    fireEvent.click(await screen.findByRole("button", { name: automatic }));
+    await waitFor(() => expect(reads).toEqual(["goal-1", "goal-1"]));
+    await screen.findByText("目标刚被修改过，还没有读到新版本，未再次提交重试。");
+    moveTo("goal-2");
+    expect((await screen.findByRole("button", { name: automatic }) as HTMLButtonElement).disabled).toBe(false);
+    moveTo("goal-1");
+    const restored = await screen.findByRole("button", { name: automatic }) as HTMLButtonElement;
+    expect(reads).toEqual(["goal-1", "goal-1", "goal-2"]);
+    expect(restored.disabled).toBe(true);
+    fireEvent.click(restored);
+    expect(submitted).toEqual([4]);
+    latestA = 5;
+    fireEvent.click(screen.getByRole("button", { name: refresh }));
+    await waitFor(() => expect(restored.disabled).toBe(false));
+    expect(submitted).toEqual([4]);
+    fireEvent.click(restored);
+    await waitFor(() => expect(submitted).toEqual([4, 5]));
+  });
+
+  it("owns a late definitive conflict by its original Goal even when the response arrives off-route", async () => {
+    const answer = deferred<Response>();
+    const posted: string[] = [];
+    const reads: string[] = [];
+    vi.stubGlobal("fetch", vi.fn((url: string, init?: RequestInit) => {
+      if (init?.method === "POST") { posted.push(url); return answer.promise; }
+      const id = url.includes("/goal-1/") ? "goal-1" : "goal-2";
+      reads.push(id);
+      return Promise.resolve(timeline(4, id));
+    }));
+    const { moveTo } = readbackFixture("goal-1");
+    fireEvent.click(await screen.findByRole("button", { name: automatic }));
+    await waitFor(() => expect(posted).toHaveLength(1));
+    moveTo("goal-2");
+    const other = await screen.findByRole("button", { name: automatic }) as HTMLButtonElement;
+    await act(async () => { answer.resolve(conflict()); });
+    expect(other.disabled).toBe(false);
+    expect(reads).toEqual(["goal-1", "goal-2"]);
+    moveTo("goal-1");
+    expect((await screen.findByRole("button", { name: automatic }) as HTMLButtonElement).disabled).toBe(true);
+    expect(reads).toEqual(["goal-1", "goal-2"]);
+    expect(posted).toHaveLength(1);
+  });
+
+  it("does not let a later lower rejection unlock sibling steps for a known rejected revision", async () => {
+    vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "true");
+    const client = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    const responses = [deferred<Response>(), deferred<Response>()];
+    const sent: number[] = [];
+    let revision = 4;
+    vi.stubGlobal("fetch", vi.fn((_url: string, init?: RequestInit) => {
+      if (init?.method === "POST") {
+        const response = responses[sent.length];
+        sent.push(JSON.parse(String(init.body)).expected_revision);
+        return response?.promise ?? Promise.resolve(new Response(JSON.stringify({ id: "goal-1" })));
+      }
+      return Promise.resolve(timeline(revision));
+    }));
+    function Goal() {
+      const query = useGoalTimeline("goal-1");
+      return <>
+        <span data-testid="timeline-revision">{query.data?.retry?.revision}</span>
+        {["T001", "T002"].map((step) =>
+          <StepRetry key={step} goalId="goal-1" planTaskId={step} options={query.data?.retry} />)}
+      </>;
+    }
+    render(<QueryClientProvider client={client}><Goal /></QueryClientProvider>);
+    const step = (id: string) => within(screen.getByTestId(`goal-retry-${id}`));
+    await screen.findByTestId("goal-retry-T001");
+    const first = step("T001").getByRole("button", { name: automatic }) as HTMLButtonElement;
+    const second = step("T002").getByRole("button", { name: automatic }) as HTMLButtonElement;
+    fireEvent.click(first);
+    await waitFor(() => expect(sent).toEqual([4]));
+    revision = 5;
+    await act(async () => { await client.refetchQueries({ queryKey: ["goals", "goal-1", "timeline"], exact: true }); });
+    await waitFor(() => expect(screen.getByTestId("timeline-revision").textContent).toBe("5"));
+    fireEvent.click(second);
+    await waitFor(() => expect(sent).toEqual([4, 5]));
+    await act(async () => { responses[1].resolve(conflict()); });
+    await step("T002").findByText("目标刚被修改过，还没有读到新版本，未再次提交重试。");
+    await act(async () => { responses[0].resolve(conflict()); });
+    await step("T001").findByText("目标刚被修改过，还没有读到新版本，未再次提交重试。");
+    expect(first.disabled).toBe(true);
+    expect(second.disabled).toBe(true);
+    revision = 6;
+    fireEvent.click(step("T002").getByRole("button", { name: refresh }));
+    await waitFor(() => expect(second.disabled).toBe(false));
+    expect(first.disabled).toBe(false);
+    expect(sent).toEqual([4, 5]);
+    fireEvent.click(second);
+    await waitFor(() => expect(sent).toEqual([4, 5, 6]));
+  });
+
+  it.each([
+    { failedRead: false, outcome: "returns the old revision" },
+    { failedRead: true, outcome: "returns HTTP 503" },
+  ])("keeps the first step's unknown outcome when the sibling's refresh $outcome", async ({ failedRead }) => {
+    vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "true");
+    const client = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    const posts: string[] = [];
+    let revision = 4;
+    let reads = 0;
+    vi.stubGlobal("fetch", vi.fn((url: string, init?: RequestInit) => {
+      if (init?.method === "POST") {
+        const step = url.includes("/T001/") ? "T001" : "T002";
+        posts.push(step);
+        return step === "T001" ? Promise.reject(new TypeError("fixture connection lost")) : Promise.resolve(conflict());
+      }
+      ++reads;
+      return Promise.resolve(failedRead && reads === 2
+        ? new Response(JSON.stringify({ error: "temporarily_unavailable", retryable: false }), { status: 503 })
+        : timeline(revision));
+    }));
+    function Goal() {
+      const query = useGoalTimeline("goal-1");
+      return <>{["T001", "T002"].map((step) =>
+        <StepRetry key={step} goalId="goal-1" planTaskId={step} options={query.data?.retry} />)}</>;
+    }
+    render(<QueryClientProvider client={client}><Goal /></QueryClientProvider>);
+    await screen.findByTestId("goal-retry-T001");
+    const first = within(screen.getByTestId("goal-retry-T001"));
+    const second = within(screen.getByTestId("goal-retry-T002"));
+    const firstButton = first.getByRole("button", { name: automatic }) as HTMLButtonElement;
+    const secondButton = second.getByRole("button", { name: automatic }) as HTMLButtonElement;
+    const message = "请求未完成，暂时无法确认原因。";
+    fireEvent.click(firstButton);
+    expect((await first.findByRole("alert")).textContent).toBe(message);
+    expect(reads).toBe(1);
+    fireEvent.click(secondButton);
+    await second.findByText(failedRead ? "还没能读取最新目标状态，未再次提交重试。"
+      : "目标刚被修改过，还没有读到新版本，未再次提交重试。");
+    expect(reads).toBe(2);
+    expect(firstButton.disabled).toBe(true);
+    expect(secondButton.disabled).toBe(true);
+    expect(first.getByRole("alert").textContent).toBe(message);
+    expect(second.queryByRole("alert")).toBeNull();
+    fireEvent.click(firstButton);
+    fireEvent.click(secondButton);
+    expect(posts).toEqual(["T001", "T002"]);
+    revision = 5;
+    fireEvent.click(second.getByRole("button", { name: refresh }));
+    await waitFor(() => expect(secondButton.disabled).toBe(false));
+    expect(firstButton.disabled).toBe(false);
+    expect(first.getByRole("alert").textContent).toBe(message);
+    expect(reads).toBe(3);
+    expect(posts).toEqual(["T001", "T002"]);
   });
 
   it("does not apply a delayed conflict for an old Goal after route identity changes", async () => {

@@ -193,6 +193,24 @@ def test_single_implementation_with_independent_review_records_single(monkeypatc
     monkeypatch.setattr(ma_dispatch, "record_goal_outcome",
                         lambda outcome, *, store_path=None: recorded.append(dict(outcome)) or {})
     assert control.refresh_goal_status(goal.id).status == "COMPLETED"
+    # Without verified functional evidence, COMPLETED is not accepted.
+    assert recorded == [{"outcome_id": f"goal:{goal.id}:r{goal.revision}", "mode": "single",
+                         "accepted": False, "cost_units": 1.0, "task_count": 1, "wall_seconds": 20.0}]
+    store._conn.close()
+
+
+def test_completed_goal_with_verified_functional_evidence_records_accepted(monkeypatch, tmp_path):
+    import reverse_agent.platform_v1.control_store as control_store_module
+    monkeypatch.setenv(_FLAG, "1")
+    store, control, goal = _goal_with_links(tmp_path, [_IMPLEMENT, _REVIEW], ["READY_FOR_REVIEW"] * 2)
+    recorded = []
+    monkeypatch.setattr(control_store_module, "task_feedback_metrics",
+                        lambda ts, tid: {"cost_units": 0.5, "wall_seconds": 10.0})
+    monkeypatch.setattr(functional_validation_module, "functional_evidence",
+                        lambda task: {"status": "VERIFIED", "verified": True})
+    monkeypatch.setattr(ma_dispatch, "record_goal_outcome",
+                        lambda outcome, *, store_path=None: recorded.append(dict(outcome)) or {})
+    assert control.refresh_goal_status(goal.id).status == "COMPLETED"
     assert recorded == [{"outcome_id": f"goal:{goal.id}:r{goal.revision}", "mode": "single",
                          "accepted": True, "cost_units": 1.0, "task_count": 1, "wall_seconds": 20.0}]
     store._conn.close()
