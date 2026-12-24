@@ -19,6 +19,8 @@ import { CustomPolicyEditor } from "@/components/custom-policy-editor";
 import { ErrorState } from "@/components/error-state";
 import { EvidencePanel } from "@/components/evidence-panel";
 import { LoadingState } from "@/components/loading-state";
+import { SettlementCard } from "@/components/settlement-card";
+import { isReadOnlyAnalysisRequest } from "@/lib/read-only-intent";
 import { LocalDeliveryPanel, localDeliveryEligible } from "@/components/local-delivery-panel";
 import { useRegisteredProjects } from "@/hooks/use-projects";
 import { lastTrialFailure, savedLocalDelivery } from "@/lib/project-client";
@@ -272,6 +274,29 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
   const checkAssistant = displayTask.hasLocalDraft || displayTask.nextAction === "Check assistant";
   const goalHref = displayTask.goalId
     ? `/?goal=${encodeURIComponent(displayTask.goalId)}` : undefined;
+  const isTerminalTask = [
+    "READY_FOR_HUMAN",
+    "READY_FOR_REVIEW",
+    "COMPLETED",
+    "FAILED",
+    "FAILED_TERMINAL",
+    "BLOCKED",
+    "BLOCKED_EXTERNAL",
+    "INTERRUPTED",
+  ].includes(displayTask.state) || displayTask.backendStatus === "CANCELLED";
+  const readOnlyTask = isReadOnlyAnalysisRequest(displayTask.title);
+  const taskOk = ["READY_FOR_HUMAN", "READY_FOR_REVIEW", "COMPLETED"].includes(displayTask.state);
+  const taskWhatTitle = taskOk
+    ? (changedPaths.length > 0
+      ? `完成：改了 ${changedPaths.length} 个文件`
+      : readOnlyTask
+        ? "只读分析完成（未修改工作区文件）"
+        : "已完成（无文件改动）")
+    : `停下了：${taskBlockerCopy(displayTask.blocker || displayTask.failureClassification) || state.label}`;
+  const taskVerification = trialSummary
+    ?? (displayTask.validationCommandId
+      ? `${displayTask.validationCommandId} · ${validationStatusLabel(displayTask.validationExitCode)}`
+      : testStatusLabel(displayTask.testStatus));
 
   /*
    * Thread opening: what was asked and where it stands, ahead of the activity
@@ -284,6 +309,24 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
       data-testid="task-thread-summary"
       className="mb-4 flex flex-col gap-2 rounded-xl border border-ra-border bg-ra-light px-3.5 py-3"
     >
+        {isTerminalTask && (
+          <SettlementCard
+            testId="task-settlement-card"
+            tone={taskOk ? "ok" : displayTask.backendStatus === "CANCELLED" ? "warn" : "error"}
+            whatTitle={taskWhatTitle}
+            whatDetail={taskOk ? (readOnlyTask && changedPaths.length === 0 ? "已输出分析结果，工作区保持干净。" : undefined) : undefined}
+            verification={taskVerification}
+            executor={displayTask.executor}
+            model={displayTask.bindingRef || displayTask.modelProfileId}
+            tokens={null}
+            acceptHref={goalHref}
+            acceptLabel="返回原目标"
+            retryHref="/"
+            retryLabel="换模型新开"
+            backHref="/tasks"
+            backLabel="返回列表"
+          />
+        )}
         {displayTask.desktopStop && <StopLocalTask key={displayTask.id} taskId={displayTask.id} state={displayTask.desktopStop} />}
         {displayTask.hasLocalDraft && <p className="text-sm text-ra-text">
           已保留本次未完成的改动。可在“变更文件”里逐行查看，或返回原需求，让助手接着修改。

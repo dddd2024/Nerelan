@@ -31,8 +31,8 @@ import { ResourceOverview } from "@/components/resource-overview";
 import { SettingsMigrationStatus } from "@/components/settings-migration-status";
 import { BindingList } from "@/components/binding-list";
 import { ModelCatalog } from "@/components/model-catalog";
+import { ExecutorStatusPanel } from "@/components/executor-status-panel";
 import { usePlatformStatus } from "@/hooks/use-platform";
-import { assistantState } from "@/components/desktop-assistants";
 
 type EditorView = "connection" | "binding";
 
@@ -55,32 +55,21 @@ export function SettingsPage({ section = "all" }: { section?: SettingsSection })
 }
 
 function AssistantSettings() {
-  const { data, isPending } = usePlatformStatus();
-  const status = data?.desktop_assistants;
-  if (isPending) return <p role="status" className="p-5">正在查看本机助手…</p>;
+  const statusQuery = usePlatformStatus();
+  const status = statusQuery.data?.desktop_assistants;
+  if (statusQuery.isPending) return <p role="status" className="p-5">正在查看本机助手…</p>;
   if (!status || !Object.keys(status).length) return <ManualSettings section="resources" />;
   return (
     <main data-testid="settings-page" className="h-full overflow-auto bg-ra-workspace px-5 py-6">
       <div className="mx-auto max-w-2xl">
         <Link to="/settings" className={NOTE_LINK}>← 返回设置</Link>
-        <h1 className="mt-5 text-xl font-semibold text-ra-text">本机 AI 助手</h1>
-        <p className="mt-2 text-sm leading-6 text-ra-text-secondary">
-          已经在这台电脑上登录过？回到首页，点击想用的助手。无需在这里输入密码或密钥。
-        </p>
-        <ul className="my-5 divide-y divide-ra-border border-y border-ra-border">
-          {(["codex", "claude_code"] as const).map((key) => status[key] && (
-            <li key={key} className="py-4">
-              <h2 className="font-medium text-ra-text">{key === "codex" ? "Codex" : "Claude Code"}</h2>
-              <p className="mt-1 text-sm text-ra-text-secondary">{assistantState(status[key])}</p>
-              {status[key] === "managed_login_unavailable" && (
-                <p className="mt-1 text-sm text-ra-text-secondary">
-                  {key === "codex" ? "先用 ChatGPT 账号登录 Codex。" : "先打开 Claude Code，用 Claude 账号登录。"}
-                  登录后在首页点一次助手即可重新检查。
-                </p>
-              )}
-            </li>
-          ))}
-        </ul>
+        <div className="mt-5">
+          <h1 className="text-xl font-semibold text-ra-text">本机 AI 助手</h1>
+          <p className="mt-2 text-sm leading-6 text-ra-text-secondary">
+            这里集中显示各执行器的真实检测状态；首页只展示当前可用的执行器。无需在这里输入密码或密钥。
+          </p>
+        </div>
+        <ExecutorStatusPanel className="my-5" />
         <Link to="/" className={NOTE_LINK}>回首页选择助手</Link>
         <details className="mt-8">
           <summary className="cursor-pointer text-sm text-ra-text-secondary">其他服务和手动设置</summary>
@@ -477,6 +466,7 @@ function ManualSettings({ section, embedded = false }: { section: SettingsSectio
         )}
 
         {section === "all" ? <ThemeSelector /> : null}
+        {!embedded && (section === "resources" || section === "models") ? <ExecutorStatusPanel /> : null}
 
         {showLegacyEditor ? (
         <div
@@ -491,18 +481,27 @@ function ManualSettings({ section, embedded = false }: { section: SettingsSectio
             <h2 className="px-2 text-xs font-semibold text-ra-text-tertiary">
               连接
             </h2>
-            {(connectionsQuery.isLoading || executorsQuery.isLoading) && (
-              <p className="px-2 py-2 text-sm text-ra-text-tertiary">正在加载…</p>
-            )}
             {connectionsQuery.isError ? (
-              <p
+              <div
                 data-testid="settings-connections-error"
                 role="alert"
-                className="px-2 py-2 text-sm text-ra-status-error"
+                className="flex flex-col items-start gap-1 px-2 py-2 text-sm text-ra-status-error"
               >
-                无法读取连接：{errorMessage(connectionsQuery.error)}
+                <span>无法读取连接：{errorMessage(connectionsQuery.error)}</span>
+                <button
+                  type="button"
+                  data-testid="settings-connections-retry"
+                  onClick={() => void connectionsQuery.refetch()}
+                  className="inline-flex min-h-6 items-center rounded text-xs font-medium text-ra-accent underline underline-offset-2 hover:text-ra-accent-hover focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent"
+                >
+                  重试
+                </button>
+              </div>
+            ) : connectionsQuery.isLoading && connections.length === 0 ? (
+              <p data-testid="settings-connections-loading" role="status" className="px-2 py-2 text-sm text-ra-text-tertiary">
+                正在加载连接…
               </p>
-            ) : connections.length === 0 && !connectionsQuery.isLoading ? (
+            ) : connections.length === 0 ? (
               <p className="px-2 py-2 text-sm text-ra-text-tertiary">
                 还没有连接。
               </p>
@@ -559,14 +558,26 @@ function ManualSettings({ section, embedded = false }: { section: SettingsSectio
               绑定
             </h2>
             {bindingsQuery.isError ? (
-              <p
+              <div
                 data-testid="settings-bindings-error"
                 role="alert"
-                className="px-2 py-2 text-sm text-ra-status-error"
+                className="flex flex-col items-start gap-1 px-2 py-2 text-sm text-ra-status-error"
               >
-                无法读取绑定：{errorMessage(bindingsQuery.error)}
+                <span>无法读取绑定：{errorMessage(bindingsQuery.error)}</span>
+                <button
+                  type="button"
+                  data-testid="settings-bindings-retry"
+                  onClick={() => void bindingsQuery.refetch()}
+                  className="inline-flex min-h-6 items-center rounded text-xs font-medium text-ra-accent underline underline-offset-2 hover:text-ra-accent-hover focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent"
+                >
+                  重试
+                </button>
+              </div>
+            ) : bindingsQuery.isLoading && bindings.length === 0 ? (
+              <p data-testid="settings-bindings-loading" role="status" className="px-2 py-2 text-sm text-ra-text-tertiary">
+                正在加载绑定…
               </p>
-            ) : bindings.length === 0 && !bindingsQuery.isLoading ? (
+            ) : bindings.length === 0 ? (
               <p className="px-2 py-2 text-sm text-ra-text-tertiary">
                 还没有绑定。
               </p>
@@ -614,7 +625,12 @@ function ManualSettings({ section, embedded = false }: { section: SettingsSectio
         </div>
         ) : null}
         {section === "resources" || section === "advanced" ? (
-          <SettingsMigrationStatus connections={connections} connectionsFailed={connectionsQuery.isError} />
+          <SettingsMigrationStatus
+            connections={connections}
+            connectionsFailed={connectionsQuery.isError}
+            connectionsLoading={connectionsQuery.isLoading}
+            onRetryConnections={() => void connectionsQuery.refetch()}
+          />
         ) : null}
         {section === "models" ? <ModelCatalog /> : null}
         {section === "all" || section === "resources" ? <MagpieSettingsEditor /> : null}

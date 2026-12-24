@@ -710,7 +710,7 @@ class _TaskHandler(BaseHTTPRequestHandler):
                 except TaskStoreError:
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "task not found"})
                     return
-                self._send_json(HTTPStatus.OK, self._task_response(task))
+                self._send_json(HTTPStatus.OK, self._task_response(task, detail_get=True))
                 return
             if len(segments) == 2 and segments == ["api", "repositories"]:
                 adapter = getattr(self, "github_adapter", None)
@@ -769,7 +769,22 @@ class _TaskHandler(BaseHTTPRequestHandler):
             if choice is None:
                 self._send_json(HTTPStatus.OK, {"project": None})
                 return
-            entry = register_desktop_project(path, *choice)
+            folder, profile = choice
+            if profile:
+                from .repository_workspace import load_project_workspaces
+                from pathlib import Path as _Path
+                try:
+                    resolved = _Path(folder).resolve(strict=True)
+                    existing = load_project_workspaces(path)
+                    if any(
+                        item.repo_dir.resolve() == resolved
+                        and (item.validation_commands or item.validation_profile)
+                        for item in existing.values()
+                    ):
+                        profile = ""
+                except OSError:
+                    pass
+            entry = register_desktop_project(path, folder, profile)
         except RepositoryWorkspaceError as exc:
             self._send_json(HTTPStatus.CONFLICT, {"error": exc.code})
             return
@@ -1154,7 +1169,19 @@ class _TaskHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, phase)
                 return
             if segments == ["api", "goals"]:
-                goal = self.goal_service.create(self._read_json())
+                payload = self._read_json()
+                if (
+                    isinstance(payload, dict)
+                    and payload.get("executor_kind") == "codex"
+                    and not str(payload.get("binding_ref") or "").strip()
+                    and not str(payload.get("model_profile_ref") or "").strip()
+                    and self.desktop_assistants is not None
+                ):
+                    chosen = self.desktop_assistants.use("codex")
+                    ref = str(chosen.get("binding_ref") or "").strip() if isinstance(chosen, dict) else ""
+                    if ref:
+                        payload = {**payload, "binding_ref": ref}
+                goal = self.goal_service.create(payload)
                 self._send_json(HTTPStatus.CREATED, self._goal_change_response(goal))
                 return
             if len(segments) == 4 and segments[:2] == ["api", "goals"]:
@@ -1630,7 +1657,7 @@ class _TaskHandler(BaseHTTPRequestHandler):
                 "SELECT window_id FROM platform_coordinator_claims WHERE task_id=?", (task_id,)).fetchone()
             return None, claim["window_id"] if claim else ""
 
-    def _task_response(self, task: Any, *, list_view: bool = False) -> dict[str, Any]:
+    def _task_response(self, task: Any, *, list_view: bool = False, detail_get: bool = False) -> dict[str, Any]:
         events = task.events
         if events and isinstance(events[0], Mapping):
             events = [
@@ -1661,6 +1688,10 @@ class _TaskHandler(BaseHTTPRequestHandler):
             frontend_task["evidence"] = []
             evidence = []
         linked = {}
+        malformed_draft = False
+        if detail_get:
+            from .local_drafts import draft_detail
+            linked["change_capture"], malformed_draft = draft_detail(task)
         if not list_view and task.status == "RUNNING":
             from .local_drafts import desktop_stop_state
             if stop := desktop_stop_state(self.store, task):
@@ -1672,7 +1703,8 @@ class _TaskHandler(BaseHTTPRequestHandler):
             if goal:
                 linked["goal_id"] = goal.id
             if goal and task.status in {"BLOCKED", "FAILED"}:
-                recovery = self.goal_service.desktop_recovery(goal, task)
+                # Do not feed a corrupt draft back through the recovery hint on detail GET.
+                recovery = None if malformed_draft else self.goal_service.desktop_recovery(goal, task)
                 if recovery and recovery.get("file_count"):
                     linked["has_local_draft"] = True
                 if task.failure_classification in {"desktop_stopped", "desktop_interrupted"} and self.store._conn.execute(

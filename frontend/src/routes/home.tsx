@@ -8,14 +8,21 @@ import { useRegisteredProjects } from "@/hooks/use-projects";
 import { GoalComposer } from "@/components/goal-composer";
 import { AssistantRecovery } from "@/components/desktop-assistants";
 import { GoalThread } from "@/components/goal-thread";
+import { SettlementCard, formatDurationMs } from "@/components/settlement-card";
+import { EXECUTOR_LABELS } from "@/components/goal-progress";
+import { functionalStatusLabel, normalizeFunctionalValidation } from "@/lib/functional-validation";
+import { isReadOnlyAnalysisRequest } from "@/lib/read-only-intent";
+import { failureText } from "@/lib/run-explain";
 import { runtimeMessage } from "@/lib/runtime-labels";
 import { ErrorState } from "@/components/error-state";
 import { LoadingState } from "@/components/loading-state";
 import { UnattendedStatus } from "@/components/unattended-status";
-import { useGoal, useGoalTimeline, useGoals, usePlatformStatus, useCreateGoalDraft } from "@/hooks/use-platform";
+import { useAccountPool, useGoal, useGoalTimeline, useGoals, usePlatformStatus, useCreateGoalDraft, useStartGoal } from "@/hooks/use-platform";
+import { GoalStartOperationError } from "@/lib/goal-start-operation";
 import { cn } from "@/lib/cn";
 import { recentGoals } from "@/components/sidebar";
 import { GOAL_TONE_DOT, GOAL_TONE_TEXT, goalState, goalTitle, issueRef } from "@/lib/goal-view";
+import { homeResetSignalLine } from "@/lib/home-reset-signal";
 import { PlatformClientError } from "@/lib/platform-client";
 
 function relativeTime(value: string) {
@@ -71,7 +78,11 @@ function coordinatorNotice(code: string): string {
 export function HomePage() {
   const statusQuery = usePlatformStatus();
   const goalsQuery = useGoals();
-  const startGoal = useCreateGoalDraft();
+  const createDraft = useCreateGoalDraft();
+  const startDirectGoal = useStartGoal();
+  const startBusy = createDraft.isPending || startDirectGoal.isPending;
+  const startError = startDirectGoal.error ?? createDraft.error;
+  const failedGoalId = startError instanceof GoalStartOperationError ? startError.goalId : "";
   const navigate = useNavigate();
   const location = useLocation();
   const newGoalRequest = (location.state as { newGoal?: number } | null)?.newGoal;
@@ -92,11 +103,81 @@ export function HomePage() {
   const detailIssue = detailGoal ? issueRef(detailGoal) : null;
   const singleResult = detailGoal?.status === "COMPLETED" && detailGoal.task_links?.length === 1
     && detailGoal.task_links[0].status === "READY_FOR_REVIEW" ? detailGoal.task_links[0].task_id : null;
+  const settlementCard = useMemo(() => {
+    if (!detailGoal || !["COMPLETED", "BLOCKED", "INVALIDATED"].includes(detailGoal.status)) return null;
+    const steps = timelineQuery.data?.steps ?? [];
+    const lastStep = [...steps].reverse().find((s) => s.attempts.length > 0) ?? steps[steps.length - 1];
+    const lastAttempt = lastStep?.attempts[lastStep.attempts.length - 1];
+    const changedSet = new Set<string>();
+    for (const step of steps) {
+      const withFiles = [...step.attempts].reverse().find((a) => (a.changed_files ?? []).length > 0);
+      for (const file of withFiles?.changed_files ?? []) if (file.path) changedSet.add(file.path);
+    }
+    const changedCount = changedSet.size;
+    const readOnly = isReadOnlyAnalysisRequest(detailGoal.title || detailGoal.objective);
+    const executorRaw = lastAttempt?.executor_kind ?? detailGoal.executor_kind;
+    const executor = EXECUTOR_LABELS[executorRaw] ?? executorRaw;
+    const model = lastAttempt?.binding_ref || detailGoal.binding_ref || undefined;
+    const startedMs = lastAttempt?.started_at ? Date.parse(lastAttempt.started_at) : NaN;
+    const endedMs = lastAttempt?.updated_at ? Date.parse(lastAttempt.updated_at) : NaN;
+    const durationLabel = Number.isFinite(startedMs) && Number.isFinite(endedMs) && endedMs >= startedMs
+      ? formatDurationMs(endedMs - startedMs)
+      : undefined;
+    const proof = lastStep?.functional_validation
+      ? normalizeFunctionalValidation(lastStep.functional_validation, executorRaw)
+      : null;
+    const verification = proof
+      ? functionalStatusLabel(proof.status)
+      : lastAttempt?.validation
+        ? `${lastAttempt.validation.command_id} · ${
+          lastAttempt.validation.status === "SUCCESS" || lastAttempt.validation.status === "PASSED"
+            ? "通过"
+            : lastAttempt.validation.status === "FAILURE" || lastAttempt.validation.status === "FAILED"
+              ? "未通过"
+              : "未验证"
+        }`
+        : "未运行";
+    const isOk = detailGoal.status === "COMPLETED";
+    const failureInfo = lastAttempt?.failure ? failureText(lastAttempt.failure) : null;
+    const whatTitle = isOk
+      ? (changedCount > 0
+        ? `完成：改了 ${changedCount} 个文件`
+        : readOnly
+          ? "只读分析完成（未修改工作区文件）"
+          : "已完成（无文件改动）")
+      : failureInfo?.label
+        ? `停下了：${failureInfo.label}`
+        : (detailState?.label || "已停下");
+    const whatDetail = isOk
+      ? (readOnly && changedCount === 0 ? "已输出分析结果，工作区保持干净。" : undefined)
+      : failureInfo?.nextStep;
+    return (
+      <SettlementCard
+        testId="goal-settlement-card"
+        className="mb-3 mt-3"
+        tone={isOk ? "ok" : "error"}
+        whatTitle={whatTitle}
+        whatDetail={whatDetail}
+        verification={verification}
+        executor={executor}
+        model={model}
+        durationLabel={durationLabel}
+        tokens={null}
+        acceptHref={singleResult ? `/tasks/${encodeURIComponent(singleResult)}` : undefined}
+        acceptLabel="接受结果"
+        retryHref="/"
+        retryLabel="换模型新开"
+        backHref="/goals"
+        backLabel="返回目标列表"
+      />
+    );
+  }, [detailGoal, detailState?.label, singleResult, timelineQuery.data?.steps]);
   const { data: catalog } = useRegisteredProjects();
   const { projects, remaining } = useMemo(() => splitProjects(goals, catalog), [goals, catalog]);
   const recent = recentGoals(remaining, RECENT_GOAL_LIMIT);
   const localProject = projects.find(project => project.repository === detailGoal?.repository);
   const platform = statusQuery.data;
+  const accountPool = useAccountPool().data;
   // The goal's own window: several continuous runs can be active at once.
   const activeWindow = platform?.autonomy.active_windows?.find((window) => window.id === detailGoal?.window_id)
     ?? platform?.autonomy.active_window;
@@ -137,18 +218,34 @@ export function HomePage() {
     <section data-testid="goal-composer-section">
       <GoalComposer
         assistantStatus={platform?.desktop_assistants}
-        busy={startGoal.isPending}
+        busy={startBusy}
         focusKey={newGoalRequest}
         onSubmit={async (input) => {
-          const goal = await startGoal.mutateAsync(input);
+          const directLaunch = Boolean(platform?.desktop_assistants)
+            && !input.teamMode
+            && input.executorKind !== "deterministic_fixture";
+          if (directLaunch) {
+            const goal = await startDirectGoal.mutateAsync(input);
+            setSelectedId(goal.id);
+            return;
+          }
+          const goal = await createDraft.mutateAsync(input);
           setSelectedId(goal.id);
           navigate(`/approvals?goal=${encodeURIComponent(goal.id)}`);
         }}
       />
-      {startGoal.isError && (
-        <p role="alert" className="mt-2 text-sm text-ra-status-error">
-          {startGoal.error.message}
-        </p>
+      {startError && (
+        <div role="alert" className="mt-2 flex flex-wrap items-center gap-2 text-sm text-ra-status-error">
+          <span>{startError.message}</span>
+          {failedGoalId && (
+            <Link
+              to={`/approvals?goal=${encodeURIComponent(failedGoalId)}`}
+              className="text-xs underline underline-offset-2 hover:text-ra-text"
+            >
+              前往目标详情处理
+            </Link>
+          )}
+        </div>
       )}
     </section>
   );
@@ -165,6 +262,12 @@ export function HomePage() {
           {coordinatorStatus}
           {notices}
           {composer}
+          <p
+            data-testid="home-reset-signal"
+            className="mt-2 px-1 text-xs text-ra-text-tertiary"
+          >
+            {homeResetSignalLine(accountPool)}
+          </p>
           <ProjectLinks projects={projects} />
 
           {(!projects.length || recent.length > 0 || goalsQuery.isError) && <section
@@ -288,8 +391,13 @@ export function HomePage() {
               {activeTask?.desktop_stop && <StopLocalTask key={activeTask.task_id} taskId={activeTask.task_id} state={activeTask.desktop_stop} />}
               <ReadFeedback query={detailQuery} label="目标详情" />
               <ReadFeedback query={timelineQuery} label="执行过程" />
+              {settlementCard}
             </div>
-            <GoalThread goal={detailGoal} timeline={timelineQuery.data}>
+            <GoalThread
+              goal={detailGoal}
+              timeline={timelineQuery.data}
+              hideStopCard={Boolean(settlementCard && detailGoal.status !== "COMPLETED")}
+            >
               {detailGoal.assistant_recovery && platform?.desktop_assistants && (
                 <AssistantRecovery key={detailGoal.id} goal={detailGoal} status={platform.desktop_assistants} />
               )}

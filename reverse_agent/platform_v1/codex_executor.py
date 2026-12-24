@@ -168,8 +168,56 @@ def _new_job():
     return _WindowsJob() if os.name == "nt" else None
 
 
+def _resolve_npm_codex_native_exe(shim_path: Path) -> Path | None:
+    """Resolve an npm `@openai/codex` shim (e.g. `codex.cmd`) to its bundled native `codex.exe`."""
+    pkg_root = shim_path.parent / "node_modules" / "@openai" / "codex"
+    if not pkg_root.is_dir():
+        return None
+    import platform
+    machine = platform.machine().casefold()
+    preferred_arch = "arm64" if "arm" in machine or "aarch64" in machine else "x64"
+    matches = sorted(
+        path for path in pkg_root.glob("node_modules/@openai/codex-win32-*/vendor/*/bin/codex.exe")
+        if path.is_file()
+    )
+    for path in matches:
+        if f"codex-win32-{preferred_arch}" in path.parts:
+            return path
+    if matches:
+        return matches[0]
+    fallback = sorted(path for path in pkg_root.rglob("codex.exe") if path.is_file())
+    return fallback[0] if fallback else None
+
+
 def resolve_codex_cli(exe: str | None = None) -> str:
-    candidate = exe or os.environ.get("REVERSE_AGENT_CODEX_EXE") or shutil.which("codex.exe" if os.name == "nt" else "codex")
+    explicit = exe or os.environ.get("REVERSE_AGENT_CODEX_EXE")
+    candidate = explicit
+    if not candidate:
+        if os.name == "nt":
+            # Walk PATH directories in order so whichever valid codex comes first wins
+            # (e.g. npm's codex.cmd unwrapped to its bundled native codex.exe vs a standalone codex.exe).
+            for raw_entry in os.environ.get("PATH", "").split(os.pathsep):
+                entry = raw_entry.strip().strip('"')
+                if not entry:
+                    continue
+                directory = Path(entry)
+                try:
+                    if not directory.is_dir():
+                        continue
+                    exe_path = directory / "codex.exe"
+                    if exe_path.is_file():
+                        candidate = str(exe_path.resolve())
+                        break
+                    cmd_path = directory / "codex.cmd"
+                    if cmd_path.is_file():
+                        native = _resolve_npm_codex_native_exe(cmd_path.resolve())
+                        if native is not None:
+                            candidate = str(native.resolve())
+                            break
+                except OSError:
+                    continue
+        else:
+            candidate = shutil.which("codex")
     if not candidate:
         raise ExecutorRuntimeError("codex_cli_missing")
     path = Path(candidate).resolve()
@@ -204,8 +252,9 @@ def probe_codex_readiness(exe: str | None = None) -> str:
 _THREAD_ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 
-def build_codex_resume_argv(cli: str, model: str, sandbox: str, thread_id: str, *, gateway_base: str) -> list[str]:
-    """Continue a persisted gateway session in the process cwd (the new task worktree).
+def build_codex_resume_argv(cli: str, model: str, sandbox: str, thread_id: str, *,
+                            gateway_base: str | None = None) -> list[str]:
+    """Continue a persisted Codex session in the process cwd (the new task worktree).
 
     ``codex exec resume`` has no --cd or --sandbox: the working directory is the
     process cwd and the sandbox comes from config, so writes stay confined to the
@@ -216,7 +265,11 @@ def build_codex_resume_argv(cli: str, model: str, sandbox: str, thread_id: str, 
         raise ExecutorRuntimeError("codex_resume_session_invalid")
     if sandbox not in {"read-only", "workspace-write"}:
         raise ExecutorRuntimeError("codex_sandbox_invalid")
-    return [cli, "exec", "resume", "--ignore-user-config", "--json", "--model", validate_gateway_model(model),
+    if gateway_base is None:
+        model_flags = ["--model", validate_codex_model(model)] if model != "" else []
+    else:
+        model_flags = ["--model", validate_gateway_model(model)]
+    return [cli, "exec", "resume", "--ignore-user-config", "--json", *model_flags,
             "-c", f'sandbox_mode="{sandbox}"', *_codex_config_flags(gateway_base), thread_id, "-"]
 
 
@@ -246,12 +299,15 @@ def build_codex_argv(cli: str, cwd: Path, model: str, sandbox: str, *, gateway_b
                      persist: bool = False, output_schema: str = "") -> list[str]:
     if sandbox not in {"read-only", "workspace-write"}:
         raise ExecutorRuntimeError("codex_sandbox_invalid")
-    model = validate_codex_model(model) if gateway_base is None else validate_gateway_model(model)
-    # Only a Nerelan-owned CODEX_HOME (gateway runs) keeps sessions; the Owner's stays ephemeral.
-    persistence = [] if persist and gateway_base is not None else ["--ephemeral"]
+    if gateway_base is None:
+        model_flags = ["--model", validate_codex_model(model)] if model != "" else []
+    else:
+        model_flags = ["--model", validate_gateway_model(model)]
+    # Keep sessions only when the caller opts in (CodexExecutor opts in to support task-isolated resume).
+    persistence = [] if persist else ["--ephemeral"]
     schema_flags = ["--output-schema", output_schema] if output_schema else []
     return [cli, "exec", "--ignore-user-config", *persistence, "--json", "--color", "never",
-            "--sandbox", sandbox, "--model", model, "--cd", str(cwd), *_codex_config_flags(gateway_base),
+            "--sandbox", sandbox, *model_flags, "--cd", str(cwd), *_codex_config_flags(gateway_base),
             *schema_flags, "-"]
 
 
@@ -528,6 +584,44 @@ def _is_transient_sandbox_1326(stderr_tail: bytes) -> bool:
     return bool(_SANDBOX_1326_RE.search(stderr_tail.decode("utf-8", errors="replace")))
 
 
+# Conservative read-only analysis detection so explicit inspection requests with
+# complete prose output and an empty diff succeed instead of failing as
+# no_product_changes, while code-change tasks still require a real diff.
+# Only strip explicit prohibitions (never bare "不", which could match "能不能修改").
+_NEGATED_EDIT_RE = re.compile(
+    r"(?:不要|勿|请勿)\s*(?:修改|改动|编辑|改代码|写文件|删除|提交|新增|实现|修复|重构)"
+    r"|(?:do\s+not|don't|without)\s+(?:edit|modify|change|write|commit|delete|implement|refactor|create)(?:ing|s)?",
+    re.IGNORECASE,
+)
+_READ_ONLY_MARKER_RE = re.compile(
+    r"只读\s*(?:查看|检查|分析|梳理|排查|审查|审计|浏览|阅读|调研|了解|评估|说明|解释|盘点|总结)"
+    r"|仅\s*(?:查看|检查|分析|梳理|排查|审查|审计|浏览|阅读|调研|了解|评估|说明|解释|盘点|总结)"
+    r"|只\s*(?:查看|检查|分析|梳理|排查|审查|审计|盘点|总结)"
+    r"|^\s*(?:分析|评估|梳理|排查|盘点|总结|解释|说明|介绍|汇报|回顾|对比|解读|查看|检查)"
+    r"|给出.{0,12}(?:重点|建议|方案|思路|方向|结论|总结|报告|清单)"
+    r"|给点?.{0,8}(?:建议|重点|方案|思路)"
+    r"|下一步.{0,8}(?:重点|做什么|怎么走|建议|方向)"
+    r"|(?:有什么问题|有哪些风险|怎么设计|是如何设计|是怎么设计)"
+    r"|^\s*(?:read[- ]?only|inspect\s+only|analysis\s+only|review\s+only)\b",
+    re.IGNORECASE,
+)
+_MUTATION_INTENT_RE = re.compile(
+    r"修复|修掉|修好|修一下|就修|实现|实施|部署|执行|发布|上线|安装|配置|运行|跑一下|生成|开发|改造|新增|重构|修改|改一下|改好|改动|编辑|删除|删掉|提交|创建|添加|增加|加上|加个|更新|调整|优化|完善|补充|补上|补齐|补全|移除|去掉|替换|改成|改为|重命名|移动|合并|重写|编写|写个|写进|升级|迁移|清理|拆分|落地|解决|重做|处理一下"
+    r"|\b(?:fix|implement|refactor|modify|edit|create|delete|patch|rewrite|update|add|change|write|remove|rename|move|replace|revert|support|make|allow|enable|disable|migrate|upgrade|bump|extract|wire|ensure|deploy|execute|publish|release|install|configure|run|generate|build)\b",
+    re.IGNORECASE,
+)
+
+
+def is_read_only_analysis_request(text: str) -> bool:
+    """Return True only for explicit read-only/inspection requests without edit intent."""
+    if not isinstance(text, str) or not text.strip():
+        return False
+    if not _READ_ONLY_MARKER_RE.search(text):
+        return False
+    cleaned = _NEGATED_EDIT_RE.sub(" ", text)
+    return _MUTATION_INTENT_RE.search(cleaned) is None
+
+
 class CodexExecutor:
     """Native Codex CLI executor. Subclasses override only the CLI-specific hooks."""
 
@@ -559,7 +653,8 @@ class CodexExecutor:
             return build_codex_resume_argv(prepared.cli_path, self._model_id, self._sandbox, resume,
                                            gateway_base=self.gateway_base)
         return build_codex_argv(prepared.cli_path, prepared.worktree, self._model_id, self._sandbox,
-                                gateway_base=self.gateway_base, persist=self.gateway_base is not None,
+                                gateway_base=self.gateway_base,
+                                persist=(self.KIND == "codex" or self.gateway_base is not None),
                                 output_schema=getattr(self, "_output_schema", ""))
 
     def _child_env(self) -> dict[str, str]:
@@ -696,29 +791,34 @@ class CodexExecutor:
         title = getattr(task, "title", "")
         if not isinstance(title, str) or not title.strip() or len(title.encode()) > 64 * 1024:
             raise ExecutorRuntimeError(self._e("task_instruction_invalid"))
+        from .context_builder import durable_context_metadata, executor_prompt_parts
         from .opencode_executor import output_language_rule
+        title, context = executor_prompt_parts(store, task_id=task_id, workspace=prepared.worktree,
+                                               expected_head=prepared.base_sha, title=title)
         language = output_language_rule()
         prompt = ("Perform only this admitted task inside this isolated workspace. Preserve existing work. "
                   "Do not commit, push, merge, access credentials, install dependencies, or bypass policy. "
                   "Report changes and checks truthfully; CLI success is not functional acceptance.\n"
                   + (language + "\n" if language else "") + "\n" + title)
-        from .context_builder import durable_context_metadata, executor_context
-        context = executor_context(store, task_id=task_id, workspace=prepared.worktree,
-                                   expected_head=prepared.base_sha)
         if any(item.get("category") == "LocalStart" for item in getattr(task, "evidence_refs", ())):
             prompt += ("\nContinue from the selected local version. Inspect existing changes left by "
                        "the previous attempt, preserve useful work and check the combined result.\n")
         prompt += context
-        if hasattr(store, "quota_resume_context"):
-            prompt += store.quota_resume_context(task_id)
+        quota_context = store.quota_resume_context(task_id) if hasattr(store, "quota_resume_context") else ""
+        prompt += quota_context
         if context:
             _emit(event_callback, task_id, {"type":"EXECUTOR_RUNNING", "title":"Durable context rebuilt",
                 "description":"Non-authoritative projection from current TaskStore and Git",
                 "metadata": durable_context_metadata(context, prepared.base_sha)})
         self._resume_thread = ""
         plan = None
-        if self.gateway_base is not None and self.KIND in {"codex", "claude_code"}:
-            home = self._child_env().get("CLAUDE_CONFIG_DIR" if self.KIND == "claude_code" else "CODEX_HOME")
+        if self.KIND == "codex" or (self.gateway_base is not None and self.KIND == "claude_code"):
+            child_env = self._child_env() if hasattr(self, "_parent_env") else {}
+            home = child_env.get("CLAUDE_CONFIG_DIR" if self.KIND == "claude_code" else "CODEX_HOME")
+            if not home and self.KIND == "codex":
+                profile_home = child_env.get("USERPROFILE") or child_env.get("HOME")
+                if profile_home:
+                    home = str(Path(profile_home) / ".codex")
             decision = codex_resume_decision(store, task_id, binding_ref=getattr(task, "binding_ref", ""),
                                              codex_home=home, executor_kind=self.KIND)
             if "thread_id" in decision:
@@ -732,7 +832,26 @@ class CodexExecutor:
                                     if decision.get("source_task_id") else {})}})
         if plan is not None:
             self._resume_thread = plan["thread_id"]
-            prompt = resume_note(plan, prepared.worktree) + prompt
+            # Resumed native sessions already have the boilerplate, language rule and
+            # prior context; send only a concise continuation (plus one path line if moved)
+            # and keep newly attached repair feedback that cannot exist in prior history.
+            prompt = f"Continue and complete the remaining steps:\n{title}"
+            has_repair_feedback = any(
+                isinstance(item, Mapping) and item.get("category") in {"ContractFixup", "ReviewRepair"}
+                for item in getattr(task, "evidence_refs", ())
+            )
+            if has_repair_feedback and context:
+                prompt += context
+            if quota_context:
+                prompt += quota_context
+            previous_ws = plan.get("previous_workspace") or ""
+            if previous_ws:
+                try:
+                    moved = Path(previous_ws).resolve() != prepared.worktree.resolve()
+                except OSError:
+                    moved = str(previous_ws) != str(prepared.worktree)
+                if moved:
+                    prompt = f"Workspace path is now {prepared.worktree}.\n" + prompt
             _emit(event_callback, task_id, {"type": "EXECUTOR_RUNNING", "title": "Native session resumed",
                 "description": "Continuing the previous attempt's agent session in this workspace",
                 "metadata": {"executor_kind": self.KIND, "agent_session_id": plan["thread_id"],
@@ -743,7 +862,7 @@ class CodexExecutor:
                 "description": f"{self.LABEL} session id recorded",
                 "metadata": {"executor_kind": self.KIND, "agent_session_id": thread_id,
                              "resumed": bool(getattr(self, "_resume_thread", "")),
-                             "persistent": self.gateway_base is not None, "model": self._model_id}})
+                             "persistent": self.KIND == "codex" or self.gateway_base is not None, "model": self._model_id}})
         def progress(item):
             if quota is not None:
                 quota.observe(item)
@@ -848,20 +967,6 @@ class CodexExecutor:
                 **({"reasoning_output_tokens": int(recorded_counters["reasoning"])}
                    if recorded_counters.get("reasoning") is not None else {}),
             }
-        _emit(event_callback, task_id, {"type": "EXECUTOR_COMPLETED", "title": f"{self.LABEL} response",
-            "description": public_text(turn.final_text), "metadata": {"executor_kind": self.KIND,
-                "final_text": turn.final_text, "usage_status": "observed_tokens" if completed_usage is not None else "unknown",
-                "token_usage": completed_usage, "cost_status": "unknown", "process_exit_code": code,
-                **({"codex_pool_route": pool_route, "execution_id": prepared.execution_id} if pool_route else {}),
-                **({"prior_session_usage_deducted": True} if usage_deducted else {}),
-                **({"cumulative_usage_underflow": True} if usage_underflow else {}),
-                # The agent's own session id is the only key that can join this
-                # attempt to its upstream requests (Magpie reports the same id).
-                **({"agent_session_id": turn.thread_id} if turn.thread_id else {}),
-                **_reported_models(turn.models, self.KIND, self._model_id),
-                **({"rate_limits": turn.rate_limits} if turn.rate_limits else {}),
-                **({"cli_reported_cost_usd": turn.reported_cost_usd}
-                   if turn.reported_cost_usd is not None else {})}})
         normalize_executor_line_endings(
             prepared.worktree,
             prepared.base_sha,
@@ -876,15 +981,40 @@ class CodexExecutor:
                          if not _is_task_temp(f["path"])]
         # git diff --check returns zero for an unchanged worktree. That proves
         # only patch hygiene, not that an implementation task produced work.
-        # An empty result must never be promoted to READY_FOR_REVIEW.
+        # An empty result must never be promoted to READY_FOR_REVIEW for
+        # code-change tasks; explicit read-only analysis requests with a
+        # complete reply and clean workspace pass cleanly instead.
         no_product_changes = exit_code == 0 and not changed_files
-        return ExecutorResult(exit_code == 0 and not no_product_changes, exit_code,
+        read_only_pass = (
+            no_product_changes
+            and is_read_only_analysis_request(getattr(task, "title", ""))
+            and bool((turn.final_text or "").strip())
+        )
+        _emit(event_callback, task_id, {"type": "EXECUTOR_COMPLETED", "title": f"{self.LABEL} response",
+            "description": public_text(turn.final_text), "metadata": {"executor_kind": self.KIND,
+                "final_text": turn.final_text, "usage_status": "observed_tokens" if completed_usage is not None else "unknown",
+                "token_usage": completed_usage, "cost_status": "unknown", "process_exit_code": code,
+                **({"read_only_analysis": True} if read_only_pass else {}),
+                **({"codex_pool_route": pool_route, "execution_id": prepared.execution_id} if pool_route else {}),
+                **({"prior_session_usage_deducted": True} if usage_deducted else {}),
+                **({"cumulative_usage_underflow": True} if usage_underflow else {}),
+                # The agent's own session id is the only key that can join this
+                # attempt to its upstream requests (Magpie reports the same id).
+                **({"agent_session_id": turn.thread_id} if turn.thread_id else {}),
+                **_reported_models(turn.models, self.KIND, self._model_id),
+                **({"rate_limits": turn.rate_limits} if turn.rate_limits else {}),
+                **({"cli_reported_cost_usd": turn.reported_cost_usd}
+                   if turn.reported_cost_usd is not None else {})}})
+        missing_changes = no_product_changes and not read_only_pass
+        return ExecutorResult(exit_code == 0 and not missing_changes, exit_code,
             "git_diff_check", digest,
-            "No product changes were produced; patch hygiene is not functional acceptance."
-            if no_product_changes else summary,
+            ("Read-only analysis completed with no workspace modifications."
+             if read_only_pass else
+             "No product changes were produced; patch hygiene is not functional acceptance."
+             if missing_changes else summary),
             changed_files=changed_files, workspace=str(prepared.worktree),
             execution_id=prepared.execution_id, process_exit_code=code,
-            failure_classification=(self._e("no_product_changes") if no_product_changes
+            failure_classification=(self._e("no_product_changes") if missing_changes
                                     else ("" if exit_code == 0 else "patch_hygiene_failed")))
 
     def enforces_read_only_review(self):
