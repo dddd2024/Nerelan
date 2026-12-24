@@ -4,13 +4,14 @@ import { LoadingState } from "@/components/loading-state";
 import { EmptyState } from "@/components/empty-state";
 import { ErrorState } from "@/components/error-state";
 import { cn } from "@/lib/cn";
-import { Clock, PlayCircle, Flag } from "lucide-react";
+import { Clock, PlayCircle, Flag, ChevronRight } from "lucide-react";
 
 interface TaskInboxProps {
   tasks: Task[] | undefined;
   isLoading: boolean;
   isError: boolean;
   error?: unknown;
+  onRetry?: () => void;
   /** Why queued tasks are not dispatched right now, e.g. a nearly full disk. */
   queueHold?: string;
 }
@@ -39,7 +40,7 @@ interface TaskInboxProps {
  * categories map to reverse-agent RunState groups.
  * License: MIT (inherited from OpenHands)
  */
-export function TaskInbox({ tasks, isLoading, isError, error, queueHold }: TaskInboxProps) {
+export function TaskInbox({ tasks, isLoading, isError, error, onRetry, queueHold }: TaskInboxProps) {
   if (isLoading) {
     return (
       <div data-testid="task-inbox">
@@ -51,7 +52,7 @@ export function TaskInbox({ tasks, isLoading, isError, error, queueHold }: TaskI
   if (isError) {
     return (
       <div data-testid="task-inbox">
-        <ErrorState title="任务加载失败" error={error} />
+        <ErrorState title="任务加载失败" error={error} onRetry={onRetry} />
       </div>
     );
   }
@@ -84,7 +85,7 @@ export function TaskInbox({ tasks, isLoading, isError, error, queueHold }: TaskI
   );
 
   return (
-    <div data-testid="task-inbox" className="space-y-5">
+    <div data-testid="task-inbox" className="space-y-4">
       <Section
         title="需要你处理"
         testId="section-needs-attention"
@@ -103,17 +104,23 @@ export function TaskInbox({ tasks, isLoading, isError, error, queueHold }: TaskI
       </Section>
       {queued.length > 0 ? (
         <details data-testid="section-queued" className="group">
-          <summary className="flex cursor-pointer select-none items-baseline gap-2 px-1 pb-1.5 pt-2 text-xs font-semibold text-ra-text-secondary">
-            <Clock className="h-4 w-4 text-ra-text-tertiary" aria-hidden="true" />
+          <summary
+            className={cn(
+              sectionHeading,
+              "cursor-pointer list-none select-none hover:bg-ra-tertiary focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ra-accent",
+            )}
+          >
+            <ChevronRight className="size-4 text-ra-text-tertiary group-open:rotate-90" aria-hidden="true" />
             <h2>排队等待执行</h2>
-            <span className="font-normal text-ra-text-tertiary tabular-nums">({queued.length})</span>
-            <span className={cn("font-normal", queueHold ? "text-ra-status-warning" : "text-ra-text-tertiary")}>
+            <span className="text-xs font-normal text-ra-text-tertiary tabular-nums">({queued.length})</span>
+            <span className={cn(
+              "basis-full pl-6 text-xs font-normal sm:basis-auto sm:pl-1",
+              queueHold ? "text-ra-status-warning" : "text-ra-text-tertiary",
+            )}>
               {queueHold || "执行窗口开启后会自动派发"}
             </span>
           </summary>
-          <div className="overflow-hidden rounded-xl border border-ra-border bg-ra-base">
-            <Cards tasks={queued} />
-          </div>
+          <Cards tasks={queued} />
         </details>
       ) : null}
       <Section
@@ -127,6 +134,8 @@ export function TaskInbox({ tasks, isLoading, isError, error, queueHold }: TaskI
     </div>
   );
 }
+
+const sectionHeading = "flex flex-wrap items-center gap-x-2 gap-y-1 rounded-md bg-ra-base px-2 py-2 text-sm font-semibold text-ra-text sm:px-3";
 
 function Section({
   title,
@@ -148,28 +157,19 @@ function Section({
        * carry status meaning the heading text already states (`#448` §12
        * "colorful icons as default hierarchy" is an explicit avoid).
        */}
-      <div className="flex items-baseline gap-2 px-1 pb-1.5 pt-2 text-xs font-semibold text-ra-text-secondary">
+      <div className={sectionHeading}>
         {icon}
         <h2>{title}</h2>
         {typeof count === "number" ? (
-          <span className="font-normal text-ra-text-tertiary tabular-nums">({count})</span>
+          <span className="text-xs font-normal text-ra-text-tertiary tabular-nums">({count})</span>
         ) : null}
       </div>
-      <div className={cn("overflow-hidden rounded-xl border border-ra-border bg-ra-base")}>
-        {children}
-      </div>
+      {children}
     </section>
   );
 }
 
 function Cards({ tasks }: { tasks: Task[] }) {
-  if (tasks.length === 0) {
-    return (
-      <p className="px-3.5 py-3 text-xs text-ra-text-tertiary" data-testid="no-tasks">
-        无。
-      </p>
-    );
-  }
   return tasks.map((t) => (
     <TaskCard key={t.id} task={t} />
   ));

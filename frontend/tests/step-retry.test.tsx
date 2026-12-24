@@ -32,7 +32,7 @@ afterEach(() => vi.unstubAllGlobals());
 describe("StepRetry", () => {
   it("asks for a window when none is active", () => {
     mount({ ...OPTIONS, available: false, reason: "owner_retry_no_active_window", pool: [] });
-    expect(screen.getByTestId("goal-retry-unavailable-T001").textContent).toBe("要重试这一步，先开一个执行窗口。");
+    expect(screen.getByTestId("goal-retry-unavailable-T001").textContent).toBe("这个目标当前未获准运行。请重新确认运行范围后再重试。");
     expect(screen.queryByRole("button")).toBeNull();
   });
 
@@ -68,7 +68,7 @@ describe("StepRetry", () => {
     stubFetch(409, { error: "owner_retry_model_outside_window" });
     mount(OPTIONS);
     fireEvent.click(screen.getByRole("button", { name: /重试（自动选模型）/ }));
-    expect((await screen.findByRole("alert")).textContent).toBe("这个模型不在本窗口确认过的模型里。");
+    expect((await screen.findByRole("alert")).textContent).toBe("这次运行没有获准使用这个模型。");
   });
 
   it("says a missing credential plainly instead of a generic failure", async () => {

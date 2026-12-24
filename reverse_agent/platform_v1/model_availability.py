@@ -157,8 +157,7 @@ def transient_overload(classification: str, detail: str) -> bool:
 
 
 def availability_error(value: str) -> str | None:
-    text = (value or '').lower()
-    return next((marker.replace(' ', '_') for marker in UNAVAILABLE_MARKERS if marker in text or marker.replace(' ', '_') in text), None)
+    return next((marker for marker, token in _AVAILABILITY_TOKENS if token.search(value or "")), None)
 
 
 # Markers that name the model itself, so they can be read from any failure's detail,
@@ -184,10 +183,18 @@ _JSON_AFTER_4XX = re.compile(r"\b(?:HTTP\s*|status(?:_code)?\s*[=:]\s*)4\d\d\b\s
 # Codex relays a provider error body without its status: "Terminal: {"error": {...,
 # "type": "invalid_request_error"}}". Only that error type counts as a 4xx answer.
 _CODEX_TERMINAL_JSON = re.compile(r"\bTerminal:\s*(?P<body>\{.*)$")
-_REFUSAL_TOKENS = tuple(
-    (marker.replace(' ', '_'), re.compile(r"(?<![\w./\-])(?:%s|%s)(?![\w-])(?!\.\w)"
-                                          % (re.escape(marker), re.escape(marker.replace(' ', '_'))), re.IGNORECASE))
-    for marker in MODEL_REFUSAL_MARKERS)
+
+
+def provider_error_pattern(pattern: str) -> re.Pattern[str]:
+    """Match provider errors as words, excluding filenames and Windows or POSIX path components."""
+    return re.compile(r"(?<![\w./\\-])(?:" + pattern + r")(?![\w/\\-])(?!\.\w)", re.IGNORECASE)
+
+
+_AVAILABILITY_TOKENS = tuple(
+    (marker.replace(' ', '_'), provider_error_pattern(re.escape(marker) + "|" + re.escape(marker.replace(' ', '_'))))
+    for marker in UNAVAILABLE_MARKERS)
+MODEL_REFUSAL_CODES = frozenset(marker.replace(' ', '_') for marker in MODEL_REFUSAL_MARKERS)
+_REFUSAL_TOKENS = tuple((code, token) for code, token in _AVAILABILITY_TOKENS if code in MODEL_REFUSAL_CODES)
 
 
 def _kv_provider_fields(line: str) -> list[str]:
@@ -237,7 +244,6 @@ def _provider_answer_fields(line: str) -> list[str]:
     return fields
 
 
-MODEL_REFUSAL_CODES = frozenset(marker.replace(' ', '_') for marker in MODEL_REFUSAL_MARKERS)
 _POOL_NO_MATCH = re.compile(r"\bResourcePoolNoMatchingBinding\b")
 
 
@@ -274,6 +280,63 @@ def model_refusal_error(value: str) -> str | None:
                 if token.search(field):
                     return marker
     return None
+
+
+_LOGIN_REQUIRED = provider_error_pattern(
+    r"not (?:logged|signed) in|login required|please (?:log|sign) in|run (?:codex login|/login)")
+_AUTH_FAILED = provider_error_pattern(
+    r"(?:http|status(?:code)?|api error)[ :=]+401|401 unauthorized|authentication_error|invalid_api_key|invalid_auth_token")
+
+
+def provider_access_failure(error: Any, *, native: str = "") -> str:
+    """Read only an adapter's error fields. Never infer access from tool output or a transcript."""
+    if isinstance(error, str):
+        error = {"message": error}
+    if not isinstance(error, Mapping):
+        return ""
+    for part in (error, error.get("data")):
+        if not isinstance(part, Mapping):
+            continue
+        if any(str(part.get(k)) == "401" for k in ("status", "statusCode", "status_code")):
+            return "auth_provider_route_failure"
+        for key in ("code", "type", "message", "msg"):
+            text = part.get(key)
+            if not isinstance(text, str):
+                continue
+            if _LOGIN_REQUIRED.search(text):
+                return f"{native}_managed_login_unavailable" if native else "auth_provider_route_failure"
+            if _AUTH_FAILED.search(text) or text.lower() == "unauthorized":
+                return "auth_provider_route_failure"
+            if text.strip().lower() == "unsupported_model":
+                return "MODEL_UNAVAILABLE:model_not_supported"
+            for marker, token in _REFUSAL_TOKENS:
+                if token.search(text):
+                    return "MODEL_UNAVAILABLE:" + marker
+    return ""
+
+
+def assistant_access_issue(classification: str, detail: str = "") -> str:
+    """Stable categories shared by retry decisions and the desktop recovery offer."""
+    code = classification or ""
+    if code == "blocked" and (detail or "").startswith("worktree_preparation_failed:"):
+        code = detail
+    if code == "MODEL_UNAVAILABLE" and detail in MODEL_REFUSAL_CODES | {"authentication_error", "invalid_api_key"}:
+        code += ":" + detail
+    code = code.removeprefix("worktree_preparation_failed:")
+    if code in {"codex_managed_login_unavailable", "claude_code_managed_login_unavailable",
+                "binding_resolution_failed:external_session_unavailable"}:
+        return "login"
+    if code in {"auth_provider_route_failure", "claude_code_turn_failed:api_error_401",
+                "MODEL_UNAVAILABLE:authentication_error", "MODEL_UNAVAILABLE:invalid_api_key"}:
+        return "access"
+    if code in {"binding_resolution_failed:executor_not_operational", "assistant_binding_unavailable"}:
+        return "unavailable"
+    if code.startswith("MODEL_UNAVAILABLE:") and code.split(":", 1)[1] in MODEL_REFUSAL_CODES:
+        return "model"
+    # Older Codex/OpenCode runs stored a generic class and the structured provider response.
+    if executor_failure_detail(code) and model_refusal_error((detail or "").split("Earlier diagnostic:", 1)[0]):
+        return "model"
+    return ""
 
 
 # A billing answer that says the account has no credits to spend is not a

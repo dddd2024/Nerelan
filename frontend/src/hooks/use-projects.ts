@@ -1,18 +1,36 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   deliverLocalTask,
-  fetchRegisteredProjects,
+  fetchProjectCatalog,
+  projectVersionsKey,
+  chooseLocalProject,
+  type RegisteredProjectCatalog,
   LocalDeliveryRefusal,
   type LocalDeliveryReceipt,
-  type RegisteredProject,
 } from "@/lib/project-client";
 
 export function useRegisteredProjects() {
-  return useQuery<RegisteredProject[], Error>({
+  const query = useQuery<RegisteredProjectCatalog, Error>({
     queryKey: ["projects"],
-    queryFn: fetchRegisteredProjects,
+    queryFn: fetchProjectCatalog,
     staleTime: 30_000,
     retry: false,
+  });
+  return { ...query, data: query.data?.projects, canChooseLocal: query.data?.canChooseLocal === true };
+}
+
+export function useChooseLocalProject() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: chooseLocalProject,
+    onSuccess: async (result) => {
+      if (!result) return;
+      queryClient.setQueryData<RegisteredProjectCatalog>(["projects"], (catalog) => ({
+        canChooseLocal: catalog?.canChooseLocal === true,
+        projects: [...(catalog?.projects ?? []).filter((project) => project.repository !== result.repository), result],
+      }));
+      await queryClient.invalidateQueries({ queryKey: ["projects"] });
+    },
   });
 }
 
@@ -26,8 +44,11 @@ export function useDeliverLocal() {
       }
       return receipt;
     },
-    onSettled: async (_receipt, _error, { taskId }) => {
-      await queryClient.invalidateQueries({ queryKey: ["tasks", taskId] });
+    onSettled: async (_receipt, _error, { taskId, repository }) => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["tasks", taskId] }),
+        queryClient.invalidateQueries({ queryKey: projectVersionsKey(repository), exact: true }),
+      ]);
     },
   });
 }

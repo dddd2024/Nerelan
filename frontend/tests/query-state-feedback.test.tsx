@@ -102,8 +102,8 @@ describe("Home independent reads", () => {
     vi.mocked(client.fetchPlatformStatus).mockRejectedValue(new Error("Status unavailable"));
     mount(<HomePage />, [[["platform", "status"], platform]]);
     expect(await screen.findByText("平台状态更新失败，显示上次内容")).toBeInTheDocument();
-    expect(screen.getByText("平台状态待刷新")).toBeInTheDocument();
-    expect(screen.queryByText("协调器在线")).not.toBeInTheDocument();
+    expect(screen.getByText("暂时无法读取运行状态")).toBeInTheDocument();
+    expect(screen.queryByText("可以接收任务")).not.toBeInTheDocument();
   });
 
   it("reports an unavailable goal timeline without removing the selected Goal", async () => {

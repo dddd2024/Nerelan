@@ -16,12 +16,22 @@ from ..platform_v1.task_runtime import ExecutorRuntimeError
 MAX_FRAME = 256 * 1024
 
 
-def list_chatgpt_models(*, timeout: float = 8, exe: str | None = None) -> list[str] | None:
+def list_chatgpt_models(*, timeout: float = 8, exe: str | None = None, prefer_default: bool = False) -> list[str] | None:
     """Read through the native app-server. An unusable observation returns None."""
+    return _app_server(lambda proc, deadline, lines: _list_models(
+        proc, deadline, lines, prefer_default=prefer_default), timeout=timeout, exe=exe)
+
+
+def current_codex_quota() -> dict[str, Any] | None:
+    """Read only usage windows for the local ChatGPT session. No turn is started."""
+    return _app_server(_read_quota, timeout=8, exe=None)
+
+
+def _app_server(read, *, timeout: float, exe: str | None):
     deadline = time.monotonic() + timeout
     job = proc = reader = None
     owns_tree = cleanup_confirmed = False
-    models = None
+    result = None
     try:
         cli = resolve_codex_cli(exe)
         job = _new_job()
@@ -38,7 +48,7 @@ def list_chatgpt_models(*, timeout: float = 8, exe: str | None = None) -> list[s
         reader = threading.Thread(target=_read_frames, args=(proc, lines),
                                   name="nerelan-codex-catalog-read", daemon=True)
         reader.start()
-        models = _list_models(proc, deadline, lines)
+        result = read(proc, deadline, lines)
     except (ExecutorRuntimeError, OSError, ValueError, queue.Empty):
         pass
     finally:
@@ -69,7 +79,7 @@ def list_chatgpt_models(*, timeout: float = 8, exe: str | None = None) -> list[s
                     proc.stdout.close()
                 else:
                     cleanup_confirmed = False
-    return models if cleanup_confirmed else None
+    return result if cleanup_confirmed else None
 
 
 def _read_frames(proc: subprocess.Popen[bytes], lines: queue.Queue[bytes | None]) -> None:
@@ -89,8 +99,7 @@ def _read_frames(proc: subprocess.Popen[bytes], lines: queue.Queue[bytes | None]
         pass
 
 
-def _list_models(proc: subprocess.Popen[bytes], deadline: float,
-                 lines: queue.Queue[bytes | None]) -> list[str] | None:
+def _connect(proc: subprocess.Popen[bytes], deadline: float, lines: queue.Queue[bytes | None]):
     def send(message: dict) -> None:
         proc.stdin.write(json.dumps(message).encode() + b"\n")
         proc.stdin.flush()
@@ -116,7 +125,47 @@ def _list_models(proc: subprocess.Popen[bytes], deadline: float,
     account = request(1, "account/read", {"refreshToken": False}).get("account")
     if not isinstance(account, dict) or account.get("type") != "chatgpt":
         return None
+    return request
+
+
+def _read_quota(proc, deadline, lines):
+    from .subscription_quota import codex_rate_limits, valid_used_percent
+    from .quota_forecast import iso
+
+    request = _connect(proc, deadline, lines)
+    if request is None:
+        return None
+    observed = time.time()
+    report = request(2, "account/rateLimits/read", {})
+    raw = report.get("rateLimits")
+    if (report.get("ordinaryUsageAllowed") is not True or not isinstance(raw, dict)
+            or raw.get("limitId") != "codex" or raw.get("spendControlReached") is not False
+            or raw.get("rateLimitReachedType") or raw.get("individualLimit")):
+        return None
+    # Project only percentages, reset times and plan. Never keep the raw account reply.
+    limits = {"plan_type": raw.get("planType")}
+    for key in ("primary", "secondary"):
+        window = raw.get(key)
+        if window is None:
+            continue
+        if (not isinstance(window, dict) or not valid_used_percent(window.get("usedPercent"))
+                or window.get("windowDurationMins") not in (300, 10080)
+                or type(window.get("resetsAt")) is not int or not observed < window["resetsAt"] < 10**11):
+            return None
+        limits[key] = {"used_percent": window["usedPercent"], "window_minutes": window["windowDurationMins"],
+                       "resets_at": window["resetsAt"]}
+    result = codex_rate_limits({"rate_limits": limits}, iso(observed))
+    result["source"] = "codex_app_server"
+    return result if result["windows"] else None
+
+
+def _list_models(proc: subprocess.Popen[bytes], deadline: float,
+                 lines: queue.Queue[bytes | None], *, prefer_default: bool = False) -> list[str] | None:
+    request = _connect(proc, deadline, lines)
+    if request is None:
+        return None
     ids = []
+    preferred = None
     cursor = None
     for identity in range(2, 5):
         params = {"limit": 100, "includeHidden": False}
@@ -131,10 +180,12 @@ def _list_models(proc: subprocess.Popen[bytes], deadline: float,
                 continue
             try:
                 ids.append(validate_codex_model(row.get("model")))
+                if prefer_default and row.get("isDefault") is True and preferred is None:
+                    preferred = ids[-1]
             except ExecutorRuntimeError:
                 continue
         if not cursor:
-            return list(dict.fromkeys(ids))
+            return list(dict.fromkeys(([preferred] if preferred else []) + ids))
         if not isinstance(cursor, str) or len(cursor) > 200:
             return None
     return None
