@@ -41,6 +41,31 @@ def draft_record(task) -> dict | None:
     return record
 
 
+def draft_detail(task) -> tuple[dict, bool]:
+    """Return the display receipt and whether the bound draft itself is malformed."""
+    unknown = {"state": "unknown", "source": None, "count": None}
+    if task.status not in {"FAILED", "BLOCKED"}:
+        return unknown, False
+    try:
+        record = draft_record(task)
+    except (TaskStoreError, RecursionError):
+        return unknown, True
+    if record is None:
+        return unknown, False
+    paths, tree = record.get("paths"), record.get("draft_tree")
+    if (not task.execution_id or not _SHA.fullmatch(task.branch or "")
+            or not isinstance(paths, list) or not isinstance(tree, str)
+            or any(not isinstance(path, str) or not path.strip() for path in paths)
+            or len(set(paths)) != len(paths)
+            or (paths and not _SHA.fullmatch(tree)) or (not paths and tree != "")):
+        return unknown, True
+    # Legacy rows may disagree with a valid draft. They are not recovery authority.
+    if len(task.changed_files) != len(paths) or set(paths) != {row["path"] for row in task.changed_files}:
+        return unknown, False
+    return {"state": "captured_partial" if paths else "captured_empty",
+            "source": "local_draft", "count": len(paths)}, False
+
+
 def preserve_desktop_draft(control, task, workspace_root: str) -> None:
     """Called after the executor settles, before its one-time claim closes."""
     if (not os.environ.get("REVERSE_AGENT_PROJECT_REGISTRY")
@@ -110,8 +135,8 @@ def preserve_desktop_draft(control, task, workspace_root: str) -> None:
                     or latest.branch != base or latest.repository != task.repository):
                 return
             store._bind_artifact_evidence(task.id, category="LocalDraft", label=task.execution_id, document=record)
-            if paths:
-                store.set_changed_files(task.id, files)
+            # A confirmed empty draft supersedes edits restored from a previous attempt.
+            store.set_changed_files(task.id, files)
     except Exception:
         # A lost or unsafe workspace must never re-open the claim or turn failure into success.
         logging.getLogger(__name__).warning("Could not retain desktop draft for %s", task.id)
