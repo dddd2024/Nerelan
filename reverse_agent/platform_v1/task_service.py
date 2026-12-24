@@ -719,7 +719,7 @@ class _TaskHandler(BaseHTTPRequestHandler):
                 except TaskStoreError:
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "task not found"})
                     return
-                self._send_json(HTTPStatus.OK, self._task_response(task))
+                self._send_json(HTTPStatus.OK, self._task_response(task, detail_get=True))
                 return
             if len(segments) == 2 and segments == ["api", "repositories"]:
                 adapter = getattr(self, "github_adapter", None)
@@ -1666,7 +1666,7 @@ class _TaskHandler(BaseHTTPRequestHandler):
                 "SELECT window_id FROM platform_coordinator_claims WHERE task_id=?", (task_id,)).fetchone()
             return None, claim["window_id"] if claim else ""
 
-    def _task_response(self, task: Any, *, list_view: bool = False) -> dict[str, Any]:
+    def _task_response(self, task: Any, *, list_view: bool = False, detail_get: bool = False) -> dict[str, Any]:
         events = task.events
         if events and isinstance(events[0], Mapping):
             events = [
@@ -1697,6 +1697,10 @@ class _TaskHandler(BaseHTTPRequestHandler):
             frontend_task["evidence"] = []
             evidence = []
         linked = {}
+        malformed_draft = False
+        if detail_get:
+            from .local_drafts import draft_detail
+            linked["change_capture"], malformed_draft = draft_detail(task)
         if not list_view and task.status == "RUNNING":
             from .local_drafts import desktop_stop_state
             if stop := desktop_stop_state(self.store, task):
@@ -1708,7 +1712,8 @@ class _TaskHandler(BaseHTTPRequestHandler):
             if goal:
                 linked["goal_id"] = goal.id
             if goal and task.status in {"BLOCKED", "FAILED"}:
-                recovery = self.goal_service.desktop_recovery(goal, task)
+                # Do not feed a corrupt draft back through the recovery hint on detail GET.
+                recovery = None if malformed_draft else self.goal_service.desktop_recovery(goal, task)
                 if recovery and recovery.get("file_count"):
                     linked["has_local_draft"] = True
                 if task.failure_classification in {"desktop_stopped", "desktop_interrupted"} and self.store._conn.execute(
