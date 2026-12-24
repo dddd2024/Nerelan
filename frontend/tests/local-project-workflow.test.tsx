@@ -17,7 +17,10 @@ import {
 
 vi.mock("@/hooks/use-model-access", () => {
   const data = [{ bindingId: "available-opencode", name: "Available model", executorId: "opencode", enabled: true }];
-  return { useBindings: () => ({ data, isLoading: false }) };
+  return {
+    useBindings: () => ({ data, isLoading: false }),
+    useExecutors: () => ({ data: undefined, isPending: false, isError: false }),
+  };
 });
 
 vi.mock("@/hooks/use-repositories", () => ({
@@ -160,22 +163,18 @@ describe("project client", () => {
 });
 
 describe("Quick Start keeps a registered local project's identity", () => {
-  it("offers registered local projects and submits the exact owner/repo identity", async () => {
-    stubHost();
+  it("submits the exact owner/repo identity chosen via the project picker without an advanced panel", async () => {
+    const localProject = { repository: LOCAL_REPO, repo_dir: "D:/work/app", mode: "local", default_branch: "main" };
+    const projects = { ...PROJECTS, can_choose_local: true };
+    stubHost({ projects, choose: () => jsonResponse({ project: localProject, validation_label: "npm test" }) });
     const onSubmit = vi.fn(async () => {});
     const user = userEvent.setup();
     renderWithProviders(<GoalComposer busy={false} onSubmit={onSubmit} />);
 
-    await user.click(screen.getByRole("button", { name: "高级" }));
-    const datalist = await screen.findByTestId("goal-composer-projects");
-    const values = Array.from(datalist.querySelectorAll("option")).map((option) => option.getAttribute("value"));
-    // Only local-mode registrations are offered as local projects.
-    expect(values).toEqual([LOCAL_REPO]);
-    expect(screen.getByLabelText("仓库")).toHaveAttribute("list", "goal-composer-projects");
-
-    await user.clear(screen.getByLabelText("仓库"));
-    await user.type(screen.getByLabelText("仓库"), LOCAL_REPO);
-    expect(screen.getByTestId("goal-composer-local-project")).toHaveTextContent("本地项目：D:/work/app");
+    expect(screen.queryByRole("button", { name: "高级" })).not.toBeInTheDocument();
+    const button = await screen.findByRole("button", { name: "选择本地项目" });
+    await user.click(button);
+    await waitFor(() => expect(button).toHaveTextContent("app"));
     await user.type(screen.getByLabelText("描述最终目标"), "修复本地项目里的登录重试");
     await user.click(screen.getByLabelText("创建并审阅目标"));
 
@@ -577,9 +576,9 @@ describe("local project picker", () => {
   });
 
   it("hides the picker in compact mode even when available", async () => {
-    stubHost({ projects: { ...PROJECTS, can_choose_local: true } });
+    const { fetchMock } = stubHost({ projects: { ...PROJECTS, can_choose_local: true } });
     renderWithProviders(<GoalComposer compact busy={false} onSubmit={vi.fn()} />);
-    await screen.findByTestId("goal-composer-projects");
+    await waitFor(() => expect(fetchMock).toHaveBeenCalled());
     expect(screen.queryByRole("button", { name: "选择本地项目" })).not.toBeInTheDocument();
   });
 
@@ -604,18 +603,16 @@ describe("local project picker", () => {
     </>);
     await user.type(screen.getByLabelText("描述最终目标"), "保留用户输入的项目需求");
     const button = await screen.findByRole("button", { name: "选择本地项目" });
+    expect(button).toHaveTextContent("Nerelan");
     await user.dblClick(button);
     expect(button).toBeDisabled();
-    expect(screen.getByRole("status")).toHaveTextContent("请在系统窗口选择");
+    expect(screen.queryByText("请在系统窗口选择本地 Git 项目，或取消选择。")).not.toBeInTheDocument();
     expect(screen.getByLabelText("创建并审阅目标")).toBeDisabled();
     const registered = { ...CHOSEN.project, validation_commands: [], validation_label: CHOSEN.validation_label };
     projects.projects = [...PROJECTS.projects, registered];
     finish(jsonResponse(CHOSEN));
-    await waitFor(() => expect(screen.getByLabelText("仓库")).toHaveValue(CHOSEN.project.repository));
+    await waitFor(() => expect(button).toHaveTextContent("chosen"));
     expect(screen.getByLabelText("描述最终目标")).toHaveValue("保留用户输入的项目需求");
-    expect(screen.getByTestId("goal-composer-local-project")).toHaveTextContent(CHOSEN.project.repo_dir);
-    expect(screen.getByTestId("goal-composer-local-project")).toHaveTextContent(CHOSEN.validation_label);
-    expect(screen.getByTestId("goal-composer-projects").querySelectorAll("option")).toHaveLength(2);
     const calls = fetchMock.mock.calls.filter(([url]) => String(url).endsWith("/choose-local"));
     expect(calls).toHaveLength(1);
     expect(calls[0][1]).toEqual({ method: "POST", headers: { Accept: "application/json", "Content-Type": "application/json" }, body: "{}" });
@@ -643,16 +640,13 @@ describe("local project picker", () => {
     view.rerender(composer(2));
     await user.clear(screen.getByLabelText("描述最终目标"));
     await user.type(screen.getByLabelText("描述最终目标"), "新的任务草稿");
-    await user.clear(screen.getByLabelText("仓库"));
-    await user.type(screen.getByLabelText("仓库"), LOCAL_REPO);
     await act(async () => {
       finish(jsonResponse({ ...projects, projects: [...PROJECTS.projects, CHOSEN.project] }));
       await delayed;
     });
-    await waitFor(() => expect(screen.getByTestId("goal-composer-projects").querySelectorAll("option")).toHaveLength(2));
     view.rerender(composer(3));
     expect(screen.getByLabelText("描述最终目标")).toHaveValue("新的任务草稿");
-    expect(screen.getByLabelText("仓库")).toHaveValue(LOCAL_REPO);
+    expect(screen.getByRole("button", { name: "选择本地项目" })).toHaveTextContent("Nerelan");
   });
 
   it("leaves the persisted draft unchanged on cancellation", async () => {

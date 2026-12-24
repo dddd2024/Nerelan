@@ -59,7 +59,8 @@ export function TasksPage() {
       isLoading={isLoading}
       isError={isError}
       error={error}
-      queueHold={diskHoldLine(platform.data?.coordinator.disk)}
+      onRetry={() => void refetch()}
+      queueHold={diskHoldLine(platform.data?.coordinator?.disk)}
     />
   );
   if (local) return (

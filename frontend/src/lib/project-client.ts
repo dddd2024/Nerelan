@@ -201,7 +201,8 @@ export async function chooseLocalProject(createId?: string): Promise<RegisteredP
   const entry = project as Record<string, unknown>;
   if (typeof entry.repository !== "string" || !/^[^\s/]+\/[^\s/]+$/.test(entry.repository)
       || typeof entry.repo_dir !== "string" || !entry.repo_dir.trim()
-      || entry.mode !== "local" || typeof entry.default_branch !== "string" || !entry.default_branch.trim()
+      || (entry.mode !== "local" && entry.mode !== "directory")
+      || typeof entry.default_branch !== "string" || !entry.default_branch.trim()
       || typeof payload.validation_label !== "string" || !payload.validation_label.trim()) {
     throw new Error("主机返回的项目无效，请重试或检查主机版本。");
   }
@@ -212,9 +213,9 @@ export async function chooseLocalProject(createId?: string): Promise<RegisteredP
   };
 }
 
-/** Registered local-mode projects; identity is the exact registered owner/repo. */
+/** Registered local-mode or non-Git directory-mode projects; identity is the exact registered owner/repo. */
 export function localProjects<T extends Pick<RegisteredProject, "mode">>(projects: T[] | undefined): T[] {
-  return (projects ?? []).filter((project) => project.mode === "local");
+  return (projects ?? []).filter((project) => project.mode === "local" || project.mode === "directory");
 }
 
 function _receipt(payload: Record<string, unknown>): LocalDeliveryReceipt | null {
@@ -364,9 +365,11 @@ export interface ProjectOverview {
   unavailable: number;
 }
 
-export async function fetchProjectVersions(repository: string): Promise<ProjectOverview> {
+export const projectVersionsKey = (repository: string) => ["project-versions", repository] as const;
+
+export async function fetchProjectVersions(repository: string, signal?: AbortSignal): Promise<ProjectOverview> {
   const response = await fetch(`${API_BASE}/api/projects/versions?repository=${encodeURIComponent(repository)}`,
-    { headers: { Accept: "application/json" }, cache: "no-store" });
+    { headers: { Accept: "application/json" }, cache: "no-store", signal });
   if (!response.ok) throw new Error("暂时读不到项目版本，请检查项目文件夹是否还在。");
   const result = await _json(response);
   if (result.repository !== repository || !Array.isArray(result.older) || !Array.isArray(result.unfinished)) {

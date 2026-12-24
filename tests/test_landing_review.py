@@ -463,8 +463,9 @@ def gh_review(body: str, *, state: str = "APPROVED", association: str = "OWNER",
             "state": state, "submitted_at": at}
 
 
-def gh_routes(*, comments=(), reviews=(), pull=None) -> dict:
-    return {GH_PR: pull or gh_pull(), GH_COMMENTS: [list(comments)], GH_REVIEWS: [list(reviews)]}
+def gh_routes(*, comments=(), reviews=(), files=(), pull=None) -> dict:
+    return {GH_PR: pull or gh_pull(), GH_COMMENTS: [list(comments)], GH_REVIEWS: [list(reviews)],
+            f"{GH_PR}/files": [list(files)]}
 
 
 class FakeGh:
@@ -856,3 +857,85 @@ def test_unicode_space_line_is_not_a_paragraph_break(space: str) -> None:
     assert _gate(HEAD, [reject, accept, entry(body, at="2026-12-03T06:00:00Z")]).reason == "unresolved_prior_reject"
     plain = f"Evidence: fixed in 1234abcd.\n \t\nNerelan-Resolved: REJECT {OTHER}\n"
     assert _gate(HEAD, [reject, accept, entry(plain, at="2026-12-03T06:00:00Z")]).accepted
+
+
+@pytest.mark.parametrize("path", [
+    "CURRENT.md",
+    "PRODUCT.md",
+    "README.md",
+    "docs/handoffs/2026-12-19.md",
+    "docs/notes/summary.MD",
+])
+def test_non_governance_doc_paths_allowed(path: str) -> None:
+    assert landing_review.is_non_governance_doc_path(path) is True
+    assert landing_review.non_governance_docs_only([path]) is True
+
+
+@pytest.mark.parametrize("path", [
+    "",
+    "AGENTS.md",
+    "CLAUDE.md",
+    "GEMINI.md",
+    "docs/AGENTS.md",
+    "docs/sub/claude.md",
+    "docs/benchmarks/native-agent-capabilities-20261129/fixture/AGENTS.md",
+    "docs/agents/governance-reference.md",
+    ".github/workflows/state-gate.yml",
+    ".github/README.md",
+    "reverse_agent/landing_review.py",
+    "reverse_agent/platform_v1/multi_account/README.md",
+    "docs/magpie-notes.md",
+    "docs/../AGENTS.md",
+    "scripts/supervisor_land.py",
+    "frontend/README.md",
+    "research_loop.py",
+    "notes.txt",
+    ".platform_v1_runtime/notes.md",
+])
+def test_governance_code_script_and_frozen_paths_never_auto_pass(path: str) -> None:
+    assert landing_review.is_non_governance_doc_path(path) is False
+    assert landing_review.non_governance_docs_only([path]) is False
+    assert landing_review.non_governance_docs_only(["CURRENT.md", path]) is False
+
+
+def test_run_review_and_verdict_auto_pass_pure_docs_only_without_rejects(monkeypatch: pytest.MonkeyPatch) -> None:
+    pr = {"number": 2144, "head": {"sha": HEAD}, "base": {"ref": "main"}, "draft": False}
+    monkeypatch.setattr(landing_review, "_api_get", lambda *a: pr)
+    monkeypatch.setattr(landing_review, "fetch_review_entries", lambda *a: [])
+    monkeypatch.setattr(landing_review, "fetch_pr_changed_paths", lambda *a: ["PRODUCT.md", "CURRENT.md"])
+    for res in (landing_review.run_review({"pull_request": pr}, "o/r", "t"),
+                landing_review.run_verdict("o/r", 2144, HEAD, "t")):
+        assert res["passed"] is True
+        assert res["reason"] == "non_governance_docs_auto_pass"
+        assert res["changed_files"] == ["CURRENT.md", "PRODUCT.md"]
+
+    # An unresolved REJECT still blocks even pure doc PRs.
+    monkeypatch.setattr(landing_review, "fetch_review_entries",
+                        lambda *a: [entry(f"Nerelan-Review: REJECT {HEAD}", at="2026-12-19T00:00:00Z")])
+    assert landing_review.run_review({"pull_request": pr}, "o/r", "t")["passed"] is False
+    assert landing_review.run_verdict("o/r", 2144, HEAD, "t")["passed"] is False
+
+    # Mixing in AGENTS.md or any code file disables auto-pass.
+    monkeypatch.setattr(landing_review, "fetch_review_entries", lambda *a: [])
+    monkeypatch.setattr(landing_review, "fetch_pr_changed_paths", lambda *a: ["CURRENT.md", "AGENTS.md"])
+    assert landing_review.run_review({"pull_request": pr}, "o/r", "t")["passed"] is False
+    assert landing_review.run_verdict("o/r", 2144, HEAD, "t")["passed"] is False
+
+
+def test_gh_backend_auto_passes_nonempty_pure_docs_files(monkeypatch: pytest.MonkeyPatch) -> None:
+    use_gh(monkeypatch, gh_routes(files=[
+        {"filename": "PRODUCT.md"},
+        {"filename": "CURRENT.md", "previous_filename": "docs/old-current.md"},
+    ]))
+    result = gh_verdict()
+    assert result["passed"] is True
+    assert result["reason"] == "non_governance_docs_auto_pass"
+    assert result["changed_files"] == ["CURRENT.md", "PRODUCT.md", "docs/old-current.md"]
+
+    # A rename from an excluded instruction filename blocks auto-pass.
+    use_gh(monkeypatch, gh_routes(files=[
+        {"filename": "docs/renamed.md", "previous_filename": "docs/AGENTS.md"},
+    ]))
+    blocked = gh_verdict()
+    assert blocked["passed"] is False
+    assert blocked["reason"] == "no_review_verdict_for_exact_head"

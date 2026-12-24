@@ -497,7 +497,10 @@ class ModelProfileStore:
             if isinstance(raw, Mapping):
                 parsed = parse_models({"object": "list", "data": [{**raw, "id": model}]})
                 if parsed:
-                    normalized[model] = parsed[0]
+                    entry_meta = dict(parsed[0])
+                    if raw.get("free_status") in {"free", "unconfirmed_free", "paid", "unknown"}:
+                        entry_meta["free_status"] = raw["free_status"]
+                    normalized[model] = entry_meta
         with self._lock:
             stored = self._connections.get(connection_id)
             if stored is None:
@@ -539,21 +542,60 @@ class ModelProfileStore:
         catalog = supplemental if supplemental is not None else catalog
         return {} if "native_codex_authority" in catalog else catalog
 
-    def bind_discovered_catalog(self, connection_id: str, supplemental: Mapping[str, Any] | None = None) -> None:
-        """Consume a listing under the same lock as connection and binding writes."""
+    def bind_discovered_catalog(
+        self, connection_id: str, supplemental: Mapping[str, Any] | None = None, *,
+        opencode_only: bool = False, skip_blocked: bool = False,
+    ) -> dict[str, Any] | None:
+        """Consume a listing under the same lock as connection and binding writes.
+
+        When ``opencode_only`` is set, only unblocked OpenCode-compatible models are
+        incrementally bound without overwriting or deleting existing bindings.
+        """
         with self._lock:
             self._ensure_connection_binding_ready()
             stored = self._connections.get(connection_id)
             if stored is None or not stored.connection.enabled:
-                return
+                return {"created": [], "reused": [], "skipped_blocked": []} if (opencode_only or skip_blocked) else None
             catalog = self._routing_catalog_locked(connection_id, supplemental)
-            if catalog.get("status") == "discovered" and catalog.get("models"):
-                if _managed_codex_connection(stored.connection):
-                    self._refresh_native_binding_refs(connection_id, catalog)
-                    self.bind_connection_models(connection_id, catalog["models"], "codex",
-                                                _native_codex_catalog_binding=True)
-                else:
-                    self.bind_connection_models(connection_id, catalog["models"], "auto")
+            if catalog.get("status") != "discovered" or not catalog.get("models"):
+                return {"created": [], "reused": [], "skipped_blocked": []} if (opencode_only or skip_blocked) else None
+            if _managed_codex_connection(stored.connection):
+                if opencode_only:
+                    return {"created": [], "reused": [], "skipped_blocked": []}
+                self._refresh_native_binding_refs(connection_id, catalog)
+                self.bind_connection_models(connection_id, catalog["models"], "codex",
+                                            _native_codex_catalog_binding=True)
+                return None
+            models = list(catalog["models"])
+            skipped_blocked: list[str] = []
+            if skip_blocked:
+                from ..platform_v1.subscription_gateway import block_cause, owner_settings
+                conn = stored.connection
+                conn_info = {
+                    "auth_method": conn.auth_method, "base_url": conn.base_url,
+                    "anthropic_base_url": conn.anthropic_base_url,
+                    "executor_provider_id": conn.executor_provider_id,
+                }
+                owner = owner_settings(self._state_path)
+                target_executor = "opencode" if opencode_only else "auto"
+                allowed: list[str] = []
+                for model_id in models:
+                    if block_cause(model_id, conn_info, target_executor, owner):
+                        skipped_blocked.append(model_id)
+                    else:
+                        allowed.append(model_id)
+                models = allowed
+            if opencode_only:
+                if "opencode" not in self.compatible_executors(connection_id, include_gateway_native=False):
+                    return {"created": [], "reused": [], "skipped_blocked": skipped_blocked}
+                if not models:
+                    return {"created": [], "reused": [], "skipped_blocked": skipped_blocked}
+                result = self.bind_connection_models(connection_id, models, "opencode")
+                return {**result, "skipped_blocked": skipped_blocked}
+            if not models:
+                return {"created": [], "reused": [], "skipped_blocked": skipped_blocked} if skip_blocked else None
+            result = self.bind_connection_models(connection_id, models, "auto")
+            return {**result, "skipped_blocked": skipped_blocked} if skip_blocked else None
 
     def _refresh_native_binding_refs(self, connection_id: str, catalog: Mapping[str, Any]) -> None:
         """Rotate only re-listed automatic routes. Old grants and tasks retain their old refs."""
@@ -1266,6 +1308,10 @@ class ModelProfileStore:
             metadata = catalog.get("metadata", {}).get(binding.model_id, {})
             result["native_endpoint"] = "/responses" if metadata.get("native_endpoints") and all(
                 endpoint in {"/responses", "/v1/responses", "responses"} for endpoint in metadata["native_endpoints"]) else "/chat/completions"
+            free_status = metadata.get("free_status") if isinstance(metadata, Mapping) else None
+            result["free_status"] = (
+                free_status if free_status in {"free", "unconfirmed_free", "paid", "unknown"} else "unknown"
+            )
             return result
 
     def upsert_binding(self, payload: Mapping[str, Any], *, _native_codex_catalog_binding: bool = False) -> dict[str, Any]:

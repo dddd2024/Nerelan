@@ -1,5 +1,5 @@
 /**
- * reverse-agent Frontend V1 — Domain Types
+ * Nerelan frontend domain types
  *
  * Adapted from OpenHands 1.8.0 permission/policy concepts. These types are
  * fixture-driven UI types only. They do NOT call any real API and do NOT

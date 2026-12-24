@@ -35,7 +35,8 @@ def repository(tmp_path):
 def fixture_executor(repo, base, script, *, timeout=5):
     launched = []
     def factory(argv, **kwargs):
-        assert argv[1:5] == ["exec", "--ignore-user-config", "--ephemeral", "--json"]
+        assert argv[1:5] == ["exec", "--ignore-user-config", "--json", "--color"]
+        assert "--ephemeral" not in argv
         assert argv[-1] == "-" and kwargs["shell"] is False
         assert "OPENAI_API_KEY" not in kwargs["env"]
         proc = subprocess.Popen([sys.executable, "-u", "-c", script], **kwargs)
@@ -93,6 +94,61 @@ def test_native_noop_turn_is_not_accepted_as_implementation(repository, tmp_path
     assert result.validation_exit_code == 0  # Patch hygiene alone is green.
     assert result.process_exit_code == 0
     assert not result.changed_files
+    assert git(Path(result.workspace), "status", "--short") == ""
+    assert len(launched) == 1 and launched[0].poll() == 0
+
+
+@pytest.mark.parametrize("title,expected", [
+    ("只读查看现在系统的记忆系统是怎么设计的", True),
+    ("结合现在的项目给出下一步的重点", True),
+    ("分析一下现在的架构有什么问题", True),
+    ("盘点当前未完成的工作并总结结论", True),
+    ("仅分析登录流程，不要修改任何代码", True),
+    ("Read-only audit of auth flow, do not edit files", True),
+    ("只读检查然后修复登录 bug", False),
+    ("Change fixture.txt so the requested regression passes", False),
+    ("Implement new settlement card", False),
+    ("Change fixture.txt so read-only mode passes", False),
+    ("Add a read-only mode toggle to settings", False),
+    ("Without modifying existing API, write a new parser", False),
+    ("Allow read-only analysis tasks to succeed", False),
+    ("在登录页增加只读提示", False),
+    ("不要修改旧逻辑，改为直接返回新结果", False),
+    ("能不能修改一下只读检查？", False),
+    ("排查并修好登录超时", False),
+    ("检查代码并改一下颜色", False),
+    ("分析并清理无用代码", False),
+    ("排查并重写解析器", False),
+    ("分析需求并编写单元测试", False),
+    ("给出方案并落地", False),
+    ("对比两个分支并解决冲突", False),
+    ("查看登录逻辑为什么报错，然后处理一下", False),
+    ("给出方案并实施", False),
+    ("给出建议并部署", False),
+    ("分析一下并执行", False),
+])
+def test_is_read_only_analysis_request(title, expected):
+    from reverse_agent.platform_v1.codex_executor import is_read_only_analysis_request
+    assert is_read_only_analysis_request(title) is expected
+
+
+def test_native_read_only_analysis_passes_without_diff(repository, tmp_path):
+    repo, base = repository
+    executor, launched = fixture_executor(repo, base, SUCCESS_SCRIPT)
+    seen = []
+    store = SimpleNamespace(get_task=lambda _: SimpleNamespace(
+        title="只读查看现在系统的记忆系统是怎么设计的"))
+    result = executor.execute("native-readonly", store,
+        workspace_root=str(tmp_path / "workspaces"),
+        event_callback=lambda _, event: seen.append(event))
+    assert result.success
+    assert result.failure_classification == ""
+    assert result.validation_command_id == "git_diff_check"
+    assert result.validation_exit_code == 0
+    assert not result.changed_files
+    assert "Read-only analysis completed" in result.validation_output_summary
+    final = [e for e in seen if e["type"] == "EXECUTOR_COMPLETED"][-1]
+    assert final["metadata"]["read_only_analysis"] is True
     assert git(Path(result.workspace), "status", "--short") == ""
     assert len(launched) == 1 and launched[0].poll() == 0
 
@@ -741,3 +797,25 @@ def test_accepted_stop_at_native_eof_cannot_turn_into_success(repository, tmp_pa
     result = executor.execute("native-1", store, workspace_root=str(tmp_path / "workspaces"))
     assert result.failure_classification == "desktop_stopped" and not result.success
     assert launched[0].poll() is not None
+
+
+def test_build_codex_argv_omits_model_when_empty_in_native_mode(tmp_path):
+    from reverse_agent.platform_v1.codex_executor import build_codex_argv, build_codex_resume_argv
+
+    argv = build_codex_argv("codex", tmp_path, "", "workspace-write")
+    assert "--model" not in argv
+    resume = build_codex_resume_argv("codex", "", "workspace-write", "00000000-0000-4000-8000-000000000001")
+    assert "--model" not in resume
+
+    # Explicit model still passes --model in native mode.
+    explicit = build_codex_argv("codex", tmp_path, "gpt-6.1-sol", "workspace-write")
+    assert explicit[explicit.index("--model") + 1] == "gpt-6.1-sol"
+
+    # Gateway mode still requires a valid non-empty model ID.
+    with pytest.raises(ExecutorRuntimeError):
+        build_codex_argv("codex", tmp_path, "", "workspace-write", gateway_base="http://127.0.0.1:3425/v1")
+    with pytest.raises(ExecutorRuntimeError):
+        build_codex_resume_argv(
+            "codex", "", "workspace-write", "00000000-0000-4000-8000-000000000001",
+            gateway_base="http://127.0.0.1:3425/v1",
+        )
