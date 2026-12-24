@@ -145,9 +145,7 @@ def test_custom_plan_never_gets_the_ordinary_stop_shortcut(active):
             local_drafts.stop_desktop_task(a.control, a.tid)
 
 
-@pytest.mark.parametrize("reason,pending", [("desktop_stopped", False), ("cleanup_unconfirmed", False),
-                                             ("desktop_stopped", True)])
-def test_only_confirmed_stop_releases_lease_and_offers_immediate_continuation(active, monkeypatch, reason, pending):
+def _fail_single(active, monkeypatch, reason, pending):
     from reverse_agent.platform_v1 import durable_execution
     from reverse_agent.platform_v1.task_runtime import ExecutorRouter
 
@@ -168,6 +166,55 @@ def test_only_confirmed_stop_releases_lease_and_offers_immediate_continuation(ac
     monkeypatch.setattr(svc, "_execute_single_with_lease", interrupt)
     with local_drafts.desktop_execution(a.control, a.tid):
         svc.execute_durable_single(a.tid, workspace_root=str(a.root), lease_owner=a.owner)
+
+
+@pytest.mark.parametrize("case", [
+    "reverted", "edited", "capture_error", "write_error", "cleanup_unconfirmed", "pending", "foreign",
+])
+def test_draft_replaces_stale_files_only_on_confirmed_capture(active, monkeypatch, case):
+    a = active
+    stale = a.store.set_changed_files(a.tid, [{"path": "partial.txt", "status": "added", "additions": 1}])
+    # A continuation can undo the retained edit before timing out.
+    (a.wt / "partial.txt").unlink()
+    if case == "edited":
+        (a.wt / "new.txt").write_bytes(b"new edit\n")
+    reason = "cleanup_unconfirmed" if case == "cleanup_unconfirmed" else "codex_timeout"
+    _fail_single(a, monkeypatch, reason, case == "pending")
+    if case == "capture_error":
+        def fail(*args):
+            raise OSError("snapshot unavailable")
+
+        monkeypatch.setattr(local_drafts, "_snapshot_workspace", fail)
+    if case == "write_error":
+        a.store._conn.execute(
+            "CREATE TEMP TRIGGER reject_clear BEFORE DELETE ON task_changed_files "
+            "BEGIN SELECT RAISE(ABORT, 'storage unavailable'); END"
+        )
+    if case == "foreign":
+        monkeypatch.setattr(local_drafts, "_git_common_dir", lambda path: path)
+
+    local_drafts.preserve_desktop_draft(a.control, a.store.get_task(a.tid), str(a.root))
+    task = a.store.get_task(a.tid)
+    assert task.status == "FAILED" and task.failure_classification == reason
+    assert task.validation_exit_code is None and task.execution_id == stale.execution_id
+    assert a.store.count_tasks() == 1
+    assert a.store._conn.execute("SELECT COUNT(*) FROM durable_external_operations").fetchone()[0] == 1
+    assert git(a.repo, "rev-parse", "HEAD") == a.base and not git(a.repo, "status", "--porcelain")
+    record = local_drafts.draft_record(task)
+    if case in {"reverted", "edited"}:
+        expected = [] if case == "reverted" else ["new.txt"]
+        assert record["paths"] == expected
+        assert record["draft_tree"] if expected else record["draft_tree"] == ""
+        assert [row["path"] for row in task.changed_files] == expected
+    else:
+        assert record is None and task.changed_files == stale.changed_files
+
+
+@pytest.mark.parametrize("reason,pending", [("desktop_stopped", False), ("cleanup_unconfirmed", False),
+                                             ("desktop_stopped", True)])
+def test_only_confirmed_stop_releases_lease_and_offers_immediate_continuation(active, monkeypatch, reason, pending):
+    a = active
+    _fail_single(a, monkeypatch, reason, pending)
     local_drafts.preserve_desktop_draft(a.control, a.store.get_task(a.tid), str(a.root))
     assert "assistant_recovery" not in a.goals.detail(a.goal.id)
     a.control.complete_task_claim(window_id=a.window.id, task_id=a.tid, owner=a.owner, epoch=a.epoch, result="failed")
