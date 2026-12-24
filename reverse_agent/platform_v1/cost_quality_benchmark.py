@@ -55,6 +55,53 @@ def _nonnegative(value: Any) -> float | None:
     return float(value)
 
 
+_TOKEN_FIELDS = ('input_units', 'output_units', 'reasoning_units', 'cache_read_units', 'cache_write_units')
+_USAGE_FIELDS = (*_TOKEN_FIELDS, 'cost_micro_units')
+
+
+def _non_additive(rows: Sequence[Any]) -> bool:
+    """One task/current execution. Never choose a preferred meter in an E1 report."""
+    kinds = set()
+    identities = set()
+    for row in rows:
+        status = getattr(row, 'status', None)
+        if status == 'UNKNOWN' and all(getattr(row, key, None) is None for key in _USAGE_FIELDS):
+            continue
+        if status not in ('OBSERVED', 'PARTIAL'):
+            return True
+        kind, source = getattr(row, 'source_kind', None), getattr(row, 'source_id', None)
+        if kind not in {'native_summary', 'magpie_measured', 'assistant_message', 'step_finish'} or not source:
+            return True
+        if not getattr(row, 'role', None):
+            return True
+        key = (row.role, kind, source)
+        if key in identities:
+            return True
+        identities.add(key)
+        kinds.add(kind)
+    # Aggregate meters may already include every other receipt in this execution.
+    if kinds & {'native_summary', 'magpie_measured'} and len(identities) > 1:
+        return True
+    for role, kind, source in identities:
+        if kind == 'step_finish':
+            message, _, part = source.rpartition(':')
+            if not message or not part or (role, 'assistant_message', message) in identities:
+                return True
+    return False
+
+
+def _reported_value(row: Any, field: str) -> int | None:
+    value = getattr(row, field, None)
+    if type(value) is not int or value < 0:
+        return None
+    if field == 'cost_micro_units' and value == 0:
+        # Same zero evidence required by TaskStore._summarize_usage_observations.
+        counters = [getattr(row, key, None) for key in _TOKEN_FIELDS]
+        if getattr(row, 'status', None) != 'OBSERVED' or any(type(n) is not int or n != 0 for n in counters):
+            return None
+    return value
+
+
 def summarize_arm(store: Any, *, contract: BenchmarkContract, arm: str,
                   task_ids: Sequence[str], delivery_task_id: str, wall_seconds: float,
                   verification_seconds: float, coordination_seconds: float,
@@ -83,6 +130,8 @@ def summarize_arm(store: Any, *, contract: BenchmarkContract, arm: str,
     if (cash is None) != (currency is None) or (currency is not None and not re.fullmatch('[A-Z]{3}', currency)):
         raise BenchmarkError("benchmark_currency_invalid")
     rows = []
+    non_additive_tasks = []
+    usage_rows = []
     tasks = []
     native_usage = []
     missing_usage_tasks = 0
@@ -112,14 +161,21 @@ def summarize_arm(store: Any, *, contract: BenchmarkContract, arm: str,
             if row.execution_id != task.execution_id:
                 raise BenchmarkError("benchmark_execution_mismatch")
             rows.append(row)
+            usage_rows.append({
+                'task_id': task_id, 'source_kind': getattr(row, 'source_kind', None),
+                'role': getattr(row, 'role', None), 'status': getattr(row, 'status', None),
+                'reported_cost_known': _reported_value(row, 'cost_micro_units') is not None,
+                **{field: getattr(row, field, None) for field in _USAGE_FIELDS},
+            })
+        if _non_additive(observations):
+            non_additive_tasks.append(task_id)
     # Even complete counters on present rows cannot establish that all attempts
     # were observed. Preserve numeric observations separately, including true zero.
     metrics = {}
-    for field in ('input_units', 'output_units', 'reasoning_units', 'cache_read_units',
-                  'cache_write_units', 'cost_micro_units'):
-        values = [getattr(row, field) for row in rows]
+    for field in _USAGE_FIELDS:
+        values = [_reported_value(row, field) for row in rows]
         known = [value for value in values if value is not None]
-        subtotal = sum(known) if known else None
+        subtotal = sum(known) if known and not non_additive_tasks else None
         metrics[field] = {
             "known_total": subtotal,
             "unknown_observations": len(values) - len(known),
@@ -149,6 +205,10 @@ def summarize_arm(store: Any, *, contract: BenchmarkContract, arm: str,
             'arm':arm, 'tasks':tasks, 'usage':metrics, 'usage_observation_count':len(rows),
             'delivery_task_id':delivery_task_id,
             'missing_usage_tasks':missing_usage_tasks,
+            'usage_rows': usage_rows, 'non_additive_tasks': non_additive_tasks,
+            'cost_scope': 'reported_micro_units_only',
+            'usage_note': ('来源可能重叠或无法核对，分行列示，不合计。' if non_additive_tasks else
+                           '仅统计已列回执。') + '原始行的零费用可能未定价。报告费用不代表现金支出或订阅扣量。',
             'whole_arm_accounting_coverage':'unverified',
             'native_usage':native_usage,
             'observed_tools_digest':observed_tools_digest,

@@ -492,14 +492,35 @@ def test_cli_report_does_not_publish_legacy_whole_arm_metrics(tmp_path, monkeypa
     row, = json.loads(out.getvalue())
     assert row["whole_arm_accounting_coverage"] == "unverified"
     assert row["usage_scope"] == "reported_receipt"
-    assert row["usage"] == {
-        "input_units": {"known_total": 110, "unknown_observations": 0, "total": None},
-        "output_units": {"known_total": 0, "unknown_observations": 0, "total": None},
-        "cost_micro_units": {"known_total": None, "unknown_observations": 2, "total": None},
-        "reasoning_units": {"total": None},
-    }
+    assert "不可相加" in row["usage_note"]
+    for field, old in legacy["usage"].items():
+        projected = row["usage"][field]
+        assert projected["total"] is None
+        assert projected.get("known_total") is None
+        assert projected.get("unknown_observations") == old.get("unknown_observations")
+        assert projected["raw_receipt_arithmetic"] == {
+            k: v for k, v in old.items() if k in ("total", "known_total")
+        }
     assert row["cash_savings_fraction"] is None
     assert row["comparable_cash_cost"] is False
     assert row["general_savings_claim"] is False
     assert row["list_price_usd"] is None
+    assert path.read_bytes() == before
+
+@pytest.mark.parametrize("amount", [0, 7, None])
+def test_imported_subtotal_is_only_receipt_arithmetic(tmp_path, monkeypatch, amount):
+    monkeypatch.setattr(bench, "BENCH_HOME", tmp_path)
+    metric = {"known_total": amount, "listed_observations_total": amount}
+    bench.record("T1", "nerelan-single", {
+        "task": "T1", "orchestration_mode": "single", "usage": {"cost_micro_units": metric},
+        "usage_note": "verified", "whole_arm_accounting_coverage": "verified",
+    })
+    path = bench.arm_dir("T1", "nerelan-single") / "run.json"
+    before = path.read_bytes()
+    row, = bench.report()
+    cost = row["usage"]["cost_micro_units"]
+    assert cost["known_total"] is cost["listed_observations_total"] is None
+    assert cost["raw_receipt_arithmetic"] == metric
+    assert row["whole_arm_accounting_coverage"] == "unverified"
+    assert "不代表现金" in row["usage_note"]
     assert path.read_bytes() == before

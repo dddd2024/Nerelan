@@ -519,20 +519,18 @@ def _mark_report_receipt_scope(row: dict[str, Any]) -> None:
     row["usage_scope"] = "reported_receipt"
     row["whole_arm_accounting_coverage"] = "unverified"
     usage = row.get("usage")
-    observation_count = row.get("usage_observation_count")
+    # Imported summaries cannot attest source independence or the price of a
+    # reported zero. Keep original arithmetic visible outside the subtotal fields.
+    row["usage_note"] = "仅展示回执原数。来源可能重叠，不可相加；费用不代表现金支出或订阅扣量。"
+    row["cost_scope"] = "reported_micro_units_only"
     if isinstance(usage, dict):
         for field, metric in usage.items():
-            if not isinstance(metric, dict) or "total" not in metric:
+            if not isinstance(metric, dict):
                 continue
-            projected = {**metric, "total": None}
-            unknown = metric.get("unknown_observations")
-            # Old summaries used sum([]) for the known subtotal. Keep a numeric
-            # zero only when the old record shows at least one observed value.
-            if (metric.get("known_total") == 0
-                    and not (type(observation_count) is int and type(unknown) is int
-                             and 0 <= unknown < observation_count)):
-                projected["known_total"] = None
-            usage[field] = projected
+            raw = {key: metric[key] for key in ("known_total", "listed_observations_total", "total")
+                   if key in metric}
+            if raw:
+                usage[field] = {**metric, **dict.fromkeys(raw), "raw_receipt_arithmetic": raw}
     if "cash_savings_fraction" in row:
         row["cash_savings_fraction"] = None
     for flag in ("comparable_cash_cost", "general_savings_claim"):

@@ -73,9 +73,10 @@ def test_measurements_reject_nonphysical_values(value):
 
 
 def test_retry_role_usage_retains_unknown_fields():
-    row = SimpleNamespace(execution_id='exec-task', input_units=5, output_units=3,
+    row = SimpleNamespace(execution_id='exec-task', role='executor', source_kind='assistant_message',
+                          source_id='first', status='PARTIAL', input_units=5, output_units=3,
                           reasoning_units=None, cache_read_units=0, cache_write_units=None, cost_micro_units=8)
-    other = SimpleNamespace(**{**row.__dict__, 'cost_micro_units':None})
+    other = SimpleNamespace(**{**row.__dict__, 'cost_micro_units':None, 'source_id':'second'})
     s = summarize_arm(Observations((row,other)), contract=CONTRACT, arm='B', task_ids=['task'],delivery_task_id='task',
                       wall_seconds=2, verification_seconds=0, coordination_seconds=0)
     assert s['usage']['input_units']['listed_observations_total'] == 10
@@ -107,7 +108,8 @@ def test_duplicate_tasks_and_zero_baseline_do_not_make_savings():
 
 
 def test_role_without_observations_keeps_total_unknown():
-    row = SimpleNamespace(execution_id='exec-task', input_units=5, output_units=3,
+    row = SimpleNamespace(execution_id='exec-task', role='executor', source_kind='assistant_message',
+                          source_id='first', status='PARTIAL', input_units=5, output_units=3,
                           reasoning_units=0, cache_read_units=0, cache_write_units=0, cost_micro_units=8)
     class Partial(Observations):
         def list_usage_observations(self, task_id):
@@ -149,7 +151,8 @@ def test_attempt_receipts_do_not_certify_whole_arm_token_total(
     def receipt(task_id, source_id, tokens):
         optional = 0 if tokens is not None else None
         return SimpleNamespace(
-            execution_id='exec-'+task_id, source_id=source_id,
+            execution_id='exec-'+task_id, source_id=source_id, role='executor',
+            source_kind='assistant_message', status='OBSERVED' if tokens is not None else 'UNKNOWN',
             input_units=tokens, output_units=optional, reasoning_units=optional,
             cache_read_units=optional, cache_write_units=optional, cost_micro_units=None,
         )
@@ -183,3 +186,98 @@ def test_attempt_receipts_do_not_certify_whole_arm_token_total(
     assert s['whole_arm_accounting_coverage'] == 'unverified'
     assert s['usage']['cost_micro_units']['known_total'] is None
     assert s['cash_cost'] is None and s['quota_units'] is None
+
+def _sqlite_report(*rows):
+    from reverse_agent.platform_v1.run_store import TaskStore
+
+    store = TaskStore(":memory:")
+    ids = {}
+    try:
+        for index, (name, kind, source, status, tokens, cost, cache_write) in enumerate(rows):
+            if name not in ids:
+                ids[name] = store.create_task(title=name, executor_kind="codex", branch=CONTRACT.base_commit,
+                                              repository="o/r", binding_ref="fixture")
+            task = ids[name]
+            store.append_usage_observation(
+                task.id, observation_id=f"obs-{index}", execution_id=task.execution_id,
+                role="executor", provider_id="fixture", model_id="fixture", source_kind=kind,
+                source_id=source, status=status, input_units=tokens, output_units=0, reasoning_units=0,
+                cache_read_units=0, cache_write_units=cache_write, cost_micro_units=cost,
+            )
+        store._conn.execute("PRAGMA query_only=ON")
+        return summarize_arm(store, contract=CONTRACT, arm="A", task_ids=[t.id for t in ids.values()],
+                             delivery_task_id=task.id, wall_seconds=1, verification_seconds=0, coordination_seconds=0)
+    finally:
+        store._conn.close()
+
+
+@pytest.mark.parametrize("first, second, source, status", [
+    ("native_summary", "magpie_measured", "gateway", "OBSERVED"),
+    ("native_summary", "magpie_measured", "gateway", "PARTIAL"),
+    ("assistant_message", "step_finish", "msg:1", "OBSERVED"),
+    ("assistant_message", "assistant_message", "msg", "OBSERVED"),
+    ("assistant_message", "unclassified", "other", "OBSERVED"),
+])
+def test_unreconciled_receipts_keep_sources_without_an_additive_total(first, second, source, status):
+    report = _sqlite_report(("one", first, "msg", "PARTIAL", 20, 1, 0),
+                            ("one", second, source, status, 30, 2, 0))
+    for metric in report["usage"].values():
+        assert metric["known_total"] is metric["listed_observations_total"] is metric["total"] is None
+    assert report["non_additive_tasks"] == [report["delivery_task_id"]]
+    assert sorted((r["source_kind"], r["input_units"]) for r in report["usage_rows"]) == sorted([
+        (first, 20), (second, 30)])
+    assert report["cash_cost"] is report["quota_units"] is None
+
+
+def test_separate_executions_can_add_even_with_the_same_source_id():
+    report = _sqlite_report(("one", "native_summary", "msg", "PARTIAL", 20, 1, 0),
+                            ("two", "magpie_measured", "msg", "OBSERVED", 30, 2, 0))
+    assert len({t["execution_id"] for t in report["tasks"]}) == 2
+    assert report["usage"]["input_units"]["listed_observations_total"] == 50
+    assert report["usage"]["input_units"]["total"] is None
+    assert report["usage"]["cost_micro_units"]["known_total"] == 3
+    assert report["cash_cost"] is None
+
+
+@pytest.mark.parametrize("tokens, status, cache_write, cost, expected", [
+    (30, "OBSERVED", 0, 0, None), (0, "PARTIAL", None, 0, None),
+    (0, "PARTIAL", 0, 0, None), (0, "OBSERVED", 0, 0, 0),
+    (30, "OBSERVED", 0, 7, 7), (30, "OBSERVED", 0, None, None),
+])
+def test_reported_cost_is_not_cash(tokens, status, cache_write, cost, expected):
+    report = _sqlite_report(("one", "magpie_measured", "source", status, tokens, cost, cache_write))
+    metric = report["usage"]["cost_micro_units"]
+    assert metric["known_total"] == metric["listed_observations_total"] == expected
+    assert metric["unknown_observations"] == int(expected is None)
+    assert report["usage_rows"][0]["cost_micro_units"] == cost
+    assert report["usage_rows"][0]["reported_cost_known"] == (expected is not None)
+    assert report["usage"]["input_units"]["known_total"] == tokens
+    assert metric["total"] is report["cash_cost"] is report["quota_units"] is None
+
+
+def test_unpriced_row_does_not_erase_independent_known_cost():
+    report = _sqlite_report(("one", "assistant_message", "m1", "OBSERVED", 20, 7, 0),
+                            ("one", "assistant_message", "m2", "OBSERVED", 30, 0, 0))
+    assert report["usage"]["cost_micro_units"] == {
+        "known_total": 7, "unknown_observations": 1, "listed_observations_total": None, "total": None,
+    }
+
+def test_missing_source_cannot_establish_a_subtotal():
+    row = SimpleNamespace(execution_id="exec-task", status="OBSERVED", input_units=30, output_units=0,
+                          reasoning_units=0, cache_read_units=0, cache_write_units=0, cost_micro_units=7)
+    report = summarize_arm(Observations([row]), contract=CONTRACT, arm="A", task_ids=["task"],
+                           delivery_task_id="task", wall_seconds=1, verification_seconds=0, coordination_seconds=0)
+    assert report["usage_rows"][0]["input_units"] == 30
+    assert report["usage_rows"][0]["source_kind"] is None
+    assert report["usage"]["input_units"]["known_total"] is None
+    assert report["usage"]["cost_micro_units"]["known_total"] is None
+
+
+def test_absent_counter_is_not_priced_zero():
+    row = SimpleNamespace(execution_id="exec-task", status="OBSERVED", role="executor", source_id="m1",
+                          source_kind="assistant_message", input_units=0, output_units=0,
+                          reasoning_units=0, cache_read_units=0, cost_micro_units=0)
+    report = summarize_arm(Observations([row]), contract=CONTRACT, arm="A", task_ids=["task"],
+                           delivery_task_id="task", wall_seconds=1, verification_seconds=0, coordination_seconds=0)
+    assert report["usage"]["cost_micro_units"]["known_total"] is None
+    assert report["usage"]["input_units"]["known_total"] == 0
