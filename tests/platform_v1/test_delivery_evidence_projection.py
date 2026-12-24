@@ -24,23 +24,45 @@ def test_only_exact_validation_statuses_are_promoted():
         ("ValidationCommand", "pending", "pending"), ("ValidationCommand", "pass", "pass"),
         ("Info", "fail", "fail"), ("Info", "pending", "pending"),
     ]
+    assert _map_frontend_evidence([]) == []
     items = [{"category": category, "status": status} for category, status, _ in cases]
+    assert _map_frontend_evidence([{"category": "ValidationCommand"}])[0]["status"] == "info"
     assert [e["status"] for e in _map_frontend_evidence(items)] == [expected for _, _, expected in cases]
 
 
-@pytest.mark.parametrize("fail", [True, False])
-def test_delivery_evidence_on_detail_reload(tmp_path, monkeypatch, fail):
+@pytest.mark.parametrize("case, codes, expected", [
+    ("later_failure", [0, 1], ["PASSED", "FAILED"]),
+    ("success", [0], ["PASSED"]),
+    ("success", [0, 0], ["PASSED", "PASSED"]),
+    ("edit", [0, 0], []),
+    ("fail_after_edit", [0, 1], ["PASSED", "FAILED"]),
+    ("persist_error", [0, 1], []),
+])
+def test_delivery_evidence_on_detail_reload(tmp_path, monkeypatch, case, codes, expected):
     repo = _init_repo(tmp_path / "repo")
     registry = tmp_path / "projects.json"
     monkeypatch.setenv("REVERSE_AGENT_PROJECT_REGISTRY", str(registry))
-    codes = [0, 1] if fail else [0]
+    fail = case != "success"
+    scripts = [f"raise SystemExit({rc})" for rc in codes]
+    sentinel = tmp_path / "unobserved"
+    if case == "later_failure":
+        scripts.append(f"from pathlib import Path; Path({str(sentinel)!r}).touch()")
+    if case in ("edit", "fail_after_edit"):
+        scripts[1] = "from pathlib import Path; Path('answer.txt').write_bytes(b'edited')"
+        if case == "fail_after_edit":
+            scripts[1] += "; raise SystemExit(1)"
     register_project_workspace(
         registry, repository="local/example", repo_dir=repo, mode="local",
-        validation_commands=[[sys.executable, "-c", f"raise SystemExit({rc})"] for rc in codes],
+        validation_commands=[[sys.executable, "-c", script] for script in scripts],
     )
     store = TaskStore(tmp_path / "tasks.db")
     task = store.create_task(title="Local checks", repository="local/example", executor_kind="deterministic_fixture")
     store._conn.execute("UPDATE tasks SET status='READY_FOR_REVIEW' WHERE id=?", (task.id,))
+    if case == "persist_error":
+        store._conn.execute(
+            "CREATE TEMP TRIGGER reject_failure BEFORE INSERT ON task_evidence "
+            "WHEN NEW.status='FAILED' BEGIN SELECT RAISE(ABORT, 'fixture error'); END"
+        )
     wt = tmp_path / "work" / task.id
     _git(["worktree", "add", "--detach", str(wt), "HEAD"], repo)
     base = _git(["rev-parse", "HEAD"], wt)
@@ -85,10 +107,20 @@ def test_delivery_evidence_on_detail_reload(tmp_path, monkeypatch, fail):
         for key in ("functionalValidation", "testStatus"):
             assert detail["frontend_task"][key] == before["frontend_task"][key]
         assert detail["frontend_task"]["functionalValidation"]["verified"] is False
-        assert [e["status"] for e in raw if e["category"] == "ValidationCommand"] == [
-            "PASSED", *(["FAILED"] if fail else [])]
+        assert not sentinel.exists()
+        if case == "later_failure":
+            assert [v["returncode"] for v in delivery["validations"]] == [0, 1]
+        checks = [e for e in raw if e["category"] == "ValidationCommand"]
+        assert [e["status"] for e in checks] == expected
+        if expected:
+            assert [json.loads(e["detail"])["returncode"] for e in checks] == codes
         if fail:
-            assert delivery["reason"] == "validation_command_failed"
+            assert delivery["reason"] == {
+                "edit": "delivery_identity_changed",
+                "persist_error": "validation_evidence_persist_failed",
+            }.get(case, "validation_command_failed")
+            if case in ("edit", "fail_after_edit"):
+                assert (wt / "answer.txt").read_bytes() == b"edited"
             assert not _git(["branch", "--list", "nerelan/*"], repo)
             assert _git(["rev-parse", "HEAD"], wt) == base
             assert not any(e["category"] == "LocalDelivery" for e in raw)
@@ -98,6 +130,6 @@ def test_delivery_evidence_on_detail_reload(tmp_path, monkeypatch, fail):
             assert [e["status"] for e in raw if e["category"] == "LocalDelivery"] == ["DELIVERED"]
             assert [e["status"] for e in projected if e["category"] == "LocalDelivery"] == ["info"]
         counts = [sum(e["status"] == status for e in projected) for status in ("pass", "fail")]
-        assert counts == [1, int(fail)]
+        assert counts == [expected.count("PASSED"), expected.count("FAILED")]
     finally:
         store._conn.close()
