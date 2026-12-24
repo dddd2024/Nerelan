@@ -27,6 +27,7 @@ import {
   PlatformClientError,
   type PlatformRunActivityEvent,
   type PlatformRunAgent,
+  type PlatformRunUsageSource,
 } from "@/lib/platform-client";
 import { cn } from "@/lib/cn";
 import { runDisplayState, runStateStyle, runStateTone } from "@/lib/format";
@@ -151,6 +152,22 @@ function usageRoleLine(role: UsageRolePresentation): string {
     default:
       return `${role.role} ${formatUnits(role.total_token_units)}`;
   }
+}
+
+function usageSourceLine({ source, usage }: PlatformRunUsageSource): string {
+  const label = {
+    native_summary: "原生执行器记录",
+    magpie_measured: "Magpie 网关记录（未确认归属）",
+    other: usage.per_role.length > 0 && usage.per_role.every(({ role }) => role === "reviewer")
+      ? "审查记录" : "其他执行记录",
+  }[source];
+  const view = deriveUsagePresentation({ ...usage, per_role: [], provenance_ids: [] });
+  const tokens = view.show_tokens
+    ? `${formatUnits(view.total_token_units)} tokens${view.kind === "partial" ? "（部分）" : ""}`
+    : "用量未知";
+  const cost = view.cost_coverage === "unknown" ? "费用未知"
+    : `费用 ${formatCost(view.cost_micro_units)}${view.cost_coverage === "partial" ? "（部分）" : ""}`;
+  return `${label}：${tokens}，${cost}`;
 }
 
 function relativeTime(value: string) {
@@ -318,13 +335,7 @@ function RunCancelControl({
 
   const compact = !available && !confirming && !pending && !error;
   if (compact) {
-    return (
-      <details data-testid={`run-control-${taskId}`} className="rounded-lg border border-ra-border/60 bg-ra-light/30 px-3 py-2 text-xs">
-        <summary className="cursor-pointer font-medium text-ra-text-secondary">取消排队任务 · 不可用</summary>
-        <p id={`run-cancel-help-${taskId}`} data-testid={`run-cancel-help-${taskId}`} className="mt-1 text-ra-text-tertiary">{reason}</p>
-        <button type="button" ref={cancelButtonRef} data-testid={`run-cancel-${taskId}`} disabled aria-describedby={`run-cancel-help-${taskId}`} onClick={onRequest} className="mt-2 inline-flex min-h-10 items-center justify-center rounded-lg border border-ra-border px-3 py-2 font-medium text-ra-text-secondary disabled:cursor-not-allowed disabled:opacity-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent">取消排队任务</button>
-      </details>
-    );
+    return null;
   }
 
   return (
@@ -414,13 +425,7 @@ function RunResumeControl({
 
   const compact = !available && !confirming && !pending && !error;
   if (compact) {
-    return (
-      <details data-testid={`run-resume-control-${taskId}`} className="rounded-lg border border-ra-border/60 bg-ra-light/30 px-3 py-2 text-xs">
-        <summary className="cursor-pointer font-medium text-ra-text-secondary">恢复运行 · 不可用</summary>
-        <p id={`run-resume-help-${taskId}`} data-testid={`run-resume-help-${taskId}`} className="mt-1 text-ra-text-tertiary">{reason}</p>
-        <button type="button" ref={resumeButtonRef} data-testid={`run-resume-${taskId}`} disabled aria-describedby={`run-resume-help-${taskId}`} onClick={onRequest} className="mt-2 inline-flex min-h-10 items-center justify-center rounded-lg border border-ra-border px-3 py-2 font-medium text-ra-text-secondary disabled:cursor-not-allowed disabled:opacity-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent">恢复运行</button>
-      </details>
-    );
+    return null;
   }
 
   return (
@@ -693,7 +698,8 @@ function RunCard({ run, defaultOpen = false }: { run: PlatformAgentRun; defaultO
   const currentAgent = run.current_agent ?? eventAgent(run.current_activity);
   const currentActivity = run.current_activity;
   const changeSummary = run.change_summary;
-  const usage = deriveUsagePresentation(run.usage);
+  const sources = run.usage.unreconciled_sources;
+  const usage = run.usage.unreconciled_sources ? null : deriveUsagePresentation(run.usage);
 
   return (
     <li data-testid={`run-${run.task_id}`} className="rounded-xl border border-ra-border bg-ra-base p-4">
@@ -764,7 +770,14 @@ function RunCard({ run, defaultOpen = false }: { run: PlatformAgentRun; defaultO
       >
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
           <div className="flex flex-wrap gap-x-4 gap-y-1 text-ra-text-secondary">
-            {usage.show_totals ? (
+            {sources ? (
+              <div data-testid={`run-usage-unreconciled-${run.task_id}`}>
+                <p>Magpie 记录可能与原生记录重复，也可能来自其他执行。总用量和总费用尚未核对。</p>
+                <ul className="mt-1 space-y-1">
+                  {sources.map((source) => <li key={source.source}>{usageSourceLine(source)}</li>)}
+                </ul>
+              </div>
+            ) : usage?.show_totals ? (
               <>
                 {usage.show_tokens ? <span>
                   用量 {formatUnits(usage.total_token_units)} tokens
@@ -794,11 +807,11 @@ function RunCard({ run, defaultOpen = false }: { run: PlatformAgentRun; defaultO
                     : ""}
                 </span>}
               </>
-            ) : usage.kind === "no-observations" ? (
+            ) : usage?.kind === "no-observations" ? (
               <span>尚无用量观测记录</span>
-            ) : (
+            ) : usage ? (
               <span>用量未知：{usage.observation_count} 条观测均未提供数值</span>
-            )}
+            ) : null}
           </div>
           <span
             data-testid={`run-enforcement-${run.task_id}`}
@@ -856,7 +869,7 @@ function RunCard({ run, defaultOpen = false }: { run: PlatformAgentRun; defaultO
             供应方未提供用量；UNKNOWN 不是 0，后续派发保持停止。
           </p>
         ) : null}
-        {(usage.kind === "no-observations" || usage.kind === "all-unknown") &&
+        {(usage?.kind === "no-observations" || usage?.kind === "all-unknown") &&
         run.budget?.enforcement_class !== "USAGE_UNKNOWN" ? (
           <p className="mt-2 text-xs text-ra-text-tertiary">
             还没有用量记录（不会把缺失的用量当成 0）。
@@ -870,7 +883,7 @@ function RunCard({ run, defaultOpen = false }: { run: PlatformAgentRun; defaultO
             实际用量超过派发前预留；当前调用仅在完成后发现，后续派发已停止。
           </p>
         ) : null}
-        {usage.per_role.length > 0 ? (
+        {usage && usage.per_role.length > 0 ? (
           <p className="ra-measure mt-2 text-xs text-ra-text-tertiary">
             角色：{usage.per_role.map((role) => usageRoleLine(role)).join(" · ")}
           </p>
@@ -910,6 +923,15 @@ export function RunsPage() {
 
   return (
     <PageSurface data-testid="runs-page">
+      <div className="mb-3">
+        <Link
+          to={requestedGoalId ? `/?goal=${encodeURIComponent(requestedGoalId)}` : "/"}
+          data-testid="runs-back-button"
+          className="inline-flex min-h-8 items-center rounded-md px-1.5 text-sm font-medium text-ra-text-secondary hover:bg-ra-tertiary hover:text-ra-text focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent"
+        >
+          {requestedGoalId ? "← 返回目标" : "← 返回"}
+        </Link>
+      </div>
       <PageHeader
         title="运行记录"
         icon={PlayCircle}
@@ -952,9 +974,12 @@ export function RunsPage() {
           {selectedRun && <ul><RunCard key={selectedRun.task_id} run={selectedRun} defaultOpen /></ul>}
         </section>
       )}
-      <HistoryPagination navigation={navigation} count={runsQuery.data?.items.length} total={runsQuery.data?.total} nextCursor={runsQuery.data?.next_cursor} loading={runsQuery.isFetching} />
+      {!(runsQuery.isError && runsQuery.data === undefined && !navigation.hasPrevious) && (
+        <HistoryPagination navigation={navigation} count={runsQuery.data?.items.length} total={runsQuery.data?.total} nextCursor={runsQuery.data?.next_cursor} loading={runsQuery.isFetching} />
+      )}
       {runsQuery.isError && <ErrorState
         title={runsQuery.data === undefined ? "暂时无法加载 Agent 运行。" : "运行列表更新失败，显示上次内容"}
+        error={runsQuery.error}
         onRetry={() => void runsQuery.refetch()}
       />}
       {runsQuery.isPending && <div data-testid="runs-loading"><LoadingState label="正在加载 Agent 运行…" /></div>}

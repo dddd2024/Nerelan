@@ -22,7 +22,7 @@ export function isReviewReady(state: string) {
 
 export function progressClassName(status: PlatformGoal["status"]) {
   if (status === "RUNNING") return "bg-ra-accent";
-  if (status === "COMPLETED") return "bg-ra-status-running";
+  if (status === "COMPLETED") return "bg-ra-status-warning";
   if (status === "BLOCKED" || status === "INVALIDATED") return "bg-ra-status-error";
   return "bg-ra-border-strong";
 }

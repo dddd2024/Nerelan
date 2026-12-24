@@ -6,7 +6,7 @@ import { httpErrorMessage } from "@/lib/http-errors";
 import { PlatformClientError, type PlatformRetryOptions } from "@/lib/platform-client";
 
 const RETRY_ERRORS: Record<string, string> = {
-  owner_retry_no_active_window: "执行窗口已结束，先开一个新窗口再重试。",
+  owner_retry_no_active_window: "这个目标当前未获准运行。请重新确认运行范围后再重试。",
   owner_retry_not_agent_team: "只有按计划分步执行的目标能单独重试一步。",
   owner_retry_step_not_stopped: "这一步已经在跑了。",
   owner_retry_step_not_found: "计划里找不到这一步，刷新后再试。",
@@ -14,11 +14,11 @@ const RETRY_ERRORS: Record<string, string> = {
   owner_retry_review_unresolved: "上一次审查结果还没确定，先等它结束。",
   owner_retry_step_recovering: "主机还在收尾上一次尝试，稍后再试。",
   owner_retry_cleanup_unconfirmed: "上一次尝试的清理还没确认，先在运行详情里处理。",
-  owner_retry_model_outside_window: "这个模型不在本窗口确认过的模型里。",
-  owner_retry_model_choice_unavailable: "这个窗口没有确认过的模型列表，只能自动选模型。",
+  owner_retry_model_outside_window: "这次运行没有获准使用这个模型。",
+  owner_retry_model_choice_unavailable: "这次运行没有指定可用模型，只能自动选模型。",
   owner_retry_model_unavailable: "这个模型现在不可用，换一个或自动选择。",
-  owner_retry_no_model_in_window: "本窗口确认过的模型现在都不可用。",
-  owner_retry_window_receipt_invalid: "找不到这个窗口的确认记录，不能重试。",
+  owner_retry_no_model_in_window: "这次获准使用的模型现在都不可用。",
+  owner_retry_window_receipt_invalid: "找不到这次运行的确认记录，不能重试。",
   goal_revision_conflict: "目标刚被修改过，刷新后再试。",
 };
 
@@ -50,9 +50,7 @@ export function StepRetry({ goalId, planTaskId, options }: {
   if (!options.available) {
     return (
       <p data-testid={`goal-retry-unavailable-${planTaskId}`} className="ml-7 mt-2 text-xs text-ra-text-secondary">
-        {options.reason === "owner_retry_no_active_window"
-          ? "要重试这一步，先开一个执行窗口。"
-          : RETRY_ERRORS[options.reason] ?? "这一步现在不能重试。"}
+        {RETRY_ERRORS[options.reason] ?? "这一步现在不能重试。"}
       </p>
     );
   }
@@ -86,7 +84,7 @@ export function StepRetry({ goalId, planTaskId, options }: {
       </div>
       <p className={cn("text-ra-text-tertiary", mutation.isError && "text-ra-status-error")} role={mutation.isError ? "alert" : undefined}>
         {mutation.isError ? retryError(mutation.error)
-          : `重试算进窗口的任务数和 Token。${typeof left === "number" ? `这一步出现非模型原因的失败时，还会自动重试 ${left} 次。` : ""}`}
+          : `重试会占用本次任务数和用量额度。${typeof left === "number" ? `这一步出现非模型原因的失败时，还会自动重试 ${left} 次。` : ""}`}
       </p>
     </div>
   );

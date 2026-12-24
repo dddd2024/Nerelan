@@ -122,6 +122,10 @@ export type GoalStatus =
 
 export interface PlatformGoal {
   id: string;
+  uses_default_plan_text?: boolean;
+  assistant_recovery?: { task_id: string; issue: "login" | "model" | "access" | "unavailable" | "unfinished" | "interrupted" | "stopped";
+    source_task_id?: string; file_count?: number; failed_executor?: DesktopAssistant; failed_binding?: string };
+  local_source?: { source_task_id: string; base_sha: string; draft_tree: string };
   title: string;
   objective: string;
   repository: string;
@@ -145,6 +149,7 @@ export interface PlatformGoal {
 }
 
 export interface PlatformGoalTaskLink {
+  desktop_stop?: "available" | "stopping";
   task_id: string;
   plan_task_id: string;
   status: string;
@@ -329,6 +334,29 @@ export interface PlatformUsageSummary {
   per_role: PlatformUsageRole[];
 }
 
+type RunUsageMetric =
+  | "input_units" | "output_units" | "reasoning_units"
+  | "cache_read_units" | "cache_write_units"
+  | "cost_micro_units" | "total_token_units";
+
+export interface PlatformRunUsageSource {
+  source: "native_summary" | "magpie_measured" | "other";
+  usage: Omit<PlatformUsageSummary, "provenance_ids" | "per_role"> & {
+    per_role: Array<Omit<PlatformUsageRole, "provenance_ids">>;
+  };
+}
+
+type PlatformRunUnreconciledUsage = Omit<PlatformUsageSummary, RunUsageMetric> &
+  Record<RunUsageMetric, null> & {
+    status: "USAGE_UNKNOWN";
+    cost_coverage: "unknown";
+    unreconciled_sources: PlatformRunUsageSource[];
+  };
+
+export type PlatformRunUsage =
+  | (PlatformUsageSummary & { unreconciled_sources?: never })
+  | PlatformRunUnreconciledUsage;
+
 export interface PlatformBudgetSummary {
   enforcement_class: UsageEnforcementClass;
   provider_quota_state: "NOT_CONFIGURED" | "OBSERVED" | "UNKNOWN";
@@ -347,7 +375,11 @@ export interface PlatformBudgetSummary {
   stop_reason: string;
 }
 
+export type DesktopAssistant = "codex" | "claude_code";
+export type DesktopAssistantStatus = Partial<Record<DesktopAssistant, string>>;
+
 export interface PlatformStatus {
+  desktop_assistants?: DesktopAssistantStatus;
   magpie?: { status: string; reason: string; last_probe_at: string | null; model_count: number };
   service: string;
   instance?: { id: string; kind: string };
@@ -649,7 +681,7 @@ export interface PlatformAgentRun {
   event_count?: number;
   events_truncated?: boolean;
   changed_files?: PlatformRunChangedFile[];
-  usage: PlatformUsageSummary;
+  usage: PlatformRunUsage;
   budget: PlatformBudgetSummary | null;
   publication: {
     status: string;
@@ -707,7 +739,7 @@ const mockGoal: PlatformGoal = {
   id: "goal-demo-platform",
   title: "完善无人值守多 Agent 平台",
   objective: "把目标拆解为可恢复任务，按策略协调多个 Agent，并交付可审查的结果。",
-  repository: "dddd2024/reverse-agent",
+  repository: "dddd2024/Nerelan",
   status: "RUNNING",
   revision: 2,
   spec_markdown: "# Specification\n\nBuild a durable multi-agent platform.",
@@ -748,7 +780,7 @@ const mockWindow: PlatformWindow = {
   policy_id: "owner-ui-demo",
   status: "ACTIVE",
   expires_at: new Date(now.getTime() + 95 * 60_000).toISOString(),
-  repositories: ["dddd2024/reverse-agent"],
+  repositories: ["dddd2024/Nerelan"],
   capabilities: ["execute_task", "validate_task", "open_draft_pr"],
   max_tasks: 12,
   tasks_started: 2,
@@ -769,7 +801,7 @@ let mockInboxItems: PlatformInboxItem[] = [
     id: "inbox-demo-1",
     title: "支持定时触发的无人值守窗口",
     objective: "在自治窗口内按计划自动派发任务并保存检查点。",
-    repository: "dddd2024/reverse-agent",
+    repository: "dddd2024/Nerelan",
     status: "CAPTURED",
     promoted_goal_id: "",
     created_at: new Date(now.getTime() - 40 * 60_000).toISOString(),
@@ -785,8 +817,8 @@ const mockRoadmapPhases: PlatformRoadmapPhase[] = [
     description: "Inbox、Roadmap、Agent Runs 派生视图",
     derived_status: "RUNNING",
     goals: [
-      { id: "goal-demo-platform", title: "完善无人值守多 Agent 平台", status: "RUNNING", repository: "dddd2024/reverse-agent", updated_at: new Date(now.getTime() - 2 * 60_000).toISOString() },
-      { id: "goal-demo-budget", title: "预算与成本硬上限", status: "PLANNED", repository: "dddd2024/reverse-agent", updated_at: new Date(now.getTime() - 20 * 60_000).toISOString() },
+      { id: "goal-demo-platform", title: "完善无人值守多 Agent 平台", status: "RUNNING", repository: "dddd2024/Nerelan", updated_at: new Date(now.getTime() - 2 * 60_000).toISOString() },
+      { id: "goal-demo-budget", title: "预算与成本硬上限", status: "PLANNED", repository: "dddd2024/Nerelan", updated_at: new Date(now.getTime() - 20 * 60_000).toISOString() },
     ],
     created_at: new Date(now.getTime() - 3 * 3600_000).toISOString(),
     updated_at: new Date(now.getTime() - 2 * 60_000).toISOString(),
@@ -837,7 +869,7 @@ const mockRuns: PlatformAgentRun[] = [
   {
     task_id: "task-demo-1",
     title: "[完善无人值守多 Agent 平台] T001 分析目标与代码库",
-    repository: "dddd2024/reverse-agent",
+    repository: "dddd2024/Nerelan",
     status: "READY_FOR_REVIEW",
     state: "READY_FOR_HUMAN",
     executor_kind: "opencode",
@@ -943,7 +975,7 @@ const mockRuns: PlatformAgentRun[] = [
       status: "COMPLETE",
       branch: "codex/goal-demo-platform",
       pr_number: 97,
-      pr_url: "https://github.com/dddd2024/reverse-agent/pull/97",
+      pr_url: "https://github.com/dddd2024/Nerelan/pull/97",
       commit_sha: "2e6dd422188c3c77928c4496049f763f81048ba7",
     },
     controls: {
@@ -958,7 +990,7 @@ const mockRuns: PlatformAgentRun[] = [
   {
     task_id: "task-demo-2",
     title: "[完善无人值守多 Agent 平台] T002 实现协调与恢复链路",
-    repository: "dddd2024/reverse-agent",
+    repository: "dddd2024/Nerelan",
     status: "RUNNING",
     state: "RUNNING",
     executor_kind: "opencode",
@@ -1324,6 +1356,25 @@ export async function fetchAccountPool(): Promise<AccountPool> {
   return request<AccountPool>("/api/platform/accounts");
 }
 
+export async function stopLocalTask(taskId: string) {
+  if (isMock()) throw new Error("演示模式没有正在运行的本机助手。");
+  const result = await request<{ task_id: string; status: string }>(
+    `/api/tasks/${encodeURIComponent(taskId)}/stop-local`, { method: "POST", body: "{}" },
+  );
+  if (result.task_id !== taskId || result.status !== "stopping") throw new PlatformClientError(0, "invalid_response");
+}
+
+export async function prepareDesktopAssistant(executor: DesktopAssistant) {
+  const result = await request<{ executor_kind: string; binding_ref: string; model_id: string }>(
+    `/api/desktop-assistants/${executor}`, { method: "POST", body: "{}" },
+  );
+  if (result?.executor_kind !== executor || typeof result.binding_ref !== "string" || !result.binding_ref.trim()
+      || typeof result.model_id !== "string" || !result.model_id.trim()) {
+    throw new PlatformClientError(0, "invalid_response");
+  }
+  return { executor, bindingRef: result.binding_ref, model: result.model_id };
+}
+
 export async function fetchPlatformStatus(): Promise<PlatformStatus> {
   if (isMock()) return {
     service: "reverse-agent-platform-v2",
@@ -1494,7 +1545,7 @@ export async function createGoalDraftRecord(input: StartGoalInput, idempotencyKe
       ...mockGoal, id, title: input.objective.slice(0, 48), objective: input.objective,
       repository: input.repository, status: "DRAFT", revision: 1,
       executor_kind: input.executorKind,
-      orchestration_mode: input.executorKind === "opencode" ? "sequential_team" : "single",
+      orchestration_mode: input.teamMode ? "agent_team" : "single",
       binding_ref: input.executorKind !== "deterministic_fixture" ? input.bindingRef : "",
       spec_markdown: "", plan_markdown: "", tasks: [], acceptance_criteria: [],
       artifact_digest: "", task_links: [], window_id: "", created_at: timestamp, updated_at: timestamp,
@@ -1505,7 +1556,7 @@ export async function createGoalDraftRecord(input: StartGoalInput, idempotencyKe
   return request<PlatformGoal>("/api/goals", { method: "POST", body: JSON.stringify({
     objective: input.objective, repository: input.repository, idempotency_key: idempotencyKey,
     executor_kind: input.executorKind,
-    orchestration_mode: input.executorKind === "opencode" ? "sequential_team" : "single",
+    orchestration_mode: input.teamMode ? "agent_team" : "single",
     binding_ref: input.executorKind !== "deterministic_fixture" ? input.bindingRef : "",
   }) });
 }
@@ -1536,7 +1587,7 @@ export async function startGoal(input: StartGoalInput): Promise<PlatformGoal> {
       status: "RUNNING",
       revision: 1,
       executor_kind: input.executorKind,
-      orchestration_mode: input.executorKind === "opencode" ? "sequential_team" : "single",
+      orchestration_mode: input.teamMode ? "agent_team" : "single",
       binding_ref: input.bindingRef,
       created_at: timestamp,
       updated_at: timestamp,
@@ -1560,9 +1611,9 @@ export async function startGoal(input: StartGoalInput): Promise<PlatformGoal> {
       objective: input.objective,
       repository: input.repository,
       idempotency_key: idempotencyKey,
-      executor_kind: checkerPlan ? "opencode" : input.executorKind,
-      orchestration_mode: checkerPlan ? "single" : input.executorKind === "opencode" ? "sequential_team" : "single",
-      binding_ref: checkerPlan ? "" : input.executorKind !== "deterministic_fixture" ? input.bindingRef : "",
+      executor_kind: checkerPlan || input.teamMode ? "opencode" : input.executorKind,
+      orchestration_mode: checkerPlan ? "single" : input.teamMode ? "agent_team" : "single",
+      binding_ref: checkerPlan || input.teamMode ? "" : input.executorKind !== "deterministic_fixture" ? input.bindingRef : "",
     }),
   });
   await request<PlatformGoal>(`/api/goals/${created.id}/plan`, {
@@ -1591,7 +1642,7 @@ export async function captureInboxItem(input: { title?: string; objective: strin
       id: `inbox-${crypto.randomUUID()}`,
       title: (input.title || input.objective).slice(0, 77),
       objective: input.objective,
-      repository: input.repository || "dddd2024/reverse-agent",
+      repository: input.repository || "dddd2024/Nerelan",
       status: "CAPTURED",
       promoted_goal_id: "",
       created_at: timestamp,
@@ -1768,6 +1819,7 @@ export interface OwnerWindowPreflightResult {
 }
 
 export interface OwnerWindowPreflightRequest {
+  once?: boolean;
   continuous?: boolean;
   /** Open a run beside the active continuous runs instead of joining one. */
   separate_run?: boolean;
@@ -1806,15 +1858,22 @@ const MOCK_PRESETS: Record<string, OwnerWindowPreset> = {
 
 export async function fetchOwnerWindowCard(goalIds: string[], preset = ""): Promise<OwnerWindowCard> {
   if (isMock()) {
-    const chosen = preset || "continuous";
-    const values = MOCK_PRESETS[chosen];
+    const single = goalIds.length === 1 ? mockGoals.find((goal) => goal.id === goalIds[0]) : undefined;
+    const once = single?.tasks.length === 1 && (single.tasks[0].capability ?? "execute_task") === "execute_task";
+    const presets: Record<string, OwnerWindowPreset> = once ? {
+      once: { label: "只做这一次", hours: 2, max_concurrent: 1, max_retries: 0, max_token_units: 0 },
+      ...MOCK_PRESETS,
+    } : MOCK_PRESETS;
+    const chosen = preset || (once ? "once" : "continuous");
+    const values = presets[chosen];
     if (!values) throw new PlatformClientError(409, "owner_window_preset_invalid");
     const tasks = goalIds.reduce((sum, id) => sum + (mockGoals.find((goal) => goal.id === id)?.tasks.length ?? 0), 0);
-    return { preset: chosen, presets: MOCK_PRESETS, confirmation: "ui", request: {
+    return { preset: chosen, presets, confirmation: "ui", request: {
+      ...(chosen === "once" ? { once: true } : {}),
       goal_ids: goalIds, hours: values.hours, max_tasks: chosen === "continuous" ? 0 : Math.max(tasks, 1) * (1 + values.max_retries),
       ...(chosen === "continuous" ? { continuous: true } : {}),
       max_concurrent: values.max_concurrent, max_retries: values.max_retries,
-      capabilities: [
+      capabilities: chosen === "once" ? ["execute_task", "validate_task"] : [
         "execute_task", "resume_task", "reconcile_task", "validate_task", "open_draft_pr",
         ...(chosen === "continuous" ? ["land_reviewed_pr"] : []),
       ],

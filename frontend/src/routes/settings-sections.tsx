@@ -1,4 +1,5 @@
 import { Link } from "react-router";
+import { usePlatformStatus } from "@/hooks/use-platform";
 import { AgentTeamEditor } from "@/components/agent-team-editor";
 import { ResourceOverview } from "@/components/resource-overview";
 import { ThemeSelector } from "@/components/theme-selector";
@@ -14,15 +15,24 @@ const SECTIONS = [
 ] as const;
 
 export function SettingsHubPage() {
+  const desktop = usePlatformStatus().data?.desktop_assistants;
+  const sections = desktop ? [
+    { path: "/settings/resources", title: "AI 助手与账号", description: "查看 Codex 和 Claude Code 的登录状态，或设置其他服务" },
+    { path: "/settings/models", title: "可用模型", description: "查看已设置的模型和过去的运行情况" },
+    { path: "/settings/usage", title: "用量与额度", description: "查看已用多少、还剩多少" },
+    { path: "/settings/agents", title: "分工设置", description: "指定谁负责规划、修改和检查" },
+    { path: "/settings/appearance", title: "外观", description: "调整主题和配色" },
+    { path: "/settings/advanced", title: "高级配置", description: "手动配置服务、模型和账号的对应关系" },
+  ] : SECTIONS;
   return (
     <main data-testid="settings-hub" className="h-full overflow-auto bg-ra-workspace px-4 py-5 lg:px-7 lg:py-7 custom-scrollbar">
       <div className="mx-auto max-w-3xl">
         <h1 className="text-lg font-semibold text-ra-text">设置</h1>
         <p className="mt-2 text-sm text-ra-text-secondary">
-          按功能管理配置；资源展示模式不会更改真实模型路由或迁移账号。
+          {desktop ? "第一次使用？先查看这台电脑上有哪些助手。" : "按功能管理配置；资源展示模式不会更改真实模型路由或迁移账号。"}
         </p>
         <nav aria-label="设置分类" className="mt-6 divide-y divide-ra-border border-y border-ra-border">
-          {SECTIONS.map((section) => (
+          {sections.map((section) => (
             <Link key={section.path} to={section.path}
               className="group flex min-h-16 items-center justify-between gap-4 px-2 py-3 hover:bg-ra-tertiary/50 focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent">
               <span className="min-w-0">

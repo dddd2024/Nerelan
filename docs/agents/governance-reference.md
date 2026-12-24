@@ -4,9 +4,9 @@ Companion to [AGENTS.md](../../AGENTS.md). Read only the section the current act
 
 ## Product boundaries
 
-Nerelan's thin adapter layer is `reverse_agent/platform_v1/`. Reuse GitHub Spec Kit-compatible planning, LangGraph topology/checkpoints, OpenCode repository execution/model bindings and OpenHands presentation patterns; do not copy their runtimes or replicate GitHub Issue/PR state.
+[PRODUCT.md](../../PRODUCT.md) defines the current outcome and scope. The adapter layer in `reverse_agent/platform_v1/` reuses native agents, Git, test tools and GitHub. Keep the user in control of scope, spending and the version they take away. Retain existing research and continuous-run behavior in isolation. Reviewing a change includes checking whether it solves the stated user problem with the simplest adequate design.
 
-The trusted host owns one TaskStore database for task, goal, window, receipt, claim, run and publication truth. The unattended coordinator requires `REVERSE_AGENT_AUTONOMOUS=1` and an owner-activated window (bounded, or continuous per [continuous run](#continuous-run)) before doing work. Live model/API probes require an explicit Owner instruction. Provider-free startup and CI make zero model calls. Runtime/module/environment names such as `reverse_agent` remain compatibility identifiers, not a request for a broader rename.
+The trusted host owns one TaskStore database for task, goal, window, receipt, claim, run and publication truth. The unattended coordinator requires `REVERSE_AGENT_AUTONOMOUS=1` and an owner-activated window (bounded, or continuous per [continuous run](#continuous-run)) before doing work. Live model/API probes require an explicit Owner instruction. Provider-free startup and CI make zero model calls. Use Nerelan for new file names. Existing Python imports and environment variables are runtime compatibility interfaces.
 
 ## Why v2
 
