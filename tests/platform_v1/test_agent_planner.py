@@ -695,6 +695,7 @@ def test_planner_prompt_guards_allowed_paths_against_missing_checks():
     assert "Only add allowed_paths to a task with capability \"execute_task\" and non-empty validation_checks" in prompt
     assert "omit allowed_paths from any task without validation_checks" in prompt
     assert "Run existing validation targets outside the approved write paths without editing them" in prompt
+    assert "Identify which targets inside allowed_paths may be edited or created" in prompt
 
 
 def test_repository_preparation_run_git_closes_stdin_with_devnull(tmp_path, monkeypatch):

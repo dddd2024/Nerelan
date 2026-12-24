@@ -324,6 +324,8 @@ class UnattendedCoordinator:
             # Runs this process is still executing are not orphans, even if the
             # machine slept past their lease (#1321).
             result = durable.reconcile_expired_runs(live_owner=self.owner, live_task_ids=live)
+            from .local_drafts import recover_desktop_drafts
+            reconciled.extend(recover_desktop_drafts(self.control_store, self.workspace_root))
         except Exception as exc:
             self._last_error = f"reconcile_failed:{type(exc).__name__}"
             if fail_closed_on_durable:
@@ -1238,11 +1240,21 @@ class UnattendedCoordinator:
         )
 
     def _execute_with_claim_renewal(self, window_id: str, task_id: str, epoch: int) -> Any:
+        def execute():
+            from .local_drafts import desktop_execution
+            with desktop_execution(self.control_store, task_id):
+                outcome = self._execute_task(task_id)
+            # Keep the existing claim heartbeat alive while collecting a large failed change.
+            if getattr(outcome, "success", True) is False:
+                from .local_drafts import preserve_desktop_draft
+                preserve_desktop_draft(self.control_store, self.store.get_task(task_id), self.workspace_root)
+            return outcome
+
         self._claim_local.claim = (window_id, task_id, epoch)
         try:
             return execute_with_claim_heartbeat(
                 self.control_store, window_id=window_id, task_id=task_id, owner=self.owner,
-                epoch=epoch, lease_ms=self.claim_lease_ms, execute=lambda: self._execute_task(task_id),
+                epoch=epoch, lease_ms=self.claim_lease_ms, execute=execute,
             )
         finally:
             self._claim_local.claim = None
@@ -1437,7 +1449,8 @@ class UnattendedCoordinator:
             ],
             **({"skipped_task_ids": [str(result.get("task_id", "")) for result in skipped]} if skipped else {}),
         }
-        failed = failures[0] if failures else None
+        # A confirmed stop is not a coordinator fault. Keep its actual unsuccessful result.
+        failed = next((item for item in failures if item.get("failure_classification") != "desktop_stopped"), None)
         if failed is not None and not self._last_error.startswith("goal_escalation_failed:"):
             # Never mask an escalation error raised while refreshing this batch's goals.
             self._last_error = f"task_unsuccessful:{failed.get('task_id', '')}"

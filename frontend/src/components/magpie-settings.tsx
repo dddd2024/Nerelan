@@ -1,6 +1,33 @@
 import { useEffect, useState } from "react";
 import { getDefaultModelControlClient, type ModelControlClient, type MagpieSettings, type MagpieRuntime } from "@/lib/model-control-client";
 
+const MAGPIE_STATUS_LABELS: Record<string, string> = {
+  MAGPIE_DISABLED: "未启用",
+  ALREADY_RUNNING: "运行中",
+  STARTED: "已启动",
+  START_FAILED: "启动失败",
+  UNREACHABLE: "无法连接",
+};
+
+function formatMagpieStatus(status: string): string {
+  return MAGPIE_STATUS_LABELS[status] ?? (status || "未知");
+}
+
+function formatProbeTime(value: string | null): string {
+  if (!value) return "从未";
+  const parsed = Date.parse(value);
+  if (!Number.isFinite(parsed)) return value;
+  return new Date(parsed).toLocaleString("zh-CN", {
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  });
+}
+
 export function MagpieSettingsEditor({ client = getDefaultModelControlClient() }: {
   client?: Pick<ModelControlClient, "getMagpie" | "saveMagpie">;
 }) {
@@ -35,24 +62,36 @@ export function MagpieSettingsEditor({ client = getDefaultModelControlClient() }
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally { setSaving(false); }
   }
-  return <section aria-label="Magpie" className="space-y-3 rounded-lg border p-4">
-    <h2>Magpie</h2>
-    {runtime && <div role="status">
-      <p>{runtime.status}{runtime.reason ? ` (${runtime.reason})` : ""}</p>
-      <p>Last probe: {runtime.last_probe_at ?? "Never"}</p>
-      <p>Models served: {runtime.model_count}</p>
+  return <section aria-label="Magpie" className="space-y-3 rounded-lg border border-ra-border p-4 text-sm text-ra-text">
+    <h2 className="font-medium">Magpie</h2>
+    {runtime && <div role="status" className="space-y-1 text-xs text-ra-text-secondary">
+      <p>状态：{formatMagpieStatus(runtime.status)}{runtime.reason ? `（${runtime.reason}）` : ""}</p>
+      <p>上次检测：{formatProbeTime(runtime.last_probe_at)}</p>
+      <p>提供模型数：{runtime.model_count}</p>
     </div>}
     {settings && <>
-      <label className="block"><input type="checkbox" checked={settings.enabled}
-        onChange={e => setSettings({ ...settings, enabled: e.target.checked })} /> Start Magpie with Nerelan</label>
-      <label className="block">Magpie executable<input className="block w-full rounded border p-2" value={settings.executable}
-        placeholder={"F:\\magpie\\magpie.exe"} onChange={e => setSettings({ ...settings, executable: e.target.value })} /></label>
-      <label className="block">Magpie base URL<input className="block w-full rounded border p-2" value={settings.base_url}
-        onChange={e => setSettings({ ...settings, base_url: e.target.value })} /></label>
-      <button type="button" disabled={saving} onClick={() => void save()}>Save Magpie settings</button>
-      <p>Changes apply on the next host check (within 60 seconds). Nerelan never stops Magpie.</p>
-      {saved && <p>Magpie settings saved.</p>}
+      <label className="flex items-center gap-2 text-xs text-ra-text">
+        <input type="checkbox" checked={settings.enabled}
+          onChange={e => setSettings({ ...settings, enabled: e.target.checked })} />
+        随 Nerelan 启动 Magpie
+      </label>
+      <label className="block text-xs text-ra-text-secondary">
+        Magpie 可执行文件路径
+        <input className="mt-1 block w-full rounded border border-ra-border bg-ra-input p-2 text-sm text-ra-text" value={settings.executable}
+          placeholder={"F:\\magpie\\magpie.exe"} onChange={e => setSettings({ ...settings, executable: e.target.value })} />
+      </label>
+      <label className="block text-xs text-ra-text-secondary">
+        Magpie 服务地址
+        <input className="mt-1 block w-full rounded border border-ra-border bg-ra-input p-2 text-sm text-ra-text" value={settings.base_url}
+          onChange={e => setSettings({ ...settings, base_url: e.target.value })} />
+      </label>
+      <button type="button" disabled={saving} onClick={() => void save()}
+        className="inline-flex min-h-8 items-center rounded-md border border-ra-border bg-ra-base px-3 text-xs font-medium text-ra-text hover:bg-ra-light/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent disabled:opacity-60">
+        {saving ? "保存中…" : "保存 Magpie 设置"}
+      </button>
+      <p className="text-xs text-ra-text-tertiary">更改将在下次主机检查时生效（60 秒内）。Nerelan 不会主动停止 Magpie。</p>
+      {saved && <p className="text-xs text-ra-status-running">Magpie 设置已保存。</p>}
     </>}
-    {error && <p role="alert">{error}</p>}
+    {error && <p role="alert" className="text-xs text-ra-status-error">{error}</p>}
   </section>;
 }

@@ -43,7 +43,9 @@ def _review_timeout():
     if remaining is None:
         return TIMEOUT_SECONDS
     if remaining <= 0:
-        raise TaskStoreError("benchmark_arm_deadline_expired")
+        err = TaskStoreError("benchmark_arm_deadline_expired")
+        err.pre_prompt = True
+        raise err
     return min(TIMEOUT_SECONDS, remaining)
 
 
@@ -178,10 +180,11 @@ def _additive_review_usage(payload, *, verified_openai_chat_usage):
 
 
 def review(prompt, resolution, lease_provider, groups=None):
-    validate_connection(resolution, lease_provider)
-    _review_timeout()
     lease = None
+    prompt_dispatched = False
     try:
+        validate_connection(resolution, lease_provider)
+        _review_timeout()
         if keyless_gateway(resolution):
             # The binding's model id is the gateway's own id under the connection's provider prefix.
             prefix = resolution.provider_id + "/"
@@ -189,6 +192,7 @@ def review(prompt, resolution, lease_provider, groups=None):
                      else resolution.model_id)
             if not model or _normalize_model_id(resolution.provider_id, model) != resolution.model_id:
                 raise TaskStoreError("review_not_independent")
+            prompt_dispatched = True
             payload = gateway_chat(resolution.base_url, {"model": model, "stream": False, "max_tokens": 8192,
                 "messages": [{"role": "user", "content": prompt}]})
         else:
@@ -200,6 +204,7 @@ def review(prompt, resolution, lease_provider, groups=None):
             model = lease.model_id[len(prefix):]
             if _normalize_model_id(resolution.provider_id, model) != resolution.model_id:
                 raise TaskStoreError("review_not_independent")
+            prompt_dispatched = True
             payload = chat(lease, {"model": model, "messages": [{"role": "user", "content": prompt}],
                 "stream": False, "max_tokens": 8192})
         if not isinstance(payload, dict):
@@ -215,46 +220,81 @@ def review(prompt, resolution, lease_provider, groups=None):
             raise TaskStoreError("model_review_invalid_output:choice_count")
         choice = choices[0]
         message = choice["message"]
+        content = message.get("content") if isinstance(message, dict) else None
         if choice.get("finish_reason") != "stop":
             # Allowlisted: a provider value never reaches the persisted detail.
             raw = choice.get("finish_reason")
             reason = raw if raw in _KNOWN_FINISH_REASONS else "other"
-            raise TaskStoreError("model_review_invalid_output:finish_reason_" + reason)
+            err = TaskStoreError("model_review_invalid_output:finish_reason_" + reason)
+            if isinstance(content, str):
+                err.raw_response = content
+            raise err
         if (message.get("role") != "assistant"
                 or message.get("tool_calls") or message.get("function_call")
                 or payload.get("tool_calls") or payload.get("function_call")):
-            raise TaskStoreError("model_review_invalid_output:not_plain_assistant_reply")
+            err = TaskStoreError("model_review_invalid_output:not_plain_assistant_reply")
+            if isinstance(content, str):
+                err.raw_response = content
+            raise err
         from .model_review import parse_response
-        text = message.get("content")
-        parse_response(text)
+        text = content
+        try:
+            parse_response(text)
+        except TaskStoreError as exc:
+            if isinstance(text, str):
+                exc.raw_response = text
+            raise
         request_id = payload.get("id")
         if not isinstance(request_id, str) or not request_id.strip():
-            raise TaskStoreError("model_review_invalid_output:request_id_missing")
+            err = TaskStoreError("model_review_invalid_output:request_id_missing")
+            if isinstance(text, str):
+                err.raw_response = text
+            raise err
         # A group's member echo is recorded as itself: the evidence names what served.
         return {"response": text, "actual_models": [served], "request_id": request_id,
                 "usage": _additive_review_usage(
                     payload, verified_openai_chat_usage=getattr(lease, "verified_openai_chat_usage", False)
                 ), "quota_observations": []}
-    except (TaskStoreError, ExecutorRuntimeError):
+    except (TaskStoreError, ExecutorRuntimeError) as exc:
+        if not prompt_dispatched:
+            exc.pre_prompt = True
         raise
     except TimeoutError as exc:
-        raise TaskStoreError("timeout") from exc
+        err = TaskStoreError("timeout")
+        if not prompt_dispatched:
+            err.pre_prompt = True
+        raise err from exc
     except HTTPError as exc:
         exc.close()
         if exc.code == 429:
             # The account terminal rate-limit answer: typed quota evidence,
             # never the provider body, URL or headers.
-            raise TaskStoreError("api_error_429") from exc
-        if exc.code in REFUSED_STATUSES:
-            raise TaskStoreError(f"MODEL_UNAVAILABLE:review_http_{exc.code}") from exc
-        raise TaskStoreError("transport_error") from exc
+            err = TaskStoreError("api_error_429")
+        elif exc.code in REFUSED_STATUSES:
+            err = TaskStoreError(f"MODEL_UNAVAILABLE:review_http_{exc.code}")
+        else:
+            err = TaskStoreError("transport_error")
+        if not prompt_dispatched:
+            err.pre_prompt = True
+        raise err from exc
     except URLError as exc:
         reason = "timeout" if isinstance(exc.reason, TimeoutError) else "transport_error"
-        raise TaskStoreError(reason) from exc
+        err = TaskStoreError(reason)
+        if not prompt_dispatched:
+            err.pre_prompt = True
+        raise err from exc
     except (ValueError, TypeError, KeyError, IndexError, AttributeError) as exc:
-        raise TaskStoreError("model_review_invalid_output:payload_malformed") from exc
+        if not prompt_dispatched:
+            err = TaskStoreError("transport_error")
+            err.pre_prompt = True
+        else:
+            err = TaskStoreError("model_review_invalid_output:payload_malformed")
+        raise err from exc
     except Exception as exc:
-        raise TaskStoreError("transport_error") from exc
+        err = TaskStoreError("transport_error")
+        if not prompt_dispatched:
+            err.pre_prompt = True
+        raise err from exc
     finally:
         if lease is not None:
             lease.release()
