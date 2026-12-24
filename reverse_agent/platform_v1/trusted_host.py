@@ -21,6 +21,7 @@ from collections.abc import Callable, Sequence
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from http.server import ThreadingHTTPServer
+from functools import wraps
 import collections
 import hashlib
 import json
@@ -44,6 +45,9 @@ from ..model_access.os_vault import default_vault_adapter
 from ..model_access.account_auth import AccountAuthManager, ServerFactory
 from ..model_access.service import _handler_factory as _model_control_handler_factory
 from ..model_access.store import ModelProfileStore
+from ..model_access.profile_ownership import (
+    ProfileDirectoryWriter, ProfileWriterUnavailable, track_profile_handler,
+)
 from ..agent_cli_detection import detect_agent_clis
 from .github_adapter import LiveGitHubAdapter
 from .opencode_executor import (
@@ -212,6 +216,37 @@ READING_PROBE_INTERVAL_SECONDS = 3600.0
 from .trusted_host_quota import TrustedHostQuotaMixin
 
 
+def _reserve_profile_directory(init):
+    """Fence legacy adoption and initial snapshot load, before startup side effects."""
+    @wraps(init)
+    def initialize(self, *, store=None, task_store=None, task_db_path=None, **kwargs):
+        state_path = getattr(store, "_state_path", None)
+        adoption_possible = (task_store is None and not task_db_path
+                             and bool(os.environ.get("REVERSE_AGENT_LEGACY_TASK_DB_PATH")) and not any(
+                                 os.environ.get(name) for name in ("REVERSE_AGENT_TASK_DB_PATH",
+                                                                    "REVERSE_AGENT_TASK_DB_DIR")))
+        db_path = (getattr(task_store, "db_path", None) if task_store is not None
+                   else (task_db_path or _default_task_db_path()))
+        profile_path = state_path if store is not None else _profile_path_for_db(db_path)
+        self._profile_writer = writer = ProfileDirectoryWriter(profile_path) if profile_path else None
+        try:
+            # An injected store can live independently of the DB that may copy
+            # legacy sidecars. Protect that destination separately if needed.
+            adoption_path = _profile_path_for_db(db_path)
+            needs_adoption_guard = (adoption_possible
+                                    and (writer is None or Path(adoption_path).resolve().parent != writer.root))
+            with (ProfileDirectoryWriter(adoption_path) if needs_adoption_guard else nullcontext()):
+                if state_path is not None:
+                    store.attach_profile_writer(writer)
+                return init(self, store=store, task_store=task_store, task_db_path=task_db_path, **kwargs)
+        except BaseException:
+            if writer is not None:
+                writer.close()
+            raise
+
+    return initialize
+
+
 class CombinedTrustedHost(TrustedHostQuotaMixin):
     """One-process host for Model Control + Task API + credential relay."""
 
@@ -220,6 +255,7 @@ class CombinedTrustedHost(TrustedHostQuotaMixin):
     # legacy process-local behavior; tests inject a fake adapter.
     _PLATFORM_VAULT: Any = object()
 
+    @_reserve_profile_directory
     def __init__(
         self,
         *,
@@ -288,6 +324,7 @@ class CombinedTrustedHost(TrustedHostQuotaMixin):
                 state_path=state_path,
                 vault=resolved_vault,
                 executor_detector=executor_detector,
+                profile_writer=self._profile_writer,
             )
         from .magpie_launch import MagpieLaunch
         self._magpie = (magpie_factory or MagpieLaunch)(self._store.get_magpie)
@@ -2645,6 +2682,19 @@ class CombinedTrustedHost(TrustedHostQuotaMixin):
     ) -> None:
         if self._started_servers:
             raise RuntimeError("trusted_host_already_started")
+        writer = self._profile_writer
+        if writer is not None and writer.sealed:
+            if not writer.drained or any(t.is_alive() for t in getattr(self, "_profile_draining_threads", ())):
+                raise ProfileWriterUnavailable("model_configuration_writer_draining")
+            # A clean restart of the same host object is supported. Preserve
+            # its process-local login state, but never reuse a stale disk view.
+            successor = ProfileDirectoryWriter(self._store._state_path)
+            try:
+                self._store.attach_profile_writer(successor, previous=writer)
+            except BaseException:
+                successor.close()
+                raise
+            self._profile_writer = writer = successor
         if not str(os.environ.get("REVERSE_AGENT_PROJECT_REGISTRY", "")).strip():
             db_path = getattr(self._task_store, "db_path", "")
             if db_path and str(db_path) != ":memory:":
@@ -2669,7 +2719,9 @@ class CombinedTrustedHost(TrustedHostQuotaMixin):
                     # Do not publish a healthy host when persisted RUNNING tasks
                     # could not be reconciled. Paused/read-only startup is explicit.
                     raise RuntimeError("trusted_host_startup_reconciliation_failed") from exc
-        except Exception:
+        except BaseException:
+            if writer is not None:
+                writer.close()
             if self._owned_project_registry_env is not None:
                 if os.environ.get("REVERSE_AGENT_PROJECT_REGISTRY") == self._owned_project_registry_env:
                     os.environ.pop("REVERSE_AGENT_PROJECT_REGISTRY", None)
@@ -2694,7 +2746,7 @@ class CombinedTrustedHost(TrustedHostQuotaMixin):
                 claude_reset_status=self._claude_reset_status,
             )
             self._model_server = ExclusiveThreadingHTTPServer(
-                (self._model_control_host, mcp), mc_handler
+                (self._model_control_host, mcp), track_profile_handler(mc_handler, writer)
             )
             actual_mc_port = self._model_server.server_address[1]
             self.model_control_url = f"http://{self._model_control_host}:{actual_mc_port}"
@@ -2804,7 +2856,7 @@ class CombinedTrustedHost(TrustedHostQuotaMixin):
                 goal_quota_resets=self._goal_quota_resets,
             )
             self._task_server = ExclusiveThreadingHTTPServer(
-                (self._task_api_host, tap), task_handler
+                (self._task_api_host, tap), track_profile_handler(task_handler, writer)
             )
             self._task_server.daemon_threads = True
             actual_task_port = self._task_server.server_address[1]
@@ -2857,7 +2909,9 @@ class CombinedTrustedHost(TrustedHostQuotaMixin):
                     )
                     self._claude_reset_watcher.start()
         except BaseException:
-            self._cleanup_runtime_resources(close_account_auth=True)
+            # The outer lifecycle owns one public stop call, even when a
+            # partial startup first has to seal and close its own resources.
+            self._stop_profile_generation()
             raise
 
     def _cleanup_runtime_resources(self, *, close_account_auth: bool) -> None:
@@ -2946,8 +3000,40 @@ class CombinedTrustedHost(TrustedHostQuotaMixin):
                 os.environ.pop("REVERSE_AGENT_PROJECT_REGISTRY", None)
             self._owned_project_registry_env = None
 
+    def _profile_writer_threads(self, actors):
+        threads = {thread for actor in actors for name in ("_thread", "_worker", "_preview_thread")
+                   if isinstance(thread := getattr(actor, name, None), threading.Thread)}
+        coordinator = self._coordinator
+        if coordinator is not None:
+            threads.update(getattr(coordinator, "_batch_threads", {}).copy())
+            workers = getattr(coordinator, "_worker_thread_ids", set()).copy()
+            threads.update(t for t in threading.enumerate() if t.ident in workers)
+        return threads
+
     def stop(self) -> None:
-        self._cleanup_runtime_resources(close_account_auth=True)
+        self._stop_profile_generation()
+
+    def _stop_profile_generation(self) -> None:
+        writer = getattr(self, "_profile_writer", None)
+        actors = tuple(getattr(self, name, None) for name in (
+            "_coordinator", "_pool_monitor", "_pool_verifier", "_supervisor_requests",
+            "_research_loop", "_workspace_reclaimer", "_radar", "_remote_job_broker",
+            "_claude_reset_watcher", "_owner_window_admission",
+        ))
+        if writer is not None:
+            writer.seal()
+            draining = self._profile_writer_threads(actors)
+        try:
+            self._cleanup_runtime_resources(close_account_auth=True)
+        finally:
+            if writer is not None:
+                # Daemon handlers retain their original generation. Other
+                # background producers must drain before same-object reentry.
+                self._profile_draining_threads = (
+                    set(getattr(self, "_profile_draining_threads", ())) | draining
+                    | self._profile_writer_threads(actors)
+                )
+                writer.close()
 
 
 _CACHE_SECONDS = 60.0
@@ -3052,18 +3138,18 @@ def _make_task_store(db_path: str | None) -> TaskStore:
     return TaskStore(db_path=_ensure_db_path(resolved))
 
 
-def _resolve_store_state_path(task_store: TaskStore) -> str:
-    db_path = task_store.db_path
+def _profile_path_for_db(db_path: str | None) -> str:
     if not db_path or db_path == ":memory:":
-        runtime_dir = os.environ.get(
-            "REVERSE_AGENT_TASK_DB_DIR",
-            os.path.join(os.getcwd(), ".platform_v1_runtime"),
-        )
-        os.makedirs(runtime_dir, exist_ok=True)
-        return os.path.join(runtime_dir, "model_setup_state.json")
-    parent = os.path.dirname(os.path.abspath(db_path)) or "."
-    os.makedirs(parent, exist_ok=True)
+        parent = os.environ.get("REVERSE_AGENT_TASK_DB_DIR", os.path.join(os.getcwd(), ".platform_v1_runtime"))
+    else:
+        parent = os.path.dirname(os.path.abspath(db_path)) or "."
     return os.path.join(parent, "model_setup_state.json")
+
+
+def _resolve_store_state_path(task_store: TaskStore) -> str:
+    path = _profile_path_for_db(task_store.db_path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    return path
 
 
 def _git_lines(directory: str | Path, *args: str) -> list[str]:
