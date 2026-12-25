@@ -6,7 +6,6 @@ import json
 import ntpath
 import os
 from pathlib import Path
-import re
 import subprocess
 import tempfile
 
@@ -18,16 +17,10 @@ def _delivery_receipt(task) -> dict:
     if task.status not in {"READY_FOR_REVIEW", "COMPLETED"}:
         raise RepositoryWorkspaceError("local_version_unavailable")
     rows = [item for item in task.evidence_refs if item.get("category") == "LocalDelivery"]
-    if len(rows) != 1 or rows[0].get("status") != "DELIVERED":
-        raise RepositoryWorkspaceError("local_version_unavailable")
-    receipt = json.loads(rows[0]["detail"])
-    if not isinstance(receipt, dict):
-        raise RepositoryWorkspaceError("local_version_unavailable")
-    saved, base = receipt.get("commit_sha"), receipt.get("base_sha")
-    if (receipt.get("task_id") != task.id or receipt.get("repository") != task.repository
-            or not receipt.get("branch") or receipt["branch"] != rows[0].get("label")
-            or saved != rows[0].get("value")
-            or not all(isinstance(sha, str) and re.fullmatch("[a-f0-9]{40}", sha) for sha in (saved, base))):
+    from .delivery_intent import receipt_identity
+
+    receipt = receipt_identity(task, rows[0]) if len(rows) == 1 else None
+    if receipt is None:
         raise RepositoryWorkspaceError("local_version_unavailable")
     return receipt
 

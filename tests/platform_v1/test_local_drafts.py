@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import pytest
 
 from test_task_diff import change, git
+from test_desktop_interruption import active, _fail_single, setup
 from reverse_agent.platform_v1 import local_drafts
 from reverse_agent.platform_v1.control_store import PlatformControlStore
 from reverse_agent.platform_v1.goal_service import GoalService
@@ -147,3 +148,130 @@ def test_trial_needs_a_validated_receipt_and_explicit_native_confirmation(change
     with pytest.raises(RepositoryWorkspaceError):
         local_versions.try_local_version(replace(task, status="FAILED"), registry, decline)
     assert len(seen) == 1
+
+
+@pytest.fixture
+def detail_get(request):
+    import json
+    from http.server import ThreadingHTTPServer
+    from threading import Thread
+    from urllib.request import Request, urlopen
+    from reverse_agent.platform_v1.task_runtime import ExecutorRouter
+    from reverse_agent.platform_v1.task_service import _handler_factory
+
+    if "active" in request.fixturenames:
+        a = request.getfixturevalue("active")
+        store, root = a.store, a.root
+    else:
+        store, _, _, root, _, _ = request.getfixturevalue("change")
+    origin = "http://127.0.0.1:4173"
+    handler = _handler_factory(store, ExecutorRouter(), workspace_root=str(root), allowed_origin=origin,
+        local_client_session=SimpleNamespace(accepts=lambda token: token == "test"))
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+        thread = Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+        thread.start()
+
+        def get(path=""):
+            before = store._conn.total_changes
+            request = Request(f"http://127.0.0.1:{server.server_port}/api/tasks{path}",
+                              headers={"Origin": origin, "X-Nerelan-Client-Capability": "test"})
+            with urlopen(request, timeout=10) as response:
+                body = json.load(response)
+            assert store._conn.total_changes == before
+            return body
+
+        try:
+            yield get
+        finally:
+            server.shutdown()
+            thread.join(timeout=3)
+
+
+def test_detail_draft_capture_and_original_preview_index(change, detail_get, monkeypatch):
+    control, failed, root, _, _ = _failed(change, monkeypatch)
+    local_drafts.preserve_desktop_draft(control, failed, root)
+    path = "/" + failed.id
+    body = detail_get(path)
+    assert body["change_capture"] == {"state": "captured_partial", "source": "local_draft", "count": 4}
+    assert "change_capture" not in detail_get()["tasks"][0]
+    index = [f["path"] for f in body["changed_files"]].index("new.txt")
+    preview = detail_get(f"{path}/changes/{index}")
+    assert preview["source"] == "draft" and preview["path"] == "new.txt" and "+hello" in preview["diff"]
+
+
+@pytest.mark.parametrize("case", [
+    "empty", "interrupted", "absent", "digest", "execution", "repository", "base", "duplicate",
+    "non_string", "tree", "empty_tree", "invalid_tree", "conflict", "stale", "duplicate_rows", "running", "cancelled",
+])
+def test_detail_stopped_capture_requires_exact_receipt(change, detail_get, monkeypatch, case):
+    control, task, *_ = _failed(change, monkeypatch)
+    store = control.task_store
+    status = {"interrupted": "INTERRUPTED", "empty": "BLOCKED", "running": "RUNNING",
+              "cancelled": "CANCELLED"}.get(case, "FAILED")
+    store._conn.execute("UPDATE tasks SET status=? WHERE id=?", (status, task.id))
+    paths = [] if case in {"empty", "stale", "tree"} else ["new.txt"]
+    rows = [] if case in {"empty", "tree"} else [{"path": "new.txt", "status": "added"}]
+    if case == "duplicate_rows":
+        rows *= 2
+    store.set_changed_files(task.id, rows)
+    record = dict(task_id=task.id, repository=task.repository, base_sha=task.branch,
+                  paths=paths, draft_tree="a" * 40 if paths else "")
+    record.update({
+        "repository": {"repository": "other/repo"}, "base": {"base_sha": "b" * 40},
+        "duplicate": {"paths": paths * 2}, "non_string": {"paths": [1]},
+        "tree": {"draft_tree": "a" * 40}, "empty_tree": {"draft_tree": ""},
+        "invalid_tree": {"draft_tree": "x" * 40}, "conflict": {"paths": ["different.txt"]},
+    }.get(case, {}))
+    if case != "absent":
+        store._bind_artifact_evidence(task.id, category="LocalDraft",
+            label=task.execution_id, document=record)
+    if case == "execution":
+        store._conn.execute("UPDATE task_evidence SET label='other' WHERE category='LocalDraft'")
+    if case == "digest":
+        store._conn.execute("UPDATE task_evidence SET raw_json_digest='bad' WHERE category='LocalDraft'")
+    body = detail_get("/" + task.id)
+    assert body["status"] == status and body["validation_exit_code"] is None
+    assert [f["path"] for f in body["changed_files"]] == [f["path"] for f in rows]
+    if case == "empty":
+        assert body["change_capture"] == {"state": "captured_empty", "source": "local_draft", "count": len(rows)}
+    else:
+        assert body["change_capture"] == {"state": "unknown", "source": None, "count": None}
+
+
+@pytest.mark.parametrize("case", ["digest", "malformed", "legacy_empty", "legacy_partial"])
+def test_linked_detail_keeps_recovery_separate_from_capture(active, detail_get, monkeypatch, case):
+    from reverse_agent.platform_v1.artifact_handoff import _digest
+    import json
+
+    a = active
+    if case == "legacy_empty":
+        (a.wt / "partial.txt").unlink()
+    reason = "desktop_stopped" if case == "legacy_empty" else "codex_timeout"
+    _fail_single(a, monkeypatch, reason, False)
+    local_drafts.preserve_desktop_draft(a.control, a.store.get_task(a.tid), str(a.root))
+    a.control.complete_task_claim(window_id=a.window.id, task_id=a.tid, owner=a.owner, epoch=a.epoch, result="failed")
+    a.goals.detail(a.goal.id)
+    before = detail_get("/" + a.tid)
+    assert before["change_capture"]["state"] == ("captured_empty" if case == "legacy_empty" else "captured_partial")
+    if case == "digest":
+        a.store._conn.execute("UPDATE task_evidence SET raw_json_digest='bad' WHERE category='LocalDraft'")
+    elif case == "malformed":
+        record = local_drafts.draft_record(a.store.get_task(a.tid))
+        record["paths"] = None
+        digest = _digest(record)
+        a.store._conn.execute("UPDATE task_evidence SET detail=?, value=?, raw_json_digest=? WHERE category='LocalDraft'",
+                              (json.dumps(record), digest, digest))
+    else:
+        a.store.set_changed_files(a.tid, [{"path": "old.txt", "status": "added"}])
+    body = detail_get("/" + a.tid)
+    assert body["goal_id"] == a.goal.id and body["status"] == "FAILED"
+    assert body["failure_classification"] == reason and body["validation_exit_code"] is None
+    assert body["change_capture"] == {"state": "unknown", "source": None, "count": None}
+    if case.startswith("legacy"):
+        assert body["changed_files"][0]["path"] == "old.txt"
+        assert body["frontend_task"]["nextAction"] == before["frontend_task"]["nextAction"]
+        assert body.get("has_local_draft") == before.get("has_local_draft")
+        assert a.goals.detail(a.goal.id)["assistant_recovery"]["source_task_id"] == a.tid
+    else:
+        assert "has_local_draft" not in body and body["frontend_task"]["nextAction"] != "Check assistant"
+        assert body["changed_files"][0]["path"] == "partial.txt"
