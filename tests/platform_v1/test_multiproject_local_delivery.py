@@ -574,6 +574,9 @@ def test_http_projects_and_deliver_local_endpoints(tmp_path: Path, tmp_path_fact
         picker = "/api/projects/choose-local"
         assert req("GET", "/api/projects")[1]["can_choose_local"] is False
         assert req("POST", picker, {})[0] == 503
+        code, body = req("POST", picker + "?path=x", {})
+        assert code == 400 and body["error"] == "project_selection_host_only"
+        assert req("POST", picker + "/extra", {})[0] == 404
         choices = iter([None, (str(repo), "python_pytest")])
         handler_cls.project_picker = staticmethod(lambda: next(choices))
         assert req("GET", "/api/projects")[1]["can_choose_local"] is True
@@ -667,8 +670,20 @@ def test_http_projects_and_deliver_local_endpoints(tmp_path: Path, tmp_path_fact
                            {"version": "original", "commit_sha": body["commit_sha"]}):
                 assert req("POST", route, forged)[0] == 400
             assert req("POST", route + "?path=x", {"version": "saved"})[0] == 400
-            handler_cls.version_picker = staticmethod(lambda _: None)
+            # While exporting, a second HTTP request cannot open the project picker.
+            nested = []
+
+            def cancel_export(_):
+                nested.append(req("POST", picker, {}))
+                return None
+
+            handler_cls.project_picker = staticmethod(lambda: None)
+            handler_cls.version_picker = staticmethod(cancel_export)
             assert req("POST", route, {"version": "saved"}) == (200, {"cancelled": True})
+            assert len(nested) == 1
+            code, busy = nested[0]
+            assert code == 409 and busy["error"] == "project_picker_busy"
+            assert req("POST", picker, {}) == (200, {"project": None})
             handler_cls.version_picker = staticmethod(lambda _: str(repo))
             assert req("POST", route, {"version": "saved"})[1]["error"] == "local_version_destination"
             destination = tmp_path_factory.mktemp("exports")
