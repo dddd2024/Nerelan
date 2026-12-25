@@ -14,7 +14,7 @@ import re
 import sqlite3
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import base64
@@ -25,6 +25,9 @@ from .run_store import TERMINAL_STATUSES, TaskStore, TaskStoreError, memory_task
 from .history_pagination import decode_cursor, encode_cursor, page_limit
 from .repository_workspace import normalize_github_origin, normalize_repository_identity
 from .usage_ledger import cost_equivalent_units, task_feedback_metrics
+from .control_store_landing import LandingStoreMixin
+from .control_store_schema import init_control_store_schema
+from .control_store_secondary import SecondaryEntitiesStoreMixin
 
 
 GOAL_STATES = frozenset(
@@ -331,11 +334,26 @@ class RoadmapPhaseRecord:
     updated_at: str
 
 
-class PlatformControlStore:
+@dataclass(frozen=True)
+class CatalogQuotaAdmission:
+    """Native catalog quota input, staged in the claim rather than before it."""
+
+    task_id: str
+    binding_ref: str
+    account_ref: str
+    evidence: Mapping[str, Any]
+    need: Mapping[str, Any]
+    resume_route: Mapping[str, Any] | None
+    authority: Callable[[], AbstractContextManager[bool]]
+
+
+class PlatformControlStore(LandingStoreMixin, SecondaryEntitiesStoreMixin):
     """Control-plane extension backed by the exact TaskStore SQLite database."""
 
-    def __init__(self, task_store: TaskStore) -> None:
+    def __init__(self, task_store: TaskStore, *,
+                 catalog_hold_current: Callable[[str, str, bool], bool] | None = None) -> None:
         self.task_store = task_store
+        self._catalog_hold_current = catalog_hold_current
         self._conn = task_store._conn
         self._lock = task_store._lock
         # The host's API and research planners share this control store. This
@@ -357,744 +375,18 @@ class PlatformControlStore:
                 self._conn.execute("ALTER TABLE platform_landing_state ADD COLUMN parking_reason TEXT NOT NULL DEFAULT ''")
 
     def _init_schema(self) -> None:
-        with self._lock:
-            self._conn.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS platform_landing_state (
-                    identity TEXT PRIMARY KEY,
-                    repository TEXT NOT NULL,
-                    goal_id TEXT NOT NULL,
-                    pr_number INTEGER NOT NULL,
-                    head_sha TEXT NOT NULL,
-                    review_round INTEGER NOT NULL,
-                    phase TEXT NOT NULL DEFAULT 'PENDING',
-                    next_attempt_ms INTEGER NOT NULL DEFAULT 0
-                );
-                CREATE TABLE IF NOT EXISTS platform_landing_operations (
-                    identity TEXT NOT NULL REFERENCES platform_landing_state(identity),
-                    operation TEXT NOT NULL,
-                    claim_id TEXT NOT NULL,
-                    window_id TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    next_attempt_ms INTEGER NOT NULL DEFAULT 0,
-                    PRIMARY KEY(identity, operation)
-                );
-                CREATE TABLE IF NOT EXISTS platform_landing_receipts (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    identity TEXT NOT NULL,
-                    operation TEXT NOT NULL,
-                    claim_id TEXT NOT NULL,
-                    window_id TEXT NOT NULL,
-                    outcome TEXT NOT NULL,
-                    evidence_json TEXT NOT NULL,
-                    created_at TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS platform_goals (
-                    id TEXT PRIMARY KEY,
-                    title TEXT NOT NULL,
-                    objective TEXT NOT NULL,
-                    repository TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    revision INTEGER NOT NULL,
-                    spec_markdown TEXT NOT NULL,
-                    plan_markdown TEXT NOT NULL,
-                    tasks_json TEXT NOT NULL,
-                    acceptance_json TEXT NOT NULL,
-                    artifact_digest TEXT NOT NULL,
-                    executor_kind TEXT NOT NULL,
-                    orchestration_mode TEXT NOT NULL,
-                    binding_ref TEXT NOT NULL,
-                    policy_ref TEXT NOT NULL,
-                    window_id TEXT NOT NULL,
-                    idempotency_key TEXT NOT NULL UNIQUE,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS platform_research_goal_sources (
-                    goal_id TEXT PRIMARY KEY REFERENCES platform_goals(id),
-                    campaign_id TEXT NOT NULL,
-                    round_number INTEGER NOT NULL,
-                    repository TEXT NOT NULL,
-                    base_commit TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS platform_research_goal_dispatch_scopes (
-                    goal_id TEXT PRIMARY KEY REFERENCES platform_goals(id),
-                    campaign_id TEXT NOT NULL,
-                    round_number INTEGER NOT NULL,
-                    repository TEXT NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS idx_platform_research_dispatch_repository
-                    ON platform_research_goal_dispatch_scopes(repository, campaign_id);
-                CREATE TABLE IF NOT EXISTS platform_goal_task_links (
-                    goal_id TEXT NOT NULL REFERENCES platform_goals(id),
-                    goal_revision INTEGER NOT NULL,
-                    plan_task_id TEXT NOT NULL,
-                    task_id TEXT NOT NULL REFERENCES tasks(id),
-                    dependencies_json TEXT NOT NULL,
-                    seq INTEGER NOT NULL,
-                    PRIMARY KEY(goal_id, goal_revision, plan_task_id),
-                    UNIQUE(task_id)
-                );
-                CREATE TABLE IF NOT EXISTS platform_task_escalations (
-                    goal_id TEXT NOT NULL REFERENCES platform_goals(id),
-                    goal_revision INTEGER NOT NULL,
-                    plan_task_id TEXT NOT NULL,
-                    step INTEGER NOT NULL,
-                    from_task_id TEXT NOT NULL REFERENCES tasks(id),
-                    to_task_id TEXT NOT NULL REFERENCES tasks(id),
-                    from_role TEXT NOT NULL,
-                    to_role TEXT NOT NULL,
-                    reason TEXT NOT NULL,
-                    created_at TEXT NOT NULL,
-                    PRIMARY KEY(goal_id, goal_revision, plan_task_id, step),
-                    UNIQUE(to_task_id)
-                );
-                CREATE TABLE IF NOT EXISTS platform_autonomous_windows (
-                    id TEXT PRIMARY KEY,
-                    policy_id TEXT NOT NULL,
-                    policy_revision INTEGER NOT NULL,
-                    policy_digest TEXT NOT NULL,
-                    owner_identity TEXT NOT NULL,
-                    confirmation TEXT NOT NULL,
-                    starts_at TEXT NOT NULL,
-                    expires_at TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    repositories_json TEXT NOT NULL,
-                    capabilities_json TEXT NOT NULL,
-                    max_concurrent_tasks INTEGER NOT NULL,
-                    max_tasks INTEGER NOT NULL,
-                    max_retries INTEGER NOT NULL,
-                    tasks_started INTEGER NOT NULL DEFAULT 0,
-                    tasks_completed INTEGER NOT NULL DEFAULT 0,
-                    retries_used INTEGER NOT NULL DEFAULT 0,
-                    max_token_units INTEGER NOT NULL DEFAULT 0,
-                    max_cost_micro_units INTEGER NOT NULL DEFAULT 0,
-                    per_task_token_reservation INTEGER NOT NULL DEFAULT 0,
-                    per_task_cost_reservation INTEGER NOT NULL DEFAULT 0,
-                    provider_quota_state TEXT NOT NULL DEFAULT 'NOT_CONFIGURED',
-                    enforcement_class TEXT NOT NULL DEFAULT 'POST_RUN_OBSERVED',
-                    observed_token_units INTEGER NOT NULL DEFAULT 0,
-                    observed_cost_micro_units INTEGER NOT NULL DEFAULT 0,
-                    unknown_observation_count INTEGER NOT NULL DEFAULT 0,
-                    stop_reason TEXT NOT NULL DEFAULT '',
-                    cost_cohort_id TEXT NOT NULL DEFAULT '',
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL,
-                    UNIQUE(policy_id, policy_revision)
-                );
-                CREATE TABLE IF NOT EXISTS platform_operation_receipts (
-                    seq INTEGER PRIMARY KEY AUTOINCREMENT,
-                    id TEXT NOT NULL UNIQUE,
-                    window_id TEXT NOT NULL,
-                    operation_type TEXT NOT NULL,
-                    capability TEXT NOT NULL,
-                    repository TEXT NOT NULL,
-                    subject_id TEXT NOT NULL,
-                    decision TEXT NOT NULL,
-                    reason TEXT NOT NULL,
-                    input_digest TEXT NOT NULL,
-                    external_id TEXT NOT NULL,
-                    result TEXT NOT NULL,
-                    remaining_tasks INTEGER NOT NULL,
-                    created_at TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS platform_coordinator_claims (
-                    task_id TEXT PRIMARY KEY REFERENCES tasks(id),
-                    window_id TEXT NOT NULL,
-                    owner TEXT NOT NULL,
-                    epoch INTEGER NOT NULL,
-                    expires_at_ms INTEGER NOT NULL,
-                    status TEXT NOT NULL,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS platform_budget_reservations (
-                    task_id TEXT NOT NULL REFERENCES tasks(id),
-                    claim_epoch INTEGER NOT NULL,
-                    window_id TEXT NOT NULL,
-                    reserved_token_units INTEGER NOT NULL,
-                    reserved_cost_micro_units INTEGER NOT NULL,
-                    state TEXT NOT NULL,
-                    observed_token_units INTEGER,
-                    observed_cost_micro_units INTEGER,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL,
-                    reconciled_at TEXT NOT NULL DEFAULT '',
-                    PRIMARY KEY(task_id, claim_epoch)
-                );
-                CREATE INDEX IF NOT EXISTS idx_platform_budget_active
-                    ON platform_budget_reservations(window_id, state, task_id);
-                CREATE TABLE IF NOT EXISTS platform_usage_charges (
-                    observation_id TEXT PRIMARY KEY REFERENCES task_usage_observations(id),
-                    window_id TEXT NOT NULL,
-                    task_id TEXT NOT NULL,
-                    claim_epoch INTEGER NOT NULL,
-                    charged_at TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS platform_publications (
-                    id TEXT PRIMARY KEY,
-                    task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id),
-                    repository TEXT NOT NULL,
-                    base_branch TEXT NOT NULL,
-                    branch TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    commit_sha TEXT NOT NULL,
-                    pr_number INTEGER NOT NULL,
-                    pr_url TEXT NOT NULL,
-                    request_digest TEXT NOT NULL,
-                    failure_classification TEXT NOT NULL,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS platform_inbox_items (
-                    id TEXT PRIMARY KEY,
-                    title TEXT NOT NULL,
-                    objective TEXT NOT NULL,
-                    repository TEXT NOT NULL DEFAULT 'dddd2024/reverse-agent',
-                    status TEXT NOT NULL DEFAULT 'CAPTURED',
-                    promoted_goal_id TEXT NOT NULL DEFAULT '',
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS platform_roadmap_phases (
-                    id TEXT PRIMARY KEY,
-                    title TEXT NOT NULL,
-                    position INTEGER NOT NULL,
-                    description TEXT NOT NULL DEFAULT '',
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS platform_roadmap_phase_goals (
-                    phase_id TEXT NOT NULL REFERENCES platform_roadmap_phases(id),
-                    goal_id TEXT NOT NULL REFERENCES platform_goals(id),
-                    attached_at TEXT NOT NULL,
-                    PRIMARY KEY(phase_id, goal_id)
-                );
-                """
-            )
-            self._conn.execute("CREATE TABLE IF NOT EXISTS platform_conflict_repair_attempts (identity TEXT NOT NULL, authority TEXT NOT NULL, failure_reason TEXT NOT NULL DEFAULT '', rearmed_from TEXT NOT NULL DEFAULT '', PRIMARY KEY(identity, authority))")
-            self._conn.execute("CREATE TABLE IF NOT EXISTS platform_quota_admissions (task_id TEXT PRIMARY KEY REFERENCES tasks(id), binding_ref TEXT NOT NULL, account_ref TEXT NOT NULL, evidence_json TEXT NOT NULL, need_json TEXT NOT NULL, small_task INTEGER NOT NULL, safety_buffer REAL NOT NULL, verdict_json TEXT NOT NULL DEFAULT '{}')")
-            # Owner-approved standing window policies (Governance v2.1 D, #1310).
-            self._conn.execute("CREATE TABLE IF NOT EXISTS platform_standing_windows (policy_id TEXT PRIMARY KEY, window_hours INTEGER NOT NULL, renew_until TEXT NOT NULL, status TEXT NOT NULL, stop_reason TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL)")
-            self._conn.execute("CREATE TABLE IF NOT EXISTS platform_quota_observations (account_ref TEXT PRIMARY KEY, observed_at TEXT NOT NULL, evidence_json TEXT NOT NULL)")
-            from .quota_resets import SCHEMA as QUOTA_RESET_SCHEMA
-            for statement in QUOTA_RESET_SCHEMA:
-                self._conn.execute(statement)
-            self._conn.execute("CREATE TABLE IF NOT EXISTS platform_quota_calibrations (account_ref TEXT PRIMARY KEY, rates_json TEXT NOT NULL, evidence_json TEXT NOT NULL)")
-            self._conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS platform_goal_planning_usage (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    goal_id TEXT NOT NULL REFERENCES platform_goals(id),
-                    goal_revision INTEGER NOT NULL,
-                    executor_kind TEXT NOT NULL,
-                    binding_ref TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    usage_status TEXT NOT NULL,
-                    input_units INTEGER,
-                    cache_read_units INTEGER,
-                    cache_write_units INTEGER,
-                    output_units INTEGER,
-                    reasoning_units INTEGER,
-                    cost_micro_units INTEGER,
-                    usage_json TEXT NOT NULL DEFAULT '{}',
-                    error TEXT NOT NULL DEFAULT '',
-                    wall_seconds REAL,
-                    created_at TEXT NOT NULL
-                )
-                """
-            )
-            self._conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_platform_goal_planning_usage_goal "
-                "ON platform_goal_planning_usage(goal_id, id)"
-            )
-            # When the attempt ended (#1300): routing reads planner failures as
-            # availability evidence and needs their real time, not an estimate.
-            planning_columns = {r["name"] for r in self._conn.execute(
-                "PRAGMA table_info(platform_goal_planning_usage)")}
-            for column in ("settled_at", "dispatch_lock_ref"):
-                if column not in planning_columns:
-                    self._conn.execute(
-                        f"ALTER TABLE platform_goal_planning_usage ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
-            quota_columns = {r["name"] for r in self._conn.execute("PRAGMA table_info(platform_budget_reservations)")}
-            for column, definition in (("account_ref", "TEXT NOT NULL DEFAULT ''"), ("binding_ref", "TEXT NOT NULL DEFAULT ''"), ("quota_windows_json", "TEXT NOT NULL DEFAULT '{}'"), ("quota_state", "TEXT NOT NULL DEFAULT 'UNKNOWN'"), ("settlement_json", "TEXT NOT NULL DEFAULT '{}'"), ("estimate_json", "TEXT NOT NULL DEFAULT '{}'")):
-                if column not in quota_columns:
-                    self._conn.execute(f"ALTER TABLE platform_budget_reservations ADD COLUMN {column} {definition}")
-            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_platform_quota_account ON platform_budget_reservations(account_ref, state)")
-            window_columns = {
-                row["name"]
-                for row in self._conn.execute(
-                    "PRAGMA table_info(platform_autonomous_windows)"
-                )
-            }
-            for column, definition in (
-                ("max_token_units", "INTEGER NOT NULL DEFAULT 0"),
-                ("max_cost_micro_units", "INTEGER NOT NULL DEFAULT 0"),
-                ("per_task_token_reservation", "INTEGER NOT NULL DEFAULT 0"),
-                ("per_task_cost_reservation", "INTEGER NOT NULL DEFAULT 0"),
-                ("provider_quota_state", "TEXT NOT NULL DEFAULT 'NOT_CONFIGURED'"),
-                ("enforcement_class", "TEXT NOT NULL DEFAULT 'POST_RUN_OBSERVED'"),
-                ("observed_token_units", "INTEGER NOT NULL DEFAULT 0"),
-                ("observed_cost_micro_units", "INTEGER NOT NULL DEFAULT 0"),
-                ("unknown_observation_count", "INTEGER NOT NULL DEFAULT 0"),
-                ("canonical_policy_json", "TEXT NOT NULL DEFAULT '{}'"),
-                ("canonical_policy_digest", "TEXT NOT NULL DEFAULT ''"),
-                ("confirmation_mode", "TEXT NOT NULL DEFAULT ''"),
-                ("confirmation_provenance_json", "TEXT NOT NULL DEFAULT '{}'"),
-                ("delegation_slot_id", "TEXT NOT NULL DEFAULT ''"),
-                ("policy_authority_json", "TEXT NOT NULL DEFAULT '{}'"),
-                ("cost_cohort_id", "TEXT NOT NULL DEFAULT ''"),
-            ):
-                if column not in window_columns:
-                    self._conn.execute(
-                        f"ALTER TABLE platform_autonomous_windows ADD COLUMN {column} {definition}"
-                    )
-            self._conn.execute(
-                "UPDATE platform_autonomous_windows SET cost_cohort_id = id "
-                "WHERE cost_cohort_id = '' AND confirmation_mode = ? AND expires_at = ''",
-                (OWNER_WINDOW_MODE,),
-            )
-            self._conn.execute(
-                "CREATE UNIQUE INDEX IF NOT EXISTS idx_platform_window_delegation_slot "
-                "ON platform_autonomous_windows(delegation_slot_id) WHERE delegation_slot_id <> ''"
-            )
-            receipt_columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(platform_operation_receipts)")}
-            for column, definition in (
-                ("policy_revision", "INTEGER NOT NULL DEFAULT 0"),
-                ("policy_digest", "TEXT NOT NULL DEFAULT ''"),
-                ("actor", "TEXT NOT NULL DEFAULT ''"),
-                ("confirmation_mode", "TEXT NOT NULL DEFAULT ''"),
-                ("preconditions_digest", "TEXT NOT NULL DEFAULT ''"),
-                ("budget_json", "TEXT NOT NULL DEFAULT '{}'"),
-                ("evidence_json", "TEXT NOT NULL DEFAULT '{}'"),
-            ):
-                if column not in receipt_columns:
-                    self._conn.execute(f"ALTER TABLE platform_operation_receipts ADD COLUMN {column} {definition}")
-            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_platform_receipt_window_seq ON platform_operation_receipts(window_id, seq)")
-            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_platform_claim_window ON platform_coordinator_claims(window_id, task_id)")
-            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_platform_goal_window ON platform_goals(window_id)")
-            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_platform_event_task_time ON task_events(task_id, timestamp)")
+        init_control_store_schema(self._conn, self._lock)
+
 
     # Goal records -----------------------------------------------------
 
-    def landing_progress(self, goal_id: str) -> dict[str, Any] | None:
+
+    def local_goal_source(self, goal_id: str) -> dict[str, str] | None:
         with self._lock:
             row = self._conn.execute(
-                "SELECT * FROM platform_landing_state WHERE goal_id=? ORDER BY rowid DESC LIMIT 1",
+                "SELECT source_task_id,base_sha,draft_tree FROM platform_local_goal_sources WHERE goal_id=?",
                 (goal_id,)).fetchone()
-        return dict(row) if row else None
-
-    def recoverable_landing(self, goal_id: str) -> dict[str, Any]:
-        """Only an execution-complete Goal parked at the authorization boundary."""
-        with self._lock:
-            goal = self.get_goal(goal_id)
-            landing = self.landing_progress(goal_id)
-            if (goal.status != "COMPLETED" or not goal.window_id or not landing
-                    or landing["phase"] != "BLOCKED"
-                    or landing["parking_reason"] != "landing_denied_by_window"
-                    or landing["tick_lease_ms"] > _utc_now_ms()):
-                raise TaskStoreError("landing_recovery_not_eligible")
-            return landing
-
-    def landing_recovery_identity(self, window: AutonomousWindowRecord | None) -> str:
-        if window is None or window.capabilities != (OWNER_LANDING_CAPABILITY,) or not self.is_owner_window(window):
-            return ""
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT subject_id FROM platform_operation_receipts WHERE window_id=? AND operation_type=? "
-                "AND decision='allowed' AND confirmation_mode=? ORDER BY seq LIMIT 1",
-                (window.id, OWNER_LANDING_RECOVERY_RECEIPT, OWNER_WINDOW_MODE)).fetchone()
-            return str(row["subject_id"]) if row is not None else ""
-
-    def lease_landing_tick(self, identity: str, now: int) -> bool:
-        # A persisted lease also fences competing host processes. Remote writes
-        # have their own non-expiring claims and must be reconciled after a crash.
-        with self._lock:
-            return self._conn.execute(
-                "UPDATE platform_landing_state SET tick_lease_ms=? WHERE identity=? "
-                "AND next_attempt_ms<=? AND tick_lease_ms<=? AND phase NOT IN ('BLOCKED','COMPLETE','SUPERSEDED')",
-                (now + 300000, identity, now, now)).rowcount == 1
-
-    def finish_landing_tick(self, identity: str, phase: str, reason: str, retry: int, *, lease: int | None = None) -> dict[str, Any]:
-        with self._lock:
-            self._conn.execute(
-                "UPDATE platform_landing_state SET phase=?,parking_reason=?,next_attempt_ms=?,tick_lease_ms=0 "
-                "WHERE identity=? AND (? IS NULL OR tick_lease_ms=?)",
-                (phase, reason, retry, identity, lease, lease))
-        return self.get_landing(identity)
-
-    def ensure_landing(self, *, repository: str, goal_id: str, pr_number: int,
-                       head_sha: str, review_round: int) -> dict[str, Any]:
-        """Persist local intent, never a replica of GitHub state or authority."""
-        if (not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository)
-                or type(pr_number) is not int or pr_number <= 0
-                or not re.fullmatch(r"[0-9a-f]{40}", head_sha)
-                or type(review_round) is not int or review_round < 1):
-            raise TaskStoreError("invalid_landing_identity")
-        if self.get_goal(goal_id).repository != repository:
-            raise TaskStoreError("landing_goal_repository_mismatch")
-        identity = sha256_json([repository, goal_id, pr_number, head_sha, review_round])
-        with self._lock:
-            self._conn.execute(
-                "INSERT OR IGNORE INTO platform_landing_state "
-                "(identity,repository,goal_id,pr_number,head_sha,review_round) VALUES (?,?,?,?,?,?)",
-                (identity, repository, goal_id, pr_number, head_sha, review_round))
-        return self.get_landing(identity)
-
-    def get_landing(self, identity: str) -> dict[str, Any]:
-        with self._lock:
-            row = self._conn.execute("SELECT * FROM platform_landing_state WHERE identity=?",
-                                     (identity,)).fetchone()
-        if row is None:
-            raise TaskStoreError("landing_not_found")
-        return dict(row)
-
-    def schedule_landing(self, identity: str, *, expected_phase: str, phase: str,
-                         next_attempt_ms: int = 0) -> dict[str, Any]:
-        """Compare-and-set local coordination state, never external completion."""
-        if (phase not in {"PENDING", "WAITING", "RECONCILING", "BLOCKED"}
-                or type(next_attempt_ms) is not int or next_attempt_ms < 0):
-            raise TaskStoreError("invalid_landing_schedule")
-        with self._lock:
-            cur = self._conn.execute(
-                "UPDATE platform_landing_state SET phase=?,next_attempt_ms=? "
-                "WHERE identity=? AND phase=?",
-                (phase, next_attempt_ms, identity, expected_phase))
-            if cur.rowcount != 1:
-                raise TaskStoreError("landing_state_changed")
-            return self.get_landing(identity)
-
-    def list_conflict_blocked_landings(self, *, limit: int = 10) -> tuple[dict[str, Any], ...]:
-        """List BLOCKED/pull_request_merge_conflict landing rows under the store lock."""
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT identity, goal_id FROM platform_landing_state "
-                "WHERE phase = 'BLOCKED' AND parking_reason = 'pull_request_merge_conflict' "
-                "ORDER BY next_attempt_ms ASC, rowid ASC LIMIT ?",
-                (max(1, int(limit)),),
-            ).fetchall()
-        return tuple(dict(row) for row in rows)
-
-    # Parking reasons that are host failures by construction: a newer host authority may
-    # re-arm each of them once (#1887), as may any ``conflict_repair_host_failure:<class>``
-    # the resolver reports for a host/executor-class task failure (#1912).
-    _HOST_CONFLICT_REPAIR_REASONS = (
-        "conflict_repair_branch_unknown", "conflict_repair_repo_unavailable",
-        "conflict_repair_commits_unavailable", "conflict_repair_worktree_add_failed",
-        "conflict_repair_merge_failed_without_conflicts", "conflict_repair_resolver_exception",
-    )
-    _HOST_FAILURE_PREFIX = "conflict_repair_host_failure:"
-    _LEGACY_RESOLVER_FALSE = "conflict_repair_resolver_returned_false"
-
-    @staticmethod
-    def _host_failure_classes() -> tuple[str, ...]:
-        from .model_availability import HOST_RETRY_CLASSES
-        from .model_profiles import HOST_PLUMBING_CLASSES
-        from .conflict_repair import UNSETTLED_EXECUTION_CLASSES
-        # An attempt whose execution is unsettled stays held: re-arming it could start a
-        # second executor beside the first.
-        return tuple(sorted((HOST_PLUMBING_CLASSES | HOST_RETRY_CLASSES) - UNSETTLED_EXECUTION_CLASSES))
-
-    def _host_failure_reasons(self) -> tuple[str, ...]:
-        """Every re-armable ``conflict_repair_host_failure:<class>`` reason: the suffix must
-        be a current host failure class, so a persisted reason naming an unsettled class
-        (or anything else) is never re-armed."""
-        return tuple(self._HOST_FAILURE_PREFIX + name for name in self._host_failure_classes())
-
-    def _rearmable_host_reason(self, reason: str) -> bool:
-        return reason in self._HOST_CONFLICT_REPAIR_REASONS or reason in self._host_failure_reasons()
-
-    def _legacy_host_failure_sql(self, alias: str) -> tuple[str, tuple[str, ...]]:
-        """SQL for a landing parked before #1912 whose repair never failed on its merits.
-
-        Before #1912 the resolver collapsed every non-success into
-        ``conflict_repair_resolver_returned_false``. Such a landing is a host failure when its
-        latest repair task either never executed (still QUEUED: the resolver gave up during
-        host-side preparation) or FAILED with a host/executor class. A task that ran and
-        failed for any other reason stays a logical failure and is never re-armed.
-        """
-        classes = self._host_failure_classes()
-        marks = ",".join("?" * len(classes))
-        sql = (
-            f"({alias}.parking_reason='{self._LEGACY_RESOLVER_FALSE}' AND EXISTS ("
-            "SELECT 1 FROM tasks t WHERE t.id=(SELECT t2.id FROM tasks t2 "
-            f"WHERE t2.idempotency_key=('conflict-repair:'||{alias}.identity) "
-            f"OR t2.idempotency_key LIKE ('conflict-repair:'||{alias}.identity||':%') "
-            "ORDER BY t2.created_at DESC, t2.rowid DESC LIMIT 1) "
-            f"AND (t.status='QUEUED' OR (t.status='FAILED' AND lower(t.failure_classification) IN ({marks})))))"
-        )
-        return sql, classes
-
-    def rearm_host_conflict_repairs(self, window_id: str, authority: str) -> None:
-        """Scan a bounded batch of eligible failures in the active window."""
-        if not authority:
-            return
-        legacy_sql, legacy_args = self._legacy_host_failure_sql("s")
-        reasons = (*self._HOST_CONFLICT_REPAIR_REASONS, *self._host_failure_reasons())
-        host = ",".join("?" * len(reasons))
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT s.identity FROM platform_landing_state s JOIN platform_goals g ON g.id=s.goal_id "
-                "WHERE s.phase='BLOCKED' AND g.window_id=? AND ("
-                f"(s.parking_reason IN ({host}) "
-                "AND EXISTS (SELECT 1 FROM platform_conflict_repair_attempts a WHERE a.identity=s.identity "
-                "AND a.failure_reason=s.parking_reason AND a.authority<>?)) "
-                f"OR {legacy_sql}) "
-                "AND NOT EXISTS (SELECT 1 FROM platform_conflict_repair_attempts a "
-                "WHERE a.identity=s.identity AND a.authority=?) ORDER BY s.rowid LIMIT 10",
-                (window_id, *reasons, authority, *legacy_args, authority)).fetchall()
-        for row in rows:
-            self.prepare_conflict_repair(row["identity"], authority)
-
-    def prepare_conflict_repair(self, identity: str, authority: str) -> dict[str, Any]:
-        """Re-arm known host failures once per authority and preserve the reason."""
-        legacy_sql, legacy_args = self._legacy_host_failure_sql("s")
-        with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                landing = self.get_landing(identity)
-                reason = landing["parking_reason"]
-                prior = self._conn.execute(
-                    "SELECT authority FROM platform_conflict_repair_attempts WHERE identity=? "
-                    "AND failure_reason=? AND authority<>? ORDER BY rowid DESC LIMIT 1",
-                    (identity, reason, authority)).fetchone()
-                if authority and landing["phase"] == "BLOCKED":
-                    rearmed_from = None
-                    if reason == "pull_request_merge_conflict":
-                        self._conn.execute(
-                            "INSERT OR IGNORE INTO platform_conflict_repair_attempts(identity,authority) VALUES (?,?)",
-                            (identity, authority))
-                    elif prior is not None and self._rearmable_host_reason(reason):
-                        rearmed_from = {"authority": prior["authority"], "reason": reason}
-                    elif reason == self._LEGACY_RESOLVER_FALSE and self._conn.execute(
-                            f"SELECT 1 FROM platform_landing_state s WHERE s.identity=? AND {legacy_sql}",
-                            (identity, *legacy_args)).fetchone() is not None:
-                        rearmed_from = {"authority": prior["authority"] if prior is not None else "",
-                                        "reason": reason, "legacy": True}
-                    if rearmed_from is not None:
-                        inserted = self._conn.execute(
-                            "INSERT OR IGNORE INTO platform_conflict_repair_attempts "
-                            "(identity,authority,rearmed_from) VALUES (?,?,?)",
-                            (identity, authority, json.dumps(rearmed_from)))
-                        if inserted.rowcount == 1:
-                            self._conn.execute(
-                                "UPDATE platform_landing_state SET parking_reason='pull_request_merge_conflict', "
-                                "next_attempt_ms=0 WHERE identity=? AND phase='BLOCKED' AND parking_reason=?",
-                                (identity, reason))
-                self._conn.commit()
-                return self.get_landing(identity)
-            except BaseException:
-                self._conn.rollback()
-                raise
-
-    def count_conflict_repairs(self, goal_id: str, pr_number: int) -> int:
-        """Count completed conflict repairs (pushed and superseded) for (goal_id, pr_number).
-
-        A failed attempt parks only its own head and published nothing, so it must not
-        consume the round allowance of a later head of the same PR.
-        """
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT COUNT(*) AS cnt FROM platform_landing_state "
-                "WHERE goal_id = ? AND pr_number = ? AND phase = 'SUPERSEDED' "
-                "AND parking_reason = 'conflict_repair_superseded'",
-                (goal_id, int(pr_number)),
-            ).fetchone()
-        return int(row["cnt"]) if row else 0
-
-    def transition_conflict_landing(
-        self,
-        identity: str,
-        *,
-        phase: str,
-        parking_reason: str,
-    ) -> dict[str, Any]:
-        """Compare-and-set transition for a BLOCKED/pull_request_merge_conflict landing row."""
-        if phase not in {"BLOCKED", "SUPERSEDED"} or not parking_reason.strip():
-            raise TaskStoreError("invalid_landing_schedule")
-        with self._lock:
-            cur = self._conn.execute(
-                "UPDATE platform_landing_state SET phase=?, parking_reason=?, next_attempt_ms=0 "
-                "WHERE identity=? AND phase='BLOCKED' AND parking_reason='pull_request_merge_conflict'",
-                (phase, parking_reason.strip(), identity),
-            )
-            if cur.rowcount != 1:
-                raise TaskStoreError("landing_state_changed")
-            self._conn.execute(
-                "UPDATE platform_conflict_repair_attempts SET failure_reason=? WHERE identity=? "
-                "AND rowid=(SELECT MAX(rowid) FROM platform_conflict_repair_attempts WHERE identity=?)",
-                (parking_reason.strip(), identity, identity))
-            return self.get_landing(identity)
-
-    def complete_conflict_repair_landing(
-        self,
-        *,
-        old_identity: str,
-        repository: str,
-        goal_id: str,
-        pr_number: int,
-        new_head_sha: str,
-        review_round: int,
-    ) -> dict[str, Any]:
-        """Atomically supersede the conflict-blocked landing and register the repaired head."""
-        with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                cur = self._conn.execute(
-                    "UPDATE platform_landing_state SET phase='SUPERSEDED', "
-                    "parking_reason='conflict_repair_superseded', next_attempt_ms=0 "
-                    "WHERE identity=? AND phase='BLOCKED' AND parking_reason='pull_request_merge_conflict'",
-                    (old_identity,),
-                )
-                if cur.rowcount != 1:
-                    raise TaskStoreError("landing_state_changed")
-                new_state = self.ensure_landing(
-                    repository=repository,
-                    goal_id=goal_id,
-                    pr_number=pr_number,
-                    head_sha=new_head_sha,
-                    review_round=review_round,
-                )
-                self._conn.execute("COMMIT")
-                return new_state
-            except BaseException:
-                self._conn.execute("ROLLBACK")
-                raise
-
-    def claim_landing_operation(self, identity: str, operation: str, *, window_id: str,
-                                conflict_intent: Mapping[str, str] | None = None) -> str | None:
-        """Atomic cross-connection claim. Interrupted claims are never auto-replayed."""
-        if operation not in {"review_comment", "resolve_comment", "update_branch", "mark_ready", "verdict", "merge",
-                             "conflict_push"}:
-            raise TaskStoreError("unsupported_landing_operation")
-        conflict_push = operation == "conflict_push"
-        intent = dict(conflict_intent) if conflict_intent is not None else {}
-        if conflict_push or conflict_intent is not None:
-            hashes = ("head_sha", "main_sha", "new_head_sha", "tree_sha")
-            if (not conflict_push or set(intent) != {*hashes, "head_branch", "worktree"}
-                    or any(not isinstance(intent.get(k), str) or not re.fullmatch(r"[0-9a-f]{40}", intent[k])
-                           for k in hashes)
-                    or len({intent["head_sha"], intent["main_sha"], intent["new_head_sha"]}) != 3
-                    or not isinstance(intent["head_branch"], str) or not intent["head_branch"]
-                    or intent["head_branch"] in {"main", "master"}
-                    or not isinstance(intent["worktree"], str) or not os.path.isabs(intent["worktree"])):
-                raise TaskStoreError("conflict_push_intent_invalid")
-        with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                state = self.get_landing(identity)
-                if self.get_goal(state["goal_id"]).status == "SUPERSEDED":
-                    raise TaskStoreError("goal_source_issue_closed")
-                window = self.get_window(window_id)
-                if (not self._window_current_locked(window_id)
-                        or state["repository"] not in window.repositories
-                        or not (OWNER_LANDING_CAPABILITY in window.capabilities
-                                or operation in COMMENT_OPERATIONS and "open_draft_pr" in window.capabilities)
-                        or window.confirmation_mode == "DELEGATED_CONTROLLER"
-                        or self.window_policy_binding(window_id)["policy_digest_sha256"]):
-                    raise TaskStoreError("landing_window_denied")
-                if (self.is_owner_window(window) and window.capabilities == (OWNER_LANDING_CAPABILITY,)
-                        and operation in {*COMMENT_OPERATIONS, "update_branch", "conflict_push"}):
-                    raise TaskStoreError("landing_recovery_write_outside_scope")
-                if operation not in COMMENT_OPERATIONS:
-                    self.check_owner_landing_scope(window, state["goal_id"], identity=identity)
-                now = _utc_now_ms()
-                row = self._conn.execute(
-                    "SELECT * FROM platform_landing_operations WHERE identity=? AND operation=?",
-                    (identity, operation)).fetchone()
-                if conflict_push:
-                    if (state["phase"] != "BLOCKED" or state["parking_reason"] != "pull_request_merge_conflict"
-                            or intent["head_sha"] != state["head_sha"]):
-                        raise TaskStoreError("conflict_push_state_changed")
-                elif state["phase"] in {"BLOCKED", "COMPLETE", "SUPERSEDED"}:
-                    self._conn.commit()
-                    return None
-                if state["next_attempt_ms"] > now or (row and (
-                        row["status"] != "ABSENT" or row["next_attempt_ms"] > now)):
-                    self._conn.commit()
-                    return None
-                claim = _id("landing")
-                self._conn.execute(
-                    "INSERT INTO platform_landing_operations VALUES (?,?,?,?,?,0) "
-                    "ON CONFLICT(identity,operation) DO UPDATE SET claim_id=excluded.claim_id, "
-                    "window_id=excluded.window_id,status=excluded.status,next_attempt_ms=0",
-                    (identity, operation, claim, window_id, "CLAIMED"))
-                self._landing_receipt(identity, operation, claim, window_id, "CLAIMED", intent)
-                self._conn.commit()
-                return claim
-            except BaseException:
-                self._conn.rollback()
-                raise
-
-    def landing_operation(self, identity: str, operation: str) -> dict[str, Any] | None:
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM platform_landing_operations WHERE identity=? AND operation=?",
-                (identity, operation)).fetchone()
             return dict(row) if row else None
-
-    def conflict_push_intent(self, identity: str, claim_id: str) -> dict[str, str]:
-        """Read the immutable parameters recorded before the matching push."""
-        with self._lock:
-            receipt = self._conn.execute(
-                "SELECT evidence_json FROM platform_landing_receipts "
-                "WHERE identity=? AND operation='conflict_push' AND claim_id=? AND outcome='CLAIMED'",
-                (identity, claim_id),
-            ).fetchone()
-        if receipt is None:
-            raise TaskStoreError("conflict_push_intent_missing")
-        return json.loads(receipt["evidence_json"])
-
-    def pending_landing_operations(self, identity: str) -> tuple[str, ...]:
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT operation FROM platform_landing_operations WHERE identity = ? "
-                "AND status IN ('CLAIMED', 'UNKNOWN') ORDER BY operation", (identity,),
-            ).fetchall()
-        return tuple(str(row["operation"]) for row in rows)
-
-    def record_landing_outcome(self, identity: str, operation: str, claim_id: str, *,
-                               outcome: str, evidence: Mapping[str, Any],
-                               next_attempt_ms: int = 0) -> None:
-        """Only reconciled external evidence can establish success or safe retry.
-
-        UNKNOWN and FAILED remain blocked; ABSENT explicitly proves safe retry.
-        Receipts record observations and never advance a loop to merged.
-        """
-        if (outcome not in {"SUCCEEDED", "ABSENT", "UNKNOWN", "FAILED"}
-                or type(next_attempt_ms) is not int or next_attempt_ms < 0
-                or not evidence):
-            raise TaskStoreError("invalid_landing_outcome")
-        reject_sensitive_keys(evidence)
-        with self._lock:
-            self._conn.execute("BEGIN IMMEDIATE")
-            try:
-                cur = self._conn.execute(
-                    "UPDATE platform_landing_operations SET status=?,next_attempt_ms=? "
-                    "WHERE identity=? AND operation=? AND claim_id=? AND status IN ('CLAIMED','UNKNOWN')",
-                    (outcome, next_attempt_ms, identity, operation, claim_id))
-                if cur.rowcount != 1:
-                    raise TaskStoreError("landing_claim_mismatch")
-                row = self.landing_operation(identity, operation)
-                self._conn.execute(
-                    "UPDATE platform_landing_state SET next_attempt_ms=? WHERE identity=?",
-                    (next_attempt_ms, identity))
-                self._landing_receipt(identity, operation, claim_id, row["window_id"], outcome, evidence)
-                self._conn.commit()
-            except BaseException:
-                self._conn.rollback()
-                raise
-
-    def _landing_receipt(self, identity, operation, claim, window, outcome, evidence):
-        self._conn.execute(
-            "INSERT INTO platform_landing_receipts "
-            "(identity,operation,claim_id,window_id,outcome,evidence_json,created_at) VALUES (?,?,?,?,?,?,?)",
-            (identity, operation, claim, window, outcome, canonical_json(evidence), _utc_now_precise()))
-
-    def landing_receipts(self, identity: str) -> tuple[dict[str, Any], ...]:
-        with self._lock:
-            return tuple(dict(row) for row in self._conn.execute(
-                "SELECT * FROM platform_landing_receipts WHERE identity=? ORDER BY id", (identity,)))
 
     def create_goal(
         self,
@@ -1108,6 +400,7 @@ class PlatformControlStore:
         binding_ref: str = "",
         policy_ref: str = "",
         window_id: str = "",
+        local_source: Mapping[str, str] | None = None,
     ) -> GoalRecord:
         title = title.strip()
         objective = objective.strip()
@@ -1135,28 +428,40 @@ class PlatformControlStore:
                     and existing["executor_kind"] == executor_kind
                     and existing["orchestration_mode"] == orchestration_mode
                     and existing["binding_ref"] == binding_ref
+                    and self.local_goal_source(existing["id"]) == local_source
                 ):
                     return self._row_to_goal(existing)
                 raise TaskStoreError("goal_idempotency_key_reused_with_different_request")
             now = _utc_now()
             goal_id = _id("goal")
-            self._conn.execute(
-                "INSERT INTO platform_goals VALUES (?, ?, ?, ?, 'DRAFT', 1, '', '', '[]', '[]', '', ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    goal_id,
-                    title,
-                    objective,
-                    repository,
-                    executor_kind,
-                    orchestration_mode,
-                    binding_ref,
-                    policy_ref,
-                    window_id,
-                    idempotency_key,
-                    now,
-                    now,
-                ),
-            )
+            self._conn.execute("SAVEPOINT create_local_goal")
+            try:
+                self._conn.execute(
+                    "INSERT INTO platform_goals VALUES (?, ?, ?, ?, 'DRAFT', 1, '', '', '[]', '[]', '', ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        goal_id,
+                        title,
+                        objective,
+                        repository,
+                        executor_kind,
+                        orchestration_mode,
+                        binding_ref,
+                        policy_ref,
+                        window_id,
+                        idempotency_key,
+                        now,
+                        now,
+                    ),
+                )
+                if local_source:
+                    self._conn.execute(
+                        "INSERT INTO platform_local_goal_sources VALUES(?,?,?,?)",
+                        (goal_id, local_source["source_task_id"], local_source["base_sha"], local_source["draft_tree"]))
+            except BaseException:
+                self._conn.execute("ROLLBACK TO create_local_goal")
+                raise
+            finally:
+                self._conn.execute("RELEASE create_local_goal")
             return self.get_goal(goal_id)
 
     def create_research_goal(
@@ -2163,9 +1468,11 @@ class PlatformControlStore:
         the Goal was routed. Cost spans every attempt of the revision,
         including failed and escalated ones, so retry waste stays in the price.
         One outcome per revision: a later BLOCKED or COMPLETED replaces an
-        earlier failure, never an accepted result.
+        earlier failure, never an accepted result. A COMPLETED goal counts as
+        accepted only when every executing task has verified functional evidence.
         """
         try:
+            from .functional_validation import functional_evidence
             from .multi_account.dispatch import record_goal_outcome
             review_ids = {
                 str(task.get("id")) for task in prior_goal.tasks
@@ -2188,10 +1495,18 @@ class PlatformControlStore:
                 total_wall = total_wall + float(wall) if total_wall is not None and known_wall else None
             if not executing:
                 return
+            executing_task_ids = [
+                str(row["task_id"]) for row in links
+                if str(row["plan_task_id"]) in executing
+            ]
+            verified = status == "COMPLETED" and bool(executing_task_ids) and all(
+                functional_evidence(self.task_store.get_task(tid)).get("verified") is True
+                for tid in executing_task_ids
+            )
             record_goal_outcome({
                 "outcome_id": f"goal:{prior_goal.id}:r{revision}",
                 "mode": "single" if len(executing) == 1 else "agent_team",
-                "accepted": status == "COMPLETED",
+                "accepted": verified,
                 "cost_units": None if total_cost is None else round(total_cost, 6),
                 "task_count": len(executing),
                 "wall_seconds": None if total_wall is None else round(total_wall, 3),
@@ -2411,6 +1726,9 @@ class PlatformControlStore:
             if len(source) != 1 or target is None:
                 raise TaskStoreError("owner_window_receipt_missing")
             previous = json.loads(source[0]["evidence_json"])
+            # A generic historical stop reason cannot extend a one-time consent.
+            if previous.get("envelope", {}).get("once"):
+                raise TaskStoreError("continuous_adoption_single_run")
             current = json.loads(target["evidence_json"])
             # The target runs until the Owner stops it, so it uses the live pool when the
             # host provides one (Owner decision 2026-11-17, #1667); else both receipts' overlap.
@@ -2751,17 +2069,7 @@ class PlatformControlStore:
                                             (str(payload["starts_at"]), str(payload["expires_at"]))).fetchone()
                     if sql_dates is None or sql_dates[0] is None or (not continuous and sql_dates[1] is None):
                         raise TaskStoreError("host_atomic_window_time_invalid")
-                cur.execute(
-                    "UPDATE platform_autonomous_windows SET status = 'EXPIRED', "
-                    "stop_reason = 'window_expired', updated_at = ? "
-                    "WHERE status = 'ACTIVE' AND julianday(expires_at) <= julianday(?) "
-                    "AND (? = 0 OR id NOT IN (SELECT window_id FROM platform_coordinator_claims WHERE status = 'ACTIVE')) "
-                    "AND id NOT IN (SELECT json_extract(item.value, '$.claim.window_id') "
-                    "FROM platform_operation_receipts r, "
-                    "json_each(r.evidence_json, '$.unknown_claim_isolation.snapshot.claims') item "
-                    "WHERE r.operation_type='native_goal_admission' AND r.confirmation_mode='NATIVE_OWNER')",
-                    (now, _utc_now_precise(), int(_host_preserve_claim_windows)),
-                )
+                self._expire_windows(_utc_now_precise(), preserve_claims=_host_preserve_claim_windows)
                 existing = cur.execute(
                     "SELECT * FROM platform_autonomous_windows WHERE policy_id = ? AND policy_revision = ?",
                     (str(payload["policy_id"]), int(payload["policy_revision"])),
@@ -2973,10 +2281,41 @@ class PlatformControlStore:
         """The newest active window. It is never authorization for another window's task."""
         return next(iter(reversed(self.active_windows(now=now))), None)
 
-    def active_windows(self, *, now: str | None = None) -> tuple[AutonomousWindowRecord, ...]:
-        """Every window that may dispatch now, oldest first (#1552)."""
-        current = now or _utc_now_precise()
+    def block_unstarted_single_run(self, task, reason: str) -> bool:
+        """Finish an unusable desktop selection only while it is still safe to cancel."""
         with self._lock:
+            if self._conn.in_transaction or not self.single_run_for_task(task.id):
+                return False
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                current = self.task_store.get_task(task.id)
+                if (current.binding_ref != task.binding_ref or not self.single_run_for_task(task.id)
+                        or self.task_store._queue_cancel_reason_locked(task.id, current.status) != "QUEUED_UNCLAIMED"):
+                    return False
+                self.task_store.block_model_selection(task.id, decision={"reason": reason})
+                self._close_single_runs(_utc_now())
+                self._conn.execute("COMMIT")
+                return True
+            finally:
+                if self._conn.in_transaction:
+                    self._conn.execute("ROLLBACK")
+
+    def single_run_for_task(self, task_id: str, *, settled: bool = False) -> bool:
+        with self._lock:
+            return self._conn.execute(
+                "SELECT 1 FROM platform_goal_task_links l JOIN platform_goals g "
+                "ON g.id=l.goal_id AND g.revision=l.goal_revision "
+                "JOIN platform_operation_receipts r ON r.window_id=g.window_id AND r.subject_id=g.id "
+                "WHERE l.task_id=? AND (g.status='RUNNING' OR (? AND g.status='BLOCKED')) "
+                "AND r.operation_type=? AND r.confirmation_mode=? "
+                "AND r.decision='allowed' AND json_extract(r.evidence_json,'$.envelope.once')=1 LIMIT 1",
+                (task_id, int(settled), OWNER_WINDOW_RECEIPT, OWNER_WINDOW_MODE)).fetchone() is not None
+
+    def _expire_windows(self, current: str, *, preserve_claims: bool = False, check_budget: bool = False) -> None:
+        # Both activation and the regular coordinator poll may run first after sleep.
+        # Use one clock reading for both updates, inside the caller's lock/transaction.
+        self._close_single_runs(current, preserve_claims=preserve_claims)
+        if check_budget:
             # Old bounded Owner runs must state why they cannot admit the next task.
             # Keep an in-flight or uncertain claim on its window until reconciled.
             self._conn.execute(
@@ -2988,15 +2327,41 @@ class PlatformControlStore:
                 "(max_token_units>0 AND observed_token_units>=max_token_units)) AND NOT EXISTS "
                 "(SELECT 1 FROM platform_coordinator_claims c WHERE c.window_id=platform_autonomous_windows.id "
                 "AND c.status='ACTIVE')", (_utc_now(), OWNER_WINDOW_MODE))
-            self._conn.execute(
-                "UPDATE platform_autonomous_windows SET status = 'EXPIRED', stop_reason = 'window_expired', updated_at = ? "
-                "WHERE status = 'ACTIVE' AND julianday(expires_at) <= julianday(?) "
-                "AND id NOT IN (SELECT json_extract(item.value, '$.claim.window_id') "
-                "FROM platform_operation_receipts r, "
-                "json_each(r.evidence_json, '$.unknown_claim_isolation.snapshot.claims') item "
-                "WHERE r.operation_type='native_goal_admission' AND r.confirmation_mode='NATIVE_OWNER')",
-                (_utc_now(), current),
-            )
+        self._conn.execute(
+            "UPDATE platform_autonomous_windows SET status='EXPIRED', stop_reason='window_expired', updated_at=? "
+            "WHERE status='ACTIVE' AND julianday(expires_at)<=julianday(?) "
+            "AND (? = 0 OR id NOT IN (SELECT window_id FROM platform_coordinator_claims WHERE status='ACTIVE')) "
+            "AND id NOT IN (SELECT json_extract(item.value, '$.claim.window_id') "
+            "FROM platform_operation_receipts r, "
+            "json_each(r.evidence_json, '$.unknown_claim_isolation.snapshot.claims') item "
+            "WHERE r.operation_type='native_goal_admission' AND r.confirmation_mode='NATIVE_OWNER')",
+            (_utc_now(), current, int(preserve_claims)),
+        )
+
+    def _close_single_runs(self, current: str, *, preserve_claims: bool = False) -> None:
+        # The signed-off admission receipt, not a guessed task limit, distinguishes
+        # the desktop shortcut. Never adopt these goals into a later continuous run.
+        self._conn.execute(
+            "UPDATE platform_autonomous_windows AS w SET status='STOPPED', updated_at=?, "
+            "stop_reason=CASE WHEN julianday(w.expires_at)<=julianday(?) THEN 'once_expired' ELSE 'once_ended' END "
+            "WHERE w.status='ACTIVE' AND w.confirmation_mode=? AND w.max_tasks=1 AND w.expires_at<>'' "
+            "AND (? = 0 OR w.id NOT IN (SELECT window_id FROM platform_coordinator_claims WHERE status='ACTIVE')) "
+            "AND (julianday(w.expires_at)<=julianday(?) OR ("
+            "NOT EXISTS (SELECT 1 FROM platform_coordinator_claims c WHERE c.window_id=w.id AND c.status='ACTIVE') "
+            "AND (w.tasks_started>=1 OR EXISTS (SELECT 1 FROM platform_goals g "
+            "JOIN platform_goal_task_links l ON l.goal_id=g.id AND l.goal_revision=g.revision "
+            "JOIN tasks t ON t.id=l.task_id WHERE g.window_id=w.id AND t.status IN ('CANCELLED','BLOCKED','FAILED'))))) "
+            "AND EXISTS (SELECT 1 FROM platform_operation_receipts r WHERE r.window_id=w.id "
+            "AND r.operation_type=? AND r.confirmation_mode=? AND r.decision='allowed' "
+            "AND json_extract(r.evidence_json,'$.envelope.once')=1)",
+            (_utc_now(), current, OWNER_WINDOW_MODE, int(preserve_claims), current, OWNER_WINDOW_RECEIPT, OWNER_WINDOW_MODE),
+        )
+
+    def active_windows(self, *, now: str | None = None) -> tuple[AutonomousWindowRecord, ...]:
+        """Every window that may dispatch now, oldest first (#1552)."""
+        current = now or _utc_now_precise()
+        with self._lock:
+            self._expire_windows(current, check_budget=True)
             rows = self._conn.execute(
                 "SELECT * FROM platform_autonomous_windows WHERE status = 'ACTIVE' "
                 "AND julianday(starts_at) <= julianday(?) AND ((confirmation_mode='OWNER_WINDOW' AND expires_at='') OR julianday(expires_at)>julianday(?)) ORDER BY created_at, rowid",
@@ -3130,6 +2495,25 @@ class PlatformControlStore:
                 outcomes.append({"goal_id": row["id"], "status": "DEFERRED", "reason": str(exc)})
         return tuple(outcomes)
 
+    def denied_step_binding(self, task_id: str, binding_ref: str) -> bool:
+        """An automatic replacement must not reuse a denial since the last explicit retry."""
+        from .goal_service import OWNER_RETRY_REASON
+        from .model_availability import assistant_access_issue
+
+        with self._lock:
+            history = self._conn.execute(
+                "SELECT e.reason, t.failure_classification, t.failure_detail FROM platform_goal_task_links l "
+                "JOIN platform_task_escalations e ON e.goal_id=l.goal_id AND e.goal_revision=l.goal_revision "
+                "AND e.plan_task_id=l.plan_task_id JOIN tasks t ON t.id=e.from_task_id "
+                "WHERE l.task_id=? AND (e.reason=? OR t.binding_ref=?) ORDER BY e.step DESC",
+                (task_id, OWNER_RETRY_REASON, binding_ref))
+            for row in history:
+                if row["reason"] == OWNER_RETRY_REASON:
+                    break
+                if assistant_access_issue(row["failure_classification"], row["failure_detail"]):
+                    return True
+        return False
+
     def reroute_held_task(self, task_id: str, *, expected_binding: str, binding_ref: str,
                           executor_kind: str, branch: str, selection: Mapping[str, Any],
                           require_hold: bool = True) -> bool:
@@ -3145,7 +2529,8 @@ class PlatformControlStore:
             started = self._conn.execute(
                 "SELECT 1 FROM platform_coordinator_claims WHERE task_id=? UNION ALL "
                 "SELECT 1 FROM durable_runs WHERE task_id=? LIMIT 1", (task_id, task_id)).fetchone()
-            if started is not None or (require_hold and self.quota_hold(task_id) is None):
+            if (started is not None or (require_hold and self.quota_hold(task_id) is None)
+                    or self.denied_step_binding(task_id, binding_ref)):
                 return False
             moved = self._conn.execute(
                 "UPDATE tasks SET binding_ref=?, executor_kind=?, branch=?, updated_at=? "
@@ -3169,14 +2554,23 @@ class PlatformControlStore:
     def quota_hold(self, task_id: str) -> dict[str, Any] | None:
         """A hold is dispatch state, not observed usage or an executor failure."""
         with self._lock:
-            row = self._conn.execute("SELECT verdict_json FROM platform_quota_admissions WHERE task_id=?", (task_id,)).fetchone()
+            row = self._conn.execute(
+                "SELECT binding_ref, account_ref, verdict_json FROM platform_quota_admissions WHERE task_id=?",
+                (task_id,),
+            ).fetchone()
             verdict = json.loads(row["verdict_json"]) if row else {}
-            if verdict.get("decision") == "quota_wait":
+            scoped = verdict.pop("_catalog_scoped", False)
+            if (verdict.get("decision") == "quota_wait"
+                    and self._quota_hold_authority(row["binding_ref"], row["account_ref"], scoped)):
                 return verdict
             return self._dispatch_hold_locked(task_id)
 
+    def _quota_hold_authority(self, binding_ref: str, account_ref: str, scoped: bool) -> bool:
+        validate = self._catalog_hold_current
+        return (not scoped if validate is None else validate(binding_ref, account_ref, scoped))
+
     def note_dispatch_hold(self, task_id: str, *, binding_ref: str, verdict: Mapping[str, Any],
-                           now: float | None = None) -> None:
+                           now: float | None = None, catalog_account: str | None = None) -> None:
         """Remember a shared-pool refusal made before any claim or admission row (#1533).
 
         It lives in this process only: the pool refuses again on the next tick, so a
@@ -3189,7 +2583,8 @@ class PlatformControlStore:
             prior = holds.get(task_id)
             first = (prior["first_seen"] if prior and prior["binding_ref"] == binding_ref
                      and prior["verdict"].get("reason") == verdict.get("reason") else at)
-            holds[task_id] = {"binding_ref": binding_ref, "verdict": dict(verdict), "first_seen": first, "seen": at}
+            holds[task_id] = {"binding_ref": binding_ref, "verdict": dict(verdict), "first_seen": first, "seen": at,
+                              "catalog_account": catalog_account}
             if len(holds) > DISPATCH_HOLD_LIMIT:
                 del holds[next(iter(holds))]
 
@@ -3201,6 +2596,9 @@ class PlatformControlStore:
         row = self._conn.execute("SELECT binding_ref FROM tasks WHERE id=?", (task_id,)).fetchone()
         if row is None or row["binding_ref"] != hold["binding_ref"] or at - hold["seen"] > DISPATCH_HOLD_TTL_SECONDS:
             return None  # moved, or the pool stopped refusing it
+        if (hold["catalog_account"] is not None
+                and not self._quota_hold_authority(hold["binding_ref"], hold["catalog_account"], True)):
+            return None
         held_for = at - hold["first_seen"]
         if hold["verdict"].get("reason") in {"pool_rpm_limit", "pool_tpm_limit"} and held_for < POOL_RATE_WINDOW_SECONDS:
             return None  # a rate hold shorter than its own window says nothing about the pool's capacity
@@ -3228,6 +2626,16 @@ class PlatformControlStore:
 
         The transaction rechecks freshness; this preparation grants no claim.
         """
+        selected, need = self._normalize_quota_admission(
+            account_ref, evidence, need, small_task, safety_buffer, refresh)
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            self._write_quota_admission(task_id=task_id, binding_ref=binding_ref, account_ref=account_ref,
+                                        selected=selected, need=need, small_task=small_task,
+                                        safety_buffer=safety_buffer, resume_route=resume_route)
+
+    @staticmethod
+    def _normalize_quota_admission(account_ref, evidence, need, small_task, safety_buffer, refresh=None):
         from . import quota_reservation
         if not small_task:
             # Small-task eligibility is judged on the real estimate, never a capped one.
@@ -3235,49 +2643,54 @@ class PlatformControlStore:
         selected = quota_reservation.observation(account_ref, [evidence], refresh=refresh,
                                                  small_task=small_task)
         quota_reservation.admission(selected, need, buffer=safety_buffer, small_task=small_task)
-        with self._lock, self._conn:
-            self._conn.execute("BEGIN IMMEDIATE")
-            current = self.task_store.get_task(task_id, event_limit=0)
-            expected_binding = resume_route["source_binding"] if resume_route else binding_ref
-            if current.binding_ref != expected_binding:
-                raise TaskStoreError("quota_reservation_identity_changed")
-            active = self._conn.execute("SELECT account_ref, binding_ref FROM platform_budget_reservations WHERE task_id=? AND state='ACTIVE'", (task_id,)).fetchone()
-            if active and (active["account_ref"] != account_ref or active["binding_ref"] != binding_ref):
-                raise TaskStoreError("quota_reservation_identity_changed")
-            resume_checkpoint = None
-            if current.status == "QUOTA_WAIT":
-                payload = self.task_store._verify_quota_resume(task_id)
-                prior = self._conn.execute("SELECT evidence_json FROM platform_quota_admissions WHERE task_id=?", (task_id,)).fetchone()
-                from ..model_access.quota_forecast import parse_time
-                def observed_at(value):
-                    return float(value) if quota_reservation._number(value) else parse_time(value)
-                old_at = observed_at(json.loads(prior[0]).get("observed_at")) if prior else None
-                new_at = observed_at(selected.get("observed_at"))
-                if old_at is None or new_at is None or new_at <= old_at:
-                    raise TaskStoreError("QUOTA_WAIT:fresh_evidence_unavailable")
-                resume_checkpoint = payload["resume_state"]["checkpoint_id"]
-            previous = self._conn.execute("SELECT evidence_json FROM platform_quota_observations WHERE account_ref=?", (account_ref,)).fetchone()
-            if previous:
-                rows = [dict(r) for r in self._conn.execute("SELECT * FROM platform_budget_reservations WHERE account_ref=?", (account_ref,))]
-                for row in rows:
-                    row["settlement"] = json.loads(row["settlement_json"])
-                rates = quota_reservation.attributable_calibration(json.loads(previous[0]), selected, rows)
-                if rates:
-                    existing = self.quota_calibration(account_ref)
-                    existing.update(rates)
-                    self._conn.execute("INSERT OR REPLACE INTO platform_quota_calibrations VALUES (?,?,?)",
-                        (account_ref, json.dumps(existing), json.dumps({"before": json.loads(previous[0]), "after": selected, "claims": rows})))
-                else:
-                    self._delta_calibrate_locked(account_ref, selected, rows)
-            self._conn.execute("INSERT INTO platform_quota_observations VALUES (?,?,?) ON CONFLICT(account_ref) DO UPDATE SET observed_at=excluded.observed_at, evidence_json=excluded.evidence_json WHERE excluded.observed_at > platform_quota_observations.observed_at OR (excluded.observed_at = platform_quota_observations.observed_at AND ?)",
-                               # The same reading, now aged and padded, replaces its fresh copy for the claim check.
-                               (account_ref, selected.get("observed_at") or "", json.dumps(selected),
-                                selected.get("aged_admission") is True))
-            self._conn.execute("INSERT OR REPLACE INTO platform_quota_admissions (task_id,binding_ref,account_ref,evidence_json,need_json,small_task,safety_buffer) VALUES (?,?,?,?,?,?,?)",
-                               (task_id, binding_ref, account_ref, json.dumps(selected), json.dumps(need), int(small_task), safety_buffer))
-            if resume_checkpoint:
-                self._conn.execute("UPDATE platform_quota_admissions SET verdict_json=? WHERE task_id=?",
-                                   (json.dumps({"resume_checkpoint": resume_checkpoint, "resume_route": resume_route}), task_id))
+        return selected, need
+
+    def _write_quota_admission(self, *, task_id, binding_ref, account_ref, selected, need,
+                               small_task=False, safety_buffer=10, resume_route=None):
+        """Stage a prepared observation in the caller's SQL transaction."""
+        from . import quota_reservation
+
+        current = self.task_store.get_task(task_id, event_limit=0)
+        expected_binding = resume_route["source_binding"] if resume_route else binding_ref
+        if current.binding_ref != expected_binding:
+            raise TaskStoreError("quota_reservation_identity_changed")
+        active = self._conn.execute("SELECT account_ref, binding_ref FROM platform_budget_reservations WHERE task_id=? AND state='ACTIVE'", (task_id,)).fetchone()
+        if active and (active["account_ref"] != account_ref or active["binding_ref"] != binding_ref):
+            raise TaskStoreError("quota_reservation_identity_changed")
+        resume_checkpoint = None
+        if current.status == "QUOTA_WAIT":
+            payload = self.task_store._verify_quota_resume(task_id)
+            prior = self._conn.execute("SELECT evidence_json FROM platform_quota_admissions WHERE task_id=?", (task_id,)).fetchone()
+            from ..model_access.quota_forecast import parse_time
+            def observed_at(value):
+                return float(value) if quota_reservation._number(value) else parse_time(value)
+            old_at = observed_at(json.loads(prior[0]).get("observed_at")) if prior else None
+            new_at = observed_at(selected.get("observed_at"))
+            if old_at is None or new_at is None or new_at <= old_at:
+                raise TaskStoreError("QUOTA_WAIT:fresh_evidence_unavailable")
+            resume_checkpoint = payload["resume_state"]["checkpoint_id"]
+        previous = self._conn.execute("SELECT evidence_json FROM platform_quota_observations WHERE account_ref=?", (account_ref,)).fetchone()
+        if previous:
+            rows = [dict(r) for r in self._conn.execute("SELECT * FROM platform_budget_reservations WHERE account_ref=?", (account_ref,))]
+            for row in rows:
+                row["settlement"] = json.loads(row["settlement_json"])
+            rates = quota_reservation.attributable_calibration(json.loads(previous[0]), selected, rows)
+            if rates:
+                existing = self.quota_calibration(account_ref)
+                existing.update(rates)
+                self._conn.execute("INSERT OR REPLACE INTO platform_quota_calibrations VALUES (?,?,?)",
+                    (account_ref, json.dumps(existing), json.dumps({"before": json.loads(previous[0]), "after": selected, "claims": rows})))
+            else:
+                self._delta_calibrate_locked(account_ref, selected, rows)
+        self._conn.execute("INSERT INTO platform_quota_observations VALUES (?,?,?) ON CONFLICT(account_ref) DO UPDATE SET observed_at=excluded.observed_at, evidence_json=excluded.evidence_json WHERE excluded.observed_at > platform_quota_observations.observed_at OR (excluded.observed_at = platform_quota_observations.observed_at AND ?)",
+                           # The same reading, now aged and padded, replaces its fresh copy for the claim check.
+                           (account_ref, selected.get("observed_at") or "", json.dumps(selected),
+                            selected.get("aged_admission") is True))
+        self._conn.execute("INSERT OR REPLACE INTO platform_quota_admissions (task_id,binding_ref,account_ref,evidence_json,need_json,small_task,safety_buffer) VALUES (?,?,?,?,?,?,?)",
+                           (task_id, binding_ref, account_ref, json.dumps(selected), json.dumps(need), int(small_task), safety_buffer))
+        if resume_checkpoint:
+            self._conn.execute("UPDATE platform_quota_admissions SET verdict_json=? WHERE task_id=?",
+                               (json.dumps({"resume_checkpoint": resume_checkpoint, "resume_route": resume_route}), task_id))
 
     def _new_reservation_denial(self, window: sqlite3.Row) -> str | None:
         """Check new spend using the caller's read or claim transaction."""
@@ -3329,8 +2742,15 @@ class PlatformControlStore:
         expected_binding: str | None = None,
         skip_quota_admission: bool = False,
         dispatch_permit: Callable[[], bool] | None = None,
+        catalog_quota: CatalogQuotaAdmission | None = None,
     ) -> tuple[int, AutonomousWindowRecord]:
         """Admit work; an optional fresh-task permit must be local and non-blocking."""
+        staged_quota = None
+        if catalog_quota is not None:
+            if catalog_quota.task_id != task_id:
+                raise TaskStoreError("quota_reservation_identity_changed")
+            staged_quota = self._normalize_quota_admission(
+                catalog_quota.account_ref, catalog_quota.evidence, catalog_quota.need, False, 10)
         with self._lock:
             return self._claim_task_locked(
                 window_id=window_id,
@@ -3341,7 +2761,22 @@ class PlatformControlStore:
                 expected_binding=expected_binding,
                 skip_quota_admission=skip_quota_admission,
                 dispatch_permit=dispatch_permit,
+                catalog_quota=catalog_quota,
+                staged_quota=staged_quota,
             )
+
+    @staticmethod
+    def _commit_quota_claim(cur, catalog_quota: CatalogQuotaAdmission | None) -> None:
+        if catalog_quota is None:
+            cur.execute("COMMIT")
+            return
+        # SQLite -> profile is the standing lock order. Keep the profile
+        # authority through COMMIT; no permit, probe or user callback runs here.
+        from ..model_access.contracts import NATIVE_CODEX_CATALOG_BLOCKED
+        with catalog_quota.authority() as current:
+            if not current:
+                raise TaskStoreError(NATIVE_CODEX_CATALOG_BLOCKED)
+            cur.execute("COMMIT")
 
     @staticmethod
     def _unstarted_permit_marker(owner: str, epoch: int) -> str:
@@ -3369,6 +2804,8 @@ class PlatformControlStore:
         expected_binding: str | None = None,
         skip_quota_admission: bool = False,
         dispatch_permit: Callable[[], bool] | None = None,
+        catalog_quota: CatalogQuotaAdmission | None = None,
+        staged_quota: tuple[Mapping[str, Any], Mapping[str, Any]] | None = None,
     ) -> tuple[int, AutonomousWindowRecord]:
         now_ms = _utc_now_ms()
         cur = self._conn.cursor()
@@ -3390,10 +2827,7 @@ class PlatformControlStore:
             self.check_strict_task_admission(window_id, task_id)
             continuous = self._row_to_window(window).continuous
             if not continuous and datetime.fromisoformat(str(window["expires_at"]).replace("Z", "+00:00")) <= datetime.now(timezone.utc):
-                cur.execute(
-                    "UPDATE platform_autonomous_windows SET status = 'EXPIRED', stop_reason = 'window_expired', updated_at = ? WHERE id = ?",
-                    (_utc_now(), window_id),
-                )
+                # A rejected claim rolls back. Persist expiry in _expire_windows instead.
                 raise TaskStoreError("window_expired")
             active_count = cur.execute(
                 "SELECT COUNT(*) AS c FROM platform_coordinator_claims WHERE window_id = ? AND status = 'ACTIVE' AND expires_at_ms > ?",
@@ -3461,6 +2895,17 @@ class PlatformControlStore:
                                "WHERE task_id = ? AND state = 'ACTIVE'", (task_id,)).fetchone()
             ):
                 raise TaskStoreError("dispatch_permit_requires_fresh_task")
+            zero_dispatch_resume = (
+                self._zero_dispatch_resume_locked(task_id=task_id, status=task["status"])
+                or (skip_quota_admission and task["status"] == "INTERRUPTED")
+            )
+            if zero_dispatch_resume:
+                catalog_quota = None  # proven zero dispatch needs no catalog admission
+            if catalog_quota is not None:
+                selected, need = staged_quota
+                self._write_quota_admission(
+                    task_id=task_id, binding_ref=catalog_quota.binding_ref, account_ref=catalog_quota.account_ref,
+                    selected=selected, need=need, resume_route=catalog_quota.resume_route)
             quota_input = cur.execute("SELECT * FROM platform_quota_admissions WHERE task_id=?", (task_id,)).fetchone()
             quota_verdict = None
             if quota_input is not None:
@@ -3476,6 +2921,7 @@ class PlatformControlStore:
                             or goal.orchestration_mode != "agent_team" or goal.binding_ref
                             or route["source_binding"] != current.binding_ref
                             or route["binding_ref"] != quota_input["binding_ref"]
+                            or self.denied_step_binding(task_id, route["binding_ref"])
                             or route["executor_kind"] not in {"codex", "claude_code"}
                             or self.is_strict_owner_window(self.get_window(window_id))):
                         raise TaskStoreError("quota_resume_substitution_unauthorized")
@@ -3483,10 +2929,6 @@ class PlatformControlStore:
                     raise TaskStoreError("quota_reservation_identity_changed")
                 if active_reservation is not None and (active_reservation["account_ref"] != quota_input["account_ref"] or active_reservation["binding_ref"] != quota_input["binding_ref"]):
                     raise TaskStoreError("quota_reservation_identity_changed")
-            zero_dispatch_resume = (
-                self._zero_dispatch_resume_locked(task_id=task_id, status=task["status"])
-                or (skip_quota_admission and task["status"] == "INTERRUPTED")
-            )
             if quota_input is not None and not zero_dispatch_resume:
                 from . import quota_reservation
                 outstanding = self.quota_reservations(quota_input["account_ref"], exclude_active_for=task_id)
@@ -3507,10 +2949,12 @@ class PlatformControlStore:
                         latest_evidence["aged_admission"] = False
                 quota_verdict = quota_reservation.admission(latest_evidence, quota_need, outstanding,
                     small_task=bool(quota_input["small_task"]), buffer=quota_input["safety_buffer"])
-                cur.execute("UPDATE platform_quota_admissions SET verdict_json=? WHERE task_id=?", (json.dumps(quota_verdict), task_id))
+                persisted_verdict = dict(quota_verdict, _catalog_scoped=True) if catalog_quota else quota_verdict
+                cur.execute("UPDATE platform_quota_admissions SET verdict_json=? WHERE task_id=?",
+                            (json.dumps(persisted_verdict), task_id))
                 if quota_verdict["decision"] == "quota_wait":
                     # Persist the hold without acquiring a claim or spending budgets.
-                    cur.execute("COMMIT")
+                    self._commit_quota_claim(cur, catalog_quota)
                     raise TaskStoreError("QUOTA_WAIT:" + (quota_verdict["until"] or "unknown_reset"))
             if task["status"] == "QUOTA_WAIT":
                 if quota_input is None or active_reservation is not None:
@@ -3599,7 +3043,7 @@ class PlatformControlStore:
                 )
                 if dispatch_permit() is not True:
                     raise TaskStoreError("dispatch_permit_denied")
-            cur.execute("COMMIT")
+            self._commit_quota_claim(cur, catalog_quota)
             return epoch, self.get_window(window_id)
         except TaskStoreError:
             try:
@@ -4065,6 +3509,8 @@ class PlatformControlStore:
                     input_payload={"task_id": task_id, "claim_epoch": epoch},
                     result=f"{receipt_result}:{reservation_state}",
                 )
+                if owner_window and window["max_tasks"] == 1 and not unstarted:
+                    self._close_single_runs(_utc_now_precise())
                 if not in_transaction:
                     cur.execute("COMMIT")
                 return reservation_state
@@ -4344,264 +3790,6 @@ class PlatformControlStore:
 
     # Publication state ------------------------------------------------
 
-    def get_publication(self, task_id: str) -> PublicationRecord | None:
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM platform_publications WHERE task_id = ?", (task_id,)
-            ).fetchone()
-            return self._row_to_publication(row) if row is not None else None
-
-    def upsert_publication(
-        self,
-        *,
-        task_id: str,
-        repository: str,
-        base_branch: str,
-        branch: str,
-        status: str,
-        request_digest: str,
-        commit_sha: str = "",
-        pr_number: int = 0,
-        pr_url: str = "",
-        failure_classification: str = "",
-    ) -> PublicationRecord:
-        if status not in PUBLICATION_STATES:
-            raise TaskStoreError(f"invalid_publication_status:{status}")
-        with self._lock:
-            existing = self._conn.execute(
-                "SELECT * FROM platform_publications WHERE task_id = ?", (task_id,)
-            ).fetchone()
-            now = _utc_now()
-            if existing is None:
-                self._conn.execute(
-                    "INSERT INTO platform_publications VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (
-                        _id("publication"), task_id, repository, base_branch, branch,
-                        status, commit_sha, pr_number, pr_url, request_digest,
-                        failure_classification, now, now,
-                    ),
-                )
-            else:
-                if existing["request_digest"] != request_digest:
-                    raise TaskStoreError("publication_request_digest_mismatch")
-                self._conn.execute(
-                    "UPDATE platform_publications SET status = ?, commit_sha = ?, pr_number = ?, pr_url = ?, "
-                    "failure_classification = ?, updated_at = ? WHERE task_id = ?",
-                    (status, commit_sha, pr_number, pr_url, failure_classification, now, task_id),
-                )
-        result = self.get_publication(task_id)
-        assert result is not None
-        return result
-
-    def compare_and_set_publication(
-        self,
-        *,
-        task_id: str,
-        goal_id: str,
-        expected_goal_revision: int,
-        window_id: str,
-        expected_status: str,
-        expected_commit_sha: str,
-        expected_request_digest: str,
-        status: str,
-    ) -> bool:
-        """Move one publication receipt only while it still holds the expected state.
-
-        A reader that observed a receipt a moment ago must never overwrite a
-        publication that really happened in the meantime: the row moves only
-        while it still carries the status, commit and request digest the caller
-        read. The window and archived Goal are checked under the same writer
-        transaction so a concurrent stop or replan wins if it committed first.
-        """
-        if status not in PUBLICATION_STATES:
-            raise TaskStoreError(f"invalid_publication_status:{status}")
-        with self._lock:
-            try:
-                self._conn.execute("BEGIN IMMEDIATE")
-                if not self._window_current_locked(window_id):
-                    raise TaskStoreError("publication_reconcile_no_active_window")
-                goal = self.get_goal(goal_id)
-                if goal.status not in ARCHIVED_PUBLICATION_GOAL_STATES:
-                    raise TaskStoreError("publication_reconcile_goal_not_archived")
-                if goal.revision != expected_goal_revision:
-                    raise TaskStoreError("publication_reconcile_goal_changed")
-                if self.get_window(window_id).continuous:
-                    if goal.window_id != window_id:
-                        raise TaskStoreError("publication_reconcile_denied_by_window")
-                    self.check_owner_window_goal(window_id, goal_id)
-                cursor = self._conn.execute(
-                    "UPDATE platform_publications SET status = ?, updated_at = ? "
-                    "WHERE task_id = ? AND status = ? AND commit_sha = ? AND request_digest = ?",
-                    (status, _utc_now(), task_id, expected_status, expected_commit_sha,
-                     expected_request_digest),
-                )
-                self._conn.commit()
-                return cursor.rowcount == 1
-            except BaseException:
-                self._conn.rollback()
-                raise
-
-    def durable_workspace(self, task_id: str) -> Mapping[str, Any]:
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT run_id, repository_base_sha, worktree_path, worktree_head_sha, accepted_checkpoint "
-                "FROM durable_runs WHERE task_id = ? ORDER BY created_at DESC LIMIT 1",
-                (task_id,),
-            ).fetchone()
-            if row is None:
-                raise TaskStoreError("publication_requires_durable_run")
-            return dict(row)
-
-    # Inbox display state ----------------------------------------------
-
-    def capture_inbox_item(
-        self,
-        *,
-        title: str,
-        objective: str,
-        repository: str = "dddd2024/reverse-agent",
-    ) -> InboxItemRecord:
-        title = title.strip()
-        objective = objective.strip()
-        repository = repository.strip() or "dddd2024/reverse-agent"
-        if not title or not objective:
-            raise TaskStoreError("inbox_item_title_and_objective_required")
-        reject_sensitive_keys({"title": title, "objective": objective})
-        now = _utc_now()
-        item_id = _id("inbox")
-        with self._lock:
-            self._conn.execute(
-                "INSERT INTO platform_inbox_items "
-                "(id, title, objective, repository, status, promoted_goal_id, created_at, updated_at) "
-                "VALUES (?, ?, ?, ?, 'CAPTURED', '', ?, ?)",
-                (item_id, title, objective, repository, now, now),
-            )
-        return self.get_inbox_item(item_id)
-
-    def get_inbox_item(self, item_id: str) -> InboxItemRecord:
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM platform_inbox_items WHERE id = ?", (item_id,)
-            ).fetchone()
-            if row is None:
-                raise TaskStoreError(f"inbox_item_not_found:{item_id}")
-            return self._row_to_inbox_item(row)
-
-    def list_inbox_items(
-        self, *, status: str | None = None, limit: int = 200
-    ) -> tuple[InboxItemRecord, ...]:
-        with self._lock:
-            if status is not None:
-                if status not in INBOX_STATES:
-                    raise TaskStoreError(f"invalid_inbox_status:{status}")
-                rows = self._conn.execute(
-                    "SELECT * FROM platform_inbox_items WHERE status = ? "
-                    "ORDER BY created_at DESC LIMIT ?",
-                    (status, max(1, min(limit, 500))),
-                ).fetchall()
-            else:
-                rows = self._conn.execute(
-                    "SELECT * FROM platform_inbox_items ORDER BY created_at DESC LIMIT ?",
-                    (max(1, min(limit, 500)),),
-                ).fetchall()
-            return tuple(self._row_to_inbox_item(row) for row in rows)
-
-    def mark_inbox_item_promoted(self, item_id: str, *, goal_id: str) -> InboxItemRecord:
-        with self._lock:
-            cur = self._conn.execute(
-                "UPDATE platform_inbox_items SET status = 'PROMOTED', promoted_goal_id = ?, "
-                "updated_at = ? WHERE id = ? AND status = 'CAPTURED'",
-                (goal_id, _utc_now(), item_id),
-            )
-            if cur.rowcount != 1:
-                existing = self.get_inbox_item(item_id)
-                if existing.status == "PROMOTED" and existing.promoted_goal_id == goal_id:
-                    return existing
-                raise TaskStoreError(f"inbox_item_not_promotable:{item_id}:{existing.status}")
-        return self.get_inbox_item(item_id)
-
-    def dismiss_inbox_item(self, item_id: str) -> InboxItemRecord:
-        with self._lock:
-            cur = self._conn.execute(
-                "UPDATE platform_inbox_items SET status = 'DISMISSED', updated_at = ? "
-                "WHERE id = ? AND status = 'CAPTURED'",
-                (_utc_now(), item_id),
-            )
-            if cur.rowcount != 1:
-                existing = self.get_inbox_item(item_id)
-                if existing.status == "DISMISSED":
-                    return existing
-                raise TaskStoreError(f"inbox_item_not_dismissable:{item_id}:{existing.status}")
-        return self.get_inbox_item(item_id)
-
-    # Roadmap display metadata -----------------------------------------
-
-    def create_roadmap_phase(
-        self,
-        *,
-        title: str,
-        position: int,
-        description: str = "",
-    ) -> RoadmapPhaseRecord:
-        title = title.strip()
-        description = description.strip()
-        if not title:
-            raise TaskStoreError("roadmap_phase_title_required")
-        reject_sensitive_keys({"title": title, "description": description})
-        now = _utc_now()
-        phase_id = _id("phase")
-        with self._lock:
-            self._conn.execute(
-                "INSERT INTO platform_roadmap_phases "
-                "(id, title, position, description, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
-                (phase_id, title, int(position), description, now, now),
-            )
-        return self.get_roadmap_phase(phase_id)
-
-    def get_roadmap_phase(self, phase_id: str) -> RoadmapPhaseRecord:
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT * FROM platform_roadmap_phases WHERE id = ?", (phase_id,)
-            ).fetchone()
-            if row is None:
-                raise TaskStoreError(f"roadmap_phase_not_found:{phase_id}")
-            return self._row_to_roadmap_phase(row)
-
-    def list_roadmap_phases(self, *, limit: int = 100) -> tuple[RoadmapPhaseRecord, ...]:
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT * FROM platform_roadmap_phases ORDER BY position ASC, created_at ASC LIMIT ?",
-                (max(1, min(limit, 500)),),
-            ).fetchall()
-            return tuple(self._row_to_roadmap_phase(row) for row in rows)
-
-    def attach_goal_to_phase(self, phase_id: str, goal_id: str) -> None:
-        self.get_roadmap_phase(phase_id)
-        self.get_goal(goal_id)
-        with self._lock:
-            self._conn.execute(
-                "INSERT OR IGNORE INTO platform_roadmap_phase_goals (phase_id, goal_id, attached_at) "
-                "VALUES (?, ?, ?)",
-                (phase_id, goal_id, _utc_now()),
-            )
-
-    def detach_goal_from_phase(self, phase_id: str, goal_id: str) -> None:
-        with self._lock:
-            cur = self._conn.execute(
-                "DELETE FROM platform_roadmap_phase_goals WHERE phase_id = ? AND goal_id = ?",
-                (phase_id, goal_id),
-            )
-            if cur.rowcount != 1:
-                raise TaskStoreError("roadmap_phase_goal_not_attached")
-
-    def list_phase_goal_ids(self, phase_id: str) -> tuple[str, ...]:
-        with self._lock:
-            rows = self._conn.execute(
-                "SELECT goal_id FROM platform_roadmap_phase_goals WHERE phase_id = ? "
-                "ORDER BY attached_at ASC",
-                (phase_id,),
-            ).fetchall()
-            return tuple(str(row["goal_id"]) for row in rows)
 
     # Serialization ----------------------------------------------------
 

@@ -256,7 +256,13 @@ export function ConnectionBindingEditor({
       const result = await onConnectionModelsFetch(bindDraft.connectionId);
       if (result.ok && result.models.length > 0) {
         setConnModels(result.models);
-        setConnModelsMessage(`已获取 ${result.models.length} 个可用模型`);
+        const createdCount = result.autoBound?.created.length ?? 0;
+        const skippedCount = result.autoBound?.skippedBlocked.length ?? 0;
+        const syncNote =
+          createdCount > 0 || skippedCount > 0
+            ? `（自动绑定 ${createdCount} 个新模型${skippedCount > 0 ? `，跳过受限 ${skippedCount} 个` : ""}）`
+            : "";
+        setConnModelsMessage(`已获取 ${result.models.length} 个可用模型${syncNote}`);
       } else {
         setConnModels([]);
         setConnModelsMessage(localizedModelsMessage(result));
@@ -873,7 +879,11 @@ export function ConnectionBindingEditor({
                       connectionModelsPending && "opacity-60",
                     )}
                   >
-                    {connectionModelsPending ? "获取中…" : "获取模型列表"}
+                    {connectionModelsPending
+                      ? "刷新中…"
+                      : connModels.length > 0
+                        ? "刷新模型"
+                        : "获取模型列表"}
                   </button>
                 ) : null}
               </div>

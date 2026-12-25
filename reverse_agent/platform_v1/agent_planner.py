@@ -18,8 +18,12 @@ import threading
 import time
 from contextlib import ExitStack
 from dataclasses import dataclass, field
+import inspect
 from pathlib import Path
+import tempfile
 from typing import Any, Callable, Mapping
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .functional_validation import _CATALOG as _CHECK_CATALOG
 from .model_router import task_traits
@@ -91,9 +95,10 @@ def build_planner_prompt(*, objective: str, repository: str) -> str:
         "focused test files (unit tests for the modules the task changes), not large integration suites. "
         "Do not list slow existing suites or untargeted whole-suite checks. "
         "Name each task's validation targets. Run existing validation targets outside the approved write "
-        "paths without editing them. "
+        "paths without editing them. Identify which targets inside allowed_paths may be edited or created. "
         "Only add allowed_paths to a task with capability \"execute_task\" and non-empty validation_checks; "
         "omit allowed_paths from any task without validation_checks. "
+        "Each allowed_paths entry must be a relative file path or dir/** (never *.py globs, trailing /, or ./). "
         "When the objective explicitly limits changes, add allowed_paths only to the implementation task with checks, "
         "using repository-relative files or directory/** patterns for only the requested scope. "
         "Prefer independent tasks when they do not need each other's output.\n\n"
@@ -143,6 +148,90 @@ def _parse_plan_object(text: str) -> Any:
     raise TaskStoreError("agent_plan_not_json")
 
 
+class PlannerTaskSchema(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    id: str | None = None
+    title: str | None = None
+    instruction: str | None = None
+    agent_role: str | None = None
+    difficulty: Any = None
+    kind: str | None = None
+    dependencies: list[str] | None = None
+    validation_checks: list[dict[str, Any]] | None = None
+    artifact_input: dict[str, Any] | None = None
+    context_need: Any = None
+    needs: Any = None
+    allowed_paths: list[str] | None = None
+
+
+# Native structured output requires every key. A nullable field represents
+# omission for the host; the other fields still arrive as non-null wire values.
+_NULLABLE_PLANNER_TASK_FIELDS = frozenset({
+    "agent_role", "validation_checks", "artifact_input", "context_need", "needs", "allowed_paths",
+})
+
+
+class PlannerPlanSchema(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+    tasks: list[Any]
+    acceptance_criteria: list[str] = Field(default_factory=list)
+
+
+def planner_output_json_schema() -> dict[str, Any]:
+    """Strict inline JSON Schema compatible with Codex --output-schema and Claude --json-schema."""
+    check_schema = {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["profile_id", "working_directory", "targets"],
+        "properties": {
+            "profile_id": {"type": "string", "enum": list(CHECK_PROFILES)},
+            "working_directory": {"type": "string"},
+            "targets": {"type": ["array", "null"], "items": {"type": "string"}},
+        },
+    }
+    # Keep explicit wire overrides only where the host has a compatibility
+    # type or validates these nested contracts later. Other types and the
+    # required field names come from the same model the host parses.
+    wire_overrides = {
+        "difficulty": {"type": "integer", "minimum": 1, "maximum": 5},
+        "kind": {"type": "string", "enum": ["code", "analysis", "writing", "research_design", "review"]},
+        "validation_checks": {"type": ["array", "null"], "items": check_schema},
+        "artifact_input": {
+            "anyOf": [
+                {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["plan_task_id"],
+                    "properties": {"plan_task_id": {"type": "string"}},
+                },
+                {"type": "null"},
+            ],
+        },
+        "context_need": {"type": ["integer", "null"], "minimum": 0},
+        "needs": {"type": ["array", "null"], "items": {"type": "string"}},
+    }
+    properties = {}
+    for name, schema in PlannerTaskSchema.model_json_schema()["properties"].items():
+        if name in wire_overrides:
+            properties[name] = wire_overrides[name]
+            continue
+        value_schema, = (item for item in schema["anyOf"] if item != {"type": "null"})
+        if name in _NULLABLE_PLANNER_TASK_FIELDS:
+            value_schema = {**value_schema, "type": [value_schema["type"], "null"]}
+        properties[name] = value_schema
+    task_schema = {"type": "object", "additionalProperties": False,
+                   "required": list(properties), "properties": properties}
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["tasks", "acceptance_criteria"],
+        "properties": {
+            "tasks": {"type": "array", "minItems": 1, "maxItems": MAX_PLAN_TASKS, "items": task_schema},
+            "acceptance_criteria": {"type": "array", "items": {"type": "string"}},
+        },
+    }
+
+
 def extract_plan(text: str) -> dict[str, Any]:
     """Parse the planner's single JSON object (tolerating a fenced code block)."""
     if not isinstance(text, str) or not text.strip():
@@ -152,18 +241,31 @@ def extract_plan(text: str) -> dict[str, Any]:
         raise TaskStoreError("agent_plan_tasks_required")
     if len(plan["tasks"]) > MAX_PLAN_TASKS:
         raise TaskStoreError("agent_plan_too_many_tasks")
+    criteria = plan.get("acceptance_criteria", [])
+    if not isinstance(criteria, list) or not all(isinstance(item, str) for item in criteria):
+        raise TaskStoreError("agent_plan_criteria_invalid")
+    try:
+        validated_plan = PlannerPlanSchema.model_validate(plan)
+    except ValidationError as exc:
+        raise TaskStoreError("agent_plan_tasks_required") from exc
     # Approved checks and predecessor artifacts let a chain build on earlier work; GoalService
     # validation still requires catalog profiles and an artifact from a declared dependency.
-    allowed = {"id", "title", "instruction", "agent_role", "difficulty", "kind", "dependencies",
-               "validation_checks", "artifact_input", "context_need", "needs", "allowed_paths"}
     tasks = []
-    for raw in plan["tasks"]:
+    for raw in validated_plan.tasks:
         if not isinstance(raw, dict):
             raise TaskStoreError("agent_plan_task_invalid")
+        try:
+            PlannerTaskSchema.model_validate(raw)
+        except ValidationError as exc:
+            raise TaskStoreError("agent_plan_task_invalid") from exc
         # Capabilities and host validation commands are never taken from a planner. A review
         # validates its input artifact without changing it, so reviewer tasks are derived as
         # validate_task (the host rejects any tree change); everything else stays execute_task.
-        task = {key: raw[key] for key in allowed if key in raw}
+        task = {
+            key: raw[key]
+            for key in PlannerTaskSchema.model_fields
+            if key in raw and not (key in _NULLABLE_PLANNER_TASK_FIELDS and raw[key] is None)
+        }
         try:
             task["difficulty"], task["kind"] = task_traits(task)
             task["context_need"], task["needs"] = requirements(task)
@@ -174,14 +276,11 @@ def extract_plan(text: str) -> dict[str, Any]:
                 raise TaskStoreError("model_review_artifact_input_required")
             task["capability"] = "validate_task"
         tasks.append(task)
-    criteria = plan.get("acceptance_criteria", [])
-    if not isinstance(criteria, list) or not all(isinstance(item, str) for item in criteria):
-        raise TaskStoreError("agent_plan_criteria_invalid")
-    return {"tasks": tasks, "acceptance_criteria": criteria[:20]}
+    return {"tasks": tasks, "acceptance_criteria": validated_plan.acceptance_criteria[:20]}
 
 
 def _opencode_planner_final_text(stdout: str) -> str:
-    """Extract the full untruncated assistant text from OpenCode JSONL stdout."""
+    """Extract the latest valid plan JSON (or final text) from OpenCode JSONL stdout."""
     final_parts: list[str] = []
     for line in (stdout or "").splitlines():
         stripped = line.strip()
@@ -197,6 +296,13 @@ def _opencode_planner_final_text(stdout: str) -> str:
         if (event.get("type") == "text" and isinstance(part, Mapping)
                 and part.get("type") == "text" and isinstance(part.get("text"), str)):
             final_parts.append(part["text"])
+    for candidate in reversed(final_parts):
+        try:
+            parsed = _parse_plan_object(candidate)
+            if isinstance(parsed, dict) and isinstance(parsed.get("tasks"), list) and parsed["tasks"]:
+                return candidate
+        except TaskStoreError:
+            continue
     return final_parts[-1] if final_parts else ""
 
 
@@ -314,19 +420,79 @@ def run_planner_cli(*, executor_kind: str, model_id: str, repo_dir: str, prompt:
             lease_provider=lease_provider,
         )
     from .codex_executor import CodexExecutor, CodexPreparedContext
-    from .claude_executor import ClaudeCodeExecutor
+    from .claude_executor import ClaudeCodeExecutor, RELAY_MODEL_VARIABLES
     classes = {"claude_code": ClaudeCodeExecutor, "codex": CodexExecutor}
     if executor_kind not in classes:
         raise TaskStoreError("agent_planner_requires_native_executor")
     factory = executor_factory or classes[executor_kind]
-    executor = factory(model_id=model_id, repo_dir=repo_dir, timeout=min(timeout, 600), sandbox="read-only")
+    factory_kwargs: dict[str, Any] = {
+        "model_id": model_id,
+        "repo_dir": repo_dir,
+        "timeout": min(timeout, 600),
+        "sandbox": "read-only",
+    }
+    if binding_resolution is not None or lease_provider is not None:
+        sig = inspect.signature(factory)
+        accepts_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        if binding_resolution is not None and (accepts_varkw or "binding_resolution" in sig.parameters):
+            factory_kwargs["binding_resolution"] = binding_resolution
+        if lease_provider is not None and (accepts_varkw or "lease_provider" in sig.parameters):
+            factory_kwargs["lease_provider"] = lease_provider
+    executor = factory(**factory_kwargs)
     cli = executor._resolve_cli()
-    if executor._readiness_probe(cli) != "managed_login_ready":
+    if hasattr(executor, "_require_ready"):
+        executor._require_ready(cli)
+    elif executor._readiness_probe(cli) != "managed_login_ready":
         raise TaskStoreError(f"{executor_kind}_managed_login_unavailable")
     # AgentPlanner owns the disposable worktree; native tools remain read-only.
     prepared = CodexPreparedContext(Path(repo_dir).resolve(), "", f"plan-{int(time.time())}", cli, executor.KIND)
     parser = executor._parser(None)
-    code = executor._stream(prepared, prompt, parser)
+    schema_path = ""
+    relay_lease = None
+    gateway_base = getattr(executor, "gateway_base", None)
+    relay_mode = bool(getattr(executor, "relay_mode", False))
+    try:
+        if executor_kind == "claude_code":
+            if gateway_base is not None:
+                executor._relay_env = executor._gateway_env()
+            elif relay_mode:
+                from ..model_access.credential_relay import CredentialRelayError
+                try:
+                    relay_lease = executor._lease_provider(executor._binding_resolution)
+                    relay_lease.bind_execution_deadline(executor._timeout)
+                except (CredentialRelayError, KeyError, RuntimeError, ValueError):
+                    raise ExecutorRuntimeError("claude_code_relay_lease_unavailable") from None
+                executor._relay_env = {
+                    "ANTHROPIC_BASE_URL": relay_lease.relay_url,
+                    "ANTHROPIC_AUTH_TOKEN": relay_lease.lease_id,
+                    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+                    **{name: executor._model_id for name in RELAY_MODEL_VARIABLES},
+                }
+            elif not relay_mode and (isinstance(executor, ClaudeCodeExecutor) or hasattr(executor, "_json_schema")):
+                executor._json_schema = json.dumps(planner_output_json_schema(), separators=(",", ":"))
+        elif executor_kind == "codex" and gateway_base is None:
+            with tempfile.NamedTemporaryFile("w", suffix=".json", encoding="utf-8", delete=False) as handle:
+                json.dump(planner_output_json_schema(), handle, separators=(",", ":"))
+                schema_path = handle.name
+            executor._output_schema = schema_path
+        code = executor._stream(prepared, prompt, parser)
+    finally:
+        if hasattr(executor, "_output_schema"):
+            executor._output_schema = ""
+        if hasattr(executor, "_json_schema"):
+            executor._json_schema = ""
+        if hasattr(executor, "_relay_env"):
+            executor._relay_env = {}
+        if relay_lease is not None:
+            try:
+                relay_lease.release()
+            except Exception:
+                pass
+        if schema_path:
+            try:
+                Path(schema_path).unlink(missing_ok=True)
+            except OSError:
+                pass
     turn = parser.finish()
     if code != 0 or turn.failed:
         raise TaskStoreError(turn.failure_classification or f"{executor_kind}_planner_failed")
@@ -480,8 +646,8 @@ class AgentPlanner:
                                fast_path_spec, can_dispatch, admission)
 
     def _start(self, goal_id: str, expected_revision: int, background: bool, base_commit: str | None,
-               fast_path_spec: Mapping[str, Any] | None, can_dispatch: Callable[[], bool] | None,
-               admission: ExitStack) -> dict[str, Any]:
+               fast_path_spec: Mapping[str, Any] | None,
+               can_dispatch: Callable[[], bool] | None, admission: ExitStack) -> dict[str, Any]:
         if can_dispatch is not None:
             # Planning records usage separately. A guarded invocation cannot
             # start inside a caller transaction it does not own.
@@ -502,6 +668,13 @@ class AgentPlanner:
         if research_base and base_commit is not None and base_commit != research_base:
             raise TaskStoreError("research_goal_source_conflict")
         base_commit = research_base or base_commit
+        if fast_path_spec is None and goal.status == "DRAFT" and not research_base:
+            resolved_repo: str | None = None
+            try:
+                resolved_repo = self._repo_dir_for(goal.repository)
+            except Exception:
+                resolved_repo = None
+            fast_path_spec = infer_fast_path_spec(goal, repo_dir=resolved_repo)
         fast_plan = build_fast_path_plan(goal, fast_path_spec=fast_path_spec)
         if fast_plan is not None:
             with self._lock:
@@ -581,8 +754,12 @@ class AgentPlanner:
         attempt_id: int | None = None
         try:
             extra: dict[str, Any] = {}
-            if executor_kind == "opencode" and self._binding_context is not None:
-                resolution, lease_provider = self._binding_context(binding_ref)
+            if executor_kind in {"opencode", "codex", "claude_code"} and self._binding_context is not None:
+                params = inspect.signature(self._binding_context).parameters
+                resolution, lease_provider = (
+                    self._binding_context(binding_ref, executor_kind)
+                    if len(params) >= 2 else self._binding_context(binding_ref)
+                )
                 if resolution is not None:
                     extra["binding_resolution"] = resolution
                 if lease_provider is not None:
@@ -707,6 +884,77 @@ class AgentPlanner:
             error=job.error,
             wall_seconds=wall,
         )
+
+
+def infer_fast_path_spec(goal: Any, *, repo_dir: str | Path | None = None) -> dict[str, Any] | None:
+    """Infer a deterministic fast-path spec from a clearly scoped DRAFT R1 Goal objective."""
+    from fnmatch import fnmatchcase
+    from .quick_start import allowed_paths_from_text, checks_from_text, estimate_difficulty
+    from .orchestration_selector import fast_path_eligible
+
+    objective = str(getattr(goal, "objective", "") or "").strip()
+    if not objective or len(objective) > 4000:
+        return None
+    allowed_paths = allowed_paths_from_text(objective)
+    if not allowed_paths or len(allowed_paths) > 4:
+        return None
+    root: Path | None = None
+    exists: Callable[[str], bool] | None = None
+    if repo_dir:
+        cand = Path(repo_dir)
+        if cand.is_dir():
+            root = cand.resolve()
+
+            def _exists(rel: str) -> bool:
+                try:
+                    target = (root / rel).resolve()
+                    return target.is_relative_to(root) and target.is_file()
+                except (OSError, ValueError):
+                    return False
+
+            exists = _exists
+    checks = checks_from_text(objective, exists)
+    if not checks:
+        return None
+    if root is not None and exists is not None:
+        for check in checks:
+            if check.get("profile_id") == "npm_test":
+                if not exists("frontend/package.json"):
+                    return None
+                continue
+            if check.get("profile_id") != "python_pytest":
+                continue
+            targets = check.get("targets") or ()
+            if not targets:
+                return None
+            wd = str(check.get("working_directory") or ".").strip().strip("/")
+            for target in targets:
+                rel = f"{wd}/{target}" if wd and wd != "." else str(target)
+                rel = rel.replace("\\", "/")
+                if not exists(rel) and not any(fnmatchcase(rel, pat) for pat in allowed_paths):
+                    return None
+    difficulty_info = estimate_difficulty(allowed_paths, checks, objective)
+    impl_difficulty = int(difficulty_info["implement"])
+    if impl_difficulty > 3 or difficulty_info["signals"]["high_risk"]:
+        return None
+    eligibility = fast_path_eligible(
+        {"difficulty": impl_difficulty},
+        changed_paths=allowed_paths,
+        difficulty=impl_difficulty,
+    )
+    if not eligibility["eligible"]:
+        return None
+    title = str(getattr(goal, "title", "") or "").strip()[:160] or "Scoped R1 task"
+    return {
+        "title": title,
+        "allowed_paths": allowed_paths,
+        "validation_checks": checks,
+        "difficulty": impl_difficulty,
+        "acceptance_criteria": [
+            f"{title} passes host functional checks and independent review",
+            "Focused tests cover the change and pass; git diff --check is clean",
+        ],
+    }
 
 
 def build_fast_path_plan(

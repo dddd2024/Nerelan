@@ -21,6 +21,7 @@ from collections.abc import Callable, Sequence
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from http.server import ThreadingHTTPServer
+from functools import wraps
 import collections
 import hashlib
 import json
@@ -44,6 +45,9 @@ from ..model_access.os_vault import default_vault_adapter
 from ..model_access.account_auth import AccountAuthManager, ServerFactory
 from ..model_access.service import _handler_factory as _model_control_handler_factory
 from ..model_access.store import ModelProfileStore
+from ..model_access.profile_ownership import (
+    ProfileDirectoryWriter, ProfileWriterUnavailable, track_profile_handler,
+)
 from ..agent_cli_detection import detect_agent_clis
 from .github_adapter import LiveGitHubAdapter
 from .opencode_executor import (
@@ -60,7 +64,7 @@ from .task_service import _default_task_db_path, _ensure_db_path, adopt_legacy_t
 from .durable_execution import DurableExecutionService
 from .autonomy import AutonomyService
 from .capability_registry import CapabilityRegistry
-from .control_store import PlatformControlStore
+from .control_store import CatalogQuotaAdmission, PlatformControlStore
 from .goal_service import GoalService
 from .goal_source_issue import GoalSourceIssues
 from .publication_controller import PublicationController
@@ -209,7 +213,41 @@ _PROBE_HOLD_REASONS = frozenset({"account_quarantined", "limit_hit", "limit_reac
 READING_PROBE_INTERVAL_SECONDS = 3600.0
 
 
-class CombinedTrustedHost:
+from .trusted_host_quota import TrustedHostQuotaMixin
+
+
+def _reserve_profile_directory(init):
+    """Fence legacy adoption and initial snapshot load, before startup side effects."""
+    @wraps(init)
+    def initialize(self, *, store=None, task_store=None, task_db_path=None, **kwargs):
+        state_path = getattr(store, "_state_path", None)
+        adoption_possible = (task_store is None and not task_db_path
+                             and bool(os.environ.get("REVERSE_AGENT_LEGACY_TASK_DB_PATH")) and not any(
+                                 os.environ.get(name) for name in ("REVERSE_AGENT_TASK_DB_PATH",
+                                                                    "REVERSE_AGENT_TASK_DB_DIR")))
+        db_path = (getattr(task_store, "db_path", None) if task_store is not None
+                   else (task_db_path or _default_task_db_path()))
+        profile_path = state_path if store is not None else _profile_path_for_db(db_path)
+        self._profile_writer = writer = ProfileDirectoryWriter(profile_path) if profile_path else None
+        try:
+            # An injected store can live independently of the DB that may copy
+            # legacy sidecars. Protect that destination separately if needed.
+            adoption_path = _profile_path_for_db(db_path)
+            needs_adoption_guard = (adoption_possible
+                                    and (writer is None or Path(adoption_path).resolve().parent != writer.root))
+            with (ProfileDirectoryWriter(adoption_path) if needs_adoption_guard else nullcontext()):
+                if state_path is not None:
+                    store.attach_profile_writer(writer)
+                return init(self, store=store, task_store=task_store, task_db_path=task_db_path, **kwargs)
+        except BaseException:
+            if writer is not None:
+                writer.close()
+            raise
+
+    return initialize
+
+
+class CombinedTrustedHost(TrustedHostQuotaMixin):
     """One-process host for Model Control + Task API + credential relay."""
 
     # Sentinel: auto-constructed stores use the platform vault adapter
@@ -217,6 +255,7 @@ class CombinedTrustedHost:
     # legacy process-local behavior; tests inject a fake adapter.
     _PLATFORM_VAULT: Any = object()
 
+    @_reserve_profile_directory
     def __init__(
         self,
         *,
@@ -285,6 +324,7 @@ class CombinedTrustedHost:
                 state_path=state_path,
                 vault=resolved_vault,
                 executor_detector=executor_detector,
+                profile_writer=self._profile_writer,
             )
         from .magpie_launch import MagpieLaunch
         self._magpie = (magpie_factory or MagpieLaunch)(self._store.get_magpie)
@@ -298,6 +338,11 @@ class CombinedTrustedHost:
             self._store.set_codex_readiness(codex_readiness_probe())
         if claude_code_readiness_probe is not None:
             self._store.set_native_readiness("claude_code", claude_code_readiness_probe())
+        from .desktop_assistants import DesktopAssistants
+        self._desktop_assistants = DesktopAssistants(
+            self._store, codex=codex_readiness_probe, claude=claude_code_readiness_probe,
+            alias_estimable=self._desktop_alias_estimable,
+        )
         self._relay_manager = relay_manager or CredentialRelayManager()
         self._router = ExecutorRouter()
         self._github_adapter = github_adapter
@@ -316,7 +361,8 @@ class CombinedTrustedHost:
             server_factory=account_auth_server_factory,
             refresh=self._refresh_external_session_auth,
         )
-        self._control_store = PlatformControlStore(self._task_store)
+        self._control_store = PlatformControlStore(
+            self._task_store, catalog_hold_current=getattr(self._store, "native_codex_hold_current", None))
         self._capability_registry = CapabilityRegistry(
             pack_dir=os.environ.get("REVERSE_AGENT_CAPABILITY_PACK_DIR") or None
         )
@@ -699,8 +745,9 @@ class CombinedTrustedHost:
         from .multi_account import MultiAccountConfig
         from .multi_account.dispatch import get_orchestrator
         from .multi_account.pool_monitor import PoolMonitor
+        config = MultiAccountConfig.from_env().model_copy(update={"alert_notify": ""})
         return PoolMonitor(
-            config=MultiAccountConfig.from_env(),
+            config=config,
             fetch_snapshot=self._pool_snapshot,
             stored_statuses=self._goal_account_status_provider,
             runtime_status=self._pool_runtime_status,
@@ -844,7 +891,7 @@ class CombinedTrustedHost:
         """Owner-confirmed window over exact Goals. Terminal entry only; never on a router."""
         return self._owner_window_admission.admit(request.pop("goal_ids"), **request)
 
-    def _admit_research_goal(self, goal_id: str, window_id: str) -> Any:
+    def _admit_research_goal(self, goal_id: str, window_id: str, *, expected_revision: int | None = None) -> Any:
         """A research round's Goal joins the Owner's continuous run over its repository (#1939).
 
         The same one-request admission a supervising agent asks for: Owner
@@ -876,7 +923,8 @@ class CombinedTrustedHost:
         if preset is None:
             raise TaskStoreError("research_window_settings_match_no_preset")
         return admission.admit_once_from_supervisor(
-            [goal_id], preset=preset, requested_by="research_loop", append_to_window=window_id)
+            [goal_id], preset=preset, requested_by="research_loop", append_to_window=window_id,
+            expected_revisions={goal_id: expected_revision} if expected_revision is not None else None)
 
     @property
     def store(self) -> ModelProfileStore:
@@ -1001,6 +1049,17 @@ class CombinedTrustedHost:
                 _deadline_callback=lambda seconds: manager.bind_execution_deadline(
                     lease_id, seconds
                 ),
+                # The relay forwards to the exact bound endpoint with no redirects.
+                # A compatibility URL, provider/model string or reply shape alone
+                # does not attest to the upstream's token accounting.
+                verified_openai_chat_usage=(
+                    snapshot.executor_id == "opencode"
+                    and snapshot.auth_method == "api_key"
+                    and snapshot.upstream_provider_id == "openai"
+                    and snapshot.protocol_family == "openai"
+                    and snapshot.base_url == "https://api.openai.com/v1"
+                    and snapshot.native_endpoint == "/chat/completions"
+                ),
             )
 
         return _provider
@@ -1016,11 +1075,11 @@ class CombinedTrustedHost:
         from .agent_planner import AgentPlanner
         from .repository_workspace import resolve_repository_workspace
 
-        def _binding_context(binding_ref: str) -> tuple[Any, Any]:
+        def _binding_context(binding_ref: str, executor_kind: str = "opencode") -> tuple[Any, Any]:
             if not self.model_control_url:
                 return None, None
             resolution = self._binding_resolver_factory(self.model_control_url).resolve(
-                binding_ref, task_executor="opencode"
+                binding_ref, task_executor=executor_kind
             )
             return resolution, self._lease_provider_factory()
 
@@ -1301,7 +1360,15 @@ class CombinedTrustedHost:
                                "credit_multiplier_info": resolve_credit_multiplier(
                                    binding, owner, observed_multipliers=observed_multipliers
                                ),
-                               "cost_class": cost_class, "resources": resources}
+                               "cost_class": cost_class, "resources": resources,
+                               **({"stall_stats": self._stall_rate_stats(
+                                      binding,
+                                      kind="review" if (task.kind == "review" or getattr(task, "agent_role", "") == "reviewer") else task.kind,
+                                      now=allowance_now,
+                                  )}
+                                  if (task.kind in {"code", "review"} or getattr(task, "agent_role", "") == "reviewer")
+                                  and getattr(self, "_task_store", None) is not None
+                                  else {})}
             if role == "planner" and binding["executor_id"] in {"codex", "claude_code"}:
                 # The native planner runs a managed session. Only OpenCode's
                 # planner currently receives gateway or lease binding context.
@@ -2215,9 +2282,12 @@ class CombinedTrustedHost:
                     self._task_store._conn.execute("SELECT account_ref, evidence_json FROM platform_quota_observations")}
 
     def _account_task_need(self, binding, task, evidence, records):
-        from . import quota_reservation
         connection = self._store.get_connection_public(binding["connection_id"])
         account = connection.get("account_ref") or connection["connection_id"]
+        return self._estimate_task_need(account, binding, task, evidence, records)
+
+    def _estimate_task_need(self, account, binding, task, evidence, records):
+        from . import quota_reservation
         kind, difficulty = getattr(task, "kind", "code"), getattr(task, "difficulty", "unknown")
         if difficulty == "unknown" and isinstance(self._control_store, PlatformControlStore):
             with self._task_store._lock:
@@ -2271,6 +2341,18 @@ class CombinedTrustedHost:
             evidence = quota_reservation.aged_evidence(
                 self._aged_account_reading(connection, now=now), now=now) or evidence
         return evidence
+
+    def _desktop_alias_estimable(self, connection, model: str) -> bool:
+        """Size a proposed alias without persisting an account or enabling a binding."""
+        from dataclasses import asdict
+        from .goal_service import PlannedTask
+
+        account = connection.account_ref or connection.connection_id
+        evidence = self._native_quota_evidence(asdict(connection))
+        # Cold start uses no history. Actual headroom is checked again at dispatch.
+        proposal = {"binding_id": "", "model_id": model}
+        need = self._estimate_task_need(account, proposal, PlannedTask("T001", "", ""), evidence, ())
+        return all(window["p80"] is not None for window in need["windows"].values())
 
     def _native_quota_need(self, binding, task, evidence, records, pace):
         from . import quota_reservation
@@ -2333,17 +2415,25 @@ class CombinedTrustedHost:
         rows = self._control_store.quota_reservations()
         return quota_reservation.goal_fit(routed, evidence, rows, alternatives=alternatives)
 
-    def _pool_hold(self, task, binding: Mapping[str, Any], reason: str, pool_key: str, used: int, cap: int):
+    def _pool_hold(self, task, binding: Mapping[str, Any], reason: str, pool_key: str, used: int, cap: int,
+                   *, catalog_authority=None, catalog_account=None):
         """Refuse before claim and leave the hold where the quota rerouter reads it (#1533)."""
         self.__dict__.setdefault("_pending_pool_dispatches", {}).pop(task.id, None)
         note = getattr(getattr(self, "_control_store", None), "note_dispatch_hold", None)
         if callable(note):
-            note(task.id, binding_ref=binding["binding_id"],
-                 verdict={"decision": "quota_wait", "reason": reason, "pool": pool_key, "used": used, "cap": cap})
+            verdict = {"decision": "quota_wait", "reason": reason, "pool": pool_key, "used": used, "cap": cap}
+            if catalog_authority is None:
+                note(task.id, binding_ref=binding["binding_id"], verdict=verdict)
+            else:
+                with self._control_store._lock, catalog_authority() as current:
+                    if not current:
+                        raise TaskStoreError(NATIVE_CODEX_CATALOG_BLOCKED)
+                    note(task.id, binding_ref=binding["binding_id"], verdict=verdict,
+                         catalog_account=catalog_account)
         raise TaskStoreError(f"QUOTA_WAIT:{reason}:{pool_key}:{used}/{cap}")
 
-    def _prepare_task_quota(self, task) -> dict[str, str] | None:
-        """Account-bound preparation outside the coordinator's claim transaction."""
+    def _prepare_task_quota(self, task) -> CatalogQuotaAdmission | dict[str, str] | None:
+        """Read quota outside the claim; defer catalog-scoped writes to its transaction."""
         from . import quota_reservation
         from .usage_ledger import estimation_records
         # A dispatch left pending by an earlier preparation that never settled is void.
@@ -2392,11 +2482,34 @@ class CombinedTrustedHost:
                             "executor_kind": decision["executor_kind"]}
                         task = replace(task, binding_ref=decision["binding_ref"], executor_kind=decision["executor_kind"])
         binding = next((b for b in self._store.list_bindings_public() if b["binding_id"] == task.binding_ref), None)
+
+        def stop_once(reason: str) -> None:
+            if (getattr(task, "status", "") == "QUEUED" and task.executor_kind in {"codex", "claude_code"}
+                    and self._control_store.block_unstarted_single_run(task, reason)):
+                raise TaskStoreError(reason)
+
         if binding is None:
             if task.executor_kind in {"codex", "claude_code"}:
+                stop_once("assistant_binding_unavailable")
                 raise TaskStoreError("QUOTA_WAIT:binding_unknown")
             return
         connection = self._store.get_connection_public(binding["connection_id"])
+        if (getattr(task, "status", "") == "QUEUED" and task.executor_kind in {"codex", "claude_code"}
+                and connection.get("auth_method") == "external_cli_session" and not connection.get("account_ref")
+                and self._store.get_executor_public(task.executor_kind).get("readiness_status") == "managed_login_unavailable"):
+            stop_once(f"{task.executor_kind}_managed_login_unavailable")
+        catalog_scoped = "native_codex_catalog_authority" in binding
+        catalog_authority = None
+        account = connection.get("account_ref") or connection["connection_id"]
+        if catalog_scoped:
+            if not self._store.native_codex_evidence_matches(binding, connection):
+                stop_once("assistant_binding_unavailable")
+                raise TaskStoreError(NATIVE_CODEX_CATALOG_BLOCKED)
+
+            def catalog_authority():
+                return self._store.native_codex_admission_authority(binding, connection)
+
+        pool_scope = dict(catalog_authority=catalog_authority, catalog_account=account) if catalog_scoped else {}
         from .routing_inputs import effective_pool_limit_for, effective_pool_limits, read_overrides
         try:
             owner_overrides = read_overrides(getattr(self._store, "_state_path", None))
@@ -2436,7 +2549,7 @@ class CombinedTrustedHost:
             )
             for key, cap in limits:
                 if in_flight.get(key, 0) >= cap:
-                    self._pool_hold(task, binding, "pool_concurrency_limit", key, in_flight[key], cap)
+                    self._pool_hold(task, binding, "pool_concurrency_limit", key, in_flight[key], cap, **pool_scope)
         rpm_cap = pool_cfg.get("rpm_limit")
         tpm_cap = pool_cfg.get("tpm_limit")
         rate_fn = getattr(self, "_recent_pool_rates", None)
@@ -2445,9 +2558,9 @@ class CombinedTrustedHost:
             rpm_used = rpm_by_pool.get(pool_key, 0)
             tpm_used = tpm_by_pool.get(pool_key, 0)
             if isinstance(rpm_cap, int) and rpm_cap > 0 and rpm_used >= rpm_cap:
-                self._pool_hold(task, binding, "pool_rpm_limit", pool_key, rpm_used, rpm_cap)
+                self._pool_hold(task, binding, "pool_rpm_limit", pool_key, rpm_used, rpm_cap, **pool_scope)
             if isinstance(tpm_cap, int) and tpm_cap > 0 and tpm_used >= tpm_cap:
-                self._pool_hold(task, binding, "pool_tpm_limit", pool_key, tpm_used, tpm_cap)
+                self._pool_hold(task, binding, "pool_tpm_limit", pool_key, tpm_used, tpm_cap, **pool_scope)
         feedback_identity = ({"binding_ref": binding["binding_id"],
                               "account_ref": connection.get("account_ref") or connection["connection_id"]}
                              if os.environ.get("REVERSE_AGENT_MULTI_ACCOUNT_ENABLED") == "1" else None)
@@ -2463,13 +2576,30 @@ class CombinedTrustedHost:
         provider = connection.get("executor_provider_id")
         if provider not in NATIVE_CLI_PROVIDERS:
             return feedback_identity  # identity is useful even when this route has no quota windows
-        account = connection.get("account_ref") or connection["connection_id"]
         evidence = self._native_quota_evidence(connection, refresh=True)
+        if (catalog_scoped and provider == "codex" and not connection.get("account_ref")
+                and not evidence.get("fresh") and os.environ.get("REVERSE_AGENT_TRUSTED_CLIENT_UI") == "1"
+                and os.environ.get("REVERSE_AGENT_SUBSCRIPTION_QUOTA") != "0"
+                and self._control_store.single_run_for_task(task.id)):
+            # A first desktop task may have no recent session log. Only ask on
+            # dispatch, never at startup. Reuse the existing admission checks.
+            from ..model_access.codex_catalog import current_codex_quota
+            key = (task.id, binding["native_codex_catalog_authority"])
+            last = self.__dict__.get("_desktop_quota_read")
+            if last is None or last[0] != key or time.monotonic() - last[1] > 60:
+                last = (key, time.monotonic(), current_codex_quota())
+                self._desktop_quota_read = last
+            reading = last[2]
+            if reading:
+                evidence = quota_reservation.observation(account, [dict(reading, account_ref=account)])
         try:
             pace = self._weekly_pace_policy()
         except (OSError, ValueError):
             pace = {}  # an unreadable policy releases nothing and never stops the tick
         need = self._native_quota_need(binding, task, evidence, estimation_records(self._task_store), pace)
+        if catalog_authority is not None:
+            return CatalogQuotaAdmission(task.id, binding["binding_id"], account, evidence,
+                                         need, resume_route, catalog_authority)
         self._control_store.prepare_quota_admission(task_id=task.id,
             binding_ref=binding["binding_id"], account_ref=account, evidence=evidence, need=need, resume_route=resume_route)
         return None
@@ -2479,688 +2609,6 @@ class CombinedTrustedHost:
         pool_key = self.__dict__.setdefault("_pending_pool_dispatches", {}).pop(task_id, None)
         if claimed and pool_key:
             self._record_live_pool_dispatch(pool_key)
-
-    def _quota_check(self, binding: Mapping[str, Any], *, task_specific: bool = False) -> dict[str, Any] | None:
-        from .quota_guard import check, typical_need
-        from .usage_ledger import task_token_records
-        try:
-            connection = self._store.get_connection_public(binding["connection_id"])
-            if os.environ.get("REVERSE_AGENT_MULTI_ACCOUNT_ENABLED") == "1":
-                from .multi_account.dispatch import account_quarantine_guard
-                account = connection.get("account_ref") or connection["connection_id"]
-                isolation = account_quarantine_guard(account)
-                if isolation.get("skip"):
-                    return {"decision": "switch", "reason": "account_quarantined",
-                            "window": None, "retry_at": isolation["retry_at"]}
-            until = self._limit_hit_until(connection, binding)
-            if until is not None:
-                # The account itself refused a recent run: exhausted until it resets, whatever the estimate says.
-                return {"decision": "switch", "reason": "limit_hit", "window": None,
-                        "until": datetime.fromtimestamp(until, timezone.utc).isoformat().replace("+00:00", "Z")}
-            exhausted = self._gateway_upstream_exhausted(binding, connection)
-            if exhausted is not None:
-                return exhausted
-            need, source = None, "task_admission"
-            if not task_specific:
-                records = _cached(self, "_task_records_cache", lambda: task_token_records(self._task_store))
-                # One memo per records snapshot: every binding's typical task is computed once,
-                # not once per binding checked (route previews were quadratic, round 12).
-                memo = getattr(self, "_typical_need_memo", None)
-                if memo is None or memo[0] is not records:
-                    memo = (records, {})
-                    self._typical_need_memo = memo
-                need, source = typical_need(records, binding, self._bindings_snapshot(), memo=memo[1])
-            verdict = check(connection, {connection.get("executor_provider_id"): self._account_quota(connection)}, need)
-            verdict = verdict | {"need_source": source} if verdict else None
-            if verdict is None or verdict.get("decision") in {"ok", "warn"}:
-                # A recent stall on this upstream (#1596) only ranks a binding the account can
-                # still serve; real exhaustion above keeps its own exclusion and refusal.
-                cooling = self._liveness_cooldown(binding)
-                if cooling is not None:
-                    return {"decision": "switch", "reason": "liveness_cooldown", "window": None,
-                            "stalls": cooling["stalls"], "cooldown_seconds": cooling["seconds"],
-                            "upstream": cooling["upstream"], "quota_verdict": verdict,
-                            "until": datetime.fromtimestamp(cooling["until"], timezone.utc).isoformat().replace("+00:00", "Z")}
-            return verdict
-        except Exception:  # noqa: BLE001 - a quota estimate must never block dispatch by itself
-            return {"decision": "error", "reason": "quota_check_failed"}
-
-    def _gateway_upstream_exhausted(self, binding: Mapping[str, Any],
-                                    connection: Mapping[str, Any], *,
-                                    verified_after: float | None = None) -> dict[str, Any] | None:
-        """A Magpie gateway binding whose own upstream account Magpie reads as used up (#1533).
-
-        Native logins get this from ``quota_guard.check``; a gateway binding had no such
-        evidence, so a FRESH reading of 0 credits left still routed tasks to it. The
-        binding is exhausted when, for every upstream it can reach (one, or each member
-        of a routing group), the provider has exactly one account, its reading is FRESH,
-        and the window named after the model (else every limited window) is at 100 %
-        with a reset that has not passed, and the reading was observed within
-        ``GATEWAY_PACE_MAX_AGE_SECONDS``. Anything less certain returns None.
-        """
-        from .quota_guard import parse_time
-        from .resource_allowances import (account_windows, account_windows_gate, gateway_connection,
-                                          model_entitlement, own_windows)
-        from .routing_inputs import binding_accounts, group_members, routing_group_id
-        model_id = binding.get("model_id") if isinstance(binding.get("model_id"), str) else ""
-        if "/" not in model_id or not gateway_connection(connection):
-            return None
-        if routing_group_id(model_id):  # also magpie/group/<id>, as the routing lookups resolve it
-            members = [m for m in group_members(model_id, self._routing_groups()) if "/" in m]
-        else:
-            members = [model_id]
-        if not members:
-            return None
-        if verified_after is None:  # Planner retries already read the pool once for this selection.
-            self._subscription_quotas()
-        allowances = getattr(self, "_magpie_allowances", None) or {}
-        readings = getattr(self, "_magpie_account_readings", {})
-        accounts = {str(key).lower(): refs for key, refs in getattr(self, "_magpie_provider_accounts", {}).items()}
-        now = time.time()
-        hit: list[Mapping[str, Any]] = []
-        for member in members:
-            provider, model = member.split("/", 1)
-            refs = binding_accounts(member, accounts)
-            reading = readings.get(next(iter(refs))) if len(refs) == 1 else None
-            if not isinstance(reading, Mapping) or reading.get("state") != "FRESH":
-                return None
-            # A retained reading (a later Magpie fetch failed, or observation is off) is not
-            # current evidence: only one observed within the gateway age bound excludes.
-            observed = parse_time(reading.get("observed_at")) if reading.get("observed_at") else None
-            if observed is None or not 0 <= now - observed <= GATEWAY_PACE_MAX_AGE_SECONDS:
-                return None
-            windows = [w for w in reading.get("windows") or () if isinstance(w, Mapping)]
-            # The model's own window decides for it, whatever the account's credits say.
-            # Without one, the account's gating windows decide only for a model that spends
-            # them: a free model (Magpie: free / rate 0) or one with its own allowance or
-            # promotion keeps serving when ordinary credits run out (Owner 2026-12-08).
-            relevant = own_windows(member, windows, allowances)
-            if not relevant:
-                if not account_windows_gate(model_entitlement(member, allowances, now=now)):
-                    return None
-                relevant = account_windows(windows, allowances)
-            # A promotion window that has ended is neither room nor a limit any more.
-            relevant = [w for w in relevant
-                        if not (w.get("free_until") and (parse_time(w["free_until"]) or now) <= now)]
-            # An unlimited window is room, never exhaustion; a promotion's own end is not a reset.
-            if not relevant or any(w.get("unlimited") or w.get("free_until") for w in relevant):
-                return None
-            if CombinedTrustedHost._upstream_verified(self, member, connection, allowances, now=now, after=verified_after):
-                # The account served a real request the reading says it cannot: what it
-                # answered beats what the reading estimates (trae-cn on 2026-12-08 read
-                # 100 % used while serving ~100 calls a day). A refusal still wins: a
-                # limit_hit hold is checked before this reading.
-                return None
-            for window in relevant:
-                used = window.get("used_percent")
-                resets = parse_time(window.get("resets_at")) if window.get("resets_at") else None
-                if type(used) not in (int, float) or used < 100 or (resets is not None and resets <= now):
-                    return None
-            hit += relevant
-        resets = [t for t in (parse_time(w.get("resets_at")) for w in hit if w.get("resets_at")) if t]
-        until = (datetime.fromtimestamp(min(resets), timezone.utc).isoformat().replace("+00:00", "Z")
-                 if len(resets) == len(hit) else None)
-        return {"decision": "switch", "reason": "observed_exhausted", "window": hit[0].get("name"),
-                "windows": sorted({str(w.get("name")) for w in hit}), "until": until,
-                "provider": members[0].split("/", 1)[0].lower(), "source": "magpie_gateway_reading"}
-
-    def _upstream_verified(self, member: str, connection: Mapping[str, Any], allowances: Mapping[str, Any], *,
-                           now: float, after: float | None = None) -> bool:
-        """A binding that spends ``member``'s account credits holds a valid verified answer.
-
-        Only evidence about the spent resource counts: a single-model binding of the same
-        provider on this gateway whose model is itself credit-spending (or unknown). A
-        free model's answer, or a routing group's (some member answered), says nothing
-        about the account's credits. A genuinely spent account is then tried at most
-        until its first refusal, which holds it through ``limit_hit``.
-        """
-        from .resource_allowances import account_windows_gate, model_entitlement
-        from .routing_inputs import routing_group_id
-        cache = getattr(self, "_availability_cache", None)
-        entries = getattr(cache, "entries", None)
-        snapshot = getattr(self, "_bindings_snapshot", None)
-        if not isinstance(entries, Mapping) or not callable(snapshot):
-            return False
-        provider = member.split("/", 1)[0].lower()
-        try:
-            siblings = [b for b in snapshot() if b.get("connection_id") == connection.get("connection_id")]
-        except Exception:  # noqa: BLE001 - no evidence is the safe answer
-            return False
-        for candidate in siblings:
-            model_id = str(candidate.get("model_id") or "")
-            if (model_id.split("/", 1)[0].lower() != provider or routing_group_id(model_id)
-                    or not account_windows_gate(model_entitlement(model_id, allowances, now=now))):
-                continue
-            try:
-                entry = entries.get(cache.key(candidate, connection)) or {}
-            except Exception:  # noqa: BLE001
-                continue
-            observed, expires = entry.get("observed_at"), entry.get("expires_at")
-            if (entry.get("state") == "AVAILABLE" and type(observed) in (int, float)
-                    and type(expires) in (int, float) and observed <= now < expires
-                    and (after is None or observed > after)):
-                return True
-        return False
-
-    def _account_quota_candidates(self, connection: Mapping[str, Any], quotas: Mapping[str, Any]) -> list[Mapping[str, Any]]:
-        """Observations of this connection's own account.
-
-        A Magpie provider summary is never account evidence. A connection without a
-        recorded account is the machine's own CLI login: only the local CLI
-        observation describes it, never an external Magpie account.
-        """
-        account = connection.get("account_ref") or connection["connection_id"]
-        observed = _account_observations(quotas, account)
-        if connection.get("account_ref"):
-            return observed
-        provider = connection.get("executor_provider_id") or ""
-        own = quotas.get(_LOCAL_CLI_KEY + provider, quotas.get(provider))
-        local = [dict(own, account_ref=account)] if isinstance(own, Mapping) and not _external_quota(own) else []
-        return local + [q for q in observed if not _external_quota(q)]
-
-    def _gateway_account_quota(self, provider: str) -> dict[str, Any]:
-        """The usable observation of the one Magpie account of ``provider``.
-
-        No account, or more than one (the gateway may use either), gives no headroom
-        claim; with ``require_fresh`` pacing then holds the model. Without windows the
-        view names why in ``pace_input``, so the hold can say so.
-
-        Magpie re-reads a subscription about every 13 minutes (median, Claude Pro on
-        2026-11-17; up to ~56), longer than the 600 s admission freshness. A weekly
-        window read up to ``GATEWAY_PACE_MAX_AGE_SECONDS`` ago still says where the week
-        stands: until the stated reset, use only grows, so an older reading can only
-        understate it, by at most that interval's spend, well inside the pacing slack.
-        """
-        quotas = self._subscription_quotas()
-        refs = getattr(self, "_magpie_provider_accounts", {}).get(provider, ())
-        if len(refs) != 1:
-            return {"windows": [], "pace_input": "no_gateway_account" if not refs else "gateway_account_ambiguous"}
-        usable = _usable_quota(refs[0], _account_observations(quotas, refs[0]))
-        if usable.get("windows"):
-            return usable
-        reading = getattr(self, "_magpie_account_readings", {}).get(refs[0])
-        paced = _gateway_pace_reading(reading, now=time.time())
-        return paced or dict(usable, windows=[], pace_input="no_fresh_gateway_quota")
-
-    def _account_quota(self, connection: Mapping[str, Any]) -> dict[str, Any]:
-        """The usable observation of this connection's own account, or {} when there is none."""
-        account = connection.get("account_ref") or connection.get("connection_id")
-        candidates = self._account_quota_candidates(connection, self._subscription_quotas()) if account else []
-        return _usable_quota(account, candidates)
-
-    def _aged_account_reading(self, connection: Mapping[str, Any], *, now: float) -> dict[str, Any] | None:
-        """The linked Magpie account's own reading, up to GATEWAY_PACE_MAX_AGE_SECONDS old.
-
-        Only an explicit ``account_ref`` link identifies it; an unlinked login has none.
-        """
-        self._subscription_quotas()
-        ref = connection.get("account_ref")
-        reading = getattr(self, "_magpie_account_readings", {}).get(ref) if ref else None
-        return _gateway_pace_reading(reading, now=now)
-
-    def _native_pace_quota(self, connection: Mapping[str, Any]) -> dict[str, Any]:
-        """Weekly pacing view of a native account: fresh evidence, else its aged reading."""
-        usable = self._account_quota(connection)
-        if usable.get("windows"):
-            return usable
-        from .quota_reservation import ADMISSION_FRESHNESS_SECONDS
-        aged = self._aged_account_reading(connection, now=time.time())
-        # A reading no older than the contract was already judged above; never overrule that.
-        return aged if aged and aged["reading_age_seconds"] > ADMISSION_FRESHNESS_SECONDS else usable
-
-    def _liveness_upstream(self, binding: Mapping[str, Any],
-                           connections: Mapping[str, Mapping[str, Any]]) -> str:
-        """The upstream a stall cools down: the same identity as a limit-hit hold (#1522).
-
-        A Magpie gateway binding is its upstream namespace on that gateway; any other
-        binding is its recorded account, else its own connection.
-        """
-        from .resource_allowances import gateway_connection
-        connection = connections.get(binding.get("connection_id"), {})
-        account = connection.get("account_ref")
-        if account:
-            return f"account:{account}"
-        from .routing_inputs import routing_group_id
-        # A stall with no member evidence stays on the route, even if the
-        # group currently lists a single possible account.
-        refs = () if routing_group_id(binding.get("model_id")) else self._binding_account_refs(binding, connection)
-        if gateway_connection(connection) and len(refs) == 1:
-            return "account:" + next(iter(refs))
-        namespace = _upstream_namespace(binding)
-        if namespace and gateway_connection(connection):
-            return f"gateway:{binding.get('connection_id')}:{namespace}"
-        return f"connection:{binding.get('connection_id')}"
-
-    def _liveness_attempts(self) -> tuple[dict[str, str], dict[str, list[dict[str, Any]]]]:
-        """Recent stall/success rows grouped by upstream: one indexed query per store change.
-
-        Cached on the connection's change counter, so routing across every binding reads
-        the task table once, and a new stall or success is seen by the next routing call.
-        """
-        from .quota_guard import PERSISTENT_FAULT_LOOKBACK_SECONDS
-        conn = self._task_store._conn
-        key = conn.total_changes
-        cached = getattr(self, "_liveness_attempts_cache", None)
-        if cached is not None and cached[0] == key and time.monotonic() - cached[1] < 30:
-            return cached[2]
-        connections = {c["connection_id"]: c for c in self._store.list_connections_public()}
-        bindings = {b["binding_id"]: b for b in self._store.list_bindings_public()}
-        upstreams = {ref: self._liveness_upstream(b, connections) for ref, b in bindings.items()}
-        since = datetime.fromtimestamp(time.time() - PERSISTENT_FAULT_LOOKBACK_SECONDS,
-                                       timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        grouped: dict[str, list[dict[str, Any]]] = {}
-        for row in conn.execute(
-                "SELECT binding_ref, status, failure_classification, failure_detail, failure_at, updated_at FROM tasks "
-                "WHERE updated_at >= ? AND status IN ('FAILED', 'READY_FOR_REVIEW', 'BLOCKED') AND binding_ref != ''",
-                (since,)).fetchall():
-            upstream = upstreams.get(row["binding_ref"])
-            if upstream is None:
-                continue
-            status, classification = row["status"], row["failure_classification"]
-            if status == "BLOCKED":
-                # A routing-retry-budget park hides the failed attempt it settled (#1871);
-                # read it as that attempt, so it still counts as a route fault. Other
-                # parks are policy/blockers, never attempt evidence.
-                if classification != "routing_retry_budget_exhausted":
-                    continue
-                attempt = _parked_attempt_classification(row)
-                if not attempt:
-                    continue
-                status, classification = "FAILED", attempt
-            try:
-                at = datetime.fromisoformat((row["failure_at"] or row["updated_at"]).replace("Z", "+00:00")).timestamp()
-            except (ValueError, TypeError, AttributeError):
-                continue
-            source = bindings.get(row["binding_ref"])
-            members = self._group_failure_members(source, row["failure_detail"]) if source and status == "FAILED" else ()
-            targets = {self._liveness_upstream(dict(source, model_id=m), connections) for m in members} or {upstream}
-            for target in targets:
-                grouped.setdefault(target, []).append(
-                    {"status": status, "failure_classification": classification, "at": at})
-        for attempts in grouped.values():
-            attempts.sort(key=lambda item: item["at"], reverse=True)
-        self._liveness_attempts_cache = (key, time.monotonic(), (upstreams, grouped))
-        return upstreams, grouped
-
-    def _liveness_cooldown(self, binding: Mapping[str, Any]) -> dict[str, Any] | None:
-        """The active liveness cool-down of the binding's upstream (#1596), or None."""
-        from .quota_guard import liveness_cooldown
-        from .routing_inputs import group_members, routing_group_id
-        members = (group_members(binding.get("model_id"), self._routing_groups())
-                   if routing_group_id(binding.get("model_id")) else ())
-        upstreams, grouped = self._liveness_attempts()
-        upstream = upstreams.get(binding["binding_id"])
-        if upstream is None:
-            return None
-        now = time.time()
-        hold = liveness_cooldown(grouped.get(upstream, ()), now=now)
-        if members:
-            connections = {c["connection_id"]: c for c in self._store.list_connections_public()}
-            holds = [liveness_cooldown(grouped.get(self._liveness_upstream(
-                dict(binding, model_id=m), connections), ()), now=now) for m in members]
-            if all(holds):
-                earliest = min(holds, key=lambda h: h["until"])
-                if hold is None or earliest["until"] > hold["until"]:
-                    hold = earliest
-        return None if hold is None else hold | {"upstream": upstream}
-
-    def _group_member_limit(self, connection, binding, members):
-        """A refusal on one member and exhausted readings on the rest can close the group."""
-        from .quota_guard import parse_time
-        holds = {m: self._limit_hit_until(connection, dict(binding, model_id=m)) for m in members}
-        deadlines = [t for t in holds.values() if t is not None]
-        if not deadlines:
-            return None  # The ordinary gateway check handles pure exhaustion.
-        for member, until in holds.items():
-            if until is not None:
-                continue
-            exhausted = self._gateway_upstream_exhausted(dict(binding, model_id=member), connection)
-            if exhausted is None:
-                return None
-            reset = parse_time(exhausted.get("until"))
-            if reset is not None:
-                deadlines.append(reset)
-        return min(deadlines)
-
-    def _limit_hit_until(self, connection: Mapping[str, Any],
-                         binding: Mapping[str, Any] | None = None) -> float | None:
-        """When a run on this account last failed for quota, and the account has not reset since."""
-        from .quota_guard import account_refusal_hold, limit_hit_until
-        from .routing_inputs import binding_accounts, group_members, routing_group_id
-        group_candidates = {}
-        isolated_model = False
-        group_route = False
-        member_limit = None
-        # A recorded account is shared by every connection naming it; an unbound login is only itself.
-        account = connection.get("account_ref")
-        connections = {c["connection_id"] for c in self._store.list_connections_public()
-                       if c.get("account_ref") == account} if account else set()
-        connections.add(connection.get("connection_id"))
-        candidates = [b for b in self._bindings_snapshot() if b["connection_id"] in connections]
-        from .resource_allowances import gateway_connection
-        namespace = _upstream_namespace(binding) if binding is not None and not account else ""
-        if namespace and gateway_connection(connection):
-            groups = self._routing_groups()
-            model_id = str(binding.get("model_id") or "")
-            members = group_members(model_id, groups)
-            if members and not any(routing_group_id(m) for m in members):
-                member_limit = self._group_member_limit(connection, binding, members)
-            # The local Magpie gateway fronts many upstream accounts behind one connection.
-            # One upstream's refusal holds only that upstream's models, never the whole
-            # gateway (2026-11-14: one 429 on workbuddy held all ~169 Magpie models for an
-            # hour). Any other connection is one account, whatever its model ids look like.
-            if routing_group_id(model_id):
-                # Group refusals without member attribution belong to this route only.
-                group_route = True
-                group_candidates = {b["binding_id"]: b for b in candidates if _upstream_namespace(b) == namespace}
-                candidates = []
-            else:
-                from .resource_allowances import account_windows_gate, model_entitlement
-                providers = getattr(self, "_magpie_provider_accounts", {})
-                refs = binding_accounts(model_id, providers)
-                group_candidates = {b["binding_id"]: b for b in candidates if routing_group_id(b.get("model_id"))}
-                candidates = [b for b in candidates if b["binding_id"] not in group_candidates and
-                              (_upstream_namespace(b) == namespace or
-                               (refs and binding_accounts(b.get("model_id"), providers) == refs))]
-                isolated_model = not account_windows_gate(
-                    model_entitlement(model_id, self._resource_allowances(), now=time.time()))
-                if isolated_model:
-                    candidates = [b for b in candidates if b.get("model_id") == model_id]
-        bindings = [b["binding_id"] for b in candidates] + list(group_candidates)
-        if not bindings:
-            return member_limit
-        now = time.time()
-        # Stated resets are bounded to seven days from the recorded failure,
-        # never from a later admission check. Keep those older failures discoverable.
-        since = datetime.fromtimestamp(now - 7 * 86400, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        rows = self._task_store._conn.execute(
-            "SELECT binding_ref, failure_classification, failure_detail, failure_reset_at, failure_at, updated_at "
-            "FROM tasks "
-            "WHERE status IN ('FAILED', 'BLOCKED') "
-            "AND updated_at >= ? AND binding_ref IN ({}) ORDER BY updated_at DESC".format(",".join("?" * len(bindings))),
-            (since, *bindings)).fetchall()
-        quota = None
-        holds = [] if member_limit is None else [member_limit]
-        for row in rows:
-            source = group_candidates.get(row["binding_ref"])
-            attributed = ()
-            if source is not None:
-                attributed = self._group_failure_members(source, row["failure_detail"], groups)
-                if group_route:
-                    if attributed:
-                        continue  # Already checked in member_limit, where failover is possible.
-                elif isolated_model and set(attributed) != {model_id}:
-                    continue
-                elif not attributed or any(
-                        _upstream_namespace({"model_id": m}) != namespace and
-                        (not refs or binding_accounts(m, providers) != refs) for m in attributed):
-                    continue
-            # Host refusals are not fresh account evidence.
-            hold = account_refusal_hold(row["failure_classification"] or "", row["failure_detail"] or "")
-            if hold is None:
-                continue
-            hit_at = datetime.fromisoformat((row["failure_at"] or row["updated_at"]).replace("Z", "+00:00")).timestamp()
-            if hit_at > now:
-                continue
-            if quota is None:
-                # Only the fresh observation may extend a hold; stale diagnostics never do.
-                quota = self._account_quota(connection)
-            stated = None
-            try:
-                reset = datetime.fromisoformat(row["failure_reset_at"].replace("Z", "+00:00"))
-                if reset.utcoffset() is not None and hit_at < reset.timestamp() <= hit_at + 7 * 86400:
-                    stated = reset.timestamp()
-            except (ValueError, TypeError, OverflowError):
-                pass
-            if stated is not None and stated <= now:
-                continue  # An expired stated failure cannot renew on a later quota window.
-            if attributed:
-                released = all(self._account_reset_released(
-                    self._reset_account(connection, {"model_id": member}), member, hit_at, stated)
-                    for member in attributed)
-            else:
-                released = self._quota_reset_released(row["binding_ref"], hit_at, stated)
-            if released:
-                continue  # The account's own readings show it reset after this refusal.
-            if stated is not None:
-                # Only exhausted windows may extend a stated account hold.
-                from .quota_guard import parse_time
-                resets = [stated]
-                for window in quota.get("windows", ()):
-                    used = window.get("used_percent")
-                    remaining = window.get("remaining_percent")
-                    if not ((type(used) in (int, float) and used >= 100)
-                            or (type(remaining) in (int, float) and remaining == 0)):
-                        continue
-                    value = window.get("resets_at")
-                    reset = float(value) if type(value) in (int, float) else parse_time(value)
-                    if reset is not None and reset > hit_at:
-                        resets.append(reset)
-                holds.append(max(resets))
-            elif hit_at >= now - 86400:
-                holds.append(limit_hit_until(hit_at, quota, hold))
-        until = max(holds, default=0)
-        return until if until > now else None
-
-    def _runnable_bindings(self) -> set[str]:
-        """Bindings that could dispatch now: enabled, credential usable, executor ready (resolver rules)."""
-        from ..model_access.resources import build_resource_view
-        view = build_resource_view(self._store, dict)
-        return {row["binding_id"] for item in view["resources"] if item["credential"]["configured"]
-                for row in item["bindings"] if row["usable"]}
-
-    def _record_quota_decision(self, entry: dict[str, Any]) -> None:
-        log = getattr(self, "_quota_guard_log", None)
-        if log is None:
-            log = self._quota_guard_log = collections.deque(maxlen=20)
-        key = (entry.get("binding_id"), entry.get("decision"), entry.get("reason"))
-        last = log[0] if log else None
-        if last and (last.get("binding_id"), last.get("decision"), last.get("reason")) == key \
-                and time.monotonic() - last.get("_logged", 0) < 120:
-            return  # the same verdict from role resolution and from the run itself
-        log.appendleft({"at": _utc_now(), "_logged": time.monotonic(), **entry})
-
-    def _quota_guarded(self, role: str, executor_id: str, binding_id: str,
-                       roster: Mapping[str, Mapping[str, Any]], standins: Sequence[str] = ()) -> tuple[str, str]:
-        """Move a role off an account whose quota cannot take the next task, before dispatch."""
-        from .quota_guard import CONFIRMED_EXHAUSTION_REASONS, alternatives
-        bindings = self._store.list_bindings_public()
-        chosen = next((b for b in bindings if b["binding_id"] == binding_id), None)
-        decision = self._quota_check(chosen) if chosen else None
-        if not decision or decision["decision"] in {"ok", "error"}:
-            return executor_id, binding_id  # no shortfall known: never move on a failed estimate
-        entry = {"role": role, "binding_id": binding_id, "decision": decision["decision"],
-                 "reason": decision["reason"], "window": decision.get("window"), "switched_to": None}
-        if decision["decision"] == "switch":
-            usable = {item["executor_id"] for item in self._store.list_executors_public() if item.get("operational")}
-            usable &= self.ROLE_EXECUTORS.get(role, usable)
-            runnable = self._runnable_bindings()
-            for candidate in alternatives(role, chosen, bindings=bindings, roster=roster, usable_executors=usable,
-                                          standins=standins):
-                if candidate["binding_id"] not in runnable:
-                    continue  # a stand-in that cannot run is worse than a warned run
-                verdict = self._quota_check(candidate)
-                # API keys have no window (None); a failed check is not "fits".
-                if verdict is None or verdict["decision"] in {"ok", "warn"}:
-                    self._record_quota_decision(entry | {"switched_to": candidate["binding_id"]})
-                    return candidate["executor_id"], candidate["binding_id"]
-            if decision["reason"] in CONFIRMED_EXHAUSTION_REASONS or decision["reason"] in {"predicted_insufficient", "quota_capacity", "account_quarantined"}:
-                entry["decision"], entry["reason"] = "refuse", f"{decision['reason']}:no_alternative"
-                self._record_quota_decision(entry)
-                # Do not advertise an exhausted role as an executable route.
-                prefix = "quota_exhausted" if decision["reason"] in CONFIRMED_EXHAUSTION_REASONS else "QUOTA_WAIT"
-                raise TaskStoreError(f"{prefix}:{decision['reason']}:no_alternative")
-            entry["decision"], entry["reason"] = "warn", f"{decision['reason']}:no_alternative"
-        self._record_quota_decision(entry)
-        return executor_id, binding_id
-
-    def _quota_guard_entries(self) -> list[dict[str, Any]]:
-        return [{k: v for k, v in entry.items() if not k.startswith("_")}
-                for entry in getattr(self, "_quota_guard_log", ())]
-
-    # Roles whose work only some executors can do; a measured swap never leaves this set.
-    ROLE_EXECUTORS = {"planner": frozenset({"claude_code", "codex", "opencode"})}
-
-    def _usage_profiles(self) -> dict[str, dict[str, Any]]:
-        """What each Binding was observed doing, for the unified resource view."""
-        from .model_profiles import cached_agent_profiles
-        return cached_agent_profiles(self._task_store)
-
-    def _token_usage(self) -> dict[str, Any]:
-        """Per-binding token counters normalized across OpenCode, Codex and Claude Code."""
-        from .usage_ledger import binding_token_totals, task_token_records
-        return _cached(self, "_token_usage_cache", lambda: binding_token_totals(task_token_records(self._task_store)))
-
-    def _subscription_quotas(self) -> dict[str, Any]:
-        """Account windows as the official CLIs last reported them, keyed by native provider.
-
-        With Magpie enabled the map also holds the reserved account and local-CLI
-        keys from :meth:`_merge_magpie_quotas`; provider lookups are unchanged.
-        """
-        if os.environ.get("REVERSE_AGENT_SUBSCRIPTION_QUOTA") == "0":
-            self._magpie_allowances = None  # quota reading off: no allowance is assumed either
-            return {}
-        from ..model_access.subscription_quota import claude_quota, codex_quota
-        from .usage_ledger import latest_rate_limits
-
-        def read() -> dict[str, Any]:
-            bindings = self._store.list_bindings_public()
-            connections = {item["connection_id"]: item for item in self._store.list_connections_public()}
-            # Only runs on the Claude account itself; a relay run's notices are not about the subscription.
-            account = [b["binding_id"] for b in bindings if b["executor_id"] == "claude_code"
-                       and connections.get(b["connection_id"], {}).get("auth_method") == "external_cli_session"]
-            # Official numbers first; the local CLI logs fill in what they do not say.
-            local = {"codex": codex_quota(),
-                     "claude-code": claude_quota(latest_rate_limits(self._task_store, account))}
-            return self._merge_magpie_quotas(local)
-        return _cached(self, "_subscription_quota_cache", read)
-
-    def _should_refresh_magpie_quotas(self, snapshot: Mapping[str, Any], *, now: float) -> bool:
-        accounts = snapshot.get("accounts") if snapshot.get("status") == "available" else None
-        if not isinstance(accounts, list) or not accounts:
-            return False
-        try:
-            paced = set(self._weekly_pace_policy().get("providers", ()))
-        except (AttributeError, OSError, ValueError):
-            paced = {"codex", "claude"}
-        if not paced:
-            return False
-        from ..model_access.quota_forecast import parse_time
-        for item in accounts:
-            if not isinstance(item, Mapping) or item.get("provider") not in paced:
-                continue
-            obs = parse_time(item.get("observed_at"))
-            if item.get("state") in {"STALE", "UNDATED"} or obs is None or (now - obs) > GATEWAY_PACE_MAX_AGE_SECONDS / 2:
-                return True
-        return False
-
-    def _merge_magpie_quotas(self, local: dict[str, Any]) -> dict[str, Any]:
-        """Magpie's fresh subscription windows win over the local CLI logs, when enabled.
-
-        Delegates the (additive) merge to
-        :func:`multi_account.status.merge_account_quotas`, which keeps the legacy
-        provider-keyed entries and additionally preserves every observed account
-        under its own ``account_ref`` key — fixing the prior loss of a second
-        real account per provider. The change is additive and never removes a key.
-        """
-        from ..model_access.magpie import fetch_magpie_snapshot, magpie_enabled
-        from ..model_access.subscription_quota import magpie_account_quotas, magpie_quota_windows
-        if not magpie_enabled(os.environ):
-            self._magpie_allowances = None
-            return local
-        magpie_url = os.environ.get("REVERSE_AGENT_MAGPIE_URL", "http://127.0.0.1:3425")
-        try:
-            snapshot = fetch_magpie_snapshot(magpie_url)
-        except Exception:  # noqa: BLE001 - a failed observation must not block dispatch
-            self._magpie_allowances = None  # no reading now: no allowance is assumed
-            return local
-        now_wall = time.time()
-        last_active = getattr(self, "_magpie_last_active_refresh", -1e9)
-        if (time.monotonic() - last_active >= MAGPIE_QUOTA_REFRESH_COOLDOWN_SECONDS
-                and self._should_refresh_magpie_quotas(snapshot, now=now_wall)):
-            self._magpie_last_active_refresh = time.monotonic()
-            try:
-                refreshed = fetch_magpie_snapshot(magpie_url, timeout=8.0, refresh=True)
-                if isinstance(refreshed, Mapping) and refreshed.get("status") == "available":
-                    snapshot = refreshed
-            except Exception:  # noqa: BLE001 - keep the cached snapshot when active refresh fails
-                pass
-        try:
-            from .resource_allowances import read_allowances
-            self._magpie_allowances = read_allowances(snapshot, now=time.time())
-        except Exception:  # noqa: BLE001 - allowances only add preferences; none is the safe default
-            self._magpie_allowances = None
-        self._observe_quota_resets(snapshot)
-        magpie = magpie_quota_windows(snapshot)
-        merged = dict(local)
-        for key, quota in magpie.items():
-            if isinstance(local.get(key), Mapping) and not _external_quota(local[key]):
-                merged[_LOCAL_CLI_KEY + key] = local[key]  # the machine-local fallback stays distinct
-            merged[key] = quota
-        # Every identified account keeps its own windows; a repeated identity is
-        # conflicting and contributes no account evidence.
-        accounts = snapshot.get("accounts") if isinstance(snapshot, Mapping) else None
-        if isinstance(accounts, list):
-            refs = [a.get("account_ref") for a in accounts if isinstance(a, Mapping)]
-            providers: dict[str, list[str]] = {}
-            for item in accounts:
-                if (isinstance(item, Mapping) and isinstance(item.get("provider"), str)
-                        and isinstance(item.get("account_ref"), str) and item["account_ref"]):
-                    providers.setdefault(item["provider"], []).append(item["account_ref"])
-            self._magpie_provider_accounts = providers
-            # The parsed readings themselves, for weekly pacing of a gateway upstream.
-            self._magpie_account_readings = {
-                item["account_ref"]: item for item in accounts
-                if isinstance(item, Mapping) and isinstance(item.get("account_ref"), str) and item["account_ref"]
-                and refs.count(item["account_ref"]) == 1}
-            for ref, quota in magpie_account_quotas(snapshot).items():
-                if refs.count(ref) == 1:
-                    merged[_MAGPIE_ACCOUNT_KEY + ref] = quota
-        return merged
-
-    def _resource_allowances(self, *, refresh: bool = True) -> dict[str, Any]:
-        """Magpie's model allowances and expiring credits (#1471) from the latest reading.
-
-        ``refresh`` reads through the shared quota cache (at most one Magpie call per
-        cache period); a forecast only reuses what the last reading found.
-        """
-        if refresh:
-            try:
-                self._subscription_quotas()
-            except Exception:  # noqa: BLE001 - no reading means no allowance, never a failure
-                pass
-        found = getattr(self, "_magpie_allowances", None)
-        return found if isinstance(found, dict) else {}
-
-    def _claude_reset_quota_recheck(self) -> None:
-        # Read-only official CLI telemetry; never change entitlement/limits.
-        # Invalidate any minute-old presentation cache after public notice.
-        self._subscription_quota_cache = None
-        self._subscription_quotas()
-
-    def _claude_reset_status(self) -> dict[str, Any]:
-        watcher = self._claude_reset_watcher
-        if watcher is None:
-            return {"provider": "claude-code", "enabled": False, "status": "UNKNOWN", "reason": "monitor_disabled"}
-        return {"enabled": True, **watcher.snapshot()}
-
-    def _prefer_measured_pairing(self, role: str, executor_id: str, binding_id: str) -> tuple[str, str]:
-        """Same model, another executor: let real outcomes pick the pairing that works better."""
-        from .model_profiles import best_pairing, cached_agent_profiles
-        bindings = {item["binding_id"]: item for item in self._store.list_bindings_public()}
-        chosen = bindings.get(binding_id)
-        if chosen is None:
-            return executor_id, binding_id
-        ready = {item["executor_id"] for item in self._store.list_executors_public() if item.get("operational")}
-        ready &= self.ROLE_EXECUTORS.get(role, ready)
-        siblings = [item["binding_id"] for item in bindings.values()
-                    if item["binding_id"] != binding_id and item.get("enabled") and not item.get("dispatch_block")
-                    and item["connection_id"] == chosen["connection_id"] and item["model_id"] == chosen["model_id"]
-                    and item["executor_id"] in ready]
-        if not siblings:
-            return executor_id, binding_id
-        picked = best_pairing(cached_agent_profiles(self._task_store), binding_id, siblings)
-        return bindings[picked]["executor_id"], picked
 
     def _binding_resolver_factory(self, base_url: str) -> Any:
         from .binding_resolver import BindingResolutionError, BindingResolver
@@ -3234,6 +2682,19 @@ class CombinedTrustedHost:
     ) -> None:
         if self._started_servers:
             raise RuntimeError("trusted_host_already_started")
+        writer = self._profile_writer
+        if writer is not None and writer.sealed:
+            if not writer.drained or any(t.is_alive() for t in getattr(self, "_profile_draining_threads", ())):
+                raise ProfileWriterUnavailable("model_configuration_writer_draining")
+            # A clean restart of the same host object is supported. Preserve
+            # its process-local login state, but never reuse a stale disk view.
+            successor = ProfileDirectoryWriter(self._store._state_path)
+            try:
+                self._store.attach_profile_writer(successor, previous=writer)
+            except BaseException:
+                successor.close()
+                raise
+            self._profile_writer = writer = successor
         if not str(os.environ.get("REVERSE_AGENT_PROJECT_REGISTRY", "")).strip():
             db_path = getattr(self._task_store, "db_path", "")
             if db_path and str(db_path) != ":memory:":
@@ -3258,7 +2719,9 @@ class CombinedTrustedHost:
                     # Do not publish a healthy host when persisted RUNNING tasks
                     # could not be reconciled. Paused/read-only startup is explicit.
                     raise RuntimeError("trusted_host_startup_reconciliation_failed") from exc
-        except Exception:
+        except BaseException:
+            if writer is not None:
+                writer.close()
             if self._owned_project_registry_env is not None:
                 if os.environ.get("REVERSE_AGENT_PROJECT_REGISTRY") == self._owned_project_registry_env:
                     os.environ.pop("REVERSE_AGENT_PROJECT_REGISTRY", None)
@@ -3283,7 +2746,7 @@ class CombinedTrustedHost:
                 claude_reset_status=self._claude_reset_status,
             )
             self._model_server = ExclusiveThreadingHTTPServer(
-                (self._model_control_host, mcp), mc_handler
+                (self._model_control_host, mcp), track_profile_handler(mc_handler, writer)
             )
             actual_mc_port = self._model_server.server_address[1]
             self.model_control_url = f"http://{self._model_control_host}:{actual_mc_port}"
@@ -3359,9 +2822,15 @@ class CombinedTrustedHost:
             self._pool_monitor = self._build_pool_monitor()
             if os.environ.get("REVERSE_AGENT_MULTI_ACCOUNT_ENABLED") == "1":
                 self._pool_monitor.start()
+            from .project_picker import choose_local_project, choose_version_destination
+            desktop_picker = os.name == "nt" and os.environ.get("REVERSE_AGENT_TRUSTED_CLIENT_UI") == "1"
             task_handler = _task_handler_factory(
                 self._task_store,
                 self._router,
+                desktop_assistants=(self._desktop_assistants
+                                    if os.environ.get("REVERSE_AGENT_TRUSTED_CLIENT_UI") == "1" else None),
+                project_picker=choose_local_project if desktop_picker else None,
+                version_picker=choose_version_destination if desktop_picker else None,
                 allowed_origin=self._allowed_origin,
                 lease_provider=self._lease_provider_factory(),
                 binding_resolver=binding_resolver,
@@ -3387,7 +2856,7 @@ class CombinedTrustedHost:
                 goal_quota_resets=self._goal_quota_resets,
             )
             self._task_server = ExclusiveThreadingHTTPServer(
-                (self._task_api_host, tap), task_handler
+                (self._task_api_host, tap), track_profile_handler(task_handler, writer)
             )
             self._task_server.daemon_threads = True
             actual_task_port = self._task_server.server_address[1]
@@ -3440,7 +2909,9 @@ class CombinedTrustedHost:
                     )
                     self._claude_reset_watcher.start()
         except BaseException:
-            self._cleanup_runtime_resources(close_account_auth=True)
+            # The outer lifecycle owns one public stop call, even when a
+            # partial startup first has to seal and close its own resources.
+            self._stop_profile_generation()
             raise
 
     def _cleanup_runtime_resources(self, *, close_account_auth: bool) -> None:
@@ -3529,8 +3000,40 @@ class CombinedTrustedHost:
                 os.environ.pop("REVERSE_AGENT_PROJECT_REGISTRY", None)
             self._owned_project_registry_env = None
 
+    def _profile_writer_threads(self, actors):
+        threads = {thread for actor in actors for name in ("_thread", "_worker", "_preview_thread")
+                   if isinstance(thread := getattr(actor, name, None), threading.Thread)}
+        coordinator = self._coordinator
+        if coordinator is not None:
+            threads.update(getattr(coordinator, "_batch_threads", {}).copy())
+            workers = getattr(coordinator, "_worker_thread_ids", set()).copy()
+            threads.update(t for t in threading.enumerate() if t.ident in workers)
+        return threads
+
     def stop(self) -> None:
-        self._cleanup_runtime_resources(close_account_auth=True)
+        self._stop_profile_generation()
+
+    def _stop_profile_generation(self) -> None:
+        writer = getattr(self, "_profile_writer", None)
+        actors = tuple(getattr(self, name, None) for name in (
+            "_coordinator", "_pool_monitor", "_pool_verifier", "_supervisor_requests",
+            "_research_loop", "_workspace_reclaimer", "_radar", "_remote_job_broker",
+            "_claude_reset_watcher", "_owner_window_admission",
+        ))
+        if writer is not None:
+            writer.seal()
+            draining = self._profile_writer_threads(actors)
+        try:
+            self._cleanup_runtime_resources(close_account_auth=True)
+        finally:
+            if writer is not None:
+                # Daemon handlers retain their original generation. Other
+                # background producers must drain before same-object reentry.
+                self._profile_draining_threads = (
+                    set(getattr(self, "_profile_draining_threads", ())) | draining
+                    | self._profile_writer_threads(actors)
+                )
+                writer.close()
 
 
 _CACHE_SECONDS = 60.0
@@ -3635,18 +3138,18 @@ def _make_task_store(db_path: str | None) -> TaskStore:
     return TaskStore(db_path=_ensure_db_path(resolved))
 
 
-def _resolve_store_state_path(task_store: TaskStore) -> str:
-    db_path = task_store.db_path
+def _profile_path_for_db(db_path: str | None) -> str:
     if not db_path or db_path == ":memory:":
-        runtime_dir = os.environ.get(
-            "REVERSE_AGENT_TASK_DB_DIR",
-            os.path.join(os.getcwd(), ".platform_v1_runtime"),
-        )
-        os.makedirs(runtime_dir, exist_ok=True)
-        return os.path.join(runtime_dir, "model_setup_state.json")
-    parent = os.path.dirname(os.path.abspath(db_path)) or "."
-    os.makedirs(parent, exist_ok=True)
+        parent = os.environ.get("REVERSE_AGENT_TASK_DB_DIR", os.path.join(os.getcwd(), ".platform_v1_runtime"))
+    else:
+        parent = os.path.dirname(os.path.abspath(db_path)) or "."
     return os.path.join(parent, "model_setup_state.json")
+
+
+def _resolve_store_state_path(task_store: TaskStore) -> str:
+    path = _profile_path_for_db(task_store.db_path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    return path
 
 
 def _git_lines(directory: str | Path, *args: str) -> list[str]:

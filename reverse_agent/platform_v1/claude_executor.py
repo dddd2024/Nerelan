@@ -145,7 +145,7 @@ def probe_claude_code_readiness(exe: str | None = None, *, runner=subprocess.run
 
 def build_claude_argv(cli: str, model: str, sandbox: str, *, relay_mode: bool = False,
                       review_only: bool = False, shell: bool = False, persist: bool = False,
-                      resume: str = "") -> list[str]:
+                      resume: str = "", json_schema: str = "") -> list[str]:
     if sandbox == "read-only":
         tools, mode = (() if review_only else READ_TOOLS), "dontAsk"
     elif sandbox == "workspace-write":
@@ -163,12 +163,13 @@ def build_claude_argv(cli: str, model: str, sandbox: str, *, relay_mode: bool = 
         if not persist or not _THREAD_ID_RE.fullmatch(resume):
             raise ExecutorRuntimeError("claude_code_resume_session_invalid")
     session = ["--resume", resume] if resume else ([] if persist else ["--no-session-persistence"])
+    schema_flags = ["--json-schema", json_schema] if json_schema else []
     return [cli, "-p", "--output-format", "stream-json", "--verbose", *session,
             "--model", validate_claude_model(model, relay_mode=relay_mode), "--restricted", "--strict-mcp-config",
             "--tools", ",".join(tools + (("Bash",) if shell else ())), "--permission-mode", mode,
             *(("--allowedTools", "Bash") if shell else ()),
             # Nobody answers prompts in an unattended run: deny instead of waiting.
-            "--permission-prompts", "none"]
+            "--permission-prompts", "none", *schema_flags]
 
 
 _SANDBOX_ROOT_RE = re.compile(r"[A-Za-z]:[\\/][^'\"\n\r\t]{1,400}")
@@ -296,7 +297,14 @@ class ClaudeCodeExecutor(CodexExecutor):
         gateway = self.gateway_base is not None
         try:
             if gateway:
-                self._relay_env = self._gateway_env()
+                try:
+                    self._relay_env = self._gateway_env()
+                except Exception as exc:
+                    try:
+                        exc.pre_prompt = True
+                    except (AttributeError, TypeError):
+                        pass
+                    raise
             return super().execute_review_prepared(prepared, store, task_id=task_id, prompt=prompt)
         finally:
             self._review_only = False
@@ -313,10 +321,12 @@ class ClaudeCodeExecutor(CodexExecutor):
         # The workspace is the process cwd; the prompt arrives on stdin.
         review_only = bool(getattr(self, "_review_only", False))
         sandboxed = self._codex_sandbox() if not review_only else None
+        resume_id = "" if review_only else getattr(self, "_resume_thread", "")
+        json_schema = "" if (review_only or resume_id) else getattr(self, "_json_schema", "")
         argv = build_claude_argv(prepared.cli_path, self._model_id, self._sandbox, relay_mode=self._namespaced_models,
                                  review_only=review_only, shell=sandboxed is not None,
                                  persist=self.gateway_base is not None,
-                                 resume="" if review_only else getattr(self, "_resume_thread", ""))
+                                 resume=resume_id, json_schema=json_schema)
         if sandboxed is None:
             return argv
         home = getattr(self, "_relay_env", {}).get("CLAUDE_CONFIG_DIR")

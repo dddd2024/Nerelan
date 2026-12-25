@@ -4,6 +4,7 @@ import { explainPaidGateway, runtimeMessage } from "@/lib/runtime-labels";
 /** A short, readable model name: the binding without its gateway prefix. */
 export function modelName(binding?: string): string {
   if (!binding) return "";
+  if (/^codex-auto-[a-f0-9]{64}$/.test(binding)) return "本机账号";
   return binding.replace(/^magpie-/, "").replace(/^opencode-zen-free-/, "").replace(/^coding-/, "");
 }
 
