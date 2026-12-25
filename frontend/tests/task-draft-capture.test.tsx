@@ -40,15 +40,17 @@ function serve(data: object, previewPath = second.path) {
   return calls;
 }
 
-function open(data: object, previewPath = second.path) {
+async function open(data: object, previewPath = second.path) {
   const calls = serve(data, previewPath);
   renderWithProviders(<Routes><Route path="/tasks/:taskId" element={<TaskDetailPage />} /></Routes>,
     { initialEntries: ["/tasks/t"] });
+  // The combined desktop work thread opens on Results, not Changes.
+  await userEvent.click(await screen.findByTestId("right-tab-changes"));
   return calls;
 }
 
 it("distinguishes a bound empty snapshot from unobserved files", async () => {
-  open(detail("FAILED", []));
+  await open(detail("FAILED", []));
   expect(await screen.findByTestId("changes-empty")).toHaveTextContent("中断时快照未记录文件差异");
   expect(document.body).not.toHaveTextContent("暂无文件变更");
 });
@@ -62,7 +64,7 @@ it.each(["missing", "bad count", "bad source", "bad state", "missing alias", "nu
   if (kind === "missing alias") Reflect.deleteProperty(data, "changed_files");
   if (kind === "missing nested id") Reflect.deleteProperty(data.frontend_task, "id");
   if (kind === "null alias") Object.assign(data.frontend_task, { changes: null });
-  open(data);
+  await open(data);
   expect(await screen.findByTestId("changes-empty")).toHaveTextContent("无法确认");
 });
 
@@ -81,17 +83,19 @@ it.each([
 ])("preserves historical rows on alias conflict %#", async (...rows) => {
   const data = detail("FAILED", [file, second]);
   data.frontend_task.changes = rows;
-  open({ ...data, has_local_draft: true, goal_id: "g" });
+  await open({ ...data, has_local_draft: true, goal_id: "g" });
   expect(await screen.findByTestId("changes-panel")).toHaveTextContent("历史记录");
   expect(screen.getByText("second.txt")).toBeVisible();
   expect(document.body).toHaveTextContent("当前文件清单尚待核实");
+  // The recovery link belongs to the Results/Activity pane.
+  await userEvent.click(screen.getByTestId("desktop-pane-activity"));
   expect(screen.getAllByRole("link", { name: "查看可用助手" })[0]).toHaveAttribute("href", "/?goal=g");
 });
 
 it("loads only the selected original index in a blocked snapshot", async () => {
   const data = detail("BLOCKED", [file, second]);
   data.changed_files = [{ ...file, status: "new" }, second];
-  const calls = open(data);
+  const calls = await open(data);
   expect(await screen.findByTestId("changes-panel")).toHaveTextContent("尚未验收");
   expect(calls.some(x => x.includes("changes/"))).toBe(false);
   await userEvent.click(screen.getByTestId("changes-file-second.txt"));
@@ -101,7 +105,7 @@ it("loads only the selected original index in a blocked snapshot", async () => {
 
 it.each([["INTERRUPTED", "已中断"], ["CANCELLED", "已取消"]])("unmounts an expanded preview when polling returns %s", async (status, label) => {
   const data = detail("RUNNING");
-  const calls = open(data);
+  const calls = await open(data);
   await userEvent.click(await screen.findByTestId("changes-file-first.txt"));
   expect(await screen.findByText(/snapshot/)).toBeVisible();
   Object.assign(data, detail(status), { updated_at: "2026-01-01T00:00:03Z" });
@@ -114,7 +118,7 @@ it.each([["INTERRUPTED", "已中断"], ["CANCELLED", "已取消"]])("unmounts an
 }, 7000);
 
 it("keeps the normal completed list without a native capture receipt", async () => {
-  open(detail("READY_FOR_REVIEW"));
+  await open(detail("READY_FOR_REVIEW"));
   const panel = await screen.findByTestId("changes-panel");
   expect(panel).not.toHaveTextContent(/尚未验收|历史记录/);
   expect(screen.getByTestId("changes-file-first.txt")).toBeEnabled();
@@ -127,7 +131,7 @@ it("keeps a legacy Git-quoted row unverified and previews its decoded path at th
   const data = detail("FAILED", [file, quoted]);
   data.frontend_task.changes = [file, decoded];
   Object.assign(data, { change_capture: { state: "unknown", source: null, count: null } });
-  const calls = open(data, decoded.path);
+  const calls = await open(data, decoded.path);
   const panel = await screen.findByTestId("changes-panel");
   expect(panel).toHaveTextContent("历史记录");
   expect(panel).not.toHaveTextContent(quoted.path);
@@ -140,7 +144,7 @@ it("does not trust an unrelated display alias or expose another path's preview",
   const data = detail("BLOCKED", [file, quoted]);
   data.frontend_task.changes = [file, { ...second, path: "另一份.txt" }];
   Object.assign(data.frontend_task.changes[1], { diff: "@@ -0,0 +1 @@\n+snapshot" });
-  const calls = open(data, decoded.path);
+  const calls = await open(data, decoded.path);
   expect(await screen.findByTestId("changes-panel")).toHaveTextContent("历史记录");
   expect(screen.queryByText("另一份.txt")).toBeNull();
   await userEvent.click(screen.getByTestId("changes-file-" + quoted.path));
@@ -152,7 +156,7 @@ it("does not trust an unrelated display alias or expose another path's preview",
 it("uses the stored index for the second file even when the nested list is reversed", async () => {
   const data = detail("FAILED", [file, second]);
   data.frontend_task.changes = [second, file];
-  const calls = open(data);
+  const calls = await open(data);
   const panel = await screen.findByTestId("changes-panel");
   expect(panel).toHaveTextContent("历史记录");
   await userEvent.click(screen.getByTestId("changes-file-second.txt"));
@@ -163,7 +167,7 @@ it("uses the stored index for the second file even when the nested list is rever
 it("does not substitute a decoded alias from another index", async () => {
   const data = detail("FAILED", [file, quoted]);
   data.frontend_task.changes = [decoded, file];
-  open(data);
+  await open(data);
   const panel = await screen.findByTestId("changes-panel");
   expect(panel).toHaveTextContent("历史记录");
   expect(within(panel).queryByText(decoded.path)).toBeNull();

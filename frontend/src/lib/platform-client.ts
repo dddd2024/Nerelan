@@ -1529,6 +1529,16 @@ export async function fetchGoal(goalId: string, signal?: AbortSignal): Promise<P
   return request<PlatformGoal>(`/api/goals/${encodeURIComponent(goalId)}`, { signal });
 }
 
+/** Execution snapshot for the polled Home thread; never includes a quota forecast. */
+export async function fetchGoalSnapshot(goalId: string, signal?: AbortSignal): Promise<PlatformGoal & { quota_fit: null }> {
+  if (isMock()) {
+    const goal = mockGoals.find((item) => item.id === goalId);
+    if (!goal) throw new PlatformClientError(404, "goal not found", "not_found");
+    return { ...goal, quota_fit: null };
+  }
+  return request<PlatformGoal & { quota_fit: null }>(`/api/goals/${encodeURIComponent(goalId)}/snapshot`, { signal });
+}
+
 export function submitGoalRevision(goal: Pick<PlatformGoal, "id" | "revision">, action: "amend" | "plan", input: object) {
   return request<PlatformGoal>(`/api/goals/${encodeURIComponent(goal.id)}/${action}`, {
     method: "POST", body: JSON.stringify({ ...input, expected_revision: goal.revision }),
