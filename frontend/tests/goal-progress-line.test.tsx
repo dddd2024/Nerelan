@@ -57,6 +57,7 @@ const navigate = vi.fn();
 vi.mock("react-router", async (actual) => ({ ...(await actual<typeof import("react-router")>()), useNavigate: () => navigate }));
 vi.mock("@/hooks/use-platform", () => ({ useGoals: () => ({ data: GOALS }) }));
 vi.mock("@/hooks/use-tasks", () => ({ useTasks: () => ({ data: [], isLoading: false, isError: false }) }));
+vi.mock("@/hooks/use-projects", () => ({ useRegisteredProjects: () => ({ data: [], canChooseLocal: false }) }));
 
 describe("search finds goals", () => {
   it("lists one entry per issue and opens the goal", async () => {
@@ -75,6 +76,6 @@ describe("search finds goals", () => {
 
     await userEvent.clear(screen.getByTestId("task-search-input"));
     await userEvent.type(screen.getByTestId("task-search-input"), "不存在的词");
-    expect(screen.getByTestId("conversation-panel-empty")).toHaveTextContent("没有匹配的目标或任务。");
+    expect(screen.getByTestId("conversation-panel-empty")).toHaveTextContent("没有匹配的项目、目标或任务。");
   });
 });

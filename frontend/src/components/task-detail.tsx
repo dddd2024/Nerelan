@@ -77,8 +77,15 @@ function renderWorkspacePane(
     case "activity":
       return <ActivityStream events={task.activity} />;
     case "changes":
-      return <ChangesPanel key={task.id} changes={task.changes} taskId={task.id}
-        version={savedLocalDelivery(task)?.commitSha ?? task.updatedAt} />;
+      return <ChangesPanel
+        key={task.id}
+        changes={task.changes}
+        taskId={task.id}
+        version={savedLocalDelivery(task)?.commitSha ?? task.updatedAt}
+        taskState={task.state}
+        failureClassification={task.failureClassification || task.blocker}
+        hasLocalDraft={task.hasLocalDraft}
+      />;
     case "evidence":
       return <EvidencePanel evidence={task.evidence} />;
     case "authority":
@@ -293,6 +300,16 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
         ? "只读分析完成（未修改工作区文件）"
         : "已完成（无文件改动）")
     : `停下了：${taskBlockerCopy(displayTask.blocker || displayTask.failureClassification) || state.label}`;
+  const interruptedEmptyChanges = !taskOk && changedPaths.length === 0 && Boolean(
+    displayTask.hasLocalDraft
+    || ["INTERRUPTED", "FAILED", "FAILED_TERMINAL", "BLOCKED", "BLOCKED_EXTERNAL"].includes(displayTask.state)
+    || /timeout|interrupt|stall/i.test(displayTask.failureClassification || displayTask.blocker || ""),
+  );
+  const taskWhatDetail = taskOk
+    ? (readOnlyTask && changedPaths.length === 0 ? "已输出分析结果，工作区保持干净。" : undefined)
+    : interruptedEmptyChanges
+      ? "未采集到最终文件变更证据（状态未知，不代表工作区没有部分修改）；重试前请在右侧“变更文件”或保留的工作区核查。"
+      : undefined;
   const taskVerification = trialSummary
     ?? (displayTask.validationCommandId
       ? `${displayTask.validationCommandId} · ${validationStatusLabel(displayTask.validationExitCode)}`
@@ -314,7 +331,7 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
             testId="task-settlement-card"
             tone={taskOk ? "ok" : displayTask.backendStatus === "CANCELLED" ? "warn" : "error"}
             whatTitle={taskWhatTitle}
-            whatDetail={taskOk ? (readOnlyTask && changedPaths.length === 0 ? "已输出分析结果，工作区保持干净。" : undefined) : undefined}
+            whatDetail={taskWhatDetail}
             verification={taskVerification}
             executor={displayTask.executor}
             model={displayTask.bindingRef || displayTask.modelProfileId}

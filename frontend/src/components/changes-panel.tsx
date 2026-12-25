@@ -10,6 +10,9 @@ interface ChangesPanelProps {
   changes: ChangedFile[];
   taskId?: string;
   version?: string;
+  taskState?: string;
+  failureClassification?: string;
+  hasLocalDraft?: boolean;
 }
 
 const STATUS_META: Record<
@@ -80,17 +83,29 @@ function FileChanges({ taskId, index, path, version }: {
   </div>;
 }
 
-export function ChangesPanel({ changes, taskId, version }: ChangesPanelProps) {
+export function ChangesPanel({ changes, taskId, version, taskState, failureClassification, hasLocalDraft }: ChangesPanelProps) {
   const [open, setOpen] = useState<Record<string, boolean>>({});
 
   if (changes.length === 0) {
+    const interruptedOrTimeout = Boolean(
+      hasLocalDraft
+      || (taskState && ["INTERRUPTED", "FAILED", "FAILED_TERMINAL", "BLOCKED", "BLOCKED_EXTERNAL"].includes(taskState))
+      || (failureClassification && /timeout|interrupt|stall/i.test(failureClassification)),
+    );
     return (
       <div
-        className="flex flex-col items-center justify-center h-full p-6 gap-3 text-center"
+        className="flex flex-col items-center justify-center h-full p-6 gap-2.5 text-center"
         data-testid="changes-empty"
       >
         <FileOutput className="h-8 w-8 text-ra-text-tertiary" />
-        <p className="text-sm text-ra-text-secondary">暂无文件变更。</p>
+        <p className="text-sm font-medium text-ra-text-secondary">
+          {interruptedOrTimeout ? "变更证据未采集或状态未知" : "暂无文件变更。"}
+        </p>
+        {interruptedOrTimeout ? (
+          <p className="max-w-sm text-xs leading-5 text-ra-text-tertiary">
+            任务在完成前超时、中断或失败，当前无法确认工作区是否已有部分未提交修改；请在重试前先核查保留的工作区。
+          </p>
+        ) : null}
       </div>
     );
   }

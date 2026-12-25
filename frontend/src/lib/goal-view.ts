@@ -95,6 +95,9 @@ export function goalState(goal: Pick<PlatformGoal, "status" | "task_links">): Go
   if (goal.status === "INVALIDATED") {
     return { key: "cancelled", group: "ended", label: "已作废", detail: "目标已被新版本取代", tone: "idle" };
   }
+  if ((goal.status as string) === "CANCELLED") {
+    return { key: "cancelled", group: "ended", label: "已取消", detail: "这个目标已取消，不会再执行", tone: "idle" };
+  }
   if (goal.status === "SUPERSEDED") {
     return { key: "cancelled", group: "ended", label: "来源 Issue 已关闭", detail: "执行记录仍可查看", tone: "idle" };
   }

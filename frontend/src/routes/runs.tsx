@@ -901,7 +901,13 @@ export function RunsPage() {
   const requestedTaskId = searchParams.get("task") ?? "";
   const requestedGoalId = searchParams.get("goal")?.trim() ?? "";
   const navigation = useHistoryCursor();
-  const runsQuery = useQuery({ queryKey: ["runs", "history", navigation.cursor], queryFn: () => fetchRunsPage({ cursor: navigation.cursor }), staleTime: 2_000, refetchInterval: 4_000 });
+  const runsQuery = useQuery({
+    queryKey: ["runs", "history", navigation.cursor],
+    queryFn: () => fetchRunsPage({ cursor: navigation.cursor }),
+    staleTime: 2_000,
+    refetchInterval: 4_000,
+    refetchOnReconnect: true,
+  });
   const runs = runsQuery.data?.items ?? [];
   // History is server-paginated. Do not pretend the current page contains
   // every attempt of a Goal or collapse distinct historical Task IDs.
@@ -914,12 +920,22 @@ export function RunsPage() {
     enabled: Boolean(requestedTaskId),
     staleTime: 2_000,
     refetchInterval: requestedTaskId ? 4_000 : false,
+    refetchOnReconnect: true,
   });
   const selectedRun = selectedQuery.data?.task_id === requestedTaskId
     && (!requestedGoalId || selectedQuery.data.goal_id === requestedGoalId)
     ? selectedQuery.data : undefined;
   const selectedGoalMismatch = Boolean(requestedGoalId && selectedQuery.data
     && selectedQuery.data.task_id === requestedTaskId && selectedQuery.data.goal_id !== requestedGoalId);
+  const runsOffline = runsQuery.fetchStatus === "paused";
+  const selectedOffline = Boolean(requestedTaskId) && selectedQuery.fetchStatus === "paused";
+  const goalTitleMatch = requestedGoalId
+    ? (selectedRun?.goal_title || visibleRuns.find((run) => run.goal_title)?.goal_title || "").trim()
+    : "";
+  const goalScopeLabel = goalTitleMatch
+    ? cleanIssueTitle(displayTitle(goalTitleMatch, 120))
+    : requestedGoalId;
+  const hasNextPage = Boolean(runsQuery.data?.next_cursor);
 
   return (
     <PageSurface data-testid="runs-page">
@@ -951,16 +967,23 @@ export function RunsPage() {
         }
       />
       {requestedGoalId && (
-        <section className="mb-4 flex flex-wrap items-center gap-3 text-xs text-ra-text-secondary"
+        <section className="mb-4 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border border-ra-border/60 bg-ra-light/40 px-3 py-2 text-xs text-ra-text-secondary"
                  aria-label="目标运行筛选" data-testid="runs-goal-filter">
-          <span>目标 {requestedGoalId} · 当前页 {visibleRuns.length} 条关联运行</span>
+          <span className="min-w-0 break-words font-medium text-ra-text" title={requestedGoalId}>
+            目标：{goalScopeLabel} · 当前页 {visibleRuns.length} 条关联运行
+          </span>
           <span className="text-ra-text-tertiary">仅筛选当前已加载页面，未跨页汇总</span>
           <Link to="/runs" className="underline hover:text-ra-text">查看全部运行</Link>
         </section>
       )}
       {requestedTaskId && (
         <section aria-label="选中运行" className="mb-6">
-          {selectedQuery.isPending && <LoadingState label="正在加载选中运行…" />}
+          {selectedOffline && selectedQuery.data === undefined && (
+            <p role="status" data-testid="runs-selected-offline" className="rounded-xl border border-ra-border bg-ra-light/50 px-4 py-3 text-xs text-ra-text-secondary">
+              当前处于离线状态，已暂停读取选中运行；恢复联网后会自动继续加载。
+            </p>
+          )}
+          {selectedQuery.isPending && !selectedOffline && <LoadingState label="正在加载选中运行…" />}
           {selectedQuery.isError && <ErrorState
             title={selectedRun ? "运行更新失败，显示上次内容" : "选中运行加载失败"}
             error={selectedQuery.error}
@@ -975,19 +998,42 @@ export function RunsPage() {
         </section>
       )}
       {!(runsQuery.isError && runsQuery.data === undefined && !navigation.hasPrevious) && (
-        <HistoryPagination navigation={navigation} count={runsQuery.data?.items.length} total={runsQuery.data?.total} nextCursor={runsQuery.data?.next_cursor} loading={runsQuery.isFetching} />
+        <HistoryPagination
+          navigation={navigation}
+          count={runsQuery.data?.items.length}
+          total={runsQuery.data?.total}
+          totalLabel={requestedGoalId ? "全局共" : "共"}
+          nextCursor={runsQuery.data?.next_cursor}
+          loading={runsQuery.isFetching || runsOffline}
+        />
+      )}
+      {runsOffline && runsQuery.data !== undefined && (
+        <p role="status" data-testid="runs-offline-stale" className="mb-3 rounded-xl border border-ra-border bg-ra-light/50 px-3.5 py-2 text-xs text-ra-text-secondary">
+          当前处于离线状态，显示已缓存的记录；恢复联网后会自动更新。
+        </p>
       )}
       {runsQuery.isError && <ErrorState
         title={runsQuery.data === undefined ? "暂时无法加载 Agent 运行。" : "运行列表更新失败，显示上次内容"}
         error={runsQuery.error}
         onRetry={() => void runsQuery.refetch()}
       />}
-      {runsQuery.isPending && <div data-testid="runs-loading"><LoadingState label="正在加载 Agent 运行…" /></div>}
+      {runsQuery.isPending && (
+        runsOffline ? (
+          <div role="status" aria-live="polite" data-testid="runs-offline" className="rounded-2xl border border-dashed border-ra-border px-4 py-10 text-center text-sm text-ra-text-secondary">
+            <p className="font-medium text-ra-text">当前处于离线状态，读取已暂停</p>
+            <p className="mt-1 text-xs text-ra-text-tertiary">这不代表没有运行记录；恢复联网后会自动继续加载。</p>
+          </div>
+        ) : (
+          <div data-testid="runs-loading"><LoadingState label="正在加载 Agent 运行…" /></div>
+        )
+      )}
       {runsQuery.data !== undefined && <ul className="space-y-2" data-testid="runs-list">
         {visibleRuns.filter((run) => run.task_id !== requestedTaskId).map((run) => <RunCard key={run.task_id} run={run} />)}
         {requestedGoalId && visibleRuns.length === 0 && !requestedTaskId ? (
-          <li data-testid="runs-goal-page-empty" className="py-6 text-center text-sm text-ra-text-secondary">
-            当前页没有该目标的运行；可以继续翻页查找，不能据此判定历史记录不存在。
+          <li data-testid="runs-goal-page-empty" className="rounded-2xl border border-dashed border-ra-border px-4 py-6 text-center text-sm text-ra-text-secondary">
+            {hasNextPage
+              ? "当前页没有该目标的运行；可以继续翻页查找，不能据此判定历史记录不存在。"
+              : "当前已是最后一页，这一页没有该目标的关联运行记录。"}
           </li>
         ) : null}
         {runs.length === 0 && !requestedGoalId && !requestedTaskId ? <li className="rounded-2xl border border-dashed border-ra-border py-12 text-center text-sm text-ra-text-tertiary">{runsQuery.data.total === 0 ? "还没有 Agent 运行记录。" : "这一页没有 Agent 运行记录。"}</li> : null}

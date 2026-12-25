@@ -17,6 +17,7 @@ import {
 interface TaskCardProps {
   task: Task;
   compact?: boolean;
+  onSelect?: (taskId: string) => void;
 }
 
 /**
@@ -41,7 +42,7 @@ interface TaskCardProps {
  * git_provider/selected_repository.
  * License: MIT (inherited from OpenHands)
  */
-export function TaskCard({ task }: TaskCardProps) {
+export function TaskCard({ task, onSelect }: TaskCardProps) {
   const state = runStateStyle(task.state);
   const risk = riskTierStyle(task.riskTier);
   // A finished run still needs a decision in the inbox. Use a hollow
@@ -61,6 +62,7 @@ export function TaskCard({ task }: TaskCardProps) {
     <Link
       to={`/tasks/${task.id}`}
       data-testid={`task-card-${task.id}`}
+      onClick={() => onSelect?.(task.id)}
       className={cn(
         "@container block border-b border-ra-border/70 px-1 py-3 last:border-b-0 sm:px-3",
         "transition-colors hover:bg-ra-tertiary focus:outline-none",
