@@ -1,7 +1,8 @@
 import { FunctionalValidationView } from "@/components/functional-validation";
-import { useEffect, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Link } from "react-router";
 import {
+  Activity,
   BarChart2,
   ChevronRight,
   ExternalLink,
@@ -45,8 +46,6 @@ import {
 } from "@/lib/format";
 import { profileToPolicy } from "@/lib/profile-mapper";
 import type { PolicyContract, Task } from "@/types";
-import { AgentCanvasWorkbenchFrame } from "@/vendor/agent-canvas-v1.6.1/agent-canvas-workbench-frame";
-import { ResizeHandle } from "@/vendor/agent-canvas-v1.6.1/resize-handle";
 
 type WorkspacePane = "changes" | "evidence" | "authority";
 type MobilePane = "activity" | WorkspacePane;
@@ -61,11 +60,9 @@ const RIGHT_TABS: {
   { id: "authority", label: "授权", icon: ShieldCheck },
 ];
 
-interface RightPanelProps {
-  rightTab: WorkspacePane;
-  setRightTab: (tab: WorkspacePane) => void;
-  displayTask: Task;
-  policy: ReturnType<typeof profileToPolicy>;
+function rawStop(task: Task) {
+  return task.backendStatus === "INTERRUPTED" || task.backendStatus === "CANCELLED"
+    ? task.backendStatus : undefined;
 }
 
 function renderWorkspacePane(
@@ -78,6 +75,8 @@ function renderWorkspacePane(
       return <ActivityStream events={task.activity} />;
     case "changes":
       return <ChangesPanel key={task.id} changes={task.changes} taskId={task.id}
+        draftCapture={rawStop(task) ? "unknown" : task.draftCapture}
+        previewUnavailable={Boolean(rawStop(task))}
         version={savedLocalDelivery(task)?.commitSha ?? task.updatedAt} />;
     case "evidence":
       return <EvidencePanel evidence={task.evidence} />;
@@ -86,131 +85,82 @@ function renderWorkspacePane(
   }
 }
 
-/** Right-side navigation and content for the desktop two-pane workspace. */
-function RightPanelTabList({
-  rightTab,
-  setRightTab,
-}: Pick<RightPanelProps, "rightTab" | "setRightTab">) {
+/** Centered, output-first workspace adapted from #2077's tabbed work thread.
+ * Mount only the selected panel: file previews remain on demand.
+ */
+function DesktopWorkThread({ task, policy, summary }: {
+  task: Task;
+  policy: ReturnType<typeof profileToPolicy>;
+  summary: ReactNode;
+}) {
+  const panes: { id: MobilePane; label: string; icon: React.ComponentType<React.SVGProps<SVGSVGElement>> }[] = [
+    { id: "activity", label: "执行记录", icon: Activity },
+    ...RIGHT_TABS,
+  ];
+  const [active, setActive] = useState<MobilePane>("activity");
+  const tabsRef = useRef<HTMLDivElement>(null);
+  const scrollRef = useRef<HTMLDivElement>(null);
+  const offsets = useRef<Partial<Record<MobilePane, number>>>({});
+  useLayoutEffect(() => {
+    if (scrollRef.current) scrollRef.current.scrollTop = offsets.current[active] ?? 0;
+  }, [active]);
+  const select = (id: MobilePane, focus = false) => {
+    if (id !== active && scrollRef.current) offsets.current[active] = scrollRef.current.scrollTop;
+    setActive(id);
+    if (focus) tabsRef.current?.querySelector<HTMLButtonElement>(`#desktop-tab-${id}`)?.focus();
+  };
   return (
-    <div
-      role="tablist"
-      aria-label="工作区分区"
-      className="flex min-h-10 items-center gap-0.5 px-1.5"
-    >
-      {RIGHT_TABS.map((tab) => {
-        const TabIcon = tab.icon;
-        const selected = rightTab === tab.id;
-        return (
-          <button
-            key={tab.id}
-            type="button"
-            role="tab"
-            id={`tab-${tab.id}`}
-            aria-selected={selected}
-            aria-controls={`tabpanel-${tab.id}`}
-            tabIndex={selected ? 0 : -1}
-            onClick={() => setRightTab(tab.id)}
-            className={cn(
-              "flex h-8 items-center gap-1.5 rounded-md px-2.5 text-sm font-medium",
-              "focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent",
-              selected
-                ? "bg-ra-tertiary text-ra-text"
-                : "text-ra-text-tertiary hover:text-ra-text hover:bg-ra-tertiary/50",
-            )}
-            data-testid={`right-tab-${tab.id}`}
-          >
-            <TabIcon className="h-4 w-4" aria-hidden="true" />
-            <span>{tab.label}</span>
+    <div className="flex min-h-0 flex-1 flex-col" data-testid="desktop-work-thread">
+      <div ref={tabsRef} role="tablist" aria-label="任务工作区"
+        className="mx-auto flex w-full max-w-[960px] shrink-0 items-center gap-5 border-b border-ra-border px-6">
+        {panes.map(({ id, label, icon: Icon }, index) => (
+          <button key={id} type="button" role="tab" id={`desktop-tab-${id}`}
+            aria-controls={`desktop-panel-${id}`} aria-selected={active === id}
+            tabIndex={active === id ? 0 : -1}
+            data-testid={id === "activity" ? "desktop-pane-activity" : `right-tab-${id}`}
+            onClick={() => select(id)}
+            onKeyDown={(event) => {
+              const count = panes.length;
+              const target = event.key === "Home" ? 0 : event.key === "End" ? count - 1
+                : event.key === "ArrowLeft" ? (index + count - 1) % count
+                  : event.key === "ArrowRight" ? (index + 1) % count : -1;
+              if (target >= 0) { event.preventDefault(); select(panes[target].id, true); }
+            }}
+            className={cn("inline-flex min-h-11 items-center gap-2 border-b-2 px-1 text-sm font-medium focus-visible:ring-2 focus-visible:ring-ra-accent",
+              active === id ? "border-ra-accent text-ra-text" : "border-transparent text-ra-text-secondary hover:text-ra-text")}>
+            <Icon className="h-4 w-4" aria-hidden="true" />{label}
           </button>
-        );
-      })}
-    </div>
-  );
-}
-
-function RightPanelContent({
-  rightTab,
-  displayTask,
-  policy,
-}: Omit<RightPanelProps, "setRightTab">) {
-  return (
-    <div
-      role="tabpanel"
-      id={`tabpanel-${rightTab}`}
-      aria-labelledby={`tab-${rightTab}`}
-      className="h-full overflow-y-auto custom-scrollbar"
-      data-testid="right-panel-content"
-      data-active-pane={rightTab}
-    >
-      <div className="p-4">
-        {renderWorkspacePane(rightTab, displayTask, policy)}
+        ))}
+      </div>
+      <div ref={scrollRef} className="min-h-0 flex-1 overflow-y-auto custom-scrollbar"
+        data-testid="work-thread-scroll">
+        <div className="mx-auto w-full max-w-[960px] px-6 pb-10 pt-5">
+          {panes.map(({ id }) => <section key={id} role="tabpanel"
+            id={`desktop-panel-${id}`} aria-labelledby={`desktop-tab-${id}`}
+            hidden={id !== active}
+            data-testid={id === active ? "right-panel-content" : undefined}
+            data-active-pane={id === active ? id : undefined}>
+            {/* Keep the existing stop confirmation/mutation observer mounted when
+                inspecting another tab; only previews and other panes are on demand. */}
+            {id === "activity" ? summary : null}
+            {id === active ? renderWorkspacePane(id, task, policy) : null}
+          </section>)}
+        </div>
       </div>
     </div>
   );
 }
 
-/**
- * OpenHands ConversationMain + root-layout adaptation for task detail.
- *
- * Desktop (1024px+): resizable Activity / secondary-workspace split.
- * Mobile and tablet (<1024px): one reversible selector controlling exactly
- * one of Activity, Changed Files, Evidence and Authority.
- */
 export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps) {
-  const [rightTab, setRightTab] = useState<WorkspacePane>("changes");
   const [mobilePane, setMobilePane] = useState<MobilePane>("activity");
   const [customEditorOpen, setCustomEditorOpen] = useState(false);
   const [editorPolicy, setEditorPolicy] = useState<PolicyContract | null>(null);
-  const [leftWidth, setLeftWidth] = useState(55);
-  const [isDragging, setIsDragging] = useState(false);
 
   const breakpoint = useBreakpoint();
   const isDesktop = breakpoint === "desktop";
-  const splitContainerRef = useRef<HTMLDivElement>(null);
   const platformStatus = usePlatformStatus();
   const { data: projects, canChooseLocal } = useRegisteredProjects();
   const publication = usePublishTask(task?.id ?? "");
-
-  useEffect(() => {
-    if (!isDragging) return;
-
-    const handleMouseMove = (event: MouseEvent) => {
-      const splitContainer = splitContainerRef.current;
-      if (!splitContainer) return;
-      const rect = splitContainer.getBoundingClientRect();
-      if (rect.width <= 0) return;
-      setLeftWidth(clampWidth(((event.clientX - rect.left) / rect.width) * 100));
-    };
-    const stopDragging = () => setIsDragging(false);
-
-    document.addEventListener("mousemove", handleMouseMove);
-    document.addEventListener("mouseup", stopDragging);
-    return () => {
-      document.removeEventListener("mousemove", handleMouseMove);
-      document.removeEventListener("mouseup", stopDragging);
-    };
-  }, [isDragging]);
-
-  const handleResizeKeyDown = (event: React.KeyboardEvent<HTMLDivElement>) => {
-    switch (event.key) {
-      case "ArrowLeft":
-        setLeftWidth((width) => clampWidth(width - 5));
-        event.preventDefault();
-        break;
-      case "ArrowRight":
-        setLeftWidth((width) => clampWidth(width + 5));
-        event.preventDefault();
-        break;
-      case "Home":
-        setLeftWidth(30);
-        event.preventDefault();
-        break;
-      case "End":
-        setLeftWidth(80);
-        event.preventDefault();
-        break;
-    }
-  };
 
   const displayTask = task ?? null;
 
@@ -238,7 +188,11 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
     );
   }
 
-  const state = runStateStyle(displayTask.state);
+  const stop = rawStop(displayTask);
+  const state = stop
+    ? { ...runStateStyle("CANCELLED"), label: stop === "INTERRUPTED" ? "已中断" : "已取消" }
+    : runStateStyle(displayTask.state);
+  const nextAction = stop && displayTask.nextAction === "Waiting for executor dispatch" ? "" : displayTask.nextAction;
   const risk = riskTierStyle(displayTask.riskTier);
   const policy = profileToPolicy(displayTask.permissionProfile);
   const autonomy = platformStatus.data?.autonomy;
@@ -269,9 +223,10 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
     !displayTask.draftPr &&
     activeWindow && !platformStatus.isError && !localProject;
 
-  const stateDotColor = state.dot;
+  const awaitingReview = !stop && ["READY_FOR_HUMAN", "READY_FOR_REVIEW"].includes(displayTask.state);
+  const stateDotColor = awaitingReview ? "bg-ra-status-warning" : state.dot;
   const objective = displayObjective(displayTask.title);
-  const checkAssistant = displayTask.hasLocalDraft || displayTask.nextAction === "Check assistant";
+  const checkAssistant = displayTask.hasLocalDraft || nextAction === "Check assistant";
   const goalHref = displayTask.goalId
     ? `/?goal=${encodeURIComponent(displayTask.goalId)}` : undefined;
   const isTerminalTask = [
@@ -286,7 +241,7 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
   ].includes(displayTask.state) || displayTask.backendStatus === "CANCELLED";
   const readOnlyTask = isReadOnlyAnalysisRequest(displayTask.title);
   const taskOk = ["READY_FOR_HUMAN", "READY_FOR_REVIEW", "COMPLETED"].includes(displayTask.state);
-  const taskWhatTitle = taskOk
+  const taskWhatTitle = stop && !displayTask.blocker && !displayTask.failureClassification ? state.label : taskOk
     ? (changedPaths.length > 0
       ? `完成：改了 ${changedPaths.length} 个文件`
       : readOnlyTask
@@ -307,13 +262,13 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
     <section
       aria-label="任务摘要"
       data-testid="task-thread-summary"
-      className="mb-4 flex flex-col gap-2 rounded-xl border border-ra-border bg-ra-light px-3.5 py-3"
+      className="mb-5 flex flex-col gap-3 border-b border-ra-border pb-4"
     >
         {isTerminalTask && (
           <SettlementCard
             testId="task-settlement-card"
-            tone={taskOk ? "ok" : displayTask.backendStatus === "CANCELLED" ? "warn" : "error"}
-            whatTitle={taskWhatTitle}
+            tone={awaitingReview ? "warn" : taskOk ? "ok" : displayTask.backendStatus === "CANCELLED" ? "warn" : "error"}
+            whatTitle={awaitingReview ? (changedPaths.length > 0 ? `已改 ${changedPaths.length} 个文件，等待审查` : readOnlyTask ? "只读分析完成，等待审查" : "本次执行结束，等待审查（无文件改动）") : taskWhatTitle}
             whatDetail={taskOk ? (readOnlyTask && changedPaths.length === 0 ? "已输出分析结果，工作区保持干净。" : undefined) : undefined}
             verification={taskVerification}
             executor={displayTask.executor}
@@ -328,8 +283,10 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
           />
         )}
         {displayTask.desktopStop && <StopLocalTask key={displayTask.id} taskId={displayTask.id} state={displayTask.desktopStop} />}
-        {displayTask.hasLocalDraft && <p className="text-sm text-ra-text">
-          已保留本次未完成的改动。可在“变更文件”里逐行查看，或返回原需求，让助手接着修改。
+        {displayTask.hasLocalDraft && !stop && <p className="text-sm text-ra-text">
+          {displayTask.draftCapture === "captured_partial"
+            ? "已保留本次未完成的改动。可在“变更文件”里逐行查看，或返回原需求，让助手接着修改。"
+            : "已保留草稿，可返回原需求继续；当前文件清单尚待核实。"}
         </p>}
         {objective ? (
           <details className="group" data-testid="task-objective-disclosure">
@@ -360,10 +317,10 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
       >
         <div className="flex items-baseline gap-1.5">
           <dt className="text-ra-text-tertiary">下一步：</dt>
-          <dd title={displayTask.nextAction} className="text-ra-text-secondary">
+          <dd title={nextAction} className="text-ra-text-secondary">
             {checkAssistant && goalHref
               ? <Link to={goalHref} className="text-ra-accent underline underline-offset-2">查看可用助手</Link>
-              : trialSummary ? (saved ? "打开试用，确认未测的部分" : "查看上次试用结果") : taskActionCopy(displayTask.nextAction)}
+              : trialSummary ? (saved ? "打开试用，确认未测的部分" : "查看上次试用结果") : taskActionCopy(nextAction)}
           </dd>
         </div>
         <div className="flex items-baseline gap-1.5">
@@ -408,8 +365,8 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
           />
           <Meta label="执行 ID" value={displayTask.executionId ?? "—"} />
           <Meta label="任务 ID" value={displayTask.id} />
-          {displayTask.nextAction && displayTask.nextAction !== taskActionCopy(displayTask.nextAction) ? (
-            <Meta label="原始下一步" value={displayTask.nextAction} />
+          {nextAction && nextAction !== taskActionCopy(nextAction) ? (
+            <Meta label="原始下一步" value={nextAction} />
           ) : null}
           {displayTask.blocker && displayTask.blocker !== taskBlockerCopy(displayTask.blocker) ? (
             <Meta label="原始阻塞原因" value={displayTask.blocker} />
@@ -429,7 +386,8 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
       data-testid="task-detail"
       className="flex h-full flex-col gap-3 p-3 md:gap-0 md:p-0"
     >
-      <header className={cn("flex flex-col gap-1.5 md:border-b md:border-ra-border md:px-5 md:py-2.5",
+      <header className={cn("flex flex-col gap-1.5 md:border-b md:border-ra-border md:px-6 md:py-4",
+        isDesktop && "mx-auto w-full max-w-[960px] shrink-0",
         offlineApp && "max-h-[70vh] shrink-0 overflow-y-auto")} data-testid="task-detail-header">
       <nav aria-label="任务归属" className="flex items-center gap-2 text-xs text-ra-text-tertiary" data-testid="task-project-context">
         <Link to="/tasks" className="hover:text-ra-text focus-visible:ring-2 focus-visible:ring-ra-accent">任务</Link>
@@ -454,7 +412,7 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
             <div
               className={cn("h-2.5 w-2.5 rounded-full", stateDotColor)}
               aria-label={state.label}
-              title={runtimeTitle(displayTask.state)}
+              title={stop ?? runtimeTitle(displayTask.state)}
             />
           </div>
           <div className="flex items-center gap-2 min-w-0">
@@ -482,8 +440,8 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">
-          <Badge className={cn(state.badge)} dot={state.dot}>
-            <span title={runtimeTitle(displayTask.state)}>{state.label}</span>
+          <Badge className={cn(awaitingReview ? "border-ra-status-warning/30 bg-ra-status-warning/10 text-ra-status-warning" : state.badge)} dot={stateDotColor}>
+            <span title={stop ?? runtimeTitle(displayTask.state)}>{state.label}</span>
           </Badge>
           <Badge className={cn(risk.badge)} dot={risk.dot}>
             {risk.label}
@@ -513,7 +471,7 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
       </div>
 
       <div className="min-w-0">
-        <h1 title={displayTitle(displayTask.title)} className="truncate text-[15px] font-semibold leading-6 text-ra-text">
+        <h1 title={displayTitle(displayTask.title, 300)} className={cn("text-[20px] font-medium leading-7 text-ra-text", isDesktop ? "break-words" : "truncate")}>
           {displayTitle(displayTask.title)}
         </h1>
         {!offlineApp && (displayTask.executor === "codex" || displayTask.executor === "claude_code") && displayTask.state === "READY_FOR_HUMAN" && (
@@ -584,54 +542,7 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
       </header>
 
       {isDesktop ? (
-        <AgentCanvasWorkbenchFrame
-          primaryLabel="执行活动"
-          secondaryLabel="任务工作台"
-          containerRef={splitContainerRef}
-          leftWidth={leftWidth}
-          isDragging={isDragging}
-          primaryHeader={
-            <div className="flex min-w-0 items-center gap-2">
-              <span className="text-sm font-medium text-ra-text">执行活动</span>
-              <span className="text-xs text-ra-text-secondary">
-                {displayTask.activity.length} 条事件
-              </span>
-            </div>
-          }
-          primaryPane={
-            <>
-              {threadSummary}
-              <ActivityStream events={displayTask.activity} />
-            </>
-          }
-          resizeHandle={
-            <ResizeHandle
-              onMouseDown={(event) => {
-                event.preventDefault();
-                setIsDragging(true);
-              }}
-              onKeyDown={handleResizeKeyDown}
-              value={leftWidth}
-              min={30}
-              max={80}
-              controls="desktop-left-panel desktop-right-panel"
-              isDragging={isDragging}
-            />
-          }
-          secondaryTabs={
-            <RightPanelTabList
-              rightTab={rightTab}
-              setRightTab={setRightTab}
-            />
-          }
-          secondaryPane={
-            <RightPanelContent
-              rightTab={rightTab}
-              displayTask={displayTask}
-              policy={policy}
-            />
-          }
-        />
+        <DesktopWorkThread key={displayTask.id} task={displayTask} policy={policy} summary={threadSummary} />
       ) : (
         <div className="flex flex-col flex-1 overflow-hidden">
           <div
@@ -739,10 +650,6 @@ function MobileTab({
       <span>{label}</span>
     </button>
   );
-}
-
-function clampWidth(width: number) {
-  return Math.max(30, Math.min(80, width));
 }
 
 function Meta({ label, value }: { label: string; value: string }) {

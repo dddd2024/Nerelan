@@ -1804,6 +1804,8 @@ class TaskStoreDurableMixin:
         epoch: int,
     ) -> _rs().Task:
         """SQLite-atomic fenced add_evidence."""
+        if category in _rs()._DELIVERY_RESERVED:
+            raise _rs().TaskStoreError("reserved_delivery_evidence")
         cur = self._conn.cursor()
         try:
             cur.execute("BEGIN IMMEDIATE")

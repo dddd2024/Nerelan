@@ -7,12 +7,13 @@ import {
   type GoalPlanInput,
 } from "@/lib/goal-continuation-operation";
 import type { PlatformGoal } from "@/lib/platform-client";
+import { seedGoalReadCaches } from "@/hooks/use-platform";
 
 function writeGoalToCache(
   queryClient: QueryClient,
   goal: PlatformGoal,
 ) {
-  queryClient.setQueryData(["goals", goal.id], goal);
+  seedGoalReadCaches(queryClient, goal);
   queryClient.setQueryData(["goals"], (previous: unknown) => {
     const list = Array.isArray(previous) ? (previous as PlatformGoal[]) : [];
     const found = list.some((entry) => entry.id === goal.id);
