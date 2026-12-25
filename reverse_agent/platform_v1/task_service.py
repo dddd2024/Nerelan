@@ -28,6 +28,7 @@ from typing import Any, Mapping, Sequence
 from urllib.parse import unquote, urlsplit
 import tempfile
 
+from .project_routes import handle_project_post
 from .run_store import (
     DuplicateTaskError,
     InvalidTransitionError,
@@ -769,49 +770,6 @@ class _TaskHandler(BaseHTTPRequestHandler):
                 {"error": "internal task service error"},
             )
 
-    def _choose_local_project(self) -> None:
-        from .repository_workspace import RepositoryWorkspaceError, register_desktop_project
-
-        if self._read_json() or urlsplit(self.path).query:
-            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "project_selection_host_only"})
-            return
-        if self.project_picker is None:
-            self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "project_picker_unavailable"})
-            return
-        if not _PROJECT_PICKER_LOCK.acquire(blocking=False):
-            self._send_json(HTTPStatus.CONFLICT, {"error": "project_picker_busy"})
-            return
-        try:
-            path = self._project_registry_path()
-            choice = self.project_picker()
-            if choice is None:
-                self._send_json(HTTPStatus.OK, {"project": None})
-                return
-            folder, profile = choice
-            if profile:
-                from .repository_workspace import load_project_workspaces
-                from pathlib import Path as _Path
-                try:
-                    resolved = _Path(folder).resolve(strict=True)
-                    existing = load_project_workspaces(path)
-                    if any(
-                        item.repo_dir.resolve() == resolved
-                        and (item.validation_commands or item.validation_profile)
-                        for item in existing.values()
-                    ):
-                        profile = ""
-                except OSError:
-                    pass
-            entry = register_desktop_project(path, folder, profile)
-        except RepositoryWorkspaceError as exc:
-            self._send_json(HTTPStatus.CONFLICT, {"error": exc.code})
-            return
-        finally:
-            _PROJECT_PICKER_LOCK.release()
-        project = entry.to_dict()
-        project.pop("validation_commands")
-        self._send_json(HTTPStatus.OK, {"project": project, "validation_label": entry.validation_label})
-
     def do_POST(self) -> None:  # noqa: N802
         if not self._check_origin():
             return
@@ -834,127 +792,7 @@ class _TaskHandler(BaseHTTPRequestHandler):
                     return
                 self._send_json(HTTPStatus.ACCEPTED, stop_desktop_task(self.control_store, segments[2]))
                 return
-            if len(segments) == 4 and segments[:2] == ["api", "tasks"] and segments[3] == "export-local":
-                from .local_versions import export_local_version
-                from .repository_workspace import RepositoryWorkspaceError
-                payload = self._read_json()
-                if (set(payload) != {"version"} or payload["version"] not in ("saved", "original", "try")
-                        or urlsplit(self.path).query):
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "local_version_invalid"})
-                    return
-                if self.version_picker is None:
-                    self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "project_picker_unavailable"})
-                    return
-                if not _PROJECT_PICKER_LOCK.acquire(blocking=False):
-                    self._send_json(HTTPStatus.CONFLICT, {"error": "project_picker_busy"})
-                    return
-                try:
-                    task = self.store.get_task(segments[2])
-                    if payload["version"] == "try":
-                        from .local_versions import try_local_version
-                        from .project_picker import confirm_trial
-                        result = try_local_version(task, self._project_registry_path(), confirm_trial)
-                    else:
-                        result = export_local_version(task, self._project_registry_path(),
-                                                      payload["version"], self.version_picker)
-                except RepositoryWorkspaceError as exc:
-                    self._send_json(HTTPStatus.CONFLICT, {"error": exc.code})
-                    return
-                finally:
-                    _PROJECT_PICKER_LOCK.release()
-                self._send_json(HTTPStatus.OK, result)
-                return
-            if segments == ["api", "projects", "create-app"]:
-                from .local_apps import create_app
-                from .repository_workspace import RepositoryWorkspaceError
-                payload = self._read_json()
-                if set(payload) != {"operation_id"} or urlsplit(self.path).query:
-                    raise TaskStoreError("app_request_invalid")
-                if self.project_picker is None:
-                    raise TaskStoreError("project_picker_unavailable")
-                try:
-                    entry = create_app(self._project_registry_path(), payload["operation_id"])
-                except RepositoryWorkspaceError as exc:
-                    self._send_json(HTTPStatus.CONFLICT, {"error": exc.code})
-                    return
-                self._send_json(HTTPStatus.OK, {"project": entry.to_dict(), "validation_label": entry.validation_label})
-                return
-            if len(segments) == 4 and segments[:2] == ["api", "tasks"] and segments[3] == "preview-local":
-                from .local_apps import preview_app
-                from .repository_workspace import RepositoryWorkspaceError
-                if self._read_json() or urlsplit(self.path).query or self.version_picker is None:
-                    raise TaskStoreError("app_request_invalid")
-                try:
-                    result = preview_app(self.store.get_task(segments[2]), self._project_registry_path())
-                except RepositoryWorkspaceError as exc:
-                    self._send_json(HTTPStatus.CONFLICT, {"error": exc.code})
-                    return
-                self._send_json(HTTPStatus.OK, result)
-                return
-            if segments == ["api", "projects", "choose-local"]:
-                self._choose_local_project()
-                return
-            if segments == ["api", "projects"]:
-                from .repository_workspace import (
-                    RepositoryWorkspaceError,
-                    normalize_repository_identity,
-                    register_project_workspace,
-                )
-
-                payload = self._read_json()
-                if not isinstance(payload, dict):
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_json_object"})
-                    return
-                # Never accept arbitrary shell validation_commands from HTTP clients (AGENTS.md).
-                if payload.get("validation_commands") or "validation_profile" in payload:
-                    self._send_json(
-                        HTTPStatus.FORBIDDEN,
-                        {"error": "validation_commands_host_config_only"},
-                    )
-                    return
-                try:
-                    reg_path = self._project_registry_path()
-                    repo_id = normalize_repository_identity(str(payload.get("repository") or ""))
-                    entry = register_project_workspace(
-                        reg_path,
-                        repository=repo_id,
-                        repo_dir=str(payload.get("repo_dir") or ""),
-                        mode=str(payload.get("mode") or "local"),
-                        default_branch=str(payload.get("default_branch") or ""),
-                        create_only=True,
-                    )
-                except ValueError:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "repository_workspace_mismatch"})
-                    return
-                except RepositoryWorkspaceError as exc:
-                    status = HTTPStatus.CONFLICT if exc.code == "project_already_registered" else HTTPStatus.BAD_REQUEST
-                    self._send_json(status, {"error": exc.code})
-                    return
-                self._send_json(HTTPStatus.OK, {"project": entry.to_dict()})
-                return
-            if segments == ["api", "projects", "unregister"]:
-                from .repository_workspace import (
-                    RepositoryWorkspaceError,
-                    normalize_repository_identity,
-                    unregister_project_workspace,
-                )
-
-                payload = self._read_json()
-                if not isinstance(payload, dict):
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_json_object"})
-                    return
-                try:
-                    reg_path = self._project_registry_path()
-                    repo_id = normalize_repository_identity(str(payload.get("repository") or ""))
-                    removed = unregister_project_workspace(reg_path, repo_id, from_client=True)
-                except ValueError:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "repository_workspace_mismatch"})
-                    return
-                except RepositoryWorkspaceError as exc:
-                    protected = exc.code in {"github_project_unregister_host_config_only", "host_configured_project_unregister_forbidden"}
-                    self._send_json(HTTPStatus.FORBIDDEN if protected else HTTPStatus.BAD_REQUEST, {"error": exc.code})
-                    return
-                self._send_json(HTTPStatus.OK, {"removed": removed})
+            if handle_project_post(self, segments, _PROJECT_PICKER_LOCK):
                 return
             if len(segments) == 4 and segments[:2] == ["api", "tasks"] and segments[3] == "delivery-recovery":
                 from .delivery_recovery import recover
