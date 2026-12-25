@@ -397,6 +397,7 @@ export function GoalExecutionTrack({ steps, plan, roles, observationFresh, obser
       </div>}
       {rows.length === 0 ? <p className="track-empty">暂未记录计划步骤。</p> : (
         mapMode && graph ? (
+          // eslint-disable-next-line jsx-a11y/no-noninteractive-tabindex -- Keep the named overflow region keyboard-focusable for native horizontal scrolling.
           <div className="track-graph-scroll" data-map-layout="compact" role="region" aria-label="计划依赖地图（可横向滚动）" tabIndex={0}>
             <div className="track-graph" style={{width:"100%",minWidth:graphWidth,height:graphHeight}}>
               {Array.from({length:graph.cols},(_,col)=><div key={col} className="track-map-ruler" style={{
