@@ -972,6 +972,11 @@ def test_checkout_revision_blocks_stale_reuse_and_config_repair(tmp_path: Path) 
     env["REVERSE_AGENT_TASK_DB_DIR"] = str(tmp_path / "task-db")
     env["GIT_CONFIG_GLOBAL"] = str(tmp_path / "empty.gitconfig")
     env["GIT_CONFIG_NOSYSTEM"] = "1"
+    # A second PATH match must not turn git.exe into an array of command paths.
+    later_git = tmp_path / "later-git"
+    later_git.mkdir()
+    (later_git / "git.exe").touch()
+    env["PATH"] += os.pathsep + str(later_git)
     pid_file = repo / ".platform_v1_runtime" / "devup_pids.json"
 
     def commit(root: Path, value: str) -> str:

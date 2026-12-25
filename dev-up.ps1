@@ -271,7 +271,7 @@ function Get-HostCheckout {
   if ($env:GIT_DIR -or $env:GIT_WORK_TREE -or $env:GIT_INDEX_FILE -or $env:GIT_COMMON_DIR) { return $unknown }
   try {
     if (-not (Test-Path -LiteralPath (Join-Path $repoDir ".git"))) { return $unknown }
-    $gitExe = (Get-Command git.exe -CommandType Application -ErrorAction Stop).Source
+    $gitExe = (Get-Command git.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
     if (-not $gitExe) { return $unknown }
     $options = @("--no-optional-locks", "-C", $repoDir, "-c", "core.fsmonitor=false")
     $root = & $gitExe @options rev-parse --is-inside-work-tree --show-prefix 2>$null
