@@ -1,4 +1,4 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   fetchGoal,
   PlatformClientError,
@@ -127,11 +127,38 @@ export function useGoalTimeline(goalId: string | undefined) {
   });
 }
 
+const rejectedGoalRetryRevisionsKey = ["goal-step-retry-rejected-revisions"] as const;
+type RejectedGoalRetryRevisions = ReadonlyMap<string, number>;
+
+export function isGoalRetryRevisionConflict(error: unknown) {
+  return error instanceof PlatformClientError
+    && error.status === 409
+    && error.code === "goal_revision_conflict";
+}
+
+export function useRejectedGoalRetryRevision(goalId: string) {
+  // Session-only facts from explicit rejections, not a replacement for the server timeline.
+  return useQuery<RejectedGoalRetryRevisions, Error, number | undefined>({
+    queryKey: rejectedGoalRetryRevisionsKey,
+    queryFn: skipToken,
+    gcTime: Infinity,
+    select: (revisions) => revisions.get(goalId),
+  }).data;
+}
+
 export function useRetryGoalStep(goalId: string) {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: ({ planTaskId, revision, bindingRef }: { planTaskId: string; revision: number; bindingRef?: string }) =>
       retryGoalStep(goalId, planTaskId, revision, bindingRef),
+    onError: (error, { revision }) => {
+      if (!isGoalRetryRevisionConflict(error) || !Number.isSafeInteger(revision)) return;
+      // The mutation continues to own its Goal after its view is unmounted.
+      queryClient.setQueryData<RejectedGoalRetryRevisions>(rejectedGoalRetryRevisionsKey, (previous) => {
+        if (previous?.has(goalId) && previous.get(goalId)! >= revision) return previous;
+        return new Map(previous).set(goalId, revision);
+      });
+    },
     onSuccess: (goal) => {
       queryClient.setQueryData(["goals", goal.id], goal);
       void queryClient.invalidateQueries({ queryKey: ["goals", goal.id] });
