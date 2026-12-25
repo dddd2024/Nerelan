@@ -880,12 +880,14 @@ def _setup_stub_stack(
     return repo, env, ports
 
 
-def _run_dev_up(repo: Path, env: dict, ports: dict, timeout: int = 180) -> subprocess.CompletedProcess:
+def _run_dev_up(
+    repo: Path, env: dict, ports: dict, timeout: int = 180, *, source: Path | None = None
+) -> subprocess.CompletedProcess:
     return subprocess.run(
         [
             _WINDOWS_PS_HOST, "-NoProfile", "-ExecutionPolicy", "Bypass",
             "-File", str(DEV_UP),
-            "-RepoDir", str(repo), "-SourceDir", str(repo),
+            "-RepoDir", str(repo), "-SourceDir", str(source or repo),
             "-FrontendPort", str(ports["frontend"]),
             "-TaskApiPort", str(ports["task"]),
             "-ModelControlPort", str(ports["model"]),
@@ -959,6 +961,78 @@ def _assert_ports_reachable(ports: dict) -> None:
     for port in ports.values():
         with socket.create_connection(("127.0.0.1", port), timeout=3):
             pass
+
+
+@requires_windows_powershell
+def test_checkout_revision_blocks_stale_reuse_and_config_repair(tmp_path: Path) -> None:
+    repo, env, ports = _setup_stub_stack(tmp_path)
+    source = tmp_path / "external"
+    source.mkdir()
+    env["REVERSE_AGENT_MODEL_CONTROL_LIVE"] = "0"
+    env["REVERSE_AGENT_TASK_DB_DIR"] = str(tmp_path / "task-db")
+    env["GIT_CONFIG_GLOBAL"] = str(tmp_path / "empty.gitconfig")
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    pid_file = repo / ".platform_v1_runtime" / "devup_pids.json"
+
+    def commit(root: Path, value: str) -> str:
+        def git(*args: str) -> str:
+            return subprocess.check_output(
+                ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", *args],
+                cwd=root, env=env, text=True,
+            ).strip()
+
+        if not (root / ".git").exists():
+            git("init", "-q")
+        (root / "version.txt").write_text(value, encoding="ascii")
+        git("add", "version.txt")
+        git("commit", "-qm", value)
+        return git("rev-parse", "HEAD")
+
+    def up():
+        return _run_dev_up(repo, env, ports, source=source)
+
+    a = commit(repo, "A")
+    commit(source, "external-A")
+    try:
+        first = up()
+        assert first.returncode == 0, first
+        initial = pid_file.read_bytes()
+        for version in ("external-B", "external-C"):
+            commit(source, version)
+            reused = up()
+            assert reused.returncode == 0 and "reusing recorded runtime" in reused.stdout
+            assert pid_file.read_bytes() == initial
+
+        b = commit(repo, "B")
+        for changed_config in (False, True):
+            if changed_config:
+                (tmp_path / "stubbin" / "codex.cmd").write_text("@exit /b 1", encoding="ascii")
+            blocked = up()
+            assert blocked.returncode != 0, blocked.stdout
+            assert "checkout changed" in blocked.stdout + blocked.stderr
+            assert "reusing recorded runtime" not in blocked.stdout
+            assert pid_file.read_bytes() == initial
+            _assert_ports_reachable(ports)
+        assert json.loads(initial)["checkout_revision_at_start"] == a
+        assert json.loads(initial)["checkout_tracked_clean_at_start"] is True
+    finally:
+        assert _run_dev_down(repo, env).returncode == 0
+    _assert_ports_free(ports)
+    try:
+        fresh = up()
+        assert fresh.returncode == 0 and fresh.stdout.count("started pid=") == 2
+        record = json.loads(pid_file.read_bytes())
+        assert record["checkout_revision_at_start"] == b
+        # Simulate a healthy pre-upgrade stack without a revision receipt.
+        del record["checkout_revision_at_start"], record["checkout_tracked_clean_at_start"]
+        pid_file.write_text(json.dumps(record), encoding="utf-8")
+        legacy_bytes = pid_file.read_bytes()
+        legacy = up()
+        assert legacy.returncode == 0 and "reusing recorded runtime" in legacy.stdout
+        assert "revision UNKNOWN" in legacy.stdout and pid_file.read_bytes() == legacy_bytes
+    finally:
+        assert _run_dev_down(repo, env).returncode == 0
+    _assert_ports_free(ports)
 
 
 @requires_windows_powershell
