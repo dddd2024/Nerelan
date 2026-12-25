@@ -68,6 +68,11 @@ interface RightPanelProps {
   policy: ReturnType<typeof profileToPolicy>;
 }
 
+function rawStop(task: Task) {
+  return task.backendStatus === "INTERRUPTED" || task.backendStatus === "CANCELLED"
+    ? task.backendStatus : undefined;
+}
+
 function renderWorkspacePane(
   pane: MobilePane,
   task: Task,
@@ -78,6 +83,8 @@ function renderWorkspacePane(
       return <ActivityStream events={task.activity} />;
     case "changes":
       return <ChangesPanel key={task.id} changes={task.changes} taskId={task.id}
+        draftCapture={rawStop(task) ? "unknown" : task.draftCapture}
+        previewUnavailable={Boolean(rawStop(task))}
         version={savedLocalDelivery(task)?.commitSha ?? task.updatedAt} />;
     case "evidence":
       return <EvidencePanel evidence={task.evidence} />;
@@ -238,7 +245,11 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
     );
   }
 
-  const state = runStateStyle(displayTask.state);
+  const stop = rawStop(displayTask);
+  const state = stop
+    ? { ...runStateStyle("CANCELLED"), label: stop === "INTERRUPTED" ? "已中断" : "已取消" }
+    : runStateStyle(displayTask.state);
+  const nextAction = stop && displayTask.nextAction === "Waiting for executor dispatch" ? "" : displayTask.nextAction;
   const risk = riskTierStyle(displayTask.riskTier);
   const policy = profileToPolicy(displayTask.permissionProfile);
   const autonomy = platformStatus.data?.autonomy;
@@ -271,7 +282,7 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
 
   const stateDotColor = state.dot;
   const objective = displayObjective(displayTask.title);
-  const checkAssistant = displayTask.hasLocalDraft || displayTask.nextAction === "Check assistant";
+  const checkAssistant = displayTask.hasLocalDraft || nextAction === "Check assistant";
   const goalHref = displayTask.goalId
     ? `/?goal=${encodeURIComponent(displayTask.goalId)}` : undefined;
   const isTerminalTask = [
@@ -286,7 +297,7 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
   ].includes(displayTask.state) || displayTask.backendStatus === "CANCELLED";
   const readOnlyTask = isReadOnlyAnalysisRequest(displayTask.title);
   const taskOk = ["READY_FOR_HUMAN", "READY_FOR_REVIEW", "COMPLETED"].includes(displayTask.state);
-  const taskWhatTitle = taskOk
+  const taskWhatTitle = stop && !displayTask.blocker && !displayTask.failureClassification ? state.label : taskOk
     ? (changedPaths.length > 0
       ? `完成：改了 ${changedPaths.length} 个文件`
       : readOnlyTask
@@ -328,8 +339,10 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
           />
         )}
         {displayTask.desktopStop && <StopLocalTask key={displayTask.id} taskId={displayTask.id} state={displayTask.desktopStop} />}
-        {displayTask.hasLocalDraft && <p className="text-sm text-ra-text">
-          已保留本次未完成的改动。可在“变更文件”里逐行查看，或返回原需求，让助手接着修改。
+        {displayTask.hasLocalDraft && !stop && <p className="text-sm text-ra-text">
+          {displayTask.draftCapture === "captured_partial"
+            ? "已保留本次未完成的改动。可在“变更文件”里逐行查看，或返回原需求，让助手接着修改。"
+            : "已保留草稿，可返回原需求继续；当前文件清单尚待核实。"}
         </p>}
         {objective ? (
           <details className="group" data-testid="task-objective-disclosure">
@@ -360,10 +373,10 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
       >
         <div className="flex items-baseline gap-1.5">
           <dt className="text-ra-text-tertiary">下一步：</dt>
-          <dd title={displayTask.nextAction} className="text-ra-text-secondary">
+          <dd title={nextAction} className="text-ra-text-secondary">
             {checkAssistant && goalHref
               ? <Link to={goalHref} className="text-ra-accent underline underline-offset-2">查看可用助手</Link>
-              : trialSummary ? (saved ? "打开试用，确认未测的部分" : "查看上次试用结果") : taskActionCopy(displayTask.nextAction)}
+              : trialSummary ? (saved ? "打开试用，确认未测的部分" : "查看上次试用结果") : taskActionCopy(nextAction)}
           </dd>
         </div>
         <div className="flex items-baseline gap-1.5">
@@ -408,8 +421,8 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
           />
           <Meta label="执行 ID" value={displayTask.executionId ?? "—"} />
           <Meta label="任务 ID" value={displayTask.id} />
-          {displayTask.nextAction && displayTask.nextAction !== taskActionCopy(displayTask.nextAction) ? (
-            <Meta label="原始下一步" value={displayTask.nextAction} />
+          {nextAction && nextAction !== taskActionCopy(nextAction) ? (
+            <Meta label="原始下一步" value={nextAction} />
           ) : null}
           {displayTask.blocker && displayTask.blocker !== taskBlockerCopy(displayTask.blocker) ? (
             <Meta label="原始阻塞原因" value={displayTask.blocker} />
@@ -454,7 +467,7 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
             <div
               className={cn("h-2.5 w-2.5 rounded-full", stateDotColor)}
               aria-label={state.label}
-              title={runtimeTitle(displayTask.state)}
+              title={stop ?? runtimeTitle(displayTask.state)}
             />
           </div>
           <div className="flex items-center gap-2 min-w-0">
@@ -483,7 +496,7 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
 
         <div className="flex items-center gap-2 flex-wrap">
           <Badge className={cn(state.badge)} dot={state.dot}>
-            <span title={runtimeTitle(displayTask.state)}>{state.label}</span>
+            <span title={stop ?? runtimeTitle(displayTask.state)}>{state.label}</span>
           </Badge>
           <Badge className={cn(risk.badge)} dot={risk.dot}>
             {risk.label}
