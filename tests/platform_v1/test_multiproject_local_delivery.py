@@ -94,6 +94,109 @@ def test_single_host_manages_multiple_independent_projects_github_and_local(tmp_
     assert [e.repository for e in list_project_workspaces(reg)] == ["dddd2024/Nerelan"]
 
 
+@pytest.mark.parametrize(
+    "autocrlf,existing,attributes,whitespace,content,expected",
+    [
+        pytest.param(False, False, "", None, b"new\r\n", b"new\r\n", id="new-crlf"),
+        pytest.param(False, True, "", None, b"edit\r\n", b"edit\r\n", id="existing-crlf"),
+        pytest.param(False, False, "", None, b"bad \r\n", None, id="trailing-space"),
+        pytest.param(False, True, "", None, b"bad\t\r\n", None, id="trailing-tab"),
+        pytest.param(True, False, "", None, b"new\r\n", b"new\n", id="normalized"),
+        pytest.param(True, False, "-text", None, b"new\r\n", b"new\r\n", id="no-text"),
+        pytest.param(False, False, "text eol=crlf", None, b"new\r\n", b"new\n", id="eol"),
+        pytest.param(True, False, "binary", None, b"\x00new\r\n", b"\x00new\r\n", id="binary"),
+        pytest.param(False, False, "whitespace=-cr-at-eol", None, b"new\r\n", None, id="path-policy"),
+        pytest.param(False, False, "", "-cr-at-eol", b"new\r\n", None, id="explicit-policy"),
+        pytest.param(False, False, "", "tab-in-indent", b"\tindent\n", None, id="indent-policy"),
+    ],
+)
+def test_local_delivery_whitespace(tmp_path, monkeypatch, autocrlf, existing, attributes, whitespace, content, expected):
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "empty.gitconfig"))
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1" if whitespace is None else "2")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", "core.autocrlf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", str(autocrlf).lower())
+    if whitespace is not None:
+        monkeypatch.setenv("GIT_CONFIG_KEY_1", "core.whitespace")
+        monkeypatch.setenv("GIT_CONFIG_VALUE_1", whitespace)
+    repo = _init_repo(tmp_path / "project")
+    if existing:
+        (repo / "sample.txt").write_bytes(b"original\r\n")
+    if attributes:
+        (repo / ".gitattributes").write_bytes(f"sample.txt {attributes}\n".encode())
+    if existing or attributes:
+        _git(["add", "."], repo)
+        _git(["commit", "-m", "fixture"], repo)
+    _check_whitespace_delivery(tmp_path, repo, content, expected)
+
+
+def test_local_delivery_whitespace_lookup_error(tmp_path, monkeypatch):
+    from reverse_agent.platform_v1 import local_delivery
+
+    repo = _init_repo(tmp_path / "project")
+    run = local_delivery._run_git
+    lookups = []
+
+    def fail_lookup(args, **kwargs):
+        if args == ["config", "--get", "core.whitespace"]:
+            lookups.append(args)
+            return subprocess.CompletedProcess(args, 128, "", "config unreadable")
+        return run(args, **kwargs)
+
+    monkeypatch.setattr(local_delivery, "_run_git", fail_lookup)
+    _check_whitespace_delivery(tmp_path, repo, b"clean\n", None)
+    assert len(lookups) == 1
+
+
+def _check_whitespace_delivery(tmp_path, repo, content, expected):
+    store = TaskStore(tmp_path / "tasks.db")
+    task = store.create_task(title="Save", repository="local/project", executor_kind="deterministic_fixture")
+    base = _git(["rev-parse", "HEAD"], repo)
+    config = repo / ".git" / "config"
+    before = config.read_bytes()
+    wt = tmp_path / task.id
+    _git(["worktree", "add", "--detach", str(wt), base], repo)
+    try:
+        sample = wt / "sample.txt"
+        sample.write_bytes(content)
+
+        def snapshot():
+            return (
+                (Path(_git(["rev-parse", "--absolute-git-dir"], wt)) / "HEAD").read_bytes(),
+                _git(["ls-files", "--stage", "-z"], wt),
+                _git(["show-ref"], repo),
+                {file.relative_to(wt): file.read_bytes() for file in wt.rglob("*") if file.is_file()},
+                store.get_task(task.id).evidence_refs,
+            )
+
+        original = snapshot()
+        result = deliver_local_workspace(
+            store, task_id=task.id, goal_id="goal-test", worktree_path=wt, repo_dir=repo,
+            delivery_root=tmp_path / "deliveries", validation_commands=[[sys.executable, "-IB", "-c", "pass"]],
+        )
+        assert config.read_bytes() == before
+        assert sample.read_bytes() == content
+        assert _git(["rev-parse", "main"], repo) == base
+        receipts = [e for e in store.get_task(task.id).evidence_refs if e["category"] == "LocalDelivery"]
+        if expected is None:
+            assert (result.status, result.reason) == ("FAILED", "git_diff_check_failed")
+            assert _git(["rev-parse", "HEAD"], wt) == base
+            assert _git(["branch", "--format=%(refname:short)"], repo) == "main"
+            assert not receipts
+            assert snapshot() == original
+            assert not (tmp_path / "deliveries").exists()
+        else:
+            assert result.status == "DELIVERED", result
+            assert len(receipts) == 1
+            assert _git(["rev-parse", result.branch], repo) == result.commit_sha
+            blob = subprocess.check_output(["git", "show", f"{result.commit_sha}:sample.txt"], cwd=repo)
+            assert blob == expected
+            assert subprocess.check_output(["git", "show", ":sample.txt"], cwd=wt) == expected
+    finally:
+        store._conn.close()
+        _git(["worktree", "remove", "--force", str(wt)], repo)
+
+
 def test_local_delivery_validates_commits_branch_and_exports_applicable_patch(tmp_path: Path):
     repo = _init_repo(tmp_path / "csvstats", origin_url=None)
     (repo / "legacy.txt").write_bytes(b"caf\xe9 avant\n")
@@ -410,15 +513,15 @@ def test_profile_delivery_binds_receipt_to_checked_tree(tmp_path: Path, monkeypa
     result = deliver_local_workspace(store, task_id=task.id, goal_id="g1", worktree_path=wt, repo_dir=repo,
                                      delivery_root=tmp_path / "deliveries", target_branch=branch,
                                      validation_profile="python_pytest")
-    if phase == "clean_resume":
-        assert result.status == "DELIVERED"
-        assert result.commit_sha == _git(["rev-parse", "HEAD"], wt)
-        assert Path(result.manifest_path).is_file()
-    else:
-        assert result.status == "FAILED" and result.reason == "delivery_identity_changed"
-        assert not _git(["branch", "--list", branch], repo)
-        assert not (tmp_path / "deliveries").exists()
-        assert not any(r["category"] == "LocalDelivery" for r in store.get_task(task.id).evidence_refs)
+    # A delivery-looking commit alone does not establish authority, even when clean.
+    assert result.status == "FAILED"
+    assert result.reason == ("delivery_identity_changed" if phase == "after_validation" else "delivery_ref_uncertain")
+    if phase != "after_validation":
+        assert not result.validations and not store.get_task(task.id).evidence_refs
+        assert (wt / "app.py").read_text(encoding="utf-8") == valid
+    assert not _git(["branch", "--list", branch], repo)
+    assert not (tmp_path / "deliveries").exists()
+    assert not any(r["category"] == "LocalDelivery" for r in store.get_task(task.id).evidence_refs)
 
 
 @pytest.mark.parametrize("use_picker", [True, False])
@@ -619,7 +722,7 @@ def test_local_delivery_hardening_isolation_crash_recovery_and_evidence_failure(
     _git(["worktree", "add", "--detach", str(wt2), "HEAD"], repo)
     try:
         # 1. Fail closed when validation_commands is omitted and allow_unvalidated=False
-        (wt1 / "app.py").write_text("def add(a, b):\n    return a + b + 10\n", encoding="utf-8")
+        (wt1 / "app.py").write_text("def add(a, b):\n    return a + b + 10\n", encoding="utf-8", newline="\n")
         r_noval = deliver_local_workspace(
             store, task_id=t1.id, goal_id="goal-shared", worktree_path=wt1,
             repo_dir=repo, delivery_root=tmp_path / "deliveries",
@@ -633,7 +736,7 @@ def test_local_delivery_hardening_isolation_crash_recovery_and_evidence_failure(
             validation_commands=[[sys.executable, "-c", "print('ok1')"]],
         )
         assert r1.status == "DELIVERED"
-        (wt2 / "app.py").write_text("def add(a, b):\n    return a + b + 20\n", encoding="utf-8")
+        (wt2 / "app.py").write_text("def add(a, b):\n    return a + b + 20\n", encoding="utf-8", newline="\n")
         r2 = deliver_local_workspace(
             store, task_id=t2.id, goal_id="goal-shared", worktree_path=wt2,
             repo_dir=repo, delivery_root=tmp_path / "deliveries",
@@ -673,15 +776,10 @@ def test_local_delivery_hardening_isolation_crash_recovery_and_evidence_failure(
         wt3 = tmp_path / "ws" / t3.id
         _git(["worktree", "add", "--detach", str(wt3), "HEAD"], repo)
         try:
-            (wt3 / "app.py").write_text("def add(a, b):\n    return a + b + 30\n", encoding="utf-8")
-            orig_add_ev = store.add_evidence
-
-            def failing_add_evidence(*args, **kwargs):
-                if kwargs.get("category") == "LocalDelivery" or (len(args) >= 2 and args[1] == "LocalDelivery"):
-                    raise TaskStoreError("simulated_db_failure")
-                return orig_add_ev(*args, **kwargs)
-
-            store.add_evidence = failing_add_evidence  # type: ignore[method-assign]
+            (wt3 / "app.py").write_text("def add(a, b):\n    return a + b + 30\n", encoding="utf-8", newline="\n")
+            store._conn.execute(
+                "CREATE TEMP TRIGGER deny_delivery BEFORE INSERT ON task_evidence "
+                "WHEN NEW.category='LocalDelivery' BEGIN SELECT RAISE(ABORT,'simulated_db_failure'); END")
             try:
                 r3 = deliver_local_workspace(
                     store, task_id=t3.id, goal_id="goal-shared", worktree_path=wt3,
@@ -690,7 +788,7 @@ def test_local_delivery_hardening_isolation_crash_recovery_and_evidence_failure(
                 )
                 assert r3.status == "FAILED" and r3.reason == "delivery_evidence_persist_failed"
             finally:
-                store.add_evidence = orig_add_ev  # type: ignore[method-assign]
+                store._conn.execute("DROP TRIGGER deny_delivery")
         finally:
             _git(["worktree", "remove", "--force", str(wt3)], repo)
     finally:
@@ -866,7 +964,7 @@ def test_local_project_cannot_reach_github_publication(tmp_path, monkeypatch):
         controller.publish_artifact(task.id, window_id="unused", goal_id=goal.id)
     assert control.get_publication(task.id) is None
 
-def test_retry_recovers_target_branch_after_artifact_write_failure(tmp_path, monkeypatch):
+def test_ordinary_retry_preserves_pending_branch_after_artifact_write_failure(tmp_path, monkeypatch):
     from reverse_agent.platform_v1 import local_delivery
 
     repo = _init_repo(tmp_path / "project")
@@ -874,7 +972,7 @@ def test_retry_recovers_target_branch_after_artifact_write_failure(tmp_path, mon
     task = store.create_task(title="Deliver", repository="local/project")
     worktree = tmp_path / task.id
     _git(["worktree", "add", "--detach", str(worktree), "HEAD"], repo)
-    (worktree / "app.py").write_text("def add(a, b):\n    return a + b + 1\n", encoding="utf-8")
+    (worktree / "app.py").write_text("def add(a, b):\n    return a + b + 1\n", encoding="utf-8", newline="\n")
     args = dict(
         task_id=task.id, goal_id="goal-test", worktree_path=worktree, repo_dir=repo,
         delivery_root=tmp_path / "output",
@@ -890,14 +988,27 @@ def test_retry_recovers_target_branch_after_artifact_write_failure(tmp_path, mon
     assert first.reason == "delivery_artifact_write_failed"
     assert _git(["rev-parse", "nerelan/first"], repo) == first.commit_sha
 
+    report = worktree / "check-report.txt"
+    assert report.read_bytes() == b"ok"
+
+    def snapshot():
+        return (_git(["show-ref"], repo), _git(["rev-parse", "HEAD"], worktree),
+                (Path(_git(["rev-parse", "--absolute-git-dir"], worktree)) / "index").read_bytes(),
+                (worktree / "app.py").read_bytes(), report.read_bytes(), report.stat().st_mtime_ns,
+                store._conn.total_changes,
+                {p: p.read_bytes() for p in (tmp_path / "output").rglob("*") if p.is_file()})
+
+    before = snapshot()
     conflicting = deliver_local_workspace(store, target_branch="nerelan/second", **args)
     assert conflicting.reason == "delivery_identity_changed"
     assert not _git(["branch", "--list", "nerelan/second"], repo)
-    recovered = deliver_local_workspace(store, target_branch="nerelan/first", **args)
-    assert recovered.status == "DELIVERED"
-    assert recovered.commit_sha == first.commit_sha == _git(["rev-parse", "HEAD"], worktree)
-    assert recovered.changed_files == ("app.py",)
+    retry = deliver_local_workspace(store, target_branch="nerelan/first", **args)
+    assert retry.status == "FAILED" and retry.reason == "delivery_ref_uncertain"
+    assert not retry.validations and snapshot() == before
+    assert first.commit_sha == _git(["rev-parse", "HEAD"], worktree)
+    assert _git(["diff", "--name-only", "HEAD^", "HEAD"], worktree) == "app.py"
     assert _git(["status", "--porcelain"], worktree) == "?? check-report.txt"
+    assert not any(e["category"] == "LocalDelivery" for e in store.get_task(task.id).evidence_refs)
 
 
 @pytest.mark.parametrize("name,mode", [(".git/config", "100644"), ("link", "120000"), ("notes.txt:extra", "100644")])

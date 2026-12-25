@@ -138,6 +138,7 @@ function SidebarAction({
       onClick={onClick}
       className={cn(
         sidebarNavRowClassName({ collapsed }),
+        !collapsed && "h-9 min-h-9 text-[14px]",
         active
           ? SIDEBAR_ROW_INTERACTIVE_CLASS.active
           : SIDEBAR_ROW_INTERACTIVE_CLASS.idle,
@@ -170,7 +171,7 @@ function SectionLabel({ children, testId }: { children: ReactNode; testId: strin
   return (
     <div
       data-testid={testId}
-      className="px-2.5 pb-1 pt-2 text-[11px] font-medium tracking-[0.04em] text-ra-text-tertiary"
+      className="px-2.5 pb-2 pt-4 text-xs font-medium text-ra-text-tertiary"
     >
       {children}
     </div>
@@ -220,6 +221,17 @@ export function Sidebar({
   const { projects, remaining } = useMemo(() => splitProjects(goals, catalog), [goals, catalog]);
   const recent = recentGoals(remaining);
   const [menuOpen, setMenuOpen] = useState(false);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setMenuOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [menuOpen]);
 
   const logo = (
     <button
@@ -295,6 +307,7 @@ export function Sidebar({
               className={({ isActive }) =>
                 cn(
                   sidebarNavRowClassName({ collapsed }),
+                  !collapsed && "h-9 min-h-9 text-[14px]",
                   isActive
                     ? SIDEBAR_ROW_INTERACTIVE_CLASS.active
                     : SIDEBAR_ROW_INTERACTIVE_CLASS.idle,

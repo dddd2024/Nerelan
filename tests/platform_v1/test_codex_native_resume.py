@@ -20,12 +20,25 @@ MODEL = "group/nerelan-glm-5-3"
 THREAD = "01a22c0d-761c-7bd0-8a2e-a8063add66ba"
 
 
-def test_gateway_sessions_persist_and_login_sessions_stay_ephemeral(tmp_path):
+def test_gateway_and_login_sessions_persist_only_when_opted_in(tmp_path):
     gateway = build_codex_argv("codex", tmp_path, MODEL, "workspace-write", gateway_base=GATEWAY, persist=True)
     login = build_codex_argv("codex", tmp_path, "gpt-6.1-sol", "workspace-write", persist=True)
     assert "--ephemeral" not in gateway
-    assert "--ephemeral" in login  # the Owner's own CODEX_HOME never collects task sessions
+    assert "--ephemeral" not in login  # Option A: opted-in login runs persist for task-isolated resume
+    assert "--ephemeral" in build_codex_argv("codex", tmp_path, "gpt-6.1-sol", "workspace-write")
     assert "--ephemeral" in build_codex_argv("codex", tmp_path, MODEL, "workspace-write", gateway_base=GATEWAY)
+
+
+def test_login_resume_argv_pins_model_sandbox_and_openai_provider():
+    argv = build_codex_resume_argv("codex", "gpt-6.1-sol", "workspace-write", THREAD, gateway_base=None)
+    assert argv[:3] == ["codex", "exec", "resume"]
+    assert argv[argv.index("--model") + 1] == "gpt-6.1-sol"
+    assert 'sandbox_mode="workspace-write"' in argv
+    assert 'approval_policy="never"' in argv
+    assert 'model_provider="openai"' in argv
+    assert "--ignore-user-config" in argv and "--ephemeral" not in argv
+    assert argv[-2:] == [THREAD, "-"]
+    assert "--cd" not in argv
 
 
 def test_resume_argv_pins_model_sandbox_and_provider():
@@ -157,6 +170,62 @@ def test_only_the_canonical_rollout_file_counts(tmp_path):
     (home / "sessions" / f"notes-{THREAD}.jsonl").write_text("{}")
     (home / "sessions" / f"rollout-2026-11-30T10-00-00-{THREAD}.jsonl").mkdir()  # a directory, not a file
     assert codex_resume_plan(store_for(), "new", binding_ref="gw", codex_home=str(home)) is None
+
+
+def test_resumed_native_turn_sends_minimal_continuation_prompt(tmp_path, monkeypatch):
+    from reverse_agent.platform_v1.codex_executor import CodexExecutor, CodexPreparedContext
+    from reverse_agent.platform_v1.codex_protocol import CodexTurn
+
+    home = codex_home(tmp_path)
+    old_ws = tmp_path / "old-ws"
+    new_ws = tmp_path / "task-new"
+    old_ws.mkdir()
+    new_ws.mkdir()
+    tasks = {
+        "task-new": SimpleNamespace(executor_kind="codex", binding_ref="gw", repository="o/r",
+                                    title="Finish step 2 and step 3.", evidence_refs=()),
+        "old": SimpleNamespace(executor_kind="codex", binding_ref="gw", repository="o/r",
+                               title="Step 1", evidence_refs=()),
+    }
+    events = {
+        "task-new": [event("VALIDATED", source_task_id="old")],
+        "old": [event("WORKSPACE_READY", workspace=str(old_ws)),
+                event("EXECUTOR_RUNNING", agent_session_id=THREAD)],
+    }
+    store = Store(tasks, events)
+    executor = object.__new__(CodexExecutor)
+    executor._model_id = "gpt-6.1-sol"
+    executor._binding_resolution = None
+    executor._parent_env = {"CODEX_HOME": home}
+    seen_prompts = []
+
+    monkeypatch.setattr(executor, "_verify_workspace", lambda *a: None)
+    monkeypatch.setattr(executor, "_parser", lambda *a: SimpleNamespace(
+        turn=CodexTurn(completed=True), finish=lambda: CodexTurn(completed=True)))
+    monkeypatch.setattr(executor, "_stream", lambda prepared, prompt, parser: seen_prompts.append(prompt) or 0)
+    prepared = CodexPreparedContext(worktree=new_ws, base_sha="a" * 40, execution_id="exec-task-new",
+                                    cli_path="codex", executor_kind="codex")
+    monkeypatch.setattr("reverse_agent.platform_v1.context_builder.executor_prompt_parts",
+                        lambda *a, **kw: ("Finish step 2 and step 3.", "\nREBUILT_CONTEXT_SHOULD_NOT_APPEAR\n"))
+    executor.execute_role_prepared(prepared, store, role_context=SimpleNamespace(role="executor", task_id="task-new", workspace=new_ws))
+    assert len(seen_prompts) == 1
+    sent = seen_prompts[0]
+    assert sent.startswith(f"Workspace path is now {new_ws}.\nContinue and complete the remaining steps:\n")
+    assert "Finish step 2 and step 3." in sent
+    for unwanted in ("earlier edits are not present", "Nerelan resumed this session",
+                     "Perform only this admitted task", "OUTPUT LANGUAGE:",
+                     "REBUILT_CONTEXT_SHOULD_NOT_APPEAR"):
+        assert unwanted not in sent
+
+    # When a retry carries new ContractFixup/ReviewRepair feedback, keep it on resume.
+    tasks["task-new"].evidence_refs = ({"category": "ReviewRepair", "detail": "Fix failing check"},)
+    seen_prompts.clear()
+    executor.execute_role_prepared(prepared, store, role_context=SimpleNamespace(role="executor", task_id="task-new", workspace=new_ws))
+    assert len(seen_prompts) == 1
+    repaired = seen_prompts[0]
+    assert "REBUILT_CONTEXT_SHOULD_NOT_APPEAR" in repaired
+    assert "Perform only this admitted task" not in repaired
+    assert "OUTPUT LANGUAGE:" not in repaired
 
 
 def test_the_decision_names_why_a_retry_starts_fresh(tmp_path):

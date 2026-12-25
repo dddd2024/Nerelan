@@ -1,10 +1,12 @@
 import { useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { useNavigate } from "react-router";
+import { Link, useNavigate } from "react-router";
 import { useCreateGoalDraft, usePlatformStatus } from "@/hooks/use-platform";
 import { BINDINGS_QUERY_KEY, CONNECTIONS_QUERY_KEY, EXECUTORS_QUERY_KEY } from "@/hooks/use-model-access";
 import { Check, Loader2 } from "lucide-react";
 import { PlatformClientError, prepareDesktopAssistant, type PlatformGoal, type DesktopAssistant, type DesktopAssistantStatus } from "@/lib/platform-client";
+import type { UsableExecutor, UsableExecutorId } from "@/lib/usable-executors";
+import { listUsableExecutors } from "@/lib/usable-executors";
 import { cn } from "@/lib/cn";
 
 const ASSISTANTS = { codex: "Codex", claude_code: "Claude Code" } as const;
@@ -45,46 +47,94 @@ function explain(error: Error) {
   }
 }
 
-export function DesktopAssistants({ status, selected, pending, disabled, error, signedOut, onChoose }: {
+function explainShort(error: Error) {
+  const code = error instanceof PlatformClientError ? error.code : "";
+  switch (code) {
+    case "assistant_busy": return "正在处理上一次切换，请稍等。";
+    case "assistant_managed_login_unavailable": return "当前执行器状态已变化，请到配置页重新检测。";
+    case "assistant_disabled": return "当前执行器已停用，请到配置页启用。";
+    case "assistant_account_conflict": return "有多个账号冲突，请到配置页确认。";
+    case "assistant_estimate_unknown": return "暂时无法确认用量，请换一个模型或到配置页检查。";
+    case "assistant_catalog_unavailable": return "暂时读不到可用模型，请稍后重试。";
+    case "assistant_binding_unavailable": return "所选通道暂不可用，请到配置页重新检测。";
+    default: return "切换失败，请稍后重试或到配置页检查。";
+  }
+}
+
+export function DesktopAssistants({ status, executors, selected, pending, disabled, error, onChoose }: {
   status: DesktopAssistantStatus;
+  executors?: UsableExecutor[];
   selected?: string;
-  pending?: DesktopAssistant;
+  pending?: UsableExecutorId;
   disabled: boolean;
-  error: Error | null;
-  signedOut?: boolean;
-  onChoose: (executor: DesktopAssistant) => void;
+  error?: Error | null;
+  onChoose: (executor: UsableExecutorId) => void;
 }) {
+  const usableExecutors: UsableExecutor[] = executors ?? listUsableExecutors(status, undefined);
+
+  if (usableExecutors.length === 0) {
+    return (
+      <div className="mx-3 mb-2 min-w-0">
+        <div
+          data-testid="executor-empty-guide"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-ra-border/70 bg-ra-base/50 px-3 py-2 text-xs text-ra-text-secondary"
+        >
+          <span>暂无可用执行器，请先完成本机配置。</span>
+          <Link
+            to="/settings/resources"
+            className="inline-flex min-h-8 items-center font-medium text-ra-accent hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent"
+          >
+            去配置执行器
+          </Link>
+        </div>
+        {error ? (
+          <p role="alert" data-testid="executor-switch-error" className="mt-2 text-xs leading-5 text-ra-status-error">
+            {explainShort(error)}
+          </p>
+        ) : null}
+      </div>
+    );
+  }
+
   return (
     <fieldset disabled={disabled} className="mx-3 mb-2 min-w-0">
-      <legend className="mb-2 text-sm font-medium text-ra-text">选择 AI 助手</legend>
-      <div className="flex flex-wrap gap-2">
-        {(Object.keys(ASSISTANTS) as DesktopAssistant[]).map((key) => {
-          const observed = status[key];
-          if (!observed) return null;
-          const name = ASSISTANTS[key];
-          const picked = key === selected && observed === "managed_login_ready";
+      <legend className="mb-2 text-sm font-medium text-ra-text">选择执行器</legend>
+      <div className="flex flex-wrap items-center gap-2">
+        {usableExecutors.map(({ id, name }) => {
+          const picked = id === selected;
           return (
-            <button key={key} type="button" aria-pressed={picked}
-              onClick={() => onChoose(key)}
+            <button key={id} type="button" aria-pressed={picked}
+              onClick={() => onChoose(id)}
               className={cn("inline-flex min-h-10 max-w-full flex-wrap items-center gap-x-2 rounded-lg border px-3 py-1.5 text-left text-sm focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent disabled:opacity-70",
                 picked ? "border-ra-accent bg-ra-light text-ra-text" : "border-ra-border text-ra-text hover:bg-ra-light/60")}>
-              {pending === key ? <Loader2 aria-hidden className="h-4 w-4 animate-spin" />
+              {pending === id ? <Loader2 aria-hidden className="h-4 w-4 animate-spin" />
                 : picked && <Check aria-hidden className="h-4 w-4 text-ra-accent" />}
               <span className="font-medium">{name}</span>
-              <span className="text-xs text-ra-text-secondary">
-                {pending === key ? "检查中…" : picked ? "已选用" : assistantState(observed)}
-              </span>
+              {pending === id ? (
+                <span className="text-xs text-ra-text-secondary">切换中…</span>
+              ) : picked ? (
+                <span className="text-xs text-ra-text-secondary">已选用</span>
+              ) : null}
             </button>
           );
         })}
+        <Link
+          to="/settings/resources"
+          data-testid="configure-executors-link"
+          className="inline-flex min-h-8 items-center rounded-md px-2 text-xs text-ra-text-tertiary hover:bg-ra-light/60 hover:text-ra-text-secondary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent"
+        >
+          配置
+        </Link>
       </div>
-      {error ? <p role="alert" className="mt-2 text-sm text-ra-status-error">{explain(error)}</p> : (
-        <p role="status" className="mt-2 text-xs leading-5 text-ra-text-secondary">
-          {pending ? "正在确认登录和可用选项，请稍等。"
-            : signedOut ? "上次选的助手已退出登录。请重新登录后再选，或换一个助手。"
-            : "点选后会确认登录并保存设置。还没登录？请先在对应的应用里登录。"}
+      {error ? (
+        <p role="alert" data-testid="executor-switch-error" className="mt-2 text-xs leading-5 text-ra-status-error">
+          {explainShort(error)}
         </p>
-      )}
+      ) : pending ? (
+        <p role="status" className="mt-2 text-xs leading-5 text-ra-text-secondary">
+          正在切换执行器，请稍等。
+        </p>
+      ) : null}
     </fieldset>
   );
 }
@@ -179,9 +229,14 @@ export function ContinueVersion({ taskId, repository }: { taskId: string; reposi
           onChange={(event) => { setObjective(event.target.value); setOperation(crypto.randomUUID()); }} />
       </label>
       <p className="text-ra-text-secondary">从这次保存的版本开始。试用时临时改过的内容不会一起带入，旧版本仍然保留。</p>
-      {assistants ? <DesktopAssistants status={assistants} selected={selected?.executor} error={choice.error}
+      {assistants ? <DesktopAssistants status={assistants} selected={selected?.executor}
+        error={choice.error}
         disabled={busy} pending={choice.isPending ? choice.variables : undefined}
-        onChoose={(executor) => { setOperation(crypto.randomUUID()); choice.mutate(executor); }} />
+        onChoose={(executor) => {
+          if (executor === "opencode") return;
+          setOperation(crypto.randomUUID());
+          choice.mutate(executor);
+        }} />
         : <p>暂时读不到这台电脑上的助手。请检查桌面服务。</p>}
       <button type="button" disabled={busy || !selected || objective.trim().length < 8}
         className="min-h-9 rounded-lg bg-ra-accent px-3 text-sm text-ra-base disabled:opacity-50"

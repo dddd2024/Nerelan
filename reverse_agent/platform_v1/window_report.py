@@ -258,13 +258,18 @@ def _goal_acceptance_basis(
     if any(r.get("status") == "READY_FOR_REVIEW_FIXTURE" for r in current_tasks):
         return None
     try:
-        local_row = conn.execute(
-            f"SELECT 1 FROM task_evidence WHERE task_id IN ({placeholders}) "
-            "AND category = 'LocalDelivery' AND status = 'DELIVERED' LIMIT 1",
+        # Raw rows are candidates only. Use the same authority check as detail
+        # and saved-version export, including when another task is malformed.
+        local_rows = conn.execute(
+            f"SELECT DISTINCT task_id FROM task_evidence WHERE task_id IN ({placeholders}) "
+            "AND category = 'LocalDelivery' AND status = 'DELIVERED'",
             tuple(task_ids),
-        ).fetchone()
-        if local_row:
-            return "local_delivery"
+        ).fetchall()
+        for (task_id,) in local_rows:
+            task = task_store.get_task(task_id, event_limit=0)
+            if any(e["category"] == "LocalDelivery" and e["status"] == "DELIVERED"
+                   for e in task.evidence_refs):
+                return "local_delivery"
         dir_row = conn.execute(
             f"SELECT 1 FROM task_evidence WHERE task_id IN ({placeholders}) "
             "AND category = 'DirectoryDelivery' AND status IN ('BOUND', 'DELIVERED') LIMIT 1",

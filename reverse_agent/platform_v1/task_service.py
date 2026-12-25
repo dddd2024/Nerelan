@@ -58,8 +58,6 @@ from .history_pagination import HistoryPaginationError, parse_history_query
 
 _MAX_BODY_BYTES = 256 * 1024
 _TASKS_LIMIT = 100
-_LOCAL_DELIVERY_GUARD = Lock()
-_LOCAL_DELIVERY_ACTIVE: set[tuple[str, str]] = set()
 _DEFAULT_TASK_DB_PATH = os.path.join("Nerelan", "platform-v1", "tasks.sqlite3")
 
 FAILURE_CLASSIFICATION_TO_TEST_STATUS: dict[str, str] = {
@@ -93,7 +91,7 @@ _POLLED_IN_FLIGHT = 4
 _POLLED_SLOTS = {
     path: BoundedSemaphore(_POLLED_IN_FLIGHT)
     for path in ("/api/goals", "/api/goals/*", "/api/runs", "/api/tasks",
-                 "/api/platform/status", "/api/goals/*/timeline")
+                 "/api/platform/status", "/api/goals/*/timeline", "/api/goals/*/snapshot")
 }
 _TIMELINE_PATH = re.compile(r"^/api/goals/[^/]+/timeline$")
 _GOAL_DETAIL_PATH = re.compile(r"^/api/goals/[^/]+$")
@@ -348,7 +346,9 @@ def _map_frontend_evidence(items: list[Mapping[str, Any]]) -> list[dict[str, Any
             "category": it.get("category", "Info"),
             "label": it.get("label", ""),
             "value": it.get("value", ""),
-            "status": _map_frontend_evidence_status(it.get("status", "info")),
+            "status": _map_frontend_evidence_status(
+                it.get("status", "info"), category=it.get("category", "Info"),
+            ),
             "detail": it.get("detail", ""),
             "rawJson": it.get("raw_json_digest", ""),
         }
@@ -356,7 +356,14 @@ def _map_frontend_evidence(items: list[Mapping[str, Any]]) -> list[dict[str, Any
     ]
 
 
-def _map_frontend_evidence_status(status: str) -> str:
+def _map_frontend_evidence_status(status: str, *, category: str = "Info") -> str:
+    # Local delivery records the outcome of each command with its own status
+    # vocabulary. Do not promote other evidence or overall task acceptance.
+    if category == "ValidationCommand":
+        if status == "PASSED":
+            return "pass"
+        if status == "FAILED":
+            return "fail"
     return {
         "pass": "pass",
         "fail": "fail",
@@ -421,7 +428,12 @@ class _TaskHandler(BaseHTTPRequestHandler):
         # than the polling interval, requests must not queue up behind the store
         # lock and starve task execution: surplus polls are refused at once.
         path = urlsplit(self.path).path.rstrip("/")
-        if _TIMELINE_PATH.match(path):
+        # Match the same decoded route segments as _do_get so alternate URL
+        # spellings cannot evade the independent bound on first-paint reads.
+        segments = self._segments()
+        if len(segments) == 4 and segments[:2] == ["api", "goals"] and segments[3] == "snapshot":
+            slot_key = "/api/goals/*/snapshot"
+        elif _TIMELINE_PATH.match(path):
             slot_key = "/api/goals/*/timeline"
         elif _GOAL_DETAIL_PATH.match(path):
             slot_key = "/api/goals/*"
@@ -581,6 +593,16 @@ class _TaskHandler(BaseHTTPRequestHandler):
                     return
                 self._send_json(HTTPStatus.OK, detail)
                 return
+            if len(segments) == 4 and segments[:2] == ["api", "goals"] and segments[3] == "snapshot":
+                # Home reads execution state, not routing forecasts. Keep that
+                # first paint independent of slow full-detail/forecast reads.
+                try:
+                    snapshot = self.goal_service.timeline_snapshot(segments[2])
+                except TaskStoreError:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "goal not found"})
+                    return
+                self._send_json(HTTPStatus.OK, snapshot)
+                return
             if segments == ["api", "windows"]:
                 windows = self.control_store.list_windows()
                 self._send_json(
@@ -704,13 +726,24 @@ class _TaskHandler(BaseHTTPRequestHandler):
                     {"task_id": task.id, "events": events_out},
                 )
                 return
+            if len(segments) == 4 and segments[:2] == ["api", "tasks"] and segments[3] == "delivery-status":
+                from .local_delivery_status import delivery_status
+                try:
+                    task = self.store.get_task(segments[2], event_limit=0)
+                except TaskStoreError:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "task not found"})
+                    return
+                summary = delivery_status(self.store, self.control_store, task,
+                                          self._project_registry_path(), self._resolve_workspace_root())
+                self._send_json(HTTPStatus.OK, summary)
+                return
             if len(segments) == 3 and segments[:2] == ["api", "tasks"]:
                 try:
                     task = self.store.get_task(segments[2])
                 except TaskStoreError:
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "task not found"})
                     return
-                self._send_json(HTTPStatus.OK, self._task_response(task))
+                self._send_json(HTTPStatus.OK, self._task_response(task, detail_get=True))
                 return
             if len(segments) == 2 and segments == ["api", "repositories"]:
                 adapter = getattr(self, "github_adapter", None)
@@ -769,7 +802,22 @@ class _TaskHandler(BaseHTTPRequestHandler):
             if choice is None:
                 self._send_json(HTTPStatus.OK, {"project": None})
                 return
-            entry = register_desktop_project(path, *choice)
+            folder, profile = choice
+            if profile:
+                from .repository_workspace import load_project_workspaces
+                from pathlib import Path as _Path
+                try:
+                    resolved = _Path(folder).resolve(strict=True)
+                    existing = load_project_workspaces(path)
+                    if any(
+                        item.repo_dir.resolve() == resolved
+                        and (item.validation_commands or item.validation_profile)
+                        for item in existing.values()
+                    ):
+                        profile = ""
+                except OSError:
+                    pass
+            entry = register_desktop_project(path, folder, profile)
         except RepositoryWorkspaceError as exc:
             self._send_json(HTTPStatus.CONFLICT, {"error": exc.code})
             return
@@ -923,13 +971,19 @@ class _TaskHandler(BaseHTTPRequestHandler):
                     return
                 self._send_json(HTTPStatus.OK, {"removed": removed})
                 return
+            if len(segments) == 4 and segments[:2] == ["api", "tasks"] and segments[3] == "delivery-recovery":
+                from .delivery_recovery import recover
+                code, result = recover(self, segments[2], self._read_json())
+                self._send_json(HTTPStatus(code), result)
+                return
             if (
                 len(segments) == 4
                 and segments[:2] == ["api", "tasks"]
                 and segments[3] == "deliver-local"
             ):
                 from pathlib import Path
-                from .local_delivery import deliver_local_workspace
+                from .local_delivery import _deliver_local_locked
+                from .delivery_writer import delivery_writer
                 from .repository_workspace import (
                     RepositoryWorkspaceError,
                     load_project_workspaces,
@@ -953,48 +1007,66 @@ class _TaskHandler(BaseHTTPRequestHandler):
                         {"error": "allow_unvalidated_host_config_only"},
                     )
                     return
+                from .delivery_intent import valid_request
+                attempt = payload.get("save_attempt_id", "")
+                previous = payload.get("after_not_updated", "")
+                if (not valid_request(attempt, previous)
+                        or ("save_attempt_id" in payload and not attempt)
+                        or ("after_not_updated" in payload and not previous)
+                        or (attempt and (set(payload) - {"save_attempt_id", "after_not_updated", "target_branch"}
+                                         or not isinstance(payload.get("target_branch", ""), str)))):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_save_attempt"})
+                    return
                 task_id = segments[2]
-                task = self.store.get_task(task_id)
-                if task.status not in {"READY_FOR_REVIEW", "COMPLETED"}:
-                    self._send_json(
-                        HTTPStatus.CONFLICT,
-                        {"error": "task_not_deliverable", "status": task.status},
-                    )
-                    return
-                try:
-                    goal_id = self.control_store.goal_id_for_task(task_id) or task_id
-                except TaskStoreError:
-                    goal_id = task_id
-                try:
-                    reg_path = self._project_registry_path()
-                    env = {**os.environ, "REVERSE_AGENT_PROJECT_REGISTRY": str(reg_path)}
-                    binding = resolve_repository_workspace(task.repository, environ=env)
-                    reg_entry = load_project_workspaces(reg_path).get(binding.repository)
-                except RepositoryWorkspaceError as exc:
-                    self._send_json(HTTPStatus.CONFLICT, {"error": exc.code})
-                    return
-                val_cmds = reg_entry.validation_commands if reg_entry is not None else ()
-                ws_base = self._resolve_workspace_root()
-                wt_path = (ws_base / task_id).resolve()
-                if ws_base not in wt_path.parents:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_task_worktree_path"})
-                    return
-                delivery_root = Path(reg_path).parent / "deliveries"
-                delivery_key = (self.store.db_path, task_id)
-                with _LOCAL_DELIVERY_GUARD:
-                    busy = delivery_key in _LOCAL_DELIVERY_ACTIVE
-                    if not busy:
-                        _LOCAL_DELIVERY_ACTIVE.add(delivery_key)
-                if busy:
-                    self._send_json(HTTPStatus.CONFLICT, {"error": "local_delivery_in_progress"})
-                    return
-                try:
+                with delivery_writer(self.store, task_id) as (error, writer):
+                    if error:
+                        self._send_json(HTTPStatus.CONFLICT, {"error": error})
+                        return
+                    task = self.store.get_task(task_id)
+                    if task.status not in {"READY_FOR_REVIEW", "COMPLETED"}:
+                        self._send_json(
+                            HTTPStatus.CONFLICT,
+                            {"error": "task_not_deliverable", "status": task.status},
+                        )
+                        return
+                    try:
+                        goal_id = self.control_store.goal_id_for_task(task_id) or task_id
+                    except TaskStoreError:
+                        goal_id = task_id
+                    try:
+                        reg_path = self._project_registry_path()
+                        env = {**os.environ, "REVERSE_AGENT_PROJECT_REGISTRY": str(reg_path)}
+                        binding = resolve_repository_workspace(task.repository, environ=env)
+                        reg_entry = load_project_workspaces(reg_path).get(binding.repository)
+                    except RepositoryWorkspaceError as exc:
+                        self._send_json(HTTPStatus.CONFLICT, {"error": exc.code})
+                        return
+                    val_cmds = reg_entry.validation_commands if reg_entry is not None else ()
+                    ws_base = self._resolve_workspace_root()
+                    wt_path = (ws_base / task_id).resolve()
+                    if ws_base not in wt_path.parents:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_task_worktree_path"})
+                        return
+                    delivery_root = Path(reg_path).parent / "deliveries"
                     request = ""
                     if reg_entry and reg_entry.validation_profile == "offline_html" and goal_id != task_id:
                         goal = self.control_store.get_goal(goal_id)
                         request = "\n".join((goal.objective, *goal.acceptance_criteria))
-                    result = deliver_local_workspace(
-                        self.store,
+
+                    def registration_identity():
+                        try:
+                            entry = load_project_workspaces(reg_path).get(binding.repository)
+                            if (entry is not None and entry == reg_entry
+                                    and entry.repo_dir.resolve(strict=True) == binding.repo_dir
+                                    and resolve_repository_workspace(task.repository, environ=env) == binding
+                                    and (ws_base / task_id).resolve(strict=True) == wt_path):
+                                return str(reg_path.resolve(strict=True)), binding.repository, binding.mode
+                        except RepositoryWorkspaceError:
+                            pass
+                        return ()
+
+                    result = _deliver_local_locked(
+                        self.store, writer=writer,
                         task_id=task_id,
                         goal_id=goal_id,
                         worktree_path=wt_path,
@@ -1004,16 +1076,17 @@ class _TaskHandler(BaseHTTPRequestHandler):
                         validation_profile=reg_entry.validation_profile if reg_entry else "",
                         app_request=request,
                         target_branch=str(payload.get("target_branch") or ""),
+                        save_attempt_id=attempt,
+                        after_not_updated=previous,
+                        registration_identity=registration_identity,
                         allow_unvalidated=False,
                     )
-                finally:
-                    with _LOCAL_DELIVERY_GUARD:
-                        _LOCAL_DELIVERY_ACTIVE.remove(delivery_key)
                 status_code = HTTPStatus.OK if result.status == "DELIVERED" else HTTPStatus.CONFLICT
                 self._send_json(
                     status_code,
                     {
                         "status": result.status,
+                        **({"not_updated_digest": result.not_updated_digest} if result.not_updated_digest else {}),
                         "reason": result.reason,
                         "goal_id": result.goal_id,
                         "task_id": result.task_id,
@@ -1154,7 +1227,19 @@ class _TaskHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, phase)
                 return
             if segments == ["api", "goals"]:
-                goal = self.goal_service.create(self._read_json())
+                payload = self._read_json()
+                if (
+                    isinstance(payload, dict)
+                    and payload.get("executor_kind") == "codex"
+                    and not str(payload.get("binding_ref") or "").strip()
+                    and not str(payload.get("model_profile_ref") or "").strip()
+                    and self.desktop_assistants is not None
+                ):
+                    chosen = self.desktop_assistants.use("codex")
+                    ref = str(chosen.get("binding_ref") or "").strip() if isinstance(chosen, dict) else ""
+                    if ref:
+                        payload = {**payload, "binding_ref": ref}
+                goal = self.goal_service.create(payload)
                 self._send_json(HTTPStatus.CREATED, self._goal_change_response(goal))
                 return
             if len(segments) == 4 and segments[:2] == ["api", "goals"]:
@@ -1630,7 +1715,7 @@ class _TaskHandler(BaseHTTPRequestHandler):
                 "SELECT window_id FROM platform_coordinator_claims WHERE task_id=?", (task_id,)).fetchone()
             return None, claim["window_id"] if claim else ""
 
-    def _task_response(self, task: Any, *, list_view: bool = False) -> dict[str, Any]:
+    def _task_response(self, task: Any, *, list_view: bool = False, detail_get: bool = False) -> dict[str, Any]:
         events = task.events
         if events and isinstance(events[0], Mapping):
             events = [
@@ -1661,6 +1746,10 @@ class _TaskHandler(BaseHTTPRequestHandler):
             frontend_task["evidence"] = []
             evidence = []
         linked = {}
+        malformed_draft = False
+        if detail_get:
+            from .local_drafts import draft_detail
+            linked["change_capture"], malformed_draft = draft_detail(task)
         if not list_view and task.status == "RUNNING":
             from .local_drafts import desktop_stop_state
             if stop := desktop_stop_state(self.store, task):
@@ -1672,7 +1761,8 @@ class _TaskHandler(BaseHTTPRequestHandler):
             if goal:
                 linked["goal_id"] = goal.id
             if goal and task.status in {"BLOCKED", "FAILED"}:
-                recovery = self.goal_service.desktop_recovery(goal, task)
+                # Do not feed a corrupt draft back through the recovery hint on detail GET.
+                recovery = None if malformed_draft else self.goal_service.desktop_recovery(goal, task)
                 if recovery and recovery.get("file_count"):
                     linked["has_local_draft"] = True
                 if task.failure_classification in {"desktop_stopped", "desktop_interrupted"} and self.store._conn.execute(
@@ -1708,6 +1798,7 @@ class _TaskHandler(BaseHTTPRequestHandler):
             "validation_output_digest": task.validation_output_digest,
             "idempotency_key": task.idempotency_key,
             "usage": self.store.usage_summary(task.id),
+            **({"local_delivery_state": self.store.local_delivery_state(task)} if not list_view else {}),
             "changed_files": list(changed),
             "evidence": list(evidence),
             "events": [] if list_view else self._events_response(events),
@@ -1930,6 +2021,7 @@ def _handler_factory(
     ConfiguredHandler.magpie_status = staticmethod(magpie_status) if magpie_status else None
     ConfiguredHandler.pool_monitor = pool_monitor
     ConfiguredHandler.goal_quota_resets = staticmethod(goal_quota_resets) if goal_quota_resets else None
+    ConfiguredHandler.delivery_confirmations = {}
     ConfiguredHandler.store = store
     ConfiguredHandler.router = router
     ConfiguredHandler.allowed_origin = allowed_origin

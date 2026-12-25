@@ -164,18 +164,18 @@ describe("Approvals continuation page", () => {
     await promoteInboxItem(captured.id);
 
     renderWithProviders(<ApprovalsPage />, {
-      initialEntries: [`/approvals?goal=${DEMO_GOAL_ID}`],
+      initialEntries: ["/approvals"],
     });
 
+    const pendingList = await screen.findByTestId("approval-pending-list");
+    expect(pendingList.querySelectorAll("button").length).toBeGreaterThanOrEqual(2);
+    await userEvent.click(screen.getByTestId(`approval-goal-${DEMO_GOAL_ID}`));
     await waitFor(() =>
       expect(screen.getByText("Exact criterion")).toBeInTheDocument(),
     );
     expect(screen.getByTestId("approval-plan")).toHaveTextContent(
       "Exact plan visible before approval.",
     );
-    expect(
-      screen.getByTestId("approval-pending-list").querySelectorAll("button").length,
-    ).toBeGreaterThanOrEqual(2);
   });
 
   it("keeps terminal Goals read-only and labels completion as awaiting review", async () => {

@@ -41,7 +41,7 @@ beforeEach(async () => {
   platform = await client.fetchPlatformStatus();
   vi.spyOn(client, "fetchPlatformStatus").mockResolvedValue(platform);
   vi.spyOn(client, "fetchGoals").mockResolvedValue([goal]);
-  vi.spyOn(client, "fetchGoal").mockResolvedValue(goal);
+  vi.spyOn(client, "fetchGoalSnapshot").mockResolvedValue({ ...goal, quota_fit: null });
   vi.spyOn(client, "fetchRuns").mockResolvedValue([]);
   vi.spyOn(client, "fetchGoalTimeline").mockResolvedValue({ goal: { id: goal.id, title: goal.title, objective: goal.objective, status: goal.status, repository: goal.repository }, plan: [], steps: [] });
 });
@@ -49,6 +49,8 @@ afterEach(() => {
   cleanup();
   clients.splice(0).forEach((queryClient) => queryClient.clear());
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
 });
 
 const cases = [
@@ -97,13 +99,80 @@ describe.each(cases)("$name query feedback", (scenario) => {
   });
 });
 
+const MANUAL_SERVICE = "本地服务已连接，自动执行尚未运行";
+const ONLINE_SERVICE = "自动执行服务在线";
+
+// Exercise the actual HTTP platform client and DOM; no mutation endpoints are allowed.
+function stubStatusResponse(respond: () => Promise<Response>) {
+  vi.mocked(client.fetchPlatformStatus).mockRestore();
+  vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "1");
+  const calls: { path: string; method: string }[] = [];
+  vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+    const path = new URL(url).pathname;
+    const method = init?.method ?? "GET";
+    calls.push({ path, method });
+    expect(method).toBe("GET");
+    if (path === "/api/platform/status") return respond();
+    return Response.json({ error: "fixture_unavailable" }, { status: 503 });
+  });
+  return calls;
+}
+
 describe("Home independent reads", () => {
-  it("does not claim cached coordinator status is fresh after a status read fails", async () => {
-    vi.mocked(client.fetchPlatformStatus).mockRejectedValue(new Error("Status unavailable"));
-    mount(<HomePage />, [[["platform", "status"], platform]]);
-    expect(await screen.findByText("平台状态更新失败，显示上次内容")).toBeInTheDocument();
-    expect(screen.getByText("暂时无法读取运行状态")).toBeInTheDocument();
+  it.each([
+    { label: "manual-only", coordinator: { enabled: false, mode: "manual_api_only" }, expected: MANUAL_SERVICE, hidden: false },
+    { label: "running", coordinator: { enabled: true, lifecycle: "RUNNING", accepting_work: true }, expected: ONLINE_SERVICE, hidden: true },
+    { label: "recovering", coordinator: { enabled: true, lifecycle: "RECOVERING", recovering: true, accepting_work: false }, expected: ONLINE_SERVICE, hidden: true },
+    { label: "draining", coordinator: { enabled: true, lifecycle: "DRAINING", accepting_work: false }, expected: ONLINE_SERVICE, hidden: true },
+    { label: "older API without acceptance signal", coordinator: { enabled: true }, expected: ONLINE_SERVICE, hidden: true },
+  ])("shows service state without claiming admission on HTTP 200 ($label)", async ({ coordinator, expected, hidden }) => {
+    const calls = stubStatusResponse(async () => Response.json({
+      ...platform,
+      autonomy: { ...platform.autonomy, active_window: null, active_windows: [] },
+      coordinator: { active_window_id: "", last_error: "", ...coordinator },
+    }));
+    mount(<HomePage />);
+    const status = await screen.findByTestId("coordinator-status");
+    expect(status).toHaveTextContent(expected);
+    if (hidden) expect(status).toHaveClass("sr-only");
+    else expect(status).not.toHaveClass("sr-only");
+    expect(screen.queryByText("任务服务还没有启动")).not.toBeInTheDocument();
     expect(screen.queryByText("可以接收任务")).not.toBeInTheDocument();
+    expect(calls.filter((call) => call.path === "/api/platform/status")).toEqual([{ path: "/api/platform/status", method: "GET" }]);
+    expect(calls.every((call) => call.method === "GET")).toBe(true);
+  });
+
+  it.each([false, true])("does not claim cached coordinator status is fresh after HTTP 503 (enabled=%s)", async (enabled) => {
+    const calls = stubStatusResponse(async () => Response.json({ error: "service_unavailable" }, { status: 503 }));
+    mount(<HomePage />, [[["platform", "status"], { ...platform, coordinator: { ...platform.coordinator, enabled } }]]);
+    expect(await screen.findByText("平台状态更新失败，显示上次内容")).toBeInTheDocument();
+    expect(screen.getByTestId("coordinator-status")).toHaveTextContent("暂时无法读取运行状态");
+    expect(screen.getByTestId("coordinator-status")).not.toHaveClass("sr-only");
+    expect(screen.queryByText(MANUAL_SERVICE)).not.toBeInTheDocument();
+    expect(screen.queryByText(ONLINE_SERVICE)).not.toBeInTheDocument();
+    expect(screen.queryByText("可以接收任务")).not.toBeInTheDocument();
+    expect(calls.some((call) => call.path === "/api/platform/status")).toBe(true);
+    expect(calls.every((call) => call.method === "GET")).toBe(true);
+  });
+
+  it("does not invent a coordinator state before the initial status read finishes", () => {
+    const calls = stubStatusResponse(() => new Promise<Response>(() => {}));
+    mount(<HomePage />);
+    expect(screen.getByText("正在加载平台状态…")).toBeInTheDocument();
+    expect(screen.queryByTestId("coordinator-status")).not.toBeInTheDocument();
+    expect(calls.some((call) => call.path === "/api/platform/status")).toBe(true);
+    expect(calls.every((call) => call.method === "GET")).toBe(true);
+  });
+
+  it("shows the original load failure when initial status is unavailable", async () => {
+    const calls = stubStatusResponse(async () => Response.json({ error: "service_unavailable" }, { status: 503 }));
+    mount(<HomePage />);
+    expect(await screen.findByText("平台状态加载失败")).toBeInTheDocument();
+    expect(screen.queryByTestId("coordinator-status")).not.toBeInTheDocument();
+    expect(screen.queryByText(MANUAL_SERVICE)).not.toBeInTheDocument();
+    expect(screen.queryByText(ONLINE_SERVICE)).not.toBeInTheDocument();
+    expect(calls.some((call) => call.path === "/api/platform/status")).toBe(true);
+    expect(calls.every((call) => call.method === "GET")).toBe(true);
   });
 
   it("reports an unavailable goal timeline without removing the selected Goal", async () => {
@@ -115,8 +184,8 @@ describe("Home independent reads", () => {
   });
 
   it("retains the same cached Goal detail and exposes a retry after background failure", async () => {
-    vi.mocked(client.fetchGoal).mockRejectedValue(new Error("Goal detail unavailable"));
-    mount(<HomePage />, [[["goals", goal.id], goal]], `/?goal=${goal.id}`);
+    vi.mocked(client.fetchGoalSnapshot).mockRejectedValue(new Error("Goal detail unavailable"));
+    mount(<HomePage />, [[["goals", goal.id, "snapshot"], { ...goal, quota_fit: null }]], `/?goal=${goal.id}`);
     expect(await screen.findByText("目标详情更新失败，显示上次内容")).toBeInTheDocument();
     expect(screen.getByTestId("active-goal-stream")).toBeInTheDocument();
     expect(screen.getByTestId("active-goal-header")).toHaveTextContent(goal.title);

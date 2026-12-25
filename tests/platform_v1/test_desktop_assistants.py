@@ -316,3 +316,110 @@ def test_codex_account_read_is_a_bounded_observation_not_an_inference(change):
     assert quota_reservation.admission(observed, need, now=time() + 900)["decision"] == "quota_wait"
     observed["windows"][0]["used_percent"] = 97
     assert quota_reservation.admission(observed, need)["decision"] == "quota_wait"
+
+
+def test_ensure_git_ready_non_git_cancel_and_confirm(tmp_path):
+    from unittest.mock import patch
+    import subprocess
+    from reverse_agent.platform_v1 import project_picker
+
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    (plain / "hello.txt").write_text("hi", encoding="utf-8")
+
+    with patch("tkinter.messagebox.askyesno", return_value=False) as ask:
+        # Clicking "No" keeps the folder selected without creating .git.
+        assert project_picker._ensure_git_ready(str(plain), None) is True
+        assert ask.call_args.kwargs.get("default") == "no"
+        assert not (plain / ".git").exists()
+
+    with patch("tkinter.messagebox.askyesno", return_value=True):
+        assert project_picker._ensure_git_ready(str(plain), None) is True
+        assert (plain / ".git").exists()
+        head_tree = subprocess.check_output(
+            ["git", "-C", str(plain), "show", "-s", "--format=%T", "HEAD"], text=True,
+        ).strip()
+        assert head_tree == project_picker.EMPTY_TREE_OID
+        status = subprocess.check_output(
+            ["git", "-C", str(plain), "status", "--short"], text=True,
+        ).strip()
+        assert status == "?? hello.txt"
+
+    # Existing repo with HEAD returns True without prompting.
+    with patch("tkinter.messagebox.askyesno") as ask_again:
+        assert project_picker._ensure_git_ready(str(plain), None) is True
+        ask_again.assert_not_called()
+
+
+def test_register_desktop_project_allows_non_git_directory_without_dot_git(tmp_path):
+    from reverse_agent.platform_v1.repository_workspace import register_desktop_project
+
+    folder = tmp_path / "web开发"
+    folder.mkdir()
+    (folder / "index.html").write_text("<h1>hi</h1>", encoding="utf-8")
+    registry = tmp_path / "projects.json"
+
+    entry = register_desktop_project(registry, str(folder), "python_pytest")
+    assert entry.mode == "directory"
+    assert entry.default_branch == "directory"
+    assert entry.validation_profile == ""
+    assert entry.repo_dir == folder.resolve()
+    assert not (folder / ".git").exists()
+
+    # Re-selecting the same non-Git directory keeps it idempotent.
+    again = register_desktop_project(registry, str(folder), "")
+    assert again.repository == entry.repository
+    assert again.mode == "directory"
+    assert not (folder / ".git").exists()
+
+
+def test_register_desktop_project_rejects_git_subdirectory(tmp_path):
+    import subprocess
+    import pytest
+    from reverse_agent.platform_v1.repository_workspace import RepositoryWorkspaceError, register_desktop_project
+
+    repo = tmp_path / "repo"
+    sub = repo / "nested"
+    sub.mkdir(parents=True)
+    subprocess.run(["git", "-C", str(repo), "init"], check=True)
+    registry = tmp_path / "projects.json"
+
+    with pytest.raises(RepositoryWorkspaceError, match="repository_workspace_invalid"):
+        register_desktop_project(registry, str(sub), "")
+
+
+def test_ensure_git_ready_no_head_with_staged_file_keeps_root_commit_empty(tmp_path):
+    from unittest.mock import patch
+    import subprocess
+    from reverse_agent.platform_v1 import project_picker
+
+    repo = tmp_path / "no_head"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init"], check=True, capture_output=True)
+    (repo / "secret.txt").write_text("keep-out", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "secret.txt"], check=True, capture_output=True)
+
+    with patch("tkinter.messagebox.askyesno", return_value=True):
+        assert project_picker._ensure_git_ready(str(repo), None) is True
+
+    files_in_head = subprocess.check_output(
+        ["git", "-C", str(repo), "ls-tree", "-r", "--name-only", "HEAD"], text=True,
+    ).strip()
+    assert files_in_head == ""
+
+
+def test_ensure_git_ready_rejects_subdirectory_of_existing_repo(tmp_path):
+    from unittest.mock import patch
+    import subprocess
+    from reverse_agent.platform_v1 import project_picker
+
+    repo = tmp_path / "parent"
+    sub = repo / "child"
+    sub.mkdir(parents=True)
+    subprocess.run(["git", "-C", str(repo), "init"], check=True, capture_output=True)
+
+    with patch("tkinter.messagebox.showwarning") as warn, patch("tkinter.messagebox.askyesno") as ask:
+        assert project_picker._ensure_git_ready(str(sub), None) is False
+        warn.assert_called_once()
+        ask.assert_not_called()
+        assert not (sub / ".git").exists()

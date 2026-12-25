@@ -11,6 +11,7 @@ interface TaskInboxProps {
   isLoading: boolean;
   isError: boolean;
   error?: unknown;
+  onRetry?: () => void;
   /** Why queued tasks are not dispatched right now, e.g. a nearly full disk. */
   queueHold?: string;
 }
@@ -39,7 +40,7 @@ interface TaskInboxProps {
  * categories map to reverse-agent RunState groups.
  * License: MIT (inherited from OpenHands)
  */
-export function TaskInbox({ tasks, isLoading, isError, error, queueHold }: TaskInboxProps) {
+export function TaskInbox({ tasks, isLoading, isError, error, onRetry, queueHold }: TaskInboxProps) {
   if (isLoading) {
     return (
       <div data-testid="task-inbox">
@@ -51,7 +52,7 @@ export function TaskInbox({ tasks, isLoading, isError, error, queueHold }: TaskI
   if (isError) {
     return (
       <div data-testid="task-inbox">
-        <ErrorState title="任务加载失败" error={error} />
+        <ErrorState title="任务加载失败" error={error} onRetry={onRetry} />
       </div>
     );
   }
@@ -84,7 +85,7 @@ export function TaskInbox({ tasks, isLoading, isError, error, queueHold }: TaskI
   );
 
   return (
-    <div data-testid="task-inbox" className="space-y-4">
+    <div data-testid="task-inbox" className="space-y-6">
       <Section
         title="需要你处理"
         testId="section-needs-attention"
@@ -134,7 +135,7 @@ export function TaskInbox({ tasks, isLoading, isError, error, queueHold }: TaskI
   );
 }
 
-const sectionHeading = "flex flex-wrap items-center gap-x-2 gap-y-1 rounded-md bg-ra-base px-2 py-2 text-sm font-semibold text-ra-text sm:px-3";
+const sectionHeading = "flex flex-wrap items-center gap-x-2 gap-y-1 border-b border-ra-border px-2 py-2.5 text-[15px] font-semibold text-ra-text sm:px-3";
 
 function Section({
   title,

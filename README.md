@@ -1,6 +1,8 @@
 # Nerelan
 
-Nerelan helps people describe a change, run an existing coding agent in a separate workspace and inspect the result. The [product goal and acceptance criteria](PRODUCT.md) describe where we are going. The steps below describe the current desktop build.
+Nerelan helps people describe a change, try it in a separate workspace and keep a verified version. The goal is to spend less quota than direct Codex for the same accepted result, with less rework and less human intervention.
+
+**接手开发**　先读 [AGENTS.md 工作规则](AGENTS.md)、[CURRENT.md 当前进度与下一步](CURRENT.md) 和 [PRODUCT.md 产品目标](PRODUCT.md)。查看进度无需启动服务。使用桌面应用请看下方快速入门。
 
 ## Quick start
 
@@ -41,7 +43,7 @@ Nerelan helps people describe a change, run an existing coding agent in a separa
 
 ### Architecture
 
-The Python package `reverse_agent` and `REVERSE_AGENT_*` environment keys support existing installations and research tooling. Use Nerelan for new files and user-facing names.
+Use **Nerelan** for the project, new files and user-facing names. The Python distribution `reverse-agent`, imports under `reverse_agent` and `REVERSE_AGENT_*` environment keys keep existing installations and research tooling working. Use the `nerelan-iteration` skill for this project if installed. The older `reverse-agent-iteration` skill describes a different workflow.
 
 The host reuses native coding agents, Git worktrees and a single SQLite TaskStore. GitHub remains authoritative for remote checks and publication. Keep project goals, task execution, verification evidence and delivery receipts distinct.
 
@@ -59,6 +61,8 @@ Coordinator    dispatches only within an active authorized window
 ```
 
 Task history lives in a host-owned store (`%LOCALAPPDATA%\Nerelan\platform-v1\tasks.sqlite3` on Windows, `$XDG_DATA_HOME/Nerelan/platform-v1/` elsewhere), so it no longer depends on which checkout or worktree started the launcher. On the first start after upgrading, `dev-up.ps1` names the previous `.platform_v1_runtime/tasks.sqlite3`; the host copies it once with SQLite's online backup while the new store is absent and never modifies the original. If that copy cannot be verified, startup fails instead of opening an empty history. `REVERSE_AGENT_TASK_DB_PATH` / `REVERSE_AGENT_TASK_DB_DIR` still select an explicit store and skip adoption.
+
+Only one Nerelan instance can write a model configuration directory at a time, even if the instances use different SQLite filenames or ports. Use separate directories for simultaneous instances. While a host owns a directory, use its live group sync; standalone `group_sync --apply` is for an idle configuration. Read-only planning remains available.
 
 ### Desktop workflow
 
@@ -80,7 +84,3 @@ git diff --check
 ```
 
 Renovate proposes dependency updates without automerge. The freshness registry records the owner, upstream source, pinned/compatible version, evidence path, and review age for mature platform components.
-
-### Working on Nerelan
-
-Read [AGENTS.md](AGENTS.md) and [PRODUCT.md](PRODUCT.md). Follow only the relevant [operating details](docs/agents/governance-reference.md). Archived plans, issue forms and historical audits do not authorize development.

@@ -36,9 +36,19 @@ test("completes one provider-free critical user journey end to end", async ({ ap
   await navigateFromShell(appPage, "首页");
   await expect(appPage.getByTestId("platform-home")).toBeVisible();
 
-  await appPage.getByLabel("描述最终目标").fill(GOAL_TITLE);
-  await appPage.locator("[aria-controls=\"goal-composer-advanced\"]").click();
-  await appPage.getByLabel("执行模式").selectOption("deterministic_fixture");
+  await appPage.evaluate((title) => {
+    window.sessionStorage.setItem("nerelan.goal-composer.draft.v1", JSON.stringify({
+      objective: title,
+      repository: "dddd2024/Nerelan",
+      executorKind: "deterministic_fixture",
+      teamMode: false,
+      bindingRef: "",
+      autonomyHours: 2,
+      operationId: "e2e-critical-journey-op-1",
+      confirmed: false,
+    }));
+  }, GOAL_TITLE);
+  await appPage.reload();
   await appPage.getByRole("button", { name: "创建并审阅目标" }).click();
   await expect(appPage.getByTestId("approval-goal-detail")).toBeVisible();
   const goalId = new URL(appPage.url()).searchParams.get("goal");
@@ -56,9 +66,15 @@ test("completes one provider-free critical user journey end to end", async ({ ap
   const currentExecution = appPage.getByTestId("current-execution-section");
   await expect(currentExecution.getByTestId("thread-assistant-message").first()).toBeVisible({ timeout: 12_000 });
 
-  // The goal's side panel (wide screens) links to its runs; narrow screens use the shell.
+  // On wide screens, expand the goal's step details to reach its runs; narrow screens use the shell.
   if (await appPage.evaluate(() => window.innerWidth >= 1024)) {
-    await currentExecution.getByTestId("goal-panel").getByRole("link", { name: "查看运行记录" }).click();
+    const details = currentExecution.getByTestId("goal-panel-disclosure");
+    await expect(details).toHaveJSProperty("open", false);
+    await details.locator("summary").click();
+    await expect(details).toHaveJSProperty("open", true);
+    const runsLink = details.getByTestId("goal-panel").getByRole("link", { name: "查看运行记录" });
+    await expect(runsLink).toBeVisible();
+    await runsLink.click();
     await settle(appPage);
   } else {
     await navigateFromShell(appPage, "运行记录");

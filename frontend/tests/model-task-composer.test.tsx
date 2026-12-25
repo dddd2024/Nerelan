@@ -53,7 +53,7 @@ describe("Connection/Binding-aware task composer", () => {
     resetDefaultModelControlClientForTests();
   });
 
-  it.each([true, false])("native Goal requires its own binding (available=%s)", async (available) => {
+  it.each([true, false])("native Codex Goal defaults to empty bindingRef and allows submit (available=%s)", async (available) => {
     window.sessionStorage.clear();
     const user = userEvent.setup();
     const submit = vi.fn(async () => {});
@@ -62,19 +62,17 @@ describe("Connection/Binding-aware task composer", () => {
       { bindingId: "other-binding", name: "Other executor", executorId: "opencode", connectionId: "other", modelId: "other", enabled: true },
       ...(available ? [{ bindingId: "native-binding", name: "Native model", executorId: "codex", connectionId: "native-login", modelId: "gpt-5.4", enabled: true }] : []),
     ]);
-    renderWithProviders(<QueryClientProvider client={queryClient}><GoalComposer busy={false} onSubmit={submit} /></QueryClientProvider>);
-    await user.type(screen.getByLabelText("描述最终目标"), "Native bounded Goal request");
-    await user.selectOptions(screen.getByLabelText("执行模式"), "codex");
-    expect(screen.getByLabelText("模型绑定")).not.toHaveTextContent("Other executor");
-    const button = screen.getByLabelText("创建并审阅目标");
-    if (available) {
-      await waitFor(() => expect(screen.getByLabelText("模型绑定")).toHaveValue("native-binding"));
-      await user.click(button);
-      expect(submit).toHaveBeenCalledWith(expect.objectContaining({ executorKind: "codex", bindingRef: "native-binding" }));
-    } else {
-      expect(button).toBeDisabled();
-      expect(submit).not.toHaveBeenCalled();
-    }
+    renderWithProviders(
+      <QueryClientProvider client={queryClient}>
+        <GoalComposer busy={false} onSubmit={submit} assistantStatus={{ codex: "managed_login_ready" }} />
+      </QueryClientProvider>,
+    );
+    await user.type(screen.getByLabelText("描述最终目标"), "看看");
+    expect(screen.queryByTestId("goal-composer-blocked")).not.toBeInTheDocument();
+    const button = screen.getByLabelText("开始，直接创建并启动单任务");
+    expect(button).toBeEnabled();
+    await user.click(button);
+    expect(submit).toHaveBeenCalledWith(expect.objectContaining({ executorKind: "codex", bindingRef: "", objective: "看看" }));
     window.sessionStorage.clear();
   });
 
