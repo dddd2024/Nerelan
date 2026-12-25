@@ -248,16 +248,35 @@ function updateJournalGoal(
   return updated;
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
-  const response = await fetch(`${API_BASE}${path}`, {
-    ...init,
-    headers: {
-      Accept: "application/json",
-      "Content-Type": "application/json",
-      ...init?.headers,
-    },
-  });
-  const text = await response.text();
+/** A lost receipt cannot tell the composer whether the server saved the draft. */
+export class GoalDraftReceiptError extends Error {
+  constructor(cause: unknown) {
+    super("未收到创建确认，目标可能已经保存。输入已保留；如果未更改原提交内容，可再次点击提交按钮重试。", { cause });
+    this.name = "GoalDraftReceiptError";
+  }
+}
+
+async function request<T>(path: string, init?: RequestInit, ordinaryDraftReceipt = false): Promise<T> {
+  let response: Response | undefined;
+  let text: string;
+  try {
+    response = await fetch(`${API_BASE}${path}`, {
+      ...init,
+      headers: {
+        Accept: "application/json",
+        "Content-Type": "application/json",
+        ...init?.headers,
+      },
+    });
+    text = await response.text();
+  } catch (error) {
+    // Only the ordinary draft POST can report this particular recovery hint.
+    // A received HTTP error, parse failure, journal failure or direct launch is different.
+    if (ordinaryDraftReceipt && (!response || response.ok)) {
+      throw new GoalDraftReceiptError(error);
+    }
+    throw error;
+  }
   const payload = text
     ? (JSON.parse(text) as T & { error?: string })
     : ({} as T & { error?: string });
@@ -370,7 +389,7 @@ async function runGoalStart(
         binding_ref: checkerDraft?.bindingRef ?? (checkerPlan || input.teamMode ? ""
           : input.executorKind !== "deterministic_fixture" ? input.bindingRef : ""),
       }),
-    });
+    }, draftOnly && !checkerDraft && !input.continueFrom);
     timings.create_goal_ms = Math.round(nowMs() - tCreate);
     journal = updateJournalGoal(journal, goal);
   }

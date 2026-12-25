@@ -125,7 +125,7 @@ function seededHomeClient(): QueryClient {
     RUNNING_GOAL,
     ...SIBLING_GOALS.map((sibling) => ({ ...RUNNING_GOAL, ...sibling })),
   ]);
-  c.setQueryData(["goals", DEMO_ID], RUNNING_GOAL);
+  c.setQueryData(["goals", DEMO_ID, "snapshot"], RUNNING_GOAL);
   return c;
 }
 
@@ -133,13 +133,13 @@ function seedPollingClientFull(): {
   client: QueryClient;
   goalSpy: Mock;
 } {
-  const goalSpy = vi.spyOn(platformClient, "fetchGoal" as never) as unknown as Mock;
+  const goalSpy = vi.spyOn(platformClient, "fetchGoalSnapshot" as never) as unknown as Mock;
   const c = makeClient({ staleTime: 0 });
   c.setQueryData(["goals"], [
     RUNNING_GOAL,
     ...SIBLING_GOALS.map((sibling) => ({ ...RUNNING_GOAL, ...sibling })),
   ]);
-  c.setQueryData(["goals", DEMO_ID], { ...RUNNING_GOAL });
+  c.setQueryData(["goals", DEMO_ID, "snapshot"], { ...RUNNING_GOAL });
   return { client: c, goalSpy };
 }
 
@@ -154,7 +154,7 @@ function goalStateLabel() {
 }
 
 function getGoalDetailCacheData(client: QueryClient): PlatformGoal | undefined {
-  return client.getQueryData(["goals", DEMO_ID]) as PlatformGoal | undefined;
+  return client.getQueryData(["goals", DEMO_ID, "snapshot"]) as PlatformGoal | undefined;
 }
 
 /** Every attempt turn on the goal page reads 完成. */
@@ -184,7 +184,7 @@ describe("Platform V2 Home Workspace V2", () => {
 
   it("opens on the composer with recent goals and selects no goal by itself", async () => {
     render(<HomePage />, { factory: () => seededHomeClient(), initialEntries: ["/"] });
-    expect(await screen.findByRole("heading", { level: 1, name: "新建任务" })).toHaveClass("sr-only");
+    expect(await screen.findByRole("heading", { level: 1, name: "新建目标" })).toBeVisible();
     expect(screen.queryByText(/今天.*什么|夜深了|早上好|下午好|晚上好/)).toBeNull();
     expect(screen.getByLabelText("描述最终目标")).toBeInTheDocument();
     expect(screen.queryByTestId("active-goal-header")).not.toBeInTheDocument();
@@ -208,13 +208,35 @@ describe("Platform V2 Home Workspace V2", () => {
     expect(screen.getByLabelText("返回新目标")).toHaveAttribute("href", "/");
   });
 
-  it("keeps only the goal's own side panel and no activity-stream placeholder", async () => {
+  it("opens a recent Goal without waiting for an unresolved full detail forecast", async () => {
+    const full = vi.spyOn(platformClient, "fetchGoal").mockReturnValue(new Promise<PlatformGoal>(() => {}));
+    const client = makeClient();
+    client.setQueryData(["goals"], [RUNNING_GOAL]);
+    render(<HomePage />, { factory: () => client, initialEntries: ["/"] });
+    await userEvent.click(await screen.findByTestId(`recent-goal-${DEMO_ID}`));
+    expect(await screen.findByTestId("goal-thread")).toBeVisible();
+    expect(full).not.toHaveBeenCalled();
+    expect(client.getQueryData(["goals", DEMO_ID, "snapshot"])).toMatchObject({ id: DEMO_ID, quota_fit: null });
+    expect(client.getQueryData(["goals", DEMO_ID])).toBeUndefined();
+  });
+
+  it("keeps the actual execution track and one on-demand steps panel, no activity-stream placeholder", async () => {
     await homeReady();
     const main = screen.getByTestId("platform-home");
     expect(main.querySelector("[class*='grid-cols']")).toBeNull();
-    // The one aside is the goal's steps-and-changes panel (wide screens only).
+    // The old permanent side panel is now an on-demand disclosure in the work thread.
     expect([...main.querySelectorAll("aside")]).toEqual([screen.getByTestId("goal-panel")]);
-    expect(screen.getByTestId("goal-panel")).toHaveClass("hidden", "lg:block");
+    expect(screen.getByTestId("goal-execution-stage")).toContainElement(screen.getByTestId("goal-execution-track"));
+    expect(screen.getByTestId("goal-execution-stage")).not.toContainElement(screen.getByTestId("thread-user-message"));
+    await userEvent.setup().click(screen.getByRole("button",{name:"收起执行轨迹"}));
+    expect(screen.queryByTestId("goal-execution-track")).not.toBeInTheDocument();
+    expect(screen.getByRole("button",{name:"展开执行轨迹"})).toHaveFocus();
+    await userEvent.setup().click(screen.getByRole("button",{name:"展开执行轨迹"}));
+    expect(screen.getByRole("button",{name:"收起执行轨迹"})).toHaveFocus();
+    expect(screen.getByTestId("goal-execution-stage")).toContainElement(screen.getByTestId("goal-execution-track"));
+    expect(screen.getByTestId("goal-panel-disclosure")).not.toHaveAttribute("open");
+    await userEvent.setup().click(screen.getByText("步骤与改动详情"));
+    expect(screen.getByTestId("goal-panel-disclosure")).toHaveAttribute("open");
     expect(main.querySelector('[data-testid="activity-stream-slot"]')).toBeNull();
     expect(screen.queryByText("Multi-agent workspace")).not.toBeInTheDocument();
     expect(screen.queryByText(/能力$/)).not.toBeInTheDocument();
@@ -240,7 +262,7 @@ describe("Platform V2 Home Workspace V2", () => {
     const completed = makeGoal("COMPLETED", [...COMPLETED_LINKS]);
     const client = makeClient({ staleTime: 60_000 });
     client.setQueryData(["goals"], [completed]);
-    client.setQueryData(["goals", DEMO_ID], completed);
+    client.setQueryData(["goals", DEMO_ID, "snapshot"], completed);
 
     render(<HomePage />, { factory: () => client });
 
@@ -255,7 +277,7 @@ describe("Platform V2 Home Workspace V2", () => {
     const blocked = makeGoal("BLOCKED", [...BLOCKED_LINKS]);
     const client = makeClient({ staleTime: 60_000 });
     client.setQueryData(["goals"], [blocked]);
-    client.setQueryData(["goals", DEMO_ID], blocked);
+    client.setQueryData(["goals", DEMO_ID, "snapshot"], blocked);
 
     render(<HomePage />, { factory: () => client });
 
@@ -270,7 +292,7 @@ describe("Platform V2 Home Workspace V2", () => {
 
   it("distinguishes selected-detail loading from the empty state", async () => {
     const detailRequest = new Promise<PlatformGoal>(() => undefined);
-    const goalSpy = vi.spyOn(platformClient, "fetchGoal" as never) as unknown as Mock;
+    const goalSpy = vi.spyOn(platformClient, "fetchGoalSnapshot" as never) as unknown as Mock;
     goalSpy.mockReturnValue(detailRequest);
     const client = makeClient({ staleTime: 60_000 });
     client.setQueryData(["goals"], [RUNNING_GOAL]);
@@ -282,7 +304,7 @@ describe("Platform V2 Home Workspace V2", () => {
   });
 
   it("shows an accessible selected-detail error and recovers through query retry", async () => {
-    const goalSpy = vi.spyOn(platformClient, "fetchGoal" as never) as unknown as Mock;
+    const goalSpy = vi.spyOn(platformClient, "fetchGoalSnapshot" as never) as unknown as Mock;
     goalSpy.mockRejectedValueOnce(new Error("raw provider payload must stay hidden"));
     goalSpy.mockResolvedValueOnce(RUNNING_GOAL);
     const client = makeClient({ staleTime: 60_000 });
@@ -516,7 +538,7 @@ describe("Platform V2 Home Workspace V2", () => {
       { ...makeGoal("BLOCKED", [...BLOCKED_LINKS]), id: "goal-blocked" },
       { ...RUNNING_GOAL, id: "goal-four", title: "目标四", status: "DRAFT", task_links: [] },
     ]);
-    c.setQueryData(["goals", "goal-completed"], { ...makeGoal("COMPLETED", [...COMPLETED_LINKS]), id: "goal-completed" });
+    c.setQueryData(["goals", "goal-completed", "snapshot"], { ...makeGoal("COMPLETED", [...COMPLETED_LINKS]), id: "goal-completed" });
 
     render(<HomePage />, { factory: () => c, initialEntries: ["/"] });
 
@@ -547,8 +569,8 @@ describe("Platform V2 Home Workspace V2", () => {
     };
     const client = makeClient({ staleTime: 60_000 });
     client.setQueryData(["goals"], [fixture, missing]);
-    client.setQueryData(["goals", fixture.id], fixture);
-    client.setQueryData(["goals", missing.id], missing);
+    client.setQueryData(["goals", fixture.id, "snapshot"], fixture);
+    client.setQueryData(["goals", missing.id, "snapshot"], missing);
     render(<HomePage />, { factory: () => client, initialEntries: ["/"] });
     const recent = within(screen.getByTestId("recent-goals-section"));
     const fixtureRow = recent.getByRole("button", { name: /内置夹具目标/ });

@@ -64,15 +64,15 @@ export function SettlementCard({
 }: SettlementCardProps) {
   const Icon = tone === "ok" ? CheckCircle2 : tone === "error" ? AlertCircle : Clock;
   const toneBorder = tone === "ok"
-    ? "border-ra-status-running/35 bg-ra-status-running/5"
+    ? "border-ra-border border-l-ra-status-running bg-ra-input"
     : tone === "error"
-      ? "border-ra-status-error/35 bg-ra-status-error/5"
-      : "border-ra-border bg-ra-light/60";
+      ? "border-ra-border border-l-ra-status-error bg-ra-input"
+      : "border-ra-border border-l-ra-status-warning bg-ra-input";
   const toneIcon = tone === "ok"
     ? "text-ra-status-running"
     : tone === "error"
       ? "text-ra-status-error"
-      : "text-ra-text-secondary";
+      : "text-ra-status-warning";
 
   const tokenText = typeof tokens === "number" && Number.isFinite(tokens) && tokens >= 0
     ? `${tokens.toLocaleString("en-US")} tokens`
@@ -89,12 +89,12 @@ export function SettlementCard({
       aria-label="结算单"
       role={tone === "error" ? "alert" : undefined}
       data-testid={testId}
-      className={cn("rounded-2xl border px-4 py-3.5 sm:px-5", toneBorder, className)}
+      className={cn("rounded-lg border border-l-2 px-4 py-4 sm:px-5", toneBorder, className)}
     >
       <div className="flex items-start gap-2.5">
-        <Icon className={cn("mt-0.5 h-4 w-4 shrink-0", toneIcon)} aria-hidden="true" />
+        <Icon className={cn("mt-0.5 h-5 w-5 shrink-0", toneIcon)} aria-hidden="true" />
         <div className="min-w-0 flex-1">
-          <p className="text-sm font-medium text-ra-text" data-testid={`${testId}-what`}>
+          <p className="text-[16px] font-semibold text-ra-text" data-testid={`${testId}-what`}>
             {whatTitle}
           </p>
           {whatDetail && (
