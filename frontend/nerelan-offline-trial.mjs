@@ -99,8 +99,10 @@ async function tryTextReview(page, field, start, check, request) {
       list.allInnerTexts(), status.allInnerTexts(), pending.count(),
     ]);
     const text = statuses.length === 1 ? statuses[0] : '';
+    // An initial prompt permits Start but cannot confirm a completed check.
+    const preparing = /正在检查|检查中|正在处理|处理中/.test(text);
     return { rows, busy: !!busy, empty: /未检出|没有发现|未发现/.test(text),
-      waiting: /尚未(?:开始|检查)|正在检查|检查中|正在处理|处理中/.test(text) };
+      preparing, waiting: preparing || /尚未(?:开始|检查)/.test(text) };
   };
   const observable = state => state.busy || state.waiting || state.empty || !!state.rows.length;
   const chatRows = state => state.rows.filter(line => line.includes('对话残留'));
@@ -110,10 +112,28 @@ async function tryTextReview(page, field, start, check, request) {
   };
   const observe = async text => {
     await field.fill(text);
-    const before = await read();
-    if (before.busy) return { state: before, ready: false, seen: true };
+    // Input validation can temporarily disable Start. Only activity after
+    // the click can establish that this check completed.
+    const clickDeadline = performance.now() + 1800;
+    let before = await read();
+    for (;;) {
+      const remaining = clickDeadline - performance.now();
+      if (remaining <= 0) return { state: before, ready: false, seen: false };
+      if (before.busy || before.preparing) {
+        await delay(Math.min(50, remaining));
+        before = await read();
+        continue;
+      }
+      // Playwright may wait for an enabled, unobstructed button. Discard
+      // any results that appeared during that wait as pre-click activity.
+      await start.click({ trial: true, timeout: remaining });
+      before = await read();
+      if (!before.busy && !before.preparing) break;
+    }
     const beforeRows = JSON.stringify(before.rows);
-    await start.click();
+    const timeout = clickDeadline - performance.now();
+    if (timeout <= 0) return { state: before, ready: false, seen: false };
+    await start.click({ timeout });
     const deadline = performance.now() + 1800;
     let previous = JSON.stringify(before);
     let stableSince = performance.now();

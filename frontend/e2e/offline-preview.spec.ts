@@ -182,3 +182,98 @@ test("credits an identical visible result only after an observable completion", 
   expect(unconfirmed[1]).toMatchObject({ state: "failed", detail: expect.stringContaining("没能确认") });
   expect(unconfirmed[2].state).toBe("untested");
 });
+
+function preparingTextReview(stalled: boolean) {
+  return `<body><textarea></textarea><button>开始检查</button>
+    <ol aria-label="检查结果"></ol><p role="status"></p>
+    <script>
+      const field = document.querySelector('textarea');
+      const button = document.querySelector('button');
+      const list = document.querySelector('ol');
+      field.oninput = () => {
+        list.setAttribute('aria-busy', 'true');
+        button.disabled = true;
+        if (${stalled}) return;
+        setTimeout(() => {
+          list.setAttribute('aria-busy', 'false');
+          button.disabled = false;
+        }, 500);
+      };
+      button.onclick = () => {
+        list.replaceChildren();
+        for (const text of field.value.split('\\n')) {
+          if (!/作为一个 AI 助手|当然可以，以下是/.test(text)) continue;
+          const row = document.createElement('li');
+          row.textContent = '对话残留 ' + text;
+          list.append(row);
+        }
+        document.querySelector('p').textContent = list.children.length ? '有结果' : '未检出';
+      };
+    </script></body>`;
+}
+
+test("input preparation can settle before each synchronous check", async ({ browser }) => {
+  const result = await tryPage(browser, preparingTextReview(false), "按行检查对话残留");
+  expect(result.slice(1, 3).map((r: { state: string }) => r.state)).toEqual(["passed", "passed"]);
+});
+
+test("input preparation that never enables the check stays untested", async ({ browser }) => {
+  const result = await tryPage(browser, preparingTextReview(true), "按行检查对话残留");
+  expect(result.slice(1, 3).map((r: { state: string }) => r.state)).toEqual(["untested", "untested"]);
+});
+
+function statusOnlyPreparation(noOp: boolean) {
+  return `<body><textarea></textarea><button>开始检查</button>
+    <ol aria-label="检查结果"></ol><p role="status"></p>
+    <script>
+      const field = document.querySelector('textarea');
+      const button = document.querySelector('button');
+      const list = document.querySelector('ol');
+      const message = document.querySelector('p');
+      function render() {
+        list.replaceChildren();
+        for (const line of field.value.split('\\n')) {
+          if (!/作为一个 AI 助手|当然可以，以下是/.test(line)) continue;
+          const row = document.createElement('li');
+          row.textContent = '对话残留 ' + line;
+          list.append(row);
+        }
+        message.textContent = list.children.length ? '有结果' : '未检出';
+      }
+      field.oninput = () => {
+        button.disabled = true;
+        message.textContent = '正在处理';
+        setTimeout(() => {
+          if (${noOp}) render();
+          else message.textContent = '准备就绪';
+          button.disabled = false;
+        }, 500);
+      };
+      button.onclick = () => { if (!${noOp}) render(); };
+    </script></body>`;
+}
+
+test("status-only preparation cannot credit a no-op click", async ({ browser }) => {
+  const result = await tryPage(browser, statusOnlyPreparation(true), "按行检查对话残留");
+  expect(result[1]).toMatchObject({ state: "failed", detail: expect.stringContaining("没能确认") });
+  expect(result[2].state).toBe("untested");
+});
+
+test("status-only preparation allows genuine post-click changes", async ({ browser }) => {
+  const result = await tryPage(browser, statusOnlyPreparation(false), "按行检查对话残留");
+  expect(result.slice(1, 3).map((r: { state: string }) => r.state)).toEqual(["passed", "passed"]);
+});
+
+for (const initial of ["尚未开始", "尚未检查"]) {
+  for (const noOp of [false, true]) {
+    test(`initial status ${initial} with ${noOp ? "no-op" : "working"} Start`, async ({ browser }) => {
+      const html = delayedTextReview({ noOp }).replace('role="status">未检出', 'role="status">' + initial);
+      expect(html).toContain('role="status">' + initial);
+      const result = await tryPage(browser, html, "按行检查对话残留");
+      expect(result.slice(1, 3).map((r: { state: string }) => r.state)).toEqual(
+        noOp ? ["failed", "untested"] : ["passed", "passed"],
+      );
+      if (noOp) expect(result[1].detail).toContain("没能确认");
+    });
+  }
+}
