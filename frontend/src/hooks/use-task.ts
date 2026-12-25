@@ -272,6 +272,7 @@ function _toTask(raw: Record<string, unknown> | undefined): Task {
     goalId: linkedGoalId(raw.goal_id),
     windowId: typeof raw.window_id === "string" ? raw.window_id : undefined,
     hasLocalDraft: raw.has_local_draft === true,
+    draftCapture: raw.draftCapture as Task["draftCapture"],
     desktopStop: raw.desktop_stop === "available" || raw.desktop_stop === "stopping" ? raw.desktop_stop : undefined,
     executionId:
       (String(source.executionId ?? source.execution_id ?? raw.execution_id ?? "") ||
