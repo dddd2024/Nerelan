@@ -91,7 +91,7 @@ _POLLED_IN_FLIGHT = 4
 _POLLED_SLOTS = {
     path: BoundedSemaphore(_POLLED_IN_FLIGHT)
     for path in ("/api/goals", "/api/goals/*", "/api/runs", "/api/tasks",
-                 "/api/platform/status", "/api/goals/*/timeline")
+                 "/api/platform/status", "/api/goals/*/timeline", "/api/goals/*/snapshot")
 }
 _TIMELINE_PATH = re.compile(r"^/api/goals/[^/]+/timeline$")
 _GOAL_DETAIL_PATH = re.compile(r"^/api/goals/[^/]+$")
@@ -428,7 +428,12 @@ class _TaskHandler(BaseHTTPRequestHandler):
         # than the polling interval, requests must not queue up behind the store
         # lock and starve task execution: surplus polls are refused at once.
         path = urlsplit(self.path).path.rstrip("/")
-        if _TIMELINE_PATH.match(path):
+        # Match the same decoded route segments as _do_get so alternate URL
+        # spellings cannot evade the independent bound on first-paint reads.
+        segments = self._segments()
+        if len(segments) == 4 and segments[:2] == ["api", "goals"] and segments[3] == "snapshot":
+            slot_key = "/api/goals/*/snapshot"
+        elif _TIMELINE_PATH.match(path):
             slot_key = "/api/goals/*/timeline"
         elif _GOAL_DETAIL_PATH.match(path):
             slot_key = "/api/goals/*"
@@ -587,6 +592,16 @@ class _TaskHandler(BaseHTTPRequestHandler):
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "goal not found"})
                     return
                 self._send_json(HTTPStatus.OK, detail)
+                return
+            if len(segments) == 4 and segments[:2] == ["api", "goals"] and segments[3] == "snapshot":
+                # Home reads execution state, not routing forecasts. Keep that
+                # first paint independent of slow full-detail/forecast reads.
+                try:
+                    snapshot = self.goal_service.timeline_snapshot(segments[2])
+                except TaskStoreError:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "goal not found"})
+                    return
+                self._send_json(HTTPStatus.OK, snapshot)
                 return
             if segments == ["api", "windows"]:
                 windows = self.control_store.list_windows()

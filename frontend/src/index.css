@@ -142,14 +142,14 @@ html[data-accent="rose"] {
 
 html[data-theme="light"],
 html[data-theme="system"] {
-  --ra-base: #f4f2ec;
-  --ra-light: #f7f5f0;
-  --ra-workspace: #faf9f5;
-  --ra-sidebar: #efece4;
-  --ra-tertiary: #ebe7dd;
+  --ra-base: #f4f2ee;
+  --ra-light: #f7f6f2;
+  --ra-workspace: #fffefa;
+  --ra-sidebar: #f0efea;
+  --ra-tertiary: #eae7df;
   --ra-input: #ffffff;
-  --ra-border: #e3dfd4;
-  --ra-border-strong: #c8c2b3;
+  --ra-border: #e1ded6;
+  --ra-border-strong: #bdb8ac;
   --ra-text: #1f1e1b;
   --ra-text-secondary: #4c4942;
   --ra-text-tertiary: #605c53;
@@ -248,6 +248,23 @@ html[data-theme="system"] {
     height: 100%;
     background: var(--ra-sidebar);
   }
+  /* Presentation only: keep the upstream sidebar layout and collapse contract. */
+  [data-testid="sidebar"][data-collapsed="false"] [data-testid="new-goal-button"] {
+    background: var(--ra-input);
+    color: var(--ra-text);
+    border: 1px solid var(--ra-border-strong);
+    min-height: 38px;
+    margin-block: 5px 6px;
+    border-radius: 7px;
+  }
+  [data-testid="sidebar"][data-collapsed="false"] [data-testid="new-goal-button"]:hover {
+    background: var(--ra-tertiary);
+    color: var(--ra-text);
+  }
+  /* Do not tint an entire workbench half like a selected control. */
+  [data-testid="desktop-right-panel"] {
+    background: var(--ra-light);
+  }
 }
 
 html {
@@ -274,7 +291,7 @@ body {
   background-color: var(--ra-base);
   color: var(--ra-text);
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI",
-    "PingFang SC", "Microsoft YaHei UI", "Noto Sans CJK SC", Roboto,
+    "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", Roboto,
     "Helvetica Neue", Arial, sans-serif;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
