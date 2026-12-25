@@ -280,7 +280,7 @@ export function AccountsPage() {
             <div className="grid grid-cols-2 gap-2.5 lg:grid-cols-4">
               <Stat
                 testId="pool-dispatchable"
-                label="可派发账户"
+                label="健康筛查通过"
                 value={pool.summary ? `${pool.summary.dispatchable_accounts} / ${pool.summary.total_accounts}` : "—"}
                 hint={pool.summary?.cooling_accounts ? `${pool.summary.cooling_accounts} 个冷却中` : undefined}
               />
