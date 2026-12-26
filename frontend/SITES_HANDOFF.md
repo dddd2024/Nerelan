@@ -1,4 +1,6 @@
-# ChatGPT Sites handoff — reverse-agent Frontend V1
+# Nerelan · Historical ChatGPT Sites demo
+
+This document covers the original fixture demo. For current project work, start with [AGENTS.md](../AGENTS.md), [CURRENT.md](../CURRENT.md) and [PRODUCT.md](../PRODUCT.md).
 
 ## Purpose
 

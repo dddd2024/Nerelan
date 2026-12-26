@@ -74,7 +74,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $frontend "node_modules\.bin\vite.cm
 
 $process = Start-Process -FilePath "powershell.exe" -WindowStyle Hidden -PassThru `
   -RedirectStandardOutput $log -RedirectStandardError "$log.err" `
-  -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $devUp, "-RepoDir", $repoDir)
+  -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File "{0}" -RepoDir "{1}"' -f $devUp, ($repoDir -replace '(\\+)$', '$1$1'))
 # Windows PowerShell 5.1 reports ExitCode as $null unless the process handle was opened.
 $null = $process.Handle
 while (-not $process.HasExited) {

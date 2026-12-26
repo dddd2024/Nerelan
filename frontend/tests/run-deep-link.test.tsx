@@ -89,9 +89,14 @@ describe("Runs task deep link", () => {
   it.each([false, true])("preserves server recovery availability=%s without auto-resuming", async (available) => {
     vi.mocked(client.fetchRun).mockResolvedValue(run(taskId, available));
     mount();
-    const button = await screen.findByTestId(`run-resume-${taskId}`);
-    if (available) expect(button).toBeEnabled();
-    else expect(button).toBeDisabled();
+    if (available) {
+      const button = await screen.findByTestId(`run-resume-${taskId}`);
+      expect(button).toBeEnabled();
+    } else {
+      await screen.findByTestId(`run-overview-${taskId}`);
+      expect(screen.queryByTestId(`run-resume-${taskId}`)).not.toBeInTheDocument();
+      expect(screen.queryByTestId(`run-resume-control-${taskId}`)).not.toBeInTheDocument();
+    }
     expect(fetch).not.toHaveBeenCalled();
   });
 });

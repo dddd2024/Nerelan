@@ -5,6 +5,7 @@ Only a validated PLAN_ONLY announcement with an absolute time enables draining.
 """
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import datetime
 import json
 import logging
@@ -299,6 +300,57 @@ def _valid_paid_subscriptions(raw: Any) -> bool:
             and all(isinstance(name, str) and _PLAIN_WORD.fullmatch(name) and isinstance(families, list)
                     and all(isinstance(family, str) and _PLAIN_WORD.fullmatch(family) for family in families)
                     for name, families in providers.items()))
+
+
+_WEEKLY_WINDOWS = frozenset({"weekly", "7d", "week"})
+_SHORT_WINDOWS = frozenset({"5h", "five_hour", "five_hours"})
+
+
+def quota_windows(windows: Sequence[Mapping[str, Any]]) -> tuple[Mapping[str, Any], Mapping[str, Any]]:
+    """Capacity and reset use the first matching window even if usage is unknown."""
+    weekly = next((w for w in windows if w.get("window") in _WEEKLY_WINDOWS), {})
+    short = next((w for w in windows if w.get("window") in _SHORT_WINDOWS), {})
+    return weekly, short
+
+
+def quota_reset_time(window: Mapping[str, Any]) -> float | None:
+    raw = window.get("resets_at")
+    try:
+        if type(raw) in (int, float):
+            return float(raw)
+        return datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
+    except (ValueError, TypeError, AttributeError, OverflowError):
+        return None
+
+
+def remaining_quota_fractions(windows: Sequence[Mapping[str, Any]]) -> list[float]:
+    """Only the overall minimum excludes windows whose reset has passed."""
+    return [1 - w["used_percent"] / 100 for w in windows
+            if type(w.get("used_percent")) in (int, float) and not w.get("reset_passed")]
+
+
+def quota_router_fields(
+    windows: Sequence[Mapping[str, Any]], *, weekly: Mapping[str, Any], short: Mapping[str, Any],
+    need: Any, short_reset: float | None, remaining: Sequence[float],
+) -> dict[str, float | None]:
+    """Weekly headroom uses the first numeric reading, unlike capacity and reset."""
+    def fraction(window: Mapping[str, Any]) -> float | None:
+        capacity = (window.get("capacity_units") or {}).get("low")
+        if type(need) in (int, float) and type(capacity) in (int, float) and capacity > 0:
+            return need / capacity
+        return None
+
+    return {
+        "weekly_headroom": next((1 - w["used_percent"] / 100 for w in windows
+                                 if w.get("window") in _WEEKLY_WINDOWS
+                                 and type(w.get("used_percent")) in (int, float)), None),
+        "quota_headroom": min(remaining, default=None),
+        "task_weekly_fraction": fraction(weekly),
+        "task_short_fraction": fraction(short),
+        "short_headroom": 1 - short["used_percent"] / 100 if type(short.get("used_percent")) in (int, float) else None,
+        "short_resets_at": short_reset,
+        "weekly_resets_at": quota_reset_time(weekly),
+    }
 
 
 def weekly_pace_config(owner: Mapping[str, Any]) -> dict[str, Any]:
