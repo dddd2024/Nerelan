@@ -265,6 +265,37 @@ function Wait-ServiceReady(
   return $false
 }
 
+function Get-HostCheckout {
+  # Observe only the launcher host. Never follow an inherited Git override or parent repo.
+  $unknown = @{ head = "UNKNOWN"; clean = $null }
+  if ($env:GIT_DIR -or $env:GIT_WORK_TREE -or $env:GIT_INDEX_FILE -or $env:GIT_COMMON_DIR) { return $unknown }
+  try {
+    if (-not (Test-Path -LiteralPath (Join-Path $repoDir ".git"))) { return $unknown }
+    $gitExe = (Get-Command git.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+    if (-not $gitExe) { return $unknown }
+    $options = @("--no-optional-locks", "-C", $repoDir, "-c", "core.fsmonitor=false")
+    $root = & $gitExe @options rev-parse --is-inside-work-tree --show-prefix 2>$null
+    if ($LASTEXITCODE -ne 0 -or ($root -join "") -cne "true") { return $unknown }
+    $head = & $gitExe @options rev-parse --verify "HEAD^{commit}" 2>$null
+    if ($LASTEXITCODE -ne 0 -or $head -notmatch '^[0-9a-f]{40}$') { return $unknown }
+    $unknown.head = $head
+    $changes = & $gitExe @options status --porcelain=v1 --untracked-files=no --ignore-submodules=untracked 2>$null
+    if ($LASTEXITCODE -ne 0) { return $unknown }
+    return @{ head = $head; clean = ($null -eq $changes) }
+  } catch { return $unknown }
+}
+
+function Assert-HostCheckout($state) {
+  $checkout = Get-HostCheckout
+  $started = [string]$state.checkout_revision_at_start
+  if ($started -match '^[0-9a-f]{40}$' -and $checkout.head -ne "UNKNOWN" -and $started -ne $checkout.head) {
+    Fail-Closed "host checkout changed: started at $started, now $($checkout.head). Existing processes retained. When idle, run dev-down.ps1 then dev-up.ps1 with the same options."
+  }
+  if ($started -notmatch '^[0-9a-f]{40}$' -or $state.checkout_tracked_clean_at_start -ne $true -or !$checkout.clean) {
+    Write-Warning "dev-up: host checkout revision UNKNOWN or tracked changes present. Runtime version not verified."
+  }
+}
+
 function Write-StackSummary {
   Write-Output "Model Control: ${ModelControlUrl}"
   Write-Output "Task API:      ${TaskApiUrl}"
@@ -552,10 +583,12 @@ if (Test-Path -LiteralPath $pidFile) {
         foreach ($child in $ownedChildren) {
           if (-not (Test-RecordedChildOwned $child)) { Fail-Closed "recorded job/keeper identity changed before reuse" }
         }
+        Assert-HostCheckout $runtimeState
         $stackReused = $true
         $ownedList = ($ownedChildren | ForEach-Object { "$($_.name) (pid $($_.pid))" }) -join ", "
         Write-Output "dev-up: stack already running and healthy; reusing recorded runtime: ${ownedList}"
       } elseif ($ownedChildren.Count -gt 0) {
+        Assert-HostCheckout $runtimeState
         foreach ($child in $ownedChildren) {
           Write-Output "dev-up: repair: stopping recorded child $($child.name) (pid $($child.pid))"
           Stop-VerifiedChild $child
@@ -644,6 +677,7 @@ $combinedTrustedHostEnv = [ordered]@{
   "PYTHONFAULTHANDLER" = "1"
 }
 
+$checkoutBefore = Get-HostCheckout
 $combinedProc = Start-ServiceProcess `
   -name "combined-trusted-host" `
   -cmd $py -serviceArgs @("-m", "reverse_agent.platform_v1.trusted_host") `
@@ -716,7 +750,21 @@ $persistentChildren = foreach ($child in $script:startedChildren) {
   }
 }
 
+# This describes the checkout at startup, not a binary or an execution authority.
+$checkoutAfter = Get-HostCheckout
+$revision = "UNKNOWN"
+$trackedClean = $null
+if ($checkoutBefore.head -ne "UNKNOWN" -and $checkoutBefore.head -eq $checkoutAfter.head -and
+    $null -ne $checkoutBefore.clean -and $null -ne $checkoutAfter.clean) {
+  $trackedClean = $checkoutBefore.clean -and $checkoutAfter.clean
+  if ($trackedClean) { $revision = $checkoutBefore.head }
+}
+if ($revision -eq "UNKNOWN") {
+  Write-Warning "dev-up: host checkout revision UNKNOWN at startup."
+}
 $record = [ordered]@{
+  checkout_revision_at_start = $revision
+  checkout_tracked_clean_at_start = $trackedClean
   created_at = (Get-Date -Format o)
   repo_dir = $repoDir
   source_dir = $sourceDir
