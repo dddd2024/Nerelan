@@ -614,7 +614,7 @@ function RunDetail({ run, open }: { run: PlatformAgentRun; open: boolean }) {
             />
           </div>
           <div className="mt-5">
-            <RunDetailContent run={detailQuery.data ?? { ...run, events: [], changed_files: [] }} />
+            <RunDetailContent run={detailQuery.data ?? { ...run, events: [], changed_files: [] }} filesLoaded={Array.isArray(detailQuery.data?.changed_files)} />
           </div>
         </>
       )}
@@ -622,7 +622,7 @@ function RunDetail({ run, open }: { run: PlatformAgentRun; open: boolean }) {
   );
 }
 
-function RunDetailContent({ run }: { run: PlatformAgentRunDetail }) {
+function RunDetailContent({ run, filesLoaded }: { run: PlatformAgentRunDetail; filesLoaded: boolean }) {
   const [activityExpanded, setActivityExpanded] = useState(false);
   const recentEvents = run.activity ?? run.events ?? [];
   const availableEvents = run.events ?? [];
@@ -640,6 +640,11 @@ function RunDetailContent({ run }: { run: PlatformAgentRunDetail }) {
   const fileCount = run.change_summary?.file_count ?? changedFiles.length;
   const additions = run.change_summary?.additions ?? changedFiles.reduce((sum, file) => sum + file.additions, 0);
   const deletions = run.change_summary?.deletions ?? changedFiles.reduce((sum, file) => sum + file.deletions, 0);
+  // The run read-model filters paths before computing the summary. Zero
+  // displayable rows (or a not-yet-read list) cannot certify a clean worktree.
+  const emptyFileRecord = !filesLoaded || fileCount > 0
+    ? "未读取到可展示的文件清单"
+    : "未记录到可展示的文件变更";
 
   return (
     <div className="space-y-5">
@@ -687,8 +692,8 @@ function RunDetailContent({ run }: { run: PlatformAgentRunDetail }) {
       </section>
 
       <section aria-labelledby={`run-files-heading-${run.task_id}`} data-testid={`run-files-section-${run.task_id}`}>
-        <div className="flex items-center justify-between gap-3"><h3 id={`run-files-heading-${run.task_id}`} className="text-xs font-semibold text-ra-text-tertiary">变更文件</h3><span className="text-xs text-ra-text-tertiary">{fileCount} 个文件 · +{additions} -{deletions}</span></div>
-        {changedFiles.length > 0 ? <ul className="mt-2 divide-y divide-ra-border/60 rounded-xl border border-ra-border" data-testid={`run-files-${run.task_id}`}>{changedFiles.map((file) => <li key={file.path} className="flex min-w-0 items-center gap-2 px-3 py-2 text-xs"><FileCode2 className="h-3.5 w-3.5 shrink-0 text-ra-text-tertiary" aria-hidden="true" /><span className="min-w-0 flex-1 truncate font-mono text-ra-text-secondary" title={file.path}>{file.path}</span><span className="text-ra-status-success">+{file.additions}</span><span className="text-ra-status-error">-{file.deletions}</span></li>)}</ul> : <p data-testid={`run-files-empty-${run.task_id}`} className="mt-3 rounded-xl border border-dashed border-ra-border py-6 text-center text-xs text-ra-text-tertiary">暂无文件变更。</p>}
+        <div className="flex items-center justify-between gap-3"><h3 id={`run-files-heading-${run.task_id}`} className="text-xs font-semibold text-ra-text-tertiary">变更文件</h3>{fileCount > 0 ? <span className="text-xs text-ra-text-tertiary">变更记录：{fileCount} 个文件 · +{additions} -{deletions}</span> : null}</div>
+        {changedFiles.length > 0 ? <ul className="mt-2 divide-y divide-ra-border/60 rounded-xl border border-ra-border" data-testid={`run-files-${run.task_id}`}>{changedFiles.map((file) => <li key={file.path} className="flex min-w-0 items-center gap-2 px-3 py-2 text-xs"><FileCode2 className="h-3.5 w-3.5 shrink-0 text-ra-text-tertiary" aria-hidden="true" /><span className="min-w-0 flex-1 truncate font-mono text-ra-text-secondary" title={file.path}>{file.path}</span><span className="text-ra-status-success">+{file.additions}</span><span className="text-ra-status-error">-{file.deletions}</span></li>)}</ul> : <p data-testid={`run-files-empty-${run.task_id}`} className="mt-3 rounded-xl border border-dashed border-ra-border py-6 text-center text-xs text-ra-text-tertiary">{emptyFileRecord}{runTaskId(run) ? "；是否修改工作区请核对关联任务。" : "；无法确认工作区是否有改动。"}</p>}
       </section>
     </div>
   );
@@ -743,25 +748,31 @@ function RunCard({ run, defaultOpen = false }: { run: PlatformAgentRun; defaultO
           {currentActivity.description ? <p title={currentActivity.description} className="mt-1 break-words text-xs text-ra-text-tertiary">{currentActivity.title === "Model selected" ? modelChoice(currentActivity.description) : runtimeExplanation(tidyDetail(currentActivity.description))}</p> : null}
         </div>
       ) : <p className="mt-3 text-xs text-ra-text-tertiary">暂无当前结构化活动。</p>}
-      <div className="mt-3 flex flex-wrap items-center gap-3 text-xs">{run.goal_id ? <span data-testid={`run-goal-${run.task_id}`} className="text-ra-text-secondary" title={run.goal_title}>目标：{displayTitle(cleanIssueTitle(run.goal_title ?? ""), 120)}</span> : <span className="text-ra-text-tertiary">未关联目标</span>}{changeSummary ? <span data-testid={`run-change-summary-${run.task_id}`} className="text-ra-text-secondary">{changeSummary.file_count} 个文件 · +{changeSummary.additions} -{changeSummary.deletions}</span> : null}{run.publication && run.publication.pr_number > 0 ? <a href={run.publication.pr_url} target="_blank" rel="noreferrer" data-testid={`run-pr-${run.task_id}`} className="inline-flex min-h-6 items-center gap-1 text-ra-accent hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent" title={`打开 PR #${run.publication.pr_number}`}><GitPullRequest className="h-3.5 w-3.5" aria-hidden="true" />PR #{run.publication.pr_number}</a> : null}</div>
+      <div className="mt-3 flex flex-wrap items-center gap-3 text-xs">{run.goal_id ? <span data-testid={`run-goal-${run.task_id}`} className="text-ra-text-secondary" title={run.goal_title}>目标：{displayTitle(cleanIssueTitle(run.goal_title ?? ""), 120)}</span> : <span className="text-ra-text-tertiary">未关联目标</span>}{changeSummary ? <span data-testid={`run-change-summary-${run.task_id}`} className="text-ra-text-secondary">{changeSummary.file_count > 0 ? `变更记录：${changeSummary.file_count} 个文件 · +${changeSummary.additions} -${changeSummary.deletions}` : "未记录到可展示的文件变更"}</span> : null}{run.publication && run.publication.pr_number > 0 ? <a href={run.publication.pr_url} target="_blank" rel="noreferrer" data-testid={`run-pr-${run.task_id}`} className="inline-flex min-h-6 items-center gap-1 text-ra-accent hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent" title={`打开 PR #${run.publication.pr_number}`}><GitPullRequest className="h-3.5 w-3.5" aria-hidden="true" />PR #{run.publication.pr_number}</a> : null}</div>
 
-      {run.goal_id ? (
+      {run.goal_id || runTaskId(run) ? (
         <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-ra-text-secondary">
-          <Link to={`/approvals?goal=${encodeURIComponent(run.goal_id)}`}
-                data-testid={`run-goal-detail-link-${run.task_id}`}
-                className="hover:text-ra-text hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent">
-            打开关联目标
-          </Link>
-          <Link to={`/runs?goal=${encodeURIComponent(run.goal_id)}`}
-                data-testid={`run-goal-history-link-${run.task_id}`}
-                className="hover:text-ra-text hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent">
-            查看同目标运行
-          </Link>
-          <Link to={`/tasks/${encodeURIComponent(run.task_id)}`}
-                data-testid={`run-task-detail-link-${run.task_id}`}
-                className="hover:text-ra-text hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent">
-            打开关联任务
-          </Link>
+          {run.goal_id ? (
+            <>
+              <Link to={`/approvals?goal=${encodeURIComponent(run.goal_id)}`}
+                    data-testid={`run-goal-detail-link-${run.task_id}`}
+                    className="hover:text-ra-text hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent">
+                打开关联目标
+              </Link>
+              <Link to={`/runs?goal=${encodeURIComponent(run.goal_id)}`}
+                    data-testid={`run-goal-history-link-${run.task_id}`}
+                    className="hover:text-ra-text hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent">
+                查看同目标运行
+              </Link>
+            </>
+          ) : null}
+          {runTaskId(run) ? (
+            <Link to={`/tasks/${encodeURIComponent(run.task_id)}`}
+                  data-testid={`run-task-detail-link-${run.task_id}`}
+                  className="hover:text-ra-text hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent">
+              打开关联任务
+            </Link>
+          ) : null}
         </div>
       ) : null}
       <section
