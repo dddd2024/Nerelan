@@ -11,6 +11,18 @@ function jsonResponse(payload: unknown, status = 200) {
   return new Response(JSON.stringify(payload), { status, headers: { "Content-Type": "application/json" } });
 }
 
+const matching: PlatformAgentRun = {
+  task_id: "later-match", title: "后续页运行", repository: "sample/fixture",
+  status: "QUEUED", state: "QUEUED", executor_kind: "deterministic_fixture",
+  orchestration_mode: "single", created_at: "2026-12-01T00:00:00Z",
+  updated_at: "2026-12-01T00:00:00Z", failure_classification: "",
+  goal_id: "goal-has-next", goal_title: "[UX] 实际目标标题", window_id: "fixture-window",
+  stage: "PLAN", liveness: "WAITING", budget: null, publication: null,
+  usage: { status: "USAGE_UNKNOWN", input_units: 0, output_units: 0, reasoning_units: 0,
+    cache_read_units: 0, cache_write_units: 0, cost_micro_units: 0, total_token_units: 0,
+    observation_count: 0, unknown_observation_count: 0, provenance_ids: [], per_role: [] },
+};
+
 beforeEach(() => { window.sessionStorage.clear(); });
 afterEach(() => {
   vi.restoreAllMocks();
@@ -73,17 +85,6 @@ describe("Narrow #2167 ordered recovery composition", () => {
   });
   it("#2167 follows the real next cursor to a matching later-page run", async () => {
     vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "true");
-    const matching: PlatformAgentRun = {
-      task_id: "later-match", title: "后续页运行", repository: "sample/fixture",
-      status: "QUEUED", state: "QUEUED", executor_kind: "deterministic_fixture",
-      orchestration_mode: "single", created_at: "2026-12-01T00:00:00Z",
-      updated_at: "2026-12-01T00:00:00Z", failure_classification: "",
-      goal_id: "goal-has-next", goal_title: "[UX] 实际目标标题", window_id: "fixture-window",
-      stage: "PLAN", liveness: "WAITING", budget: null, publication: null,
-      usage: { status: "USAGE_UNKNOWN", input_units: 0, output_units: 0, reasoning_units: 0,
-        cache_read_units: 0, cache_write_units: 0, cost_micro_units: 0, total_token_units: 0,
-        observation_count: 0, unknown_observation_count: 0, provenance_ids: [], per_role: [] },
-    };
     const reads: string[] = [];
     vi.stubGlobal("fetch", vi.fn(async (url: string, init?: RequestInit) => {
       const endpoint = new URL(url);
@@ -148,6 +149,7 @@ describe("Narrow #2167 ordered recovery composition", () => {
       expect(empty).not.toHaveTextContent("；可以继续翻页");
       expect(screen.getByRole("button", { name: "下一页" })).toBeDisabled();
       expect(screen.getByText(/全局共 81 条/)).toBeInTheDocument();
+      expect(screen.getByTestId("runs-goal-filter")).toHaveTextContent("当前页 0 条关联运行");
       expect(client.getQueryState(["runs", "history", undefined])?.fetchStatus).toBe("paused");
       expect(fetchMock).not.toHaveBeenCalled();
     } finally {
@@ -198,6 +200,88 @@ describe("Narrow #2167 ordered recovery composition", () => {
       view?.unmount();
       client.clear();
       onlineManager.setOnline(wasOnline);
+    }
+  });
+
+  it("#2174 does not report zero goal runs before the first offline page read, then shows the actual count", async () => {
+    vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "true");
+    const reads: string[] = [];
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      const endpoint = new URL(url);
+      const read = (init?.method ?? "GET") + " " + endpoint.pathname + endpoint.search;
+      reads.push(read);
+      if (read !== "GET /api/runs") throw new Error("Unexpected request: " + read);
+      return jsonResponse({
+        runs: [matching, { ...matching, task_id: "unrelated-run", goal_id: "other-goal", goal_title: "其他目标" }],
+        total: 2, next_cursor: null,
+      });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false, networkMode: "online" } },
+    });
+    const wasOnline = onlineManager.isOnline();
+    let view: ReturnType<typeof render> | undefined;
+    onlineManager.setOnline(false);
+    try {
+      view = render(<QueryClientProvider client={client}><MemoryRouter initialEntries={["/runs?goal=goal-has-next"]}>
+        <RunsPage />
+      </MemoryRouter></QueryClientProvider>);
+      expect(await screen.findByTestId("runs-offline")).toHaveTextContent("不代表没有运行记录");
+      const filter = screen.getByTestId("runs-goal-filter");
+      expect(filter).not.toHaveTextContent("当前页 0 条关联运行");
+      expect(filter).toHaveTextContent("目标：goal-has-next · 当前页尚未读取");
+      expect(screen.queryByTestId("runs-goal-page-empty")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("runs-loading")).not.toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "下一页" })).toBeDisabled();
+      expect(screen.getByRole("link", { name: "查看全部运行" })).toHaveAttribute("href", "/runs");
+      expect(client.getQueryState(["runs", "history", undefined])?.data).toBeUndefined();
+      expect(client.getQueryState(["runs", "history", undefined])?.fetchStatus).toBe("paused");
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      act(() => onlineManager.setOnline(true));
+      expect(await screen.findByTestId("run-later-match")).toBeInTheDocument();
+      expect(filter).toHaveTextContent("目标：实际目标标题 · 当前页 1 条关联运行");
+      expect(filter).not.toHaveTextContent("当前页尚未读取");
+      expect(screen.queryByTestId("run-unrelated-run")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("runs-offline")).not.toBeInTheDocument();
+      expect(screen.queryByTestId("runs-goal-page-empty")).not.toBeInTheDocument();
+      expect(screen.getByText(/全局共 2 条/)).toBeInTheDocument();
+      expect(screen.getByRole("button", { name: "下一页" })).toBeDisabled();
+      expect(reads).toEqual(["GET /api/runs"]);
+    } finally {
+      view?.unmount();
+      client.clear();
+      onlineManager.setOnline(wasOnline);
+    }
+  });
+
+  it("#2174 leaves the goal count unread during the initial load and a failed page read", async () => {
+    vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "true");
+    let resolvePage!: (response: Response) => void;
+    const pageResponse = new Promise<Response>((resolve) => { resolvePage = resolve; });
+    const fetchMock = vi.fn(async (url: string, init?: RequestInit) => {
+      if ((init?.method ?? "GET") !== "GET" || new URL(url).pathname !== "/api/runs") {
+        throw new Error("Unexpected request");
+      }
+      return pageResponse;
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const view = renderWithProviders(<RunsPage />, { initialEntries: ["/runs?goal=goal-has-next"] });
+    try {
+      expect(await screen.findByTestId("runs-loading")).toBeInTheDocument();
+      const filter = screen.getByTestId("runs-goal-filter");
+      expect(filter).not.toHaveTextContent("当前页 0 条关联运行");
+      expect(filter).toHaveTextContent("当前页尚未读取");
+      act(() => resolvePage(jsonResponse({ detail: "unavailable" }, 503)));
+      expect(await screen.findByRole("alert")).toHaveTextContent("暂时无法加载 Agent 运行。");
+      expect(filter).not.toHaveTextContent("当前页 0 条关联运行");
+      expect(filter).toHaveTextContent("当前页尚未读取");
+      expect(screen.getByRole("button", { name: "重试" })).toBeEnabled();
+      expect(screen.queryByTestId("runs-goal-page-empty")).not.toBeInTheDocument();
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      view.unmount();
     }
   });
 
