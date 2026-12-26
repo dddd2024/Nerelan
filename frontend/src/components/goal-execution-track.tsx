@@ -96,36 +96,61 @@ export function buildPlanGraph(plan: Props["plan"], stepIds: string[]): PlanGrap
   return {nodes,edges,cols,rows,branching};
 }
 
-function latestEvent(attempt?: PlatformTimelineAttempt): PlatformRunActivityEvent | undefined {
-  const events = meaningfulEvents(attempt?.events ?? []);
-  // The read model supplies the order. A missing or invalid timestamp must not
-  // outrank a recorded event by pretending to have arrived just now.
-  return [...events].filter(e => Number.isFinite(Date.parse(e.timestamp)))
-    .sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp)).at(-1);
+const workCategories = new Set(["READ", "SEARCH", "EDIT", "COMMAND", "TEST", "VERIFY"]);
+
+function isWork(event: PlatformRunActivityEvent) {
+  if (workCategories.has(event.category)) return true;
+  if (event.type !== "EXECUTOR_PROGRESS") return false;
+  if (event.category === "PLAN") return event.progress_kind === "text" || event.progress_kind === "tool";
+  // Only the host's explicit tool phases distinguish server work from stream traffic.
+  return event.category === "DIAGNOSTIC" && event.progress_kind === "stream"
+    && "tool_phase" in event && (event.tool_phase === "REQUESTED" || event.tool_phase === "START_REPORTED" || event.tool_phase === "TERMINAL_REPORTED");
+}
+
+function observations(attempt: PlatformTimelineAttempt | undefined, now: number) {
+  const events = attempt?.events ?? [];
+  const ids = new Set<string>();
+  const repeated = new Set<string>();
+  for (const event of events) {
+    if (ids.has(event.id)) repeated.add(event.id);
+    ids.add(event.id);
+  }
+  return events.filter(event => typeof event.id === "string" && event.id.trim()
+    && !repeated.has(event.id) && event.task_id === attempt?.task_id
+    && typeof event.timestamp === "string" && Date.parse(event.timestamp) <= now)
+    .sort((a, b) => Date.parse(a.timestamp) - Date.parse(b.timestamp));
 }
 
 export function hasFreshActivity(attempt: PlatformTimelineAttempt | undefined, fresh: boolean, now: number, recoveringTaskId?: string) {
-  if (!fresh || !attempt || attempt.task_id === recoveringTaskId || attempt.status !== "RUNNING"
-    || attempt.executor_kind === "deterministic_fixture" || attempt.live?.state !== "ACTIVE") return false;
-  const age = now - Date.parse(attempt.live.last_activity_at ?? "");
-  return Number.isFinite(age) && age >= 0 && age <= 30_000;
+  return isLive(attempt, observations(attempt, now).filter(isWork).at(-1), fresh, now, recoveringTaskId);
 }
 
-type MotionRow = { id: string; taskId?: string; raw: string; live: boolean; activity?: string; native: boolean; blocked: boolean };
+function isLive(attempt: PlatformTimelineAttempt | undefined, work: PlatformRunActivityEvent | undefined,
+  fresh: boolean, now: number, recoveringTaskId?: string) {
+  if (!fresh || !attempt?.task_id || attempt.task_id === recoveringTaskId || attempt.status !== "RUNNING"
+    || attempt.executor_kind === "deterministic_fixture" || attempt.live?.state !== "ACTIVE") return false;
+  const lastAlive = Date.parse(attempt.live.last_activity_at ?? "");
+  // A lease renewal proves liveness only. It cannot extend the event's lifetime.
+  return lastAlive <= now && now - lastAlive <= 30_000
+    && !!work && now - Date.parse(work.timestamp) <= 30_000;
+}
+
+type MotionRow = { id: string; taskId?: string; raw: string; live: boolean; activity?: string; batch: number; native: boolean; blocked: boolean };
 type MotionFrame = { rows: MotionRow[]; edges: PlanGraph["edges"] };
 type MotionCue = { nodes: Record<string, "enter" | "complete">; edges: string[] };
-type SeenActivity = { taskId?: string; latest: number; active: boolean };
+type SeenActivity = { taskId?: string; latest: number; batch: number; active: boolean };
 const EMPTY_MOTION: MotionCue = { nodes: {}, edges: [] };
 const MOTION_MS = 1450;
 
 /** Two fresh observations in the same visible goal are required. As snapshot
  * and timeline arrive separately, retain the last observed active attempt
- * until an actual completion/stop; never repeat an activity timestamp. */
+ * until an actual completion/stop; never replay a recorded event. */
 function useObservedMotion(frame: MotionFrame, scope: string, goalScope: string, enabled: boolean, hasTimeline: boolean) {
   const key = JSON.stringify(frame);
   const previous = useRef<{ frame: MotionFrame; scope: string; enabled: boolean } | undefined>(undefined);
+  const seenGoal = useRef(goalScope);
   const seenActivity = useRef(new Map<string, SeenActivity>());
-  // Unlike station activity timestamps, prerequisite handoffs are one time per
+  // Unlike station events, prerequisite handoffs are one time per
   // goal, actual target attempt, and declared edge. Keep the ledger across
   // visibility/freshness/view resets while this track is mounted. A remount's
   // historical baseline below consumes prior attempts without animating them.
@@ -138,11 +163,22 @@ function useObservedMotion(frame: MotionFrame, scope: string, goalScope: string,
     const prior = previous.current;
     previous.current = hasTimeline ? { frame: current, scope, enabled } : undefined;
     const seen = seenActivity.current;
+    function remember(row: MotionRow) {
+      const entry = seen.get(row.id);
+      const known = entry?.taskId === row.taskId ? entry : undefined;
+      seen.set(row.id, {taskId:row.taskId,
+        latest:Math.max(known?.latest ?? -Infinity, Date.parse(row.activity!)),
+        batch:Math.max(known?.batch ?? 0, row.batch),
+        active:row.live || (!!known?.active && !row.blocked)});
+    }
     const handoffs = consumedHandoffs.current;
     const handoffKey = (row:MotionRow, edge:PlanGraph["edges"][number]) => JSON.stringify([goalScope,row.taskId,edge.from,edge.to]);
     if (!enabled || !hasTimeline || !prior?.enabled || prior.scope !== scope) {
       if (timer.current !== undefined) { clearTimeout(timer.current); timer.current = undefined; }
-      seen.clear();
+      if (seenGoal.current !== goalScope) {
+        seen.clear();
+        seenGoal.current = goalScope;
+      }
       if (hasTimeline) for (const row of current.rows) {
         // An already-started or ended historical attempt is a baseline even
         // when activity is missing. A timestamp on a pre-created queued task
@@ -150,8 +186,8 @@ function useObservedMotion(frame: MotionFrame, scope: string, goalScope: string,
         if (!row.native || !row.taskId || !["RUNNING","READY_FOR_REVIEW","FAILED","BLOCKED","INTERRUPTED","CANCELLED"].includes(row.raw)) continue;
         for (const edge of current.edges) if (edge.to === row.id) handoffs.add(handoffKey(row,edge));
       }
-      if (enabled && hasTimeline) for (const row of current.rows) if (row.live && row.native) {
-        seen.set(row.id,{taskId:row.taskId,latest:Date.parse(row.activity ?? ""),active:true});
+      if (hasTimeline) for (const row of current.rows) if (row.taskId && row.raw === "RUNNING" && row.activity) {
+        remember(row);
       }
       setCue(EMPTY_MOTION); return;
     }
@@ -162,14 +198,18 @@ function useObservedMotion(frame: MotionFrame, scope: string, goalScope: string,
     for (const id of seen.keys()) if (!present.has(id)) seen.delete(id);
     for (const row of current.rows) {
       const before = old.get(row.id);
-      if (!before || !row.native) { seen.delete(row.id); continue; }
       let known = seen.get(row.id);
       if (known?.taskId !== row.taskId) { seen.delete(row.id); known = undefined; }
-      // The actual timestamp may arrive after RUNNING and may be absent in a
-      // subsequent snapshot. Comparing against the last seen *fresh* receipt
-      // prevents both swallowing the first activity and replaying the same one.
+      // Recovery suppresses motion, not observation. Retain the attempt's
+      // watermark and consume work already visible when suppression ends.
+      if (!before || !row.native) {
+        if (row.taskId && row.raw === "RUNNING" && row.activity) remember(row);
+        continue;
+      }
+      // Several durable events can share the same second. Consume the entire
+      // observed batch so dropping the last row cannot replay its predecessor.
       const timestamp = Date.parse(row.activity ?? "");
-      const newActivity = row.live && (!before.live || before.taskId !== row.taskId) && (!known || timestamp > known.latest);
+      const newActivity = row.live && (!known || (timestamp >= known.latest && row.batch > known.batch));
       if (newActivity) {
         nodes[row.id] = "enter";
         const incoming = current.edges.filter(edge => edge.to === row.id);
@@ -185,7 +225,10 @@ function useObservedMotion(frame: MotionFrame, scope: string, goalScope: string,
       } else if (known?.active && before.taskId === row.taskId && before.raw !== "READY_FOR_REVIEW" && row.raw === "READY_FOR_REVIEW") {
         nodes[row.id] = "complete";
       }
-      if (row.live) seen.set(row.id,{taskId:row.taskId,latest:Math.max(known?.latest ?? -Infinity,timestamp),active:true});
+      // Seeing the event consumes it even if heartbeat evidence is temporarily absent.
+      if (row.raw === "RUNNING" && row.activity) {
+        remember(row);
+      }
       else if (known && (row.blocked || ["READY_FOR_REVIEW","FAILED","BLOCKED","INTERRUPTED","CANCELLED"].includes(row.raw))) known.active=false;
     }
     if (!Object.keys(nodes).length) {
@@ -250,28 +293,57 @@ export function GoalExecutionTrack({ steps, plan, roles, observationFresh, obser
   const observedNow = now ?? Date.now();
   const snapshotAge = observedAt === undefined ? 0 : observedNow - observedAt;
   const fresh = observationFresh && visible && snapshotAge >= 0 && snapshotAge < 12_000;
+  // Expiry can retire observations, never admit them. React Query preserves
+  // the receipt time even when the same snapshot is mounted again.
+  const cutoff = Math.min(observedAt ?? observedNow, observedNow);
+  // Persist first observation, not wire order. Within one timestamp a newly
+  // observed ID sorts after known IDs; ties in a single batch use stable IDs.
+  const [history, setHistory] = useState(() => new Map<string, {time:number; batch:number}>());
+  const eventKey = (event: PlatformRunActivityEvent) => JSON.stringify([motionScope, event.task_id, event.id]);
+  let ledger = history;
+  for (const step of steps) {
+    const attempt = step.attempts.at(-1);
+    for (const event of attempt?.events ?? []) {
+      if (!event.id || event.task_id !== attempt?.task_id) continue;
+      const key = eventKey(event);
+      if (ledger.has(key)) continue;
+      if (ledger === history) ledger = new Map(history);
+      const time = Date.parse(event.timestamp);
+      // An invalid/future receipt remains ineligible even if re-dated.
+      ledger.set(key, {time:time <= cutoff ? time : NaN, batch:history.size+1});
+    }
+  }
+  if (ledger !== history) setHistory(ledger);
+  const batch = (event: PlatformRunActivityEvent) => ledger.get(eventKey(event))!.batch;
+  const rows = steps.map((step, index) => {
+    const attempt = step.attempts.at(-1);
+    const raw = attempt?.status ?? step.status;
+    const status = rawLabel(raw);
+    const events = observations(attempt, cutoff)
+      .filter(event => ledger.get(eventKey(event))?.time === Date.parse(event.timestamp))
+      .sort((a,b) => Date.parse(a.timestamp)-Date.parse(b.timestamp) || batch(a)-batch(b) || (a.id < b.id ? -1 : 1));
+    const work = events.filter(isWork);
+    const live = isLive(attempt, work.at(-1), fresh, observedNow, recoveringTaskId);
+    const visibleEvents = new Set(meaningfulEvents(events));
+    const event = events.filter(e => visibleEvents.has(e) || isWork(e)
+      || (e.category === "CHECKPOINT" && e.type !== "QUEUE_CANCELLED" && e.title)).at(-1);
+    const agent = [attempt?.executor_kind && (EXECUTOR_LABELS[attempt.executor_kind] ?? attempt.executor_kind), modelName(attempt?.binding_ref)]
+      .filter(Boolean).join(" · ");
+    return { step, index, attempt, raw, status, live, event, agent, work };
+  });
   useEffect(() => {
     if (now !== undefined || !visible || !observationFresh) return;
     // A paused/hung query must not keep a live indicator indefinitely.
     // Schedule the next actual expiry, not a perpetual animation/progress timer.
     const t = Date.now();
     const expiries = [observedAt === undefined ? NaN : observedAt + 12_000,
-      ...steps.map(step => Date.parse(step.attempts.at(-1)?.live?.last_activity_at ?? "") + 30_001)]
+      ...rows.flatMap(({attempt,work}) => [attempt?.live?.last_activity_at, work.at(-1)?.timestamp]
+        .map(stamp => Date.parse(stamp ?? "") + 30_001))]
       .filter(value => Number.isFinite(value) && value > observedNow);
     if (!expiries.length) return;
     const timeout = window.setTimeout(() => setExpiryTick(value => value + 1), Math.max(0,Math.min(...expiries) - t));
     return () => window.clearTimeout(timeout);
-  }, [steps, observedAt, visible, observationFresh, now, observedNow]);
-  const rows = steps.map((step, index) => {
-    const attempt = step.attempts.at(-1);
-    const raw = attempt?.status ?? step.status;
-    const status = rawLabel(raw);
-    const live = hasFreshActivity(attempt, fresh, observedNow, recoveringTaskId);
-    const event = latestEvent(attempt);
-    const agent = [attempt?.executor_kind && (EXECUTOR_LABELS[attempt.executor_kind] ?? attempt.executor_kind), modelName(attempt?.binding_ref)]
-      .filter(Boolean).join(" · ");
-    return { step, index, attempt, raw, status, live, event, agent };
-  });
+  }, [rows, observedAt, visible, observationFresh, now, observedNow]);
   const active = rows.filter(row => row.live);
   const completed = rows.filter(row => row.raw === "READY_FOR_REVIEW");
   const demoCompleted = rows.filter(row => row.raw === "READY_FOR_REVIEW_FIXTURE");
@@ -287,7 +359,7 @@ export function GoalExecutionTrack({ steps, plan, roles, observationFresh, obser
   const mapMode = Boolean(mapAvailable && graph && (view === "map" || (view === null && graph.branching)));
   const reducedMotion = useReducedMotion();
   const cue = useObservedMotion({ rows:rows.map(row=>({ id:row.step.plan_task_id, taskId:row.attempt?.task_id,
-    raw:row.raw, live:row.live, activity:row.attempt?.live?.last_activity_at ?? undefined,
+    raw:row.raw, live:row.live, activity:row.work.at(-1)?.timestamp, batch:row.work.length ? batch(row.work[row.work.length-1]) : 0,
     blocked:row.attempt?.live?.state === "BLOCKED", native:Boolean(row.attempt && row.attempt.executor_kind !== "deterministic_fixture" && row.attempt.task_id !== recoveringTaskId) })),
     edges:graph?.edges ?? [] }, `${motionScope}:${mapMode ? "map" : "rail"}`, motionScope, fresh && !reducedMotion, hasTimeline);
   const motionFor = (id:string, live:boolean, raw:string) => {
