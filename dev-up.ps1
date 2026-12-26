@@ -483,7 +483,7 @@ function Request-TrustedClientReopen([string]$launchId) {
     if ($launchId -cnotmatch '^[0-9a-f]{32}$' -or $checkout.clean -ne $true -or
         $runtimeState.checkout_tracked_clean_at_start -ne $true -or
         $checkout.head -ne $runtimeState.checkout_revision_at_start) { return $false }
-    $meta = Get-Content -LiteralPath (Resolve-TrustedClientMetadataPath) -Raw -Encoding UTF8 | ConvertFrom-Json
+    $meta = Get-Content -LiteralPath (Resolve-TrustedClientMetadataPath $launchId) -Raw -Encoding UTF8 | ConvertFrom-Json
     if ($meta.client_reopen_id -cne $launchId -or -not $meta.client_ui_enabled -or
         $meta.task_api_url -ne $TaskApiUrl -or $meta.model_control_url -ne $ModelControlUrl -or
         $runtimeState.metadata.frontend_url -ne $FrontendUrl) { return $false }
@@ -501,7 +501,7 @@ function Request-TrustedClientReopen([string]$launchId) {
   return $false
 }
 
-function Resolve-TrustedClientMetadataPath {
+function Resolve-TrustedClientMetadataPath([string]$forLaunch) {
   # The actual TrustedHost writes its metadata under TASK_DB_DIR when that
   # trusted override is set; dev-up's own PID log stays under repo runtime.
   $dir = $script:runtimeDir
@@ -515,13 +515,19 @@ function Resolve-TrustedClientMetadataPath {
     } finally {
       [Environment]::CurrentDirectory = $priorCwd
     }
+  } elseif ($forLaunch -and $runtimeState.client_reopen_id -ceq $forLaunch -and
+      $runtimeState.client_metadata_external -eq $true -and
+      [string]::IsNullOrWhiteSpace($env:REVERSE_AGENT_TASK_DB_PATH)) {
+    # Explorer does not inherit the logon host's private environment. Only
+    # consult this launcher's status for the already-owned, matching launch.
+    return (Join-Path $dir "Nerelan-client-status.json")
   }
   return (Join-Path $dir "trusted_host_meta.json")
 }
 
 function Test-TrustedClientReady([string]$launchId) {
   try {
-    $clientMeta = Get-Content -LiteralPath (Resolve-TrustedClientMetadataPath) -Raw -Encoding UTF8 | ConvertFrom-Json
+    $clientMeta = Get-Content -LiteralPath (Resolve-TrustedClientMetadataPath $launchId) -Raw -Encoding UTF8 | ConvertFrom-Json
     if ($launchId -and $clientMeta.client_reopen_id -cne $launchId) { return $false }
     if (-not $clientMeta.client_ui_enabled -or -not $clientMeta.client_ui_ready -or -not $clientMeta.client_process_pid) { return $false }
     $clientProcess = Get-Process -Id ([int]$clientMeta.client_process_pid) -ErrorAction Stop
@@ -818,6 +824,7 @@ $record = [ordered]@{
   agent_cli_signature = $agentCliSignature
   client_ui_enabled = (-not [bool]$NoBrowser)
   client_reopen_id = $clientReopenId
+  client_metadata_external = -not [string]::IsNullOrWhiteSpace($env:REVERSE_AGENT_TASK_DB_DIR)
   client_transport_revision = "1"
   children = $persistentChildren
   metadata = [ordered]@{
