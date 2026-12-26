@@ -739,7 +739,7 @@ const mockGoal: PlatformGoal = {
   id: "goal-demo-platform",
   title: "完善无人值守多 Agent 平台",
   objective: "把目标拆解为可恢复任务，按策略协调多个 Agent，并交付可审查的结果。",
-  repository: "dddd2024/reverse-agent",
+  repository: "dddd2024/Nerelan",
   status: "RUNNING",
   revision: 2,
   spec_markdown: "# Specification\n\nBuild a durable multi-agent platform.",
@@ -780,7 +780,7 @@ const mockWindow: PlatformWindow = {
   policy_id: "owner-ui-demo",
   status: "ACTIVE",
   expires_at: new Date(now.getTime() + 95 * 60_000).toISOString(),
-  repositories: ["dddd2024/reverse-agent"],
+  repositories: ["dddd2024/Nerelan"],
   capabilities: ["execute_task", "validate_task", "open_draft_pr"],
   max_tasks: 12,
   tasks_started: 2,
@@ -801,7 +801,7 @@ let mockInboxItems: PlatformInboxItem[] = [
     id: "inbox-demo-1",
     title: "支持定时触发的无人值守窗口",
     objective: "在自治窗口内按计划自动派发任务并保存检查点。",
-    repository: "dddd2024/reverse-agent",
+    repository: "dddd2024/Nerelan",
     status: "CAPTURED",
     promoted_goal_id: "",
     created_at: new Date(now.getTime() - 40 * 60_000).toISOString(),
@@ -817,8 +817,8 @@ const mockRoadmapPhases: PlatformRoadmapPhase[] = [
     description: "Inbox、Roadmap、Agent Runs 派生视图",
     derived_status: "RUNNING",
     goals: [
-      { id: "goal-demo-platform", title: "完善无人值守多 Agent 平台", status: "RUNNING", repository: "dddd2024/reverse-agent", updated_at: new Date(now.getTime() - 2 * 60_000).toISOString() },
-      { id: "goal-demo-budget", title: "预算与成本硬上限", status: "PLANNED", repository: "dddd2024/reverse-agent", updated_at: new Date(now.getTime() - 20 * 60_000).toISOString() },
+      { id: "goal-demo-platform", title: "完善无人值守多 Agent 平台", status: "RUNNING", repository: "dddd2024/Nerelan", updated_at: new Date(now.getTime() - 2 * 60_000).toISOString() },
+      { id: "goal-demo-budget", title: "预算与成本硬上限", status: "PLANNED", repository: "dddd2024/Nerelan", updated_at: new Date(now.getTime() - 20 * 60_000).toISOString() },
     ],
     created_at: new Date(now.getTime() - 3 * 3600_000).toISOString(),
     updated_at: new Date(now.getTime() - 2 * 60_000).toISOString(),
@@ -869,7 +869,7 @@ const mockRuns: PlatformAgentRun[] = [
   {
     task_id: "task-demo-1",
     title: "[完善无人值守多 Agent 平台] T001 分析目标与代码库",
-    repository: "dddd2024/reverse-agent",
+    repository: "dddd2024/Nerelan",
     status: "READY_FOR_REVIEW",
     state: "READY_FOR_HUMAN",
     executor_kind: "opencode",
@@ -975,7 +975,7 @@ const mockRuns: PlatformAgentRun[] = [
       status: "COMPLETE",
       branch: "codex/goal-demo-platform",
       pr_number: 97,
-      pr_url: "https://github.com/dddd2024/reverse-agent/pull/97",
+      pr_url: "https://github.com/dddd2024/Nerelan/pull/97",
       commit_sha: "2e6dd422188c3c77928c4496049f763f81048ba7",
     },
     controls: {
@@ -990,7 +990,7 @@ const mockRuns: PlatformAgentRun[] = [
   {
     task_id: "task-demo-2",
     title: "[完善无人值守多 Agent 平台] T002 实现协调与恢复链路",
-    repository: "dddd2024/reverse-agent",
+    repository: "dddd2024/Nerelan",
     status: "RUNNING",
     state: "RUNNING",
     executor_kind: "opencode",
@@ -1529,6 +1529,16 @@ export async function fetchGoal(goalId: string, signal?: AbortSignal): Promise<P
   return request<PlatformGoal>(`/api/goals/${encodeURIComponent(goalId)}`, { signal });
 }
 
+/** Execution snapshot for the polled Home thread; never includes a quota forecast. */
+export async function fetchGoalSnapshot(goalId: string, signal?: AbortSignal): Promise<PlatformGoal & { quota_fit: null }> {
+  if (isMock()) {
+    const goal = mockGoals.find((item) => item.id === goalId);
+    if (!goal) throw new PlatformClientError(404, "goal not found", "not_found");
+    return { ...goal, quota_fit: null };
+  }
+  return request<PlatformGoal & { quota_fit: null }>(`/api/goals/${encodeURIComponent(goalId)}/snapshot`, { signal });
+}
+
 export function submitGoalRevision(goal: Pick<PlatformGoal, "id" | "revision">, action: "amend" | "plan", input: object) {
   return request<PlatformGoal>(`/api/goals/${encodeURIComponent(goal.id)}/${action}`, {
     method: "POST", body: JSON.stringify({ ...input, expected_revision: goal.revision }),
@@ -1545,7 +1555,7 @@ export async function createGoalDraftRecord(input: StartGoalInput, idempotencyKe
       ...mockGoal, id, title: input.objective.slice(0, 48), objective: input.objective,
       repository: input.repository, status: "DRAFT", revision: 1,
       executor_kind: input.executorKind,
-      orchestration_mode: input.executorKind === "opencode" ? "sequential_team" : "single",
+      orchestration_mode: input.teamMode ? "agent_team" : "single",
       binding_ref: input.executorKind !== "deterministic_fixture" ? input.bindingRef : "",
       spec_markdown: "", plan_markdown: "", tasks: [], acceptance_criteria: [],
       artifact_digest: "", task_links: [], window_id: "", created_at: timestamp, updated_at: timestamp,
@@ -1556,7 +1566,7 @@ export async function createGoalDraftRecord(input: StartGoalInput, idempotencyKe
   return request<PlatformGoal>("/api/goals", { method: "POST", body: JSON.stringify({
     objective: input.objective, repository: input.repository, idempotency_key: idempotencyKey,
     executor_kind: input.executorKind,
-    orchestration_mode: input.executorKind === "opencode" ? "sequential_team" : "single",
+    orchestration_mode: input.teamMode ? "agent_team" : "single",
     binding_ref: input.executorKind !== "deterministic_fixture" ? input.bindingRef : "",
   }) });
 }
@@ -1587,7 +1597,7 @@ export async function startGoal(input: StartGoalInput): Promise<PlatformGoal> {
       status: "RUNNING",
       revision: 1,
       executor_kind: input.executorKind,
-      orchestration_mode: input.executorKind === "opencode" ? "sequential_team" : "single",
+      orchestration_mode: input.teamMode ? "agent_team" : "single",
       binding_ref: input.bindingRef,
       created_at: timestamp,
       updated_at: timestamp,
@@ -1611,9 +1621,9 @@ export async function startGoal(input: StartGoalInput): Promise<PlatformGoal> {
       objective: input.objective,
       repository: input.repository,
       idempotency_key: idempotencyKey,
-      executor_kind: checkerPlan ? "opencode" : input.executorKind,
-      orchestration_mode: checkerPlan ? "single" : input.executorKind === "opencode" ? "sequential_team" : "single",
-      binding_ref: checkerPlan ? "" : input.executorKind !== "deterministic_fixture" ? input.bindingRef : "",
+      executor_kind: checkerPlan || input.teamMode ? "opencode" : input.executorKind,
+      orchestration_mode: checkerPlan ? "single" : input.teamMode ? "agent_team" : "single",
+      binding_ref: checkerPlan || input.teamMode ? "" : input.executorKind !== "deterministic_fixture" ? input.bindingRef : "",
     }),
   });
   await request<PlatformGoal>(`/api/goals/${created.id}/plan`, {
@@ -1642,7 +1652,7 @@ export async function captureInboxItem(input: { title?: string; objective: strin
       id: `inbox-${crypto.randomUUID()}`,
       title: (input.title || input.objective).slice(0, 77),
       objective: input.objective,
-      repository: input.repository || "dddd2024/reverse-agent",
+      repository: input.repository || "dddd2024/Nerelan",
       status: "CAPTURED",
       promoted_goal_id: "",
       created_at: timestamp,

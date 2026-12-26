@@ -41,47 +41,74 @@ it.each(["codex", "claude_code"] as const)("selects %s only on request and keeps
   const name = executor === "codex" ? "Codex" : "Claude Code";
   await user.type(screen.getByLabelText("描述最终目标"), "在首页添加标题搜索");
   expect(fetch.mock.calls.every(([, init]) => init?.method !== "POST")).toBe(true);
-  await user.click(screen.getByRole("button", { name: name + " 已登录" }));
+  await user.click(screen.getByRole("button", { name: new RegExp("^" + name) }));
   expect(await screen.findByRole("button", { name: name + " 已选用" })).toHaveAttribute("aria-pressed", "true");
-  expect(screen.queryByLabelText("模型绑定")).not.toBeVisible();
+  expect(screen.queryByLabelText("模型绑定")).not.toBeInTheDocument();
   expect(screen.getByTestId("goal-composer-execution-summary")).not.toHaveTextContent("native-ref");
   const calls = fetch.mock.calls.filter(([, init]) => init?.method === "POST");
   expect(calls).toHaveLength(1);
   expect(String(calls[0][0])).toMatch("/api/desktop-assistants/" + executor);
   expect(calls[0][1]?.body).toBe("{}");
   expect(submit).not.toHaveBeenCalled();
-  await user.click(screen.getByRole("button", { name: /下一步/ }));
+  await user.click(screen.getByRole("button", { name: /开始|下一步/ }));
   expect(submit).toHaveBeenCalledWith(expect.objectContaining({
-    bindingRef: "native-ref", executorKind: executor, objective: "在首页添加标题搜索",
+    bindingRef: executor === "codex" ? "" : "native-ref",
+    executorKind: executor,
+    objective: "在首页添加标题搜索",
   }));
   expect(submit.mock.calls[0]).not.toContainEqual(expect.objectContaining({ teamMode: true }));
 });
 
-it("keeps a working selection if Claude Code is logged out", async () => {
-  mock((path) => path.endsWith("/codex")
-    ? json({ executor_kind: "codex", binding_ref: "working", model_id: "offered" })
-    : json({ error: "assistant_managed_login_unavailable" }, 409));
+it("hides unavailable executors on Home and keeps a quiet configure link", async () => {
+  mock(() => json({ executor_kind: "codex", binding_ref: "working", model_id: "offered" }));
   const user = userEvent.setup();
   renderWithProviders(<GoalComposer busy={false} onSubmit={vi.fn()} assistantStatus={status} />);
-  await user.click(screen.getByRole("button", { name: "Codex 已登录" }));
+  expect(screen.queryByRole("button", { name: /Claude Code/ })).toBeNull();
+  expect(screen.getByTestId("configure-executors-link")).toHaveAttribute("href", "/settings/resources");
+  await user.click(screen.getByRole("button", { name: /^Codex/ }));
   await screen.findByRole("button", { name: "Codex 已选用" });
-  await user.click(screen.getByRole("button", { name: "Claude Code 还没登录" }));
-  expect(await screen.findByRole("alert")).toHaveTextContent("登录");
-  expect(screen.getByRole("button", { name: "Codex 已选用" })).toHaveAttribute("aria-pressed", "true");
 });
 
-it("explains an unestimable Claude account before starting any work", async () => {
+it("shows a minimal first-run guide when zero executors are usable", () => {
+  mock(() => json({}));
+  renderWithProviders(<GoalComposer busy={false} onSubmit={vi.fn()}
+    assistantStatus={{ codex: "cli_unavailable", claude_code: "managed_login_unavailable" }} />);
+  const guide = screen.getByTestId("executor-empty-guide");
+  expect(guide).toHaveTextContent("暂无可用执行器");
+  expect(screen.getByRole("link", { name: "去配置执行器" })).toHaveAttribute("href", "/settings/resources");
+  expect(screen.queryByRole("button", { name: /Codex/ })).toBeNull();
+  expect(screen.queryByRole("button", { name: /Claude Code/ })).toBeNull();
+});
+
+it("shows a short switch error instead of failing silently when a visible executor fails", async () => {
   const fetch = mock(() => json({ error: "assistant_estimate_unknown" }, 409));
   const user = userEvent.setup();
   const submit = vi.fn();
   renderWithProviders(<GoalComposer busy={false} onSubmit={submit}
     assistantStatus={{ claude_code: "managed_login_ready" }} />);
-  await user.click(screen.getByRole("button", { name: "Claude Code 已登录" }));
-  expect(await screen.findByRole("alert")).toHaveTextContent("请选择其他助手");
-  expect(screen.getByRole("alert")).toHaveTextContent("具体型号");
-  expect(screen.queryByText("已选用")).toBeNull();
+  await user.click(screen.getByRole("button", { name: /^Claude Code/ }));
+  expect(await screen.findByTestId("executor-switch-error")).toHaveTextContent("暂时无法确认用量");
   expect(submit).not.toHaveBeenCalled();
   expect(fetch.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+});
+
+it("clears assistant error state when switching inline model selector back to default or a real binding", async () => {
+  const bothReady = { codex: "managed_login_ready", claude_code: "managed_login_ready" };
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input));
+    if (init?.method === "POST") return json({ error: "assistant_managed_login_unavailable" }, 409);
+    if (url.pathname === "/api/projects") return json({ projects: [], can_choose_local: true });
+    if (url.pathname === "/api/platform/status") return json({ desktop_assistants: bothReady });
+    return json([]);
+  }));
+  const user = userEvent.setup();
+  renderWithProviders(<GoalComposer busy={false} onSubmit={vi.fn()} assistantStatus={bothReady} />);
+  await user.type(screen.getByLabelText("描述最终目标"), "测试内联模型选择器重置错误");
+  await user.click(screen.getByRole("button", { name: "Claude Code" }));
+  expect(await screen.findByTestId("executor-switch-error")).toHaveTextContent("当前执行器状态已变化");
+  const modelSelect = screen.getByTestId("goal-composer-model-select");
+  await user.selectOptions(modelSelect, "");
+  expect(screen.queryByTestId("executor-switch-error")).toBeNull();
 });
 
 it("never accepts the wrong assistant from the host", async () => {
@@ -90,11 +117,40 @@ it("never accepts the wrong assistant from the host", async () => {
 });
 
 it("starts the account page with sign-in guidance and keeps manual settings available", async () => {
-  mock(() => json({}));
+  let inFlight = 0;
+  let maxInFlight = 0;
+  const fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input));
+    if (init?.method === "POST") {
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      try {
+        await Promise.resolve();
+        return url.pathname.endsWith("/codex")
+          ? json({ executor_kind: "codex", binding_ref: "working", model_id: "offered" })
+          : json({ error: "assistant_managed_login_unavailable" }, 409);
+      } finally {
+        inFlight -= 1;
+      }
+    }
+    if (url.pathname === "/api/projects") return json({ projects: [], can_choose_local: true });
+    if (url.pathname === "/api/platform/status") return json({ desktop_assistants: status });
+    return json([]);
+  });
+  vi.stubGlobal("fetch", fetch);
   const user = userEvent.setup();
   renderWithProviders(<SettingsPage section="resources" />);
   await screen.findByRole("heading", { name: "本机 AI 助手" });
+  const recheckBtn = screen.getByTestId("recheck-executors");
+  expect(recheckBtn).toBeVisible();
+  expect(screen.getByRole("heading", { name: "OpenCode" })).toBeVisible();
   expect(screen.getByText(/先打开 Claude Code/)).toBeVisible();
+  await user.click(recheckBtn);
+  await waitFor(() => expect(recheckBtn).toBeEnabled());
+  const posts = fetch.mock.calls.filter(([, init]) => init?.method === "POST")
+    .map(([url]) => new URL(String(url)).pathname);
+  expect(posts).toEqual(["/api/desktop-assistants/codex", "/api/desktop-assistants/claude_code"]);
+  expect(maxInFlight).toBe(1);
   const manual = screen.getByText("其他服务和手动设置").closest("details")!;
   expect(manual.open).toBe(false);
   await user.click(screen.getByText("其他服务和手动设置"));
@@ -103,32 +159,11 @@ it("starts the account page with sign-in guidance and keeps manual settings avai
 });
 
 
-it("starts from a blank local project without accepting a browser-supplied path", async () => {
-  const project = { repository: "local/new", repo_dir: "D:/apps/project", mode: "local",
-    default_branch: "main", validation_profile: "offline_html", validation_label: "网页检查" };
-  const fetch = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
-    const path = new URL(String(input)).pathname;
-    if (path === "/api/projects/create-app") return json({ project, validation_label: "网页检查" });
-    if (path === "/api/projects") return json({ projects: fetch.mock.calls.some(([url]) =>
-      String(url).endsWith("/create-app")) ? [project] : [], can_choose_local: true });
-    if (path.endsWith("/codex")) return json({ executor_kind: "codex", binding_ref: "native", model_id: "offered" });
-    return json([]);
-  });
-  vi.stubGlobal("fetch", fetch);
-  const user = userEvent.setup();
-  const submit = vi.fn(async () => {});
-  renderWithProviders(<GoalComposer assistantStatus={status} busy={false} onSubmit={submit} />);
-  await user.type(screen.getByLabelText("描述最终目标"), "做一个离线的文件清单工具");
-  await user.click(await screen.findByRole("button", { name: "从零创建" }));
-  await screen.findByText(/制作一个不联网的小工具/);
-  const body = fetch.mock.calls.find(([url]) => String(url).endsWith("/create-app"))?.[1]?.body;
-  expect(Object.keys(JSON.parse(String(body)))).toEqual(["operation_id"]);
-  const next = screen.getByLabelText("下一步，保存需求并查看计划");
-  expect(next).toBeDisabled();
-  await user.click(screen.getByRole("button", { name: "Codex 已登录" }));
-  await waitFor(() => expect(next).toBeEnabled());
-  await user.click(next);
-  expect(submit).toHaveBeenCalledWith(expect.objectContaining({ repository: "local/new", executorKind: "codex" }));
+it("removes the create-from-scratch button from Home composer", async () => {
+  mock(() => json({}));
+  renderWithProviders(<GoalComposer assistantStatus={status} busy={false} onSubmit={vi.fn()} />);
+  expect(screen.queryByRole("button", { name: "从零创建" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "高级" })).toBeNull();
 });
 
 it("never submits an automatic team after an explicit assistant choice failed", async () => {
@@ -137,17 +172,17 @@ it("never submits an automatic team after an explicit assistant choice failed", 
     : json({ executor_kind: "codex", binding_ref: "ok", model_id: "offered" }));
   const user = userEvent.setup();
   const submit = vi.fn();
-  renderWithProviders(<GoalComposer busy={false} onSubmit={submit} assistantStatus={status} />);
+  renderWithProviders(<GoalComposer busy={false} onSubmit={submit}
+    assistantStatus={{ codex: "managed_login_ready", claude_code: "managed_login_ready" }} />);
   await user.type(screen.getByLabelText("描述最终目标"), "检查长文里有没有漏掉的提示");
-  await user.click(screen.getByRole("button", { name: "Claude Code 还没登录" }));
-  expect(await screen.findByRole("alert")).toHaveTextContent("换一个已登录的助手");
-  expect(screen.getByRole("button", { name: /下一步/ })).toBeDisabled();
+  await user.click(screen.getByRole("button", { name: "Claude Code" }));
+  expect(await screen.findByTestId("executor-switch-error")).toHaveTextContent("当前执行器状态已变化");
   expect(fetch.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
-  await user.click(screen.getByRole("button", { name: "Codex 已登录" }));
+  await user.click(screen.getByRole("button", { name: /^Codex/ }));
   await screen.findByRole("button", { name: "Codex 已选用" });
-  await user.click(screen.getByRole("button", { name: /下一步/ }));
+  await user.click(screen.getByRole("button", { name: /开始|下一步/ }));
   expect(submit).toHaveBeenCalledWith(expect.objectContaining({
-    objective: "检查长文里有没有漏掉的提示", executorKind: "codex", bindingRef: "ok",
+    objective: "检查长文里有没有漏掉的提示", executorKind: "codex", bindingRef: "",
   }));
 });
 
@@ -247,7 +282,7 @@ it("asks the host for a one-time follow-up from the saved task without activatin
     : json({ ...failed, status: "DRAFT", id: "goal-new" }));
   renderWithProviders(<ContinueVersion taskId="saved-origin" repository="local/report" />);
   await user.type(screen.getByRole("textbox", { name: /接下来想怎么改/ }), "保留原来的查找并显示重点");
-  await user.click(await screen.findByRole("button", { name: "Codex 已登录" }));
+  await user.click(await screen.findByRole("button", { name: "Codex" }));
   await screen.findByRole("button", { name: "Codex 已选用" });
   await user.click(screen.getByRole("button", { name: "下一步，确认修改" }));
   await waitFor(() => expect(fetch.mock.calls.some(([url]) => String(url).endsWith("/api/goals"))).toBe(true));

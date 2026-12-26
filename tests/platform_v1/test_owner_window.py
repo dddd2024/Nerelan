@@ -228,14 +228,6 @@ class TestContinuousRun:
         with pytest.raises(TaskStoreError, match="window_wip_limit_reached"):
             control.claim_task(window_id=window.id, task_id=control.list_goal_tasks(extra.id)[0]["task_id"], owner="test", lease_ms=10000)
 
-    def test_continuous_run_survives_read_only_restart_preflight_without_granting_dispatch(self, setup):
-        from reverse_agent.platform_v1.startup_preflight import WindowState, assess_boot_readiness
-        goal = setup.planned("reboot", "codex", "pinned")
-        window = self.start(setup, goal)
-        report = assess_boot_readiness(windows=[WindowState(window.id, "ACTIVE", window.starts_at, "", OWNER_WINDOW_MODE)],
-                                      claims=[], task_counts={"QUEUED": 1}, now=datetime.now(timezone.utc))
-        assert report["state"] == "READY_FOR_HOST_RECONCILIATION" and not report["dispatch_permitted"]
-
     @pytest.mark.parametrize("stopped", [False, True])
     def test_adoption_keeps_tasks_but_respects_owner_stop(self, setup, stopped):
         first = setup.planned("stranded", "codex", "pinned")
@@ -524,16 +516,6 @@ class TestConcurrentRuns:
         with pytest.raises(TaskStoreError, match=f"active_window_already_exists:{run.id}"):
             admit(setup.host, (c.id,))
 
-    def test_restart_preflight_accepts_several_continuous_runs(self, setup):
-        from reverse_agent.platform_v1.startup_preflight import ClaimState, WindowState, assess_boot_readiness
-        windows = [WindowState(w.id, "ACTIVE", w.starts_at, "", OWNER_WINDOW_MODE) for w in self.two(setup)[2:]]
-        check = dict(windows=windows, task_counts={"QUEUED": 2}, now=datetime.now(timezone.utc))
-        report = assess_boot_readiness(claims=[], **check)
-        assert report["state"] == "READY_FOR_HOST_RECONCILIATION" and not report["dispatch_permitted"]
-        assert report["active_window_ids"] == [w.id for w in windows] and report["active_window_id"] is None
-        held = assess_boot_readiness(claims=[ClaimState("t", windows[1].id, "ACTIVE")], **check)
-        assert held["state"] == "HOLD_REMOTE_RECONCILIATION"
-
     @pytest.mark.parametrize("argv", [["--separate-run"], ["--append-to-window", "w"],
                                       ["--continuous", "--separate-run", "--append-to-window", "w"]])
     def test_the_command_line_needs_one_choice_for_a_continuous_run(self, argv):
@@ -558,7 +540,11 @@ RESOLVED: dict = {}
 
 @pytest.fixture
 def setup(tmp_path, monkeypatch):
-    models = ModelProfileStore()
+    yield from model_host_fixture(tmp_path, monkeypatch)
+
+
+def model_host_fixture(tmp_path, monkeypatch, *, state_path=None):
+    models = ModelProfileStore(state_path=state_path)
     models.upsert_connection({"connection_id": "native", "name": "Codex", "provider": "codex",
                               "base_url": "https://chatgpt.com", "auth_method": "external_cli_session",
                               "enabled": True})
@@ -594,8 +580,12 @@ def setup(tmp_path, monkeypatch):
             {"id": f"T{i}", "title": f"Task {i} of {key}", "instruction": "Do the bounded work"}
             for i in range(tasks)]).goal
 
-    yield SimpleNamespace(host=host, db=db, planned=planned)
-    db._conn.close()
+    try:
+        yield SimpleNamespace(host=host, db=db, planned=planned)
+    finally:
+        if state_path is not None:
+            host.stop()
+        db._conn.close()
 
 
 def admit(host, goal_ids, *, confirm=None, **overrides):

@@ -2733,6 +2733,11 @@ def test_goal_http_list_and_detail_converge_on_task_status(task_server) -> None:
     assert [link["task_id"] for link in listed_goal["task_links"]] == [
         link["task_id"] for link in detail["task_links"]
     ]
+    status, snapshot = _req(base, "GET", f"/api/goals/{goal_id}/snapshot")
+    assert status == 200
+    assert snapshot["status"] == "COMPLETED"
+    assert snapshot["task_links"] == detail["task_links"]
+    assert snapshot["quota_fit"] is None
 
 
 def _launch_http_goal(base, goal_key_suffix, server):
@@ -3318,3 +3323,104 @@ def test_project_versions_accepts_only_one_registered_local_identity(task_server
     assert code == 200
     assert view == {"repository": "local/example", "current": None, "older": [],
                     "original": None, "unfinished": [], "unavailable": 0}
+
+
+def test_goal_first_paint_snapshot_bypasses_saturated_routing_forecasts(task_server, monkeypatch, record_property):
+    """#1518: even all detail slots waiting on a forecast cannot block Home."""
+    from concurrent.futures import ThreadPoolExecutor
+    from reverse_agent.platform_v1 import task_service
+
+    base, server = task_server
+    handler = server.RequestHandlerClass
+    goals = handler.goal_service
+    goal = goals.create({"objective": "First paint", "idempotency_key": "first-paint-snapshot",
+                         "repository": "owner/repo", "executor_kind": "deterministic_fixture", "orchestration_mode": "single"})
+    goals.plan(goal.id, expected_revision=goal.revision)
+    before = goals.timeline_snapshot(goal.id)
+    entered, release = threading.Semaphore(0), threading.Event()
+    calls = []
+
+    def slow_forecast(record, tasks):
+        calls.append(record.id)
+        assert not handler.store._lock._is_owned()
+        entered.release()
+        assert release.wait(10)
+        return {"status": "UNKNOWN", "uncertain": True}
+
+    monkeypatch.setattr(goals, "quota_forecaster", slow_forecast)
+    path = f"/api/goals/{goal.id}"
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        pending = [workers.submit(_req, base, "GET", path)
+                   for _ in range(task_service._POLLED_IN_FLIGHT)]
+        try:
+            for _ in pending:
+                assert entered.acquire(timeout=5)
+            status, busy = _req(base, "GET", path)
+            assert status == 503 and busy["error_class"] == "busy"
+            status, snapshot, headers = _req_full(base, "GET", path + "/snapshot")
+            assert status == 200, snapshot
+            assert snapshot["quota_fit"] is None
+            assert snapshot["generated_at"].endswith("Z")
+            assert {k: v for k, v in snapshot.items() if k != "generated_at"} == {
+                k: v for k, v in before.items() if k != "generated_at"
+            }
+            assert calls == [goal.id] * task_service._POLLED_IN_FLIGHT
+            assert not any(future.done() for future in pending)
+            record_property("snapshot_server_elapsed_ms", int(headers["x-nerelan-elapsed-ms"]))
+        finally:
+            release.set()
+        for future in pending:
+            status, detail = future.result(timeout=5)
+            assert status == 200
+            assert detail["quota_fit"] == {"status": "UNKNOWN", "uncertain": True}
+    assert _req(base, "GET", path)[1]["quota_fit"]["status"] == "UNKNOWN"
+
+
+def test_goal_snapshot_polls_have_an_independent_bound(task_server, monkeypatch):
+    """A new polled route must not create an unlimited queue at the store lock."""
+    from concurrent.futures import ThreadPoolExecutor
+    from reverse_agent.platform_v1 import task_service
+
+    base, server = task_server
+    goals = server.RequestHandlerClass.goal_service
+    goal = goals.create({"objective": "Bound snapshot", "idempotency_key": "bounded-snapshot",
+                         "repository": "owner/repo", "executor_kind": "deterministic_fixture", "orchestration_mode": "single"})
+    entered, release = threading.Semaphore(0), threading.Event()
+    original = goals.timeline_snapshot
+
+    def slow_snapshot(goal_id):
+        entered.release()
+        assert release.wait(10)
+        return original(goal_id)
+
+    monkeypatch.setattr(goals, "timeline_snapshot", slow_snapshot)
+    path = f"/api/goals/{goal.id}"
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        pending = [workers.submit(_req, base, "GET", path + "/snapshot")
+                   for _ in range(task_service._POLLED_IN_FLIGHT)]
+        try:
+            for _ in pending:
+                assert entered.acquire(timeout=5)
+            for suffix in ("/snapshot", "/snapshot/?v=1", "//snapshot", "/%73napshot"):
+                status, busy = _req(base, "GET", path + suffix)
+                assert status == 503 and busy["error_class"] == "busy" and busy["retryable"]
+            assert _req(base, "GET", path)[0] == 200
+        finally:
+            release.set()
+        assert all(future.result(timeout=5)[0] == 200 for future in pending)
+    assert _req(base, "GET", path + "/snapshot")[0] == 200
+
+
+def test_goal_snapshot_preserves_private_read_and_missing_goal_errors(task_server):
+    base, server = task_server
+    goal = server.RequestHandlerClass.control_store.create_goal(
+        title="Private snapshot", objective="read", repository="owner/repo", idempotency_key="private-snapshot")
+    path = f"/api/goals/{goal.id}/snapshot"
+    status, body = _private_wrapper_request(server, path=path, origin="http://localhost:5173")
+    assert status == 401 and body["error_class"] == "auth" and not body["retryable"]
+    status, body = _req(base, "GET", path, origin="https://external.example")
+    assert status == 403 and body["error_class"] == "forbidden"
+    status, body = _req(base, "GET", "/api/goals/nonexistent/snapshot")
+    assert status == 404 and body["error"] == "goal not found" and not body["retryable"]
+    status, body = _req(base, "GET", path)
+    assert status == 200 and body["id"] == goal.id and body["quota_fit"] is None

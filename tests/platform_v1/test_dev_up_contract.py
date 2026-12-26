@@ -880,12 +880,14 @@ def _setup_stub_stack(
     return repo, env, ports
 
 
-def _run_dev_up(repo: Path, env: dict, ports: dict, timeout: int = 180) -> subprocess.CompletedProcess:
+def _run_dev_up(
+    repo: Path, env: dict, ports: dict, timeout: int = 180, *, source: Path | None = None
+) -> subprocess.CompletedProcess:
     return subprocess.run(
         [
             _WINDOWS_PS_HOST, "-NoProfile", "-ExecutionPolicy", "Bypass",
             "-File", str(DEV_UP),
-            "-RepoDir", str(repo), "-SourceDir", str(repo),
+            "-RepoDir", str(repo), "-SourceDir", str(source or repo),
             "-FrontendPort", str(ports["frontend"]),
             "-TaskApiPort", str(ports["task"]),
             "-ModelControlPort", str(ports["model"]),
@@ -962,6 +964,83 @@ def _assert_ports_reachable(ports: dict) -> None:
 
 
 @requires_windows_powershell
+def test_checkout_revision_blocks_stale_reuse_and_config_repair(tmp_path: Path) -> None:
+    repo, env, ports = _setup_stub_stack(tmp_path)
+    source = tmp_path / "external"
+    source.mkdir()
+    env["REVERSE_AGENT_MODEL_CONTROL_LIVE"] = "0"
+    env["REVERSE_AGENT_TASK_DB_DIR"] = str(tmp_path / "task-db")
+    env["GIT_CONFIG_GLOBAL"] = str(tmp_path / "empty.gitconfig")
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    # A second PATH match must not turn git.exe into an array of command paths.
+    later_git = tmp_path / "later-git"
+    later_git.mkdir()
+    (later_git / "git.exe").touch()
+    env["PATH"] += os.pathsep + str(later_git)
+    pid_file = repo / ".platform_v1_runtime" / "devup_pids.json"
+
+    def commit(root: Path, value: str) -> str:
+        def git(*args: str) -> str:
+            return subprocess.check_output(
+                ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", *args],
+                cwd=root, env=env, text=True,
+            ).strip()
+
+        if not (root / ".git").exists():
+            git("init", "-q")
+        (root / "version.txt").write_text(value, encoding="ascii")
+        git("add", "version.txt")
+        git("commit", "-qm", value)
+        return git("rev-parse", "HEAD")
+
+    def up():
+        return _run_dev_up(repo, env, ports, source=source)
+
+    a = commit(repo, "A")
+    commit(source, "external-A")
+    try:
+        first = up()
+        assert first.returncode == 0, first
+        initial = pid_file.read_bytes()
+        for version in ("external-B", "external-C"):
+            commit(source, version)
+            reused = up()
+            assert reused.returncode == 0 and "reusing recorded runtime" in reused.stdout
+            assert pid_file.read_bytes() == initial
+
+        b = commit(repo, "B")
+        for changed_config in (False, True):
+            if changed_config:
+                (tmp_path / "stubbin" / "codex.cmd").write_text("@exit /b 1", encoding="ascii")
+            blocked = up()
+            assert blocked.returncode != 0, blocked.stdout
+            assert "checkout changed" in blocked.stdout + blocked.stderr
+            assert "reusing recorded runtime" not in blocked.stdout
+            assert pid_file.read_bytes() == initial
+            _assert_ports_reachable(ports)
+        assert json.loads(initial)["checkout_revision_at_start"] == a
+        assert json.loads(initial)["checkout_tracked_clean_at_start"] is True
+    finally:
+        assert _run_dev_down(repo, env).returncode == 0
+    _assert_ports_free(ports)
+    try:
+        fresh = up()
+        assert fresh.returncode == 0 and fresh.stdout.count("started pid=") == 2
+        record = json.loads(pid_file.read_bytes())
+        assert record["checkout_revision_at_start"] == b
+        # Simulate a healthy pre-upgrade stack without a revision receipt.
+        del record["checkout_revision_at_start"], record["checkout_tracked_clean_at_start"]
+        pid_file.write_text(json.dumps(record), encoding="utf-8")
+        legacy_bytes = pid_file.read_bytes()
+        legacy = up()
+        assert legacy.returncode == 0 and "reusing recorded runtime" in legacy.stdout
+        assert "revision UNKNOWN" in legacy.stdout and pid_file.read_bytes() == legacy_bytes
+    finally:
+        assert _run_dev_down(repo, env).returncode == 0
+    _assert_ports_free(ports)
+
+
+@requires_windows_powershell
 def test_dev_up_five_consecutive_runs_are_idempotent(tmp_path: Path) -> None:
     """Five consecutive dev-up runs: fresh start once, pure reuse four times."""
     repo, env, ports = _setup_stub_stack(tmp_path)
@@ -1007,6 +1086,67 @@ def test_dev_up_five_consecutive_runs_are_idempotent(tmp_path: Path) -> None:
     down = _run_dev_down(repo, env)
     assert down.returncode == 0, f"dev-down failed:\n{down.stdout}\n{down.stderr}"
     _assert_ports_free(ports)
+
+
+@requires_windows_powershell
+@pytest.mark.parametrize("trailing_separator", [False, True])
+def test_desktop_shortcut_passes_spaced_unicode_checkout_to_dev_up(
+    tmp_path: Path, trailing_separator: bool,
+) -> None:
+    # Run the shortcut's real process invocation, without its WinForms startup.
+    starter = ROOT / "scripts/windows/Start-Nerelan.ps1"
+    repo = tmp_path / "Nerelan repo 启动"
+    repo.mkdir()
+    dev_up = repo / "dev-up.ps1"
+    dev_up.write_text(
+        "param([Parameter(Mandatory=$true)][string]$RepoDir)\n"
+        "@{script_path=$PSCommandPath; repo_dir=$RepoDir} | ConvertTo-Json -Compress | "
+        "Set-Content -LiteralPath (Join-Path $PSScriptRoot 'received.json') -Encoding UTF8\n",
+        encoding="ascii",
+    )
+    harness = tmp_path / "shortcut-process.ps1"
+    harness.write_text(
+        r"""
+param([string]$Starter, [string]$RepoDir)
+$ErrorActionPreference = 'Stop'
+$tokens = $null; $errors = $null
+$tree = [System.Management.Automation.Language.Parser]::ParseFile(
+    $Starter, [ref]$tokens, [ref]$errors)
+if ($errors.Count) { throw 'Start-Nerelan parse failed' }
+$assignment = @($tree.EndBlock.Statements | Where-Object {
+    $_ -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+    $_.Left.Extent.Text -eq '$process' -and
+    $_.Right.PipelineElements.Count -eq 1 -and
+    $_.Right.PipelineElements[0].GetCommandName() -eq 'Start-Process'
+})
+if ($assignment.Count -ne 1) { throw 'expected one launcher child invocation' }
+$devUp = Join-Path $RepoDir 'dev-up.ps1'
+$log = Join-Path $RepoDir 'launcher.log'
+. ([scriptblock]::Create($assignment[0].Extent.Text))
+$null = $process.Handle
+if (-not $process.WaitForExit(15000)) {
+    $process.Kill()
+    throw 'launcher child timed out'
+}
+if ($process.ExitCode -ne 0) {
+    Get-Content -LiteralPath "$log.err" -ErrorAction SilentlyContinue | Write-Output
+    throw "launcher child exited $($process.ExitCode)"
+}
+""",
+        encoding="ascii",
+    )
+    repo_arg = str(repo) + ("\\" if trailing_separator else "")
+    result = subprocess.run(
+        [
+            _WINDOWS_PS_HOST, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+            "-File", str(harness), str(starter), repo_arg,
+        ],
+        capture_output=True, text=True, encoding="oem", errors="replace", timeout=30,
+    )
+    assert result.returncode == 0, f"{result.stdout}\n{result.stderr}"
+    assert json.loads((repo / "received.json").read_text(encoding="utf-8-sig")) == {
+        "script_path": str(dev_up), "repo_dir": repo_arg,
+    }
 
 
 @requires_windows_powershell

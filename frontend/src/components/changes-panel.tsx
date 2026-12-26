@@ -2,12 +2,14 @@ import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { fetchFilePreview } from "@/lib/task-client";
 import { FilePlus, FileEdit, FileMinus, FileOutput, ChevronDown } from "lucide-react";
-import type { ChangedFile } from "@/types";
+import type { ChangedFile, Task } from "@/types";
 import { cn } from "@/lib/cn";
 import { DiffViewer } from "@/components/diff-viewer";
 
 interface ChangesPanelProps {
   changes: ChangedFile[];
+  draftCapture?: Task["draftCapture"];
+  previewUnavailable?: boolean;
   taskId?: string;
   version?: string;
 }
@@ -80,7 +82,7 @@ function FileChanges({ taskId, index, path, version }: {
   </div>;
 }
 
-export function ChangesPanel({ changes, taskId, version }: ChangesPanelProps) {
+export function ChangesPanel({ changes, taskId, version, draftCapture, previewUnavailable }: ChangesPanelProps) {
   const [open, setOpen] = useState<Record<string, boolean>>({});
 
   if (changes.length === 0) {
@@ -90,7 +92,10 @@ export function ChangesPanel({ changes, taskId, version }: ChangesPanelProps) {
         data-testid="changes-empty"
       >
         <FileOutput className="h-8 w-8 text-ra-text-tertiary" />
-        <p className="text-sm text-ra-text-secondary">暂无文件变更。</p>
+        <p className="text-sm text-ra-text-secondary">
+          {draftCapture === "captured_empty" ? "中断时快照未记录文件差异，工作尚未验收。"
+            : draftCapture ? "未采集到最终文件清单，无法确认是否有改动。" : "暂无文件变更。"}
+        </p>
       </div>
     );
   }
@@ -100,6 +105,10 @@ export function ChangesPanel({ changes, taskId, version }: ChangesPanelProps) {
 
   return (
     <div data-testid="changes-panel" className="space-y-2">
+      {draftCapture && <p className="text-sm text-ra-text-secondary">
+        {draftCapture === "captured_partial" ? "以下是中断时快照记录的改动，尚未验收。"
+          : "以下为历史记录，改动未经验证，文件清单可能不完整。部分文件可能无法预览。"}
+      </p>}
       <div className="flex items-center gap-3 text-xs text-ra-text-tertiary">
         <span>{changes.length} 个文件</span>
         <span className="text-ra-status-success">+{totalAdd}</span>
@@ -110,11 +119,13 @@ export function ChangesPanel({ changes, taskId, version }: ChangesPanelProps) {
         {changes.map((c, index) => {
           const meta = STATUS_META[c.status];
           const Icon = meta.icon;
-          const isOpen = open[c.path] === true;
+          const canOpen = !previewUnavailable || Boolean(c.diff?.trim());
+          const isOpen = canOpen && open[c.path] === true;
           return (
             <div key={c.path} className="flex flex-col">
               <button
                 type="button"
+                disabled={!canOpen}
                 aria-expanded={isOpen}
                 aria-controls={`diff-${c.path}`}
                 onClick={() =>
@@ -138,13 +149,13 @@ export function ChangesPanel({ changes, taskId, version }: ChangesPanelProps) {
                 <span className="text-xs text-ra-status-error">
                   -{c.deletions}
                 </span>
-                <ChevronDown
+                {canOpen && <ChevronDown
                   aria-hidden="true"
                   className={cn(
                     "h-4 w-4 text-ra-text-tertiary transition-transform",
                     isOpen && "rotate-180",
                   )}
-                />
+                />}
               </button>
               {isOpen ? (
                 <div

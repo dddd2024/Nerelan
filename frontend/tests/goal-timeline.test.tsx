@@ -92,7 +92,7 @@ describe("Home goal thread", () => {
     expect(screen.getByTestId("thread-tool-a2").textContent).not.toContain("Repository change");
     const header = within(message).getByTestId("thread-attempt-header");
     expect(header).toHaveTextContent("OpenCode · codex-gpt-6.1-sol");
-    expect(header).toHaveTextContent("有新活动");
+    expect(header).toHaveTextContent("上次记录有活动");
     expect(screen.getByTestId("goal-state-label")).toHaveTextContent("进行中");
     // Semantic activity, never an exact wall-clock stamp.
     expect(message.textContent).not.toContain("09:41");
@@ -110,10 +110,11 @@ describe("Home goal thread", () => {
       activity: [activity("a1", "BLOCKED", "Run blocked", { description: "OpenCode CLI wrote nothing for too long (often a provider 429 it waits out)" })] }),
     "FAILED", { failure: { classification: "executor_stalled", detail: "opencode_stalled:900", message: "OpenCode stalled: OpenCode CLI wrote nothing for too long" } });
     const message = turn("t-active");
-    const stop = within(message).getByTestId("thread-stop");
+    const stop = screen.getByTestId("goal-settlement-card");
     expect(stop).toHaveAttribute("role", "alert");
     expect(stop).toHaveTextContent("停下了：Agent 长时间没有任何输出，已被停止");
     expect(stop).toHaveTextContent("最常见的原因是模型被限流（429）");
+    expect(within(message).queryByTestId("thread-stop")).not.toBeInTheDocument();
     expect(within(message).getByTestId("thread-attempt-header")).toHaveTextContent("停下");
     expect(within(message).getByTestId("thread-attempt-header")).not.toHaveTextContent("有新活动");
     expect(screen.getByTestId("goal-state-label")).toHaveTextContent("已停下");

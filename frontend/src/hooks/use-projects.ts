@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   deliverLocalTask,
   fetchProjectCatalog,
+  projectVersionsKey,
   chooseLocalProject,
   type RegisteredProjectCatalog,
   LocalDeliveryRefusal,
@@ -36,6 +37,7 @@ export function useChooseLocalProject() {
 export function useDeliverLocal() {
   const queryClient = useQueryClient();
   return useMutation<LocalDeliveryReceipt, Error, { taskId: string; repository: string }>({
+    retry: false, networkMode: "always",
     mutationFn: async ({ taskId, repository }) => {
       const receipt = await deliverLocalTask(taskId);
       if (receipt.taskId !== taskId || receipt.repository !== repository) {
@@ -45,8 +47,9 @@ export function useDeliverLocal() {
     },
     onSettled: async (_receipt, _error, { taskId, repository }) => {
       await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ["delivery-status", taskId] }),
         queryClient.invalidateQueries({ queryKey: ["tasks", taskId] }),
-        queryClient.invalidateQueries({ queryKey: ["project-versions", repository] }),
+        queryClient.invalidateQueries({ queryKey: projectVersionsKey(repository), exact: true }),
       ]);
     },
   });
