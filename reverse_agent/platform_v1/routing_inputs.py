@@ -23,10 +23,8 @@ COST_CLASSES = frozenset({"free", "subscription", "paid_api"})
 # Built-in, Owner-editable cost defaults keyed by model-id namespace (the part
 # before the first "/"). WorkBuddy/WorkBuddy-AI and Trae expose credit/plan
 # subscriptions (docs/resource-management.md), so they are subscription rather
-# than per-token paid routes. OpenCode Zen's free namespace and SenseNova's free
-# gateway are free. Every entry can be overridden per binding, model or
-# connection in model_routing_overrides.json; paid_api is reserved for
-# per-token billed routes such as a non-free OpenRouter key.
+# than per-token paid routes. Historically free provider namespaces are
+# documented policy defaults, not per-model entitlement observations.
 GATEWAY_COST_CLASSES = {
     "workbuddy": "subscription",
     "workbuddy-ai": "subscription",
@@ -662,25 +660,24 @@ def effective_pool_limit_for(
 def binding_cost_class(binding: Mapping[str, Any], connection: Mapping[str, Any], owner: Mapping[str, Any]) -> str:
     """Resolve a binding's cost class with explicit Owner precedence.
 
-    Precedence: Owner per-binding, then per-model, then per-connection override.
-    Otherwise native CLI accounts are subscriptions, ids ending ``:free`` or
-    ``-free`` are free, known namespaces and the SenseNova gateway use their
-    built-in class, keyless endpoints are free, and every other per-token route
-    is ``paid_api``. An API key alone never grants free access.
+    Explicit Owner configuration (binding > model > connection) is policy,
+    not provider entitlement. Native
+    CLI and known subscription namespaces retain their subscription policy.
+    The existing documented free-provider and local/keyless defaults remain
+    policy defaults (not proof of a provider's current tariff), and do not
+    override an explicitly paid or unconfirmed discovery observation. A name
+    ending in ":free" or "-free" never grants free access by itself. Unknown
+    per-token routes use the conservative ``paid_api`` routing risk class.
     """
     binding, connection = binding or {}, connection or {}
     model_id = binding.get("model_id")
     model_id = model_id if isinstance(model_id, str) else ""
-    explicit = (_owner_cost(owner, "bindings", binding.get("binding_id"))
-                or _owner_cost(owner, "models", model_id)
-                or _owner_cost(owner, "connections", binding.get("connection_id")))
+    explicit = explicit_cost_class(binding, connection, owner)
     if explicit:
         return explicit
     if connection.get("auth_method") == "external_cli_session":
         return "subscription"
     model = model_id.lower()
-    if model.endswith((":free", "-free")):
-        return "free"
     declared = owner.get("groups") if isinstance(owner, Mapping) else None
     if (connection.get("auth_method") == "none" and model.startswith("group/")
             and isinstance(declared, Mapping)
@@ -691,15 +688,20 @@ def binding_cost_class(binding: Mapping[str, Any], connection: Mapping[str, Any]
         # they keep the paid default below until the Owner classifies them (#1661 review).
         return "subscription"
     namespace = model.split("/", 1)[0]
-    if namespace in GATEWAY_COST_CLASSES:
-        return GATEWAY_COST_CLASSES[namespace]
-    if _is_sensenova_gateway(connection):
+    default = GATEWAY_COST_CLASSES.get(namespace)
+    if default == "subscription":
+        return default
+    if binding.get("free_status") in {"paid", "unconfirmed_free"}:
+        return "paid_api"
+    if default == "free" or _is_sensenova_gateway(connection):
         return "free"
-    if connection.get("auth_method") == "none" and "/" not in model:
-        # A keyless local model (Ollama-style id). A keyless *gateway* such as Magpie
-        # forwards "upstream/model" ids to accounts that may bill per token, so an
-        # unlisted upstream namespace stays paid until the Owner classifies it.
-        return "free"
+    if (connection.get("auth_method") == "none" and "/" not in model and model
+            and not model.endswith((":free", "-free"))):
+        # Keep the existing keyless-local policy but do not apply it to bare
+        # IDs on Magpie, which may forward them to a billable upstream.
+        from .resource_allowances import gateway_connection
+        if not gateway_connection(connection):
+            return "free"
     return "paid_api"
 
 
