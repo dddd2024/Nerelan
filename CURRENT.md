@@ -15,14 +15,15 @@
 
 ## Windows 日常使用
 
-[前四次真实 Codex 执行](https://github.com/dddd2024/Nerelan/issues/1925#issuecomment-8093183943)中，首次超时保留草稿，三次后续需求均经检查保存并打开试用。[第五次修复独立检查发现的漏报](https://github.com/dddd2024/Nerelan/issues/1925#issuecomment-8093308085)。隔离候选验证了[退出后清理](https://github.com/dddd2024/Nerelan/pull/2202)、[执行中重开客户端](https://github.com/dddd2024/Nerelan/pull/2206)和本地续做改需求时同步更新自动标题。生产入口与用户确认仍需单独核对。不要重发这五次任务。
+[前四次真实 Codex 执行](https://github.com/dddd2024/Nerelan/issues/1925#issuecomment-8093183943)，首次超时留稿，三次续做均经检查、保存和试用。[第五次修复漏报](https://github.com/dddd2024/Nerelan/issues/1925#issuecomment-8093308085)。已验证[退出清理](https://github.com/dddd2024/Nerelan/pull/2202)、[执行中重开](https://github.com/dddd2024/Nerelan/pull/2206)和续做标题同步。勿重发任务。
 
-[文稿项目首轮配对](https://github.com/dddd2024/Nerelan/issues/1925#issuecomment-8096326332)两边均未通过独立审查。隔离实测确认，pytest 使用本次执行的临时目录后，宿主能检查相同的候选文件。保留首次保存失败和监督介入记录，勿重发任务。
+[#2197](https://github.com/dddd2024/Nerelan/pull/2197) 已合并。[隔离版](https://github.com/dddd2024/Nerelan/issues/1925#issuecomment-8094471465)副本从 `03b5b1bb` 升至 `b8d5713c`，保留 5 条任务和 4 个版本。误开快捷方式未中断无模型任务。快照可恢复旧版，有新记录时只回滚程序。生产未动，待用户试用。
+
+[文稿项目首轮配对](https://github.com/dddd2024/Nerelan/issues/1925#issuecomment-8096326332)两边均未通过独立审查。隔离实测中，pytest 改用当次临时目录后可检查原候选。保留首次保存失败和监督介入记录，勿重发。
 
 ## 待办候选
 
-1. 用 [#2197](https://github.com/dddd2024/Nerelan/pull/2197) 的快捷方式保护核对隔离版升级与回滚，保留原生产入口。
-2. 给 `critical-user-journey.spec.ts` 补不依赖 `deterministic_fixture` 的功能检查，CI 继续零模型调用。
-3. 省额度小实验仍待对照。候选包括不含密钥的短环境说明（≤25 行）、本地 30 天 `archive/` 隔离和经用户确认复用的重复操作。
+1. 给 `critical-user-journey.spec.ts` 补不依赖 `deterministic_fixture` 的功能检查，CI 继续零模型调用。
+2. 省额度小实验仍待对照。候选包括不含密钥的短环境说明（≤25 行）、本地 30 天 `archive/` 隔离和经用户确认复用的重复操作。
 
 **尚无结论**　订阅实际扣量、现金与返工率是否稳定改善（共享订阅池单次扣量记为未知）。不把字节或单次调用降幅当作最终省钱证明。
