@@ -1,4 +1,5 @@
-import type { Task, TestStatus } from "@/types";
+import type { ActivityEvent, Task, TestStatus } from "@/types";
+import { normalizeActivityEventType } from "@/lib/task-labels";
 import { CLIENT_CREDENTIAL_MISSING, isCredentialError } from "@/lib/http-errors";
 import { functionalTestStatus, normalizeFunctionalValidation } from "@/lib/functional-validation";
 export type ExecutorKind = "deterministic_fixture" | "opencode" | "codex" | "claude_code";
@@ -136,9 +137,28 @@ function _array<T>(value: unknown): Array<T> {
   return Array.isArray(value) ? value : [];
 }
 
-function _statusOf(event: Record<string, unknown> | undefined) {
-  if (!event) return "";
-  return String((event as { type?: string }).type ?? "");
+/** Shared by the client and read hooks; safe to apply to an already normalized row. */
+export function normalizeTaskActivity(value: unknown): ActivityEvent[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((row, index) => {
+    if (!row || typeof row !== "object" || Array.isArray(row)) return [];
+    const event = row as Record<string, unknown>;
+    const rawType = event.type;
+    const type = normalizeActivityEventType(rawType);
+    const originalType = rawType === "UNKNOWN" ? event.sourceType : rawType;
+    const sourceType = type === "UNKNOWN" && typeof originalType === "string"
+      && originalType !== "UNKNOWN" && originalType ? originalType : undefined;
+    return [{
+      id: String(event.id ?? `a-${index}`),
+      type,
+      ...(sourceType ? { sourceType } : {}),
+      timestamp: String(event.timestamp ?? ""),
+      title: String(event.title ?? ""),
+      description: String(event.description ?? ""),
+      rawLog: String(event.rawLog ?? event.raw_log ?? ""),
+      expanded: false,
+    }];
+  });
 }
 
 function _hasOwn(source: Record<string, unknown>, key: string): boolean {
@@ -253,9 +273,7 @@ function _normalizeTask(raw: Record<string, unknown>) {
   const evidence: Array<Record<string, unknown>> = _array(
     source.evidence ?? (raw.evidence as Array<Record<string, unknown>> | undefined),
   );
-  const activity: Array<Record<string, unknown>> = _array(
-    source.activity ?? (raw.events as Array<Record<string, unknown>> | undefined),
-  );
+  const activity = source.activity ?? raw.events;
   const changes: Array<Record<string, unknown>> = _array(
     source.changes ??
       (raw.changed_files as Array<Record<string, unknown>> | undefined),
@@ -288,15 +306,7 @@ function _normalizeTask(raw: Record<string, unknown>) {
       (raw.binding_ref as string | undefined) ??
       undefined,
     branch: String(source.branch ?? raw.branch ?? id),
-    activity: activity.map((e: Record<string, unknown>, i: number) => ({
-      id: String(e.id ?? `a-${i}`),
-      type: _statusOf(e as Record<string, unknown>) || "EXECUTOR_FINISHED",
-      timestamp: String(e.timestamp ?? ""),
-      title: String(e.title ?? ""),
-      description: String(e.description ?? ""),
-      rawLog: String((e as { raw_log?: string }).raw_log ?? ""),
-      expanded: false,
-    })),
+    activity: normalizeTaskActivity(activity),
     changes: changes.map((c: Record<string, unknown>) => ({
       path: String(c.path ?? ""),
       status: (c.status as string) ?? "modified",

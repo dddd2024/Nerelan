@@ -25,12 +25,12 @@ import uuid
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from functools import wraps
 from pathlib import Path
 from threading import Event, RLock
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from .history_pagination import decode_cursor, encode_cursor, page_limit
+from .run_store_locking import _with_store_lock as _with_store_lock
 from .usage_ledger import cost_equivalent_units
 
 
@@ -72,6 +72,7 @@ TERMINAL_STATUSES = frozenset({
 VALID_EVENT_TYPES = frozenset({
     "MODEL_SELECTED",
     "MODEL_REFUSED",
+    "MODEL_UNAVAILABLE",
     "MODEL_SELECTION_FAILED",
     "DISCOVERED",
     "VALIDATED",
@@ -84,7 +85,41 @@ VALID_EVENT_TYPES = frozenset({
     "LINE_ENDINGS_NORMALIZED",
     "QUEUE_CANCELLED",
     "DESKTOP_STOP_REQUESTED",
+    "UNKNOWN",
 })
+
+# Reserved callback-owned diagnostic field; arbitrary metadata cannot impersonate it.
+REPORTED_EVENT_TYPE_KEY = "_nerelan_reported_event_type"
+MAX_REPORTED_EVENT_TYPE = 128
+
+
+def normalize_task_event_type(value: Any, *, preserve_unrecognized: bool = False) -> str:
+    """Recognize exact event codes; incomplete or malformed codes cannot imply completion.
+
+    A raw task history read may preserve an explicit unfamiliar historical code.
+    Callback writers and derived Goal/Run views use the canonical set instead.
+    """
+    if isinstance(value, str) and value.strip() and (preserve_unrecognized or value in VALID_EVENT_TYPES):
+        return value
+    return "UNKNOWN"
+
+
+def normalize_executor_callback_event(event: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
+    """Keep unknown observations and require an object-shaped metadata record."""
+    raw_type = normalize_task_event_type(event.get("type"), preserve_unrecognized=True)
+    event_type = normalize_task_event_type(raw_type)
+    raw_metadata = event.get("metadata")
+    # Neither SQLite callback path may persist non-object metadata; the
+    # readers decode it as a mapping. A list of pairs is not a mapping either.
+    metadata = dict(raw_metadata) if isinstance(raw_metadata, Mapping) else {}
+    metadata.pop(REPORTED_EVENT_TYPE_KEY, None)
+    if raw_type != event_type:
+        metadata[REPORTED_EVENT_TYPE_KEY] = (
+            raw_type if len(raw_type) <= MAX_REPORTED_EVENT_TYPE
+            else raw_type[:MAX_REPORTED_EVENT_TYPE - 1] + "…"
+        )
+    return event_type, metadata
+
 
 TRANSITION_RULES: dict[str, tuple[str, ...]] = {
     "QUEUED": (
@@ -495,24 +530,6 @@ class _LockedConnection:
             return self._raw.__exit__(*exc)
         finally:
             self._lock.release()
-
-
-def _with_store_lock(method):
-    """Serialize one shared SQLite connection without covering executors.
-
-    Durable helpers are private entry points called directly by
-    ``DurableExecutionService``. They must obey the same TaskStore-owned
-    connection boundary as public methods. The lock is re-entrant because
-    fenced helpers intentionally call other locked store methods after their
-    transaction commits.
-    """
-
-    @wraps(method)
-    def locked(self, *args, **kwargs):
-        with self._lock:
-            return method(self, *args, **kwargs)
-
-    return locked
 
 
 _DELIVERY_PRIVATE = ("LocalDeliveryIntent", "RefObservation", "LocalDeliveryResolution")
@@ -1459,7 +1476,8 @@ class TaskStore(TaskStoreDurableMixin):
                             "ModelReviewInvalidOutput", "ReviewRepair",
                             "FailedAttemptTree", "ContractFixup", "FailedTreeRestored", "AttemptDisposition",
                             "TimeoutCheckAttempt", "ConflictRepairAttempt", "ConflictRepairResolution",
-                            "ConflictMergeBinding", "FunctionalContract", "LocalDraft", "LocalStart"}:
+                            "ConflictMergeBinding", "FunctionalContract", "LocalDraft", "LocalStart",
+                            "MagpieReportedCredits"}:
             raise TaskStoreError("artifact_evidence_category_invalid")
         if category == "FunctionalContract" and label != "approved_goal_checks":
             raise TaskStoreError("functional_contract_conflict")

@@ -15,7 +15,7 @@ import re
 from typing import Any, Callable, Mapping, Sequence
 
 from .control_store import PlatformControlStore
-from .run_store import TaskStore, TaskStoreError, server_tool_phase
+from .run_store import TaskStore, TaskStoreError, normalize_task_event_type, server_tool_phase
 
 MAX_RUNS = 100
 MAX_ACTIVITY = 5
@@ -180,12 +180,12 @@ def _safe_command_id(value: Any) -> str:
     return command_id if command_id in _TRUSTED_COMMAND_IDS else ""
 
 
-def _metadata(event: Mapping[str, Any]) -> dict[str, Any]:
+def _metadata(event: Mapping[str, Any], event_type: str) -> dict[str, Any]:
     raw = event.get("metadata", {})
     if isinstance(raw, Mapping):
         source = raw
     elif isinstance(raw, str):
-        limit = 65536 if event.get("type") in {"MODEL_SELECTED", "MODEL_SELECTION_FAILED"} else _MAX_METADATA_JSON
+        limit = 65536 if event_type in {"MODEL_SELECTED", "MODEL_SELECTION_FAILED"} else _MAX_METADATA_JSON
         if len(raw) > limit:
             return {}
         try:
@@ -231,8 +231,11 @@ def _status_for_event(
     metadata: Mapping[str, Any],
     event_type: str = "",
 ) -> str:
-    if event_type == "MODEL_SELECTION_FAILED":
+    if event_type in {"MODEL_SELECTION_FAILED", "MODEL_REFUSED", "MODEL_UNAVAILABLE"}:
         return "BLOCKED"
+    if event_type in {"UNKNOWN", "DESKTOP_STOP_REQUESTED"} or (
+            event_type == "EXECUTOR_PROGRESS" and category == "DIAGNOSTIC"):
+        return "UNKNOWN"
     if event_type == "QUEUE_CANCELLED":
         return "COMPLETED"
     explicit = _safe_text(metadata.get("status"), limit=32).upper()
@@ -253,6 +256,8 @@ def _status_for_event(
 
 
 def _category_for_event(event_type: str, metadata: Mapping[str, Any]) -> str:
+    if event_type in {"UNKNOWN", "DESKTOP_STOP_REQUESTED"}:
+        return "DIAGNOSTIC"
     if event_type in {"MODEL_SELECTION_FAILED", "MODEL_REFUSED", "MODEL_UNAVAILABLE"}:
         return "BLOCKED"
     if event_type == "QUEUE_CANCELLED":
@@ -262,7 +267,7 @@ def _category_for_event(event_type: str, metadata: Mapping[str, Any]) -> str:
     explicit = _safe_text(
         metadata.get("activity_kind", metadata.get("category", "")), limit=64
     ).upper()
-    if explicit in ACTIVITY_CATEGORIES:
+    if explicit in ACTIVITY_CATEGORIES and not (event_type == "EXECUTOR_PROGRESS" and explicit == "AGENT_COMPLETED"):
         return explicit
     if _safe_text(metadata.get("checkpoint")):
         return "CHECKPOINT"
@@ -290,7 +295,9 @@ def _category_for_event(event_type: str, metadata: Mapping[str, Any]) -> str:
         if _safe_command_id(metadata.get("mutation_command_id")) or _safe_path(metadata.get("fixture_path")):
             return "EDIT"
         return "AGENT_COMPLETED"
-    return "AGENT_COMPLETED"
+    if event_type == "EXECUTOR_COMPLETED":
+        return "AGENT_COMPLETED"
+    return "DIAGNOSTIC"
 
 
 def _event_stage(
@@ -378,8 +385,8 @@ TIMELINE_SUMMARY_CHARS = 1500
 
 
 def _event_projection(event: Mapping[str, Any], *, task: Any) -> dict[str, Any]:
-    metadata = _metadata(event)
-    event_type = _safe_text(event.get("type"), limit=64)
+    event_type = normalize_task_event_type(event.get("type"))
+    metadata = _metadata(event, event_type)
     category = _category_for_event(event_type, metadata)
     tool_phase = server_tool_phase(metadata) if category == "DIAGNOSTIC" and event_type == "EXECUTOR_PROGRESS" else ""
     worker_originated = event_type in WORKER_EVENT_TYPES
@@ -429,7 +436,12 @@ def _event_projection(event: Mapping[str, Any], *, task: Any) -> dict[str, Any]:
         "title": (
             "Queued task cancelled"
             if event_type == "QUEUE_CANCELLED"
-            else "Model selected" if event_type == "MODEL_SELECTED" else _activity_title(category)
+            else "Model selected" if event_type == "MODEL_SELECTED"
+            else "Desktop stop requested" if event_type == "DESKTOP_STOP_REQUESTED"
+            else "Unclassified event" if event_type == "UNKNOWN"
+            else (_safe_prose(event.get("title"), limit=128) or "Executor progress")
+            if event_type == "EXECUTOR_PROGRESS" and category == "DIAGNOSTIC" and metadata.get("progress_kind") != "stream"
+            else _activity_title(category)
         ),
         "description": (_model_selection_description(metadata) if event_type == "MODEL_SELECTED" else
                         _safe_text(metadata.get("reason"), limit=512) if event_type == "MODEL_SELECTION_FAILED" else

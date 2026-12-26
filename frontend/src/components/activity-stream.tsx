@@ -1,7 +1,7 @@
 import { useState } from "react";
 import type { ActivityEvent, ActivityEventType } from "@/types";
 import { formatRelativeTime } from "@/lib/format";
-import { activityEventLabel } from "@/lib/task-labels";
+import { activityEventLabel, normalizeActivityEventType } from "@/lib/task-labels";
 import { Timeline } from "@/components/timeline";
 import { CollapsibleSection } from "@/components/collapsible-section";
 import { cn } from "@/lib/cn";
@@ -39,6 +39,13 @@ const ICONS: Record<ActivityEventType, { icon: React.ComponentType<React.SVGProp
   DRAFT_PR_OPEN: { icon: GitPullRequest, color: "text-ra-text-tertiary" },
   WORKFLOWS_OBSERVED: { icon: Workflow, color: "text-ra-status-success" },
   READY_FOR_HUMAN: { icon: Flag, color: "text-ra-text-tertiary" },
+  MODEL_SELECTED: { icon: Search, color: "text-ra-text-tertiary" },
+  MODEL_REFUSED: { icon: StopCircle, color: "text-ra-status-warning" },
+  MODEL_SELECTION_FAILED: { icon: StopCircle, color: "text-ra-status-warning" },
+  MODEL_UNAVAILABLE: { icon: StopCircle, color: "text-ra-status-warning" },
+  QUEUE_CANCELLED: { icon: StopCircle, color: "text-ra-text-tertiary" },
+  DESKTOP_STOP_REQUESTED: { icon: StopCircle, color: "text-ra-status-warning" },
+  UNKNOWN: { icon: FileText, color: "text-ra-text-tertiary" },
 };
 
 /** Any CJK range: the runtime title already speaks the user's language. */
@@ -90,11 +97,13 @@ function savedDensity(): ActivityDensity {
 }
 
 function rowTitle(event: ActivityEvent): string {
-  return LOCALIZED_TEXT.test(event.title) ? event.title : activityEventLabel(event.type);
+  const type = normalizeActivityEventType(event.type);
+  return type !== "UNKNOWN" && LOCALIZED_TEXT.test(event.title) ? event.title : activityEventLabel(type);
 }
 
 function hasRuntimeWording(event: ActivityEvent): boolean {
   return (
+    (normalizeActivityEventType(event.type) === "UNKNOWN" && Boolean(event.sourceType || event.title || event.description)) ||
     !LOCALIZED_TEXT.test(event.title) ||
     (Boolean(event.description) && !LOCALIZED_TEXT.test(event.description))
   );
@@ -157,7 +166,8 @@ export function ActivityStream({ events }: ActivityStreamProps) {
       </div>
       <Timeline
         items={visibleEvents.map((e) => {
-          const { icon: Icon, color } = ICONS[e.type];
+          const type = normalizeActivityEventType(e.type);
+          const { icon: Icon, color } = ICONS[type];
           const hasRaw = Boolean(e.rawLog);
           const hasRuntime = hasRuntimeWording(e);
           const expandable = hasRaw || hasRuntime;
@@ -167,8 +177,8 @@ export function ActivityStream({ events }: ActivityStreamProps) {
           // Executor-progress descriptions contain the executor's actual public
           // activity text. Preserve the original language, never invent a summary.
           const localizedDescription =
-            e.description && (LOCALIZED_TEXT.test(e.description) ||
-              e.type === "EXECUTOR_PROGRESS" || e.type === "EXECUTOR_COMPLETED")
+            type !== "UNKNOWN" && e.description && (LOCALIZED_TEXT.test(e.description) ||
+              type === "EXECUTOR_PROGRESS" || type === "EXECUTOR_COMPLETED")
               ? e.description : "";
           return {
             id: e.id,
@@ -184,7 +194,7 @@ export function ActivityStream({ events }: ActivityStreamProps) {
                 {density === "detail" ? (
                   <p className="font-mono text-xs text-ra-text-tertiary"
                      data-testid={`event-source-${e.id}`}>
-                    {e.type} · {e.id} · {e.timestamp}
+                    {e.sourceType ?? e.type} · {e.id} · {e.timestamp}
                   </p>
                 ) : null}
                 {expandable ? (
@@ -217,6 +227,7 @@ export function ActivityStream({ events }: ActivityStreamProps) {
                       "bg-ra-input p-2 font-mono text-xs text-ra-text-secondary",
                     )}
                   >
+                    {e.sourceType ? <p>{e.sourceType}</p> : null}
                     <p>{e.title}</p>
                     {e.description ? <p>{e.description}</p> : null}
                     {hasRaw ? <pre className="whitespace-pre-wrap">{e.rawLog}</pre> : null}
@@ -233,7 +244,7 @@ export function ActivityStream({ events }: ActivityStreamProps) {
           {events.map((e) => (
             <li key={e.id} className="flex flex-wrap gap-x-2">
               <span className="tabular-nums">{formatRelativeTime(e.timestamp)}</span>
-              <span className="font-mono">{e.type}</span>
+              <span className="font-mono">{e.sourceType ?? e.type}</span>
               <span>{activityEventLabel(e.type)}</span>
             </li>
           ))}
