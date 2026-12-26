@@ -21,7 +21,7 @@ def iso(hours: float) -> str:
     return (NOW + timedelta(hours=hours)).isoformat().replace("+00:00", "Z")
 
 
-def raw_account(provider, windows, user=None):
+def raw_account(provider, windows, user="fixture-user"):
     return {"provider": provider, "kind": "subscription", "plan": "Free plan", "user": user,
             "readAt": NOW.isoformat(), "windows": windows}
 
