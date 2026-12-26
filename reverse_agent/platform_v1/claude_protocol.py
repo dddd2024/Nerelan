@@ -15,9 +15,9 @@ import json
 from typing import Any, Callable
 
 from .codex_protocol import (
-    CodexProtocolError, CodexTurn, public_text, usage_limit_hit, parse_reset_time, local_now,
+    CodexProtocolError, CodexTurn, usage_limit_hit, parse_reset_time, local_now,
 )
-from .opencode_executor import redact_event
+from .executor_output_redaction import public_text as public_text, redact_event as redact_event
 
 
 class ClaudeProtocolError(CodexProtocolError):

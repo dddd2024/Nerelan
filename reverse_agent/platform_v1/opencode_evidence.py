@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
+from .executor_output_redaction import redact_event as redact_event
 from .model_availability import provider_error_pattern
 
 
@@ -467,11 +468,6 @@ def _persist_usage_observations(
         return
     for observation in observations:
         append(task_id, **observation)
-
-def redact_event(event: dict[str, Any]) -> dict[str, Any]:
-    """Recursively redact secret-like values from a parsed OpenCode JSON event."""
-    return dict(_oe()._redact_recursively(event))
-
 
 def _parse_json_lines(
     self: "OpenCodeExecutor", text: str
