@@ -25,12 +25,12 @@ import uuid
 from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from functools import wraps
 from pathlib import Path
 from threading import Event, RLock
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from .history_pagination import decode_cursor, encode_cursor, page_limit
+from .run_store_locking import _with_store_lock as _with_store_lock
 from .usage_ledger import cost_equivalent_units
 
 
@@ -530,24 +530,6 @@ class _LockedConnection:
             return self._raw.__exit__(*exc)
         finally:
             self._lock.release()
-
-
-def _with_store_lock(method):
-    """Serialize one shared SQLite connection without covering executors.
-
-    Durable helpers are private entry points called directly by
-    ``DurableExecutionService``. They must obey the same TaskStore-owned
-    connection boundary as public methods. The lock is re-entrant because
-    fenced helpers intentionally call other locked store methods after their
-    transaction commits.
-    """
-
-    @wraps(method)
-    def locked(self, *args, **kwargs):
-        with self._lock:
-            return method(self, *args, **kwargs)
-
-    return locked
 
 
 _DELIVERY_PRIVATE = ("LocalDeliveryIntent", "RefObservation", "LocalDeliveryResolution")
