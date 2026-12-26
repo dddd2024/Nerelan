@@ -34,6 +34,9 @@ from .run_store import (
     InvalidTransitionError,
     TaskStore,
     TaskStoreError,
+    MAX_REPORTED_EVENT_TYPE,
+    REPORTED_EVENT_TYPE_KEY,
+    normalize_task_event_type,
 )
 from .task_execution import TaskExecutionError, TaskExecutionService
 from .task_runtime import (
@@ -304,11 +307,31 @@ def _map_task_seq(task: Mapping[str, Any], key: str) -> list[Mapping[str, Any]]:
     return list(value) if value is not None else []
 
 
+def _event_type_response(event: Any) -> dict[str, str]:
+    # Keep explicit historical raw codes available to the task UI. Only the
+    # callback-owned field describes the original code of a new UNKNOWN row.
+    raw_type = _attr(event, "type")
+    event_type = normalize_task_event_type(raw_type, preserve_unrecognized=True)
+    result = {"type": event_type}
+    if raw_type == "UNKNOWN":
+        metadata = _attr(event, "metadata")
+        if isinstance(metadata, str):
+            try:
+                metadata = json.loads(metadata)
+            except (ValueError, RecursionError):
+                metadata = None
+        source = metadata.get(REPORTED_EVENT_TYPE_KEY) if isinstance(metadata, Mapping) else None
+        if (isinstance(source, str) and source.strip() and source != "UNKNOWN"
+                and len(source) <= MAX_REPORTED_EVENT_TYPE and normalize_task_event_type(source) == "UNKNOWN"):
+            result["sourceType"] = source
+    return result
+
+
 def _map_frontend_events(events: list[Mapping[str, Any]]) -> list[dict[str, Any]]:
     return [
         {
             "id": e.get("id", ""),
-            "type": e.get("type", "EXECUTOR_FINISHED"),
+            **_event_type_response(e),
             "timestamp": e.get("timestamp", ""),
             "title": e.get("title", ""),
             "description": e.get("description", ""),
@@ -715,7 +738,7 @@ class _TaskHandler(BaseHTTPRequestHandler):
                     events_out.append({
                         "id": _attr(e, "id", ""),
                         "task_id": _attr(e, "task_id", ""),
-                        "type": _attr(e, "type", "EXECUTOR_FINISHED"),
+                        **_event_type_response(e),
                         "timestamp": _attr(e, "timestamp", ""),
                         "title": _attr(e, "title", ""),
                         "description": _attr(e, "description", ""),
@@ -1650,7 +1673,7 @@ class _TaskHandler(BaseHTTPRequestHandler):
             {
                 "id": _attr(e, "id", ""),
                 "task_id": _attr(e, "task_id", ""),
-                "type": _attr(e, "type", "EXECUTOR_FINISHED"),
+                **_event_type_response(e),
                 "timestamp": _attr(e, "timestamp", ""),
                 "title": _attr(e, "title", ""),
                 "description": _attr(e, "description", ""),

@@ -18,6 +18,99 @@ const makeStep = (id: string, attempt?: PlatformTimelineAttempt, raw = "QUEUED")
 const roles = new Map<string,string>();
 
 describe("real execution track", () => {
+  it("does not use a heartbeat as progress or replay an old event after two renewals", () => {
+    const a = makeAttempt("a");
+    const ui = (ms: number) => <GoalExecutionTrack steps={[makeStep("A", {...a,
+      live: {state:"ACTIVE", last_activity_at:new Date(now+ms).toISOString()}})]}
+      roles={roles} hasTimeline observationFresh now={now+ms}/>;
+    const {rerender} = renderWithProviders(ui(0));
+    const node = screen.getByTestId("execution-step-A");
+    expect(node).toHaveTextContent("有新活动");
+    for (const elapsed of [31_000, 61_000]) {
+      rerender(ui(elapsed));
+      expect(node).toHaveAttribute("data-live","false");
+      expect(node).not.toHaveAttribute("data-motion");
+      expect(node).toHaveTextContent("src/entry.ts");
+    }
+  });
+
+  it("requires a dated, unique, same-attempt work event, not lifecycle or stream noise", () => {
+    const a = makeAttempt("a");
+    const e = a.events[0];
+    const valid = (...events: typeof a.events) => hasFreshActivity({...a, events},true,now);
+    const stream = {...e, type:"EXECUTOR_PROGRESS",category:"DIAGNOSTIC" as const,progress_kind:"stream"};
+    for (const phase of ["REQUESTED","START_REPORTED","TERMINAL_REPORTED"] as const) {
+      const tool = {...stream,tool_phase:phase};
+      expect(valid(tool)).toBe(true);
+    }
+    expect(valid({...e,category:"VERIFY",type:"VALIDATED",description:"",role:"reviewer"})).toBe(true);
+    expect(valid({...e,category:"PLAN",type:"EXECUTOR_PROGRESS",progress_kind:"text"})).toBe(true);
+    expect(valid()).toBe(false);
+    expect(valid(e,e)).toBe(false);
+    for (const bad of [{...e,id:" "},{...e,task_id:"previous"}, {...e,timestamp:"bad"},
+      {...e,timestamp:new Date(now+1).toISOString()}, {...e,timestamp:new Date(now-30001).toISOString()},
+      {...e,category:"AGENT_WAITING" as const}, {...e,category:"BLOCKED" as const},
+      {...e,type:"MODEL_SELECTED",category:"PLAN" as const}, stream]) {
+      expect(valid(bad)).toBe(false);
+    }
+  });
+
+  it.each([true,false])("never promotes a future event on expiry (snapshot timestamp: %s)", (dated) => {
+    vi.useFakeTimers();
+    vi.setSystemTime(now);
+    try {
+      const a = makeAttempt("a");
+      const old = {...a.events[0], timestamp:new Date(now-29_900).toISOString()};
+      const future = {...old,id:"future",timestamp:new Date(now+50).toISOString(),description:"future.ts"};
+      const ui = (events:typeof a.events, at:number) => <GoalExecutionTrack
+        steps={[makeStep("A",{...a,events})]} roles={roles} hasTimeline observationFresh
+        observedAt={dated ? at : undefined}/>;
+      const {rerender} = renderWithProviders(ui([old,future],now));
+      const node = screen.getByTestId("execution-step-A");
+      expect(node).toHaveTextContent("src/entry.ts");
+      expect(node).toHaveAttribute("data-live","true");
+      act(()=>vi.advanceTimersByTime(101));
+      expect(node).not.toHaveAttribute("data-motion");
+      expect(node).toHaveAttribute("data-live","false");
+      expect(node).not.toHaveTextContent("future.ts");
+      const stamp2 = new Date(now+101).toISOString();
+      rerender(ui([{...future,timestamp:stamp2},old],now+101));
+      expect(node).not.toHaveAttribute("data-motion");
+      expect(node).toHaveAttribute("data-live","false");
+      const verify = {...old,id:"verify",timestamp:stamp2,category:"VERIFY" as const,description:"verified.ts"};
+      rerender(ui([verify,future,old],now+101));
+      expect(node).toHaveAttribute("data-motion","enter");
+      expect(node).toHaveAttribute("data-live","true");
+      expect(node).toHaveTextContent("verified.ts");
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("uses the original query timestamp on remount and scopes quarantine to the attempt", () => {
+    const a = makeAttempt("a");
+    const ui = (task:string,at:number) => <GoalExecutionTrack steps={[makeStep("A",makeAttempt(task))]}
+      roles={roles} hasTimeline observationFresh observedAt={at} now={now}/>;
+    const first = renderWithProviders(ui(a.task_id,now-50));
+    expect(screen.getByTestId("execution-step-A")).toHaveAttribute("data-live","false");
+    first.unmount();
+    const {rerender} = renderWithProviders(ui(a.task_id,now-50));
+    expect(screen.getByTestId("execution-step-A")).toHaveAttribute("data-live","false");
+    rerender(ui("retry",now));
+    expect(screen.getByTestId("execution-step-A")).toHaveAttribute("data-live","true");
+  });
+
+  it("expires the event even with a more recent heartbeat and no further render", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(now);
+    try {
+      const a = makeAttempt("a");
+      a.events[0].timestamp = new Date(now-29_500).toISOString();
+      renderWithProviders(<GoalExecutionTrack steps={[makeStep("A",a)]} roles={roles} hasTimeline observationFresh observedAt={now}/>);
+      expect(screen.getByText("有新活动")).toBeVisible();
+      act(()=>vi.advanceTimersByTime(501));
+      expect(screen.queryByText("有新活动")).toBeNull();
+    } finally { vi.useRealTimers(); }
+  });
+
   it("renders concurrent fresh observations without inventing a single running agent", () => {
     renderWithProviders(<GoalExecutionTrack steps={[makeStep("A", makeAttempt("task-a")), makeStep("B", makeAttempt("task-b")), makeStep("C")]} roles={roles} hasTimeline observationFresh now={now}/>);
     expect(screen.getByTestId("execution-step-A")).toHaveAttribute("data-live", "true");
@@ -87,6 +180,27 @@ describe("real execution track", () => {
     expect(within(step).getByText("src/entry.ts")).toBeInTheDocument();
     expect(within(step).getByRole("link",{name:"1 个文件"})).toHaveAttribute("href","/tasks/act");
   });
+  it.each([
+    ["REQUESTED", "工具请求已上报", true],
+    ["START_REPORTED", "工具启动已上报", true],
+    ["TERMINAL_REPORTED", "工具结束已上报（成败未确认）", true],
+    ["FUTURE_PHASE", "流活动（工具阶段未确认）", false],
+    [undefined, "流活动（工具阶段未确认）", false],
+  ] as const)("renders the reported phase %s without promoting unknown stream activity", (phase, label, live) => {
+    const a = makeAttempt("a", { executor_kind: "opencode" });
+    const event = { ...a.events[0], type: "EXECUTOR_PROGRESS", category: "DIAGNOSTIC" as const,
+      title: "Diagnostic", progress_kind: "stream", description: "Observed session-bound OpenCode stream progress",
+      ...(phase === undefined ? {} : { tool_phase: phase }),
+    } as typeof a.events[number];
+    renderWithProviders(<GoalExecutionTrack steps={[makeStep("A", {...a, events: [event]})]}
+      roles={roles} hasTimeline observationFresh now={now}/>);
+    const step = screen.getByTestId("execution-step-A");
+    const detail = `${label} · ${event.description}`;
+    expect(within(step).getByTitle(detail)).toHaveTextContent(detail);
+    expect(step).toHaveAttribute("data-live", String(live));
+    expect(step).not.toHaveTextContent("执行完成");
+  });
+
   it("draws only explicit dependencies in a fork/join plan, while keeping every node", () => {
     const plan = [{id:"A",dependencies:[]},{id:"B",dependencies:["A"]},{id:"C",dependencies:["A"]},{id:"D",dependencies:["B","C"]}];
     const graph = buildPlanGraph(plan,["A","B","C","D"]);
@@ -165,6 +279,79 @@ describe("one-shot actual execution choreography", () => {
   const frame=(b?:PlatformTimelineAttempt,c?:PlatformTimelineAttempt,d?:PlatformTimelineAttempt)=>[makeStep("A",a),makeStep("B",b),makeStep("C",c),makeStep("D",d)];
   const ui=(steps:PlatformTimelineStep[],fresh=true,observed=now,scope="goal-one")=><GoalExecutionTrack steps={steps} plan={plan} roles={roles} hasTimeline observationFresh={fresh} observedAt={observed} now={now} motionScope={scope}/>;
   const node=(id:string)=>screen.getByTestId(`execution-step-${id}`);
+  it("does not replay an already visible event when only liveness recovers", () => {
+    const {rerender} = renderWithProviders(ui(frame(b,{...c,live:null})));
+    expect(node("C")).not.toHaveAttribute("data-motion");
+    rerender(ui(frame(b,c)));
+    expect(node("C")).not.toHaveAttribute("data-motion");
+  });
+
+  it.each([false,true])("does not replay work when recovery clears (event during recovery: %s)", during => {
+    const a = makeAttempt("a");
+    const step = (events:typeof a.events, recovering = false) => <GoalExecutionTrack
+      steps={[makeStep("A",{...a,events,events_total:events.length})]} roles={roles}
+      hasTimeline observationFresh observedAt={now} now={now} motionScope="goal-one"
+      recoveringTaskId={recovering ? "a" : undefined}/>;
+    const {rerender} = renderWithProviders(step(a.events));
+    expect(node("A")).toHaveAttribute("data-live","true");
+    const baseline = during ? [...a.events,{...a.events[0],id:"during"}] : a.events;
+    rerender(step(baseline,true));
+    expect(node("A")).toHaveAttribute("data-live","false");
+    expect(node("A")).not.toHaveAttribute("data-motion");
+    rerender(step(baseline));
+    expect(node("A")).toHaveAttribute("data-live","true");
+    expect(node("A")).not.toHaveAttribute("data-motion");
+    rerender(step([...baseline,{...a.events[0],id:"after",category:"VERIFY",role:"reviewer"}]));
+    expect(node("A")).toHaveAttribute("data-motion","enter");
+  });
+
+  it("does not replay a known ID after stale, empty and restored observations", () => {
+    const {rerender} = renderWithProviders(ui(frame(b,c)));
+    rerender(ui(frame(b,c),false));
+    rerender(ui(frame(b,{...c,events:[]})));
+    rerender(ui(frame(b,c)));
+    expect(node("C")).not.toHaveAttribute("data-motion");
+  });
+
+  it.each([true,false])("shows new equal-time work regardless of arrival order (new first: %s)", first => {
+    const {rerender} = renderWithProviders(ui(frame(b,c)));
+    const next = {...c.events[0],id:"B",description:"new.ts"};
+    const events = first ? [next,...c.events] : [...c.events,next];
+    rerender(ui(frame(b,{...c,events})));
+    expect(node("C")).toHaveAttribute("data-motion","enter");
+    expect(node("C")).toHaveTextContent("new.ts");
+    rerender(ui(frame(b,{...c,events:[...events].reverse()})));
+    expect(node("C")).toHaveTextContent("new.ts");
+  });
+
+  it.each(["VERIFY","PLAN","CHECKPOINT"] as const)("shows typed %s without borrowing older edit detail", category => {
+    const prior = {...c.events[0],timestamp:new Date(now-1000).toISOString()};
+    const stage = {...c.events[0],id:"stage",category,type:category==="VERIFY"?"VALIDATED":"EXECUTOR_PROGRESS",
+      progress_kind:"text",stage:"VERIFY" as const,title:"阶段记录",description:""};
+    renderWithProviders(ui(frame(b,{...c,events:[prior,stage]})));
+    expect(node("C")).toHaveTextContent("阶段记录");
+    expect(node("C")).not.toHaveTextContent("entry.ts");
+  });
+
+  it("animates a distinct reviewer event even within one second, never a repeated ID or an older event",()=>{
+    vi.useFakeTimers();
+    try {
+      const {rerender}=renderWithProviders(ui(frame(b,c)));
+      const review={...c.events[0],id:"review",role:"reviewer",category:"VERIFY" as const};
+      rerender(ui(frame(b,{...c,events:[...c.events,review]})));
+      expect(node("C")).toHaveAttribute("data-motion","enter");
+      act(()=>vi.advanceTimersByTime(1600));
+      for (const event of [review,c.events[0],{...review,id:"late",timestamp:new Date(now-1000).toISOString()}]) {
+        rerender(ui(frame(b,{...c,events:[]})));
+        rerender(ui(frame(b,{...c,events:[event]})));
+        expect(node("C")).not.toHaveAttribute("data-motion");
+      }
+      const retry=makeAttempt("c-retry",{index:2,events:[review]});
+      rerender(ui(frame(b,retry)));
+      expect(node("C")).toHaveAttribute("data-live","false");
+    } finally { vi.useRealTimers(); }
+  });
+
   it("does not animate history or duplicate snapshots; emphasizes new branches, amber completion, real join and block",()=>{
     vi.useFakeTimers();try {
       const {container,rerender,unmount}=renderWithProviders(ui(frame(b)));const edges=()=>[...container.querySelectorAll("[data-motion-edge]")].map(e=>e.getAttribute("data-motion-edge"));
@@ -211,7 +398,7 @@ describe("one-shot actual execution choreography", () => {
     rerender(ui(frame(b,c,{...d,status:"BLOCKED",live:{state:"BLOCKED"}})));expect(node("D")).toHaveTextContent("执行阻塞");expect(screen.getByText("1 步停止")).toBeInTheDocument();
   });
   it("relights a same-attempt station on genuinely newer activity, without replaying its prerequisite edge; a new attempt can reveal once",()=>{
-    const earlier=new Date(now-1000).toISOString();const first={...c,live:{state:"ACTIVE",last_activity_at:earlier}};
+    const earlier=new Date(now-1000).toISOString();const first={...c,events:[{...c.events[0],id:"previous",timestamp:earlier}],live:{state:"ACTIVE",last_activity_at:earlier}};
     const {container,rerender}=renderWithProviders(ui(frame(b)));const edges=()=>[...container.querySelectorAll("[data-motion-edge]")].map(e=>e.getAttribute("data-motion-edge"));
     rerender(ui(frame(b,first)));expect(node("C")).toHaveAttribute("data-motion","enter");expect(edges()).toEqual(["A→C"]);
     rerender(ui(frame(b,{...first,live:{state:"STALE",last_activity_at:earlier}})));expect(edges()).toEqual([]);
@@ -219,10 +406,10 @@ describe("one-shot actual execution choreography", () => {
     const retry=makeAttempt("c-retry",{index:2});rerender(ui(frame(b,retry)));expect(node("C")).toHaveAttribute("data-motion","enter");expect(edges()).toEqual(["A→C"]);
   });
   it("does not replay prerequisite edges from an initially historical active attempt, after hiding, or when revisiting a goal",()=>{
-    const earlier=new Date(now-1000).toISOString();const first={...c,live:{state:"ACTIVE",last_activity_at:earlier}};
+    const earlier=new Date(now-1000).toISOString();const first={...c,events:[{...c.events[0],id:"previous",timestamp:earlier}],live:{state:"ACTIVE",last_activity_at:earlier}};
     const {container,rerender}=renderWithProviders(ui(frame(b,first)));const edges=()=>[...container.querySelectorAll("[data-motion-edge]")].map(e=>e.getAttribute("data-motion-edge"));
     expect(edges()).toEqual([]);rerender(ui(frame(b,{...first,live:null})));rerender(ui(frame(b,c)));expect(node("C")).toHaveAttribute("data-motion","enter");expect(edges()).toEqual([]);
-    rerender(ui(frame(b,c),false));rerender(ui(frame(b,{...first,live:null})));rerender(ui(frame(b,c)));expect(node("C")).toHaveAttribute("data-motion","enter");expect(edges()).toEqual([]);
+    rerender(ui(frame(b,c),false));rerender(ui(frame(b,{...first,live:null})));rerender(ui(frame(b,c)));expect(node("C")).not.toHaveAttribute("data-motion");expect(edges()).toEqual([]);
     rerender(ui(frame(b,first),true,now,"goal-two"));expect(node("C")).not.toHaveAttribute("data-motion");rerender(ui(frame(b,{...first,live:null}),true,now,"goal-two"));rerender(ui(frame(b,c),true,now,"goal-two"));expect(node("C")).toHaveAttribute("data-motion","enter");expect(edges()).toEqual([]);
     const retry=makeAttempt("c-retry",{index:2});rerender(ui(frame(b,retry),true,now,"goal-two"));expect(edges()).toEqual(["A→C"]);
     rerender(ui(frame(b,first),true,now,"goal-one"));expect(edges()).toEqual([]);rerender(ui(frame(b,{...first,live:null}),true,now,"goal-one"));rerender(ui(frame(b,c),true,now,"goal-one"));expect(edges()).toEqual([]);
@@ -232,7 +419,8 @@ describe("one-shot actual execution choreography", () => {
     const created=new Date(now-1000).toISOString();const queued=makeAttempt("c",{status:"QUEUED",live:{state:"WAITING",last_activity_at:created},events:[]});
     const {container,rerender}=renderWithProviders(ui(frame(b,queued)));const edges=()=>[...container.querySelectorAll("[data-motion-edge]")].map(e=>e.getAttribute("data-motion-edge"));
     expect(node("C")).toHaveTextContent("未开始");expect(edges()).toEqual([]);
-    const started=makeAttempt("c",{live:{state:"ACTIVE",last_activity_at:new Date(now-500).toISOString()}});
+    const startTime = new Date(now-500).toISOString();
+    const started=makeAttempt("c",{events:[{...c.events[0],id:"start",timestamp:startTime}],live:{state:"ACTIVE",last_activity_at:startTime}});
     rerender(ui(frame(b,started)));expect(node("C")).toHaveAttribute("data-motion","enter");expect(edges()).toEqual(["A→C"]);
     rerender(ui(frame(b,{...started,live:{state:"STALE",last_activity_at:created}})));expect(edges()).toEqual([]);
     rerender(ui(frame(b,c)));expect(node("C")).toHaveAttribute("data-motion","enter");expect(edges()).toEqual([]);

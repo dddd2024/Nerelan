@@ -38,11 +38,20 @@ export type ActivityEventType =
   | "PUSHED"
   | "DRAFT_PR_OPEN"
   | "WORKFLOWS_OBSERVED"
-  | "READY_FOR_HUMAN";
+  | "READY_FOR_HUMAN"
+  | "MODEL_SELECTED"
+  | "MODEL_REFUSED"
+  | "MODEL_SELECTION_FAILED"
+  | "MODEL_UNAVAILABLE"
+  | "QUEUE_CANCELLED"
+  | "DESKTOP_STOP_REQUESTED"
+  | "UNKNOWN";
 
 export interface ActivityEvent {
   id: string;
   type: ActivityEventType;
+  /** Original event code when this client does not recognize it. */
+  sourceType?: string;
   timestamp: string;
   title: string;
   description: string;

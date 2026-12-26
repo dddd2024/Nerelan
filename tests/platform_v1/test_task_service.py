@@ -3424,3 +3424,189 @@ def test_goal_snapshot_preserves_private_read_and_missing_goal_errors(task_serve
     assert status == 404 and body["error"] == "goal not found" and not body["retryable"]
     status, body = _req(base, "GET", path)
     assert status == 200 and body["id"] == goal.id and body["quota_fit"] is None
+
+
+@pytest.mark.parametrize("fenced", [False, True])
+def test_executor_callback_event_codes_roundtrip_without_inventing_completion(task_server, fenced):
+    """The real callback writers, SQLite and both task reads agree on the code."""
+    from reverse_agent.platform_v1.durable_execution_support import _DurableFencedCallback
+    from reverse_agent.platform_v1.task_execution import TaskExecutionService
+
+    base, server = task_server
+    store = server.RequestHandlerClass.store
+    task = store.create_task(title="callback contract", executor_kind="opencode")
+    store.set_state(task.id, "RUNNING")
+    if fenced:
+        lease = store._acquire_durable_lease(
+            task_id=task.id, execution_id=task.execution_id, lease_owner="event-contract",
+        )
+        store.transition_to(task.id, "RUNNING")
+        callback = _DurableFencedCallback(store, lease.run_id, task.id, lease.owner, lease.epoch)
+    else:
+        callback = TaskExecutionService(store=store, router=ExecutorRouter())._store_event_callback
+
+    cases = [
+        ({}, "UNKNOWN", None),
+        ({"type": None}, "UNKNOWN", None),
+        ({"type": ["EXECUTOR_FINISHED"]}, "UNKNOWN", None),
+        ({"type": ""}, "UNKNOWN", None),
+        ({"type": " EXECUTOR_FINISHED "}, "UNKNOWN", " EXECUTOR_FINISHED "),
+        ({"type": "NEXT_EXECUTOR_EVENT"}, "UNKNOWN", "NEXT_EXECUTOR_EVENT"),
+        ({"type": "X" * 500}, "UNKNOWN", "X" * 127 + "…"),
+        ({"type": "UNKNOWN"}, "UNKNOWN", None),
+        ({"type": "MODEL_UNAVAILABLE"}, "MODEL_UNAVAILABLE", None),
+        ({"type": "EXECUTOR_FINISHED"}, "EXECUTOR_FINISHED", None),
+        ({"type": "EXECUTOR_COMPLETED"}, "EXECUTOR_COMPLETED", None),
+    ]
+    for i, (fields, _, _) in enumerate(cases):
+        callback(task.id, {
+            **fields, "title": f"callback-{i}", "description": "Synthetic observation",
+            "metadata": {"_nerelan_reported_event_type": "SPOOFED", "keep": "metadata"},
+        })
+    if fenced:
+        stale = _DurableFencedCallback(store, lease.run_id, task.id, lease.owner, lease.epoch + 1)
+        stale(task.id, {"title": "stale callback"})
+
+    rows = store.get_events(task.id)[1:]  # initial DISCOVERED is not a callback
+    assert [row.type for row in rows] == [code for _, code, _ in cases]
+    assert [row.metadata.get("_nerelan_reported_event_type") for row in rows] == [
+        source for _, _, source in cases
+    ]
+    assert all(row.metadata["keep"] == "metadata" for row in rows)
+    assert store.get_task(task.id).status == "RUNNING"
+    assert not store.get_task(task.id).evidence_refs
+
+    status, detail = _req(base, "GET", f"/api/tasks/{task.id}")
+    assert status == 200 and detail["status"] == "RUNNING"
+    status, history = _req(base, "GET", f"/api/tasks/{task.id}/events")
+    assert status == 200
+    for projected in (detail["events"][1:], detail["frontend_task"]["activity"][1:], history["events"][1:]):
+        assert [(row["type"], row.get("sourceType")) for row in projected] == [
+            (code, source) for _, code, source in cases
+        ]
+        assert all(row["description"] == "Synthetic observation" for row in projected)
+
+    status, run = _req(base, "GET", f"/api/runs/{task.id}")
+    assert status == 200 and run["status"] == "RUNNING"
+    assert [(event["type"], event["category"], event["status"]) for event in run["events"][1:]] == [
+        (code, "DIAGNOSTIC", "UNKNOWN") if code == "UNKNOWN" else
+        (code, "BLOCKED", "BLOCKED") if code == "MODEL_UNAVAILABLE" else
+        (code, "AGENT_COMPLETED", "COMPLETED") for _, code, _ in cases
+    ]
+
+
+def test_task_event_serializers_preserve_old_codes_and_missing_type_is_neutral(task_server, monkeypatch):
+    """A compatibility transport can omit type; explicit historical types remain verbatim."""
+    from dataclasses import replace
+
+    base, server = task_server
+    store = server.RequestHandlerClass.store
+    task = store.create_task(title="transport contract")
+    stored = store.add_event(task.id, event_type="EXECUTOR_FINISHED", title="Real historical finish")
+    lease = store._acquire_durable_lease(
+        task_id=task.id, execution_id=task.execution_id, lease_owner="historical-transport",
+    )
+    future = store._fenced_add_event(
+        lease.run_id, task.id, event_type="HISTORICAL_EXTENSION", title="Prior extension event",
+        owner=lease.owner, epoch=lease.epoch,
+    )
+    real_get_task = store.get_task
+
+    def get_task_with_legacy_transport(task_id, **kwargs):
+        snapshot = real_get_task(task_id, **kwargs)
+        if task_id != task.id or kwargs.get("event_limit") == 0:
+            return snapshot
+        missing = dict(snapshot.events[0])
+        missing.pop("type")
+        missing["id"] = "legacy-missing"
+        missing["metadata"] = '{"_nerelan_reported_event_type":"SPOOFED"}'
+        malformed = {**missing, "id": "legacy-malformed", "type": ["EXECUTOR_FINISHED"]}
+        return replace(snapshot, events=(*snapshot.events, missing, malformed))
+
+    monkeypatch.setattr(store, "get_task", get_task_with_legacy_transport)
+    status, detail = _req(base, "GET", f"/api/tasks/{task.id}")
+    assert status == 200
+    status, history = _req(base, "GET", f"/api/tasks/{task.id}/events")
+    assert status == 200
+    for projected in (detail["events"], detail["frontend_task"]["activity"], history["events"]):
+        by_id = {row["id"]: row["type"] for row in projected}
+        assert by_id[stored.id] == "EXECUTOR_FINISHED"
+        assert by_id[future.id] == "HISTORICAL_EXTENSION"
+        assert by_id["legacy-missing"] == by_id["legacy-malformed"] == "UNKNOWN"
+        assert not any(row.get("sourceType") for row in projected if row["id"].startswith("legacy-"))
+
+    status, run = _req(base, "GET", f"/api/runs/{task.id}")
+    assert status == 200
+    by_id = {row["id"]: row for row in run["events"]}
+    for unknown in ("legacy-missing", "legacy-malformed", future.id):
+        row = by_id[unknown]
+        assert (row["type"], row["category"], row["status"]) == ("UNKNOWN", "DIAGNOSTIC", "UNKNOWN")
+    assert by_id[stored.id]["type"] == "EXECUTOR_FINISHED"
+    assert [event.type for event in store.get_events(task.id)] == [
+        "DISCOVERED", "EXECUTOR_FINISHED", "HISTORICAL_EXTENSION",
+    ]
+
+
+
+@pytest.mark.parametrize("fenced", [False, True])
+@pytest.mark.parametrize(
+    "fields,source",
+    [({}, None), ({"type": "UNKNOWN"}, None), ({"type": "FUTURE_CALLBACK_CODE"}, "FUTURE_CALLBACK_CODE")],
+    ids=["missing", "unknown", "extension"],
+)
+@pytest.mark.parametrize(
+    "malformed",
+    ["bad", ["bad"], [["_nerelan_reported_event_type", "SPOOFED"], ["fake", "metadata"]]],
+    ids=["string", "list", "pair-list"],
+)
+def test_invalid_callback_metadata_never_corrupts_or_drops_event_history(task_server, fenced, fields, source, malformed):
+    """Invalid callback metadata is a diagnostic observation, never a non-object SQLite row."""
+    from reverse_agent.platform_v1.durable_execution_support import _DurableFencedCallback
+    from reverse_agent.platform_v1.task_execution import TaskExecutionService
+
+    base, server = task_server
+    store = server.RequestHandlerClass.store
+    task = store.create_task(title="malformed callback metadata", executor_kind="opencode")
+    store.set_state(task.id, "RUNNING")
+    if fenced:
+        lease = store._acquire_durable_lease(
+            task_id=task.id, execution_id=task.execution_id, lease_owner="metadata-contract",
+        )
+        store.transition_to(task.id, "RUNNING")
+        callback = _DurableFencedCallback(store, lease.run_id, task.id, lease.owner, lease.epoch)
+    else:
+        callback = TaskExecutionService(store=store, router=ExecutorRouter())._store_event_callback
+
+    callback(task.id, {"type": "EXECUTOR_FINISHED", "title": "Actual explicit terminal event",
+                       "metadata": {"keep": "terminal"}})
+    callback(task.id, {**fields, "title": "Malformed diagnostic", "metadata": malformed})
+    callback(task.id, {"type": "MODEL_UNAVAILABLE", "title": "Actual model unavailability",
+                       "metadata": {"reason": "model unavailable"}})
+
+    # This real persisted-event reader failed on the V1 ordinary callback's JSON string.
+    rows = store.get_events(task.id)[1:]
+    assert [row.type for row in rows] == ["EXECUTOR_FINISHED", "UNKNOWN", "MODEL_UNAVAILABLE"]
+    expected_metadata = {"_nerelan_reported_event_type": source} if source else {}
+    assert [row.metadata for row in rows] == [
+        {"keep": "terminal"}, expected_metadata, {"reason": "model unavailable"},
+    ]
+    for raw in store._conn.execute("SELECT metadata FROM task_events WHERE task_id = ? ORDER BY seq", (task.id,)):
+        assert isinstance(json.loads(raw[0]), dict)
+    assert store.get_task(task.id).status == "RUNNING"
+    assert not store.get_task(task.id).evidence_refs
+
+    status, detail = _req(base, "GET", f"/api/tasks/{task.id}")
+    assert status == 200 and detail["status"] == "RUNNING"
+    status, history = _req(base, "GET", f"/api/tasks/{task.id}/events")
+    assert status == 200
+    for projected in (detail["events"][1:], detail["frontend_task"]["activity"][1:], history["events"][1:]):
+        assert [(row["type"], row.get("sourceType")) for row in projected] == [
+            ("EXECUTOR_FINISHED", None), ("UNKNOWN", source), ("MODEL_UNAVAILABLE", None),
+        ]
+    status, run = _req(base, "GET", f"/api/runs/{task.id}")
+    assert status == 200 and run["status"] == "RUNNING"
+    assert [(event["type"], event["category"], event["status"]) for event in run["events"][1:]] == [
+        ("EXECUTOR_FINISHED", "AGENT_COMPLETED", "COMPLETED"),
+        ("UNKNOWN", "DIAGNOSTIC", "UNKNOWN"),
+        ("MODEL_UNAVAILABLE", "BLOCKED", "BLOCKED"),
+    ]
