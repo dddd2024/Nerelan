@@ -15,6 +15,7 @@ import os
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from ..model_access.magpie import magpie_enabled
+from ..model_access.magpie_credit_receipts import build_credit_receipt
 from ..model_access.magpie_settlement import reconcile_account_interval
 from ..model_access.magpie_usage import correlate_task_usage, fetch_usage_requests
 
@@ -307,8 +308,30 @@ def reconcile_task_usage_from_magpie(
     if obs_status == "OBSERVED" and kwargs["cache_write_units"] is None:
         kwargs["cache_write_units"] = 0
 
+    credit_receipt = build_credit_receipt(
+        correlated, fetched_rows, execution_id=execution_id, request_ids=rids,
+    )
     try:
-        store.append_usage_observation(task_id, **kwargs)
+        if credit_receipt is None:
+            store.append_usage_observation(task_id, **kwargs)
+        else:
+            credit_receipt["usage_observation_id"] = observation_id
+            # One bounded, immutable evidence item per execution. Keep the
+            # observation and the evidence in the same existing SQLite store
+            # transaction; a restart must not leave only half of the receipt.
+            with store._lock:
+                store._conn.execute("SAVEPOINT magpie_usage_receipt")
+                try:
+                    store.append_usage_observation(task_id, **kwargs)
+                    store._bind_artifact_evidence(
+                        task_id, category="MagpieReportedCredits",
+                        label=execution_id, document=credit_receipt,
+                    )
+                    store._conn.execute("RELEASE magpie_usage_receipt")
+                except BaseException:
+                    store._conn.execute("ROLLBACK TO magpie_usage_receipt")
+                    store._conn.execute("RELEASE magpie_usage_receipt")
+                    raise
     except Exception:  # noqa: BLE001 - observation mismatch/collision must not crash coordinator
         _logger.debug("magpie usage observation append skipped for %s", task_id, exc_info=True)
         return {"status": "skipped", "reason": "record_rejected"}
@@ -320,6 +343,7 @@ def reconcile_task_usage_from_magpie(
         "requests": int(totals.get("requests") or 0),
         "unpriced_calls": unpriced_calls,
         "cost_micro_units": cost_micro_units,
+        **({"reported_credit_receipt_status": "retained"} if credit_receipt is not None else {}),
     }
 
 
