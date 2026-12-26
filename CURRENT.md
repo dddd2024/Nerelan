@@ -17,7 +17,7 @@
 
 ## Windows 日常使用
 
-[四次真实 Codex 执行](https://github.com/dddd2024/Nerelan/issues/1925#issuecomment-8093183943)中，首次超时保留草稿，三次后续需求均经检查保存并打开试用。改写本地续做需求时，自动标题随需求更新，保留原版本来源。隔离候选验证了[退出后清理](https://github.com/dddd2024/Nerelan/pull/2202)和[执行中重开客户端](https://github.com/dddd2024/Nerelan/pull/2206)。仍需区分主线、生产桌面入口与用户确认。不要重发这四次任务。
+[前四次真实 Codex 执行](https://github.com/dddd2024/Nerelan/issues/1925#issuecomment-8093183943)中，首次超时保留草稿，三次后续需求均经检查保存并打开试用。[第五次修复独立检查发现的漏报](https://github.com/dddd2024/Nerelan/issues/1925#issuecomment-8093308085)。隔离候选验证了[退出后清理](https://github.com/dddd2024/Nerelan/pull/2202)、[执行中重开客户端](https://github.com/dddd2024/Nerelan/pull/2206)和本地续做改需求时同步更新自动标题。生产入口与用户确认仍需单独核对。不要重发这五次任务。
 
 ## 下一轮待验证的省额度小实验
 
