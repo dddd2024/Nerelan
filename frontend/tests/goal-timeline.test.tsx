@@ -92,7 +92,7 @@ describe("Home goal thread", () => {
     expect(screen.getByTestId("thread-tool-a2").textContent).not.toContain("Repository change");
     const header = within(message).getByTestId("thread-attempt-header");
     expect(header).toHaveTextContent("OpenCode · codex-gpt-6.1-sol");
-    expect(header).toHaveTextContent("有新活动");
+    expect(header).toHaveTextContent("上次记录有活动");
     expect(screen.getByTestId("goal-state-label")).toHaveTextContent("进行中");
     // Semantic activity, never an exact wall-clock stamp.
     expect(message.textContent).not.toContain("09:41");

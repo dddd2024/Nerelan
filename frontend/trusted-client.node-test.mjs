@@ -175,7 +175,7 @@ test('the user has time to finish a native project selection or local delivery',
     setTimeout(() => response.end('{}'), 10_100);
   });
   try {
-    await Promise.all(['/api/projects/choose-local', '/api/tasks/local-task/deliver-local'].map(async (path) => {
+    await Promise.all(['/api/projects/choose-local', '/api/tasks/local-task/deliver-local', '/api/tasks/local-task/delivery-recovery'].map(async (path) => {
       const request = { ...req(f.api), method: 'POST', url: f.api + path };
       assert.equal((await forwardTaskRequest(request, f.config)).status, 200);
     }));

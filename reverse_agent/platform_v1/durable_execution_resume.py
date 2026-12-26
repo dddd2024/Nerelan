@@ -374,6 +374,19 @@ class DurableResumeMixin:
 
         accepted_cp = getattr(run_obj, "accepted_checkpoint", "") or ""
         if accepted_cp == "POST_VALIDATION" and not self._has_functional_contract(task_id):
+            if stored_task.executor_kind in {"opencode", "codex", "claude_code"}:
+                # A checkpoint accepted before terminal publication is not a
+                # verified successful task. Preserve the saved result and
+                # stop before claiming a lease or dispatching validation again.
+                code = run_obj.validation_exit_code
+                if run_obj.validation_command_id and isinstance(code, int) and code != 0:
+                    raise _de().DurableResumeError(
+                        f"post_validation_saved_failure:{task_id}:exit={code}"
+                    )
+                raise _de().DurableResumeError(
+                    f"post_validation_receipt_unverified:{task_id}:"
+                    f"exit={code if code is not None else 'unknown'}"
+                )
             stored = self.store.get_task(task_id)
             return TaskExecutionOutcome(
                 task_id=task_id,

@@ -1,4 +1,4 @@
-import type { TestStatus } from "@/types";
+import type { Task, TestStatus } from "@/types";
 import { CLIENT_CREDENTIAL_MISSING, isCredentialError } from "@/lib/http-errors";
 import { functionalTestStatus, normalizeFunctionalValidation } from "@/lib/functional-validation";
 export type ExecutorKind = "deterministic_fixture" | "opencode" | "codex" | "claude_code";
@@ -195,6 +195,43 @@ function _workflowStatus(
     : "UNKNOWN";
 }
 
+// A legacy display alias is safe only if re-quoting its UTF-8 bytes reproduces
+// the stored Git path exactly. Never look up a display path at another index.
+function historicalPath(raw: string, display: unknown): string {
+  if (typeof display !== "string" || !raw.startsWith('"') || !/\\[0-7]{3}/.test(raw) ||
+      /[\uD800-\uDFFF]/u.test(display)) return raw;
+  let quoted = '"';
+  for (const byte of new TextEncoder().encode(display)) {
+    if (byte >= 7 && byte <= 13) quoted += "\\" + "abtnvfr"[byte - 7];
+    else if (byte < 32 || byte >= 127) quoted += "\\" + byte.toString(8).padStart(3, "0");
+    else quoted += (byte === 34 || byte === 92 ? "\\" : "") + String.fromCharCode(byte);
+  }
+  return quoted + '"' === raw ? display : raw;
+}
+
+function draftCapture(raw: Record<string, unknown>, nested: Record<string, unknown> | undefined): Task["draftCapture"] {
+  if (raw.status !== "FAILED" && raw.status !== "BLOCKED") return undefined;
+  const receipt = raw.change_capture as Record<string, unknown> | null;
+  const rows = raw.changed_files;
+  const displayed = nested?.changes;
+  if (nested?.id !== raw.id || !Array.isArray(rows) || !Array.isArray(displayed) || displayed.length !== rows.length ||
+      receipt?.source !== "local_draft" || receipt.count !== rows.length) return "unknown";
+
+  // The preview endpoint addresses the original index. Both projections must agree in order.
+  const paths = new Set<string>();
+  for (const [index, row] of rows.entries()) {
+    const other = displayed[index];
+    if (typeof row?.path !== "string" || !row.path.trim() || paths.has(row.path) || row.path !== other?.path ||
+        !["new", "added", "modified", "deleted", "renamed"].includes(row.status) ||
+        (row.status === "new" ? "added" : row.status) !== other.status ||
+        !Number.isSafeInteger(row.additions) || row.additions < 0 || row.additions !== other.additions ||
+        !Number.isSafeInteger(row.deletions) || row.deletions < 0 || row.deletions !== other.deletions) return "unknown";
+    paths.add(row.path);
+  }
+  const expected = rows.length ? "captured_partial" : "captured_empty";
+  return receipt.state === expected ? expected : "unknown";
+}
+
 function _normalizeTask(raw: Record<string, unknown>) {
   const ft = raw.frontend_task as Record<string, unknown> | undefined;
   const source = ft ?? raw;
@@ -374,7 +411,24 @@ export async function fetchTask(taskId: string) {
     string,
     unknown
   >;
-  return _normalizeTask(payload);
+  const nested = payload.frontend_task as Record<string, unknown> | undefined;
+  if (payload.id !== taskId || (nested?.id !== undefined && nested.id !== taskId)) {
+    throw new Error("返回的任务标识缺失或与请求不符。");
+  }
+  const capture = draftCapture(payload, nested);
+  const rows = payload.changed_files;
+  // The preview endpoint addresses stored indices. Discard inline historical
+  // diffs and let fetchFilePreview check the response task and path on click.
+  if (capture === "unknown" && Array.isArray(rows) && rows.length && rows.every(row => typeof row?.path === "string")) {
+    const displayed = Array.isArray(nested?.changes) ? nested.changes : [];
+    const changes = rows.map((row, index) => ({
+      path: historicalPath(row.path, displayed[index]?.path),
+      status: row.status === "new" ? "added" : row.status,
+      additions: row.additions, deletions: row.deletions,
+    }));
+    return { ..._normalizeTask({ ...payload, frontend_task: { ...(nested ?? payload), changes } }), draftCapture: capture };
+  }
+  return { ..._normalizeTask(payload), draftCapture: capture };
 }
 
 export async function fetchTaskEvents(

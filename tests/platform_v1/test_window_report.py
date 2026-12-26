@@ -418,8 +418,8 @@ def test_local_delivery_and_advisory_review_findings_count_as_accepted_deliverie
     store._conn.execute("UPDATE tasks SET status='COMPLETED' WHERE id=?", (t_loc.id,))
     store._conn.execute("UPDATE platform_goals SET status='COMPLETED' WHERE id=?", (g_local.id,))
     control.link_goal_task(g_local.id, goal_revision=1, plan_task_id="implement", task_id=t_loc.id, dependencies=(), seq=1)
-    store.add_evidence(
-        t_loc.id, category="LocalDelivery", label=f"nerelan/{g_local.id}", value="a" * 40,
+    _legacy_delivery(store,
+        t_loc.id, label=f"nerelan/{g_local.id}", value="a" * 40,
         status="DELIVERED", detail=json.dumps({"goal_id": g_local.id, "task_id": t_loc.id, "commit_sha": "a" * 40}),
     )
 
@@ -490,8 +490,8 @@ def test_agent_planner_usage_is_persisted_and_included_in_accepted_delivery_cost
         store._conn.execute("UPDATE tasks SET status='COMPLETED' WHERE id=?", (task.id,))
         store._conn.execute("UPDATE platform_goals SET status='COMPLETED' WHERE id=?", (goal_id,))
         control.link_goal_task(goal_id, goal_revision=1, plan_task_id="T001", task_id=task.id, dependencies=(), seq=1)
-        store.add_evidence(
-            task.id, category="LocalDelivery", label=f"nerelan/{goal_id}", value="a" * 40,
+        _legacy_delivery(store,
+            task.id, label=f"nerelan/{goal_id}", value="a" * 40,
             status="DELIVERED", detail=json.dumps({"goal_id": goal_id, "task_id": task.id, "commit_sha": "a" * 40}),
         )
         store.append_usage_observation(
@@ -686,8 +686,8 @@ def test_agent_planner_unsettled_attempt_and_error_redaction_hold_lifecycle_inva
     store._conn.execute("UPDATE tasks SET status='COMPLETED' WHERE id=?", (task.id,))
     store._conn.execute("UPDATE platform_goals SET status='COMPLETED' WHERE id=?", (g_repro.id,))
     control.link_goal_task(g_repro.id, goal_revision=1, plan_task_id="T001", task_id=task.id, dependencies=(), seq=1)
-    store.add_evidence(
-        task.id, category="LocalDelivery", label=f"nerelan/{g_repro.id}", value="a" * 40,
+    _legacy_delivery(store,
+        task.id, label=f"nerelan/{g_repro.id}", value="a" * 40,
         status="DELIVERED", detail=json.dumps({"goal_id": g_repro.id, "task_id": task.id, "commit_sha": "a" * 40}),
     )
     store.append_usage_observation(
@@ -798,3 +798,15 @@ def test_accepted_delivery_cash_keeps_explicit_priced_gateway_zero(tmp_path):
     assert (delivery["usage_coverage"], delivery["total_tokens"]) == ("observed", 168)
     assert (delivery["cost_coverage"], delivery["cost_micro_units"]) == ("observed", 0)
     assert report["cost_per_accepted_delivery"]["avg_cost_micro_units_per_delivery"] == 0
+
+
+def _legacy_delivery(store, task_id, *, label, value, status, detail):
+    """Load a pre-intent receipt without using the generic writer."""
+    # These positive report fixtures represent full historical receipts.
+    import json
+    manifest = json.loads(detail)
+    manifest.update(repository=store.get_task(task_id).repository, base_sha="b" * 40, branch=label)
+    detail = json.dumps(manifest)
+    store._conn.execute(
+        "INSERT INTO task_evidence (id,task_id,category,label,value,status,detail,raw_json_digest) "
+        "VALUES (?,?,'LocalDelivery',?,?,?,?,'')", ("legacy-" + task_id, task_id, label, value, status, detail))
