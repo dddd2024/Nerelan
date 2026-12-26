@@ -60,6 +60,42 @@ describe("goalThread", () => {
     expect(dataPart<AttemptHeader>(view.messages[3], "attempt")?.state).toBe("queued");
   });
 
+  it("keeps earlier blocked executor events in order and leaves the latest reason on the stop card", () => {
+    const failure = { classification: "test_failed", message: "校验失败: 样本 153 缺少列", detail: "" };
+    const g = goal([{ task_id: "t", plan_task_id: "T001", status: "FAILED", title: "Check", failure }]);
+    const progress = (id: string) => event(id, "PLAN", { progress_kind: "text", description: "样本 " + id });
+    const blocked = (id: string, description: string) => event(id, "BLOCKED", { type: "EXECUTOR_FINISHED", description });
+    const events = [
+      progress("119"), blocked("120", "样本 120 缺少列"), progress("121"),
+      blocked("122", "failure_classification=test_failed"), blocked("123", ""),
+      blocked("153", "样本 153 缺少列"), progress("154"),
+    ];
+    const snapshot = timeline([{ plan_task_id: "T001", title: "Check", status: "FAILED",
+      attempts: [attempt(1, "t", "FAILED", { failure, events, events_total: 247, events_truncated: true })] }]);
+    const content = parts(goalThread(g, snapshot).messages[1]);
+    expect(content).toMatchObject([
+      { type: "data-attempt" }, { type: "text", text: "样本 119" },
+      { type: "data-note", id: "120", data: { text: "执行受阻：样本 120 缺少列" } },
+      { type: "text", text: "样本 121" }, { type: "text", text: "样本 154" },
+      { type: "data-note", data: { taskId: "t" } }, { type: "data-stop", data: { detail: failure.message } },
+    ]);
+  });
+
+  it("keeps the preceding explanation when the final validation is a filtered echo", () => {
+    const failure = { classification: "failed", message: "Validation failed", detail: "" };
+    const g = goal([{ task_id: "t", plan_task_id: "T001", status: "FAILED", title: "Check", failure }]);
+    const events = [
+      event("a", "BLOCKED", { type: "EXECUTOR_FINISHED", description: "缺少列" }),
+      event("b", "BLOCKED", { type: "VALIDATED", description: "failure_classification=failed" }),
+    ];
+    const snapshot = timeline([{ plan_task_id: "T001", title: "Check", status: "FAILED",
+      attempts: [attempt(1, "t", "FAILED", { events, failure })] }]);
+    expect(parts(goalThread(g, snapshot).messages[1])).toMatchObject([
+      { type: "data-attempt" }, { type: "data-note", id: "a", data: { text: "执行受阻：缺少列" } },
+      { type: "data-stop", data: { detail: failure.message } },
+    ]);
+  });
+
   it("opens with the Owner's request, then attempts by start time across steps, unstarted last", () => {
     const g = goal([
       { task_id: "impl-2", plan_task_id: "T001", status: "READY_FOR_REVIEW", title: "Implement" },
