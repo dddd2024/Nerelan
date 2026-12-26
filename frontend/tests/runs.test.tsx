@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { screen, waitFor, within } from "@testing-library/react";
+import { act, screen, waitFor, within } from "@testing-library/react";
+import { onlineManager } from "@tanstack/react-query";
 import userEvent from "@testing-library/user-event";
 import { renderWithProviders } from "./test-utils";
 import { RunsPage } from "@/routes/runs";
@@ -324,6 +325,143 @@ describe("Agent Runs page", () => {
     expect(activity.textContent).toContain("当前活动：运行集成测试");
     expect(activity.textContent).toContain("命令");
     expect(activity.textContent).toContain("正在执行确定性测试。");
+  });
+
+  it.each(["FAILED", "INTERRUPTED"])("qualifies a sanitized empty change record after earlier edit evidence (%s)", async (status) => {
+    vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "true");
+    const taskId = `task-filtered-files-${status}`;
+    // The read model may filter an unsafe path out of both changed_files
+    // and change_summary. Earlier activity is not proof of a final diff.
+    const edit = {
+      id: `earlier-edit-${status}`, task_id: taskId,
+      category: "EDIT", title: "Edit attempt", description: "",
+      timestamp: "2026-08-22T06:00:00.000Z",
+    };
+    const test = {
+      id: `earlier-test-${status}`, task_id: taskId,
+      category: "TEST", title: "Test started", description: "",
+      timestamp: "2026-08-22T06:01:00.000Z",
+      test: { summary: "unit tests", status: "UNKNOWN", exit_code: null },
+    };
+    const run = {
+      ...httpRun(taskId), status, state: status === "FAILED" ? "FAILED_TERMINAL" : "WAITING_FOR_OWNER",
+      goal_id: status === "FAILED" ? "goal-timeout" : "",
+      failure_classification: status === "FAILED" ? "codex_timeout" : "",
+      activity: [edit, test], activity_total: 2,
+      changed_files: [], change_summary: { file_count: 0, additions: 0, deletions: 0 },
+      controls: undefined,
+    };
+    const reads: string[] = [];
+    const api = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const request = `${init?.method ?? "GET"} ${new URL(String(input)).pathname}`;
+      reads.push(request);
+      if (request === "GET /api/runs") return jsonResponse({ runs: [run] });
+      if (request === `GET /api/runs/${taskId}`) return jsonResponse({ ...run, events: [edit, test] });
+      return jsonResponse({ error: "unexpected request" }, 404);
+    });
+    vi.stubGlobal("fetch", api);
+    renderWithProviders(<RunsPage />);
+    await userEvent.setup().click(await screen.findByTestId(`run-toggle-${taskId}`));
+    const files = await screen.findByTestId(`run-files-section-${taskId}`);
+
+    expect(screen.getByTestId(`run-activity-${edit.id}`)).toHaveTextContent("Edit attempt");
+    expect(screen.getByTestId(`run-activity-${test.id}`)).toHaveTextContent("unit tests");
+    expect(screen.getByTestId(`run-activity-${test.id}`)).toHaveTextContent("状态未知");
+    expect(screen.getByTestId(`run-state-${taskId}`)).toHaveTextContent(status === "FAILED" ? "终态失败" : "等待 Owner");
+    if (status === "FAILED") expect(screen.getByTestId(`run-failure-${taskId}`)).toHaveAttribute("title", "codex_timeout");
+    expect(within(files).getByTestId(`run-files-empty-${taskId}`)).toHaveTextContent(
+      "未记录到可展示的文件变更；是否修改工作区请核对关联任务。",
+    );
+    expect(files).not.toHaveTextContent("0 个文件");
+    expect(files).not.toHaveTextContent("暂无文件变更");
+    const summary = screen.getByTestId(`run-change-summary-${taskId}`);
+    expect(summary).toHaveTextContent("未记录到可展示的文件变更");
+    expect(summary).not.toHaveTextContent("0 个文件");
+    expect(screen.getByTestId(`run-task-detail-link-${taskId}`)).toHaveAttribute("href", `/tasks/${taskId}`);
+    expect(screen.queryByTestId(`run-cancel-${taskId}`)).not.toBeInTheDocument();
+    expect(screen.queryByTestId(`run-resume-${taskId}`)).not.toBeInTheDocument();
+    expect(reads).toEqual(["GET /api/runs", `GET /api/runs/${taskId}`]);
+  });
+
+  it("preserves recorded file paths and counts in a loaded nonempty run", async () => {
+    vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "true");
+    const taskId = "task-recorded-files";
+    const run = {
+      ...httpRun(taskId), state: "READY_FOR_HUMAN", status: "READY_FOR_REVIEW",
+      change_summary: { file_count: 2, additions: 6, deletions: 1 }, controls: undefined,
+    };
+    const changed_files = [
+      { path: "a.py", status: "added", additions: 4, deletions: 0 },
+      { path: "b.py", status: "modified", additions: 2, deletions: 1 },
+    ];
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) =>
+      String(input).endsWith("/api/runs") ? jsonResponse({ runs: [run] })
+        : jsonResponse({ ...run, changed_files }),
+    ));
+    renderWithProviders(<RunsPage />);
+    await userEvent.setup().click(await screen.findByTestId(`run-toggle-${taskId}`));
+    const files = await screen.findByTestId(`run-files-${taskId}`);
+    const rows = within(files).getAllByRole("listitem");
+    expect(rows).toHaveLength(2);
+    expect(rows[0]).toHaveTextContent("a.py+4-0");
+    expect(rows[1]).toHaveTextContent("b.py+2-1");
+    expect(screen.getByTestId(`run-files-section-${taskId}`)).toHaveTextContent("变更记录：2 个文件 · +6 -1");
+    expect(screen.getByTestId(`run-change-summary-${taskId}`)).toHaveTextContent("变更记录：2 个文件 · +6 -1");
+    expect(screen.queryByTestId(`run-files-empty-${taskId}`)).not.toBeInTheDocument();
+  });
+
+  it("does not infer a confirmed empty worktree from a completed run without evidence", async () => {
+    vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "true");
+    const taskId = "task-no-file-evidence";
+    const run = {
+      ...httpRun(taskId), status: "READY_FOR_REVIEW", state: "READY_FOR_HUMAN",
+      changed_files: [], change_summary: null, controls: undefined,
+    };
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) =>
+      String(input).endsWith("/api/runs") ? jsonResponse({ runs: [run] }) : jsonResponse(run),
+    ));
+    renderWithProviders(<RunsPage />);
+    await userEvent.setup().click(await screen.findByTestId(`run-toggle-${taskId}`));
+    const files = await screen.findByTestId(`run-files-section-${taskId}`);
+    expect(files).toHaveTextContent("未记录到可展示的文件变更；是否修改工作区请核对关联任务。");
+    expect(files).not.toHaveTextContent("0 个文件");
+    expect(screen.queryByTestId(`run-change-summary-${taskId}`)).not.toBeInTheDocument();
+    expect(screen.queryByTestId(`run-cancel-${taskId}`)).not.toBeInTheDocument();
+    expect(screen.queryByTestId(`run-resume-${taskId}`)).not.toBeInTheDocument();
+  });
+
+  it("keeps a recorded count while an offline detail has not read its file list", async () => {
+    vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "true");
+    const taskId = "task-offline-file-list";
+    const run = {
+      ...httpRun(taskId), status: "FAILED", state: "FAILED_TERMINAL",
+      change_summary: { file_count: 1, additions: 2, deletions: 1 }, controls: undefined,
+    };
+    const api = vi.fn(async (input: RequestInfo | URL) =>
+      String(input).endsWith("/api/runs") ? jsonResponse({ runs: [run] })
+        : jsonResponse({ ...run, changed_files: [{ path: "c.py", status: "modified", additions: 2, deletions: 1 }] }),
+    );
+    vi.stubGlobal("fetch", api);
+    const view = renderWithProviders(<RunsPage />);
+    const toggle = await screen.findByTestId(`run-toggle-${taskId}`);
+    const wasOnline = onlineManager.isOnline();
+    try {
+      act(() => onlineManager.setOnline(false));
+      await userEvent.setup().click(toggle);
+      const files = await screen.findByTestId(`run-files-section-${taskId}`);
+      expect(files).toHaveTextContent("变更记录：1 个文件 · +2 -1");
+      expect(files).toHaveTextContent("未读取到可展示的文件清单；是否修改工作区请核对关联任务。");
+      expect(files).not.toHaveTextContent("未记录到可展示的文件变更");
+      expect(screen.queryByTestId(`run-resume-${taskId}`)).not.toBeInTheDocument();
+      expect(api).toHaveBeenCalledTimes(1);
+
+      act(() => onlineManager.setOnline(true));
+      expect(await screen.findByTestId(`run-files-${taskId}`)).toHaveTextContent("c.py+2-1");
+      expect(screen.queryByTestId(`run-files-empty-${taskId}`)).not.toBeInTheDocument();
+    } finally {
+      view.unmount();
+      act(() => onlineManager.setOnline(wasOnline));
+    }
   });
 
   it("opens the detail region by keyboard and renders overview, activity and files", async () => {

@@ -3206,6 +3206,24 @@ def _resolve_trusted_planning_sha() -> str:
     return _resolve_source_identity("REVERSE_AGENT_PLANNING_SHA")
 
 
+def _publish_launcher_client_status(metadata: Mapping[str, Any]) -> None:
+    """Give a later desktop launch a fixed, status-only view of the logon client."""
+    if not metadata.get("client_reopen_id") or not os.environ.get("REVERSE_AGENT_TASK_DB_DIR"):
+        return
+    from ..model_access.store import StoreError, _write_atomic
+
+    fields = ("task_api_url", "model_control_url", "client_ui_enabled", "client_reopen_id",
+              "client_ui_ready", "client_process_pid", "client_process_start_filetime",
+              "client_process_executable")
+    view = {key: metadata[key] for key in fields}
+    try:
+        _write_atomic(json.dumps(view).encode("utf-8"),
+                      Path.cwd() / ".platform_v1_runtime" / "Nerelan-client-status.json")
+    except (OSError, StoreError):
+        # A failed acknowledgement must leave the host and its tasks running.
+        pass
+
+
 def _wait_for_owned_serving_threads(host: Any, *, poll_interval: float = 0.1) -> None:
     """Wait while at least one serving thread owned by ``host`` is alive.
 
@@ -3325,6 +3343,7 @@ def run_combined_trusted_host(*, native_goal_id: str | None = None,
                     metadata["client_process_pid"] = client.pid
                     metadata["client_process_start_filetime"] = client.start_filetime
                     metadata["client_process_executable"] = client.executable
+                    _publish_launcher_client_status(metadata)
                     try:
                         temporary = meta_path + ".client-status.tmp"
                         with open(temporary, "w", encoding="utf-8") as fh:
