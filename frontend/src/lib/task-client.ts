@@ -342,6 +342,14 @@ function _normalizeTask(raw: Record<string, unknown>) {
   } as Record<string, unknown>;
 }
 
+// A temporary transport failure and a credential refusal have different cache semantics.
+export class TaskListReadError extends Error {
+  constructor(readonly status: number, message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = "TaskListReadError";
+  }
+}
+
 export async function fetchTasks(): Promise<Record<string, unknown>[]> {
   if (_isMock()) {
     const { FIXTURE_TASKS } = await import("@/fixtures/tasks");
@@ -349,11 +357,18 @@ export async function fetchTasks(): Promise<Record<string, unknown>[]> {
       _normalizeTask,
     );
   }
-  const response = await fetch(`${API_BASE}/api/tasks`, {
-    headers: { Accept: "application/json" },
-  });
+  let response: Response;
+  try {
+    response = await fetch(`${API_BASE}/api/tasks`, {
+      headers: { Accept: "application/json" },
+    });
+  } catch (error) {
+    // Restrict this to fetch; JSON or normalization errors are not network failures.
+    if (!(error instanceof TypeError)) throw error;
+    throw new TaskListReadError(0, error.message, { cause: error });
+  }
   if (!response.ok) {
-    throw new Error(isCredentialError(response.status) ? CLIENT_CREDENTIAL_MISSING : `读取任务列表失败（HTTP ${response.status}）。`);
+    throw new TaskListReadError(response.status, isCredentialError(response.status) ? CLIENT_CREDENTIAL_MISSING : `读取任务列表失败（HTTP ${response.status}）。`);
   }
   const payload = (await _json<BackendTaskListResponse>(response)) as Record<
     string,
