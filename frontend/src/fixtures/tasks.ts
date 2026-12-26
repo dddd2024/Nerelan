@@ -49,7 +49,7 @@ const taskProviderFree: Task = {
   draftPr: {
     number: 114,
     title: "无 Provider 闭环路径",
-    url: "https://github.com/dddd2024/reverse-agent/pull/114",
+    url: "https://github.com/dddd2024/Nerelan/pull/114",
     headSha: "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
     baseSha: "0123456789abcdef0123456789abcdef01234567",
     draft: false,
@@ -192,7 +192,7 @@ const taskGreenAuth: Task = {
   draftPr: {
     number: 118,
     title: "绿色 Authority + Preflight",
-    url: "https://github.com/dddd2024/reverse-agent/pull/118",
+    url: "https://github.com/dddd2024/Nerelan/pull/118",
     headSha: "abcdef0123456789abcdef0123456789abcdef01",
     baseSha: "0123456789abcdef0123456789abcdef01234567",
     draft: false,
@@ -297,7 +297,7 @@ const taskRework: Task = {
   draftPr: {
     number: 133,
     title: "需要返工",
-    url: "https://github.com/dddd2024/reverse-agent/pull/133",
+    url: "https://github.com/dddd2024/Nerelan/pull/133",
     headSha: "f00dface0123456789abcdef0123456789abcdef",
     baseSha: "0123456789abcdef0123456789abcdef01234567",
     draft: true,

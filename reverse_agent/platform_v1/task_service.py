@@ -28,11 +28,15 @@ from typing import Any, Mapping, Sequence
 from urllib.parse import unquote, urlsplit
 import tempfile
 
+from .project_routes import handle_project_post
 from .run_store import (
     DuplicateTaskError,
     InvalidTransitionError,
     TaskStore,
     TaskStoreError,
+    MAX_REPORTED_EVENT_TYPE,
+    REPORTED_EVENT_TYPE_KEY,
+    normalize_task_event_type,
 )
 from .task_execution import TaskExecutionError, TaskExecutionService
 from .task_runtime import (
@@ -58,8 +62,6 @@ from .history_pagination import HistoryPaginationError, parse_history_query
 
 _MAX_BODY_BYTES = 256 * 1024
 _TASKS_LIMIT = 100
-_LOCAL_DELIVERY_GUARD = Lock()
-_LOCAL_DELIVERY_ACTIVE: set[tuple[str, str]] = set()
 _DEFAULT_TASK_DB_PATH = os.path.join("Nerelan", "platform-v1", "tasks.sqlite3")
 
 FAILURE_CLASSIFICATION_TO_TEST_STATUS: dict[str, str] = {
@@ -88,11 +90,12 @@ _WORKFLOW_STATUSES = frozenset(
     {"SUCCESS", "FAILURE", "PENDING", "RUNNING", "NEUTRALIZED", "UNKNOWN"}
 )
 _GOVERNANCE_MISSING = object()
+_PROJECT_PICKER_LOCK = Lock()
 _POLLED_IN_FLIGHT = 4
 _POLLED_SLOTS = {
     path: BoundedSemaphore(_POLLED_IN_FLIGHT)
     for path in ("/api/goals", "/api/goals/*", "/api/runs", "/api/tasks",
-                 "/api/platform/status", "/api/goals/*/timeline")
+                 "/api/platform/status", "/api/goals/*/timeline", "/api/goals/*/snapshot")
 }
 _TIMELINE_PATH = re.compile(r"^/api/goals/[^/]+/timeline$")
 _GOAL_DETAIL_PATH = re.compile(r"^/api/goals/[^/]+$")
@@ -211,8 +214,13 @@ def _map_task_to_frontend(task: Mapping[str, Any]) -> dict[str, Any]:
         else:
             next_action = "Owner review; functional acceptance evidence still required"
     elif failure_class:
-        blocker = _map_task_field(task, "failure_detail", failure_class) or failure_class
-        next_action = "Investigate failure classification"
+        from .model_availability import assistant_access_issue
+        detail = _map_task_field(task, "failure_detail", failure_class) or failure_class
+        issue = assistant_access_issue(failure_class, detail)
+        blocker = ({"login": "assistant_login_required", "model": "assistant_model_rejected",
+                    "access": "auth_provider_route_failure", "unavailable": "assistant_binding_unavailable"}
+                   .get(issue, detail))
+        next_action = "Check assistant" if issue else "Investigate failure classification"
     elif state == "WAITING_FOR_OWNER":
         next_action = "Waiting for executor dispatch"
     elif state == "RUNNING":
@@ -299,11 +307,31 @@ def _map_task_seq(task: Mapping[str, Any], key: str) -> list[Mapping[str, Any]]:
     return list(value) if value is not None else []
 
 
+def _event_type_response(event: Any) -> dict[str, str]:
+    # Keep explicit historical raw codes available to the task UI. Only the
+    # callback-owned field describes the original code of a new UNKNOWN row.
+    raw_type = _attr(event, "type")
+    event_type = normalize_task_event_type(raw_type, preserve_unrecognized=True)
+    result = {"type": event_type}
+    if raw_type == "UNKNOWN":
+        metadata = _attr(event, "metadata")
+        if isinstance(metadata, str):
+            try:
+                metadata = json.loads(metadata)
+            except (ValueError, RecursionError):
+                metadata = None
+        source = metadata.get(REPORTED_EVENT_TYPE_KEY) if isinstance(metadata, Mapping) else None
+        if (isinstance(source, str) and source.strip() and source != "UNKNOWN"
+                and len(source) <= MAX_REPORTED_EVENT_TYPE and normalize_task_event_type(source) == "UNKNOWN"):
+            result["sourceType"] = source
+    return result
+
+
 def _map_frontend_events(events: list[Mapping[str, Any]]) -> list[dict[str, Any]]:
     return [
         {
             "id": e.get("id", ""),
-            "type": e.get("type", "EXECUTOR_FINISHED"),
+            **_event_type_response(e),
             "timestamp": e.get("timestamp", ""),
             "title": e.get("title", ""),
             "description": e.get("description", ""),
@@ -315,6 +343,7 @@ def _map_frontend_events(events: list[Mapping[str, Any]]) -> list[dict[str, Any]
 
 
 def _map_frontend_changed_files(files: list[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    from .task_diff import display_path
     status_map = {
         "added": "added",
         "modified": "modified",
@@ -324,11 +353,11 @@ def _map_frontend_changed_files(files: list[Mapping[str, Any]]) -> list[dict[str
     }
     return [
         {
-            "path": f.get("path", ""),
+            "path": display_path(f.get("path", "")),
             "status": status_map.get(f.get("status", "modified"), "modified"),
             "additions": int(f.get("additions", 0)),
             "deletions": int(f.get("deletions", 0)),
-            "diff": "",
+            # Source lines are fetched on expansion, never in list or polling responses.
         }
         for f in files
     ]
@@ -341,7 +370,9 @@ def _map_frontend_evidence(items: list[Mapping[str, Any]]) -> list[dict[str, Any
             "category": it.get("category", "Info"),
             "label": it.get("label", ""),
             "value": it.get("value", ""),
-            "status": _map_frontend_evidence_status(it.get("status", "info")),
+            "status": _map_frontend_evidence_status(
+                it.get("status", "info"), category=it.get("category", "Info"),
+            ),
             "detail": it.get("detail", ""),
             "rawJson": it.get("raw_json_digest", ""),
         }
@@ -349,7 +380,14 @@ def _map_frontend_evidence(items: list[Mapping[str, Any]]) -> list[dict[str, Any
     ]
 
 
-def _map_frontend_evidence_status(status: str) -> str:
+def _map_frontend_evidence_status(status: str, *, category: str = "Info") -> str:
+    # Local delivery records the outcome of each command with its own status
+    # vocabulary. Do not promote other evidence or overall task acceptance.
+    if category == "ValidationCommand":
+        if status == "PASSED":
+            return "pass"
+        if status == "FAILED":
+            return "fail"
     return {
         "pass": "pass",
         "fail": "fail",
@@ -387,6 +425,9 @@ class _TaskHandler(BaseHTTPRequestHandler):
 
     server_version = "reverse-agent-task-service/1"
     local_client_session = None
+    project_picker: Callable | None = None
+    version_picker: Callable | None = None
+    desktop_assistants = None
 
     def setup(self) -> None:
         super().setup()
@@ -411,7 +452,12 @@ class _TaskHandler(BaseHTTPRequestHandler):
         # than the polling interval, requests must not queue up behind the store
         # lock and starve task execution: surplus polls are refused at once.
         path = urlsplit(self.path).path.rstrip("/")
-        if _TIMELINE_PATH.match(path):
+        # Match the same decoded route segments as _do_get so alternate URL
+        # spellings cannot evade the independent bound on first-paint reads.
+        segments = self._segments()
+        if len(segments) == 4 and segments[:2] == ["api", "goals"] and segments[3] == "snapshot":
+            slot_key = "/api/goals/*/snapshot"
+        elif _TIMELINE_PATH.match(path):
             slot_key = "/api/goals/*/timeline"
         elif _GOAL_DETAIL_PATH.match(path):
             slot_key = "/api/goals/*"
@@ -485,12 +531,36 @@ class _TaskHandler(BaseHTTPRequestHandler):
             if segments == ["api", "capabilities"]:
                 self._send_json(HTTPStatus.OK, self.capability_registry.response())
                 return
+            if segments == ["api", "projects", "versions"]:
+                from urllib.parse import parse_qs
+                from .local_versions import project_versions
+                from .repository_workspace import RepositoryWorkspaceError
+
+                query = parse_qs(urlsplit(self.path).query, keep_blank_values=True)
+                if set(query) != {"repository"} or len(query["repository"]) != 1 or not query["repository"][0]:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "local_project_required"})
+                    return
+                try:
+                    versions = project_versions(self.goal_service, self._project_registry_path(), query["repository"][0])
+                except RepositoryWorkspaceError as exc:
+                    self._send_json(HTTPStatus.CONFLICT, {"error": exc.code})
+                    return
+                self._send_json(HTTPStatus.OK, versions)
+                return
             if segments == ["api", "projects"]:
                 from .repository_workspace import RepositoryWorkspaceError, list_project_workspaces
 
                 try:
                     reg_path = self._project_registry_path()
                     entries = list_project_workspaces(reg_path)
+                    titles = {}
+                    if any(entry.validation_profile == "offline_html" for entry in entries):
+                        # Keep the first request as the label, even after later edits.
+                        with self.store._lock:
+                            titles = dict(self.store._conn.execute(
+                                "SELECT repository,substr(title,1,64) FROM platform_goals WHERE rowid IN "
+                                "(SELECT min(rowid) FROM platform_goals WHERE repository LIKE 'local/nerelan-app-%' "
+                                "GROUP BY repository)"))
                 except RepositoryWorkspaceError as exc:
                     self._send_json(HTTPStatus.CONFLICT, {"error": exc.code})
                     return
@@ -498,7 +568,11 @@ class _TaskHandler(BaseHTTPRequestHandler):
                     HTTPStatus.OK,
                     {
                         "registry_path": str(reg_path),
-                        "projects": [entry.to_dict() for entry in entries],
+                        "can_choose_local": self.project_picker is not None,
+                        "projects": [{**entry.to_dict(), "validation_label": entry.validation_label,
+                                      **({"app_title": titles.get(entry.repository, "")}
+                                         if entry.validation_profile == "offline_html" else {})}
+                                     for entry in entries],
                     },
                 )
                 return
@@ -542,6 +616,16 @@ class _TaskHandler(BaseHTTPRequestHandler):
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "goal not found"})
                     return
                 self._send_json(HTTPStatus.OK, detail)
+                return
+            if len(segments) == 4 and segments[:2] == ["api", "goals"] and segments[3] == "snapshot":
+                # Home reads execution state, not routing forecasts. Keep that
+                # first paint independent of slow full-detail/forecast reads.
+                try:
+                    snapshot = self.goal_service.timeline_snapshot(segments[2])
+                except TaskStoreError:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "goal not found"})
+                    return
+                self._send_json(HTTPStatus.OK, snapshot)
                 return
             if segments == ["api", "windows"]:
                 windows = self.control_store.list_windows()
@@ -614,6 +698,23 @@ class _TaskHandler(BaseHTTPRequestHandler):
                     return
                 self._send_json(HTTPStatus.OK, report)
                 return
+            if (len(segments) == 5 and segments[:2] == ["api", "tasks"] and segments[3] == "changes"):
+                from .repository_workspace import RepositoryWorkspaceError
+                from .task_diff import task_file_diff
+                if urlsplit(self.path).query or not re.fullmatch(r"[0-9]{1,6}", segments[4]):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_change_index"})
+                    return
+                try:
+                    task = self.store.get_task(segments[2])
+                    index = int(segments[4])
+                    if index >= len(task.changed_files):
+                        raise TaskStoreError("change_not_found")
+                    change = task_file_diff(task, index, self._project_registry_path(), self._resolve_workspace_root())
+                except (TaskStoreError, RepositoryWorkspaceError):
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "change_not_found"})
+                    return
+                self._send_json(HTTPStatus.OK, change)
+                return
             if len(segments) == 2 and segments == ["api", "tasks"]:
                 self._send_json(HTTPStatus.OK, self._list_tasks_response())
                 return
@@ -637,7 +738,7 @@ class _TaskHandler(BaseHTTPRequestHandler):
                     events_out.append({
                         "id": _attr(e, "id", ""),
                         "task_id": _attr(e, "task_id", ""),
-                        "type": _attr(e, "type", "EXECUTOR_FINISHED"),
+                        **_event_type_response(e),
                         "timestamp": _attr(e, "timestamp", ""),
                         "title": _attr(e, "title", ""),
                         "description": _attr(e, "description", ""),
@@ -649,13 +750,24 @@ class _TaskHandler(BaseHTTPRequestHandler):
                     {"task_id": task.id, "events": events_out},
                 )
                 return
+            if len(segments) == 4 and segments[:2] == ["api", "tasks"] and segments[3] == "delivery-status":
+                from .local_delivery_status import delivery_status
+                try:
+                    task = self.store.get_task(segments[2], event_limit=0)
+                except TaskStoreError:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "task not found"})
+                    return
+                summary = delivery_status(self.store, self.control_store, task,
+                                          self._project_registry_path(), self._resolve_workspace_root())
+                self._send_json(HTTPStatus.OK, summary)
+                return
             if len(segments) == 3 and segments[:2] == ["api", "tasks"]:
                 try:
                     task = self.store.get_task(segments[2])
                 except TaskStoreError:
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "task not found"})
                     return
-                self._send_json(HTTPStatus.OK, self._task_response(task))
+                self._send_json(HTTPStatus.OK, self._task_response(task, detail_get=True))
                 return
             if len(segments) == 2 and segments == ["api", "repositories"]:
                 adapter = getattr(self, "github_adapter", None)
@@ -703,86 +815,27 @@ class _TaskHandler(BaseHTTPRequestHandler):
             return
         try:
             segments = self._segments()
-            if segments == ["api", "projects"]:
-                from .repository_workspace import (
-                    RepositoryWorkspaceError,
-                    load_project_workspaces,
-                    normalize_repository_identity,
-                    register_project_workspace,
-                )
-
-                payload = self._read_json()
-                if not isinstance(payload, dict):
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_json_object"})
+            if len(segments) == 3 and segments[:2] == ["api", "desktop-assistants"]:
+                if self._read_json() or urlsplit(self.path).query or segments[2] not in {"codex", "claude_code"}:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "assistant_request_invalid"})
                     return
-                # Never accept arbitrary shell validation_commands from HTTP clients (AGENTS.md).
-                if payload.get("validation_commands"):
-                    self._send_json(
-                        HTTPStatus.FORBIDDEN,
-                        {"error": "validation_commands_host_config_only"},
-                    )
-                    return
-                try:
-                    reg_path = self._project_registry_path()
-                    repo_id = normalize_repository_identity(str(payload.get("repository") or ""))
-                    if repo_id in load_project_workspaces(reg_path):
-                        self._send_json(
-                            HTTPStatus.CONFLICT,
-                            {"error": "project_already_registered"},
-                        )
-                        return
-                    entry = register_project_workspace(
-                        reg_path,
-                        repository=repo_id,
-                        repo_dir=str(payload.get("repo_dir") or ""),
-                        mode=str(payload.get("mode") or "local"),
-                        default_branch=str(payload.get("default_branch") or ""),
-                        validation_commands=(),
-                    )
-                except ValueError:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "repository_workspace_mismatch"})
-                    return
-                except RepositoryWorkspaceError as exc:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": exc.code})
-                    return
-                self._send_json(HTTPStatus.OK, {"project": entry.to_dict()})
+                if self.desktop_assistants is None:
+                    raise TaskStoreError("assistant_unavailable")
+                self._send_json(HTTPStatus.OK, self.desktop_assistants.use(segments[2]))
                 return
-            if segments == ["api", "projects", "unregister"]:
-                from .repository_workspace import (
-                    RepositoryWorkspaceError,
-                    load_project_workspaces,
-                    normalize_repository_identity,
-                    unregister_project_workspace,
-                )
-
-                payload = self._read_json()
-                if not isinstance(payload, dict):
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_json_object"})
+            if len(segments) == 4 and segments[:2] == ["api", "tasks"] and segments[3] == "stop-local":
+                from .local_drafts import stop_desktop_task
+                if self._read_json() or urlsplit(self.path).query:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "desktop_stop_request_invalid"})
                     return
-                try:
-                    reg_path = self._project_registry_path()
-                    repo_id = normalize_repository_identity(str(payload.get("repository") or ""))
-                    existing = load_project_workspaces(reg_path).get(repo_id)
-                    if existing is not None and existing.mode == "github":
-                        self._send_json(
-                            HTTPStatus.FORBIDDEN,
-                            {"error": "github_project_unregister_host_config_only"},
-                        )
-                        return
-                    if existing is not None and existing.validation_commands:
-                        self._send_json(
-                            HTTPStatus.FORBIDDEN,
-                            {"error": "host_configured_project_unregister_forbidden"},
-                        )
-                        return
-                    removed = unregister_project_workspace(reg_path, repo_id)
-                except ValueError:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "repository_workspace_mismatch"})
-                    return
-                except RepositoryWorkspaceError as exc:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": exc.code})
-                    return
-                self._send_json(HTTPStatus.OK, {"removed": removed})
+                self._send_json(HTTPStatus.ACCEPTED, stop_desktop_task(self.control_store, segments[2]))
+                return
+            if handle_project_post(self, segments, _PROJECT_PICKER_LOCK):
+                return
+            if len(segments) == 4 and segments[:2] == ["api", "tasks"] and segments[3] == "delivery-recovery":
+                from .delivery_recovery import recover
+                code, result = recover(self, segments[2], self._read_json())
+                self._send_json(HTTPStatus(code), result)
                 return
             if (
                 len(segments) == 4
@@ -790,7 +843,8 @@ class _TaskHandler(BaseHTTPRequestHandler):
                 and segments[3] == "deliver-local"
             ):
                 from pathlib import Path
-                from .local_delivery import deliver_local_workspace
+                from .local_delivery import _deliver_local_locked
+                from .delivery_writer import delivery_writer
                 from .repository_workspace import (
                     RepositoryWorkspaceError,
                     load_project_workspaces,
@@ -802,7 +856,7 @@ class _TaskHandler(BaseHTTPRequestHandler):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_json_object"})
                     return
                 # Never accept arbitrary worktree_path, validation_commands, or allow_unvalidated from HTTP clients.
-                if payload.get("worktree_path") or payload.get("validation_commands"):
+                if payload.get("worktree_path") or payload.get("validation_commands") or "validation_profile" in payload:
                     self._send_json(
                         HTTPStatus.FORBIDDEN,
                         {"error": "host_derived_delivery_inputs_required"},
@@ -814,67 +868,93 @@ class _TaskHandler(BaseHTTPRequestHandler):
                         {"error": "allow_unvalidated_host_config_only"},
                     )
                     return
+                from .delivery_intent import valid_request
+                attempt = payload.get("save_attempt_id", "")
+                previous = payload.get("after_not_updated", "")
+                if (not valid_request(attempt, previous)
+                        or ("save_attempt_id" in payload and not attempt)
+                        or ("after_not_updated" in payload and not previous)
+                        or (attempt and (set(payload) - {"save_attempt_id", "after_not_updated", "target_branch"}
+                                         or not isinstance(payload.get("target_branch", ""), str)))):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_save_attempt"})
+                    return
                 task_id = segments[2]
-                task = self.store.get_task(task_id)
-                if task.status not in {"READY_FOR_REVIEW", "COMPLETED"}:
-                    self._send_json(
-                        HTTPStatus.CONFLICT,
-                        {"error": "task_not_deliverable", "status": task.status},
-                    )
-                    return
-                try:
-                    goal_id = self.control_store.goal_id_for_task(task_id) or task_id
-                except TaskStoreError:
-                    goal_id = task_id
-                try:
-                    reg_path = self._project_registry_path()
-                    env = {**os.environ, "REVERSE_AGENT_PROJECT_REGISTRY": str(reg_path)}
-                    binding = resolve_repository_workspace(task.repository, environ=env)
-                    reg_entry = load_project_workspaces(reg_path).get(binding.repository)
-                except RepositoryWorkspaceError as exc:
-                    self._send_json(HTTPStatus.CONFLICT, {"error": exc.code})
-                    return
-                val_cmds = reg_entry.validation_commands if reg_entry is not None else ()
-                ws_base = self._resolve_workspace_root()
-                wt_path = (ws_base / task_id).resolve()
-                if ws_base not in wt_path.parents:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_task_worktree_path"})
-                    return
-                delivery_root = Path(reg_path).parent / "deliveries"
-                delivery_key = (self.store.db_path, task_id)
-                with _LOCAL_DELIVERY_GUARD:
-                    busy = delivery_key in _LOCAL_DELIVERY_ACTIVE
-                    if not busy:
-                        _LOCAL_DELIVERY_ACTIVE.add(delivery_key)
-                if busy:
-                    self._send_json(HTTPStatus.CONFLICT, {"error": "local_delivery_in_progress"})
-                    return
-                try:
-                    result = deliver_local_workspace(
-                        self.store,
+                with delivery_writer(self.store, task_id) as (error, writer):
+                    if error:
+                        self._send_json(HTTPStatus.CONFLICT, {"error": error})
+                        return
+                    task = self.store.get_task(task_id)
+                    if task.status not in {"READY_FOR_REVIEW", "COMPLETED"}:
+                        self._send_json(
+                            HTTPStatus.CONFLICT,
+                            {"error": "task_not_deliverable", "status": task.status},
+                        )
+                        return
+                    try:
+                        goal_id = self.control_store.goal_id_for_task(task_id) or task_id
+                    except TaskStoreError:
+                        goal_id = task_id
+                    try:
+                        reg_path = self._project_registry_path()
+                        env = {**os.environ, "REVERSE_AGENT_PROJECT_REGISTRY": str(reg_path)}
+                        binding = resolve_repository_workspace(task.repository, environ=env)
+                        reg_entry = load_project_workspaces(reg_path).get(binding.repository)
+                    except RepositoryWorkspaceError as exc:
+                        self._send_json(HTTPStatus.CONFLICT, {"error": exc.code})
+                        return
+                    val_cmds = reg_entry.validation_commands if reg_entry is not None else ()
+                    ws_base = self._resolve_workspace_root()
+                    wt_path = (ws_base / task_id).resolve()
+                    if ws_base not in wt_path.parents:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_task_worktree_path"})
+                        return
+                    delivery_root = Path(reg_path).parent / "deliveries"
+                    request = ""
+                    if reg_entry and reg_entry.validation_profile == "offline_html" and goal_id != task_id:
+                        goal = self.control_store.get_goal(goal_id)
+                        request = "\n".join((goal.objective, *goal.acceptance_criteria))
+
+                    def registration_identity():
+                        try:
+                            entry = load_project_workspaces(reg_path).get(binding.repository)
+                            if (entry is not None and entry == reg_entry
+                                    and entry.repo_dir.resolve(strict=True) == binding.repo_dir
+                                    and resolve_repository_workspace(task.repository, environ=env) == binding
+                                    and (ws_base / task_id).resolve(strict=True) == wt_path):
+                                return str(reg_path.resolve(strict=True)), binding.repository, binding.mode
+                        except RepositoryWorkspaceError:
+                            pass
+                        return ()
+
+                    result = _deliver_local_locked(
+                        self.store, writer=writer,
                         task_id=task_id,
                         goal_id=goal_id,
                         worktree_path=wt_path,
                         repo_dir=binding.repo_dir,
                         delivery_root=delivery_root,
                         validation_commands=val_cmds or (),
+                        validation_profile=reg_entry.validation_profile if reg_entry else "",
+                        app_request=request,
                         target_branch=str(payload.get("target_branch") or ""),
+                        save_attempt_id=attempt,
+                        after_not_updated=previous,
+                        registration_identity=registration_identity,
                         allow_unvalidated=False,
                     )
-                finally:
-                    with _LOCAL_DELIVERY_GUARD:
-                        _LOCAL_DELIVERY_ACTIVE.remove(delivery_key)
                 status_code = HTTPStatus.OK if result.status == "DELIVERED" else HTTPStatus.CONFLICT
                 self._send_json(
                     status_code,
                     {
                         "status": result.status,
+                        **({"not_updated_digest": result.not_updated_digest} if result.not_updated_digest else {}),
                         "reason": result.reason,
                         "goal_id": result.goal_id,
                         "task_id": result.task_id,
                         "repository": result.repository,
                         "branch": result.branch,
                         "commit_sha": result.commit_sha,
+                        **({"first_version": True} if result.first_version else {}),
                         "patch_path": result.patch_path,
                         "manifest_path": result.manifest_path,
                         "changed_files": list(result.changed_files),
@@ -1008,8 +1088,20 @@ class _TaskHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, phase)
                 return
             if segments == ["api", "goals"]:
-                goal = self.goal_service.create(self._read_json())
-                self._send_json(HTTPStatus.CREATED, goal_to_dict(goal))
+                payload = self._read_json()
+                if (
+                    isinstance(payload, dict)
+                    and payload.get("executor_kind") == "codex"
+                    and not str(payload.get("binding_ref") or "").strip()
+                    and not str(payload.get("model_profile_ref") or "").strip()
+                    and self.desktop_assistants is not None
+                ):
+                    chosen = self.desktop_assistants.use("codex")
+                    ref = str(chosen.get("binding_ref") or "").strip() if isinstance(chosen, dict) else ""
+                    if ref:
+                        payload = {**payload, "binding_ref": ref}
+                goal = self.goal_service.create(payload)
+                self._send_json(HTTPStatus.CREATED, self._goal_change_response(goal))
                 return
             if len(segments) == 4 and segments[:2] == ["api", "goals"]:
                 payload = self._read_json(optional=True)
@@ -1022,7 +1114,7 @@ class _TaskHandler(BaseHTTPRequestHandler):
                         acceptance_criteria=payload.get("acceptance_criteria", ()),
                         tasks=payload.get("tasks", ()),
                     )
-                    response = goal_to_dict(result.goal)
+                    response = self._goal_change_response(result.goal)
                     response["quota_fit"] = result.quota_fit
                     response["planner"] = result.planner
                     response["spec_kit_available"] = result.spec_kit_available
@@ -1033,7 +1125,7 @@ class _TaskHandler(BaseHTTPRequestHandler):
                         segments[2], expected_revision=revision,
                         policy_ref=str(payload.get("policy_ref", "")),
                     )
-                    self._send_json(HTTPStatus.OK, goal_to_dict(goal))
+                    self._send_json(HTTPStatus.OK, self._goal_change_response(goal))
                     return
                 if action == "amend":
                     configuration = {
@@ -1048,7 +1140,7 @@ class _TaskHandler(BaseHTTPRequestHandler):
                         objective=str(payload.get("objective", "")),
                         **configuration,
                     )
-                    self._send_json(HTTPStatus.OK, goal_to_dict(goal))
+                    self._send_json(HTTPStatus.OK, self._goal_change_response(goal))
                     return
                 if action == "agent-plan":
                     if self.agent_planner is None:
@@ -1154,9 +1246,14 @@ class _TaskHandler(BaseHTTPRequestHandler):
                 and segments[3] == "publish"
             ):
                 payload = self._read_json()
+                window_id = str(payload.get("window_id", ""))
+                goal, bound_window = self._task_owner(segments[2])
+                if (goal or bound_window) and (not bound_window or window_id != bound_window):
+                    self._send_json(HTTPStatus.CONFLICT, {"error": "publication_window_mismatch"})
+                    return
                 publication = self.publication_controller.publish(
                     segments[2],
-                    window_id=str(payload.get("window_id", "")),
+                    window_id=window_id,
                     base_branch=str(payload.get("base_branch", "")),
                     allowed_paths=payload.get("allowed_paths", ()),
                     title=str(payload.get("title", "")),
@@ -1414,6 +1511,7 @@ class _TaskHandler(BaseHTTPRequestHandler):
             "magpie": self.magpie_status() if getattr(self, "magpie_status", None) else {
                 "status": "MAGPIE_DISABLED", "reason": "", "last_probe_at": None, "model_count": 0},
             "service": "reverse-agent-platform-v2",
+            **({"desktop_assistants": self.desktop_assistants.status()} if self.desktop_assistants else {}),
             "instance": _instance_metadata(self.store, self.autonomy_service),
             "autonomy": self.autonomy_service.status(),
             "coordinator": coordinator.status() if coordinator is not None else {
@@ -1464,7 +1562,21 @@ class _TaskHandler(BaseHTTPRequestHandler):
             pass
         return view
 
-    def _task_response(self, task: Any, *, list_view: bool = False) -> dict[str, Any]:
+    def _task_owner(self, task_id: str):
+        """Keep the task's own goal and authorization together, including after completion."""
+        control = self.control_store
+        with control._lock:
+            try:
+                goal = control.get_goal(control.goal_id_for_task(task_id))
+                return goal, goal.window_id
+            except TaskStoreError as exc:
+                if not str(exc).startswith("goal_link_not_found:"):
+                    raise
+            claim = control._conn.execute(
+                "SELECT window_id FROM platform_coordinator_claims WHERE task_id=?", (task_id,)).fetchone()
+            return None, claim["window_id"] if claim else ""
+
+    def _task_response(self, task: Any, *, list_view: bool = False, detail_get: bool = False) -> dict[str, Any]:
         events = task.events
         if events and isinstance(events[0], Mapping):
             events = [
@@ -1494,7 +1606,36 @@ class _TaskHandler(BaseHTTPRequestHandler):
             frontend_task["activity"] = []
             frontend_task["evidence"] = []
             evidence = []
+        linked = {}
+        malformed_draft = False
+        if detail_get:
+            from .local_drafts import draft_detail
+            linked["change_capture"], malformed_draft = draft_detail(task)
+        if not list_view and task.status == "RUNNING":
+            from .local_drafts import desktop_stop_state
+            if stop := desktop_stop_state(self.store, task):
+                linked["desktop_stop"] = stop
+        if not list_view:
+            goal, window_id = self._task_owner(task.id)
+            if window_id:
+                linked["window_id"] = window_id
+            if goal:
+                linked["goal_id"] = goal.id
+            if goal and task.status in {"BLOCKED", "FAILED"}:
+                # Do not feed a corrupt draft back through the recovery hint on detail GET.
+                recovery = None if malformed_draft else self.goal_service.desktop_recovery(goal, task)
+                if recovery and recovery.get("file_count"):
+                    linked["has_local_draft"] = True
+                if task.failure_classification in {"desktop_stopped", "desktop_interrupted"} and self.store._conn.execute(
+                        "SELECT 1 FROM platform_coordinator_claims WHERE task_id=? AND status='ACTIVE'", (task.id,)).fetchone():
+                    linked["desktop_stop"] = "stopping"
+                if recovery and recovery.get("issue") in {"stopped", "interrupted"}:
+                    frontend_task["nextAction"] = "Check assistant"
+                    frontend_task["blocker"] = task.failure_classification
+                if not recovery and frontend_task["nextAction"] == "Check assistant":
+                    frontend_task["nextAction"] = "Investigate failure classification"
         return {
+            **linked,
             "id": task.id,
             "title": task.title,
             "repository": task.repository,
@@ -1518,6 +1659,7 @@ class _TaskHandler(BaseHTTPRequestHandler):
             "validation_output_digest": task.validation_output_digest,
             "idempotency_key": task.idempotency_key,
             "usage": self.store.usage_summary(task.id),
+            **({"local_delivery_state": self.store.local_delivery_state(task)} if not list_view else {}),
             "changed_files": list(changed),
             "evidence": list(evidence),
             "events": [] if list_view else self._events_response(events),
@@ -1531,7 +1673,7 @@ class _TaskHandler(BaseHTTPRequestHandler):
             {
                 "id": _attr(e, "id", ""),
                 "task_id": _attr(e, "task_id", ""),
-                "type": _attr(e, "type", "EXECUTOR_FINISHED"),
+                **_event_type_response(e),
                 "timestamp": _attr(e, "timestamp", ""),
                 "title": _attr(e, "title", ""),
                 "description": _attr(e, "description", ""),
@@ -1544,6 +1686,14 @@ class _TaskHandler(BaseHTTPRequestHandler):
     def _segments(self) -> list[str]:
         path = urlsplit(self.path).path
         return [unquote(part) for part in path.split("/") if part]
+
+    def _goal_change_response(self, goal):
+        # The client replaces its selected goal with every mutation response.
+        result = goal_to_dict(goal)
+        source = self.control_store.local_goal_source(goal.id)
+        if source:
+            result["local_source"] = source
+        return result
 
     def _read_json(self, *, optional: bool = False) -> dict[str, Any]:
         raw_length = self.headers.get("Content-Length")
@@ -1663,7 +1813,8 @@ def owner_window_request(payload: Any) -> dict[str, Any]:
     goal_ids, capabilities = payload.get("goal_ids"), payload.get("capabilities")
     hours = payload.get("hours")
     integers = ("max_tasks", "max_concurrent", "max_retries", "max_token_units", "max_cost_micro_units")
-    if (type(payload.get("continuous", False)) is not bool
+    if (type(payload.get("once", False)) is not bool
+            or type(payload.get("continuous", False)) is not bool
             or type(payload.get("separate_run", False)) is not bool
             or not isinstance(payload.get("append_to_window", ""), str)
             or not isinstance(goal_ids, list) or not all(isinstance(g, str) for g in goal_ids)
@@ -1676,7 +1827,7 @@ def owner_window_request(payload: Any) -> dict[str, Any]:
             or any(payload.get(key, 0) < 0 for key in integers)):
         raise TaskStoreError("owner_window_request_invalid")
     return {"goal_ids": goal_ids, "hours": float(hours), "capabilities": capabilities,
-            **{key: payload[key] for key in ("continuous", "separate_run", "append_to_window") if payload.get(key)},
+            **{key: payload[key] for key in ("once", "continuous", "separate_run", "append_to_window") if payload.get(key)},
             **{key: int(payload.get(key, 0)) for key in integers}}
 
 
@@ -1715,6 +1866,9 @@ def _handler_factory(
     publication_controller: PublicationController | None = None,
     coordinator: Any | None = None,
     local_client_session: Any | None = None,
+    project_picker: Callable | None = None,
+    version_picker: Callable | None = None,
+    desktop_assistants: Any | None = None,
     magpie_status: Callable | None = None,
     pool_monitor: Any | None = None,
     goal_quota_resets: Any | None = None,
@@ -1728,10 +1882,14 @@ def _handler_factory(
     ConfiguredHandler.magpie_status = staticmethod(magpie_status) if magpie_status else None
     ConfiguredHandler.pool_monitor = pool_monitor
     ConfiguredHandler.goal_quota_resets = staticmethod(goal_quota_resets) if goal_quota_resets else None
+    ConfiguredHandler.delivery_confirmations = {}
     ConfiguredHandler.store = store
     ConfiguredHandler.router = router
     ConfiguredHandler.allowed_origin = allowed_origin
     ConfiguredHandler.local_client_session = local_client_session
+    ConfiguredHandler.desktop_assistants = desktop_assistants
+    ConfiguredHandler.project_picker = staticmethod(project_picker) if project_picker else None
+    ConfiguredHandler.version_picker = staticmethod(version_picker) if version_picker else None
     ConfiguredHandler.live_enabled = False
     ConfiguredHandler.lease_provider = (
         _CallableWrapper(lease_provider) if lease_provider else None

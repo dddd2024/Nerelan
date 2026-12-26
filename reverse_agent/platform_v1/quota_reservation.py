@@ -140,7 +140,8 @@ def task_need(records: Iterable[Mapping[str, Any]], *, binding: str, kind: str,
     (``1 / turn_count`` of ``cache_read``) is promoted to uncached input while
     intra-session warm turns stay in ``cache_read``. The split uses samples with
     complete cache reads. Missing timestamps conservatively count as cold.
-    History never crosses bindings.
+    History never crosses bindings. The price basis describes the vendor API
+    list-price proxy, not the account's observed allowance or actual debit.
     """
     if min_samples < 1 or cold_gap < 0 or cold_input < 0:
         raise ValueError("invalid estimation policy")
@@ -166,6 +167,16 @@ def task_need(records: Iterable[Mapping[str, Any]], *, binding: str, kind: str,
                    quota_forecast._quantile(values, .8) if values else floor * 1.5,
             "samples": len(values),
         }
+    def priced_quantiles():
+        priced = {
+            q: pricing.equivalent_cost(model, {k: v[q] for k, v in estimates.items() if k != "turn_count"})
+            for q in ("median", "p80")
+        }
+        reference = priced["p80"]  # Same model and price snapshot for both quantiles.
+        basis = {key: reference[key] for key in
+                 ("price_source", "price_as_of", "currency", "provenance", "state", "reason") if key in reference}
+        return {q: result.get("usd") for q, result in priced.items()}, basis
+
     cold_miss_fraction = 1.0 if cold else 0.0
     if cold and cold_turn_split and cache_read_rows:
         def _row_frac(row: Mapping[str, Any]) -> float:
@@ -216,10 +227,7 @@ def task_need(records: Iterable[Mapping[str, Any]], *, binding: str, kind: str,
             s_cr = sorted(adj_cr_vals)
             estimates["cache_read"]["median"] = median(s_cr)
             estimates["cache_read"]["p80"] = quota_forecast._quantile(s_cr, .8)
-        prior_units = {
-            q: pricing.equivalent_cost(model, {k: v[q] for k, v in estimates.items() if k != "turn_count"}).get("usd")
-            for q in ("median", "p80")
-        }
+        prior_units, price_basis = priced_quantiles()
         if len(sample_costs) >= min_samples:
             s_cost = sorted(sample_costs)
             units = {
@@ -234,24 +242,19 @@ def task_need(records: Iterable[Mapping[str, Any]], *, binding: str, kind: str,
             }
             if _number(units.get("median")) and _number(units.get("p80")):
                 units["p80"] = max(units["p80"], units["median"])
-    elif cold:
-        for q in ("median", "p80"):
-            shifted = estimates["cache_read"][q]
-            estimates["input"][q] += shifted + cold_input
-            estimates["cache_read"][q] = 0.0
-        units = {q: pricing.equivalent_cost(model, {k: v[q] for k, v in estimates.items()
-                                                   if k != "turn_count"}).get("usd")
-                 for q in ("median", "p80")}
     else:
-        units = {q: pricing.equivalent_cost(model, {k: v[q] for k, v in estimates.items()
-                                                   if k != "turn_count"}).get("usd")
-                 for q in ("median", "p80")}
+        if cold:
+            for q in ("median", "p80"):
+                shifted = estimates["cache_read"][q]
+                estimates["input"][q] += shifted + cold_input
+                estimates["cache_read"][q] = 0.0
+        units, price_basis = priced_quantiles()
     return {"binding": binding, "kind": kind, "difficulty": difficulty, "model": model,
             "estimated_at": quota_forecast.iso(now),
             "policy": {"prior": dict(prior), "min_samples": min_samples, "cold_gap": cold_gap, "cold_input": cold_input},
             "history": [{key: r.get(key) for key in ("task_id", "claim_epoch", "binding_ref", "kind", "difficulty",
                          "ok", "measured", "tokens", "turn_count", "observed_at")} for r in rows], "tokens": estimates,
-            "units": units, "cold_start": cold, "cache_mode": "cold" if cold else "warm",
+            "units": units, "price_basis": price_basis, "cold_start": cold, "cache_mode": "cold" if cold else "warm",
             "cold_miss_fraction": cold_miss_fraction, "samples": len(rows),
             "uncertain": any(v["samples"] < min_samples for v in estimates.values())}
 
@@ -488,7 +491,8 @@ def admission(evidence, need, outstanding=(), *, now=None, freshness=600,
                          or selected.get("provenance") == "OFFICIAL_VIA_CLI")
     uncertain = not selected["fresh"]
     policy_source = (selected.get("source"), selected.get("provenance"))
-    verified_pro_plan = (policy_source == ("codex_session_log", "OFFICIAL_VIA_CLI") or (
+    verified_pro_plan = (policy_source in {("codex_session_log", "OFFICIAL_VIA_CLI"),
+                                           ("codex_app_server", "OFFICIAL_VIA_CLI")} or (
         policy_source == ("magpie", "EXTERNAL_MAGPIE") and selected.get("account_identified") is True
     ))
     weekly_only = (selected["fresh"] and verified_pro_plan and set(windows) == {"weekly"}
