@@ -44,7 +44,17 @@ export function eventDetail(event: PlatformRunActivityEvent): string {
   if (event.path) return tidyDetail(event.path);
   if (event.command) return tidyDetail(event.command.summary);
   if (event.test) return event.test.summary;
-  return tidyDetail(explainPaidGateway(event.description ?? ""));
+  const detail = tidyDetail(explainPaidGateway(event.description ?? ""));
+  // Read the host-projected phase only on a diagnostic stream observation.
+  // These milestones are reports, not tool results or attempt status.
+  if (event.type === "EXECUTOR_PROGRESS" && event.category === "DIAGNOSTIC" && event.progress_kind === "stream") {
+    const phase = event.tool_phase === "REQUESTED" ? "工具请求已上报"
+      : event.tool_phase === "START_REPORTED" ? "工具启动已上报"
+      : event.tool_phase === "TERMINAL_REPORTED" ? "工具结束已上报（成败未确认）"
+      : "流活动（工具阶段未确认）";
+    return detail ? `${phase} · ${detail}` : phase;
+  }
+  return detail;
 }
 
 /** Adjacent rows that say the same thing (same title, category and detail) become one row with a count. */
