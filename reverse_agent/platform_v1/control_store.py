@@ -929,13 +929,20 @@ class PlatformControlStore(LandingStoreMixin, SecondaryEntitiesStoreMixin):
                     " AND NOT EXISTS (SELECT 1 FROM platform_research_goal_sources WHERE goal_id = platform_goals.id)"
                     " AND NOT EXISTS (SELECT 1 FROM platform_research_goal_dispatch_scopes WHERE goal_id = platform_goals.id)"
                 )
+            title = current.title
+            if (objective != current.objective and current.status in {"DRAFT", "PLANNED", "APPROVED"}
+                    and self.local_goal_source(goal_id)):
+                # A stale generated title also reaches the executor as a separate instruction.
+                from .goal_service import GoalService
+                if title == GoalService._title_from_objective(current.objective):
+                    title = GoalService._title_from_objective(objective)
             cur = self._conn.execute(
-                "UPDATE platform_goals SET objective = ?, status = 'DRAFT', revision = revision + 1, "
+                "UPDATE platform_goals SET title = ?, objective = ?, status = 'DRAFT', revision = revision + 1, "
                 "spec_markdown = '', plan_markdown = '', tasks_json = '[]', acceptance_json = '[]', "
                 "artifact_digest = '', repository = ?, executor_kind = ?, orchestration_mode = ?, binding_ref = ?, "
                 "policy_ref = ?, window_id = ?, updated_at = ? "
                 "WHERE id = ? AND revision = ? AND status <> 'RUNNING'" + guard,
-                (objective, configuration["repository"], configuration["executor_kind"],
+                (title, objective, configuration["repository"], configuration["executor_kind"],
                  configuration["orchestration_mode"], configuration["binding_ref"],
                  "" if configuring else current.policy_ref, "" if configuring else current.window_id,
                  _utc_now(), goal_id, expected_revision),
