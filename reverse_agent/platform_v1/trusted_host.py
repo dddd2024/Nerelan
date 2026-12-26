@@ -3221,6 +3221,9 @@ def _wait_for_owned_serving_threads(host: Any, *, poll_interval: float = 0.1) ->
         live_threads = [thread for thread in threads if thread.is_alive()]
         if not live_threads:
             return
+        client = getattr(host, "_trusted_client", None)
+        if client is not None:
+            client.poll_reopen(host._local_client_session)
         for thread in live_threads:
             thread.join(timeout=poll_interval)
 
@@ -3280,6 +3283,7 @@ def run_combined_trusted_host(*, native_goal_id: str | None = None,
             if os.environ.get("REVERSE_AGENT_AUTONOMOUS") == "1" and host._coordinator:
                 host._coordinator.start()
                 host._pool_verifier.start()
+        reopen_id = ""
         if os.environ.get("REVERSE_AGENT_TRUSTED_CLIENT_UI") == "1":
             from .trusted_client import TrustedClient
             host._trusted_client = TrustedClient(
@@ -3288,6 +3292,9 @@ def run_combined_trusted_host(*, native_goal_id: str | None = None,
                 task_api_url=host.task_api_url,
             )
             host._local_client_session.deliver(host._trusted_client.start)
+            launch_id = os.environ.get("REVERSE_AGENT_TRUSTED_CLIENT_REOPEN_ID", "")
+            if launch_id and host._trusted_client.enable_reopen(launch_id):
+                reopen_id = launch_id
         metadata = {
             "model_control_url": host.model_control_url,
             "task_api_url": host.task_api_url,
@@ -3295,6 +3302,7 @@ def run_combined_trusted_host(*, native_goal_id: str | None = None,
             "execution_authority_sha": auth_sha,
             "planning_sha": planning_sha,
             "client_ui_enabled": os.environ.get("REVERSE_AGENT_TRUSTED_CLIENT_UI") == "1",
+            "client_reopen_id": reopen_id,
             "client_process_pid": host._trusted_client.pid if getattr(host, "_trusted_client", None) else None,
             "client_ui_ready": False,
             "client_process_start_filetime": None,

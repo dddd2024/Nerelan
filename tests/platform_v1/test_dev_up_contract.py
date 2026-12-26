@@ -142,6 +142,78 @@ def test_launcher_uses_public_health_and_owned_private_browser_bootstrap() -> No
     assert '"REVERSE_AGENT_TRUSTED_CLIENT_UI"' in _DEV_UP
 
 
+@requires_windows_powershell
+def test_loopback_listener_identifies_the_process_even_with_a_foreign_address_column() -> None:
+    script = r"""
+$ErrorActionPreference = 'Stop'
+$tree = [Management.Automation.Language.Parser]::ParseFile('__FILE__', [ref]$null, [ref]$null)
+$fn = $tree.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and
+                   $n.Name -eq 'Get-PortProcess' }, $true)
+. ([scriptblock]::Create($fn.Extent.Text))
+Get-PortProcess __PORT__
+""".replace("__FILE__", str(DEV_UP).replace("'", "''"))
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        result = _run_ps(script.replace("__PORT__", str(listener.getsockname()[1])), timeout=30)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert result.stdout.strip() == str(os.getpid())
+
+
+@requires_windows_powershell
+def test_reopen_signals_only_matching_host_and_checkout(tmp_path: Path) -> None:
+    import _winapi
+    import uuid
+    from reverse_agent.platform_v1.trusted_client import TrustedClient
+
+    launch = uuid.uuid4().hex
+    client = TrustedClient(node_executable="node", frontend_url="http://127.0.0.1:4173",
+                           task_api_url="http://127.0.0.1:8766")
+    assert not client.enable_reopen("bad/name")
+    assert client.enable_reopen(launch)
+    meta = tmp_path / "trusted_host_meta.json"
+    meta.write_text(json.dumps({"client_ui_enabled": True, "client_reopen_id": launch,
+                                "task_api_url": "task", "model_control_url": "model"}))
+    script = r"""
+$ErrorActionPreference = 'Stop'
+$tree = [Management.Automation.Language.Parser]::ParseFile('__FILE__', [ref]$null, [ref]$null)
+$fn = $tree.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and
+                   $n.Name -eq 'Request-TrustedClientReopen' }, $true)
+. ([scriptblock]::Create($fn.Extent.Text))
+$FrontendUrl = 'front'; $TaskApiUrl = 'task'; $ModelControlUrl = 'model'
+$runtimeState = @{checkout_tracked_clean_at_start=$true; checkout_revision_at_start='a'*40
+                  metadata=@{frontend_url=$FrontendUrl}}
+function Resolve-TrustedClientMetadataPath { '__META__' }
+function Get-HostCheckout { @{clean=$true; head='a'*40} }
+function Get-PortProcess($port) { return __PID__ }
+function Get-OwnedListener($port,$service) {
+  if ($service -eq 'frontend-vite' -and !$frontOwned) { return $null }
+  return __PID__
+}
+function Test-TrustedClientReady($id) { return $id -eq '__ID__' }
+$frontOwned=$false
+if (Request-TrustedClientReopen '__ID__') { throw 'unowned frontend' }
+$frontOwned=$true
+if (Request-TrustedClientReopen ('b'*32)) { throw 'wrong launch' }
+$runtimeState.checkout_revision_at_start='b'*40
+if (Request-TrustedClientReopen '__ID__') { throw 'different checkout' }
+if (__VALID__) {
+  $runtimeState.checkout_revision_at_start='a'*40
+  if (-not (Request-TrustedClientReopen '__ID__')) { throw 'no acknowledgement' }
+}
+""".replace("__FILE__", str(DEV_UP).replace("'", "''")).replace("__META__", str(meta).replace("'", "''"))
+    script = script.replace("__PID__", str(os.getpid())).replace("__ID__", launch)
+    try:
+        for valid in (False, True):
+            result = _run_ps(script.replace("__VALID__", "$true" if valid else "$false"))
+            assert result.returncode == 0, result.stdout + result.stderr
+            expected = _winapi.WAIT_OBJECT_0 if valid else _winapi.WAIT_TIMEOUT
+            assert _winapi.WaitForSingleObject(client._reopen_event, 0) == expected
+            assert _winapi.WaitForSingleObject(client._reopen_event, 0) == _winapi.WAIT_TIMEOUT
+    finally:
+        client.stop()
+
+
 @requires_powershell
 def test_actual_frontend_invocation_forwards_selected_strict_loopback_port() -> None:
     # Evaluate only the actual frontend command AST against a capture stub;
