@@ -39,7 +39,7 @@ describe("real execution track", () => {
     const e = a.events[0];
     const valid = (...events: typeof a.events) => hasFreshActivity({...a, events},true,now);
     const stream = {...e, type:"EXECUTOR_PROGRESS",category:"DIAGNOSTIC" as const,progress_kind:"stream"};
-    for (const phase of ["REQUESTED","START_REPORTED","TERMINAL_REPORTED"]) {
+    for (const phase of ["REQUESTED","START_REPORTED","TERMINAL_REPORTED"] as const) {
       const tool = {...stream,tool_phase:phase};
       expect(valid(tool)).toBe(true);
     }
@@ -180,6 +180,27 @@ describe("real execution track", () => {
     expect(within(step).getByText("src/entry.ts")).toBeInTheDocument();
     expect(within(step).getByRole("link",{name:"1 个文件"})).toHaveAttribute("href","/tasks/act");
   });
+  it.each([
+    ["REQUESTED", "工具请求已上报", true],
+    ["START_REPORTED", "工具启动已上报", true],
+    ["TERMINAL_REPORTED", "工具结束已上报（成败未确认）", true],
+    ["FUTURE_PHASE", "流活动（工具阶段未确认）", false],
+    [undefined, "流活动（工具阶段未确认）", false],
+  ] as const)("renders the reported phase %s without promoting unknown stream activity", (phase, label, live) => {
+    const a = makeAttempt("a", { executor_kind: "opencode" });
+    const event = { ...a.events[0], type: "EXECUTOR_PROGRESS", category: "DIAGNOSTIC" as const,
+      title: "Diagnostic", progress_kind: "stream", description: "Observed session-bound OpenCode stream progress",
+      ...(phase === undefined ? {} : { tool_phase: phase }),
+    } as typeof a.events[number];
+    renderWithProviders(<GoalExecutionTrack steps={[makeStep("A", {...a, events: [event]})]}
+      roles={roles} hasTimeline observationFresh now={now}/>);
+    const step = screen.getByTestId("execution-step-A");
+    const detail = `${label} · ${event.description}`;
+    expect(within(step).getByTitle(detail)).toHaveTextContent(detail);
+    expect(step).toHaveAttribute("data-live", String(live));
+    expect(step).not.toHaveTextContent("执行完成");
+  });
+
   it("draws only explicit dependencies in a fork/join plan, while keeping every node", () => {
     const plan = [{id:"A",dependencies:[]},{id:"B",dependencies:["A"]},{id:"C",dependencies:["A"]},{id:"D",dependencies:["B","C"]}];
     const graph = buildPlanGraph(plan,["A","B","C","D"]);
