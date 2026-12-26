@@ -143,6 +143,24 @@ def test_launcher_uses_public_health_and_owned_private_browser_bootstrap() -> No
 
 
 @requires_windows_powershell
+def test_loopback_listener_identifies_the_process_even_with_a_foreign_address_column() -> None:
+    script = r"""
+$ErrorActionPreference = 'Stop'
+$tree = [Management.Automation.Language.Parser]::ParseFile('__FILE__', [ref]$null, [ref]$null)
+$fn = $tree.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and
+                   $n.Name -eq 'Get-PortProcess' }, $true)
+. ([scriptblock]::Create($fn.Extent.Text))
+Get-PortProcess __PORT__
+""".replace("__FILE__", str(DEV_UP).replace("'", "''"))
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        result = _run_ps(script.replace("__PORT__", str(listener.getsockname()[1])), timeout=30)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert result.stdout.strip() == str(os.getpid())
+
+
+@requires_windows_powershell
 def test_reopen_signals_only_matching_host_and_checkout(tmp_path: Path) -> None:
     import _winapi
     import uuid
@@ -167,6 +185,7 @@ $runtimeState = @{checkout_tracked_clean_at_start=$true; checkout_revision_at_st
                   metadata=@{frontend_url=$FrontendUrl}}
 function Resolve-TrustedClientMetadataPath { '__META__' }
 function Get-HostCheckout { @{clean=$true; head='a'*40} }
+function Get-PortProcess($port) { return __PID__ }
 function Get-OwnedListener($port,$service) {
   if ($service -eq 'frontend-vite' -and !$frontOwned) { return $null }
   return __PID__

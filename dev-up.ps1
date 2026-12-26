@@ -178,13 +178,9 @@ function Is-PortInUse([int]$port) {
 
 function Get-PortProcess([int]$port) {
   try {
-    $netstat = netstat -ano 2>$null | Select-String ":${port}\s+LISTENING"
+    $owners = @(Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort $port -State Listen -ErrorAction Stop)
+    if ($owners.Count -eq 1) { return $owners[0].OwningProcess }
   } catch { return $null }
-  if (-not $netstat) { return $null }
-  $parts = $netstat.Line.Trim() -split "\s+"
-  if ($parts.Length -ge 5) {
-    try { return [int]$parts[4] } catch {}
-  }
   return $null
 }
 
@@ -492,7 +488,8 @@ function Request-TrustedClientReopen([string]$launchId) {
         $meta.task_api_url -ne $TaskApiUrl -or $meta.model_control_url -ne $ModelControlUrl -or
         $runtimeState.metadata.frontend_url -ne $FrontendUrl) { return $false }
     $hostPid = Get-OwnedListener $TaskApiPort "combined-trusted-host"
-    if (-not $hostPid -or -not (Get-OwnedListener $FrontendPort "frontend-vite")) { return $false }
+    if (-not $hostPid -or $hostPid -ne (Get-PortProcess $ModelControlPort) -or
+        -not (Get-OwnedListener $FrontendPort "frontend-vite")) { return $false }
     $signal = [Threading.EventWaitHandle]::OpenExisting("Local\Nerelan-reopen-$hostPid-$launchId")
     try { if (-not $signal.Set()) { return $false } } finally { $signal.Dispose() }
     $until = [DateTime]::UtcNow.AddSeconds(30)
