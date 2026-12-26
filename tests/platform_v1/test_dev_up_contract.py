@@ -100,8 +100,17 @@ if ($onWindows) {
 }
 $env:REVERSE_AGENT_TASK_DB_DIR = ''
 $default = Resolve-TrustedClientMetadataPath
+$env:REVERSE_AGENT_TASK_DB_PATH = ''
+$runtimeState = @{ client_reopen_id='a'*32; client_metadata_external=$true }
+$reopen = Resolve-TrustedClientMetadataPath ('a'*32)
+if ((Resolve-TrustedClientMetadataPath ('b'*32)) -ne $default) { throw 'wrong launch' }
+if ((Resolve-TrustedClientMetadataPath) -ne $default) { throw 'fresh start used previous launch' }
+$env:REVERSE_AGENT_TASK_DB_PATH = 'configured.db'
+if ((Resolve-TrustedClientMetadataPath ('a'*32)) -ne $default) { throw 'overrode explicit file' }
+$env:REVERSE_AGENT_TASK_DB_DIR = Join-Path $base 'check-isolated-db'
+if ((Resolve-TrustedClientMetadataPath ('a'*32)) -ne $override) { throw 'overrode explicit directory' }
 $cwdUnchanged = [Environment]::CurrentDirectory -eq $ambientCwd
-ConvertTo-Json -Compress -InputObject @{ base = $base; repo = $repoDir; isolated = $override; relative = $relative; rootRelative = $rootRelative; driveRelative = $driveRelative; fallback = $default; cwdUnchanged = $cwdUnchanged; onWindows = $onWindows }
+ConvertTo-Json -Compress -InputObject @{ base = $base; repo = $repoDir; isolated = $override; relative = $relative; rootRelative = $rootRelative; driveRelative = $driveRelative; fallback = $default; reopen = $reopen; cwdUnchanged = $cwdUnchanged; onWindows = $onWindows }
 """.replace("__SOURCE__", source_path)
     result = _run_ps(script)
     assert result.returncode == 0, result.stdout + result.stderr
@@ -129,7 +138,8 @@ ConvertTo-Json -Compress -InputObject @{ base = $base; repo = $repoDir; isolated
         root, "check-runtime", "trusted_host_meta.json"
     )
     assert data["cwdUnchanged"] is True
-    assert "Get-Content -LiteralPath (Resolve-TrustedClientMetadataPath)" in _DEV_UP
+    assert ntpath.normpath(data["reopen"]) == ntpath.join(root, "check-runtime", "Nerelan-client-status.json")
+    assert _DEV_UP.count("Get-Content -LiteralPath (Resolve-TrustedClientMetadataPath $launchId)") == 2
 
 
 def test_launcher_uses_public_health_and_owned_private_browser_bootstrap() -> None:
