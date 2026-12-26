@@ -1181,7 +1181,11 @@ class CombinedTrustedHost(TrustedHostQuotaMixin):
             observed_credit_multipliers,
             paced_group_provider,
             pool_key_for_upstream,
+            quota_reset_time,
+            quota_router_fields,
+            quota_windows,
             read_overrides,
+            remaining_quota_fractions,
             resolve_credit_multiplier,
             weekly_pace_config,
         )
@@ -1299,8 +1303,7 @@ class CombinedTrustedHost(TrustedHostQuotaMixin):
                 quota_view = {}
                 windows = ()
                 pace_input = "gateway_quota_read_failed" if paced_provider else ""
-            weekly_window = next((w for w in windows if w.get("window") in {"weekly", "7d", "week"}), {})
-            short_window = next((w for w in windows if w.get("window") in {"5h", "five_hour", "five_hours"}), {})
+            weekly_window, short_window = quota_windows(windows)
             need = (quota or {}).get("need_units")
             if forecast:
                 if records is None:
@@ -1308,19 +1311,8 @@ class CombinedTrustedHost(TrustedHostQuotaMixin):
                 need = quota_reservation.task_need(records,
                     binding=binding["binding_id"], kind=task.kind, difficulty=str(task.difficulty),
                     model=binding["model_id"])["units"]["p80"]
-            def fraction(window: Mapping[str, Any]) -> float | None:
-                capacity = (window.get("capacity_units") or {}).get("low")
-                return need / capacity if type(need) in (int, float) and type(capacity) in (int, float) and capacity > 0 else None
-            def reset_time(window: Mapping[str, Any]) -> float | None:
-                raw_reset = window.get("resets_at")
-                try:
-                    return float(raw_reset) if type(raw_reset) in (int, float) else datetime.fromisoformat(
-                        raw_reset.replace("Z", "+00:00")).timestamp()
-                except (ValueError, TypeError, AttributeError, OverflowError):
-                    return None
-            short_reset = reset_time(short_window)
-            remaining = [1 - w["used_percent"] / 100 for w in windows
-                         if type(w.get("used_percent")) in (int, float) and not w.get("reset_passed")]
+            short_reset = quota_reset_time(short_window)
+            remaining = remaining_quota_fractions(windows)
             # ``binding`` carries the host's ``dispatch_block`` verdict (subscription_gateway).
             candidate = {**binding,
                          "account_refs": sorted(self._binding_account_refs(binding, connection, owner.get("groups", {}))),
@@ -1343,13 +1335,10 @@ class CombinedTrustedHost(TrustedHostQuotaMixin):
                                    "native_endpoint": binding.get("native_endpoint", "")},
                                "review_lease_provider": review_lease_provider,
                                "metadata": metadata.get(binding["model_id"], {}),
-                               "weekly_headroom": next((1 - w["used_percent"] / 100 for w in windows
-                                   if w.get("window") in {"weekly", "7d", "week"} and type(w.get("used_percent")) in (int, float)), None),
-                               "quota_headroom": min(remaining, default=None),
-                               "task_weekly_fraction": fraction(weekly_window), "task_short_fraction": fraction(short_window),
-                               "short_headroom": 1 - short_window["used_percent"] / 100 if type(short_window.get("used_percent")) in (int, float) else None,
-                               "short_resets_at": short_reset,
-                               "weekly_resets_at": reset_time(weekly_window),
+                               **quota_router_fields(
+                                   windows, weekly=weekly_window, short=short_window, need=need,
+                                   short_reset=short_reset, remaining=remaining,
+                               ),
                                "paced_provider": paced_provider,
                                # Where the weekly figure came from, or why there is none.
                                "weekly_pace_input": pace_input,
