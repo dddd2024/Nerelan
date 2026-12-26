@@ -65,6 +65,16 @@ def request(port, method, path, *, capability=None, origin=None, duplicate=False
         connection.close()
 
 
+def test_project_picker_checks_origin_and_session_before_body(authenticated_server):
+    port, _, _, actions, store = authenticated_server
+    path = "/api/projects/choose-local"
+    before = store._conn.total_changes
+    # request() supplies malformed JSON, which must not win over either guard.
+    assert request(port, "POST", path, origin="https://invalid.example")[0] == 403
+    assert request(port, "POST", path, origin=ORIGIN)[0] == 401
+    assert not actions and store._conn.total_changes == before
+
+
 @pytest.mark.parametrize("method,path", [
     ("POST", "/api/tasks/unknown/execute"), ("POST", "/api/tasks/unknown/publish"),
     ("POST", "/api/tasks"), ("POST", "/api/windows/activate"),

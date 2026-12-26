@@ -1181,7 +1181,11 @@ class CombinedTrustedHost(TrustedHostQuotaMixin):
             observed_credit_multipliers,
             paced_group_provider,
             pool_key_for_upstream,
+            quota_reset_time,
+            quota_router_fields,
+            quota_windows,
             read_overrides,
+            remaining_quota_fractions,
             resolve_credit_multiplier,
             weekly_pace_config,
         )
@@ -1299,8 +1303,7 @@ class CombinedTrustedHost(TrustedHostQuotaMixin):
                 quota_view = {}
                 windows = ()
                 pace_input = "gateway_quota_read_failed" if paced_provider else ""
-            weekly_window = next((w for w in windows if w.get("window") in {"weekly", "7d", "week"}), {})
-            short_window = next((w for w in windows if w.get("window") in {"5h", "five_hour", "five_hours"}), {})
+            weekly_window, short_window = quota_windows(windows)
             need = (quota or {}).get("need_units")
             if forecast:
                 if records is None:
@@ -1308,19 +1311,8 @@ class CombinedTrustedHost(TrustedHostQuotaMixin):
                 need = quota_reservation.task_need(records,
                     binding=binding["binding_id"], kind=task.kind, difficulty=str(task.difficulty),
                     model=binding["model_id"])["units"]["p80"]
-            def fraction(window: Mapping[str, Any]) -> float | None:
-                capacity = (window.get("capacity_units") or {}).get("low")
-                return need / capacity if type(need) in (int, float) and type(capacity) in (int, float) and capacity > 0 else None
-            def reset_time(window: Mapping[str, Any]) -> float | None:
-                raw_reset = window.get("resets_at")
-                try:
-                    return float(raw_reset) if type(raw_reset) in (int, float) else datetime.fromisoformat(
-                        raw_reset.replace("Z", "+00:00")).timestamp()
-                except (ValueError, TypeError, AttributeError, OverflowError):
-                    return None
-            short_reset = reset_time(short_window)
-            remaining = [1 - w["used_percent"] / 100 for w in windows
-                         if type(w.get("used_percent")) in (int, float) and not w.get("reset_passed")]
+            short_reset = quota_reset_time(short_window)
+            remaining = remaining_quota_fractions(windows)
             # ``binding`` carries the host's ``dispatch_block`` verdict (subscription_gateway).
             candidate = {**binding,
                          "account_refs": sorted(self._binding_account_refs(binding, connection, owner.get("groups", {}))),
@@ -1343,13 +1335,10 @@ class CombinedTrustedHost(TrustedHostQuotaMixin):
                                    "native_endpoint": binding.get("native_endpoint", "")},
                                "review_lease_provider": review_lease_provider,
                                "metadata": metadata.get(binding["model_id"], {}),
-                               "weekly_headroom": next((1 - w["used_percent"] / 100 for w in windows
-                                   if w.get("window") in {"weekly", "7d", "week"} and type(w.get("used_percent")) in (int, float)), None),
-                               "quota_headroom": min(remaining, default=None),
-                               "task_weekly_fraction": fraction(weekly_window), "task_short_fraction": fraction(short_window),
-                               "short_headroom": 1 - short_window["used_percent"] / 100 if type(short_window.get("used_percent")) in (int, float) else None,
-                               "short_resets_at": short_reset,
-                               "weekly_resets_at": reset_time(weekly_window),
+                               **quota_router_fields(
+                                   windows, weekly=weekly_window, short=short_window, need=need,
+                                   short_reset=short_reset, remaining=remaining,
+                               ),
                                "paced_provider": paced_provider,
                                # Where the weekly figure came from, or why there is none.
                                "weekly_pace_input": pace_input,
@@ -3217,6 +3206,24 @@ def _resolve_trusted_planning_sha() -> str:
     return _resolve_source_identity("REVERSE_AGENT_PLANNING_SHA")
 
 
+def _publish_launcher_client_status(metadata: Mapping[str, Any]) -> None:
+    """Give a later desktop launch a fixed, status-only view of the logon client."""
+    if not metadata.get("client_reopen_id") or not os.environ.get("REVERSE_AGENT_TASK_DB_DIR"):
+        return
+    from ..model_access.store import StoreError, _write_atomic
+
+    fields = ("task_api_url", "model_control_url", "client_ui_enabled", "client_reopen_id",
+              "client_ui_ready", "client_process_pid", "client_process_start_filetime",
+              "client_process_executable")
+    view = {key: metadata[key] for key in fields}
+    try:
+        _write_atomic(json.dumps(view).encode("utf-8"),
+                      Path.cwd() / ".platform_v1_runtime" / "Nerelan-client-status.json")
+    except (OSError, StoreError):
+        # A failed acknowledgement must leave the host and its tasks running.
+        pass
+
+
 def _wait_for_owned_serving_threads(host: Any, *, poll_interval: float = 0.1) -> None:
     """Wait while at least one serving thread owned by ``host`` is alive.
 
@@ -3232,6 +3239,9 @@ def _wait_for_owned_serving_threads(host: Any, *, poll_interval: float = 0.1) ->
         live_threads = [thread for thread in threads if thread.is_alive()]
         if not live_threads:
             return
+        client = getattr(host, "_trusted_client", None)
+        if client is not None:
+            client.poll_reopen(host._local_client_session)
         for thread in live_threads:
             thread.join(timeout=poll_interval)
 
@@ -3291,6 +3301,7 @@ def run_combined_trusted_host(*, native_goal_id: str | None = None,
             if os.environ.get("REVERSE_AGENT_AUTONOMOUS") == "1" and host._coordinator:
                 host._coordinator.start()
                 host._pool_verifier.start()
+        reopen_id = ""
         if os.environ.get("REVERSE_AGENT_TRUSTED_CLIENT_UI") == "1":
             from .trusted_client import TrustedClient
             host._trusted_client = TrustedClient(
@@ -3299,6 +3310,9 @@ def run_combined_trusted_host(*, native_goal_id: str | None = None,
                 task_api_url=host.task_api_url,
             )
             host._local_client_session.deliver(host._trusted_client.start)
+            launch_id = os.environ.get("REVERSE_AGENT_TRUSTED_CLIENT_REOPEN_ID", "")
+            if launch_id and host._trusted_client.enable_reopen(launch_id):
+                reopen_id = launch_id
         metadata = {
             "model_control_url": host.model_control_url,
             "task_api_url": host.task_api_url,
@@ -3306,6 +3320,7 @@ def run_combined_trusted_host(*, native_goal_id: str | None = None,
             "execution_authority_sha": auth_sha,
             "planning_sha": planning_sha,
             "client_ui_enabled": os.environ.get("REVERSE_AGENT_TRUSTED_CLIENT_UI") == "1",
+            "client_reopen_id": reopen_id,
             "client_process_pid": host._trusted_client.pid if getattr(host, "_trusted_client", None) else None,
             "client_ui_ready": False,
             "client_process_start_filetime": None,
@@ -3328,6 +3343,7 @@ def run_combined_trusted_host(*, native_goal_id: str | None = None,
                     metadata["client_process_pid"] = client.pid
                     metadata["client_process_start_filetime"] = client.start_filetime
                     metadata["client_process_executable"] = client.executable
+                    _publish_launcher_client_status(metadata)
                     try:
                         temporary = meta_path + ".client-status.tmp"
                         with open(temporary, "w", encoding="utf-8") as fh:

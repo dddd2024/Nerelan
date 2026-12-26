@@ -92,10 +92,28 @@ describe("Home goal thread", () => {
     expect(screen.getByTestId("thread-tool-a2").textContent).not.toContain("Repository change");
     const header = within(message).getByTestId("thread-attempt-header");
     expect(header).toHaveTextContent("OpenCode · codex-gpt-6.1-sol");
-    expect(header).toHaveTextContent("有新活动");
+    expect(header).toHaveTextContent("上次记录有活动");
     expect(screen.getByTestId("goal-state-label")).toHaveTextContent("进行中");
     // Semantic activity, never an exact wall-clock stamp.
     expect(message.textContent).not.toContain("09:41");
+  });
+
+  it("shows OpenCode tool reports as separate historical notes and the last report in the execution track", async () => {
+    const description = "Observed session-bound OpenCode stream progress";
+    const reports = ["REQUESTED", "START_REPORTED", "TERMINAL_REPORTED"] as const;
+    await mount(makeRun({ task_id: "t-active", activity: reports.map((phase, index) => ({
+      ...activity(`obs-${index}`, "DIAGNOSTIC", "Diagnostic", {
+        type: "EXECUTOR_PROGRESS", progress_kind: "stream", description, timestamp: secondsAgo(7 - index),
+      }), tool_phase: phase,
+    })) }));
+    const message = turn("t-active");
+    const expected = ["工具请求已上报", "工具启动已上报", "工具结束已上报（成败未确认）"];
+    for (const label of expected) {
+      expect(within(message).getByText(`${label} · ${description}`)).toBeInTheDocument();
+    }
+    expect(within(message).queryByTestId("thread-tool-group")).not.toBeInTheDocument();
+    expect(screen.getByTestId("execution-observation-T001")).toHaveTextContent(`${expected[2]} · ${description}`);
+    expect(screen.getByTestId("goal-state-label")).toHaveTextContent("进行中");
   });
 
   it.each([["WAITING", "等待中"], ["STALE", "疑似停滞"], ["VALIDATING", "验证中"]])(

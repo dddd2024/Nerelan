@@ -1,6 +1,7 @@
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { skipToken, useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import {
   fetchGoal,
+  fetchGoalSnapshot,
   PlatformClientError,
   fetchGoalTimeline,
   retryGoalStep,
@@ -11,6 +12,7 @@ import {
   preflightOwnerWindow,
   type QuickStartDraftInput,
   type OwnerWindowPreflightRequest,
+  type PlatformGoal,
   type PlatformGoalTimeline,
 } from "@/lib/platform-client";
 import {
@@ -77,11 +79,12 @@ export function goalRefetchInterval(status: string | undefined, failures = 0): n
   return status && GOAL_FINISHED.has(status) ? false : 10_000;
 }
 
-export function useGoal(goalId: string | undefined) {
+export function useGoal(goalId: string | undefined, view: "detail" | "snapshot" = "detail") {
   return useQuery({
-    queryKey: ["goals", goalId],
+    // The approval view must never reuse a forecast-free Home snapshot.
+    queryKey: view === "snapshot" ? ["goals", goalId, "snapshot"] : ["goals", goalId],
     queryFn: async ({ signal }) => {
-      const goal = await fetchGoal(goalId ?? "", signal);
+      const goal = await (view === "snapshot" ? fetchGoalSnapshot : fetchGoal)(goalId ?? "", signal);
       if (goal.id !== goalId) throw new Error("未找到请求的目标。");
       return goal;
     },
@@ -98,6 +101,12 @@ export function useGoal(goalId: string | undefined) {
     refetchOnWindowFocus: true,
     refetchOnReconnect: true,
   });
+}
+
+/** Complete mutation replies can seed both views without waiting for another read. */
+export function seedGoalReadCaches(queryClient: QueryClient, goal: PlatformGoal) {
+  queryClient.setQueryData(["goals", goal.id], goal);
+  queryClient.setQueryData(["goals", goal.id, "snapshot"], { ...goal, quota_fit: null });
 }
 
 const LIVE_ATTEMPT = new Set(["RUNNING", "RUNNING_FIXTURE", "VALIDATING", "PREPARING_WORKSPACE", "QUEUED"]);
@@ -127,13 +136,40 @@ export function useGoalTimeline(goalId: string | undefined) {
   });
 }
 
+const rejectedGoalRetryRevisionsKey = ["goal-step-retry-rejected-revisions"] as const;
+type RejectedGoalRetryRevisions = ReadonlyMap<string, number>;
+
+export function isGoalRetryRevisionConflict(error: unknown) {
+  return error instanceof PlatformClientError
+    && error.status === 409
+    && error.code === "goal_revision_conflict";
+}
+
+export function useRejectedGoalRetryRevision(goalId: string) {
+  // Session-only facts from explicit rejections, not a replacement for the server timeline.
+  return useQuery<RejectedGoalRetryRevisions, Error, number | undefined>({
+    queryKey: rejectedGoalRetryRevisionsKey,
+    queryFn: skipToken,
+    gcTime: Infinity,
+    select: (revisions) => revisions.get(goalId),
+  }).data;
+}
+
 export function useRetryGoalStep(goalId: string) {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: ({ planTaskId, revision, bindingRef }: { planTaskId: string; revision: number; bindingRef?: string }) =>
       retryGoalStep(goalId, planTaskId, revision, bindingRef),
+    onError: (error, { revision }) => {
+      if (!isGoalRetryRevisionConflict(error) || !Number.isSafeInteger(revision)) return;
+      // The mutation continues to own its Goal after its view is unmounted.
+      queryClient.setQueryData<RejectedGoalRetryRevisions>(rejectedGoalRetryRevisionsKey, (previous) => {
+        if (previous?.has(goalId) && previous.get(goalId)! >= revision) return previous;
+        return new Map(previous).set(goalId, revision);
+      });
+    },
     onSuccess: (goal) => {
-      queryClient.setQueryData(["goals", goal.id], goal);
+      seedGoalReadCaches(queryClient, goal);
       void queryClient.invalidateQueries({ queryKey: ["goals", goal.id] });
       void queryClient.invalidateQueries({ queryKey: ["tasks"] });
     },
@@ -165,7 +201,7 @@ function useGoalSubmission(submit: typeof startGoal) {
   return useMutation({
     mutationFn: (input: StartGoalInput) => submit(input),
     onSuccess: (goal) => {
-      queryClient.setQueryData(["goals", goal.id], goal);
+      seedGoalReadCaches(queryClient, goal);
       void queryClient.setQueryData(["goals"], (previous: unknown) => {
         const list = Array.isArray(previous) ? previous : [];
         const existing = list.findIndex((entry) => entry && entry.id === goal.id);

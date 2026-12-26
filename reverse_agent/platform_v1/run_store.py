@@ -22,15 +22,15 @@ import json
 import re
 import time
 import uuid
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from functools import wraps
 from pathlib import Path
 from threading import Event, RLock
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from .history_pagination import decode_cursor, encode_cursor, page_limit
+from .run_store_locking import _with_store_lock as _with_store_lock
 from .usage_ledger import cost_equivalent_units
 
 
@@ -72,6 +72,7 @@ TERMINAL_STATUSES = frozenset({
 VALID_EVENT_TYPES = frozenset({
     "MODEL_SELECTED",
     "MODEL_REFUSED",
+    "MODEL_UNAVAILABLE",
     "MODEL_SELECTION_FAILED",
     "DISCOVERED",
     "VALIDATED",
@@ -84,7 +85,41 @@ VALID_EVENT_TYPES = frozenset({
     "LINE_ENDINGS_NORMALIZED",
     "QUEUE_CANCELLED",
     "DESKTOP_STOP_REQUESTED",
+    "UNKNOWN",
 })
+
+# Reserved callback-owned diagnostic field; arbitrary metadata cannot impersonate it.
+REPORTED_EVENT_TYPE_KEY = "_nerelan_reported_event_type"
+MAX_REPORTED_EVENT_TYPE = 128
+
+
+def normalize_task_event_type(value: Any, *, preserve_unrecognized: bool = False) -> str:
+    """Recognize exact event codes; incomplete or malformed codes cannot imply completion.
+
+    A raw task history read may preserve an explicit unfamiliar historical code.
+    Callback writers and derived Goal/Run views use the canonical set instead.
+    """
+    if isinstance(value, str) and value.strip() and (preserve_unrecognized or value in VALID_EVENT_TYPES):
+        return value
+    return "UNKNOWN"
+
+
+def normalize_executor_callback_event(event: Mapping[str, Any]) -> tuple[str, dict[str, Any]]:
+    """Keep unknown observations and require an object-shaped metadata record."""
+    raw_type = normalize_task_event_type(event.get("type"), preserve_unrecognized=True)
+    event_type = normalize_task_event_type(raw_type)
+    raw_metadata = event.get("metadata")
+    # Neither SQLite callback path may persist non-object metadata; the
+    # readers decode it as a mapping. A list of pairs is not a mapping either.
+    metadata = dict(raw_metadata) if isinstance(raw_metadata, Mapping) else {}
+    metadata.pop(REPORTED_EVENT_TYPE_KEY, None)
+    if raw_type != event_type:
+        metadata[REPORTED_EVENT_TYPE_KEY] = (
+            raw_type if len(raw_type) <= MAX_REPORTED_EVENT_TYPE
+            else raw_type[:MAX_REPORTED_EVENT_TYPE - 1] + "…"
+        )
+    return event_type, metadata
+
 
 TRANSITION_RULES: dict[str, tuple[str, ...]] = {
     "QUEUED": (
@@ -497,22 +532,8 @@ class _LockedConnection:
             self._lock.release()
 
 
-def _with_store_lock(method):
-    """Serialize one shared SQLite connection without covering executors.
-
-    Durable helpers are private entry points called directly by
-    ``DurableExecutionService``. They must obey the same TaskStore-owned
-    connection boundary as public methods. The lock is re-entrant because
-    fenced helpers intentionally call other locked store methods after their
-    transaction commits.
-    """
-
-    @wraps(method)
-    def locked(self, *args, **kwargs):
-        with self._lock:
-            return method(self, *args, **kwargs)
-
-    return locked
+_DELIVERY_PRIVATE = ("LocalDeliveryIntent", "RefObservation", "LocalDeliveryResolution")
+_DELIVERY_RESERVED = (*_DELIVERY_PRIVATE, "LocalDelivery")
 
 
 def _row_to_task(
@@ -553,11 +574,24 @@ def _row_to_task(
         "WHERE task_id = ? ORDER BY seq ASC",
         (row["id"],),
     )]
-    evidence = [dict(r) for r in conn.execute(
-        "SELECT id, category, label, value, status, detail, raw_json_digest FROM "
-        "task_evidence WHERE task_id = ? ORDER BY seq ASC",
+    # Keep the receipt and its authority chain in one ordered SQL snapshot.
+    records = conn.execute(
+        "SELECT id,task_id,category,label,value,status,detail,raw_json_digest "
+        "FROM task_evidence WHERE task_id=? ORDER BY seq",
         (row["id"],),
-    )]
+    ).fetchall()
+    delivery = [r for r in records if r["category"] in _DELIVERY_RESERVED]
+    hidden = _DELIVERY_RESERVED
+    if delivery:
+        from .delivery_intent import authoritative_receipt
+        if authoritative_receipt(row, delivery):
+            hidden = _DELIVERY_PRIVATE
+    evidence = []
+    for record in records:
+        if record["category"] not in hidden:
+            item = dict(record)
+            del item["task_id"]
+            evidence.append(item)
     return Task(
         id=row["id"],
         title=row["title"],
@@ -1376,6 +1410,31 @@ class TaskStore(TaskStoreDurableMixin):
             self._update_task_fields(task_id, {"updated_at": _utc_now()})
             return self.get_task(task_id)
 
+    @contextmanager
+    def _validation_evidence_batch(self) -> Iterator[None]:
+        """Never expose a prefix of successful commands without the final failure."""
+        with self._lock:
+            try:
+                self._conn.execute("SAVEPOINT validation_evidence")
+                try:
+                    yield
+                    self._conn.execute("RELEASE validation_evidence")
+                except BaseException:
+                    if self._conn.in_transaction:
+                        self._conn.execute("ROLLBACK TO validation_evidence")
+                        self._conn.execute("RELEASE validation_evidence")
+                    raise
+            except sqlite3.Error as exc:
+                raise TaskStoreError("validation_evidence_persist_failed") from exc
+
+    def local_delivery_state(self, task: Task) -> str:
+        from .delivery_intent import state
+        return state(self, task)
+
+    def _reserve_local_delivery(self, task: Task, **fields: str) -> str | None:
+        from .delivery_intent import reserve
+        return reserve(self, task, **fields)
+
     def add_evidence(
         self,
         task_id: str,
@@ -1387,6 +1446,8 @@ class TaskStore(TaskStoreDurableMixin):
         detail: str = "",
         raw_json_digest: str = "",
     ) -> Task:
+        if category in _DELIVERY_RESERVED:
+            raise TaskStoreError("reserved_delivery_evidence")
         with self._lock:
             self.get_task(task_id)
             ev_id = f"ev-{task_id}-{_short_uuid()}"
@@ -1415,7 +1476,8 @@ class TaskStore(TaskStoreDurableMixin):
                             "ModelReviewInvalidOutput", "ReviewRepair",
                             "FailedAttemptTree", "ContractFixup", "FailedTreeRestored", "AttemptDisposition",
                             "TimeoutCheckAttempt", "ConflictRepairAttempt", "ConflictRepairResolution",
-                            "ConflictMergeBinding", "FunctionalContract", "LocalDraft", "LocalStart"}:
+                            "ConflictMergeBinding", "FunctionalContract", "LocalDraft", "LocalStart",
+                            "MagpieReportedCredits"}:
             raise TaskStoreError("artifact_evidence_category_invalid")
         if category == "FunctionalContract" and label != "approved_goal_checks":
             raise TaskStoreError("functional_contract_conflict")

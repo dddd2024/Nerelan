@@ -6,6 +6,7 @@ import { ErrorState } from "@/components/error-state";
 import { PageHeader, PageSurface } from "@/components/page-header";
 import type { GoalConfigurationInput, GoalPlanInput } from "@/lib/goal-continuation-operation";
 import {
+  useGoalContinuationState,
   usePlanExistingGoal,
   useSaveGoalConfiguration,
   useSaveGoalPlan,
@@ -262,18 +263,9 @@ export function ApprovalsPage() {
   const hasPendingGoals = pendingGoals.length > 0;
   const showPendingSidebar = hasPendingGoals && !requestedGoalId;
   const hasNothingToShow = !hasPendingGoals && !selectedGoalId;
-  const pending = planMutation.isPending || configurationMutation.isPending || editPlanMutation.isPending;
-  const error =
-    planMutation.error ?? configurationMutation.error ?? editPlanMutation.error ?? null;
-
-  const resetMutations = () => {
-    planMutation.reset();
-    configurationMutation.reset();
-    editPlanMutation.reset();
-  };
+  const { pending, error, beginGoalOperation } = useGoalContinuationState(selectedGoalId);
 
   const selectGoal = (goalId: string) => {
-    resetMutations();
     setSearchParams({ goal: goalId });
   };
 
@@ -388,16 +380,16 @@ export function ApprovalsPage() {
                   pending={pending}
                   error={error}
                   onSaveConfiguration={(goal, input) => {
-                    resetMutations();
+                    if (!beginGoalOperation(goal.id)) return Promise.reject(new Error("此目标仍在处理中，请稍候。"));
                     return configurationMutation.mutateAsync({ goal, input });
                   }}
                   onSavePlan={(goal, input) => {
-                    resetMutations();
+                    if (!beginGoalOperation(goal.id)) return Promise.reject(new Error("此目标仍在处理中，请稍候。"));
                     return editPlanMutation.mutateAsync({ goal, input });
                   }}
                   onPlan={() => {
-                    resetMutations();
-                    planMutation.mutate(selectedGoal);
+                    if (!beginGoalOperation(selectedGoal.id)) return;
+                    planMutation.mutate({ goal: selectedGoal });
                   }}
                 />
               )}
