@@ -231,14 +231,14 @@ class PoolMonitor:
 
     def _codex_public_observations(
         self,
-    ) -> tuple[Optional[dict[str, Any]], list[dict[str, Any]], tuple[str, str] | None]:
+    ) -> tuple[Optional[dict[str, Any]], list[dict[str, Any]], tuple[str, str] | None, bool]:
         """Use one read of the watcher for the reset and public offer views."""
         try:
             signal = self._reset_signal() or {}
         except Exception:  # noqa: BLE001
-            return None, [], None
+            return None, [], None, False
         if not isinstance(signal, Mapping):
-            return None, [], None
+            return None, [], None, False
         offer_status = signal.get("offer_status")
         leads = signal.get("offer_leads") if offer_status != "STALE" else None
         offers = [dict(lead) for lead in leads if isinstance(lead, Mapping)] if isinstance(leads, list) else []
@@ -250,9 +250,10 @@ class PoolMonitor:
             elif offer_status == "FRESH" and isinstance(leads, list) and (not leads or offers):
                 offer_source = ("FRESH", checked)
         if signal.get("state") not in {"PLAN_ONLY", "REFRESH_QUOTA"}:
-            return None, offers, offer_source
-        return {key: signal.get(key) for key in
-                ("state", "expected_reset_at", "source_url", "assumed", "announced_at")}, offers, offer_source
+            return None, offers, offer_source, False
+        reset = {key: signal.get(key) for key in
+                 ("state", "expected_reset_at", "source_url", "assumed", "announced_at")}
+        return reset, offers, offer_source, signal.get("consecutive") is True
 
     def _recent_resets(self) -> list[dict[str, Any]]:
         """Resets seen in account readings, newest first."""
@@ -300,19 +301,17 @@ class PoolMonitor:
             pace = self._weekly_pace()
         except Exception:  # noqa: BLE001 - a bad Owner file must not blank the view
             pace = None
-        codex_reset, codex_offer_leads, offer_source = self._codex_public_observations()
+        codex_reset, codex_offer_leads, offer_source, drain_consecutive = self._codex_public_observations()
         resets = self._recent_resets()
         drain_since = None
         drain_expected_at = None
         drain_assumed = True
-        drain_consecutive = False
         if (codex_reset and codex_reset.get("state") == "PLAN_ONLY"
                 and (epoch_seconds(codex_reset.get("expected_reset_at")) or 0) > now):
             # Without an announcement time routing cannot tell a renewed week either.
             drain_since = epoch_seconds(codex_reset.get("announced_at")) or now
             drain_expected_at = epoch_seconds(codex_reset.get("expected_reset_at"))
             drain_assumed = codex_reset.get("assumed") is not False
-            drain_consecutive = bool(codex_reset.get("consecutive", False))
         rows = [account_row(status, cooldown=cooldowns.get(status.account_ref), pace=pace,
                             drain_since=drain_since, drain_expected_at=drain_expected_at,
                             drain_assumed=drain_assumed, drain_consecutive=drain_consecutive,
