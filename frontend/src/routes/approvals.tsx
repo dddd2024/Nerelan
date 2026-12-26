@@ -17,7 +17,7 @@ import { cn } from "@/lib/cn";
 import { PlanSteps } from "@/components/plan-steps";
 import { goalTitle, issueRef, objectiveText } from "@/lib/goal-view";
 import { bindingLabel, executionModeLabel } from "@/lib/goal-labels";
-import type { GoalStatus, PlatformGoal } from "@/lib/platform-client";
+import { PlatformClientError, type GoalStatus, type PlatformGoal } from "@/lib/platform-client";
 
 const PENDING_STATUSES = new Set<GoalStatus>(["DRAFT", "PLANNED", "APPROVED"]);
 
@@ -252,7 +252,10 @@ export function ApprovalsPage() {
   const requestedGoalId = searchParams.get("goal") ?? "";
   const selectedGoalId = requestedGoalId || pendingGoals[0]?.id;
   const selectedGoalQuery = useGoal(selectedGoalId);
-  const selectedGoal = selectedGoalQuery.data;
+  // A denied refetch can leave the previous successful response in the query cache.
+  const readError = selectedGoalQuery.error;
+  const denied = readError instanceof PlatformClientError && (readError.status === 401 || readError.status === 403);
+  const selectedGoal = denied ? undefined : selectedGoalQuery.data;
   /*
    * `#448` §10 — the queue and the detail pane are two different states, and
    * only the combination of "no pending Goal" *and* "no Goal selected" is the
@@ -381,6 +384,12 @@ export function ApprovalsPage() {
                   onRetry={() => void selectedGoalQuery.refetch()}
                 />
               )}
+              {selectedGoalQuery.isSuccess && selectedGoal && !PENDING_STATUSES.has(selectedGoal.status) &&
+                selectedGoal.task_links?.some((link) => link.task_id) && (
+                  <Link to={`/?goal=${encodeURIComponent(selectedGoal.id)}`} className={cn(APPROVAL_SECONDARY_CLASS, "mb-3")}>
+                    查看执行记录
+                  </Link>
+                )}
               {selectedGoal && (
                 <GoalDetail
                   key={selectedGoal.id}
