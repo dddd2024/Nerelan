@@ -92,7 +92,8 @@ describe("Approvals continuation page", () => {
     );
     expect(screen.queryByTestId("approval-approve-button")).not.toBeInTheDocument();
 
-    await waitFor(() => expect(screen.getByTestId("start-bounds")).toHaveTextContent("持续运行，直到你停止"));
+    await waitFor(() => expect(screen.getByTestId("start-bounds")).toHaveTextContent("只做这一次"));
+    expect(screen.getByTestId("start-preset-continuous")).toHaveAttribute("aria-checked", "false");
     expect(screen.queryByTestId("start-preset-week")).not.toBeInTheDocument();
     await waitFor(() => expect(screen.getByTestId("start-button")).toBeEnabled());
     expect(screen.getByTestId("start-preflight")).toHaveTextContent("检查通过，可以开始。");
@@ -163,18 +164,18 @@ describe("Approvals continuation page", () => {
     await promoteInboxItem(captured.id);
 
     renderWithProviders(<ApprovalsPage />, {
-      initialEntries: [`/approvals?goal=${DEMO_GOAL_ID}`],
+      initialEntries: ["/approvals"],
     });
 
+    const pendingList = await screen.findByTestId("approval-pending-list");
+    expect(pendingList.querySelectorAll("button").length).toBeGreaterThanOrEqual(2);
+    await userEvent.click(screen.getByTestId(`approval-goal-${DEMO_GOAL_ID}`));
     await waitFor(() =>
       expect(screen.getByText("Exact criterion")).toBeInTheDocument(),
     );
     expect(screen.getByTestId("approval-plan")).toHaveTextContent(
       "Exact plan visible before approval.",
     );
-    expect(
-      screen.getByTestId("approval-pending-list").querySelectorAll("button").length,
-    ).toBeGreaterThanOrEqual(2);
   });
 
   it("keeps terminal Goals read-only and labels completion as awaiting review", async () => {

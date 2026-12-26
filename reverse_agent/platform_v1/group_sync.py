@@ -230,7 +230,9 @@ def _is_healthy_provider_accounts(
         if not windows and not unmetered_free:
             unknown_reasons.append("unknown_quota:empty_windows")
             continue
-        if windows and not account_windows(windows, entitlements):
+        ordinary_windows = account_windows(windows, entitlements, provider=str(account.get("provider") or prov_key),
+                                           account_ref=account.get("account_ref"))
+        if windows and not ordinary_windows:
             # Only informational ("aside") or single-model windows: none decides the
             # account; each model's own window is judged per model.
             any_usable = True
@@ -239,7 +241,7 @@ def _is_healthy_provider_accounts(
         numeric_windows = 0
         min_remaining: float | None = None
         # Only the account's own gating windows (not "aside", not one model's quota).
-        for w in account_windows(windows, entitlements):
+        for w in ordinary_windows:
             if not isinstance(w, Mapping) or w.get("reset_passed"):
                 continue
             if w.get("unlimited") is True:
@@ -465,12 +467,14 @@ def plan_group_sync(
         healthy, health_reason, _, health_class = provider_health[provider]
         provider_accounts = [a for a in by_provider_quotas.get(provider, ()) if isinstance(a, Mapping)]
         if (not healthy and health_reason == "quota_exhausted"
-                and any(entitled_despite_account(model_id, acct.get("windows"), entitlements, now=ref_now.timestamp())
+                and any(entitled_despite_account(model_id, acct.get("windows"), entitlements, now=ref_now.timestamp(),
+                                                 account_ref=acct.get("account_ref"))
                         for acct in provider_accounts)):
             # The model does not spend the provider's spent credits (free / rate 0, its own
             # allowance or promotion) and its own quota has room (Owner 2026-12-08).
             healthy = True
-        elif healthy and provider_accounts and all(own_window_spent(model_id, acct.get("windows"), entitlements)
+        elif healthy and provider_accounts and all(own_window_spent(model_id, acct.get("windows"), entitlements,
+                                                                    account_ref=acct.get("account_ref"))
                                                    for acct in provider_accounts):
             # The model's own quota is spent: it alone is held (review of b56a656d).
             healthy, health_reason, health_class = False, "quota_exhausted", "confirmed_unavailable"
@@ -506,7 +510,7 @@ def plan_group_sync(
             _, _, headroom, _ = provider_health.get(prov, (False, "", None, ""))
             # A member with its own quota window ranks by that window's room, not the account's.
             own_room = [_window_room(w) for acct in by_provider_quotas.get(prov, ()) if isinstance(acct, Mapping)
-                        for w in own_windows(member_id, acct.get("windows"), entitlements)]
+                        for w in own_windows(member_id, acct.get("windows"), entitlements, account_ref=acct.get("account_ref"))]
             own_room = [room for room in own_room if room is not None]
             if own_room:
                 headroom = min(own_room)
@@ -697,6 +701,41 @@ def apply_group_sync(
     atomic JSON writes for ``model_routing_overrides.json``, and ``ModelAccessStore.bind_connection_models``
     for ``opencode`` / ``codex`` / ``claude_code`` bindings.
     """
+    from ..model_access.profile_ownership import ProfileDirectoryWriter, ProfileWriterUnavailable
+
+    state_path = Path(state_path).resolve()
+    options = dict(connection_id=connection_id, executors=executors, magpie_runner=magpie_runner,
+                   sync_magpie=sync_magpie, sync_bindings=sync_bindings)
+    if store is None:
+        # Claim before the first Magpie group mutation, even when no binding
+        # file exists yet. Load the offline snapshot inside this ownership.
+        with ProfileDirectoryWriter(state_path) as writer:
+            return _apply_offline(plan, state_path, writer, **options)
+    live_path = getattr(store, "_state_path", None)
+    if live_path is None:
+        # An explicitly in-memory binding store has no directory lease, but
+        # this apply still writes the on-disk routing overrides.
+        with ProfileDirectoryWriter(state_path):
+            return _apply_group_sync(plan, state_path, store=store, **options)
+    if Path(live_path).resolve() != state_path:
+        raise ProfileWriterUnavailable("model_configuration_writer_scope_changed")
+    with store.configuration_write():
+        return _apply_group_sync(plan, state_path, store=store, **options)
+
+
+def _apply_offline(plan, state_path, writer, *, connection_id="magpie", executors=_GROUP_SYNC_EXECUTORS,
+                   magpie_runner=None, sync_magpie=True, sync_bindings=True):
+    from ..model_access.store import ModelProfileStore
+
+    profiles = (ModelProfileStore(state_path=state_path, profile_writer=writer)
+                if sync_bindings and state_path.exists() else None)
+    return _apply_group_sync(plan, state_path, connection_id=connection_id, executors=executors,
+                             magpie_runner=magpie_runner, sync_magpie=sync_magpie,
+                             sync_bindings=sync_bindings, store=profiles)
+
+
+def _apply_group_sync(plan, state_path, *, connection_id, executors, magpie_runner,
+                      sync_magpie, sync_bindings, store):
     groups = plan.get("groups") if isinstance(plan.get("groups"), Mapping) else {}
     diff = plan.get("diff") if isinstance(plan.get("diff"), Mapping) else {}
     to_sync = list(diff.get("added") or ()) + list(diff.get("updated") or ())
@@ -751,14 +790,9 @@ def apply_group_sync(
 
     # Ensure active group/<id> bindings exist for opencode, codex, and claude_code.
     bindings_created: dict[str, list[str]] = {}
-    if sync_bindings and Path(state_path).exists():
-        from ..model_access.store import ModelProfileStore
-
+    if sync_bindings and store is not None:
         active_group_ids = sorted(g for g in ov_groups if routing_group_id(g))
         if active_group_ids:
-            # A running host passes its live store: a second store on the same file
-            # would bind behind the host's back and lose the bindings on its next save.
-            store = store if store is not None else ModelProfileStore(state_path=Path(state_path))
             conn_ids = {c["connection_id"] for c in store.list_connections_public()}
             if connection_id in conn_ids:
                 for executor in executors:
@@ -794,17 +828,29 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--state-path", default=None, help="Optional model_setup_state.json path")
     args = parser.parse_args(list(argv) if argv is not None else None)
 
-    state_path = Path(args.state_path) if args.state_path else None
-    plan = run_group_sync(
-        magpie_url=args.magpie_url,
-        cache_path=Path(args.cache_path) if args.cache_path else None,
-        state_path=state_path,
-    )
-    output: dict[str, Any] = dict(plan)
+    state_path = Path(args.state_path).resolve() if args.state_path else None
+    def read_plan():
+        return run_group_sync(
+            magpie_url=args.magpie_url,
+            cache_path=Path(args.cache_path) if args.cache_path else None,
+            state_path=state_path,
+        )
+
     if args.apply:
+        from ..model_access.profile_ownership import ProfileDirectoryWriter, ProfileWriterUnavailable
         if state_path is None:
             parser.error("--apply requires --state-path")
-        output["apply"] = apply_group_sync(plan, state_path=state_path)
+        try:
+            # Read the plan and write under one owner, not from a view that
+            # may have been replaced while a different host was still live.
+            with ProfileDirectoryWriter(state_path) as writer:
+                plan = read_plan()
+                output = dict(plan, apply=_apply_offline(plan, state_path, writer))
+        except ProfileWriterUnavailable as exc:
+            parser.exit(2, f"{exc}: use the live host for sync, or apply after it exits\n")
+    else:
+        plan = read_plan()
+        output = dict(plan)
     if args.as_json:
         print(json.dumps(output, ensure_ascii=False, indent=2, sort_keys=True))
     else:

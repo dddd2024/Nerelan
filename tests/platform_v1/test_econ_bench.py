@@ -434,3 +434,93 @@ def test_workspace_entry_point_metadata_never_registers_a_plugin(tmp_path):
 
 def test_trusted_args_register_each_plugin_once():
     assert bench.trusted_pytest_args(["a.b", "c", "a.b"], ["t.py", "-q"]) == ["-p", "a.b", "-p", "c", "t.py", "-q"]
+
+
+def test_report_marks_native_completed_turns_and_host_imports_as_receipt_only(tmp_path, monkeypatch):
+    monkeypatch.setattr(bench, "BENCH_HOME", tmp_path)
+    stdout = [
+        json.dumps({"type": "turn.completed", "usage": {
+            "input_tokens": 100, "cached_input_tokens": 10, "output_tokens": 0,
+        }}),
+        json.dumps({"type": "turn.started"}),
+        json.dumps({"type": "turn.failed"}),
+    ]
+    native = {"task": "T1", "arm": "codex", "timed_out": True, **bench.codex_usage(stdout)}
+    path = bench.arm_dir("T1", "codex") / "run.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(native), encoding="utf-8")
+    host = {"task": "T1", "orchestration_mode": "single",
+            "whole_arm_accounting_coverage": "verified", "usage": {"input_units": 0},
+            "list_price_usd": None, "actual_paid_cost_usd": None}
+    bench.record("T1", "nerelan-single", host)
+    host_path = bench.arm_dir("T1", "nerelan-single") / "run.json"
+    before = {file: file.read_bytes() for file in (path, host_path)}
+    rows = {row["arm"]: row for row in bench.report()}
+    assert rows["codex"]["usage"]["input_units"] == 90
+    assert rows["codex"]["usage"]["output_units"] == 0
+    assert rows["nerelan-single"]["usage"]["input_units"] == 0
+    assert rows["nerelan-single"]["list_price_usd"] is None
+    assert rows["nerelan-single"]["actual_paid_cost_usd"] is None
+    assert all(row["usage_scope"] == "reported_receipt" for row in rows.values())
+    assert all(row["whole_arm_accounting_coverage"] == "unverified" for row in rows.values())
+    assert {file: file.read_bytes() for file in before} == before
+
+
+def test_cli_report_does_not_publish_legacy_whole_arm_metrics(tmp_path, monkeypatch):
+    from contextlib import redirect_stdout
+    from io import StringIO
+
+    monkeypatch.setattr(bench, "BENCH_HOME", tmp_path)
+    legacy = {
+        "task": "T1", "orchestration_mode": "single",
+        "usage_observation_count": 2,
+        "usage": {
+            "input_units": {"known_total": 110, "unknown_observations": 0, "total": 110},
+            "output_units": {"known_total": 0, "unknown_observations": 0, "total": 0},
+            "cost_micro_units": {"known_total": 0, "unknown_observations": 2, "total": None},
+            "reasoning_units": {"total": 17},
+        },
+        "cash_savings_fraction": 0.6, "comparable_cash_cost": True,
+        "general_savings_claim": True, "list_price_usd": None,
+    }
+    bench.record("T1", "nerelan-single", legacy)
+    path = bench.arm_dir("T1", "nerelan-single") / "run.json"
+    before = path.read_bytes()
+    out = StringIO()
+    with redirect_stdout(out):
+        assert bench.main(["report"]) == 0
+    row, = json.loads(out.getvalue())
+    assert row["whole_arm_accounting_coverage"] == "unverified"
+    assert row["usage_scope"] == "reported_receipt"
+    assert "不可相加" in row["usage_note"]
+    for field, old in legacy["usage"].items():
+        projected = row["usage"][field]
+        assert projected["total"] is None
+        assert projected.get("known_total") is None
+        assert projected.get("unknown_observations") == old.get("unknown_observations")
+        assert projected["raw_receipt_arithmetic"] == {
+            k: v for k, v in old.items() if k in ("total", "known_total")
+        }
+    assert row["cash_savings_fraction"] is None
+    assert row["comparable_cash_cost"] is False
+    assert row["general_savings_claim"] is False
+    assert row["list_price_usd"] is None
+    assert path.read_bytes() == before
+
+@pytest.mark.parametrize("amount", [0, 7, None])
+def test_imported_subtotal_is_only_receipt_arithmetic(tmp_path, monkeypatch, amount):
+    monkeypatch.setattr(bench, "BENCH_HOME", tmp_path)
+    metric = {"known_total": amount, "listed_observations_total": amount}
+    bench.record("T1", "nerelan-single", {
+        "task": "T1", "orchestration_mode": "single", "usage": {"cost_micro_units": metric},
+        "usage_note": "verified", "whole_arm_accounting_coverage": "verified",
+    })
+    path = bench.arm_dir("T1", "nerelan-single") / "run.json"
+    before = path.read_bytes()
+    row, = bench.report()
+    cost = row["usage"]["cost_micro_units"]
+    assert cost["known_total"] is cost["listed_observations_total"] is None
+    assert cost["raw_receipt_arithmetic"] == metric
+    assert row["whole_arm_accounting_coverage"] == "unverified"
+    assert "不代表现金" in row["usage_note"]
+    assert path.read_bytes() == before

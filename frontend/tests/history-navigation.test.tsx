@@ -33,10 +33,10 @@ beforeEach(async () => {
   runs = Array.from({ length: 151 }, (_, index) => ({ ...run, task_id: `history-run-${index}`, title: `History Run ${index}` }));
   vi.spyOn(client, "fetchGoals").mockResolvedValue(goals.slice(0, 3));
   vi.spyOn(client, "fetchRuns").mockResolvedValue([]);
-  vi.spyOn(client, "fetchGoal").mockImplementation(async (id) => {
+  vi.spyOn(client, "fetchGoalSnapshot").mockImplementation(async (id) => {
     const goal = goals.find((item) => item.id === id);
     if (!goal) throw new Error("Goal unavailable");
-    return goal;
+    return { ...goal, quota_fit: null };
   });
   vi.spyOn(client, "fetchGoalsPage").mockImplementation(async ({ cursor } = {}) => ({ items: cursor ? goals.slice(100) : goals.slice(0, 100), total: 151, next_cursor: cursor ? null : "older-goals" }));
   vi.spyOn(client, "fetchRunsPage").mockImplementation(async ({ cursor } = {}) => ({ items: cursor ? runs.slice(100) : runs.slice(0, 100), total: 151, next_cursor: cursor ? null : "older-runs" }));
@@ -67,12 +67,12 @@ describe("Goal history journey", () => {
     first.unmount();
     mount(url);
     expect(await screen.findByRole("heading", { name: "History Goal 150" })).toBeInTheDocument();
-    expect(client.fetchGoal).toHaveBeenCalledWith("history-goal-150", expect.any(AbortSignal));
+    expect(client.fetchGoalSnapshot).toHaveBeenCalledWith("history-goal-150", expect.any(AbortSignal));
     expect(fetch).not.toHaveBeenCalled();
   });
 
   it("rejects a mismatched selected Goal response instead of falling back", async () => {
-    vi.mocked(client.fetchGoal).mockResolvedValue(goals[0]);
+    vi.mocked(client.fetchGoalSnapshot).mockResolvedValue({ ...goals[0], quota_fit: null });
     mount("/?goal=missing-goal");
     expect(await screen.findByText("当前所选目标的执行进度暂时无法加载，请重试。")).toBeInTheDocument();
     expect(screen.queryByTestId("active-goal-stream")).not.toBeInTheDocument();

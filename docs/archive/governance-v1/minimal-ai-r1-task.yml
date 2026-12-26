@@ -1,0 +1,205 @@
+# Archived v1 form. Inactive test fixture only.
+name: Minimal AI R1 Task
+description: Candidate bounded R1 Work Item. It becomes authority only after owner/maintainer approval and immutable snapshot binding.
+title: "R1: <short task summary>"
+labels: ["r1", "work-item", "candidate"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ## Candidate R1 Work Item
+
+        Creating this Issue produces `approval_state: CANDIDATE`. It is **not execution authority**.
+
+        Path-A authority activates only after a repository owner or maintainer reviews the completed Issue and applies the `r1-approved` label. Before implementation, the executor must compute the SHA-256 digest of the normalized approved Issue body and record this immutable authority snapshot in the Draft PR body:
+
+        ```text
+        repository
+        issue_number
+        approval_state: APPROVED
+        approved_by
+        approval_event_or_time
+        body_digest_sha256
+        immutable_observation_ref
+        work_item_identity: {repository}#{issue_number}@{immutable_observation_ref}
+        target_branch
+        integration_base_ref
+        base_sha
+        exact_head_sha
+        ```
+
+        After approval, verify the approved Issue digest, target branch, integration base, and base SHA; create the fresh target branch from that exact base; then create exactly one tree-identical empty activation commit:
+
+        `git commit --allow-empty -m "chore: activate R1 work item #<issue>"`
+
+        Push that exact target branch, create the Draft PR, and record the complete snapshot with initial `exact_head_sha` equal to the empty activation commit. No product/source/test file may change before the first Draft PR snapshot exists. This bootstrap grant permits only the empty commit and never permits an arbitrary seed-file commit or history rewrite.
+
+        After each implementation push, update the permitted Draft PR body to rebind `exact_head_sha` to the new exact implementation head. Final State Gate must pass against that rebinding. A transient synchronize failure against the stale previous `exact_head_sha` is not acceptance and grants no merge authority.
+
+        Unless GitHub supplies a stronger immutable revision reference, `immutable_observation_ref` is the approved normalized Issue-body SHA-256 digest. A material Issue-body edit changes the digest, invalidates the previous snapshot, and requires owner/maintainer reapproval. Issue comments and PR comments are never authority.
+
+        Narrow R1 publication is limited to push to the exact named non-`main` branch and create/update of the exact Draft PR. It never authorizes merge, mark-ready, direct `main` push, history rewrite, tag, release, cross-repository publication, unbounded network, credentials, or operations outside the approved snapshot.
+
+  - type: dropdown
+    id: approval_state
+    attributes:
+      label: Initial approval state
+      description: A newly created Issue must remain CANDIDATE until a repository owner or maintainer applies the r1-approved label.
+      options:
+        - CANDIDATE
+    validations:
+      required: true
+
+  - type: textarea
+    id: specification
+    attributes:
+      label: Approved specification candidate
+      description: State the proposed specification or exact task goal. Owner/maintainer approval happens after Issue creation.
+      placeholder: |
+        <proposed specification or task goal>
+    validations:
+      required: true
+
+  - type: textarea
+    id: allowed_paths
+    attributes:
+      label: Allowed paths
+      description: Exact paths the approved Work Item may modify. Any unlisted path is forbidden.
+      placeholder: |
+        docs/example.md
+        tests/test_example.py
+    validations:
+      required: true
+
+  - type: textarea
+    id: forbidden_operations
+    attributes:
+      label: Forbidden operations
+      description: Defaults are listed. Add task-specific prohibitions.
+      value: |
+        direct push to main
+        force push
+        rebase or other history rewrite
+        squash
+        agent-initiated, automation-initiated, workflow-initiated, scheduled, delegated, or external-service-initiated merge or mark-ready
+        GitHub auto-merge
+        owner/maintainer manual merge or mark-ready of an R1 PR that fails any R1 final-acceptance carve-out condition
+        owner/maintainer manual merge or mark-ready of an R2/R3 PR without Path-B authorization
+        tag or release
+        cross-repository publication
+        unbounded network access
+        credentials or secrets access
+        unknown-binary execution
+        model API invocation from repository code
+        external reverse-tool invocation
+        runner dispatch
+        product source changes outside allowed paths
+        dependency changes
+        workflow changes
+        new Gate/receipt/verifier implementation
+        LangGraph runtime expansion
+        Agent Registry
+        Web console
+        Spec Kit/Open SWE/OpenHands installation
+        Trust Layer or binary-domain implementation
+    validations:
+      required: true
+
+  - type: textarea
+    id: acceptance_criteria
+    attributes:
+      label: Acceptance criteria
+      description: Concrete, independently checkable acceptance criteria.
+      placeholder: |
+        - <criterion 1>
+        - <criterion 2>
+    validations:
+      required: true
+
+  - type: textarea
+    id: required_checks
+    attributes:
+      label: Required deterministic checks
+      description: Checks that must pass on the final Draft PR head.
+      value: |
+        python -m pytest <relevant test paths> -q
+        git diff --check
+        applicable GitHub Actions checks
+    validations:
+      required: true
+
+  - type: textarea
+    id: risk_tier_justification
+    attributes:
+      label: Risk tier justification
+      description: Explain why this is bounded R1, including the narrow R1 publication exception.
+      placeholder: |
+        This task is R1 because <reason>. During Agent implementation, before independent
+        exact-head acceptance, the Agent's only network/publication operations are push to
+        the exact approved non-main branch and create/update of the exact Draft PR. The
+        Agent is not authorized to merge or mark-ready. After independent exact-head
+        acceptance, owner/maintainer manual mark-ready and merge may be permitted under
+        the R1 final-acceptance carve-out in AGENTS.md, subject to all carve-out
+        conditions. It does not perform workflow, dependency, privileged-publication,
+        unbounded-network, cross-repository, credentials, binary, secrets, destructive,
+        or history-rewrite work.
+    validations:
+      required: true
+
+  - type: checkboxes
+    id: r2_r3_boundary
+    attributes:
+      label: R2/R3 boundary acknowledgment
+      description: Network/publication outside the narrow R1 exception requires Path B.
+      options:
+        - label: I acknowledge that during Agent implementation, before independent exact-head acceptance, only push to the exact approved non-main branch and create/update of the exact Draft PR are permitted R1 network/publication operations, and the Agent is not authorized to merge or mark-ready. Any network/publication outside that narrow exception, or any workflow, dependency, binary, secrets, destructive, history-rewrite, tag, or release operation requires a bounded Path-B Decision. Agent-initiated, automation-initiated, workflow-initiated, scheduled, delegated, or external-service-initiated merge or mark-ready, GitHub auto-merge, and merge or mark-ready of R2/R3 work items require Path-B. After independent exact-head acceptance, owner/maintainer manual merge and mark-ready of this PR is permitted Path-A only when all R1 final-acceptance carve-out conditions in AGENTS.md hold.
+          required: true
+
+  - type: checkboxes
+    id: approval_snapshot_boundary
+    attributes:
+      label: Approval and immutable snapshot boundary
+      options:
+        - label: I acknowledge this Issue is CANDIDATE until a repository owner or maintainer applies r1-approved after review.
+          required: true
+        - label: I will not begin implementation until the Draft PR body records approver identity, approval event/time, normalized Issue-body SHA-256 digest, immutable_observation_ref, Work Item identity, target branch, integration base ref, base SHA, and exact_head_sha bound to the empty activation commit.
+          required: true
+        - label: I will stop and obtain reapproval if a material Issue-body edit changes the approved digest.
+          required: true
+
+  - type: checkboxes
+    id: draft_pr_boundary
+    attributes:
+      label: Draft PR and human acceptance boundary
+      options:
+        - label: The PR will remain Draft until independent audit accepts the exact head. Merge is human-controlled: a repository owner/maintainer may personally mark-ready and merge this PR after audit acceptance when all R1 final-acceptance carve-out conditions in AGENTS.md hold; otherwise merge requires a separate bounded Path-B Decision.
+          required: true
+        - label: I will not push directly to main, force push, rebase, squash, tag, or release. I will not perform agent-initiated, automation-initiated, workflow-initiated, scheduled, delegated, or external-service-initiated merge or mark-ready, and I will not use GitHub auto-merge. Owner/maintainer manual merge and mark-ready are permitted only under the R1 final-acceptance carve-out.
+          required: true
+
+  - type: input
+    id: target_branch
+    attributes:
+      label: Target branch
+      description: Exact non-main feature branch for this Work Item.
+      placeholder: codex/<workstream>-<task>
+    validations:
+      required: true
+
+  - type: input
+    id: integration_base_ref
+    attributes:
+      label: Integration base ref
+      description: Exact owner-approved repository branch that the Draft PR targets, such as main or an owner-approved planning branch.
+      placeholder: main
+    validations:
+      required: true
+
+  - type: input
+    id: base_sha
+    attributes:
+      label: Base SHA
+      description: Exact SHA of the explicitly approved integration base. Fetch and verify the named ref; do not hard-code a historical SHA.
+      placeholder: <exact approved integration-base SHA>
+    validations:
+      required: true
