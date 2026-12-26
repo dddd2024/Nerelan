@@ -986,7 +986,9 @@ export function RunsPage() {
         <section className="mb-4 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border border-ra-border/60 bg-ra-light/40 px-3 py-2 text-xs text-ra-text-secondary"
                  aria-label="目标运行筛选" data-testid="runs-goal-filter">
           <span className="min-w-0 break-words font-medium text-ra-text" title={requestedGoalId}>
-            目标：{goalScopeLabel} · 当前页 {visibleRuns.length} 条关联运行
+            目标：{goalScopeLabel} · {runsQuery.data === undefined
+              ? "当前页尚未读取"
+              : `当前页 ${visibleRuns.length} 条关联运行`}
           </span>
           <span className="text-ra-text-tertiary">仅筛选当前已加载页面，未跨页汇总</span>
           <Link to="/runs" className="underline hover:text-ra-text">查看全部运行</Link>

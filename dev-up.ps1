@@ -178,13 +178,9 @@ function Is-PortInUse([int]$port) {
 
 function Get-PortProcess([int]$port) {
   try {
-    $netstat = netstat -ano 2>$null | Select-String ":${port}\s+LISTENING"
+    $owners = @(Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort $port -State Listen -ErrorAction Stop)
+    if ($owners.Count -eq 1) { return $owners[0].OwningProcess }
   } catch { return $null }
-  if (-not $netstat) { return $null }
-  $parts = $netstat.Line.Trim() -split "\s+"
-  if ($parts.Length -ge 5) {
-    try { return [int]$parts[4] } catch {}
-  }
   return $null
 }
 
@@ -454,8 +450,55 @@ function Stop-VerifiedChild([object]$child) {
 function Test-StackHealthy {
   if (-not (Wait-ServiceReady -url "$ModelControlUrl/api/model-profiles" -attempts 8 -intervalMs 250)) { return $false }
   if (-not (Wait-ServiceReady -url "${TaskApiUrl}/api/health" -attempts 8 -intervalMs 250)) { return $false }
-  if (-not $NoBrowser -and -not (Test-TrustedClientReady)) { return $false }
-  return (Wait-ServiceReady -url "$FrontendUrl/" -attempts 8 -intervalMs 250)
+  if (-not (Wait-ServiceReady -url "$FrontendUrl/" -attempts 8 -intervalMs 250)) { return $false }
+  $launchId = [string]$runtimeState.client_reopen_id
+  if ($NoBrowser -or (Test-TrustedClientReady $launchId)) { return $true }
+  if (-not $launchId) { return $false } # Legacy receipt or headless host.
+  if (-not (Request-TrustedClientReopen $launchId)) {
+    Fail-Closed "Could not reopen the client safely. Existing services and tasks were left running. Check the launcher version and try again."
+  }
+  return $true
+}
+
+function Get-OwnedListener([int]$port, [string]$service) {
+  $children = @($runtimeState.children | Where-Object { $_.name -eq $service })
+  if ($children.Count -ne 1 -or -not (Test-RecordedChildOwned $children[0])) { return $null }
+  $job = [NerelanOwnedJob]::Open($children[0].job_name)
+  if ($job -eq [IntPtr]::Zero) { return $null }
+  $listener = $null
+  try {
+    $listener = Get-Process -Id (Get-PortProcess $port) -ErrorAction Stop
+    if ([NerelanOwnedJob]::Contains($job, $listener) -and -not $listener.HasExited) { return $listener.Id }
+  } finally {
+    if ($listener) { $listener.Dispose() }
+    [NerelanOwnedJob]::Close($job)
+  }
+}
+
+function Request-TrustedClientReopen([string]$launchId) {
+  # The signal only asks this host to open its own client. No URL or capability
+  # travels with it. Never restart the services on a missing acknowledgement.
+  try {
+    $checkout = Get-HostCheckout
+    if ($launchId -cnotmatch '^[0-9a-f]{32}$' -or $checkout.clean -ne $true -or
+        $runtimeState.checkout_tracked_clean_at_start -ne $true -or
+        $checkout.head -ne $runtimeState.checkout_revision_at_start) { return $false }
+    $meta = Get-Content -LiteralPath (Resolve-TrustedClientMetadataPath) -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($meta.client_reopen_id -cne $launchId -or -not $meta.client_ui_enabled -or
+        $meta.task_api_url -ne $TaskApiUrl -or $meta.model_control_url -ne $ModelControlUrl -or
+        $runtimeState.metadata.frontend_url -ne $FrontendUrl) { return $false }
+    $hostPid = Get-OwnedListener $TaskApiPort "combined-trusted-host"
+    if (-not $hostPid -or $hostPid -ne (Get-PortProcess $ModelControlPort) -or
+        -not (Get-OwnedListener $FrontendPort "frontend-vite")) { return $false }
+    $signal = [Threading.EventWaitHandle]::OpenExisting("Local\Nerelan-reopen-$hostPid-$launchId")
+    try { if (-not $signal.Set()) { return $false } } finally { $signal.Dispose() }
+    $until = [DateTime]::UtcNow.AddSeconds(30)
+    do {
+      Start-Sleep -Milliseconds 200
+      if (Test-TrustedClientReady $launchId) { return $true }
+    } while ([DateTime]::UtcNow -lt $until)
+  } catch { return $false }
+  return $false
 }
 
 function Resolve-TrustedClientMetadataPath {
@@ -476,9 +519,10 @@ function Resolve-TrustedClientMetadataPath {
   return (Join-Path $dir "trusted_host_meta.json")
 }
 
-function Test-TrustedClientReady {
+function Test-TrustedClientReady([string]$launchId) {
   try {
     $clientMeta = Get-Content -LiteralPath (Resolve-TrustedClientMetadataPath) -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($launchId -and $clientMeta.client_reopen_id -cne $launchId) { return $false }
     if (-not $clientMeta.client_ui_enabled -or -not $clientMeta.client_ui_ready -or -not $clientMeta.client_process_pid) { return $false }
     $clientProcess = Get-Process -Id ([int]$clientMeta.client_process_pid) -ErrorAction Stop
     if ([string]$clientProcess.StartTime.ToUniversalTime().ToFileTimeUtc() -ne [string]$clientMeta.client_process_start_filetime) { return $false }
@@ -652,7 +696,9 @@ $frontendEnv = [ordered]@{
   "VITE_INLINE_CONFIG" = "server.port=${FrontendPort};server.host=127.0.0.1;server.strictPort=true"
 }
 
+$clientReopenId = if ($NoBrowser) { "" } else { [guid]::NewGuid().ToString("N") }
 $combinedTrustedHostEnv = [ordered]@{
+  "REVERSE_AGENT_TRUSTED_CLIENT_REOPEN_ID" = $clientReopenId
   "REVERSE_AGENT_MODEL_CONTROL_HOST" = "127.0.0.1"
   "REVERSE_AGENT_MODEL_CONTROL_PORT" = [string]$ModelControlPort
   "REVERSE_AGENT_MODEL_CONTROL_ORIGIN" = $FrontendUrl
@@ -721,7 +767,7 @@ if (-not $NoBrowser) {
   $clientReady = $false
   $clientDeadline = (Get-Date).AddSeconds($TrustedClientReadySeconds)
   while ((Get-Date) -lt $clientDeadline) {
-    if (Test-TrustedClientReady) { $clientReady = $true; break }
+    if (Test-TrustedClientReady $clientReopenId) { $clientReady = $true; break }
     if ($combinedProc.HasExited) { Fail-Closed "Combined trusted host exited before the trusted client was ready" }
     Start-Sleep -Milliseconds 250
   }
@@ -771,6 +817,7 @@ $record = [ordered]@{
   open_code_model = $effectiveOpenCodeModel
   agent_cli_signature = $agentCliSignature
   client_ui_enabled = (-not [bool]$NoBrowser)
+  client_reopen_id = $clientReopenId
   client_transport_revision = "1"
   children = $persistentChildren
   metadata = [ordered]@{
