@@ -17,6 +17,8 @@
 
 [前四次真实 Codex 执行](https://github.com/dddd2024/Nerelan/issues/1925#issuecomment-8093183943)中，首次超时保留草稿，三次后续需求均经检查保存并打开试用。[第五次修复独立检查发现的漏报](https://github.com/dddd2024/Nerelan/issues/1925#issuecomment-8093308085)。隔离候选验证了[退出后清理](https://github.com/dddd2024/Nerelan/pull/2202)、[执行中重开客户端](https://github.com/dddd2024/Nerelan/pull/2206)和本地续做改需求时同步更新自动标题。生产入口与用户确认仍需单独核对。不要重发这五次任务。
 
+[文稿项目首轮配对](https://github.com/dddd2024/Nerelan/issues/1925#issuecomment-8096326332)两边均未通过独立审查。隔离实测确认，pytest 使用本次执行的临时目录后，宿主能检查相同的候选文件。保留首次保存失败和监督介入记录，勿重发任务。
+
 ## 待办候选
 
 1. 核对桌面入口是否使用受审版本。保留正在运行的服务和已有记录。
