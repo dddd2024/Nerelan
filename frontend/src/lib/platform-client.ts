@@ -609,6 +609,8 @@ export interface PlatformRunActivityEvent {
   type?: string;
   /** "text" when a live progress event is the agent speaking. */
   progress_kind?: string;
+  /** A validated historical OpenCode Server observation, not tool or attempt success. */
+  tool_phase?: "REQUESTED" | "START_REPORTED" | "TERMINAL_REPORTED";
   status?: string;
   stage?: PlatformRunStage;
   agent_id?: string;
