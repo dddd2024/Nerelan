@@ -150,7 +150,7 @@ const ACTIVITY_CATEGORIES: Record<string, { label: string; tone: RunTone }> = {
   AGENT_STARTED: { label: "Agent 开始", tone: "accent" },
   AGENT_WAITING: { label: "Agent 等待", tone: "neutral" },
   AGENT_COMPLETED: { label: "Agent 完成", tone: "neutral" },
-  DIAGNOSTIC: { label: "流活动", tone: "neutral" },
+  DIAGNOSTIC: { label: "运行记录", tone: "neutral" },
   CHECKPOINT: { label: "检查点", tone: "success" },
   RECOVERY: { label: "恢复", tone: "warning" },
   BLOCKED: { label: "阻塞", tone: "error" },
