@@ -113,12 +113,16 @@ def _task_temp_env(worktree: Path, environment: Mapping[str, str]) -> dict[str, 
             raise OSError("scratch escaped workspace")
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         raise ExecutorRuntimeError("native_task_temp_unavailable") from exc
-    result = {k: v for k, v in environment.items() if k.casefold() not in {"temp", "tmp", "tmpdir"}}
+    temp_keys = {"temp", "tmp", "tmpdir", "pytest_debug_temproot"}
+    result = {k: v for k, v in environment.items() if k.casefold() not in temp_keys}
     result.update(TEMP=str(scratch), TMP=str(scratch))
     # Test runs inside the agent leave no tool caches in the product tree. A sandboxed
     # (restricted-token) pytest creates .pytest_cache via mkdtemp with an owner-only ACL
     # the host cannot even read, which failed patch hygiene as access_error (#1830).
-    result.update(PYTEST_ADDOPTS="-p no:cacheprovider", PYTHONDONTWRITEBYTECODE="1")
+    # pytest's tmp_path is independent of cacheprovider. Keep its private
+    # directories in this attempt's scratch even if a shell overrides TEMP/TMP.
+    result.update(PYTEST_ADDOPTS="-p no:cacheprovider", PYTHONDONTWRITEBYTECODE="1",
+                  PYTEST_DEBUG_TEMPROOT=str(scratch))
     if os.name != "nt":
         result["TMPDIR"] = str(scratch)
     return result
