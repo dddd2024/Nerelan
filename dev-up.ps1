@@ -14,9 +14,11 @@
   dev-up is idempotent: repeated runs against the same RepoDir reuse a healthy
   recorded stack, repair a partial/unhealthy/config-drifted one by stopping
   only verified owned children, and fail closed when ports are held by
-  unknown processes. The runtime directory always derives from the resolved
-  RepoDir (blank RepoDir means the script directory), never from the caller's
-  working directory or a previous runtime value.
+  unknown processes. With -OpenOnly, a desktop open may start a fresh stack or
+  reuse an existing healthy stack, but must not stop previously recorded owned
+  children just to repair or reopen it. The runtime directory always derives
+  from the resolved RepoDir (blank RepoDir means the script directory), never
+  from the caller's working directory or a previous runtime value.
 
   RepoDir  = trusted service host (frontend/node_modules, .platform_v1_runtime).
   SourceDir = repository exposed to agent executors via REVERSE_AGENT_REPO_DIR.
@@ -50,7 +52,9 @@ param(
   [ValidateRange(30, 1800)]
   [int]$TrustedClientReadySeconds = 240,
   [Parameter(Mandatory = $false)]
-  [switch]$NoBrowser
+  [switch]$NoBrowser,
+  [Parameter(Mandatory = $false)]
+  [switch]$OpenOnly
 )
 
 $ErrorActionPreference = "Stop"
@@ -589,6 +593,9 @@ if (Test-Path -LiteralPath $pidFile) {
         Write-Output "dev-up: stack already running and healthy; reusing recorded runtime: ${ownedList}"
       } elseif ($ownedChildren.Count -gt 0) {
         Assert-HostCheckout $runtimeState
+        if ($OpenOnly) {
+          Fail-Closed "desktop open could not reuse the existing runtime. No existing process was stopped by this launch. Only when tasks are known to be idle, stop and restart using the original checkout and options."
+        }
         foreach ($child in $ownedChildren) {
           Write-Output "dev-up: repair: stopping recorded child $($child.name) (pid $($child.pid))"
           Stop-VerifiedChild $child
