@@ -9,6 +9,34 @@ interface EvidencePanelProps {
   evidence: EvidenceItem[];
 }
 
+const INVALID_REVIEW_OUTPUT = "ModelReviewInvalidOutput";
+const UNKNOWN_REVIEW_REASON = "未保留可识别的审查回复诊断。";
+const INVALID_REVIEW_REASONS: Readonly<Record<string, string>> = {
+  "model_review_invalid_output:response_empty": "审查没有返回内容。",
+  "model_review_invalid_output:response_too_large": "审查回复超过大小限制。",
+  "model_review_invalid_output:finish_reason_length": "审查回复还没写完就达到长度限制。",
+  "model_review_invalid_output:schema_mismatch": "审查回复缺少必要信息，或格式不符合要求。",
+  "model_review_invalid_output:not_json": "没有读到可识别的审查结果。",
+  "model_review_invalid_output:fenced_json": "审查结果被额外的代码块包住，无法读取。",
+};
+
+function invalidReviewReason(item: EvidenceItem): string {
+  // The stored diagnostic can also contain a provider reply. Only fixed local
+  // copy may reach this row, even when an old or malformed record is supplied.
+  try {
+    const parsed: unknown = JSON.parse(item.detail ?? "");
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return UNKNOWN_REVIEW_REASON;
+    const { version, evidence_kind, execution_id, reason } = parsed as Record<string, unknown>;
+    if (version === 1 && evidence_kind === INVALID_REVIEW_OUTPUT && item.label.trim() &&
+        execution_id === item.label && typeof reason === "string" && Object.hasOwn(INVALID_REVIEW_REASONS, reason)) {
+      return INVALID_REVIEW_REASONS[reason];
+    }
+  } catch {
+    // Earlier records need not have been structured.
+  }
+  return UNKNOWN_REVIEW_REASON;
+}
+
 const STATUS_STYLE: Record<EvidenceStatus, { badge: string; label: string }> = {
   pass: { badge: "border-ra-status-success/30 bg-ra-status-success/10 text-ra-status-success", label: "通过" },
   fail: { badge: "border-ra-status-error/30 bg-ra-status-error/10 text-ra-status-error", label: "失败" },
@@ -55,7 +83,7 @@ export function EvidencePanel({ evidence }: EvidencePanelProps) {
         return (
           <CollapsibleSection
             key={cat}
-            title={cat}
+            title={cat === INVALID_REVIEW_OUTPUT ? "审查回复诊断" : cat}
             defaultOpen={false}
             variant="row"
             summary={`${items.length} 项`}
@@ -63,11 +91,13 @@ export function EvidencePanel({ evidence }: EvidencePanelProps) {
             <ul className="divide-y divide-ra-border">
               {items.map((item) => (
                 <li key={item.id}>
-                  <EvidenceRow
-                    item={item}
-                    copiedId={copiedId}
-                    onCopy={(id) => setCopiedId(id)}
-                  />
+                  {cat === INVALID_REVIEW_OUTPUT ? (
+                    <p className="rounded-md border border-ra-border bg-ra-tertiary/50 p-2 text-xs text-ra-text-secondary">
+                      {invalidReviewReason(item)}
+                    </p>
+                  ) : (
+                    <EvidenceRow item={item} copiedId={copiedId} onCopy={(id) => setCopiedId(id)} />
+                  )}
                 </li>
               ))}
             </ul>
