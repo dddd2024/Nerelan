@@ -9,6 +9,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
+from .run_store_locking import _with_store_lock
+
 
 def _rs() -> Any:
     from . import run_store as rs
@@ -33,7 +35,7 @@ class TaskStoreDurableMixin:
             return PlatformControlStore(self)
         return None
 
-    @_rs()._with_store_lock
+    @_with_store_lock
     def _acquire_durable_lease(
         self,
         *,
@@ -224,7 +226,7 @@ class TaskStoreDurableMixin:
                 updated_at=row["updated_at"],
             )
 
-    @_rs()._with_store_lock
+    @_with_store_lock
     def _atomic_fenced_update(
         self,
         run_id: str,
@@ -1019,7 +1021,7 @@ class TaskStoreDurableMixin:
                 (checkpoint_db_path, _rs()._utc_now(), run_id),
             )
 
-    @_rs()._with_store_lock
+    @_with_store_lock
     def _recover_durable_lease(
         self, run_id: str, lease_owner: str,
         *, expiry_ms: int = 300000,
@@ -1417,7 +1419,7 @@ class TaskStoreDurableMixin:
                     f"reconcile_external_operation_failed:{exc}"
                 ) from exc
 
-    @_rs()._with_store_lock
+    @_with_store_lock
     def _reconcile_expired_runs(
         self,
         *,
@@ -1634,7 +1636,7 @@ class TaskStoreDurableMixin:
     # Fenced durable-path _rs().Task/business mutations
     # ------------------------------------------------------------------
 
-    @_rs()._with_store_lock
+    @_with_store_lock
     def _fenced_transition_to(
         self,
         run_id: str,
@@ -1692,7 +1694,7 @@ class TaskStoreDurableMixin:
                 f"fenced_transition_to_failed:{exc}"
             ) from exc
 
-    @_rs()._with_store_lock
+    @_with_store_lock
     def _fenced_set_changed_files(
         self,
         run_id: str,
@@ -1743,7 +1745,7 @@ class TaskStoreDurableMixin:
                 f"fenced_set_changed_files_failed:{exc}"
             ) from exc
 
-    @_rs()._with_store_lock
+    @_with_store_lock
     def _fenced_add_event(
         self,
         run_id: str,
@@ -1788,7 +1790,7 @@ class TaskStoreDurableMixin:
                 f"fenced_add_event_failed:{exc}"
             ) from exc
 
-    @_rs()._with_store_lock
+    @_with_store_lock
     def _fenced_add_evidence(
         self,
         run_id: str,
@@ -1804,6 +1806,8 @@ class TaskStoreDurableMixin:
         epoch: int,
     ) -> _rs().Task:
         """SQLite-atomic fenced add_evidence."""
+        if category in _rs()._DELIVERY_RESERVED:
+            raise _rs().TaskStoreError("reserved_delivery_evidence")
         cur = self._conn.cursor()
         try:
             cur.execute("BEGIN IMMEDIATE")
@@ -1984,7 +1988,7 @@ class TaskStoreDurableMixin:
                     f"fenced_usage_snapshot_failed:{type(exc).__name__}"
                 ) from exc
 
-    @_rs()._with_store_lock
+    @_with_store_lock
     def _fenced_classify_failure(
         self,
         run_id: str,
@@ -2051,7 +2055,7 @@ class TaskStoreDurableMixin:
                 f"fenced_classify_failure_failed:{exc}"
             ) from exc
 
-    @_rs()._with_store_lock
+    @_with_store_lock
     def _fenced_set_task_validation(
         self,
         run_id: str,
@@ -2092,7 +2096,7 @@ class TaskStoreDurableMixin:
                 f"fenced_set_task_validation_failed:{exc}"
             ) from exc
 
-    @_rs()._with_store_lock
+    @_with_store_lock
     def _fenced_terminalize(
         self,
         run_id: str,

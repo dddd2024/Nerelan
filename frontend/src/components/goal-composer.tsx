@@ -3,7 +3,7 @@ import {
   ChevronDown,
   FolderOpen,
 } from "lucide-react";
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useBindings, useExecutors } from "@/hooks/use-model-access";
 import { DesktopAssistants, useAssistantChoice } from "@/components/desktop-assistants";
 import type { DesktopAssistantStatus } from "@/lib/platform-client";
@@ -18,6 +18,8 @@ import {
 } from "@/lib/model-binding-groups";
 import { localProjects } from "@/lib/project-client";
 
+interface SavedGoal { id: string; review: boolean }
+
 interface GoalComposerProps {
   /** One-line form for the composer docked under a goal thread. */
   compact?: boolean;
@@ -26,7 +28,8 @@ interface GoalComposerProps {
   /** Changes when the Owner asks for a new goal: the text box takes focus. */
   focusKey?: unknown;
   busy: boolean;
-  onSubmit: (input: StartGoalInput) => Promise<void>;
+  onSubmit: (input: StartGoalInput) => Promise<SavedGoal | void>;
+  onSaved?: (goal: SavedGoal) => void;
 }
 
 interface GoalComposerDraft extends StartGoalInput {
@@ -37,6 +40,9 @@ interface GoalComposerDraft extends StartGoalInput {
 const MAX_TEXTAREA_HEIGHT = 192;
 const DRAFT_STORAGE_KEY = "nerelan.goal-composer.draft.v1";
 const OPERATION_ID_PATTERN = /^[A-Za-z0-9._:-]{8,160}$/;
+
+// A same-tab remount can observe the save for the exact draft it restored.
+const savingDrafts = new Map<string, ReturnType<GoalComposerProps["onSubmit"]>>();
 
 function createOperationId() {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
@@ -140,10 +146,12 @@ function persistDraft(draft: GoalComposerDraft) {
   }
 }
 
-function clearPersistedDraft() {
+function clearPersistedDraft(operationId: string) {
   if (typeof window === "undefined") return;
   try {
-    window.sessionStorage.removeItem(DRAFT_STORAGE_KEY);
+    const raw = window.sessionStorage.getItem(DRAFT_STORAGE_KEY);
+    const stored = raw ? JSON.parse(raw) as Partial<GoalComposerDraft> | null : null;
+    if (stored?.operationId === operationId) window.sessionStorage.removeItem(DRAFT_STORAGE_KEY);
   } catch {
     // A stale UI draft cannot mutate server Goal identity.
   }
@@ -158,25 +166,41 @@ function resizeObjectiveTextarea(element: HTMLTextAreaElement) {
 
 function ComposerSelect({
   wrapperClassName,
+  label,
+  id,
   children,
   ...props
-}: React.SelectHTMLAttributes<HTMLSelectElement> & { wrapperClassName?: string }) {
+}: React.SelectHTMLAttributes<HTMLSelectElement> & { wrapperClassName?: string; label?: string }) {
   return (
-    <div className={cn("relative min-w-[84px] flex-initial", wrapperClassName)}>
-      <select
-        {...props}
-        className={cn(
-          "h-9 w-full appearance-none truncate rounded-lg border border-ra-border/70 bg-ra-base/40 py-0 pl-2.5 pr-7 text-xs leading-[34px] text-ra-text",
-          "focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent disabled:opacity-60",
-          props.className,
-        )}
-      >
-        {children}
-      </select>
-      <ChevronDown
-        aria-hidden="true"
-        className="pointer-events-none absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ra-text-tertiary"
-      />
+    <div className={cn("relative flex min-w-0 flex-initial items-center gap-1.5", wrapperClassName)}>
+      {label ? (
+        <label
+          htmlFor={id}
+          className="shrink-0 text-[11px] font-medium text-ra-text-tertiary"
+        >
+          {label}
+        </label>
+      ) : null}
+      <div className="relative min-w-[84px] flex-1">
+        <select
+          id={id}
+          {...props}
+          className={cn(
+            "h-9 w-full appearance-none truncate rounded-lg border border-ra-border/70 bg-ra-base/50 py-0 pl-2.5 pr-7 text-xs leading-[34px] text-ra-text",
+            "[-webkit-appearance:none] [&::-ms-expand]:hidden",
+            "hover:border-ra-border-strong focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent disabled:opacity-60",
+            props.className,
+          )}
+          style={{ WebkitAppearance: "none", appearance: "none", ...props.style }}
+        >
+          {children}
+        </select>
+        <ChevronDown
+          aria-hidden="true"
+          data-testid="goal-composer-select-chevron"
+          className="pointer-events-none absolute right-2 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-ra-text-tertiary"
+        />
+      </div>
     </div>
   );
 }
@@ -184,12 +208,17 @@ function ComposerSelect({
 export function GoalComposer({
   busy,
   onSubmit,
+  onSaved,
   compact = false,
   assistantStatus,
   placeholder = "让 Nerelan 做点什么…",
   focusKey,
 }: GoalComposerProps) {
   const [draft, setDraft] = useState<GoalComposerDraft>(readDraft);
+  const [restoredSave, setRestoredSave] = useState(() => {
+    const promise = savingDrafts.get(draft.operationId);
+    return promise ? { operationId: draft.operationId, promise } : null;
+  });
   const [bindingTouched, setBindingTouched] = useState(false);
   const draftRef = useRef(draft);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -247,6 +276,36 @@ export function GoalComposer({
     );
   }, [isOpenCode, draft.teamMode, draft.bindingRef, modelGroups]);
 
+  const replaceDraft = useCallback((next: GoalComposerDraft, persist = true) => {
+    draftRef.current = next;
+    setDraft(next);
+    if (persist) persistDraft(next);
+  }, []);
+
+  const clearSavedDraft = useCallback((operationId: string) => {
+    const textarea = textareaRef.current;
+    if (!textarea || draftRef.current.operationId !== operationId) return false;
+    replaceDraft(freshDraft(), false);
+    textarea.style.height = "auto";
+    return true;
+  }, [replaceDraft]);
+
+  useEffect(() => {
+    if (!restoredSave) return;
+    let active = true;
+    void restoredSave.promise.then(
+      () => {
+        if (!active) return;
+        clearSavedDraft(restoredSave.operationId);
+        setRestoredSave(null);
+      },
+      () => {
+        if (active) setRestoredSave(null);
+      },
+    );
+    return () => { active = false; };
+  }, [clearSavedDraft, restoredSave]);
+
   // Auto-select the first usable executor on Home so users never hit an empty-selection error.
   useEffect(() => {
     if (!showAssistants || usableExecutors.length === 0) return;
@@ -263,7 +322,7 @@ export function GoalComposer({
       bindingRef: firstBinding?.bindingId ?? "",
       desktopChoice: true,
     });
-  }, [showAssistants, usableExecutors, allBindings, draft.desktopChoice, draft.executorKind]);
+  }, [showAssistants, usableExecutors, allBindings, draft.desktopChoice, draft.executorKind, replaceDraft]);
 
   /*
    * Default the binding to one that exists rather than to a remembered name.
@@ -274,13 +333,7 @@ export function GoalComposer({
     const usable = usableBindings[0];
     if (!usable || draftRef.current.bindingRef) return;
     replaceDraft({ ...draftRef.current, bindingRef: usable.bindingId });
-  }, [draft.teamMode, draft.executorKind, bindingTouched, bindingsQuery.data, usableBindings]);
-
-  function replaceDraft(next: GoalComposerDraft, persist = true) {
-    draftRef.current = next;
-    setDraft(next);
-    if (persist) persistDraft(next);
-  }
+  }, [draft.teamMode, draft.executorKind, bindingTouched, bindingsQuery.data, usableBindings, replaceDraft]);
 
   function editDraft(patch: Partial<GoalComposerDraft>) {
     replaceDraft({
@@ -310,11 +363,12 @@ export function GoalComposer({
   const choiceFailed = assistant.isError && (!draft.desktopChoice || draft.executorKind === assistant.variables);
   const signedOut = draft.desktopChoice && (draft.executorKind === "codex" || draft.executorKind === "claude_code")
     && assistantStatus?.[draft.executorKind] === "managed_login_unavailable";
+  const saving = busy || restoredSave?.operationId === draft.operationId;
   const ready =
     objectiveLength >= 1 && !needsAssistant &&
     repositoryReady &&
     !bindingMissing && !choiceFailed && !signedOut &&
-    !busy && !selecting;
+    !saving && !selecting;
 
   /*
    * A disabled submit button with no stated reason is a dead end: the user
@@ -326,7 +380,7 @@ export function GoalComposer({
    * The missing-binding case is deliberately not repeated here: the options
    * row already states it next to the binding field itself.
    */
-  const blockedReason = busy
+  const blockedReason = saving
     ? "正在创建目标…"
     : needsAssistant ? "请选择执行器（Codex 或 Claude Code）。"
     : objectiveLength === 0
@@ -376,7 +430,7 @@ export function GoalComposer({
 
   return (
     <form
-      className="rounded-3xl border border-ra-border/70 bg-ra-input shadow-[var(--ra-shadow-2)] transition-[border-color,box-shadow] focus-within:border-ra-border-strong"
+      className="rounded-xl border border-ra-border-strong bg-ra-input shadow-[var(--ra-shadow-1)] transition-[border-color,box-shadow] focus-within:border-ra-accent"
       onSubmit={async (event) => {
         event.preventDefault();
         if (!ready) return;
@@ -390,20 +444,26 @@ export function GoalComposer({
           ...(draftRef.current.teamMode ? { teamMode: true } : {}),
         };
 
+        if (savingDrafts.has(submitted.operationId)) return;
+        let saved: SavedGoal | void;
         try {
-          await onSubmit(submitted);
+          const promise = onSubmit(submitted);
+          savingDrafts.set(submitted.operationId, promise);
+          saved = await promise;
         } catch {
           return;
+        } finally {
+          savingDrafts.delete(submitted.operationId);
         }
 
-        if (draftRef.current.operationId !== submitted.operationId) return;
-        const next = freshDraft();
-        clearPersistedDraft();
-        replaceDraft(next, false);
-        if (textareaRef.current) textareaRef.current.style.height = "auto";
+        // Only this operation owns its persisted draft. A newer edit or
+        // another page keeps its input and location; only the live original
+        // composer may open the saved result.
+        clearPersistedDraft(submitted.operationId);
+        if (clearSavedDraft(submitted.operationId) && saved) onSaved?.(saved);
       }}
     >
-      <div className="px-2 pt-2">
+      <div className="px-3 pt-3">
         <label htmlFor="goal-objective" className="sr-only">
           描述最终目标
         </label>
@@ -424,7 +484,7 @@ export function GoalComposer({
           }}
           placeholder={placeholder}
           rows={compact ? 1 : 2}
-          className="block max-h-48 min-h-9 w-full resize-none overflow-y-auto bg-transparent px-2 py-1.5 text-[15px] leading-6 text-ra-text placeholder:text-ra-text-tertiary focus:outline-none"
+          className="block max-h-48 min-h-9 w-full resize-none overflow-y-auto bg-transparent px-2 py-2 text-[16px] leading-6 text-ra-text placeholder:text-ra-text-tertiary focus:outline-none"
         />
 
       </div>
@@ -445,13 +505,16 @@ export function GoalComposer({
           onChoose={chooseExecutor}
         />
       )}
-      <div className="flex flex-wrap items-center gap-1.5 px-2 pb-2">
+      <div className="flex flex-wrap items-center gap-2 border-t border-ra-border/60 px-3 py-2.5">
         {!compact && isOpenCode && (
           <>
             <ComposerSelect
+              id="goal-composer-model-select"
+              label="模型"
               aria-label="模型"
+              aria-describedby="goal-composer-selector-help"
               data-testid="goal-composer-model-select"
-              wrapperClassName="max-w-[180px]"
+              wrapperClassName="max-w-full sm:max-w-[260px]"
               title={activeModelGroup ? formatModelGroupLabel(activeModelGroup) : "默认"}
               disabled={busy || selecting || draft.executorKind === "deterministic_fixture"}
               value={activeModelGroup?.key ?? ""}
@@ -487,9 +550,12 @@ export function GoalComposer({
             </ComposerSelect>
             {activeModelGroup && (
               <ComposerSelect
+                id="goal-composer-provider-select"
+                label="供应商"
                 aria-label="供应商"
+                aria-describedby="goal-composer-selector-help"
                 data-testid="goal-composer-provider-select"
-                wrapperClassName="max-w-[155px]"
+                wrapperClassName="max-w-full sm:max-w-[240px]"
                 title={(() => {
                   const activeProvider = activeModelGroup.providers.find(
                     (option) => option.binding.bindingId === draft.bindingRef,
@@ -521,9 +587,12 @@ export function GoalComposer({
         )}
         {!compact && !isOpenCode && (
           <ComposerSelect
+            id="goal-composer-model-select"
+            label="模型"
             aria-label="模型"
+            aria-describedby="goal-composer-selector-help"
             data-testid="goal-composer-model-select"
-            wrapperClassName="max-w-[180px]"
+            wrapperClassName="max-w-full sm:max-w-[260px]"
             title={(() => {
               if (draft.teamMode) return "默认";
               const current = usableBindings.find((b) => b.bindingId === draft.bindingRef);
@@ -608,8 +677,8 @@ export function GoalComposer({
               : "创建并审阅目标")
           }
           className={cn(
-            "inline-flex h-9 shrink-0 items-center justify-center rounded-full transition",
-            showAssistants ? "gap-1 px-3 text-sm font-medium" : "w-9",
+            "inline-flex h-10 shrink-0 items-center justify-center rounded-lg transition",
+            showAssistants ? "gap-1.5 px-4 text-sm font-medium" : "w-10",
             ready
               ? "bg-ra-accent text-ra-base hover:bg-ra-accent-hover"
               : "bg-ra-tertiary/60 text-ra-text-tertiary",
@@ -620,6 +689,42 @@ export function GoalComposer({
         </button>
       </div>
 
+      {!compact && (
+        <p
+          id="goal-composer-selector-help"
+          data-testid="goal-composer-selector-help"
+          className="px-3 pb-2 text-[11px] leading-4 text-ra-text-tertiary [overflow-wrap:anywhere]"
+        >
+          {draft.teamMode
+            ? draft.executorKind === "deterministic_fixture"
+              ? "“默认”会自动选择执行方式与模型（多 Agent 分工）；当前模型选择器不可操作。"
+              : isOpenCode
+                ? "“默认”会自动选择执行方式与模型；选定模型后可继续选择对应供应商。"
+                : "“默认”会自动选择执行方式与模型（多 Agent 分工）。"
+            : draft.executorKind === "deterministic_fixture"
+              ? "确定性测试模式，不选择真实模型或供应商。"
+              : isOpenCode
+                ? activeModelGroup
+                  ? (() => {
+                    const provider = activeModelGroup.providers.find((option) => option.binding.bindingId === draft.bindingRef);
+                    const current = provider ? formatProviderOptionLabel(provider) : "供应商未知";
+                    return `当前：${activeModelGroup.label} · ${current}。模型列表的“免费”表示存在已确认免费的供应商；所选供应商以当前显示为准。供应商决定调用通道；“待确认免费”尚未核实，“未知”表示费用未确认，均不等于免费。`;
+                  })()
+                  : draft.bindingRef
+                    ? `当前绑定不在可用列表：${draft.bindingRef}，模型和供应商状态未知。`
+                    : "选定模型后可继续选择对应供应商。"
+                : draft.bindingRef
+                  ? (() => {
+                    const current = usableBindings.find((b) => b.bindingId === draft.bindingRef);
+                    return current
+                      ? `当前指定模型：${bindingOptionLabel(current, true)}`
+                      : `当前绑定不在可用列表：${draft.bindingRef}，模型状态未知。`;
+                  })()
+                  : draft.executorKind === "claude_code"
+                    ? "Claude Code 需要可用的模型绑定；请先选择模型。"
+                    : "“默认”使用本地 Codex CLI 的默认模型。"}
+        </p>
+      )}
       {showAssistants && selectedLocalProject?.mode === "directory" && (
         <p data-testid="non-git-directory-notice" className="px-3 pb-2 text-xs text-ra-text-tertiary">
           当前为普通文件夹（未启用 Git），不会向原目录写入 .git；Git 草稿与回滚功能需先启用 Git。

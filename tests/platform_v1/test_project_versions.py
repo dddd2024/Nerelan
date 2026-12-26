@@ -68,6 +68,9 @@ def test_unverified_save_never_becomes_the_current_version(change, tmp_path):
     store, tid, registry, root, repo, project = change
     goals = GoalService(store=store, control_store=PlatformControlStore(store))
     deliver(store, tid, root, repo, project, tmp_path / "saved")
+    # This historical unverified save predates the atomic receipt digest.
+    store._conn.execute("DELETE FROM task_evidence WHERE task_id=? AND category IN "
+                        "('LocalDeliveryIntent','RefObservation','LocalDeliveryResolution')", (tid,))
     store._conn.execute("UPDATE task_evidence SET detail=json_set(detail,'$.validations',json('[]')) "
                         "WHERE category='LocalDelivery'")
     data = project_versions(goals, registry, project.repository)
@@ -110,7 +113,8 @@ def test_continuation_keeps_only_latest_draft_visible_until_saved(change, monkey
     control.link_goal_task(followup.id, goal_revision=1, plan_task_id="T001", task_id=saved.id, dependencies=[], seq=0)
     store._conn.execute("UPDATE tasks SET status='READY_FOR_REVIEW' WHERE id=?", (saved.id,))
     store._conn.execute("UPDATE platform_goals SET status='COMPLETED' WHERE id=?", (followup.id,))
-    store.add_evidence(saved.id, category="LocalDelivery", label="saved", value="damaged", status="DELIVERED", detail="{}")
+    store._conn.execute("INSERT INTO task_evidence (id,task_id,category,label,value,status,detail,raw_json_digest) "
+                        "VALUES ('legacy',?,'LocalDelivery','saved','damaged','DELIVERED','{}','')", (saved.id,))
     after = project_versions(goals, registry, project.repository)
     assert after["unavailable"] == 1 and after["original"] is None
     assert [row["task_id"] for row in after["unfinished"]] == [unrelated.id]
