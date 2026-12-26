@@ -57,7 +57,9 @@ export function GoalReviewEditor({ goal, busy, onEditingChange, onConfigurationR
     for (const project of registeredLocalProjects) {
       if (seen.has(project.repository)) continue;
       seen.add(project.repository);
-      options.push({ value: project.repository, label: `${project.repository} · 本地项目` });
+      const cleanName = project.repoDir?.split(/[\\/]/).filter(Boolean).pop()
+        || project.repository.replace(/^local\//, "").replace(/-[0-9a-f]{12}$/i, "");
+      options.push({ value: project.repository, label: `${cleanName} · 本地项目` });
     }
     return options;
   }, [repositoriesQuery.data, registeredLocalProjects]);
@@ -161,7 +163,7 @@ export function GoalReviewEditor({ goal, busy, onEditingChange, onConfigurationR
           onChange={(event) => setDraft({ ...draft, objective: event.target.value })} disabled={busy} rows={3} /></label>
         <label className="block text-sm">执行器<select aria-label="目标执行器" className={fieldClass} value={draft.executor_kind} disabled={busy}
           onChange={(event) => { const executor = event.target.value as PlatformGoal["executor_kind"];
-            setDraft({ ...draft, executor_kind: executor, orchestration_mode: executor === "opencode" ? "sequential_team" : "single", binding_ref: "" }); }}>
+            setDraft({ ...draft, executor_kind: executor, orchestration_mode: "single", binding_ref: "" }); }}>
           <option value="deterministic_fixture">确定性测试（无模型）</option><option value="opencode">OpenCode</option><option value="codex">Codex（单任务）</option><option value="claude_code">Claude Code（单任务）</option>
         </select></label>
         {isOpenCode ? <>
@@ -181,7 +183,8 @@ export function GoalReviewEditor({ goal, busy, onEditingChange, onConfigurationR
           </select></label>
           <label className="block text-sm">协作方式<select aria-label="目标协作方式" className={fieldClass} value={draft.orchestration_mode} disabled={busy}
             onChange={(event) => setDraft({ ...draft, orchestration_mode: event.target.value as PlatformGoal["orchestration_mode"] })}>
-            {!nativeSingleOnly && <option value="sequential_team">同一任务中的多 Agent 协作</option>}<option value="single">单 Agent</option>
+            <option value="single">单 Agent</option>
+            {!nativeSingleOnly && <option value="sequential_team">同一任务中的多 Agent 协作</option>}
             <option value="agent_team">多 Agent 分工（按 Agent 团队派发）</option>
           </select></label>
           {repositoriesQuery.isError && <p role="alert">仓库列表读取失败。<button type="button" onClick={() => void repositoriesQuery.refetch()}>重试仓库列表</button></p>}

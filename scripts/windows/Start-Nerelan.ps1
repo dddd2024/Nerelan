@@ -4,9 +4,10 @@
 
 .DESCRIPTION
   Runs dev-up.ps1 from the repository root while a small "starting" window is shown, then
-  closes it once the Nerelan client window is up. dev-up reuses a healthy stack and repairs a
-  stale one (for example after the client window was closed), so a second double-click
-  reopens Nerelan. Output goes to %LOCALAPPDATA%\Nerelan\launcher.log; on failure a message
+  closes it once the Nerelan client window is up. A healthy matching stack is reused.
+  A closed client is reopened on that host. If reuse or reopening fails, open-only mode
+  reports the problem and leaves previously owned processes alone.
+  Output goes to %LOCALAPPDATA%\Nerelan\launcher.log; on failure a message
   box points to that log instead of failing silently. On the first launch of a checkout whose
   frontend dependencies are missing, it installs them once from the lockfile (npm ci); no
   other packages are installed and no model is called.
@@ -74,7 +75,7 @@ if (-not (Test-Path -LiteralPath (Join-Path $frontend "node_modules\.bin\vite.cm
 
 $process = Start-Process -FilePath "powershell.exe" -WindowStyle Hidden -PassThru `
   -RedirectStandardOutput $log -RedirectStandardError "$log.err" `
-  -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $devUp, "-RepoDir", $repoDir)
+  -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File "{0}" -RepoDir "{1}" -OpenOnly' -f $devUp, ($repoDir -replace '(\\+)$', '$1$1'))
 # Windows PowerShell 5.1 reports ExitCode as $null unless the process handle was opened.
 $null = $process.Handle
 while (-not $process.HasExited) {
@@ -92,7 +93,7 @@ if ($process.ExitCode -ne 0) {
     }
   }
   [System.Windows.Forms.MessageBox]::Show(
-    "Nerelan 启动失败（退出码 $($process.ExitCode)）。`r`n`r`n$tail`r`n`r`n完整日志：$log",
+    "Nerelan 未能打开（退出码 $($process.ExitCode)）。`r`n已有任务可能仍在运行。请先核对进度，避免重复提交。确认空闲后才能停服重启。`r`n`r`n$tail`r`n`r`n完整日志：$log",
     "Nerelan", "OK", "Error") | Out-Null
   exit $process.ExitCode
 }
