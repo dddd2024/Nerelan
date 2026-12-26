@@ -123,8 +123,7 @@ from test_goal_functional_checks import goal_checks
 from test_model_review_execution import review_setup
 from reverse_agent.platform_v1 import artifact_handoff, publication_controller
 from test_model_review_feedback import rejected, repair_and_review
-from test_supervisor_requests import state  # noqa: F401 - shared fixture (rootdir import mode)
-from test_owner_window import setup  # noqa: F401 - shared fixture (rootdir import mode)
+from test_supervisor_requests import setup, state  # noqa: F401 - paired durable fixtures (rootdir import mode)
 
 
 def artifact_publisher(setup):

@@ -1091,6 +1091,95 @@ def test_opencode_first_run_task_validation(tmp_path) -> None:
     task_after = store.get_task(task.id)
     assert task_after.validation_command_id == "git_diff_check"
     assert task_after.validation_exit_code == 0
+    assert task_after.status == "READY_FOR_REVIEW"
+    before = tuple(store._conn.iterdump())
+    dispatches = list(fake.execute_calls)
+    prepared = list(fake.prepare_calls)
+    replay = svc.resume_single(task_id=task.id, lease_owner="w2",
+        execution_authority_sha="test_authority", planning_sha="test_planning")
+    assert replay.success is True and replay.validation_exit_code == 0
+    assert replay.execution_id == outcome.execution_id
+    assert fake.execute_calls == dispatches
+    assert fake.prepare_calls == prepared
+    assert tuple(store._conn.iterdump()) == before
+
+
+@pytest.mark.parametrize("receipt", ["success", "failed", "unknown"])
+def test_native_post_validation_interrupt_refuses_unpublished_receipt(tmp_path, monkeypatch, receipt) -> None:
+    """Checkpoint acceptance alone is not a published validation result."""
+    reset_crash_seam()
+    store = _make_store(tmp_path)
+    task = store.create_task(title="post-validation-interrupt", executor_kind="opencode",
+                             orchestration_mode="single")
+    class Fake(FakeSingleExecutor):
+        def execute_role_prepared(self, prepared, *args, **kwargs):
+            result = super().execute_role_prepared(prepared, *args, **kwargs)
+            if receipt == "failed":
+                (prepared.worktree / "product.py").write_text("def hello(): pass  \n", encoding="utf-8")
+            return result
+    fake = Fake(success=receipt != "unknown")
+    svc = DurableExecutionService(store=store, router=_make_router(fake),
+        execution_authority_sha="test_authority", planning_sha="test_planning")
+    wt_dir = _init_git_worktree(tmp_path, "wt-post-validation-interrupt")
+    try:
+        if receipt == "unknown":
+            original = store._fenced_terminalize
+            def crash_before_publish(run_id, task_id, **kwargs):
+                if kwargs["terminal_status"] == "FAILED":
+                    assert store._get_durable_run(run_id).accepted_checkpoint == "POST_VALIDATION"
+                    raise _CrashSimulated()
+                return original(run_id, task_id, **kwargs)
+            with monkeypatch.context() as patch:
+                patch.setattr(store, "_fenced_terminalize", crash_before_publish)
+                with pytest.raises(_CrashSimulated):
+                    svc.execute_durable_single(task_id=task.id, workspace_root=str(wt_dir), lease_owner="w1")
+        else:
+            set_crash_after_checkpoint("POST_VALIDATION")
+            with pytest.raises(_CrashSimulated):
+                svc.execute_durable_single(task_id=task.id, workspace_root=str(wt_dir), lease_owner="w1")
+    finally:
+        reset_crash_seam()
+    run_id = store._conn.execute("SELECT run_id FROM durable_runs WHERE task_id=?", (task.id,)).fetchone()["run_id"]
+    run = store._get_durable_run(run_id)
+    assert run.accepted_checkpoint == "POST_VALIDATION"
+    if receipt == "success":
+        assert run.validation_exit_code == 0
+    elif receipt == "failed":
+        assert run.validation_exit_code is not None and run.validation_exit_code != 0
+    else:
+        assert run.validation_exit_code is None
+    raw_exit = run.validation_exit_code
+    store._conn.close()
+    store = _make_store(tmp_path)
+    _expire_and_reconcile(store, task.id)
+    assert store.get_task(task.id).status == "INTERRUPTED"
+    run = store._get_durable_run(run_id)
+    assert run.validation_exit_code == raw_exit
+    assert [cp.checkpoint_name for cp in store._get_durable_checkpoints(run_id)].count("POST_VALIDATION") == 1
+    db_before = tuple(store._conn.iterdump())
+    changes_before = store._conn.total_changes
+    wt = Path(run.worktree_path)
+    git_before = tuple(subprocess.check_output(["git", *args], cwd=wt) for args in (
+        ("rev-parse", "HEAD"), ("status", "--porcelain"), ("diff",), ("diff", "--cached")))
+    def poison(*args, **kwargs):
+        raise AssertionError("unpublished receipt must not dispatch or revalidate")
+    router = _make_router(FakeSingleExecutor())
+    monkeypatch.setattr(router, "create_executor", poison)
+    monkeypatch.setattr(LocalValidationRunner, "run", poison)
+    svc = DurableExecutionService(store=store, router=router,
+        execution_authority_sha="test_authority", planning_sha="test_planning")
+    pattern = "post_validation_saved_failure" if receipt == "failed" else "post_validation_receipt_unverified"
+    for _ in range(2):
+        with pytest.raises(DurableResumeError, match=pattern) as refusal:
+            svc.resume_single(task_id=task.id, lease_owner="w2",
+                execution_authority_sha="test_authority", planning_sha="test_planning")
+        assert f"exit={raw_exit if raw_exit is not None else 'unknown'}" in str(refusal.value)
+    assert store._get_durable_run(run_id).validation_exit_code == raw_exit
+    assert store.get_task(task.id).status == "INTERRUPTED"
+    assert store._conn.total_changes == changes_before
+    assert tuple(store._conn.iterdump()) == db_before
+    assert tuple(subprocess.check_output(["git", *args], cwd=wt) for args in (
+        ("rev-parse", "HEAD"), ("status", "--porcelain"), ("diff",), ("diff", "--cached"))) == git_before
 
 
 def test_fixture_resume_task_validation(tmp_path) -> None:

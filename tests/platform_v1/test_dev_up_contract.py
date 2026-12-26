@@ -19,7 +19,7 @@ DEV_DOWN = ROOT / "dev-down.ps1"
 _WINDOWS_PS_HOST = os.environ.get("NERELAN_TEST_POWERSHELL", "powershell")
 COMPOSER = ROOT / "frontend/src/components/new-task-composer.tsx"
 FRONTEND_TEST = ROOT / "frontend/tests/real-executor-task-plane.test.tsx"
-LAUNCHER = ROOT / "launch_reverse_agent.bat"
+LAUNCHER = ROOT / "launch_nerelan.bat"
 
 _PWSH = shutil.which(_WINDOWS_PS_HOST) or shutil.which("pwsh")
 requires_powershell = pytest.mark.skipif(
@@ -100,8 +100,17 @@ if ($onWindows) {
 }
 $env:REVERSE_AGENT_TASK_DB_DIR = ''
 $default = Resolve-TrustedClientMetadataPath
+$env:REVERSE_AGENT_TASK_DB_PATH = ''
+$runtimeState = @{ client_reopen_id='a'*32; client_metadata_external=$true }
+$reopen = Resolve-TrustedClientMetadataPath ('a'*32)
+if ((Resolve-TrustedClientMetadataPath ('b'*32)) -ne $default) { throw 'wrong launch' }
+if ((Resolve-TrustedClientMetadataPath) -ne $default) { throw 'fresh start used previous launch' }
+$env:REVERSE_AGENT_TASK_DB_PATH = 'configured.db'
+if ((Resolve-TrustedClientMetadataPath ('a'*32)) -ne $default) { throw 'overrode explicit file' }
+$env:REVERSE_AGENT_TASK_DB_DIR = Join-Path $base 'check-isolated-db'
+if ((Resolve-TrustedClientMetadataPath ('a'*32)) -ne $override) { throw 'overrode explicit directory' }
 $cwdUnchanged = [Environment]::CurrentDirectory -eq $ambientCwd
-ConvertTo-Json -Compress -InputObject @{ base = $base; repo = $repoDir; isolated = $override; relative = $relative; rootRelative = $rootRelative; driveRelative = $driveRelative; fallback = $default; cwdUnchanged = $cwdUnchanged; onWindows = $onWindows }
+ConvertTo-Json -Compress -InputObject @{ base = $base; repo = $repoDir; isolated = $override; relative = $relative; rootRelative = $rootRelative; driveRelative = $driveRelative; fallback = $default; reopen = $reopen; cwdUnchanged = $cwdUnchanged; onWindows = $onWindows }
 """.replace("__SOURCE__", source_path)
     result = _run_ps(script)
     assert result.returncode == 0, result.stdout + result.stderr
@@ -129,7 +138,8 @@ ConvertTo-Json -Compress -InputObject @{ base = $base; repo = $repoDir; isolated
         root, "check-runtime", "trusted_host_meta.json"
     )
     assert data["cwdUnchanged"] is True
-    assert "Get-Content -LiteralPath (Resolve-TrustedClientMetadataPath)" in _DEV_UP
+    assert ntpath.normpath(data["reopen"]) == ntpath.join(root, "check-runtime", "Nerelan-client-status.json")
+    assert _DEV_UP.count("Get-Content -LiteralPath (Resolve-TrustedClientMetadataPath $launchId)") == 2
 
 
 def test_launcher_uses_public_health_and_owned_private_browser_bootstrap() -> None:
@@ -140,6 +150,78 @@ def test_launcher_uses_public_health_and_owned_private_browser_bootstrap() -> No
     assert 'client_process_executable' in _DEV_UP
     assert 'client_transport_revision' in _DEV_UP
     assert '"REVERSE_AGENT_TRUSTED_CLIENT_UI"' in _DEV_UP
+
+
+@requires_windows_powershell
+def test_loopback_listener_identifies_the_process_even_with_a_foreign_address_column() -> None:
+    script = r"""
+$ErrorActionPreference = 'Stop'
+$tree = [Management.Automation.Language.Parser]::ParseFile('__FILE__', [ref]$null, [ref]$null)
+$fn = $tree.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and
+                   $n.Name -eq 'Get-PortProcess' }, $true)
+. ([scriptblock]::Create($fn.Extent.Text))
+Get-PortProcess __PORT__
+""".replace("__FILE__", str(DEV_UP).replace("'", "''"))
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        result = _run_ps(script.replace("__PORT__", str(listener.getsockname()[1])), timeout=30)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert result.stdout.strip() == str(os.getpid())
+
+
+@requires_windows_powershell
+def test_reopen_signals_only_matching_host_and_checkout(tmp_path: Path) -> None:
+    import _winapi
+    import uuid
+    from reverse_agent.platform_v1.trusted_client import TrustedClient
+
+    launch = uuid.uuid4().hex
+    client = TrustedClient(node_executable="node", frontend_url="http://127.0.0.1:4173",
+                           task_api_url="http://127.0.0.1:8766")
+    assert not client.enable_reopen("bad/name")
+    assert client.enable_reopen(launch)
+    meta = tmp_path / "trusted_host_meta.json"
+    meta.write_text(json.dumps({"client_ui_enabled": True, "client_reopen_id": launch,
+                                "task_api_url": "task", "model_control_url": "model"}))
+    script = r"""
+$ErrorActionPreference = 'Stop'
+$tree = [Management.Automation.Language.Parser]::ParseFile('__FILE__', [ref]$null, [ref]$null)
+$fn = $tree.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and
+                   $n.Name -eq 'Request-TrustedClientReopen' }, $true)
+. ([scriptblock]::Create($fn.Extent.Text))
+$FrontendUrl = 'front'; $TaskApiUrl = 'task'; $ModelControlUrl = 'model'
+$runtimeState = @{checkout_tracked_clean_at_start=$true; checkout_revision_at_start='a'*40
+                  metadata=@{frontend_url=$FrontendUrl}}
+function Resolve-TrustedClientMetadataPath { '__META__' }
+function Get-HostCheckout { @{clean=$true; head='a'*40} }
+function Get-PortProcess($port) { return __PID__ }
+function Get-OwnedListener($port,$service) {
+  if ($service -eq 'frontend-vite' -and !$frontOwned) { return $null }
+  return __PID__
+}
+function Test-TrustedClientReady($id) { return $id -eq '__ID__' }
+$frontOwned=$false
+if (Request-TrustedClientReopen '__ID__') { throw 'unowned frontend' }
+$frontOwned=$true
+if (Request-TrustedClientReopen ('b'*32)) { throw 'wrong launch' }
+$runtimeState.checkout_revision_at_start='b'*40
+if (Request-TrustedClientReopen '__ID__') { throw 'different checkout' }
+if (__VALID__) {
+  $runtimeState.checkout_revision_at_start='a'*40
+  if (-not (Request-TrustedClientReopen '__ID__')) { throw 'no acknowledgement' }
+}
+""".replace("__FILE__", str(DEV_UP).replace("'", "''")).replace("__META__", str(meta).replace("'", "''"))
+    script = script.replace("__PID__", str(os.getpid())).replace("__ID__", launch)
+    try:
+        for valid in (False, True):
+            result = _run_ps(script.replace("__VALID__", "$true" if valid else "$false"))
+            assert result.returncode == 0, result.stdout + result.stderr
+            expected = _winapi.WAIT_OBJECT_0 if valid else _winapi.WAIT_TIMEOUT
+            assert _winapi.WaitForSingleObject(client._reopen_event, 0) == expected
+            assert _winapi.WaitForSingleObject(client._reopen_event, 0) == _winapi.WAIT_TIMEOUT
+    finally:
+        client.stop()
 
 
 @requires_powershell
@@ -880,12 +962,14 @@ def _setup_stub_stack(
     return repo, env, ports
 
 
-def _run_dev_up(repo: Path, env: dict, ports: dict, timeout: int = 180) -> subprocess.CompletedProcess:
+def _run_dev_up(
+    repo: Path, env: dict, ports: dict, timeout: int = 180, *, source: Path | None = None
+) -> subprocess.CompletedProcess:
     return subprocess.run(
         [
             _WINDOWS_PS_HOST, "-NoProfile", "-ExecutionPolicy", "Bypass",
             "-File", str(DEV_UP),
-            "-RepoDir", str(repo), "-SourceDir", str(repo),
+            "-RepoDir", str(repo), "-SourceDir", str(source or repo),
             "-FrontendPort", str(ports["frontend"]),
             "-TaskApiPort", str(ports["task"]),
             "-ModelControlPort", str(ports["model"]),
@@ -962,6 +1046,83 @@ def _assert_ports_reachable(ports: dict) -> None:
 
 
 @requires_windows_powershell
+def test_checkout_revision_blocks_stale_reuse_and_config_repair(tmp_path: Path) -> None:
+    repo, env, ports = _setup_stub_stack(tmp_path)
+    source = tmp_path / "external"
+    source.mkdir()
+    env["REVERSE_AGENT_MODEL_CONTROL_LIVE"] = "0"
+    env["REVERSE_AGENT_TASK_DB_DIR"] = str(tmp_path / "task-db")
+    env["GIT_CONFIG_GLOBAL"] = str(tmp_path / "empty.gitconfig")
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    # A second PATH match must not turn git.exe into an array of command paths.
+    later_git = tmp_path / "later-git"
+    later_git.mkdir()
+    (later_git / "git.exe").touch()
+    env["PATH"] += os.pathsep + str(later_git)
+    pid_file = repo / ".platform_v1_runtime" / "devup_pids.json"
+
+    def commit(root: Path, value: str) -> str:
+        def git(*args: str) -> str:
+            return subprocess.check_output(
+                ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", *args],
+                cwd=root, env=env, text=True,
+            ).strip()
+
+        if not (root / ".git").exists():
+            git("init", "-q")
+        (root / "version.txt").write_text(value, encoding="ascii")
+        git("add", "version.txt")
+        git("commit", "-qm", value)
+        return git("rev-parse", "HEAD")
+
+    def up():
+        return _run_dev_up(repo, env, ports, source=source)
+
+    a = commit(repo, "A")
+    commit(source, "external-A")
+    try:
+        first = up()
+        assert first.returncode == 0, first
+        initial = pid_file.read_bytes()
+        for version in ("external-B", "external-C"):
+            commit(source, version)
+            reused = up()
+            assert reused.returncode == 0 and "reusing recorded runtime" in reused.stdout
+            assert pid_file.read_bytes() == initial
+
+        b = commit(repo, "B")
+        for changed_config in (False, True):
+            if changed_config:
+                (tmp_path / "stubbin" / "codex.cmd").write_text("@exit /b 1", encoding="ascii")
+            blocked = up()
+            assert blocked.returncode != 0, blocked.stdout
+            assert "checkout changed" in blocked.stdout + blocked.stderr
+            assert "reusing recorded runtime" not in blocked.stdout
+            assert pid_file.read_bytes() == initial
+            _assert_ports_reachable(ports)
+        assert json.loads(initial)["checkout_revision_at_start"] == a
+        assert json.loads(initial)["checkout_tracked_clean_at_start"] is True
+    finally:
+        assert _run_dev_down(repo, env).returncode == 0
+    _assert_ports_free(ports)
+    try:
+        fresh = up()
+        assert fresh.returncode == 0 and fresh.stdout.count("started pid=") == 2
+        record = json.loads(pid_file.read_bytes())
+        assert record["checkout_revision_at_start"] == b
+        # Simulate a healthy pre-upgrade stack without a revision receipt.
+        del record["checkout_revision_at_start"], record["checkout_tracked_clean_at_start"]
+        pid_file.write_text(json.dumps(record), encoding="utf-8")
+        legacy_bytes = pid_file.read_bytes()
+        legacy = up()
+        assert legacy.returncode == 0 and "reusing recorded runtime" in legacy.stdout
+        assert "revision UNKNOWN" in legacy.stdout and pid_file.read_bytes() == legacy_bytes
+    finally:
+        assert _run_dev_down(repo, env).returncode == 0
+    _assert_ports_free(ports)
+
+
+@requires_windows_powershell
 def test_dev_up_five_consecutive_runs_are_idempotent(tmp_path: Path) -> None:
     """Five consecutive dev-up runs: fresh start once, pure reuse four times."""
     repo, env, ports = _setup_stub_stack(tmp_path)
@@ -1007,6 +1168,67 @@ def test_dev_up_five_consecutive_runs_are_idempotent(tmp_path: Path) -> None:
     down = _run_dev_down(repo, env)
     assert down.returncode == 0, f"dev-down failed:\n{down.stdout}\n{down.stderr}"
     _assert_ports_free(ports)
+
+
+@requires_windows_powershell
+@pytest.mark.parametrize("trailing_separator", [False, True])
+def test_desktop_shortcut_passes_spaced_unicode_checkout_to_dev_up(
+    tmp_path: Path, trailing_separator: bool,
+) -> None:
+    # Run the shortcut's real process invocation, without its WinForms startup.
+    starter = ROOT / "scripts/windows/Start-Nerelan.ps1"
+    repo = tmp_path / "Nerelan repo 启动"
+    repo.mkdir()
+    dev_up = repo / "dev-up.ps1"
+    dev_up.write_text(
+        "param([Parameter(Mandatory=$true)][string]$RepoDir)\n"
+        "@{script_path=$PSCommandPath; repo_dir=$RepoDir} | ConvertTo-Json -Compress | "
+        "Set-Content -LiteralPath (Join-Path $PSScriptRoot 'received.json') -Encoding UTF8\n",
+        encoding="ascii",
+    )
+    harness = tmp_path / "shortcut-process.ps1"
+    harness.write_text(
+        r"""
+param([string]$Starter, [string]$RepoDir)
+$ErrorActionPreference = 'Stop'
+$tokens = $null; $errors = $null
+$tree = [System.Management.Automation.Language.Parser]::ParseFile(
+    $Starter, [ref]$tokens, [ref]$errors)
+if ($errors.Count) { throw 'Start-Nerelan parse failed' }
+$assignment = @($tree.EndBlock.Statements | Where-Object {
+    $_ -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+    $_.Left.Extent.Text -eq '$process' -and
+    $_.Right.PipelineElements.Count -eq 1 -and
+    $_.Right.PipelineElements[0].GetCommandName() -eq 'Start-Process'
+})
+if ($assignment.Count -ne 1) { throw 'expected one launcher child invocation' }
+$devUp = Join-Path $RepoDir 'dev-up.ps1'
+$log = Join-Path $RepoDir 'launcher.log'
+. ([scriptblock]::Create($assignment[0].Extent.Text))
+$null = $process.Handle
+if (-not $process.WaitForExit(15000)) {
+    $process.Kill()
+    throw 'launcher child timed out'
+}
+if ($process.ExitCode -ne 0) {
+    Get-Content -LiteralPath "$log.err" -ErrorAction SilentlyContinue | Write-Output
+    throw "launcher child exited $($process.ExitCode)"
+}
+""",
+        encoding="ascii",
+    )
+    repo_arg = str(repo) + ("\\" if trailing_separator else "")
+    result = subprocess.run(
+        [
+            _WINDOWS_PS_HOST, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+            "-File", str(harness), str(starter), repo_arg,
+        ],
+        capture_output=True, text=True, encoding="oem", errors="replace", timeout=30,
+    )
+    assert result.returncode == 0, f"{result.stdout}\n{result.stderr}"
+    assert json.loads((repo / "received.json").read_text(encoding="utf-8-sig")) == {
+        "script_path": str(dev_up), "repo_dir": repo_arg,
+    }
 
 
 @requires_windows_powershell

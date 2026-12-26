@@ -178,13 +178,9 @@ function Is-PortInUse([int]$port) {
 
 function Get-PortProcess([int]$port) {
   try {
-    $netstat = netstat -ano 2>$null | Select-String ":${port}\s+LISTENING"
+    $owners = @(Get-NetTCPConnection -LocalAddress 127.0.0.1 -LocalPort $port -State Listen -ErrorAction Stop)
+    if ($owners.Count -eq 1) { return $owners[0].OwningProcess }
   } catch { return $null }
-  if (-not $netstat) { return $null }
-  $parts = $netstat.Line.Trim() -split "\s+"
-  if ($parts.Length -ge 5) {
-    try { return [int]$parts[4] } catch {}
-  }
   return $null
 }
 
@@ -263,6 +259,37 @@ function Wait-ServiceReady(
     Start-Sleep -Milliseconds $intervalMs
   }
   return $false
+}
+
+function Get-HostCheckout {
+  # Observe only the launcher host. Never follow an inherited Git override or parent repo.
+  $unknown = @{ head = "UNKNOWN"; clean = $null }
+  if ($env:GIT_DIR -or $env:GIT_WORK_TREE -or $env:GIT_INDEX_FILE -or $env:GIT_COMMON_DIR) { return $unknown }
+  try {
+    if (-not (Test-Path -LiteralPath (Join-Path $repoDir ".git"))) { return $unknown }
+    $gitExe = (Get-Command git.exe -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+    if (-not $gitExe) { return $unknown }
+    $options = @("--no-optional-locks", "-C", $repoDir, "-c", "core.fsmonitor=false")
+    $root = & $gitExe @options rev-parse --is-inside-work-tree --show-prefix 2>$null
+    if ($LASTEXITCODE -ne 0 -or ($root -join "") -cne "true") { return $unknown }
+    $head = & $gitExe @options rev-parse --verify "HEAD^{commit}" 2>$null
+    if ($LASTEXITCODE -ne 0 -or $head -notmatch '^[0-9a-f]{40}$') { return $unknown }
+    $unknown.head = $head
+    $changes = & $gitExe @options status --porcelain=v1 --untracked-files=no --ignore-submodules=untracked 2>$null
+    if ($LASTEXITCODE -ne 0) { return $unknown }
+    return @{ head = $head; clean = ($null -eq $changes) }
+  } catch { return $unknown }
+}
+
+function Assert-HostCheckout($state) {
+  $checkout = Get-HostCheckout
+  $started = [string]$state.checkout_revision_at_start
+  if ($started -match '^[0-9a-f]{40}$' -and $checkout.head -ne "UNKNOWN" -and $started -ne $checkout.head) {
+    Fail-Closed "host checkout changed: started at $started, now $($checkout.head). Existing processes retained. When idle, run dev-down.ps1 then dev-up.ps1 with the same options."
+  }
+  if ($started -notmatch '^[0-9a-f]{40}$' -or $state.checkout_tracked_clean_at_start -ne $true -or !$checkout.clean) {
+    Write-Warning "dev-up: host checkout revision UNKNOWN or tracked changes present. Runtime version not verified."
+  }
 }
 
 function Write-StackSummary {
@@ -423,11 +450,58 @@ function Stop-VerifiedChild([object]$child) {
 function Test-StackHealthy {
   if (-not (Wait-ServiceReady -url "$ModelControlUrl/api/model-profiles" -attempts 8 -intervalMs 250)) { return $false }
   if (-not (Wait-ServiceReady -url "${TaskApiUrl}/api/health" -attempts 8 -intervalMs 250)) { return $false }
-  if (-not $NoBrowser -and -not (Test-TrustedClientReady)) { return $false }
-  return (Wait-ServiceReady -url "$FrontendUrl/" -attempts 8 -intervalMs 250)
+  if (-not (Wait-ServiceReady -url "$FrontendUrl/" -attempts 8 -intervalMs 250)) { return $false }
+  $launchId = [string]$runtimeState.client_reopen_id
+  if ($NoBrowser -or (Test-TrustedClientReady $launchId)) { return $true }
+  if (-not $launchId) { return $false } # Legacy receipt or headless host.
+  if (-not (Request-TrustedClientReopen $launchId)) {
+    Fail-Closed "Could not reopen the client safely. Existing services and tasks were left running. Check the launcher version and try again."
+  }
+  return $true
 }
 
-function Resolve-TrustedClientMetadataPath {
+function Get-OwnedListener([int]$port, [string]$service) {
+  $children = @($runtimeState.children | Where-Object { $_.name -eq $service })
+  if ($children.Count -ne 1 -or -not (Test-RecordedChildOwned $children[0])) { return $null }
+  $job = [NerelanOwnedJob]::Open($children[0].job_name)
+  if ($job -eq [IntPtr]::Zero) { return $null }
+  $listener = $null
+  try {
+    $listener = Get-Process -Id (Get-PortProcess $port) -ErrorAction Stop
+    if ([NerelanOwnedJob]::Contains($job, $listener) -and -not $listener.HasExited) { return $listener.Id }
+  } finally {
+    if ($listener) { $listener.Dispose() }
+    [NerelanOwnedJob]::Close($job)
+  }
+}
+
+function Request-TrustedClientReopen([string]$launchId) {
+  # The signal only asks this host to open its own client. No URL or capability
+  # travels with it. Never restart the services on a missing acknowledgement.
+  try {
+    $checkout = Get-HostCheckout
+    if ($launchId -cnotmatch '^[0-9a-f]{32}$' -or $checkout.clean -ne $true -or
+        $runtimeState.checkout_tracked_clean_at_start -ne $true -or
+        $checkout.head -ne $runtimeState.checkout_revision_at_start) { return $false }
+    $meta = Get-Content -LiteralPath (Resolve-TrustedClientMetadataPath $launchId) -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($meta.client_reopen_id -cne $launchId -or -not $meta.client_ui_enabled -or
+        $meta.task_api_url -ne $TaskApiUrl -or $meta.model_control_url -ne $ModelControlUrl -or
+        $runtimeState.metadata.frontend_url -ne $FrontendUrl) { return $false }
+    $hostPid = Get-OwnedListener $TaskApiPort "combined-trusted-host"
+    if (-not $hostPid -or $hostPid -ne (Get-PortProcess $ModelControlPort) -or
+        -not (Get-OwnedListener $FrontendPort "frontend-vite")) { return $false }
+    $signal = [Threading.EventWaitHandle]::OpenExisting("Local\Nerelan-reopen-$hostPid-$launchId")
+    try { if (-not $signal.Set()) { return $false } } finally { $signal.Dispose() }
+    $until = [DateTime]::UtcNow.AddSeconds(30)
+    do {
+      Start-Sleep -Milliseconds 200
+      if (Test-TrustedClientReady $launchId) { return $true }
+    } while ([DateTime]::UtcNow -lt $until)
+  } catch { return $false }
+  return $false
+}
+
+function Resolve-TrustedClientMetadataPath([string]$forLaunch) {
   # The actual TrustedHost writes its metadata under TASK_DB_DIR when that
   # trusted override is set; dev-up's own PID log stays under repo runtime.
   $dir = $script:runtimeDir
@@ -441,13 +515,20 @@ function Resolve-TrustedClientMetadataPath {
     } finally {
       [Environment]::CurrentDirectory = $priorCwd
     }
+  } elseif ($forLaunch -and $runtimeState.client_reopen_id -ceq $forLaunch -and
+      $runtimeState.client_metadata_external -eq $true -and
+      [string]::IsNullOrWhiteSpace($env:REVERSE_AGENT_TASK_DB_PATH)) {
+    # Explorer does not inherit the logon host's private environment. Only
+    # consult this launcher's status for the already-owned, matching launch.
+    return (Join-Path $dir "Nerelan-client-status.json")
   }
   return (Join-Path $dir "trusted_host_meta.json")
 }
 
-function Test-TrustedClientReady {
+function Test-TrustedClientReady([string]$launchId) {
   try {
-    $clientMeta = Get-Content -LiteralPath (Resolve-TrustedClientMetadataPath) -Raw -Encoding UTF8 | ConvertFrom-Json
+    $clientMeta = Get-Content -LiteralPath (Resolve-TrustedClientMetadataPath $launchId) -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($launchId -and $clientMeta.client_reopen_id -cne $launchId) { return $false }
     if (-not $clientMeta.client_ui_enabled -or -not $clientMeta.client_ui_ready -or -not $clientMeta.client_process_pid) { return $false }
     $clientProcess = Get-Process -Id ([int]$clientMeta.client_process_pid) -ErrorAction Stop
     if ([string]$clientProcess.StartTime.ToUniversalTime().ToFileTimeUtc() -ne [string]$clientMeta.client_process_start_filetime) { return $false }
@@ -552,10 +633,12 @@ if (Test-Path -LiteralPath $pidFile) {
         foreach ($child in $ownedChildren) {
           if (-not (Test-RecordedChildOwned $child)) { Fail-Closed "recorded job/keeper identity changed before reuse" }
         }
+        Assert-HostCheckout $runtimeState
         $stackReused = $true
         $ownedList = ($ownedChildren | ForEach-Object { "$($_.name) (pid $($_.pid))" }) -join ", "
         Write-Output "dev-up: stack already running and healthy; reusing recorded runtime: ${ownedList}"
       } elseif ($ownedChildren.Count -gt 0) {
+        Assert-HostCheckout $runtimeState
         foreach ($child in $ownedChildren) {
           Write-Output "dev-up: repair: stopping recorded child $($child.name) (pid $($child.pid))"
           Stop-VerifiedChild $child
@@ -601,6 +684,7 @@ $modelControlEnv = [ordered]@{
   "REVERSE_AGENT_MODEL_CONTROL_HOST" = "127.0.0.1"
   "REVERSE_AGENT_MODEL_CONTROL_PORT" = [string]$ModelControlPort
   "REVERSE_AGENT_MODEL_CONTROL_ORIGIN" = $FrontendUrl
+  "REVERSE_AGENT_MODEL_CONTROL_LIVE" = $(if ($null -ne $env:REVERSE_AGENT_MODEL_CONTROL_LIVE) { $env:REVERSE_AGENT_MODEL_CONTROL_LIVE } else { "1" })
 }
 
 $taskApiEnv = [ordered]@{
@@ -618,10 +702,13 @@ $frontendEnv = [ordered]@{
   "VITE_INLINE_CONFIG" = "server.port=${FrontendPort};server.host=127.0.0.1;server.strictPort=true"
 }
 
+$clientReopenId = if ($NoBrowser) { "" } else { [guid]::NewGuid().ToString("N") }
 $combinedTrustedHostEnv = [ordered]@{
+  "REVERSE_AGENT_TRUSTED_CLIENT_REOPEN_ID" = $clientReopenId
   "REVERSE_AGENT_MODEL_CONTROL_HOST" = "127.0.0.1"
   "REVERSE_AGENT_MODEL_CONTROL_PORT" = [string]$ModelControlPort
   "REVERSE_AGENT_MODEL_CONTROL_ORIGIN" = $FrontendUrl
+  "REVERSE_AGENT_MODEL_CONTROL_LIVE" = $(if ($null -ne $env:REVERSE_AGENT_MODEL_CONTROL_LIVE) { $env:REVERSE_AGENT_MODEL_CONTROL_LIVE } else { "1" })
   "REVERSE_AGENT_TASK_SERVICE_HOST" = "127.0.0.1"
   "REVERSE_AGENT_TASK_SERVICE_PORT" = [string]$TaskApiPort
   "REVERSE_AGENT_TASK_SERVICE_ORIGIN" = $FrontendUrl
@@ -642,6 +729,7 @@ $combinedTrustedHostEnv = [ordered]@{
   "PYTHONFAULTHANDLER" = "1"
 }
 
+$checkoutBefore = Get-HostCheckout
 $combinedProc = Start-ServiceProcess `
   -name "combined-trusted-host" `
   -cmd $py -serviceArgs @("-m", "reverse_agent.platform_v1.trusted_host") `
@@ -685,7 +773,7 @@ if (-not $NoBrowser) {
   $clientReady = $false
   $clientDeadline = (Get-Date).AddSeconds($TrustedClientReadySeconds)
   while ((Get-Date) -lt $clientDeadline) {
-    if (Test-TrustedClientReady) { $clientReady = $true; break }
+    if (Test-TrustedClientReady $clientReopenId) { $clientReady = $true; break }
     if ($combinedProc.HasExited) { Fail-Closed "Combined trusted host exited before the trusted client was ready" }
     Start-Sleep -Milliseconds 250
   }
@@ -714,13 +802,29 @@ $persistentChildren = foreach ($child in $script:startedChildren) {
   }
 }
 
+# This describes the checkout at startup, not a binary or an execution authority.
+$checkoutAfter = Get-HostCheckout
+$revision = "UNKNOWN"
+$trackedClean = $null
+if ($checkoutBefore.head -ne "UNKNOWN" -and $checkoutBefore.head -eq $checkoutAfter.head -and
+    $null -ne $checkoutBefore.clean -and $null -ne $checkoutAfter.clean) {
+  $trackedClean = $checkoutBefore.clean -and $checkoutAfter.clean
+  if ($trackedClean) { $revision = $checkoutBefore.head }
+}
+if ($revision -eq "UNKNOWN") {
+  Write-Warning "dev-up: host checkout revision UNKNOWN at startup."
+}
 $record = [ordered]@{
+  checkout_revision_at_start = $revision
+  checkout_tracked_clean_at_start = $trackedClean
   created_at = (Get-Date -Format o)
   repo_dir = $repoDir
   source_dir = $sourceDir
   open_code_model = $effectiveOpenCodeModel
   agent_cli_signature = $agentCliSignature
   client_ui_enabled = (-not [bool]$NoBrowser)
+  client_reopen_id = $clientReopenId
+  client_metadata_external = -not [string]::IsNullOrWhiteSpace($env:REVERSE_AGENT_TASK_DB_DIR)
   client_transport_revision = "1"
   children = $persistentChildren
   metadata = [ordered]@{
