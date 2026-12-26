@@ -105,6 +105,25 @@ def test_real_child_scoped_temp_and_product_detection(repository, tmp_path, kind
     assert [f["path"] for f in _collect_product_diff(prepared.worktree)] == (["product.txt"] if edit else [])
 
 
+def test_pytest_tmp_path_stays_in_native_scratch_after_shell_changes_temp(repository):
+    repo, _ = repository
+    env = _task_temp_env(repo, dict(os.environ))
+    scratch = Path(env["TEMP"])
+    # A real Windows task redirected TEMP here. pytest-of-<user> then had
+    # an owner-only ACL that blocked the host's pre-delivery snapshot.
+    other = repo / ".pytest_cache" / "tmp"
+    other.mkdir(parents=True)
+    env.update(TEMP=str(other), TMP=str(other), TMPDIR=str(other),
+               PYTEST_DISABLE_PLUGIN_AUTOLOAD="1")
+    (repo / "test_project.py").write_text(
+        "def test_tmp(tmp_path):\n"
+        f"    assert tmp_path.is_relative_to({str(scratch)!r})\n", encoding="utf-8")
+    run = subprocess.run([sys.executable, "-m", "pytest", "-q", "test_project.py"],
+                         cwd=repo, env=env, capture_output=True, text=True, timeout=60)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert not list(other.iterdir())
+
+
 def test_plain_directory_for_read_only_planner_gets_scoped_temp(tmp_path):
     plain = tmp_path / "plain"
     plain.mkdir()

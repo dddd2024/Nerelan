@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from .run_store import TaskStore, TaskStoreError
+from .run_store import TaskStore, TaskStoreError, normalize_executor_callback_event
 
 
 def _de() -> Any:
@@ -263,13 +263,14 @@ class _DurableFencedCallback:
             self._forward(task_id, event)
             return
         try:
+            event_type, metadata = normalize_executor_callback_event(event)
             self._store._fenced_add_event(
                 self._run_id, self._task_id,
-                event_type=event.get("type", "EXECUTOR_FINISHED"),
+                event_type=event_type,
                 title=event.get("title", "Executor event"),
                 description=event.get("description", ""),
                 raw_log=event.get("raw_log", ""),
-                metadata=event.get("metadata"),
+                metadata=metadata,
                 owner=self._owner,
                 epoch=self._epoch,
             )

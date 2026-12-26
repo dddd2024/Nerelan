@@ -182,6 +182,14 @@ export function AgentTeamEditor({ bindings }: AgentTeamEditorProps) {
                         </option>
                       ))}
                     </select>
+                    {draft[role] ? (
+                      <p className="mt-1 break-all text-[11px] leading-4 text-ra-text-secondary">
+                        当前：{(() => {
+                          const selected = bindings.find((item) => item.bindingId === draft[role]);
+                          return selected ? `${selected.name} · ${selected.executorId} · ${selected.modelId}` : draft[role];
+                        })()}
+                      </p>
+                    ) : null}
                   </dd>
                 </div>
               );

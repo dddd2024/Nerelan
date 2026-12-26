@@ -20,7 +20,9 @@ it("assigns team roles to saved bindings and persists the roster", async () => {
     expect(screen.getByLabelText(`${label}的模型绑定`)).toBeInTheDocument();
   }
   await waitFor(() => expect(screen.getByLabelText("简单任务的模型绑定")).toBeEnabled());
+  await user.click(screen.getByText("高级：手动指定每个角色"));
   await user.selectOptions(screen.getByLabelText("简单任务的模型绑定"), target.bindingId);
+  expect(screen.getByText(`当前：${target.name} · ${target.executorId} · ${target.modelId}`, { exact: true })).toBeVisible();
   expect(save).toBeEnabled();
   await user.click(save);
 
