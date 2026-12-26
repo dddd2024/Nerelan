@@ -19,7 +19,7 @@ __all__ = [
 
 
 # Preserve attributes previously populated by importing the profile store.
-_STORE_SUBMODULES = frozenset({"http_safe", "magpie", "os_vault", "store"})
+_STORE_SUBMODULES = frozenset({"http_safe", "magpie", "os_vault", "profile_ownership", "store"})
 
 
 def __getattr__(name: str):

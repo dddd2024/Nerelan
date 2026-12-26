@@ -5,7 +5,7 @@ import pytest
 
 from test_owner_window import setup
 from test_task_diff import git
-from reverse_agent.platform_v1 import goal_service, local_drafts, owner_window
+from reverse_agent.platform_v1 import durable_execution, goal_service, local_drafts, owner_window
 from reverse_agent.platform_v1.repository_preparation import prepare_linked_worktree
 from reverse_agent.platform_v1.repository_workspace import register_project_workspace
 from reverse_agent.platform_v1.run_store import TaskStoreError
@@ -24,6 +24,8 @@ def active(setup, tmp_path, monkeypatch):
     base = git(repo, "rev-parse", "HEAD")
     for module in (owner_window, goal_service):
         monkeypatch.setattr(module, "repository_base", lambda _: base)
+        monkeypatch.setattr(module, "resolve_repository_workspace",
+                            lambda _: SimpleNamespace(repository="owner/repo", repo_dir=repo))
     registry = tmp_path / "projects.json"
     register_project_workspace(registry, repository="owner/repo", repo_dir=repo, mode="local")
     monkeypatch.setenv("REVERSE_AGENT_PROJECT_REGISTRY", str(registry))
@@ -50,8 +52,12 @@ def active(setup, tmp_path, monkeypatch):
     store._set_worktree_identity(lease.run_id, str(wt), base, owner, lease.epoch)
     store._conn.execute("UPDATE durable_runs SET repository_base_sha=? WHERE run_id=?", (base, lease.run_id))
     store._conn.execute("UPDATE tasks SET status='RUNNING' WHERE id=?", (tid,))
-    store._record_external_operation(operation_key="single-exec-" + tid, idempotency_key="exec-once",
-        request_digest="digest", run_id=lease.run_id, task_id=tid, owner=owner, epoch=lease.epoch)
+    store._record_external_operation(operation_key="single-exec-" + tid,
+        idempotency_key=f"single-exec-{tid}-{task.execution_id}",
+        request_digest=durable_execution._digest(durable_execution._json_payload({
+            "task_id": tid, "execution_id": task.execution_id,
+            "workspace_root": str(root), "repo_base": base,
+        })), run_id=lease.run_id, task_id=tid, owner=owner, epoch=lease.epoch)
     (wt / "partial.txt").write_bytes(b"half written\n")
     return SimpleNamespace(control=control, goals=goals, goal=goal, tid=tid, store=store, window=window, owner=owner,
                            root=root, repo=repo, wt=wt, base=base, epoch=epoch, lease=lease)
@@ -145,9 +151,7 @@ def test_custom_plan_never_gets_the_ordinary_stop_shortcut(active):
             local_drafts.stop_desktop_task(a.control, a.tid)
 
 
-@pytest.mark.parametrize("reason,pending", [("desktop_stopped", False), ("cleanup_unconfirmed", False),
-                                             ("desktop_stopped", True)])
-def test_only_confirmed_stop_releases_lease_and_offers_immediate_continuation(active, monkeypatch, reason, pending):
+def _fail_single(active, monkeypatch, reason, pending):
     from reverse_agent.platform_v1 import durable_execution
     from reverse_agent.platform_v1.task_runtime import ExecutorRouter
 
@@ -168,6 +172,55 @@ def test_only_confirmed_stop_releases_lease_and_offers_immediate_continuation(ac
     monkeypatch.setattr(svc, "_execute_single_with_lease", interrupt)
     with local_drafts.desktop_execution(a.control, a.tid):
         svc.execute_durable_single(a.tid, workspace_root=str(a.root), lease_owner=a.owner)
+
+
+@pytest.mark.parametrize("case", [
+    "reverted", "edited", "capture_error", "write_error", "cleanup_unconfirmed", "pending", "foreign",
+])
+def test_draft_replaces_stale_files_only_on_confirmed_capture(active, monkeypatch, case):
+    a = active
+    stale = a.store.set_changed_files(a.tid, [{"path": "partial.txt", "status": "added", "additions": 1}])
+    # A continuation can undo the retained edit before timing out.
+    (a.wt / "partial.txt").unlink()
+    if case == "edited":
+        (a.wt / "new.txt").write_bytes(b"new edit\n")
+    reason = "cleanup_unconfirmed" if case == "cleanup_unconfirmed" else "codex_timeout"
+    _fail_single(a, monkeypatch, reason, case == "pending")
+    if case == "capture_error":
+        def fail(*args):
+            raise OSError("snapshot unavailable")
+
+        monkeypatch.setattr(local_drafts, "_snapshot_workspace", fail)
+    if case == "write_error":
+        a.store._conn.execute(
+            "CREATE TEMP TRIGGER reject_clear BEFORE DELETE ON task_changed_files "
+            "BEGIN SELECT RAISE(ABORT, 'storage unavailable'); END"
+        )
+    if case == "foreign":
+        monkeypatch.setattr(local_drafts, "_git_common_dir", lambda path: path)
+
+    local_drafts.preserve_desktop_draft(a.control, a.store.get_task(a.tid), str(a.root))
+    task = a.store.get_task(a.tid)
+    assert task.status == "FAILED" and task.failure_classification == reason
+    assert task.validation_exit_code is None and task.execution_id == stale.execution_id
+    assert a.store.count_tasks() == 1
+    assert a.store._conn.execute("SELECT COUNT(*) FROM durable_external_operations").fetchone()[0] == 1
+    assert git(a.repo, "rev-parse", "HEAD") == a.base and not git(a.repo, "status", "--porcelain")
+    record = local_drafts.draft_record(task)
+    if case in {"reverted", "edited"}:
+        expected = [] if case == "reverted" else ["new.txt"]
+        assert record["paths"] == expected
+        assert record["draft_tree"] if expected else record["draft_tree"] == ""
+        assert [row["path"] for row in task.changed_files] == expected
+    else:
+        assert record is None and task.changed_files == stale.changed_files
+
+
+@pytest.mark.parametrize("reason,pending", [("desktop_stopped", False), ("cleanup_unconfirmed", False),
+                                             ("desktop_stopped", True)])
+def test_only_confirmed_stop_releases_lease_and_offers_immediate_continuation(active, monkeypatch, reason, pending):
+    a = active
+    _fail_single(a, monkeypatch, reason, pending)
     local_drafts.preserve_desktop_draft(a.control, a.store.get_task(a.tid), str(a.root))
     assert "assistant_recovery" not in a.goals.detail(a.goal.id)
     a.control.complete_task_claim(window_id=a.window.id, task_id=a.tid, owner=a.owner, epoch=a.epoch, result="failed")
@@ -299,3 +352,226 @@ def test_expired_storage_retry_survives_unrelated_admission_and_retirement(activ
     assert a.goals.detail(a.goal.id)["assistant_recovery"]["file_count"] == 1
     tree = local_drafts.draft_record(a.store.get_task(a.tid))["draft_tree"]
     assert git(a.repo, "show", tree + ":partial.txt") == "half written"
+
+
+def _published_success(a):
+    """Use the real native durable producer and local validation, then lose the host
+    before its caller can settle the claim. Only the model invocation is a fixture."""
+    from reverse_agent.platform_v1.task_runtime import ExecutorRouter
+    svc = durable_execution.DurableExecutionService(store=a.store, router=ExecutorRouter(),
+        execution_authority_sha="authorized", planning_sha="planned")
+    run = a.store._get_durable_run(a.lease.run_id)
+    a.store._accept_checkpoint(run.run_id, "PRE_PLANNER", "", 1, a.owner, a.lease.epoch)
+    a.store._set_authority_identity(run.run_id, "authorized", "planned", a.owner, a.lease.epoch)
+    (a.wt / "original.txt").write_bytes(b"completed edit\n")
+    op = a.store._conn.execute("SELECT * FROM durable_external_operations").fetchone()
+    calls = []
+
+    def execute_role(prepared, store, **kwargs):
+        calls.append(prepared.worktree)
+        return SimpleNamespace(success=True, execution_id=run.execution_id,
+            validation_exit_code=0, validation_command_id="git_diff_check",
+            validation_output_digest="", changed_files=[], error="", failure_classification="")
+
+    result = svc._dispatch_opencode_durable_single(
+        task_id=a.tid, run=run, lease=a.lease, executor=SimpleNamespace(execute_role_prepared=execute_role),
+        prepared=SimpleNamespace(worktree=a.wt), workspace_root=str(a.root),
+        idempotency_key=op["idempotency_key"], request_digest=op["request_digest"])
+    assert result.success and calls == [a.wt]
+    # Observe a dead worker beyond its durable lease; keep the claim unexpired so
+    # generic stale-claim retirement cannot make this test pass.
+    a.store._conn.execute("UPDATE durable_runs SET lease_expiry_ms=1")
+    assert a.store.get_task(a.tid).status == "READY_FOR_REVIEW"
+    assert a.store._get_durable_run(run.run_id).accepted_checkpoint == "POST_VALIDATION"
+    assert a.store._conn.execute("SELECT status FROM platform_coordinator_claims").fetchone()[0] == "ACTIVE"
+
+
+def _published_rows(a):
+    # Claim, reservation, window, receipts and goal status may change. The
+    # producer's result and evidence must be left byte-for-byte as published.
+    return {
+        table: [tuple(row) for row in a.store._conn.execute("SELECT * FROM " + table)]
+        for table in ("tasks", "task_events", "task_changed_files", "task_evidence",
+                      "durable_runs", "durable_checkpoint_history", "durable_external_operations",
+                      "task_usage_observations")
+    }
+
+
+@pytest.mark.parametrize("observed", ["missing", "partial", "known_tokens"])
+@pytest.mark.parametrize("already_refreshed", [False, True])
+def test_published_success_after_host_exit_settles_existing_once_claim(active, setup, monkeypatch,
+                                                                      observed, already_refreshed):
+    from reverse_agent.platform_v1.control_store import PlatformControlStore
+    from reverse_agent.platform_v1.functional_validation import functional_evidence
+    from reverse_agent.platform_v1.run_store import TaskStore
+
+    a = active
+    _published_success(a)
+    if observed != "missing":
+        task = a.store.get_task(a.tid)
+        a.store.append_usage_observation(a.tid, observation_id="native-test-fact", execution_id=task.execution_id,
+            role="executor", model_id="gpt-test", provider_id="codex", source_kind="native_summary",
+            source_id="mock-native-usage", status="PARTIAL" if observed == "partial" else "OBSERVED",
+            input_units=30, output_units=12, cache_read_units=0,
+            reasoning_units=0 if observed == "known_tokens" else None,
+            cache_write_units=0 if observed == "known_tokens" else None)
+    if already_refreshed:
+        # The polling desktop detail can publish COMPLETED during the gap.
+        assert a.goals.detail(a.goal.id)["status"] == "COMPLETED"
+    monkeypatch.setattr(local_drafts, "_host_exited", lambda owner: owner == a.owner)
+    other = setup.planned("next-once", "codex", "pinned")
+    admission = setup.host._owner_window_admission
+    req = admission.card_request([other.id])["request"]
+    report = admission.preflight(**req)
+    assert not report["ok"] and "owner_window_old_active_claims_hold" in str(report)
+
+    before = _published_rows(a)
+    proof = functional_evidence(a.store.get_task(a.tid))
+    assert proof["verified"] is False  # execution-only success is not functional validation
+    with_reopened = TaskStore(a.store.db_path)
+    try:
+        reopened = SimpleNamespace(**{**vars(a), "store": with_reopened,
+                                     "control": PlatformControlStore(with_reopened)})
+        assert a.tid in _reconcile_coordinator(reopened)
+        assert a.tid not in _reconcile_coordinator(reopened)
+        assert _published_rows(reopened) == before
+        assert functional_evidence(reopened.store.get_task(a.tid)) == proof
+        row = reopened.store._conn.execute(
+            "SELECT c.status,r.state,r.observed_token_units,r.observed_cost_micro_units "
+            "FROM platform_coordinator_claims c JOIN platform_budget_reservations r "
+            "ON c.task_id=r.task_id AND c.epoch=r.claim_epoch WHERE c.task_id=?", (a.tid,)).fetchone()
+        state = "RECONCILED" if observed == "known_tokens" else "UNKNOWN"
+        assert tuple(row) == ("COMPLETE", state, 42 if observed == "known_tokens" else None, None)
+        assert reopened.store._conn.execute("SELECT COUNT(*) FROM platform_usage_charges").fetchone()[0] == (
+            0 if observed == "missing" else 1)
+        assert reopened.control.get_goal(a.goal.id).status == "COMPLETED"
+        window = reopened.control.get_window(a.window.id)
+        assert (window.tasks_started, window.tasks_completed, window.retries_used,
+                window.unknown_observation_count, window.status, window.stop_reason) == (
+                    1, 1, 0, int(state == "UNKNOWN"), "STOPPED", "once_ended")
+        receipts = reopened.store._conn.execute(
+            "SELECT result FROM platform_operation_receipts WHERE subject_id=? "
+            "AND operation_type='task_execution' AND reason='coordinator_claim_completed'",
+            (a.tid,)).fetchall()
+        assert [row[0] for row in receipts] == [f"success:{state}"]
+        assert git(a.repo, "rev-parse", "HEAD") == a.base
+        assert git(a.repo, "status", "--short") == ""
+        assert (a.wt / "original.txt").read_bytes() == b"completed edit\n"
+        report = admission.preflight(**req)
+        assert report["ok"], report
+        other_window = admission.admit_from_card(**req, card_digest=report["card_digest"])
+        assert other_window.id != window.id
+        assert reopened.store.count_tasks() == 2
+    finally:
+        with_reopened._conn.close()
+
+
+@pytest.mark.parametrize("cause", ["alive", "lease_live", "foreign_owner", "wrong_epoch", "pending_op",
+                                   "unknown_op", "foreign_op", "wrong_operation_key", "wrong_idempotency_key",
+                                   "extra_op", "wrong_execution", "missing_event", "wrong_event", "duplicate_event",
+                                   "wrong_validation", "checkpoint_missing", "checkpoint_receipt_missing",
+                                   "different_worktree", "wrong_revision", "wrong_scope", "extra_goal_link",
+                                   "paused_checkpoint", "paused_window", "held_task", "foreign_usage"])
+def test_unproven_published_success_is_not_settled(active, monkeypatch, cause):
+    a = active
+    _published_success(a)
+    monkeypatch.setattr(local_drafts, "_host_exited", lambda owner: cause != "alive" and owner == a.owner)
+    updates = {
+        "lease_live": ("UPDATE durable_runs SET lease_expiry_ms=9999999999999", ()),
+        "foreign_owner": ("UPDATE durable_runs SET lease_owner='someone-else'", ()),
+        "wrong_epoch": ("UPDATE durable_runs SET lease_epoch=lease_epoch+1", ()),
+        "pending_op": ("UPDATE durable_external_operations SET state='PENDING'", ()),
+        "unknown_op": ("UPDATE durable_external_operations SET state='UNKNOWN'", ()),
+        "foreign_op": ("UPDATE durable_external_operations SET external_operation_id='foreign'", ()),
+        "wrong_operation_key": ("UPDATE durable_external_operations SET operation_key='other'", ()),
+        "wrong_idempotency_key": ("UPDATE durable_external_operations SET idempotency_key='other'", ()),
+        "extra_op": ("INSERT INTO durable_external_operations (operation_id,run_id,task_id,operation_key,"
+                     "idempotency_key,request_digest,created_at,updated_at) "
+                     "SELECT 'extra-op',run_id,task_id,'other','other','digest',created_at,updated_at "
+                     "FROM durable_external_operations", ()),
+        "wrong_execution": ("UPDATE durable_runs SET execution_id='different'", ()),
+        "missing_event": ("DELETE FROM task_events WHERE type='VALIDATED'", ()),
+        "wrong_event": ("UPDATE task_events SET metadata='{}' WHERE type='VALIDATED'", ()),
+        "duplicate_event": ("INSERT INTO task_events (id,task_id,type,timestamp,title,description,raw_log,metadata) "
+                            "SELECT 'extra-event',task_id,type,timestamp,title,description,raw_log,metadata "
+                            "FROM task_events WHERE type='VALIDATED'", ()),
+        "wrong_validation": ("UPDATE durable_runs SET validation_exit_code=1", ()),
+        "checkpoint_missing": ("UPDATE durable_runs SET accepted_checkpoint='POST_CODER'", ()),
+        "checkpoint_receipt_missing": ("DELETE FROM durable_checkpoint_history WHERE checkpoint_name='POST_VALIDATION'", ()),
+        "different_worktree": ("UPDATE durable_runs SET worktree_path=?", (str(a.repo),)),
+        "wrong_revision": ("UPDATE platform_goals SET revision=revision+1", ()),
+        "wrong_scope": ("UPDATE platform_operation_receipts SET evidence_json='{}' "
+                        "WHERE operation_type='owner_window_admission'", ()),
+        "paused_checkpoint": ("INSERT INTO quota_partial_checkpoints "
+                              "(checkpoint_id, run_id, request_epoch, state) VALUES ('other', ?, ?, 'PAUSED')",
+                              (a.lease.run_id, a.lease.epoch)),
+        "paused_window": ("UPDATE platform_autonomous_windows SET status='PAUSED'", ()),
+    }
+    if cause in updates:
+        a.store._conn.execute(*updates[cause])
+    if cause == "extra_goal_link":
+        task = a.store.create_task(title="extra", repository="owner/repo", executor_kind="codex", binding_ref="pinned")
+        a.store._conn.execute("INSERT INTO platform_goal_task_links "
+            "(goal_id,goal_revision,plan_task_id,task_id,dependencies_json,seq) "
+            "SELECT goal_id,goal_revision,'conflict-repair:foreign',?,'[]',1 FROM platform_goal_task_links "
+            "WHERE task_id=?", (task.id, a.tid))
+    if cause == "held_task":
+        # A persisted isolation receipt holds this task even if it later looks terminal.
+        from reverse_agent.platform_v1.control_store import canonical_json
+        receipt = a.control.append_receipt(window_id=a.window.id, operation_type="native_goal_admission",
+            capability="execute_task", repository=a.goal.repository, subject_id="isolated", decision="allowed",
+            reason="isolation fixture", input_payload={})
+        a.store._conn.execute("UPDATE platform_operation_receipts SET confirmation_mode='NATIVE_OWNER',"
+                              "evidence_json=? WHERE id=?",
+                              (canonical_json({"unknown_claim_isolation": {"snapshot": {
+                                  "claims": [{"claim": {"task_id": a.tid}}]}}}), receipt.id))
+        from reverse_agent.platform_v1.unknown_claim_isolation import held_task
+        assert held_task(a.store._conn, a.tid)
+    if cause == "foreign_usage":
+        a.store.append_usage_observation(a.tid, observation_id="foreign", execution_id="foreign",
+            role="executor", model_id="gpt-test", provider_id="codex", source_kind="native_summary",
+            source_id="other", status="UNKNOWN")
+    before = _published_rows(a)
+    assert a.tid not in _reconcile_coordinator(a)
+    assert _published_rows(a) == before
+    assert a.store._conn.execute("SELECT status FROM platform_coordinator_claims").fetchone()[0] == "ACTIVE"
+    assert a.control.get_window(a.window.id).tasks_completed == 0
+    assert a.store._conn.execute("SELECT COUNT(*) FROM platform_operation_receipts "
+                                 "WHERE reason='coordinator_claim_completed'").fetchone()[0] == 0
+
+
+def test_published_success_rechecks_the_claim_after_exit_observation(active, monkeypatch):
+    a = active
+    _published_success(a)
+
+    def exited(owner):
+        # A competing writer changed the observed claim before this recovery's
+        # transaction. The old host's exit does not authorize settling the new epoch.
+        a.store._conn.execute("UPDATE platform_coordinator_claims SET epoch=2")
+        return owner == a.owner
+
+    monkeypatch.setattr(local_drafts, "_host_exited", exited)
+    assert a.tid not in _reconcile_coordinator(a)
+    assert tuple(a.store._conn.execute("SELECT status,epoch FROM platform_coordinator_claims").fetchone()) == (
+        "ACTIVE", 2)
+    assert a.control.get_window(a.window.id).tasks_completed == 0
+
+
+def test_published_success_settlement_rolls_back_if_storage_fails(active, monkeypatch):
+    a = active
+    _published_success(a)
+    monkeypatch.setattr(local_drafts, "_host_exited", lambda owner: owner == a.owner)
+    before = _published_rows(a)
+    a.store._conn.execute("CREATE TEMP TRIGGER reject_settle BEFORE UPDATE OF state ON platform_budget_reservations "
+                          "BEGIN SELECT RAISE(ABORT, 'temporary storage failure'); END")
+    assert a.tid not in _reconcile_coordinator(a)
+    assert _published_rows(a) == before
+    assert a.store._conn.execute("SELECT status FROM platform_coordinator_claims").fetchone()[0] == "ACTIVE"
+    assert a.control.get_window(a.window.id).tasks_completed == 0
+    assert a.store._conn.execute("SELECT COUNT(*) FROM platform_operation_receipts "
+                                 "WHERE reason='coordinator_claim_completed'").fetchone()[0] == 0
+    a.store._conn.execute("DROP TRIGGER reject_settle")
+    assert a.tid in _reconcile_coordinator(a)
+    assert a.tid not in _reconcile_coordinator(a)
+    assert _published_rows(a) == before
+    assert a.store._conn.execute("SELECT status FROM platform_coordinator_claims").fetchone()[0] == "COMPLETE"

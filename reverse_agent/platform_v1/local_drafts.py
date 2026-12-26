@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import json
 import logging
 from threading import Event
 import os
@@ -39,6 +40,31 @@ def draft_record(task) -> dict | None:
                                or record.get("base_sha") != task.branch):
         raise TaskStoreError("local_source_unavailable")
     return record
+
+
+def draft_detail(task) -> tuple[dict, bool]:
+    """Return the display receipt and whether the bound draft itself is malformed."""
+    unknown = {"state": "unknown", "source": None, "count": None}
+    if task.status not in {"FAILED", "BLOCKED"}:
+        return unknown, False
+    try:
+        record = draft_record(task)
+    except (TaskStoreError, RecursionError):
+        return unknown, True
+    if record is None:
+        return unknown, False
+    paths, tree = record.get("paths"), record.get("draft_tree")
+    if (not task.execution_id or not _SHA.fullmatch(task.branch or "")
+            or not isinstance(paths, list) or not isinstance(tree, str)
+            or any(not isinstance(path, str) or not path.strip() for path in paths)
+            or len(set(paths)) != len(paths)
+            or (paths and not _SHA.fullmatch(tree)) or (not paths and tree != "")):
+        return unknown, True
+    # Legacy rows may disagree with a valid draft. They are not recovery authority.
+    if len(task.changed_files) != len(paths) or set(paths) != {row["path"] for row in task.changed_files}:
+        return unknown, False
+    return {"state": "captured_partial" if paths else "captured_empty",
+            "source": "local_draft", "count": len(paths)}, False
 
 
 def preserve_desktop_draft(control, task, workspace_root: str) -> None:
@@ -110,8 +136,8 @@ def preserve_desktop_draft(control, task, workspace_root: str) -> None:
                     or latest.branch != base or latest.repository != task.repository):
                 return
             store._bind_artifact_evidence(task.id, category="LocalDraft", label=task.execution_id, document=record)
-            if paths:
-                store.set_changed_files(task.id, files)
+            # A confirmed empty draft supersedes edits restored from a previous attempt.
+            store.set_changed_files(task.id, files)
     except Exception:
         # A lost or unsafe workspace must never re-open the claim or turn failure into success.
         logging.getLogger(__name__).warning("Could not retain desktop draft for %s", task.id)
@@ -179,9 +205,13 @@ def _local_once(control, task) -> bool:
     if (task.orchestration_mode != "single" or task.executor_kind not in {"codex", "claude_code"}
             or not control.single_run_for_task(task.id, settled=True)):
         return False
-    from .goal_service import GoalService
     goal = control.get_goal(control.goal_id_for_task(task.id))
-    entry = load_project_workspaces(_registry()).get(task.repository)
+    return _ordinary_local_goal(task, goal, load_project_workspaces(_registry()).get(task.repository))
+
+
+def _ordinary_local_goal(task, goal, entry) -> bool:
+    from .goal_service import GoalService
+
     return bool(entry and entry.mode == "local" and goal.repository == task.repository
                 and goal.orchestration_mode in {"single", "agent_team"}
                 and len(goal.tasks) == 1 and tuple(goal.acceptance_criteria) == GoalService._derive_acceptance(goal.objective)
@@ -335,8 +365,131 @@ def _close_dead_attempt(control, claim, root) -> bool:
         return True
 
 
+def _settle_dead_success(control, claim, root) -> bool:
+    """Finish only the accounting of an already published native once result."""
+    from .control_store import OWNER_WINDOW_MODE, OWNER_WINDOW_RECEIPT, sha256_json
+    from .durable_execution import _digest, _json_payload
+    from .run_store import _utc_now_ms
+    from .unknown_claim_isolation import held_task
+    from .workspace_drift import _resolve_git_root
+
+    store = control.task_store
+    task_id, owner, epoch = claim["task_id"], claim["owner"], claim["epoch"]
+    with store._lock, store._conn:
+        conn = store._conn
+        conn.execute("BEGIN IMMEDIATE")
+        task = store.get_task(task_id)
+        if (task.status != "READY_FOR_REVIEW" or task.orchestration_mode != "single"
+                or task.executor_kind not in {"codex", "claude_code"} or task.failure_classification
+                or task.failure_detail or not task.execution_id or task.validation_exit_code != 0
+                or task.validation_command_id != "git_diff_check"
+                or not re.fullmatch("[0-9a-f]{64}", task.validation_output_digest)
+                or held_task(conn, task_id) or epoch != 1
+                or not conn.execute("SELECT 1 FROM platform_coordinator_claims WHERE task_id=? "
+                    "AND window_id=? AND owner=? AND epoch=? AND status='ACTIVE'",
+                    (task_id, claim["window_id"], owner, epoch)).fetchone()
+                or not _host_exited(owner)):
+            return False
+        goal = control.get_goal(control.goal_id_for_task(task_id))
+        window = control.get_window(claim["window_id"])
+        entry = load_project_workspaces(_registry()).get(task.repository)
+        links = conn.execute("SELECT * FROM platform_goal_task_links WHERE goal_id=? AND goal_revision=?",
+                             (goal.id, goal.revision)).fetchall()
+        if (goal.status not in {"RUNNING", "COMPLETED"} or goal.window_id != window.id
+                or not _ordinary_local_goal(task, goal, entry)
+                or len(links) != 1 or links[0]["task_id"] != task_id
+                or links[0]["plan_task_id"] != goal.tasks[0]["id"] or links[0]["seq"] != 0
+                or json.loads(links[0]["dependencies_json"]) != [] or goal.policy_ref != window.policy_id
+                or len(control.list_window_goals(window.id)) != 1
+                or conn.execute("SELECT COUNT(*) FROM platform_coordinator_claims WHERE window_id=?",
+                                (window.id,)).fetchone()[0] != 1
+                or task.policy_ref != window.policy_id
+                or window.confirmation_mode != OWNER_WINDOW_MODE or not window.expires_at
+                or (window.status != "ACTIVE" and (window.status, window.stop_reason) != ("STOPPED", "once_expired"))
+                or window.repositories != (task.repository,) or window.capabilities != ("execute_task", "validate_task")
+                or (window.max_tasks, window.max_concurrent_tasks, window.max_retries,
+                    window.tasks_started, window.tasks_completed, window.retries_used,
+                    window.max_token_units, window.max_cost_micro_units) != (1, 1, 0, 1, 0, 0, 0, 0)):
+            return False
+        receipts = conn.execute("SELECT evidence_json,result FROM platform_operation_receipts "
+                                "WHERE window_id=? AND subject_id=? AND repository=? AND operation_type=? "
+                                "AND decision='allowed' AND confirmation_mode=?",
+                                (window.id, goal.id, task.repository, OWNER_WINDOW_RECEIPT, OWNER_WINDOW_MODE)).fetchall()
+        if len(receipts) != 1:
+            return False
+        scope = json.loads(receipts[0]["evidence_json"])
+        repo = entry.repo_dir.resolve(strict=True)
+        if (not isinstance(scope, dict) or not isinstance(scope.get("envelope"), dict)
+                or sha256_json(scope) != receipts[0]["result"] or scope.get("goal_id") != goal.id
+                or scope.get("goals") != [goal.id] or scope.get("goal_revision") != goal.revision
+                or scope.get("artifact_digest") != goal.artifact_digest
+                or scope.get("envelope", {}).get("once") is not True
+                or any(scope["envelope"].get(key) != getattr(window, key)
+                       for key in ("policy_id", "policy_revision", "owner_identity", "starts_at", "expires_at"))
+                or scope["envelope"].get("window_id") != window.id or scope.get("base_sha") != task.branch
+                or Path(scope["workspace"]).resolve() != repo):
+            return False
+        runs = conn.execute("SELECT * FROM durable_runs WHERE task_id=?", (task_id,)).fetchall()
+        if len(runs) != 1:
+            return False
+        run = runs[0]
+        if (run["execution_id"] != task.execution_id or run["repository_base_sha"] != task.branch
+                or run["worktree_head_sha"] != task.branch or not _SHA.fullmatch(task.branch)
+                or run["lease_owner"] != owner or run["lease_epoch"] != epoch
+                or not 0 < run["lease_expiry_ms"] <= _utc_now_ms()
+                or run["recovery_classification"] != "normal" or run["accepted_checkpoint"] != "POST_VALIDATION"
+                or conn.execute("SELECT COUNT(*) FROM durable_checkpoint_history WHERE run_id=? "
+                                "AND checkpoint_name='POST_VALIDATION'", (run["run_id"],)).fetchone()[0] != 1
+                or any(run[k] != getattr(task, k) for k in
+                       ("validation_command_id", "validation_exit_code", "validation_output_digest"))
+                or conn.execute("SELECT 1 FROM quota_partial_checkpoints WHERE run_id=?", (run["run_id"],)).fetchone()
+                or Path(run["worktree_path"]).resolve() != root or root == repo or _resolve_git_root(root) != root
+                or not _git_common_dir(repo) or _git_common_dir(repo) != _git_common_dir(root)
+                or prepared_base(task, str(root)) != task.branch or git_output(root, "rev-parse", "HEAD") != task.branch):
+            return False
+        op_key = f"single-exec-{task_id}"
+        idem_key = f"{op_key}-{run['execution_id']}"
+        ops = conn.execute("SELECT * FROM durable_external_operations WHERE task_id=? OR run_id=? OR idempotency_key=?",
+                           (task_id, run["run_id"], idem_key)).fetchall()
+        if len(ops) != 1:
+            return False
+        op = ops[0]
+        if (op["task_id"] != task_id or op["run_id"] != run["run_id"] or op["operation_key"] != op_key
+                or op["idempotency_key"] != idem_key or op["external_operation_id"] != op["operation_id"]
+                or op["request_digest"] != _digest(_json_payload({
+                    "task_id": task_id, "execution_id": run["execution_id"],
+                    "workspace_root": str(root.parent), "repo_base": task.branch}))
+                or (op["state"], op["result_state"]) != ("SUCCESS", "success")):
+            return False
+        events = [event for event in task.events
+                  if event["type"] == "VALIDATED" and event["title"] == "Durable single executor validated"]
+        # READY_FOR_REVIEW is published before its host event. Require the actual
+        # event of this run, not a projection or an unpublished checkpoint.
+        if (len(events) != 1 or events[0]["description"] != "Executor dispatch and local validation completed"
+                or events[0]["raw_log"]):
+            return False
+        event = json.loads(events[0]["metadata"])
+        if (not isinstance(event, dict) or type(event.get("validation_exit_code")) is not int
+                or event != {"validation_exit_code": 0, "validation_command_id": task.validation_command_id,
+                             "run_id": run["run_id"], "executor_kind": task.executor_kind}):
+            return False
+        if (conn.execute("SELECT COUNT(*) FROM platform_budget_reservations WHERE task_id=?",
+                         (task_id,)).fetchone()[0] != 1
+                or conn.execute("SELECT 1 FROM task_usage_observations WHERE task_id=? "
+                    "AND (window_id<>? OR claim_epoch<>? OR execution_id<>?)",
+                    (task_id, window.id, epoch, task.execution_id)).fetchone()
+                or conn.execute("SELECT 1 FROM platform_operation_receipts WHERE window_id=? AND subject_id=? "
+                    "AND reason='coordinator_claim_completed'", (window.id, task_id)).fetchone()):
+            return False
+        control._finalize_task_claim(window_id=window.id, task_id=task_id, owner=owner, epoch=epoch,
+            claim_status="COMPLETE", count_completion=True, receipt_reason="coordinator_claim_completed",
+            receipt_result="success", in_transaction=True)
+    control.refresh_goal_status(goal.id)
+    return True
+
+
 def recover_desktop_drafts(control, workspace_root) -> tuple[str, ...]:
-    """Recover vanished jobs or missing stop snapshots. Never launch an executor here."""
+    """Recover vanished jobs, already-published results or missing stop snapshots. Never dispatch."""
     from .goal_service import _stranded_source_refusal
     from .unknown_claim_isolation import held_task
     if os.environ.get("REVERSE_AGENT_TRUSTED_CLIENT_UI") != "1" or not os.environ.get("REVERSE_AGENT_PROJECT_REGISTRY"):
@@ -354,7 +507,13 @@ def recover_desktop_drafts(control, workspace_root) -> tuple[str, ...]:
     for claim in claims:
         tid = claim["task_id"]
         try:
-            if not _local_once(control, store.get_task(tid, event_limit=0)):
+            task = store.get_task(tid, event_limit=0)
+            if claim["status"] == "ACTIVE" and task.status == "READY_FOR_REVIEW":
+                if (_host_exited(claim["owner"])
+                        and _settle_dead_success(control, claim, Path(workspace_root).resolve() / tid)):
+                    recovered.append(tid)
+                continue
+            if not _local_once(control, task):
                 continue
             if claim["status"] in {"COMPLETE", "RETIRED"}:
                 # A subsequent admission may already have retired the stale claim.
@@ -377,7 +536,7 @@ def recover_desktop_drafts(control, workspace_root) -> tuple[str, ...]:
                     receipt_result="interrupted")
             control.refresh_goal_status(control.goal_id_for_task(tid))
             recovered.append(tid)
-        except (OSError, RuntimeError, ValueError, TaskStoreError):
+        except (OSError, RuntimeError, ValueError, TypeError, KeyError, TaskStoreError):
             logging.getLogger(__name__).warning("Desktop recovery held for %s", tid)
     return tuple(recovered)
 

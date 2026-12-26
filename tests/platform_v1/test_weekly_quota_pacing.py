@@ -186,6 +186,39 @@ class TestHostWiring:
         assert candidates[0]["weekly_resets_at"] == pytest.approx(wiring.time.time() + 3 * 86400, abs=10)
         assert kwargs["weekly_pace"] == DEFAULT_WEEKLY_PACE
 
+    @pytest.mark.parametrize("need,windows,expected", [
+        (4, [
+            {"window": "week", "used_percent": True, "capacity_units": {"low": 8},
+             "resets_at": "1970-01-01T01:00:00Z"},
+            {"window": "7d", "used_percent": 75, "reset_passed": True},
+            {"window": "five_hours", "used_percent": False, "capacity_units": {"low": 16}, "resets_at": 0},
+            {"window": "5h", "used_percent": 25},
+        ], (.25, .75, .5, .25, None, 0., 3600.)),
+        (0, [
+            {"window": "weekly", "used_percent": 100, "reset_passed": True, "capacity_units": {"low": 8}},
+            {"window": "five_hour", "used_percent": 0, "capacity_units": {"low": 0}, "resets_at": "123"},
+        ], (0., 1., 0., None, 1., None, None)),
+        (True, [{"window": "weekly", "capacity_units": {"low": 8}, "resets_at": False}],
+         (None,) * 7),
+    ])
+    def test_quota_fields_keep_first_match_and_first_numeric_distinct(self, monkeypatch, need, windows, expected):
+        wiring, h = self.host(monkeypatch, 30., 86400)
+        monkeypatch.setattr(h.host, "_quota_check", lambda *a, **kw: {"need_units": need})
+        monkeypatch.setattr(h.host, "_native_pace_quota", lambda connection: {"windows": windows})
+        seen = []
+
+        def select(candidates, **kwargs):
+            row = candidates[0]
+            seen.append(tuple(row[k] for k in (
+                "weekly_headroom", "quota_headroom", "task_weekly_fraction", "task_short_fraction",
+                "short_headroom", "short_resets_at", "weekly_resets_at",
+            )))
+            return {"binding_ref": row["binding_id"]}
+
+        monkeypatch.setattr(wiring.model_router, "select_model", select)
+        wiring.CombinedTrustedHost._resolve_task_model(h.host, wiring.PlannedTask("T1", "t", "i", difficulty=3))
+        assert seen and all(fields == expected for fields in seen)
+
     def test_a_real_route_waits_for_an_account_spent_ahead_of_its_week(self, monkeypatch):
         wiring, h = self.host(monkeypatch, 80.0, 6 * 86400)
         monkeypatch.setattr("reverse_agent.platform_v1.routing_inputs.read_overrides",

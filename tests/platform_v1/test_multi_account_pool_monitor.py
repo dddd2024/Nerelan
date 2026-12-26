@@ -282,6 +282,45 @@ class TestDiagnosticProjection:
 
 
 class TestPoolMonitor:
+    @pytest.mark.parametrize("flags,renewed,now,draining", [
+        ({"consecutive": True}, "05:41:01", "06:30:00", True),
+        ({"consecutive": False}, "05:41:01", "06:30:00", False),
+        ({}, "05:41:01", "06:30:00", False),
+        ({"consecutive": "false"}, "05:41:01", "06:30:00", False),
+        ({"consecutive": 1}, "05:41:01", "06:30:00", False),
+        ({"consecutive": True}, "08:30:00", "08:40:00", False),
+    ])
+    def test_accounts_consecutive_reset(self, flags, renewed, now, draining):
+        from reverse_agent.platform_v1.model_router import WEEK_SECONDS
+        from reverse_agent.platform_v1.multi_account.status import WindowStatus
+        from reverse_agent.platform_v1.routing_inputs import DEFAULT_WEEKLY_PACE
+        from reverse_agent.platform_v1.task_service import _TaskHandler
+
+        # Reset #1 propagated after the announcement of #2. A renewal after
+        # the three-hour propagation window belongs to the new week.
+        def epoch(clock):
+            return datetime.fromisoformat(f"2026-12-02T{clock}+00:00").timestamp()
+
+        window = WindowStatus(window="7 days", used_percent=74, resets_at=epoch(renewed) + WEEK_SECONDS)
+        account = status().model_copy(update={"windows": [window]})
+        public = {"state": "PLAN_ONLY", "assumed": False, "announced_at": "2026-12-02T04:44:12Z",
+                  "expected_reset_at": "2026-12-03T07:59:00Z", "source_url": "https://x.com/thsottiaux/status/1234567890"}
+        lead = {"kind": "usage_multiplier", "verification": "unverified", "source_url": public["source_url"],
+                "models_mentioned": [], "published_at": public["announced_at"]}
+        signal = {**public, **flags, "validated": True, "offer_status": "FRESH",
+                  "offer_checked_at": f"2026-12-02T{now}Z", "offer_leads": [lead]}
+        pool = monitor(stored_statuses=lambda: [account], clock=lambda: epoch(now),
+                       weekly_pace=lambda: {**DEFAULT_WEEKLY_PACE, "soft_pacing": False},
+                       reset_signal=lambda: signal)
+        snapshot = pool.refresh()
+        response = _TaskHandler._platform_accounts_response(SimpleNamespace(pool_monitor=pool))
+        for view in (snapshot, response):
+            pace = view["accounts"][0]["weekly_pace"]
+            assert pace["draining"] is draining
+            assert (pace["held_until"] is None) is draining
+            assert view["codex_reset"] == public
+            assert view["codex_offer_leads"] == [lead]
+
     def test_offer_leads_are_visible_even_without_a_reset_signal(self):
         reads = []
         lead = {"kind": "usage_multiplier", "verification": "unverified"}

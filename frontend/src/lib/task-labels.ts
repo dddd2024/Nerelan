@@ -53,6 +53,14 @@ const EVENT_LABELS: Record<ActivityEventType, string> = {
   DRAFT_PR_OPEN: "草稿 PR 已创建",
   WORKFLOWS_OBSERVED: "已核对流水线",
   READY_FOR_HUMAN: "等待人工处理",
+  // MODEL_SELECTED also covers a skipped reroute; the code alone does not prove selection.
+  MODEL_SELECTED: "模型选择记录",
+  MODEL_REFUSED: "模型拒绝执行",
+  MODEL_SELECTION_FAILED: "模型选择或重试受阻",
+  MODEL_UNAVAILABLE: "模型不可用",
+  QUEUE_CANCELLED: "已取消排队",
+  DESKTOP_STOP_REQUESTED: "已请求停止",
+  UNKNOWN: "其他执行记录",
 };
 
 /** Localized label for an authority state, or the raw value as a fallback. */
@@ -73,9 +81,15 @@ export function workflowStatusLabel(status: string | undefined): string {
   return WORKFLOW_LABELS[status as WorkflowStatus] ?? status;
 }
 
-/** Localized label for an activity event type, or the raw value. */
+/** An unrecognized or absent event code is not evidence of completion. */
+export function normalizeActivityEventType(value: unknown): ActivityEventType {
+  return typeof value === "string" && Object.hasOwn(EVENT_LABELS, value)
+    ? value as ActivityEventType : "UNKNOWN";
+}
+
+/** Localized label for an activity event type. */
 export function activityEventLabel(type: string): string {
-  return EVENT_LABELS[type as ActivityEventType] ?? type;
+  return EVENT_LABELS[normalizeActivityEventType(type)];
 }
 
 /**

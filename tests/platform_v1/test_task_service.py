@@ -2733,6 +2733,11 @@ def test_goal_http_list_and_detail_converge_on_task_status(task_server) -> None:
     assert [link["task_id"] for link in listed_goal["task_links"]] == [
         link["task_id"] for link in detail["task_links"]
     ]
+    status, snapshot = _req(base, "GET", f"/api/goals/{goal_id}/snapshot")
+    assert status == 200
+    assert snapshot["status"] == "COMPLETED"
+    assert snapshot["task_links"] == detail["task_links"]
+    assert snapshot["quota_fit"] is None
 
 
 def _launch_http_goal(base, goal_key_suffix, server):
@@ -3318,3 +3323,290 @@ def test_project_versions_accepts_only_one_registered_local_identity(task_server
     assert code == 200
     assert view == {"repository": "local/example", "current": None, "older": [],
                     "original": None, "unfinished": [], "unavailable": 0}
+
+
+def test_goal_first_paint_snapshot_bypasses_saturated_routing_forecasts(task_server, monkeypatch, record_property):
+    """#1518: even all detail slots waiting on a forecast cannot block Home."""
+    from concurrent.futures import ThreadPoolExecutor
+    from reverse_agent.platform_v1 import task_service
+
+    base, server = task_server
+    handler = server.RequestHandlerClass
+    goals = handler.goal_service
+    goal = goals.create({"objective": "First paint", "idempotency_key": "first-paint-snapshot",
+                         "repository": "owner/repo", "executor_kind": "deterministic_fixture", "orchestration_mode": "single"})
+    goals.plan(goal.id, expected_revision=goal.revision)
+    before = goals.timeline_snapshot(goal.id)
+    entered, release = threading.Semaphore(0), threading.Event()
+    calls = []
+
+    def slow_forecast(record, tasks):
+        calls.append(record.id)
+        assert not handler.store._lock._is_owned()
+        entered.release()
+        assert release.wait(10)
+        return {"status": "UNKNOWN", "uncertain": True}
+
+    monkeypatch.setattr(goals, "quota_forecaster", slow_forecast)
+    path = f"/api/goals/{goal.id}"
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        pending = [workers.submit(_req, base, "GET", path)
+                   for _ in range(task_service._POLLED_IN_FLIGHT)]
+        try:
+            for _ in pending:
+                assert entered.acquire(timeout=5)
+            status, busy = _req(base, "GET", path)
+            assert status == 503 and busy["error_class"] == "busy"
+            status, snapshot, headers = _req_full(base, "GET", path + "/snapshot")
+            assert status == 200, snapshot
+            assert snapshot["quota_fit"] is None
+            assert snapshot["generated_at"].endswith("Z")
+            assert {k: v for k, v in snapshot.items() if k != "generated_at"} == {
+                k: v for k, v in before.items() if k != "generated_at"
+            }
+            assert calls == [goal.id] * task_service._POLLED_IN_FLIGHT
+            assert not any(future.done() for future in pending)
+            record_property("snapshot_server_elapsed_ms", int(headers["x-nerelan-elapsed-ms"]))
+        finally:
+            release.set()
+        for future in pending:
+            status, detail = future.result(timeout=5)
+            assert status == 200
+            assert detail["quota_fit"] == {"status": "UNKNOWN", "uncertain": True}
+    assert _req(base, "GET", path)[1]["quota_fit"]["status"] == "UNKNOWN"
+
+
+def test_goal_snapshot_polls_have_an_independent_bound(task_server, monkeypatch):
+    """A new polled route must not create an unlimited queue at the store lock."""
+    from concurrent.futures import ThreadPoolExecutor
+    from reverse_agent.platform_v1 import task_service
+
+    base, server = task_server
+    goals = server.RequestHandlerClass.goal_service
+    goal = goals.create({"objective": "Bound snapshot", "idempotency_key": "bounded-snapshot",
+                         "repository": "owner/repo", "executor_kind": "deterministic_fixture", "orchestration_mode": "single"})
+    entered, release = threading.Semaphore(0), threading.Event()
+    original = goals.timeline_snapshot
+
+    def slow_snapshot(goal_id):
+        entered.release()
+        assert release.wait(10)
+        return original(goal_id)
+
+    monkeypatch.setattr(goals, "timeline_snapshot", slow_snapshot)
+    path = f"/api/goals/{goal.id}"
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        pending = [workers.submit(_req, base, "GET", path + "/snapshot")
+                   for _ in range(task_service._POLLED_IN_FLIGHT)]
+        try:
+            for _ in pending:
+                assert entered.acquire(timeout=5)
+            for suffix in ("/snapshot", "/snapshot/?v=1", "//snapshot", "/%73napshot"):
+                status, busy = _req(base, "GET", path + suffix)
+                assert status == 503 and busy["error_class"] == "busy" and busy["retryable"]
+            assert _req(base, "GET", path)[0] == 200
+        finally:
+            release.set()
+        assert all(future.result(timeout=5)[0] == 200 for future in pending)
+    assert _req(base, "GET", path + "/snapshot")[0] == 200
+
+
+def test_goal_snapshot_preserves_private_read_and_missing_goal_errors(task_server):
+    base, server = task_server
+    goal = server.RequestHandlerClass.control_store.create_goal(
+        title="Private snapshot", objective="read", repository="owner/repo", idempotency_key="private-snapshot")
+    path = f"/api/goals/{goal.id}/snapshot"
+    status, body = _private_wrapper_request(server, path=path, origin="http://localhost:5173")
+    assert status == 401 and body["error_class"] == "auth" and not body["retryable"]
+    status, body = _req(base, "GET", path, origin="https://external.example")
+    assert status == 403 and body["error_class"] == "forbidden"
+    status, body = _req(base, "GET", "/api/goals/nonexistent/snapshot")
+    assert status == 404 and body["error"] == "goal not found" and not body["retryable"]
+    status, body = _req(base, "GET", path)
+    assert status == 200 and body["id"] == goal.id and body["quota_fit"] is None
+
+
+@pytest.mark.parametrize("fenced", [False, True])
+def test_executor_callback_event_codes_roundtrip_without_inventing_completion(task_server, fenced):
+    """The real callback writers, SQLite and both task reads agree on the code."""
+    from reverse_agent.platform_v1.durable_execution_support import _DurableFencedCallback
+    from reverse_agent.platform_v1.task_execution import TaskExecutionService
+
+    base, server = task_server
+    store = server.RequestHandlerClass.store
+    task = store.create_task(title="callback contract", executor_kind="opencode")
+    store.set_state(task.id, "RUNNING")
+    if fenced:
+        lease = store._acquire_durable_lease(
+            task_id=task.id, execution_id=task.execution_id, lease_owner="event-contract",
+        )
+        store.transition_to(task.id, "RUNNING")
+        callback = _DurableFencedCallback(store, lease.run_id, task.id, lease.owner, lease.epoch)
+    else:
+        callback = TaskExecutionService(store=store, router=ExecutorRouter())._store_event_callback
+
+    cases = [
+        ({}, "UNKNOWN", None),
+        ({"type": None}, "UNKNOWN", None),
+        ({"type": ["EXECUTOR_FINISHED"]}, "UNKNOWN", None),
+        ({"type": ""}, "UNKNOWN", None),
+        ({"type": " EXECUTOR_FINISHED "}, "UNKNOWN", " EXECUTOR_FINISHED "),
+        ({"type": "NEXT_EXECUTOR_EVENT"}, "UNKNOWN", "NEXT_EXECUTOR_EVENT"),
+        ({"type": "X" * 500}, "UNKNOWN", "X" * 127 + "…"),
+        ({"type": "UNKNOWN"}, "UNKNOWN", None),
+        ({"type": "MODEL_UNAVAILABLE"}, "MODEL_UNAVAILABLE", None),
+        ({"type": "EXECUTOR_FINISHED"}, "EXECUTOR_FINISHED", None),
+        ({"type": "EXECUTOR_COMPLETED"}, "EXECUTOR_COMPLETED", None),
+    ]
+    for i, (fields, _, _) in enumerate(cases):
+        callback(task.id, {
+            **fields, "title": f"callback-{i}", "description": "Synthetic observation",
+            "metadata": {"_nerelan_reported_event_type": "SPOOFED", "keep": "metadata"},
+        })
+    if fenced:
+        stale = _DurableFencedCallback(store, lease.run_id, task.id, lease.owner, lease.epoch + 1)
+        stale(task.id, {"title": "stale callback"})
+
+    rows = store.get_events(task.id)[1:]  # initial DISCOVERED is not a callback
+    assert [row.type for row in rows] == [code for _, code, _ in cases]
+    assert [row.metadata.get("_nerelan_reported_event_type") for row in rows] == [
+        source for _, _, source in cases
+    ]
+    assert all(row.metadata["keep"] == "metadata" for row in rows)
+    assert store.get_task(task.id).status == "RUNNING"
+    assert not store.get_task(task.id).evidence_refs
+
+    status, detail = _req(base, "GET", f"/api/tasks/{task.id}")
+    assert status == 200 and detail["status"] == "RUNNING"
+    status, history = _req(base, "GET", f"/api/tasks/{task.id}/events")
+    assert status == 200
+    for projected in (detail["events"][1:], detail["frontend_task"]["activity"][1:], history["events"][1:]):
+        assert [(row["type"], row.get("sourceType")) for row in projected] == [
+            (code, source) for _, code, source in cases
+        ]
+        assert all(row["description"] == "Synthetic observation" for row in projected)
+
+    status, run = _req(base, "GET", f"/api/runs/{task.id}")
+    assert status == 200 and run["status"] == "RUNNING"
+    assert [(event["type"], event["category"], event["status"]) for event in run["events"][1:]] == [
+        (code, "DIAGNOSTIC", "UNKNOWN") if code == "UNKNOWN" else
+        (code, "BLOCKED", "BLOCKED") if code == "MODEL_UNAVAILABLE" else
+        (code, "AGENT_COMPLETED", "COMPLETED") for _, code, _ in cases
+    ]
+
+
+def test_task_event_serializers_preserve_old_codes_and_missing_type_is_neutral(task_server, monkeypatch):
+    """A compatibility transport can omit type; explicit historical types remain verbatim."""
+    from dataclasses import replace
+
+    base, server = task_server
+    store = server.RequestHandlerClass.store
+    task = store.create_task(title="transport contract")
+    stored = store.add_event(task.id, event_type="EXECUTOR_FINISHED", title="Real historical finish")
+    lease = store._acquire_durable_lease(
+        task_id=task.id, execution_id=task.execution_id, lease_owner="historical-transport",
+    )
+    future = store._fenced_add_event(
+        lease.run_id, task.id, event_type="HISTORICAL_EXTENSION", title="Prior extension event",
+        owner=lease.owner, epoch=lease.epoch,
+    )
+    real_get_task = store.get_task
+
+    def get_task_with_legacy_transport(task_id, **kwargs):
+        snapshot = real_get_task(task_id, **kwargs)
+        if task_id != task.id or kwargs.get("event_limit") == 0:
+            return snapshot
+        missing = dict(snapshot.events[0])
+        missing.pop("type")
+        missing["id"] = "legacy-missing"
+        missing["metadata"] = '{"_nerelan_reported_event_type":"SPOOFED"}'
+        malformed = {**missing, "id": "legacy-malformed", "type": ["EXECUTOR_FINISHED"]}
+        return replace(snapshot, events=(*snapshot.events, missing, malformed))
+
+    monkeypatch.setattr(store, "get_task", get_task_with_legacy_transport)
+    status, detail = _req(base, "GET", f"/api/tasks/{task.id}")
+    assert status == 200
+    status, history = _req(base, "GET", f"/api/tasks/{task.id}/events")
+    assert status == 200
+    for projected in (detail["events"], detail["frontend_task"]["activity"], history["events"]):
+        by_id = {row["id"]: row["type"] for row in projected}
+        assert by_id[stored.id] == "EXECUTOR_FINISHED"
+        assert by_id[future.id] == "HISTORICAL_EXTENSION"
+        assert by_id["legacy-missing"] == by_id["legacy-malformed"] == "UNKNOWN"
+        assert not any(row.get("sourceType") for row in projected if row["id"].startswith("legacy-"))
+
+    status, run = _req(base, "GET", f"/api/runs/{task.id}")
+    assert status == 200
+    by_id = {row["id"]: row for row in run["events"]}
+    for unknown in ("legacy-missing", "legacy-malformed", future.id):
+        row = by_id[unknown]
+        assert (row["type"], row["category"], row["status"]) == ("UNKNOWN", "DIAGNOSTIC", "UNKNOWN")
+    assert by_id[stored.id]["type"] == "EXECUTOR_FINISHED"
+    assert [event.type for event in store.get_events(task.id)] == [
+        "DISCOVERED", "EXECUTOR_FINISHED", "HISTORICAL_EXTENSION",
+    ]
+
+
+
+@pytest.mark.parametrize("fenced", [False, True])
+@pytest.mark.parametrize(
+    "fields,source",
+    [({}, None), ({"type": "UNKNOWN"}, None), ({"type": "FUTURE_CALLBACK_CODE"}, "FUTURE_CALLBACK_CODE")],
+    ids=["missing", "unknown", "extension"],
+)
+@pytest.mark.parametrize(
+    "malformed",
+    ["bad", ["bad"], [["_nerelan_reported_event_type", "SPOOFED"], ["fake", "metadata"]]],
+    ids=["string", "list", "pair-list"],
+)
+def test_invalid_callback_metadata_never_corrupts_or_drops_event_history(task_server, fenced, fields, source, malformed):
+    """Invalid callback metadata is a diagnostic observation, never a non-object SQLite row."""
+    from reverse_agent.platform_v1.durable_execution_support import _DurableFencedCallback
+    from reverse_agent.platform_v1.task_execution import TaskExecutionService
+
+    base, server = task_server
+    store = server.RequestHandlerClass.store
+    task = store.create_task(title="malformed callback metadata", executor_kind="opencode")
+    store.set_state(task.id, "RUNNING")
+    if fenced:
+        lease = store._acquire_durable_lease(
+            task_id=task.id, execution_id=task.execution_id, lease_owner="metadata-contract",
+        )
+        store.transition_to(task.id, "RUNNING")
+        callback = _DurableFencedCallback(store, lease.run_id, task.id, lease.owner, lease.epoch)
+    else:
+        callback = TaskExecutionService(store=store, router=ExecutorRouter())._store_event_callback
+
+    callback(task.id, {"type": "EXECUTOR_FINISHED", "title": "Actual explicit terminal event",
+                       "metadata": {"keep": "terminal"}})
+    callback(task.id, {**fields, "title": "Malformed diagnostic", "metadata": malformed})
+    callback(task.id, {"type": "MODEL_UNAVAILABLE", "title": "Actual model unavailability",
+                       "metadata": {"reason": "model unavailable"}})
+
+    # This real persisted-event reader failed on the V1 ordinary callback's JSON string.
+    rows = store.get_events(task.id)[1:]
+    assert [row.type for row in rows] == ["EXECUTOR_FINISHED", "UNKNOWN", "MODEL_UNAVAILABLE"]
+    expected_metadata = {"_nerelan_reported_event_type": source} if source else {}
+    assert [row.metadata for row in rows] == [
+        {"keep": "terminal"}, expected_metadata, {"reason": "model unavailable"},
+    ]
+    for raw in store._conn.execute("SELECT metadata FROM task_events WHERE task_id = ? ORDER BY seq", (task.id,)):
+        assert isinstance(json.loads(raw[0]), dict)
+    assert store.get_task(task.id).status == "RUNNING"
+    assert not store.get_task(task.id).evidence_refs
+
+    status, detail = _req(base, "GET", f"/api/tasks/{task.id}")
+    assert status == 200 and detail["status"] == "RUNNING"
+    status, history = _req(base, "GET", f"/api/tasks/{task.id}/events")
+    assert status == 200
+    for projected in (detail["events"][1:], detail["frontend_task"]["activity"][1:], history["events"][1:]):
+        assert [(row["type"], row.get("sourceType")) for row in projected] == [
+            ("EXECUTOR_FINISHED", None), ("UNKNOWN", source), ("MODEL_UNAVAILABLE", None),
+        ]
+    status, run = _req(base, "GET", f"/api/runs/{task.id}")
+    assert status == 200 and run["status"] == "RUNNING"
+    assert [(event["type"], event["category"], event["status"]) for event in run["events"][1:]] == [
+        ("EXECUTOR_FINISHED", "AGENT_COMPLETED", "COMPLETED"),
+        ("UNKNOWN", "DIAGNOSTIC", "UNKNOWN"),
+        ("MODEL_UNAVAILABLE", "BLOCKED", "BLOCKED"),
+    ]

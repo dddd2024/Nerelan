@@ -7,6 +7,7 @@ import type { PlatformGoal } from "@/lib/platform-client";
 import { GoalComposer } from "@/components/goal-composer";
 import { TaskDetail } from "@/components/task-detail";
 import { useTask } from "@/hooks/use-task";
+import { DeliveryActions } from "@/components/delivery-actions";
 import {
   chooseLocalProject,
   fetchProjectCatalog,
@@ -101,6 +102,7 @@ function stubHost({ task = taskResponse(), delivery, otherTask, projects = PROJE
       if (!choose) throw new Error("unexpected picker");
       return choose();
     }
+    if (url.endsWith("/delivery-status") && method === "GET") return jsonResponse({ state: "NO_INTENT" });
     if (url.endsWith(`/api/tasks/${TASK_ID}/deliver-local`) && method === "POST") {
       deliverBodies.push(JSON.parse(String(init?.body ?? "null")));
       if (!delivery) throw new Error("unexpected delivery");
@@ -132,6 +134,52 @@ afterEach(() => {
   window.sessionStorage.clear();
 });
 
+describe("explicit local delivery recovery", () => {
+  it.each(["confirm", "expired", "busy"] as const)("requires the original Save and fresh consent (%s)", async scenario => {
+    const user = userEvent.setup();
+    const posts: Record<string, unknown>[] = [];
+    let reads = 0;
+    const nonce = "a".repeat(64), binding = "b".repeat(64);
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init: RequestInit) => {
+      if (String(input).endsWith("/delivery-status")) {
+        reads++;
+        return jsonResponse({ state: "CANDIDATE_HEAD", binding: "EXPLICIT", target: "ABSENT",
+          index: "MATCH", observation_digest: "c".repeat(64) });
+      }
+      const request = JSON.parse(String(init.body));
+      posts.push(request);
+      if (request.action === "prepare") return scenario === "busy"
+        ? jsonResponse({ error: "local_delivery_in_progress" }, 409)
+        : jsonResponse({ state: "CONFIRM_REQUIRED", nonce, binding });
+      return jsonResponse({ error: "unavailable" }, 502);
+    });
+    await expect(deliverLocalTask(TASK_ID)).rejects.toThrow();
+    const id = posts[0].save_attempt_id;
+    renderWithProviders(<DeliveryActions taskId={TASK_ID} repository={LOCAL_REPO} saving={false} unknown>
+      <button>fresh</button>
+    </DeliveryActions>);
+    const prepare = await screen.findByRole("button", { name: "核对能否恢复" });
+    expect(posts).toHaveLength(1);
+    await user.click(prepare);
+    expect(posts[1]).toEqual({ action: "prepare", save_attempt_id: id });
+    if (scenario !== "busy") {
+      const confirm = await screen.findByRole("button", { name: "确认重新检查并完成保存" });
+      const later = Date.now() + 121000;
+      const clock = vi.spyOn(Date, "now");
+      try {
+        if (scenario === "expired") clock.mockReturnValue(later);
+        await user.click(confirm);
+      } finally { clock.mockRestore(); }
+    }
+    await screen.findByRole("button", { name: "刷新保存状态" });
+    expect(reads).toBe(2);
+    expect(posts).toHaveLength(scenario === "confirm" ? 3 : 2);
+    if (scenario === "confirm") expect(posts[2]).toEqual({ action: "resume", save_attempt_id: id, confirm: true, nonce, binding });
+    expect(screen.queryByText("fresh")).toBeNull();
+    expect(JSON.stringify(sessionStorage)).not.toContain(nonce);
+  });
+});
+
 describe("project client", () => {
   it("reads registered projects from GET /api/projects without sending host configuration", async () => {
     const { fetchMock } = stubHost();
@@ -145,10 +193,10 @@ describe("project client", () => {
     expect(init?.method ?? "GET").toBe("GET");
   });
 
-  it("asks the host to deliver with an empty body and returns a FAILED receipt instead of throwing", async () => {
+  it("asks the host to deliver with only the original Save ID and returns a FAILED receipt instead of throwing", async () => {
     const { deliverBodies } = stubHost({ delivery: () => jsonResponse(VALIDATION_FAILED, 409) });
     const receipt = await deliverLocalTask(TASK_ID);
-    expect(deliverBodies).toEqual([{}]);
+    expect(deliverBodies).toEqual([{ save_attempt_id: expect.stringMatching(/^[a-f0-9-]{36}$/) }]);
     expect(receipt).toMatchObject({ status: "FAILED", reason: "validation_command_failed" });
     expect(receipt.validations[0]).toMatchObject({ command: ["npm", "test"], returncode: 1, stderrExcerpt: "1 failing test" });
   });
@@ -341,14 +389,14 @@ describe("Task detail local delivery", () => {
     await user.click(await screen.findByTestId("task-local-delivery-action"));
     expect(screen.getByTestId("task-local-delivery-action")).toBeDisabled();
     rerender(<BothTasks showOther />);
-    expect(screen.getByTestId("task-local-delivery-action")).toBeEnabled();
+    expect(await screen.findByTestId("task-local-delivery-action")).toBeEnabled();
     finish(jsonResponse(DELIVERED));
     await waitFor(() => expect(fetchMock.mock.calls.filter(([url, init]) =>
       String(url).endsWith(`/api/tasks/${TASK_ID}`) && (init?.method ?? "GET") === "GET",
     ).length).toBeGreaterThan(1));
-    expect(deliverBodies).toEqual([{}]);
+    expect(deliverBodies).toEqual([{ save_attempt_id: expect.stringMatching(/^[a-f0-9-]{36}$/) }]);
     expect(screen.queryByTestId("local-delivery-receipt")).not.toBeInTheDocument();
-    expect(screen.getByTestId("task-local-delivery-action")).toBeEnabled();
+    expect(await screen.findByTestId("task-local-delivery-action")).toBeEnabled();
   });
 
   it("recovers a persisted receipt after an uncertain transport response without repeating delivery", async () => {
@@ -369,7 +417,7 @@ describe("Task detail local delivery", () => {
     expect(screen.queryByTestId("local-delivery-error")).not.toBeInTheDocument();
     showEvidence = true;
     expect(await screen.findByTestId("local-delivery-manifest-path", {}, { timeout: 6_000 })).toHaveTextContent(DELIVERED.manifest_path);
-    expect(deliverBodies).toEqual([{}]);
+    expect(deliverBodies).toEqual([{ save_attempt_id: expect.stringMatching(/^[a-f0-9-]{36}$/) }]);
   }, 10_000);
 
   it("shows the action only for an eligible registered local task and renders the service receipt", async () => {
@@ -382,7 +430,7 @@ describe("Task detail local delivery", () => {
 
     const receipt = await screen.findByTestId("local-delivery-receipt");
     expect(receipt).toHaveAttribute("data-status", "DELIVERED");
-    expect(deliverBodies).toEqual([{}]);
+    expect(deliverBodies).toEqual([{ save_attempt_id: expect.stringMatching(/^[a-f0-9-]{36}$/) }]);
     expect(screen.getByTestId("local-delivery-branch")).toHaveTextContent("nerelan/goal-1858-task-local-1858");
     expect(screen.getByTestId("local-delivery-branch")).toHaveTextContent("01234567");
     expect(screen.getByTestId("local-delivery-validation-0")).toHaveTextContent("通过 · npm test");

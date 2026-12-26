@@ -58,6 +58,75 @@ EVENTS = [
 SUCCESS_SCRIPT = "import sys,json;sys.stdin.read();print(" + repr("\n".join(json.dumps(e) for e in EVENTS)) + ")"
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows job with inherited output handles")
+@pytest.mark.parametrize("exit_code", [0, 7])
+def test_exited_codex_does_not_wait_for_a_helper_holding_its_pipes(repository, tmp_path, exit_code):
+    repo, base = repository
+    script = (
+        "import subprocess, sys; from pathlib import Path; "
+        "Path('fixture.txt').write_text('updated\\n'); "
+        "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'], "
+        "stdin=subprocess.DEVNULL, stdout=sys.stdout, stderr=sys.stderr); "
+        + SUCCESS_SCRIPT + f";sys.exit({exit_code})"
+    )
+    executor, launched = fixture_executor(repo, base, script, timeout=5)
+    seen = []
+    store = SimpleNamespace(get_task=lambda _: SimpleNamespace(title="Update fixture.txt"))
+    result = executor.execute("native-pipe", store, workspace_root=str(tmp_path / "workspaces"),
+                              event_callback=lambda _, event: seen.append(event))
+    assert len(launched) == 1 and launched[0].poll() == exit_code
+    assert result.success is (exit_code == 0), result.failure_classification
+    if exit_code:
+        assert result.failure_classification == "codex_process_failed"
+    else:
+        final = next(e for e in seen if e["type"] == "EXECUTOR_COMPLETED")
+        assert final["metadata"]["final_text"] == "Readable fixture result"
+        assert final["metadata"]["process_exit_code"] == 0
+        assert result.validation_command_id == "git_diff_check"
+
+
+@pytest.mark.parametrize("cleanup", ["confirmed", "unknown", "error"])
+def test_windows_pipe_cleanup_requires_confirmation_and_drains_late_output(tmp_path, monkeypatch, cleanup):
+    import io
+    import threading
+    from reverse_agent.platform_v1 import codex_executor, functional_validation, native_quota
+    from reverse_agent.platform_v1.codex_protocol import CodexJsonl
+
+    released = threading.Event()
+    job = SimpleNamespace(attach_and_resume=lambda process: None)
+    class Output(io.BytesIO):
+        def read1(self, size):
+            assert released.wait(3)
+            return super().read1(size)
+
+    payload = b"".join(json.dumps(event).encode() + b"\n" for event in EVENTS)
+    proc = SimpleNamespace(stdin=io.BytesIO(), stdout=Output(payload), stderr=io.BytesIO(),
+                           poll=lambda: 0, wait=lambda timeout: 0)
+    calls = []
+    def confirm(process, owner):
+        calls.append((process, owner))
+        if cleanup == "error":
+            raise OSError("query failed")
+        released.set()
+        return cleanup == "confirmed"
+
+    monkeypatch.setattr(codex_executor, "_new_job", lambda: job)
+    monkeypatch.setattr(functional_validation, "_terminate", lambda process, owner: released.set())
+    monkeypatch.setattr(native_quota, "stop_and_confirm", confirm)
+    for flag in ("CREATE_NEW_PROCESS_GROUP", "CREATE_NO_WINDOW"):
+        monkeypatch.setattr(subprocess, flag, getattr(subprocess, flag, 0), raising=False)
+    ex = CodexExecutor(model_id="gpt-5.4", timeout=2, process_factory=lambda *args, **kwargs: proc)
+    prepared = CodexPreparedContext(worktree=tmp_path, base_sha="a" * 40, execution_id="e", cli_path="codex")
+    parser = CodexJsonl()
+    if cleanup == "confirmed":
+        assert ex._stream(prepared, "change", parser) == 0
+        assert parser.finish().final_text == "Readable fixture result"
+    else:
+        with pytest.raises(functional_validation.ProcessCleanupUnconfirmed):
+            ex._stream(prepared, "change", parser)
+    assert calls == [(proc, job)]
+
+
 def test_native_subprocess_worktree_progress_and_final_response(repository, tmp_path):
     repo, base = repository
     edit_script = "from pathlib import Path;Path('fixture.txt').write_text('updated\\n');" + SUCCESS_SCRIPT

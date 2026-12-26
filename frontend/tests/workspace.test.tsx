@@ -1,5 +1,6 @@
-import { describe, it, expect } from "vitest";
-import { screen } from "@testing-library/react";
+import { describe, it, expect, vi } from "vitest";
+import { screen, waitFor } from "@testing-library/react";
+import * as platformClient from "@/lib/platform-client";
 import userEvent from "@testing-library/user-event";
 import { renderWithProviders } from "./test-utils";
 import { AppShell } from "@/components/app-shell";
@@ -164,29 +165,47 @@ describe("Task inbox (OpenHands HomeScreen adaptation)", () => {
   });
 });
 
-describe("Task detail (OpenHands ConversationMain adaptation)", () => {
+describe("Task detail (centered work-thread adaptation)", () => {
   it("renders header with title, status dot, and badges", () => {
     renderWithProviders(<TaskDetail task={FIXTURE_TASK} isLoading={false} isError={false} />);
     expect(screen.getByTestId("task-detail")).toBeInTheDocument();
-    expect(screen.getByTestId("resize-handle")).toBeInTheDocument();
+    expect(screen.getByTestId("desktop-work-thread")).toBeInTheDocument();
+    expect(screen.getByTestId("task-settlement-card-what")).toHaveTextContent("等待审查");
+    expect(screen.getByText("等待人工审查").parentElement).toHaveClass("text-ra-status-warning");
   });
 
-  it("renders resizable workspace with activity stream and tab panel", async () => {
+  it("renders output-first work thread and mounts changes only when selected", async () => {
     const user = userEvent.setup();
     renderWithProviders(<TaskDetail task={FIXTURE_TASK} isLoading={false} isError={false} />);
-    expect(screen.getByTestId("desktop-split-container")).toHaveAttribute(
-      "data-agent-canvas-source",
-      "v1.6.1",
-    );
-    expect(screen.getByTestId("resize-handle-container")).toHaveAttribute(
-      "data-agent-canvas-source",
-      "v1.6.1",
-    );
+    expect(screen.getByTestId("desktop-work-thread")).toBeInTheDocument();
+    expect(screen.getByTestId("task-thread-summary")).toBeInTheDocument();
     expect(screen.getByTestId("activity-stream")).toBeInTheDocument();
-    expect(screen.getByTestId("right-panel-content")).toBeInTheDocument();
-    const changesTab = screen.getByTestId("right-tab-changes");
-    await user.click(changesTab);
+    expect(screen.queryByTestId("changes-panel")).not.toBeInTheDocument();
+    await user.click(screen.getByTestId("right-tab-changes"));
     expect(screen.getByTestId("changes-panel")).toBeInTheDocument();
+    expect(screen.queryByTestId("activity-stream")).not.toBeInTheDocument();
+    expect(screen.getByTestId("right-panel-content")).toHaveAttribute("data-active-pane", "changes");
+    await user.click(screen.getByTestId("desktop-pane-activity"));
+    expect(screen.getByTestId("task-thread-summary")).toBeInTheDocument();
+  });
+
+  it("keeps a single pending stop confirmation across desktop tab changes", async () => {
+    const user = userEvent.setup();
+    let finish!: (value: Awaited<ReturnType<typeof platformClient.stopLocalTask>>) => void;
+    const stop = vi.spyOn(platformClient, "stopLocalTask").mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+    try {
+      renderWithProviders(<TaskDetail task={{...FIXTURE_TASK, state: "RUNNING", desktopStop: "available"}} isLoading={false} isError={false} />);
+      await user.click(screen.getByRole("button",{name:"停止并保留改动"}));
+      await user.click(screen.getByRole("button",{name:"确认停止"}));
+      await waitFor(() => expect(stop).toHaveBeenCalledTimes(1));
+      await user.click(screen.getByTestId("right-tab-evidence"));
+      await user.click(screen.getByTestId("desktop-pane-activity"));
+      expect(screen.getByText(/正在停止助手/)).toBeVisible();
+      expect(screen.queryByRole("button",{name:"停止并保留改动"})).toBeNull();
+      expect(stop).toHaveBeenCalledTimes(1);
+      finish(undefined);
+      await waitFor(() => expect(screen.getByText(/正在停止助手/)).toBeVisible());
+    } finally { stop.mockRestore(); }
   });
 
   it("renders evidence tab with collapsible items", async () => {
@@ -197,16 +216,15 @@ describe("Task detail (OpenHands ConversationMain adaptation)", () => {
     expect(screen.getByTestId("evidence-panel")).toBeInTheDocument();
   });
 
-  it("resize handle is keyboard accessible", () => {
+  it("supports keyboard entry into the active panel", async () => {
+    const user = userEvent.setup();
     renderWithProviders(<TaskDetail task={FIXTURE_TASK} isLoading={false} isError={false} />);
-    const handle = screen.getByTestId("resize-handle");
-    expect(handle).toBeInTheDocument();
-    expect(handle.tagName).toBe("DIV");
-    // The slider's own indicator is a one-pixel line, and it is the only tab stop
-    // on the surface, so `focus:outline-none` would leave keyboard focus
-    // effectively invisible. It has to inherit the `:focus-visible` baseline
-    // declared in index.css rather than opt out of it.
-    expect(handle.className).not.toContain("focus:outline-none");
+    const active = screen.getByTestId("desktop-pane-activity");
+    active.focus();
+    await user.keyboard("{ArrowRight}");
+    expect(screen.getByTestId("right-tab-changes")).toHaveFocus();
+    expect(screen.getByTestId("right-tab-changes")).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByTestId("changes-panel")).toBeInTheDocument();
   });
 });
 

@@ -37,12 +37,30 @@ import sys
 entry = sys.argv[1]
 import_module(entry)
 package = sys.modules["reverse_agent.model_access"]
-heavy = {"magpie", "os_vault", "store"}
+heavy = {"magpie", "os_vault", "profile_ownership", "store"}
 assert heavy <= set(dir(package))
 loaded = {name for name in heavy if f"{package.__name__}.{name}" in sys.modules}
 assert not loaded, sorted(loaded)
 """,
         entry,
+    )
+
+
+def test_profile_ownership_is_available_before_store_or_star_import():
+    _cold_python(
+        """
+from importlib import import_module
+import sys
+import reverse_agent.model_access as package
+
+name = f"{package.__name__}.profile_ownership"
+assert name not in sys.modules
+visible = dir(package)
+assert name not in sys.modules
+assert getattr(package, "profile_ownership") is import_module(name)
+assert "profile_ownership" in visible
+assert not any(f"{package.__name__}.{module}" in sys.modules for module in ("store", "magpie", "os_vault"))
+"""
     )
 
 

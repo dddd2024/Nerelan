@@ -142,6 +142,78 @@ def test_launcher_uses_public_health_and_owned_private_browser_bootstrap() -> No
     assert '"REVERSE_AGENT_TRUSTED_CLIENT_UI"' in _DEV_UP
 
 
+@requires_windows_powershell
+def test_loopback_listener_identifies_the_process_even_with_a_foreign_address_column() -> None:
+    script = r"""
+$ErrorActionPreference = 'Stop'
+$tree = [Management.Automation.Language.Parser]::ParseFile('__FILE__', [ref]$null, [ref]$null)
+$fn = $tree.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and
+                   $n.Name -eq 'Get-PortProcess' }, $true)
+. ([scriptblock]::Create($fn.Extent.Text))
+Get-PortProcess __PORT__
+""".replace("__FILE__", str(DEV_UP).replace("'", "''"))
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        result = _run_ps(script.replace("__PORT__", str(listener.getsockname()[1])), timeout=30)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert result.stdout.strip() == str(os.getpid())
+
+
+@requires_windows_powershell
+def test_reopen_signals_only_matching_host_and_checkout(tmp_path: Path) -> None:
+    import _winapi
+    import uuid
+    from reverse_agent.platform_v1.trusted_client import TrustedClient
+
+    launch = uuid.uuid4().hex
+    client = TrustedClient(node_executable="node", frontend_url="http://127.0.0.1:4173",
+                           task_api_url="http://127.0.0.1:8766")
+    assert not client.enable_reopen("bad/name")
+    assert client.enable_reopen(launch)
+    meta = tmp_path / "trusted_host_meta.json"
+    meta.write_text(json.dumps({"client_ui_enabled": True, "client_reopen_id": launch,
+                                "task_api_url": "task", "model_control_url": "model"}))
+    script = r"""
+$ErrorActionPreference = 'Stop'
+$tree = [Management.Automation.Language.Parser]::ParseFile('__FILE__', [ref]$null, [ref]$null)
+$fn = $tree.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and
+                   $n.Name -eq 'Request-TrustedClientReopen' }, $true)
+. ([scriptblock]::Create($fn.Extent.Text))
+$FrontendUrl = 'front'; $TaskApiUrl = 'task'; $ModelControlUrl = 'model'
+$runtimeState = @{checkout_tracked_clean_at_start=$true; checkout_revision_at_start='a'*40
+                  metadata=@{frontend_url=$FrontendUrl}}
+function Resolve-TrustedClientMetadataPath { '__META__' }
+function Get-HostCheckout { @{clean=$true; head='a'*40} }
+function Get-PortProcess($port) { return __PID__ }
+function Get-OwnedListener($port,$service) {
+  if ($service -eq 'frontend-vite' -and !$frontOwned) { return $null }
+  return __PID__
+}
+function Test-TrustedClientReady($id) { return $id -eq '__ID__' }
+$frontOwned=$false
+if (Request-TrustedClientReopen '__ID__') { throw 'unowned frontend' }
+$frontOwned=$true
+if (Request-TrustedClientReopen ('b'*32)) { throw 'wrong launch' }
+$runtimeState.checkout_revision_at_start='b'*40
+if (Request-TrustedClientReopen '__ID__') { throw 'different checkout' }
+if (__VALID__) {
+  $runtimeState.checkout_revision_at_start='a'*40
+  if (-not (Request-TrustedClientReopen '__ID__')) { throw 'no acknowledgement' }
+}
+""".replace("__FILE__", str(DEV_UP).replace("'", "''")).replace("__META__", str(meta).replace("'", "''"))
+    script = script.replace("__PID__", str(os.getpid())).replace("__ID__", launch)
+    try:
+        for valid in (False, True):
+            result = _run_ps(script.replace("__VALID__", "$true" if valid else "$false"))
+            assert result.returncode == 0, result.stdout + result.stderr
+            expected = _winapi.WAIT_OBJECT_0 if valid else _winapi.WAIT_TIMEOUT
+            assert _winapi.WaitForSingleObject(client._reopen_event, 0) == expected
+            assert _winapi.WaitForSingleObject(client._reopen_event, 0) == _winapi.WAIT_TIMEOUT
+    finally:
+        client.stop()
+
+
 @requires_powershell
 def test_actual_frontend_invocation_forwards_selected_strict_loopback_port() -> None:
     # Evaluate only the actual frontend command AST against a capture stub;
@@ -880,12 +952,14 @@ def _setup_stub_stack(
     return repo, env, ports
 
 
-def _run_dev_up(repo: Path, env: dict, ports: dict, timeout: int = 180) -> subprocess.CompletedProcess:
+def _run_dev_up(
+    repo: Path, env: dict, ports: dict, timeout: int = 180, *, source: Path | None = None
+) -> subprocess.CompletedProcess:
     return subprocess.run(
         [
             _WINDOWS_PS_HOST, "-NoProfile", "-ExecutionPolicy", "Bypass",
             "-File", str(DEV_UP),
-            "-RepoDir", str(repo), "-SourceDir", str(repo),
+            "-RepoDir", str(repo), "-SourceDir", str(source or repo),
             "-FrontendPort", str(ports["frontend"]),
             "-TaskApiPort", str(ports["task"]),
             "-ModelControlPort", str(ports["model"]),
@@ -959,6 +1033,83 @@ def _assert_ports_reachable(ports: dict) -> None:
     for port in ports.values():
         with socket.create_connection(("127.0.0.1", port), timeout=3):
             pass
+
+
+@requires_windows_powershell
+def test_checkout_revision_blocks_stale_reuse_and_config_repair(tmp_path: Path) -> None:
+    repo, env, ports = _setup_stub_stack(tmp_path)
+    source = tmp_path / "external"
+    source.mkdir()
+    env["REVERSE_AGENT_MODEL_CONTROL_LIVE"] = "0"
+    env["REVERSE_AGENT_TASK_DB_DIR"] = str(tmp_path / "task-db")
+    env["GIT_CONFIG_GLOBAL"] = str(tmp_path / "empty.gitconfig")
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    # A second PATH match must not turn git.exe into an array of command paths.
+    later_git = tmp_path / "later-git"
+    later_git.mkdir()
+    (later_git / "git.exe").touch()
+    env["PATH"] += os.pathsep + str(later_git)
+    pid_file = repo / ".platform_v1_runtime" / "devup_pids.json"
+
+    def commit(root: Path, value: str) -> str:
+        def git(*args: str) -> str:
+            return subprocess.check_output(
+                ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", *args],
+                cwd=root, env=env, text=True,
+            ).strip()
+
+        if not (root / ".git").exists():
+            git("init", "-q")
+        (root / "version.txt").write_text(value, encoding="ascii")
+        git("add", "version.txt")
+        git("commit", "-qm", value)
+        return git("rev-parse", "HEAD")
+
+    def up():
+        return _run_dev_up(repo, env, ports, source=source)
+
+    a = commit(repo, "A")
+    commit(source, "external-A")
+    try:
+        first = up()
+        assert first.returncode == 0, first
+        initial = pid_file.read_bytes()
+        for version in ("external-B", "external-C"):
+            commit(source, version)
+            reused = up()
+            assert reused.returncode == 0 and "reusing recorded runtime" in reused.stdout
+            assert pid_file.read_bytes() == initial
+
+        b = commit(repo, "B")
+        for changed_config in (False, True):
+            if changed_config:
+                (tmp_path / "stubbin" / "codex.cmd").write_text("@exit /b 1", encoding="ascii")
+            blocked = up()
+            assert blocked.returncode != 0, blocked.stdout
+            assert "checkout changed" in blocked.stdout + blocked.stderr
+            assert "reusing recorded runtime" not in blocked.stdout
+            assert pid_file.read_bytes() == initial
+            _assert_ports_reachable(ports)
+        assert json.loads(initial)["checkout_revision_at_start"] == a
+        assert json.loads(initial)["checkout_tracked_clean_at_start"] is True
+    finally:
+        assert _run_dev_down(repo, env).returncode == 0
+    _assert_ports_free(ports)
+    try:
+        fresh = up()
+        assert fresh.returncode == 0 and fresh.stdout.count("started pid=") == 2
+        record = json.loads(pid_file.read_bytes())
+        assert record["checkout_revision_at_start"] == b
+        # Simulate a healthy pre-upgrade stack without a revision receipt.
+        del record["checkout_revision_at_start"], record["checkout_tracked_clean_at_start"]
+        pid_file.write_text(json.dumps(record), encoding="utf-8")
+        legacy_bytes = pid_file.read_bytes()
+        legacy = up()
+        assert legacy.returncode == 0 and "reusing recorded runtime" in legacy.stdout
+        assert "revision UNKNOWN" in legacy.stdout and pid_file.read_bytes() == legacy_bytes
+    finally:
+        assert _run_dev_down(repo, env).returncode == 0
+    _assert_ports_free(ports)
 
 
 @requires_windows_powershell
