@@ -105,6 +105,56 @@ def _accepts_query(fetcher: Callable[..., Mapping[str, Any]]) -> bool:
     return True
 
 
+def _query_settlement_projection(row: Mapping[str, Any]) -> tuple[Any, ...]:
+    """Compare only normalized values used to attribute or persist a request."""
+    cost = row.get("cost_usd")
+    return (
+        row.get("t_epoch") is not None,
+        row.get("handed_on") is True,
+        row.get("provider_account") or "unknown",
+        row.get("served") or row.get("model") or "unknown",
+        *(row.get(field) for field in ("input", "output", "reasoning", "cache_read", "cache_write")),
+        cost if row.get("priced") is True and isinstance(cost, (int, float)) else None,
+    )
+
+
+def _conflicting_query_receipts(
+    rows: Sequence[Mapping[str, Any]], sessions: Sequence[str], rids: Sequence[str]
+) -> bool:
+    """Reject disagreements only for a RID with a potentially attributable copy."""
+    wanted_sessions, wanted_rids = set(sessions), set(rids)
+    first_by_rid: dict[str, Mapping[str, Any]] = {}
+    attributable: set[str] = set()
+    disputed: set[str] = set()
+    for row in rows:
+        rid = row["rid"]  # Checked before comparing multi-query results.
+        session = row.get("session")
+        if (
+            row.get("handed_on") is not True and row.get("t_epoch") is not None
+            and (rid in wanted_rids or (isinstance(session, str) and session in wanted_sessions))
+        ):
+            attributable.add(rid)
+        first = first_by_rid.setdefault(rid, row)
+        if rid not in disputed and first is not row:
+            first_session = first.get("session")
+            known_session = first_session if session is None else session
+            direct_enrichment = (
+                rid in wanted_rids and (first_session is None or session is None)
+                and isinstance(known_session, str) and bool(known_session)
+            )
+            if (
+                (first_session != session and not direct_enrichment)
+                or _query_settlement_projection(first) != _query_settlement_projection(row)
+            ):
+                disputed.add(rid)
+            elif direct_enrichment and first_session is None:
+                # Remember the known session so later copies cannot contradict it.
+                first_by_rid[rid] = row
+        if rid in attributable and rid in disputed:
+            return True
+    return False
+
+
 def reconcile_task_usage_from_magpie(
     store: Any,
     task: Any,
@@ -193,11 +243,15 @@ def reconcile_task_usage_from_magpie(
 
         # A private rid can be scrubbed even when the raw page was complete.
         # Without it the correlator cannot collapse overlaps between scans.
-        if len(queries) > 1 and any(
-            not isinstance(row, Mapping) or not isinstance(row.get("rid"), str) or not row["rid"]
-            for row in fetched_rows
-        ):
-            return incomplete
+        if len(queries) > 1:
+            if any(
+                not isinstance(row, Mapping) or not isinstance(row.get("rid"), str) or not row["rid"]
+                for row in fetched_rows
+            ):
+                return incomplete
+            # Each scan can be complete without sharing an accounting revision.
+            if _conflicting_query_receipts(fetched_rows, sessions, rids):
+                return incomplete
 
     correlated = correlate_task_usage(local_dicts, fetched_rows, sessions=sessions, rids=rids)
     if correlated.get("basis") != "magpie_measured" or correlated.get("request_count", 0) <= 0:
