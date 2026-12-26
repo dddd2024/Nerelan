@@ -323,7 +323,7 @@ def test_binding_endpoints_validate_references_and_never_accept_credentials(
     assert status == 200
     assert created == binding_payload()
     # Reads include current dispatch metadata; the write receipt does not.
-    expected_read = binding_payload(dispatch_block="", native_endpoint="/chat/completions")
+    expected_read = binding_payload(dispatch_block="", native_endpoint="/chat/completions", free_status="unknown")
     status, listed = api_request(port, "GET", "/api/bindings")
     assert status == 200
     assert listed == [expected_read]
