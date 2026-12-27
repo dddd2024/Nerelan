@@ -1,4 +1,4 @@
-"""Record pytest selections and check both diagnostic reports against an unsharded collection."""
+"""Check the blocking platform reports and their complement against a full collection."""
 
 from __future__ import annotations
 
@@ -15,7 +15,8 @@ import xml.etree.ElementTree as ET
 from scripts.ci_test_summary import render_summary
 
 
-SHARDS = (0, 1)
+PLATFORM_SHARDS = 4
+PARTS = [(f"platform-{i}", i, PLATFORM_SHARDS) for i in range(PLATFORM_SHARDS)] + [("remaining", 0, 1)]
 # A few parameter IDs include the collection time or an object's address. Keep
 # parameter positions distinct even when two timestamps have the same shape.
 _VOLATILE = re.compile(r"(?<=object at )0x[0-9a-fA-F]+(?=>)|\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?\+00:00")
@@ -38,13 +39,14 @@ def pytest_addoption(parser):
 
 
 def pytest_collection_finish(session):
-    """Only loaded for the diagnostic. Never modify pytest's selection or JUnit."""
+    """Record the final selection without modifying pytest's selection or JUnit."""
     # Match the installed pytest 8 JUnit writer, including parameter escaping.
     from _pytest.junitxml import bin_xml_escape, mangle_test_address
 
     config = session.config
     shard = config.getoption("ci_shard", default=None)
     cases = []
+    platform = []
     for item in session.items:
         node = item.nodeid
         spec = getattr(item, "callspec", None)
@@ -56,21 +58,27 @@ def pytest_collection_finish(session):
         # Raw JUnit names must match their own process, including dynamic IDs.
         # Across processes compare exact names for all non-dynamic cases too.
         cases.append((_digest(node), None if shard is None and dynamic else _digest(xml)))
+        if shard is None and item.nodeid.startswith("tests/platform_v1/"):
+            platform.append(cases[-1][0])
     data = {
         **_run(),
         "shard": shard,
         "total": config.getoption("ci_shard_total", default=1),
         "cases": cases,
     }
+    if shard is None:
+        # Also prevent a missing blocking test from being "covered" by the nonblocking job.
+        data["platform"] = _digest(sorted(platform))
     config.getoption("nerelan_inventory").write_text(json.dumps(data), encoding="utf-8")
 
 
-def _inventory(path: Path, run: dict[str, str], shard: int | None) -> dict[str, str | None]:
+def _inventory(path: Path, run: dict[str, str], shard: int | None, total: int):
     data = json.loads(path.read_bytes())
     if not isinstance(data, dict):
         raise ValueError("invalid inventory")
     rows = data.pop("cases")
-    expected = {**run, "shard": shard, "total": len(SHARDS) if shard is not None else 1}
+    platform = data.pop("platform") if shard is None else None
+    expected = {**run, "shard": shard, "total": total}
     if data != expected or type(data["shard"]) is not type(shard) or type(data["total"]) is not int:
         raise ValueError("wrong commit, run, attempt or shard")
     if not isinstance(rows, list) or not rows:
@@ -86,7 +94,7 @@ def _inventory(path: Path, run: dict[str, str], shard: int | None) -> dict[str, 
         if node in result:
             raise ValueError("duplicate test identity")
         result[node] = xml
-    return result
+    return result, platform
 
 
 def _suite(path: Path, expected: dict[str, str | None]) -> ET.Element:
@@ -109,31 +117,36 @@ def _suite(path: Path, expected: dict[str, str | None]) -> ET.Element:
     return suite
 
 
-def aggregate(reference: Path, directory: Path, report: Path) -> tuple[bool, list[str]]:
+def aggregate(reference: Path, directory: Path, report: Path, *, original=False) -> tuple[bool, list[str]]:
     run = _run()
-    expected = _inventory(reference, run, None)
-    folders = [directory / f"repository-diagnostic-shard-{run['attempt']}-{i}" for i in SHARDS]
+    expected, expected_platform = _inventory(reference, run, None, 1)
+    parts = [(str(i), i, 2) for i in range(2)] if original else PARTS
+    prefix = "shard" if original else "part"
+    folders = [directory / f"repository-diagnostic-{prefix}-{run['attempt']}-{name}" for name, _, _ in parts]
     if set(directory.iterdir()) != set(folders):
         raise ValueError("missing or unexpected shard")
     combined = ET.Element("testsuites")
     seen: set[str] = set()
+    platform: set[str] = set()
     reported: set[str | None] = set()
     exits = []
     failed = False
-    for i, folder in enumerate(folders):
-        selected = _inventory(folder / "inventory.json", run, i)
+    for (name, index, total), folder in zip(parts, folders, strict=True):
+        selected, _ = _inventory(folder / "inventory.json", run, index, total)
         if seen.intersection(selected) or reported.intersection(selected.values()):
             raise ValueError("overlapping shard selections")
         if any(node not in expected or expected[node] not in (None, xml) for node, xml in selected.items()):
             raise ValueError("unexpected test or changed JUnit identity")
         seen.update(selected)
+        if total == PLATFORM_SHARDS:
+            platform.update(selected)
         reported.update(selected.values())
         suite = _suite(folder / "ci-diagnostic.xml", selected)
         code = (folder / "pytest-exit.txt").read_text(encoding="ascii").strip()
         if not re.fullmatch(r"0|[1-9][0-9]{0,2}", code):
             raise ValueError("invalid pytest exit code")
         exits.append(code)
-        print(f"- Shard {i} · {len(selected)} tests · pytest exit {code}")
+        print(f"- {name} · {len(selected)} tests · pytest exit {code}")
         problems = int(suite.attrib["failures"]) + int(suite.attrib["errors"])
         if code != "0" and not problems:
             raise ValueError("nonzero pytest exit without recorded test failures")
@@ -141,15 +154,17 @@ def aggregate(reference: Path, directory: Path, report: Path) -> tuple[bool, lis
         combined.append(suite)
     if seen != expected.keys():
         raise ValueError("combined selection differs from the unsharded collection")
+    if not original and _digest(sorted(platform)) != expected_platform:
+        raise ValueError("blocking platform selection differs from the unsharded collection")
     print(f"- Matched all {len(seen)} test identities exactly once · {_digest(sorted(seen))}\n")
     ET.ElementTree(combined).write(report, encoding="utf-8", xml_declaration=True)
     ran_tests = any(int(s.attrib["tests"]) > int(s.attrib["skipped"]) for s in combined)
     return not failed and ran_tests, exits
 
 
-def main(reference: Path, directory: Path, report: Path) -> int:
+def main(reference: Path, directory: Path, report: Path, *, original=False) -> int:
     try:
-        passed, exits = aggregate(reference, directory, report)
+        passed, exits = aggregate(reference, directory, report, original=original)
     except (OSError, ValueError, KeyError, TypeError, ET.ParseError, subprocess.CalledProcessError) as exc:
         print(f"**Diagnostic validation failed ({type(exc).__name__}). Test success is unproven.**")
         print(exc, file=sys.stderr)
@@ -164,4 +179,5 @@ def main(reference: Path, directory: Path, report: Path) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main(*(Path(arg) for arg in sys.argv[1:])))
+    original = sys.argv[1:2] == ["--original"]
+    raise SystemExit(main(*(Path(arg) for arg in sys.argv[2 if original else 1:]), original=original))

@@ -65,7 +65,28 @@ jobs:
         run: python -m pip install -e ".[test]"
 
       - name: Platform V1 blocking gate
-        run: python -m pytest tests/platform_v1 -q -p tests.ci_shard_plugin --ci-shard=${{ matrix.shard }} --ci-shard-total=4 --deselect=tests/platform_v1/test_task3c_v6_production_relay.py::TestCombinedTrustedHostInstalledOpenCodeE2E::test_real_task_api_opencode_relay_fake_provider_end_to_end --deselect=tests/platform_v1/test_task3c_v4_repairs.py::TestInstalledOpenCodeFakeProviderSmoke::test_installed_opencode_fake_provider_end_to_end --deselect=tests/platform_v1/test_task3c_v5_opencode_probe.py::TestDirectFakeProviderControl::test_opencode_direct_fake_provider --deselect=tests/platform_v1/test_task3c_v5_opencode_probe.py::TestRelayFakeProviderRun::test_opencode_relay_fake_provider
+        id: tests
+        run: |
+          mkdir "$RUNNER_TEMP/diagnostic"
+          pytest_exit=0
+          python -m pytest tests/platform_v1 -q -p tests.ci_shard_plugin --ci-shard=${{ matrix.shard }} --ci-shard-total=4 --deselect=tests/platform_v1/test_task3c_v6_production_relay.py::TestCombinedTrustedHostInstalledOpenCodeE2E::test_real_task_api_opencode_relay_fake_provider_end_to_end --deselect=tests/platform_v1/test_task3c_v4_repairs.py::TestInstalledOpenCodeFakeProviderSmoke::test_installed_opencode_fake_provider_end_to_end --deselect=tests/platform_v1/test_task3c_v5_opencode_probe.py::TestDirectFakeProviderControl::test_opencode_direct_fake_provider --deselect=tests/platform_v1/test_task3c_v5_opencode_probe.py::TestRelayFakeProviderRun::test_opencode_relay_fake_provider \
+            -p scripts.nerelan_diagnostic --nerelan-inventory="$RUNNER_TEMP/diagnostic/inventory.json" \
+            --junitxml="$RUNNER_TEMP/diagnostic/ci-diagnostic.xml" || pytest_exit=$?
+          printf '%s\n' "$pytest_exit" > "$RUNNER_TEMP/diagnostic/pytest-exit.txt"
+          exit "$pytest_exit"
+
+      - name: Retain original test report, inventory and exit code
+        if: always() && steps.tests.outcome != 'skipped'
+        # Loss of diagnostic evidence must not mask or replace the blocking test result.
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: repository-diagnostic-part-${{ github.run_attempt }}-platform-${{ matrix.shard }}
+          path: |
+            ${{ runner.temp }}/diagnostic/ci-diagnostic.xml
+            ${{ runner.temp }}/diagnostic/pytest-exit.txt
+            ${{ runner.temp }}/diagnostic/inventory.json
+          if-no-files-found: error
 
   baseline:
     needs: [baseline-core, baseline-platform-v1]
@@ -79,6 +100,50 @@ jobs:
           echo "baseline-platform-v1=${{ needs.baseline-platform-v1.result }}"
           test "${{ needs.baseline-core.result }}" = "success"
           test "${{ needs.baseline-platform-v1.result }}" = "success"
+
+  repository-diagnostic-remaining:
+    # Collect the full repository before deselecting only the platform subtree.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    continue-on-error: true
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install package
+        run: python -m pip install -e ".[test]"
+
+      - name: Repository-wide diagnostic complement (nonblocking)
+        id: tests
+        run: |
+          mkdir "$RUNNER_TEMP/diagnostic"
+          pytest_exit=0
+          python -m pytest -q -m "not installed_opencode" --deselect=tests/platform_v1/ \
+            -p tests.ci_shard_plugin --ci-shard=0 --ci-shard-total=1 \
+            -p scripts.nerelan_diagnostic --nerelan-inventory="$RUNNER_TEMP/diagnostic/inventory.json" \
+            --junitxml="$RUNNER_TEMP/diagnostic/ci-diagnostic.xml" || pytest_exit=$?
+          printf '%s\n' "$pytest_exit" > "$RUNNER_TEMP/diagnostic/pytest-exit.txt"
+          exit "$pytest_exit"
+
+      - name: Retain original test report, inventory and exit code
+        if: always() && steps.tests.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: repository-diagnostic-part-${{ github.run_attempt }}-remaining
+          path: |
+            ${{ runner.temp }}/diagnostic/ci-diagnostic.xml
+            ${{ runner.temp }}/diagnostic/pytest-exit.txt
+            ${{ runner.temp }}/diagnostic/inventory.json
+          if-no-files-found: error
 
   repository-diagnostic-shard:
     # Informational only. A failing shard must still publish its own evidence.
@@ -137,7 +202,7 @@ jobs:
 
   repository-diagnostic:
     # The original unsharded selection is the reference, independent of both workers.
-    needs: repository-diagnostic-shard
+    needs: [repository-diagnostic-shard, baseline-platform-v1, repository-diagnostic-remaining]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -180,7 +245,7 @@ jobs:
       - name: Verify coverage and summarize repository diagnostic
         id: aggregate
         run: |
-          python -m scripts.nerelan_diagnostic "$RUNNER_TEMP/expected.json" "$RUNNER_TEMP/diagnostics" \
+          python -m scripts.nerelan_diagnostic --original "$RUNNER_TEMP/expected.json" "$RUNNER_TEMP/diagnostics" \
             "$RUNNER_TEMP/ci-diagnostic.xml" > "$RUNNER_TEMP/diagnostic-summary.md"
 
       - name: Upload repository diagnostic
@@ -209,3 +274,27 @@ jobs:
             echo '**Repository diagnostic incomplete or failed. Test success is unproven.**' >> "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
+
+      # One-revision comparison. Keep the original report authoritative until verified.
+      - name: Download the four blocking reports and complement
+        if: always()
+        uses: actions/download-artifact@v4
+        with:
+          pattern: repository-diagnostic-part-${{ github.run_attempt }}-*
+          path: ${{ runner.temp }}/parts
+          merge-multiple: false
+
+      - name: Verify candidate against the same independent full collection
+        id: candidate
+        if: always()
+        run: |
+          python -m scripts.nerelan_diagnostic "$RUNNER_TEMP/expected.json" "$RUNNER_TEMP/parts" \
+            "$RUNNER_TEMP/candidate.xml" > "$RUNNER_TEMP/candidate.md"
+
+      - name: Retain the separate candidate report
+        if: always() && steps.candidate.outputs.complete == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: repository-diagnostic-candidate
+          path: ${{ runner.temp }}/candidate.xml
+          if-no-files-found: error
