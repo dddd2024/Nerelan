@@ -247,12 +247,26 @@ def _cell(value) -> str:
     return str(value).replace("|", "\\|").replace("\n", " ")
 
 
-def render_markdown(report: dict) -> str:
-    order = {c: i for i, c in enumerate(CLASSES)}
-    rows = sorted(
-        report["entries"],
-        key=lambda e: (order[e["classification"]], -e["size_bytes"], e["name"]),
+def _detail_rows(report: dict, limit: int | None = None) -> list[dict]:
+    groups = {c: [] for c in CLASSES}
+    for entry in report["entries"]:
+        groups[entry["classification"]].append(entry)
+    rows = []
+    for group in groups.values():
+        group.sort(key=lambda e: (-e["size_bytes"], e["name"]))
+        rows.extend(group[:limit])
+    return rows
+
+
+def _focus_line(report: dict) -> str:
+    focus = report["focus"]
+    return (
+        f"shown={len(focus['names'])}/{report['total_count']} "
+        f"omitted={focus['omitted_count']} omitted_bytes={focus['omitted_bytes']}"
     )
+
+
+def render_markdown(report: dict) -> str:
     lines = [
         "# Developer leftovers inventory",
         "",
@@ -260,6 +274,14 @@ def render_markdown(report: dict) -> str:
         f"- Repo: `{report['repo']}`",
         f"- Generated: {report['generated_at']}",
         "",
+    ]
+    if "focus" in report:
+        by_name = {e["name"]: e for e in report["entries"]}
+        rows = [by_name[name] for name in report["focus"]["names"]]
+        lines += [_focus_line(report), ""]
+    else:
+        rows = _detail_rows(report)
+    lines += [
         "| Class | Name | Kind | Size | Git | Branch | Dirty | On remote | Issues | Last modified | Reason |",
         "| --- | --- | --- | ---: | --- | --- | --- | --- | --- | --- | --- |",
     ]
@@ -293,18 +315,32 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--pattern", action="append", help="regex for entry names; replaces defaults; repeatable")
     parser.add_argument("--json", type=Path, help="write JSON report to this file")
     parser.add_argument("--markdown", type=Path, help="write Markdown report to this file")
+    parser.add_argument("--top-per-class", type=int, metavar="N",
+                        help="show the N largest entries per class (1-50), keeping full totals and JSON entries")
     args = parser.parse_args(argv)
+    if args.top_per_class is not None and not 1 <= args.top_per_class <= 50:
+        parser.error("--top-per-class must be between 1 and 50")
 
     if not args.root.is_dir():
         print(f"dev_leftovers: error: --root is not a directory: {args.root}", file=sys.stderr)
         return 2
 
     report = scan(args.root, args.repo, args.pattern)
+    if args.top_per_class is not None:
+        rows = _detail_rows(report, args.top_per_class)
+        report["focus"] = {
+            "limit": args.top_per_class,
+            "names": [e["name"] for e in rows],
+            "omitted_count": report["total_count"] - len(rows),
+            "omitted_bytes": report["total_bytes"] - sum(e["size_bytes"] for e in rows),
+        }
     if args.json:
         args.json.write_text(json.dumps(report, indent=2), encoding="utf-8")
     if args.markdown:
         args.markdown.write_text(render_markdown(report), encoding="utf-8")
     print(summary_line(report))
+    if "focus" in report:
+        print(_focus_line(report))
     return 0
 
 
