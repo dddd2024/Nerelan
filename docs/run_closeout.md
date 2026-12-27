@@ -1,18 +1,6 @@
-# Run-Closeout Workflow
+# Archived run closeout
 
-> **Legacy / Compatibility Documentation.**
-> This file is retained for legacy compatibility and historical reference. It is **not** the default workflow for ordinary R0/R1 Path-A work in the current minimal-integration baseline.
->
-> Ordinary R0/R1 authority comes from an **approved immutable GitHub Work Item snapshot** (Issue created from the R1 template, `r1-approved` label applied by the repository owner/maintainer, normalized Issue-body SHA-256 digest recorded in the Draft PR body). Ordinary R0/R1 does **not** require `project_state/decision_packet.md`, `project_state/gates/command_plan.json`, or `run-closeout`.
->
-> The Decision / Command Plan / `run-closeout` model described below applies only to:
-> - legacy rounds that were planned under the older Path-B/Decision-driven model; and
-> - current transition / R2-R3 Path-B work that has a bounded approved Decision and `PRE_EXECUTION_AUTHORIZED`.
->
-> Active guidance:
-> - [`../AGENTS.md`](../AGENTS.md)
-> - [`roadmap/MINIMAL_AI_DEVELOPMENT_INTEGRATION_PLAN.md`](roadmap/MINIMAL_AI_DEVELOPMENT_INTEGRATION_PLAN.md)
-> - [`architecture/SOURCE_OF_TRUTH_MATRIX.md`](architecture/SOURCE_OF_TRUTH_MATRIX.md)
+This historical report format does not confer authority or define a current development step. Use [AGENTS.md](../AGENTS.md) and [PRODUCT.md](../PRODUCT.md).
 
 ## Execution Authority
 

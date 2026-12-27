@@ -31,6 +31,7 @@ def toolless(review_setup, monkeypatch):
         return SimpleNamespace(model_id="reverse-agent-relay/test", lease_id="fake-lease",
             relay_url="http://127.0.0.1:1234",
             bind_execution_deadline=state["deadlines"].append,
+            verified_openai_chat_usage=state.get("verified_openai_chat_usage", False),
             release=lambda: state["released"].append(True))
     def chat(handle, body):
         state["calls"].append(body)
@@ -732,12 +733,11 @@ def test_absent_or_malformed_usage_is_explicitly_unknown(payload):
     assert transport._extract_usage(payload) == UNKNOWN_USAGE
 
 
-def test_gateway_review_returns_normalized_usage(monkeypatch):
+def test_gateway_review_without_attestation_does_not_count_unknown_usage(monkeypatch):
     monkeypatch.setattr(transport, "_post", lambda *args: gateway_reply(usage=FULL_USAGE))
     reply = transport.review("prompt", gateway(), None)
-    assert reply["usage"] == {"input_units": 123, "output_units": 45,
-                              "reasoning_units": 9, "cache_read_units": 100,
-                              "cache_write_units": 7}
+    assert reply["usage"] == UNKNOWN_USAGE
+    assert reply["response"] == ACCEPT
 
 
 @pytest.mark.parametrize("usage", [None, [], "bad", -1,
@@ -768,26 +768,34 @@ def test_usage_never_relaxes_the_existing_answer_checks(monkeypatch, changes, re
 
 def test_toolless_review_persists_full_usage_as_observed(toolless):
     s = toolless
-    s["payload"]["usage"] = FULL_USAGE
+    s["verified_openai_chat_usage"] = True
+    s["payload"]["usage"] = {
+        **FULL_USAGE, "total_tokens": 168,
+        "prompt_tokens_details": {"cached_tokens": 100, "cache_write_tokens": 0}
+    }
     result = run(s)
     assert result.success, result
     (observation,) = s["store"].list_usage_observations(s["consumer"])
     assert observation.role == "reviewer" and observation.status == "OBSERVED"
     assert (observation.input_units, observation.output_units, observation.reasoning_units,
-            observation.cache_read_units, observation.cache_write_units) == (123, 45, 9, 100, 7)
+            observation.cache_read_units, observation.cache_write_units) == (23, 36, 9, 100, 0)
     assert observation.cost_micro_units is None
 
 
-@pytest.mark.parametrize("usage,known", [
-    ({"prompt_tokens": 11}, "input_units"),
-    ({"completion_tokens": 5}, "output_units")])
-def test_toolless_review_persists_partial_usage(toolless, usage, known):
+@pytest.mark.parametrize("usage", [
+    {"prompt_tokens": 11, "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0}},
+    {"completion_tokens": 5, "completion_tokens_details": {"reasoning_tokens": 0}},
+])
+def test_toolless_review_does_not_persist_partial_usage_for_settlement(toolless, usage):
     s = toolless
+    s["verified_openai_chat_usage"] = True
     s["payload"]["usage"] = usage
     result = run(s)
     assert result.success, result
     (observation,) = s["store"].list_usage_observations(s["consumer"])
-    assert observation.status == "PARTIAL" and getattr(observation, known) is not None
+    assert observation.status == "UNKNOWN"
+    assert (observation.input_units, observation.output_units, observation.reasoning_units,
+            observation.cache_read_units, observation.cache_write_units) == (None,) * 5
     assert observation.cost_micro_units is None
 
 
@@ -804,3 +812,73 @@ def test_toolless_review_without_usable_usage_stays_unknown(toolless, usage):
     assert (observation.input_units, observation.output_units, observation.reasoning_units,
             observation.cache_read_units, observation.cache_write_units) == (None,) * 5
     assert observation.cost_micro_units is None
+
+
+def test_invalid_output_persists_bounded_redacted_raw_answer_evidence(toolless):
+    s = toolless
+    raw_bad = '{"verdict":"ACCEPT","note":"Authorization: Bearer sk-topsecret-1943 github_pat_11SECRET98765432"}'
+    s["payload"]["choices"][0]["message"]["content"] = raw_bad
+    result = run(s)
+    assert not result.success
+    assert result.failure_classification == "model_review_invalid_output"
+    task = s["store"].get_task(s["consumer"])
+    assert "model_review_invalid_output:schema_mismatch" in task.failure_detail
+    assert not evidence(s["store"], s["consumer"])
+    diag_rows = [r for r in task.evidence_refs if r["category"] == "ModelReviewInvalidOutput"]
+    assert len(diag_rows) == 1
+    doc = json.loads(diag_rows[0]["detail"])
+    assert doc["evidence_kind"] == "ModelReviewInvalidOutput"
+    assert doc["reason"] == "model_review_invalid_output:schema_mismatch"
+    assert "sk-topsecret-1943" not in doc["raw_response"]
+    assert "github_pat_11SECRET98765432" not in doc["raw_response"]
+    assert doc["truncated"] is False
+    assert doc["raw_response_bytes"] == len(raw_bad.encode("utf-8"))
+    assert doc["raw_response_digest"] == hashlib.sha256(raw_bad.encode("utf-8")).hexdigest()
+
+
+def test_invalid_output_captures_finish_reason_length_and_post_reply_quota_exhausted_stays_blocked(toolless, monkeypatch):
+    s = toolless
+    s["payload"]["choices"][0]["finish_reason"] = "length"
+    s["payload"]["choices"][0]["message"]["content"] = '{"verdict":"ACCEPT","findings":['
+    result = run(s)
+    assert not result.success
+    assert result.failure_classification == "model_review_invalid_output"
+    task = s["store"].get_task(s["consumer"])
+    diag_rows = [r for r in task.evidence_refs if r["category"] == "ModelReviewInvalidOutput"]
+    assert len(diag_rows) == 1
+    assert json.loads(diag_rows[0]["detail"])["reason"] == "model_review_invalid_output:finish_reason_length"
+
+
+def test_post_reply_quota_exhausted_still_triggers_completion_unknown(toolless, monkeypatch):
+    s = toolless
+    monkeypatch.setattr(transport, "review", lambda *a, **k: {
+        "actual_models": ["local/test"], "request_id": "req-after-reply-qe", "response": ACCEPT,
+    })
+    monkeypatch.setattr(s["store"], "append_usage_observation", lambda *a, **k: (_ for _ in ()).throw(TaskStoreError("quota_exhausted")))
+    result = run(s)
+    assert not result.success
+    assert result.failure_classification == "model_review_completion_unknown"
+    task = s["store"].get_task(s["consumer"])
+    assert task.status == "BLOCKED"
+    rows = s["store"]._conn.execute(
+        "SELECT state FROM durable_external_operations WHERE task_id = ?", (task.id,)
+    ).fetchall()
+    assert [tuple(r) for r in rows] == [("PENDING",)]
+
+
+def test_invalid_output_truncates_oversized_raw_answer_at_16kib(toolless):
+    s = toolless
+    big = "not json " * 3000  # > 16 KiB
+    s["payload"]["choices"][0]["message"]["content"] = big
+    result = run(s)
+    assert not result.success
+    assert result.failure_classification == "model_review_invalid_output"
+    task = s["store"].get_task(s["consumer"])
+    assert not evidence(s["store"], s["consumer"])
+    diag_rows = [r for r in task.evidence_refs if r["category"] == "ModelReviewInvalidOutput"]
+    assert len(diag_rows) == 1
+    doc = json.loads(diag_rows[0]["detail"])
+    assert doc["truncated"] is True
+    assert len(doc["raw_response"].encode("utf-8")) <= 16 * 1024
+    assert doc["raw_response_bytes"] == len(big.encode("utf-8"))
+    assert doc["raw_response_digest"] == hashlib.sha256(big.encode("utf-8")).hexdigest()

@@ -73,9 +73,10 @@ function WindowStatus({ status, now: fixedNow, quietWhenRunning = false }: {
   const warning = stalled || coordinatorStopped || Boolean(recent && !active);
   const timeLeft = window ? Math.max(0, Math.ceil((Date.parse(window.expires_at) - now) / 60_000)) : 0;
   const reason = window?.stop_reason || status.coordinator.last_error;
+  const stopped = !active && reason ? runtimeMessage(reason) : null;
   const left = timeLeft >= 90 ? `${Math.round(timeLeft / 60)} 小时` : `${Number.isFinite(timeLeft) ? timeLeft : 0} 分钟`;
   // Nothing running and nothing recently stopped: no banner at all.
-  if (!recent) return null;
+  if (!recent || (!active && reason === "once_ended")) return null;
   if (quietWhenRunning && !warning && !coordinatorRecovering) return null;
   return (
     <div role="status" className={cn(
@@ -83,12 +84,16 @@ function WindowStatus({ status, now: fixedNow, quietWhenRunning = false }: {
       warning ? "border-ra-status-warning/30 bg-ra-status-warning/10 text-ra-status-warning" : "border-ra-border text-ra-text-secondary",
     )}>
       {active && coordinatorRecovering
-        ? "协调器启动恢复中 · 正在检查已有目标后再派发任务"
+        ? "正在恢复上次的进度，检查完已有任务后再继续。"
         : active && !coordinatorStopped
         // tasks_completed counts finished claims, failed ones included: "已结束", never "完成".
-        ? runs.length > 1 ? `${runs.length} 个运行同时进行中 · 已结束 ${runs.reduce((sum, run) => sum + run.tasks_completed, 0)} 个任务`
-          : window.continuous ? `持续运行中 · 已结束 ${window.tasks_completed} 个任务` : `执行窗口运行中 · 剩 ${left} · 已结束 ${window.tasks_completed} 个任务`
-        : `执行窗口已停止 · ${coordinatorStopped ? "协调器未在接收任务" : (reason ? runtimeMessage(reason).label : "") || "本次运行已结束"}。需要继续时在目标页重试，或开一个新窗口。`}
+        ? runs.length > 1 ? `${runs.length} 组任务同时运行 · 已结束 ${runs.reduce((sum, run) => sum + run.tasks_completed, 0)} 个任务`
+          : window.continuous ? `持续运行中 · 已结束 ${window.tasks_completed} 个任务` : `正在运行 · 剩 ${left} · 已结束 ${window.tasks_completed} 个任务`
+        : coordinatorStopped ? "暂时无法接收新任务。请先到“任务”查看进度。"
+        : stopped?.nextStep ? <span title={reason}>{reason !== "owner_stopped" && "自动运行已停止。"}{stopped.label}。{stopped.nextStep}</span>
+        : <>自动运行已停止。请到“任务”查看进度和已有结果。
+            {reason && <details className="mt-1 text-xs"><summary>查看停止原因</summary><code className="break-all">{reason}</code></details>}
+          </>}
       {/* Progress only matters while the window can still make some. */}
       {active && !coordinatorRecovering && !coordinatorStopped && (stalled ? ` · 已有 ${idleAge} 分钟没有进展，请检查运行记录和账号状态。`
         : progressAge !== null ? ` · 上次进展：${progressAge === 0 ? "刚刚" : `${progressAge} 分钟前`}` : "")}

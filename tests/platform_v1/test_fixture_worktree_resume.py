@@ -38,6 +38,7 @@ def _service(store, router=None):
     ("POST_REVIEWER", "unrelated_git"),
     ("POST_REVIEWER", "missing_checkout"),
     ("POST_REVIEWER", "different_head"),
+    ("POST_REVIEWER", "redirected_checkout"),
     ("POST_REVIEWER", "legacy_no_identity"),
 ])
 def test_resume_validates_only_the_bound_fixture_checkout(
@@ -76,6 +77,16 @@ def test_resume_validates_only_the_bound_fixture_checkout(
     elif scenario == "missing_checkout":
         checkout.rename(tmp_path / "moved-checkout")
         expected_error = "worktree_not_found:"
+    elif scenario == "redirected_checkout":
+        import shutil
+        other = tmp_path / "same-head-copy"
+        shutil.copytree(checkout, other)
+        checkout.rename(tmp_path / "original")
+        try:
+            checkout.symlink_to(other, target_is_directory=True)
+        except OSError:
+            pytest.skip("directory symlinks unavailable")
+        expected_error = "fixture_worktree_path_mismatch:"
     elif scenario == "different_head":
         _git(checkout, "commit", "--allow-empty", "-qm", "Different checkout HEAD")
         expected_error = "fixture_worktree_head_mismatch:"
@@ -525,3 +536,32 @@ def test_resumed_first_fixture_dispatch_revalidates_and_collects_bound_checkout(
         assert file["path"] == "fixture.txt"
     finally:
         store._conn.close()
+
+
+@pytest.mark.parametrize("checkpoint", ["PRE_PLANNER", "POST_VALIDATION"])
+def test_checkout_free_fixture_resume_checks_artifact_before_lease(tmp_path, checkpoint):
+    from contextlib import closing
+
+    store = TaskStore(str(tmp_path / "tasks.db"))
+    with closing(store._conn):
+        task = store.create_task(title="Fixture input", executor_kind="deterministic_fixture")
+        service = _service(store)
+        try:
+            set_crash_after_checkpoint(checkpoint)
+            with pytest.raises(_CrashSimulated):
+                service.execute_durable_single(task.id, workspace_root=str(tmp_path / "work"), lease_owner="first")
+        finally:
+            reset_crash_seam()
+        run_id, expiry = store._conn.execute("SELECT run_id,lease_expiry_ms FROM durable_runs").fetchone()
+        service.reconcile_expired_runs(now_ms=expiry + 1, max_age_ms=1000)
+        store._conn.execute(
+            "INSERT INTO task_evidence (id,task_id,category,label,value,status,detail,raw_json_digest) "
+            "VALUES ('bad',?,'ArtifactContract','approved_goal_artifact','bad','APPROVED','not-json','bad')",
+            (task.id,),
+        )
+        store._conn.commit()
+        before = store._get_durable_run(run_id)
+        with pytest.raises(DurableResumeError, match="artifact_evidence_invalid"):
+            service.resume_single(task.id, lease_owner="after")
+        assert store.get_task(task.id).status == "INTERRUPTED"
+        assert store._get_durable_run(run_id).lease_epoch == before.lease_epoch

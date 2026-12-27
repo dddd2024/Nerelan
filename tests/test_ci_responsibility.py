@@ -93,6 +93,72 @@ def test_diagnostic_summary_missing_or_invalid_report_is_unknown(tmp_path, conte
     assert "statistics unavailable" in summary
     assert "success is unproven" in summary
     assert "**Selected tests passed.**" not in summary
+    assert render(report, "0", slowest=3) == summary
+
+
+def run_summary(report, *args):
+    return subprocess.run(
+        [sys.executable, str(REPO_ROOT / "scripts/ci_test_summary.py"),
+         "--report", str(report), "--exit-code", "1", *args],
+        capture_output=True, text=True,
+    )
+
+
+def test_slowest_across_suites(tmp_path):
+    report = tmp_path / "junit.xml"
+    report.write_text("""<testsuites>
+      <testsuite tests="2" failures="1" errors="0" skipped="0">
+        <testcase name="zero" time="0"/>
+        <testcase classname="A&amp;B" name="z&lt;" time="1.2344"><failure/></testcase>
+      </testsuite>
+      <testsuite tests="2" failures="0" errors="1" skipped="0">
+        <testcase name="a" time="1.2344"><error/></testcase>
+        <testcase name="long" time="9"/>
+      </testsuite>
+    </testsuites>""", encoding="utf-8")
+    original = report.read_bytes()
+    render = runpy.run_path(str(REPO_ROOT / "scripts/ci_test_summary.py"))["render_summary"]
+    base = render(report, "1")
+    assert "Slowest" not in base
+    assert run_summary(report).stdout == base
+    first = base + "\n### Slowest tests\n\n- 9.000 s <code>::long</code>\n"
+    assert run_summary(report, "--slowest", "1").stdout == first
+    assert run_summary(report, "--slowest", "20").stdout == (
+        first + "- 1.234 s <code>A&amp;B::z&lt;</code>\n"
+        "- 1.234 s <code>::a</code>\n- 0.000 s <code>::zero</code>\n"
+    )
+    assert report.read_bytes() == original
+
+
+def test_slowest_keeps_multiline_ids_on_one_line(tmp_path):
+    report = tmp_path / "junit.xml"
+    report.write_text("""<testsuite tests="1" failures="1" errors="0" skipped="0">
+        <testcase classname="A&#13;&#10;B&amp;" name="test[line1&#10;line2&lt;]" time="1"><failure/></testcase>
+    </testsuite>""", encoding="utf-8")
+    render = runpy.run_path(str(REPO_ROOT / "scripts/ci_test_summary.py"))["render_summary"]
+    base = render(report, "1")
+    assert base.endswith("- <code>A\r\nB&amp;::test[line1\nline2&lt;]</code>\n")
+    assert render(report, "1", slowest=1) == (
+        base + "\n### Slowest tests\n\n- 1.000 s <code>A B&amp;::test[line1 line2&lt;]</code>\n"
+    )
+
+
+def test_no_eligible_times(tmp_path):
+    report = tmp_path / "junit.xml"
+    report.write_text("""<testsuite tests="6" failures="0" errors="0" skipped="1">
+        <testcase time="10"><skipped/></testcase>
+        <testcase/><testcase time="bad"/><testcase time="-1"/>
+        <testcase time="NaN"/><testcase time="inf"/>
+    </testsuite>""", encoding="utf-8")
+    render = runpy.run_path(str(REPO_ROOT / "scripts/ci_test_summary.py"))["render_summary"]
+    assert render(report, "0", slowest=2) == render(report, "0") + "\n### Slowest tests\n\nNo timed tests.\n"
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "21", "1.5", "bad"])
+def test_invalid_slowest(tmp_path, value):
+    result = run_summary(tmp_path / "missing.xml", "--slowest", value)
+    assert result.returncode != 0
+    assert "--slowest" in result.stderr
 
 
 def test_diagnostic_workflow_preserves_exit_and_publishes_evidence() -> None:

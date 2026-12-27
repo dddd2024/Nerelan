@@ -297,7 +297,14 @@ class ClaudeCodeExecutor(CodexExecutor):
         gateway = self.gateway_base is not None
         try:
             if gateway:
-                self._relay_env = self._gateway_env()
+                try:
+                    self._relay_env = self._gateway_env()
+                except Exception as exc:
+                    try:
+                        exc.pre_prompt = True
+                    except (AttributeError, TypeError):
+                        pass
+                    raise
             return super().execute_review_prepared(prepared, store, task_id=task_id, prompt=prompt)
         finally:
             self._review_only = False

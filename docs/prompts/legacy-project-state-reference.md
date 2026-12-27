@@ -1,3 +1,5 @@
+> Archived historical evidence. All process instructions below are retired. See [AGENTS.md](../../AGENTS.md).
+
 # Explicit legacy project-state contract
 
 Conditional compatibility reference, not a default startup prompt or new authority. Use only when the active task selects the project-state report/round contract and explicitly grants the relevant reads, writes and operations. Current [AGENTS.md](../../AGENTS.md) and the applicable authority path prevail over historical prompt wording.
