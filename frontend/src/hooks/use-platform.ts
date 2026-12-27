@@ -1,3 +1,4 @@
+import { useCallback, useLayoutEffect, useSyncExternalStore } from "react";
 import { skipToken, useMutation, useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import {
   fetchGoal,
@@ -79,7 +80,46 @@ export function goalRefetchInterval(status: string | undefined, failures = 0): n
   return status && GOAL_FINISHED.has(status) ? false : 10_000;
 }
 
+// Detail denials must survive route changes and late mutation writes. The cache
+// owns one listener for its lifetime. Neither data nor permissions are persisted.
+const deniedDetails = new WeakMap<QueryClient, Set<string>>();
+
+function observeDetailReads(client: QueryClient) {
+  if (deniedDetails.has(client)) return;
+  const denied = new Set<string>();
+  deniedDetails.set(client, denied);
+  client.getQueryCache().subscribe((event) => {
+    if (event.type !== "updated") return;
+    const key = event.query.queryKey;
+    if (key.length !== 2 || key[0] !== "goals" || typeof key[1] !== "string") return;
+    const { action } = event;
+    if (action.type === "error") {
+      const error = action.error;
+      if (error instanceof PlatformClientError && (error.status === 401 || error.status === 403)) {
+        denied.add(key[1]);
+      }
+    } else if (action.type === "success" && !action.manual) {
+      const data = action.data as PlatformGoal | undefined;
+      if (data?.id === key[1]) denied.delete(key[1]);
+    }
+  });
+}
+
+export function useGoalDetailDenied(goalId: string | undefined) {
+  const client = useQueryClient();
+  return useSyncExternalStore(
+    useCallback((notify) => client.getQueryCache().subscribe((event) => {
+      if (event.type === "updated" && event.query.queryKey[1] === goalId) notify();
+    }), [client, goalId]),
+    () => !!goalId && !!deniedDetails.get(client)?.has(goalId),
+    () => false,
+  );
+}
+
 export function useGoal(goalId: string | undefined, view: "detail" | "snapshot" = "detail") {
+  const client = useQueryClient();
+  // Install before query observers subscribe, even when another route reads first.
+  useLayoutEffect(() => { observeDetailReads(client); }, [client]);
   return useQuery({
     // The approval view must never reuse a forecast-free Home snapshot.
     queryKey: view === "snapshot" ? ["goals", goalId, "snapshot"] : ["goals", goalId],
