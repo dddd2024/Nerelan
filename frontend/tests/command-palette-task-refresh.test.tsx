@@ -127,3 +127,64 @@ it.each([401, 403] as const)("does not re-expose pre-denial cache after %s until
   expect(await screen.findByTestId("conversation-panel-task-refresh-error")).toBeVisible();
   expect(screen.getByTestId("conversation-task-cached-first")).toBeVisible();
 });
+
+it.each([401, 403])("retains %s across a palette remount, manual writes and unrelated success", async denial => {
+  const goal = { id: "g", title: "缓存目标", status: "DRAFT", repository: "sample/cache", tasks: [], task_links: [] };
+  let status = 200;
+  let malformed = false;
+  const fetchList = vi.fn(async (input: string | URL | Request) => {
+    const path = new URL(String(input), "http://localhost").pathname;
+    if (status !== 200) return Response.json({}, { status });
+    if (malformed) return Response.json({ unexpected: [] });
+    return Response.json(path === "/api/goals" ? { goals: [goal] } : { tasks });
+  });
+  vi.stubGlobal("fetch", fetchList);
+  client = new QueryClient({ defaultOptions: { queries: { retry: false, retryDelay: 0 } } });
+  const goals = { queryKey: ["goals"], exact: true };
+  const task = () => screen.queryByTestId("conversation-task-cached-first");
+  const saved = () => screen.queryByTestId("conversation-goal-g");
+  const refreshBoth = () => act(async () => {
+    await Promise.all([client.refetchQueries(key), client.refetchQueries(goals)]);
+  });
+  open();
+  await screen.findByTestId("conversation-task-cached-first");
+  await screen.findByTestId("conversation-goal-g");
+  const cached = client.getQueryData(key.queryKey);
+  status = 503;
+  await refreshBoth();
+  expect(task()).toBeVisible();
+  expect(saved()).toBeVisible();
+  status = denial;
+  await refreshBoth();
+  await screen.findByTestId("conversation-panel-error");
+  expect(saved()).toBeNull();
+  expect(task()).toBeNull();
+  cleanup();
+  const before = fetchList.mock.calls.length;
+  const write = () => {
+    client.setQueryData(key.queryKey, cached);
+    client.setQueryData(goals.queryKey, [goal]);
+  };
+  write();
+  await client.fetchQuery({ queryKey: ["goals", "g"], queryFn: async () => goal });
+  open();
+  expect(fetchList).toHaveBeenCalledTimes(before);
+  expect(task()).toBeNull();
+  expect(saved()).toBeNull();
+  status = 503;
+  await refreshBoth();
+  expect(task()).toBeNull();
+  expect(saved()).toBeNull();
+  status = 200;
+  malformed = true;
+  await refreshBoth();
+  await act(async () => { write(); });
+  expect(task()).toBeNull();
+  expect(saved()).toBeNull();
+  malformed = false;
+  await refresh();
+  expect(await screen.findByTestId("conversation-task-cached-first")).toBeVisible();
+  expect(saved()).toBeNull();
+  await act(async () => { await client.refetchQueries(goals); });
+  expect(await screen.findByTestId("conversation-goal-g")).toBeVisible();
+});

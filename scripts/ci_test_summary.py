@@ -4,11 +4,16 @@ from __future__ import annotations
 
 import argparse
 from html import escape
+from math import isfinite
 from pathlib import Path
 import xml.etree.ElementTree as ET
 
 
-def render_summary(report: Path, exit_code: str) -> str:
+def _case_name(case: ET.Element) -> str:
+    return escape(f"{case.get('classname', '')}::{case.get('name', '')}")
+
+
+def render_summary(report: Path, exit_code: str, slowest: int | None = None) -> str:
     lines = [
         "## Selected repository diagnostic (nonblocking)",
         "",
@@ -40,8 +45,25 @@ def render_summary(report: Path, exit_code: str) -> str:
     if failures:
         lines += ["", "Failing JUnit cases (up to 20; see the diagnostic artifact for details):", ""]
         for case in failures[:20]:
-            name = f"{case.get('classname', '')}::{case.get('name', '')}"
-            lines.append(f"- <code>{escape(name)}</code>")
+            lines.append(f"- <code>{_case_name(case)}</code>")
+    if slowest is not None:
+        timed = []
+        for case in root.iter("testcase"):
+            if case.find("skipped") is not None:
+                continue
+            try:
+                seconds = float(case.get("time", ""))
+            except ValueError:
+                continue
+            if isfinite(seconds) and seconds >= 0:
+                timed.append((seconds, case))
+        timed.sort(key=lambda item: item[0], reverse=True)
+        lines += ["", "### Slowest tests", ""]
+        if not timed:
+            lines.append("No timed tests.")
+        for seconds, case in timed[:slowest]:
+            name = " ".join(_case_name(case).splitlines())
+            lines.append(f"- {seconds:.3f} s <code>{name}</code>")
     return "\n".join(lines) + "\n"
 
 
@@ -49,5 +71,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--report", type=Path, required=True)
     parser.add_argument("--exit-code", default="")
+    parser.add_argument("--slowest", type=int, choices=range(1, 21), metavar="N",
+                        help="List the N slowest tests (1 to 20)")
     args = parser.parse_args()
-    print(render_summary(args.report, args.exit_code), end="")
+    print(render_summary(args.report, args.exit_code, args.slowest), end="")

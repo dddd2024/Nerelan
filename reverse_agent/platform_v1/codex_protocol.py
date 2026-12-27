@@ -14,8 +14,12 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Mapping
 
+from .executor_output_redaction import (
+    public_text as public_text,
+    redact_event as redact_event,
+    redact_secrets as redact_secrets,
+)
 from .model_availability import OVERLOADED, no_credits_error, provider_access_failure, provider_overloaded
-from .opencode_executor import redact_event, redact_secrets
 from .task_runtime import ExecutorRuntimeError
 
 
@@ -47,20 +51,6 @@ _RESET_CLOCK_RE = re.compile(
 _RESET_UTC_OFFSET_RE = re.compile(r"(?i)^UTC(?:([+-])(\d{1,2})(?::(\d{2}))?)?$")
 
 _FAILURE_DETAIL_LIMIT = 500
-
-
-def public_text(value: Any, limit: int = 4096) -> str:
-    if not isinstance(value, str):
-        return ""
-    # Redact the whole bounded frame before truncating public evidence.
-    # The shared redactor handles many provider patterns, but its generic
-    # Authorization substitution can consume only 'Bearer', leaving the token.
-    value = re.sub(r"(?im)\bauthorization\s*:\s*[^\r\n]*", "Authorization: [REDACTED]", value)
-    value = re.sub(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+", "Bearer [REDACTED]", value)
-    value = re.sub(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+", "[REDACTED EMAIL]", value)
-    return redact_secrets(value).replace("\x00", "").encode("utf-8")[:limit].decode(
-        "utf-8", errors="ignore"
-    )
 
 
 def _usage_limit_message(event: Mapping[str, Any] | None) -> str:

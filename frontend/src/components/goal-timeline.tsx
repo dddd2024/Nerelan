@@ -20,6 +20,13 @@ function latestAttempt(step: PlatformTimelineStep) {
   return step.attempts[step.attempts.length - 1];
 }
 
+export function firstStoppedAttempt(steps: PlatformTimelineStep[]) {
+  for (const step of steps) {
+    const attempt = latestAttempt(step);
+    if (attempt && STOPPED.has(attempt.status)) return attempt;
+  }
+}
+
 /** Stored sentences sometimes carry a broken curly quote ("I��ll"); show it as an apostrophe. */
 export function cleanSpeech(text: string): string {
   return text.replace(/�+/g, "'").replace(/\.\.\.\[TRUNCATED\]$/, "…").trim();
@@ -57,9 +64,9 @@ export function timelineStatusLine(timeline: PlatformGoalTimeline): { tone: "liv
       return { tone: "live", text: last ? eventPhrase(last) : "Agent 已启动，等待第一条动作" };
     }
   }
-  const stopped = timeline.steps.find((step) => STOPPED.has(latestAttempt(step)?.status ?? ""));
+  const stopped = firstStoppedAttempt(timeline.steps);
   if (stopped) {
-    const reason = failureText(latestAttempt(stopped)?.failure);
+    const reason = failureText(stopped.failure, stopped.status);
     return { tone: "stopped", text: `已停下：${reason.label}${reason.nextStep ? `。${reason.nextStep}` : ""}` };
   }
   if (timeline.steps.length > 0 && timeline.steps.every((step) => isReviewReady(statusFor(latestAttempt(step)?.status ?? step.status)))) {

@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import { render, screen } from "@testing-library/react";
+import { screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { MemoryRouter } from "react-router";
+import { renderWithProviders } from "./test-utils";
 import type { PlatformGoal, PlatformGoalTaskLink } from "@/lib/platform-client";
 import { goalProgressLine } from "@/lib/goal-progress-line";
 import { FIXTURE_TASKS } from "@/fixtures/tasks";
@@ -28,6 +28,11 @@ describe("goalProgressLine", () => {
     })] });
     expect(line.tone).toBe("stopped");
     expect(line.text).toMatch(/^已停下：.+（已试 2 次）$/);
+  });
+
+  it("uses the interrupted task status when the host did not provide a failure class", () => {
+    expect(goalProgressLine({ status: "RUNNING", task_links: [link({ status: "INTERRUPTED" })] }))
+      .toEqual({ tone: "stopped", text: "已停下：执行中断" });
   });
 
   it("treats a cancelled step as stopped, not queued", () => {
@@ -85,7 +90,7 @@ describe("command palette results", () => {
   it("lists one entry per issue and opens the goal", async () => {
     const { ConversationPanel } = await import("@/components/conversation-panel");
     const onClose = vi.fn();
-    render(<MemoryRouter><ConversationPanel open onClose={onClose} /></MemoryRouter>);
+    renderWithProviders(<ConversationPanel open onClose={onClose} />);
     expect(screen.getByTestId("conversation-goal-g-new")).toBeInTheDocument();
     expect(screen.queryByTestId("conversation-goal-g-old")).not.toBeInTheDocument();
 
@@ -105,7 +110,7 @@ describe("command palette results", () => {
   it("counts command-only matches, does not show an empty state, and opens with Enter", async () => {
     const { ConversationPanel } = await import("@/components/conversation-panel");
     const user = userEvent.setup();
-    render(<MemoryRouter><ConversationPanel open onClose={() => {}} /></MemoryRouter>);
+    renderWithProviders(<ConversationPanel open onClose={() => {}} />);
     await user.type(screen.getByTestId("task-search-input"), "运行记录");
     expect(screen.getByRole("option", { name: "运行记录" })).toBeVisible();
     expect(screen.queryByTestId("conversation-panel-empty")).not.toBeInTheDocument();
@@ -116,7 +121,7 @@ describe("command palette results", () => {
 
   it("counts all displayed options when different kinds match", async () => {
     const { ConversationPanel } = await import("@/components/conversation-panel");
-    render(<MemoryRouter><ConversationPanel open onClose={() => {}} /></MemoryRouter>);
+    renderWithProviders(<ConversationPanel open onClose={() => {}} />);
     await userEvent.type(screen.getByTestId("task-search-input"), "审查");
     expect(screen.getByTestId("palette-command-go-/inbox")).toBeVisible();
     expect(screen.getByTestId("conversation-panel-list")).toBeVisible();
@@ -134,7 +139,7 @@ describe("command palette results", () => {
     searchState[source] = state;
     const { ConversationPanel } = await import("@/components/conversation-panel");
     const user = userEvent.setup();
-    render(<MemoryRouter><ConversationPanel open onClose={() => {}} /></MemoryRouter>);
+    renderWithProviders(<ConversationPanel open onClose={() => {}} />);
     const input = screen.getByTestId("task-search-input");
     await user.type(input, "不存在的词");
     expect(screen.getByText(message)).toBeVisible();

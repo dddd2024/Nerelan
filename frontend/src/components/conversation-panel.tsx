@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState, type ComponentType, type SVGProps } from "react";
+import { useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { useCallback, useSyncExternalStore, useLayoutEffect, useEffect, useMemo, useRef, useState, type ComponentType, type SVGProps } from "react";
 import { useLocation, useNavigate } from "react-router";
 import { Command } from "cmdk";
 import {
@@ -25,6 +26,8 @@ import { recentGoals } from "@/components/sidebar";
 import { goalProgressLine } from "@/lib/goal-progress-line";
 import type { PlatformGoal } from "@/lib/platform-client";
 import { cn } from "@/lib/cn";
+import { useGoalDisplayNames } from "@/lib/goal-display-names";
+import { goalTitle } from "@/lib/goal-view";
 import { displayTitle } from "@/lib/display-title";
 import { CLIENT_CREDENTIAL_MISSING, isCredentialError } from "@/lib/http-errors";
 import { TaskListReadError } from "@/lib/task-client";
@@ -64,8 +67,8 @@ function searchableTaskText(task: Task) {
     .toLocaleLowerCase();
 }
 
-function searchableGoalText(goal: PlatformGoal) {
-  return [goal.title, goal.objective, goal.repository].join(" ").toLocaleLowerCase();
+function searchableGoalText(goal: PlatformGoal, name?: string) {
+  return [name, goalTitle(goal, 300), goal.title, goal.objective, goal.repository].join(" ").toLocaleLowerCase();
 }
 
 function taskMeta(task: Task) {
@@ -78,6 +81,34 @@ function resolvedDark() {
   return window.matchMedia("(prefers-color-scheme: dark)").matches;
 }
 
+// Cache writes can replace an error while the palette is unmounted. Only a
+// successful read of that same list makes a rejected snapshot usable again.
+const rejectedLists = new WeakMap<QueryClient, Set<string>>();
+
+function useRejectedList(list: "tasks" | "goals") {
+  const client = useQueryClient();
+  useLayoutEffect(() => {
+    if (rejectedLists.has(client)) return;
+    const denied = new Set<string>();
+    rejectedLists.set(client, denied);
+    client.getQueryCache().subscribe(event => {
+      if (event.type !== "updated") return;
+      const { query: { queryKey }, action } = event;
+      const key = queryKey[0];
+      if (queryKey.length !== 1 || (key !== "tasks" && key !== "goals")) return;
+      if (action.type === "error" && isCredentialError((action.error as { status?: number })?.status)) {
+        denied.add(key);
+      } else if (action.type === "success" && !action.manual && Array.isArray(action.data)
+        && action.data.every(row => typeof row?.id === "string" && row.id.trim())) {
+        denied.delete(key);
+      }
+    });
+  }, [client]);
+  return useSyncExternalStore(useCallback(notify => client.getQueryCache().subscribe(event => {
+    if (event.type === "updated" && event.query.queryKey[0] === list) notify();
+  }), [client, list]), () => rejectedLists.get(client)?.has(list) ?? false);
+}
+
 /**
  * Global command palette (Ctrl/Cmd+K), built on cmdk for list semantics and
  * keyboard navigation. Filtering stays here on purpose: task search must be an
@@ -85,21 +116,18 @@ function resolvedDark() {
  * cmdk would match `#0` against unrelated tasks. It holds no state of its own.
  */
 export function ConversationPanel({ open, onClose, onNewTask }: ConversationPanelProps) {
-  const { data: tasks, isLoading, isError, isSuccess, error } = useTasks();
-  const { data: goals, isLoading: goalsLoading, isError: goalsError } = useGoals();
+  const taskSnapshotInvalid = useRejectedList("tasks");
+  const goalSnapshotInvalid = useRejectedList("goals");
+  const { data: tasks, isLoading, isError, error } = useTasks();
+  const { data: goalData, isLoading: goalsLoading, isError: goalsError } = useGoals();
+  const goals = goalSnapshotInvalid ? undefined : goalData;
+  const names = useGoalDisplayNames();
   const location = useLocation();
   const navigate = useNavigate();
   const inputRef = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState("");
-  const [taskSnapshotInvalid, setTaskSnapshotInvalid] = useState(false);
   const errorStatus = isError && error instanceof TaskListReadError ? error.status : undefined;
   const temporaryTaskError = errorStatus !== undefined && [0, 408, 429, 500, 502, 503, 504].includes(errorStatus);
-
-  useEffect(() => {
-    if (isSuccess) setTaskSnapshotInvalid(false);
-    // A later transient failure cannot restore access to a rejected snapshot.
-    else if (isError && !temporaryTaskError) setTaskSnapshotInvalid(true);
-  }, [isSuccess, isError, temporaryTaskError]);
 
   useEffect(() => {
     if (!open) {
@@ -128,8 +156,8 @@ export function ConversationPanel({ open, onClose, onNewTask }: ConversationPane
   const filteredGoals = useMemo(() => {
     const source = recentGoals(goals ?? [], Number.MAX_SAFE_INTEGER);
     if (!normalized) return source.slice(0, 5);
-    return source.filter((goal) => searchableGoalText(goal).includes(normalized)).slice(0, 8);
-  }, [goals, normalized]);
+    return source.filter((goal) => searchableGoalText(goal, names.get(goal.id)).includes(normalized)).slice(0, 8);
+  }, [goals, normalized, names]);
 
   const commands = useMemo<PaletteCommand[]>(() => {
     const dark = open && resolvedDark();
@@ -162,10 +190,10 @@ export function ConversationPanel({ open, onClose, onNewTask }: ConversationPane
   }, [navigate, normalized, onNewTask, open]);
 
   const usingTaskSnapshot = isError && temporaryTaskError && !taskSnapshotInvalid && tasks !== undefined;
-  const tasksAvailable = !isLoading && tasks !== undefined && (!isError || usingTaskSnapshot);
+  const tasksAvailable = !taskSnapshotInvalid && !isLoading && tasks !== undefined && (!isError || usingTaskSnapshot);
   const resultCount = commands.length + filteredGoals.length + (tasksAvailable ? filteredTasks.length : 0);
   const loading = goalsLoading || isLoading;
-  const unavailable = goalsError || isError || (!tasksAvailable && !isLoading);
+  const unavailable = goalSnapshotInvalid || goalsError || isError || (!tasksAvailable && !isLoading);
   const noMatches = normalized && resultCount === 0 && !loading && !unavailable;
   const resultSummary = !normalized
     ? "快速跳转"
@@ -263,7 +291,7 @@ export function ConversationPanel({ open, onClose, onNewTask }: ConversationPane
                     onSelect={() => handleGoalClick(goal.id)}
                     className="flex min-h-[42px] w-full cursor-pointer flex-col justify-center rounded-md px-2.5 py-1.5 text-left text-ra-text-secondary"
                   >
-                    <span className="w-full truncate text-[13px] font-medium leading-5">{displayTitle(goal.title)}</span>
+                    <span className="w-full truncate text-[13px] font-medium leading-5">{goalTitle(goal, 80, names.get(goal.id))}</span>
                     <span className="block w-full truncate text-[11px] leading-4 text-ra-text-tertiary">{goalProgressLine(goal).text}</span>
                   </Command.Item>
                 ))}
@@ -272,10 +300,10 @@ export function ConversationPanel({ open, onClose, onNewTask }: ConversationPane
 
             {goalsLoading ? (
               <div className="px-4 py-3 text-center text-xs text-ra-text-tertiary">正在加载目标…</div>
-            ) : goalsError ? (
+            ) : goalsError || goalSnapshotInvalid ? (
               <div className="flex items-center justify-center gap-2 px-4 py-3 text-xs text-ra-status-error">
                 <AlertCircle className="h-4 w-4" aria-hidden="true" />
-                无法加载目标列表。
+                {goals ? "目标列表未能刷新，显示上次加载的结果。" : "无法加载目标列表。"}
               </div>
             ) : null}
 

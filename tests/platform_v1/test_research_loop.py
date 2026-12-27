@@ -3,6 +3,7 @@
 import builtins
 import os
 import hashlib
+from http.server import BaseHTTPRequestHandler
 from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
@@ -3296,9 +3297,9 @@ with control.research_planning_dispatch_lock(sys.argv[2]) as lock_ref:
         store = TaskStore(str(self.root / "host.sqlite3"))
         self.addCleanup(store._conn.close)
         with patch.dict(os.environ, {}, clear=True), patch.multiple(trusted_host,
-                ThreadingHTTPServer=Server, configured_broker=lambda: broker,
-                _model_control_handler_factory=lambda *a, **kw: None,
-                _task_handler_factory=lambda *a, **kw: None), patch.object(credential_relay, "run_credential_relay_server", Server), patch.object(research_loop, "configured_loop", return_value=loop) as factory:
+                ExclusiveThreadingHTTPServer=Server, configured_broker=lambda: broker,
+                _model_control_handler_factory=lambda *a, **kw: BaseHTTPRequestHandler,
+                _task_handler_factory=lambda *a, **kw: BaseHTTPRequestHandler), patch.object(credential_relay, "run_credential_relay_server", Server), patch.object(research_loop, "configured_loop", return_value=loop) as factory:
             host = trusted_host.CombinedTrustedHost(task_store=store, vault=None)
             with patch.object(host, "_refresh_external_session_auth"), patch.object(
                     host, "_agent_planner", return_value=self.planner):

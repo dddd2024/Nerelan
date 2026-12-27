@@ -20,8 +20,22 @@ export function cleanIssueTitle(title: string): string {
   return text.replace(/^[:：\-—\s]+/, "") || title.trim();
 }
 
-export function goalTitle(goal: Pick<PlatformGoal, "title">, maxLength = 80): string {
-  const title = cleanIssueTitle(displayTitle(goal.title, 400));
+function generatedGoalTitle(goal: Pick<PlatformGoal, "title"> & Partial<Pick<PlatformGoal, "objective">>): string | undefined {
+  const title = goal.title.trim();
+  const research = /^(jev-[a-z0-9][a-z0-9-]*?) round ([1-9]\d*)$/i.exec(title);
+  if (research) return `JEV 科研第 ${research[2]} 轮 · ${research[1].slice(4)}`;
+  const radar = /^Competitive radar triage ([A-Za-z0-9_-]{1,8})$/.exec(title);
+  if (radar) return `开源项目情报筛选 · ${radar[1]}`;
+  // Some imported instructions begin with an English environment sentence.
+  // Prefer their explicit Task heading to the boilerplate, without translating it.
+  if (/^You are working in a .{1,70} repository \(the current directory\)\./i.test(title)) {
+    const heading = /(?:^|\n)#{2,4}[ \t]+Task(?=[ \t:：])[ \t]*[:：]?[ \t]*(\[[^\]\n]+\]|[^\n]+)(?:\n|$)/i.exec(goal.objective ?? "")?.[1].trim();
+    if (heading && /[\p{L}\p{N}]/u.test(heading)) return cleanIssueTitle(displayTitle(heading, 400));
+  }
+}
+
+export function goalTitle(goal: Pick<PlatformGoal, "title"> & Partial<Pick<PlatformGoal, "objective">>, maxLength = 80, name?: string): string {
+  const title = name || generatedGoalTitle(goal) || cleanIssueTitle(displayTitle(goal.title, 400));
   return title.length > maxLength ? `${title.slice(0, maxLength - 1)}…` : title;
 }
 
@@ -108,7 +122,7 @@ export function goalState(goal: Pick<PlatformGoal, "status" | "task_links">): Go
     const tries = (stopped.attempts?.length ?? 0) + 1;
     return {
       key: "stopped", group: "stopped", label: "已停下",
-      detail: `${failureText(stopped.failure).label}${tries > 1 ? `（已试 ${tries} 次）` : ""}`, tone: "stopped",
+      detail: `${failureText(stopped.failure, stopped.status).label}${tries > 1 ? `（已试 ${tries} 次）` : ""}`, tone: "stopped",
     };
   }
   if (links.length > 0 && links.every((link) => link.status === "CANCELLED")) {
@@ -120,7 +134,7 @@ export function goalState(goal: Pick<PlatformGoal, "status" | "task_links">): Go
     const published = live.some((link) => link.publication?.status === "COMPLETE" && (link.publication.pr_number ?? 0) > 0);
     return {
       key: "needs_you", group: "needs_you", label: "待审查",
-      detail: published ? "已开 Draft PR，等你审查" : "请打开任务，查看改动和检查结果", tone: "done",
+      detail: published ? "已开 Draft PR，等你审查" : "请打开任务，查看改动和检查结果", tone: "waiting",
     };
   }
   if (live.length > 0) {
@@ -128,7 +142,7 @@ export function goalState(goal: Pick<PlatformGoal, "status" | "task_links">): Go
     return { key: "queued", group: "active", label: "排队中", detail: `已完成 ${ready}/${live.length} 步，等待执行`, tone: "waiting" };
   }
   if (goal.status === "COMPLETED") {
-    return { key: "needs_you", group: "needs_you", label: "待审查", detail: "请打开任务，查看改动和检查结果", tone: "done" };
+    return { key: "needs_you", group: "needs_you", label: "待审查", detail: "请打开任务，查看改动和检查结果", tone: "waiting" };
   }
   if (goal.status === "RUNNING") {
     return { key: "queued", group: "active", label: "排队中", detail: "正在等待安排任务", tone: "waiting" };

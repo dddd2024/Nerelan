@@ -93,18 +93,99 @@ def test_diagnostic_summary_missing_or_invalid_report_is_unknown(tmp_path, conte
     assert "statistics unavailable" in summary
     assert "success is unproven" in summary
     assert "**Selected tests passed.**" not in summary
+    assert render(report, "0", slowest=3) == summary
+
+
+def run_summary(report, *args):
+    return subprocess.run(
+        [sys.executable, str(REPO_ROOT / "scripts/ci_test_summary.py"),
+         "--report", str(report), "--exit-code", "1", *args],
+        capture_output=True, text=True,
+    )
+
+
+def test_slowest_across_suites(tmp_path):
+    report = tmp_path / "junit.xml"
+    report.write_text("""<testsuites>
+      <testsuite tests="2" failures="1" errors="0" skipped="0">
+        <testcase name="zero" time="0"/>
+        <testcase classname="A&amp;B" name="z&lt;" time="1.2344"><failure/></testcase>
+      </testsuite>
+      <testsuite tests="2" failures="0" errors="1" skipped="0">
+        <testcase name="a" time="1.2344"><error/></testcase>
+        <testcase name="long" time="9"/>
+      </testsuite>
+    </testsuites>""", encoding="utf-8")
+    original = report.read_bytes()
+    render = runpy.run_path(str(REPO_ROOT / "scripts/ci_test_summary.py"))["render_summary"]
+    base = render(report, "1")
+    assert "Slowest" not in base
+    assert run_summary(report).stdout == base
+    first = base + "\n### Slowest tests\n\n- 9.000 s <code>::long</code>\n"
+    assert run_summary(report, "--slowest", "1").stdout == first
+    assert run_summary(report, "--slowest", "20").stdout == (
+        first + "- 1.234 s <code>A&amp;B::z&lt;</code>\n"
+        "- 1.234 s <code>::a</code>\n- 0.000 s <code>::zero</code>\n"
+    )
+    assert report.read_bytes() == original
+
+
+def test_slowest_keeps_multiline_ids_on_one_line(tmp_path):
+    report = tmp_path / "junit.xml"
+    report.write_text("""<testsuite tests="1" failures="1" errors="0" skipped="0">
+        <testcase classname="A&#13;&#10;B&amp;" name="test[line1&#10;line2&lt;]" time="1"><failure/></testcase>
+    </testsuite>""", encoding="utf-8")
+    render = runpy.run_path(str(REPO_ROOT / "scripts/ci_test_summary.py"))["render_summary"]
+    base = render(report, "1")
+    assert base.endswith("- <code>A\r\nB&amp;::test[line1\nline2&lt;]</code>\n")
+    assert render(report, "1", slowest=1) == (
+        base + "\n### Slowest tests\n\n- 1.000 s <code>A B&amp;::test[line1 line2&lt;]</code>\n"
+    )
+
+
+def test_no_eligible_times(tmp_path):
+    report = tmp_path / "junit.xml"
+    report.write_text("""<testsuite tests="6" failures="0" errors="0" skipped="1">
+        <testcase time="10"><skipped/></testcase>
+        <testcase/><testcase time="bad"/><testcase time="-1"/>
+        <testcase time="NaN"/><testcase time="inf"/>
+    </testsuite>""", encoding="utf-8")
+    render = runpy.run_path(str(REPO_ROOT / "scripts/ci_test_summary.py"))["render_summary"]
+    assert render(report, "0", slowest=2) == render(report, "0") + "\n### Slowest tests\n\nNo timed tests.\n"
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "21", "1.5", "bad"])
+def test_invalid_slowest(tmp_path, value):
+    result = run_summary(tmp_path / "missing.xml", "--slowest", value)
+    assert result.returncode != 0
+    assert "--slowest" in result.stderr
 
 
 def test_diagnostic_workflow_preserves_exit_and_publishes_evidence() -> None:
-    content = _read_ci()
+    workflow = _read_ci()
+    content = _workflow_job_block(workflow, "repository-diagnostic-shard")
+    assert 'shard: [0, 1]' in content and 'fail-fast: false' in content
+    assert '-p tests.ci_shard_plugin --ci-shard=${{ matrix.shard }} --ci-shard-total=2' in content
     assert 'pytest_exit=$?' in content
     assert 'exit "$pytest_exit"' in content
-    assert '--junitxml=ci-diagnostic.xml' in content
+    assert '--junitxml="$RUNNER_TEMP/diagnostic/ci-diagnostic.xml"' in content
     assert '-m "not installed_opencode"' in content
     assert 'steps.repository_diagnostic.outputs.exit_code' in content
-    assert '"$GITHUB_STEP_SUMMARY"' in content
-    assert 'path: ci-diagnostic.xml' in content
     assert "if: always() && steps.repository_diagnostic.outcome != 'skipped'" in content
+    assert 'repository-diagnostic-shard-${{ github.run_attempt }}-${{ matrix.shard }}' in content
+    for file in ("ci-diagnostic.xml", "inventory.json", "pytest-exit.txt"):
+        assert "${{ runner.temp }}/diagnostic/" + file in content
+
+    aggregate = _workflow_job_block(workflow, "repository-diagnostic")
+    assert "needs: repository-diagnostic-shard" in aggregate and "if: always()" in aggregate
+    assert '--collect-only -qq -m "not installed_opencode"' in aggregate
+    assert 'tests.ci_shard_plugin' not in aggregate and '--ci-shard' not in aggregate
+    assert 'merge-multiple: false' in aggregate and 'python -m scripts.nerelan_diagnostic' in aggregate
+    assert 'steps.aggregate.outputs.complete' in aggregate
+    assert 'name: repository-diagnostic\n' in aggregate
+    assert 'path: ${{ runner.temp }}/ci-diagnostic.xml' in aggregate
+    assert '"$GITHUB_STEP_SUMMARY"' in aggregate
+
 
 def _read_ci() -> str:
     return CI_PATH.read_text(encoding="utf-8")
@@ -209,10 +290,13 @@ def test_ci_platform_v1_blocking_gate_does_not_broad_ignore_relay_file() -> None
 
 def test_ci_repository_wide_diagnostic_nonblocking() -> None:
     content = _read_ci()
-    diagnostic_section = content.split("Repository-wide diagnostic")
-    assert len(diagnostic_section) >= 2
-    diagnostic_body = diagnostic_section[1]
-    assert "continue-on-error: true" in diagnostic_body
+    assert 'Repository-wide diagnostic' in content
+    for name in ("repository-diagnostic-shard", "repository-diagnostic"):
+        job = _workflow_job_block(content, name)
+        assert "    continue-on-error: true\n" in job.split("    steps:")[0]
+        assert "    timeout-minutes: 30\n" in job.split("    steps:")[0]
+        assert "if-no-files-found: warn" not in job
+    assert 'repository-diagnostic' not in _workflow_job_block(content, "baseline")
 
 
 def test_pyproject_packaging_semantic_properties() -> None:
@@ -509,7 +593,7 @@ def test_frontend_visual_baselines_workflow_only_stages_outside_pr_branch() -> N
 def test_ci_all_checkouts_use_exact_product_head_and_no_credentials() -> None:
     content = _read_ci()
     blocks = content.split("uses: actions/checkout@v4")[1:]
-    assert len(blocks) == 3
+    assert len(blocks) == 4
     for block in blocks:
         next_step = block.find("uses: actions/setup-python@v5")
         assert next_step != -1

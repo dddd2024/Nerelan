@@ -68,7 +68,7 @@ it("keeps the saved project task and unrelated Goal distinct during desktop sear
           });
         case "/api/goals":
           return Response.json({ goals: [goal] });
-        case "/api/goals/" + goalId:
+        case "/api/goals/" + goalId + "/snapshot":
           return Response.json(goal);
         case "/api/goals/" + goalId + "/timeline":
           return Response.json({ goal, plan: [], steps: [] });

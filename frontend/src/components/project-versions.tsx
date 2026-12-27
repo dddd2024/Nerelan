@@ -4,7 +4,7 @@ import { Link } from "react-router";
 import { TrialReport, VersionActions } from "@/components/local-delivery-panel";
 import { projectName } from "@/components/project-links";
 import { PageHeader } from "@/components/page-header";
-import { fetchProjectVersions, trialRows, type ProjectItem, type RegisteredProject, type SavedVersion } from "@/lib/project-client";
+import { fetchProjectVersions, projectVersionsKey, trialRows, type ProjectItem, type RegisteredProject, type SavedVersion } from "@/lib/project-client";
 import { displayTitle } from "@/lib/display-title";
 
 const kinds = {
@@ -41,8 +41,8 @@ function VersionLinks({ item }: { item: SavedVersion }) {
 export function ProjectVersions({ project, desktop }: { project: RegisteredProject; desktop: boolean }) {
   const repo = project.repository;
   const { data, isLoading, isError, refetch, isFetching } = useQuery({
-    queryKey: ["project-versions", repo],
-    queryFn: () => fetchProjectVersions(repo),
+    queryKey: projectVersionsKey(repo),
+    queryFn: ({ signal }) => fetchProjectVersions(repo, signal),
     retry: false,
     refetchInterval: query => query.state.data?.unfinished.some(row => row.kind === "active") ? 4000 : false,
   });
