@@ -1,3 +1,4 @@
+import { normalizeFunctionalValidation } from "@/lib/functional-validation";
 import { FunctionalValidationView } from "@/components/functional-validation";
 import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Link } from "react-router";
@@ -15,7 +16,7 @@ import { ActivityStream } from "@/components/activity-stream";
 import { Badge } from "@/components/badge";
 import { projectName } from "@/components/project-links";
 import { StopLocalTask } from "@/components/stop-local-task";
-import { ChangesPanel } from "@/components/changes-panel";
+import { ChangesPanel, type ChangesView } from "@/components/changes-panel";
 import { CustomPolicyEditor } from "@/components/custom-policy-editor";
 import { ErrorState } from "@/components/error-state";
 import { EvidencePanel } from "@/components/evidence-panel";
@@ -65,21 +66,38 @@ function rawStop(task: Task) {
     ? task.backendStatus : undefined;
 }
 
+function githubPrFilesUrl(pr: Task["draftPr"], repository?: string): string | undefined {
+  if (!pr || !repository) return undefined;
+  try {
+    const url = new URL(pr.url);
+    const match = /^\/([a-z0-9_.-]+\/[a-z0-9_.-]+)\/pull\/(\d+)\/?$/i.exec(url.pathname);
+    if (url.origin !== "https://github.com" || url.username || url.password ||
+        !match || match[1]?.toLowerCase() !== repository.toLowerCase() || match[2] !== String(pr.number)) {
+      return undefined;
+    }
+    return "https://github.com" + url.pathname.replace(/\/$/, "") + "/files";
+  } catch {
+    return undefined;
+  }
+}
+
 function renderWorkspacePane(
   pane: MobilePane,
   task: Task,
   policy: ReturnType<typeof profileToPolicy>,
+  desktop?: { view: ChangesView; onViewChange: (view: ChangesView) => void },
 ) {
   switch (pane) {
     case "activity":
       return <ActivityStream events={task.activity} />;
     case "changes":
       return <ChangesPanel key={task.id} changes={task.changes} taskId={task.id}
+        {...desktop} filesUrl={desktop && !rawStop(task) ? githubPrFilesUrl(task.draftPr, task.repository) : undefined}
         draftCapture={rawStop(task) ? "unknown" : task.draftCapture}
         previewUnavailable={Boolean(rawStop(task))}
         version={savedLocalDelivery(task)?.commitSha ?? task.updatedAt} />;
     case "evidence":
-      return <EvidencePanel evidence={task.evidence} />;
+      return <EvidencePanel evidence={task.evidence} revealFirstFailure={Boolean(desktop)} />;
     case "authority":
       return <PermissionsPanel policy={policy} />;
   }
@@ -97,6 +115,8 @@ function DesktopWorkThread({ task, policy, summary }: {
     { id: "activity", label: "执行记录", icon: Activity },
     ...RIGHT_TABS,
   ];
+  // Remember file choices per task while still unmounting previews on tab changes.
+  const [view, onViewChange] = useState<ChangesView>({ filter: "", open: {} });
   const [active, setActive] = useState<MobilePane>("activity");
   const tabsRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -143,7 +163,7 @@ function DesktopWorkThread({ task, policy, summary }: {
             {/* Keep the existing stop confirmation/mutation observer mounted when
                 inspecting another tab; only previews and other panes are on demand. */}
             {id === "activity" ? summary : null}
-            {id === active ? renderWorkspacePane(id, task, policy) : null}
+            {id === active ? renderWorkspacePane(id, task, policy, { view, onViewChange }) : null}
           </section>)}
         </div>
       </div>
@@ -248,7 +268,16 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
         ? "只读分析完成（未修改工作区文件）"
         : "已完成（无文件改动）")
     : `停下了：${taskBlockerCopy(displayTask.blocker || displayTask.failureClassification) || state.label}`;
-  const taskVerification = trialSummary
+  const head = displayTask.draftPr?.headSha ?? "";
+  const recordedHead = /^[0-9a-f]{40}$/i.test(head) ? head.toLowerCase() : "";
+  const proof = displayTask.functionalValidation && normalizeFunctionalValidation(displayTask.functionalValidation, displayTask.executor);
+  const stale = Boolean(displayTask.draftPr && proof?.verified && (!recordedHead || proof.head?.toLowerCase() !== recordedHead));
+  const prVerification = !displayTask.draftPr ? undefined
+    : displayTask.testStatus === "FAIL" || proof?.status === "FAILED" ? "测试未通过"
+    : stale ? "测试未与此 PR 版本核对"
+    : proof?.verified ? "功能测试通过"
+    : displayTask.testStatus === "RUNNING" ? "验证中" : "功能尚未验证";
+  const taskVerification = trialSummary ?? prVerification
     ?? (displayTask.validationCommandId
       ? `${displayTask.validationCommandId} · ${validationStatusLabel(displayTask.validationExitCode)}`
       : testStatusLabel(displayTask.testStatus));
@@ -258,6 +287,9 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
    * stream, so the header stays one compact row and the conversation pane owns
    * the reading flow.
    */
+  const validation = <FunctionalValidationView evidence={proof} executor={displayTask.executor}
+    localProject={eligible || Boolean(saved)}
+    executionStopped={Boolean(stop) || displayTask.backendStatus === "FAILED"} />;
   const threadSummary = (
     <section
       aria-label="任务摘要"
@@ -332,7 +364,7 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
         </div>
         <div className="flex items-baseline gap-1.5">
           <dt className="text-ra-text-tertiary">验证：</dt>
-          <dd className="text-ra-text-secondary">{trialSummary ?? testStatusLabel(displayTask.testStatus)}</dd>
+          <dd className="text-ra-text-secondary">{trialSummary ?? prVerification ?? testStatusLabel(displayTask.testStatus)}</dd>
         </div>
       </dl>
 
@@ -376,7 +408,10 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
 
       {displayTask.functionalValidation && !(offlineApp && displayTask.functionalValidation.status === "UNVERIFIED"
         && trialSummary) && !(checkAssistant && displayTask.functionalValidation.status === "UNVERIFIED")
-        && <FunctionalValidationView evidence={displayTask.functionalValidation} executor={displayTask.executor} localProject={eligible || Boolean(saved)} />}
+        && (stale ? <details className="text-sm">
+          <summary className="cursor-pointer">旧版本测试</summary>
+          {validation}
+        </details> : validation)}
 
     </section>
   );
@@ -494,12 +529,12 @@ export function TaskDetail({ task, isLoading, isError, error }: TaskDetailProps)
             rel="noreferrer"
             className="inline-flex items-center gap-1 text-ra-accent hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent"
           >
-            Draft PR #{displayTask.draftPr.number}
+            PR #{displayTask.draftPr.number}
             <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
           </a>
-          {displayTask.draftPr.headSha ? (
+          {recordedHead ? (
             <span className="font-mono text-xs text-ra-text-tertiary">
-              {displayTask.draftPr.headSha.slice(0, 8)}
+              记录版本 {recordedHead.slice(0, 8)}
             </span>
           ) : null}
         </div>

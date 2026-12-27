@@ -7,6 +7,7 @@ import { Copy } from "lucide-react";
 
 interface EvidencePanelProps {
   evidence: EvidenceItem[];
+  revealFirstFailure?: boolean;
 }
 
 const STATUS_STYLE: Record<EvidenceStatus, { badge: string; label: string }> = {
@@ -32,7 +33,7 @@ const STATUS_STYLE: Record<EvidenceStatus, { badge: string; label: string }> = {
  * Modifications: reverse-agent EvidenceItem type (authority, tests,
  * audit, budgets) replaces agent observation results.
  */
-export function EvidencePanel({ evidence }: EvidencePanelProps) {
+export function EvidencePanel({ evidence, revealFirstFailure = false }: EvidencePanelProps) {
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   if (evidence.length === 0) {
@@ -46,6 +47,9 @@ export function EvidencePanel({ evidence }: EvidencePanelProps) {
     );
   }
 
+  const firstFailure = revealFirstFailure
+    ? evidence.find(item => item.status === "fail" && item.category !== "ModelReviewInvalidOutput")
+    : undefined;
   const categories = unique(evidence.map((e) => e.category));
   return (
     <div data-testid="evidence-panel" className="overflow-hidden rounded-lg border border-ra-border bg-ra-input divide-y divide-ra-border">
@@ -56,7 +60,7 @@ export function EvidencePanel({ evidence }: EvidencePanelProps) {
           <CollapsibleSection
             key={cat}
             title={cat}
-            defaultOpen={false}
+            defaultOpen={cat === firstFailure?.category}
             variant="row"
             summary={`${items.length} 项`}
           >

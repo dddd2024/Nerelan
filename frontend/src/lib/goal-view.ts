@@ -20,8 +20,22 @@ export function cleanIssueTitle(title: string): string {
   return text.replace(/^[:：\-—\s]+/, "") || title.trim();
 }
 
-export function goalTitle(goal: Pick<PlatformGoal, "title">, maxLength = 80): string {
-  const title = cleanIssueTitle(displayTitle(goal.title, 400));
+function generatedGoalTitle(goal: Pick<PlatformGoal, "title"> & Partial<Pick<PlatformGoal, "objective">>): string | undefined {
+  const title = goal.title.trim();
+  const research = /^(jev-[a-z0-9][a-z0-9-]*?) round ([1-9]\d*)$/i.exec(title);
+  if (research) return `JEV 科研第 ${research[2]} 轮 · ${research[1].slice(4)}`;
+  const radar = /^Competitive radar triage ([A-Za-z0-9_-]{1,8})$/.exec(title);
+  if (radar) return `开源项目情报筛选 · ${radar[1]}`;
+  // Some imported instructions begin with an English environment sentence.
+  // Prefer their explicit Task heading to the boilerplate, without translating it.
+  if (/^You are working in a .{1,70} repository \(the current directory\)\./i.test(title)) {
+    const heading = /(?:^|\n)#{2,4}[ \t]+Task(?=[ \t:：])[ \t]*[:：]?[ \t]*(\[[^\]\n]+\]|[^\n]+)(?:\n|$)/i.exec(goal.objective ?? "")?.[1].trim();
+    if (heading && /[\p{L}\p{N}]/u.test(heading)) return cleanIssueTitle(displayTitle(heading, 400));
+  }
+}
+
+export function goalTitle(goal: Pick<PlatformGoal, "title"> & Partial<Pick<PlatformGoal, "objective">>, maxLength = 80, name?: string): string {
+  const title = name || generatedGoalTitle(goal) || cleanIssueTitle(displayTitle(goal.title, 400));
   return title.length > maxLength ? `${title.slice(0, maxLength - 1)}…` : title;
 }
 

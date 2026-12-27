@@ -173,3 +173,17 @@ it("does not substitute a decoded alias from another index", async () => {
   expect(within(panel).queryByText(decoded.path)).toBeNull();
   expect(within(panel).getByText(quoted.path)).toBeVisible();
 });
+
+it.each(["CANCELLED", "INTERRUPTED", "FAILED"])("keeps evidence without suggesting plan approval on %s", async status => {
+  const data = detail(status);
+  Object.assign(data.frontend_task, {
+    functionalValidation: { status: "UNVERIFIED", verified: false },
+    ...(status === "INTERRUPTED" ? { state: "WAITING_FOR_OWNER", nextAction: "Waiting for executor dispatch" } : {}),
+  });
+  serve({ ...data, goal_id: "g" });
+  renderWithProviders(<Routes><Route path="/tasks/:taskId" element={<TaskDetailPage />} /></Routes>,
+    { initialEntries: ["/tasks/t"] });
+  expect(await screen.findByTestId("functional-validation-details")).toBeInTheDocument();
+  expect(screen.queryByTestId("functional-next-action")).not.toBeInTheDocument();
+  expect(screen.getByRole("link", { name: "返回原需求" })).toHaveAttribute("href", "/?goal=g");
+});

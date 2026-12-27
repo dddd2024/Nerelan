@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from "vitest";
 import { screen, waitFor } from "@testing-library/react";
+import * as taskClient from "@/lib/task-client";
 import * as platformClient from "@/lib/platform-client";
 import userEvent from "@testing-library/user-event";
 import { renderWithProviders } from "./test-utils";
@@ -232,5 +233,108 @@ describe("Conversation panel (OpenHands task list overlay)", () => {
   it("renders as overlay panel", () => {
     renderWithProviders(<ConversationPanel open={true} onClose={() => {}} />);
     expect(screen.getByTestId("conversation-panel")).toBeInTheDocument();
+  });
+});
+
+describe("Desktop task review", () => {
+  const pr: NonNullable<Task["draftPr"]> = {
+    number: 732, url: "https://github.com/owner/demo/pull/732", baseSha: "", headSha: "d".repeat(40),
+    title: "Review", draft: true, state: "open",
+  };
+  function review(overrides: Partial<Task>) {
+    renderWithProviders(<TaskDetail task={{ ...FIXTURE_TASK, repository: "owner/demo", ...overrides }}
+      isLoading={false} isError={false} />);
+    return userEvent.setup();
+  }
+
+  it("opens only the first ordinary failure and keeps valid raw rejection inspectable", async () => {
+    const user = review({ evidence: [
+      { id: "diag", category: "ModelReviewInvalidOutput", label: "bad", status: "fail", value: "" },
+      { id: "wait", category: "queue", label: "waiting", status: "pending", value: "" },
+      { id: "review", category: "ModelReview", label: "审查意见", status: "fail", value: "REJECT", rawJson: "valid rejection" },
+      { id: "later", category: "tests", label: "pytest", status: "fail", value: "failed" },
+    ] });
+    await user.click(screen.getByTestId("right-tab-evidence"));
+    const buttons = screen.getByTestId("evidence-panel").querySelectorAll("button");
+    expect(buttons[0]).toHaveAttribute("aria-expanded", "false");
+    expect(buttons[1]).toHaveAttribute("aria-expanded", "false");
+    const group = screen.getByRole("button", { name: /^ModelReview\s/ });
+    expect(group).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByRole("button", { name: /tests/ })).toHaveAttribute("aria-expanded", "false");
+    group.focus();
+    await user.keyboard("{Enter}");
+    expect(group).toHaveAttribute("aria-expanded", "false");
+    await user.keyboard("{Enter}{Tab}{Enter}");
+    expect(screen.getByTestId("evidence-raw-review")).toHaveTextContent("valid rejection");
+  });
+
+  it.each(["https://github.com/other/demo/pull/732", "https://github.com/owner/demo/pull/123",
+    "https://example.org/owner/demo/pull/732", "https://name@github.com/owner/demo/pull/732"])(
+    "does not derive a Files changed link from %s", async url => {
+      const user = review({ draftPr: { ...pr, url }, changes: [{ ...FIXTURE_TASK.changes[0], diff: "" }] });
+      await user.click(screen.getByTestId("right-tab-changes"));
+      expect(screen.queryByRole("link", { name: "在 GitHub 查看差异" })).toBeNull();
+    });
+
+  it("previews the original server index after filtering the list", async () => {
+    const path = "src/file10.py";
+    const preview = vi.spyOn(taskClient, "fetchFilePreview").mockResolvedValue({
+      task_id: "t1", path, diff: FIXTURE_TASK.changes[0].diff, source: "workspace", reason: "",
+    });
+    try {
+      const user = review({ changes: Array.from({ length: 12 }, (_, i) => ({
+        ...FIXTURE_TASK.changes[0], path: "src/file" + i + ".py", diff: "",
+      })) });
+      await user.click(screen.getByTestId("right-tab-changes"));
+      await user.type(screen.getByRole("searchbox"), "FILE10");
+      expect(preview).not.toHaveBeenCalled();
+      await user.click(screen.getByTestId("changes-file-" + path));
+      expect(await screen.findByTestId("diff-viewer")).toBeVisible();
+      expect(preview).toHaveBeenCalledWith("t1", 10, path, expect.any(AbortSignal));
+    } finally {
+      preview.mockRestore();
+    }
+  });
+
+  it("keeps the filter and expanded inline diff across keyboard tab changes", async () => {
+    const user = review({ draftPr: pr, changes: Array.from({ length: 12 }, (_, i) => ({
+      ...FIXTURE_TASK.changes[0], path: "src/file" + i + ".py",
+    })) });
+    const tab = screen.getByTestId("right-tab-changes");
+    await user.click(tab);
+    expect(screen.queryByRole("link", { name: "在 GitHub 查看差异" })).toBeNull();
+    await user.type(screen.getByRole("searchbox"), "FILE10");
+    expect(screen.getAllByTestId(/^changes-file-/)).toHaveLength(1);
+    await user.click(screen.getByTestId("changes-file-src/file10.py"));
+    tab.focus();
+    await user.keyboard("{ArrowRight}");
+    expect(screen.queryByTestId("diff-viewer")).toBeNull();
+    await user.keyboard("{ArrowLeft}");
+    expect(screen.getByRole("searchbox")).toHaveValue("FILE10");
+    expect(screen.getByTestId("diff-viewer")).toBeVisible();
+  });
+
+  it("does not promote a raw PASS without proof to a passing PR result", () => {
+    review({ draftPr: pr });
+    expect(screen.getByTestId("task-settlement-card-verification")).toHaveTextContent("功能尚未验证");
+    expect(screen.queryByText("检查通过")).not.toBeInTheDocument();
+  });
+
+  it.each(["", "e".repeat(40), "d".repeat(40)])("binds passing proof to the recorded PR head %s", headSha => {
+    review({ draftPr: { ...pr, headSha }, executor: "opencode", validationCommandId: "approved_functional_checks",
+      validationExitCode: 0, functionalValidation: {
+        status: "VERIFIED", verified: true, contract_digest: "a".repeat(64), result_digest: "b".repeat(64),
+        base_commit: "c".repeat(40), head: pr.headSha, tree: "e".repeat(40), run_id: "run-bound", lease_epoch: 2,
+        checks: [{ profile_id: "python_pytest", working_directory: ".", exit_code: 0, timed_out: false,
+          duration_ms: 42, output_digest: "f".repeat(64), output_bytes: 128, output_truncated: false,
+          test_report: { format: "junit", tests: 3, passed: 2, failed: 0, skipped: 1, accepted: true } }],
+      } });
+    if (headSha === pr.headSha) {
+      expect(screen.getByText("功能已验证")).toBeVisible();
+    } else {
+      expect(screen.getByTestId("task-settlement-card-verification")).toHaveTextContent("测试未与此 PR 版本核对");
+      expect(screen.queryByText("功能已验证")).not.toBeVisible();
+      expect(screen.getByText("旧版本测试")).toBeVisible();
+    }
   });
 });

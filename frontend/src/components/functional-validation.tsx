@@ -7,8 +7,8 @@ import { taskCopy, type UiLocale } from "@/lib/ui-locale";
  * developer audits keep exact access (#1200). Gates are unchanged: anything
  * short of host-bound VERIFIED still renders as a non-success.
  */
-export function FunctionalValidationView({ evidence, executor, locale, localProject }: {
-  evidence: unknown; executor?: string; locale?: UiLocale; localProject?: boolean;
+export function FunctionalValidationView({ evidence, executor, locale, localProject, executionStopped }: {
+  evidence: unknown; executor?: string; locale?: UiLocale; localProject?: boolean; executionStopped?: boolean;
 }) {
   const proof = normalizeFunctionalValidation(evidence, executor);
   const copy = taskCopy(locale).functional;
@@ -18,11 +18,11 @@ export function FunctionalValidationView({ evidence, executor, locale, localProj
   const body = needsTrial ? copy.localBody : proof.status === "VERIFIED" ? copy.verifiedBody
     : proof.status === "FIXTURE_VERIFIED" ? copy.fixtureBody
       : proof.status === "FAILED" ? copy.failedBody : copy.missingBody;
-  // Only point at an operation the product actually offers (choosing checks in
-  // the goal plan); otherwise say plainly that results are pending.
+  // A stopped run cannot approve a plan or wait for new proof. Keep concrete check failures actionable.
   const next = needsTrial ? copy.localNext : proof.status === "VERIFIED" ? undefined
     : proof.status === "FAILED" ? copy.nextFixFailure
-      : proof.contract_digest ? copy.nextWait : copy.nextChooseChecks;
+      : executionStopped ? undefined
+        : proof.contract_digest ? copy.nextWait : copy.nextChooseChecks;
   return <section aria-label={copy.sectionLabel} className="mt-3 space-y-2 rounded-xl border border-ra-border p-3 text-sm">
     <p className="font-medium">{label}</p>
     <p className="text-xs text-ra-text-secondary">{body}</p>

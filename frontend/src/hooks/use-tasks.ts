@@ -1,3 +1,4 @@
+import { isCredentialError } from "@/lib/http-errors";
 import { functionalTestStatus, normalizeFunctionalValidation } from "@/lib/functional-validation";
 import { linkedGoalId } from "@/lib/task-project";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -7,6 +8,7 @@ import {
   fetchTask,
   fetchTaskEvents,
   fetchTasks,
+  TaskListReadError,
   normalizeTaskActivity,
 } from "@/lib/task-client";
 import type { ChangedFile, EvidenceItem, PolicyContract, Task } from "@/types";
@@ -230,7 +232,9 @@ export function useTasks({ watch = false }: { watch?: boolean } = {}) {
     refetchIntervalInBackground: false,
     refetchOnWindowFocus: true,
     refetchOnReconnect: true,
-    retry: 1,
+    // A credential refusal must not be masked by a later temporary error.
+    retry: (count, error) => count < 1 &&
+      !(error instanceof TaskListReadError && isCredentialError(error.status)),
   });
 }
 
