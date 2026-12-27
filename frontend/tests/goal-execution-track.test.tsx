@@ -18,6 +18,27 @@ const makeStep = (id: string, attempt?: PlatformTimelineAttempt, raw = "QUEUED")
 const roles = new Map<string,string>();
 
 describe("real execution track", () => {
+  it.each([
+    ["INTERRUPTED", { classification: "", message: "lease expired", detail: "" }, "查看执行记录，确认任务停在哪一步。"],
+    ["INTERRUPTED", null, "查看执行记录，确认任务停在哪一步。"],
+    ["INTERRUPTED", { classification: "executor_stalled", message: "", detail: "opencode_stalled:900" }, "Agent 长时间没有任何输出，已被停止"],
+    ["FAILED", { classification: "", message: "", detail: "" }, "执行失败"],
+  ] as const)("explains %s in both the ordered track and compact map (%j)", (status, failure, expected) => {
+    const plan = [{ id: "A", dependencies: [] }, { id: "B", dependencies: ["A"] },
+      { id: "C", dependencies: ["A"] }, { id: "D", dependencies: ["B", "C"] }];
+    const steps = [makeStep("A", makeAttempt("a", { status, failure })), makeStep("B"), makeStep("C"), makeStep("D")];
+    const ui = (compact: boolean) => <GoalExecutionTrack steps={steps} plan={compact ? plan : undefined}
+      roles={roles} hasTimeline observationFresh now={now} />;
+    const { rerender } = renderWithProviders(ui(false));
+    for (const compact of [false, true]) {
+      if (compact) rerender(ui(true));
+      const node = screen.getByTestId("execution-step-A");
+      expect(node.classList.contains("track-graph-node")).toBe(compact);
+      expect(node).toHaveTextContent(expected);
+      if (status === "INTERRUPTED") expect(node).not.toHaveTextContent("执行失败");
+    }
+  });
+
   it("does not use a heartbeat as progress or replay an old event after two renewals", () => {
     const a = makeAttempt("a");
     const ui = (ms: number) => <GoalExecutionTrack steps={[makeStep("A", {...a,

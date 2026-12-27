@@ -7,6 +7,7 @@ import { ProjectLinks, projectName, splitProjects } from "@/components/project-l
 import { useRegisteredProjects } from "@/hooks/use-projects";
 import { GoalComposer } from "@/components/goal-composer";
 import { AssistantRecovery } from "@/components/desktop-assistants";
+import { firstStoppedAttempt, mergeTimelineSteps } from "@/components/goal-timeline";
 import { GoalThread } from "@/components/goal-thread";
 import { SettlementCard, formatDurationMs } from "@/components/settlement-card";
 import { EXECUTOR_LABELS } from "@/components/goal-progress";
@@ -138,7 +139,10 @@ export function HomePage() {
         }`
         : "未运行";
     const isOk = detailGoal.status === "COMPLETED";
-    const failureInfo = lastAttempt?.failure ? failureText(lastAttempt.failure) : null;
+    const reasonAttempt = firstStoppedAttempt(mergeTimelineSteps(detailGoal, timelineQuery.data)) ?? lastAttempt;
+    const failureInfo = (reasonAttempt?.failure || reasonAttempt?.status === "INTERRUPTED")
+      ? failureText(reasonAttempt.failure, reasonAttempt.status)
+      : null;
     const whatTitle = isOk
       ? (changedCount > 0
         ? `完成：改了 ${changedCount} 个文件`
@@ -171,7 +175,7 @@ export function HomePage() {
         backLabel="返回目标列表"
       />
     );
-  }, [detailGoal, detailState?.label, singleResult, timelineQuery.data?.steps]);
+  }, [detailGoal, detailState?.label, singleResult, timelineQuery.data]);
   const { data: catalog } = useRegisteredProjects();
   const { projects, remaining } = useMemo(() => splitProjects(goals, catalog), [goals, catalog]);
   const recent = recentGoals(remaining, RECENT_GOAL_LIMIT);
