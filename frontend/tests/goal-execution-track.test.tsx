@@ -237,6 +237,31 @@ describe("real execution track", () => {
     expect(screen.queryByRole("region",{name:/计划依赖地图/})).toBeNull();
     expect(screen.getByTestId("execution-step-C")).toHaveAttribute("data-live","true");
   });
+  it.each([false, true])("distinguishes reading from editing the same file without guessing a worker (map %s)", (map) => {
+    const plan = [{ id: "A", dependencies: [] }, { id: "B", dependencies: ["A"] }, { id: "C", dependencies: ["A"] }];
+    const path = "src/reports/refunds.ts";
+    const ui = (category: "READ" | "EDIT", role?: string, title = category === "READ" ? "Repository read" : "Repository change") => {
+      const attempt = makeAttempt("a", { events: [{
+        id: category + role, task_id: "a", timestamp: stamp, category, role, title, description: "", path,
+      }] });
+      return <GoalExecutionTrack steps={[makeStep("A", attempt), makeStep("B"), makeStep("C")]}
+        plan={map ? plan : undefined} roles={new Map([["A", "reviewer"]])} hasTimeline observationFresh now={now} />;
+    };
+    const { rerender } = renderWithProviders(ui("READ", "Coder"));
+    const observation = () => screen.getByTestId("execution-observation-A");
+    expect(screen.getByTestId("goal-execution-track")).toHaveAttribute("data-view", map ? "map" : "rail");
+    expect(observation()).toHaveTextContent("读取 · Coder");
+    expect(observation()).toHaveTextContent(path);
+    rerender(ui("EDIT", "Coder"));
+    expect(observation()).toHaveTextContent("编辑 · Coder");
+    expect(observation()).not.toHaveTextContent(/读取|Repository change/);
+    rerender(ui("READ", "agent-123456"));
+    expect(observation()).toHaveTextContent("读取");
+    expect(observation()).not.toHaveTextContent(/reviewer|agent-123456|Repository read/);
+    rerender(ui("EDIT", undefined, "整理退款明细"));
+    expect(observation()).toHaveTextContent("整理退款明细");
+  });
+
   it("shows the compact map, full accessible event path, distinct declared join ports and real run link", () => {
     const plan = [{id:"A",dependencies:[]},{id:"B",dependencies:["A"]},{id:"C",dependencies:["A"]},{id:"D",dependencies:["B","C"]}];
     const detail = "reverse_agent/platform_v1/task_service.py";

@@ -5,7 +5,7 @@ import type { PlatformTimelineStep, PlatformTimelineAttempt, PlatformRunActivity
 import { EXECUTOR_LABELS } from "@/components/goal-progress";
 import { eventDetail, failureText, meaningfulEvents, modelName, readableAgent } from "@/lib/run-explain";
 import { stepTitle } from "@/lib/goal-view";
-import { livenessLabel } from "@/lib/run-vocabulary";
+import { activityCategoryLabel, activityTitleRestatesCategory, livenessLabel } from "@/lib/run-vocabulary";
 import { runtimeMessage } from "@/lib/runtime-labels";
 import "./goal-execution-track.css";
 
@@ -97,6 +97,15 @@ export function buildPlanGraph(plan: Props["plan"], stepIds: string[]): PlanGrap
 }
 
 const workCategories = new Set(["READ", "SEARCH", "EDIT", "COMMAND", "TEST", "VERIFY"]);
+
+function observationName(event: PlatformRunActivityEvent) {
+  const actor = readableAgent(event);
+  if (event.category !== "READ" && event.category !== "EDIT") return actor || event.title || "最近记录";
+  // Keep the action first so a long actor cannot hide a change on the same file.
+  const verb = activityCategoryLabel(event.category);
+  const title = activityTitleRestatesCategory(event.category, event.title) ? "" : event.title;
+  return [verb, actor, title !== verb && title !== actor && title].filter(Boolean).join(" · ");
+}
 
 function isWork(event: PlatformRunActivityEvent) {
   if (workCategories.has(event.category)) return true;
@@ -383,9 +392,9 @@ export function GoalExecutionTrack({ steps, plan, roles, observationFresh, obser
     const label = raw === "RUNNING" ? (live ? "有新活动" : !fresh || attempt?.live?.state === "ACTIVE"
       ? "活动待确认" : attempt?.live?.state ? livenessLabel(attempt.live.state) : "运行状态已记录") : status.label;
     const node = graphNodes.get(step.plan_task_id);
+    const eventName = event ? observationName(event) : "";
+    const observed = event ? eventDetail(event) || event.title : "";
     if (mapMode && node) {
-      const observed = event ? eventDetail(event) || event.title : "";
-      const eventName = event ? readableAgent(event) || event.title || "最近记录" : "";
       // Path text is displayed at filename granularity in the compact map.
       // The complete recorded value remains in the tooltip and accessible text.
       const fileName = observed && (event?.path || /^[^\s]+[\\/][^\s]+$/.test(observed))
@@ -405,7 +414,7 @@ export function GoalExecutionTrack({ steps, plan, roles, observationFresh, obser
         <p className="track-agent" title={agent || undefined}>{agent || "执行器尚未记录"}</p>
         {detail ? <p className="track-compact-observation text-ra-status-error" title={`${detail.label} ${detail.nextStep}`}>{detail.label}{detail.nextStep ? ` · ${detail.nextStep}` : ""}</p>
           : event ? <div className="track-compact-observation" title={observed} key={event.id} data-testid={`execution-observation-${step.plan_task_id}`}>
-            <span className="track-compact-event" aria-hidden="true">{eventName}</span>
+            <span className="track-compact-event" title={eventName} aria-hidden="true">{eventName}</span>
             {compact && <span className="track-compact-detail" aria-hidden="true">{compact}</span>}
             <span className="sr-only">{eventName}：{observed}</span>
           </div> : attempt ? <p className="track-compact-observation">暂无本次活动明细</p> : <p className="track-compact-observation">暂无运行记录</p>}
@@ -428,8 +437,8 @@ export function GoalExecutionTrack({ steps, plan, roles, observationFresh, obser
                   {detail && <p className="track-observation text-ra-status-error" title={`${detail.label} ${detail.nextStep}`}>{detail.label}{detail.nextStep ? ` · ${detail.nextStep}` : ""}</p>}
                   {!detail && event && (
                     <div className="track-observation" key={event.id} data-testid={`execution-observation-${step.plan_task_id}`}>
-                      <span>{readableAgent(event) || event.title || "最近记录"}</span>
-                      <span title={eventDetail(event)}>{eventDetail(event) || event.title}</span>
+                      <span className={event.category === "READ" || event.category === "EDIT" ? "truncate" : undefined} title={eventName}>{eventName}</span>
+                      <span title={observed}>{observed}</span>
                     </div>
                   )}
                   {attempt && !detail && !event && <p className="track-observation">暂无本次活动明细</p>}
