@@ -95,6 +95,15 @@ export const ExecutorSchema = z.object({
   readinessStatus: z.string().optional(),
 });
 
+export const FreeStatusSchema = z.enum([
+  "free",
+  "unconfirmed_free",
+  "paid",
+  "unknown",
+]);
+
+export type FreeStatus = z.infer<typeof FreeStatusSchema>;
+
 export const BindingSchema = z.object({
   bindingId: accessId,
   name: z.string().trim().min(1, "名称不能为空").max(120),
@@ -104,6 +113,8 @@ export const BindingSchema = z.object({
   enabled: z.boolean(),
   /** Host verdict, read-only: why this binding is never dispatched; empty when it may be. */
   dispatchBlock: z.string().optional(),
+  /** Conservative host-classified pricing status from upstream /models listing. */
+  freeStatus: FreeStatusSchema.optional(),
 });
 
 export const BindingInputSchema = BindingSchema;
@@ -154,6 +165,13 @@ export const ConnectionModelsResultSchema = z.object({
   message: z.string(),
   latencyMs: z.number().nullable(),
   models: z.array(z.string()).default([]),
+  autoBound: z
+    .object({
+      created: z.array(z.string()).default([]),
+      reused: z.array(z.string()).default([]),
+      skippedBlocked: z.array(z.string()).default([]),
+    })
+    .optional(),
 });
 
 export type ConnectionModelsResult = z.infer<typeof ConnectionModelsResultSchema>;

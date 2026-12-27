@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { ExternalLink, Save, Trash2 } from "lucide-react";
 import {
   ConnectionInputSchema,
@@ -98,8 +98,31 @@ export function ConnectionBindingEditor({
   const [bindDraft, setBindDraft] = useState<BindingInput>(EMPTY_BINDING);
   const [bindError, setBindError] = useState<string | null>(null);
   const [accountAuthCode, setAccountAuthCode] = useState("");
-  const [connModels, setConnModels] = useState<string[]>([]);
+  const selected = connections.find(c => c.connectionId === bindDraft.connectionId && c.enabled);
+  const generation = useRef(0);
+  const [catalog, setCatalog] = useState<{ connectionId: string; generation: number; models: string[] } | null>(null);
+  const picked = useRef(false);
+  const connModels = catalog && catalog.connectionId === selected?.connectionId ? catalog.models : [];
   const [connModelsMessage, setConnModelsMessage] = useState<string | null>(null);
+
+  // A datalist reports the same input event for a click and an exact typed match.
+  // Clear those selections on invalidation, but keep independent manual model IDs.
+  const resetCatalog = useCallback(() => {
+    generation.current++;
+    setCatalog(null);
+    setConnModelsMessage(null);
+    if (picked.current) {
+      picked.current = false;
+      setBindDraft(d => ({ ...d, modelId: "" }));
+    }
+  }, []);
+
+  useLayoutEffect(() => {
+    resetCatalog();
+    return () => { generation.current++; };
+  }, [view, binding, creating, selected?.connectionId, selected?.provider, selected?.baseUrl,
+    selected?.anthropicBaseUrl, selected?.authMethod, selected?.credentialConfigured,
+    selected?.secretStatus, selected?.externalSessionStatus, resetCatalog]);
 
   const [connSavedDraft, setConnSavedDraft] = useState<ConnectionInput | null>(null);
   const [connSavedApiKey, setConnSavedApiKey] = useState("");
@@ -111,8 +134,10 @@ export function ConnectionBindingEditor({
      connection keeps the one it already has (#1269). */
   const derivedIdentity = deriveConnectionIdentity(connDraft.provider, connDraft.baseUrl);
 
+  const editedConnection = view === "connection" ? connection : null;
   useEffect(() => {
     if (view === "connection") {
+      const connection = editedConnection;
       const draft: ConnectionInput = connection
         ? {
             connectionId: connection.connectionId,
@@ -146,10 +171,8 @@ export function ConnectionBindingEditor({
           : EMPTY_BINDING,
       );
       setBindError(null);
-      setConnModels([]);
-      setConnModelsMessage(null);
     }
-  }, [view, connection, binding, creating]);
+  }, [view, editedConnection, binding, creating]);
 
   const connDirty = useMemo(() => {
     if (connSavedDraft === null) return false;
@@ -240,6 +263,7 @@ export function ConnectionBindingEditor({
 
   async function handleBindingSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (picked.current && (!catalog || catalog.generation !== generation.current || !connModels.includes(bindDraft.modelId))) return;
     const parsed = BindingInputSchema.safeParse(bindDraft);
     if (!parsed.success) {
       setBindError(parsed.error.issues[0]?.message ?? "绑定配置无效");
@@ -250,19 +274,27 @@ export function ConnectionBindingEditor({
   }
 
   async function handleFetchModels() {
-    if (!bindDraft.connectionId || !onConnectionModelsFetch) return;
-    setConnModelsMessage(null);
+    if (!selected || !onConnectionModelsFetch) return;
+    resetCatalog();
+    const request = generation.current;
+    const { connectionId } = selected;
     try {
-      const result = await onConnectionModelsFetch(bindDraft.connectionId);
+      const result = await onConnectionModelsFetch(connectionId);
+      if (request !== generation.current) return;
       if (result.ok && result.models.length > 0) {
-        setConnModels(result.models);
-        setConnModelsMessage(`已获取 ${result.models.length} 个可用模型`);
+        setCatalog({ connectionId, generation: request, models: result.models });
+        const createdCount = result.autoBound?.created.length ?? 0;
+        const skippedCount = result.autoBound?.skippedBlocked.length ?? 0;
+        const syncNote =
+          createdCount > 0 || skippedCount > 0
+            ? `（自动绑定 ${createdCount} 个新模型${skippedCount > 0 ? `，跳过受限 ${skippedCount} 个` : ""}）`
+            : "";
+        setConnModelsMessage(`已获取 ${result.models.length} 个可用模型${syncNote}`);
       } else {
-        setConnModels([]);
         setConnModelsMessage(localizedModelsMessage(result));
       }
     } catch (cause) {
-      setConnModels([]);
+      if (request !== generation.current) return;
       setConnModelsMessage(
         cause instanceof Error ? cause.message : "获取模型列表失败",
       );
@@ -843,9 +875,11 @@ export function ConnectionBindingEditor({
                   aria-label="Model ID"
                   value={bindDraft.modelId}
                   list="binding-model-id-options"
-                  onChange={(event) =>
-                    setBindDraft((d) => ({ ...d, modelId: event.target.value }))
-                  }
+                  onChange={(event) => {
+                    const modelId = event.target.value;
+                    picked.current = connModels.includes(modelId);
+                    setBindDraft(d => ({ ...d, modelId }));
+                  }}
                   className={inputClass}
                   autoComplete="off"
                   placeholder={
@@ -859,7 +893,7 @@ export function ConnectionBindingEditor({
                     type="button"
                     onClick={handleFetchModels}
                     disabled={
-                      !bindDraft.connectionId || connectionModelsPending || busy
+                      !selected || connectionModelsPending || busy
                     }
                     data-testid="fetch-models-button"
                     title={
@@ -873,7 +907,11 @@ export function ConnectionBindingEditor({
                       connectionModelsPending && "opacity-60",
                     )}
                   >
-                    {connectionModelsPending ? "获取中…" : "获取模型列表"}
+                    {connectionModelsPending
+                      ? "刷新中…"
+                      : connModels.length > 0
+                        ? "刷新模型"
+                        : "获取模型列表"}
                   </button>
                 ) : null}
               </div>
@@ -882,17 +920,20 @@ export function ConnectionBindingEditor({
                   <option key={modelId} value={modelId} />
                 ))}
               </datalist>
-              {onBindAllModels && connModels.length > 0 && bindDraft.connectionId && (
+              {onBindAllModels && catalog && connModels.length > 0 && (
                 <button
                   type="button"
                   data-testid="bind-all-models-button"
                   disabled={busy}
                   onClick={async () => {
+                    if (catalog.generation !== generation.current || catalog.connectionId !== selected?.connectionId) return;
                     try {
                       // "auto": every executor this connection's key can drive (free model x executor pairing).
-                      const result = await onBindAllModels(bindDraft.connectionId, connModels, "auto");
+                      const result = await onBindAllModels(catalog.connectionId, connModels, "auto");
+                      if (catalog.generation !== generation.current) return;
                       setConnModelsMessage(`已绑定 ${result.created.length} 个新模型，${result.reused.length} 个已存在。`);
                     } catch (cause) {
+                      if (catalog.generation !== generation.current) return;
                       setConnModelsMessage(cause instanceof Error ? cause.message : "批量绑定失败");
                     }
                   }}

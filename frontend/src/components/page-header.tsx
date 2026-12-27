@@ -38,9 +38,9 @@ export function PageHeader({
   className,
 }: PageHeaderProps) {
   return (
-    <header className={cn("mb-7 flex flex-wrap items-start justify-between gap-x-6 gap-y-3", className)}>
+    <header className={cn("mb-7 flex flex-wrap items-start justify-between gap-x-6 gap-y-3 border-b border-ra-border pb-5", className)}>
       <div className="min-w-0">
-        <h1 className="flex items-center gap-2 text-[28px] font-medium leading-tight tracking-[-0.03em] text-ra-text sm:text-[32px]">
+        <h1 className="flex items-center gap-2 text-[26px] font-medium leading-tight tracking-[-0.025em] text-ra-text sm:text-[30px]">
           {Icon ? <Icon className="h-6 w-6 shrink-0 text-ra-text-tertiary" aria-hidden="true" /> : null}
           <span className="min-w-0">{title}</span>
         </h1>

@@ -1,36 +1,40 @@
 # Nerelan
 
-Nerelan is a local-first, governed multi-Agent development platform. Give it a final goal; it persists a specification and plan, decomposes work into dependent tasks, coordinates reusable Agent runtimes, survives restarts, validates results, and can prepare an allowlisted Draft PR for review.
+Nerelan helps people describe a change, try it in a separate workspace and keep a verified version. The goal is to spend less quota than direct Codex for the same accepted result, with less rework and less human intervention.
+
+**接手开发**　先读 [AGENTS.md 工作规则](AGENTS.md)、[CURRENT.md 当前进度与下一步](CURRENT.md) 和 [PRODUCT.md 产品目标](PRODUCT.md)。查看进度无需启动服务。使用桌面应用请看下方快速入门。
 
 ## Quick start
 
-1. **Install the requirements below.** Get a local checkout of this repository. In PowerShell, change to its directory and install the Python and frontend packages:
+1. Install the tools below. From the checkout in PowerShell, run
 
    ```powershell
    python -m pip install -e .
    npm --prefix frontend ci
    ```
 
-   Sign in to GitHub CLI with `gh auth login`. Use a repository where you have permission to push a task branch and open a PR.
-2. **Start Nerelan.** Run `.\dev-up.ps1`. It opens the authenticated Nerelan client. For a desktop icon, run `.\create_desktop_shortcut.ps1` once, then double-click **Nerelan**. The desktop launcher can install missing frontend packages with `npm ci`; `dev-up.ps1` does not install packages. Startup does not call a model.
-3. **Connect a model.** In settings, open **AI 资源与账号** (`/settings/resources`) and choose **新建连接**. Enter your provider, Base URL and authentication details, then save. Under **模型与路由** (`/settings/models`), choose **新建绑定** and save an enabled binding with executor `opencode`, that connection and a Model ID your provider supports. A connection alone is not a binding. Codex and Claude Code account sessions are managed by their own CLIs; sign in through the CLI first if using either tool.
-4. **Give the first goal.** On the home page, enter a small request, such as "Fix a typo in README.md and run git diff --check." Enter the **仓库** (`owner/name`) — the composer picks an **执行模式** and **模型绑定** automatically, both under the 高级 toggle and normally untouched. The repository must match the local source checkout. By default this is the launcher checkout; to work on another local checkout, start with `.\dev-up.ps1 -SourceDir C:\path\to\repo`. Click **创建并审阅目标**. This saves a draft; it does not start work.
-5. **Review and run.** In **审批与继续**, click **生成计划**, inspect the plan, then click **批准当前计划**. Select the autonomy duration, check **确认启动当前计划**, and click **启动运行**. These are manual steps. The coordinator needs an active owner-confirmed window before it executes tasks.
-6. **Review the result and open a Draft PR.** Follow the goal's progress and open its task details to inspect changed files, checks and evidence. For a validated task with changed files, click **发布草稿 PR**. This needs an active window for the same repository with `open_draft_pr` permission and working GitHub access. The task page then shows a **Draft PR #…** link to GitHub. Publication is a manual step on this path; execution finishing does not mean the change has been independently accepted or merged.
-7. **Stop the local stack.** Run `.\dev-down.ps1` from the launcher checkout. It stops only the recorded process trees from that launch. Closing the client window alone does not shut down the stack. Task history remains available after a restart.
+2. Run `.\dev-up.ps1` or create the desktop icon once with `.\create_desktop_shortcut.ps1` and double-click **Nerelan**. Use the authenticated window that opens. Visiting port 4173 in a normal browser only loads the page.
+3. On the desktop, select **Codex** or **Claude Code** on the home page to use an account already signed in to that tool. Nerelan checks login again and saves the local choice without starting work. Codex uses its own account model list and prefers the default among options with known usage estimates. Actual quota checks still apply. Claude Code prefers an enabled choice with known usage estimates. The Sonnet alias is only selected when existing account limits allow an estimate. Sign in through the corresponding app if needed. This does not verify remaining quota or guarantee a successful run. Other services and manual setup remain under Settings.
+4. For a new offline tool on the Windows desktop, choose **从零创建**, select a signed-in Codex or Claude Code assistant and describe what you need. The host prepares a blank local project. This path supports a self-contained UTF-8 index.html (up to 1 MB) with inline CSS and plain JavaScript. Before saving, Nerelan opens the candidate in a headless offline browser. For a page with one text input, include a concrete example such as **输入“abc”，点“转换”，应看到“ABC”**. The runner tries up to four examples and has targeted checks for Chinese text review tools. It lists failures, passed examples and what still needs a person. A failed check or a page that cannot open leaves the files in the task and keeps the current version unchanged. Unchecked features still need confirmation. After saving, **打开试用** opens that version in a separate offline browser context. Select only files you want the tool to process. **在这个版本上继续改** lets you choose a signed-in assistant and creates a draft from the selected local delivery. The original version stays available. Check the plan before starting again.
+
+   For an existing project, describe a small change. On Windows, click **选择本地项目** and choose the folder of a trusted Git project with a saved version. **帮我判断** can suggest a check from conventional test filenames and supported npm scripts without running code. For a GitHub project, verify the repository under **高级** matches the source checkout. For another checkout, start with `.\\dev-up.ps1 -SourceDir C:\\path\\to\\repo`. Use an authenticated GitHub CLI for the GitHub catalog and publication. **下一步** saves a draft.
+5. In **审批与继续**, **生成计划** creates a single generic task by default. Check the proposed steps and add appropriate functional checks before running. Team goals also offer **让规划者拆分任务**, which can use a model. The no-model rehearsal option cannot start through the live Owner window.
+6. Read the preflight, cost boundaries and publication scope before choosing **开始**. Ordinary one-step plans in desktop confirmation mode default to **只做这一次**. This allows one attempt within two hours, with no automatic retries or GitHub publication. It uses the account's quota without an additional token cap. If local Codex usage records are stale, the trusted desktop can read the current limits from the installed Codex app at dispatch. **持续运行** remains an explicit choice on this card and can include gated automatic landing. Multi-step plans, research and terminal confirmations retain their existing controls. Do not start if the scope exceeds what you intend. The host approves and launches the displayed plan together. After an uncertain response, check the same goal before retrying. An old already-approved goal needs editing and replanning.
+7. Inspect the changed files, validation evidence and actual workspace. Open **变更文件** in a finished task and expand a file to compare its original and new line numbers. Before local save this is a live view of the task copy. After save the comparison uses the recorded Git commit and its parent, even if the task copy is gone. The page identifies unavailable, hidden and truncated content. Only UTF-8 text up to 512 KiB and 5,000 lines per side is previewed. A finished run or clean `git diff --check` alone does not verify behavior. For local delivery, use **选择本地项目** to choose a test in the native dialog. It runs project code in the task worktree at delivery time. Choose pytest or a root npm test script using `node --test` or `vitest run`. Projects without a check can be registered now and reselected later. Existing host checks are preserved. After **检查并保存到本机**, use **取出新版** or **取回改动前的版本** on Windows. Choose a folder outside the original project. Nerelan copies the selected version's tracked files to a new subfolder and opens it, leaving the original project alone. This does not install dependencies or run the software. Links and submodules are unsupported. For GitHub projects, **发布草稿 PR** requires a matching active window with `open_draft_pr` and write access. Automatic publication additionally needs a checked artifact handoff to review.
+8. For your own stack, use `.\dev-down.ps1` from the launcher checkout. Closing the window alone leaves services running. Keep shared or research hosts running.
 
 ### Requirements
 
 - Windows with PowerShell for these launcher scripts.
 - Python 3.13+ and the repository's Python packages.
-- Node.js 22.22.0+ with npm and the locked frontend packages.
+- Node.js 22.22.0+ with npm, the locked frontend packages and Microsoft Edge on Windows.
 - Git and GitHub CLI (`gh`); GitHub authentication and repository write access for Draft PR publication.
 - One agent command-line tool: OpenCode, Codex CLI or Claude Code CLI. `dev-up.ps1` starts when any one of these is installed.
 - At least one usable model connection and binding, or an authenticated agent CLI session with a matching binding.
 
 ### If something goes wrong
 
-- **Missing command or package:** check that Python, Node.js, npm and OpenCode are on `PATH`, and run the install commands above. Desktop launch failures point to `%LOCALAPPDATA%\Nerelan\launcher.log`; direct launch failures are recorded in `.platform_v1_runtime/devup.fail.log`.
+- **Missing command or package:** check that Python, Node.js, npm and at least one supported agent CLI are on `PATH`, and run the install commands above. Desktop launch failures point to `%LOCALAPPDATA%\Nerelan\launcher.log`; direct launch failures are recorded in `.platform_v1_runtime/devup.fail.log`.
 - **Client does not open or a port is occupied:** check `.platform_v1_runtime/combined-trusted-host.log` and `.platform_v1_runtime/frontend-vite.log`. The default ports are 4173, 8765 and 8766. The launcher refuses to stop unknown processes. Use `dev-down.ps1` for its own stack and resolve any other port conflict manually. Use the launcher to open the authenticated client.
 - **No model binding or authentication failure:** check the saved connection in **AI 资源与账号** and the enabled executor/connection/Model ID binding in **模型与路由**. For Codex or Claude Code, check login in the corresponding CLI. Inspect the task's events for the actual failure.
 - **Goal stays idle or publication is unavailable:** check **审批与继续**, the active window's repository, expiry and permissions, and task validation evidence. A saved draft is not a running task. **发布草稿 PR** appears only for a validated task with changes and a matching active publication window.
@@ -39,70 +43,39 @@ Nerelan is a local-first, governed multi-Agent development platform. Give it a f
 
 ### Architecture
 
-The repository and Python package retain the legacy `reverse-agent` / `reverse_agent` technical identifiers during the staged brand migration. Those identifiers are compatibility surfaces, not the current product name.
+Use **Nerelan** for the project, new files and user-facing names. The Python distribution `reverse-agent`, imports under `reverse_agent` and `REVERSE_AGENT_*` environment keys keep existing installations and research tooling working. Use the `nerelan-iteration` skill for this project if installed. The older `reverse-agent-iteration` skill describes a different workflow.
 
-The product deliberately reuses mature components:
-
-- GitHub Spec Kit-compatible `Goal → Specification → Plan → Tasks` artifacts;
-- LangGraph topology and checkpoints for sequential or parallel teams;
-- OpenCode as the repository executor and model-session adapter;
-- OpenHands Agent Canvas patterns for the dark web workspace;
-- GitHub as repository, checks, review, and publication truth.
-
-Repository-owned code is the thin trust layer: authority snapshots, autonomy policies, durable claims, idempotency, evidence, secret confinement, exact-path publication, and deterministic acceptance.
+The host reuses native coding agents, Git worktrees and a single SQLite TaskStore. GitHub remains authoritative for remote checks and publication. Keep project goals, task execution, verification evidence and delivery receipts distinct.
 
 ### Local services and storage
 
-On Windows, run `.\create_desktop_shortcut.ps1` once to put a **Nerelan** icon on the desktop. Double-clicking it starts the stack with no console window, shows a small "starting" window, and opens the Nerelan client. Double-clicking again reopens a closed client. On the first launch of a checkout without `frontend/node_modules`, the desktop launcher installs the locked frontend dependencies once (`npm ci`); a stale runtime record from an old launcher version with no live processes is set aside automatically. Launcher output goes to `%LOCALAPPDATA%\Nerelan\launcher.log`, and a failure shows a message box that points to it.
+On Windows, run `.\create_desktop_shortcut.ps1` once to put a **Nerelan** icon on the desktop. Double-clicking it starts the stack with no console window, shows a small "starting" window, and opens the Nerelan client. Double-clicking again reuses a healthy matching stack and reopens a closed client. If reuse or reopening fails, the shortcut reports the problem and leaves existing services running. Check task progress before retrying any work. If a restart is necessary, first confirm that work has stopped, then use `dev-down.ps1` in the original launcher checkout and restart with the original options. On the first launch of a checkout without `frontend/node_modules`, the desktop launcher installs the locked frontend dependencies once (`npm ci`); a stale runtime record from an old launcher version with no live processes is set aside automatically. Launcher output goes to `%LOCALAPPDATA%\Nerelan\launcher.log`, and a failure shows a message box that points to it.
 
-For compatibility, you can also double-click `launch_reverse_agent.bat`. The launcher starts loopback-only services. The frontend is served at `http://127.0.0.1:4173`; use the launcher's authenticated client to control tasks:
+The compatibility script `launch_nerelan.bat` and direct `dev-up.ps1` remain troubleshooting entry points that may repair a running stack by stopping its verified owned processes; use them for recovery only when it is safe to restart. The launcher starts loopback-only services. The frontend is served at `http://127.0.0.1:4173`; use the launcher's authenticated client to control tasks:
 
 ```text
 Frontend       127.0.0.1:4173
 Model Control  127.0.0.1:8765
 Task API       127.0.0.1:8766
-Coordinator    enabled, inert until an owner activates a bounded window
+Coordinator    dispatches only within an active authorized window
 ```
 
 Task history lives in a host-owned store (`%LOCALAPPDATA%\Nerelan\platform-v1\tasks.sqlite3` on Windows, `$XDG_DATA_HOME/Nerelan/platform-v1/` elsewhere), so it no longer depends on which checkout or worktree started the launcher. On the first start after upgrading, `dev-up.ps1` names the previous `.platform_v1_runtime/tasks.sqlite3`; the host copies it once with SQLite's online backup while the new store is absent and never modifies the original. If that copy cannot be verified, startup fails instead of opening an empty history. `REVERSE_AGENT_TASK_DB_PATH` / `REVERSE_AGENT_TASK_DB_DIR` still select an explicit store and skip adoption.
 
-### Product workflow
+Only one Nerelan instance can write a model configuration directory at a time, even if the instances use different SQLite filenames or ports. Use separate directories for simultaneous instances. While a host owns a directory, use its live group sync; standalone `group_sync --apply` is for an idle configuration. Read-only planning remains available.
 
-```text
-natural-language goal
--> persistent specification and editable plan
--> owner approval and bounded autonomous window
--> dependency-aware multi-Agent execution
--> durable checkpoint / reconciliation / resume
--> deterministic validation and sanitized evidence
--> allowlisted task branch and Draft PR
--> governed exact-head review and acceptance
-```
+### Desktop workflow
 
-The browser never receives shell authority, direct filesystem access, raw provider credentials, or merge authority. The coordinator is off unless the trusted host enables it, and it remains inert without an active owner-confirmed window. Draft publication never force-pushes, rebases, marks ready, merges, tags, releases, or deploys.
+The host owns filesystem operations, credentials, policy and publication. The client submits a draft to `/api/goals`, saves a plan and requests an Owner window card. The card uses `/api/owner-window/preflight` and `/api/owner-window/activate`. The host rechecks the displayed scope before committing activation. The execution window cannot extend repository authority.
 
-### Platform APIs
+Task details and checks come from `/api/tasks/{id}`. Local delivery uses `/api/tasks/{id}/deliver-local`. Manual Draft creation uses `/api/tasks/{id}/publish`. Governed landing is a separate operation.
 
-The loopback Task API exposes:
-
-- `/api/goals` for persistent goal planning, approval, amendment, and launch;
-- `/api/windows` for owner-activated time, repository, capability, WIP, task, and retry budgets;
-- `/api/platform/status` and `/api/capabilities` for product readiness;
-- `/api/tasks` for execution truth, events, changed files, validation, and evidence;
-- `/api/tasks/{id}/publish` for idempotent allowlisted Draft-PR publication.
-
-Provider-free tests cover the entire control path. The coordinator's routing pool verifier checks unverified model bindings in the background while an active owner-confirmed window runs; set `"availability_probes": false` in `model_routing_overrides.json` or `REVERSE_AGENT_ROUTING_PROBES=0` to turn it off. Real model probes never happen during startup or CI without a covering active window.
-
-### Authority model
-
-Path A / Path B are legacy governance flows; see [legacy governance v1](docs/agents/legacy-governance-v1.md) for their authority snapshots, Decisions, Command Plans and authorization states.
-
-An autonomous window is execution policy, not repository-development authority. It cannot expand its own repositories, capabilities, duration, budgets, or publication boundary.
+The coordinator can verify unproven bindings in the background under an authorized active window. Use `"availability_probes": false` in `model_routing_overrides.json` or `REVERSE_AGENT_ROUTING_PROBES=0` to disable it.
 
 ### Verification
 
 ```powershell
-python -m pytest -q
+python -m pytest -q -m "not installed_opencode"
 npm --prefix frontend run typecheck
 npm --prefix frontend test
 npm --prefix frontend run build
@@ -111,11 +84,3 @@ git diff --check
 ```
 
 Renovate proposes dependency updates without automerge. The freshness registry records the owner, upstream source, pinned/compatible version, evidence path, and review age for mature platform components.
-
-### Reference documents
-
-- [AGENTS.md](AGENTS.md) — repository authority, risk, publication, and stop rules
-- [active roadmap](docs/roadmap/MINIMAL_AI_DEVELOPMENT_INTEGRATION_PLAN.md)
-- [source-of-truth matrix](docs/architecture/SOURCE_OF_TRUTH_MATRIX.md)
-- [R1 Work Item template](.github/ISSUE_TEMPLATE/minimal-ai-r1-task.yml)
-- [legacy `run-closeout` reference](docs/run_closeout.md) — historical compatibility only

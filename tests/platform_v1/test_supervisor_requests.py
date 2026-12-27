@@ -16,7 +16,7 @@ from reverse_agent.platform_v1.quick_start import PRESETS
 from reverse_agent.platform_v1.run_store import TaskStoreError
 from reverse_agent.platform_v1.supervisor_requests import DIRECTORY, SupervisorRequests
 
-from test_owner_window import setup, untouched  # noqa: F401 - shared fixture (rootdir import mode)
+from test_owner_window import model_host_fixture, untouched
 
 _spec = importlib.util.spec_from_file_location(
     "supervisor_land", Path(__file__).resolve().parents[2] / "scripts" / "supervisor_land.py")
@@ -26,9 +26,13 @@ _spec.loader.exec_module(LAND)
 
 
 @pytest.fixture
-def state(setup, tmp_path, monkeypatch):  # noqa: F811
+def setup(tmp_path, monkeypatch):
+    yield from model_host_fixture(tmp_path, monkeypatch, state_path=tmp_path / "model_setup_state.json")
+
+
+@pytest.fixture
+def state(setup, tmp_path):  # noqa: F811
     """The host's state directory, with supervisor activation turned on by the Owner."""
-    monkeypatch.setattr(setup.host._store, "_state_path", tmp_path / "model_setup_state.json", raising=False)
     settings = tmp_path / "owner_window_settings.json"
     settings.write_text(json.dumps({"supervisor_activation": True}), encoding="utf-8")
     return settings

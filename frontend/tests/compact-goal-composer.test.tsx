@@ -7,8 +7,34 @@ import type { StartGoalInput } from "@/lib/goal-start-operation";
 import * as platformClient from "@/lib/platform-client";
 
 vi.mock("@/hooks/use-model-access", () => {
-  const data = [{ bindingId: "available-opencode", name: "Available model", executorId: "opencode", enabled: true }];
-  return { useBindings: () => ({ data, isLoading: false }) };
+  const data = [
+    {
+      bindingId: "available-opencode",
+      name: "Available model",
+      executorId: "opencode",
+      connectionId: "magpie",
+      modelId: "workbuddy/available-model",
+      enabled: true,
+      freeStatus: "free" as const,
+    },
+    {
+      bindingId: "paid-opencode",
+      name: "Paid model",
+      executorId: "opencode",
+      connectionId: "magpie",
+      modelId: "trae-cn/available-model",
+      enabled: true,
+      freeStatus: "paid" as const,
+    },
+    { bindingId: "unknown-opencode", name: "Unknown model", executorId: "opencode",
+      connectionId: "magpie", modelId: "unpriced/available-model", enabled: true, freeStatus: "unknown" as const },
+    { bindingId: "unconfirmed-opencode", name: "Unconfirmed model", executorId: "opencode",
+      connectionId: "magpie", modelId: "pending/available-model", enabled: true, freeStatus: "unconfirmed_free" as const },
+  ];
+  return {
+    useBindings: () => ({ data, isLoading: false }),
+    useExecutors: () => ({ data: undefined, isPending: false, isError: false }),
+  };
 });
 
 function deferred() {
@@ -68,29 +94,13 @@ describe("GoalComposer compact progressive disclosure", () => {
     expect(objective).toHaveAttribute("rows", "2");
     const summary = screen.getByTestId("goal-composer-execution-summary");
     expect(summary).toBeVisible();
-    expect(summary).toHaveTextContent("自动选择执行方式和模型");
-    expect(summary.textContent).toMatch(/\S+\/\S+ · /);
-    expect(screen.getByLabelText("仓库")).not.toBeVisible();
-    expect(screen.getByLabelText("执行模式")).not.toBeVisible();
-    expect(screen.queryByRole("combobox", { name: "执行模式" })).not.toBeInTheDocument();
+    expect(summary).toHaveTextContent("Nerelan");
+    expect(screen.queryByRole("button", { name: "高级" })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("仓库")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("执行模式")).not.toBeInTheDocument();
     await user.type(objective, "完成自动路由目标测试");
-    expect(screen.getByLabelText("执行模式")).not.toBeVisible();
-
-    const options = screen.getByRole("button", { name: "高级" });
-    expect(options).toHaveAttribute("aria-expanded", "false");
-    await user.click(options);
-
-    expect(options).toHaveAttribute("aria-expanded", "true");
-    expect(screen.getByTestId("goal-composer-options")).toBeInTheDocument();
-    expect(screen.getByLabelText("仓库")).toBeVisible();
-    expect(screen.getByLabelText("执行模式")).toBeVisible();
-    expect(screen.getByLabelText("执行模式")).toHaveValue("agent_team");
-    await user.selectOptions(screen.getByLabelText("执行模式"), "opencode");
-    expect(screen.getByLabelText("模型绑定")).toBeVisible();
-    await user.click(options);
-    expect(screen.getByLabelText("执行模式")).not.toBeVisible();
-    expect(screen.getByLabelText("模型绑定")).not.toBeVisible();
-    expect(screen.getByText("先保存草稿，审阅并批准后再启动。")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "高级" })).not.toBeInTheDocument();
+    expect(screen.queryByText("先保存草稿，确认计划后再开始。")).not.toBeInTheDocument();
   });
 
   it("submits a new draft as an unpinned automatically routed team", async () => {
@@ -105,8 +115,7 @@ describe("GoalComposer compact progressive disclosure", () => {
       executorKind: "opencode", teamMode: true, bindingRef: "",
     }));
     await waitFor(() => expect(screen.getByLabelText("描述最终目标")).toHaveValue(""));
-    expect(screen.getByLabelText("执行模式")).toHaveValue("agent_team");
-    expect(screen.getByRole("button", { name: "高级" })).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByRole("button", { name: "高级" })).not.toBeInTheDocument();
   });
 
   it("shows and submits an advanced mode and binding even after collapsing", async () => {
@@ -115,21 +124,133 @@ describe("GoalComposer compact progressive disclosure", () => {
     renderWithProviders(<GoalComposer busy={false} onSubmit={onSubmit} />);
 
     await user.type(screen.getByLabelText("描述最终目标"), "使用指定绑定完成这个目标");
-    await user.click(screen.getByRole("button", { name: "高级" }));
-    await user.selectOptions(screen.getByLabelText("执行模式"), "codex");
-    await user.clear(screen.getByLabelText("模型绑定"));
-    await user.type(screen.getByLabelText("模型绑定"), "my-codex-binding");
-    await user.click(screen.getByRole("button", { name: "高级" }));
-
-    const summary = screen.getByTestId("goal-composer-execution-summary");
-    expect(summary).toBeVisible();
-    expect(summary).toHaveTextContent("Codex 单任务（ChatGPT 账号） · 模型绑定：my-codex-binding");
-    expect(screen.getByLabelText("模型绑定")).not.toBeVisible();
+    await user.selectOptions(screen.getByTestId("goal-composer-model-select"), "available-model");
+    expect(screen.getByTestId("goal-composer-model-select")).toHaveValue("available-model");
+    expect((screen.getByTestId("goal-composer-model-select") as HTMLSelectElement).labels?.[0]).toHaveTextContent("模型");
+    const providerSelect = screen.getByTestId("goal-composer-provider-select");
+    expect(providerSelect).toHaveValue("available-opencode");
+    expect((providerSelect as HTMLSelectElement).labels?.[0]).toHaveTextContent("供应商");
+    expect(providerSelect).toHaveTextContent("workbuddy · 免费");
+    expect(providerSelect).toHaveTextContent("trae-cn · 付费");
+    await user.selectOptions(providerSelect, "paid-opencode");
+    expect(screen.getByTestId("goal-composer-selector-help")).toHaveTextContent("当前：available-model · trae-cn · 付费");
     await user.click(screen.getByLabelText("创建并审阅目标"));
     expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({
-      executorKind: "codex", bindingRef: "my-codex-binding",
+      executorKind: "opencode", bindingRef: "paid-opencode",
     }));
     expect(onSubmit.mock.calls[0][0]).not.toHaveProperty("teamMode");
+  });
+
+  it.each([
+    ["available-opencode", "workbuddy · 免费"],
+    ["unknown-opencode", "unpriced · 未知"],
+    ["unconfirmed-opencode", "pending · 待确认免费"],
+  ])("describes the selected supplier rather than a group-level free option: %s", async (binding, status) => {
+    const user = userEvent.setup();
+    renderWithProviders(<GoalComposer busy={false} onSubmit={vi.fn()} />);
+    await user.selectOptions(screen.getByTestId("goal-composer-model-select"), "available-model");
+    await user.selectOptions(screen.getByTestId("goal-composer-provider-select"), binding);
+    const help = screen.getByTestId("goal-composer-selector-help");
+    expect(help).toHaveTextContent("当前：available-model · " + status);
+    expect(help).toHaveTextContent("供应商决定调用通道");
+    expect(help).toHaveTextContent("“待确认免费”尚未核实，“未知”表示费用未确认，均不等于免费");
+    expect(screen.getByLabelText("模型")).toHaveAttribute("aria-describedby", "goal-composer-selector-help");
+    expect(screen.getByLabelText("供应商")).toHaveAttribute("aria-describedby", "goal-composer-selector-help");
+  });
+
+  it("explains Codex default without changing the empty binding submitted", async () => {
+    window.sessionStorage.setItem("nerelan.goal-composer.draft.v1", JSON.stringify({
+      objective: "核对原生默认模型", repository: "dddd2024/Nerelan", executorKind: "codex",
+      teamMode: false, bindingRef: "", autonomyHours: 2, operationId: "codex-default-01", confirmed: false,
+    }));
+    const onSubmit = vi.fn(async (_input: StartGoalInput) => {});
+    const user = userEvent.setup();
+    renderWithProviders(<GoalComposer busy={false} onSubmit={onSubmit} />);
+    const control = screen.getByTestId("goal-composer-model-select") as HTMLSelectElement;
+    expect(control.labels?.[0]).toHaveTextContent("模型");
+    expect(control).toHaveValue("");
+    expect(screen.getByTestId("goal-composer-selector-help")).toHaveTextContent("Codex CLI 的默认模型");
+    expect(screen.queryByTestId("goal-composer-provider-select")).not.toBeInTheDocument();
+    await user.click(screen.getByLabelText("创建并审阅目标"));
+    expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ executorKind: "codex", bindingRef: "" }));
+    expect(onSubmit.mock.calls[0][0]).not.toHaveProperty("teamMode");
+  });
+
+  it("explains that standalone Claude Code requires a binding and remains blocked without one", async () => {
+    window.sessionStorage.setItem("nerelan.goal-composer.draft.v1", JSON.stringify({
+      objective: "核对 Claude Code 绑定", repository: "dddd2024/Nerelan", executorKind: "claude_code",
+      teamMode: false, bindingRef: "", autonomyHours: 2, operationId: "claude-missing-01", confirmed: false,
+    }));
+    const onSubmit = vi.fn(async (_input: StartGoalInput) => {});
+    const user = userEvent.setup();
+    renderWithProviders(<GoalComposer busy={false} onSubmit={onSubmit} />);
+    expect(screen.getByTestId("goal-composer-model-select")).toHaveValue("");
+    const help = screen.getByTestId("goal-composer-selector-help");
+    expect(help).toHaveTextContent("Claude Code 需要可用的模型绑定");
+    expect(help).not.toHaveTextContent("CLI 的默认模型");
+    expect(screen.getByLabelText("创建并审阅目标")).toBeDisabled();
+    await user.click(screen.getByLabelText("创建并审阅目标"));
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
+
+  it.each(["codex", "claude_code"] as const)("explains team default for restored %s team mode without changing the draft submission", async (executorKind) => {
+    window.sessionStorage.setItem("nerelan.goal-composer.draft.v1", JSON.stringify({
+      objective: "核对团队自动路由", repository: "dddd2024/Nerelan", executorKind,
+      teamMode: true, bindingRef: "restored-binding", autonomyHours: 2, operationId: "team-restored-01", confirmed: false,
+    }));
+    const onSubmit = vi.fn(async (_input: StartGoalInput) => {});
+    const user = userEvent.setup();
+    renderWithProviders(<GoalComposer busy={false} onSubmit={onSubmit} />);
+    expect(screen.getByTestId("goal-composer-model-select")).toHaveValue("");
+    expect(screen.getByTestId("goal-composer-selector-help")).toHaveTextContent("自动选择执行方式与模型");
+    expect(screen.getByTestId("goal-composer-selector-help")).not.toHaveTextContent("当前指定模型");
+    await user.click(screen.getByLabelText("创建并审阅目标"));
+    expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ executorKind, teamMode: true, bindingRef: "restored-binding" }));
+  });
+
+  it("describes a restored unavailable native binding as unknown, not the CLI default or a selected model", async () => {
+    window.sessionStorage.setItem("nerelan.goal-composer.draft.v1", JSON.stringify({
+      objective: "核对恢复后的模型", repository: "dddd2024/Nerelan", executorKind: "codex",
+      teamMode: false, bindingRef: "missing-codex", autonomyHours: 2, operationId: "native-stale-01", confirmed: false,
+    }));
+    const onSubmit = vi.fn(async (_input: StartGoalInput) => {});
+    const user = userEvent.setup();
+    renderWithProviders(<GoalComposer busy={false} onSubmit={onSubmit} />);
+    expect(screen.getByTestId("goal-composer-model-select")).toHaveValue("");
+    expect(screen.getByTestId("goal-composer-selector-help")).toHaveTextContent("当前绑定不在可用列表：missing-codex");
+    expect(screen.getByTestId("goal-composer-selector-help")).toHaveTextContent("模型状态未知");
+    await user.click(screen.getByLabelText("创建并审阅目标"));
+    expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ executorKind: "codex", bindingRef: "missing-codex" }));
+  });
+
+  it("does not advertise automatic or real model selection for a restored deterministic fixture", async () => {
+    window.sessionStorage.setItem("nerelan.goal-composer.draft.v1", JSON.stringify({
+      objective: "验证确定性计划", repository: "dddd2024/Nerelan", executorKind: "deterministic_fixture",
+      teamMode: false, bindingRef: "", autonomyHours: 2, operationId: "fixture-preexisting", confirmed: false,
+    }));
+    renderWithProviders(<GoalComposer busy={false} onSubmit={vi.fn()} />);
+    expect(screen.getByTestId("goal-composer-model-select")).toBeDisabled();
+    const help = screen.getByTestId("goal-composer-selector-help");
+    expect(help).toHaveTextContent("确定性");
+    expect(help).not.toHaveTextContent("自动选择执行方式与模型");
+  });
+
+  it("explains restored deterministic-fixture team mode without suggesting the disabled selector can be used", async () => {
+    window.sessionStorage.setItem("nerelan.goal-composer.draft.v1", JSON.stringify({
+      objective: "核对恢复的团队模式", repository: "dddd2024/Nerelan", executorKind: "deterministic_fixture",
+      teamMode: true, bindingRef: "", autonomyHours: 2, operationId: "fixture-team-01", confirmed: false,
+    }));
+    const onSubmit = vi.fn(async (_input: StartGoalInput) => {});
+    const user = userEvent.setup();
+    renderWithProviders(<GoalComposer busy={false} onSubmit={onSubmit} />);
+    expect(screen.getByTestId("goal-composer-model-select")).toBeDisabled();
+    const help = screen.getByTestId("goal-composer-selector-help");
+    expect(help).toHaveTextContent("自动选择执行方式与模型");
+    expect(help).toHaveTextContent("模型选择器不可操作");
+    expect(help).not.toHaveTextContent("不选择真实模型");
+    expect(help).not.toHaveTextContent("选定模型后");
+    await user.click(screen.getByLabelText("创建并审阅目标"));
+    expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ executorKind: "deterministic_fixture", teamMode: true, bindingRef: "" }));
   });
 
   it("keeps the submitted draft visible until success, then clears only that operation", async () => {
@@ -142,11 +263,6 @@ describe("GoalComposer compact progressive disclosure", () => {
     const submit = screen.getByLabelText("创建并审阅目标");
 
     await user.type(objective, "完成 provider-free 多 Agent 验证");
-    await user.click(screen.getByRole("button", { name: "高级" }));
-    await user.selectOptions(
-      screen.getByLabelText("执行模式"),
-      "deterministic_fixture",
-    );
 
     await user.click(submit);
 
@@ -155,7 +271,8 @@ describe("GoalComposer compact progressive disclosure", () => {
     expect(sent).toMatchObject({
       objective: "完成 provider-free 多 Agent 验证",
       repository: "dddd2024/Nerelan",
-      executorKind: "deterministic_fixture",
+      executorKind: "opencode",
+      teamMode: true,
       autonomyHours: 2,
     });
     expect(sent.bindingRef).toBe("");
@@ -175,7 +292,6 @@ describe("GoalComposer compact progressive disclosure", () => {
     expect(secondSent.operationId).not.toBe(sent.operationId);
     second.resolve();
     await waitFor(() => expect(objective).toHaveValue(""));
-    expect(screen.getByLabelText("执行模式")).not.toBeVisible();
   });
 
   it("retains failed draft and operation identity across remount, then rotates identity after editing", async () => {
@@ -188,11 +304,6 @@ describe("GoalComposer compact progressive disclosure", () => {
     await user.type(
       screen.getByLabelText("描述最终目标"),
       "恢复同一个 Goal 启动操作",
-    );
-    await user.click(screen.getByRole("button", { name: "高级" }));
-    await user.selectOptions(
-      screen.getByLabelText("执行模式"),
-      "deterministic_fixture",
     );
 
     await user.click(screen.getByLabelText("创建并审阅目标"));
@@ -211,11 +322,6 @@ describe("GoalComposer compact progressive disclosure", () => {
     expect(screen.getByLabelText("描述最终目标")).toHaveValue(
       "恢复同一个 Goal 启动操作",
     );
-    expect(screen.getByLabelText("执行模式")).toHaveValue(
-      "deterministic_fixture",
-    );
-    expect(screen.getByLabelText("执行模式")).not.toBeVisible();
-    expect(screen.getByTestId("goal-composer-execution-summary")).toHaveTextContent("无模型演练");
     expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
 
     await user.click(screen.getByLabelText("创建并审阅目标"));
