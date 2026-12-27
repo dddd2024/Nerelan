@@ -180,6 +180,142 @@ def test_durable_observation_is_bounded_and_read_only(read_model) -> None:
     assert store._get_durable_run(lease.run_id).run_id == observation.run_id
 
 
+@pytest.mark.parametrize("scenario, reason", [
+    ("no_receipt", ""),
+    ("other_role", ""),
+    ("other_execution", ""),
+    ("quota_suffix", ""),
+    ("other_run_quota", ""),
+    ("pending", "SINGLE_DISPATCH_RECEIPT_EXISTS"),
+    ("success", "SINGLE_DISPATCH_RECEIPT_EXISTS"),
+    ("reconciled", "SINGLE_DISPATCH_RECEIPT_EXISTS"),
+    ("unknown", "SINGLE_DISPATCH_RECEIPT_EXISTS"),
+    ("historical", "SINGLE_DISPATCH_RECEIPT_EXISTS"),
+    ("duplicates", "SINGLE_DISPATCH_RECEIPT_EXISTS"),
+    ("sequential", ""),
+    ("post_planner", ""),
+    ("stale_run", ""),
+    ("completed", "STATUS_NOT_INTERRUPTED"),
+    ("review", ""),
+    ("review_receipt", ""),
+    ("validation", ""),
+    ("validation_receipt", ""),
+    ("ordinary_contract", "SINGLE_DISPATCH_RECEIPT_EXISTS"),
+    ("malformed", "RESUME_ARTIFACT_CONTRACT_INVALID"),
+    ("malformed_receipt", "RESUME_ARTIFACT_CONTRACT_INVALID"),
+    ("paused_invalid", "QUOTA_RESUME_REQUIRES_READMISSION"),
+    ("resuming_invalid", "QUOTA_RESUME_ALREADY_STARTED"),
+    ("both", "QUOTA_RESUME_REQUIRES_READMISSION"),
+    ("quota_wait", "QUOTA_RESUME_REQUIRES_READMISSION"),
+])
+def test_single_resume_projection_after_reopen(tmp_path, scenario, reason):
+    from types import SimpleNamespace
+    from reverse_agent.platform_v1.artifact_handoff import freeze_handoff_contract
+
+    path = tmp_path / "journal.sqlite3"
+    store = TaskStore(path)
+    task = store.create_task(
+        title="Interrupted", executor_kind="opencode" if scenario == "sequential" else "deterministic_fixture",
+        orchestration_mode="sequential_team" if scenario == "sequential" else "single",
+    )
+    kind = scenario.split("_")[0]
+    if kind in {"review", "validation", "ordinary"}:
+        plan = SimpleNamespace(id="T2", kind=kind, agent_role="reviewer" if kind == "review" else "worker",
+                               artifact_input={"plan_task_id": "T1"},
+                               capability="execute_task" if kind == "ordinary" else "validate_task")
+        goal = SimpleNamespace(id="G", revision=1, artifact_digest="a" * 64, tasks=[])
+        freeze_handoff_contract(store, task, goal=goal, plan_task=plan, base_commit="b" * 40)
+    if kind == "malformed" or scenario.endswith("_invalid"):
+        store._bind_artifact_evidence(task.id, category="ArtifactContract",
+                                      label="approved_goal_artifact", document={"version": 99})
+    lease = store._acquire_durable_lease(
+        task_id=task.id, execution_id=task.execution_id, lease_owner="worker", expiry_ms=60_000,
+    )
+    store._accept_checkpoint(lease.run_id, "PRE_PLANNER", "", 1, lease.owner, lease.epoch)
+    store.set_state(task.id, "RUNNING")
+    if scenario not in {"no_receipt", "review", "validation", "malformed", "other_run_quota"}:
+        # Independent wire value, deliberately different digest.
+        key = f"single-exec-{task.id}-{task.execution_id}"
+        if scenario == "other_role":
+            key = f"role-{task.id}-{task.execution_id}"
+        elif scenario == "other_execution":
+            key = f"single-exec-{task.id}-old"
+        elif scenario == "quota_suffix":
+            key += "-quota-saved"
+        op = store._record_external_operation(
+            operation_key="prior", idempotency_key=key, request_digest="different",
+            run_id=lease.run_id, task_id=task.id, owner=lease.owner, epoch=lease.epoch,
+        )
+        if scenario in {"success", "reconciled"}:
+            store._reconcile_external_operation(
+                operation_id=op.operation_id, external_operation_id="prior",
+                result_state="success" if scenario == "success" else "failure",
+                run_id=lease.run_id, owner=lease.owner, epoch=lease.epoch,
+            )
+        elif scenario == "unknown":
+            store._conn.execute("UPDATE durable_external_operations SET state='OTHER'")
+        elif scenario == "duplicates":
+            store._conn.execute(
+                "INSERT INTO durable_external_operations "
+                "SELECT 'duplicate', run_id, task_id, operation_key, idempotency_key, 'another', "
+                "state, external_operation_id, result_state, created_at, updated_at FROM durable_external_operations")
+    if scenario == "post_planner":
+        store._accept_checkpoint(lease.run_id, "POST_PLANNER", "saved", 1, lease.owner, lease.epoch)
+    if scenario == "completed":
+        store.set_state(task.id, "VALIDATING")
+        store.set_state(task.id, "READY_FOR_REVIEW_FIXTURE")
+    store._conn.commit()
+    store._conn.close()
+
+    store = TaskStore(path)
+    try:
+        if scenario != "completed":
+            store._reconcile_expired_runs(now_ms=lease.expiry_ms + 1, max_age_ms=1000)
+            assert store.get_task(task.id).status == "INTERRUPTED"
+        if scenario in {"historical", "other_run_quota"}:
+            other = store.create_task(title="Older run", executor_kind="deterministic_fixture")
+            old = store._acquire_durable_lease(task_id=other.id, execution_id=other.execution_id, lease_owner="old")
+            if scenario == "historical":
+                store._conn.execute("UPDATE durable_external_operations SET run_id=?, task_id=?", (old.run_id, other.id))
+            else:
+                store._conn.execute("INSERT INTO quota_partial_checkpoints VALUES ('old', ?, 1, 'PAUSED', '{}')",
+                                    (old.run_id,))
+        if scenario == "stale_run":
+            store._conn.execute("UPDATE durable_runs SET execution_id='stale'")
+        if scenario == "quota_wait":
+            store._conn.execute("UPDATE durable_runs SET recovery_classification='quota_wait'")
+        for state in ("RESUMING", "PAUSED"):
+            if scenario in {"both", state.lower() + "_invalid"}:
+                store._conn.execute("INSERT INTO quota_partial_checkpoints VALUES (?, ?, ?, ?, '{}')",
+                                    (state, lease.run_id, lease.epoch, state))
+        store._conn.commit()
+        model = RunReadModel(store=store, control_store=PlatformControlStore(store))
+        store._conn.execute("PRAGMA query_only=ON")
+        statements = []
+        store._conn.set_trace_callback(statements.append)
+        before = store._conn.total_changes
+        detail = model.run_detail(task.id)
+        assert store._conn.total_changes == before
+        assert statements and all(stmt.lstrip().upper().startswith("SELECT ") for stmt in statements)
+        assert detail["controls"]["resume"] == {
+            "action": "RESUME", "scope": "DURABLE_RECOVERY",
+            "availability": "UNAVAILABLE" if reason else "AVAILABLE",
+            "reason_code": reason or "INTERRUPTED_DURABLE_READY",
+        }
+        if scenario == "pending":
+            store._conn.set_trace_callback(None)
+            for table, index in (
+                ("durable_external_operations", "idx_external_operations_idempotency_key"),
+                ("quota_partial_checkpoints", "idx_quota_partial_run_state"),
+            ):
+                sql = next(q for q in statements if q.startswith(f"SELECT 1 FROM {table} WHERE"))
+                plan = store._conn.execute("EXPLAIN QUERY PLAN " + sql).fetchone()[3]
+                assert "SEARCH" in plan and index in plan
+                assert any(row[1] == index and not row[2] for row in store._conn.execute(f"PRAGMA index_list({table})"))
+    finally:
+        store._conn.close()
+
+
 def test_structured_activity_allowlist_never_returns_raw_metadata_or_log(read_model) -> None:
     model, store, _ = read_model
     task = store.create_task(title="allowlisted activity")
