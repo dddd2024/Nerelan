@@ -72,7 +72,9 @@ def pytest_collection_finish(session):
     config.getoption("nerelan_inventory").write_text(json.dumps(data), encoding="utf-8")
 
 
-def _inventory(path: Path, run: dict[str, str], shard: int | None, total: int):
+def _inventory(
+    path: Path, run: dict[str, str], shard: int | None, total: int,
+) -> tuple[dict[str, str | None], str | None]:
     data = json.loads(path.read_bytes())
     if not isinstance(data, dict):
         raise ValueError("invalid inventory")
@@ -117,12 +119,10 @@ def _suite(path: Path, expected: dict[str, str | None]) -> ET.Element:
     return suite
 
 
-def aggregate(reference: Path, directory: Path, report: Path, *, original=False) -> tuple[bool, list[str]]:
+def aggregate(reference: Path, directory: Path, report: Path) -> tuple[bool, list[str]]:
     run = _run()
     expected, expected_platform = _inventory(reference, run, None, 1)
-    parts = [(str(i), i, 2) for i in range(2)] if original else PARTS
-    prefix = "shard" if original else "part"
-    folders = [directory / f"repository-diagnostic-{prefix}-{run['attempt']}-{name}" for name, _, _ in parts]
+    folders = [directory / f"repository-diagnostic-part-{run['attempt']}-{name}" for name, _, _ in PARTS]
     if set(directory.iterdir()) != set(folders):
         raise ValueError("missing or unexpected shard")
     combined = ET.Element("testsuites")
@@ -131,7 +131,7 @@ def aggregate(reference: Path, directory: Path, report: Path, *, original=False)
     reported: set[str | None] = set()
     exits = []
     failed = False
-    for (name, index, total), folder in zip(parts, folders, strict=True):
+    for (name, index, total), folder in zip(PARTS, folders, strict=True):
         selected, _ = _inventory(folder / "inventory.json", run, index, total)
         if seen.intersection(selected) or reported.intersection(selected.values()):
             raise ValueError("overlapping shard selections")
@@ -154,7 +154,7 @@ def aggregate(reference: Path, directory: Path, report: Path, *, original=False)
         combined.append(suite)
     if seen != expected.keys():
         raise ValueError("combined selection differs from the unsharded collection")
-    if not original and _digest(sorted(platform)) != expected_platform:
+    if _digest(sorted(platform)) != expected_platform:
         raise ValueError("blocking platform selection differs from the unsharded collection")
     print(f"- Matched all {len(seen)} test identities exactly once · {_digest(sorted(seen))}\n")
     ET.ElementTree(combined).write(report, encoding="utf-8", xml_declaration=True)
@@ -162,9 +162,9 @@ def aggregate(reference: Path, directory: Path, report: Path, *, original=False)
     return not failed and ran_tests, exits
 
 
-def main(reference: Path, directory: Path, report: Path, *, original=False) -> int:
+def main(reference: Path, directory: Path, report: Path) -> int:
     try:
-        passed, exits = aggregate(reference, directory, report, original=original)
+        passed, exits = aggregate(reference, directory, report)
     except (OSError, ValueError, KeyError, TypeError, ET.ParseError, subprocess.CalledProcessError) as exc:
         print(f"**Diagnostic validation failed ({type(exc).__name__}). Test success is unproven.**")
         print(exc, file=sys.stderr)
@@ -179,5 +179,4 @@ def main(reference: Path, directory: Path, report: Path, *, original=False) -> i
 
 
 if __name__ == "__main__":
-    original = sys.argv[1:2] == ["--original"]
-    raise SystemExit(main(*(Path(arg) for arg in sys.argv[2 if original else 1:]), original=original))
+    raise SystemExit(main(*(Path(arg) for arg in sys.argv[1:])))

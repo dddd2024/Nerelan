@@ -163,24 +163,15 @@ def test_invalid_slowest(tmp_path, value):
 
 def test_diagnostic_workflow_preserves_exit_and_publishes_evidence() -> None:
     workflow = _read_ci()
-    content = _workflow_job_block(workflow, "repository-diagnostic-shard")
-    assert 'shard: [0, 1]' in content and 'fail-fast: false' in content
-    assert '-p tests.ci_shard_plugin --ci-shard=${{ matrix.shard }} --ci-shard-total=2' in content
-    assert 'pytest_exit=$?' in content
-    assert 'exit "$pytest_exit"' in content
-    assert '--junitxml="$RUNNER_TEMP/diagnostic/ci-diagnostic.xml"' in content
-    assert '-m "not installed_opencode"' in content
-    assert 'steps.repository_diagnostic.outputs.exit_code' in content
-    assert "if: always() && steps.repository_diagnostic.outcome != 'skipped'" in content
-    assert 'repository-diagnostic-shard-${{ github.run_attempt }}-${{ matrix.shard }}' in content
-    for file in ("ci-diagnostic.xml", "inventory.json", "pytest-exit.txt"):
-        assert "${{ runner.temp }}/diagnostic/" + file in content
-
     aggregate = _workflow_job_block(workflow, "repository-diagnostic")
-    assert "needs: [repository-diagnostic-shard, baseline-platform-v1, repository-diagnostic-remaining]" in aggregate
+    assert "needs: [baseline-platform-v1, repository-diagnostic-remaining]" in aggregate
     assert "if: always()" in aggregate
-    assert 'python -m scripts.nerelan_diagnostic --original' in aggregate
-    assert 'name: repository-diagnostic-candidate\n' in aggregate
+    assert "repository-diagnostic-shard" not in workflow
+    assert "PLATFORM: ${{ needs.baseline-platform-v1.result }}" in aggregate
+    assert "REMAINING: ${{ needs.repository-diagnostic-remaining.result }}" in aggregate
+    for value in ("PLATFORM", "REMAINING", "VERIFIED", "PUBLISHED"):
+        assert f'"${value}" == "success"' in aggregate
+    assert '"$PASSED" == "true"' in aggregate
     assert '--collect-only -qq -m "not installed_opencode"' in aggregate
     assert 'tests.ci_shard_plugin' not in aggregate and '--ci-shard' not in aggregate
     assert 'merge-multiple: false' in aggregate and 'python -m scripts.nerelan_diagnostic' in aggregate
@@ -316,7 +307,7 @@ def test_ci_platform_v1_blocking_gate_does_not_broad_ignore_relay_file() -> None
 def test_ci_repository_wide_diagnostic_nonblocking() -> None:
     content = _read_ci()
     assert 'Repository-wide diagnostic' in content
-    for name in ("repository-diagnostic-shard", "repository-diagnostic-remaining", "repository-diagnostic"):
+    for name in ("repository-diagnostic-remaining", "repository-diagnostic"):
         job = _workflow_job_block(content, name)
         assert "    continue-on-error: true\n" in job.split("    steps:")[0]
         assert "    timeout-minutes: 30\n" in job.split("    steps:")[0]
@@ -618,7 +609,7 @@ def test_frontend_visual_baselines_workflow_only_stages_outside_pr_branch() -> N
 def test_ci_all_checkouts_use_exact_product_head_and_no_credentials() -> None:
     content = _read_ci()
     blocks = content.split("uses: actions/checkout@v4")[1:]
-    assert len(blocks) == 5
+    assert len(blocks) == 4
     for block in blocks:
         next_step = block.find("uses: actions/setup-python@v5")
         assert next_step != -1
