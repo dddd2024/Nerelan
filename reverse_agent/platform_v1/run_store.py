@@ -187,6 +187,10 @@ def _short_uuid() -> str:
 ORPHANED_PREPARATION = "orphaned_preparation"
 
 
+def _single_dispatch_idempotency_key(task_id: str, execution_id: str) -> str:
+    return f"single-exec-{task_id}-{execution_id}"
+
+
 def pre_dispatch_interruption(conn: sqlite3.Connection, task: Any, *, now_ms: int | None = None,
                               own_claim: bool = False) -> bool:
     """True when nothing of the task's latest attempt was dispatched and nothing can still be live.

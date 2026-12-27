@@ -2673,6 +2673,82 @@ def test_agent_runs_listing_and_detail_over_http(task_server) -> None:
     assert status == 404
 
 
+@pytest.mark.parametrize("scenario, reason, refusal", [
+    ("receipt", "SINGLE_DISPATCH_RECEIPT_EXISTS", None),
+    ("bad_contract", "RESUME_ARTIFACT_CONTRACT_INVALID", "artifact_evidence_invalid"),
+    ("bad_without_receipt", "RESUME_ARTIFACT_CONTRACT_INVALID", "artifact_evidence_invalid"),
+    ("paused", "QUOTA_RESUME_REQUIRES_READMISSION", "quota_pause_requires_readmission"),
+    ("resuming", "QUOTA_RESUME_ALREADY_STARTED", "quota_resume_dispatch_ambiguous"),
+    ("quota_wait", "QUOTA_RESUME_REQUIRES_READMISSION", "invalid_recovery_classification:quota_wait"),
+])
+def test_run_detail_recovery_blocker(task_server, monkeypatch, scenario, reason, refusal):
+    from unittest.mock import Mock
+    from reverse_agent.platform_v1.task_runtime import DeterministicFixtureExecutor
+
+    base, server = task_server
+    handler = server.RequestHandlerClass
+    store = handler.store
+    task = store.create_task(title="Interrupted call", executor_kind="deterministic_fixture",
+                             orchestration_mode="single")
+    lease = store._acquire_durable_lease(
+        task_id=task.id, execution_id=task.execution_id, lease_owner="worker",
+        execution_authority_sha="test_authority", planning_sha="test_planning",
+    )
+    store._accept_checkpoint(lease.run_id, "PRE_PLANNER", "", 1, lease.owner, lease.epoch)
+    store.set_state(task.id, "RUNNING")
+    if scenario != "bad_without_receipt":
+        store._record_external_operation(
+            operation_key=f"single-exec-{task.id}",
+            idempotency_key=f"single-exec-{task.id}-{task.execution_id}",
+            request_digest="other-digest", run_id=lease.run_id, task_id=task.id,
+            owner=lease.owner, epoch=lease.epoch,
+        )
+    store._reconcile_expired_runs(now_ms=lease.expiry_ms + 1, max_age_ms=1000)
+    assert store.get_task(task.id).status == "INTERRUPTED"
+    if scenario.startswith("bad_"):
+        store._conn.execute(
+            "INSERT INTO task_evidence (id, task_id, category, label, value, status, detail, raw_json_digest) "
+            "VALUES ('malformed', ?, 'ArtifactContract', 'approved_goal_artifact', "
+            "'bad', 'APPROVED', 'not-json', 'bad')", (task.id,),
+        )
+    elif scenario == "quota_wait":
+        store._conn.execute("UPDATE durable_runs SET recovery_classification='quota_wait' WHERE run_id=?",
+                            (lease.run_id,))
+    elif scenario in {"paused", "resuming"}:
+        store._conn.execute("INSERT INTO quota_partial_checkpoints VALUES (?, ?, ?, ?, '{}')",
+                            ("fixture", lease.run_id, lease.epoch, scenario.upper()))
+    store._conn.commit()
+
+    executor = Mock(spec=["execute", "execute_role_prepared"])
+    create = Mock(return_value=executor)
+    monkeypatch.setattr(handler.router, "create_executor", create)
+    monkeypatch.setattr(DeterministicFixtureExecutor, "execute", executor.execute)
+    before = store._conn.total_changes
+    store._conn.execute("PRAGMA query_only=ON")
+    try:
+        code, detail = _req(base, "GET", f"/api/runs/{task.id}")
+        assert code == 200 and detail["task_id"] == task.id and detail["status"] == "INTERRUPTED"
+        assert store._conn.total_changes == before
+        assert detail["controls"]["resume"] == {
+            "action": "RESUME", "scope": "DURABLE_RECOVERY",
+            "availability": "UNAVAILABLE", "reason_code": reason,
+        }
+    finally:
+        store._conn.execute("PRAGMA query_only=OFF")
+
+    code, body = _req(base, "POST", f"/api/tasks/{task.id}/resume", {})
+    create.assert_not_called()
+    executor.execute.assert_not_called()
+    executor.execute_role_prepared.assert_not_called()
+    final = store.get_task(task.id)
+    if refusal:
+        assert code == 409 and refusal in body["error"], (code, body)
+        assert final.status == "INTERRUPTED"
+    else:
+        assert code == 200 and final.status == "FAILED", (code, body)
+        assert final.failure_classification == "ambiguous_external_operation"
+
+
 def test_new_read_model_routes_fail_closed_on_unknown_paths(task_server) -> None:
     base, _ = task_server
     status, _ = _req(base, "GET", "/api/inbox/extra/segments")
