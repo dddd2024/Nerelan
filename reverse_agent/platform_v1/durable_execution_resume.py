@@ -551,6 +551,7 @@ class DurableResumeMixin:
         For deterministic_fixture: create executor, call execute() directly.
         Both paths use fenced callbacks and store facades.
         """
+        from .run_store import _single_dispatch_idempotency_key
         from .task_execution import TaskExecutionOutcome
         from .task_runtime import LocalValidationRunner
         from .opencode_executor import (
@@ -558,7 +559,7 @@ class DurableResumeMixin:
         )
 
         executor_kwargs = self._build_executor_kwargs(task)
-        idempotency_key = f"single-exec-{task_id}-{run.execution_id}"
+        idempotency_key = _single_dispatch_idempotency_key(task_id, run.execution_id)
         partial = self.store._conn.execute(
             "SELECT checkpoint_id FROM quota_partial_checkpoints WHERE run_id=? AND state='RESUMING'",
             (lease.run_id,)).fetchone()
