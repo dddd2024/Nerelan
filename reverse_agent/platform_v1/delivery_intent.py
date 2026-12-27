@@ -209,7 +209,7 @@ def observe(store, task, key, reason):
         return False
 
 
-def finish(store, task, key, manifest):
+def finish(store, task, key, manifest, *, saved_location):
     try:
         with _transaction(store, task):
             stage, doc = _read(store, task)
@@ -220,7 +220,7 @@ def finish(store, task, key, manifest):
             detail = json.dumps(manifest, ensure_ascii=False)
             # Only this terminal transaction may publish a delivery receipt.
             _insert(store, (f"ev-{task.id}-{_short_uuid()}", task.id, "LocalDelivery",
-                            manifest["branch"], doc["candidate"], "DELIVERED", detail, ""))
+                            manifest["branch"], doc["candidate"], "DELIVERED", detail, saved_location))
             store._update_task_fields(task.id, {"updated_at": _utc_now()})
             receipt = store._conn.execute(
                 "SELECT id,task_id,category,label,value,status,detail,raw_json_digest FROM task_evidence "
