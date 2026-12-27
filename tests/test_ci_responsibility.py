@@ -162,15 +162,30 @@ def test_invalid_slowest(tmp_path, value):
 
 
 def test_diagnostic_workflow_preserves_exit_and_publishes_evidence() -> None:
-    content = _read_ci()
+    workflow = _read_ci()
+    content = _workflow_job_block(workflow, "repository-diagnostic-shard")
+    assert 'shard: [0, 1]' in content and 'fail-fast: false' in content
+    assert '-p tests.ci_shard_plugin --ci-shard=${{ matrix.shard }} --ci-shard-total=2' in content
     assert 'pytest_exit=$?' in content
     assert 'exit "$pytest_exit"' in content
-    assert '--junitxml=ci-diagnostic.xml' in content
+    assert '--junitxml="$RUNNER_TEMP/diagnostic/ci-diagnostic.xml"' in content
     assert '-m "not installed_opencode"' in content
     assert 'steps.repository_diagnostic.outputs.exit_code' in content
-    assert '"$GITHUB_STEP_SUMMARY"' in content
-    assert 'path: ci-diagnostic.xml' in content
     assert "if: always() && steps.repository_diagnostic.outcome != 'skipped'" in content
+    assert 'repository-diagnostic-shard-${{ github.run_attempt }}-${{ matrix.shard }}' in content
+    for file in ("ci-diagnostic.xml", "inventory.json", "pytest-exit.txt"):
+        assert "${{ runner.temp }}/diagnostic/" + file in content
+
+    aggregate = _workflow_job_block(workflow, "repository-diagnostic")
+    assert "needs: repository-diagnostic-shard" in aggregate and "if: always()" in aggregate
+    assert '--collect-only -qq -m "not installed_opencode"' in aggregate
+    assert 'tests.ci_shard_plugin' not in aggregate and '--ci-shard' not in aggregate
+    assert 'merge-multiple: false' in aggregate and 'python -m scripts.nerelan_diagnostic' in aggregate
+    assert 'steps.aggregate.outputs.complete' in aggregate
+    assert 'name: repository-diagnostic\n' in aggregate
+    assert 'path: ${{ runner.temp }}/ci-diagnostic.xml' in aggregate
+    assert '"$GITHUB_STEP_SUMMARY"' in aggregate
+
 
 def _read_ci() -> str:
     return CI_PATH.read_text(encoding="utf-8")
@@ -275,10 +290,13 @@ def test_ci_platform_v1_blocking_gate_does_not_broad_ignore_relay_file() -> None
 
 def test_ci_repository_wide_diagnostic_nonblocking() -> None:
     content = _read_ci()
-    diagnostic_section = content.split("Repository-wide diagnostic")
-    assert len(diagnostic_section) >= 2
-    diagnostic_body = diagnostic_section[1]
-    assert "continue-on-error: true" in diagnostic_body
+    assert 'Repository-wide diagnostic' in content
+    for name in ("repository-diagnostic-shard", "repository-diagnostic"):
+        job = _workflow_job_block(content, name)
+        assert "    continue-on-error: true\n" in job.split("    steps:")[0]
+        assert "    timeout-minutes: 30\n" in job.split("    steps:")[0]
+        assert "if-no-files-found: warn" not in job
+    assert 'repository-diagnostic' not in _workflow_job_block(content, "baseline")
 
 
 def test_pyproject_packaging_semantic_properties() -> None:
@@ -575,7 +593,7 @@ def test_frontend_visual_baselines_workflow_only_stages_outside_pr_branch() -> N
 def test_ci_all_checkouts_use_exact_product_head_and_no_credentials() -> None:
     content = _read_ci()
     blocks = content.split("uses: actions/checkout@v4")[1:]
-    assert len(blocks) == 3
+    assert len(blocks) == 4
     for block in blocks:
         next_step = block.find("uses: actions/setup-python@v5")
         assert next_step != -1
