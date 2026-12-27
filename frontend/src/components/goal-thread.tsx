@@ -7,7 +7,7 @@
  * - a read-only execution thread; new requests start from the New Goal action;
  * - a side panel (Codex) with the steps, what changed and the checks.
  */
-import { createContext, useContext, useMemo, useState, type PropsWithChildren } from "react";
+import { createContext, useContext, useEffect, useMemo, useRef, useState, type PropsWithChildren, type ReactNode } from "react";
 import {
   AssistantRuntimeProvider,
   MessagePrimitive,
@@ -30,6 +30,7 @@ import { formatRelativeTime } from "@/lib/format";
 import { functionalStatusLabel, normalizeFunctionalValidation } from "@/lib/functional-validation";
 import { publicationText, statusFor } from "@/components/goal-progress";
 import { StepRetry } from "@/components/step-retry";
+import { GoalExecutionTrack } from "@/components/goal-execution-track";
 import { livenessLabel } from "@/lib/run-vocabulary";
 import { cn } from "@/lib/cn";
 
@@ -55,7 +56,7 @@ function UserMessage() {
   const long = text.length > 220 || text.split("\n").length > 4;
   return (
     <MessagePrimitive.Root className="mb-8 flex justify-end" data-testid="thread-user-message">
-      <div className="max-w-[80%] rounded-2xl bg-ra-tertiary px-4 py-3">
+      <div className="max-w-[86%] rounded-xl border border-ra-border bg-ra-light px-5 py-3.5">
         <div className={cn("whitespace-pre-line text-base leading-[1.75] text-ra-text", long && !open && "line-clamp-4")}>
           <MessagePrimitive.Parts />
         </div>
@@ -131,14 +132,14 @@ function AttemptHeaderPart(props: DataMessagePartProps) {
   const data = props.data as AttemptHeader;
   const [label, tone] = STATE_TEXT[data.state];
   return (
-    <div className="mb-1.5 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5 text-xs text-ra-text-tertiary" data-testid="thread-attempt-header">
-      <span className="text-[13px] font-medium text-ra-text-secondary">{data.step}</span>
+    <div className="mb-3 flex flex-wrap items-baseline gap-x-2 gap-y-1 border-b border-ra-border pb-2 text-[13px] text-ra-text-tertiary" data-testid="thread-attempt-header">
+      <span className="text-[16px] font-medium text-ra-text">{data.step}</span>
       {data.attempts > 1 && <span>第 {data.attempt} 次</span>}
       {data.agent && <span>· {data.agent}</span>}
       {data.startedAt && data.state !== "queued" && <span>· {formatRelativeTime(data.startedAt)}</span>}
       <span className={cn("ml-auto inline-flex items-center gap-1", tone)}>
-        {data.state === "running" && <LoaderCircle className="h-3 w-3 animate-spin" aria-hidden="true" />}
-        {data.state === "running" && data.live ? livenessLabel(data.live) : label}
+        {data.state === "running" && <LoaderCircle className="h-3 w-3" aria-hidden="true" />}
+        {data.state === "running" && data.live ? (data.live === "ACTIVE" ? "上次记录有活动" : livenessLabel(data.live)) : label}
       </span>
     </div>
   );
@@ -180,21 +181,44 @@ function FilesPart(props: DataMessagePartProps) {
 }
 
 /** The goal and its retry options, for parts that act on a step (the stop card's retry). */
-const ThreadContext = createContext<{ goalId: string; retry?: PlatformRetryOptions }>({ goalId: "" });
+const ThreadContext = createContext<{
+  goalId: string;
+  retry?: PlatformRetryOptions;
+  recovery?: ReactNode;
+  hideStopCard?: boolean;
+}>({ goalId: "" });
 
 function StopPart(props: DataMessagePartProps) {
   const data = props.data as AttemptStop;
-  const { goalId, retry } = useContext(ThreadContext);
+  const { goalId, retry, recovery, hideStopCard } = useContext(ThreadContext);
   if (data.superseded) {
     return <p className="my-2 text-xs text-ra-text-tertiary" data-testid="thread-stop">这次因“{data.label}”停下，之后已重试。</p>;
+  }
+  if (hideStopCard && !recovery) {
+    // The top SettlementCard already surfaces the primary stop error.
+    // Keep only technical details and inline retry controls here to avoid duplicate red boxes.
+    if (!data.detail && !retry) return null;
+    return (
+      <div className="my-2 text-xs text-ra-text-tertiary" data-testid="thread-stop-details">
+        {data.detail && (
+          <details className="mt-1">
+            <summary className="w-fit cursor-pointer hover:text-ra-text-secondary">技术细节</summary>
+            <p className="mt-1 break-words font-mono">{data.detail}</p>
+          </details>
+        )}
+        {retry && <StepRetry goalId={goalId} planTaskId={data.planTaskId} options={retry} />}
+      </div>
+    );
   }
   return (
     <div role="alert" className="my-2 flex items-start gap-2 rounded-xl bg-ra-status-error/5 px-3 py-2.5" data-testid="thread-stop">
       <CircleAlert className="mt-0.5 h-4 w-4 shrink-0 text-ra-status-error" aria-hidden="true" />
       <div className="min-w-0 text-sm">
-        <p className="font-medium text-ra-text">停下了：{data.label}</p>
-        {data.checks && <p className="mt-0.5 text-ra-text">{data.checks}</p>}
-        {data.nextStep && <p className="mt-0.5 text-ra-text-secondary">{data.nextStep}</p>}
+        {recovery ?? <>
+          <p className="font-medium text-ra-text">停下了：{data.label}</p>
+          {data.checks && <p className="mt-0.5 text-ra-text">{data.checks}</p>}
+          {data.nextStep && <p className="mt-0.5 text-ra-text-secondary">{data.nextStep}</p>}
+        </>}
         {data.detail && (
           <details className="mt-1 text-xs text-ra-text-tertiary">
             <summary className="w-fit cursor-pointer hover:text-ra-text-secondary">技术细节</summary>
@@ -210,7 +234,7 @@ function StopPart(props: DataMessagePartProps) {
 
 function AssistantMessage() {
   return (
-    <MessagePrimitive.Root className="mb-10" data-testid="thread-assistant-message">
+    <MessagePrimitive.Root className="mb-8" data-testid="thread-assistant-message">
       <MessagePrimitive.Parts
         components={{
           Text: Prose,
@@ -220,27 +244,6 @@ function AssistantMessage() {
         }}
       />
     </MessagePrimitive.Root>
-  );
-}
-
-/** Below the panel's breakpoint, the steps as one line above the conversation. */
-function StepStrip({ steps, roles }: { steps: PlatformTimelineStep[]; roles: Map<string, string> }) {
-  if (steps.length === 0) return null;
-  return (
-    <ol aria-label="步骤" data-testid="goal-step-strip" className="mb-6 flex flex-wrap gap-x-4 gap-y-1 text-xs text-ra-text-secondary lg:hidden">
-      {steps.map((step) => {
-        const state = stepState(step);
-        const tone = state === "running" ? "text-ra-accent" : state === "blocked" || state === "interrupted" ? "text-ra-status-error"
-          : state === "queued" || state === "waiting" ? "text-ra-text-tertiary" : "text-ra-status-running";
-        const label = state === "running" ? "进行中" : state === "blocked" || state === "interrupted" ? "停下" : state === "waiting" ? runtimeMessage("QUOTA_WAIT").label : state === "queued" ? "未开始" : "完成";
-        return (
-          <li key={step.plan_task_id} className="inline-flex items-center gap-1">
-            <span className="font-medium text-ra-text">{stepTitle(step.title, roles.get(step.plan_task_id) ?? step.plan_task_id)}</span>
-            <span className={tone}>{label}</span>
-          </li>
-        );
-      })}
-    </ol>
   );
 }
 
@@ -261,8 +264,8 @@ function GoalPanel({ goal, steps, roles }: { goal: PlatformGoal; steps: Platform
     }
   }
   return (
-    <aside aria-label="目标概况" data-testid="goal-panel" className="hidden w-80 shrink-0 overflow-y-auto border-l border-ra-border px-5 py-5 text-sm lg:block custom-scrollbar">
-      <h2 className="mb-2 text-xs font-medium text-ra-text-tertiary">步骤</h2>
+    <aside aria-label="目标概况" data-testid="goal-panel" className="border-t border-ra-border bg-ra-workspace px-4 py-4 text-sm">
+      <h2 className="mb-4 text-sm font-semibold text-ra-text">步骤</h2>
       <ol className="space-y-3">
         {steps.map((step) => {
           const state = stepState(step);
@@ -274,7 +277,7 @@ function GoalPanel({ goal, steps, roles }: { goal: PlatformGoal; steps: Platform
               <div className="flex items-center gap-2">
                 <span className={cn("inline-flex h-4 w-4 items-center justify-center",
                   state === "running" ? "text-ra-accent" : state === "blocked" || state === "interrupted" ? "text-ra-status-error" : state === "queued" || state === "waiting" ? "text-ra-text-tertiary" : "text-ra-status-running")}>
-                  {Icon ? <Icon className={cn("h-3.5 w-3.5", state === "running" && "animate-spin")} aria-hidden="true" /> : <span className="h-2 w-2 rounded-full border border-current" />}
+                  {Icon ? <Icon className={"h-3.5 w-3.5"} aria-hidden="true" /> : <span className="h-2 w-2 rounded-full border border-current" />}
                 </span>
                 <span className="min-w-0 flex-1 truncate font-medium text-ra-text">{stepTitle(step.title, roles.get(step.plan_task_id) ?? step.plan_task_id)}</span>
                 {step.attempts.length > 1 && <span className="text-xs text-ra-text-tertiary">{step.attempts.length} 次</span>}
@@ -359,11 +362,21 @@ function LandingStatus({ landing }: { landing: NonNullable<PlatformGoalTimeline[
   );
 }
 
-export function GoalThread({ goal, timeline }: {
+export function GoalThread({ goal, timeline, hideStopCard, observationFresh = false, observedAt, children }: PropsWithChildren<{
   goal: PlatformGoal;
   timeline?: PlatformGoalTimeline;
-}) {
+  hideStopCard?: boolean;
+  observationFresh?: boolean;
+  observedAt?: number;
+}>) {
   const thread = useMemo(() => goalThread(goal, timeline), [goal, timeline]);
+  const [stageCollapsed, setStageCollapsed] = useState(false);
+  const trackToggleRef = useRef<HTMLButtonElement>(null);
+  const focusTrackToggle = useRef(false);
+  const toggleTrack = (collapsed: boolean) => { focusTrackToggle.current = true; setStageCollapsed(collapsed); };
+  useEffect(() => {
+    if (focusTrackToggle.current) { trackToggleRef.current?.focus(); focusTrackToggle.current = false; }
+  }, [stageCollapsed]);
   const roles = useMemo(() => {
     const map = new Map((timeline?.plan ?? []).map((item) => [item.plan_task_id, item.role]));
     for (const task of goal.tasks) if (!map.has(task.id) && task.agent_role) map.set(task.id, task.agent_role);
@@ -377,17 +390,37 @@ export function GoalThread({ goal, timeline }: {
     onNew: async () => undefined,
   });
   return (
-    <ThreadContext.Provider value={{ goalId: goal.id, retry: timeline?.retry }}>
+    <ThreadContext.Provider value={{ goalId: goal.id, retry: goal.assistant_recovery ? undefined : timeline?.retry, recovery: children, hideStopCard }}>
     <AssistantRuntimeProvider runtime={runtime}>
-      <div className="flex min-h-0 flex-1" data-testid="goal-thread">
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col" data-testid="goal-thread">
+        {/* Live plan is outside the auto-scrolling transcript: new text must
+            never scroll the real execution state out of view. */}
+        <div className="mx-auto w-full max-w-[980px] shrink-0 max-h-[min(70vh,650px)] overflow-y-auto px-4 pt-4 sm:px-6 custom-scrollbar"
+          data-testid="goal-execution-stage">
+          {stageCollapsed ? (
+            <><button type="button" aria-expanded={false} aria-controls="goal-track-content" ref={trackToggleRef} onClick={()=>toggleTrack(false)}
+              className="mb-2 flex w-full items-center gap-2 rounded-lg border border-ra-border bg-ra-light px-3 py-2 text-sm text-ra-text-secondary hover:text-ra-text focus-visible:ring-2 focus-visible:ring-ra-accent">
+              <ChevronRight className="h-4 w-4" aria-hidden="true"/> 展开执行轨迹
+            </button><div id="goal-track-content" hidden /></>
+          ) : <div id="goal-track-content">
+            <GoalExecutionTrack steps={thread.steps} plan={goal.tasks} roles={roles} hasTimeline={Boolean(timeline)}
+              onCollapse={()=>toggleTrack(true)} collapseRef={trackToggleRef}
+              observationFresh={observationFresh} observedAt={observedAt} motionScope={goal.id} recoveringTaskId={goal.assistant_recovery?.task_id} />
+          </div>}
+        </div>
         <ThreadPrimitive.Root className="flex min-h-0 min-w-0 flex-1 flex-col">
           <ThreadPrimitive.Viewport className="relative min-h-0 flex-1 overflow-y-auto custom-scrollbar">
-            <div className="mx-auto w-full max-w-[760px] px-4 pb-8 pt-6 sm:px-6">
+            <div className="mx-auto w-full max-w-[980px] px-4 pb-8 pt-2 sm:px-6">
               {timeline?.landing && <LandingStatus landing={timeline.landing} />}
-              <StepStrip steps={thread.steps} roles={roles} />
-              <ThreadPrimitive.Messages
-                components={{ UserMessage, AssistantMessage, SystemMessage }}
-              />
+              <details className="mb-7 rounded-lg border border-ra-border" data-testid="goal-panel-disclosure">
+                <summary className="cursor-pointer px-4 py-3 text-sm font-medium text-ra-text-secondary hover:text-ra-text focus-visible:ring-2 focus-visible:ring-ra-accent">步骤与改动详情</summary>
+                <GoalPanel goal={goal} steps={thread.steps} roles={roles} />
+              </details>
+              <div className="mx-auto max-w-[760px]">
+                <ThreadPrimitive.Messages
+                  components={{ UserMessage, AssistantMessage, SystemMessage }}
+                />
+              </div>
             </div>
             <ThreadPrimitive.ScrollToBottom
               className="absolute bottom-3 left-1/2 inline-flex h-8 w-8 -translate-x-1/2 items-center justify-center rounded-full border border-ra-border bg-ra-base text-ra-text-secondary shadow-sm hover:text-ra-text disabled:invisible">
@@ -396,7 +429,6 @@ export function GoalThread({ goal, timeline }: {
             </ThreadPrimitive.ScrollToBottom>
           </ThreadPrimitive.Viewport>
         </ThreadPrimitive.Root>
-        <GoalPanel goal={goal} steps={thread.steps} roles={roles} />
       </div>
     </AssistantRuntimeProvider>
     </ThreadContext.Provider>

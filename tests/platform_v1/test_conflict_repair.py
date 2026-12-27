@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -835,6 +836,74 @@ def test_durable_conflict_resolver_respects_quota_hold_without_dispatching(tmp_p
     after = control.get_landing(blocked["identity"])
     assert (after["phase"], after["parking_reason"]) == ("BLOCKED", "pull_request_merge_conflict")
     assert blocked["identity"] in {row["identity"] for row in control.list_conflict_blocked_landings()}
+
+
+@pytest.mark.parametrize("remap_before_claim", [False, True])
+def test_catalog_conflict_repair_fences_the_account_after_worktree_preparation(tmp_path, monkeypatch, remap_before_claim):
+    from reverse_agent.model_access.service import discover_connection_models
+    from reverse_agent.model_access.store import ModelProfileStore
+    from reverse_agent.platform_v1 import conflict_repair
+    from reverse_agent.platform_v1.trusted_host import CombinedTrustedHost
+
+    _, repo, pr_head, main_sha, pr_branch = _make_conflicting_repo(tmp_path)
+    control, blocked = _setup_conflict_landing(tmp_path, pr_head)
+    window = control.active_window()
+    host = object.__new__(CombinedTrustedHost)
+    host._control_store, host._task_store = control, control.task_store
+    host._store = profiles = ModelProfileStore(state_path=tmp_path / "profiles.json")
+    account = {"connection_id": "native", "name": "Native", "provider": "codex",
+               "base_url": "https://example.invalid", "auth_method": "external_cli_session", "account_ref": "old"}
+    profiles.upsert_connection(account)
+    assert discover_connection_models(store=profiles, connection_id="native", live_enabled=True,
+                                      native_codex_listing=lambda: ["gpt-6.3-astra"])["status"] == "discovered"
+    profiles.bind_discovered_catalog("native")
+    ref = profiles.list_bindings_public()[0]["binding_id"]
+    now = time.time()
+    readings = {"old": {"account_ref": "old", "source": "official", "observed_at": now,
+                        "windows": [{"window": name, "used_percent": 5, "resets_at": now + 3600,
+                                     "capacity_units": {"low": 100_000_000}} for name in ("five_hour", "weekly")]}}
+    monkeypatch.setattr(host, "_subscription_quotas", lambda: readings)
+    task_ws = tmp_path / "task_ws"
+    remapped = []
+    dispatched = []
+    real_git = conflict_repair._run_git
+
+    def git(*args, **kwargs):
+        result = real_git(*args, **kwargs)
+        command = args[0]
+        if remap_before_claim and command[:2] == ["worktree", "add"] and Path(command[-2]).parent == task_ws:
+            profiles.upsert_connection(dict(account, account_ref="new"))
+            remapped.append(True)
+        return result
+
+    monkeypatch.setattr(conflict_repair, "_run_git", git)
+
+    class FixtureExecutor:
+        def execute_durable_single(self, task_id, *, preprepared_worktree, **kwargs):
+            assert not remap_before_claim, "a stale account must never reach the executor"
+            row = control.quota_reservations("old")[0]
+            assert (row["task_id"], row["binding_ref"], row["quota_state"], row["state"]) == (
+                task_id, ref, "OBSERVED", "ACTIVE")
+            dispatched.append(task_id)
+            (Path(preprepared_worktree) / "calc.py").write_text("def compute(x, bonus=0):\n    return x + 10 + bonus\n")
+            return SimpleNamespace(task_id=task_id, success=True)
+
+    resolver = conflict_repair.DurableConflictResolver(
+        store=control.task_store, control_store=control, durable_service_factory=FixtureExecutor,
+        model_resolver=lambda *_a, **_kw: {"executor_kind": "codex", "binding_ref": ref},
+        workspace_root=task_ws, repo_dir_resolver=lambda *_a: repo, quota_preparer=host._prepare_task_quota,
+        dispatch_settler=host._settle_task_dispatch,
+    )
+    repairer = MergeConflictRepairer(control_store=control, worktree_root=tmp_path / "conflict_ws",
+                                     resolver=resolver, repo_dir_resolver=lambda *_a: repo)
+    outcome = repairer.repair_landing(blocked, main_sha=main_sha, pr_branch=pr_branch, push=False)
+    assert control.get_window(window.id).tasks_started == window.tasks_started + int(not remap_before_claim)
+    if remap_before_claim:
+        assert remapped == [True] and dispatched == []
+        assert outcome.status != "REPAIRED"
+        assert control.quota_reservations("old") == [] and host._forecast_evidence() == {}
+    else:
+        assert outcome.status == "REPAIRED" and len(dispatched) == 1
 
 
 def test_a_pool_hold_raised_by_the_preparer_is_a_quota_wait_not_a_failure(tmp_path: Path):
