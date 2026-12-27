@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Mapping, Sequence
 
+from .control_store import CatalogQuotaAdmission
 from .run_store import TaskStoreError
 from .unattended_coordinator import DEFAULT_CLAIM_LEASE_MS, execute_with_claim_heartbeat
 
@@ -551,7 +552,7 @@ class DurableConflictResolver:
         model_resolver: Callable[..., Mapping[str, Any]],
         workspace_root: str | Path,
         repo_dir_resolver: Callable[[str], Path | None],
-        quota_preparer: Callable[[Any], Mapping[str, Any] | None] | None = None,
+        quota_preparer: Callable[[Any], CatalogQuotaAdmission | Mapping[str, Any] | None] | None = None,
         dispatch_settler: Callable[[str, bool], None] | None = None,
         usage_reconciler: Callable[[Any], Any] | None = None,
         claim_lease_ms: int = DEFAULT_CLAIM_LEASE_MS,
@@ -692,6 +693,7 @@ class DurableConflictResolver:
             return False
 
         # 3. Official quota admission + real budget reservation claim under the active window.
+        prep = None
         if self.quota_preparer is not None:
             try:
                 prep = self.quota_preparer(task)
@@ -743,6 +745,7 @@ class DurableConflictResolver:
                     owner="conflict-repair",
                     lease_ms=self.claim_lease_ms,
                     expected_binding=binding_ref,
+                    **({"catalog_quota": prep} if isinstance(prep, CatalogQuotaAdmission) else {}),
                 )
                 claim_window_id = window.id
             except TaskStoreError as exc:

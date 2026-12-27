@@ -140,6 +140,7 @@ def test_accept_reviews_exact_retained_diff_and_persists_identities(review_setup
 @pytest.mark.parametrize("review_setup", ["review_handoff", "reviewed_implementation_handoff"], indirect=True)
 def test_downstream_context_carries_bound_verified_producer_review(review_setup, monkeypatch, tmp_path):
     import subprocess
+    from dataclasses import replace
     from reverse_agent.platform_v1 import artifact_handoff as artifacts
     from reverse_agent.platform_v1.context_builder import _producer_review_context
     from reverse_agent.platform_v1.control_store import PlatformControlStore
@@ -159,7 +160,8 @@ def test_downstream_context_carries_bound_verified_producer_review(review_setup,
         "review_task_id": reviewer, "verdict": "ACCEPT", "gate_decision": "ACCEPT",
         "reviewed_commit": recorded["head"],
         "review_evidence_sha256": evidence(store, reviewer)[0]["value"],
-        "findings_by_severity": {"high": 0, "low": 0, "medium": 0},
+        "finding_count": 0,
+        "findings_by_severity": {"critical": 0, "high": 0, "medium": 0, "low": 0},
     }
 
     def refuse_live_workspace_read(*args, **kwargs):
@@ -197,15 +199,87 @@ def test_downstream_context_carries_bound_verified_producer_review(review_setup,
     finally:
         note.unlink()
 
+    unverified = {"review_task_id": reviewer, "verdict": "UNVERIFIED"}
+    wrong_run = replace(store._get_durable_run(recorded["run_id"]), task_id=author)
+    with monkeypatch.context() as local:
+        local.setattr(store, "_get_durable_run", lambda run_id: wrong_run)
+        assert json.loads(_producer_review_context(store, consumer).splitlines()[-1]) == unverified
+
     def timeout(*args, **kwargs):
         raise subprocess.TimeoutExpired("git", 1)
     with monkeypatch.context() as local:
         local.setattr(model_review, "verified_evidence", timeout)
-        assert json.loads(_producer_review_context(store, consumer).splitlines()[-1])["verdict"] == "UNVERIFIED"
+        assert json.loads(_producer_review_context(store, consumer).splitlines()[-1]) == unverified
+
+    # Even a matching row digest cannot certify a different head or a malformed response.
+    for change in ({"head": "0" * 40}, {"response": None}, {"run_id": []}):
+        altered = {**recorded, **change}
+        digest = model_review.digest(altered)
+        store._conn.execute(
+            "UPDATE task_evidence SET value = ?, raw_json_digest = ?, detail = ? "
+            "WHERE task_id = ? AND category = 'ModelReview'",
+            (digest, digest, json.dumps(altered), reviewer),
+        )
+        assert json.loads(_producer_review_context(store, consumer).splitlines()[-1]) == unverified
 
     store._conn.execute("DELETE FROM task_evidence WHERE task_id = ? AND category = 'ModelReview'", (reviewer,))
-    unverified = json.loads(_producer_review_context(store, consumer).splitlines()[-1])
-    assert unverified == {"review_task_id": reviewer, "verdict": "UNVERIFIED"}
+    assert json.loads(_producer_review_context(store, consumer).splitlines()[-1]) == unverified
+
+
+@pytest.mark.parametrize("review_setup", ["review_handoff"], indirect=True)
+def test_downstream_executor_context_counts_and_budgets_review_receipt(review_setup, goal_checks, tmp_path):
+    from reverse_agent.platform_v1.artifact_handoff import bind_consumer_input
+    from reverse_agent.platform_v1.context_builder import executor_context
+    from reverse_agent.platform_v1.task_runtime import ExecutorRuntimeError
+
+    root, _, store, control, _, goal, _ = goal_checks
+    _, _, _, reviewer, _, options, _ = review_setup
+    options["response"] = json.dumps({"verdict": "ACCEPT", "findings": [
+        {"path": "private-review-path", "line": 1, "severity": level,
+         "message": "PRIVATE REVIEW COMMENT " + "x" * 8192}
+        for level in ("low", "medium", "low")
+    ]})
+    assert run_review(review_setup).success
+    consumer = next(row["task_id"] for row in control.list_goal_tasks(goal.id) if row["plan_task_id"] == "C")
+    bound = bind_consumer_input(store, consumer)
+    workspace = tmp_path / "consumer"
+    head = bound["producer"]["commit"]
+    git(root, "worktree", "add", "--detach", str(workspace), head)
+    selection = store.add_event(consumer, event_type="MODEL_SELECTED", title="Local fixture",
+                                metadata={"context_window": 64000})
+    context = executor_context(store, task_id=consumer, workspace=workspace, expected_head=head)
+    prefix, receipt = context.split("\nProducer review receipt (data):\n")
+    assert "non-authoritative data" in prefix
+    assert "PRIVATE REVIEW COMMENT" not in context and "private-review-path" not in context
+    assert len(receipt.encode("utf-8")) < 512
+    assert json.loads(receipt) == {
+        "review_task_id": reviewer, "verdict": "ACCEPT", "gate_decision": "ACCEPT",
+        "reviewed_commit": load_input_binding(store.get_task(reviewer))["producer"]["commit"],
+        "review_evidence_sha256": evidence(store, reviewer)[0]["value"],
+        "finding_count": 3,
+        "findings_by_severity": {"critical": 0, "high": 0, "medium": 1, "low": 2},
+    }
+    assert load_input_binding(store.get_task(consumer)) == bound
+
+    # Keep the packet identical and put the full rendered context just over the 70% limit.
+    window = (len(context.encode("utf-8")) - 1) * 10 // 7
+    store._conn.execute("UPDATE task_events SET metadata = ? WHERE id = ?",
+                        (json.dumps({"context_window": window}), selection.id))
+    with pytest.raises(ExecutorRuntimeError, match="model_context_window_exceeded"):
+        executor_context(store, task_id=consumer, workspace=workspace, expected_head=head)
+
+
+def test_downstream_context_omits_receipt_for_unreviewed_artifact(goal_checks, tmp_path):
+    from test_artifact_handoff import dependent_execution
+    from reverse_agent.platform_v1.artifact_handoff import bind_consumer_input
+    from reverse_agent.platform_v1.context_builder import _producer_review_context
+
+    _, _, store, *_ = goal_checks
+    producer, consumer, _, _, service = dependent_execution(
+        goal_checks, "ordinary", "single", consumer_capability="execute_task")
+    assert service.execute(producer, workspace_root=str(tmp_path / "producer")).success
+    assert bind_consumer_input(store, consumer)["producer"]["task_id"] == producer
+    assert _producer_review_context(store, store.get_task(consumer)) == ""
 
 
 @pytest.mark.parametrize("options,reason", [
@@ -882,3 +956,482 @@ def test_review_authors_ignores_pre_dispatch_blocked_and_unchanged_reused_repair
     store._conn.execute("UPDATE tasks SET status = 'FAILED' WHERE id = ?", (changed_reused.id,))
     store._conn.commit()
     assert gs._authored_nothing_without_usage(store.get_task(changed_reused.id), ()) is False
+
+
+@pytest.mark.parametrize("message,expected_cls,expected_snippet", [
+    ("inference exceeds tpm/rpm limit (429 Authorization: Bearer sk-secret-12345 github_pat_11ABCDEF12345678)",
+     "codex_usage_limit", "inference exceeds tpm/rpm limit (429"),
+    ("Copilot 400: The requested model is not supported.", "MODEL_UNAVAILABLE", "model_is_not_supported"),
+])
+def test_native_review_upstream_failure_preserves_cause_and_redacts_secrets(
+    review_setup, monkeypatch, message, expected_cls, expected_snippet
+):
+    store, router, _, consumer, _, _, _ = review_setup
+    resolution = SimpleNamespace(
+        binding_ref="local-test-binding", connection_id="c1", executor_id="codex",
+        provider_id="codex", model_id="gpt-5", auth_method="external_cli_session",
+        relay_required=False, external_session_status="available",
+    )
+
+    def _stream_failed(self, prepared, prompt, parser, *, runtime_path=None):  # noqa: ARG001
+        payload = json.dumps({"type": "turn.failed", "error": {"message": message}}).encode("utf-8")
+        parser.feed(
+            b'{"type":"thread.started","thread_id":"thr-1943"}\n'
+            b'{"type":"turn.started"}\n' + payload + b"\n"
+        )
+        return 1
+
+    def factory(**kwargs):
+        monkeypatch.setattr(codex_executor, "resolve_codex_cli", lambda *a, **k: "codex")
+        executor = codex_executor.CodexExecutor(
+            codex_exe="codex", binding_resolution=resolution, repo_dir=kwargs["repo_dir"],
+            base_ref=kwargs["base_ref"], sandbox="read-only",
+        )
+        monkeypatch.setattr(executor, "_require_ready", lambda *a: None)
+        monkeypatch.setattr(executor, "_verify_workspace", lambda *a: None)
+        monkeypatch.setattr(executor, "_stream", _stream_failed.__get__(executor, codex_executor.CodexExecutor))
+        return executor
+
+    router.replace("codex", factory)
+    result = run_review(review_setup)
+    assert not result.success
+    assert result.failure_classification == expected_cls, result
+    task = store.get_task(consumer)
+    assert task.status == "FAILED"
+    assert task.failure_classification == expected_cls
+    assert expected_snippet in task.failure_detail
+    assert "sk-secret-12345" not in task.failure_detail
+    assert "github_pat_11ABCDEF12345678" not in task.failure_detail
+    assert "model_review_abandoned_no_reply" not in task.failure_classification
+    rows = store._conn.execute(
+        "SELECT state, result_state FROM durable_external_operations WHERE task_id = ?", (consumer,)
+    ).fetchall()
+    assert [tuple(r) for r in rows] == [("RECONCILED", "failure")]
+
+
+def test_native_review_failure_ignores_stale_earlier_diagnostic_and_handles_claude_429():
+    from reverse_agent.platform_v1.claude_executor import ClaudeCodeExecutor
+
+    codex = codex_executor.CodexExecutor(model_id="gpt-5", sandbox="read-only")
+    stale_and_terminal = (
+        "Terminal: Copilot 400: The requested model is not supported.\n"
+        "Earlier diagnostic: inference exceeds tpm/rpm limit (429)"
+    )
+    err = codex._review_failure("codex_turn_failed", stale_and_terminal)
+    assert str(err) == "MODEL_UNAVAILABLE:model_is_not_supported"
+
+    stale_refusal = (
+        "Terminal: internal server crash\n"
+        "Earlier diagnostic: Copilot 400: The requested model is not supported."
+    )
+    err2 = codex._review_failure("codex_turn_failed", stale_refusal)
+    assert str(err2) == "model_review_process_failed"
+
+    claude = ClaudeCodeExecutor(model_id="opus", sandbox="read-only")
+    err3 = claude._review_failure("claude_code_turn_failed:api_error_429", "API Error: 429")
+    assert str(err3) == "claude_code_usage_limit"
+
+
+def test_native_review_stale_no_credits_diagnostic_does_not_poison_routing_replay(review_setup, monkeypatch):
+    from reverse_agent.platform_v1.model_availability import no_credits_error
+
+    store, router, _, consumer, _, _, _ = review_setup
+    resolution = SimpleNamespace(
+        binding_ref="local-test-binding", connection_id="c1", executor_id="codex",
+        provider_id="codex", model_id="gpt-5", auth_method="external_cli_session",
+        relay_required=False, external_session_status="available",
+    )
+
+    def _stream_stale_credits_then_429(self, prepared, prompt, parser, *, runtime_path=None):  # noqa: ARG001
+        parser.feed(
+            b'{"type":"thread.started","thread_id":"thr-stale-credits"}\n'
+            b'{"type":"turn.started"}\n'
+            b'{"type":"error","error":{"message":"402 Insufficient credits on fallback attempt"}}\n'
+            b'{"type":"item.completed","item":{"type":"agent_message","text":"still checking"}}\n'
+            b'{"type":"turn.failed","error":{"message":"HTTP 429: inference exceeds tpm/rpm limit (429)"}}\n'
+        )
+        return 1
+
+    def factory(**kwargs):
+        monkeypatch.setattr(codex_executor, "resolve_codex_cli", lambda *a, **k: "codex")
+        executor = codex_executor.CodexExecutor(
+            codex_exe="codex", binding_resolution=resolution, repo_dir=kwargs["repo_dir"],
+            base_ref=kwargs["base_ref"], sandbox="read-only",
+        )
+        monkeypatch.setattr(executor, "_require_ready", lambda *a: None)
+        monkeypatch.setattr(executor, "_verify_workspace", lambda *a: None)
+        monkeypatch.setattr(executor, "_stream", _stream_stale_credits_then_429.__get__(executor, codex_executor.CodexExecutor))
+        return executor
+
+    router.replace("codex", factory)
+    result = run_review(review_setup)
+    assert not result.success
+    assert result.failure_classification == "codex_usage_limit"
+    task = store.get_task(consumer)
+    assert task.status == "FAILED"
+    assert task.failure_classification == "codex_usage_limit"
+    assert "insufficient credits" not in task.failure_detail.lower()
+    assert not no_credits_error(task.failure_detail)
+
+
+def test_native_review_classifies_terminal_cause_after_byte_300(review_setup, monkeypatch):
+    store, router, _, consumer, _, _, _ = review_setup
+    resolution = SimpleNamespace(
+        binding_ref="local-test-binding", connection_id="c1", executor_id="codex",
+        provider_id="codex", model_id="gpt-5", auth_method="external_cli_session",
+        relay_required=False, external_session_status="available",
+    )
+    long_msg = ("diagnostic-prefix-" * 20) + " inference exceeds tpm/rpm limit (429)"
+    assert len(long_msg) > 350 and len(long_msg) < 480
+
+    def _stream_long_terminal(self, prepared, prompt, parser, *, runtime_path=None):  # noqa: ARG001
+        payload = json.dumps({"type": "turn.failed", "error": {"message": long_msg}}).encode("utf-8")
+        parser.feed(
+            b'{"type":"thread.started","thread_id":"thr-long-429"}\n'
+            b'{"type":"turn.started"}\n' + payload + b"\n"
+        )
+        return 1
+
+    def factory(**kwargs):
+        monkeypatch.setattr(codex_executor, "resolve_codex_cli", lambda *a, **k: "codex")
+        executor = codex_executor.CodexExecutor(
+            codex_exe="codex", binding_resolution=resolution, repo_dir=kwargs["repo_dir"],
+            base_ref=kwargs["base_ref"], sandbox="read-only",
+        )
+        monkeypatch.setattr(executor, "_require_ready", lambda *a: None)
+        monkeypatch.setattr(executor, "_verify_workspace", lambda *a: None)
+        monkeypatch.setattr(executor, "_stream", _stream_long_terminal.__get__(executor, codex_executor.CodexExecutor))
+        return executor
+
+    router.replace("codex", factory)
+    result = run_review(review_setup)
+    assert not result.success
+    assert result.failure_classification == "codex_usage_limit"
+    assert store.get_task(consumer).failure_classification == "codex_usage_limit"
+
+
+def test_native_review_post_reply_usage_persistence_quota_error_stays_completion_unknown(review_setup, monkeypatch):
+    from dataclasses import replace
+    from test_functional_execution import LocalBinding
+
+    store, router, _, consumer, _, _, _ = review_setup
+    orig_resolve = LocalBinding.resolve
+    monkeypatch.setattr(
+        LocalBinding, "resolve",
+        lambda self, ref, *, task_executor: replace(orig_resolve(self, ref, task_executor=task_executor), model_id="gpt-5"),
+    )
+
+    def _stream_valid_accept(self, prepared, prompt, parser, *, runtime_path=None):  # noqa: ARG001
+        parser.feed(
+            b'{"type":"thread.started","thread_id":"thr-post-reply-quota"}\n'
+            b'{"type":"turn.started"}\n'
+            b'{"type":"item.completed","item":{"type":"agent_message","text":"{\\"verdict\\":\\"ACCEPT\\",\\"findings\\":[]}"}}\n'
+            b'{"type":"turn.completed","usage":{"input_tokens":10,"cached_input_tokens":0,"output_tokens":5}}\n'
+        )
+        return 0
+
+    def factory(**kwargs):
+        monkeypatch.setattr(codex_executor, "resolve_codex_cli", lambda *a, **k: "codex")
+        orig = kwargs["binding_resolution"]
+        res = SimpleNamespace(
+            binding_ref=orig.binding_ref, connection_id="c1", executor_id="codex",
+            provider_id="codex", model_id=orig.model_id, auth_method="external_cli_session",
+            relay_required=False, external_session_status="available",
+        )
+        executor = codex_executor.CodexExecutor(
+            codex_exe="codex", model_id=res.model_id, binding_resolution=res, repo_dir=kwargs["repo_dir"],
+            base_ref=kwargs["base_ref"], sandbox="read-only",
+        )
+        monkeypatch.setattr(executor, "_require_ready", lambda *a: None)
+        monkeypatch.setattr(executor, "_verify_workspace", lambda *a: None)
+        monkeypatch.setattr(executor, "_stream", _stream_valid_accept.__get__(executor, codex_executor.CodexExecutor))
+        return executor
+
+    router.replace("codex", factory)
+
+    def _fail_usage(*args, **kwargs):  # noqa: ARG001
+        raise TaskStoreError("quota_exhausted")
+
+    monkeypatch.setattr(store, "append_usage_observation", _fail_usage)
+    result = run_review(review_setup)
+    assert not result.success
+    task = store.get_task(consumer)
+    assert task.status == "BLOCKED"
+    assert "model_review_completion_unknown" in task.failure_detail
+    rows = store._conn.execute(
+        "SELECT state, result_state FROM durable_external_operations WHERE task_id = ?", (consumer,)
+    ).fetchall()
+    assert [tuple(r) for r in rows] == [("PENDING", "")]
+
+
+def test_native_review_invalid_output_records_pre_truncation_bytes_and_digest(review_setup, monkeypatch):
+    import hashlib
+    from dataclasses import replace
+    from test_functional_execution import LocalBinding
+
+    store, router, _, consumer, _, _, _ = review_setup
+    orig_resolve = LocalBinding.resolve
+    monkeypatch.setattr(
+        LocalBinding, "resolve",
+        lambda self, ref, *, task_executor: replace(orig_resolve(self, ref, task_executor=task_executor), model_id="gpt-5"),
+    )
+    raw_invalid = "X" * 68400
+    expected_digest = hashlib.sha256(raw_invalid.encode("utf-8")).hexdigest()
+
+    def _stream_huge_invalid(self, prepared, prompt, parser, *, runtime_path=None):  # noqa: ARG001
+        msg = json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": raw_invalid}}).encode("utf-8")
+        parser.feed(
+            b'{"type":"thread.started","thread_id":"thr-huge-invalid"}\n'
+            b'{"type":"turn.started"}\n' + msg + b"\n"
+            b'{"type":"turn.completed","usage":{"input_tokens":10,"cached_input_tokens":0,"output_tokens":500}}\n'
+        )
+        return 0
+
+    def factory(**kwargs):
+        monkeypatch.setattr(codex_executor, "resolve_codex_cli", lambda *a, **k: "codex")
+        orig = kwargs["binding_resolution"]
+        res = SimpleNamespace(
+            binding_ref=orig.binding_ref, connection_id="c1", executor_id="codex",
+            provider_id="codex", model_id=orig.model_id, auth_method="external_cli_session",
+            relay_required=False, external_session_status="available",
+        )
+        executor = codex_executor.CodexExecutor(
+            codex_exe="codex", model_id=res.model_id, binding_resolution=res, repo_dir=kwargs["repo_dir"],
+            base_ref=kwargs["base_ref"], sandbox="read-only",
+        )
+        monkeypatch.setattr(executor, "_require_ready", lambda *a: None)
+        monkeypatch.setattr(executor, "_verify_workspace", lambda *a: None)
+        monkeypatch.setattr(executor, "_stream", _stream_huge_invalid.__get__(executor, codex_executor.CodexExecutor))
+        return executor
+
+    router.replace("codex", factory)
+    result = run_review(review_setup)
+    assert not result.success
+    assert result.failure_classification == "model_review_invalid_output"
+    task = store.get_task(consumer)
+    ev = [ref for ref in task.evidence_refs if ref.get("category") == "ModelReviewInvalidOutput"]
+    assert len(ev) == 1
+    doc = json.loads(ev[0]["detail"])
+    assert doc["raw_response_bytes"] == 68400
+    assert doc["raw_response_digest"] == expected_digest
+    assert doc["truncated"] is True
+    assert len(doc["raw_response"].encode("utf-8")) <= 16 * 1024
+
+
+def test_native_review_combined_events_preserve_long_terminal_and_fresh_error(review_setup, monkeypatch):
+    store, router, _, consumer, _, _, _ = review_setup
+    resolution = SimpleNamespace(
+        binding_ref="local-test-binding", connection_id="c1", executor_id="codex",
+        provider_id="codex", model_id="gpt-5", auth_method="external_cli_session",
+        relay_required=False, external_session_status="available",
+    )
+    # 290-byte terminal message ending in 429 after an earlier diagnostic (would be clipped at 220B in display format).
+    long_terminal = ("prefix-" * 36) + " inference exceeds tpm/rpm limit (429)"
+    assert 260 < len(long_terminal) < 350
+
+    def _stream_combined(self, prepared, prompt, parser, *, runtime_path=None):  # noqa: ARG001
+        payload = json.dumps({"type": "turn.failed", "error": {"message": long_terminal}}).encode("utf-8")
+        parser.feed(
+            b'{"type":"thread.started","thread_id":"thr-comb-290"}\n'
+            b'{"type":"turn.started"}\n'
+            b'{"type":"error","error":{"message":"reconnecting transient socket"}}\n'
+            + payload + b"\n"
+        )
+        return 1
+
+    def factory(**kwargs):
+        monkeypatch.setattr(codex_executor, "resolve_codex_cli", lambda *a, **k: "codex")
+        executor = codex_executor.CodexExecutor(
+            codex_exe="codex", binding_resolution=resolution, repo_dir=kwargs["repo_dir"],
+            base_ref=kwargs["base_ref"], sandbox="read-only",
+        )
+        monkeypatch.setattr(executor, "_require_ready", lambda *a: None)
+        monkeypatch.setattr(executor, "_verify_workspace", lambda *a: None)
+        monkeypatch.setattr(executor, "_stream", _stream_combined.__get__(executor, codex_executor.CodexExecutor))
+        return executor
+
+    router.replace("codex", factory)
+    result = run_review(review_setup)
+    assert not result.success
+    assert result.failure_classification == "codex_usage_limit"
+
+
+def test_native_review_empty_terminal_preserves_fresh_error(review_setup, monkeypatch):
+    store, router, _, consumer, _, _, _ = review_setup
+    resolution = SimpleNamespace(
+        binding_ref="local-test-binding", connection_id="c1", executor_id="codex",
+        provider_id="codex", model_id="gpt-5", auth_method="external_cli_session",
+        relay_required=False, external_session_status="available",
+    )
+
+    def _stream_fresh_then_empty(self, prepared, prompt, parser, *, runtime_path=None):  # noqa: ARG001
+        parser.feed(
+            b'{"type":"thread.started","thread_id":"thr-fresh-empty"}\n'
+            b'{"type":"turn.started"}\n'
+            b'{"type":"error","error":{"message":"inference exceeds tpm/rpm limit (429)"}}\n'
+            b'{"type":"turn.failed","error":{"message":""}}\n'
+        )
+        return 1
+
+    def factory(**kwargs):
+        monkeypatch.setattr(codex_executor, "resolve_codex_cli", lambda *a, **k: "codex")
+        executor = codex_executor.CodexExecutor(
+            codex_exe="codex", binding_resolution=resolution, repo_dir=kwargs["repo_dir"],
+            base_ref=kwargs["base_ref"], sandbox="read-only",
+        )
+        monkeypatch.setattr(executor, "_require_ready", lambda *a: None)
+        monkeypatch.setattr(executor, "_verify_workspace", lambda *a: None)
+        monkeypatch.setattr(executor, "_stream", _stream_fresh_then_empty.__get__(executor, codex_executor.CodexExecutor))
+        return executor
+
+    router.replace("codex", factory)
+    result = run_review(review_setup)
+    assert not result.success
+    assert result.failure_classification == "codex_usage_limit"
+
+
+def test_native_review_short_redacted_invalid_output_is_not_marked_truncated(review_setup, monkeypatch):
+    from dataclasses import replace
+    from test_functional_execution import LocalBinding
+
+    store, router, _, consumer, _, _, _ = review_setup
+    orig_resolve = LocalBinding.resolve
+    monkeypatch.setattr(
+        LocalBinding, "resolve",
+        lambda self, ref, *, task_executor: replace(orig_resolve(self, ref, task_executor=task_executor), model_id="gpt-5"),
+    )
+    short_secret_reply = "Invalid answer Bearer sk-very-long-secret-token-1234567890abcdef"
+
+    def _stream_short_redacted(self, prepared, prompt, parser, *, runtime_path=None):  # noqa: ARG001
+        msg = json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": short_secret_reply}}).encode("utf-8")
+        parser.feed(
+            b'{"type":"thread.started","thread_id":"thr-short-redacted"}\n'
+            b'{"type":"turn.started"}\n' + msg + b"\n"
+            b'{"type":"turn.completed","usage":{"input_tokens":10,"cached_input_tokens":0,"output_tokens":20}}\n'
+        )
+        return 0
+
+    def factory(**kwargs):
+        monkeypatch.setattr(codex_executor, "resolve_codex_cli", lambda *a, **k: "codex")
+        orig = kwargs["binding_resolution"]
+        res = SimpleNamespace(
+            binding_ref=orig.binding_ref, connection_id="c1", executor_id="codex",
+            provider_id="codex", model_id=orig.model_id, auth_method="external_cli_session",
+            relay_required=False, external_session_status="available",
+        )
+        executor = codex_executor.CodexExecutor(
+            codex_exe="codex", model_id=res.model_id, binding_resolution=res, repo_dir=kwargs["repo_dir"],
+            base_ref=kwargs["base_ref"], sandbox="read-only",
+        )
+        monkeypatch.setattr(executor, "_require_ready", lambda *a: None)
+        monkeypatch.setattr(executor, "_verify_workspace", lambda *a: None)
+        monkeypatch.setattr(executor, "_stream", _stream_short_redacted.__get__(executor, codex_executor.CodexExecutor))
+        return executor
+
+    router.replace("codex", factory)
+    result = run_review(review_setup)
+    assert not result.success
+    assert result.failure_classification == "model_review_invalid_output"
+    task = store.get_task(consumer)
+    ev = [ref for ref in task.evidence_refs if ref.get("category") == "ModelReviewInvalidOutput"]
+    assert len(ev) == 1
+    doc = json.loads(ev[0]["detail"])
+    assert doc["truncated"] is False
+    assert doc["raw_response_bytes"] == len(short_secret_reply.encode("utf-8"))
+    assert "sk-very-long-secret-token" not in doc["raw_response"]
+
+
+def test_native_review_text_only_api_error_429_and_late_billing_and_multibyte_truncation(review_setup, monkeypatch):
+    from reverse_agent.platform_v1.claude_executor import ClaudeCodeExecutor
+    from reverse_agent.platform_v1.claude_protocol import ClaudeStreamJson
+    from reverse_agent.platform_v1.codex_protocol import CodexJsonl
+    from reverse_agent.platform_v1.model_availability import no_credits_error
+
+    # 1. Text-only API Error: 429 without api_error_status classifies as usage_limit for both Codex and Claude Code.
+    text_429 = 'API Error: 429 {"error":{"type":"rate_limit_error","message":"Please retry later"}}'
+    store, router, _, consumer, _, _, _ = review_setup
+    resolution = SimpleNamespace(
+        binding_ref="local-test-binding", connection_id="c1", executor_id="codex",
+        provider_id="codex", model_id="gpt-5", auth_method="external_cli_session",
+        relay_required=False, external_session_status="available",
+    )
+
+    def _stream_text_429(self, prepared, prompt, parser, *, runtime_path=None):  # noqa: ARG001
+        payload = json.dumps({"type": "turn.failed", "error": {"message": text_429}}).encode("utf-8")
+        parser.feed(
+            b'{"type":"thread.started","thread_id":"thr-text-429"}\n'
+            b'{"type":"turn.started"}\n' + payload + b"\n"
+        )
+        return 1
+
+    def factory(**kwargs):
+        monkeypatch.setattr(codex_executor, "resolve_codex_cli", lambda *a, **k: "codex")
+        executor = codex_executor.CodexExecutor(
+            codex_exe="codex", binding_resolution=resolution, repo_dir=kwargs["repo_dir"],
+            base_ref=kwargs["base_ref"], sandbox="read-only",
+        )
+        monkeypatch.setattr(executor, "_require_ready", lambda *a: None)
+        monkeypatch.setattr(executor, "_verify_workspace", lambda *a: None)
+        monkeypatch.setattr(executor, "_stream", _stream_text_429.__get__(executor, codex_executor.CodexExecutor))
+        return executor
+
+    router.replace("codex", factory)
+    result = run_review(review_setup)
+    assert not result.success
+    assert result.failure_classification == "codex_usage_limit"
+
+    claude_parser = ClaudeStreamJson(None)
+    claude_payload = json.dumps({
+        "type": "result", "subtype": "error", "is_error": True, "result": text_429,
+    }).encode("utf-8")
+    claude_parser.feed(b'{"type":"system","subtype":"init","session_id":"s-429"}\n' + claude_payload + b"\n")
+    claude_turn = claude_parser.finish()
+    claude = ClaudeCodeExecutor(model_id="opus", sandbox="read-only")
+    claude_err = claude._review_failure(claude_turn.failure_classification, claude_turn.failure_detail)
+    assert str(claude_err) == "claude_code_usage_limit"
+
+    # 2. Late billing refusal after byte 300 keeps no_credits_error matchable in persisted failure_detail
+    #    even when the native parser already classified raw_cls == "quota_exhausted" (both Codex and Claude Code).
+    late_billing = ("prefix-" * 52) + " 402 Insufficient credits"
+    assert len(late_billing) > 350
+    cp_bill = CodexJsonl(None)
+    cp_bill.feed(
+        b'{"type":"thread.started","thread_id":"thr-bill"}\n{"type":"turn.started"}\n'
+        + json.dumps({"type": "turn.failed", "error": {"message": late_billing}}).encode("utf-8") + b"\n"
+    )
+    ct_bill = cp_bill.finish()
+    assert ct_bill.failure_classification == "quota_exhausted"
+    codex = codex_executor.CodexExecutor(model_id="gpt-5", sandbox="read-only")
+    bill_err = codex._review_failure(ct_bill.failure_classification, ct_bill.terminal_failure_detail)
+    assert str(bill_err) == "quota_exhausted"
+    assert no_credits_error(bill_err.failure_detail)
+    assert len(bill_err.failure_detail.encode("utf-8")) <= 300
+
+    clp_bill = ClaudeStreamJson(None)
+    clp_bill.feed(
+        b'{"type":"system","subtype":"init","session_id":"s-bill"}\n'
+        + json.dumps({"type": "result", "subtype": "error", "is_error": True, "result": late_billing}).encode("utf-8") + b"\n"
+    )
+    clt_bill = clp_bill.finish()
+    assert clt_bill.failure_classification == "quota_exhausted"
+    cl_bill_err = claude._review_failure(clt_bill.failure_classification, clt_bill.failure_detail)
+    assert str(cl_bill_err) == "quota_exhausted"
+    assert no_credits_error(cl_bill_err.failure_detail)
+    assert len(cl_bill_err.failure_detail.encode("utf-8")) <= 300
+
+    # 3. 65,539-byte multibyte UTF-8 response (final 3-byte char crosses 64 KiB) sets final_text_truncated=True in both parsers.
+    multibyte_text = ("A" * 65536) + "\u4e2d"
+    assert len(multibyte_text.encode("utf-8")) == 65539
+    cp = CodexJsonl(None)
+    cmsg = json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": multibyte_text}}).encode("utf-8")
+    cp.feed(b'{"type":"thread.started","thread_id":"thr-mb"}\n{"type":"turn.started"}\n' + cmsg + b'\n{"type":"turn.completed"}\n')
+    cturn = cp.finish()
+    assert cturn.final_text_truncated is True
+    assert cturn.final_text_raw_bytes == 65539
+
+    clp = ClaudeStreamJson(None)
+    clmsg = json.dumps({"type": "result", "subtype": "success", "is_error": False, "result": multibyte_text}).encode("utf-8")
+    clp.feed(b'{"type":"system","subtype":"init","session_id":"s-mb"}\n' + clmsg + b"\n")
+    clturn = clp.finish()
+    assert clturn.final_text_truncated is True
+    assert clturn.final_text_raw_bytes == 65539

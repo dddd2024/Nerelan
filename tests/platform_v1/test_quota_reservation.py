@@ -87,6 +87,76 @@ def test_pricing_is_injected_through_module(monkeypatch):
     assert len(seen) == 2
 
 
+def test_unpriced_task_need_keeps_the_unknown_basis():
+    need = reservation.task_need([], binding="b", kind="code", difficulty="easy",
+                                 model="gpt-unpriced-fixture", clock=lambda: 1000)
+    assert need["units"] == {"median": None, "p80": None}
+    basis = need["price_basis"]
+    assert basis["state"] == "UNKNOWN" and basis["reason"] == "no_list_price"
+    assert basis["provenance"] == "ESTIMATED_LIST_PRICE" and basis["currency"] == "USD"
+
+
+def test_reserved_estimate_keeps_its_price_basis_after_snapshot_change(tmp_path, monkeypatch):
+    import json
+    import time
+    from reverse_agent.platform_v1.autonomy import AutonomyService
+    from reverse_agent.platform_v1.capability_registry import CapabilityRegistry
+    from reverse_agent.platform_v1.control_store import PlatformControlStore
+    from reverse_agent.platform_v1.run_store import TaskStore
+    from tests.platform_v1.test_unattended_coordinator import _budget_window
+
+    model = "gpt-6.3-astra"
+    source = "https://fixture.invalid/prices"
+    snapshots = [
+        {"source": source, "fetched_at": "2026-12-01",
+         "models": {"openai": {model: {"input": 8, "output": 40, "fetched_at": "2026-12-13"}}}},
+        {"source": source, "fetched_at": "2026-12-14",
+         "models": {"openai": {model: {"input": 16, "output": 80}}}},
+    ]
+    now = time.time()
+    reading = quota_evidence(now=now)
+
+    def forecast():
+        need = reservation.task_need([], binding="b", kind="code", difficulty="easy",
+                                     model=model, clock=lambda: now)
+        return reservation.window_need(need, "a", {"a": {"five_hour": .1, "weekly": .2}})
+
+    path = str(tmp_path / "price-reservation.sqlite3")
+    store = TaskStore(path)
+    control = PlatformControlStore(store)
+    window = _budget_window(AutonomyService(control_store=control, capabilities=CapabilityRegistry()),
+                            policy_id="prices", max_tokens=0, reservation=0)
+    monkeypatch.setattr(reservation.pricing, "_snapshot_cache", snapshots[0])
+    original = forecast()
+    legacy = original | {"estimate": {k: v for k, v in original["estimate"].items() if k != "price_basis"}}
+    assert reservation.admission(reading, legacy, now=now) == reservation.admission(reading, original, now=now)
+    ids = []
+    for name, need in (("new-format", original), ("legacy-format", legacy)):
+        task = store.create_task(title=name, executor_kind="codex", binding_ref="b")
+        control.prepare_quota_admission(task_id=task.id, binding_ref="b", account_ref="a",
+                                        evidence=reading, need=need)
+        ids.append(task.id)
+
+    # Updating the snapshot before these claims must not reprice a prepared task.
+    monkeypatch.setattr(reservation.pricing, "_snapshot_cache", snapshots[1])
+    for task_id in ids:
+        assert control.claim_task(window_id=window.id, task_id=task_id, owner="test", lease_ms=60000)[0] == 1
+    store._conn.close()
+    reopened = TaskStore(path)
+    saved = {row["task_id"]: row for row in PlatformControlStore(reopened).quota_reservations("a")}
+    reopened._conn.close()
+
+    basis = {"price_source": source, "price_as_of": "2026-12-13", "currency": "USD",
+             "provenance": "ESTIMATED_LIST_PRICE", "state": "ESTIMATED"}
+    assert json.loads(saved[ids[0]]["estimate_json"])["estimate"]["price_basis"] == basis
+    assert json.loads(saved[ids[1]]["estimate_json"]) == legacy
+    assert saved[ids[0]]["quota_windows"] == saved[ids[1]]["quota_windows"]
+    assert saved[ids[0]]["quota_windows"] == pytest.approx({"five_hour": 6.24, "weekly": 3.12})
+    latest = forecast()["estimate"]
+    assert latest["price_basis"] == basis | {"price_as_of": "2026-12-14"}
+    assert latest["units"]["p80"] == 2 * original["estimate"]["units"]["p80"]
+
+
 def test_estimates_unknown_and_configured_freshness():
     ranged = evidence("estimated", 1200)
     assert reservation.observation("a", [ranged], clock=lambda: 1200)["fresh"]

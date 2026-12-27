@@ -71,19 +71,58 @@ blocks gateway dispatch:
 ```
 
 Content classes are task kinds or `security_simulation`; modalities belong in
-`needs`. Explicit connection and model costs are `free`, `subscription`, or
-`paid_api`. Cost-class precedence is Owner per-binding > per-model >
-per-connection, then: native CLI sessions default to subscription; model ids
-ending `:free` or `-free`, the `opencode-zen-free/*` and SenseNova namespaces,
-and the SenseNova gateway host/provider are free; WorkBuddy, WorkBuddy-AI,
-Trae-CN and Copilot namespaces are subscriptions; keyless endpoints default to
-free; every other route defaults to paid. `paid_api` is reserved for per-token
-billed routes such as a non-free OpenRouter key, and an API key alone never
-implies free access. To allow paid inference, the Owner names an active window
-in `paid_api_windows` (or provides `allow_paid_api` in trusted window
-authority). The window must still authorize and budget the work. Paid models
-never receive exploration tasks and are never probed without this window
-allowance.
+`needs`. The three cost classes are routing policy classes, not measurements
+of billing. An explicit Owner `free`, `subscription` or `paid_api` override
+wins (binding > model > connection); it is not provider entitlement evidence.
+
+Native CLI sessions and established WorkBuddy, WorkBuddy-AI, Trae-CN and
+Copilot subscription namespaces retain their subscription policy. A model ID
+ending in `:free` or `-free` no longer grants free routing just by its name.
+A stored `free_status` listing is an observation, not proof of present account
+eligibility. Paid or unconfirmed listing observations block automatic
+name-based free classification. A bare keyless Magpie ID also does not prove a
+local model. Unclassified per-token routes use the conservative `paid_api`
+routing class; actual billing can still be unknown.
+
+When resolving a task through Magpie, an expressly zero-priced model or an
+active model-specific allowance/promotion can earn a free classification
+only from a fresh, identified, unambiguous viable account and matching model
+scope, subject to the existing paid and weekly-paced policies. Cached
+entitlement evidence expires. A conflicting positive rate is not zero; a
+generic promotional expiry is not a free interval. A promotion must have
+an active zero-price guarantee, exact covered models (or explicit
+provider-wide coverage), headroom and a non-informational window; it cannot
+inherit ordinary allowance semantics just from a model-shaped window name.
+Multiple fallback members do not inherit
+one member's current free offer as proof for the group.
+
+**Legacy policy boundary:** the historical Zen/SenseNova known-provider
+defaults, the existing non-Magpie keyless-local default, and primary-member
+group base policy remain for compatibility. They are not verified current
+tariffs; an explicitly paid/unconfirmed observation defeats the automatic
+free defaults, and a conflicting paid catalog entry defeats a legacy free
+runtime default. A separate migration needs actual connection/model/account
+evidence and Owner review before replacing those remaining assumptions.
+Static Owner-window admission does not fetch provider evidence; a formerly
+suffix-only network route does not enter that pool without a corresponding
+explicit Owner cost policy. Runtime provider evidence is therefore not a
+promise of static admission, served identity, or actual saved quota/cash.
+At runtime, raw promotional windows are neither ordinary quota room nor
+an ordinary quota limit. Only a validated, current, account-scoped
+promotional entitlement can bypass exhausted ordinary credits, including at
+the explicit-binding dispatch boundary. Promotion titles cannot hide or
+impersonate ordinary windows; model-owned window names are scoped to the
+observed provider/account. Genuine ordinary model quota windows still decide
+for their models, and aside windows do not decide admission.
+Unknown, stale and ambiguous account readings do not assert exhaustion.
+The availability-probe policy and remaining static/group tariff assumptions
+are unchanged.
+
+To allow paid inference, the Owner names an active window in
+`paid_api_windows` (or provides `allow_paid_api` in trusted window authority).
+The window must still authorize and budget the work. Paid or unknown-risk
+models never receive exploration tasks and are never probed without this
+window allowance.
 
 `model_capabilities.json`:
 

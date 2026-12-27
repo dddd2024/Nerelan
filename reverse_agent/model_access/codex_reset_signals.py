@@ -42,6 +42,7 @@ _ALLOWED_LEAD = re.compile(
     r"(?:(?:but|and|so|ok(?:ay)?|alright|yes|update|just kidding)[,:]?\s+)?\Z", re.IGNORECASE)
 # Any of these in any other sentence of the post voids it: a miss costs only the
 # drain, a false hit spends the week.
+_WITHDRAWN = re.compile(r"\b(?:cancell?ed|revoked|withdrawn|called\s+off)\b", re.I)
 _VOIDING = re.compile(
     r"\?|\.\.|…|\b(?:not|no|nope|never|nah|jk|kidding|joke|joking|fools?|psych|sike|fake|lies|"
     r"or is it|ha(?:ha)+|lol|lmao|"
@@ -52,7 +53,7 @@ _VOIDING = re.compile(
 
 def plain_statement(text: str) -> bool:
     """No question, ellipsis, negation, hedge, hearsay or joke marker anywhere."""
-    return not _VOIDING.search(text)
+    return not (_VOIDING.search(text) or _WITHDRAWN.search(text))
 
 
 def announces_today(text: str) -> bool:
@@ -66,6 +67,8 @@ def announces_today(text: str) -> bool:
     Real October posts that pass: "Just kidding, today is a reset." and "But today
     is a reset." A miss costs only the drain; a false hit spends the week.
     """
+    if _WITHDRAWN.search(text):
+        return False
     sentences = [part for part in _SENTENCE_END.split(text.strip()) if part]
     for index, sentence in enumerate(sentences):
         match = _TODAY_RESET.search(sentence)
@@ -206,6 +209,9 @@ _MIDNIGHT = re.compile(r"\b(?:by|at|before|around)\s+midnight\s+" + _ZONE + r"\b
 _CLOCK = re.compile(r"\b(?:by|at|before|around)\s+(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s*" + _ZONE + r"\b", re.I)
 _EOD = re.compile(r"\b(?:by|before|around)\s+(?:eod|end\s+of\s+(?:the\s+)?day)(?:\s+" + _ZONE + r")?\b", re.I)
 _TOMORROW = re.compile(r"\btomorrow\b", re.I)
+_SECOND_RESET = re.compile(
+    r"(?:^|[.!]\s+)(?:the\s+)?(?:(?:second|another)\s+reset(?:\s+(?:lands|landing))?|"
+    r"reset\s+again)\s+(?:today\s+|tomorrow\s+)?", re.I)
 _CONSECUTIVE = re.compile(r"\b(?:reset\s+again|another\s+reset)\b", re.I)
 _RELATIVE = re.compile(r"\bin\s+(?:the\s+next\s+)?(\d{1,2}|an?|one|two|three)\s+(hours?|hrs?|minutes?|mins?)\b", re.I)
 _WORDS = {"a": 1, "an": 1, "one": 1, "two": 2, "three": 3}
@@ -226,6 +232,8 @@ def stated_time(text: str, posted: datetime) -> datetime | None:
     Read only when unambiguous and within 72 hours after the post; anything else
     is None, and the caller falls back to the Owner's assumed window.
     """
+    if _WITHDRAWN.search(text):
+        return None
     found = None
     if match := _MIDNIGHT.search(text):
         found = _next_at(posted, _ZONES[match.group(1).lower()], 0, 0)
@@ -237,7 +245,16 @@ def stated_time(text: str, posted: datetime) -> datetime | None:
                 return None
             hour = hour % 12 + (12 if meridian == "pm" else 0)
         if hour <= 23 and minute <= 59:
-            found = _next_at(posted, _ZONES[match.group(4).lower()], hour, minute)
+            zone = _ZONES[match.group(4).lower()]
+            day = (re.search(r"\b(today|tomorrow)\s+$", text[:match.start()], re.I)
+                   or re.match(r"\s+(today|tomorrow)\b", text[match.end():], re.I))
+            if day:
+                local = posted.astimezone(zone) + timedelta(days=int(day[1].lower() == "tomorrow"))
+                target = local.replace(hour=hour, minute=minute, second=0, microsecond=0)
+                # Keep an expired "today" deadline expired, never roll to tomorrow.
+                return target.astimezone(timezone.utc)
+            else:
+                found = _next_at(posted, zone, hour, minute)
     elif match := _EOD.search(text):
         zone = _ZONES[match.group(1).lower()] if match.group(1) else _PACIFIC
         local = posted.astimezone(zone)
@@ -294,7 +311,7 @@ def _site_announcements(events: object, now: datetime,
     Only the mirror's curated ``events`` can anchor an announcement (Owner
     decision 2026-11-08, #1400): reading Tibo's free text never converged on
     fail-closed, so his posts may only supply the reset *time*, never the trigger.
-    Anchors within 12 hours of the newest one are one announcement.
+    Group nearby anchors unless a timed second reset starts a new window.
     A reply joins it only when it replies into an anchor's thread: the time is
     often stated there ("Lands by midnight PST.") rather than in the announcement.
     Each post's time is its X Snowflake creation time, never a mirror's claim.
@@ -316,8 +333,14 @@ def _site_announcements(events: object, now: datetime,
         if (event.get("type") != "reset" or event.get("scope") != "global"
                 or event.get("reset_kind") == "banked" or event.get("preview") is not False
                 or event.get("confidence") not in {"medium", "high"}
-                or not isinstance(url, str) or not isinstance(summary, str) or len(summary) > 8000
-                or summary.rstrip().endswith("?")):
+                or not isinstance(url, str) or not isinstance(summary, str) or len(summary) > 8000):
+            continue
+        # Reject disputed notices before grouping. Ignoring just the clock
+        # would let the same notice start an assumed timer instead.
+        if re.search(r"n['’]t\b", summary, re.I):
+            continue
+        if not plain_statement(summary) and (
+                not announces_today(summary) or _CLOCK.search(summary) or "?" in summary):
             continue
         landed = _LANDED_FOOTNOTE.search(summary)
         if landed and not _RESET.search(summary[:landed.start()]):
@@ -352,6 +375,27 @@ def _site_announcements(events: object, now: datetime,
         return ()
     newest = max(posted for posted, *_ in found)
     group = sorted(item for item in found if newest - item[0] <= _ANNOUNCEMENT_GROUP)
+    # A repeat keeps the first ID. Split only on a distinct, timed next
+    # round after a prior deadline or an explicit propagation update.
+    second_reset = False
+    prior_deadlines: set[datetime] = set()
+    seen: set[str] = set()
+    for index, (posted, identity, summary, _) in enumerate(group):
+        duplicate = identity in seen
+        seen.add(identity)
+        deadline = stated_time(summary, posted)
+        if deadline is None:
+            continue
+        clause = _SECOND_RESET.search(summary)
+        clock = _CLOCK.search(summary)
+        if (clause and clock and clock.start() == clause.end() and not _MIDNIGHT.search(summary)
+                and deadline > posted and not duplicate and deadline not in prior_deadlines
+                and ((prior_deadlines and max(prior_deadlines) <= posted)
+                     or summary.lower().startswith("mostly propagated."))):
+            group = group[index:]
+            second_reset = True
+            break
+        prior_deadlines.add(deadline)
     start = group[0][0]
     anchors = {identity for _, identity, _, _ in group}
     texts = [(posted, text) for posted, _, text, _ in group]
@@ -369,7 +413,11 @@ def _site_announcements(events: object, now: datetime,
               if thread & anchors and start <= posted <= start + _ANNOUNCEMENT_GROUP
               and plain_statement(text)]
     statement_times = [stated_time(text, posted) for posted, text in texts]
-    stated = sorted(t for t in [*statement_times, *original_times] if t and t > newest)
+    deadlines = [t for t in [*statement_times, *original_times] if t]
+    stated = sorted(t for t in deadlines if t > newest)
+    if not stated and deadlines:
+        # An untimed update cannot restart the same round's expired timer.
+        stated = [max(deadlines)]
     if not stated and any(announces_today(text) for _, text in texts):
         # "today is a reset" with no time: today in Pacific time, where Tibo posts from.
         stated = [_next_at(start, _PACIFIC, 0, 0)]
@@ -379,7 +427,8 @@ def _site_announcements(events: object, now: datetime,
         start - timedelta(hours=3) <= done_at <= start
         for done_at in completed_times
     )
-    is_consecutive = prior_propagating or any(_CONSECUTIVE.search(text) for text in anchor_texts)
+    is_consecutive = second_reset or prior_propagating or any(
+        _CONSECUTIVE.search(text) for text in anchor_texts)
     first = group[0]
     return (Announcement(f"tibo-x:{first[1]}", first[0].isoformat().replace("+00:00", "Z"), expected, first[3],
                          consecutive=is_consecutive),)

@@ -180,87 +180,141 @@ def test_durable_observation_is_bounded_and_read_only(read_model) -> None:
     assert store._get_durable_run(lease.run_id).run_id == observation.run_id
 
 
-@pytest.mark.parametrize(
-    ("scenario", "availability", "reason"),
-    [
-        ("no_receipt", "AVAILABLE", "INTERRUPTED_DURABLE_READY"),
-        ("unrelated_pending", "AVAILABLE", "INTERRUPTED_DURABLE_READY"),
-        ("old_execution_pending", "AVAILABLE", "INTERRUPTED_DURABLE_READY"),
-        ("matching_pending", "UNAVAILABLE", "SINGLE_DISPATCH_RECEIPT_EXISTS"),
-        ("matching_success", "UNAVAILABLE", "SINGLE_DISPATCH_RECEIPT_EXISTS"),
-        ("completed_task", "UNAVAILABLE", "STATUS_NOT_INTERRUPTED"),
-        ("post_planner", "AVAILABLE", "INTERRUPTED_DURABLE_READY"),
-        ("quota_paused", "UNAVAILABLE", "QUOTA_RESUME_REQUIRES_READMISSION"),
-        ("quota_resuming", "UNAVAILABLE", "QUOTA_RESUME_ALREADY_STARTED"),
-    ],
-)
-def test_resume_control_reads_exact_dispatch_journal_after_reopen(
-    tmp_path, scenario, availability, reason
-) -> None:
-    path = tmp_path / "tasks.db"
+@pytest.mark.parametrize("scenario, reason", [
+    ("no_receipt", ""),
+    ("other_role", ""),
+    ("other_execution", ""),
+    ("quota_suffix", ""),
+    ("other_run_quota", ""),
+    ("pending", "SINGLE_DISPATCH_RECEIPT_EXISTS"),
+    ("success", "SINGLE_DISPATCH_RECEIPT_EXISTS"),
+    ("reconciled", "SINGLE_DISPATCH_RECEIPT_EXISTS"),
+    ("unknown", "SINGLE_DISPATCH_RECEIPT_EXISTS"),
+    ("historical", "SINGLE_DISPATCH_RECEIPT_EXISTS"),
+    ("duplicates", "SINGLE_DISPATCH_RECEIPT_EXISTS"),
+    ("sequential", ""),
+    ("post_planner", ""),
+    ("stale_run", ""),
+    ("completed", "STATUS_NOT_INTERRUPTED"),
+    ("review", ""),
+    ("review_receipt", ""),
+    ("validation", ""),
+    ("validation_receipt", ""),
+    ("ordinary_contract", "SINGLE_DISPATCH_RECEIPT_EXISTS"),
+    ("malformed", "RESUME_ARTIFACT_CONTRACT_INVALID"),
+    ("malformed_receipt", "RESUME_ARTIFACT_CONTRACT_INVALID"),
+    ("paused_invalid", "QUOTA_RESUME_REQUIRES_READMISSION"),
+    ("resuming_invalid", "QUOTA_RESUME_ALREADY_STARTED"),
+    ("both", "QUOTA_RESUME_REQUIRES_READMISSION"),
+    ("quota_wait", "QUOTA_RESUME_REQUIRES_READMISSION"),
+])
+def test_single_resume_projection_after_reopen(tmp_path, scenario, reason):
+    from types import SimpleNamespace
+    from reverse_agent.platform_v1.artifact_handoff import freeze_handoff_contract
+
+    path = tmp_path / "journal.sqlite3"
     store = TaskStore(path)
     task = store.create_task(
-        title="same interrupted task",
-        executor_kind="deterministic_fixture",
-        orchestration_mode="single",
+        title="Interrupted", executor_kind="opencode" if scenario == "sequential" else "deterministic_fixture",
+        orchestration_mode="sequential_team" if scenario == "sequential" else "single",
     )
+    kind = scenario.split("_")[0]
+    if kind in {"review", "validation", "ordinary"}:
+        plan = SimpleNamespace(id="T2", kind=kind, agent_role="reviewer" if kind == "review" else "worker",
+                               artifact_input={"plan_task_id": "T1"},
+                               capability="execute_task" if kind == "ordinary" else "validate_task")
+        goal = SimpleNamespace(id="G", revision=1, artifact_digest="a" * 64, tasks=[])
+        freeze_handoff_contract(store, task, goal=goal, plan_task=plan, base_commit="b" * 40)
+    if kind == "malformed" or scenario.endswith("_invalid"):
+        store._bind_artifact_evidence(task.id, category="ArtifactContract",
+                                      label="approved_goal_artifact", document={"version": 99})
     lease = store._acquire_durable_lease(
-        task_id=task.id, execution_id=task.execution_id, lease_owner="worker",
-        expiry_ms=60_000,
+        task_id=task.id, execution_id=task.execution_id, lease_owner="worker", expiry_ms=60_000,
     )
     store._accept_checkpoint(lease.run_id, "PRE_PLANNER", "", 1, lease.owner, lease.epoch)
     store.set_state(task.id, "RUNNING")
-    if scenario != "no_receipt":
-        # Match the recorded wire value independently of the projection helper.
-        work = "other-role" if scenario == "unrelated_pending" else "single-exec"
-        execution = "old-execution" if scenario == "old_execution_pending" else task.execution_id
-        receipt = store._record_external_operation(
-            operation_key=f"{work}-{task.id}",
-            idempotency_key=f"{work}-{task.id}-{execution}",
-            request_digest="synthetic-call",
+    if scenario not in {"no_receipt", "review", "validation", "malformed", "other_run_quota"}:
+        # Independent wire value, deliberately different digest.
+        key = f"single-exec-{task.id}-{task.execution_id}"
+        if scenario == "other_role":
+            key = f"role-{task.id}-{task.execution_id}"
+        elif scenario == "other_execution":
+            key = f"single-exec-{task.id}-old"
+        elif scenario == "quota_suffix":
+            key += "-quota-saved"
+        op = store._record_external_operation(
+            operation_key="prior", idempotency_key=key, request_digest="different",
             run_id=lease.run_id, task_id=task.id, owner=lease.owner, epoch=lease.epoch,
         )
-        if scenario == "matching_success":
+        if scenario in {"success", "reconciled"}:
             store._reconcile_external_operation(
-                operation_id=receipt.operation_id, external_operation_id="settled-fixture",
-                result_state="success", run_id=lease.run_id, owner=lease.owner, epoch=lease.epoch,
+                operation_id=op.operation_id, external_operation_id="prior",
+                result_state="success" if scenario == "success" else "failure",
+                run_id=lease.run_id, owner=lease.owner, epoch=lease.epoch,
             )
+        elif scenario == "unknown":
+            store._conn.execute("UPDATE durable_external_operations SET state='OTHER'")
+        elif scenario == "duplicates":
+            store._conn.execute(
+                "INSERT INTO durable_external_operations "
+                "SELECT 'duplicate', run_id, task_id, operation_key, idempotency_key, 'another', "
+                "state, external_operation_id, result_state, created_at, updated_at FROM durable_external_operations")
     if scenario == "post_planner":
         store._accept_checkpoint(lease.run_id, "POST_PLANNER", "saved", 1, lease.owner, lease.epoch)
-    if scenario == "completed_task":
+    if scenario == "completed":
         store.set_state(task.id, "VALIDATING")
         store.set_state(task.id, "READY_FOR_REVIEW_FIXTURE")
+    store._conn.commit()
     store._conn.close()
 
     store = TaskStore(path)
     try:
-        if scenario != "completed_task":
+        if scenario != "completed":
             store._reconcile_expired_runs(now_ms=lease.expiry_ms + 1, max_age_ms=1000)
             assert store.get_task(task.id).status == "INTERRUPTED"
-        if scenario in {"quota_paused", "quota_resuming"}:
-            store._conn.execute(
-                "INSERT INTO quota_partial_checkpoints VALUES (?, ?, ?, ?, '{}')",
-                ("quota-fixture", lease.run_id, lease.epoch, scenario.removeprefix("quota_").upper()),
-            )
+        if scenario in {"historical", "other_run_quota"}:
+            other = store.create_task(title="Older run", executor_kind="deterministic_fixture")
+            old = store._acquire_durable_lease(task_id=other.id, execution_id=other.execution_id, lease_owner="old")
+            if scenario == "historical":
+                store._conn.execute("UPDATE durable_external_operations SET run_id=?, task_id=?", (old.run_id, other.id))
+            else:
+                store._conn.execute("INSERT INTO quota_partial_checkpoints VALUES ('old', ?, 1, 'PAUSED', '{}')",
+                                    (old.run_id,))
+        if scenario == "stale_run":
+            store._conn.execute("UPDATE durable_runs SET execution_id='stale'")
+        if scenario == "quota_wait":
+            store._conn.execute("UPDATE durable_runs SET recovery_classification='quota_wait'")
+        for state in ("RESUMING", "PAUSED"):
+            if scenario in {"both", state.lower() + "_invalid"}:
+                store._conn.execute("INSERT INTO quota_partial_checkpoints VALUES (?, ?, ?, ?, '{}')",
+                                    (state, lease.run_id, lease.epoch, state))
+        store._conn.commit()
         model = RunReadModel(store=store, control_store=PlatformControlStore(store))
         store._conn.execute("PRAGMA query_only=ON")
         statements = []
         store._conn.set_trace_callback(statements.append)
         before = store._conn.total_changes
-        run = model.run_detail(task.id)
-        assert run["task_id"] == task.id
-        if scenario != "completed_task":
-            assert run["status"] == "INTERRUPTED"
+        detail = model.run_detail(task.id)
         assert store._conn.total_changes == before
         assert statements and all(stmt.lstrip().upper().startswith("SELECT ") for stmt in statements)
-        assert run["controls"]["resume"] == {
-            "action": "RESUME",
-            "scope": "DURABLE_RECOVERY",
-            "availability": availability,
-            "reason_code": reason,
+        assert detail["controls"]["resume"] == {
+            "action": "RESUME", "scope": "DURABLE_RECOVERY",
+            "availability": "UNAVAILABLE" if reason else "AVAILABLE",
+            "reason_code": reason or "INTERRUPTED_DURABLE_READY",
         }
+        if scenario == "pending":
+            store._conn.set_trace_callback(None)
+            for table, index in (
+                ("durable_external_operations", "idx_external_operations_idempotency_key"),
+                ("quota_partial_checkpoints", "idx_quota_partial_run_state"),
+            ):
+                sql = next(q for q in statements if q.startswith(f"SELECT 1 FROM {table} WHERE"))
+                plan = store._conn.execute("EXPLAIN QUERY PLAN " + sql).fetchone()[3]
+                assert "SEARCH" in plan and index in plan
+                assert any(row[1] == index and not row[2] for row in store._conn.execute(f"PRAGMA index_list({table})"))
     finally:
         store._conn.close()
+
 
 def test_structured_activity_allowlist_never_returns_raw_metadata_or_log(read_model) -> None:
     model, store, _ = read_model
@@ -1167,3 +1221,157 @@ def test_zero_cost_requires_every_counter_to_be_measured_zero(read_model, field)
         assert summary["cost_coverage"] == "unknown"
         assert summary["total_token_units"] == (value or 0)
         assert getattr(store.list_usage_observations(task.id)[0], field) == value
+
+
+@pytest.mark.parametrize(
+    "priced,review_status", [(True, "OBSERVED"), (False, "OBSERVED"), (True, "PARTIAL")],
+)
+def test_run_keeps_reused_thread_source_records_separate(read_model, priced, review_status):
+    from reverse_agent.platform_v1.real_settlement import reconcile_task_usage_from_magpie
+
+    model, store, _ = read_model
+    old = store.create_task(title="Earlier turn", executor_kind="codex", binding_ref="fixture")
+    new = store.create_task(title="Resumed turn", executor_kind="codex", binding_ref="fixture")
+    for task in (old, new):
+        store.add_event(
+            task.id, event_type="EXECUTOR_COMPLETED", title="done",
+            metadata={
+                "agent_session_id": "shared-native-thread",
+                **({"prior_session_usage_deducted": True} if task == new else {}),
+            },
+        )
+        store.append_usage_observation(
+            task.id, observation_id=f"native-{task.id}", execution_id=task.execution_id,
+            role="executor", model_id="fixture", provider_id="fixture", source_kind="native_summary",
+            source_id=f"opaque-native-{task.id}", status="PARTIAL",
+            input_units=100, output_units=20, cache_read_units=20,
+        )
+    # Only the prior turn reported a gateway request. Its counters happen to
+    # match the new turn's native delta, and the upstream thread was reused.
+    prior_gateway_row = {
+        "rid": "earlier-request", "session": "shared-native-thread", "t_epoch": 1,
+        "input": 100, "output": 20, "cache_read": 20, "cache_write": 0, "reasoning": 0,
+        "priced": priced, "cost_usd": 0.005 if priced else None,
+    }
+    result = reconcile_task_usage_from_magpie(store, new, env={}, usage_rows=[prior_gateway_row])
+    assert result["status"] == "reconciled"
+    # Preserve an actually separate paid reviewer on the same execution.
+    store.append_usage_observation(
+        new.id, observation_id="independent-review", execution_id=new.execution_id,
+        role="reviewer", model_id="fixture", provider_id="fixture", source_kind="assistant_message",
+        source_id="different-request", status=review_status, input_units=10, output_units=10,
+        cache_read_units=0, cache_write_units=0,
+        reasoning_units=0 if review_status == "OBSERVED" else None, cost_micro_units=2000,
+    )
+    raw = store.list_usage_observations(new.id)
+    before = store._conn.total_changes
+    detail = model.run_detail(new.id)
+    usage = detail["usage"]
+    listed = {row["task_id"]: row["usage"] for row in model.list_runs()["runs"]}
+    assert listed[new.id] == usage
+    assert usage["status"] == "USAGE_UNKNOWN"
+    assert usage["cost_coverage"] == "unknown"
+    assert usage["total_token_units"] is None and usage["cost_micro_units"] is None
+    assert usage["input_units"] is None and usage["per_role"] == []
+    assert usage["observation_count"] == usage["unknown_observation_count"] == len(raw) == 3
+    assert set(usage["provenance_ids"]) == {obs.id for obs in raw}
+    evidence = detail["usage_evidence"]
+    assert evidence["state"] == "USAGE_UNRECONCILED" and evidence["positive_token_units"] is None
+    assert evidence["task_usage_records"] == 3
+    assert evidence["confirmed_numeric_records"] == (2 if review_status == "OBSERVED" else 1)
+    sources = {item["source"]: item["usage"] for item in usage["unreconciled_sources"]}
+    assert sources["native_summary"]["total_token_units"] == 140
+    assert sources["native_summary"]["cost_coverage"] == "unknown"
+    assert sources["magpie_measured"]["total_token_units"] == 140
+    assert sources["magpie_measured"]["cost_coverage"] == ("observed" if priced else "unknown")
+    assert sources["magpie_measured"]["cost_micro_units"] == (5000 if priced else 0)
+    assert sources["other"]["total_token_units"] == 20
+    assert sources["other"]["cost_micro_units"] == 2000
+    assert sources["other"]["per_role"][0]["role"] == "reviewer"
+    assert sources["other"]["cost_coverage"] == ("observed" if review_status == "OBSERVED" else "partial")
+    for breakdown in sources.values():
+        assert "provenance_ids" not in breakdown
+        assert all("provenance_ids" not in role for role in breakdown["per_role"])
+    assert "earlier-request" not in json.dumps(usage) and "shared-native-thread" not in json.dumps(usage)
+    assert store.list_usage_observations(new.id) == raw and store._conn.total_changes == before
+    assert store.usage_summary(new.id)["total_token_units"] == 300
+    assert listed[old.id]["total_token_units"] == 140
+    assert listed[old.id]["cost_coverage"] == "unknown"
+
+
+@pytest.mark.parametrize("case,tokens", [("gateway-only", 140), ("different-execution", 160), ("reviewer", 160)])
+def test_run_keeps_normal_totals_without_overlapping_executor_sources(read_model, case, tokens):
+    model, store, _ = read_model
+    task = store.create_task(title="separate observations", executor_kind="codex", binding_ref="fixture")
+    store.append_usage_observation(
+        task.id, observation_id="gateway", execution_id=task.execution_id, role="executor",
+        model_id="fixture", provider_id="fixture", source_kind="magpie_measured", source_id="opaque-gateway",
+        status="OBSERVED", input_units=100, output_units=20, cache_read_units=20,
+        cache_write_units=0, reasoning_units=0, cost_micro_units=5000,
+    )
+    if case != "gateway-only":
+        store.append_usage_observation(
+            task.id, observation_id="different", execution_id=(
+                task.execution_id if case == "reviewer" else "different-attempt"
+            ), role="reviewer" if case == "reviewer" else "executor",
+            model_id="fixture", provider_id="fixture", source_kind="native_summary", source_id="opaque-native",
+            status="OBSERVED", input_units=10, output_units=10, cache_read_units=0,
+            cache_write_units=0, reasoning_units=0, cost_micro_units=2000,
+        )
+    usage = model.run_detail(task.id)["usage"]
+    assert "unreconciled_sources" not in usage
+    assert usage["total_token_units"] == tokens
+    assert usage["cost_micro_units"] == (5000 if case == "gateway-only" else 7000)
+    assert usage["cost_coverage"] == "observed"
+
+
+def test_generic_progress_stop_and_unknown_are_not_completion_in_runs_or_goal_timeline(read_model):
+    """Reproduce real native/landing progress shapes and an older fenced extension."""
+    model, store, control = read_model
+    goal, task = _seed_goal_with_task(control, store, "event-truth")
+    lease = store._acquire_durable_lease(
+        task_id=task.id, execution_id=task.execution_id, lease_owner="legacy-fenced",
+    )
+    store.transition_to(task.id, "RUNNING")
+    rows = [
+        ("EXECUTOR_PROGRESS", "Codex", "Read source", {"executor_kind": "codex", "event": {"text": "Read source"}}, "DIAGNOSTIC", "UNKNOWN"),
+        ("EXECUTOR_PROGRESS", "Claude Code", "Observe activity", {"executor_kind": "claude_code", "event": {"text": "Observe activity"}}, "DIAGNOSTIC", "UNKNOWN"),
+        ("EXECUTOR_PROGRESS", "Landing review parked", "", {"reason": "review_denied_by_window"}, "DIAGNOSTIC", "UNKNOWN"),
+        ("EXECUTOR_PROGRESS", "Contradictory progress", "", {"activity_kind": "AGENT_COMPLETED", "status": "COMPLETED"}, "DIAGNOSTIC", "UNKNOWN"),
+        ("EXECUTOR_PROGRESS", "OpenCode", "Reading", {"activity_kind": "READ", "progress_kind": "tool"}, "READ", "UNKNOWN"),
+        ("EXECUTOR_PROGRESS", "OpenCode Server", "Observed session-bound OpenCode stream progress", {"progress_kind": "stream"}, "DIAGNOSTIC", "UNKNOWN"),
+        ("DESKTOP_STOP_REQUESTED", "Stop and retain changes", "", {}, "DIAGNOSTIC", "UNKNOWN"),
+        ("EXECUTOR_FINISHED", "Historical explicit finish", "", {}, "AGENT_COMPLETED", "COMPLETED"),
+        ("EXECUTOR_COMPLETED", "Native final response", "", {}, "AGENT_COMPLETED", "COMPLETED"),
+        ("VALIDATED", "Validation", "", {"validation_exit_code": 0}, "VERIFY", "PASS"),
+    ]
+    observed = {}
+    for code, title, description, metadata, category, status in rows:
+        event = store.add_event(task.id, event_type=code, title=title, description=description, metadata=metadata)
+        observed[event.id] = (code, category, status)
+    # A prior durable writer could persist an arbitrary string as a type.
+    for raw in ("FUTURE_EXTENSION", " EXECUTOR_FINISHED ", ""):
+        event = store._fenced_add_event(
+            lease.run_id, task.id, event_type=raw, title="Unknown historical event",
+            metadata={"activity_kind": "AGENT_COMPLETED", "status": "COMPLETED"},
+            owner=lease.owner, epoch=lease.epoch,
+        )
+        observed[event.id] = ("UNKNOWN", "DIAGNOSTIC", "UNKNOWN")
+    before = store._conn.total_changes
+    snapshot = {"id": goal.id, "status": "RUNNING", "task_links": [
+        {"plan_task_id": "T001", "task_id": task.id, "status": "RUNNING"},
+    ]}
+    detail = model.run_detail(task.id)
+    attempt = model.goal_timeline(snapshot)["steps"][0]["attempts"][0]
+    for projected in (detail["events"], attempt["events"]):
+        by_id = {row["id"]: row for row in projected}
+        assert {event_id: (by_id[event_id]["type"], by_id[event_id]["category"], by_id[event_id]["status"])
+                for event_id in observed} == observed
+        assert any(row["title"] == "Landing review parked" for row in projected)
+        assert any(row["title"] == "Codex" and row["description"] == "Read source" for row in projected)
+        assert any(row["title"] == "Desktop stop requested" for row in projected)
+    assert detail["status"] == attempt["status"] == "RUNNING"
+    assert store._conn.total_changes == before  # read models do not rewrite historical data
+    assert [event.type for event in store.get_events(task.id)][-3:] == [
+        "FUTURE_EXTENSION", " EXECUTOR_FINISHED ", "",
+    ]

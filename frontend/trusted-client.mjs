@@ -33,12 +33,18 @@ export async function forwardTaskRequest(request, config, { timeout } = {}) {
   if (url.origin !== config.api || frame.origin !== config.frontend
       || url.username || url.password || url.hash || !url.pathname.startsWith('/api/')
       || !['GET', 'POST', 'OPTIONS'].includes(request.method)) throw new Error('client_request_denied');
-  const isLocalDelivery = request.method === 'POST' && /^\/api\/tasks\/[^/]+\/deliver-local$/.test(url.pathname);
+  const isLocalDelivery = request.method === 'POST' && /^\/api\/tasks\/[^/]+\/(deliver-local|export-local|delivery-recovery)$/.test(url.pathname);
   // Activation can legitimately take tens of seconds while the host rereads
   // the scope; a premature client timeout loses the acknowledgement and
   // invites a duplicate Start. Bound it finitely, above the ordinary 10s.
-  const isActivation = request.method === 'POST' && url.pathname === '/api/owner-window/activate';
-  const timeoutMs = timeout ?? (isLocalDelivery ? 310_000 : isActivation ? 120_000 : 10_000);
+  const isWindowRequest = request.method === 'POST' && /^\/api\/owner-window\/(request|preflight|activate)$/.test(url.pathname);
+  // The user can spend up to three minutes in the native folder dialog.
+  const isPicker = request.method === 'POST' && url.pathname === '/api/projects/choose-local';
+  // A catalog check can run for 600s. Leave time for Git and the final receipt.
+  const isAssistant = request.method === 'POST' && /^\/api\/desktop-assistants\/(codex|claude_code)$/.test(url.pathname);
+  const isApp = request.method === 'POST' && (url.pathname === '/api/projects/create-app'
+    || /^\/api\/tasks\/[^/]+\/preview-local$/.test(url.pathname));
+  const timeoutMs = timeout ?? (isLocalDelivery ? 660_000 : isApp ? 45_000 : isPicker ? 210_000 : isWindowRequest ? 120_000 : isAssistant ? 35_000 : 10_000);
   const body = request.body == null ? Buffer.alloc(0) : Buffer.from(request.body);
   if (body.length > REQUEST_LIMIT) throw new Error('client_request_too_large');
   const type = request.headers?.['content-type'] ?? request.headers?.['Content-Type'];
@@ -88,13 +94,53 @@ export async function forwardTaskRequest(request, config, { timeout } = {}) {
   });
 }
 
-export async function handleRoute(route, config) {
+// The trial has no opener, cookies, task API forwarding or model access.
+// Its single document is fulfilled locally. Never navigate to a project path.
+export async function openPreview(browser, html, viewport = null, focus = true) {
+  const context = await browser.newContext({
+    offline: true, serviceWorkers: 'block', acceptDownloads: false, viewport,
+  });
+  const url = 'https://preview.nerelan.invalid/';
+  const policy = "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; base-uri 'none'; form-action 'none'";
+  try {
+    const page = await context.newPage();
+    let served = false;
+    await context.route('**/*', async route => {
+      const req = route.request();
+      if (!served && req.url() === url && req.isNavigationRequest() && req.frame() === page.mainFrame()) {
+        served = true;
+        await route.fulfill({
+          status: 200, contentType: 'text/html; charset=utf-8', body: html,
+          headers: { 'Content-Security-Policy': policy, 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer' },
+        });
+      } else await route.abort();
+    });
+    page.once('close', () => { void context.close().catch(() => {}); });
+    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: 8000 });
+    if (!served) throw new Error('preview_unavailable');
+    if (focus) await page.bringToFront();
+    return page;
+  } catch {
+    await context.close().catch(() => {});
+    throw new Error('preview_unavailable');
+  }
+}
+
+export async function handleRoute(route, config, browser) {
   try {
     const request = route.request();
     const response = await forwardTaskRequest({
       url: request.url(), method: request.method(), headers: request.headers(),
       body: request.postDataBuffer(), frameUrl: request.frame().url(),
     }, config);
+    if (request.method() === 'POST' && response.status === 200
+        && /^\/api\/tasks\/[^/]+\/preview-local$/.test(new URL(request.url()).pathname)) {
+      const { task_id, commit_sha, html } = JSON.parse(response.body.toString('utf8'));
+      if (!browser || typeof html !== 'string' || !html || !/^[a-f0-9]{40}$/.test(commit_sha)
+          || request.frame().parentFrame()) throw new Error('preview_unavailable');
+      await openPreview(browser, html);
+      response.body = Buffer.from(JSON.stringify({ task_id, commit_sha, opened: true }));
+    }
     await route.fulfill(response);
   } catch {
     await route.fulfill({
@@ -158,7 +204,7 @@ async function runClient() {
     browser = await chromium.launch({ headless: false, ...(process.platform === 'win32' ? { channel: 'msedge' } : {}) });
     if (stopped) return;
     const context = await browser.newContext({ serviceWorkers: 'block', viewport: null });
-    await context.route((url) => url.origin === config.api, (route) => handleRoute(route, config));
+    await context.route((url) => url.origin === config.api, (route) => handleRoute(route, config, browser));
     const page = await context.newPage();
     // Closing the supported frontend page can leave Chromium connected with no
     // windows. That page's lifetime, not only the browser connection, bounds

@@ -1,0 +1,311 @@
+/* The execution strip is one continuous, purpose-built view, not a set of KPI
+   widgets. Keep semantic status colors in the existing product palette. */
+.goal-execution-track {
+  border: 1px solid var(--ra-border);
+  border-radius: 12px;
+  background: var(--ra-light);
+  padding: 20px;
+  margin: 0 0 8px;
+  min-width: 0;
+}
+.goal-execution-track .track-heading {
+  display: flex; justify-content: space-between; align-items: flex-start;
+  gap: 12px; flex-wrap: wrap; margin-bottom: 16px;
+}
+.goal-execution-track .track-heading-label { display: flex; gap: 12px; align-items: center; }
+.goal-execution-track .track-mark {
+  display: grid; place-items: center; width: 38px; height: 38px;
+  border-radius: 8px; border: 1px solid var(--ra-border-strong); color: var(--ra-text);
+  background: var(--ra-input); flex: none;
+}
+.goal-execution-track .track-heading h2 { font-size: 18px; line-height: 24px; font-weight: 550; color: var(--ra-text); }
+.goal-execution-track .track-heading p { font-size: 12px; line-height: 19px; color: var(--ra-text-tertiary); }
+.goal-execution-track .track-summary { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; font-size: 12px; line-height: 24px; color: var(--ra-text-secondary); }
+.goal-execution-track .track-summary-live { color: var(--ra-accent); font-weight: 600; display: inline-flex; gap: 5px; align-items: center; }
+.goal-execution-track .track-rail {
+  display: grid; grid-auto-flow: column; grid-auto-columns: minmax(200px,1fr);
+  list-style: none; overflow-x: auto; padding: 6px 0 5px; gap: 0;
+  scrollbar-width: thin; scrollbar-color: var(--ra-border-strong) transparent;
+}
+.goal-execution-track .track-segment {
+  --track-tone: var(--ra-text-tertiary);
+  min-width: 0; max-width: 100%; padding: 0 10px 0 0; position: relative;
+  display: flex; flex-direction: column;
+}
+.goal-execution-track .track-segment[data-tone="running"] { --track-tone: var(--ra-accent); }
+.goal-execution-track .track-segment[data-tone="stopped"] { --track-tone: var(--ra-status-error); }
+.goal-execution-track .track-segment[data-tone="done"] { --track-tone: var(--ra-status-warning); }
+.goal-execution-track .track-segment[data-tone="demo"] { --track-tone: var(--ra-text-secondary); }
+.goal-execution-track .track-segment:last-child { padding-right: 0; }
+.goal-execution-track .track-station {
+  display: flex; align-items: center; gap: 10px; position: relative; margin: 0 0 8px;
+  height: 36px; color: var(--track-tone); padding-left: 10px;
+}
+.goal-execution-track .track-station::before {
+  content:""; position:absolute; left: 0; right:-10px; top:50%; height: 1px; background: var(--ra-border-strong);
+}
+.goal-execution-track .track-segment:last-child .track-station::before { right: 0; }
+.goal-execution-track .track-dot {
+  position: relative; display: grid; place-items: center; width: 28px; height: 28px;
+  border: 1px solid currentColor; border-radius: 50%; background: var(--ra-input);
+  z-index: 1; flex: none;
+}
+.goal-execution-track .track-number {
+  position: relative; z-index: 1; background: var(--ra-light); padding: 0 6px;
+  font-size: 15px; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-weight: 600; letter-spacing: -.03em;
+}
+.goal-execution-track .track-body {
+  flex: 1; min-height: 152px; min-width: 0;
+  display: flex; flex-direction: column; gap: 5px; padding: 12px 12px 10px;
+  border-top: 2px solid var(--ra-border-strong);
+  background: var(--ra-input); border-radius: 0 0 7px 7px;
+}
+.goal-execution-track [data-tone="running"] .track-body, .goal-execution-track [data-tone="stopped"] .track-body { border-top-color: var(--track-tone); }
+.goal-execution-track [data-live="true"] .track-body {
+  background: color-mix(in srgb, var(--ra-accent) 7%, var(--ra-input));
+}
+.goal-execution-track .track-state { font-size: 11px; line-height: 18px; font-weight: 600; color: var(--track-tone); display: flex; flex-wrap: wrap; gap: 5px 8px; justify-content: space-between; }
+.goal-execution-track .track-body h3 { font-size: 15px; font-weight: 550; line-height: 20px; color: var(--ra-text); overflow-wrap: anywhere; }
+.goal-execution-track .track-agent { font-size: 12px; line-height: 20px; color: var(--ra-text-secondary); overflow-wrap: anywhere; }
+.goal-execution-track .track-observation {
+  font-size: 12px; line-height: 18px; color: var(--ra-text-secondary); margin-top: 3px; overflow-wrap: anywhere;
+  min-width: 0;
+}
+.goal-execution-track .track-observation span { display: block; }
+.goal-execution-track .track-observation span:first-child { font-weight: 550; color: var(--ra-text); }
+.goal-execution-track .track-observation span:nth-child(2) { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; color: var(--ra-text-tertiary); }
+.goal-execution-track .track-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-top: auto; padding-top: 7px; font-size: 12px; }
+.goal-execution-track .track-actions a { display: inline-flex; align-items: center; gap: 3px; color: var(--ra-text-secondary); text-decoration: none; }
+.goal-execution-track .track-actions a:hover { color: var(--ra-accent); text-decoration: underline; }
+.goal-execution-track .track-empty { color: var(--ra-text-tertiary); font-size: 14px; padding: 8px 0; }
+@media (max-width: 767px) {
+  .goal-execution-track { padding: 12px; }
+  .goal-execution-track .track-rail { grid-auto-columns: minmax(175px,1fr); }
+}
+
+/* The dependency map is a real plan DAG, never a simulated agent interaction
+   graph. The plan can branch and join; only actual active observations move. */
+.goal-execution-track .track-view-options {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  flex-wrap: wrap; margin-bottom: 12px; color: var(--ra-text-tertiary); font-size: 12px;
+}
+.goal-execution-track .track-view-options [role="group"] {
+  display: inline-flex; gap: 2px; border: 1px solid var(--ra-border); border-radius: 7px; padding: 2px; background: var(--ra-input);
+}
+.goal-execution-track .track-view-options button {
+  display: inline-flex; align-items: center; min-height: 30px; gap: 4px; border-radius: 5px; padding: 0 9px; color: var(--ra-text-tertiary); cursor: pointer;
+}
+.goal-execution-track .track-view-options button[aria-pressed="true"] {
+  color: var(--ra-text); background: var(--ra-tertiary); font-weight: 600;
+}
+.goal-execution-track .track-graph-scroll {
+  overflow-x: auto; scrollbar-width: thin; scrollbar-color: var(--ra-border-strong) transparent;
+  padding-block: 6px; outline-offset: 2px;
+}
+.goal-execution-track .track-graph { position: relative; margin-inline: auto; max-width: none; }
+.goal-execution-track .track-edges {
+  position: absolute; top: 0; left: 0; color: var(--ra-border-strong); pointer-events: none;
+}
+.goal-execution-track .track-graph-node {
+  position: absolute; margin: 0; padding: 0; border-radius: 9px;
+  border: 1px solid var(--ra-border-strong); background: var(--ra-input);
+}
+.goal-execution-track .track-graph-node[data-live="true"] {
+  border-color: var(--ra-accent); box-shadow: 0 0 0 2px color-mix(in srgb,var(--ra-accent) 7%,transparent);
+}
+.goal-execution-track .track-graph-node .track-station {
+  padding: 8px 12px 0; margin: 0; height: 40px; flex: none;
+}
+.goal-execution-track .track-graph-node .track-station::before { display: none; }
+.goal-execution-track .track-graph-node .track-number { background: transparent; }
+.goal-execution-track .track-graph-node .track-body {
+  min-height: 0; border-top: 0; padding-top: 8px; border-radius: 0 0 8px 8px;
+}
+.goal-execution-track .track-graph-node .track-body h3 {
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;
+}
+.goal-execution-track .track-graph-node .track-agent {
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.goal-execution-track .track-graph-node .track-observation {
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;
+}
+.goal-execution-track .track-collapse {
+  display: inline-grid; place-items: center; width: 32px; height: 32px;
+  border-radius: 6px; color: var(--ra-text-secondary); cursor: pointer;
+}
+.goal-execution-track .track-collapse:hover { color: var(--ra-text); background: var(--ra-tertiary); }
+.goal-execution-track .track-fallback-note {
+  font-size: 12px; line-height: 20px; margin-bottom: 8px; color: var(--ra-text-tertiary);
+}
+.goal-execution-track .track-graph-node .track-state { flex-wrap: nowrap; }
+.goal-execution-track .track-graph-node .track-state span:first-child {
+  white-space: nowrap; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+}
+.goal-execution-track .track-graph-node .track-state span:nth-child(2) { flex: none; }
+.goal-execution-track .track-graph-node .track-actions { flex-shrink: 0; }
+.goal-execution-track .track-heading {
+  position: sticky; top: 0; z-index: 4; background: var(--ra-light);
+}
+@media (min-width: 768px) and (max-width: 1100px) {
+  [data-testid="goal-execution-stage"] { max-height: 54vh; }
+}
+
+/* Alternate "ink stage": a focused execution surface within the paper shell.
+   It has its own local contrast palette, not a theme setting or fake state.
+   The original selected accent is inherited before tinting for the dark stage. */
+.goal-execution-track { --track-stage-source-accent: var(--ra-accent); }
+.goal-execution-track .track-graph-scroll {
+  --ra-input: #272824;
+  --ra-light: #232420;
+  --ra-text: #f0eee8;
+  --ra-text-secondary: #d2cfc6;
+  --ra-text-tertiary: #b7b3a8;
+  --ra-border: #444640;
+  --ra-border-strong: #777a70;
+  --ra-tertiary: #373933;
+  --ra-accent: color-mix(in srgb, var(--track-stage-source-accent) 48%, #f4efe3);
+  --ra-status-warning: #e2bd73;
+  --ra-status-error: #f28d7e;
+  background: #1e201d;
+  color: var(--ra-text);
+  border: 1px solid #3c3e38;
+  border-radius: 11px;
+  padding: 14px;
+}
+.goal-execution-track .track-graph-scroll .track-graph-node {
+  background: var(--ra-input);
+  border-color: #5c5e55;
+  box-shadow: 0 2px 6px rgb(0 0 0 / .20);
+}
+.goal-execution-track .track-graph-scroll .track-graph-node[data-tone="waiting"] {
+  border-style: dashed;
+}
+.goal-execution-track .track-graph-scroll .track-graph-node[data-live="true"] {
+  border-color: var(--ra-accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb,var(--ra-accent) 23%,transparent), 0 6px 16px rgb(0 0 0 / .22);
+}
+.goal-execution-track .track-graph-scroll .track-edges {
+  color: var(--ra-border-strong);
+}
+.goal-execution-track .track-graph-scroll .track-graph-node .track-actions a { color: var(--ra-text-secondary); }
+.goal-execution-track .track-graph-scroll .track-graph-node .track-actions a:hover { color: var(--ra-accent); }
+/* Compact execution stage: topological timing-like lanes, not giant cards.
+   Static status remains readable; motion marks observed transitions only. */
+.goal-execution-track[data-view="map"] { padding: 12px; }
+.goal-execution-track[data-view="map"] .track-heading { margin-bottom: 7px; }
+.goal-execution-track[data-view="map"] .track-mark { width: 34px; height: 34px; }
+.goal-execution-track[data-view="map"] .track-heading h2 { font-size: 17px; line-height: 21px; }
+.goal-execution-track[data-view="map"] .track-heading p { line-height: 16px; }
+.goal-execution-track[data-view="map"] .track-view-options { margin-bottom: 6px; }
+.goal-execution-track .track-graph-scroll[data-map-layout="compact"] {
+  padding: 8px;
+  border-radius: 9px;
+  /* The existing document color-scheme follows the user's explicit or system
+     theme. The ink is warmer and lighter on paper, still dark in dark mode. */
+  --track-stage-bg: light-dark(#514c43, #1b201e);
+  --track-stage-station: light-dark(#49453d, #222923);
+  --track-stage-edge: light-dark(#c5bdb0, #9da497);
+  --track-stage-ruler: light-dark(#e5ded0, #b7bcb2);
+  --track-stage-divider: light-dark(#a49b8b, #777e73);
+  --ra-input: var(--track-stage-station);
+  --ra-light: var(--track-stage-bg);
+  --ra-text: light-dark(#fff7ea, #f0eee8);
+  --ra-text-secondary: light-dark(#e9e2d5, #d2cfc6);
+  --ra-text-tertiary: light-dark(#d8d0bf, #b7b3a8);
+  --ra-accent: color-mix(in srgb, var(--track-stage-source-accent) 20%, #fff1d8);
+  --ra-status-warning: light-dark(#ffe0a2, #e2bd73);
+  --ra-status-error: light-dark(#ffcfbf, #f28d7e);
+  border-color: light-dark(#736d62, #3c3e38);
+  background-color: var(--track-stage-bg);
+  scrollbar-color: var(--track-stage-divider) transparent;
+}
+.goal-execution-track .track-map-ruler {
+  position: absolute; top: 0; height: 18px;
+  font-size: 10px; letter-spacing: .07em; color: var(--track-stage-ruler);
+  border-bottom: 1px solid rgb(204 209 194 / .18);
+  font-variant-numeric: tabular-nums;
+}
+.goal-execution-track .track-graph-scroll[data-map-layout="compact"] .track-edges { color: var(--track-stage-edge); }
+.goal-execution-track .track-graph-scroll[data-map-layout="compact"] .track-graph-node {
+  display: grid; grid-template-rows: 24px 18px 14px minmax(15px,1fr) 24px;
+  align-content: start; gap: 0; padding: 3px 7px 3px 8px;
+  border: 0; border-left: 1px solid var(--track-stage-divider); border-radius: 0 5px 5px 0;
+  background: transparent; box-shadow: none;
+}
+.goal-execution-track .track-graph-scroll[data-map-layout="compact"] .track-graph-node[data-tone="waiting"] {
+  border-left-style: dashed; border-left-color:var(--track-stage-divider);
+}
+.goal-execution-track .track-graph-scroll[data-map-layout="compact"] .track-graph-node[data-tone="stopped"] {
+  border-left-color:var(--track-tone);
+}
+.goal-execution-track .track-graph-scroll[data-map-layout="compact"] .track-graph-node[data-live="true"] {
+  border-left: 2px solid var(--track-tone);
+  background: linear-gradient(90deg,color-mix(in srgb,var(--ra-accent) 7%,transparent),transparent 95%);
+  box-shadow: none; padding-left: 7px;
+}
+.goal-execution-track .track-compact-head {
+  min-width:0; display:flex; align-items:center; gap:6px;
+}
+.goal-execution-track .track-compact-head .track-dot {
+  width:24px; height:24px; color:var(--track-tone); background:var(--track-stage-station);
+}
+.goal-execution-track .track-compact-head .track-number { color:var(--track-tone); font-size:11px; padding:0; font-weight:600; }
+.goal-execution-track .track-compact-head .track-state { flex:1; min-width:0; color:var(--track-tone); gap:4px; font-size:10.5px; line-height:13px; }
+.goal-execution-track .track-graph-node > h3 {
+  font-size:14px; line-height:18px; font-weight:650; color:var(--ra-text);
+  white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+}
+.goal-execution-track .track-graph-node > .track-agent {
+  font-size:11px; line-height:14px; color:var(--ra-text-secondary);
+}
+.goal-execution-track .track-compact-observation {
+  display:flex; align-items:center; gap:4px; min-width:0;
+  font-size:11px; line-height:16px; color:var(--ra-text-secondary);
+  white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
+}
+.goal-execution-track .track-compact-event { flex:0 1 auto; max-width:38%; overflow:hidden; text-overflow:ellipsis; color:var(--ra-text); }
+.goal-execution-track .track-compact-detail { min-width:0; flex:1; overflow:hidden; text-overflow:ellipsis; }
+.goal-execution-track .track-graph-node .track-actions {
+  margin:0; padding:0; gap:4px 8px; flex-wrap:nowrap; min-width:0;
+  font-size:11px; line-height:16px;
+}
+.goal-execution-track .track-graph-node .track-actions a {
+  min-height:24px; min-width:24px; white-space:nowrap; align-items:center;
+  text-decoration: underline; text-underline-offset: 2px;
+}
+
+.goal-execution-track .track-graph-node[data-tone="stopped"] .track-compact-observation { color: var(--track-tone); }
+
+/* One-shot choreography: no mount animation, no repeating pulse, no layout
+   movement. The station enters on a new observed run; its marker closes into
+   the existing amber review state on execution completion. The real edge
+   reveals once when the declared predecessor(s) are recorded complete. */
+.goal-execution-track [data-motion="enter"] .track-dot { animation: observed-arrival .65s cubic-bezier(.2,.8,.2,1) both; }
+.goal-execution-track [data-motion="enter"] .track-state,
+.goal-execution-track [data-motion="enter"] .track-compact-observation,
+.goal-execution-track [data-motion="enter"] .track-observation { animation: observed-content .45s .12s ease-out both; }
+.goal-execution-track .track-graph-node[data-motion="enter"]::after,
+.goal-execution-track .track-graph-node[data-motion="complete"]::after {
+  content:""; position:absolute; inset:0; border-radius:0 5px 5px 0; pointer-events:none;
+  border-left:3px solid var(--track-tone);
+  background:linear-gradient(90deg,color-mix(in srgb,var(--track-tone) 23%,transparent),transparent 78%);
+  transform-origin:left center; animation:observed-station .95s ease-out both;
+}
+.goal-execution-track [data-motion="complete"] .track-dot { animation: observed-completion .65s cubic-bezier(.2,.8,.2,1) both; }
+.goal-execution-track .track-edge-reveal { color:var(--ra-accent); stroke-dasharray:100; stroke-dashoffset:100; animation: observed-prerequisite .88s cubic-bezier(.3,.8,.3,1) both; }
+@keyframes observed-arrival { 0% { transform:scale(.70); } 38% { transform:scale(1.17); } 100% { transform:scale(1); } }
+@keyframes observed-content { from { transform:translateX(-4px); opacity:.65; } to { transform:translateX(0); opacity:1; } }
+@keyframes observed-station { 0% { transform:scaleX(.12); opacity:0; } 36% { transform:scaleX(1); opacity:.90; } 100% { transform:scaleX(1); opacity:0; } }
+@keyframes observed-completion { 0% { transform:scale(1.17); box-shadow:0 0 0 4px color-mix(in srgb,var(--track-tone) 40%,transparent); } 100% { transform:scale(1); box-shadow:0 0 0 0 transparent; } }
+@keyframes observed-prerequisite { 0% { stroke-dashoffset:100; opacity:1; } 72% { stroke-dashoffset:0; opacity:1; } 100% { stroke-dashoffset:0; opacity:0; } }
+@media (prefers-reduced-motion: reduce) {
+  .goal-execution-track [data-motion] .track-dot,
+  .goal-execution-track [data-motion] .track-state,
+  .goal-execution-track [data-motion] .track-observation,
+  .goal-execution-track [data-motion] .track-compact-observation,
+  .goal-execution-track [data-motion]::after,
+  .goal-execution-track .track-edge-reveal { animation:none; }
+  .goal-execution-track [data-motion]::after,
+  .goal-execution-track .track-edge-reveal { display:none; }
+}

@@ -14,6 +14,8 @@ import pytest
 
 from reverse_agent.platform_v1 import functional_validation as fv
 from reverse_agent.platform_v1.run_store import TaskStore, TaskStoreError
+from reverse_agent.platform_v1.task_execution import TaskExecutionService
+from reverse_agent.platform_v1.task_runtime import ExecutorResult, ExecutorRouter
 
 
 def git(root, *args):
@@ -194,6 +196,73 @@ def test_failed_checks_leave_feedback_for_the_next_attempt(implementation):
     report = fv.validate_functional(store.get_task(task_id), worktree=root, base_commit=base,
                                     execution_id="run-exact")["checks"][0]["test_report"]
     assert "failures" in report or "SyntaxError" in report["output_tail"]
+
+
+@pytest.mark.parametrize(("value", "exit_code"), [(3, 1), (2, 0)], ids=["fails", "passes"])
+def test_executor_finish_does_not_substitute_for_local_validation(implementation, monkeypatch, value, exit_code):
+    root, base, store, task_id = implementation
+    monkeypatch.setenv("REVERSE_AGENT_REPO_DIR", str(root))
+    monkeypatch.delenv("REVERSE_AGENT_OPENCODE_MODEL", raising=False)
+
+    class ReportingExecutor:
+        def execute(self, task_id, store, *, workspace_root="", event_callback=None):
+            execution_id = store.get_task(task_id).execution_id
+            event_callback(task_id, {
+                "type": "WORKSPACE_READY",
+                "metadata": {"execution_id": execution_id, "workspace": str(root), "base_sha": base},
+            })
+            (root / "app.py").write_text(f"value = {value}\n", encoding="utf-8")
+            event_callback(task_id, {"type": "EXECUTOR_PROGRESS", "title": "Adapter progress"})
+            event_callback(task_id, {
+                "type": "EXECUTOR_FINISHED",
+                "title": "Adapter process finished",
+                "metadata": {"execution_id": execution_id, "exit_code": 0},
+            })
+            assert store.get_task(task_id).status == "RUNNING"
+            return ExecutorResult(
+                success=True,
+                process_exit_code=0,
+                validation_exit_code=0,
+                validation_command_id="git_diff_check",
+                validation_output_digest="",
+                validation_output_summary="",
+                workspace=str(root),
+                execution_id=execution_id,
+                changed_files=[{"path": "app.py"}],
+            )
+
+    router = ExecutorRouter()
+    router.replace("opencode", lambda **_: ReportingExecutor())
+    service = TaskExecutionService(store=store, router=router)
+    outcome = service.execute(task_id, workspace_root=str(root.parent / "workspaces"))
+
+    reopened = TaskStore(store.db_path)
+    try:
+        persisted = reopened.get_task(task_id)
+        events = reopened.get_events(task_id)
+        assert outcome.success is (exit_code == 0)
+        assert outcome.validation_exit_code == persisted.validation_exit_code == exit_code
+        assert persisted.validation_command_id == fv.FUNCTIONAL_COMMAND_ID
+        validation = fv.functional_evidence(persisted)
+        assert validation["verified"] is (exit_code == 0)
+        assert [check["exit_code"] for check in validation["checks"]] == [exit_code]
+
+        trace = [(event.type, event.title) for event in events]
+        [finished] = [event for event in events if event.title == "Adapter process finished"]
+        assert finished.type == "EXECUTOR_FINISHED"
+        assert finished.metadata["exit_code"] == 0
+        verdict = ("VALIDATED", "Functional check failed" if exit_code else "Validation passed")
+        assert trace.index(("EXECUTOR_RUNNING", "Executor running")) < trace.index(
+            ("EXECUTOR_PROGRESS", "Adapter progress")
+        ) < trace.index(("EXECUTOR_FINISHED", "Adapter process finished")) < trace.index(verdict)
+        if exit_code:
+            assert persisted.status == "FAILED"
+            assert persisted.failure_classification == "deterministic_validation_failure"
+            assert ("VALIDATED", "Validation passed") not in trace
+        else:
+            assert persisted.status == "READY_FOR_REVIEW"
+    finally:
+        reopened._conn.close()
 
 
 def test_unchanged_baseline_cannot_claim_implementation(implementation):
