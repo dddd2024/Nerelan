@@ -32,7 +32,7 @@ export function goalProgressLine(goal: Pick<PlatformGoal, "status" | "task_links
   if (stopped?.status === "CANCELLED") return { tone: "stopped", text: "已停下：有一步被取消" };
   if (stopped) {
     const tries = (stopped.attempts?.length ?? 0) + 1;
-    return { tone: "stopped", text: `已停下：${failureText(stopped.failure).label}${tries > 1 ? `（已试 ${tries} 次）` : ""}` };
+    return { tone: "stopped", text: `已停下：${failureText(stopped.failure, stopped.status).label}${tries > 1 ? `（已试 ${tries} 次）` : ""}` };
   }
   if (links.length > 0) {
     const ready = links.filter((link) => isReviewReady(statusFor(link.status))).length;
