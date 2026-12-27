@@ -10,6 +10,39 @@ describe("Connection and Binding settings workspace", () => {
     resetDefaultModelControlClientForTests();
   });
 
+  it.each([
+    { modelId: "coding-default", picked: true },
+    { modelId: "coding-default", picked: false },
+    { modelId: "manual-model", picked: false },
+    { modelId: "changed-model", picked: true },
+  ])("keeps the saved receipt only while refreshing leaves the draft intact ($modelId, picked=$picked)", async ({ modelId, picked }) => {
+    const client = getDefaultModelControlClient();
+    const fetchModels = vi.spyOn(client, "listConnectionModels").mockResolvedValue({
+      ok: true, status: "connected", message: "ok", latencyMs: 5, models: ["coding-default", "changed-model"],
+    });
+    const user = userEvent.setup();
+    renderWithProviders(<SettingsPage section="advanced" />);
+    await user.click(await screen.findByTestId("binding-item-coding-binding"));
+    const model = screen.getByLabelText("Model ID");
+    const refresh = screen.getByTestId("fetch-models-button");
+    await user.click(refresh);
+    await screen.findByRole("button", { name: "刷新模型" });
+    if (picked || modelId !== "coding-default") {
+      await user.clear(model);
+      await user.type(model, modelId);
+    }
+    await user.click(screen.getByRole("button", { name: "保存绑定" }));
+    await screen.findByText("绑定已保存");
+    expect(model).toHaveValue(modelId);
+    await user.click(refresh);
+    await screen.findByRole("button", { name: "刷新模型" });
+    expect(fetchModels).toHaveBeenCalledTimes(2);
+    // A changed save reloads the binding, while an identical response retains the selection.
+    const cleared = picked && modelId === "coding-default";
+    expect(model).toHaveValue(cleared ? "" : modelId);
+    expect(Boolean(screen.queryByText("绑定已保存"))).toBe(!cleared);
+  });
+
   it.each(["连接", "绑定"])("keeps the %s editor stable through save and list refresh", async (label) => {
     const client = getDefaultModelControlClient();
     const user = userEvent.setup();

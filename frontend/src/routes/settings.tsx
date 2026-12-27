@@ -1,5 +1,5 @@
 import { MagpieSettingsEditor } from "@/components/magpie-settings";
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Plus, Settings } from "lucide-react";
 import { Link } from "react-router";
 import { ConnectionBindingEditor, executorManagedAuth, externalSessionStatusLabel } from "@/components/connection-binding-editor";
@@ -208,6 +208,10 @@ function ManualSettings({ section, embedded = false }: { section: SettingsSectio
       setError(errorMessage(cause));
     }
   }
+
+  const handlePickedModelCleared = useCallback(() => {
+    setStatus(current => current === SAVED.binding ? null : current);
+  }, []);
 
   async function handleConnectionModelsFetch(connectionId: string) {
     return listConnectionModelsMutation.mutateAsync(connectionId);
@@ -613,6 +617,7 @@ function ManualSettings({ section, embedded = false }: { section: SettingsSectio
             busy={editorBusy}
             onConnectionSave={handleConnectionSave}
             onBindingSave={handleBindingSave}
+            onPickedModelCleared={handlePickedModelCleared}
             onConnectionDelete={handleConnectionDelete}
             onBindingDelete={handleBindingDelete}
             onConnectionTest={handleConnectionTest}
