@@ -1,4 +1,4 @@
-import { screen } from "@testing-library/react";
+import { fireEvent, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { SettingsPage } from "@/routes/settings";
@@ -8,6 +8,41 @@ import { renderWithProviders } from "./test-utils";
 describe("Connection and Binding settings workspace", () => {
   beforeEach(() => {
     resetDefaultModelControlClientForTests();
+  });
+
+  it.each(["连接", "绑定"])("keeps the %s editor stable through save and list refresh", async (label) => {
+    const client = getDefaultModelControlClient();
+    const user = userEvent.setup();
+    renderWithProviders(<SettingsPage section="advanced" />);
+    const connection = await screen.findByTestId("connection-item-coding-connection");
+    const binding = await screen.findByTestId("binding-item-coding-binding");
+    await user.click(label === "连接" ? connection : binding);
+    const name = screen.getByLabelText(label + "名称");
+    fireEvent.change(name, { target: { value: "更新名称" } });
+    let finish!: () => void;
+    const pending = new Promise<void>(resolve => { finish = resolve; });
+    if (label === "连接") {
+      const read = client.listConnections.bind(client);
+      vi.spyOn(client, "listConnections").mockImplementationOnce(() => pending.then(read));
+    } else {
+      const read = client.listBindings.bind(client);
+      vi.spyOn(client, "listBindings").mockImplementationOnce(() => pending.then(read));
+    }
+    await user.click(screen.getByRole("button", { name: "保存" + label }));
+    try {
+      expect(name).toBeDisabled();
+      expect(connection).toBeDisabled();
+      expect(binding).toBeDisabled();
+      expect(screen.getByRole("button", { name: "新建连接" })).toBeDisabled();
+      expect(screen.getByRole("button", { name: "新建绑定" })).toBeDisabled();
+    } finally {
+      finish();
+    }
+    const receipt = await screen.findByText(label + "已保存");
+    expect(name).toBeEnabled();
+    expect(name).toHaveValue("更新名称");
+    await user.type(name, "B");
+    expect(receipt).not.toBeInTheDocument();
   });
 
   it("renders the Connection and Binding surface", async () => {
