@@ -151,43 +151,6 @@
   [data-testid="goal-execution-stage"] { max-height: 54vh; }
 }
 
-/* Alternate "ink stage": a focused execution surface within the paper shell.
-   It has its own local contrast palette, not a theme setting or fake state.
-   The original selected accent is inherited before tinting for the dark stage. */
-.goal-execution-track { --track-stage-source-accent: var(--ra-accent); }
-.goal-execution-track .track-graph-scroll {
-  --ra-input: #272824;
-  --ra-light: #232420;
-  --ra-text: #f0eee8;
-  --ra-text-secondary: #d2cfc6;
-  --ra-text-tertiary: #b7b3a8;
-  --ra-border: #444640;
-  --ra-border-strong: #777a70;
-  --ra-tertiary: #373933;
-  --ra-accent: color-mix(in srgb, var(--track-stage-source-accent) 48%, #f4efe3);
-  --ra-status-warning: #e2bd73;
-  --ra-status-error: #f28d7e;
-  background: #1e201d;
-  color: var(--ra-text);
-  border: 1px solid #3c3e38;
-  border-radius: 11px;
-  padding: 14px;
-}
-.goal-execution-track .track-graph-scroll .track-graph-node {
-  background: var(--ra-input);
-  border-color: #5c5e55;
-  box-shadow: 0 2px 6px rgb(0 0 0 / .20);
-}
-.goal-execution-track .track-graph-scroll .track-graph-node[data-tone="waiting"] {
-  border-style: dashed;
-}
-.goal-execution-track .track-graph-scroll .track-graph-node[data-live="true"] {
-  border-color: var(--ra-accent);
-  box-shadow: 0 0 0 2px color-mix(in srgb,var(--ra-accent) 23%,transparent), 0 6px 16px rgb(0 0 0 / .22);
-}
-.goal-execution-track .track-graph-scroll .track-edges {
-  color: var(--ra-border-strong);
-}
 .goal-execution-track .track-graph-scroll .track-graph-node .track-actions a { color: var(--ra-text-secondary); }
 .goal-execution-track .track-graph-scroll .track-graph-node .track-actions a:hover { color: var(--ra-accent); }
 /* Compact execution stage: topological timing-like lanes, not giant cards.
@@ -199,36 +162,23 @@
 .goal-execution-track[data-view="map"] .track-heading p { line-height: 16px; }
 .goal-execution-track[data-view="map"] .track-view-options { margin-bottom: 6px; }
 .goal-execution-track .track-graph-scroll[data-map-layout="compact"] {
-  padding: 8px;
+  padding: 10px 12px;
+  border: 1px solid var(--ra-border);
   border-radius: 9px;
-  /* The existing document color-scheme follows the user's explicit or system
-     theme. The ink is warmer and lighter on paper, still dark in dark mode. */
-  --track-stage-bg: light-dark(#514c43, #1b201e);
-  --track-stage-station: light-dark(#49453d, #222923);
-  --track-stage-edge: light-dark(#c5bdb0, #9da497);
-  --track-stage-ruler: light-dark(#e5ded0, #b7bcb2);
-  --track-stage-divider: light-dark(#a49b8b, #777e73);
-  --ra-input: var(--track-stage-station);
-  --ra-light: var(--track-stage-bg);
-  --ra-text: light-dark(#fff7ea, #f0eee8);
-  --ra-text-secondary: light-dark(#e9e2d5, #d2cfc6);
-  --ra-text-tertiary: light-dark(#d8d0bf, #b7b3a8);
-  --ra-accent: color-mix(in srgb, var(--track-stage-source-accent) 20%, #fff1d8);
-  --ra-status-warning: light-dark(#ffe0a2, #e2bd73);
-  --ra-status-error: light-dark(#ffcfbf, #f28d7e);
-  border-color: light-dark(#736d62, #3c3e38);
-  background-color: var(--track-stage-bg);
-  scrollbar-color: var(--track-stage-divider) transparent;
+  background: var(--ra-workspace);
+  color: var(--ra-text);
+  --track-stage-divider: var(--ra-border-strong);
+  --track-stage-edge: color-mix(in srgb, var(--ra-text-secondary) 72%, var(--ra-workspace));
 }
 .goal-execution-track .track-map-ruler {
   position: absolute; top: 0; height: 18px;
-  font-size: 10px; letter-spacing: .07em; color: var(--track-stage-ruler);
-  border-bottom: 1px solid rgb(204 209 194 / .18);
+  font-size: 11px; letter-spacing: .05em; color: var(--ra-text-tertiary);
+  border-bottom: 1px solid var(--ra-border);
   font-variant-numeric: tabular-nums;
 }
 .goal-execution-track .track-graph-scroll[data-map-layout="compact"] .track-edges { color: var(--track-stage-edge); }
 .goal-execution-track .track-graph-scroll[data-map-layout="compact"] .track-graph-node {
-  display: grid; grid-template-rows: 24px 18px 14px minmax(15px,1fr) 24px;
+  display: grid; grid-template-rows: 24px 20px 15px minmax(16px,1fr) 24px;
   align-content: start; gap: 0; padding: 3px 7px 3px 8px;
   border: 0; border-left: 1px solid var(--track-stage-divider); border-radius: 0 5px 5px 0;
   background: transparent; box-shadow: none;
@@ -237,38 +187,42 @@
   border-left-style: dashed; border-left-color:var(--track-stage-divider);
 }
 .goal-execution-track .track-graph-scroll[data-map-layout="compact"] .track-graph-node[data-tone="stopped"] {
-  border-left-color:var(--track-tone);
+  border-left: 2px solid var(--track-tone); padding-left: 7px;
 }
 .goal-execution-track .track-graph-scroll[data-map-layout="compact"] .track-graph-node[data-live="true"] {
   border-left: 2px solid var(--track-tone);
-  background: linear-gradient(90deg,color-mix(in srgb,var(--ra-accent) 7%,transparent),transparent 95%);
+  background: color-mix(in srgb, var(--ra-accent) 6%, var(--ra-workspace));
   box-shadow: none; padding-left: 7px;
 }
 .goal-execution-track .track-compact-head {
   min-width:0; display:flex; align-items:center; gap:6px;
 }
 .goal-execution-track .track-compact-head .track-dot {
-  width:24px; height:24px; color:var(--track-tone); background:var(--track-stage-station);
+  width:24px; height:24px; color:var(--track-tone); background:var(--ra-workspace);
+}
+.goal-execution-track .track-graph-node[data-live="true"] .track-dot {
+  color: var(--ra-workspace); background: var(--track-tone);
 }
 .goal-execution-track .track-compact-head .track-number { color:var(--track-tone); font-size:11px; padding:0; font-weight:600; }
-.goal-execution-track .track-compact-head .track-state { flex:1; min-width:0; color:var(--track-tone); gap:4px; font-size:10.5px; line-height:13px; }
+.goal-execution-track .track-compact-head .track-state { flex:1; min-width:0; color:var(--track-tone); gap:4px; font-size:12px; line-height:16px; }
 .goal-execution-track .track-graph-node > h3 {
-  font-size:14px; line-height:18px; font-weight:650; color:var(--ra-text);
+  font-size:15px; line-height:20px; font-weight:650; color:var(--ra-text);
   white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
 }
 .goal-execution-track .track-graph-node > .track-agent {
-  font-size:11px; line-height:14px; color:var(--ra-text-secondary);
+  font-size:12px; line-height:15px; color:var(--ra-text-secondary);
 }
 .goal-execution-track .track-compact-observation {
   display:flex; align-items:center; gap:4px; min-width:0;
-  font-size:11px; line-height:16px; color:var(--ra-text-secondary);
+  font-size:12px; line-height:16px; color:var(--ra-text-secondary);
   white-space:nowrap; overflow:hidden; text-overflow:ellipsis;
 }
-.goal-execution-track .track-compact-event { flex:0 1 auto; max-width:38%; overflow:hidden; text-overflow:ellipsis; color:var(--ra-text); }
+.goal-execution-track p.track-compact-observation { display:block; }
+.goal-execution-track .track-compact-event { flex:0 1 auto; max-width:48%; overflow:hidden; text-overflow:ellipsis; color:var(--ra-text); }
 .goal-execution-track .track-compact-detail { min-width:0; flex:1; overflow:hidden; text-overflow:ellipsis; }
 .goal-execution-track .track-graph-node .track-actions {
   margin:0; padding:0; gap:4px 8px; flex-wrap:nowrap; min-width:0;
-  font-size:11px; line-height:16px;
+  font-size:12px; line-height:16px;
 }
 .goal-execution-track .track-graph-node .track-actions a {
   min-height:24px; min-width:24px; white-space:nowrap; align-items:center;
