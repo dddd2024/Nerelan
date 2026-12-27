@@ -292,6 +292,14 @@ def restore_failed_tree(store, task_id, *, worktree, lease=None):
         if previous != restored_identity:
             raise TaskStoreError("failed_snapshot_restore_conflict")
         return  # Never overwrite work already executed after restoration.
+    apply_recovery_tree(root, apply_base, recovery_tree)
+    store._bind_artifact_evidence(task.id, category="FailedTreeRestored", label=task.execution_id,
+                                  document=restored_identity, lease=lease)
+
+
+def apply_recovery_tree(root: Path, apply_base: str, recovery_tree: str) -> None:
+    """Apply only to a pristine workspace at the pinned base, or verify an exact prior apply."""
+    expected_tree = git_output(root, "rev-parse", f"{apply_base}^{{tree}}")
     _, tree, _, _ = _snapshot_workspace(root, apply_base)
     if git_output(root, "rev-parse", "HEAD") != apply_base:
         raise TaskStoreError("failed_snapshot_destination_head_changed")
@@ -306,8 +314,6 @@ def restore_failed_tree(store, task_id, *, worktree, lease=None):
                            capture_output=True, timeout=60)
     if _snapshot_workspace(root, apply_base)[1] != recovery_tree:
         raise TaskStoreError("failed_snapshot_restore_mismatch")
-    store._bind_artifact_evidence(task.id, category="FailedTreeRestored", label=task.execution_id,
-                                  document=restored_identity, lease=lease)
 
 
 def record_attempt_disposition(store, task, *, reused, snapshot_digest):

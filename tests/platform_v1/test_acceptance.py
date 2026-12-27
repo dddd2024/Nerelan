@@ -17,13 +17,26 @@ from __future__ import annotations
 
 import pytest
 
-from reverse_agent.platform_v1.acceptance import can_retry, evaluate_acceptance
 from reverse_agent.platform_v1.contracts import (
     ExecutionBinding,
     ExecutionEvidence,
     PlatformWorkItem,
     _LIVE_FACTORY_TOKEN,
 )
+from reverse_agent.platform_v1.execution_evidence_acceptance import (
+    can_retry,
+    evaluate_acceptance,
+)
+
+
+def test_legacy_acceptance_imports_are_canonical_callables() -> None:
+    from reverse_agent.platform_v1.acceptance import (
+        can_retry as legacy_can_retry,
+        evaluate_acceptance as legacy_evaluate_acceptance,
+    )
+
+    assert legacy_can_retry is can_retry
+    assert legacy_evaluate_acceptance is evaluate_acceptance
 
 
 VALID_BASE_SHA = "705a0bfd6638d51c688752f154433020225c4e99"
