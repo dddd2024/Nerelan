@@ -221,6 +221,56 @@ def test_ambiguous_usage_does_not_remove_a_separate_price_lead():
     assert routing_signal(report, now=NOW)["state"] == "UNKNOWN"
 
 
+@pytest.mark.parametrize(("left", "right", "contraction"), [
+    ("'", "'", "We're"),
+    ("\u2018", "\u2019", "We\u2019re"),
+])
+@pytest.mark.parametrize("has_contraction", [False, True])
+@pytest.mark.parametrize("separate_price", [False, True])
+def test_single_quoted_usage_does_not_publish_a_multiplier(left, right, contraction, has_contraction, separate_price):
+    from reverse_agent.model_access.codex_reset_signals import routing_signal
+
+    body = (f"{contraction} launching GPT\u20116.3 Astra with 3x the usage."
+            if has_contraction else "GPT\u20116.3 Astra has 3x the usage.")
+    post = item(1, left + body + right + (
+        " Separately, 15% off API prices through Friday." if separate_price else ""))
+    report = parse_feed(feed(post), now=NOW)
+    if separate_price:
+        offer, = report.offer_leads
+        assert offer.kind == "price_or_credit_change"
+        assert offer.announced_usage_multiple is None
+        assert offer.models_mentioned == ("gpt-6.3-astra",)
+        assert offer.excerpt == post["text"]
+        assert offer.source_url == post["url"]
+        assert offer.verification == "unverified"
+    else:
+        assert report.offer_leads == ()
+    assert report.events == report.announcements == ()
+    assert routing_signal(report, now=NOW)["state"] == "UNKNOWN"
+
+
+@pytest.mark.parametrize("text", [
+    "We're launching GPT\u20116.3 Astra with 3x the usage.",
+    "We\u2019re launching GPT\u20116.3 Astra with 3x the usage.",
+    "We're increasing developers' access: GPT\u20116.3 Astra has 3x the usage.",
+    "We\u2019re increasing developers\u2019 access: GPT\u20116.3 Astra has 3x the usage.",
+])
+def test_ordinary_apostrophes_do_not_hide_a_positive_offer(text):
+    from reverse_agent.model_access.codex_reset_signals import routing_signal
+
+    post = item(1, text)
+    report = parse_feed(feed(post), now=NOW)
+    offer, = report.offer_leads
+    assert offer.kind == "usage_multiplier"
+    assert offer.models_mentioned == ("gpt-6.3-astra",)
+    assert offer.announced_usage_multiple == 3
+    assert offer.excerpt == post["text"]
+    assert offer.source_url == post["url"]
+    assert offer.verification == "unverified"
+    assert report.events == report.announcements == ()
+    assert routing_signal(report, now=NOW)["state"] == "UNKNOWN"
+
+
 def test_typographic_usage_for_known_model_with_official_announcement_word_order():
     from reverse_agent.model_access.codex_reset_signals import routing_signal
 

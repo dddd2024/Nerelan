@@ -33,6 +33,11 @@ _SUBSCRIPTION_USAGE = re.compile(
 _USAGE_REPORT_OR_NEGATION = re.compile(
     r"""["“”]|\b(?:according to|\w+n['’]t|say(?:s|ing)?|said|"""
     r"report(?:s|ed|edly|ing)?|claim(?:s|ed|ing)?)\b", re.I)
+# Single quotes need an opening boundary and a matching closing boundary.
+# Apostrophes inside a word or after a possessive do not open a quoted span.
+_PAIRED_SINGLE_QUOTE = re.compile(
+    r"(?<!\w)'(?:[^']|(?<=\w)'(?=\w))+'(?!\w)"
+    r"|(?<!\w)\u2018(?:[^\u2018\u2019]|(?<=\w)\u2019(?=\w))+\u2019(?!\w)")
 _MODEL_VERSION = r"\d+(?:\.\d+)*"
 _MODEL_FAMILY = r"Astra|Sol|Luna"
 _MODEL_NAME = re.compile(rf"\bGPT[-\s]?({_MODEL_VERSION})(?:\s+({_MODEL_FAMILY}))?\b", re.I)
@@ -514,7 +519,8 @@ def _offer_leads(payload: dict, posts: dict[str, tuple[dict, str, datetime]],
         # A reported/negated number is not an announced usage multiple. Keep
         # the independent price lead path available without attaching that number.
         usage = (_SUBSCRIPTION_USAGE.search(text)
-                 if plain_statement(text) and not _USAGE_REPORT_OR_NEGATION.search(text) else None)
+                 if (plain_statement(text) and not _USAGE_REPORT_OR_NEGATION.search(text)
+                     and not _PAIRED_SINGLE_QUOTE.search(text)) else None)
         if usage and models:
             kind = "usage_multiplier"
         elif _OFFER_LANGUAGE.search(text):
