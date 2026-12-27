@@ -163,21 +163,15 @@ def test_invalid_slowest(tmp_path, value):
 
 def test_diagnostic_workflow_preserves_exit_and_publishes_evidence() -> None:
     workflow = _read_ci()
-    content = _workflow_job_block(workflow, "repository-diagnostic-shard")
-    assert 'shard: [0, 1]' in content and 'fail-fast: false' in content
-    assert '-p tests.ci_shard_plugin --ci-shard=${{ matrix.shard }} --ci-shard-total=2' in content
-    assert 'pytest_exit=$?' in content
-    assert 'exit "$pytest_exit"' in content
-    assert '--junitxml="$RUNNER_TEMP/diagnostic/ci-diagnostic.xml"' in content
-    assert '-m "not installed_opencode"' in content
-    assert 'steps.repository_diagnostic.outputs.exit_code' in content
-    assert "if: always() && steps.repository_diagnostic.outcome != 'skipped'" in content
-    assert 'repository-diagnostic-shard-${{ github.run_attempt }}-${{ matrix.shard }}' in content
-    for file in ("ci-diagnostic.xml", "inventory.json", "pytest-exit.txt"):
-        assert "${{ runner.temp }}/diagnostic/" + file in content
-
     aggregate = _workflow_job_block(workflow, "repository-diagnostic")
-    assert "needs: repository-diagnostic-shard" in aggregate and "if: always()" in aggregate
+    assert "needs: [baseline-platform-v1, repository-diagnostic-remaining]" in aggregate
+    assert "if: always()" in aggregate
+    assert "repository-diagnostic-shard" not in workflow
+    assert "PLATFORM: ${{ needs.baseline-platform-v1.result }}" in aggregate
+    assert "REMAINING: ${{ needs.repository-diagnostic-remaining.result }}" in aggregate
+    for value in ("PLATFORM", "REMAINING", "VERIFIED", "PUBLISHED"):
+        assert f'"${value}" == "success"' in aggregate
+    assert '"$PASSED" == "true"' in aggregate
     assert '--collect-only -qq -m "not installed_opencode"' in aggregate
     assert 'tests.ci_shard_plugin' not in aggregate and '--ci-shard' not in aggregate
     assert 'merge-multiple: false' in aggregate and 'python -m scripts.nerelan_diagnostic' in aggregate
@@ -185,6 +179,31 @@ def test_diagnostic_workflow_preserves_exit_and_publishes_evidence() -> None:
     assert 'name: repository-diagnostic\n' in aggregate
     assert 'path: ${{ runner.temp }}/ci-diagnostic.xml' in aggregate
     assert '"$GITHUB_STEP_SUMMARY"' in aggregate
+
+
+def test_ci_reuses_only_blocking_platform_reports_and_covers_the_complement() -> None:
+    workflow = _read_ci()
+    platform = _workflow_job_block(workflow, "baseline-platform-v1")
+    remaining = _workflow_job_block(workflow, "repository-diagnostic-remaining")
+    assert "    timeout-minutes: 20\n" in platform and "fail-fast: false" in platform
+    assert "continue-on-error" not in platform.split("      - name: Retain original")[0]
+    assert 'python -m pytest -q -m "not installed_opencode" --deselect=tests/platform_v1/ ' in remaining
+    assert remaining.count("--deselect=") == 1 and "--ignore" not in remaining
+    assert "--ci-shard=0 --ci-shard-total=1" in remaining
+    for job, part in ((platform, "platform-${{ matrix.shard }}"), (remaining, "remaining")):
+        assert "pytest_exit=0" in job
+        assert '-p scripts.nerelan_diagnostic --nerelan-inventory="$RUNNER_TEMP/diagnostic/inventory.json"' in job
+        assert '--junitxml="$RUNNER_TEMP/diagnostic/ci-diagnostic.xml" || pytest_exit=$?' in job
+        assert r'''printf '%s\n' "$pytest_exit" > "$RUNNER_TEMP/diagnostic/pytest-exit.txt"''' in job
+        assert 'exit "$pytest_exit"' in job
+        assert "if: always() && steps.tests.outcome != 'skipped'" in job
+        assert "name: repository-diagnostic-part-${{ github.run_attempt }}-" + part in job
+        assert "if-no-files-found: error" in job
+        for file in ("ci-diagnostic.xml", "inventory.json", "pytest-exit.txt"):
+            assert "${{ runner.temp }}/diagnostic/" + file in job
+    aggregate = _workflow_job_block(workflow, "repository-diagnostic")
+    assert 'pattern: repository-diagnostic-part-${{ github.run_attempt }}-*' in aggregate
+    assert '--deselect' not in aggregate
 
 
 def _read_ci() -> str:
@@ -230,11 +249,8 @@ def _extract_platform_v1_blocking_command(content: str) -> str | None:
     marker = "Platform V1 blocking gate"
     idx = content.find(marker)
     assert idx != -1, "Platform V1 blocking gate section missing"
-    section = content[idx:]
-    for line in section.splitlines()[1:]:
-        if line.strip().startswith("run:"):
-            return line.split("run:", 1)[1].strip()
-    return None
+    section = content[idx:].split("\n      - name:", 1)[0].replace("\\\n", " ")
+    return next((line.strip() for line in section.splitlines() if line.strip().startswith("python -m pytest ")), None)
 
 
 def _extract_deselected_nodes(cmd: str) -> set[str]:
@@ -291,7 +307,7 @@ def test_ci_platform_v1_blocking_gate_does_not_broad_ignore_relay_file() -> None
 def test_ci_repository_wide_diagnostic_nonblocking() -> None:
     content = _read_ci()
     assert 'Repository-wide diagnostic' in content
-    for name in ("repository-diagnostic-shard", "repository-diagnostic"):
+    for name in ("repository-diagnostic-remaining", "repository-diagnostic"):
         job = _workflow_job_block(content, name)
         assert "    continue-on-error: true\n" in job.split("    steps:")[0]
         assert "    timeout-minutes: 30\n" in job.split("    steps:")[0]
