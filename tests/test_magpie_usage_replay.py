@@ -170,3 +170,15 @@ def test_higher_revision_controls_input_field_presence_not_arrival_time(first, l
     assert result["replay"]["replayed_active_id_count"] == 1
     assert result["replay"]["rows_with_numeric_input_field"] == expected
     assert result["complete"] is False
+
+
+def test_replay_cannot_silently_ignore_a_live_query():
+    result = usage.fetch_usage_requests(
+        query="session-one",
+        replay_pages=[("start", 200, _page("done", [_row("other", 1)]))],
+        opener=lambda *_: pytest.fail("no live fallback"),
+    )
+    assert result["reason"] == "replay_query_unsupported"
+    assert result["pages_read"] == 0 and result["rows"] == [] and not result["complete"]
+    assert not result["replay"]["capture_end_reached"]
+    assert result["replay"]["replayed_active_id_count"] is None

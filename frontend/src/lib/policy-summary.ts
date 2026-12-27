@@ -5,7 +5,7 @@ import { formatClock } from "@/lib/format";
  * Generate a plain-language authorization summary from a PolicyContract.
  *
  * Example target output:
- *   "截至 08:00，主控仅在 dddd2024/reverse-agent 中工作，创建最多 3 个
+ *   "截至 08:00，主控仅在 dddd2024/Nerelan 中工作，创建最多 3 个
  *    PR，merge 最多 2 个 PR 到 main 在 pytest, ci 通过后、Decision
  *    Preflight 和 State Gate 在精确 Head 上通过，创建 一 个 GitHub
  *    Release。不允许生产部署。"

@@ -1,14 +1,17 @@
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import sqlite3
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 
 import pytest
 
+from reverse_agent.platform_v1 import benchmark_arm
 from reverse_agent.platform_v1.benchmark_arm import (
     CONTROL_FILE_ENV, SETUP_DIGEST_ENV, arm_before_dispatch, remaining_arm_seconds, run_owned_arm,
 )
@@ -19,8 +22,8 @@ def isolated_worker(monkeypatch):
     monkeypatch.setattr("reverse_agent.platform_v1.benchmark_arm._worker_deadline", None)
 
 
-def pin_setup(tmp_path, monkeypatch, *, arm_seconds=1):
-    now = time.monotonic()
+def pin_setup(tmp_path, monkeypatch, *, arm_seconds=1, created_at=None):
+    now = time.monotonic() if created_at is None else created_at
     data = json.dumps({"created_at": now, "setup_expires_at": now + 10, "arm_seconds": arm_seconds}).encode()
     monkeypatch.setenv(CONTROL_FILE_ENV, str(tmp_path))
     monkeypatch.setenv(SETUP_DIGEST_ENV, hashlib.sha256(data).hexdigest())
@@ -28,11 +31,36 @@ def pin_setup(tmp_path, monkeypatch, *, arm_seconds=1):
 
 
 def test_benchmark_deadline_is_single_and_never_renewed(tmp_path, monkeypatch):
-    pin_setup(tmp_path, monkeypatch)
+    # This CI timestamp crosses 64 seconds when armed for one second.
+    # Adding one gives the right expiry even when subtracting the start rounds down.
+    start = 63.147388719
+    now = start
+    monkeypatch.setattr(benchmark_arm, "time", SimpleNamespace(monotonic=lambda: now))
+    pin_setup(tmp_path, monkeypatch, created_at=start)
     deadline = arm_before_dispatch(tmp_path)
-    assert deadline.can_dispatch() and deadline.expires_at - deadline.first_dispatch == 1
+    expires = start + 1
+    assert deadline.first_dispatch == start
+    assert deadline.expires_at == expires
+    marker = tmp_path / "first_dispatch.json"
+    original = marker.read_bytes()
+    assert json.loads(original) == {"first_dispatch": start, "expires_at": expires}
+    assert deadline.can_dispatch()
     with pytest.raises(FileExistsError):
         arm_before_dispatch(tmp_path)
+
+    now = math.nextafter(expires, start)
+    assert deadline.can_dispatch()
+    assert remaining_arm_seconds() == expires - now
+    now = expires
+    assert not deadline.can_dispatch()
+    assert remaining_arm_seconds() == 0
+    with pytest.raises(FileExistsError):
+        arm_before_dispatch(tmp_path)
+    with monkeypatch.context() as fresh_worker:
+        fresh_worker.setattr(benchmark_arm, "_worker_deadline", None)
+        with pytest.raises(FileExistsError):
+            arm_before_dispatch(tmp_path)
+    assert marker.read_bytes() == original
 
 
 @pytest.mark.parametrize("change", ["setup", "marker"])

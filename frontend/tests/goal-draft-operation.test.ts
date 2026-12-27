@@ -32,7 +32,9 @@ it("reuses the server idempotency key after a lost create response and module re
     if (keys.length === 1) throw new Error("lost create response");
     return response(draft, 201);
   });
-  await expect(createGoalDraft(input)).rejects.toThrow("lost create response");
+  await expect(createGoalDraft(input)).rejects.toMatchObject({
+    name: "GoalDraftReceiptError", cause: new Error("lost create response"),
+  });
   vi.resetModules();
   const reloaded = await import("@/lib/goal-start-operation");
   expect((await reloaded.createGoalDraft(input)).id).toBe(draft.id);
@@ -60,4 +62,17 @@ it("rejects input reuse and mismatched recovered Goal identity", async () => {
   fetch.mockResolvedValueOnce(response({ ...draft, id: "unrelated-goal" }));
   await expect(createGoalDraft(input)).rejects.toMatchObject({ code: "goal_start_unexpected_state" });
   expect(fetch).toHaveBeenCalledTimes(2);
+});
+
+
+it("treats a lost successful HTTP response body as an unconfirmed draft receipt", async () => {
+  const lost = response(draft, 201);
+  const bodyError = new TypeError("response body interrupted");
+  vi.spyOn(lost, "text").mockRejectedValueOnce(bodyError);
+  const fetch = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(lost).mockResolvedValueOnce(response(draft, 201));
+  await expect(createGoalDraft(input)).rejects.toMatchObject({ name: "GoalDraftReceiptError", cause: bodyError });
+  expect(fetch).toHaveBeenCalledTimes(1);
+  await expect(createGoalDraft(input)).resolves.toEqual(draft);
+  expect(fetch.mock.calls.map(([, init]) => JSON.parse(String(init?.body)).idempotency_key))
+    .toEqual(["ui-goal-draft-operation-001", "ui-goal-draft-operation-001"]);
 });

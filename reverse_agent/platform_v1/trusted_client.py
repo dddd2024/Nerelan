@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import threading
@@ -75,6 +76,8 @@ class TrustedClient:
         self._process = None
         self._ready = threading.Event()
         self._status_listener = None
+        self._reader = None
+        self._reopen_event = None
         self.start_filetime = None
 
     @property
@@ -92,6 +95,42 @@ class TrustedClient:
     def observe_status(self, listener) -> None:
         self._status_listener = listener
         listener()
+
+    def enable_reopen(self, launch_id: str) -> bool:
+        """One auto-reset signal per launcher. It carries no command or identity."""
+        if os.name != "nt" or self._reopen_event is not None or not re.fullmatch(r"[0-9a-f]{32}", launch_id):
+            return False
+        import _winapi
+        try:
+            self._reopen_event = _winapi.CreateEventW(
+                0, False, False, rf"Local\Nerelan-reopen-{os.getpid()}-{launch_id}")
+        except OSError:
+            return False
+        return True
+
+    def poll_reopen(self, session) -> None:
+        """Called on the host lifecycle thread. Only an exited client can be replaced."""
+        if self._reopen_event is None:
+            return
+        import _winapi
+        try:
+            requested = _winapi.WaitForSingleObject(self._reopen_event, 0) == _winapi.WAIT_OBJECT_0
+        except OSError:
+            return
+        if not requested:
+            return
+        if self._process is None or self._process.poll() is None or self._reader is None:
+            return
+        # Finish publishing the previous client's exit before announcing another.
+        self._reader.join(timeout=1)
+        if self._reader.is_alive():
+            return
+        self._stop_process()
+        try:
+            session.deliver(self.start)
+        except RuntimeError:
+            # Expiry or bootstrap failure must never end the host or renew a session.
+            return
 
     def _read_status(self, process) -> None:
         try:
@@ -136,7 +175,8 @@ class TrustedClient:
             self._process.stdin.write(packet)
             self._process.stdin.flush()
             self.start_filetime = _start_filetime(self._process)
-            threading.Thread(target=self._read_status, args=(self._process,), daemon=True).start()
+            self._reader = threading.Thread(target=self._read_status, args=(self._process,), daemon=True)
+            self._reader.start()
             failed = False
         except Exception:
             failed = True
@@ -145,6 +185,13 @@ class TrustedClient:
             raise RuntimeError("trusted_client_bootstrap_failed")
 
     def stop(self) -> None:
+        if self._reopen_event is not None:
+            import _winapi
+            _winapi.CloseHandle(self._reopen_event)
+            self._reopen_event = None
+        self._stop_process()
+
+    def _stop_process(self) -> None:
         process = self._process
         self._process = None
         self._ready.clear()
