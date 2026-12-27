@@ -69,12 +69,12 @@ function attemptState(attempt: PlatformTimelineAttempt): AttemptHeader["state"] 
 
 type Part = Exclude<ThreadMessageLike["content"], string>[number];
 
-function attemptParts(step: PlatformTimelineStep, attempt: PlatformTimelineAttempt, role?: string): Part[] {
+function attemptParts(step: PlatformTimelineStep, attempt: PlatformTimelineAttempt, role?: string, switching = false): Part[] {
   const header: AttemptHeader = {
     step: stepTitle(step.title, role),
     attempt: attempt.index,
     attempts: step.attempts.length,
-    agent: [EXECUTORS[attempt.executor_kind ?? ""] ?? attempt.executor_kind, modelName(attempt.binding_ref)].filter(Boolean).join(" · "),
+    agent: [EXECUTORS[attempt.executor_kind ?? ""] ?? attempt.executor_kind, !switching && modelName(attempt.binding_ref)].filter(Boolean).join(" · "),
     startedAt: attempt.started_at,
     state: attemptState(attempt),
     live: attempt.live?.state,
@@ -157,7 +157,8 @@ export function goalThread(goal: PlatformGoal, timeline?: PlatformGoalTimeline):
       messages.push({
         id: attempt.task_id,
         role: "assistant",
-        content: attemptParts(step, attempt, roles.get(step.plan_task_id) ?? step.plan_task_id),
+        content: attemptParts(step, attempt, roles.get(step.plan_task_id) ?? step.plan_task_id,
+          goal.assistant_recovery?.task_id === attempt.task_id),
         // A queued attempt's timestamp is its creation, not a start: it sorts last.
         createdAt: attempt.started_at && state !== "queued" ? new Date(attempt.started_at) : undefined,
         status: state === "running" ? { type: "running" } : { type: "complete", reason: "stop" },

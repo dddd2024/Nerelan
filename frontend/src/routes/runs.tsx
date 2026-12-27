@@ -27,7 +27,9 @@ import {
   PlatformClientError,
   type PlatformRunActivityEvent,
   type PlatformRunAgent,
+  type PlatformRunUsageSource,
 } from "@/lib/platform-client";
+import { useGoal } from "@/hooks/use-platform";
 import { cn } from "@/lib/cn";
 import { runDisplayState, runStateStyle, runStateTone } from "@/lib/format";
 import { displayTitle } from "@/lib/display-title";
@@ -151,6 +153,22 @@ function usageRoleLine(role: UsageRolePresentation): string {
     default:
       return `${role.role} ${formatUnits(role.total_token_units)}`;
   }
+}
+
+function usageSourceLine({ source, usage }: PlatformRunUsageSource): string {
+  const label = {
+    native_summary: "原生执行器记录",
+    magpie_measured: "Magpie 网关记录（未确认归属）",
+    other: usage.per_role.length > 0 && usage.per_role.every(({ role }) => role === "reviewer")
+      ? "审查记录" : "其他执行记录",
+  }[source];
+  const view = deriveUsagePresentation({ ...usage, per_role: [], provenance_ids: [] });
+  const tokens = view.show_tokens
+    ? `${formatUnits(view.total_token_units)} tokens${view.kind === "partial" ? "（部分）" : ""}`
+    : "用量未知";
+  const cost = view.cost_coverage === "unknown" ? "费用未知"
+    : `费用 ${formatCost(view.cost_micro_units)}${view.cost_coverage === "partial" ? "（部分）" : ""}`;
+  return `${label}：${tokens}，${cost}`;
 }
 
 function relativeTime(value: string) {
@@ -318,13 +336,7 @@ function RunCancelControl({
 
   const compact = !available && !confirming && !pending && !error;
   if (compact) {
-    return (
-      <details data-testid={`run-control-${taskId}`} className="rounded-lg border border-ra-border/60 bg-ra-light/30 px-3 py-2 text-xs">
-        <summary className="cursor-pointer font-medium text-ra-text-secondary">取消排队任务 · 不可用</summary>
-        <p id={`run-cancel-help-${taskId}`} data-testid={`run-cancel-help-${taskId}`} className="mt-1 text-ra-text-tertiary">{reason}</p>
-        <button type="button" ref={cancelButtonRef} data-testid={`run-cancel-${taskId}`} disabled aria-describedby={`run-cancel-help-${taskId}`} onClick={onRequest} className="mt-2 inline-flex min-h-10 items-center justify-center rounded-lg border border-ra-border px-3 py-2 font-medium text-ra-text-secondary disabled:cursor-not-allowed disabled:opacity-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent">取消排队任务</button>
-      </details>
-    );
+    return null;
   }
 
   return (
@@ -414,13 +426,7 @@ function RunResumeControl({
 
   const compact = !available && !confirming && !pending && !error;
   if (compact) {
-    return (
-      <details data-testid={`run-resume-control-${taskId}`} className="rounded-lg border border-ra-border/60 bg-ra-light/30 px-3 py-2 text-xs">
-        <summary className="cursor-pointer font-medium text-ra-text-secondary">恢复运行 · 不可用</summary>
-        <p id={`run-resume-help-${taskId}`} data-testid={`run-resume-help-${taskId}`} className="mt-1 text-ra-text-tertiary">{reason}</p>
-        <button type="button" ref={resumeButtonRef} data-testid={`run-resume-${taskId}`} disabled aria-describedby={`run-resume-help-${taskId}`} onClick={onRequest} className="mt-2 inline-flex min-h-10 items-center justify-center rounded-lg border border-ra-border px-3 py-2 font-medium text-ra-text-secondary disabled:cursor-not-allowed disabled:opacity-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent">恢复运行</button>
-      </details>
-    );
+    return null;
   }
 
   return (
@@ -608,7 +614,7 @@ function RunDetail({ run, open }: { run: PlatformAgentRun; open: boolean }) {
             />
           </div>
           <div className="mt-5">
-            <RunDetailContent run={detailQuery.data ?? { ...run, events: [], changed_files: [] }} />
+            <RunDetailContent run={detailQuery.data ?? { ...run, events: [], changed_files: [] }} filesLoaded={Array.isArray(detailQuery.data?.changed_files)} />
           </div>
         </>
       )}
@@ -616,7 +622,7 @@ function RunDetail({ run, open }: { run: PlatformAgentRun; open: boolean }) {
   );
 }
 
-function RunDetailContent({ run }: { run: PlatformAgentRunDetail }) {
+function RunDetailContent({ run, filesLoaded }: { run: PlatformAgentRunDetail; filesLoaded: boolean }) {
   const [activityExpanded, setActivityExpanded] = useState(false);
   const recentEvents = run.activity ?? run.events ?? [];
   const availableEvents = run.events ?? [];
@@ -634,6 +640,11 @@ function RunDetailContent({ run }: { run: PlatformAgentRunDetail }) {
   const fileCount = run.change_summary?.file_count ?? changedFiles.length;
   const additions = run.change_summary?.additions ?? changedFiles.reduce((sum, file) => sum + file.additions, 0);
   const deletions = run.change_summary?.deletions ?? changedFiles.reduce((sum, file) => sum + file.deletions, 0);
+  // The run read-model filters paths before computing the summary. Zero
+  // displayable rows (or a not-yet-read list) cannot certify a clean worktree.
+  const emptyFileRecord = !filesLoaded || fileCount > 0
+    ? "未读取到可展示的文件清单"
+    : "未记录到可展示的文件变更";
 
   return (
     <div className="space-y-5">
@@ -681,8 +692,8 @@ function RunDetailContent({ run }: { run: PlatformAgentRunDetail }) {
       </section>
 
       <section aria-labelledby={`run-files-heading-${run.task_id}`} data-testid={`run-files-section-${run.task_id}`}>
-        <div className="flex items-center justify-between gap-3"><h3 id={`run-files-heading-${run.task_id}`} className="text-xs font-semibold text-ra-text-tertiary">变更文件</h3><span className="text-xs text-ra-text-tertiary">{fileCount} 个文件 · +{additions} -{deletions}</span></div>
-        {changedFiles.length > 0 ? <ul className="mt-2 divide-y divide-ra-border/60 rounded-xl border border-ra-border" data-testid={`run-files-${run.task_id}`}>{changedFiles.map((file) => <li key={file.path} className="flex min-w-0 items-center gap-2 px-3 py-2 text-xs"><FileCode2 className="h-3.5 w-3.5 shrink-0 text-ra-text-tertiary" aria-hidden="true" /><span className="min-w-0 flex-1 truncate font-mono text-ra-text-secondary" title={file.path}>{file.path}</span><span className="text-ra-status-success">+{file.additions}</span><span className="text-ra-status-error">-{file.deletions}</span></li>)}</ul> : <p data-testid={`run-files-empty-${run.task_id}`} className="mt-3 rounded-xl border border-dashed border-ra-border py-6 text-center text-xs text-ra-text-tertiary">暂无文件变更。</p>}
+        <div className="flex items-center justify-between gap-3"><h3 id={`run-files-heading-${run.task_id}`} className="text-xs font-semibold text-ra-text-tertiary">变更文件</h3>{fileCount > 0 ? <span className="text-xs text-ra-text-tertiary">变更记录：{fileCount} 个文件 · +{additions} -{deletions}</span> : null}</div>
+        {changedFiles.length > 0 ? <ul className="mt-2 divide-y divide-ra-border/60 rounded-xl border border-ra-border" data-testid={`run-files-${run.task_id}`}>{changedFiles.map((file) => <li key={file.path} className="flex min-w-0 items-center gap-2 px-3 py-2 text-xs"><FileCode2 className="h-3.5 w-3.5 shrink-0 text-ra-text-tertiary" aria-hidden="true" /><span className="min-w-0 flex-1 truncate font-mono text-ra-text-secondary" title={file.path}>{file.path}</span><span className="text-ra-status-success">+{file.additions}</span><span className="text-ra-status-error">-{file.deletions}</span></li>)}</ul> : <p data-testid={`run-files-empty-${run.task_id}`} className="mt-3 rounded-xl border border-dashed border-ra-border py-6 text-center text-xs text-ra-text-tertiary">{emptyFileRecord}{runTaskId(run) ? "；是否修改工作区请核对关联任务。" : "；无法确认工作区是否有改动。"}</p>}
       </section>
     </div>
   );
@@ -693,7 +704,8 @@ function RunCard({ run, defaultOpen = false }: { run: PlatformAgentRun; defaultO
   const currentAgent = run.current_agent ?? eventAgent(run.current_activity);
   const currentActivity = run.current_activity;
   const changeSummary = run.change_summary;
-  const usage = deriveUsagePresentation(run.usage);
+  const sources = run.usage.unreconciled_sources;
+  const usage = run.usage.unreconciled_sources ? null : deriveUsagePresentation(run.usage);
 
   return (
     <li data-testid={`run-${run.task_id}`} className="rounded-xl border border-ra-border bg-ra-base p-4">
@@ -736,25 +748,31 @@ function RunCard({ run, defaultOpen = false }: { run: PlatformAgentRun; defaultO
           {currentActivity.description ? <p title={currentActivity.description} className="mt-1 break-words text-xs text-ra-text-tertiary">{currentActivity.title === "Model selected" ? modelChoice(currentActivity.description) : runtimeExplanation(tidyDetail(currentActivity.description))}</p> : null}
         </div>
       ) : <p className="mt-3 text-xs text-ra-text-tertiary">暂无当前结构化活动。</p>}
-      <div className="mt-3 flex flex-wrap items-center gap-3 text-xs">{run.goal_id ? <span data-testid={`run-goal-${run.task_id}`} className="text-ra-text-secondary" title={run.goal_title}>目标：{cleanIssueTitle(displayTitle(run.goal_title ?? "", 120))}</span> : <span className="text-ra-text-tertiary">未关联目标</span>}{changeSummary ? <span data-testid={`run-change-summary-${run.task_id}`} className="text-ra-text-secondary">{changeSummary.file_count} 个文件 · +{changeSummary.additions} -{changeSummary.deletions}</span> : null}{run.publication && run.publication.pr_number > 0 ? <a href={run.publication.pr_url} target="_blank" rel="noreferrer" data-testid={`run-pr-${run.task_id}`} className="inline-flex min-h-6 items-center gap-1 text-ra-accent hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent" title={`打开 PR #${run.publication.pr_number}`}><GitPullRequest className="h-3.5 w-3.5" aria-hidden="true" />PR #{run.publication.pr_number}</a> : null}</div>
+      <div className="mt-3 flex flex-wrap items-center gap-3 text-xs">{run.goal_id ? <span data-testid={`run-goal-${run.task_id}`} className="text-ra-text-secondary" title={run.goal_title}>目标：{displayTitle(cleanIssueTitle(run.goal_title ?? ""), 120)}</span> : <span className="text-ra-text-tertiary">未关联目标</span>}{changeSummary ? <span data-testid={`run-change-summary-${run.task_id}`} className="text-ra-text-secondary">{changeSummary.file_count > 0 ? `变更记录：${changeSummary.file_count} 个文件 · +${changeSummary.additions} -${changeSummary.deletions}` : "未记录到可展示的文件变更"}</span> : null}{run.publication && run.publication.pr_number > 0 ? <a href={run.publication.pr_url} target="_blank" rel="noreferrer" data-testid={`run-pr-${run.task_id}`} className="inline-flex min-h-6 items-center gap-1 text-ra-accent hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent" title={`打开 PR #${run.publication.pr_number}`}><GitPullRequest className="h-3.5 w-3.5" aria-hidden="true" />PR #{run.publication.pr_number}</a> : null}</div>
 
-      {run.goal_id ? (
+      {run.goal_id || runTaskId(run) ? (
         <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-ra-text-secondary">
-          <Link to={`/approvals?goal=${encodeURIComponent(run.goal_id)}`}
-                data-testid={`run-goal-detail-link-${run.task_id}`}
-                className="hover:text-ra-text hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent">
-            打开关联目标
-          </Link>
-          <Link to={`/runs?goal=${encodeURIComponent(run.goal_id)}`}
-                data-testid={`run-goal-history-link-${run.task_id}`}
-                className="hover:text-ra-text hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent">
-            查看同目标运行
-          </Link>
-          <Link to={`/tasks/${encodeURIComponent(run.task_id)}`}
-                data-testid={`run-task-detail-link-${run.task_id}`}
-                className="hover:text-ra-text hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent">
-            打开关联任务
-          </Link>
+          {run.goal_id ? (
+            <>
+              <Link to={`/approvals?goal=${encodeURIComponent(run.goal_id)}`}
+                    data-testid={`run-goal-detail-link-${run.task_id}`}
+                    className="hover:text-ra-text hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent">
+                打开关联目标
+              </Link>
+              <Link to={`/runs?goal=${encodeURIComponent(run.goal_id)}`}
+                    data-testid={`run-goal-history-link-${run.task_id}`}
+                    className="hover:text-ra-text hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent">
+                查看同目标运行
+              </Link>
+            </>
+          ) : null}
+          {runTaskId(run) ? (
+            <Link to={`/tasks/${encodeURIComponent(run.task_id)}`}
+                  data-testid={`run-task-detail-link-${run.task_id}`}
+                  className="hover:text-ra-text hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent">
+              打开关联任务
+            </Link>
+          ) : null}
         </div>
       ) : null}
       <section
@@ -764,7 +782,14 @@ function RunCard({ run, defaultOpen = false }: { run: PlatformAgentRun; defaultO
       >
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
           <div className="flex flex-wrap gap-x-4 gap-y-1 text-ra-text-secondary">
-            {usage.show_totals ? (
+            {sources ? (
+              <div data-testid={`run-usage-unreconciled-${run.task_id}`}>
+                <p>Magpie 记录可能与原生记录重复，也可能来自其他执行。总用量和总费用尚未核对。</p>
+                <ul className="mt-1 space-y-1">
+                  {sources.map((source) => <li key={source.source}>{usageSourceLine(source)}</li>)}
+                </ul>
+              </div>
+            ) : usage?.show_totals ? (
               <>
                 {usage.show_tokens ? <span>
                   用量 {formatUnits(usage.total_token_units)} tokens
@@ -794,11 +819,11 @@ function RunCard({ run, defaultOpen = false }: { run: PlatformAgentRun; defaultO
                     : ""}
                 </span>}
               </>
-            ) : usage.kind === "no-observations" ? (
+            ) : usage?.kind === "no-observations" ? (
               <span>尚无用量观测记录</span>
-            ) : (
+            ) : usage ? (
               <span>用量未知：{usage.observation_count} 条观测均未提供数值</span>
-            )}
+            ) : null}
           </div>
           <span
             data-testid={`run-enforcement-${run.task_id}`}
@@ -856,7 +881,7 @@ function RunCard({ run, defaultOpen = false }: { run: PlatformAgentRun; defaultO
             供应方未提供用量；UNKNOWN 不是 0，后续派发保持停止。
           </p>
         ) : null}
-        {(usage.kind === "no-observations" || usage.kind === "all-unknown") &&
+        {(usage?.kind === "no-observations" || usage?.kind === "all-unknown") &&
         run.budget?.enforcement_class !== "USAGE_UNKNOWN" ? (
           <p className="mt-2 text-xs text-ra-text-tertiary">
             还没有用量记录（不会把缺失的用量当成 0）。
@@ -870,7 +895,7 @@ function RunCard({ run, defaultOpen = false }: { run: PlatformAgentRun; defaultO
             实际用量超过派发前预留；当前调用仅在完成后发现，后续派发已停止。
           </p>
         ) : null}
-        {usage.per_role.length > 0 ? (
+        {usage && usage.per_role.length > 0 ? (
           <p className="ra-measure mt-2 text-xs text-ra-text-tertiary">
             角色：{usage.per_role.map((role) => usageRoleLine(role)).join(" · ")}
           </p>
@@ -888,7 +913,13 @@ export function RunsPage() {
   const requestedTaskId = searchParams.get("task") ?? "";
   const requestedGoalId = searchParams.get("goal")?.trim() ?? "";
   const navigation = useHistoryCursor();
-  const runsQuery = useQuery({ queryKey: ["runs", "history", navigation.cursor], queryFn: () => fetchRunsPage({ cursor: navigation.cursor }), staleTime: 2_000, refetchInterval: 4_000 });
+  const runsQuery = useQuery({
+    queryKey: ["runs", "history", navigation.cursor],
+    queryFn: () => fetchRunsPage({ cursor: navigation.cursor }),
+    staleTime: 2_000,
+    refetchInterval: 4_000,
+    refetchOnReconnect: true,
+  });
   const runs = runsQuery.data?.items ?? [];
   // History is server-paginated. Do not pretend the current page contains
   // every attempt of a Goal or collapse distinct historical Task IDs.
@@ -901,15 +932,38 @@ export function RunsPage() {
     enabled: Boolean(requestedTaskId),
     staleTime: 2_000,
     refetchInterval: requestedTaskId ? 4_000 : false,
+    refetchOnReconnect: true,
   });
   const selectedRun = selectedQuery.data?.task_id === requestedTaskId
     && (!requestedGoalId || selectedQuery.data.goal_id === requestedGoalId)
     ? selectedQuery.data : undefined;
   const selectedGoalMismatch = Boolean(requestedGoalId && selectedQuery.data
     && selectedQuery.data.task_id === requestedTaskId && selectedQuery.data.goal_id !== requestedGoalId);
+  const runsOffline = runsQuery.fetchStatus === "paused";
+  const selectedOffline = Boolean(requestedTaskId) && selectedQuery.fetchStatus === "paused";
+  const goalTitleMatch = requestedGoalId
+    ? (selectedRun?.goal_title || visibleRuns.find((run) => run.goal_title)?.goal_title || "").trim()
+    : "";
+  const scopeGoal = useGoal(
+    runsQuery.isSuccess && !requestedTaskId && visibleRuns.length === 0 ? requestedGoalId : undefined,
+  );
+  const scopeTitle = goalTitleMatch || (scopeGoal.isSuccess && !scopeGoal.isPaused
+    && scopeGoal.data.id === requestedGoalId && typeof scopeGoal.data.title === "string"
+    ? scopeGoal.data.title.trim() : "");
+  const goalScopeLabel = displayTitle(cleanIssueTitle(scopeTitle), 120) || requestedGoalId;
+  const hasNextPage = Boolean(runsQuery.data?.next_cursor);
 
   return (
     <PageSurface data-testid="runs-page">
+      <div className="mb-3">
+        <Link
+          to={requestedGoalId ? `/?goal=${encodeURIComponent(requestedGoalId)}` : "/"}
+          data-testid="runs-back-button"
+          className="inline-flex min-h-8 items-center rounded-md px-1.5 text-sm font-medium text-ra-text-secondary hover:bg-ra-tertiary hover:text-ra-text focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent"
+        >
+          {requestedGoalId ? "← 返回目标" : "← 返回"}
+        </Link>
+      </div>
       <PageHeader
         title="运行记录"
         icon={PlayCircle}
@@ -929,16 +983,25 @@ export function RunsPage() {
         }
       />
       {requestedGoalId && (
-        <section className="mb-4 flex flex-wrap items-center gap-3 text-xs text-ra-text-secondary"
+        <section className="mb-4 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border border-ra-border/60 bg-ra-light/40 px-3 py-2 text-xs text-ra-text-secondary"
                  aria-label="目标运行筛选" data-testid="runs-goal-filter">
-          <span>目标 {requestedGoalId} · 当前页 {visibleRuns.length} 条关联运行</span>
+          <span className="min-w-0 break-words font-medium text-ra-text" title={requestedGoalId}>
+            目标：{goalScopeLabel} · {runsQuery.data === undefined
+              ? "当前页尚未读取"
+              : `当前页 ${visibleRuns.length} 条关联运行`}
+          </span>
           <span className="text-ra-text-tertiary">仅筛选当前已加载页面，未跨页汇总</span>
           <Link to="/runs" className="underline hover:text-ra-text">查看全部运行</Link>
         </section>
       )}
       {requestedTaskId && (
         <section aria-label="选中运行" className="mb-6">
-          {selectedQuery.isPending && <LoadingState label="正在加载选中运行…" />}
+          {selectedOffline && selectedQuery.data === undefined && (
+            <p role="status" data-testid="runs-selected-offline" className="rounded-xl border border-ra-border bg-ra-light/50 px-4 py-3 text-xs text-ra-text-secondary">
+              当前处于离线状态，已暂停读取选中运行；恢复联网后会自动继续加载。
+            </p>
+          )}
+          {selectedQuery.isPending && !selectedOffline && <LoadingState label="正在加载选中运行…" />}
           {selectedQuery.isError && <ErrorState
             title={selectedRun ? "运行更新失败，显示上次内容" : "选中运行加载失败"}
             error={selectedQuery.error}
@@ -952,17 +1015,45 @@ export function RunsPage() {
           {selectedRun && <ul><RunCard key={selectedRun.task_id} run={selectedRun} defaultOpen /></ul>}
         </section>
       )}
-      <HistoryPagination navigation={navigation} count={runsQuery.data?.items.length} total={runsQuery.data?.total} nextCursor={runsQuery.data?.next_cursor} loading={runsQuery.isFetching} />
+      {!(runsQuery.isError && runsQuery.data === undefined && !navigation.hasPrevious) && (
+        <HistoryPagination
+          navigation={navigation}
+          count={runsQuery.data?.items.length}
+          total={runsQuery.data?.total}
+          totalLabel={requestedGoalId ? "全局共" : "共"}
+          nextCursor={runsQuery.data?.next_cursor}
+          loading={runsQuery.isFetching || runsOffline}
+        />
+      )}
+      {runsOffline && runsQuery.data !== undefined && (
+        <p role="status" data-testid="runs-offline-stale" className="mb-3 rounded-xl border border-ra-border bg-ra-light/50 px-3.5 py-2 text-xs text-ra-text-secondary">
+          当前处于离线状态，显示已缓存的记录；恢复联网后会自动更新。
+        </p>
+      )}
       {runsQuery.isError && <ErrorState
         title={runsQuery.data === undefined ? "暂时无法加载 Agent 运行。" : "运行列表更新失败，显示上次内容"}
+        error={runsQuery.error}
         onRetry={() => void runsQuery.refetch()}
       />}
-      {runsQuery.isPending && <div data-testid="runs-loading"><LoadingState label="正在加载 Agent 运行…" /></div>}
+      {runsQuery.isPending && (
+        runsOffline ? (
+          <div role="status" aria-live="polite" data-testid="runs-offline" className="rounded-2xl border border-dashed border-ra-border px-4 py-10 text-center text-sm text-ra-text-secondary">
+            <p className="font-medium text-ra-text">当前处于离线状态，读取已暂停</p>
+            <p className="mt-1 text-xs text-ra-text-tertiary">这不代表没有运行记录；恢复联网后会自动继续加载。</p>
+          </div>
+        ) : (
+          <div data-testid="runs-loading"><LoadingState label="正在加载 Agent 运行…" /></div>
+        )
+      )}
       {runsQuery.data !== undefined && <ul className="space-y-2" data-testid="runs-list">
         {visibleRuns.filter((run) => run.task_id !== requestedTaskId).map((run) => <RunCard key={run.task_id} run={run} />)}
         {requestedGoalId && visibleRuns.length === 0 && !requestedTaskId ? (
-          <li data-testid="runs-goal-page-empty" className="py-6 text-center text-sm text-ra-text-secondary">
-            当前页没有该目标的运行；可以继续翻页查找，不能据此判定历史记录不存在。
+          <li data-testid="runs-goal-page-empty" className="rounded-2xl border border-dashed border-ra-border px-4 py-6 text-center text-sm text-ra-text-secondary">
+            {hasNextPage
+              ? (runsOffline
+                ? "当前页没有该目标的运行；恢复联网后可以继续翻页查找，不能据此判定历史记录不存在。"
+                : "当前页没有该目标的运行；可以继续翻页查找，不能据此判定历史记录不存在。")
+              : "当前已是最后一页，这一页没有该目标的关联运行记录。"}
           </li>
         ) : null}
         {runs.length === 0 && !requestedGoalId && !requestedTaskId ? <li className="rounded-2xl border border-dashed border-ra-border py-12 text-center text-sm text-ra-text-tertiary">{runsQuery.data.total === 0 ? "还没有 Agent 运行记录。" : "这一页没有 Agent 运行记录。"}</li> : null}

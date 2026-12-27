@@ -1,3 +1,5 @@
+> Archived historical evidence. All process instructions below are retired. See [AGENTS.md](../AGENTS.md).
+
 # Phase 2 工程计划：Skill-Centered Handoff Refactor
 
 本计划用于指导 reverse-agent 的第二阶段工程支线改造。Phase 2 不推进 `samplereverse` 解题，不修改逆向策略，不运行 runtime probe；目标是把长期重复工作流程沉淀到 `.codex-skills/`，让 `project_state` 继续作为动态事实来源，让 `decision_packet.md` 只承载本轮差异任务。

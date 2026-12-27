@@ -53,6 +53,22 @@ def _count(value: Any) -> int | None:
     return value if value >= 0 else None
 
 
+def reported_credit_amount(value: Any) -> float | None:
+    """Magpie's optional vendor-reported plan-credit number, including zero.
+
+    The upstream wire field is a float64 pointer. Never round a small positive
+    value into a zero, infer it from USD or turn a missing/invalid value into
+    a free call.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except (ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) and number >= 0 else None
+
+
 def _flag(value: Any) -> bool:
     return value is True
 
@@ -68,9 +84,16 @@ def parse_usage_request(row: Any, *, page_secrets: frozenset[str] | set[str] = f
         return None
     secrets = _private_strings(row) | set(page_secrets)
     record: dict[str, Any] = {}
+    credit_identity: dict[str, str | None] = {}
     for name, source in _TEXT_FIELDS:
         text = _text(row.get(source), secrets)
+        # Keep the established normalization for token/USD consumers. Credit
+        # evidence has its own exact, bounded identity so a truncated request
+        # or account cannot acquire new attribution by sharing a prefix.
+        if name in {"rid", "provider", "provider_account"}:
+            credit_identity[name] = text if text and len(text) <= _STRING_LIMIT else None
         record[name] = text[:_STRING_LIMIT] if text else None
+    record["reported_credit_identity"] = credit_identity
     for name, source in _TOKEN_FIELDS.items():
         record[name] = _count(row.get(source))
     moment = _text(row.get("t"), secrets)
@@ -85,6 +108,9 @@ def parse_usage_request(row: Any, *, page_secrets: frozenset[str] | set[str] = f
     record["cost_usd"] = (round(number, 6)
                           if number is not None and math.isfinite(number) and number >= 0 else None)
     record["priced"] = _flag(row.get("priced"))
+    # usage.Record.Credits is optional, measured in the provider plan's own
+    # credits, not the effective USD price in Row.Cost.
+    record["reported_credits"] = reported_credit_amount(row.get("credits"))
     for name in ("swapped", "routed", "rejected", "handed_on"):
         record[name] = _flag(row.get(name))
     record["tries"] = _count(row.get("tries"))
@@ -390,9 +416,11 @@ def _validated_session(value: Any) -> str | None:
 
 
 def fetch_usage_requests(base_url: str = "http://127.0.0.1:3425", opener: Any = None,
-                         timeout: float = 2.0) -> dict[str, Any]:
+                         timeout: float = 2.0, query: str | None = None) -> dict[str, Any]:
     """Opt-in bounded read of the per-request ledger; no startup path calls this.
 
+    An optional session or request id filters every page. Coverage applies to
+    the filtered result, and callers still need to match identities exactly.
     Pages are read in order through the documented offset/limit parameters up to
     MAX_ROWS sanitized rows. ``complete`` is True only when the ledger's own row
     count was fully read with no cap, no unparseable row, no duplicate or missing
@@ -400,6 +428,12 @@ def fetch_usage_requests(base_url: str = "http://127.0.0.1:3425", opener: Any = 
     unverifiable scan is partial rather than zero or complete. ``reported_total`` is
     a row count, never tokens or cost: no summary endpoint is read.
     """
+    query_suffix = ""
+    if query is not None:
+        encoded = _validated_session(query)
+        if encoded is None or any(ch.isspace() or not ch.isprintable() or ch == ";" for ch in query):
+            return _usage_result("refused", "invalid_query")
+        query_suffix = f"&q={encoded}"
     if not validate_loopback_origin(base_url):
         return _usage_result("refused", "invalid_url")
     origin = base_url.rstrip("/")
@@ -424,8 +458,8 @@ def fetch_usage_requests(base_url: str = "http://127.0.0.1:3425", opener: Any = 
         raw_rids: list[str | None] = []
         offset = 0
         while pages_read < MAX_PAGES:
-            page = _read_page(open_request, origin,
-                              "%s?offset=%d&limit=%d" % (USAGE_ENDPOINT, offset, PAGE_LIMIT), timeout)
+            path = f"{USAGE_ENDPOINT}?offset={offset}&limit={PAGE_LIMIT}{query_suffix}"
+            page = _read_page(open_request, origin, path, timeout)
             # Private values are collected before the structural checks refuse a page,
             # so a malformed page still scrubs the evidence already read.
             page_secrets |= _private_strings(page)

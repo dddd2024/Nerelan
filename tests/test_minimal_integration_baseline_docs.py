@@ -13,14 +13,14 @@ from pathlib import Path
 import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-# Governance v2 (2026-10-11) replaced AGENTS.md. These semantic contracts keep
-# validating the archived v1 entry that the roadmap and template still describe.
+# Preserve tests of the archived v1 evidence without making it active guidance.
+ARCHIVE = REPO_ROOT / "docs" / "archive" / "governance-v1"
 AGENTS_MD = REPO_ROOT / "docs" / "agents" / "legacy-AGENTS-v1.md"
-ROADMAP_MD = REPO_ROOT / "docs" / "roadmap" / "MINIMAL_AI_DEVELOPMENT_INTEGRATION_PLAN.md"
-SOURCE_OF_TRUTH_MD = REPO_ROOT / "docs" / "architecture" / "SOURCE_OF_TRUTH_MATRIX.md"
-CONTAINMENT_MD = REPO_ROOT / "docs" / "architecture" / "LEGACY_GOVERNANCE_CONTAINMENT.md"
-REUSE_INVENTORY_MD = REPO_ROOT / "docs" / "architecture" / "ARCHITECTURE_SPINE_REUSE_INVENTORY.md"
-R1_TEMPLATE = REPO_ROOT / ".github" / "ISSUE_TEMPLATE" / "minimal-ai-r1-task.yml"
+ROADMAP_MD = ARCHIVE / "MINIMAL_AI_DEVELOPMENT_INTEGRATION_PLAN.md"
+SOURCE_OF_TRUTH_MD = ARCHIVE / "SOURCE_OF_TRUTH_MATRIX.md"
+CONTAINMENT_MD = ARCHIVE / "LEGACY_GOVERNANCE_CONTAINMENT.md"
+REUSE_INVENTORY_MD = ARCHIVE / "ARCHITECTURE_SPINE_REUSE_INVENTORY.md"
+R1_TEMPLATE = ARCHIVE / "minimal-ai-r1-task.yml"
 
 DELIVERABLES = [
     AGENTS_MD,
