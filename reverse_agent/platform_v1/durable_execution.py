@@ -33,6 +33,7 @@ from typing import Any, Callable, Mapping, Protocol
 from .model_availability import OWNER_WINDOW_POOL_MISROUTE
 from .run_store import (
     InvalidTransitionError,
+    TaskEvent,
     TaskStore,
     TaskStoreError,
     _row_to_durable_run,
@@ -135,6 +136,10 @@ class LeaseFencingError(DurableError):
 
 class DurableResumeError(DurableError):
     """Raised when a resume precondition fails closed."""
+
+
+class _FixtureCheckoutIdentityError(TaskExecutionError):
+    """The fixture returned without a valid identity for its claimed checkout."""
 
 
 # ---------------------------------------------------------------------------
@@ -1382,6 +1387,8 @@ class DurableExecutionService(DurableResumeMixin):
         executor_kwargs: dict[str, Any],
         idempotency_key: str,
         request_digest: str,
+        role_attempt: int = 1,
+        revalidate_checkout: bool = False,
     ) -> Any:
         from .task_execution import TaskExecutionOutcome
         from .opencode_executor import _collect_final_product_files
@@ -1422,9 +1429,15 @@ class DurableExecutionService(DurableResumeMixin):
             self.store, lease.run_id, task_id,
             lease.owner, lease.epoch,
         )
+        workspace_events: list[Any] = []
+
+        def observe_workspace(event: TaskEvent) -> None:
+            if event.type == "WORKSPACE_READY":
+                workspace_events.append(event.metadata.get("workspace"))
+
         fenced_cb = _DurableFencedCallback(
             self.store, lease.run_id, task_id,
-            lease.owner, lease.epoch,
+            lease.owner, lease.epoch, on_persisted=observe_workspace,
         )
 
         self._record_fixture_single_start(task_id, run, lease)
@@ -1505,19 +1518,19 @@ class DurableExecutionService(DurableResumeMixin):
             self.store._accept_checkpoint(
                 lease.run_id, "POST_PLANNER",
                 _digest(str(exec_result.get("error", ""))),
-                1, lease.owner, lease.epoch,
+                role_attempt, lease.owner, lease.epoch,
             )
             self.store._accept_checkpoint(
                 lease.run_id, "POST_CODER", "",
-                1, lease.owner, lease.epoch,
+                role_attempt, lease.owner, lease.epoch,
             )
             self.store._accept_checkpoint(
                 lease.run_id, "POST_REVIEWER", "",
-                1, lease.owner, lease.epoch,
+                role_attempt, lease.owner, lease.epoch,
             )
             self.store._accept_checkpoint(
                 lease.run_id, "POST_VALIDATION", "",
-                1, lease.owner, lease.epoch,
+                role_attempt, lease.owner, lease.epoch,
             )
             self.store._fenced_terminalize(
                 lease.run_id, task_id,
@@ -1541,10 +1554,36 @@ class DurableExecutionService(DurableResumeMixin):
                 failure_detail=final.failure_detail,
             )
 
+        # A claimed checkout must be tied to this dispatch by the result or a
+        # successfully fenced WORKSPACE_READY event. Do not infer it from a
+        # stale directory, a previous attempt's event, or a test class name.
+        reported_workspace = getattr(exec_raw, "workspace", "")
+        claims = [*workspace_events, *([reported_workspace] if reported_workspace != "" else [])]
+        has_contract = any(row.get("category") == CONTRACT_CATEGORY for row in task.evidence_refs)
+        worktree: Path | None = None
+        if claims or has_contract or exec_result["changed_files"]:
+            reason = f"fixture_worktree_identity_missing:{task_id}"
+            try:
+                worktree = Path(workspace_root).resolve() / task_id
+                matches = bool(claims) and all(
+                    isinstance(claim, str) and claim.strip() and Path(claim).resolve() == worktree
+                    for claim in claims
+                )
+            except (OSError, ValueError, RuntimeError) as exc:
+                raise _FixtureCheckoutIdentityError(reason) from exc
+            if not matches:
+                raise _FixtureCheckoutIdentityError(reason)
+            head = self._git_rev_parse_head(str(worktree))
+            if not head:
+                raise _FixtureCheckoutIdentityError(reason)
+            self.store._set_worktree_identity(
+                lease.run_id, str(worktree), head, lease.owner, lease.epoch,
+            )
+
         self.store._accept_checkpoint(
             lease.run_id, "POST_PLANNER",
             _digest(_json_payload(exec_result)),
-            1, lease.owner, lease.epoch,
+            role_attempt, lease.owner, lease.epoch,
         )
         _check_crash_seam("POST_PLANNER")
 
@@ -1554,7 +1593,7 @@ class DurableExecutionService(DurableResumeMixin):
         )
         self.store._accept_checkpoint(
             lease.run_id, "POST_CODER", "",
-            1, lease.owner, lease.epoch,
+            role_attempt, lease.owner, lease.epoch,
         )
         _check_crash_seam("POST_CODER")
 
@@ -1567,16 +1606,21 @@ class DurableExecutionService(DurableResumeMixin):
         )
         self.store._accept_checkpoint(
             lease.run_id, "POST_REVIEWER", "",
-            1, lease.owner, lease.epoch,
+            role_attempt, lease.owner, lease.epoch,
         )
         _check_crash_seam("POST_REVIEWER")
+
+        if revalidate_checkout and worktree is not None:
+            return self._resume_single_validate_and_terminal(
+                task_id, worktree, run, lease, role_attempt, "READY_FOR_REVIEW_FIXTURE",
+            )
 
         val_exit = exec_result.get("validation_exit_code", 0)
         val_output = ""
         val_digest = exec_result.get("validation_output_digest", "")
-        if any(row.get("category") == CONTRACT_CATEGORY for row in task.evidence_refs):
+        if has_contract:
             val_command_id, val_exit, val_output, val_digest = self._validate_prepared_artifact(
-                task_id, exec_raw.workspace, run, lease)
+                task_id, worktree, run, lease)
 
         self.store._set_validation_result(
             lease.run_id,
@@ -1587,7 +1631,7 @@ class DurableExecutionService(DurableResumeMixin):
         )
         self.store._accept_checkpoint(
             lease.run_id, "POST_VALIDATION", "",
-            1, lease.owner, lease.epoch,
+            role_attempt, lease.owner, lease.epoch,
         )
         _check_crash_seam("POST_VALIDATION")
 
