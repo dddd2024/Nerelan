@@ -879,8 +879,12 @@ class _TaskHandler(BaseHTTPRequestHandler):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_save_attempt"})
                     return
                 task_id = segments[2]
-                with delivery_writer(self.store, task_id) as (error, writer):
-                    if error:
+                ws_base = self._resolve_workspace_root()
+                checkout = ws_base / task_id
+                live = checkout.is_dir()
+                with delivery_writer(self.store, task_id, create=live) as (error, writer):
+                    # A busy writer must not trigger any evidence reads.
+                    if error and (live or error != "local_delivery_lock_unavailable"):
                         self._send_json(HTTPStatus.CONFLICT, {"error": error})
                         return
                     task = self.store.get_task(task_id)
@@ -890,10 +894,19 @@ class _TaskHandler(BaseHTTPRequestHandler):
                             {"error": "task_not_deliverable", "status": task.status},
                         )
                         return
-                    try:
-                        goal_id = self.control_store.goal_id_for_task(task_id) or task_id
-                    except TaskStoreError:
-                        goal_id = task_id
+                    if error:
+                        self._send_json(HTTPStatus.CONFLICT, {"error": error})
+                        return
+
+                    def linked_goal():
+                        try:
+                            return self.control_store.goal_id_for_task(task_id) or task_id
+                        except TaskStoreError as exc:
+                            if not live and str(exc) != f"goal_link_not_found:{task_id}":
+                                raise
+                            return task_id
+
+                    goal_id = linked_goal()
                     try:
                         reg_path = self._project_registry_path()
                         env = {**os.environ, "REVERSE_AGENT_PROJECT_REGISTRY": str(reg_path)}
@@ -903,24 +916,31 @@ class _TaskHandler(BaseHTTPRequestHandler):
                         self._send_json(HTTPStatus.CONFLICT, {"error": exc.code})
                         return
                     val_cmds = reg_entry.validation_commands if reg_entry is not None else ()
-                    ws_base = self._resolve_workspace_root()
-                    wt_path = (ws_base / task_id).resolve()
+                    wt_path = checkout.resolve()
                     if ws_base not in wt_path.parents:
                         self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_task_worktree_path"})
                         return
                     delivery_root = Path(reg_path).parent / "deliveries"
-                    request = ""
-                    if reg_entry and reg_entry.validation_profile == "offline_html" and goal_id != task_id:
-                        goal = self.control_store.get_goal(goal_id)
-                        request = "\n".join((goal.objective, *goal.acceptance_criteria))
+
+                    def app_request():
+                        if reg_entry and reg_entry.validation_profile == "offline_html" and goal_id != task_id:
+                            goal = self.control_store.get_goal(goal_id)
+                            return "\n".join((goal.objective, *goal.acceptance_criteria))
+                        return ""
+
+                    request = app_request()
 
                     def registration_identity():
                         try:
+                            if not live and (self._project_registry_path() != reg_path
+                                             or linked_goal() != goal_id or app_request() != request):
+                                return ()
                             entry = load_project_workspaces(reg_path).get(binding.repository)
                             if (entry is not None and entry == reg_entry
                                     and entry.repo_dir.resolve(strict=True) == binding.repo_dir
                                     and resolve_repository_workspace(task.repository, environ=env) == binding
-                                    and (ws_base / task_id).resolve(strict=True) == wt_path):
+                                    and not checkout.is_symlink()
+                                    and checkout.resolve(strict=live) == wt_path):
                                 return str(reg_path.resolve(strict=True)), binding.repository, binding.mode
                         except RepositoryWorkspaceError:
                             pass
@@ -930,7 +950,7 @@ class _TaskHandler(BaseHTTPRequestHandler):
                         self.store, writer=writer,
                         task_id=task_id,
                         goal_id=goal_id,
-                        worktree_path=wt_path,
+                        worktree_path=checkout,
                         repo_dir=binding.repo_dir,
                         delivery_root=delivery_root,
                         validation_commands=val_cmds or (),
