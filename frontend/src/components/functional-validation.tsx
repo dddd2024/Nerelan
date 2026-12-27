@@ -33,6 +33,9 @@ export function FunctionalValidationView({ evidence, executor, locale, localProj
       <p className="mt-2 text-ra-text-secondary">{copy.proofPolicy}</p>
       {proof.checks?.length ? <ul className="mt-2 space-y-2">{proof.checks.map((check, index) => <li key={`${index}:${check.profile_id}:${check.working_directory}`} className="break-words text-xs">
         <span>{FUNCTIONAL_PROFILES[check.profile_id]} · {check.working_directory}</span>
+        {check.targets?.length ? <ul className="font-mono break-all text-ra-text-secondary">
+          {check.targets.map((target) => <li key={target}>{target}</li>)}
+        </ul> : null}
         <p>{copy.exitCode(check.exit_code === undefined ? copy.unknown : String(check.exit_code))}{check.timed_out ? copy.timedOut : ""}</p>
         {check.test_report ? <p>{copy.reportCounts(check.test_report.tests, check.test_report.passed, check.test_report.failed, check.test_report.skipped)}</p> : <p>{copy.reportMissing}</p>}
       </li>)}</ul> : null}

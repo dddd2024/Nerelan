@@ -1779,8 +1779,8 @@ def run_task_validation(store: Any, task_id: str, *, worktree: str | Path, base_
     return FUNCTIONAL_COMMAND_ID, 0 if result["passed"] else 1, result["reason"], identity
 
 
-def functional_evidence(task: Any) -> dict[str, Any]:
-    """Safe read-only proof projection; stale/missing/fixture results never verify."""
+def functional_evidence(task: Any, *, include_check_targets: bool = False) -> dict[str, Any]:
+    """Safe read-only proof; approved paths are opt-in for the task UI."""
     if isinstance(task, Mapping):
         from types import SimpleNamespace
         task = SimpleNamespace(**task)
@@ -1823,15 +1823,23 @@ def functional_evidence(task: Any) -> dict[str, Any]:
         verified = (consistent and input_matches and result["passed"] is True and result["verified"] is True
                     and result["status"] == "VERIFIED" and task.executor_kind in {"opencode", "codex", "claude_code"}
                     and type(task.validation_exit_code) is int and task.validation_exit_code == 0)
+        public_checks = []
+        for index, item in enumerate(checks):
+            check = {key: item[key] for key in ("profile_id", "working_directory", "exit_code", "timed_out",
+                     "duration_ms", "output_digest", "output_bytes", "output_truncated", "test_report")}
+            if include_check_targets and index < len(contract["checks"]) and identities[index] == contract["checks"][index]:
+                # Scope comes from the approved, normalized contract, never from argv or output.
+                targets = contract["checks"][index].get("targets")
+                if targets is not None:
+                    # An undisplayable scope is not an unscoped check: fail closed in the UI.
+                    check["targets"] = targets if all(target.isprintable() for target in targets) else []
+            public_checks.append(check)
         return {"status": "VERIFIED" if verified else ("FIXTURE_VERIFIED" if consistent
                 and result["status"] == "FIXTURE_VERIFIED" else "FAILED"), "verified": verified,
                 "contract_digest": digest(contract), "result_digest": identity,
                 "run_id": result.get("run_id", ""), "lease_epoch": result.get("lease_epoch"),
                 "base_commit": result["base_commit"], "head": result["head_after"],
-                "tree": result["tree_after"], "checks": [
-                    {key: item[key] for key in ("profile_id", "working_directory", "exit_code", "timed_out",
-                     "duration_ms", "output_digest", "output_bytes", "output_truncated", "test_report")}
-                    for item in checks], "reason": result["reason"],
+                "tree": result["tree_after"], "checks": public_checks, "reason": result["reason"],
                 **({"artifact_input": {"plan_task_id": consumed["producer"]["plan_task_id"],
                     "task_id": consumed["producer"]["task_id"], "execution_id": consumed["producer"]["execution_id"],
                     "commit": consumed["producer"]["commit"], "tree": consumed["producer"]["tree"],
