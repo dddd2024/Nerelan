@@ -910,3 +910,13 @@ def test_bilingual_no_credits_message_stays_quota_exhausted() -> None:
         "message": "Credits exhausted: 请求频率超限"
     }}}
     assert _executor()._classify_exit(1, [ev]) == "quota_exhausted"
+
+
+@pytest.mark.parametrize("path", [
+    "model_not_supported.md", r"C:\docs\model_not_supported", "src/model_not_found",
+    "authentication_error.md", r"C:\docs\invalid_api_key", "src/unauthorized", "forbidden.txt",
+])
+def test_provider_marker_in_a_filename_is_not_an_access_denial(path):
+    message = f"permission denied writing {path}"
+    event = {"type": "error", "error": {"data": {"message": message}}}
+    assert _executor()._classify_exit(1, [event]) == "executor_nonzero"

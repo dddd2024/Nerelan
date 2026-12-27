@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { act, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter } from "react-router";
+import { useRetryGoalStep } from "@/hooks/use-platform";
+import { Link, MemoryRouter, Route, Routes } from "react-router";
 import * as platformClient from "@/lib/platform-client";
 import userEvent from "@testing-library/user-event";
 import { renderWithProviders } from "./test-utils";
@@ -92,7 +93,8 @@ describe("Approvals continuation page", () => {
     );
     expect(screen.queryByTestId("approval-approve-button")).not.toBeInTheDocument();
 
-    await waitFor(() => expect(screen.getByTestId("start-bounds")).toHaveTextContent("持续运行，直到你停止"));
+    await waitFor(() => expect(screen.getByTestId("start-bounds")).toHaveTextContent("只做这一次"));
+    expect(screen.getByTestId("start-preset-continuous")).toHaveAttribute("aria-checked", "false");
     expect(screen.queryByTestId("start-preset-week")).not.toBeInTheDocument();
     await waitFor(() => expect(screen.getByTestId("start-button")).toBeEnabled());
     expect(screen.getByTestId("start-preflight")).toHaveTextContent("检查通过，可以开始。");
@@ -164,41 +166,184 @@ describe("Approvals continuation page", () => {
     await promoteInboxItem(captured.id);
 
     renderWithProviders(<ApprovalsPage />, {
-      initialEntries: [`/approvals?goal=${DEMO_GOAL_ID}`],
+      initialEntries: ["/approvals"],
     });
 
+    const pendingList = await screen.findByTestId("approval-pending-list");
+    expect(pendingList.querySelectorAll("button").length).toBeGreaterThanOrEqual(2);
+    await userEvent.click(screen.getByTestId(`approval-goal-${DEMO_GOAL_ID}`));
     await waitFor(() =>
       expect(screen.getByText("Exact criterion")).toBeInTheDocument(),
     );
     expect(screen.getByTestId("approval-plan")).toHaveTextContent(
       "Exact plan visible before approval.",
     );
-    expect(
-      screen.getByTestId("approval-pending-list").querySelectorAll("button").length,
-    ).toBeGreaterThanOrEqual(2);
   });
 
-  it("links a read-only Goal with an execution to its exact history and hides the link after access is denied", async () => {
-    const goal = {
-      ...goalFixture("BLOCKED"),
+  function historyGoal(status: PlatformGoal["status"] = "BLOCKED") {
+    return {
+      ...goalFixture(status),
       id: "goal/a&b",
       task_links: [{ task_id: "task-1", plan_task_id: "step-1", status: "FAILED", title: "Check" }],
     };
-    const read = vi.spyOn(platformClient, "fetchGoal").mockResolvedValue(goal);
+  }
+
+  function mountHistory() {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     render(
       <QueryClientProvider client={client}>
         <MemoryRouter initialEntries={["/approvals?goal=goal%2Fa%26b"]}><ApprovalsPage /></MemoryRouter>
       </QueryClientProvider>,
     );
-    const link = { name: "查看执行记录" };
-    expect(await screen.findByRole("link", link)).toHaveAttribute("href", "/?goal=goal%2Fa%26b");
+    return client;
+  }
 
-    read.mockRejectedValue(new platformClient.PlatformClientError(403, "forbidden"));
+  it("links an exact read-only Goal with an execution to its history", async () => {
+    vi.spyOn(platformClient, "fetchGoal").mockResolvedValue(historyGoal());
+    mountHistory();
+    expect(await screen.findByRole("link", { name: "查看执行记录" })).toHaveAttribute("href", "/?goal=goal%2Fa%26b");
+  });
+
+  it("does not add the history entry to a pending draft even with a task link", async () => {
+    vi.spyOn(platformClient, "fetchGoal").mockResolvedValue(historyGoal("DRAFT"));
+    mountHistory();
+    expect(await screen.findByTestId("approval-goal-detail")).toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "查看执行记录" })).not.toBeInTheDocument();
+  });
+
+  it("keeps an ordinary cached read-only detail during a temporary failure without linking unverified history", async () => {
+    const goal = historyGoal();
+    const read = vi.spyOn(platformClient, "fetchGoal").mockResolvedValue(goal);
+    const client = mountHistory();
+    expect(await screen.findByRole("link", { name: "查看执行记录" })).toBeInTheDocument();
+    read.mockRejectedValue(new platformClient.PlatformClientError(503, "temporary", "", false));
     await act(async () => { await client.invalidateQueries({ queryKey: ["goals", goal.id] }); });
+    await waitFor(() => expect(client.getQueryState(["goals", goal.id])?.error).toMatchObject({ status: 503 }));
+    await waitFor(() => expect(screen.queryByRole("link", { name: "查看执行记录" })).not.toBeInTheDocument());
+    expect(screen.getByTestId("approval-goal-detail")).toBeInTheDocument();
+  });
+
+  it.each([401, 403])("hides a previously read Goal after denied refresh %s and subsequent temporary failure", async (status) => {
+    const goal = historyGoal();
+    const read = vi.spyOn(platformClient, "fetchGoal").mockResolvedValue(goal);
+    const client = mountHistory();
+    const refresh = async () => { await act(async () => { await client.invalidateQueries({ queryKey: ["goals", goal.id] }); }); };
+    expect(await screen.findByTestId("approval-goal-detail")).toBeInTheDocument();
+    read.mockRejectedValue(new platformClient.PlatformClientError(status, "forbidden"));
+    await refresh();
     expect(await screen.findByRole("alert")).toBeInTheDocument();
-    expect(screen.queryByRole("link", link)).not.toBeInTheDocument();
+    expect(client.getQueryState(["goals", goal.id])?.error).toMatchObject({ status });
     expect(screen.queryByTestId("approval-goal-detail")).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "查看执行记录" })).not.toBeInTheDocument();
+
+    const readsBeforeCacheWrite = read.mock.calls.length;
+    // A legitimate earlier continuation's completion can still write the shared query cache.
+    await act(async () => { client.setQueryData(["goals", goal.id], goal); });
+    expect(client.getQueryState(["goals", goal.id])?.status).toBe("success");
+    expect(read.mock.calls.length).toBe(readsBeforeCacheWrite);
+    await waitFor(() => expect(screen.queryByTestId("approval-goal-detail")).not.toBeInTheDocument());
+    expect(screen.queryByRole("link", { name: "查看执行记录" })).not.toBeInTheDocument();
+
+    const readsBeforeTemporary = read.mock.calls.length;
+    read.mockRejectedValue(new platformClient.PlatformClientError(503, "temporary", "", false));
+    await refresh();
+    await waitFor(() => expect(client.getQueryState(["goals", goal.id])?.error).toMatchObject({ status: 503 }));
+    expect(read.mock.calls.length).toBeGreaterThan(readsBeforeTemporary);
+    expect(client.getQueryData(["goals", goal.id])).toMatchObject({ id: goal.id });
+    await waitFor(() => expect(screen.queryByTestId("approval-goal-detail")).not.toBeInTheDocument());
+    expect(screen.queryByRole("link", { name: "查看执行记录" })).not.toBeInTheDocument();
+
+    read.mockResolvedValue(goal);
+    await refresh();
+    expect(await screen.findByTestId("approval-goal-detail")).toBeInTheDocument();
+    expect(await screen.findByRole("link", { name: "查看执行记录" })).toHaveAttribute("href", "/?goal=goal%2Fa%26b");
+  });
+
+  function mountRoutes(client: QueryClient, initial: string) {
+    function HomeRetry() {
+      const retry = useRetryGoalStep(historyGoal().id);
+      return <button onClick={() => retry.mutate({ planTaskId: "step-1", revision: 7 })}>Retry step</button>;
+    }
+    render(
+      <QueryClientProvider client={client}>
+        <MemoryRouter initialEntries={[initial]}>
+          <Link to="/">Home</Link>
+          <Link to="/approvals?goal=goal%2Fa%26b">Approval A</Link>
+          <Routes>
+            <Route path="/" element={<HomeRetry />} />
+            <Route path="/approvals" element={<ApprovalsPage />} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    const user = userEvent.setup();
+    return (name: string) => user.click(screen.getByRole("link", { name }));
+  }
+
+  function expectHidden() {
+    expect(screen.queryByTestId("approval-goal-detail")).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "查看执行记录" })).not.toBeInTheDocument();
+  }
+
+  it.each([401, 403])("retains %s across unmount and a delayed Home retry completion", async (status) => {
+    const goal = historyGoal();
+    const queryKey = ["goals", goal.id];
+    const client = new QueryClient();
+    let finish!: (value: PlatformGoal) => void;
+    const retry = vi.spyOn(platformClient, "retryGoalStep").mockReturnValueOnce(new Promise(resolve => { finish = resolve; }));
+    const read = vi.spyOn(platformClient, "fetchGoal").mockResolvedValue(goal);
+    const navigate = mountRoutes(client, "/");
+    await userEvent.click(screen.getByText("Retry step"));
+    await waitFor(() => expect(retry).toHaveBeenCalledOnce());
+    await navigate("Approval A");
+    await screen.findByTestId("approval-goal-detail");
+    read.mockRejectedValueOnce(new platformClient.PlatformClientError(status, "denied", "", false));
+    await act(async () => { await client.invalidateQueries({ queryKey, exact: true }); });
+    await screen.findByRole("alert");
+    expectHidden();
+    await navigate("Home");
+    await act(async () => { finish({ ...goal, title: "Late retry" }); });
+    await waitFor(() => expect(client.getQueryData(queryKey)).toMatchObject({ title: "Late retry" }));
+    expect(client.getQueryState(queryKey)).toMatchObject({ status: "success", isInvalidated: true });
+
+    let fail!: (error: Error) => void;
+    read.mockReturnValueOnce(new Promise((_, reject) => { fail = reject; }));
+    await navigate("Approval A");
+    await waitFor(() => expect(read).toHaveBeenCalledTimes(3));
+    expectHidden();
+    await act(async () => { fail(new platformClient.PlatformClientError(503, "temporary", "", false)); });
+    await screen.findByRole("alert");
+    expect(client.getQueryState(queryKey)?.error).toMatchObject({ status: 503 });
+    expectHidden();
+    await userEvent.click(screen.getByRole("button", { name: "重试" }));
+    expect(await screen.findByRole("link", { name: "查看执行记录" })).toHaveAttribute("href", "/?goal=goal%2Fa%26b");
+    expect(read).toHaveBeenCalledTimes(4);
+  });
+
+  it("remembers a completed denial for another goal until an exact matching detail read", async () => {
+    const goal = historyGoal();
+    const queryKey = ["goals", goal.id];
+    const client = new QueryClient();
+    const read = vi.spyOn(platformClient, "fetchGoal").mockImplementation(async id => ({ ...goal, id }));
+    const navigate = mountRoutes(client, "/approvals?goal=B");
+    const history = () => screen.findByRole("link", { name: "查看执行记录" });
+    expect(await history()).toHaveAttribute("href", "/?goal=B");
+    await act(async () => {
+      const denied = new platformClient.PlatformClientError(403, "denied");
+      await expect(client.fetchQuery({ queryKey, queryFn: async () => { throw denied; }, retry: false })).rejects.toBe(denied);
+      for (const suffix of ["snapshot", "timeline"]) {
+        await client.fetchQuery({ queryKey: [...queryKey, suffix], queryFn: async () => goal });
+      }
+      await client.fetchQuery({ queryKey, queryFn: async () => ({ ...goal, id: "B" }) });
+      client.setQueryData(queryKey, goal);
+    });
+    expect(await history()).toHaveAttribute("href", "/?goal=B");
+    await navigate("Approval A");
+    expect(read).toHaveBeenCalledOnce();
+    expectHidden();
+    await userEvent.click(screen.getByRole("button", { name: "重试" }));
+    expect(await history()).toHaveAttribute("href", "/?goal=goal%2Fa%26b");
+    expect(read).toHaveBeenCalledTimes(2);
   });
 
   it("keeps terminal Goals read-only and labels completion as awaiting review", async () => {

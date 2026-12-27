@@ -36,6 +36,7 @@ from .run_store import (
     InvalidTransitionError,
     TaskStore,
     TaskStoreError,
+    normalize_executor_callback_event,
 )
 from .task_runtime import (
     ExecutorCallback,
@@ -1138,13 +1139,14 @@ class TaskExecutionService:
         try:
             if isinstance(self.store, TaskStore) and self.store._handle_server_progress(task_id, event):
                 return
+            event_type, metadata = normalize_executor_callback_event(event)
             self.store.add_event(
                 task_id,
-                event_type=event.get("type", "EXECUTOR_FINISHED"),
+                event_type=event_type,
                 title=event.get("title", "Executor event"),
                 description=event.get("description", ""),
                 raw_log=event.get("raw_log", ""),
-                metadata=event.get("metadata"),
+                metadata=metadata,
             )
         except Exception:
             pass

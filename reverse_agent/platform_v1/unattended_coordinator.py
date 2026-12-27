@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import AbstractContextManager
 from dataclasses import asdict
 import inspect
 import logging
@@ -16,7 +17,7 @@ import uuid
 from typing import Any, Callable, Iterator, Mapping
 
 from .autonomy import AutonomyService
-from .control_store import PlatformControlStore
+from .control_store import CatalogQuotaAdmission, PlatformControlStore, TERMINAL_TASK_STATES
 from .durable_execution import DurableExecutionService, DurableResumeError
 from .model_availability import HOST_VERSION_CHANGED, OWNER_WINDOW_POOL_MISROUTE
 from .run_store import ORPHANED_PREPARATION, TaskStore, TaskStoreError, _utc_now, pre_dispatch_interruption
@@ -246,8 +247,9 @@ class UnattendedCoordinator:
         self._last_error = ""
         self._last_batch: dict[str, Any] = {}
         self._quota_held_authorized: dict[str, tuple[str, str, str]] = {}
-        # task id -> ((binding, status, window), monotonic recheck deadline, reevaluation generation)
-        self._quota_hold_recheck_at: dict[str, tuple[tuple[str, str, str], float, int]] = {}
+        # task id -> ((binding, status, window), deadline, reset generation, optional catalog authority)
+        self._quota_hold_recheck_at: dict[str, tuple[
+            tuple[str, str, str], float, int, Callable[[], AbstractContextManager[bool]] | None]] = {}
         self._quota_hold_generation = 0
         self._ticks = 0
         self._executions = 0
@@ -322,6 +324,8 @@ class UnattendedCoordinator:
             # Runs this process is still executing are not orphans, even if the
             # machine slept past their lease (#1321).
             result = durable.reconcile_expired_runs(live_owner=self.owner, live_task_ids=live)
+            from .local_drafts import recover_desktop_drafts
+            reconciled.extend(recover_desktop_drafts(self.control_store, self.workspace_root))
         except Exception as exc:
             self._last_error = f"reconcile_failed:{type(exc).__name__}"
             if fail_closed_on_durable:
@@ -593,7 +597,69 @@ class UnattendedCoordinator:
         return (observed.get("state") == "OPEN" and observed.get("draft") is True
                 and observed.get("head_sha") in {landing.get("head_sha"), accepted["commit"]})
 
-    def _advance_landing(self, *windows):
+    def _landing_awaiting_async_review(self, landing: Mapping[str, Any], goal: Any) -> bool:
+        """True when a WAITING landing is still awaiting its background planned review.
+
+        Keeps the coordinator tick non-blocking and prevents landing_loop.tick from
+        running update_branch or GitHub polls while the linked review is executing or
+        awaiting normal escalation. Parks the landing if the review is already BLOCKED.
+        """
+        if (landing.get("phase") != "WAITING"
+                or self.control_store.landing_operation(landing["identity"], "review_comment") is not None
+                or self.goals is None
+                or self.publication is None):
+            return False
+        from . import artifact_handoff as artifacts
+        from .landing_loop import PlannedReviewLinkError, planned_review_binding
+
+        links = [row for row in self.control_store.list_goal_tasks(goal.id)
+                 if int(row["goal_revision"]) == goal.revision]
+        review = None
+        for row in links:
+            try:
+                task = self.store.get_task(row["task_id"])
+            except (TaskStoreError, KeyError):
+                continue
+            accepted = artifacts._load_evidence(task, artifacts.ACCEPTED_CATEGORY, task.execution_id)
+            if not accepted or accepted.get("commit") != landing.get("head_sha"):
+                continue
+            try:
+                _, review_task_id = planned_review_binding(self.control_store, goal, task.id)
+                review = self.store.get_task(review_task_id)
+            except (TaskStoreError, KeyError, PlannedReviewLinkError):
+                return False
+            break
+        if review is None:
+            return False
+        if self._has_retained_review(review):
+            # Verdict is retained locally, but review_comment is not yet posted (e.g.
+            # one-publication-per-tick cap or disk hold). Hold landing_loop.tick until
+            # _publish_ready posts review_comment so update_branch cannot race ahead.
+            return True
+        if review.status in TERMINAL_TASK_STATES:
+            reason = review.failure_classification or f"review_{review.status.lower()}"
+            if not any(
+                event.type == "EXECUTOR_PROGRESS"
+                and event.title == "Landing review parked"
+                and event.metadata.get("landing_identity") == landing["identity"]
+                for event in self.store.get_events(review.id)
+            ):
+                self.store.add_event(
+                    review.id,
+                    event_type="EXECUTOR_PROGRESS",
+                    title="Landing review parked",
+                    metadata={"reason": reason, "landing_identity": landing["identity"]},
+                )
+            try:
+                self.control_store.schedule_landing(
+                    landing["identity"], expected_phase="WAITING", phase="BLOCKED"
+                )
+            except TaskStoreError:
+                pass
+            return True
+        return True
+
+    def _advance_landing(self, *windows, background: bool = False):
         if self.landing_loop is None:
             return
         recoveries = set()
@@ -603,8 +669,10 @@ class UnattendedCoordinator:
                 recoveries.add(recovery)
                 self.landing_loop.tick(recovery, window_id=window.id)
         for window in windows:
-            # At most one publication (it may run a review) per tick, whichever window has it.
-            if self._publish_ready(window):
+            # At most one publication (and synchronous review when background=False) per tick.
+            published = (self._publish_ready(window, inline_review=False)
+                         if background else self._publish_ready(window))
+            if published:
                 break
         rows = self.control_store._conn.execute(
             "SELECT identity,goal_id FROM platform_landing_state WHERE phase NOT IN "
@@ -615,6 +683,8 @@ class UnattendedCoordinator:
             goal = self.control_store.get_goal(row["goal_id"])
             if goal.window_id:
                 current = self.control_store.get_landing(row["identity"])
+                if self._landing_awaiting_async_review(current, goal):
+                    continue
                 if not self._conflict_review_ready(current, goal.window_id):
                     continue
                 self.landing_loop.tick(row["identity"], window_id=goal.window_id)
@@ -660,7 +730,7 @@ class UnattendedCoordinator:
                 if repaired:
                     break
 
-    def _publish_ready(self, window) -> bool:
+    def _publish_ready(self, window, *, inline_review: bool = True) -> bool:
         """Publish one reviewed-ready task of this window; True when one was published."""
         # Bounded scan over local intent; GitHub truth is read by each tick.
         if window is not None and self.publication is not None and self.goals is not None:
@@ -699,7 +769,8 @@ class UnattendedCoordinator:
                         planned_review_binding(self.control_store, goal, task.id)
                     self.landing_loop.publish_and_review(task.id, window_id=window.id,
                         publication=self.publication, goals=self.goals,
-                        execution=self._durable_service(), workspace_root=self.workspace_root)
+                        execution=self._durable_service(), workspace_root=self.workspace_root,
+                        **({} if inline_review else {"inline_review": False}))
                 except PlannedReviewLinkError as exc:
                     # The direct gate can also observe a link change after the scan.
                     self._note_held(task.id, str(exc), publication_window_id=window.id)
@@ -780,7 +851,7 @@ class UnattendedCoordinator:
             except TaskStoreError as exc:
                 self._last_error = f"standing_adoption_failed:{exc}"
         first = self._ticks % len(windows)
-        self._advance_landing(*windows[first:], *windows[:first])
+        self._advance_landing(*windows[first:], *windows[:first], background=background)
         with self._lifecycle_lock:
             # Bound admission *before* claiming: old graph batches continue
             # running and still occupy slots even if newer tasks arrive.
@@ -940,12 +1011,24 @@ class UnattendedCoordinator:
                 # A reroute, status or window change invalidates the hold it was measured for.
                 if (recheck[0] == hold_identity and time.monotonic() < recheck[1]
                         and recheck[2] == getattr(self, "_quota_hold_generation", 0)):
-                    held.append(task_id)  # still offered to the rerouter, but no receipt or quota read
-                    continue
+                    authority = recheck[3]
+                    if authority is None:
+                        held.append(task_id)
+                        continue
+                    with authority() as current:
+                        if current:
+                            held.append(task_id)
+                            continue  # cached hold is still current; no receipt or quota read
                 hold_recheck.pop(task_id, None)
             # Taken before preparation: a reset observed meanwhile invalidates this hold.
             hold_generation = getattr(self, "_quota_hold_generation", 0)
-            operation = "resume_task" if task.status in {"INTERRUPTED", "QUOTA_WAIT"} else "execute_task"
+            from . import artifact_handoff as artifacts
+            if task.status in {"INTERRUPTED", "QUOTA_WAIT"}:
+                operation = "resume_task"
+            elif artifacts.model_review_input(task):
+                operation = "validate_task"
+            else:
+                operation = "execute_task"
             auth_key = (window.id, operation, task.status)
             skip_initial_auth = deferred_auth.get(task_id) == auth_key
             if not self.autonomy.authorize(
@@ -960,6 +1043,7 @@ class UnattendedCoordinator:
                 continue
             if self._stop.is_set():
                 break
+            catalog_quota = None
             try:
                 if task.status == "QUOTA_WAIT" and self.quota_preparer is None:
                     raise TaskStoreError("QUOTA_WAIT:fresh_evidence_unavailable")
@@ -976,6 +1060,8 @@ class UnattendedCoordinator:
                     if zero_dispatch_resume or self.quota_preparer is None
                     else self.quota_preparer(task)
                 )
+                if isinstance(feedback_identity, CatalogQuotaAdmission):
+                    catalog_quota, feedback_identity = feedback_identity, None
                 if skip_initial_auth:
                     if not self.autonomy.authorize(
                         window_id=window.id,
@@ -994,6 +1080,7 @@ class UnattendedCoordinator:
                     lease_ms=self.claim_lease_ms,
                     expected_binding=task.binding_ref,
                     **({"feedback_identity": feedback_identity} if feedback_identity is not None else {}),
+                    **({"catalog_quota": catalog_quota} if catalog_quota is not None else {}),
                     **({"skip_quota_admission": True} if zero_dispatch_resume else {}),
                     **({"dispatch_permit": self._dispatch_allowed} if self.dispatch_permit is not None else {}),
                 )
@@ -1029,10 +1116,10 @@ class UnattendedCoordinator:
                     now = time.time()
                     until = _quota_hold_until(str(exc), now)
                     if until is not None:
-                        # Monotonic deadline: a wall-clock correction cannot stretch the bound.
+                        # A scoped timer cannot outlive the catalog that caused it.
                         hold_recheck[task_id] = (hold_identity, time.monotonic()
                                                  + min(until - now, QUOTA_HOLD_RECHECK_SECONDS),
-                                                 hold_generation)
+                                                 hold_generation, catalog_quota.authority if catalog_quota else None)
                     if self._last_error.startswith("QUOTA_WAIT"):
                         self._last_error = ""
                     continue
@@ -1153,11 +1240,21 @@ class UnattendedCoordinator:
         )
 
     def _execute_with_claim_renewal(self, window_id: str, task_id: str, epoch: int) -> Any:
+        def execute():
+            from .local_drafts import desktop_execution
+            with desktop_execution(self.control_store, task_id):
+                outcome = self._execute_task(task_id)
+            # Keep the existing claim heartbeat alive while collecting a large failed change.
+            if getattr(outcome, "success", True) is False:
+                from .local_drafts import preserve_desktop_draft
+                preserve_desktop_draft(self.control_store, self.store.get_task(task_id), self.workspace_root)
+            return outcome
+
         self._claim_local.claim = (window_id, task_id, epoch)
         try:
             return execute_with_claim_heartbeat(
                 self.control_store, window_id=window_id, task_id=task_id, owner=self.owner,
-                epoch=epoch, lease_ms=self.claim_lease_ms, execute=lambda: self._execute_task(task_id),
+                epoch=epoch, lease_ms=self.claim_lease_ms, execute=execute,
             )
         finally:
             self._claim_local.claim = None
@@ -1352,7 +1449,8 @@ class UnattendedCoordinator:
             ],
             **({"skipped_task_ids": [str(result.get("task_id", "")) for result in skipped]} if skipped else {}),
         }
-        failed = failures[0] if failures else None
+        # A confirmed stop is not a coordinator fault. Keep its actual unsuccessful result.
+        failed = next((item for item in failures if item.get("failure_classification") != "desktop_stopped"), None)
         if failed is not None and not self._last_error.startswith("goal_escalation_failed:"):
             # Never mask an escalation error raised while refreshing this batch's goals.
             self._last_error = f"task_unsuccessful:{failed.get('task_id', '')}"
@@ -1709,10 +1807,14 @@ class UnattendedCoordinator:
         adds group members, rewrites the overrides atomically and adds bindings.
         """
         db_dir = os.environ.get("REVERSE_AGENT_TASK_DB_DIR", "").strip()
-        state_path = Path(db_dir) / "model_setup_state.json" if db_dir else None
-        if state_path is None or not state_path.exists():
+        if not db_dir:
+            return  # Retain the existing periodic-sync activation boundary.
+        store = getattr(self, "binding_store", None)
+        state_path = getattr(store, "_state_path", None) or Path(db_dir) / "model_setup_state.json"
+        if state_path is None or not Path(state_path).exists():
             return
-        cache_path = Path(db_dir) / "magpie_usage_cache.jsonl"
+        state_path = Path(state_path).resolve()
+        cache_path = state_path.with_name("magpie_usage_cache.jsonl")
         now_m = time.monotonic()
         try:
             from .group_sync import maybe_periodic_group_sync
@@ -1721,7 +1823,7 @@ class UnattendedCoordinator:
                 cache_path=cache_path if cache_path.exists() else None,
                 last_run_monotonic=getattr(self, "_group_sync_at", None),
                 now_monotonic=now_m,
-                store=getattr(self, "binding_store", None),
+                store=store,
             )
             if ran:
                 self._group_sync_at = now_m
