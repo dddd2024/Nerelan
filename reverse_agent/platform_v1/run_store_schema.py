@@ -193,6 +193,14 @@ def init_task_store_schema(conn: Any) -> None:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_task_changed_files_task ON task_changed_files(task_id)")
 
+    # Historical duplicate keys remain valid evidence against another dispatch.
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_external_operations_idempotency_key "
+        "ON durable_external_operations(idempotency_key)")
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_quota_partial_run_state "
+        "ON quota_partial_checkpoints(run_id, state)")
+
     # Backfill run_id + task_id for any pre-existing external ops rows.
     _ext_cols = {
         row["name"] for row in conn.execute(
