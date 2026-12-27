@@ -800,6 +800,68 @@ def test_accepted_delivery_cash_keeps_explicit_priced_gateway_zero(tmp_path):
     assert report["cost_per_accepted_delivery"]["avg_cost_micro_units_per_delivery"] == 0
 
 
+@pytest.mark.parametrize("case", ["partial", "observed", "only-overlap", "late", "separate", "mixed"])
+def test_window_uses_only_attributable_observations(tmp_path, case):
+    store, control, window, goal, tid = _completed_task_window(tmp_path)
+    store._conn.execute("UPDATE tasks SET status='READY_FOR_REVIEW' WHERE id=?", (tid,))
+    store._conn.execute(
+        "INSERT INTO platform_landing_state (identity, repository, goal_id, pr_number, head_sha, "
+        "review_round, phase, next_attempt_ms) VALUES ('overlap', ?, ?, 99, ?, 1, 'COMPLETE', 0)",
+        (goal.repository, goal.id, "c" * 40),
+    )
+
+    def add(source, role, execution, units, price, status="OBSERVED"):
+        store.append_usage_observation(
+            tid, observation_id=source + execution, execution_id=execution, role=role,
+            model_id="fixture", provider_id="fixture", source_kind=source, source_id=source + execution,
+            status=status, input_units=units, output_units=20 if units == 100 else 10,
+            cache_read_units=20 if units == 100 else 0, cache_write_units=0 if status == "OBSERVED" else None,
+            reasoning_units=0 if status == "OBSERVED" else None, cost_micro_units=price,
+        )
+
+    add("native_summary", "executor", "first", 100, None if case == "partial" else 4000,
+        "PARTIAL" if case == "partial" else "OBSERVED")
+    add("magpie_measured", "executor", "second" if case == "separate" else "first", 100, 5000)
+    if case != "only-overlap":
+        add("assistant_message", "reviewer", "first", 10, 2000)
+    if case == "mixed":
+        add("native_summary", "executor", "third", 100, 4000)
+    # In the late case the gateway row was appended after the window claim ended.
+    store._conn.execute(
+        "UPDATE task_usage_observations SET window_id=? WHERE task_id=? AND (? OR source_kind!='magpie_measured')",
+        (window.id, tid, case != "late"),
+    )
+    original = store.list_usage_observations(tid)
+    settled = control.get_window(window.id)
+    changes = store._conn.total_changes
+    report = build_report(control, store, window.id)
+    assert store.list_usage_observations(tid) == original and store._conn.total_changes == changes
+    assert report["window"]["observed_token_units"] == settled.observed_token_units
+    assert report["window"]["observed_cost_micro_units"] == settled.observed_cost_micro_units
+    delivery, = report["accepted_delivery_costs"]
+    summary = report["cost_per_accepted_delivery"]
+    binding = report["bindings"][""]
+    if case == "separate":
+        assert delivery["total_tokens"] == report["window"]["raw_token_units"] == binding["total_tokens"] == 300
+        assert delivery["cost_equivalent_tokens"] == binding["cost_equivalent_tokens"] == 264
+        assert summary["avg_cost_micro_units_per_delivery"] == 11000
+        return
+
+    expected, cash, cache = {"only-overlap": (None, None, None), "mixed": (160, 6000, 20)}.get(case, (20, 2000, 0))
+    assert delivery["measured_tokens"] == summary["avg_measured_tokens_per_delivery"] == expected
+    assert delivery["measured_cost_micro_units"] == cash
+    assert delivery["cache_read_tokens"] == cache
+    assert delivery["usage_coverage"] == delivery["cost_coverage"] == ("unknown" if expected is None else "partial")
+    assert delivery["total_tokens"] is delivery["cost_equivalent_tokens"] is delivery["cost_micro_units"] is None
+    assert summary["avg_tokens_per_delivery"] is summary["avg_cost_micro_units_per_delivery"] is None
+    assert summary["avg_cost_equivalent_per_delivery"] is None
+    assert binding["total_tokens"] is binding["cost_equivalent_tokens"] is report["window"]["raw_token_units"] is None
+    assert report["window"]["measured_raw_token_units"] == binding["measured_tokens"] == expected
+    assert report["window"]["unreconciled_observation_count"] == (1 if case == "late" else 2)
+    assert all(value is None for value in report["window"]["raw_token_counters"].values())
+    assert "UNRECONCILED" in render_markdown(report)
+
+
 def _legacy_delivery(store, task_id, *, label, value, status, detail):
     """Load a pre-intent receipt without using the generic writer."""
     # These positive report fixtures represent full historical receipts.
