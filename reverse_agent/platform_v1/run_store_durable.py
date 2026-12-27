@@ -1161,6 +1161,37 @@ class TaskStoreDurableMixin:
             raise _rs().TaskStoreError(
                 f"recover_durable_lease_failed:{exc}"
             ) from exc
+    @staticmethod
+    def _external_operation_key_exists(
+        reader: sqlite3.Connection | sqlite3.Cursor, idempotency_key: str,
+    ) -> bool:
+        # Any existing state or digest blocks re-dispatch of this exact key.
+        return reader.execute(
+            "SELECT 1 FROM durable_external_operations WHERE idempotency_key = ? LIMIT 1",
+            (idempotency_key,),
+        ).fetchone() is not None
+
+    def single_resume_quota_blocker(self, run: "_rs().DurableRunObservation") -> str:
+        with self._lock:
+            if run.recovery_classification == "quota_wait":
+                return "QUOTA_RESUME_REQUIRES_READMISSION"
+            for state, reason in (
+                ("PAUSED", "QUOTA_RESUME_REQUIRES_READMISSION"),
+                ("RESUMING", "QUOTA_RESUME_ALREADY_STARTED"),
+            ):
+                if self._conn.execute(
+                    "SELECT 1 FROM quota_partial_checkpoints WHERE run_id = ? AND state = ? LIMIT 1",
+                    (run.run_id, state),
+                ).fetchone() is not None:
+                    return reason
+            return ""
+
+    def has_single_dispatch_receipt(self, task_id: str, execution_id: str) -> bool:
+        with self._lock:
+            return self._external_operation_key_exists(
+                self._conn, _rs()._single_dispatch_idempotency_key(task_id, execution_id),
+            )
+
     def _external_operation_prevents_dispatch(
         self, idempotency_key: str, request_digest: str,
         run_id: str = "", owner: str = "", epoch: int = 0,
@@ -1189,19 +1220,9 @@ class TaskStoreDurableMixin:
                     ):
                         cur.execute("ROLLBACK")
                         return False
-                # Look up by key alone: an existing key blocks dispatch even
-                # when the requested digest differs (idempotency conflict).
-                row = cur.execute(
-                    "SELECT state FROM durable_external_operations "
-                    "WHERE idempotency_key = ? LIMIT 1",
-                    (idempotency_key,),
-                ).fetchone()
+                recorded = self._external_operation_key_exists(cur, idempotency_key)
                 cur.execute("COMMIT")
-                if row is None:
-                    return False
-                # PENDING is ambiguous: dispatch may or may not have completed.
-                # Fail closed: prevent re-dispatch for ANY existing state.
-                return True
+                return recorded
             except Exception:
                 try:
                     cur.execute("ROLLBACK")

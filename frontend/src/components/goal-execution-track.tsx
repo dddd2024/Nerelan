@@ -378,7 +378,8 @@ export function GoalExecutionTrack({ steps, plan, roles, observationFresh, obser
     const tone = raw === "RUNNING" && fresh && attempt?.live?.state === "BLOCKED" ? "stopped" : status.tone;
     const Icon = tone === "done" ? Check : tone === "stopped" ? CircleAlert
       : live ? Radio : raw === "RUNNING" ? Activity : status.tone === "waiting" ? Clock3 : Square;
-    const detail = attempt?.failure && status.tone === "stopped" ? failureText(attempt.failure) : undefined;
+    const detail = status.tone === "stopped" && (attempt?.failure || raw === "INTERRUPTED")
+      ? failureText(attempt?.failure, raw) : undefined;
     const label = raw === "RUNNING" ? (live ? "有新活动" : !fresh || attempt?.live?.state === "ACTIVE"
       ? "活动待确认" : attempt?.live?.state ? livenessLabel(attempt.live.state) : "运行状态已记录") : status.label;
     const node = graphNodes.get(step.plan_task_id);
