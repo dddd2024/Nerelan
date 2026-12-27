@@ -80,9 +80,65 @@ jobs:
           test "${{ needs.baseline-core.result }}" = "success"
           test "${{ needs.baseline-platform-v1.result }}" = "success"
 
+  repository-diagnostic-shard:
+    # Informational only. A failing shard must still publish its own evidence.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install package
+        run: python -m pip install -e ".[test]"
+
+      - name: Repository-wide diagnostic (legacy debt, nonblocking)
+        id: repository_diagnostic
+        run: |
+          mkdir "$RUNNER_TEMP/diagnostic"
+          set +e
+          python -m pytest -q -m "not installed_opencode" \
+            -p tests.ci_shard_plugin --ci-shard=${{ matrix.shard }} --ci-shard-total=2 \
+            -p scripts.nerelan_diagnostic --nerelan-inventory="$RUNNER_TEMP/diagnostic/inventory.json" \
+            --junitxml="$RUNNER_TEMP/diagnostic/ci-diagnostic.xml"
+          pytest_exit=$?
+          echo "exit_code=$pytest_exit" >> "$GITHUB_OUTPUT"
+          exit "$pytest_exit"
+
+      - name: Save the actual pytest exit code
+        if: always() && steps.repository_diagnostic.outcome != 'skipped'
+        env:
+          PYTEST_EXIT_CODE: ${{ steps.repository_diagnostic.outputs.exit_code }}
+        run: printf '%s\n' "$PYTEST_EXIT_CODE" > "$RUNNER_TEMP/diagnostic/pytest-exit.txt"
+
+      - name: Retain original shard report, inventory and exit code
+        if: always() && steps.repository_diagnostic.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: repository-diagnostic-shard-${{ github.run_attempt }}-${{ matrix.shard }}
+          path: |
+            ${{ runner.temp }}/diagnostic/ci-diagnostic.xml
+            ${{ runner.temp }}/diagnostic/pytest-exit.txt
+            ${{ runner.temp }}/diagnostic/inventory.json
+          if-no-files-found: error
+
   repository-diagnostic:
-    # Informational legacy debt runs alongside the required baseline.
-    # The baseline keeps all existing blocking tests and its required check name.
+    # The original unsharded selection is the reference, independent of both workers.
+    needs: repository-diagnostic-shard
+    if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 30
     continue-on-error: true
@@ -102,26 +158,54 @@ jobs:
       - name: Install package
         run: python -m pip install -e ".[test]"
 
-      - name: Repository-wide diagnostic (legacy debt, nonblocking)
-        id: repository_diagnostic
-        continue-on-error: true
+      - name: Collect the original selection without executing tests
         run: |
-          set +e
-          python -m pytest -q -m "not installed_opencode" --junitxml=ci-diagnostic.xml
-          pytest_exit=$?
-          echo "exit_code=$pytest_exit" >> "$GITHUB_OUTPUT"
-          exit "$pytest_exit"
+          python -m pytest --collect-only -qq -m "not installed_opencode" \
+            -p scripts.nerelan_diagnostic --nerelan-inventory="$RUNNER_TEMP/expected.json"
 
-      - name: Summarize repository diagnostic
-        if: always() && steps.repository_diagnostic.outcome != 'skipped'
-        env:
-          PYTEST_EXIT_CODE: ${{ steps.repository_diagnostic.outputs.exit_code }}
-        run: python scripts/ci_test_summary.py --report ci-diagnostic.xml --exit-code "$PYTEST_EXIT_CODE" >> "$GITHUB_STEP_SUMMARY"
+      - name: Retain the independent test inventory
+        uses: actions/upload-artifact@v4
+        with:
+          name: repository-diagnostic-selection-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/expected.json
+          if-no-files-found: error
+
+      - name: Download both original reports separately
+        uses: actions/download-artifact@v4
+        with:
+          pattern: repository-diagnostic-shard-${{ github.run_attempt }}-*
+          path: ${{ runner.temp }}/diagnostics
+          merge-multiple: false
+
+      - name: Verify coverage and summarize repository diagnostic
+        id: aggregate
+        run: |
+          python -m scripts.nerelan_diagnostic "$RUNNER_TEMP/expected.json" "$RUNNER_TEMP/diagnostics" \
+            "$RUNNER_TEMP/ci-diagnostic.xml" > "$RUNNER_TEMP/diagnostic-summary.md"
 
       - name: Upload repository diagnostic
-        if: always() && steps.repository_diagnostic.outcome != 'skipped'
+        id: merged_report
+        if: always() && steps.aggregate.outputs.complete == 'true'
         uses: actions/upload-artifact@v4
         with:
           name: repository-diagnostic
-          path: ci-diagnostic.xml
-          if-no-files-found: warn
+          path: ${{ runner.temp }}/ci-diagnostic.xml
+          if-no-files-found: error
+
+      - name: Publish the verified result or an explicit failure
+        if: always()
+        env:
+          PUBLISHED: ${{ steps.merged_report.outcome }}
+          WORKERS: ${{ needs.repository-diagnostic-shard.result }}
+          VERIFIED: ${{ steps.aggregate.outcome }}
+          PASSED: ${{ steps.aggregate.outputs.passed }}
+        run: |
+          if [[ "$PUBLISHED" == "success" && "$WORKERS" == "success" && "$VERIFIED" == "success" && "$PASSED" == "true" ]]; then
+            cat "$RUNNER_TEMP/diagnostic-summary.md" >> "$GITHUB_STEP_SUMMARY"
+          else
+            if [[ "$PUBLISHED" == "success" && "$PASSED" == "false" ]]; then
+              cat "$RUNNER_TEMP/diagnostic-summary.md" >> "$GITHUB_STEP_SUMMARY"
+            fi
+            echo '**Repository diagnostic incomplete or failed. Test success is unproven.**' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
