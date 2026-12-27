@@ -16,6 +16,8 @@ import { RunsPage } from "@/routes/runs";
 import { GoalsPage } from "@/routes/goals";
 import { AccountsPage } from "@/routes/accounts";
 import { NotFoundPage } from "@/routes/not-found";
+import { RootErrorBoundary } from "@/components/root-error-boundary";
+import { RouteDocumentTitle } from "@/lib/route-title";
 import { initializeAppearance } from "@/lib/theme";
 
 initializeAppearance();
@@ -37,30 +39,33 @@ if (!rootEl) {
 
 createRoot(rootEl).render(
   <StrictMode>
-    <QueryClientProvider client={queryClient}>
-      <BrowserRouter>
-        <AppShell>
-          <Routes>
-            <Route path="/" element={<HomePage />} />
-            <Route path="/tasks" element={<TasksPage />} />
-            <Route path="/tasks/:taskId" element={<TaskDetailPage />} />
-            <Route path="/approvals" element={<ApprovalsPage />} />
-            <Route path="/settings" element={<SettingsHubPage />} />
-            <Route path="/settings/resources" element={<SettingsPage key="resources" section="resources" />} />
-            <Route path="/settings/models" element={<SettingsPage key="models" section="models" />} />
-            <Route path="/settings/usage" element={<SettingsUsagePage />} />
-            <Route path="/settings/agents" element={<SettingsAgentsPage />} />
-            <Route path="/settings/appearance" element={<SettingsAppearancePage />} />
-            <Route path="/settings/advanced" element={<SettingsPage key="advanced" section="advanced" />} />
-            <Route path="/inbox" element={<InboxPage />} />
-            <Route path="/roadmap" element={<RoadmapPage />} />
-            <Route path="/runs" element={<RunsPage />} />
-            <Route path="/goals" element={<GoalsPage />} />
-            <Route path="/accounts" element={<AccountsPage />} />
-            <Route path="*" element={<NotFoundPage />} />
-          </Routes>
-        </AppShell>
-      </BrowserRouter>
-    </QueryClientProvider>
+    <RootErrorBoundary>
+      <QueryClientProvider client={queryClient}>
+        <BrowserRouter>
+          <RouteDocumentTitle />
+          <AppShell>
+            <Routes>
+              <Route path="/" element={<HomePage />} />
+              <Route path="/tasks" element={<TasksPage />} />
+              <Route path="/tasks/:taskId" element={<TaskDetailPage />} />
+              <Route path="/approvals" element={<ApprovalsPage />} />
+              <Route path="/settings" element={<SettingsHubPage />} />
+              <Route path="/settings/resources" element={<SettingsPage key="resources" section="resources" />} />
+              <Route path="/settings/models" element={<SettingsPage key="models" section="models" />} />
+              <Route path="/settings/usage" element={<SettingsUsagePage />} />
+              <Route path="/settings/agents" element={<SettingsAgentsPage />} />
+              <Route path="/settings/appearance" element={<SettingsAppearancePage />} />
+              <Route path="/settings/advanced" element={<SettingsPage key="advanced" section="advanced" />} />
+              <Route path="/inbox" element={<InboxPage />} />
+              <Route path="/roadmap" element={<RoadmapPage />} />
+              <Route path="/runs" element={<RunsPage />} />
+              <Route path="/goals" element={<GoalsPage />} />
+              <Route path="/accounts" element={<AccountsPage />} />
+              <Route path="*" element={<NotFoundPage />} />
+            </Routes>
+          </AppShell>
+        </BrowserRouter>
+      </QueryClientProvider>
+    </RootErrorBoundary>
   </StrictMode>,
 );

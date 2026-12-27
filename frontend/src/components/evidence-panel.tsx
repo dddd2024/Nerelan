@@ -7,6 +7,7 @@ import { Copy } from "lucide-react";
 
 interface EvidencePanelProps {
   evidence: EvidenceItem[];
+  revealFirstFailure?: boolean;
 }
 
 const STATUS_STYLE: Record<EvidenceStatus, { badge: string; label: string }> = {
@@ -32,7 +33,7 @@ const STATUS_STYLE: Record<EvidenceStatus, { badge: string; label: string }> = {
  * Modifications: reverse-agent EvidenceItem type (authority, tests,
  * audit, budgets) replaces agent observation results.
  */
-export function EvidencePanel({ evidence }: EvidencePanelProps) {
+export function EvidencePanel({ evidence, revealFirstFailure = false }: EvidencePanelProps) {
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   if (evidence.length === 0) {
@@ -46,9 +47,12 @@ export function EvidencePanel({ evidence }: EvidencePanelProps) {
     );
   }
 
+  const firstFailure = revealFirstFailure
+    ? evidence.find(item => item.status === "fail" && item.category !== "ModelReviewInvalidOutput")
+    : undefined;
   const categories = unique(evidence.map((e) => e.category));
   return (
-    <div data-testid="evidence-panel" className="space-y-3">
+    <div data-testid="evidence-panel" className="overflow-hidden rounded-lg border border-ra-border bg-ra-input divide-y divide-ra-border">
       <EvidenceSummary evidence={evidence} />
       {categories.map((cat) => {
         const items = evidence.filter((e) => e.category === cat);
@@ -56,10 +60,11 @@ export function EvidencePanel({ evidence }: EvidencePanelProps) {
           <CollapsibleSection
             key={cat}
             title={cat}
-            defaultOpen={false}
+            defaultOpen={cat === firstFailure?.category}
+            variant="row"
             summary={`${items.length} 项`}
           >
-            <ul className="space-y-2">
+            <ul className="divide-y divide-ra-border">
               {items.map((item) => (
                 <li key={item.id}>
                   <EvidenceRow
@@ -82,7 +87,7 @@ function EvidenceSummary({ evidence }: { evidence: EvidenceItem[] }) {
   const fail = evidence.filter((e) => e.status === "fail").length;
   const pending = evidence.filter((e) => e.status === "pending").length;
   return (
-    <div className="flex flex-wrap items-center gap-2 rounded-lg border border-ra-border bg-ra-light px-4 py-3 text-xs">
+    <div className="flex flex-wrap items-center gap-2 bg-ra-light px-4 py-3 text-xs">
       <span className="font-medium text-ra-text-secondary">证据摘要</span>
       <Badge className="border-ra-status-success/30 bg-ra-status-success/10 text-ra-status-success">
         {pass} 通过
@@ -111,17 +116,17 @@ function EvidenceRow({
   const looksLikeSha = /^[0-9a-f]{6,}$/i.test(item.value);
 
   return (
-    <div className="rounded-md border border-ra-border bg-ra-tertiary/50 p-2">
+    <div className="min-w-0 py-2.5">
       <div className="flex items-center justify-between gap-2">
         <span className="text-xs font-medium text-ra-text-secondary">
           {item.label}
         </span>
         <Badge className={cn(style.badge)}>{style.label}</Badge>
       </div>
-      <div className="mt-1 flex items-center gap-2">
+      <div className="mt-1 flex min-w-0 flex-wrap items-center gap-2">
         <span
           className={cn(
-            "font-mono text-xs text-ra-text-secondary",
+            "min-w-0 break-all font-mono text-xs text-ra-text-secondary",
             looksLikeSha && "truncate",
           )}
           title={looksLikeSha ? item.value : undefined}

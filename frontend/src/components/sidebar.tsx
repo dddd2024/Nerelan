@@ -13,6 +13,8 @@ import {
   Target,
   Users,
 } from "lucide-react";
+import { useRegisteredProjects } from "@/hooks/use-projects";
+import { ProjectLinks, splitProjects } from "@/components/project-links";
 import { useAccountPool, useGoals, usePlatformStatus } from "@/hooks/use-platform";
 import type { DiskState, PlatformGoal } from "@/lib/platform-client";
 import { NerelanMark, NerelanWordmark } from "@/components/brand-logo";
@@ -137,6 +139,7 @@ function SidebarAction({
       onClick={onClick}
       className={cn(
         sidebarNavRowClassName({ collapsed }),
+        !collapsed && "h-9 min-h-9 text-[14px]",
         active
           ? SIDEBAR_ROW_INTERACTIVE_CLASS.active
           : SIDEBAR_ROW_INTERACTIVE_CLASS.idle,
@@ -169,7 +172,7 @@ function SectionLabel({ children, testId }: { children: ReactNode; testId: strin
   return (
     <div
       data-testid={testId}
-      className="px-2.5 pb-1 pt-2 text-[11px] font-medium tracking-[0.04em] text-ra-text-tertiary"
+      className="px-2.5 pb-2 pt-4 text-xs font-medium text-ra-text-tertiary"
     >
       {children}
     </div>
@@ -216,8 +219,21 @@ export function Sidebar({
     return () => window.removeEventListener("keydown", toggle);
   }, []);
 
-  const recent = useMemo(() => recentGoals(goals), [goals]);
+  const { data: catalog } = useRegisteredProjects();
+  const { projects, remaining } = useMemo(() => splitProjects(goals, catalog), [goals, catalog]);
+  const recent = recentGoals(remaining);
   const [menuOpen, setMenuOpen] = useState(false);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setMenuOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [menuOpen]);
 
   const logo = (
     <button
@@ -293,6 +309,7 @@ export function Sidebar({
               className={({ isActive }) =>
                 cn(
                   sidebarNavRowClassName({ collapsed }),
+                  !collapsed && "h-9 min-h-9 text-[14px]",
                   isActive
                     ? SIDEBAR_ROW_INTERACTIVE_CLASS.active
                     : SIDEBAR_ROW_INTERACTIVE_CLASS.idle,
@@ -327,7 +344,8 @@ export function Sidebar({
         首页
       </Link>
 
-      <section aria-label="最近目标">
+      <ProjectLinks projects={projects} compact />
+      {(!projects.length || recent.length > 0 || isError) && <section aria-label="最近目标">
         <SectionLabel testId="sidebar-section-recent">最近目标</SectionLabel>
         {isError && (
           <p role="alert" className="px-2.5 py-1 text-[11px] text-ra-text-secondary">
@@ -372,8 +390,7 @@ export function Sidebar({
             </p>
           ) : null}
         </div>
-      </section>
-
+      </section>}
     </>
   );
 

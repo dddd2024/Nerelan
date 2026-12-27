@@ -8,6 +8,8 @@ interface CollapsibleSectionProps {
   defaultOpen?: boolean;
   summary?: ReactNode;
   icon?: ReactNode;
+  /** A continuous list uses row styling; independent cards keep the default. */
+  variant?: "card" | "row";
 }
 
 /**
@@ -27,6 +29,7 @@ export function CollapsibleSection({
   defaultOpen = false,
   summary,
   icon,
+  variant = "card",
 }: CollapsibleSectionProps) {
   const [open, setOpen] = useState(defaultOpen);
   const reactId = useId();
@@ -34,7 +37,7 @@ export function CollapsibleSection({
   const panelId = `cs-panel-${reactId}`;
 
   return (
-    <section className="rounded-lg border border-ra-border bg-ra-light">
+    <section className={variant === "row" ? "bg-ra-input" : "rounded-lg border border-ra-border bg-ra-light"}>
       <button
         id={buttonId}
         type="button"
@@ -44,6 +47,7 @@ export function CollapsibleSection({
         className={cn(
           "flex w-full items-center gap-2 px-4 py-3 text-left",
           "text-ra-text-secondary hover:text-ra-text",
+          variant === "row" && "min-h-11 hover:bg-ra-light",
           "focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent focus-visible:ring-inset",
         )}
       >

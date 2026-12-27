@@ -10,9 +10,9 @@ permissions:
   contents: read
 
 jobs:
-  baseline:
+  baseline-core:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -41,15 +41,54 @@ jobs:
       - name: Codex skills sync tests
         run: python -m pytest tests/test_codex_skills.py -q
 
-      - name: Platform V1 blocking gate
-        run: python -m pytest tests/platform_v1 -q --deselect=tests/platform_v1/test_task3c_v6_production_relay.py::TestCombinedTrustedHostInstalledOpenCodeE2E::test_real_task_api_opencode_relay_fake_provider_end_to_end --deselect=tests/platform_v1/test_task3c_v4_repairs.py::TestInstalledOpenCodeFakeProviderSmoke::test_installed_opencode_fake_provider_end_to_end --deselect=tests/platform_v1/test_task3c_v5_opencode_probe.py::TestDirectFakeProviderControl::test_opencode_direct_fake_provider --deselect=tests/platform_v1/test_task3c_v5_opencode_probe.py::TestRelayFakeProviderRun::test_opencode_relay_fake_provider
-
-  repository-diagnostic:
-    # Informational legacy debt runs alongside the required baseline.
-    # The baseline keeps all existing blocking tests and its required check name.
+  baseline-platform-v1:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install package
+        run: python -m pip install -e ".[test]"
+
+      - name: Platform V1 blocking gate
+        run: python -m pytest tests/platform_v1 -q -p tests.ci_shard_plugin --ci-shard=${{ matrix.shard }} --ci-shard-total=4 --deselect=tests/platform_v1/test_task3c_v6_production_relay.py::TestCombinedTrustedHostInstalledOpenCodeE2E::test_real_task_api_opencode_relay_fake_provider_end_to_end --deselect=tests/platform_v1/test_task3c_v4_repairs.py::TestInstalledOpenCodeFakeProviderSmoke::test_installed_opencode_fake_provider_end_to_end --deselect=tests/platform_v1/test_task3c_v5_opencode_probe.py::TestDirectFakeProviderControl::test_opencode_direct_fake_provider --deselect=tests/platform_v1/test_task3c_v5_opencode_probe.py::TestRelayFakeProviderRun::test_opencode_relay_fake_provider
+
+  baseline:
+    needs: [baseline-core, baseline-platform-v1]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Verify all baseline jobs succeeded
+        run: |
+          echo "baseline-core=${{ needs.baseline-core.result }}"
+          echo "baseline-platform-v1=${{ needs.baseline-platform-v1.result }}"
+          test "${{ needs.baseline-core.result }}" = "success"
+          test "${{ needs.baseline-platform-v1.result }}" = "success"
+
+  repository-diagnostic-shard:
+    # Informational only. A failing shard must still publish its own evidence.
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1]
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -68,24 +107,105 @@ jobs:
 
       - name: Repository-wide diagnostic (legacy debt, nonblocking)
         id: repository_diagnostic
-        continue-on-error: true
         run: |
+          mkdir "$RUNNER_TEMP/diagnostic"
           set +e
-          python -m pytest -q -m "not installed_opencode" --junitxml=ci-diagnostic.xml
+          python -m pytest -q -m "not installed_opencode" \
+            -p tests.ci_shard_plugin --ci-shard=${{ matrix.shard }} --ci-shard-total=2 \
+            -p scripts.nerelan_diagnostic --nerelan-inventory="$RUNNER_TEMP/diagnostic/inventory.json" \
+            --junitxml="$RUNNER_TEMP/diagnostic/ci-diagnostic.xml"
           pytest_exit=$?
           echo "exit_code=$pytest_exit" >> "$GITHUB_OUTPUT"
           exit "$pytest_exit"
 
-      - name: Summarize repository diagnostic
+      - name: Save the actual pytest exit code
         if: always() && steps.repository_diagnostic.outcome != 'skipped'
         env:
           PYTEST_EXIT_CODE: ${{ steps.repository_diagnostic.outputs.exit_code }}
-        run: python scripts/ci_test_summary.py --report ci-diagnostic.xml --exit-code "$PYTEST_EXIT_CODE" >> "$GITHUB_STEP_SUMMARY"
+        run: printf '%s\n' "$PYTEST_EXIT_CODE" > "$RUNNER_TEMP/diagnostic/pytest-exit.txt"
 
-      - name: Upload repository diagnostic
+      - name: Retain original shard report, inventory and exit code
         if: always() && steps.repository_diagnostic.outcome != 'skipped'
         uses: actions/upload-artifact@v4
         with:
+          name: repository-diagnostic-shard-${{ github.run_attempt }}-${{ matrix.shard }}
+          path: |
+            ${{ runner.temp }}/diagnostic/ci-diagnostic.xml
+            ${{ runner.temp }}/diagnostic/pytest-exit.txt
+            ${{ runner.temp }}/diagnostic/inventory.json
+          if-no-files-found: error
+
+  repository-diagnostic:
+    # The original unsharded selection is the reference, independent of both workers.
+    needs: repository-diagnostic-shard
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    continue-on-error: true
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install package
+        run: python -m pip install -e ".[test]"
+
+      - name: Collect the original selection without executing tests
+        run: |
+          python -m pytest --collect-only -qq -m "not installed_opencode" \
+            -p scripts.nerelan_diagnostic --nerelan-inventory="$RUNNER_TEMP/expected.json"
+
+      - name: Retain the independent test inventory
+        uses: actions/upload-artifact@v4
+        with:
+          name: repository-diagnostic-selection-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/expected.json
+          if-no-files-found: error
+
+      - name: Download both original reports separately
+        uses: actions/download-artifact@v4
+        with:
+          pattern: repository-diagnostic-shard-${{ github.run_attempt }}-*
+          path: ${{ runner.temp }}/diagnostics
+          merge-multiple: false
+
+      - name: Verify coverage and summarize repository diagnostic
+        id: aggregate
+        run: |
+          python -m scripts.nerelan_diagnostic "$RUNNER_TEMP/expected.json" "$RUNNER_TEMP/diagnostics" \
+            "$RUNNER_TEMP/ci-diagnostic.xml" > "$RUNNER_TEMP/diagnostic-summary.md"
+
+      - name: Upload repository diagnostic
+        id: merged_report
+        if: always() && steps.aggregate.outputs.complete == 'true'
+        uses: actions/upload-artifact@v4
+        with:
           name: repository-diagnostic
-          path: ci-diagnostic.xml
-          if-no-files-found: warn
+          path: ${{ runner.temp }}/ci-diagnostic.xml
+          if-no-files-found: error
+
+      - name: Publish the verified result or an explicit failure
+        if: always()
+        env:
+          PUBLISHED: ${{ steps.merged_report.outcome }}
+          WORKERS: ${{ needs.repository-diagnostic-shard.result }}
+          VERIFIED: ${{ steps.aggregate.outcome }}
+          PASSED: ${{ steps.aggregate.outputs.passed }}
+        run: |
+          if [[ "$PUBLISHED" == "success" && "$WORKERS" == "success" && "$VERIFIED" == "success" && "$PASSED" == "true" ]]; then
+            cat "$RUNNER_TEMP/diagnostic-summary.md" >> "$GITHUB_STEP_SUMMARY"
+          else
+            if [[ "$PUBLISHED" == "success" && "$PASSED" == "false" ]]; then
+              cat "$RUNNER_TEMP/diagnostic-summary.md" >> "$GITHUB_STEP_SUMMARY"
+            fi
+            echo '**Repository diagnostic incomplete or failed. Test success is unproven.**' >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
