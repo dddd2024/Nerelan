@@ -35,7 +35,9 @@ export function MagpieSettingsEditor({ client = getDefaultModelControlClient() }
   const [runtime, setRuntime] = useState<MagpieRuntime | null>(null);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
-  const [saved, setSaved] = useState(false);
+  const [saved, setSaved] = useState<MagpieSettings | null>(null);
+  const matchesSaved = saved && settings && saved.enabled === settings.enabled
+    && saved.executable === settings.executable && saved.base_url === settings.base_url;
   useEffect(() => {
     let active = true;
     async function refresh() {
@@ -53,11 +55,12 @@ export function MagpieSettingsEditor({ client = getDefaultModelControlClient() }
     return () => { active = false; clearInterval(timer); };
   }, [client]);
   async function save() {
-    setError(""); setSaved(false); setSaving(true);
+    setError(""); setSaved(null); setSaving(true);
     try {
       if (!settings) return;
       await client.saveMagpie(settings);
-      setSaved(true);
+      // The fields remain editable during the request. Acknowledge only the submitted draft.
+      setSaved(settings);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally { setSaving(false); }
@@ -90,7 +93,9 @@ export function MagpieSettingsEditor({ client = getDefaultModelControlClient() }
         {saving ? "保存中…" : "保存 Magpie 设置"}
       </button>
       <p className="text-xs text-ra-text-tertiary">更改将在下次主机检查时生效（60 秒内）。Nerelan 不会主动停止 Magpie。</p>
-      {saved && <p className="text-xs text-ra-status-running">Magpie 设置已保存。</p>}
+      {saved && <p role="status" className={matchesSaved ? "text-xs text-ra-status-running" : "text-xs text-ra-text-secondary"}>
+        {matchesSaved ? "Magpie 设置已保存。" : "上次提交已保存，当前修改尚未保存。"}
+      </p>}
     </>}
     {error && <p role="alert" className="text-xs text-ra-status-error">{error}</p>}
   </section>;

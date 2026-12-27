@@ -30,6 +30,7 @@ interface ConnectionBindingEditorProps {
   executors: Executor[];
   busy: boolean;
   onConnectionSave: (input: ConnectionInput) => Promise<void>;
+  onPickedModelCleared?: () => void;
   onBindingSave: (input: BindingInput) => Promise<void>;
   onConnectionDelete: (connectionId: string) => Promise<void>;
   onBindingDelete: (bindingId: string) => Promise<void>;
@@ -76,6 +77,7 @@ export function ConnectionBindingEditor({
   busy,
   onConnectionSave,
   onBindingSave,
+  onPickedModelCleared,
   onConnectionDelete,
   onBindingDelete,
   onConnectionTest,
@@ -114,8 +116,15 @@ export function ConnectionBindingEditor({
     if (picked.current) {
       picked.current = false;
       setBindDraft(d => ({ ...d, modelId: "" }));
+      // A catalog reset changes the draft without a form change event.
+      onPickedModelCleared?.();
     }
-  }, []);
+  }, [onPickedModelCleared]);
+
+  // Reloading a saved binding replaces the draft. Its ID is no longer a catalog pick.
+  useLayoutEffect(() => {
+    picked.current = false;
+  }, [view, binding, creating]);
 
   useLayoutEffect(() => {
     resetCatalog();
