@@ -82,7 +82,7 @@ describe("goal state", () => {
 describe("review findings on #1493", () => {
   it("calls a PR opened only when one was", () => {
     const ready = (publication?: unknown) => goalState(goal({ status: "COMPLETED", task_links: [link("READY_FOR_REVIEW", { publication } as Partial<PlatformGoalTaskLink>)] }));
-    expect(ready({ status: "PUSHED", pr_number: 0 }).detail).toBe("执行完成，等你审查结果");
+    expect(ready({ status: "PUSHED", pr_number: 0 }).detail).toBe("请打开任务，查看改动和检查结果");
     expect(ready({ status: "COMPLETE", pr_number: 77 }).detail).toBe("已开 Draft PR，等你审查");
   });
 
@@ -117,4 +117,10 @@ describe("activity in plain words", () => {
     expect(tidyDetail("bash python -m pytest -q tests/x.py")).toBe("python -m pytest -q tests/x.py");
     expect(tidyDetail("cat /tmp/data/task_workspaces/task-abc/src/a.ts")).toBe("cat src/a.ts");
   });
+});
+
+
+it("explains the standard step after the stored goal title and step number", () => {
+  expect(stepTitle("[核对报告] T001 Analyze, implement, and verify the goal\n\nInspect...")).toBe("完成修改并检查结果");
+  expect(stepTitle("Analyze, implement, and verify the goal")).toBe("完成修改并检查结果");
 });

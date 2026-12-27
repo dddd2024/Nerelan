@@ -504,3 +504,98 @@ def test_frontend_visual_baselines_workflow_only_stages_outside_pr_branch() -> N
     check = FRONTEND_PLAYWRIGHT_PATH.read_text(encoding="utf-8")
     assert "--update-snapshots" not in check
     assert "contents: write" not in check
+
+
+def test_ci_all_checkouts_use_exact_product_head_and_no_credentials() -> None:
+    content = _read_ci()
+    blocks = content.split("uses: actions/checkout@v4")[1:]
+    assert len(blocks) == 3
+    for block in blocks:
+        next_step = block.find("uses: actions/setup-python@v5")
+        assert next_step != -1
+        checkout_block = block[:next_step]
+        match = re.search(r"^\s*ref:\s*(.*)$", checkout_block, re.MULTILINE)
+        assert match is not None
+        assert match.group(1).strip() == EXACT_PRODUCT_HEAD_REF
+        assert "persist-credentials: false" in checkout_block
+
+
+def test_ci_baseline_aggregates_core_and_four_platform_v1_shards() -> None:
+    content = _read_ci()
+    assert "shard: [0, 1, 2, 3]" in content
+    cmd = _extract_platform_v1_blocking_command(content)
+    assert cmd is not None
+    assert "-p tests.ci_shard_plugin" in cmd
+    assert "--ci-shard=${{ matrix.shard }}" in cmd
+    assert "--ci-shard-total=4" in cmd
+    baseline = _workflow_job_block(content, "baseline")
+    assert "needs: [baseline-core, baseline-platform-v1]" in baseline
+    assert "if: always()" in baseline
+    assert 'test "${{ needs.baseline-core.result }}" = "success"' in baseline
+    assert 'test "${{ needs.baseline-platform-v1.result }}" = "success"' in baseline
+
+
+def test_ci_shard_plugin_partitions_disjoint_and_complete(tmp_path: Path) -> None:
+    for idx, size in enumerate((100, 300, 50, 200, 400, 150)):
+        (tmp_path / f"test_mod_{idx}.py").write_text(
+            "# " + ("x" * size) + "\n"
+            f"def test_a_{idx}(): pass\n"
+            f"def test_b_{idx}(): pass\n",
+            encoding="utf-8",
+        )
+    env = os.environ.copy()
+    env.pop("PYTEST_ADDOPTS", None)
+    env["PYTHONPATH"] = str(REPO_ROOT)
+    collected_by_shard: list[list[str]] = []
+    for shard in range(4):
+        result = subprocess.run(
+            [
+                sys.executable, "-B", "-m", "pytest",
+                "--collect-only", "-q",
+                "-p", "no:cacheprovider",
+                "-p", "tests.ci_shard_plugin",
+                f"--ci-shard={shard}",
+                "--ci-shard-total=4",
+            ],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        assert result.returncode == 0, result.stdout + result.stderr
+        nodes = [line for line in result.stdout.splitlines() if "::test_" in line]
+        assert nodes, f"shard {shard} unexpectedly empty"
+        collected_by_shard.append(nodes)
+
+    all_nodes = [n for shard_nodes in collected_by_shard for n in shard_nodes]
+    assert len(all_nodes) == 12
+    assert len(set(all_nodes)) == 12
+    # Each file's two tests stay on the same shard.
+    for idx in range(6):
+        owners = [s for s, nodes in enumerate(collected_by_shard) if any(f"test_mod_{idx}.py::" in n for n in nodes)]
+        assert len(owners) == 1
+
+
+def test_ci_shard_plugin_rejects_invalid_shard_args(tmp_path: Path) -> None:
+    (tmp_path / "test_only.py").write_text("def test_x(): pass\n", encoding="utf-8")
+    env = os.environ.copy()
+    env.pop("PYTEST_ADDOPTS", None)
+    env["PYTHONPATH"] = str(REPO_ROOT)
+    result = subprocess.run(
+        [
+            sys.executable, "-B", "-m", "pytest",
+            "--collect-only", "-q",
+            "-p", "no:cacheprovider",
+            "-p", "tests.ci_shard_plugin",
+            "--ci-shard=4",
+            "--ci-shard-total=4",
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert result.returncode != 0
+    assert "--ci-shard" in (result.stdout + result.stderr)

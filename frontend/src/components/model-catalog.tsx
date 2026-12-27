@@ -21,6 +21,36 @@ function costText(cost: ResourceOverview["equivalentCost"]): string {
 }
 
 /**
+ * Display-layer deduplication only: never mutates or deletes real bindings
+ * stored on the host. Collapses duplicate (executorId, modelId) rows within a
+ * single connection, preferring a usable binding and then the highest sample
+ * count, while reporting how many bindings were folded into the row.
+ */
+function deduplicateBindings(
+  bindings: ResourceBinding[],
+): Array<{ binding: ResourceBinding; duplicateCount: number }> {
+  const byKey = new Map<string, { binding: ResourceBinding; duplicateCount: number }>();
+  for (const binding of bindings) {
+    const key = `${binding.executorId}\u0000${binding.modelId}`;
+    const existing = byKey.get(key);
+    if (!existing) {
+      byKey.set(key, { binding, duplicateCount: 1 });
+      continue;
+    }
+    const existingSamples = classifyEvidence(existing.binding.observed).samples;
+    const candidateSamples = classifyEvidence(binding.observed).samples;
+    const preferCandidate =
+      (!existing.binding.usable && binding.usable) ||
+      (existing.binding.usable === binding.usable && candidateSamples > existingSamples);
+    byKey.set(key, {
+      binding: preferCandidate ? binding : existing.binding,
+      duplicateCount: existing.duplicateCount + 1,
+    });
+  }
+  return [...byKey.values()];
+}
+
+/**
  * The model and routing catalog (#1269, deliverables C and E).
  *
  * It is a read-only view of what the host can actually dispatch to: the
@@ -89,7 +119,7 @@ export function ModelCatalog() {
               </p>
             ) : (
               <ul className="mt-1 flex flex-col gap-1">
-                {resource.bindings.map((binding) => {
+                {deduplicateBindings(resource.bindings).map(({ binding, duplicateCount }) => {
                   const evidence = classifyEvidence(binding.observed);
                   return (
                     <li
@@ -113,6 +143,15 @@ export function ModelCatalog() {
                         >
                           {binding.usable ? "可派发" : "暂不可派发"}
                         </span>
+                        {duplicateCount > 1 && (
+                          <span
+                            data-testid={`catalog-duplicate-count-${binding.bindingId}`}
+                            title="主机上存在多条相同执行器与模型的绑定；此处仅做展示去重，未修改真实绑定。"
+                            className="text-xs text-ra-text-tertiary"
+                          >
+                            （已合并 {duplicateCount} 条重复绑定）
+                          </span>
+                        )}
                         <span
                           data-testid={`catalog-evidence-${binding.bindingId}`}
                           className="ml-auto text-xs text-ra-text-secondary"

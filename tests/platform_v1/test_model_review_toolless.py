@@ -31,6 +31,7 @@ def toolless(review_setup, monkeypatch):
         return SimpleNamespace(model_id="reverse-agent-relay/test", lease_id="fake-lease",
             relay_url="http://127.0.0.1:1234",
             bind_execution_deadline=state["deadlines"].append,
+            verified_openai_chat_usage=state.get("verified_openai_chat_usage", False),
             release=lambda: state["released"].append(True))
     def chat(handle, body):
         state["calls"].append(body)
@@ -420,7 +421,7 @@ def test_a_single_binding_never_accepts_a_member_style_echo(monkeypatch):
 
 
 @pytest.mark.parametrize("code, expected", [(400, "MODEL_UNAVAILABLE:review_http_400"), (404, "MODEL_UNAVAILABLE:review_http_404"),
-                                            (408, "transport_error"), (429, "transport_error"), (503, "transport_error")])
+                                            (408, "transport_error"), (429, "api_error_429"), (503, "transport_error")])
 def test_a_refused_review_call_names_the_binding_not_the_network(monkeypatch, code, expected):
     from urllib.error import HTTPError
     def refuse(*args, **kwargs):
@@ -449,6 +450,185 @@ def test_a_refused_review_settles_its_call_and_is_not_a_model_failure(toolless, 
     rows = s["store"]._conn.execute("SELECT state, result_state FROM durable_external_operations WHERE task_id = ?",
                                     (task.id,)).fetchall()
     assert [tuple(row) for row in rows] == [("RECONCILED", "failure")]
+
+
+def test_a_terminal_http_429_settles_the_call_once_and_keeps_typed_quota_evidence(toolless, monkeypatch):
+    from urllib.error import HTTPError
+    from reverse_agent.platform_v1.model_profiles import compute_agent_profiles, neutral_failure
+    from reverse_agent.platform_v1.quota_guard import account_refusal_hold, is_route_fault
+    s = toolless
+    def refuse(*args, **kwargs):
+        raise HTTPError("http://127.0.0.1:1/v1/chat/completions", 429, "no", {}, None)
+    monkeypatch.setattr(transport, "chat", refuse)
+    result = s["service"].execute_durable_single(task_id=s["consumer"], workspace_root=s["root"])
+    assert not result.success
+    task = s["store"].get_task(s["consumer"])
+    assert task.status == "FAILED"
+    assert task.failure_classification == "api_error_429"
+    # No provider body, URL or headers reach the persisted detail.
+    assert "127.0.0.1" not in task.failure_detail and "no" != task.failure_detail
+    # Uses the existing quota taxonomy directly: neutral capability, upstream attribution,
+    # non-degraded review reliability, quota hold, and liveness route fault.
+    assert neutral_failure(task.failure_classification, task.failure_detail) == "quota_or_rate_limit"
+    assert account_refusal_hold(task.failure_classification) is not None
+    assert is_route_fault(task.failure_classification) is True
+    s["store"].add_event(s["consumer"], event_type="MODEL_SELECTED", title="Selected",
+                         metadata={"kind": "review", "difficulty": 3})
+    profiles = compute_agent_profiles(s["store"])[task.binding_ref]
+    assert profiles["rate_limited"] == 1
+    assert profiles["failure_attribution"] == {"capability": 0, "upstream": 1, "executor": 0}
+    assert profiles.get("execution_reliability", {}).get("review", {}).get("non_completions", 0) == 0
+    # The RPC settled as a failure exactly once; a replay is a fresh review attempt.
+    rows = s["store"]._conn.execute("SELECT state, result_state FROM durable_external_operations WHERE task_id = ?",
+                                    (task.id,)).fetchall()
+    assert [tuple(row) for row in rows] == [("RECONCILED", "failure")]
+    assert s["released"] == [True]
+
+
+def test_post_reply_rate_limit_error_still_triggers_completion_unknown(toolless, monkeypatch):
+    s = toolless
+    calls = []
+    def fake_review(*args, **kwargs):
+        calls.append(1)
+        return {"actual_models": ["other"], "request_id": "req-after-reply", "response": ACCEPT}
+    monkeypatch.setattr(transport, "review", fake_review)
+    def fail_append(*args, **kwargs):
+        raise TaskStoreError("api_error_429")
+    monkeypatch.setattr(s["store"], "append_usage_observation", fail_append)
+    result = s["service"].execute_durable_single(task_id=s["consumer"], workspace_root=s["root"])
+    assert not result.success
+    assert result.failure_classification == "model_review_completion_unknown"
+    task = s["store"].get_task(s["consumer"])
+    assert task.status == "BLOCKED"
+    assert task.failure_classification == "blocked"
+    assert task.failure_detail.startswith("model_review_completion_unknown:")
+    rows = s["store"]._conn.execute("SELECT state FROM durable_external_operations WHERE task_id = ?",
+                                    (task.id,)).fetchall()
+    assert [tuple(row) for row in rows] == [("PENDING",)]
+    # Re-running the unsettled task refuses without invoking transport.review a second time.
+    with pytest.raises(TaskStoreError, match="durable_claim_task_not_active"):
+        s["service"].execute_durable_single(task_id=s["consumer"], workspace_root=s["root"])
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("classification", ["api_error_429", "codex_usage_limit", "claude_code_usage_limit"])
+def test_rate_limited_review_respects_backoff_reset_and_standin(tmp_path, classification):
+    from datetime import datetime, timedelta, timezone
+    from reverse_agent.platform_v1 import artifact_handoff as artifacts
+    from reverse_agent.platform_v1.autonomy import AutonomyService
+    from reverse_agent.platform_v1.capability_registry import CapabilityRegistry
+    from reverse_agent.platform_v1.control_store import PlatformControlStore
+    from reverse_agent.platform_v1.goal_service import GoalService
+    from reverse_agent.platform_v1.model_profiles import compute_agent_profiles, neutral_failure
+    from reverse_agent.platform_v1.quota_guard import account_refusal_hold, is_route_fault
+    from reverse_agent.platform_v1.run_store import TaskStore
+
+    assert neutral_failure(classification, classification) == "quota_or_rate_limit"
+    assert account_refusal_hold(classification) is not None
+    if classification == "api_error_429":
+        assert is_route_fault(classification) is True
+
+    store = TaskStore(str(tmp_path / "escalate.sqlite3"))
+    try:
+        control = PlatformControlStore(store)
+        autonomy = AutonomyService(control_store=control, capabilities=CapabilityRegistry())
+        now = datetime.now(timezone.utc)
+        window = autonomy.activate({
+            "policy_id": "review-rate-limit-policy", "policy_revision": 1, "owner_identity": "owner",
+            "starts_at": (now - timedelta(seconds=5)).isoformat(),
+            "expires_at": (now + timedelta(hours=1)).isoformat(),
+            "repositories": ["o/r"], "capabilities": ["execute_task", "validate_task"],
+            "max_concurrent_tasks": 2, "max_tasks": 10, "max_retries": 0,
+            "confirmation": "ACTIVATE",
+        })
+        control._conn.execute(
+            "UPDATE platform_autonomous_windows SET confirmation_mode='OWNER_WINDOW', expires_at='' WHERE id=?",
+            (window.id,),
+        )
+        reset_gate = {"released": False}
+        goals = GoalService(
+            store=store, control_store=control,
+            roster_resolver=lambda role: ("opencode", "standin-reviewer"),
+            quota_reset_released=lambda binding, failed_at, reset_at: reset_gate["released"],
+        )
+        goal = goals.create({"objective": "Review rate limit", "idempotency_key": "rl-rev-goal",
+                             "repository": "o/r", "executor_kind": "opencode",
+                             "orchestration_mode": "agent_team"})
+        control.save_goal_plan(goal.id, expected_revision=1, spec_markdown="Spec", plan_markdown="Plan",
+                               acceptance_criteria=["ok"], tasks=[
+                                   {"id": "impl", "kind": "code", "title": "Implement", "instruction": "Edit code",
+                                    "validation_checks": [{"profile_id": "python_pytest", "working_directory": ".",
+                                                           "targets": ["test_app.py"]}]},
+                                   {"id": "rev", "kind": "review", "agent_role": "reviewer",
+                                    "title": "Review", "instruction": "Review diff",
+                                    "dependencies": ["impl"], "artifact_input": {"plan_task_id": "impl"}},
+                               ])
+        goals.approve(goal.id, expected_revision=1)
+        control._conn.execute("UPDATE platform_goals SET status='RUNNING', window_id=? WHERE id=?",
+                              (window.id, goal.id))
+        impl = store.create_task(title="impl", repository="o/r", executor_kind="codex", binding_ref="b-impl")
+        for st in ("PREPARING_WORKSPACE", "RUNNING", "VALIDATING", "READY_FOR_REVIEW"):
+            store.transition_to(impl.id, st)
+        control.link_goal_task(goal.id, goal_revision=1, plan_task_id="impl", task_id=impl.id, dependencies=(), seq=0)
+
+        # Past MAX_TRANSIENT_RETRIES (2) free host retries so continuous backoff applies.
+        rev_0 = store.create_task(title="rev0", repository="o/r", executor_kind="opencode", binding_ref="b-rev-0")
+        for st in ("PREPARING_WORKSPACE", "RUNNING", "FAILED"):
+            store.transition_to(rev_0.id, st)
+        rev_prev = store.create_task(title="rev1", repository="o/r", executor_kind="opencode", binding_ref="b-rev-1")
+        for st in ("PREPARING_WORKSPACE", "RUNNING", "FAILED"):
+            store.transition_to(rev_prev.id, st)
+        rev_curr = store.create_task(title="rev2", repository="o/r", executor_kind="opencode", binding_ref="b-rev-2")
+        for st in ("PREPARING_WORKSPACE", "RUNNING", "FAILED"):
+            store.transition_to(rev_curr.id, st)
+        store._conn.execute(
+            "UPDATE tasks SET failure_classification=?, failure_detail=? WHERE id IN (?, ?, ?)",
+            (classification, classification, rev_0.id, rev_prev.id, rev_curr.id),
+        )
+        store.add_event(rev_curr.id, event_type="MODEL_SELECTED", title="Selected",
+                        metadata={"kind": "review", "difficulty": 3})
+        profiles = compute_agent_profiles(store)[rev_curr.binding_ref]
+        assert profiles["rate_limited"] >= 1
+        assert profiles["failure_attribution"]["upstream"] >= 1
+        assert profiles["failure_attribution"]["executor"] == 0
+        assert profiles.get("execution_reliability", {}).get("review", {}).get("non_completions", 0) == 0
+        control.link_goal_task(goal.id, goal_revision=1, plan_task_id="rev", task_id=rev_curr.id,
+                               dependencies=("impl",), seq=1)
+        g_approved = control.get_goal(goal.id)
+        store._bind_artifact_evidence(rev_curr.id, category=artifacts.CONTRACT_CATEGORY,
+                                      label="approved_goal_artifact", document={
+                                          "version": 2,
+                                          "task_id": rev_curr.id,
+                                          "repository": "o/r",
+                                          "goal_id": goal.id,
+                                          "goal_revision": 1,
+                                          "goal_artifact_digest": g_approved.artifact_digest,
+                                          "plan_task_id": "rev",
+                                          "base_commit": "a" * 40,
+                                          "artifact_input": {"plan_task_id": "impl"},
+                                          "export_required": False,
+                                          "capability": "validate_task",
+                                          "kind": "review",
+                                          "agent_role": "reviewer",
+                                          "validation_mode": "model_review",
+                                      })
+        for step, (src_id, dst_id) in enumerate(((rev_0.id, rev_prev.id), (rev_prev.id, rev_curr.id)), start=1):
+            store._conn.execute(
+                "INSERT INTO platform_task_escalations (goal_id, goal_revision, plan_task_id, step, from_task_id, to_task_id, from_role, to_role, reason, created_at) "
+                "VALUES (?, 1, 'rev', ?, ?, ?, 'reviewer', 'reviewer', 'host_retry:quota_or_rate_limit', ?)",
+                (goal.id, step, src_id, dst_id, now.isoformat()),
+            )
+        store._conn.commit()
+
+        # Before reset and inside backoff: held (no duplicate replacement).
+        assert list(goals.escalate_failed_tasks(goal.id)) == []
+        # After quota reset clears backoff: stand-in route is scheduled immediately.
+        reset_gate["released"] = True
+        created = goals.escalate_failed_tasks(goal.id)
+        assert len(created) == 1
+        assert store.get_task(created[0]["to_task_id"]).binding_ref == "standin-reviewer"
+    finally:
+        store._conn.close()
 
 
 @pytest.mark.parametrize("changes,detail", [
@@ -513,3 +693,192 @@ def test_a_codex_author_without_models_or_a_host_turn_record_stays_unproved(tool
     _codex_author(s, source_kind="assistant_message", source_id="author-turn")
     result = run(s)
     assert not result.success and result.failure_classification == "review_not_independent"
+
+
+FULL_USAGE = {
+    "prompt_tokens": 123, "completion_tokens": 45,
+    "prompt_tokens_details": {"cached_tokens": 100, "cache_write_tokens": 7},
+    "completion_tokens_details": {"reasoning_tokens": 9},
+}
+UNKNOWN_USAGE = {"input_units": None, "output_units": None, "reasoning_units": None,
+                 "cache_read_units": None, "cache_write_units": None}
+
+
+def test_usage_is_extracted_and_normalized_from_a_full_payload():
+    assert transport._extract_usage({"usage": FULL_USAGE}) == {
+        "input_units": 123, "output_units": 45, "reasoning_units": 9,
+        "cache_read_units": 100, "cache_write_units": 7}
+
+
+def test_partial_usage_keeps_absent_counters_unknown_never_zero():
+    partial = {"prompt_tokens": 10, "completion_tokens": 2,
+               "prompt_tokens_details": {"cached_tokens": 4}}
+    assert transport._extract_usage({"usage": partial}) == {
+        "input_units": 10, "output_units": 2, "reasoning_units": None,
+        "cache_read_units": 4, "cache_write_units": None}
+    only_input = {"prompt_tokens": 0}
+    assert transport._extract_usage({"usage": only_input}) == {
+        "input_units": 0, "output_units": None, "reasoning_units": None,
+        "cache_read_units": None, "cache_write_units": None}
+
+
+@pytest.mark.parametrize("payload", [
+    {}, {"usage": None}, {"usage": []}, {"usage": "bad"}, {"usage": 5},
+    {"usage": {"prompt_tokens": -1, "completion_tokens": True,
+               "prompt_tokens_details": 5,
+               "completion_tokens_details": {"reasoning_tokens": "9"}}},
+    {"usage": {"prompt_tokens": 1.5, "completion_tokens": 3.0,
+               "prompt_tokens_details": {"cached_tokens": False}}}])
+def test_absent_or_malformed_usage_is_explicitly_unknown(payload):
+    assert transport._extract_usage(payload) == UNKNOWN_USAGE
+
+
+def test_gateway_review_without_attestation_does_not_count_unknown_usage(monkeypatch):
+    monkeypatch.setattr(transport, "_post", lambda *args: gateway_reply(usage=FULL_USAGE))
+    reply = transport.review("prompt", gateway(), None)
+    assert reply["usage"] == UNKNOWN_USAGE
+    assert reply["response"] == ACCEPT
+
+
+@pytest.mark.parametrize("usage", [None, [], "bad", -1,
+    {"prompt_tokens": -1, "completion_tokens": "x"}])
+def test_malformed_usage_never_fails_a_valid_review(monkeypatch, usage):
+    payload = gateway_reply()
+    if usage is not None:
+        payload["usage"] = usage
+    monkeypatch.setattr(transport, "_post", lambda *args: payload)
+    reply = transport.review("prompt", gateway(), None)
+    assert reply["usage"] == UNKNOWN_USAGE
+
+
+@pytest.mark.parametrize("changes,reason", [
+    ({"model": "claude/claude-opus-5-5"}, "review_not_independent"),
+    ({"id": ""}, "request_id_missing"),
+    ({"choices": [{"finish_reason": "length",
+                   "message": {"role": "assistant", "content": ACCEPT}}]},
+     "finish_reason_length"),
+    ({"choices": [{"finish_reason": "stop", "message": {
+        "role": "assistant", "content": ACCEPT, "tool_calls": [{"id": "call"}]}}]},
+     "not_plain_assistant_reply")])
+def test_usage_never_relaxes_the_existing_answer_checks(monkeypatch, changes, reason):
+    monkeypatch.setattr(transport, "_post", lambda *args: gateway_reply(usage=FULL_USAGE, **changes))
+    with pytest.raises(TaskStoreError, match=reason):
+        transport.review("prompt", gateway(), None)
+
+
+def test_toolless_review_persists_full_usage_as_observed(toolless):
+    s = toolless
+    s["verified_openai_chat_usage"] = True
+    s["payload"]["usage"] = {
+        **FULL_USAGE, "total_tokens": 168,
+        "prompt_tokens_details": {"cached_tokens": 100, "cache_write_tokens": 0}
+    }
+    result = run(s)
+    assert result.success, result
+    (observation,) = s["store"].list_usage_observations(s["consumer"])
+    assert observation.role == "reviewer" and observation.status == "OBSERVED"
+    assert (observation.input_units, observation.output_units, observation.reasoning_units,
+            observation.cache_read_units, observation.cache_write_units) == (23, 36, 9, 100, 0)
+    assert observation.cost_micro_units is None
+
+
+@pytest.mark.parametrize("usage", [
+    {"prompt_tokens": 11, "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0}},
+    {"completion_tokens": 5, "completion_tokens_details": {"reasoning_tokens": 0}},
+])
+def test_toolless_review_does_not_persist_partial_usage_for_settlement(toolless, usage):
+    s = toolless
+    s["verified_openai_chat_usage"] = True
+    s["payload"]["usage"] = usage
+    result = run(s)
+    assert result.success, result
+    (observation,) = s["store"].list_usage_observations(s["consumer"])
+    assert observation.status == "UNKNOWN"
+    assert (observation.input_units, observation.output_units, observation.reasoning_units,
+            observation.cache_read_units, observation.cache_write_units) == (None,) * 5
+    assert observation.cost_micro_units is None
+
+
+@pytest.mark.parametrize("usage", [None, [], "bad", -1,
+    {"prompt_tokens": -1, "completion_tokens": True}])
+def test_toolless_review_without_usable_usage_stays_unknown(toolless, usage):
+    s = toolless
+    if usage is not None:
+        s["payload"]["usage"] = usage
+    result = run(s)
+    assert result.success, result
+    (observation,) = s["store"].list_usage_observations(s["consumer"])
+    assert observation.status == "UNKNOWN"
+    assert (observation.input_units, observation.output_units, observation.reasoning_units,
+            observation.cache_read_units, observation.cache_write_units) == (None,) * 5
+    assert observation.cost_micro_units is None
+
+
+def test_invalid_output_persists_bounded_redacted_raw_answer_evidence(toolless):
+    s = toolless
+    raw_bad = '{"verdict":"ACCEPT","note":"Authorization: Bearer sk-topsecret-1943 github_pat_11SECRET98765432"}'
+    s["payload"]["choices"][0]["message"]["content"] = raw_bad
+    result = run(s)
+    assert not result.success
+    assert result.failure_classification == "model_review_invalid_output"
+    task = s["store"].get_task(s["consumer"])
+    assert "model_review_invalid_output:schema_mismatch" in task.failure_detail
+    assert not evidence(s["store"], s["consumer"])
+    diag_rows = [r for r in task.evidence_refs if r["category"] == "ModelReviewInvalidOutput"]
+    assert len(diag_rows) == 1
+    doc = json.loads(diag_rows[0]["detail"])
+    assert doc["evidence_kind"] == "ModelReviewInvalidOutput"
+    assert doc["reason"] == "model_review_invalid_output:schema_mismatch"
+    assert "sk-topsecret-1943" not in doc["raw_response"]
+    assert "github_pat_11SECRET98765432" not in doc["raw_response"]
+    assert doc["truncated"] is False
+    assert doc["raw_response_bytes"] == len(raw_bad.encode("utf-8"))
+    assert doc["raw_response_digest"] == hashlib.sha256(raw_bad.encode("utf-8")).hexdigest()
+
+
+def test_invalid_output_captures_finish_reason_length_and_post_reply_quota_exhausted_stays_blocked(toolless, monkeypatch):
+    s = toolless
+    s["payload"]["choices"][0]["finish_reason"] = "length"
+    s["payload"]["choices"][0]["message"]["content"] = '{"verdict":"ACCEPT","findings":['
+    result = run(s)
+    assert not result.success
+    assert result.failure_classification == "model_review_invalid_output"
+    task = s["store"].get_task(s["consumer"])
+    diag_rows = [r for r in task.evidence_refs if r["category"] == "ModelReviewInvalidOutput"]
+    assert len(diag_rows) == 1
+    assert json.loads(diag_rows[0]["detail"])["reason"] == "model_review_invalid_output:finish_reason_length"
+
+
+def test_post_reply_quota_exhausted_still_triggers_completion_unknown(toolless, monkeypatch):
+    s = toolless
+    monkeypatch.setattr(transport, "review", lambda *a, **k: {
+        "actual_models": ["local/test"], "request_id": "req-after-reply-qe", "response": ACCEPT,
+    })
+    monkeypatch.setattr(s["store"], "append_usage_observation", lambda *a, **k: (_ for _ in ()).throw(TaskStoreError("quota_exhausted")))
+    result = run(s)
+    assert not result.success
+    assert result.failure_classification == "model_review_completion_unknown"
+    task = s["store"].get_task(s["consumer"])
+    assert task.status == "BLOCKED"
+    rows = s["store"]._conn.execute(
+        "SELECT state FROM durable_external_operations WHERE task_id = ?", (task.id,)
+    ).fetchall()
+    assert [tuple(r) for r in rows] == [("PENDING",)]
+
+
+def test_invalid_output_truncates_oversized_raw_answer_at_16kib(toolless):
+    s = toolless
+    big = "not json " * 3000  # > 16 KiB
+    s["payload"]["choices"][0]["message"]["content"] = big
+    result = run(s)
+    assert not result.success
+    assert result.failure_classification == "model_review_invalid_output"
+    task = s["store"].get_task(s["consumer"])
+    assert not evidence(s["store"], s["consumer"])
+    diag_rows = [r for r in task.evidence_refs if r["category"] == "ModelReviewInvalidOutput"]
+    assert len(diag_rows) == 1
+    doc = json.loads(diag_rows[0]["detail"])
+    assert doc["truncated"] is True
+    assert len(doc["raw_response"].encode("utf-8")) <= 16 * 1024
+    assert doc["raw_response_bytes"] == len(big.encode("utf-8"))
+    assert doc["raw_response_digest"] == hashlib.sha256(big.encode("utf-8")).hexdigest()

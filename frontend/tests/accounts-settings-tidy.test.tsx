@@ -67,15 +67,15 @@ describe("task inbox", () => {
   });
 
   it("says the host's next action in Chinese", () => {
-    expect(taskActionCopy("Waiting for executor dispatch")).toBe("排队中：等待执行窗口派发");
-    expect(taskActionCopy("Owner review; functional acceptance evidence still required")).toBe("等你审查（还缺功能验收证据）");
+    expect(taskActionCopy("Waiting for executor dispatch")).toBe("排队中，正在等待安排任务");
+    expect(taskActionCopy("Owner review; functional acceptance evidence still required")).toBe("请查看改动，确认功能是否符合要求");
   });
 
   it("keeps host actions in English when the stored locale is English", () => {
     localStorage.setItem(UI_LOCALE_STORAGE_KEY, "en");
     try {
       expect(taskActionCopy("Waiting for executor dispatch")).toBe(runtimeExplanation("Waiting for executor dispatch"));
-      expect(taskActionCopy("Waiting for executor dispatch", "zh-CN")).toBe("排队中：等待执行窗口派发");
+      expect(taskActionCopy("Waiting for executor dispatch", "zh-CN")).toBe("排队中，正在等待安排任务");
     } finally {
       localStorage.removeItem(UI_LOCALE_STORAGE_KEY);
     }
