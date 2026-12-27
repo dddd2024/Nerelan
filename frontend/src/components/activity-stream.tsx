@@ -1,7 +1,7 @@
 import { useState } from "react";
 import type { ActivityEvent, ActivityEventType } from "@/types";
-import { formatAbsolute, formatRelativeTime } from "@/lib/format";
-import { activityEventLabel } from "@/lib/task-labels";
+import { formatRelativeTime } from "@/lib/format";
+import { activityEventLabel, normalizeActivityEventType } from "@/lib/task-labels";
 import { Timeline } from "@/components/timeline";
 import { CollapsibleSection } from "@/components/collapsible-section";
 import { cn } from "@/lib/cn";
@@ -22,7 +22,6 @@ import {
 
 interface ActivityStreamProps {
   events: ActivityEvent[];
-  showAllOnOpen?: boolean;
 }
 
 const ICONS: Record<ActivityEventType, { icon: React.ComponentType<React.SVGProps<SVGSVGElement>>; color: string }> = {
@@ -42,8 +41,10 @@ const ICONS: Record<ActivityEventType, { icon: React.ComponentType<React.SVGProp
   READY_FOR_HUMAN: { icon: Flag, color: "text-ra-text-tertiary" },
   MODEL_SELECTED: { icon: Search, color: "text-ra-text-tertiary" },
   MODEL_REFUSED: { icon: StopCircle, color: "text-ra-status-warning" },
-  MODEL_SELECTION_FAILED: { icon: StopCircle, color: "text-ra-status-error" },
+  MODEL_SELECTION_FAILED: { icon: StopCircle, color: "text-ra-status-warning" },
+  MODEL_UNAVAILABLE: { icon: StopCircle, color: "text-ra-status-warning" },
   QUEUE_CANCELLED: { icon: StopCircle, color: "text-ra-text-tertiary" },
+  DESKTOP_STOP_REQUESTED: { icon: StopCircle, color: "text-ra-status-warning" },
   UNKNOWN: { icon: FileText, color: "text-ra-text-tertiary" },
 };
 
@@ -96,13 +97,14 @@ function savedDensity(): ActivityDensity {
 }
 
 function rowTitle(event: ActivityEvent): string {
-  return event.type !== "UNKNOWN" && LOCALIZED_TEXT.test(event.title) ? event.title : activityEventLabel(event.type);
+  const type = normalizeActivityEventType(event.type);
+  return type !== "UNKNOWN" && LOCALIZED_TEXT.test(event.title) ? event.title : activityEventLabel(type);
 }
 
 function hasRuntimeWording(event: ActivityEvent): boolean {
   return (
-    (event.type === "UNKNOWN" && Boolean(event.title || event.description)) ||
-    (Boolean(event.title) && !LOCALIZED_TEXT.test(event.title)) ||
+    (normalizeActivityEventType(event.type) === "UNKNOWN" && Boolean(event.sourceType || event.title || event.description)) ||
+    !LOCALIZED_TEXT.test(event.title) ||
     (Boolean(event.description) && !LOCALIZED_TEXT.test(event.description))
   );
 }
@@ -125,12 +127,9 @@ function hasRuntimeWording(event: ActivityEvent): boolean {
  * Level 1 is product-language only, runtime wording moves to disclosure.
  * License: MIT (inherited from OpenHands)
  */
-export function ActivityStream({ events, showAllOnOpen = false }: ActivityStreamProps) {
+export function ActivityStream({ events }: ActivityStreamProps) {
   const [expandedRaw, setExpandedRaw] = useState<Record<string, boolean>>({});
-  const [density, setDensity] = useState<ActivityDensity>(() => {
-    const saved = savedDensity();
-    return showAllOnOpen && saved === "brief" ? "standard" : saved;
-  });
+  const [density, setDensity] = useState<ActivityDensity>(savedDensity);
   const visibleEvents = density === "brief" ? briefEvents(events) : events;
   const changeDensity = (next: ActivityDensity) => {
     setDensity(next);
@@ -167,8 +166,8 @@ export function ActivityStream({ events, showAllOnOpen = false }: ActivityStream
       </div>
       <Timeline
         items={visibleEvents.map((e) => {
-          const { icon: Icon, color } = Object.hasOwn(ICONS, e.type)
-            ? ICONS[e.type] : { icon: FileText, color: "text-ra-text-tertiary" };
+          const type = normalizeActivityEventType(e.type);
+          const { icon: Icon, color } = ICONS[type];
           const hasRaw = Boolean(e.rawLog);
           const hasRuntime = hasRuntimeWording(e);
           const expandable = hasRaw || hasRuntime;
@@ -178,15 +177,15 @@ export function ActivityStream({ events, showAllOnOpen = false }: ActivityStream
           // Executor-progress descriptions contain the executor's actual public
           // activity text. Preserve the original language, never invent a summary.
           const localizedDescription =
-            e.description && (LOCALIZED_TEXT.test(e.description) ||
-              e.type === "EXECUTOR_PROGRESS" || e.type === "EXECUTOR_COMPLETED")
+            type !== "UNKNOWN" && e.description && (LOCALIZED_TEXT.test(e.description) ||
+              type === "EXECUTOR_PROGRESS" || type === "EXECUTOR_COMPLETED")
               ? e.description : "";
           return {
             id: e.id,
             icon: <Icon aria-hidden="true" className="h-3.5 w-3.5" />,
             iconColor: color,
             title: rowTitle(e),
-            meta: <time dateTime={e.timestamp} title={e.timestamp}>{formatAbsolute(e.timestamp)}</time>,
+            meta: formatRelativeTime(e.timestamp),
             body: (
               <div className="space-y-1">
                 {localizedDescription ? (
@@ -228,6 +227,7 @@ export function ActivityStream({ events, showAllOnOpen = false }: ActivityStream
                       "bg-ra-input p-2 font-mono text-xs text-ra-text-secondary",
                     )}
                   >
+                    {e.sourceType ? <p>{e.sourceType}</p> : null}
                     <p>{e.title}</p>
                     {e.description ? <p>{e.description}</p> : null}
                     {hasRaw ? <pre className="whitespace-pre-wrap">{e.rawLog}</pre> : null}
@@ -244,7 +244,7 @@ export function ActivityStream({ events, showAllOnOpen = false }: ActivityStream
           {events.map((e) => (
             <li key={e.id} className="flex flex-wrap gap-x-2">
               <span className="tabular-nums">{formatRelativeTime(e.timestamp)}</span>
-              <span className="font-mono">{e.type}</span>
+              <span className="font-mono">{e.sourceType ?? e.type}</span>
               <span>{activityEventLabel(e.type)}</span>
             </li>
           ))}

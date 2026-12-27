@@ -22,25 +22,102 @@ def _services():
     return store, control, autonomy, GoalService(store=store, control_store=control)
 
 
-@pytest.mark.parametrize("paths", [[], ["docs/report.md"], ["docs/report.md", "tests/**"]])
-def test_execution_guidance_distinguishes_validators_from_approved_writes(paths):
+def test_default_plan_summary_never_hides_edited_instructions_or_requirements():
+    from dataclasses import replace
+
+    store, _, _, service = _services()
+    try:
+        goal = service.create({"objective": "能搜索项目名称", "idempotency_key": "readable-plan"})
+        planned = service.plan(goal.id, expected_revision=goal.revision).goal
+        assert goal_service_module.goal_to_dict(planned)["uses_default_plan_text"]
+        for custom in (replace(planned, tasks=({**planned.tasks[0], "instruction": "必须保留此项要求"},)),
+                       replace(planned, acceptance_criteria=("单独检查",))):
+            assert "uses_default_plan_text" not in goal_service_module.goal_to_dict(custom)
+    finally:
+        store._conn.close()
+
+
+
+@pytest.mark.parametrize(("paths", "run_only", "editable"), [
+    ([], "", ""),
+    (["docs/guide.md", "docs/report.md"], "tests/test_report.py, tests/test_summary.py", ""),
+    (["tests/**"], "", "tests/test_report.py, tests/test_summary.py"),
+    (["tests/test_report.py"], "tests/test_summary.py", "tests/test_report.py"),
+], ids=["unscoped", "outside", "inside", "mixed"])
+def test_execution_guidance_distinguishes_validators_from_approved_writes(paths, run_only, editable):
     _, _, _, goals = _services()
     goal = goals.create({"objective": "Revise the evidence report", "idempotency_key": "write-scope-guidance"})
     task = goals._normalize_task({
         "id": "T001", "title": "Update the report", "instruction": "Verify the revised evidence",
         "capability": "execute_task", "allowed_paths": paths,
-        "validation_checks": [{"profile_id": "python_pytest", "working_directory": ".",
-                               "targets": ["tests/test_report.py"]}],
+        "validation_checks": [{"profile_id": "python_pytest", "working_directory": "tests",
+                               "targets": ["test_report.py", "test_summary.py"]}],
     }, seq=0)
     title = goals._execution_title(goal, task)
-    if paths:
-        assert "Run the approved validation using tests/test_report.py." in title
-        assert "Leave validation files outside the approved write paths unchanged." in title
-        assert "your tests must be in exactly these files" not in title
-        assert "Modify only the approved paths " + ", ".join(paths) in title
+    targets = "tests/test_report.py, tests/test_summary.py"
+    if not paths:
+        assert title.endswith(f"Verify the revised evidence\n\nyour tests must be in exactly these files: {targets}")
+        return
+
+    assert "your tests must be in exactly these files" not in title
+    assert f"Run the approved validation using {targets}." in title
+    assert "Modify only the approved paths " + ", ".join(paths) in title
+    if run_only:
+        assert f"Outside allowed_paths, run existing tests only. Leave {run_only} unchanged." in title
     else:
-        assert "your tests must be in exactly these files: tests/test_report.py" in title
-        assert "approved write paths" not in title
+        assert "Outside allowed_paths" not in title
+    if editable:
+        assert f"Inside allowed_paths, you may edit or create {editable}." in title
+    else:
+        assert "Inside allowed_paths" not in title
+
+
+@pytest.mark.parametrize(("target", "path", "scope"), [
+    ("tests", "tests/**", "full"),
+    ("tests/unit", "tests/**", "full"),
+    ("tests", "tests/test_report.py", "partial"),
+    ("tests", "tests/unit/**", "partial"),
+    ("tests", "docs/report.md", "outside"),
+    ("tests", "tests_extra/**", "outside"),
+    ("foo.py", "foo.py/**", "outside"),
+], ids=["directory", "nested", "one-file", "subtree", "disjoint", "sibling-prefix", "file"])
+def test_execution_guidance_respects_directory_write_scope(target, path, scope):
+    task = GoalService._normalize_task({
+        "title": "Update the report", "instruction": "Verify the revised evidence",
+        "allowed_paths": [path],
+        "validation_checks": [{"profile_id": "python_pytest", "targets": [target]}],
+    }, seq=0)
+    title = GoalService._execution_title(SimpleNamespace(title="Report"), task)
+
+    assert f"Run the approved validation using {target}." in title
+    assert f"Modify only the approved paths {path}." in title
+    if scope == "outside":
+        assert f"Outside allowed_paths, run existing tests only. Leave {target} unchanged." in title
+        assert "edit or create" not in title
+        return
+
+    assert f"Leave {target} unchanged." not in title
+    if scope == "partial":
+        assert f"Under {target}, you may edit or create only files covered by allowed_paths." in title
+        assert "Leave files outside allowed_paths unchanged." in title
+        assert "Inside allowed_paths" not in title
+    else:
+        assert "Inside allowed_paths, you may edit or create" in title
+        assert "only files covered" not in title
+
+
+def test_execution_guidance_limits_edits_for_normalized_repository_root(monkeypatch):
+    # Raw "." targets are invalid today. Exercise the projected target at the guidance boundary.
+    monkeypatch.setattr("reverse_agent.platform_v1.functional_validation.validation_guidance",
+                        lambda checks: {"targets": ["."]})
+    task = SimpleNamespace(id="T001", title="Update", instruction="Verify", needs=(),
+                           validation_checks=(), allowed_paths=("tests/test_report.py",))
+    title = GoalService._execution_title(SimpleNamespace(title="Report"), task)
+
+    assert "Run the approved validation using the repository root." in title
+    assert "Under the repository root, you may edit or create only files covered by allowed_paths." in title
+    assert "Leave files outside allowed_paths unchanged." in title
+    assert "Modify only the approved paths tests/test_report.py." in title
 
 
 def test_execution_guidance_marks_validate_task_read_only():

@@ -3,10 +3,11 @@ import { linkedGoalId } from "@/lib/task-project";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   fetchTask,
+  normalizeTaskActivity,
   publishTask,
   type PublishTaskInput,
 } from "@/lib/task-client";
-import type { ActivityEventType, ChangedFile, EvidenceItem, Task } from "@/types";
+import type { ChangedFile, EvidenceItem, Task } from "@/types";
 
 const EMPTY_TASK: Task = {
   id: "",
@@ -27,31 +28,6 @@ const EMPTY_TASK: Task = {
 
 type UnknownEvent = Record<string, unknown> | undefined;
 type UnknownArray = Array<UnknownEvent>;
-
-function _activityType(value: unknown): ActivityEventType {
-  if (typeof value !== "string") return "UNKNOWN";
-  if (Object.hasOwn({
-    DISCOVERED: 0,
-    VALIDATED: 0,
-    WORKSPACE_READY: 0,
-    EXECUTOR_RUNNING: 0,
-    EXECUTOR_PROGRESS: 0,
-    EXECUTOR_COMPLETED: 0,
-    EXECUTOR_FINISHED: 0,
-    LOCAL_VALIDATED: 0,
-    LINE_ENDINGS_NORMALIZED: 0,
-    COMMITTED: 0,
-    PUSHED: 0,
-    DRAFT_PR_OPEN: 0,
-    WORKFLOWS_OBSERVED: 0,
-    READY_FOR_HUMAN: 0,
-    MODEL_SELECTED: 0,
-    MODEL_REFUSED: 0,
-    MODEL_SELECTION_FAILED: 0,
-    QUEUE_CANCELLED: 0,
-  }, value)) return value as ActivityEventType;
-  return "UNKNOWN";
-}
 
 function _state(v: unknown, fallback: Task["state"]): Task["state"] {
   if (typeof v === "string" && (v in {
@@ -148,12 +124,13 @@ function _draftPr(value: unknown, title: string): Task["draftPr"] {
   };
 }
 
-function _publicationFailure(value: unknown): Task["draftPublicationFailure"] {
+function _publicationFailure(value: unknown): string {
   const publication = _publicationRecord(value);
-  if (!publication || publication.status !== "FAILED") return undefined;
-  const raw = publication.failure_classification;
-  const classification = typeof raw === "string" ? raw.trim() : "";
-  return { classification: classification || "publication_failed" };
+  if (!publication || publication.status !== "FAILED") return "";
+  const classification = String(
+    publication.failure_classification ?? "publication_failed",
+  );
+  return `Draft PR publication failed: ${classification}`;
 }
 
 function _toTask(raw: Record<string, unknown> | undefined): Task {
@@ -173,10 +150,7 @@ function _toTask(raw: Record<string, unknown> | undefined): Task {
     ? normalizeFunctionalValidation(functionalRaw, executor) : undefined;
   const title = String(source.title ?? raw.title ?? "");
   const executionBlocker = String(source.blocker ?? raw.failure_detail ?? "");
-  const draftPublicationFailure = _publicationFailure(publication);
-  // Keep the existing read model for TaskProgress and clients using blocker.
-  const publicationBlocker = draftPublicationFailure
-    ? `Draft PR publication failed: ${draftPublicationFailure.classification}` : "";
+  const publicationBlocker = _publicationFailure(publication);
   return {
     id: String(source.id ?? raw.id ?? ""),
     title,
@@ -193,26 +167,8 @@ function _toTask(raw: Record<string, unknown> | undefined): Task {
       (String(source.modelProfileId ?? raw.model_profile_ref ?? "") ||
         undefined) as Task["modelProfileId"],
     draftPr: _draftPr(publication, title),
-    draftPublicationFailure,
     branch: String(source.branch ?? raw.branch ?? (source.id ?? raw.id ?? "")),
-    activity: activity.map((e, i) => {
-      const type = _activityType(e?.type);
-      if (!e) return { id: `a-${i}`, type, timestamp: "", title: "", description: "", expanded: false };
-      return {
-        id: String(e.id ?? `a-${i}`),
-        type,
-        sourceType: type === "UNKNOWN" && typeof e.type === "string" && e.type !== "" ? e.type : undefined,
-        timestamp: String((e as { timestamp?: string }).timestamp ?? ""),
-        title: String((e as { title?: string }).title ?? ""),
-        description: String((e as { description?: string }).description ?? ""),
-        rawLog: String(
-          (e as { rawLog?: string; raw_log?: string }).rawLog ??
-            (e as { rawLog?: string; raw_log?: string }).raw_log ??
-            "",
-        ),
-        expanded: false,
-      };
-    }),
+    activity: normalizeTaskActivity(activity),
     changes: changes.map((f) => {
       if (!f)
         return { path: "", status: "modified", additions: 0, deletions: 0, diff: "" };
@@ -268,11 +224,15 @@ function _toTask(raw: Record<string, unknown> | undefined): Task {
     repository: String(raw.repository ?? ""),
     backendStatus: (String(raw.backendStatus ?? raw.status ?? "") || undefined) as Task["backendStatus"],
     goalId: linkedGoalId(raw.goal_id),
+    windowId: typeof raw.window_id === "string" ? raw.window_id : undefined,
+    hasLocalDraft: raw.has_local_draft === true,
+    draftCapture: raw.draftCapture as Task["draftCapture"],
+    desktopStop: raw.desktop_stop === "available" || raw.desktop_stop === "stopping" ? raw.desktop_stop : undefined,
     executionId:
       (String(source.executionId ?? source.execution_id ?? raw.execution_id ?? "") ||
         undefined) as Task["executionId"],
     failureClassification:
-      (String(source.failureClassification ?? raw.failure_classification ?? "") ||
+      (String((raw as { failure_classification?: string }).failure_classification ?? "") ||
         undefined) as Task["failureClassification"],
     validationCommandId,
     validationExitCode: (source.validationExitCode ?? source.validation_exit_code ?? raw.validation_exit_code) as number | undefined,
@@ -289,6 +249,12 @@ export function useTask(taskId: string | undefined) {
       return _toTask(raw);
     },
     enabled: Boolean(taskId),
+    refetchInterval: ({ state }) => {
+      const item = state.data;
+      if (item?.desktopStop === "stopping") return 1000;
+      return item && ["QUEUED", "PREPARING_WORKSPACE", "RUNNING", "VALIDATING", "INTERRUPTED"].includes(item.backendStatus ?? "")
+        ? 2500 : false;
+    },
     staleTime: 1000,
     retry: 1,
   });

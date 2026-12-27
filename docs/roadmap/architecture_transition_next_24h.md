@@ -24,7 +24,7 @@ project_state/gates/command_plan.json
 统一长期路线图位于：
 
 ```text
-docs/roadmap/reverse_agent_unified_architecture_and_trust_roadmap.md
+docs/archive/nerelan-unified-architecture-and-trust-roadmap.md
 ```
 
 本文将原来分离的两个近期计划合并为一个约 24 小时工程轮：

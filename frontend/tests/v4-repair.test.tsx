@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { screen, waitFor, within } from "@testing-library/react";
+import { screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { renderWithProviders } from "./test-utils";
 import { AppShell } from "@/components/app-shell";
@@ -275,8 +275,7 @@ describe("Task detail — policy editor reachability", () => {
         <TaskDetail task={task} isLoading={false} isError={false} />,
       );
 
-      await user.click(screen.getByRole("tab", { name: "授权" }));
-      await user.click(within(screen.getByRole("tabpanel")).getByRole("button", { name: "编辑权限" }));
+      await user.click(screen.getByRole("button", { name: "编辑权限" }));
 
       expect(
         await screen.findByTestId("custom-policy-editor"),
@@ -285,41 +284,99 @@ describe("Task detail — policy editor reachability", () => {
   );
 });
 
-describe("Task detail — accessible one-pane workspace", () => {
-  it("has one keyboard tab stop and wraps navigation", async () => {
+describe("Task detail — accessible desktop work thread", () => {
+  it("uses exactly one roving tab stop and mounts only the active section", async () => {
+    mockMatchMedia(true);
     const user = userEvent.setup();
     renderWithProviders(<TaskDetail task={FIXTURE_TASK} isLoading={false} isError={false} />);
-    const rail = within(screen.getByRole("tablist", { name: "任务工作区" }));
-    const changes = rail.getByRole("tab", { name: "改动" });
-    const authorization = rail.getByRole("tab", { name: "授权" });
-    changes.focus();
+    const first = screen.getByTestId("desktop-pane-activity");
+    first.focus();
     await user.keyboard("{ArrowLeft}");
-    await waitFor(() => expect(authorization).toHaveFocus());
-    expect(authorization).toHaveAttribute("aria-selected", "true");
-    expect(rail.getAllByRole("tab", { selected: true })).toEqual([authorization]);
-    expect(rail.getAllByRole("tab").filter((item) => item.tabIndex === 0)).toEqual([authorization]);
+    const last = screen.getByTestId("right-tab-authority");
+    expect(last).toHaveFocus();
+    expect(last).toHaveAttribute("aria-selected", "true");
+    expect(first).toHaveAttribute("tabindex", "-1");
+    expect(screen.queryByTestId("activity-stream")).not.toBeInTheDocument();
+    expect(screen.getAllByRole("tab").filter(x => x.tabIndex === 0)).toHaveLength(1);
     await user.keyboard("{ArrowRight}");
-    await waitFor(() => expect(changes).toHaveFocus());
+    expect(first).toHaveFocus();
+    expect(screen.getByTestId("activity-stream")).toBeInTheDocument();
   });
 
-  it("starts a running task in its execution record rather than a hidden diff", () => {
-    renderWithProviders(<TaskDetail task={{ ...FIXTURE_TASK, state: "RUNNING" }} isLoading={false} isError={false} />);
-    expect(screen.getByRole("tab", { name: "执行记录", selected: true })).toBeVisible();
-    expect(within(screen.getByRole("tabpanel")).getByTestId("activity-stream")).toBeVisible();
-    expect(screen.getByTestId("changes-panel")).not.toBeVisible();
+  it("supports Home/End and preserves accessible tab-panel identity", async () => {
+    mockMatchMedia(true);
+    const user = userEvent.setup();
+    renderWithProviders(<TaskDetail task={FIXTURE_TASK} isLoading={false} isError={false} />);
+    const first = screen.getByTestId("desktop-pane-activity");
+    first.focus();
+    await user.keyboard("{End}");
+    const last = screen.getByTestId("right-tab-authority");
+    expect(last).toHaveFocus();
+    expect(screen.getByRole("tabpanel")).toHaveAttribute("id", last.getAttribute("aria-controls"));
+    await user.keyboard("{Home}");
+    expect(first).toHaveFocus();
+    expect(screen.getByRole("tabpanel")).toHaveAttribute("aria-labelledby", first.id);
   });
 
-  it("allows narrow ready tasks to open a file and switch panes without losing the selection", async () => {
+  it("restores each tab's reading position without mounting inactive panels", async () => {
+    mockMatchMedia(true);
+    const user = userEvent.setup();
+    renderWithProviders(<TaskDetail task={FIXTURE_TASK} isLoading={false} isError={false} />);
+    const scroll = screen.getByTestId("work-thread-scroll");
+    scroll.scrollTop = 380;
+    await user.click(screen.getByTestId("right-tab-changes"));
+    expect(scroll.scrollTop).toBe(0);
+    scroll.scrollTop = 120;
+    await user.click(screen.getByTestId("desktop-pane-activity"));
+    expect(scroll.scrollTop).toBe(380);
+    await user.click(screen.getByTestId("right-tab-changes"));
+    expect(scroll.scrollTop).toBe(120);
+  });
+});
+
+describe("Task detail — reversible mobile one-pane workspace", () => {
+  it("shows only Activity initially", () => {
+    mockMatchMedia(false);
+    renderWithProviders(
+      <TaskDetail task={FIXTURE_TASK} isLoading={false} isError={false} />,
+    );
+
+    expect(screen.getByTestId("activity-stream")).toBeInTheDocument();
+    expect(screen.queryByTestId("changes-panel")).not.toBeInTheDocument();
+    expect(screen.getByTestId("right-panel-content")).toHaveAttribute(
+      "data-active-pane",
+      "activity",
+    );
+  });
+
+  it("switches to Changes and returns to Activity", async () => {
     mockMatchMedia(false);
     const user = userEvent.setup();
-    renderWithProviders(<TaskDetail task={FIXTURE_TASK} isLoading={false} isError={false} />);
-    const file = () => within(screen.getByRole("tabpanel")).getByTestId("changes-file-src/main.py");
-    expect(file()).toHaveAttribute("aria-expanded", "true");
-    await user.click(file());
-    expect(file()).toHaveAttribute("aria-expanded", "false");
-    await user.click(screen.getByRole("tab", { name: "执行记录" }));
-    expect(within(screen.getByRole("tabpanel")).getByTestId("activity-stream")).toBeVisible();
-    await user.click(screen.getByRole("tab", { name: "改动" }));
-    expect(file()).toHaveAttribute("aria-expanded", "false");
+    renderWithProviders(
+      <TaskDetail task={FIXTURE_TASK} isLoading={false} isError={false} />,
+    );
+
+    await user.click(screen.getByTestId("right-tab-changes"));
+    expect(screen.queryByTestId("activity-stream")).not.toBeInTheDocument();
+    expect(screen.getByTestId("changes-panel")).toBeInTheDocument();
+    expect(screen.getByTestId("right-panel-content")).toHaveAttribute(
+      "data-active-pane",
+      "changes",
+    );
+
+    await user.click(screen.getByTestId("mobile-pane-activity"));
+    expect(screen.getByTestId("activity-stream")).toBeInTheDocument();
+    expect(screen.queryByTestId("changes-panel")).not.toBeInTheDocument();
+  });
+
+  it("does not inherit the desktop panel minimum width", () => {
+    mockMatchMedia(false);
+    renderWithProviders(
+      <TaskDetail task={FIXTURE_TASK} isLoading={false} isError={false} />,
+    );
+
+    expect(
+      screen.getByTestId("right-panel-content").getAttribute("style") ?? "",
+    ).not.toContain("240px");
   });
 });

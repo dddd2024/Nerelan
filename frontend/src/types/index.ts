@@ -1,5 +1,5 @@
 /**
- * reverse-agent Frontend V1 — Domain Types
+ * Nerelan frontend domain types
  *
  * Adapted from OpenHands 1.8.0 permission/policy concepts. These types are
  * fixture-driven UI types only. They do NOT call any real API and do NOT
@@ -42,12 +42,15 @@ export type ActivityEventType =
   | "MODEL_SELECTED"
   | "MODEL_REFUSED"
   | "MODEL_SELECTION_FAILED"
+  | "MODEL_UNAVAILABLE"
   | "QUEUE_CANCELLED"
+  | "DESKTOP_STOP_REQUESTED"
   | "UNKNOWN";
 
 export interface ActivityEvent {
   id: string;
   type: ActivityEventType;
+  /** Original event code when this client does not recognize it. */
   sourceType?: string;
   timestamp: string;
   title: string;
@@ -130,8 +133,6 @@ export interface Task {
   modelProfileId?: string;
   bindingRef?: string;
   draftPr?: DraftPr;
-  /** Failure reported by persisted draft publication, independent of task state. */
-  draftPublicationFailure?: { classification: string };
   branch: string;
   activity: ActivityEvent[];
   changes: ChangedFile[];
@@ -144,6 +145,10 @@ export interface Task {
   /** Backend Task status (e.g. READY_FOR_REVIEW), distinct from the display state. */
   backendStatus?: string;
   goalId?: string;
+  windowId?: string;
+  hasLocalDraft?: boolean;
+  draftCapture?: "captured_empty" | "captured_partial" | "unknown";
+  desktopStop?: "available" | "stopping";
   executionId?: string;
   failureClassification?: string;
   validationCommandId?: string;

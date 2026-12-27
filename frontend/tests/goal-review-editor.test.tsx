@@ -72,7 +72,7 @@ it("saves explicitly selected executor, repository and Binding on the observed G
   await user.click(screen.getByRole("button", { name: "保存目标配置" }));
   await waitFor(() => expect(current.onSaveConfiguration).toHaveBeenCalledWith(current.goal, {
     objective: fixture.objective, repository: "owner/selected", executor_kind: "opencode",
-    orchestration_mode: "sequential_team", binding_ref: "coding-selected",
+    orchestration_mode: "single", binding_ref: "coding-selected",
   }));
   expect(current.onSavePlan).not.toHaveBeenCalled();
 });
@@ -182,7 +182,7 @@ it("completes Inbox capture, configuration, edited-plan review and explicit laun
   await screen.findByTestId("goal-thread");
   const saved = await fetchGoal(goalId);
   expect(saved).toMatchObject({ id: goalId, status: "RUNNING", revision: 3, executor_kind: "opencode",
-    repository: "owner/selected", binding_ref: "coding-selected", orchestration_mode: "sequential_team" });
+    repository: "owner/selected", binding_ref: "coding-selected", orchestration_mode: "single" });
   expect(saved.tasks[0].instruction).toBe("Edited full journey implementation");
   expect(saved.task_links).toHaveLength(1);
   client.clear();

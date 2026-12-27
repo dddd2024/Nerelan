@@ -16,7 +16,7 @@ export function TaskDetailPage() {
     <div
       data-testid="task-detail-page"
       className={cn(
-        "flex h-full min-h-0 flex-col",
+        "p-3 md:p-0 flex flex-col h-full gap-3",
         "bg-transparent rounded-xl",
       )}
     >

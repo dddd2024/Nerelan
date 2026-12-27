@@ -10,8 +10,8 @@ const taskId = "task/a ?&";
 function run(id = taskId, available = false) {
   return {
     task_id: id, title: `Interrupted ${id}`, repository: "dddd2024/Nerelan",
-    status: "INTERRUPTED", state: "INTERRUPTED", executor_kind: "opencode",
-    orchestration_mode: "langgraph", created_at: "2026-09-11T00:00:00Z",
+    status: "INTERRUPTED", state: "WAITING_FOR_OWNER", executor_kind: "opencode",
+    orchestration_mode: "sequential_team", created_at: "2026-09-11T00:00:00Z",
     updated_at: "2026-09-11T00:01:00Z", failure_classification: "",
     goal_id: "goal-one", goal_title: "Same Goal", window_id: "window-one",
     events: [], changed_files: [], budget: null, publication: null,
@@ -89,9 +89,14 @@ describe("Runs task deep link", () => {
   it.each([false, true])("preserves server recovery availability=%s without auto-resuming", async (available) => {
     vi.mocked(client.fetchRun).mockResolvedValue(run(taskId, available));
     mount();
-    const button = await screen.findByTestId(`run-resume-${taskId}`);
-    if (available) expect(button).toBeEnabled();
-    else expect(button).toBeDisabled();
+    if (available) {
+      const button = await screen.findByTestId(`run-resume-${taskId}`);
+      expect(button).toBeEnabled();
+    } else {
+      await screen.findByTestId(`run-overview-${taskId}`);
+      expect(screen.queryByTestId(`run-resume-${taskId}`)).not.toBeInTheDocument();
+      expect(screen.queryByTestId(`run-resume-control-${taskId}`)).not.toBeInTheDocument();
+    }
     expect(fetch).not.toHaveBeenCalled();
   });
 });
