@@ -223,6 +223,24 @@ describe("GoalComposer compact progressive disclosure", () => {
     expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ executorKind: "codex", bindingRef: "missing-codex" }));
   });
 
+  it.each([true, false])("explains a restored HTTP fixture without changing submission (compact=%s)", async (compact) => {
+    vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "1");
+    window.sessionStorage.setItem("nerelan.goal-composer.draft.v1", JSON.stringify({
+      objective: "验证确定性计划", repository: "dddd2024/Nerelan", executorKind: "deterministic_fixture",
+      teamMode: false, bindingRef: "", autonomyHours: 2, operationId: "fixture-http-01", confirmed: false,
+    }));
+    const user = userEvent.setup();
+    const onSubmit = vi.fn(async (_input: StartGoalInput) => {});
+    renderWithProviders(<GoalComposer compact={compact} assistantStatus={{ codex: "managed_login_unavailable" }}
+      busy={false} onSubmit={onSubmit} />);
+    expect(screen.getByText(/无模型演练.*不能启动/)).toBeVisible();
+    expect(screen.queryByRole("button", { name: /直接创建并启动/ })).toBeNull();
+    await user.click(screen.getByLabelText("创建并审阅目标"));
+    expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({
+      executorKind: "deterministic_fixture", bindingRef: "", operationId: "fixture-http-01",
+    }));
+  });
+
   it("does not advertise automatic or real model selection for a restored deterministic fixture", async () => {
     window.sessionStorage.setItem("nerelan.goal-composer.draft.v1", JSON.stringify({
       objective: "验证确定性计划", repository: "dddd2024/Nerelan", executorKind: "deterministic_fixture",

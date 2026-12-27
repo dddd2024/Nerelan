@@ -6,7 +6,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useBindings, useExecutors } from "@/hooks/use-model-access";
 import { DesktopAssistants, useAssistantChoice } from "@/components/desktop-assistants";
-import type { DesktopAssistantStatus } from "@/lib/platform-client";
+import { isPlanOnlyFixture, type DesktopAssistantStatus } from "@/lib/platform-client";
 import { listUsableExecutors, type UsableExecutorId } from "@/lib/usable-executors";
 import { useChooseLocalProject, useRegisteredProjects } from "@/hooks/use-projects";
 import type { StartGoalInput } from "@/lib/goal-start-operation";
@@ -344,6 +344,7 @@ export function GoalComposer({
     });
   }
 
+  const planOnly = !draft.teamMode && isPlanOnlyFixture(draft.executorKind);
   const executionSummary = draft.teamMode
     ? "自动选择执行方式和模型"
     : `${{
@@ -662,7 +663,7 @@ export function GoalComposer({
           type="submit"
           disabled={!ready}
           aria-label={
-            showAssistants
+            showAssistants && !planOnly
               ? draft.teamMode
                 ? "下一步，保存需求并查看计划"
                 : "开始，直接创建并启动单任务"
@@ -670,7 +671,7 @@ export function GoalComposer({
           }
           aria-describedby={blockedReason ? "goal-composer-blocked" : undefined}
           title={
-            blockedReason ?? (showAssistants
+            blockedReason ?? (showAssistants && !planOnly
               ? draft.teamMode
                 ? "保存需求并查看计划"
                 : "直接创建并启动单任务"
@@ -684,7 +685,7 @@ export function GoalComposer({
               : "bg-ra-tertiary/60 text-ra-text-tertiary",
           )}
         >
-          {showAssistants && <span>{draft.teamMode ? "下一步" : "开始"}</span>}
+          {showAssistants && <span>{draft.teamMode || planOnly ? "下一步" : "开始"}</span>}
           <ArrowUp className="h-4 w-4" aria-hidden="true" />
         </button>
       </div>
@@ -741,6 +742,11 @@ export function GoalComposer({
       {picker.error ? (
         <p role="alert" className="px-3 pb-2 text-xs text-ra-status-warning">{picker.error.message}</p>
       ) : null}
+      {planOnly && (
+        <p role="status" className="px-3 pb-2 text-xs text-ra-text-secondary">
+          无模型演练可以保存草稿、生成和审阅计划，但不能启动运行。
+        </p>
+      )}
       {blockedReason ? (
         <p
           id="goal-composer-blocked"
