@@ -1,9 +1,8 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { useQueryClient } from "@tanstack/react-query";
-import { Link, Route, Routes } from "react-router";
 import { act, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { renderWithProviders } from "./test-utils";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { makeQueryClient, renderWithProviders } from "./test-utils";
 import { RunsPage } from "@/routes/runs";
 
 function resumeRunFixture(taskId: string) {
@@ -12,7 +11,7 @@ function resumeRunFixture(taskId: string) {
     title: `可恢复运行 ${taskId}`,
     repository: "dddd2024/reverse-agent",
     status: "INTERRUPTED",
-    state: "INTERRUPTED",
+    state: "WAITING_FOR_OWNER",
     executor_kind: "opencode",
     orchestration_mode: "single",
     created_at: "2026-09-02T03:00:00.000Z",
@@ -122,7 +121,7 @@ describe("Agent Runs durable Resume control", () => {
     });
   });
 
-  it("refetches after a 409 and requires an explicit new confirmation before another POST", async () => {
+  it("refetches authoritative detail and list before surfacing a bounded 409 alert, then requires a GET and new confirmation", async () => {
     vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "true");
     const run = resumeRunFixture("task-resume-409");
     const calls: string[] = [];
@@ -155,108 +154,22 @@ describe("Agent Runs durable Resume control", () => {
     expect(calls.slice(firstPost + 1).some((call) => call === "GET http://127.0.0.1:8766/api/runs/task-resume-409")).toBe(true);
     expect(calls.slice(firstPost + 1).some((call) => call === "GET http://127.0.0.1:8766/api/runs")).toBe(true);
 
-    await user.click(within(alert).getByRole("button", { name: "检查运行状态" }));
-    await waitFor(() => expect(screen.queryByTestId("run-resume-error-task-resume-409")).not.toBeInTheDocument());
+    await user.click(within(alert).getByRole("button", { name: "重新检查" }));
+    await user.click(await screen.findByTestId("run-resume-task-resume-409"));
     expect(resumeCalls).toBe(1);
-    await user.click(screen.getByTestId("run-resume-task-resume-409"));
-    expect(resumeCalls).toBe(1);
-    await user.click(screen.getByRole("button", { name: "确认恢复" }));
+    await user.click(await screen.findByRole("button", { name: "确认恢复" }));
     await waitFor(() => expect(resumeCalls).toBe(2));
+    await waitFor(() => expect(screen.queryByTestId("run-resume-error-task-resume-409")).not.toBeInTheDocument());
   });
 
-  it.each([true, false])("checks the same run after a lost response (request accepted: %s)", async (wasAccepted) => {
-    vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "true");
-    const taskId = "task-resume-unknown";
-    const interrupted = resumeRunFixture(taskId);
-    const running = {
-      ...interrupted,
-      status: "RUNNING",
-      state: "RUNNING",
-      controls: {
-        ...interrupted.controls,
-        resume: {
-          ...interrupted.controls.resume,
-          availability: "UNAVAILABLE",
-          reason_code: "STATUS_NOT_INTERRUPTED",
-        },
-      },
-    };
-    let current = interrupted;
-    let resumeCalls = 0;
-    let detailReads = 0;
-    let detailOffline = false;
-    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
-      const url = String(input);
-      if (url.endsWith("/api/runs")) return jsonResponse({ runs: [current] });
-      if (url.endsWith(`/api/runs/${taskId}`)) {
-        detailReads += 1;
-        return detailOffline ? jsonResponse({ error: "offline" }, 503) : jsonResponse(current);
-      }
-      if (url.endsWith(`/api/tasks/${taskId}/resume`)) {
-        resumeCalls += 1;
-        if (resumeCalls === 1) {
-          if (wasAccepted) current = running;
-          throw new TypeError("connection reset");
-        }
-        current = running;
-        return jsonResponse({ status: "RUNNING" });
-      }
-      return jsonResponse({ error: "not found" }, 404);
-    }));
-
-    const user = userEvent.setup();
-    renderWithProviders(<RunsPage />);
-    const toggle = await screen.findByTestId(`run-toggle-${taskId}`);
-    await user.click(toggle);
-    const resume = await screen.findByTestId(`run-resume-${taskId}`);
-    await user.click(resume);
-    await user.click(screen.getByRole("button", { name: "确认恢复" }));
-    const alert = await screen.findByTestId(`run-resume-error-${taskId}`);
-    expect(alert).toHaveTextContent("暂时无法确认恢复结果");
-    expect(resume).toBeDisabled();
-    expect(resumeCalls).toBe(1);
-
-    const check = within(alert).getByRole("button", { name: "检查运行状态" });
-    expect(check).toHaveFocus();
-    if (!wasAccepted) {
-      detailOffline = true;
-      await user.keyboard("{Enter}");
-      await waitFor(() => expect(alert).toHaveTextContent("仍无法读取最新运行状态"));
-      expect(resume).toBeDisabled();
-      expect(resumeCalls).toBe(1);
-      detailOffline = false;
-    }
-
-    const before = detailReads;
-    check.focus();
-    await user.keyboard("{Enter}");
-    await waitFor(() => expect(screen.queryByTestId(`run-resume-error-${taskId}`)).not.toBeInTheDocument());
-    expect(detailReads).toBeGreaterThan(before);
-    expect(toggle).toHaveFocus();
-    expect(resumeCalls).toBe(1);
-
-    const nextResume = screen.getByTestId(`run-resume-${taskId}`);
-    if (wasAccepted) {
-      expect(nextResume).toBeDisabled();
-      await waitFor(() => expect(toggle).toHaveAccessibleName(/运行中/));
-    } else {
-      await user.click(nextResume);
-      expect(resumeCalls).toBe(1);
-      await user.click(screen.getByRole("button", { name: "确认恢复" }));
-      await waitFor(() => expect(resumeCalls).toBe(2));
-    }
-  });
-
-  it.each([false, true])("keeps resume ambiguity after collapse (response lost before collapse: %s)", async (loseBeforeCollapse) => {
+  it("scopes pending state to one card, suppresses duplicate posts, and retains a late error after collapse", async () => {
     vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "true");
     const run = resumeRunFixture("task-resume-pending");
-    const other = resumeRunFixture("task-other-run");
     let resumeCalls = 0;
     let rejectResume!: (error: Error) => void;
     vi.stubGlobal("fetch", vi.fn((input: RequestInfo | URL) => {
       const url = String(input);
-      if (url.endsWith("/api/runs")) return Promise.resolve(jsonResponse({ runs: [run, other] }));
-      if (url.endsWith("/api/runs/task-other-run")) return Promise.resolve(jsonResponse(other));
+      if (url.endsWith("/api/runs")) return Promise.resolve(jsonResponse({ runs: [run] }));
       if (url.endsWith("/api/runs/task-resume-pending")) return Promise.resolve(jsonResponse(run));
       if (url.endsWith("/api/tasks/task-resume-pending/resume")) {
         resumeCalls += 1;
@@ -279,127 +192,137 @@ describe("Agent Runs durable Resume control", () => {
     await user.click(resume);
     expect(resumeCalls).toBe(1);
 
-    const alertId = "run-resume-error-task-resume-pending";
-    if (loseBeforeCollapse) {
-      rejectResume(new TypeError("response lost"));
-      await screen.findByTestId(alertId);
-    }
     await user.click(toggle);
-    expect(screen.queryByTestId(alertId)).not.toBeInTheDocument();
+    rejectResume(new Error("late resume failure"));
+    await waitFor(() => expect(screen.queryByTestId("run-resume-error-task-resume-pending")).not.toBeInTheDocument());
     await user.click(toggle);
-    if (!loseBeforeCollapse) {
-      expect(screen.getByTestId("run-resume-task-resume-pending")).toBeDisabled();
-      rejectResume(new TypeError("response lost while the card reopens"));
-    }
-    const alert = await screen.findByTestId(alertId);
-    expect(alert).toHaveTextContent("暂时无法确认恢复结果");
-    expect(screen.getByTestId("run-resume-task-resume-pending")).toBeDisabled();
+    expect(await screen.findByTestId("run-resume-error-task-resume-pending")).toHaveTextContent("结果未知");
     expect(resumeCalls).toBe(1);
-    await user.click(screen.getByTestId("run-toggle-task-other-run"));
-    await waitFor(() => expect(screen.getByTestId("run-resume-task-other-run")).toBeEnabled());
-    expect(screen.queryByTestId("run-resume-error-task-other-run")).not.toBeInTheDocument();
   });
 
-  it.each([false, true])("remembers the same attempt after unmount (response lost before leaving: %s)", async (loseBeforeLeaving) => {
+  function scenario(status: number) {
     vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "true");
-    const taskId = "task-resume-route";
-    const run = resumeRunFixture(taskId);
-    let resumeCalls = 0;
-    let loseResponse!: (error: Error) => void;
-    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    const run = resumeRunFixture("one");
+    const other = resumeRunFixture("two");
+    const log = { posts: 0, reads: 0, read: async () => jsonResponse(run) };
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input);
-      if (url.endsWith("/api/runs")) return jsonResponse({ runs: [run] });
-      if (url.endsWith(`/api/runs/${taskId}`)) return jsonResponse(run);
-      if (url.endsWith(`/api/tasks/${taskId}/resume`)) {
-        resumeCalls += 1;
-        return new Promise<Response>((_resolve, reject) => { loseResponse = reject; });
+      if (init?.method === "POST") {
+        log.posts++;
+        if (!status) throw new TypeError("offline");
+        return jsonResponse({}, status);
       }
-      return jsonResponse({ error: "not found" }, 404);
+      if (url.endsWith("/api/runs")) return jsonResponse({ runs: [run, other] });
+      if (url.endsWith("/api/runs/two")) return jsonResponse(other);
+      if (url.endsWith("/api/runs/one")) {
+        log.reads++;
+        return log.read();
+      }
+      return jsonResponse({}, 404);
     }));
     const user = userEvent.setup();
-    renderWithProviders(<Routes>
-      <Route path="/" element={<><Link to="/away">离开运行记录</Link><RunsPage /></>} />
-      <Route path="/away" element={<Link to="/">回到运行记录</Link>} />
-    </Routes>);
-
-    const openRun = async () => user.click(await screen.findByTestId(`run-toggle-${taskId}`));
-    await openRun();
-    await user.click(await screen.findByTestId(`run-resume-${taskId}`));
-    await user.click(screen.getByRole("button", { name: "确认恢复" }));
-    if (loseBeforeLeaving) {
-      loseResponse(new TypeError("connection reset"));
-      await screen.findByTestId(`run-resume-error-${taskId}`);
+    const client = makeQueryClient();
+    const mount = (cache = client) => renderWithProviders(
+      <QueryClientProvider client={cache}><RunsPage /></QueryClientProvider>,
+    );
+    const view = mount();
+    const click = async (id: string) => user.click(await screen.findByTestId(id));
+    async function submit() {
+      await click("run-toggle-one");
+      await click("run-resume-one");
+      const confirm = await screen.findByRole("button", { name: "确认恢复" });
+      act(() => { confirm.click(); confirm.click(); });
     }
-    await user.click(screen.getByRole("link", { name: "离开运行记录" }));
-    expect(screen.queryByTestId("runs-page")).not.toBeInTheDocument();
-    if (!loseBeforeLeaving) {
-      await act(async () => { loseResponse(new TypeError("connection reset")); });
-    }
-    await user.click(screen.getByRole("link", { name: "回到运行记录" }));
-    await openRun();
+    return { log, run, user, client, mount, view, click, submit };
+  }
 
-    await screen.findByTestId(`run-resume-error-${taskId}`);
-    expect(screen.getByTestId(`run-resume-${taskId}`)).toBeDisabled();
-    expect(resumeCalls).toBe(1);
+  it.each(["mode", "status", "reason", "state"])("hides contradictory AVAILABLE %s", async kind => {
+    const { run, click, log } = scenario(409);
+    if (kind === "mode") run.orchestration_mode = "langgraph";
+    if (kind === "status") run.status = "RUNNING";
+    if (kind === "reason") run.controls.resume.reason_code = "NO_DURABLE_RUN";
+    if (kind === "state") run.state = "RUNNING";
+    await click("run-toggle-one");
+    await screen.findByTestId("run-activity-section-one");
+    expect(screen.queryByTestId("run-resume-one")).toBeNull();
+    expect(screen.queryByTestId("run-resume-control-one")).toBeNull();
+    expect(screen.queryByText(/可从持久化恢复记录继续/)).toBeNull();
+    expect(log.posts).toBe(0);
   });
 
-  it.each(["COMPLETED", "QUOTA_WAIT"])("does not let a pre-resume poll override fresh %s", async (status) => {
-    vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "true");
-    const taskId = "task-resume-poll";
-    const interrupted = resumeRunFixture(taskId);
-    const settled = {
-      ...interrupted,
-      status,
-      state: status === "QUOTA_WAIT" ? "WAITING_FOR_OWNER" : "COMPLETED",
-      controls: {
-        ...interrupted.controls,
-        resume: { ...interrupted.controls.resume, availability: "UNAVAILABLE", reason_code: "STATUS_NOT_INTERRUPTED" },
-      },
-    };
-    let resumeCalls = 0;
-    let detailReads = 0;
-    let returnOldPoll!: (reply: Response) => void;
-    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
-      const url = String(input);
-      if (url.endsWith("/api/runs")) return jsonResponse({ runs: [resumeCalls ? settled : interrupted] });
-      if (url.endsWith(`/api/runs/${taskId}`)) {
-        detailReads += 1;
-        if (detailReads === 2) return new Promise<Response>((resolve) => { returnOldPoll = resolve; });
-        return jsonResponse(resumeCalls ? settled : interrupted);
-      }
-      if (url.endsWith(`/api/tasks/${taskId}/resume`)) {
-        resumeCalls += 1;
-        throw new TypeError("connection reset");
-      }
-      return jsonResponse({ error: "not found" }, 404);
-    }));
-
-    function PollNow() {
-      const queryClient = useQueryClient();
-      return <button type="button" onClick={() => { void queryClient.refetchQueries({ queryKey: ["run", taskId], exact: true }); }}>读取运行详情</button>;
-    }
-
-    const user = userEvent.setup();
-    renderWithProviders(<><PollNow /><RunsPage /></>);
-    await user.click(await screen.findByTestId(`run-toggle-${taskId}`));
-    const resume = await screen.findByTestId(`run-resume-${taskId}`);
-    await user.click(screen.getByRole("button", { name: "读取运行详情" }));
-    await waitFor(() => expect(detailReads).toBe(2));
-    try {
-      await user.click(resume);
-      await user.click(screen.getByRole("button", { name: "确认恢复" }));
-      const alert = await screen.findByTestId(`run-resume-error-${taskId}`);
-      await user.click(within(alert).getByRole("button", { name: "检查运行状态" }));
-
-      await waitFor(() => expect(detailReads).toBeGreaterThanOrEqual(3));
-      await waitFor(() => expect(screen.queryByTestId(`run-resume-error-${taskId}`)).not.toBeInTheDocument());
-      expect(screen.getByTestId(`run-resume-${taskId}`)).toBeDisabled();
-      expect(resumeCalls).toBe(1);
-    } finally {
-      await act(async () => { returnOldPoll(jsonResponse(interrupted)); });
-    }
-    await waitFor(() => expect(screen.getByTestId(`run-resume-${taskId}`)).toBeDisabled());
-    expect(resumeCalls).toBe(1);
+  it.each([0, 503, 403])("retains outcome %s across remounts, isolated by task and client", async status => {
+    const { log, submit, view, mount, click } = scenario(status);
+    await submit();
+    view.unmount();
+    const again = mount();
+    await click("run-toggle-one");
+    expect(await screen.findByRole("alert")).toHaveTextContent(status === 403 ? "拒绝" : "结果未知");
+    await click("run-toggle-two");
+    expect(await screen.findByTestId("run-resume-two")).toBeEnabled();
+    again.unmount();
+    mount(makeQueryClient());
+    await click("run-toggle-one");
+    expect(await screen.findByTestId("run-resume-one")).toBeEnabled();
+    expect(log.posts).toBe(1);
   });
 
+  it.each(["503", "wrong", "shape", "status", "state", "mode", "reason", "scope", "action"])(
+    "requires another explicit read after %s, even after a successful poll", async kind => {
+      const { run, user, log, submit, client } = scenario(503);
+      await submit();
+      const detail = structuredClone(run);
+      if (kind === "wrong") detail.task_id = "two";
+      if (kind === "shape") Reflect.deleteProperty(detail, "events");
+      if (kind === "status") detail.status = "RUNNING";
+      if (kind === "state") detail.state = "RUNNING";
+      if (kind === "mode") detail.orchestration_mode = "langgraph";
+      if (kind === "reason") detail.controls.resume.reason_code = "NO_DURABLE_RUN";
+      if (kind === "scope") detail.controls.resume.scope = "OTHER";
+      if (kind === "action") detail.controls.resume.action = "CANCEL";
+      log.read = async () => jsonResponse(detail, kind === "503" ? 503 : 200);
+      const check = await screen.findByRole("button", { name: "重新检查" });
+      act(() => { check.click(); check.click(); });
+      await screen.findByText("暂时无法核实最新运行状态。");
+      expect(log.reads).toBe(2);
+      log.read = async () => jsonResponse(run);
+      await act(() => client.refetchQueries({ queryKey: ["run", "one"] }));
+      expect(screen.queryByTestId("run-resume-one")).toBeNull();
+      await user.click(await screen.findByRole("button", { name: "重新检查" }));
+      expect(await screen.findByTestId("run-resume-one")).toBeEnabled();
+      expect(log.posts).toBe(1);
+    },
+  );
+
+  it("discards an older in-flight detail when explicitly checking", async () => {
+    const { submit, client, run, user, log } = scenario(409);
+    await submit();
+    const check = await screen.findByRole("button", { name: "重新检查" });
+    let finish!: (value: Response) => void;
+    log.read = () => new Promise(resolve => { finish = resolve; });
+    const poll = client.refetchQueries({ queryKey: ["run", "one"] });
+    await waitFor(() => expect(finish).toBeDefined());
+    const blocked = structuredClone(run);
+    blocked.controls.resume.availability = "UNAVAILABLE";
+    blocked.controls.resume.reason_code = "SINGLE_DISPATCH_RECEIPT_EXISTS";
+    log.read = async () => jsonResponse(blocked);
+    await user.click(check);
+    await screen.findByTestId("run-resume-reason-one");
+    await act(async () => { finish(jsonResponse(run)); await poll; });
+    expect(client.getQueryData(["run", "one"])).toEqual(blocked);
+    expect(screen.queryByTestId("run-resume-one")).toBeNull();
+    expect(log.posts).toBe(1);
+  });
+
+  it("checks the live cache at confirmation before React rerenders", async () => {
+    const { run, client, log, click } = scenario(409);
+    await click("run-toggle-one");
+    await click("run-resume-one");
+    const button = await screen.findByRole("button", { name: "确认恢复" });
+    act(() => {
+      client.setQueryData(["run", "one"], { ...run, status: "RUNNING" });
+      button.click();
+    });
+    await waitFor(() => expect(button).not.toBeInTheDocument());
+    expect(log.posts).toBe(0);
+  });
 });

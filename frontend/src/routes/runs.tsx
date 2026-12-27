@@ -16,7 +16,7 @@ import {
   RefreshCw,
   UserRound,
 } from "lucide-react";
-import { skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { type QueryClient, skipToken, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   cancelRun,
   fetchRun,
@@ -27,7 +27,9 @@ import {
   PlatformClientError,
   type PlatformRunActivityEvent,
   type PlatformRunAgent,
+  type PlatformRunUsageSource,
 } from "@/lib/platform-client";
+import { useGoal } from "@/hooks/use-platform";
 import { cn } from "@/lib/cn";
 import { runDisplayState, runStateStyle, runStateTone } from "@/lib/format";
 import { displayTitle } from "@/lib/display-title";
@@ -77,7 +79,11 @@ type PlatformRunResumeControl = {
     | "INTERRUPTED_DURABLE_READY"
     | "STATUS_NOT_INTERRUPTED"
     | "NO_DURABLE_RUN"
-    | "ORCHESTRATION_MODE_UNSUPPORTED";
+    | "ORCHESTRATION_MODE_UNSUPPORTED"
+    | "SINGLE_DISPATCH_RECEIPT_EXISTS"
+    | "QUOTA_RESUME_REQUIRES_READMISSION"
+    | "QUOTA_RESUME_ALREADY_STARTED"
+    | "RESUME_ARTIFACT_CONTRACT_INVALID";
 };
 
 type PlatformAgentRunDetailWithResume = Omit<PlatformAgentRunDetail, "controls"> & {
@@ -99,13 +105,6 @@ const RESUME_REASON_LABELS: Record<string, string> = {
   NO_DURABLE_RUN: "没有可供恢复的持久化运行记录。",
   ORCHESTRATION_MODE_UNSUPPORTED: "当前编排模式不支持持久化恢复。",
 };
-
-type RunResumeAttempt =
-  | { phase: "submitting" }
-  | { phase: "checking" | "needs-check"; message: string };
-
-const RUN_RESUME_ATTEMPTS = ["run-resume-attempts"] as const;
-type RunResumeAttempts = ReadonlyMap<string, RunResumeAttempt>;
 
 const TASK_API_BASE = import.meta.env.VITE_TASK_API_BASE ?? "http://127.0.0.1:8766";
 
@@ -158,6 +157,22 @@ function usageRoleLine(role: UsageRolePresentation): string {
     default:
       return `${role.role} ${formatUnits(role.total_token_units)}`;
   }
+}
+
+function usageSourceLine({ source, usage }: PlatformRunUsageSource): string {
+  const label = {
+    native_summary: "原生执行器记录",
+    magpie_measured: "Magpie 网关记录（未确认归属）",
+    other: usage.per_role.length > 0 && usage.per_role.every(({ role }) => role === "reviewer")
+      ? "审查记录" : "其他执行记录",
+  }[source];
+  const view = deriveUsagePresentation({ ...usage, per_role: [], provenance_ids: [] });
+  const tokens = view.show_tokens
+    ? `${formatUnits(view.total_token_units)} tokens${view.kind === "partial" ? "（部分）" : ""}`
+    : "用量未知";
+  const cost = view.cost_coverage === "unknown" ? "费用未知"
+    : `费用 ${formatCost(view.cost_micro_units)}${view.cost_coverage === "partial" ? "（部分）" : ""}`;
+  return `${label}：${tokens}，${cost}`;
 }
 
 function relativeTime(value: string) {
@@ -268,6 +283,20 @@ function cancelReason(control?: PlatformRunCancelControl) {
   return CANCEL_REASON_LABELS[control.reason_code] ?? "当前任务不支持安全取消。";
 }
 
+function unavailableResumeReason(control?: PlatformRunResumeControl) {
+  if (control?.availability !== "UNAVAILABLE") return;
+  switch (control.reason_code) {
+    case "SINGLE_DISPATCH_RECEIPT_EXISTS":
+      return "这次调用已有记录，当前无法手动再次派发。";
+    case "QUOTA_RESUME_REQUIRES_READMISSION":
+      return "这次运行在等待重新通过额度检查，暂不支持手动恢复。";
+    case "QUOTA_RESUME_ALREADY_STARTED":
+      return "上次额度恢复已开始，结果尚未核对，不能手动再发一次。";
+    case "RESUME_ARTIFACT_CONTRACT_INVALID":
+      return "保存的任务交付约定无法核对，暂不能恢复。";
+  }
+}
+
 function resumeReason(control?: PlatformRunResumeControl) {
   if (!control) return "服务器未提供可用的持久化恢复能力。";
   return RESUME_REASON_LABELS[control.reason_code] ?? "当前运行不支持安全恢复。";
@@ -325,13 +354,7 @@ function RunCancelControl({
 
   const compact = !available && !confirming && !pending && !error;
   if (compact) {
-    return (
-      <details data-testid={`run-control-${taskId}`} className="rounded-lg border border-ra-border/60 bg-ra-light/30 px-3 py-2 text-xs">
-        <summary className="cursor-pointer font-medium text-ra-text-secondary">取消排队任务 · 不可用</summary>
-        <p id={`run-cancel-help-${taskId}`} data-testid={`run-cancel-help-${taskId}`} className="mt-1 text-ra-text-tertiary">{reason}</p>
-        <button type="button" ref={cancelButtonRef} data-testid={`run-cancel-${taskId}`} disabled aria-describedby={`run-cancel-help-${taskId}`} onClick={onRequest} className="mt-2 inline-flex min-h-10 items-center justify-center rounded-lg border border-ra-border px-3 py-2 font-medium text-ra-text-secondary disabled:cursor-not-allowed disabled:opacity-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent">取消排队任务</button>
-      </details>
-    );
+    return null;
   }
 
   return (
@@ -373,53 +396,117 @@ function RunCancelControl({
   );
 }
 
+type ResumeAttempt =
+  | { phase: "submitting" }
+  | { phase: "checking" }
+  | { phase: "needs-check"; message: string };
+
+const resumeKey = ["resume-attempts", TASK_API_BASE] as const;
+type ResumeAttempts = ReadonlyMap<string, ResumeAttempt>;
+
+// A document-local guard, not a server revision or an exactly-once guarantee.
+// Compare the live entry synchronously, including when React has not rendered yet.
+function transitionResume(client: QueryClient, id: string, expected: ResumeAttempt | undefined, next?: ResumeAttempt) {
+  const entries = client.getQueryData<ResumeAttempts>(resumeKey);
+  if (!entries || entries.get(id) !== expected) return false;
+  const updated = new Map(entries);
+  if (next) updated.set(id, next);
+  else updated.delete(id);
+  client.setQueryData(resumeKey, updated);
+  return true;
+}
+
+function coherentResume(detail: PlatformAgentRunDetailWithResume | undefined, id: string) {
+  const control = detail?.controls?.resume;
+  if (!detail || detail.task_id !== id || !id || typeof detail.title !== "string"
+    || ![detail.repository, detail.state, detail.executor_kind, detail.created_at, detail.updated_at,
+      detail.failure_classification, detail.goal_id, detail.goal_title, detail.window_id].every(value => typeof value === "string")
+    || !detail.state || !detail.usage || typeof detail.usage.status !== "string"
+    || !Array.isArray(detail.events) || !Array.isArray(detail.changed_files)
+    || !detail.events.every(event => typeof event?.id === "string")
+    || !detail.changed_files.every(file => typeof file?.path === "string")
+    || !["single", "sequential_team"].includes(detail.orchestration_mode)
+    || control?.action !== "RESUME" || control.scope !== "DURABLE_RECOVERY") return false;
+  // run_read_model projects INTERRUPTED through its WAITING_FOR_OWNER fallback.
+  if (detail.status === "INTERRUPTED" && detail.state !== "WAITING_FOR_OWNER") return false;
+  if (control.availability === "AVAILABLE") {
+    return detail.status === "INTERRUPTED" && control.reason_code === "INTERRUPTED_DURABLE_READY";
+  }
+  if (control.availability !== "UNAVAILABLE") return false;
+  if (detail.status === "INTERRUPTED") {
+    return control.reason_code === "NO_DURABLE_RUN"
+      || (detail.orchestration_mode === "single" && Boolean(unavailableResumeReason(control)));
+  }
+  return control.reason_code === "STATUS_NOT_INTERRUPTED" && [
+    "QUEUED", "PREPARING_WORKSPACE", "RUNNING", "RUNNING_FIXTURE", "VALIDATING",
+    "READY_FOR_REVIEW", "READY_FOR_REVIEW_FIXTURE", "QUOTA_WAIT", "BLOCKED", "FAILED", "CANCELLED",
+  ].includes(detail.status);
+}
+
+async function readResumeSnapshot(client: QueryClient, id: string) {
+  const queryKey = ["run", id];
+  // A poll started before the POST must never satisfy a later explicit check.
+  await client.cancelQueries({ queryKey, exact: true });
+  const snapshot = await client.fetchQuery({
+    queryKey, retry: false, staleTime: 0, networkMode: "always",
+    queryFn: async () => {
+      const detail = await fetchExactRun(id);
+      if (!coherentResume(detail, id)) throw new Error("无法核实运行状态。");
+      return detail;
+    },
+  });
+  return coherentResume(snapshot, id);
+}
+
+function ResumeFeedback({ attempt, taskId, onCheck }: {
+  attempt: ResumeAttempt; taskId: string; onCheck: () => void;
+}) {
+  if (attempt.phase === "submitting") return (
+    <button type="button" disabled data-testid={`run-resume-${taskId}`}>正在提交恢复请求…</button>
+  );
+  if (attempt.phase === "checking") return <p role="status">正在读取最新运行状态…</p>;
+  return (
+    <div role="alert" data-testid={`run-resume-error-${taskId}`} className="rounded-lg border border-ra-status-error/40 p-3 text-sm">
+      <p>{attempt.message}</p>
+      <p>重新检查只读取当前状态，无法确认先前请求是否已执行。再次恢复需要重新确认。</p>
+      <button type="button" onClick={onCheck} className="mt-2 rounded-lg border px-3 py-2">重新检查</button>
+    </div>
+  );
+}
+
 function RunResumeControl({
   taskId,
   control,
   confirming,
-  pending,
-  checking,
-  error,
   onRequest,
   onConfirm,
   onBack,
-  onCheckStatus,
 }: {
   taskId: string;
   control?: PlatformRunResumeControl;
   confirming: boolean;
-  pending: boolean;
-  checking: boolean;
-  error: string;
   onRequest: () => void;
   onConfirm: () => void;
   onBack: () => void;
-  onCheckStatus: () => void;
 }) {
+  const resumeButtonRef = useRef<HTMLButtonElement>(null);
   const confirmButtonRef = useRef<HTMLButtonElement>(null);
-  const checkButtonRef = useRef<HTMLButtonElement>(null);
   const available = control?.action === "RESUME"
     && control.scope === "DURABLE_RECOVERY"
     && control.availability === "AVAILABLE";
   const reason = resumeReason(control);
 
   useEffect(() => {
-    if (confirming && !pending) confirmButtonRef.current?.focus();
-  }, [confirming, pending]);
+    if (confirming) confirmButtonRef.current?.focus();
+  }, [confirming]);
 
-  useEffect(() => {
-    if (error && !pending && !checking) checkButtonRef.current?.focus();
-  }, [error, pending, checking]);
-
-  const compact = !available && !confirming && !pending && !checking && !error;
-  if (compact) {
-    return (
-      <details data-testid={`run-resume-control-${taskId}`} className="rounded-lg border border-ra-border/60 bg-ra-light/30 px-3 py-2 text-xs">
-        <summary className="cursor-pointer font-medium text-ra-text-secondary">恢复运行 · 不可用</summary>
-        <p id={`run-resume-help-${taskId}`} data-testid={`run-resume-help-${taskId}`} className="mt-1 text-ra-text-tertiary">{reason}</p>
-        <button type="button" data-testid={`run-resume-${taskId}`} disabled aria-describedby={`run-resume-help-${taskId}`} onClick={onRequest} className="mt-2 inline-flex min-h-10 items-center justify-center rounded-lg border border-ra-border px-3 py-2 font-medium text-ra-text-secondary disabled:cursor-not-allowed disabled:opacity-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent">恢复运行</button>
-      </details>
-    );
+  if (!available) {
+    const message = unavailableResumeReason(control);
+    return message ? (
+      <p data-testid={`run-resume-reason-${taskId}`} className="text-sm leading-6 text-ra-text-secondary">
+        {message}
+      </p>
+    ) : null;
   }
 
   return (
@@ -432,28 +519,23 @@ function RunResumeControl({
         </div>
         <button
           type="button"
+          ref={resumeButtonRef}
           data-testid={`run-resume-${taskId}`}
-          disabled={!available || pending || checking || Boolean(error)}
+          disabled={!available}
           aria-describedby={`run-resume-help-${taskId}`}
           onClick={onRequest}
           className="inline-flex min-h-10 items-center justify-center rounded-lg border border-ra-border px-3 py-2 text-xs font-medium text-ra-text-secondary hover:bg-ra-light disabled:cursor-not-allowed disabled:opacity-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent"
         >
-          {pending ? "正在提交恢复请求…" : checking ? "正在读取运行状态…" : "恢复运行"}
+          恢复运行
         </button>
       </div>
-      {confirming && available && !pending && !checking && !error ? (
+      {confirming && available ? (
         <div role="group" aria-label="确认恢复中断运行" data-testid={`run-resume-confirm-${taskId}`} className="mt-3 rounded-lg border border-ra-border bg-ra-base p-3 text-xs text-ra-text-secondary">
           <p>恢复会使用持久化运行记录继续执行；服务端仍会重新校验检查点、租约、工作区和执行权限，当前提示不代表恢复一定成功。</p>
           <div className="mt-3 flex flex-wrap gap-2">
             <button type="button" ref={confirmButtonRef} onClick={onConfirm} className="inline-flex min-h-10 items-center justify-center rounded-lg bg-ra-accent px-3 py-2 font-medium text-ra-base focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent">确认恢复</button>
             <button type="button" onClick={onBack} className="inline-flex min-h-10 items-center justify-center rounded-lg border border-ra-border px-3 py-2 text-ra-text-secondary hover:bg-ra-light focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent">返回</button>
           </div>
-        </div>
-      ) : null}
-      {error ? (
-        <div role="alert" data-testid={`run-resume-error-${taskId}`} className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-ra-status-error/40 bg-ra-status-error/10 p-3 text-xs text-ra-status-error">
-          <span>{error}</span>
-          <button type="button" ref={checkButtonRef} aria-disabled={checking || undefined} onClick={onCheckStatus} className="inline-flex min-h-9 items-center rounded-lg border border-ra-status-error/50 px-2.5 py-1.5 font-medium focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent">检查运行状态</button>
         </div>
       ) : null}
     </section>
@@ -464,18 +546,11 @@ function RunDetail({ run, open }: { run: PlatformAgentRun; open: boolean }) {
   const queryClient = useQueryClient();
   const [confirming, setConfirming] = useState(false);
   const [cancelError, setCancelError] = useState("");
-  const [resumeConfirming, setResumeConfirming] = useState(false);
-  // Only unverified attempts live in the shared query cache. Closing a card or
-  // leaving Runs must not discard the outcome of its already-sent request.
-  const { data: resumeAttempt } = useQuery({
-    queryKey: RUN_RESUME_ATTEMPTS,
-    queryFn: skipToken,
-    initialData: (): RunResumeAttempts => new Map(),
-    gcTime: Infinity,
-    select: (attempts) => attempts.get(run.task_id),
+  const [confirmation, setConfirmation] = useState<PlatformAgentRunDetailWithResume>();
+  const { data: attempts } = useQuery<ResumeAttempts>({
+    queryKey: resumeKey, queryFn: skipToken, initialData: () => new Map(),
+    gcTime: Infinity, staleTime: Infinity, structuralSharing: false,
   });
-  const detailKey = ["run", run.task_id] as const;
-  const resumeError = resumeAttempt && resumeAttempt.phase !== "submitting" ? resumeAttempt.message : "";
   const lifecycleRef = useRef({ taskId: run.task_id, open, generation: 0, mounted: true });
   if (lifecycleRef.current.taskId !== run.task_id || lifecycleRef.current.open !== open) {
     lifecycleRef.current = {
@@ -493,7 +568,7 @@ function RunDetail({ run, open }: { run: PlatformAgentRun; open: boolean }) {
       && lifecycleRef.current.generation === generation,
   );
   const detailQuery = useQuery<PlatformAgentRunDetailWithResume>({
-    queryKey: detailKey,
+    queryKey: ["run", run.task_id],
     queryFn: () => fetchExactRun(run.task_id),
     enabled: open,
     staleTime: 2_000,
@@ -503,7 +578,7 @@ function RunDetail({ run, open }: { run: PlatformAgentRun; open: boolean }) {
   useEffect(() => {
     setConfirming(false);
     setCancelError("");
-    setResumeConfirming(false);
+    setConfirmation(undefined);
   }, [open, run.task_id]);
 
   useEffect(() => {
@@ -545,97 +620,82 @@ function RunDetail({ run, open }: { run: PlatformAgentRun; open: boolean }) {
     },
   });
 
-  function currentResumeAttempt() {
-    return queryClient.getQueryData<RunResumeAttempts>(RUN_RESUME_ATTEMPTS)?.get(run.task_id);
-  }
+  const id = run.task_id;
+  const attempt = attempts?.get(id);
+  const resume = detailQuery.data?.controls?.resume;
+  const visibleResume = resume?.availability === "AVAILABLE" && !coherentResume(detailQuery.data, id)
+    ? undefined : resume;
+  const ready = (snapshot?: PlatformAgentRunDetailWithResume) => {
+    const state = queryClient.getQueryState(["run", id]);
+    return state?.status === "success" && state.fetchStatus === "idle" && !state.isInvalidated
+      && state.data === snapshot && coherentResume(snapshot, id)
+      && snapshot?.controls?.resume?.availability === "AVAILABLE";
+  };
 
-  function rememberResumeAttempt(attempt?: RunResumeAttempt) {
-    queryClient.setQueryData<RunResumeAttempts>(RUN_RESUME_ATTEMPTS, (current) => {
-      const next = new Map(current);
-      if (attempt) next.set(run.task_id, attempt);
-      else next.delete(run.task_id);
-      return next;
-    });
-  }
+  useEffect(() => {
+    if (attempt || detailQuery.isError || detailQuery.data !== confirmation) setConfirmation(undefined);
+  }, [attempt, detailQuery.data, detailQuery.isError, confirmation]);
 
-  async function observeResumeStatus(after: "manual" | "submitted" | "conflict", message = "") {
-    const { generation } = lifecycleRef.current;
-    rememberResumeAttempt({ phase: "checking", message });
-    let read = false;
-    try {
-      // A poll already in flight may predate the POST. Cancel the exact
-      // query so checking cannot join it or let its result land later.
-      await queryClient.cancelQueries({ queryKey: detailKey, exact: true });
-      await queryClient.fetchQuery({
-        queryKey: detailKey,
-        queryFn: () => fetchExactRun(run.task_id),
-        staleTime: 0,
-        retry: false,
+  const generation = lifecycleRef.current.generation;
+  const check = async (previous: ResumeAttempt, conflict = false) => {
+    const checking: ResumeAttempt = { phase: "checking" };
+    if (!transitionResume(queryClient, id, previous, checking)) return;
+    const valid = await readResumeSnapshot(queryClient, id).catch(() => false);
+    const next: ResumeAttempt | undefined = conflict || !valid ? {
+      phase: "needs-check",
+      message: (conflict ? "恢复请求与最新运行状态冲突。" : "")
+        + (valid ? "已重新读取服务器状态，请再次检查。" : "暂时无法核实最新运行状态。"),
+    } : undefined;
+    transitionResume(queryClient, id, checking, next);
+    if (!next && isCurrent(generation) && document.activeElement === document.body) focusRunToggle(id);
+  };
+
+  const submit = async () => {
+    setConfirmation(undefined);
+    if (!confirmation) return;
+    if (!ready(confirmation)) {
+      transitionResume(queryClient, id, undefined, {
+        phase: "needs-check", message: "运行详情已变化，请重新检查。",
       });
-      read = true;
-    } catch {
-      // The previous snapshot cannot establish the outcome of this attempt.
+      return;
     }
-
-    if (after === "conflict") {
-      await queryClient.refetchQueries({ queryKey: ["runs"] });
-      rememberResumeAttempt({
-        phase: "needs-check",
-        message: read
-          ? "恢复请求与最新运行状态冲突，已重新读取服务器状态。"
-          : "恢复请求与运行状态冲突，暂时无法读取最新状态。",
-      });
-    } else {
-      if (read) {
-        rememberResumeAttempt();
-        if (after === "manual" && isCurrent(generation)) focusRunToggle(run.task_id);
-      } else {
-        rememberResumeAttempt({ phase: "needs-check", message: "仍无法读取最新运行状态。请在连接恢复后再检查。" });
-      }
-      if (read || after === "submitted") void queryClient.refetchQueries({ queryKey: ["runs"] });
-      if (after === "submitted") void queryClient.refetchQueries({ queryKey: ["goals"] });
-    }
-  }
-
-  async function confirmResume() {
-    if (currentResumeAttempt()) return;
-    // Record before sending, so even two confirmations in the same render
-    // cannot submit again before the observer has rendered the disabled state.
-    rememberResumeAttempt({ phase: "submitting" });
-    setResumeConfirming(false);
+    const submitting: ResumeAttempt = { phase: "submitting" };
+    if (!transitionResume(queryClient, id, undefined, submitting)) return;
     try {
-      await resumeRunTask(run.task_id);
+      await resumeRunTask(id);
     } catch (error) {
-      if (error instanceof PlatformClientError && error.status === 409) {
-        await observeResumeStatus("conflict");
+      const status = error instanceof PlatformClientError ? error.status : 0;
+      if (status === 409) {
+        void queryClient.invalidateQueries({ queryKey: ["runs"] });
+        await check(submitting, true);
       } else {
-        rememberResumeAttempt({ phase: "needs-check", message: "暂时无法确认恢复结果，请先检查这条运行的最新状态。" });
+        transitionResume(queryClient, id, submitting, {
+          phase: "needs-check",
+          message: status >= 400 && status < 500 ? "服务端拒绝了恢复请求。" : "恢复请求结果未知。",
+        });
       }
       return;
     }
-    await observeResumeStatus("submitted");
-  }
-
-  function checkResumeStatus() {
-    const attempt = currentResumeAttempt();
-    if (attempt?.phase === "needs-check") void observeResumeStatus("manual", attempt.message);
-  }
+    void queryClient.invalidateQueries({ queryKey: ["runs"] });
+    void queryClient.invalidateQueries({ queryKey: ["goals"] });
+    await check(submitting);
+  };
 
   if (!open) return null;
-  const showLoadedDetails = !detailQuery.isLoading && !detailQuery.isError;
 
   return (
     <div id={`run-detail-${run.task_id}`} role="region" aria-labelledby={`run-toggle-${run.task_id}`} data-testid={`run-detail-${run.task_id}`} className="mt-4 border-t border-ra-border/70 pt-4">
-      {detailQuery.isLoading && !resumeAttempt ? (
+      {attempt && <ResumeFeedback attempt={attempt} taskId={id} onCheck={() => void check(attempt)} />}
+      {detailQuery.isLoading ? (
         <div role="status" aria-live="polite" data-testid={`run-detail-loading-${run.task_id}`} className="rounded-xl border border-dashed border-ra-border py-8 text-center text-sm text-ra-text-tertiary">正在加载运行详情…</div>
-      ) : detailQuery.isError && !resumeAttempt ? (
+      ) : detailQuery.isError ? (
         <div role="alert" data-testid={`run-detail-error-${run.task_id}`} className="rounded-xl border border-dashed border-ra-border py-8 text-center">
           <p className="text-sm text-ra-text-secondary">暂时无法加载运行详情。</p>
-          <button type="button" onClick={() => { setCancelError(""); setConfirming(false); setResumeConfirming(false); void detailQuery.refetch(); }} className="mt-3 inline-flex items-center gap-2 rounded-lg border border-ra-border px-3 py-1.5 text-xs text-ra-text-secondary hover:bg-ra-light focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent"><RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />重试</button>
+          {!attempt && <button type="button" onClick={() => { setCancelError(""); setConfirming(false); setConfirmation(undefined); void detailQuery.refetch(); }} className="mt-3 inline-flex items-center gap-2 rounded-lg border border-ra-border px-3 py-1.5 text-xs text-ra-text-secondary hover:bg-ra-light focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent"><RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />重试</button>}
         </div>
       ) : (
         <>
-          {showLoadedDetails && <RunCancelControl
+          <RunCancelControl
             taskId={run.task_id}
             control={detailQuery.data?.controls?.cancel}
             confirming={confirming}
@@ -645,31 +705,32 @@ function RunDetail({ run, open }: { run: PlatformAgentRun; open: boolean }) {
             onConfirm={() => { cancelMutation.mutate(); }}
             onBack={() => { setCancelError(""); setConfirming(false); }}
             onRetry={() => { setCancelError(""); setConfirming(false); cancelMutation.mutate(); }}
-          />}
-          <div className="mt-3">
+          />
+          {!attempt && <div className="mt-3">
             <RunResumeControl
-              taskId={run.task_id}
-              control={detailQuery.data?.controls?.resume}
-              confirming={resumeConfirming}
-              pending={resumeAttempt?.phase === "submitting"}
-              checking={resumeAttempt?.phase === "checking"}
-              error={resumeError}
-              onRequest={() => { if (!currentResumeAttempt()) setResumeConfirming(true); }}
-              onConfirm={() => { void confirmResume(); }}
-              onBack={() => { setResumeConfirming(false); }}
-              onCheckStatus={checkResumeStatus}
+              taskId={id}
+              control={visibleResume}
+              confirming={Boolean(confirmation && confirmation === detailQuery.data)}
+              onRequest={() => {
+                if (ready(detailQuery.data)) setConfirmation(detailQuery.data);
+                else transitionResume(queryClient, id, undefined, {
+                  phase: "needs-check", message: "当前详情尚不能确认恢复条件。",
+                });
+              }}
+              onConfirm={() => void submit()}
+              onBack={() => setConfirmation(undefined)}
             />
-          </div>
-          {showLoadedDetails && <div className="mt-5">
-            <RunDetailContent run={detailQuery.data ?? { ...run, events: [], changed_files: [] }} />
           </div>}
+          <div className="mt-5">
+            <RunDetailContent run={detailQuery.data ?? { ...run, events: [], changed_files: [] }} filesLoaded={Array.isArray(detailQuery.data?.changed_files)} />
+          </div>
         </>
       )}
     </div>
   );
 }
 
-function RunDetailContent({ run }: { run: PlatformAgentRunDetail }) {
+function RunDetailContent({ run, filesLoaded }: { run: PlatformAgentRunDetail; filesLoaded: boolean }) {
   const [activityExpanded, setActivityExpanded] = useState(false);
   const recentEvents = run.activity ?? run.events ?? [];
   const availableEvents = run.events ?? [];
@@ -687,6 +748,11 @@ function RunDetailContent({ run }: { run: PlatformAgentRunDetail }) {
   const fileCount = run.change_summary?.file_count ?? changedFiles.length;
   const additions = run.change_summary?.additions ?? changedFiles.reduce((sum, file) => sum + file.additions, 0);
   const deletions = run.change_summary?.deletions ?? changedFiles.reduce((sum, file) => sum + file.deletions, 0);
+  // The run read-model filters paths before computing the summary. Zero
+  // displayable rows (or a not-yet-read list) cannot certify a clean worktree.
+  const emptyFileRecord = !filesLoaded || fileCount > 0
+    ? "未读取到可展示的文件清单"
+    : "未记录到可展示的文件变更";
 
   return (
     <div className="space-y-5">
@@ -734,8 +800,8 @@ function RunDetailContent({ run }: { run: PlatformAgentRunDetail }) {
       </section>
 
       <section aria-labelledby={`run-files-heading-${run.task_id}`} data-testid={`run-files-section-${run.task_id}`}>
-        <div className="flex items-center justify-between gap-3"><h3 id={`run-files-heading-${run.task_id}`} className="text-xs font-semibold text-ra-text-tertiary">变更文件</h3><span className="text-xs text-ra-text-tertiary">{fileCount} 个文件 · +{additions} -{deletions}</span></div>
-        {changedFiles.length > 0 ? <ul className="mt-2 divide-y divide-ra-border/60 rounded-xl border border-ra-border" data-testid={`run-files-${run.task_id}`}>{changedFiles.map((file) => <li key={file.path} className="flex min-w-0 items-center gap-2 px-3 py-2 text-xs"><FileCode2 className="h-3.5 w-3.5 shrink-0 text-ra-text-tertiary" aria-hidden="true" /><span className="min-w-0 flex-1 truncate font-mono text-ra-text-secondary" title={file.path}>{file.path}</span><span className="text-ra-status-success">+{file.additions}</span><span className="text-ra-status-error">-{file.deletions}</span></li>)}</ul> : <p data-testid={`run-files-empty-${run.task_id}`} className="mt-3 rounded-xl border border-dashed border-ra-border py-6 text-center text-xs text-ra-text-tertiary">暂无文件变更。</p>}
+        <div className="flex items-center justify-between gap-3"><h3 id={`run-files-heading-${run.task_id}`} className="text-xs font-semibold text-ra-text-tertiary">变更文件</h3>{fileCount > 0 ? <span className="text-xs text-ra-text-tertiary">变更记录：{fileCount} 个文件 · +{additions} -{deletions}</span> : null}</div>
+        {changedFiles.length > 0 ? <ul className="mt-2 divide-y divide-ra-border/60 rounded-xl border border-ra-border" data-testid={`run-files-${run.task_id}`}>{changedFiles.map((file) => <li key={file.path} className="flex min-w-0 items-center gap-2 px-3 py-2 text-xs"><FileCode2 className="h-3.5 w-3.5 shrink-0 text-ra-text-tertiary" aria-hidden="true" /><span className="min-w-0 flex-1 truncate font-mono text-ra-text-secondary" title={file.path}>{file.path}</span><span className="text-ra-status-success">+{file.additions}</span><span className="text-ra-status-error">-{file.deletions}</span></li>)}</ul> : <p data-testid={`run-files-empty-${run.task_id}`} className="mt-3 rounded-xl border border-dashed border-ra-border py-6 text-center text-xs text-ra-text-tertiary">{emptyFileRecord}{runTaskId(run) ? "；是否修改工作区请核对关联任务。" : "；无法确认工作区是否有改动。"}</p>}
       </section>
     </div>
   );
@@ -746,7 +812,8 @@ function RunCard({ run, defaultOpen = false }: { run: PlatformAgentRun; defaultO
   const currentAgent = run.current_agent ?? eventAgent(run.current_activity);
   const currentActivity = run.current_activity;
   const changeSummary = run.change_summary;
-  const usage = deriveUsagePresentation(run.usage);
+  const sources = run.usage.unreconciled_sources;
+  const usage = run.usage.unreconciled_sources ? null : deriveUsagePresentation(run.usage);
 
   return (
     <li data-testid={`run-${run.task_id}`} className="rounded-xl border border-ra-border bg-ra-base p-4">
@@ -789,25 +856,31 @@ function RunCard({ run, defaultOpen = false }: { run: PlatformAgentRun; defaultO
           {currentActivity.description ? <p title={currentActivity.description} className="mt-1 break-words text-xs text-ra-text-tertiary">{currentActivity.title === "Model selected" ? modelChoice(currentActivity.description) : runtimeExplanation(tidyDetail(currentActivity.description))}</p> : null}
         </div>
       ) : <p className="mt-3 text-xs text-ra-text-tertiary">暂无当前结构化活动。</p>}
-      <div className="mt-3 flex flex-wrap items-center gap-3 text-xs">{run.goal_id ? <span data-testid={`run-goal-${run.task_id}`} className="text-ra-text-secondary" title={run.goal_title}>目标：{cleanIssueTitle(displayTitle(run.goal_title ?? "", 120))}</span> : <span className="text-ra-text-tertiary">未关联目标</span>}{changeSummary ? <span data-testid={`run-change-summary-${run.task_id}`} className="text-ra-text-secondary">{changeSummary.file_count} 个文件 · +{changeSummary.additions} -{changeSummary.deletions}</span> : null}{run.publication && run.publication.pr_number > 0 ? <a href={run.publication.pr_url} target="_blank" rel="noreferrer" data-testid={`run-pr-${run.task_id}`} className="inline-flex min-h-6 items-center gap-1 text-ra-accent hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent" title={`打开 PR #${run.publication.pr_number}`}><GitPullRequest className="h-3.5 w-3.5" aria-hidden="true" />PR #{run.publication.pr_number}</a> : null}</div>
+      <div className="mt-3 flex flex-wrap items-center gap-3 text-xs">{run.goal_id ? <span data-testid={`run-goal-${run.task_id}`} className="text-ra-text-secondary" title={run.goal_title}>目标：{displayTitle(cleanIssueTitle(run.goal_title ?? ""), 120)}</span> : <span className="text-ra-text-tertiary">未关联目标</span>}{changeSummary ? <span data-testid={`run-change-summary-${run.task_id}`} className="text-ra-text-secondary">{changeSummary.file_count > 0 ? `变更记录：${changeSummary.file_count} 个文件 · +${changeSummary.additions} -${changeSummary.deletions}` : "未记录到可展示的文件变更"}</span> : null}{run.publication && run.publication.pr_number > 0 ? <a href={run.publication.pr_url} target="_blank" rel="noreferrer" data-testid={`run-pr-${run.task_id}`} className="inline-flex min-h-6 items-center gap-1 text-ra-accent hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent" title={`打开 PR #${run.publication.pr_number}`}><GitPullRequest className="h-3.5 w-3.5" aria-hidden="true" />PR #{run.publication.pr_number}</a> : null}</div>
 
-      {run.goal_id ? (
+      {run.goal_id || runTaskId(run) ? (
         <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-ra-text-secondary">
-          <Link to={`/approvals?goal=${encodeURIComponent(run.goal_id)}`}
-                data-testid={`run-goal-detail-link-${run.task_id}`}
-                className="hover:text-ra-text hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent">
-            打开关联目标
-          </Link>
-          <Link to={`/runs?goal=${encodeURIComponent(run.goal_id)}`}
-                data-testid={`run-goal-history-link-${run.task_id}`}
-                className="hover:text-ra-text hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent">
-            查看同目标运行
-          </Link>
-          <Link to={`/tasks/${encodeURIComponent(run.task_id)}`}
-                data-testid={`run-task-detail-link-${run.task_id}`}
-                className="hover:text-ra-text hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent">
-            打开关联任务
-          </Link>
+          {run.goal_id ? (
+            <>
+              <Link to={`/approvals?goal=${encodeURIComponent(run.goal_id)}`}
+                    data-testid={`run-goal-detail-link-${run.task_id}`}
+                    className="hover:text-ra-text hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent">
+                打开关联目标
+              </Link>
+              <Link to={`/runs?goal=${encodeURIComponent(run.goal_id)}`}
+                    data-testid={`run-goal-history-link-${run.task_id}`}
+                    className="hover:text-ra-text hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent">
+                查看同目标运行
+              </Link>
+            </>
+          ) : null}
+          {runTaskId(run) ? (
+            <Link to={`/tasks/${encodeURIComponent(run.task_id)}`}
+                  data-testid={`run-task-detail-link-${run.task_id}`}
+                  className="hover:text-ra-text hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent">
+              打开关联任务
+            </Link>
+          ) : null}
         </div>
       ) : null}
       <section
@@ -817,7 +890,14 @@ function RunCard({ run, defaultOpen = false }: { run: PlatformAgentRun; defaultO
       >
         <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
           <div className="flex flex-wrap gap-x-4 gap-y-1 text-ra-text-secondary">
-            {usage.show_totals ? (
+            {sources ? (
+              <div data-testid={`run-usage-unreconciled-${run.task_id}`}>
+                <p>Magpie 记录可能与原生记录重复，也可能来自其他执行。总用量和总费用尚未核对。</p>
+                <ul className="mt-1 space-y-1">
+                  {sources.map((source) => <li key={source.source}>{usageSourceLine(source)}</li>)}
+                </ul>
+              </div>
+            ) : usage?.show_totals ? (
               <>
                 {usage.show_tokens ? <span>
                   用量 {formatUnits(usage.total_token_units)} tokens
@@ -847,11 +927,11 @@ function RunCard({ run, defaultOpen = false }: { run: PlatformAgentRun; defaultO
                     : ""}
                 </span>}
               </>
-            ) : usage.kind === "no-observations" ? (
+            ) : usage?.kind === "no-observations" ? (
               <span>尚无用量观测记录</span>
-            ) : (
+            ) : usage ? (
               <span>用量未知：{usage.observation_count} 条观测均未提供数值</span>
-            )}
+            ) : null}
           </div>
           <span
             data-testid={`run-enforcement-${run.task_id}`}
@@ -909,7 +989,7 @@ function RunCard({ run, defaultOpen = false }: { run: PlatformAgentRun; defaultO
             供应方未提供用量；UNKNOWN 不是 0，后续派发保持停止。
           </p>
         ) : null}
-        {(usage.kind === "no-observations" || usage.kind === "all-unknown") &&
+        {(usage?.kind === "no-observations" || usage?.kind === "all-unknown") &&
         run.budget?.enforcement_class !== "USAGE_UNKNOWN" ? (
           <p className="mt-2 text-xs text-ra-text-tertiary">
             还没有用量记录（不会把缺失的用量当成 0）。
@@ -923,7 +1003,7 @@ function RunCard({ run, defaultOpen = false }: { run: PlatformAgentRun; defaultO
             实际用量超过派发前预留；当前调用仅在完成后发现，后续派发已停止。
           </p>
         ) : null}
-        {usage.per_role.length > 0 ? (
+        {usage && usage.per_role.length > 0 ? (
           <p className="ra-measure mt-2 text-xs text-ra-text-tertiary">
             角色：{usage.per_role.map((role) => usageRoleLine(role)).join(" · ")}
           </p>
@@ -941,7 +1021,13 @@ export function RunsPage() {
   const requestedTaskId = searchParams.get("task") ?? "";
   const requestedGoalId = searchParams.get("goal")?.trim() ?? "";
   const navigation = useHistoryCursor();
-  const runsQuery = useQuery({ queryKey: ["runs", "history", navigation.cursor], queryFn: () => fetchRunsPage({ cursor: navigation.cursor }), staleTime: 2_000, refetchInterval: 4_000 });
+  const runsQuery = useQuery({
+    queryKey: ["runs", "history", navigation.cursor],
+    queryFn: () => fetchRunsPage({ cursor: navigation.cursor }),
+    staleTime: 2_000,
+    refetchInterval: 4_000,
+    refetchOnReconnect: true,
+  });
   const runs = runsQuery.data?.items ?? [];
   // History is server-paginated. Do not pretend the current page contains
   // every attempt of a Goal or collapse distinct historical Task IDs.
@@ -954,15 +1040,38 @@ export function RunsPage() {
     enabled: Boolean(requestedTaskId),
     staleTime: 2_000,
     refetchInterval: requestedTaskId ? 4_000 : false,
+    refetchOnReconnect: true,
   });
   const selectedRun = selectedQuery.data?.task_id === requestedTaskId
     && (!requestedGoalId || selectedQuery.data.goal_id === requestedGoalId)
     ? selectedQuery.data : undefined;
   const selectedGoalMismatch = Boolean(requestedGoalId && selectedQuery.data
     && selectedQuery.data.task_id === requestedTaskId && selectedQuery.data.goal_id !== requestedGoalId);
+  const runsOffline = runsQuery.fetchStatus === "paused";
+  const selectedOffline = Boolean(requestedTaskId) && selectedQuery.fetchStatus === "paused";
+  const goalTitleMatch = requestedGoalId
+    ? (selectedRun?.goal_title || visibleRuns.find((run) => run.goal_title)?.goal_title || "").trim()
+    : "";
+  const scopeGoal = useGoal(
+    runsQuery.isSuccess && !requestedTaskId && visibleRuns.length === 0 ? requestedGoalId : undefined,
+  );
+  const scopeTitle = goalTitleMatch || (scopeGoal.isSuccess && !scopeGoal.isPaused
+    && scopeGoal.data.id === requestedGoalId && typeof scopeGoal.data.title === "string"
+    ? scopeGoal.data.title.trim() : "");
+  const goalScopeLabel = displayTitle(cleanIssueTitle(scopeTitle), 120) || requestedGoalId;
+  const hasNextPage = Boolean(runsQuery.data?.next_cursor);
 
   return (
     <PageSurface data-testid="runs-page">
+      <div className="mb-3">
+        <Link
+          to={requestedGoalId ? `/?goal=${encodeURIComponent(requestedGoalId)}` : "/"}
+          data-testid="runs-back-button"
+          className="inline-flex min-h-8 items-center rounded-md px-1.5 text-sm font-medium text-ra-text-secondary hover:bg-ra-tertiary hover:text-ra-text focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent"
+        >
+          {requestedGoalId ? "← 返回目标" : "← 返回"}
+        </Link>
+      </div>
       <PageHeader
         title="运行记录"
         icon={PlayCircle}
@@ -982,16 +1091,25 @@ export function RunsPage() {
         }
       />
       {requestedGoalId && (
-        <section className="mb-4 flex flex-wrap items-center gap-3 text-xs text-ra-text-secondary"
+        <section className="mb-4 flex flex-wrap items-center gap-x-3 gap-y-1 rounded-xl border border-ra-border/60 bg-ra-light/40 px-3 py-2 text-xs text-ra-text-secondary"
                  aria-label="目标运行筛选" data-testid="runs-goal-filter">
-          <span>目标 {requestedGoalId} · 当前页 {visibleRuns.length} 条关联运行</span>
+          <span className="min-w-0 break-words font-medium text-ra-text" title={requestedGoalId}>
+            目标：{goalScopeLabel} · {runsQuery.data === undefined
+              ? "当前页尚未读取"
+              : `当前页 ${visibleRuns.length} 条关联运行`}
+          </span>
           <span className="text-ra-text-tertiary">仅筛选当前已加载页面，未跨页汇总</span>
           <Link to="/runs" className="underline hover:text-ra-text">查看全部运行</Link>
         </section>
       )}
       {requestedTaskId && (
         <section aria-label="选中运行" className="mb-6">
-          {selectedQuery.isPending && <LoadingState label="正在加载选中运行…" />}
+          {selectedOffline && selectedQuery.data === undefined && (
+            <p role="status" data-testid="runs-selected-offline" className="rounded-xl border border-ra-border bg-ra-light/50 px-4 py-3 text-xs text-ra-text-secondary">
+              当前处于离线状态，已暂停读取选中运行；恢复联网后会自动继续加载。
+            </p>
+          )}
+          {selectedQuery.isPending && !selectedOffline && <LoadingState label="正在加载选中运行…" />}
           {selectedQuery.isError && <ErrorState
             title={selectedRun ? "运行更新失败，显示上次内容" : "选中运行加载失败"}
             error={selectedQuery.error}
@@ -1005,17 +1123,45 @@ export function RunsPage() {
           {selectedRun && <ul><RunCard key={selectedRun.task_id} run={selectedRun} defaultOpen /></ul>}
         </section>
       )}
-      <HistoryPagination navigation={navigation} count={runsQuery.data?.items.length} total={runsQuery.data?.total} nextCursor={runsQuery.data?.next_cursor} loading={runsQuery.isFetching} />
+      {!(runsQuery.isError && runsQuery.data === undefined && !navigation.hasPrevious) && (
+        <HistoryPagination
+          navigation={navigation}
+          count={runsQuery.data?.items.length}
+          total={runsQuery.data?.total}
+          totalLabel={requestedGoalId ? "全局共" : "共"}
+          nextCursor={runsQuery.data?.next_cursor}
+          loading={runsQuery.isFetching || runsOffline}
+        />
+      )}
+      {runsOffline && runsQuery.data !== undefined && (
+        <p role="status" data-testid="runs-offline-stale" className="mb-3 rounded-xl border border-ra-border bg-ra-light/50 px-3.5 py-2 text-xs text-ra-text-secondary">
+          当前处于离线状态，显示已缓存的记录；恢复联网后会自动更新。
+        </p>
+      )}
       {runsQuery.isError && <ErrorState
         title={runsQuery.data === undefined ? "暂时无法加载 Agent 运行。" : "运行列表更新失败，显示上次内容"}
+        error={runsQuery.error}
         onRetry={() => void runsQuery.refetch()}
       />}
-      {runsQuery.isPending && <div data-testid="runs-loading"><LoadingState label="正在加载 Agent 运行…" /></div>}
+      {runsQuery.isPending && (
+        runsOffline ? (
+          <div role="status" aria-live="polite" data-testid="runs-offline" className="rounded-2xl border border-dashed border-ra-border px-4 py-10 text-center text-sm text-ra-text-secondary">
+            <p className="font-medium text-ra-text">当前处于离线状态，读取已暂停</p>
+            <p className="mt-1 text-xs text-ra-text-tertiary">这不代表没有运行记录；恢复联网后会自动继续加载。</p>
+          </div>
+        ) : (
+          <div data-testid="runs-loading"><LoadingState label="正在加载 Agent 运行…" /></div>
+        )
+      )}
       {runsQuery.data !== undefined && <ul className="space-y-2" data-testid="runs-list">
         {visibleRuns.filter((run) => run.task_id !== requestedTaskId).map((run) => <RunCard key={run.task_id} run={run} />)}
         {requestedGoalId && visibleRuns.length === 0 && !requestedTaskId ? (
-          <li data-testid="runs-goal-page-empty" className="py-6 text-center text-sm text-ra-text-secondary">
-            当前页没有该目标的运行；可以继续翻页查找，不能据此判定历史记录不存在。
+          <li data-testid="runs-goal-page-empty" className="rounded-2xl border border-dashed border-ra-border px-4 py-6 text-center text-sm text-ra-text-secondary">
+            {hasNextPage
+              ? (runsOffline
+                ? "当前页没有该目标的运行；恢复联网后可以继续翻页查找，不能据此判定历史记录不存在。"
+                : "当前页没有该目标的运行；可以继续翻页查找，不能据此判定历史记录不存在。")
+              : "当前已是最后一页，这一页没有该目标的关联运行记录。"}
           </li>
         ) : null}
         {runs.length === 0 && !requestedGoalId && !requestedTaskId ? <li className="rounded-2xl border border-dashed border-ra-border py-12 text-center text-sm text-ra-text-tertiary">{runsQuery.data.total === 0 ? "还没有 Agent 运行记录。" : "这一页没有 Agent 运行记录。"}</li> : null}

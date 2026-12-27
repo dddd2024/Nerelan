@@ -5,14 +5,14 @@ on:
     branches:
       - main
     paths:
-      - "launch_reverse_agent.bat"
+      - "launch_nerelan.bat"
       - "dev-up.ps1"
       - "dev-down.ps1"
       - "tests/platform_v1/test_dev_up_contract.py"
       - ".github/workflows/windows-platform-v1.yml"
   pull_request:
     paths:
-      - "launch_reverse_agent.bat"
+      - "launch_nerelan.bat"
       - "dev-up.ps1"
       - "dev-down.ps1"
       - "tests/platform_v1/test_dev_up_contract.py"

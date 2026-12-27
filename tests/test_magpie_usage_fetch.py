@@ -141,10 +141,45 @@ def test_pagination_walks_offset_pages_until_the_ledger_total_is_read():
                    for part in url.split("?", 1)[1].split("&"))
 
 
-def test_reaching_the_page_and_row_caps_is_partial_never_complete():
+def test_usage_query_is_encoded_on_every_page_with_cross_page_scrubbing():
+    total = PAGE_LIMIT + 1
+    first = ledger_of(PAGE_LIMIT, 0, total)
+    first["rows"][0]["providerAccount"] = PRIVATE[1]
+    second = ledger([row(rid="last", alias=PRIVATE[1])], total, offset=PAGE_LIMIT)
+    opener, calls = run([body(HELLO), body(first), body(second)])
+
+    result = fetch_usage_requests(opener=opener, query="sess:task/1+2")
+
+    origin = "http://127.0.0.1:3425"
+    assert urls(calls) == [f"{origin}/api/hello"] + [
+        f"{origin}{USAGE_ENDPOINT}?offset={offset}&limit={PAGE_LIMIT}&q=sess%3Atask%2F1%2B2"
+        for offset in (0, PAGE_LIMIT)
+    ]
+    assert result["status"] == "ok" and result["complete"] is True
+    assert result["pages_read"] == 2 and result["row_count"] == result["reported_total"] == total
+    assert result["rows"][0]["provider_account"] is None
+    assert PRIVATE[1] not in json.dumps(result)
+    assert result["endpoint"] == USAGE_ENDPOINT
+
+
+@pytest.mark.parametrize("query", [
+    "", False, 5, ["sess"], "x" * (MAX_SESSION_LEN + 1), " sess", "sess ", "s ess", "s\t1",
+    "s\n1", "s\u00a01", "s\x001", "s\x7f1", "s\x801", "s\u200b1", "\ud800",
+    "s&limit=1", "s#1", "s?1", "s=1", "s%201", "s;1",
+])
+def test_invalid_usage_query_is_refused_before_hello(query):
+    opener, calls = run([])
+    result = fetch_usage_requests(opener=opener, query=query)
+    assert calls == []
+    assert (result["status"], result["reason"]) == ("refused", "invalid_query")
+    assert result["complete"] is False and result["rows"] == []
+
+
+@pytest.mark.parametrize("query", [None, "sess-task-1"])
+def test_reaching_the_page_and_row_caps_is_partial_never_complete(query):
     opener, calls = run([body(HELLO)] + [body(ledger_of(PAGE_LIMIT, page * PAGE_LIMIT, 5000))
                                          for page in range(MAX_PAGES)])
-    result = fetch_usage_requests(opener=opener)
+    result = fetch_usage_requests(opener=opener, query=query)
     assert (result["status"], result["reason"]) == ("ok", None)
     assert result["complete"] is False and result["reached_cap"] is True
     assert result["pages_read"] == MAX_PAGES
@@ -470,11 +505,12 @@ def test_the_default_snapshot_still_asks_only_for_hello_models_and_quotas():
 # --- boundary regressions ---
 
 
-def test_duplicate_rids_prevent_complete_coverage():
+@pytest.mark.parametrize("query", [None, "sess-task-1"])
+def test_duplicate_rids_prevent_complete_coverage(query):
     first = ledger([row(rid="same") for _ in range(PAGE_LIMIT)], total=PAGE_LIMIT + 1, offset=0)
     second = ledger([row(rid="same")], total=PAGE_LIMIT + 1, offset=PAGE_LIMIT)
     opener, _ = run([body(HELLO), body(first), body(second)])
-    result = fetch_usage_requests(opener=opener)
+    result = fetch_usage_requests(opener=opener, query=query)
     assert result["complete"] is False
     assert result["row_count"] == PAGE_LIMIT + 1
     assert result["reported_total"] == PAGE_LIMIT + 1

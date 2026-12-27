@@ -2,13 +2,16 @@ import { useCallback, useState } from "react";
 import { ShieldCheck } from "lucide-react";
 import { Link, useSearchParams } from "react-router";
 import { GoalReviewEditor } from "@/components/goal-review-editor";
+import { ErrorState } from "@/components/error-state";
 import { PageHeader, PageSurface } from "@/components/page-header";
 import type { GoalConfigurationInput, GoalPlanInput } from "@/lib/goal-continuation-operation";
 import {
+  useGoalContinuationState,
   usePlanExistingGoal,
   useSaveGoalConfiguration,
   useSaveGoalPlan,
 } from "@/hooks/use-goal-continuation";
+import { useRegisteredProjects } from "@/hooks/use-projects";
 import { useGoal, useGoals } from "@/hooks/use-platform";
 import { StartCard } from "@/components/start-card";
 import { cn } from "@/lib/cn";
@@ -44,9 +47,35 @@ const STATUS_LABELS: Record<GoalStatus, string> = {
   SUPERSEDED: "来源 Issue 已关闭",
 };
 
-function mutationMessage(error: unknown) {
-  if (error instanceof Error) return error.message;
-  return "目标操作未完成，请读取最新状态后重试。";
+function formatProjectName(
+  repository: string,
+  localProject?: { offlineApp?: boolean; repoDir?: string },
+): string {
+  if (localProject?.offlineApp) return "本机离线小工具";
+  if (localProject?.repoDir) {
+    const base = localProject.repoDir.split(/[\\/]/).filter(Boolean).pop();
+    if (base) return base;
+  }
+  return repository.replace(/^local\//, "").replace(/-[0-9a-f]{12}$/i, "") || repository;
+}
+
+function compactExecutorLabel(goal: PlatformGoal): string {
+  switch (goal.executor_kind) {
+    case "codex": return "Codex";
+    case "claude_code": return "Claude Code";
+    case "deterministic_fixture": return "确定性演练";
+    default: return goal.orchestration_mode === "agent_team" ? "OpenCode 团队" : "OpenCode";
+  }
+}
+
+function compactModelLabel(goal: PlatformGoal): string {
+  if (goal.binding_ref?.startsWith("codex-auto-")) return "本机 Codex";
+  if (goal.executor_kind === "codex" && !goal.binding_ref) return "默认模型";
+  return bindingLabel(goal);
+}
+
+function isSameText(a: string, b: string): boolean {
+  return a.replace(/\s+/g, " ").trim() === b.replace(/\s+/g, " ").trim();
 }
 
 function GoalDetail({
@@ -71,65 +100,66 @@ function GoalDetail({
     setConfigurationReady(ready);
     setConfigurationIssue(issue ?? "");
   }, []);
+  const localProject = useRegisteredProjects().data?.find(
+    (item) => item.mode === "local" && item.repository === goal.repository,
+  );
   const canPlan = goal.status === "DRAFT";
   const cardStart = goal.status === "PLANNED";
   const issue = issueRef(goal);
   const legacyApproved = goal.status === "APPROVED";
 
+  const displayTitle = goalTitle(goal, 160);
+  const fullObjective = (objectiveText(goal) || goal.objective || "").trim();
+  const showObjective = Boolean(fullObjective) && !isSameText(fullObjective, displayTitle) && !isSameText(fullObjective, goal.title || "");
+  const projectDisplayName = formatProjectName(goal.repository, localProject);
+
   return (
     <section
       data-testid="approval-goal-detail"
-      className="min-w-0 rounded-2xl border border-ra-border bg-ra-base p-5"
+      className="min-w-0 break-words rounded-2xl border border-ra-border bg-ra-base p-5"
     >
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div className="min-w-0">
-          <p className="text-xs font-medium text-ra-text-tertiary">
-            {issue ? (
+          {issue ? (
+            <p className="text-xs font-medium text-ra-text-tertiary">
               <a href={issue.url} target="_blank" rel="noreferrer" className="hover:text-ra-text focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent">
                 目标 · 来自 Issue #{issue.number}
               </a>
-            ) : "目标"}
-          </p>
-          <h2 className="mt-1 text-xl font-semibold text-ra-text" title={goal.title}>{goalTitle(goal, 160)}</h2>
-          <details className="group mt-2">
-            <summary className="cursor-pointer list-none focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent [&::-webkit-details-marker]:hidden">
-              <p className="ra-measure line-clamp-6 whitespace-pre-line text-sm leading-6 text-ra-text-secondary group-open:line-clamp-none">
-                {objectiveText(goal) || goal.objective}
-              </p>
-              <span className="mt-1 inline-block text-xs text-ra-text-tertiary group-open:hidden">展开全文</span>
-            </summary>
-          </details>
+            </p>
+          ) : null}
+          <h2 className="mt-0.5 text-xl font-semibold text-ra-text" title={goal.title}>{displayTitle}</h2>
+          {goal.local_source && <p className="mt-2 text-sm text-ra-text" data-testid="local-start">
+            {goal.local_source.draft_tree ? "继续未完成的草稿，之前的改动也会一起检查。" : "在之前保存的版本上继续修改。"}
+            原版本会保留。<span className="ml-2 text-xs text-ra-text-tertiary">版本 {goal.local_source.base_sha.slice(0, 8)}</span>
+          </p>}
+          {showObjective ? (
+            <details className="group mt-2">
+              <summary className="cursor-pointer list-none focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent [&::-webkit-details-marker]:hidden">
+                <p className="ra-measure line-clamp-6 whitespace-pre-line text-sm leading-6 text-ra-text-secondary group-open:line-clamp-none">
+                  {fullObjective}
+                </p>
+                <span className="mt-1 inline-block text-xs text-ra-text-tertiary group-open:hidden">展开全文</span>
+              </summary>
+            </details>
+          ) : null}
         </div>
         <span className="rounded-full bg-ra-light px-2.5 py-1 text-xs text-ra-text-secondary">
           {STATUS_LABELS[goal.status]}
         </span>
       </div>
 
-      <dl className="mt-5 grid gap-3 text-sm sm:grid-cols-2">
-        <div>
-          <dt className="text-xs text-ra-text-tertiary">仓库</dt>
-          <dd className="mt-1 break-all text-ra-text-secondary">{goal.repository}</dd>
-        </div>
-        <div>
-          <dt className="text-xs text-ra-text-tertiary">修订</dt>
-          <dd className="mt-1 text-ra-text-secondary">{goal.revision}</dd>
-        </div>
-        <div>
-          <dt className="text-xs text-ra-text-tertiary">执行模式</dt>
-          <dd className="mt-1 text-ra-text-secondary" title={`${goal.executor_kind} · ${goal.orchestration_mode}`}>{executionModeLabel(goal)}</dd>
-        </div>
-        <div>
-          <dt className="text-xs text-ra-text-tertiary">模型绑定</dt>
-          <dd className="mt-1 break-all text-ra-text-secondary" title={goal.binding_ref || undefined}>
-            {bindingLabel(goal)}
-          </dd>
-        </div>
-      </dl>
+      <p
+        data-testid="approval-compact-summary"
+        className="mt-3 text-xs text-ra-text-secondary"
+        title={`${executionModeLabel(goal)} · ${goal.binding_ref || "default"} · ${localProject?.repoDir || goal.repository}`}
+      >
+        {compactExecutorLabel(goal)} · {compactModelLabel(goal)} · {projectDisplayName}
+      </p>
 
       <GoalReviewEditor goal={goal} busy={pending} onEditingChange={setEditing}
         onConfigurationReady={onConfigurationReady} onSaveConfiguration={onSaveConfiguration} onSavePlan={onSavePlan} />
       {!configurationReady && canPlan && <p className="mt-3 text-sm text-ra-text-secondary">
-        {configurationIssue || "当前执行配置尚不可用，请编辑目标配置并核对仓库和模型绑定。"}
+        {configurationIssue || "暂时无法开始。请确认选好了项目和助手。"}
       </p>}
 
       {goal.status !== "DRAFT" && (
@@ -137,17 +167,21 @@ function GoalDetail({
           <p className="text-xs font-medium uppercase tracking-[0.16em] text-ra-text-tertiary">
             当前计划
           </p>
-          <PlanSteps goal={goal} />
+          <PlanSteps goal={goal} offlineApp={localProject?.offlineApp} deliveryCheck={localProject?.hasDeliveryCheck ? localProject.validationLabel : undefined} />
         </div>
       )}
 
       {goal.acceptance_criteria.length > 0 && goal.status !== "DRAFT" && (
         <div className="mt-5">
           <p className="text-xs font-medium uppercase tracking-[0.16em] text-ra-text-tertiary">
-            验收标准
+            怎么确认做完了
           </p>
           <ul className="mt-2 space-y-2 text-sm text-ra-text-secondary">
-            {goal.acceptance_criteria.map((criterion) => (
+            {(goal.uses_default_plan_text ? [
+              "能演示你提出的需求已经实现。",
+              "在本次实际修改的版本上通过相关检查。",
+              "只改允许改的文件，只做你授权的操作。",
+            ] : goal.acceptance_criteria).map((criterion) => (
               <li key={criterion} className="flex gap-2">
                 <span aria-hidden="true">•</span>
                 <span>{criterion}</span>
@@ -167,7 +201,7 @@ function GoalDetail({
         </p>
       )}
 
-      {cardStart && !editing ? <StartCard goal={goal} /> : null}
+      {cardStart && !editing ? <StartCard goal={goal} localFolder={localProject?.offlineApp ? "本机离线小工具" : localProject?.repoDir} /> : null}
 
       <div className="mt-6 flex flex-wrap items-end gap-3">
         {canPlan && (
@@ -201,6 +235,11 @@ function GoalDetail({
  * Server-truth continuation surface for Inbox-promoted and other existing Goals.
  * The browser selects a Goal identity; lifecycle state stays owned by TaskStore.
  */
+function mutationMessage(error: unknown) {
+  if (error instanceof Error) return error.message;
+  return "目标操作未完成，请读取最新状态后重试。";
+}
+
 export function ApprovalsPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const goalsQuery = useGoals();
@@ -222,19 +261,11 @@ export function ApprovalsPage() {
    * the queue still owns a right-hand pane with live server state.
    */
   const hasPendingGoals = pendingGoals.length > 0;
+  const showPendingSidebar = hasPendingGoals && !requestedGoalId;
   const hasNothingToShow = !hasPendingGoals && !selectedGoalId;
-  const pending = planMutation.isPending || configurationMutation.isPending || editPlanMutation.isPending;
-  const error =
-    planMutation.error ?? configurationMutation.error ?? editPlanMutation.error ?? null;
-
-  const resetMutations = () => {
-    planMutation.reset();
-    configurationMutation.reset();
-    editPlanMutation.reset();
-  };
+  const { pending, error, beginGoalOperation } = useGoalContinuationState(selectedGoalId);
 
   const selectGoal = (goalId: string) => {
-    resetMutations();
     setSearchParams({ goal: goalId });
   };
 
@@ -243,16 +274,17 @@ export function ApprovalsPage() {
       <PageHeader
         title="审批与继续"
         icon={ShieldCheck}
-        description="在这里核对目标计划，然后确认并启动无人值守窗口。"
       />
 
         {goalsQuery.isLoading && (
           <p className="text-sm text-ra-text-tertiary">正在读取待处理目标…</p>
         )}
         {goalsQuery.error && (
-          <p role="alert" className="text-sm text-ra-status-error">
-            {mutationMessage(goalsQuery.error)}
-          </p>
+          <ErrorState
+            title="待处理目标加载失败"
+            error={goalsQuery.error}
+            onRetry={() => void goalsQuery.refetch()}
+          />
         )}
 
         {!goalsQuery.isLoading && (goalsQuery.data !== undefined || !goalsQuery.error)
@@ -289,12 +321,12 @@ export function ApprovalsPage() {
           ) : (
           <div
             className={cn(
-              "grid gap-5",
-              hasPendingGoals && "lg:grid-cols-[280px_minmax(0,1fr)]",
+              "grid min-w-0 grid-cols-1 gap-5",
+              showPendingSidebar && "lg:grid-cols-[280px_minmax(0,1fr)]",
             )}
           >
-            {hasPendingGoals && (
-            <aside className="rounded-2xl border border-ra-border bg-ra-light/20 p-3">
+            {showPendingSidebar && (
+            <aside className="min-w-0 rounded-2xl border border-ra-border bg-ra-light/20 p-3">
               <div className="flex items-center justify-between px-2 py-1">
                 <h2 className="text-sm font-medium text-ra-text">待处理</h2>
                 <span className="text-xs text-ra-text-tertiary">
@@ -335,9 +367,11 @@ export function ApprovalsPage() {
                 <p className="text-sm text-ra-text-tertiary">正在读取目标…</p>
               )}
               {selectedGoalQuery.error && (
-                <p role="alert" className="text-sm text-ra-status-error">
-                  {mutationMessage(selectedGoalQuery.error)}
-                </p>
+                <ErrorState
+                  title="目标详情加载失败"
+                  error={selectedGoalQuery.error}
+                  onRetry={() => void selectedGoalQuery.refetch()}
+                />
               )}
               {selectedGoal && (
                 <GoalDetail
@@ -346,16 +380,16 @@ export function ApprovalsPage() {
                   pending={pending}
                   error={error}
                   onSaveConfiguration={(goal, input) => {
-                    resetMutations();
+                    if (!beginGoalOperation(goal.id)) return Promise.reject(new Error("此目标仍在处理中，请稍候。"));
                     return configurationMutation.mutateAsync({ goal, input });
                   }}
                   onSavePlan={(goal, input) => {
-                    resetMutations();
+                    if (!beginGoalOperation(goal.id)) return Promise.reject(new Error("此目标仍在处理中，请稍候。"));
                     return editPlanMutation.mutateAsync({ goal, input });
                   }}
                   onPlan={() => {
-                    resetMutations();
-                    planMutation.mutate(selectedGoal);
+                    if (!beginGoalOperation(selectedGoal.id)) return;
+                    planMutation.mutate({ goal: selectedGoal });
                   }}
                 />
               )}

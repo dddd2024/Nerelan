@@ -1,4 +1,5 @@
-import type { TestStatus } from "@/types";
+import type { ActivityEvent, Task, TestStatus } from "@/types";
+import { normalizeActivityEventType } from "@/lib/task-labels";
 import { CLIENT_CREDENTIAL_MISSING, isCredentialError } from "@/lib/http-errors";
 import { functionalTestStatus, normalizeFunctionalValidation } from "@/lib/functional-validation";
 export type ExecutorKind = "deterministic_fixture" | "opencode" | "codex" | "claude_code";
@@ -26,6 +27,8 @@ export interface BackendTaskCreateResponse extends Record<string, unknown> {
   execution_id: string;
   created_at: string;
   updated_at: string;
+  goal_id?: string;
+  window_id?: string;
   failure_classification?: string;
   failure_detail?: string;
   changed_files?: Array<Record<string, unknown>>;
@@ -134,9 +137,28 @@ function _array<T>(value: unknown): Array<T> {
   return Array.isArray(value) ? value : [];
 }
 
-function _statusOf(event: Record<string, unknown> | undefined) {
-  if (!event) return "";
-  return String((event as { type?: string }).type ?? "");
+/** Shared by the client and read hooks; safe to apply to an already normalized row. */
+export function normalizeTaskActivity(value: unknown): ActivityEvent[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((row, index) => {
+    if (!row || typeof row !== "object" || Array.isArray(row)) return [];
+    const event = row as Record<string, unknown>;
+    const rawType = event.type;
+    const type = normalizeActivityEventType(rawType);
+    const originalType = rawType === "UNKNOWN" ? event.sourceType : rawType;
+    const sourceType = type === "UNKNOWN" && typeof originalType === "string"
+      && originalType !== "UNKNOWN" && originalType ? originalType : undefined;
+    return [{
+      id: String(event.id ?? `a-${index}`),
+      type,
+      ...(sourceType ? { sourceType } : {}),
+      timestamp: String(event.timestamp ?? ""),
+      title: String(event.title ?? ""),
+      description: String(event.description ?? ""),
+      rawLog: String(event.rawLog ?? event.raw_log ?? ""),
+      expanded: false,
+    }];
+  });
 }
 
 function _hasOwn(source: Record<string, unknown>, key: string): boolean {
@@ -193,6 +215,43 @@ function _workflowStatus(
     : "UNKNOWN";
 }
 
+// A legacy display alias is safe only if re-quoting its UTF-8 bytes reproduces
+// the stored Git path exactly. Never look up a display path at another index.
+function historicalPath(raw: string, display: unknown): string {
+  if (typeof display !== "string" || !raw.startsWith('"') || !/\\[0-7]{3}/.test(raw) ||
+      /[\uD800-\uDFFF]/u.test(display)) return raw;
+  let quoted = '"';
+  for (const byte of new TextEncoder().encode(display)) {
+    if (byte >= 7 && byte <= 13) quoted += "\\" + "abtnvfr"[byte - 7];
+    else if (byte < 32 || byte >= 127) quoted += "\\" + byte.toString(8).padStart(3, "0");
+    else quoted += (byte === 34 || byte === 92 ? "\\" : "") + String.fromCharCode(byte);
+  }
+  return quoted + '"' === raw ? display : raw;
+}
+
+function draftCapture(raw: Record<string, unknown>, nested: Record<string, unknown> | undefined): Task["draftCapture"] {
+  if (raw.status !== "FAILED" && raw.status !== "BLOCKED") return undefined;
+  const receipt = raw.change_capture as Record<string, unknown> | null;
+  const rows = raw.changed_files;
+  const displayed = nested?.changes;
+  if (nested?.id !== raw.id || !Array.isArray(rows) || !Array.isArray(displayed) || displayed.length !== rows.length ||
+      receipt?.source !== "local_draft" || receipt.count !== rows.length) return "unknown";
+
+  // The preview endpoint addresses the original index. Both projections must agree in order.
+  const paths = new Set<string>();
+  for (const [index, row] of rows.entries()) {
+    const other = displayed[index];
+    if (typeof row?.path !== "string" || !row.path.trim() || paths.has(row.path) || row.path !== other?.path ||
+        !["new", "added", "modified", "deleted", "renamed"].includes(row.status) ||
+        (row.status === "new" ? "added" : row.status) !== other.status ||
+        !Number.isSafeInteger(row.additions) || row.additions < 0 || row.additions !== other.additions ||
+        !Number.isSafeInteger(row.deletions) || row.deletions < 0 || row.deletions !== other.deletions) return "unknown";
+    paths.add(row.path);
+  }
+  const expected = rows.length ? "captured_partial" : "captured_empty";
+  return receipt.state === expected ? expected : "unknown";
+}
+
 function _normalizeTask(raw: Record<string, unknown>) {
   const ft = raw.frontend_task as Record<string, unknown> | undefined;
   const source = ft ?? raw;
@@ -214,9 +273,7 @@ function _normalizeTask(raw: Record<string, unknown>) {
   const evidence: Array<Record<string, unknown>> = _array(
     source.evidence ?? (raw.evidence as Array<Record<string, unknown>> | undefined),
   );
-  const activity: Array<Record<string, unknown>> = _array(
-    source.activity ?? (raw.events as Array<Record<string, unknown>> | undefined),
-  );
+  const activity = source.activity ?? raw.events;
   const changes: Array<Record<string, unknown>> = _array(
     source.changes ??
       (raw.changed_files as Array<Record<string, unknown>> | undefined),
@@ -249,15 +306,7 @@ function _normalizeTask(raw: Record<string, unknown>) {
       (raw.binding_ref as string | undefined) ??
       undefined,
     branch: String(source.branch ?? raw.branch ?? id),
-    activity: activity.map((e: Record<string, unknown>, i: number) => ({
-      id: String(e.id ?? `a-${i}`),
-      type: _statusOf(e as Record<string, unknown>) || "EXECUTOR_FINISHED",
-      timestamp: String(e.timestamp ?? ""),
-      title: String(e.title ?? ""),
-      description: String(e.description ?? ""),
-      rawLog: String((e as { raw_log?: string }).raw_log ?? ""),
-      expanded: false,
-    })),
+    activity: normalizeTaskActivity(activity),
     changes: changes.map((c: Record<string, unknown>) => ({
       path: String(c.path ?? ""),
       status: (c.status as string) ?? "modified",
@@ -286,6 +335,10 @@ function _normalizeTask(raw: Record<string, unknown>) {
       (raw.executor_kind as string | undefined) ??
       "",
     repository: String(raw.repository ?? ""),
+    goal_id: raw.goal_id,
+    window_id: raw.window_id,
+    has_local_draft: raw.has_local_draft === true,
+    desktop_stop: raw.desktop_stop,
     // The host's own status; local delivery eligibility is decided on it, not on the display state.
     backendStatus: typeof raw.status === "string" ? raw.status : "",
     executionId: String(source.executionId ?? source.execution_id ?? raw.execution_id ?? ""),
@@ -319,6 +372,30 @@ export async function fetchTasks(): Promise<Record<string, unknown>[]> {
   return _array<Record<string, unknown>>(payload.tasks).map(_normalizeTask);
 }
 
+interface FilePreview {
+  task_id: string;
+  path: string;
+  source: "workspace" | "saved" | "draft" | "";
+  version?: string;
+  diff: string;
+  reason: string;
+  masked?: boolean;
+  truncated?: boolean;
+}
+
+export async function fetchFilePreview(taskId: string, index: number, path: string, signal: AbortSignal): Promise<FilePreview> {
+  if (_isMock()) return { task_id: taskId, path, diff: "", source: "", reason: "unavailable" };
+  const response = await fetch(`${API_BASE}/api/tasks/${encodeURIComponent(taskId)}/changes/${index}`, {
+    headers: { Accept: "application/json" }, cache: "no-store", signal,
+  });
+  if (!response.ok) throw new Error("读取改动失败");
+  const data = await _json<FilePreview>(response);
+  if (data.task_id !== taskId || data.path !== path || typeof data.diff !== "string") {
+    throw new Error("改动列表已更新");
+  }
+  return data;
+}
+
 export async function fetchTask(taskId: string) {
   if (!taskId) throw new Error("taskId is required");
   if (_isMock()) {
@@ -344,7 +421,24 @@ export async function fetchTask(taskId: string) {
     string,
     unknown
   >;
-  return _normalizeTask(payload);
+  const nested = payload.frontend_task as Record<string, unknown> | undefined;
+  if (payload.id !== taskId || (nested?.id !== undefined && nested.id !== taskId)) {
+    throw new Error("返回的任务标识缺失或与请求不符。");
+  }
+  const capture = draftCapture(payload, nested);
+  const rows = payload.changed_files;
+  // The preview endpoint addresses stored indices. Discard inline historical
+  // diffs and let fetchFilePreview check the response task and path on click.
+  if (capture === "unknown" && Array.isArray(rows) && rows.length && rows.every(row => typeof row?.path === "string")) {
+    const displayed = Array.isArray(nested?.changes) ? nested.changes : [];
+    const changes = rows.map((row, index) => ({
+      path: historicalPath(row.path, displayed[index]?.path),
+      status: row.status === "new" ? "added" : row.status,
+      additions: row.additions, deletions: row.deletions,
+    }));
+    return { ..._normalizeTask({ ...payload, frontend_task: { ...(nested ?? payload), changes } }), draftCapture: capture };
+  }
+  return { ..._normalizeTask(payload), draftCapture: capture };
 }
 
 export async function fetchTaskEvents(
