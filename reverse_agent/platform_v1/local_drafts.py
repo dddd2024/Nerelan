@@ -365,8 +365,8 @@ def _close_dead_attempt(control, claim, root) -> bool:
         return True
 
 
-def _settle_dead_success(control, claim, root) -> bool:
-    """Finish only the accounting of an already published native once result."""
+def _settle_dead_success(control, claim, root, *, native_owner=None) -> bool:
+    """Finish only accounting, with the matching once or strict native receipt."""
     from .control_store import OWNER_WINDOW_MODE, OWNER_WINDOW_RECEIPT, sha256_json
     from .durable_execution import _digest, _json_payload
     from .run_store import _utc_now_ms
@@ -392,43 +392,52 @@ def _settle_dead_success(control, claim, root) -> bool:
             return False
         goal = control.get_goal(control.goal_id_for_task(task_id))
         window = control.get_window(claim["window_id"])
-        entry = load_project_workspaces(_registry()).get(task.repository)
         links = conn.execute("SELECT * FROM platform_goal_task_links WHERE goal_id=? AND goal_revision=?",
                              (goal.id, goal.revision)).fetchall()
         if (goal.status not in {"RUNNING", "COMPLETED"} or goal.window_id != window.id
-                or not _ordinary_local_goal(task, goal, entry)
+                or len(goal.tasks) != 1
                 or len(links) != 1 or links[0]["task_id"] != task_id
                 or links[0]["plan_task_id"] != goal.tasks[0]["id"] or links[0]["seq"] != 0
                 or json.loads(links[0]["dependencies_json"]) != [] or goal.policy_ref != window.policy_id
                 or len(control.list_window_goals(window.id)) != 1
                 or conn.execute("SELECT COUNT(*) FROM platform_coordinator_claims WHERE window_id=?",
                                 (window.id,)).fetchone()[0] != 1
-                or task.policy_ref != window.policy_id
-                or window.confirmation_mode != OWNER_WINDOW_MODE or not window.expires_at
-                or (window.status != "ACTIVE" and (window.status, window.stop_reason) != ("STOPPED", "once_expired"))
-                or window.repositories != (task.repository,) or window.capabilities != ("execute_task", "validate_task")
+                or task.policy_ref != window.policy_id or not window.expires_at
+                or window.repositories != (task.repository,)
                 or (window.max_tasks, window.max_concurrent_tasks, window.max_retries,
                     window.tasks_started, window.tasks_completed, window.retries_used,
                     window.max_token_units, window.max_cost_micro_units) != (1, 1, 0, 1, 0, 0, 0, 0)):
             return False
-        receipts = conn.execute("SELECT evidence_json,result FROM platform_operation_receipts "
-                                "WHERE window_id=? AND subject_id=? AND repository=? AND operation_type=? "
-                                "AND decision='allowed' AND confirmation_mode=?",
-                                (window.id, goal.id, task.repository, OWNER_WINDOW_RECEIPT, OWNER_WINDOW_MODE)).fetchall()
-        if len(receipts) != 1:
-            return False
-        scope = json.loads(receipts[0]["evidence_json"])
-        repo = entry.repo_dir.resolve(strict=True)
-        if (not isinstance(scope, dict) or not isinstance(scope.get("envelope"), dict)
-                or sha256_json(scope) != receipts[0]["result"] or scope.get("goal_id") != goal.id
-                or scope.get("goals") != [goal.id] or scope.get("goal_revision") != goal.revision
-                or scope.get("artifact_digest") != goal.artifact_digest
-                or scope.get("envelope", {}).get("once") is not True
-                or any(scope["envelope"].get(key) != getattr(window, key)
-                       for key in ("policy_id", "policy_revision", "owner_identity", "starts_at", "expires_at"))
-                or scope["envelope"].get("window_id") != window.id or scope.get("base_sha") != task.branch
-                or Path(scope["workspace"]).resolve() != repo):
-            return False
+        if native_owner is not None:
+            from .native_success_recovery import strict_success_repository
+            repo = strict_success_repository(control, claim, task, goal, window, native_owner)
+            if repo is None:
+                return False
+        else:
+            entry = load_project_workspaces(_registry()).get(task.repository)
+            if (not _ordinary_local_goal(task, goal, entry)
+                    or window.confirmation_mode != OWNER_WINDOW_MODE
+                    or (window.status != "ACTIVE" and (window.status, window.stop_reason) != ("STOPPED", "once_expired"))
+                    or window.capabilities != ("execute_task", "validate_task")):
+                return False
+            receipts = conn.execute("SELECT evidence_json,result FROM platform_operation_receipts "
+                                    "WHERE window_id=? AND subject_id=? AND repository=? AND operation_type=? "
+                                    "AND decision='allowed' AND confirmation_mode=?",
+                                    (window.id, goal.id, task.repository, OWNER_WINDOW_RECEIPT, OWNER_WINDOW_MODE)).fetchall()
+            if len(receipts) != 1:
+                return False
+            scope = json.loads(receipts[0]["evidence_json"])
+            repo = entry.repo_dir.resolve(strict=True)
+            if (not isinstance(scope, dict) or not isinstance(scope.get("envelope"), dict)
+                    or sha256_json(scope) != receipts[0]["result"] or scope.get("goal_id") != goal.id
+                    or scope.get("goals") != [goal.id] or scope.get("goal_revision") != goal.revision
+                    or scope.get("artifact_digest") != goal.artifact_digest
+                    or scope.get("envelope", {}).get("once") is not True
+                    or any(scope["envelope"].get(key) != getattr(window, key)
+                           for key in ("policy_id", "policy_revision", "owner_identity", "starts_at", "expires_at"))
+                    or scope["envelope"].get("window_id") != window.id or scope.get("base_sha") != task.branch
+                    or Path(scope["workspace"]).resolve() != repo):
+                return False
         runs = conn.execute("SELECT * FROM durable_runs WHERE task_id=?", (task_id,)).fetchall()
         if len(runs) != 1:
             return False
@@ -481,10 +490,17 @@ def _settle_dead_success(control, claim, root) -> bool:
                 or conn.execute("SELECT 1 FROM platform_operation_receipts WHERE window_id=? AND subject_id=? "
                     "AND reason='coordinator_claim_completed'", (window.id, task_id)).fetchone()):
             return False
+        if native_owner is not None:
+            from .native_success_recovery import strict_success_still_current
+            if not strict_success_still_current(control, claim, task, window, run, native_owner):
+                return False
         control._finalize_task_claim(window_id=window.id, task_id=task_id, owner=owner, epoch=epoch,
             claim_status="COMPLETE", count_completion=True, receipt_reason="coordinator_claim_completed",
             receipt_result="success", in_transaction=True)
-    control.refresh_goal_status(goal.id)
+    if native_owner is None:
+        control.refresh_goal_status(goal.id)
+    else:
+        control.refresh_goal_status(goal.id, expected_revision=goal.revision)
     return True
 
 
