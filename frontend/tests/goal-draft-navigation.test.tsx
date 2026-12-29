@@ -1,9 +1,10 @@
+import { StrictMode } from "react";
 
 import { act, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Link, Route, Routes, useLocation } from "react-router";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { createGoalDraft, startGoal } from "@/lib/goal-start-operation";
+import { createGoalDraft, GoalDraftReceiptError, GoalStartOperationError, startGoal } from "@/lib/goal-start-operation";
 import { fetchPlatformStatus } from "@/lib/platform-client";
 import type { PlatformGoal } from "@/lib/platform-client";
 import { HomePage } from "@/routes/home";
@@ -43,6 +44,12 @@ function pendingDraft(submit = create) {
   return (value: PlatformGoal) => act(async () => { resolve(value); });
 }
 
+function pendingFailure(submit = create) {
+  let reject!: (reason: Error) => void;
+  submit.mockReturnValueOnce(new Promise<PlatformGoal>((_, fail) => { reject = fail; }));
+  return (error: Error) => act(async () => { reject(error); });
+}
+
 function Workspace() {
   const { pathname, search } = useLocation();
   return <>
@@ -56,16 +63,29 @@ function Workspace() {
   </>;
 }
 
-async function submitFirstDraft() {
+async function submitFirstDraft(strict = false) {
   const user = userEvent.setup();
-  renderWithProviders(<Workspace />);
+  renderWithProviders(strict ? <StrictMode><Workspace /></StrictMode> : <Workspace />);
   await user.type(screen.getByLabelText("描述最终目标"), submittedDraft);
   await user.click(screen.getByRole("button", { name: "创建并审阅目标" }));
   await waitFor(() => expect(create).toHaveBeenCalledTimes(1));
   return user;
 }
 
-describe("Home draft success and navigation", () => {
+async function submitFirstDirectGoal() {
+  status.mockResolvedValueOnce({ ...await fetchPlatformStatus(), desktop_assistants: { codex: "managed_login_ready" } });
+  const user = userEvent.setup();
+  renderWithProviders(<Workspace />);
+  await user.type(screen.getByLabelText("描述最终目标"), submittedDraft);
+  const submit = await screen.findByRole("button", { name: "开始，直接创建并启动单任务" });
+  await waitFor(() => expect(submit).toBeEnabled());
+  await user.click(submit);
+  await waitFor(() => expect(start).toHaveBeenCalledTimes(1));
+  expect(create).not.toHaveBeenCalled();
+  return user;
+}
+
+describe("Home draft settlement and navigation", () => {
   beforeEach(() => sessionStorage.clear());
   afterEach(() => { sessionStorage.clear(); create.mockReset(); start.mockReset(); status.mockClear(); });
 
@@ -191,4 +211,104 @@ describe("Home draft success and navigation", () => {
     expect(sessionStorage.getItem(draftStorage)).toBeNull();
     expect(create).toHaveBeenCalledTimes(1);
   });
+
+  it.each([newerDraft, submittedDraft])("does not show an older direct failure for a newer edit: %s", async (editedDraft) => {
+    const reject = pendingFailure(start);
+    const error = new GoalStartOperationError("goal_start_blocked", "goal-first/synthetic");
+    const user = await submitFirstDirectGoal();
+    const submittedOperationId = start.mock.calls[0][0].operationId;
+    const input = screen.getByLabelText("描述最终目标");
+    await user.clear(input);
+    await user.type(input, editedDraft);
+    const before = sessionStorage.getItem(draftStorage);
+    expect(JSON.parse(before!).operationId).not.toBe(submittedOperationId);
+
+    await reject(error);
+    await waitFor(() => expect(screen.getByRole("button", { name: "开始，直接创建并启动单任务" })).toBeEnabled());
+
+    expect(screen.queryByText(error.message)).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "前往目标详情处理" })).not.toBeInTheDocument();
+    expect(screen.getByTestId("current-route")).toHaveTextContent(/^\/$/);
+    expect(input).toHaveValue(editedDraft);
+    expect(sessionStorage.getItem(draftStorage)).toBe(before);
+    await user.click(screen.getByRole("link", { name: "任务测试入口" }));
+    await user.click(screen.getByRole("link", { name: "首页测试入口" }));
+    expect(screen.getByLabelText("描述最终目标")).toHaveValue(editedDraft);
+    expect(sessionStorage.getItem(draftStorage)).toBe(before);
+    expect(start).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["任务测试入口", false],
+    ["已有目标测试入口", false],
+    ["任务测试入口", true],
+    ["已有目标测试入口", true],
+  ] as const)("shows a rejection that arrives on the restored current draft (%s, StrictMode=%s)", async (away, strict) => {
+    const reject = pendingFailure();
+    const receiptError = new GoalDraftReceiptError(new TypeError("Failed to fetch"));
+    const user = await submitFirstDraft(strict);
+    const submitted = create.mock.calls[0][0];
+
+    await user.click(screen.getByRole("link", { name: away }));
+    expect(screen.queryByLabelText("描述最终目标")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("link", { name: "首页测试入口" }));
+    const input = screen.getByLabelText("描述最终目标");
+    const submit = screen.getByRole("button", { name: "创建并审阅目标" });
+    expect(input).toHaveValue(submittedDraft);
+    expect(submit).toBeDisabled();
+    await user.click(submit);
+    expect(create).toHaveBeenCalledTimes(1);
+    const before = sessionStorage.getItem(draftStorage);
+
+    await reject(receiptError);
+
+    expect(await screen.findAllByText(receiptError.message)).toHaveLength(1);
+    expect(input).toHaveValue(submittedDraft);
+    expect(sessionStorage.getItem(draftStorage)).toBe(before);
+    expect(create).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(submit).toBeEnabled());
+    const resolveRetry = pendingDraft();
+    await user.click(submit);
+    await waitFor(() => expect(create).toHaveBeenCalledTimes(2));
+    expect(create.mock.calls[1][0]).toEqual(submitted);
+    expect(screen.queryByText(receiptError.message)).not.toBeInTheDocument();
+    await resolveRetry(goal("goal-retried-synthetic", submittedDraft));
+    expect(screen.getByTestId("current-route")).toHaveTextContent("/approvals?goal=goal-retried-synthetic");
+  });
+
+  it.each(["任务测试入口", "已有目标测试入口"])("does not replay a failure that already settled while the composer was hidden: %s", async (away) => {
+    const reject = pendingFailure();
+    const receiptError = new GoalDraftReceiptError(new TypeError("Failed to fetch"));
+    const user = await submitFirstDraft();
+    const before = sessionStorage.getItem(draftStorage);
+    await user.click(screen.getByRole("link", { name: away }));
+    expect(screen.queryByLabelText("描述最终目标")).not.toBeInTheDocument();
+    await reject(receiptError);
+    expect(screen.queryByText(receiptError.message)).not.toBeInTheDocument();
+    await user.click(screen.getByRole("link", { name: "首页测试入口" }));
+    expect(screen.getByLabelText("描述最终目标")).toHaveValue(submittedDraft);
+    expect(sessionStorage.getItem(draftStorage)).toBe(before);
+    await waitFor(() => expect(screen.getByRole("button", { name: "创建并审阅目标" })).toBeEnabled());
+    expect(screen.queryByText(receiptError.message)).not.toBeInTheDocument();
+    expect(create).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the exact recovery link for the current direct failure and hides it after editing", async () => {
+    const reject = pendingFailure(start);
+    const error = new GoalStartOperationError("goal_start_blocked", "goal-first/synthetic");
+    const user = await submitFirstDirectGoal();
+    await reject(error);
+    expect(await screen.findAllByText(error.message)).toHaveLength(1);
+    const recovery = screen.getByRole("link", { name: "前往目标详情处理" });
+    expect(recovery).toHaveAttribute("href", "/approvals?goal=goal-first%2Fsynthetic");
+    const input = screen.getByLabelText("描述最终目标");
+    expect(input).toHaveValue(submittedDraft);
+
+    await user.type(input, "（新要求）");
+
+    expect(screen.queryByText(error.message)).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: "前往目标详情处理" })).not.toBeInTheDocument();
+    expect(start).toHaveBeenCalledTimes(1);
+  });
+
 });

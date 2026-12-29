@@ -1,7 +1,12 @@
 """Ambiguous or partial evidence must never become a complete cost claim."""
+import hashlib
+import json
+
+import pytest
 
 from reverse_agent.platform_v1.magpie_usage_ingest import (
-    correlate_usage, cost_basis_values, economics_runs, parse_usage_csv, read_cache,
+    correlate_usage, cost_basis_values, cost_facts, economics_runs, merge_into_cache, parse_usage_csv,
+    read_cache, reconcile_task_settlements,
 )
 
 
@@ -55,9 +60,300 @@ def test_correlating_a_generator_has_the_same_evidence_as_a_list():
 
 
 def test_old_cache_classification_is_not_treated_as_verified(tmp_path):
-    import json
     path = tmp_path / "old-cache.jsonl"
     raw = json.dumps({**request("old", "old"), "billing_class": "subscription"})
     path.write_text(raw + "\n", encoding="utf-8")
     assert cost_basis_values(read_cache(path)[0])["cash_cost_usd"] is None
     assert path.read_text(encoding="utf-8") == raw + "\n"
+
+
+def _native(response, *, session="desktop", rid="", output=1):
+    return parse_usage_csv(
+        "time,agent,source,session,served_model,output_tokens,cost_usd,request_id,response_id\n"
+        f"2026-11-04T12:00:00Z,codex,log,{session},gpt-5,{output},0.1,{rid},{response}\n"
+    )[0]
+
+
+def test_same_second_codex_responses_survive_cache_reopen_and_overlap(tmp_path):
+    rows = [_native("resp_desktop"), _native("resp_other", session="direct"), _native("resp_next")]
+    path = tmp_path / "usage.jsonl"
+    assert merge_into_cache(rows, path=path) == 3
+    assert merge_into_cache(reversed(rows), path=path) == 0
+    loaded = read_cache(path)
+    assert all(row["request_id"] is None for row in loaded)
+    assert {row["response_ref"] for row in loaded} == {
+        hashlib.sha256(response.encode()).hexdigest()
+        for response in ("resp_desktop", "resp_other", "resp_next")}
+    assert "resp_desktop" not in path.read_text(encoding="utf-8")
+    assert merge_into_cache([_native("resp_desktop", rid="same"), _native("resp_next", rid="same")],
+                            path=tmp_path / "rid.jsonl") == 1
+
+
+def test_matching_old_timestamp_key_upgrades_once_without_losing_a_peer(tmp_path):
+    path = tmp_path / "usage.jsonl"
+    current = _native("resp_current")
+    old = dict(current, normalization_version=3, request_id="2026-11-04T12:00:00Z:gpt-5")
+    old.pop("response_ref", None)
+    path.write_text(json.dumps(old) + "\n", encoding="utf-8")
+    assert merge_into_cache([_native("resp_peer", session="peer")], path=path) == 1
+    assert old in read_cache(path)
+    assert merge_into_cache([current], path=path) == 0
+    loaded = read_cache(path)
+    assert len(loaded) == 2 and current in loaded
+    assert merge_into_cache([old, current], path=path) == 0
+    assert read_cache(path) == loaded
+
+
+def test_codex_response_is_not_a_request_or_a_cross_source_key(tmp_path):
+    row = _native("resp_local")
+    rid = _native("", rid=row["response_ref"])
+    assert merge_into_cache([row, rid], path=tmp_path / "usage.jsonl") == 2
+    assert _native("resp_invalid name")["response_ref"] is None
+    assert _native("resp_" + "x" * 252)["response_ref"] is None
+    other = parse_usage_csv("time,agent,source,cost_usd,response_id\n"
+                            "2026-11-04T12:00:00Z,codex,gateway,1,resp_local\n")[0]
+    assert other["response_ref"] is None
+
+
+def test_response_deduplication_also_applies_to_task_settlement():
+    from reverse_agent.platform_v1.run_store import TaskStore
+
+    store = TaskStore(":memory:")
+    try:
+        task = store.create_task(title="t", executor_kind="codex", binding_ref="b", repository="o/r")
+        store._conn.execute(
+            "INSERT INTO task_events (id, task_id, type, timestamp, title, description, raw_log, metadata) "
+            "VALUES ('e', ?, 'EXECUTOR_COMPLETED', ?, '', '', '', ?)",
+            (task.id, "2026-11-04T12:00:00Z", json.dumps({"agent_session_id": "desktop"})))
+        store._conn.commit()
+        a, b = _native("resp_first"), _native("resp_second")
+
+        def settled(rows):
+            return reconcile_task_settlements(store, rows)["tasks"][task.id]
+
+        assert settled([a, b, a]) == settled([b, a])
+        assert settled([a, b])["requests"] == 2
+        assert settled([a])["inputs_digest"] != settled([b])["inputs_digest"]
+        assert settled([a, b])["credit_debit"] is None
+        assert not settled([a, b])["attribution_complete"]
+    finally:
+        store._conn.close()
+
+
+def test_missing_credit_is_distinct_from_reported_zero_partial_and_small_debits():
+    missing = dict(_native("resp_x", session="a"), provider="codex", account_id="acct_a")
+    explicit = dict(missing, response_ref="other", reported_credits=0.0)
+    small = dict(missing, response_ref="tiny", reported_credits=1e-9)
+    assert cost_facts([])["totals"]["reported_credits_total"] is None
+    for rows, total, subtotal, known in [
+        ([missing], None, None, 0), ([explicit], 0, 0, 1),
+        ([small], 1e-9, 1e-9, 1), ([small, missing], None, 1e-9, 1),
+        ([small, explicit], 1e-9, 1e-9, 2),
+    ]:
+        facts = cost_facts(iter(rows))
+        window = correlate_usage(rows, attempts("a"))["attempts"]["0"]
+        for scope in (facts["totals"], facts["accounts"]["acct_a"], window):
+            assert scope["reported_credits_total"] == total
+            assert scope["reported_credits_subtotal"] == subtotal
+            assert scope["credit_requests"] == known
+
+
+def test_credits_from_different_accounts_and_providers_do_not_add_up():
+    row = dict(_native("resp_x"), reported_credits=1.25, provider="codex", account_id="acct_x")
+    facts = cost_facts([row, dict(row, response_ref="other", account_id="acct_y")])
+    assert facts["totals"]["reported_credits_total"] is None
+    assert facts["accounts"]["acct_x"]["reported_credits_total"] == 1.25
+    assert facts["accounts"]["acct_y"]["reported_credits_total"] == 1.25
+    other = dict(row, response_ref="other")
+    assert cost_facts([row, dict(other, provider="other")])["totals"]["reported_credits_subtotal"] is None
+    assert cost_facts([row, dict(other, reported_credits=float("nan"))])["totals"]["reported_credits_total"] is None
+
+
+@pytest.fixture
+def zero_attempt():
+    from reverse_agent.platform_v1.run_store import TaskStore
+
+    store = TaskStore(":memory:")
+    try:
+        task = store.create_task(title="t", executor_kind="codex", binding_ref="b", repository="o/r")
+        store._conn.execute("UPDATE tasks SET status='READY_FOR_REVIEW' WHERE id=?", (task.id,))
+        store._conn.execute(
+            "INSERT INTO task_events (id, task_id, type, timestamp, title, description, raw_log, metadata) "
+            "VALUES ('e', ?, 'EXECUTOR_COMPLETED', ?, '', '', '', ?)",
+            (task.id, "2026-11-04T12:00:00Z", json.dumps({"agent_session_id": "desktop"})))
+        store._conn.commit()
+        store.append_usage_observation(
+            task.id, observation_id="obs", execution_id=task.execution_id, role="executor",
+            model_id="gpt-5", provider_id="codex", source_kind="native_summary", source_id="s",
+            status="OBSERVED", input_units=0, output_units=0, reasoning_units=0,
+            cache_read_units=0, cache_write_units=0, cost_micro_units=None)
+        row = dict(_native("", rid="r", output=0), reported_credits=0, reported_cost_usd=0,
+                   provider="codex", account_id="acct_x", billing_class="subscription")
+
+        def settled(rows, coverage=(0, 2_000_000_000)):
+            return reconcile_task_settlements(store, rows, coverage_window=coverage)["tasks"][task.id]
+
+        yield row, settled
+    finally:
+        store._conn.close()
+
+
+def test_zero_tokens_cannot_confirm_zero_spend_without_complete_evidence(zero_attempt):
+    row, settled = zero_attempt
+    assert settled([row])["confirmed_zero"]
+    for unknown in (settled([]), settled([row], None), settled([dict(row, reported_credits=None)])):
+        assert not unknown["confirmed_zero"]
+        assert unknown["payg_cash_usd"] is None
+        assert unknown["credit_debit"] is None
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_first_legacy_refresh_retains_same_second_peer_without_a_response(tmp_path, reverse):
+    desktop = _native("resp_desktop")
+    peer = _native("", session="peer")
+    old = dict(desktop, normalization_version=3, request_id="2026-11-04T12:00:00Z:gpt-5")
+    old.pop("response_ref", None)
+    path, clean = tmp_path / "old.jsonl", tmp_path / "clean.jsonl"
+    path.write_text(json.dumps(old) + "\n", encoding="utf-8")
+    rows = [peer, desktop] if reverse else [desktop, peer]
+    assert merge_into_cache(rows, path=clean) == 2
+    assert merge_into_cache(rows, path=path) == 1
+    assert read_cache(path) == read_cache(clean)
+    assert merge_into_cache(reversed(rows), path=path) == 0
+    assert {row["session"] for row in read_cache(path)} == {"peer", "desktop"}
+
+
+@pytest.mark.parametrize("credits", [0, 1])
+def test_synthetic_timestamp_key_never_certifies_a_debit_or_free_work(zero_attempt, credits):
+    _, settled = zero_attempt
+    row, = parse_usage_csv(
+        "time,agent,session,served_model,provider,session_account,cost_usd,credits,request_id\n"
+        f"2026-11-04T12:00:00Z,codex,desktop, gpt-5,openai,acct,0,{credits},\n")
+    for candidate in (row, dict(row, normalization_version=3, request_id=row["time"] + ": gpt-5")):
+        result = settled([candidate])
+        assert result["credit_debit"] is None
+        assert not result["confirmed_zero"]
+        assert result["reported_credits_subtotal"] == credits
+
+
+def test_unversioned_timestamp_row_survives_refresh_but_does_not_certify_cost(tmp_path):
+    path = tmp_path / "cache.jsonl"
+    row = dict(_native(""), request_id="2026-11-04T12:00:00Z:gpt-5", billing_class="subscription")
+    row.pop("normalization_version")
+    path.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    merge_into_cache([_native("resp_peer", session="peer")], path=path)
+    old, = [r for r in read_cache(path) if r["session"] == "desktop"]
+    assert old["billing_class"] == "unknown"
+    assert cost_basis_values(old)["quota_opportunity_units"] is None
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("split", [False, True])
+def test_modern_same_session_evidence_is_not_a_legacy_alias(tmp_path, zero_attempt, reverse, split):
+    _, settled = zero_attempt
+    rows = [dict(_native(response, output=0), provider="openai", account_id="acct_x",
+                 billing_class="subscription", reported_cost_usd=value, reported_credits=value)
+            for response, value in [("resp_A", 0), ("", 2)]]
+    if reverse:
+        rows.reverse()
+    path = tmp_path / "usage.jsonl"
+    if split:
+        assert merge_into_cache(rows[:1], path=path) == 1
+        assert merge_into_cache(rows[1:], path=path) == 1
+    else:
+        assert merge_into_cache(rows, path=path) == 2
+    assert merge_into_cache(reversed(rows), path=path) == 0
+    stored = read_cache(path)
+    assert len(stored) == 2
+    for data in (rows, stored):
+        facts = cost_facts(data)["totals"]
+        assert facts["requests"] == 2 and facts["unknown_cost"] == 1
+        assert facts["reported_credits_total"] is None
+        result = settled(data)
+        assert not result["confirmed_zero"] and not result["attribution_complete"]
+        assert result["credit_debit"] is None
+
+
+def test_later_matching_response_resolves_an_uncertain_legacy_row(tmp_path):
+    path = tmp_path / "usage.jsonl"
+    a = dict(_native("resp_a"), provider="openai", account_id="acct_x",
+             billing_class="subscription", reported_cost_usd=0, reported_credits=0)
+    b = dict(_native("resp_b"), provider="openai", account_id="acct_x",
+             billing_class="subscription", reported_cost_usd=2, reported_credits=2)
+    old = dict(b, normalization_version=3, request_id=b["time"] + ":gpt-5", response_ref=None)
+    assert merge_into_cache([old, a], path=path) == 2
+    partial = cost_facts(read_cache(path))["totals"]
+    assert partial["unknown_cost"] == 1 and partial["reported_credits_total"] is None
+    assert merge_into_cache([b], path=path) == 0
+    assert read_cache(path) == [a, b]
+    assert cost_facts(read_cache(path)) == cost_facts([old, a, b])
+
+
+@pytest.mark.parametrize("older,newer", [(None, None), ("desktop", None), (None, "desktop")])
+@pytest.mark.parametrize("legacy", [True, False])
+def test_missing_session_overlap_stays_unknown_across_refresh(tmp_path, older, newer, legacy):
+    response = dict(_native("resp_latest"), session=newer, provider="openai", account_id="acct_x",
+                    billing_class="subscription", reported_cost_usd=0.1)
+    weak = dict(response, session=older, response_ref=None)
+    if legacy:
+        weak.update(normalization_version=3, request_id=weak["time"] + ":gpt-5")
+    for index, rows in enumerate(([weak, response], [response, weak])):
+        path = tmp_path / f"cache-{index}.jsonl"
+        merge_into_cache(rows[:1], path=path)
+        merge_into_cache(rows[1:], path=path)
+        assert merge_into_cache(rows, path=path) == 0
+        for data in (rows, read_cache(path)):
+            totals = cost_facts(data)["totals"]
+            assert totals["quota_value_usd"] == 0.1
+            assert totals["unknown_cost"] == 1
+            assert totals["requests"] == 2
+            result = correlate_usage(data, attempts("desktop"), coverage_window=(0, 2_000_000_000))
+            assert result["summary"]["attributed"] == 1
+            assert result["unattributed"][0]["reason"] == "conflicting_usage"
+            assert economics_runs(result)[0]["quota_opportunity_units"] is None
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_conflicting_credits_remain_unknown_in_both_orders(zero_attempt, tmp_path, reverse):
+    row, settled = zero_attempt
+    reports = [row, dict(row, reported_credits=2)]
+    if reverse:
+        reports.reverse()
+    path = tmp_path / "usage.jsonl"
+    assert merge_into_cache(reports[:1], path=path) == 1
+    assert merge_into_cache(reports[1:], path=path) == 0
+    assert merge_into_cache(reports, path=path) == 0
+    for source in (reports, read_cache(path)):
+        result = settled(source)
+        assert not result["confirmed_zero"]
+        assert result["credit_debit"] is None
+        assert not result["attribution_complete"]
+        assert cost_facts(source)["totals"]["reported_credits_total"] is None
+
+
+@pytest.mark.parametrize("billing", ["payg", "subscription"])
+def test_tiny_positive_cost_does_not_round_into_a_free_call(zero_attempt, billing):
+    row, settled = zero_attempt
+    tiny = dict(row, reported_cost_usd=1e-7, billing_class=billing)
+    result = settled([tiny])
+    assert not result["confirmed_zero"]
+    name = "payg_cash_usd" if billing == "payg" else "subscription_quota_usd"
+    assert result[name] == 1e-7
+    key = "cash_usd" if billing == "payg" else "quota_value_usd"
+    assert cost_facts([tiny])["totals"][key] == 1e-7
+
+
+def test_console_cannot_present_unknown_cost_subtotals_as_free(monkeypatch, capsys):
+    from reverse_agent.platform_v1 import magpie_usage_ingest as usage
+
+    row = _native("resp_x")
+    result = {"available": True, "reason": None, "rows": 1, "added": 1, "facts": cost_facts([row])}
+    monkeypatch.setattr(usage, "ingest", lambda **kwargs: result)
+    assert usage.main([]) == 0
+    missing = capsys.readouterr().out
+    assert "cash=UNKNOWN" in missing and "quota_value=UNKNOWN" in missing
+    assert "reported_credits=UNKNOWN" in missing
+    result["facts"] = cost_facts([dict(row, billing_class="subscription", reported_credits=0)])
+    assert usage.main([]) == 0
+    present = capsys.readouterr().out
+    assert "quota_value=$0.1" in present and "reported_credits=0.0" in present
