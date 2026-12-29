@@ -346,6 +346,9 @@ class ReportSelection:
     unresolved: set[str]
     disputed_prices: set[str]
     partial_fees: int
+    # An earlier step may be more expensive than its replacement message.
+    # The difference protects a limit only. Never add it to a reported price.
+    step_price_excess: int
 
 
 def _covers_counts(total: UsageObservation, details: Sequence[UsageObservation]) -> bool:
@@ -1685,6 +1688,7 @@ class TaskStore(TaskStoreDurableMixin):
         unresolved: set[str] = set()
         disputed_prices: set[str] = set()
         partial_fees = 0
+        step_price_excess = 0
         for group in groups.values():
             local = [r for r in group if r.source_kind in {"assistant_message", "step_finish"}]
             step_fees: dict[str, int] = {}
@@ -1724,6 +1728,7 @@ class TaskStore(TaskStoreDurableMixin):
                             complete_steps.add(message.id)
                     elif subtotal > charge or (complete and subtotal != charge):
                         disputed_prices.add(message.id)
+                        step_price_excess += max(0, subtotal - charge)
             gateways = [r for r in group if r.role == "executor" and r.source_kind == "magpie_measured"]
             if not gateways:
                 continue
@@ -1761,7 +1766,7 @@ class TaskStore(TaskStoreDurableMixin):
             else:
                 unresolved.update(r.id for r in gateways)
         return ReportSelection(tuple(r for r in observations if r.id not in excluded), unresolved,
-                               disputed_prices, partial_fees)
+                               disputed_prices, partial_fees, step_price_excess)
 
     def usage_summary(self, task_id: str, *, separate_overlapping_sources: bool = False) -> dict[str, Any]:
         if separate_overlapping_sources:

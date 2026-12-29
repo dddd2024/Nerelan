@@ -73,6 +73,9 @@ vi.mock("@/hooks/use-platform", () => ({
     isError: searchState.goals === "error",
   }),
 }));
+vi.mock("@/hooks/use-projects", () => ({
+  useRegisteredProjects: () => ({ data: [], isLoading: false, isError: false }),
+}));
 vi.mock("@/hooks/use-tasks", () => ({
   useTasks: () => ({
     data: searchState.tasks === "ready" ? FIXTURE_TASKS : undefined,
@@ -104,7 +107,7 @@ describe("command palette results", () => {
 
     await userEvent.clear(screen.getByTestId("task-search-input"));
     await userEvent.type(screen.getByTestId("task-search-input"), "不存在的词");
-    expect(screen.getByTestId("conversation-panel-empty")).toHaveTextContent("没有匹配的命令、目标或任务。");
+    expect(screen.getByTestId("conversation-panel-empty")).toHaveTextContent("没有匹配的命令、项目、目标或任务。");
   });
 
   it("counts command-only matches, does not show an empty state, and opens with Enter", async () => {

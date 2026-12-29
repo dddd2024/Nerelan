@@ -14,9 +14,9 @@
 
 ## 同质量开销
 
-- [#2141](https://github.com/dddd2024/Nerelan/pull/2141) 回放 14 份，提示词字节降 88.31%。[运行与窗口报表](tests/platform_v1/test_window_report.py)保留独审，OpenCode 与网关范围不清时分列。[续做结算](tests/platform_v1/test_resume_usage_accounting.py)不重复计入共享会话。
+- [#2141](https://github.com/dddd2024/Nerelan/pull/2141) 回放 14 份，提示词字节降 88.31%。[运行与窗口](tests/platform_v1/test_window_report.py)分列重叠用量。[续做](tests/platform_v1/test_resume_usage_accounting.py)不重计共享会话。
 - [12 月 27 日两组实测](docs/benchmarks/Nerelan-local-pairs-20261227.md)双方首次 1/2、最终 2/2。含修复和独审，直接 Codex 非缓存输入 56,700，Nerelan 64,032。共享订阅实扣、现金、人工分钟仍未知。桌面两次未读到目录，[#2213](https://github.com/dddd2024/Nerelan/pull/2213) 后可选同一模型。未改生产。
-- [12 月 29 日账本复核](docs/benchmarks/Nerelan-local-pairs-20261227.md#会话归因复核)排除 188 行错归，补回 6 个响应，离线核对 63/63。[计数和列价](tests/platform_v1/test_usage_ledger.py)去重并保留独审。实扣未知，勿重发任务。
+- [账本复核](docs/benchmarks/Nerelan-local-pairs-20261227.md#会话归因复核)排除 188 行错归，补回 6 个响应，回放 63/63。[计数与列价](tests/platform_v1/test_usage_ledger.py)保留独审。[预算](tests/platform_v1/test_real_settlement_wiring.py)保留已知费用下限。实扣未知，勿重发任务。
 
 ## 下一项候选
 

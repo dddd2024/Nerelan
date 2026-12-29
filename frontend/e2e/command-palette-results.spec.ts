@@ -21,7 +21,7 @@ for (const width of [900, 1440]) {
     await expect(empty).toHaveCount(0);
 
     await input.fill("水星夜班示例暗号");
-    await expect(empty).toHaveText("没有匹配的命令、目标或任务。");
+    await expect(empty).toHaveText("没有匹配的命令、项目、目标或任务。");
     await expect(footer).toHaveText("显示 0 项结果");
     await expect(dialog.getByRole("option")).toHaveCount(0);
 
