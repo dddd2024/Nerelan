@@ -86,7 +86,7 @@ function attemptParts(step: PlatformTimelineStep, attempt: PlatformTimelineAttem
       const text = cleanSpeech(event.description);
       // A lone "…" (often a mis-decoded ellipsis) says nothing.
       if (/[\p{L}\p{N}]/u.test(text)) {
-        parts.push({ type: "text", text });
+        parts.push({ type: "text", id: event.id, text });
         said.add(text);
       }
     } else if (event.category === "DIAGNOSTIC") {
