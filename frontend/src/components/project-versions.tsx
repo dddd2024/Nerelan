@@ -48,7 +48,7 @@ function VersionLinks({ item, repo }: { item: SavedVersion; repo: string }) {
 
 export function ProjectVersions({ project, desktop }: { project: RegisteredProject; desktop: boolean }) {
   const repo = project.repository;
-  const { data, isLoading, isError, refetch, isFetching } = useQuery({
+  const { data, isPending, isError, refetch, isFetching } = useQuery({
     queryKey: projectVersionsKey(repo),
     queryFn: ({ signal }) => fetchProjectVersions(repo, signal),
     retry: false,
@@ -67,7 +67,8 @@ export function ProjectVersions({ project, desktop }: { project: RegisteredProje
         </button>
       } />
       <p className="-mt-5 mb-6 break-all text-xs text-ra-text-tertiary">{project.offlineApp ? "离线网页 · 保存在这台电脑上" : project.repoDir}</p>
-      {isLoading && <p role="status" data-task-list-layout-incomplete>正在读取本机保存记录…</p>}
+      {/* A cold query can be pending but paused offline, with no request in flight. */}
+      {isPending && <p role="status" data-task-list-layout-incomplete>正在读取本机保存记录…</p>}
       {isError ? <p role="alert" data-task-list-layout-incomplete>暂时无法核对项目版本。请检查项目文件夹后刷新。</p> : data && (
         <div className="space-y-7" data-testid="project-versions">
           {data.unavailable > 0 && <p role="alert" className="text-sm text-ra-status-warning">有 {data.unavailable} 条保存记录暂时无法核对，已从可用版本中排除。</p>}

@@ -114,6 +114,7 @@ async function mockLocalProject(
   appPage: Page,
   beforeVersions?: (read: number) => Promise<void>,
   replaceSavedVersion?: (read: number) => boolean,
+  shortenVersions?: (read: number) => boolean,
 ) {
   const repository = "fixture/primary";
   const saved = (id: number, number: number) => ({
@@ -136,7 +137,12 @@ async function mockLocalProject(
       ? { ...overview, older: overview.older.map(item => item.task_id === "history-task-42"
         ? { ...item, commit_sha: "c".repeat(40) } : item) }
       : overview;
-    await route.fulfill({ json: response });
+    // Exclude unavailable saved records, but keep the exact receipt for
+    // history-task-42 as the last remaining older version.
+    const shorter = response.older.slice(11, 19);
+    await route.fulfill({ json: shortenVersions?.(read)
+      ? { ...response, older: shorter, unavailable: response.older.length - shorter.length }
+      : response });
   });
   // The catalog and version replies are synthetic, but use the actual route
   // components, browser history, query client, and scroll container.
@@ -238,7 +244,7 @@ test("restores saved-version and nested task-history positions in separate local
   await expect(sameHrefCard).not.toBeFocused();
 });
 
-for (const mode of ["restore", "wheel", "tab", "palette", "navigation", "timeout", "changed-version"] as const) {
+for (const mode of ["restore", "wheel", "tab", "palette", "navigation", "timeout", "changed-version", "shorter-list", "offline-reconnect"] as const) {
   test(`saved-version focus after a cold Back: ${mode}`, async ({ appPage, isMobile }) => {
     test.skip(isMobile, "Desktop saved-version history");
     await appPage.clock.install();
@@ -246,9 +252,11 @@ for (const mode of ["restore", "wheel", "tab", "palette", "navigation", "timeout
     const heldResponse = new Promise<void>((resolve) => { release = resolve; });
     // Signal-aware reads may restart on initial mount. Gate the Back phase only.
     let returning = false;
+    let pausedMarker = false;
     const reads = await mockLocalProject(appPage,
       async () => { if (returning) await heldResponse; },
       () => returning && mode === "changed-version",
+      () => returning && mode === "shorter-list",
     );
     try {
       await open(appPage, "/tasks");
@@ -276,8 +284,26 @@ for (const mode of ["restore", "wheel", "tab", "palette", "navigation", "timeout
       await appPage.clock.fastForward(5 * 60_000 + 1_000);
       const beforeBack = reads();
       returning = true;
+      if (mode === "offline-reconnect") {
+        await appPage.context().setOffline(true);
+        await expect.poll(() => appPage.evaluate(() => navigator.onLine)).toBe(false);
+      }
       await appPage.goBack();
       await expect(appPage).toHaveURL((url) => url.pathname + url.search === projectPath);
+      if (mode === "offline-reconnect") {
+        // A cold query is pending but has no request while the browser is offline.
+        // Check this before reconnecting; do not release the version response yet.
+        await expect(appPage.getByTestId("tasks-page")).toBeVisible();
+        await expect(versions).toHaveCount(0);
+        await expect.poll(offset).toBe(0);
+        await appPage.evaluate(() => new Promise<void>((resolve) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+        ));
+        expect(reads()).toBe(beforeBack);
+        pausedMarker = await appPage.getByText("正在读取本机保存记录…").isVisible();
+        await appPage.context().setOffline(false);
+        await expect.poll(() => appPage.evaluate(() => navigator.onLine)).toBe(true);
+      }
       await expect.poll(reads).toBeGreaterThan(beforeBack);
       await expect(appPage.getByText("正在读取本机保存记录…")).toBeVisible();
       await expect(versions).toHaveCount(0);
@@ -330,14 +356,26 @@ for (const mode of ["restore", "wheel", "tab", "palette", "navigation", "timeout
         await expect(link).not.toBeInViewport();
         await expect(link).not.toBeFocused();
         if (mode === "palette") await expect(appPage.getByTestId("task-search-input")).toBeFocused();
+      } else if (mode === "shorter-list") {
+        await expect(versions).toContainText("有 16 条保存记录暂时无法核对");
+        const maxOffset = await outlet.evaluate((node) => node.scrollHeight - node.clientHeight);
+        expect(maxOffset).toBeGreaterThan(0);
+        expect(maxOffset).toBeLessThan(previous);
+        await expect.poll(offset).toBe(maxOffset);
+        await expect(link).toBeFocused();
+        await expect(link).toBeInViewport({ ratio: 0.9 });
       } else {
         await expect.poll(async () => Math.abs((await offset()) - previous)).toBeLessThanOrEqual(2);
         await expect(link).toBeInViewport({ ratio: 0.9 });
-        if (mode === "restore") await expect(link).toBeFocused();
+        if (mode === "restore" || mode === "offline-reconnect") await expect(link).toBeFocused();
         else await expect(link).not.toBeFocused();
+        // On V5 without the pending marker the business assertions above fail:
+        // Back has already clamped against an empty, temporarily paused layout.
+        if (mode === "offline-reconnect") expect(pausedMarker).toBe(true);
       }
     } finally {
       release();
+      if (mode === "offline-reconnect") await appPage.context().setOffline(false);
     }
   });
 }

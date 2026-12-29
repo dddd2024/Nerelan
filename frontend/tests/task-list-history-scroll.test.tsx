@@ -79,12 +79,13 @@ it("does not manage scroll on task detail or unrelated pages", () => {
 });
 
 // A hidden retry inside collapsed project history is not a keyboard target.
-function PendingNavigationFixture() {
+function PendingNavigationFixture({ visiblePending = false }: { visiblePending?: boolean }) {
   const location = useLocation();
   return <>
     <NavigationFixture />
     {location.pathname === "/tasks" ? <>
       <button type="button">Refresh versions</button>
+      {visiblePending && <span data-testid="visible-layout-pending" data-task-list-layout-incomplete />}
       <details data-testid="project-task-history">
         <summary>Project history</summary>
         <div data-testid="task-inbox" data-task-list-layout-incomplete>
@@ -95,8 +96,24 @@ function PendingNavigationFixture() {
   </>;
 }
 
-it("cancels a pending restore when Tab is not reaching the hidden retry", async () => {
+it("clamps a completed shorter layout even if its closed history is incomplete", () => {
   renderWithProviders(<AppShell><PendingNavigationFixture /></AppShell>, { initialEntries: [project] });
+  const outlet = screen.getByTestId("workspace-outlet");
+  let height = 4600;
+  Object.defineProperties(outlet, { clientHeight: { value: 600 }, scrollHeight: { get: () => height } });
+  outlet.scrollTop = 1974;
+  fireEvent.scroll(outlet);
+  fireEvent.click(screen.getByRole("link", { name: "Task one" }));
+  outlet.scrollTop = 0;
+  height = 1000;
+  fireEvent.click(screen.getByRole("button", { name: "Back" }));
+  expect(screen.getByTestId("current-entry")).toHaveTextContent(project);
+  expect((screen.getByTestId("project-task-history") as HTMLDetailsElement).open).toBe(false);
+  expect(outlet.scrollTop).toBe(400);
+});
+
+it("cancels a pending restore when Tab is not reaching the hidden retry", async () => {
+  renderWithProviders(<AppShell><PendingNavigationFixture visiblePending /></AppShell>, { initialEntries: [project] });
   const outlet = screen.getByTestId("workspace-outlet");
   let height = 4600;
   Object.defineProperties(outlet, { clientHeight: { value: 600 }, scrollHeight: { get: () => height } });
@@ -113,6 +130,7 @@ it("cancels a pending restore when Tab is not reaching the hidden retry", async 
   // Complete the delayed visible layout without opening the hidden history.
   height = 4600;
   await act(async () => {
+    screen.getByTestId("visible-layout-pending").removeAttribute("data-task-list-layout-incomplete");
     const marker = document.createElement("span");
     outlet.appendChild(marker);
     await Promise.resolve();

@@ -102,17 +102,20 @@ export function AppShell({ children }: { children: ReactNode }) {
       const queueOpen = view?.queueOpen ?? false;
       if (historyDisclosure && historyDisclosure.open !== historyOpen) historyDisclosure.open = historyOpen;
       if (queueDisclosure && queueDisclosure.open !== queueOpen) queueDisclosure.open = queueOpen;
-      return (!view?.historyOpen || !!historyDisclosure) && (!view?.queueOpen || !!queueDisclosure);
     };
     let tabIntentPending = false;
     const restore = (view: TaskListView) => {
-      if (tabIntentPending || !restoreDisclosures(view)) return false;
+      if (tabIntentPending) return false;
+      restoreDisclosures(view);
       // A hidden task inbox does not determine the saved-versions layout.
       const incomplete = Array.from(outlet.querySelectorAll("[data-task-list-layout-incomplete]"))
         .some((node) => !node.closest("details:not([open])"));
-      if (incomplete || outlet.scrollHeight - outlet.clientHeight + 1 < view.scrollTop) return false;
+      if (incomplete) return false;
+      // A completed list can be shorter or no longer have a saved disclosure.
+      // Settle at the nearest usable offset instead of waiting for lost rows.
       stopWaiting();
-      outlet.scrollTop = view.scrollTop;
+      const maxScrollTop = Math.max(0, outlet.scrollHeight - outlet.clientHeight);
+      outlet.scrollTop = Math.min(view.scrollTop, maxScrollTop);
       const focused = view.focusedLink;
       if (focused) {
         // Match one exact semantic link, never a same-href fallback or a
