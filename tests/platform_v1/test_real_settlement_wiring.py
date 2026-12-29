@@ -18,7 +18,7 @@ from reverse_agent.platform_v1.real_settlement import (
     reconcile_task_usage_from_magpie,
     settle_account_interval_from_store,
 )
-from reverse_agent.platform_v1.run_store import TaskStore
+from reverse_agent.platform_v1.run_store import TaskStore, TaskStoreError
 from test_unattended_coordinator import _budget_window
 
 
@@ -126,6 +126,126 @@ def test_positive_identity_magpie_reconciliation_upgrades_unknown_and_avoids_dou
     assert w.observed_token_units == 1825
     assert w.observed_cost_micro_units == 45_000
     assert w.unknown_observation_count == 0
+    store._conn.close()
+
+
+@pytest.mark.parametrize("gateway_partial", [False, True], ids=["observed", "partial"])
+@pytest.mark.parametrize("marker_kind,owner_window", [
+    ("canonical", True),
+    ("canonical", False),
+    ("ordinary_unknown", True),
+    ("wrong_source_id", True),
+    ("numeric_partial", True),
+    ("absent", True),
+])
+def test_magpie_settlement_preserves_only_canonical_cleanup_marker(tmp_path, gateway_partial, marker_kind, owner_window):
+    store = TaskStore(tmp_path / "cleanup-settlement.sqlite3")
+    control = PlatformControlStore(store)
+    autonomy = AutonomyService(control_store=control, capabilities=CapabilityRegistry())
+    win = _budget_window(autonomy, policy_id="cleanup-coverage", max_tokens=100_000, reservation=50_000)
+    store._conn.execute("UPDATE platform_autonomous_windows SET max_cost_micro_units=500000, "
+                        "per_task_cost_reservation=100000 WHERE id=?", (win.id,))
+    task = store.create_task(title="cleanup-coverage", executor_kind="opencode", binding_ref="magpie-wb")
+    now = datetime.now(timezone.utc)
+    estimate = {"windows": {"five_hour": {"p80": 10}, "weekly": {"p80": 5}},
+                "calibration": {"five_hour": 0.01, "weekly": 0.02}}
+    control.prepare_quota_admission(
+        task_id=task.id, binding_ref=task.binding_ref, account_ref="acct-wb",
+        evidence={"account_ref": "acct-wb", "source": "magpie", "state": "OBSERVED",
+                  "observed_at": now.isoformat(), "windows": [
+                      {"window": "five_hour", "used_percent": 10, "resets_at": (now + timedelta(hours=1)).isoformat()},
+                      {"window": "weekly", "used_percent": 5, "resets_at": (now + timedelta(days=1)).isoformat()},
+                  ]},
+        need=estimate,
+    )
+    epoch, _ = control.claim_task(window_id=win.id, task_id=task.id, owner="o", lease_ms=60_000)
+    if owner_window:
+        # Match the existing Owner settlement fixtures: claim admission is separate.
+        store._conn.execute("UPDATE platform_autonomous_windows SET confirmation_mode=? WHERE id=?",
+                            (OWNER_WINDOW_MODE, win.id))
+    store.add_event(task.id, event_type="EXECUTOR_RUNNING", title="started",
+                    metadata={"agent_session_id": "sess-cleanup"})
+    local = dict(execution_id=task.execution_id, role="executor", model_id="workbuddy/kimi-k3.1-pro",
+                 provider_id="workbuddy")
+    store.append_usage_observation(task.id, **local, observation_id="local-partial",
+                                   source_kind="step_finish", source_id="local-1", status="PARTIAL",
+                                   input_units=999_999)
+    if marker_kind != "absent":
+        store.append_usage_observation(
+            task.id, **local, observation_id="cleanup-marker",
+            source_kind="step_finish" if marker_kind == "ordinary_unknown" else "cleanup_unconfirmed",
+            source_id="other-tree" if marker_kind == "wrong_source_id" else "owned-tree",
+            status="PARTIAL" if marker_kind == "numeric_partial" else "UNKNOWN",
+            **({"input_units": 999_999} if marker_kind == "numeric_partial" else {}),
+        )
+    # The classification alone must not substitute for a real marker.
+    store.classify_failure(task.id, classification="cleanup_unconfirmed", detail="opencode_cleanup_unconfirmed")
+
+    gateway = _magpie_row(session="sess-cleanup")
+    if gateway_partial:
+        gateway["cache_write"] = None
+    result = reconcile_task_usage_from_magpie(store, store.get_task(task.id), usage_rows=[gateway])
+    assert result["status"] == "reconciled"
+    assert result["observation_status"] == ("PARTIAL" if gateway_partial else "OBSERVED")
+    magpie_id = result["observation_id"]
+    assert reconcile_task_usage_from_magpie(store, store.get_task(task.id), usage_rows=[gateway]) == {
+        "status": "skipped", "reason": "already_reconciled",
+    }
+    raw = store.list_usage_observations(task.id)
+    magpie = next(o for o in raw if o.id == magpie_id)
+    assert (magpie.execution_id, magpie.input_units, magpie.output_units, magpie.reasoning_units,
+            magpie.cache_read_units, magpie.cache_write_units, magpie.cost_micro_units) == (
+                task.execution_id, 1000, 250, 50, 4000, None if gateway_partial else 100, 45_000)
+
+    control.complete_task_claim(window_id=win.id, task_id=task.id, owner="o", epoch=epoch, result="terminal:FAILED")
+    row = store._conn.execute("SELECT * FROM platform_budget_reservations WHERE task_id=?", (task.id,)).fetchone()
+    fact = json.loads(row["settlement_json"])
+    cleanup_uncertain = marker_kind == "canonical"
+    expected_observations = {magpie_id, "cleanup-marker"} if cleanup_uncertain else {magpie_id}
+    assert (row["reserved_token_units"], row["reserved_cost_micro_units"]) == (50_000, 100_000)
+    unknown = cleanup_uncertain or gateway_partial
+    if unknown:
+        assert (row["state"], row["quota_state"], row["observed_token_units"], row["observed_cost_micro_units"]) == (
+            "UNKNOWN", "UNKNOWN", None, None)
+        assert fact["cost_units"] is None and fact["actual_windows"] == {"five_hour": None, "weekly": None}
+        if cleanup_uncertain:
+            assert fact["tokens"] == dict.fromkeys(("input", "output", "reasoning", "cache_read", "cache_write"))
+            assert fact["price_units"] is None
+    else:
+        assert (row["state"], row["quota_state"], row["observed_token_units"], row["observed_cost_micro_units"]) == (
+            "RECONCILED", "ESTIMATED", 1825, 45_000)
+        assert fact["tokens"] == {"input": 1000, "output": 300, "reasoning": 50, "cache_read": 4000, "cache_write": 100}
+        assert fact["cost_units"] == 0.045
+        assert fact["actual_windows"] == pytest.approx({"five_hour": 4.5, "weekly": 2.25})
+    assert set(fact["observation_ids"]) == expected_observations
+
+    after = control.get_window(win.id)
+    assert after.unknown_observation_count == int(cleanup_uncertain) + int(gateway_partial)
+    budget = control.window_budget_summary(win.id)
+    if owner_window:
+        # The Owner-window floor is charged once; UNKNOWN facts above are not invented measurements.
+        charge = (50_000, 100_000) if unknown else (1825, 45_000)
+        assert (after.status, after.observed_token_units, after.observed_cost_micro_units) == ("ACTIVE", *charge)
+        assert (budget["reserved_token_units"], budget["reserved_cost_micro_units"]) == (0, 0)
+        assert (budget["remaining_token_units"], budget["remaining_cost_micro_units"]) == (100_000 - charge[0], 500_000 - charge[1])
+    else:
+        assert (after.status, after.stop_reason) == ("BLOCKED", "usage_unknown")
+        assert (after.observed_token_units, after.observed_cost_micro_units) == (0, 0)
+        assert (budget["reserved_token_units"], budget["reserved_cost_micro_units"]) == (50_000, 100_000)
+
+    # Even superseded local observations retain their raw counters and exactly one charge receipt.
+    def charges():
+        return [tuple(r) for r in store._conn.execute(
+            "SELECT observation_id,task_id,window_id,claim_epoch FROM platform_usage_charges "
+            "WHERE task_id=? ORDER BY observation_id", (task.id,))]
+
+    expected_charges = sorted((o.id, task.id, win.id, epoch) for o in raw)
+    assert charges() == expected_charges
+    assert store.list_usage_observations(task.id) == raw
+    with pytest.raises(TaskStoreError, match="coordinator_claim_fenced"):
+        control.complete_task_claim(window_id=win.id, task_id=task.id, owner="o", epoch=epoch, result="terminal:FAILED")
+    assert charges() == expected_charges
+    assert control.window_budget_summary(win.id) == budget
     store._conn.close()
 
 
