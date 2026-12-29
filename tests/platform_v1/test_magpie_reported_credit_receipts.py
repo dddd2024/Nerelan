@@ -192,8 +192,12 @@ def test_gateway_rounds_only_the_execution_total_to_stored_micro_units(tmp_path,
         store._conn.close()
 
 
-@pytest.mark.parametrize("amount,confirmed", [(0.0, True), (4e-7, False), (1e-6, False)])
-def test_zero_csv_cannot_erase_a_small_gateway_charge(tmp_path, monkeypatch, amount, confirmed):
+@pytest.mark.parametrize("amount,confirmed,sibling", [
+    (0.0, True, None), (4e-7, False, None), (1e-6, False, None),
+    (4e-7, False, "later_zero"), (4e-7, False, "missing_row"), (4e-7, False, "still_unpriced"),
+])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_zero_csv_cannot_erase_a_small_gateway_charge(tmp_path, monkeypatch, amount, confirmed, sibling, reverse):
     from reverse_agent.platform_v1.magpie_usage_ingest import parse_usage_csv, reconcile_task_settlements
 
     database = tmp_path / "zero-csv.sqlite"
@@ -201,23 +205,50 @@ def test_zero_csv_cannot_erase_a_small_gateway_charge(tmp_path, monkeypatch, amo
     try:
         task = store.create_task(title="two representations", executor_kind="opencode", binding_ref="gpt-5")
         store._conn.execute("UPDATE tasks SET status='READY_FOR_REVIEW' WHERE id=?", (task.id,))
+        rows = [_wire("r1", 0.0, model="gpt-5", cost=amount, **{"in": 0, "out": 0})]
+        if sibling:
+            rows.append(_wire("r2", 0.0, priced=False, cost=0, model="gpt-5", **{"in": 0, "out": 0}))
+        if reverse:
+            rows.reverse()
         store.add_event(task.id, event_type="EXECUTOR_COMPLETED", title="done",
-                        metadata={"agent_session_id": "sess-1", "request_ids": ["r1"]})
-        wire = _wire("r1", 0.0, model="gpt-5", cost=amount, **{"in": 0, "out": 0})
-        _opener(monkeypatch, {"sess-1": [wire], "r1": [wire]})
+                        metadata={"agent_session_id": "sess-1", "request_ids": [r["rid"] for r in rows]})
+        _opener(monkeypatch, {"sess-1": rows, **{r["rid"]: [r] for r in rows}})
         result = reconcile_task_usage_from_magpie(store, task, env={"REVERSE_AGENT_MAGPIE": "1"})
         assert result["status"] == "reconciled"
     finally:
         store._conn.close()
     store = TaskStore(database)
     try:
-        csv = parse_usage_csv(
-            "time,request_id,provider,provider_account,session,agent,served_model,input_tokens,output_tokens,cost_usd,credits\n"
-            f"{_TIME},r1,workbuddy,fixture-account@example.test,sess-1,opencode,gpt-5,0,0,0,0\n")
+        text = ("time,request_id,provider,provider_account,session,agent,served_model,input_tokens,output_tokens,cost_usd,credits\n"
+                f"{_TIME},r1,workbuddy,fixture-account@example.test,sess-1,opencode,gpt-5,0,0,0.000000,0\n")
+        if sibling in {"later_zero", "still_unpriced"}:
+            price = "0.000000" if sibling == "later_zero" else ""
+            text += f"{_TIME},r2,workbuddy,fixture-account@example.test,sess-1,opencode,gpt-5,0,0,{price},0\n"
+        csv = parse_usage_csv(text)
         settled = reconcile_task_settlements(store, csv, coverage_window=(0, 2e9))["tasks"][task.id]
         assert settled["confirmed_zero"] is confirmed
         assert settled["credit_debit"] == (0 if confirmed else None)
         assert settled["payg_cash_usd"] == (0 if confirmed else None)
+    finally:
+        store._conn.close()
+
+
+@pytest.mark.parametrize("source,expected", [("matched", "PARTIAL"), ("unrelated", "OBSERVED"),
+                                             ("handed_on", "OBSERVED"), ("positive_tokens", "OBSERVED")])
+def test_positive_price_is_checked_after_attribution_but_before_receipt_cap(tmp_path, source, expected):
+    store = TaskStore(tmp_path / "beyond-display.sqlite")
+    try:
+        task = store.create_task(title="bounded receipt", executor_kind="opencode", binding_ref="gpt-5")
+        store.add_event(task.id, event_type="EXECUTOR_COMPLETED", title="done", metadata={"agent_session_id": "sess-1"})
+        rows = [parse_usage_request(_wire(f"r{i}", 0, cost=0, priced=i != 0, **{"in": 0, "out": 0}))
+                for i in range(200)]
+        rows.append(parse_usage_request(_wire("last", 0, session="other" if source == "unrelated" else "sess-1",
+                                              handed_on=source == "handed_on", cost=4e-7,
+                                              **{"in": int(source == "positive_tokens"), "out": 0})))
+        result = reconcile_task_usage_from_magpie(store, task, usage_rows=rows)
+        assert result["observation_status"] == expected and result["cost_micro_units"] is None
+        assert len(_evidence(store, task)["receipts"]) == 200
+        assert store.list_usage_observations(task.id)[0].input_units == int(source == "positive_tokens")
     finally:
         store._conn.close()
 

@@ -474,7 +474,7 @@ def _record_usage_read(store: Any, task: Any, execution_id: str, local_dicts: Se
 
     obs_status = "OBSERVED" if all_tokens_present else "PARTIAL"
     if (all_tokens_present and not any(totals[k] for k in token_keys)
-            and cost_micro_units is None and cost_usd is not None and cost_usd > 0):
+            and cost_micro_units is None and totals["has_positive_price"]):
         # A later, rounded CSV zero cannot settle this contradictory receipt.
         # Keep nonzero observed token totals usable regardless of price precision.
         obs_status = "PARTIAL"

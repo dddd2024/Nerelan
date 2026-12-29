@@ -286,6 +286,9 @@ def correlate_task_usage(
         "request_count": len(attributed),
         "totals": {**totals, "requests": len(attributed),
                    "cost_usd": None if unpriced else sum_price_estimates(prices),
+                   # Missing prices preclude a total, but cannot erase a
+                   # known charge outside the bounded request display.
+                   "has_positive_price": any(price > 0 for price in prices),
                    "priced_calls": len(prices), "unpriced_calls": unpriced},
         "local_cross_check": local if attributed else None,
         "accounts": accounts, "served_models": served,
