@@ -18,6 +18,7 @@ from tests.platform_v1.test_multiproject_local_delivery import _git, _init_repo
 def test_only_exact_validation_statuses_are_promoted():
     cases = [
         ("ValidationCommand", "PASSED", "pass"), ("ValidationCommand", "FAILED", "fail"),
+        ("FunctionalValidation", "FAILED", "info"), ("FunctionalValidation", "VERIFIED", "info"),
         ("Info", "PASSED", "info"), ("Info", "FAILED", "info"),
         ("validationcommand", "FAILED", "info"), ("LocalDelivery", "DELIVERED", "info"),
         ("ValidationCommand", "passed", "info"), ("ValidationCommand", "UNKNOWN", "info"),
