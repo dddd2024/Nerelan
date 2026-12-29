@@ -228,6 +228,72 @@ def test_partial_reconciliation_does_not_remove_known_local_subtotals():
     assert cache_hit_rate(binding_token_totals([record])["binding"]) is None
 
 
+@pytest.mark.parametrize("kind", ["gateway", "message"])
+@pytest.mark.parametrize("review", [True, False])
+def test_task_tokens_feedback_and_settlement_price_the_same_observations(kind, review):
+    from reverse_agent.model_access.pricing import equivalent_cost
+    from reverse_agent.platform_v1.magpie_usage_ingest import reconcile_task_settlements
+
+    store = TaskStore(":memory:")
+    task = _task(store, "binding", "codex")
+    rows = [("native_summary", "local"), ("magpie_measured", "gateway")] if kind == "gateway" else [
+        ("step_finish", "msg:part"), ("assistant_message", "msg")]
+    if review:
+        rows.append(("assistant_message", "review"))
+    try:
+        expected = 0
+        for source, identity in rows:
+            other = identity == "review"
+            model = "gpt-6.1-sol" if other else "gpt-5"
+            amount = 20_000 if other else 100_000
+            store.append_usage_observation(
+                task.id, observation_id=identity, execution_id=task.execution_id,
+                role="reviewer" if other else "executor", source_kind=source, source_id=identity,
+                model_id=model, provider_id="openai", status="OBSERVED", input_units=amount,
+                output_units=0, cache_read_units=0, cache_write_units=0, reasoning_units=0,
+            )
+            if source in {"magpie_measured", "assistant_message"}:
+                expected += equivalent_cost(model, {"input": amount})["usd"]
+        original = store.list_usage_observations(task.id)
+        record, = task_token_records(store)
+        assert record["tokens"]["input"] == (120_000 if review else 100_000)
+        settled = reconcile_task_settlements(store, [])["tasks"][task.id]
+        assert settled["list_price_estimate_usd"] == round(expected, 6)
+        assert usage_ledger.task_feedback_metrics(store, task.id)["cost_units"] == round(expected, 6)
+        assert not settled["confirmed_zero"] and settled["credit_debit"] is None
+        assert store.list_usage_observations(task.id) == original
+    finally:
+        store._conn.close()
+
+
+@pytest.mark.parametrize("status", ["OBSERVED", "UNKNOWN"])
+def test_zero_gateway_run_does_not_settle_an_independent_review_as_free(status):
+    from reverse_agent.platform_v1.magpie_usage_ingest import parse_usage_csv, reconcile_task_settlements
+
+    store = TaskStore(":memory:")
+    task = _task(store, "binding", "codex", completed={"agent_session_id": "s"})
+    row, = parse_usage_csv(
+        "time,request_id,provider,provider_account,session,agent,served_model,input_tokens,output_tokens,cost_usd,credits\n"
+        "2026-12-01T13:00:00Z,r1,codex,fixture,s,codex,gpt-5,0,0,0,0\n")
+    try:
+        for role, source, state, units in [("executor", "magpie_measured", "OBSERVED", 0),
+                                           ("reviewer", "assistant_message", status, 20_000)]:
+            observed = state == "OBSERVED"
+            store.append_usage_observation(
+                task.id, observation_id=role, execution_id=task.execution_id, role=role,
+                source_kind=source, source_id=role, model_id="gpt-5", provider_id="codex", status=state,
+                input_units=units if observed else None, output_units=0 if observed else None,
+                cache_read_units=0 if observed else None, cache_write_units=0 if observed else None,
+                reasoning_units=0 if observed else None, cost_micro_units=units if observed else None,
+            )
+        settled = reconcile_task_settlements(store, [row], coverage_window=(0, 2e9))["tasks"][task.id]
+        assert not settled["confirmed_zero"] and not settled["attribution_complete"]
+        assert settled["credit_debit"] is None and settled["reported_credits_subtotal"] == 0
+        assert settled["list_price_estimate_usd"] == (0.025 if status == "OBSERVED" else None)
+    finally:
+        store._conn.close()
+
+
 @pytest.fixture
 def cold_quota_history():
     store = TaskStore(":memory:")
@@ -493,3 +559,59 @@ def test_partial_native_summary_rows_feed_token_records_and_feedback_without_dou
     assert claude_metrics["cost_state"] == "ESTIMATED_LIST_PRICE" and claude_metrics["cost_units"] > 0
     assert nocw_metrics["cost_state"] == "UNKNOWN" and nocw_metrics["cost_units"] is None
     store._conn.close()
+
+
+@pytest.mark.parametrize("total_kind,part_kind", [
+    ("magpie_measured", "native_summary"), ("assistant_message", "step_finish"),
+])
+@pytest.mark.parametrize("backwards", [False, True])
+def test_contradictory_zero_cannot_erase_positive_work(total_kind, part_kind, backwards):
+    from reverse_agent.platform_v1.magpie_usage_ingest import parse_usage_csv, reconcile_task_settlements
+
+    store = TaskStore(":memory:")
+    task = _task(store, "binding", "codex", completed={"agent_session_id": "s"})
+    original = [(total_kind, "msg", 0), (part_kind, "msg:part", 100_000)]
+    try:
+        for kind, identity, amount in original[::-1] if backwards else original:
+            store.append_usage_observation(
+                task.id, observation_id=identity, execution_id=task.execution_id, role="executor",
+                source_kind=kind, source_id=identity, model_id="gpt-5", provider_id="codex", status="OBSERVED",
+                input_units=amount, output_units=0, cache_read_units=0, cache_write_units=0, reasoning_units=0)
+        receipt, = parse_usage_csv(
+            "time,request_id,provider,provider_account,session,agent,served_model,input_tokens,output_tokens,cost_usd,credits\n"
+            "2026-12-01T13:00:00Z,r1,codex,fixture,s,codex,gpt-5,0,0,0,0\n")
+        settled = reconcile_task_settlements(store, [receipt], coverage_window=(0, 2e9))["tasks"][task.id]
+        assert not settled["confirmed_zero"] and settled["credit_debit"] is None
+        assert settled["list_price_estimate_usd"] is None
+        assert usage_ledger.task_feedback_metrics(store, task.id)["cost_units"] is None
+        assert settled["tokens"]["input"] == 100_000
+    finally:
+        store._conn.close()
+
+
+@pytest.mark.parametrize("unresolved", ["paid", "cleanup"])
+def test_zero_gateway_does_not_overwrite_a_local_charge_or_unconfirmed_cleanup(unresolved):
+    from reverse_agent.platform_v1.magpie_usage_ingest import parse_usage_csv, reconcile_task_settlements
+
+    store = TaskStore(":memory:")
+    task = _task(store, "binding", "codex", completed={"agent_session_id": "s"})
+    try:
+        for kind, source, state, cash in [
+            ("magpie_measured", "gateway", "OBSERVED", 0),
+            (("native_summary", "local", "OBSERVED", 5) if unresolved == "paid"
+             else ("cleanup_unconfirmed", "owned-tree", "UNKNOWN", None)),
+        ]:
+            n = 0 if state == "OBSERVED" else None
+            store.append_usage_observation(
+                task.id, observation_id=source, execution_id=task.execution_id, role="executor",
+                model_id="gpt-5", provider_id="codex", source_kind=kind, source_id=source, status=state,
+                input_units=n, output_units=n, cache_read_units=n, cache_write_units=n, reasoning_units=n,
+                cost_micro_units=cash)
+        receipt, = parse_usage_csv(
+            "time,request_id,provider,provider_account,session,agent,served_model,input_tokens,output_tokens,cost_usd,credits\n"
+            "2026-12-01T13:00:00Z,r1,codex,fixture,s,codex,gpt-5,0,0,0,0\n")
+        result = reconcile_task_settlements(store, [receipt], coverage_window=(0, 2e9))["tasks"][task.id]
+        assert not result["confirmed_zero"] and result["credit_debit"] is None
+        assert usage_ledger.task_feedback_metrics(store, task.id)["cost_units"] is None
+    finally:
+        store._conn.close()

@@ -125,9 +125,103 @@ def _has_task_subtotal(row: Any) -> bool:
                  or (row["status"] == "PARTIAL" and row["source_kind"] == "native_summary")))
 
 
-@_store_locked
+def accounting_rows(rows: list[Any]) -> list[Any]:
+    """Use message totals before gateway totals, within the same execution role."""
+    def positive(r: Any) -> bool:
+        return any((r[field] or 0) > 0 for field in (
+            "input_units", "output_units", "cache_read_units", "cache_write_units", "reasoning_units"))
+
+    def collapse(items: list[Any], summary: str) -> list[Any]:
+        groups: dict[tuple[str, ...], list[Any]] = {}
+        selected = []
+        for r in items:
+            kind = r["source_kind"]
+            key = (r["task_id"], r["execution_id"], r["role"])
+            if summary == "assistant_message":
+                source = r["source_id"]
+                if kind == "step_finish" and ":" in source:
+                    source = source.rpartition(":")[0]
+                elif kind != summary:
+                    selected.append(r)
+                    continue
+                key += (source,)
+            elif kind == "cleanup_unconfirmed":
+                # Numeric evidence cannot establish that the process exited.
+                selected.append(r)
+                continue
+            groups.setdefault(key, []).append(r)
+        for group in groups.values():
+            totals = [r for r in group if r["source_kind"] == summary and _has_task_subtotal(r)]
+            if not totals:
+                selected.extend(group)
+            elif not any(map(positive, totals)) and any(
+                r["source_kind"] != summary and (positive(r) or (r["cost_micro_units"] or 0) > 0)
+                for r in group
+            ):
+                # An all-zero summary contradicts known work. Keep the lower
+                # bound from details and flag the estimate as incomplete.
+                selected.extend(dict(r, status="UNKNOWN", cache_read_units=None)
+                                if r["source_kind"] == summary else r for r in group)
+            else:
+                selected.extend(r for r in group if r["source_kind"] == summary)
+        return selected
+
+    return collapse(collapse(rows, "assistant_message"), "magpie_measured")
+
+
+def observation_list_price(rows: list[Any]) -> tuple[float | None, int]:
+    """Price selected rows by model. Return the estimate and count of unpriced rows."""
+    from ..model_access.pricing import equivalent_cost, vendor_for
+
+    total = 0.0
+    unknown = 0
+    groups: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        if row["status"] not in {"OBSERVED", "PARTIAL"}:
+            unknown += 1
+            continue
+        is_native = row["source_kind"] == "native_summary"
+        if is_native:
+            needed = ("input_units", "cache_read_units", "output_units")
+            if vendor_for(row["model_id"] or "") == "anthropic":
+                needed = (*needed, "cache_write_units")
+        else:
+            needed = ("input_units", "cache_read_units", "cache_write_units", "output_units", "reasoning_units")
+        if any(_int(row[key]) is None for key in needed):
+            unknown += 1
+            continue
+        counters = {
+            "input": row["input_units"],
+            "cache_read": row["cache_read_units"],
+            "cache_write": _int(row["cache_write_units"]) or 0,
+            "output": row["output_units"] if is_native else (row["output_units"] + row["reasoning_units"]),
+        }
+        group = groups.setdefault(row["model_id"] or "", {"count": 0,
+            "tokens": {key: 0 for key in counters}})
+        group["count"] += 1
+        for key, value in counters.items():
+            group["tokens"][key] += value
+    # Price after aggregation: the shared price core rounds USD to six
+    # decimals, so rounding every tiny streaming row would erase real cost.
+    for model, group in groups.items():
+        usd = equivalent_cost(model, group["tokens"]).get("usd")
+        if type(usd) not in (int, float) or not math.isfinite(usd) or usd < 0:
+            unknown += group["count"]
+            continue
+        total += usd
+    return (round(total, 6) if rows and not unknown and math.isfinite(total) else None), unknown
+
+
 def task_token_records(store: Any, *, limit: int = 500) -> list[dict[str, Any]]:
     """Normalized token counters for the most recent ``limit`` finished, model-backed tasks."""
+    return task_usage_snapshot(store, limit=limit)[0]
+
+
+@_store_locked
+def task_usage_snapshot(
+    store: Any, *, limit: int = 500, price_ids: tuple[str, ...] = (),
+) -> tuple[list[dict[str, Any]], dict[str, list[Any]]]:
+    """Read each source once for both the normalized counters and per-model estimates."""
     conn = store._conn
     tasks = conn.execute(
         "SELECT id, binding_ref, executor_kind, status FROM tasks WHERE binding_ref <> '' "
@@ -135,29 +229,20 @@ def task_token_records(store: Any, *, limit: int = 500) -> list[dict[str, Any]]:
         (*sorted(OK_STATUSES), "FAILED", limit)).fetchall()
     ids = [row["id"] for row in tasks]
     marks = ",".join("?" * len(ids))
+    observation_ids = list(dict.fromkeys([*ids, *price_ids]))
+    placeholders = ",".join("?" * len(observation_ids))
+    by_task: dict[str, list[Any]] = {}
     per_task: dict[str, dict[str, int | None]] = {}
     missing_cache_reads: set[str] = set()
     rows = conn.execute(
-            "SELECT task_id, execution_id, role, source_kind, source_id, status, "
+            "SELECT task_id, execution_id, role, model_id, source_kind, source_id, status, cost_micro_units, "
             "input_units, cache_read_units, cache_write_units, "
             "output_units, reasoning_units FROM task_usage_observations "
-            f"WHERE task_id IN ({marks}) AND status IN ('OBSERVED', 'PARTIAL', 'UNKNOWN')", ids).fetchall()
-    # Only eligible replacement totals supersede a local subtotal. Incomplete
-    # projections can disclose missing reads without adding to that subtotal.
-    reconciled = {(r["task_id"], r["execution_id"]) for r in rows
-                  if r["source_kind"] == "magpie_measured" and _has_task_subtotal(r)}
-    messages = {(r["task_id"], r["execution_id"], r["role"], r["source_id"]) for r in rows
-                if r["source_kind"] == "assistant_message" and _has_task_subtotal(r)}
-    for row in rows:
+            f"WHERE task_id IN ({placeholders}) AND status IN ('OBSERVED', 'PARTIAL', 'UNKNOWN')",
+            observation_ids).fetchall()
+    for row in accounting_rows(rows):
         task_id = row["task_id"]
-        execution_id = row["execution_id"]
-        kind = row["source_kind"]
-        if kind != "magpie_measured" and (task_id, execution_id) in reconciled:
-            continue
-        if kind == "step_finish":
-            message, separator, _ = row["source_id"].rpartition(":")
-            if separator and (task_id, execution_id, row["role"], message) in messages:
-                continue
+        by_task.setdefault(task_id, []).append(row)
         if row["cache_read_units"] is None:
             missing_cache_reads.add(task_id)
         if not _has_task_subtotal(row):
@@ -205,7 +290,7 @@ def task_token_records(store: Any, *, limit: int = 500) -> list[dict[str, Any]]:
             "observed_at": meta.get("observed_at"), "turn_count": _int(meta.get("turn_count")),
             "cli_reported_cost_usd": float(cost) if type(cost) in (int, float) and cost >= 0 else None,
         })
-    return records
+    return records, by_task
 
 
 @_store_locked
@@ -296,8 +381,6 @@ def task_feedback_metrics(store: Any, task_id: str) -> dict[str, Any]:
         return metrics
     conn = store._conn
     try:
-        from ..model_access.pricing import equivalent_cost, vendor_for
-        import math
         tables = {row["name"] for row in conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table' "
             "AND name IN ('platform_coordinator_claims', 'platform_budget_reservations')")}
@@ -329,47 +412,14 @@ def task_feedback_metrics(store: Any, task_id: str) -> dict[str, Any]:
             where = "task_id=? AND window_id=? AND claim_epoch=?"
             params = (task_id, claim["window_id"], claim["epoch"])
         rows = conn.execute(
-            "SELECT model_id, source_kind, status, input_units, cache_read_units, cache_write_units, "
+            "SELECT task_id, execution_id, role, source_id, model_id, source_kind, status, cost_micro_units, "
+            "input_units, cache_read_units, cache_write_units, "
             f"output_units, reasoning_units FROM task_usage_observations WHERE {where}", params).fetchall()
-        total = 0.0
-        unknown = 0
-        groups: dict[str, dict[str, Any]] = {}
-        for row in rows:
-            if row["status"] not in {"OBSERVED", "PARTIAL"}:
-                unknown += 1
-                continue
-            is_native = row["source_kind"] == "native_summary"
-            if is_native:
-                needed = ("input_units", "cache_read_units", "output_units")
-                if vendor_for(row["model_id"] or "") == "anthropic":
-                    needed = (*needed, "cache_write_units")
-            else:
-                needed = ("input_units", "cache_read_units", "cache_write_units", "output_units", "reasoning_units")
-            if any(_int(row[key]) is None for key in needed):
-                unknown += 1
-                continue
-            counters = {
-                "input": row["input_units"],
-                "cache_read": row["cache_read_units"],
-                "cache_write": _int(row["cache_write_units"]) or 0,
-                "output": row["output_units"] if is_native else (row["output_units"] + row["reasoning_units"]),
-            }
-            group = groups.setdefault(row["model_id"] or "", {"count": 0,
-                "tokens": {key: 0 for key in counters}})
-            group["count"] += 1
-            for key, value in counters.items():
-                group["tokens"][key] += value
-        # Price after aggregation: the shared price core rounds USD to six
-        # decimals, so rounding every tiny streaming row would erase real cost.
-        for model, group in groups.items():
-            usd = equivalent_cost(model, group["tokens"]).get("usd")
-            if type(usd) not in (int, float) or not math.isfinite(usd) or usd < 0:
-                unknown += group["count"]
-                continue
-            total += usd
-        metrics.update(observation_count=len(rows), unpriced_observations=unknown)
-        if rows and not unknown and math.isfinite(total):
-            metrics.update(cost_units=round(total, 6), cost_state="ESTIMATED_LIST_PRICE")
+        selected = accounting_rows(rows)
+        estimate, unknown = observation_list_price(selected)
+        metrics.update(observation_count=len(selected), unpriced_observations=unknown)
+        if estimate is not None:
+            metrics.update(cost_units=estimate, cost_state="ESTIMATED_LIST_PRICE")
     except Exception:  # noqa: BLE001 - feedback must never break a finished task
         metrics["cost_units"] = None
     try:
