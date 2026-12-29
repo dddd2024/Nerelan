@@ -3,7 +3,7 @@ import hashlib
 import json
 
 from reverse_agent.platform_v1.magpie_usage_ingest import (
-    correlate_usage, cost_basis_values, economics_runs, merge_into_cache, parse_usage_csv,
+    correlate_usage, cost_basis_values, cost_facts, economics_runs, merge_into_cache, parse_usage_csv,
     read_cache, reconcile_task_settlements,
 )
 
@@ -134,5 +134,65 @@ def test_response_deduplication_also_applies_to_task_settlement():
         assert settled([a])["inputs_digest"] != settled([b])["inputs_digest"]
         assert settled([a, b])["credit_debit"] is None
         assert not settled([a, b])["attribution_complete"]
+    finally:
+        store._conn.close()
+
+
+def test_missing_credit_is_distinct_from_reported_zero_partial_and_small_debits():
+    missing = dict(_native("resp_x", session="a"), provider="codex", account_id="acct_a")
+    explicit = dict(missing, reported_credits=0.0)
+    small = dict(missing, reported_credits=1e-9)
+    assert cost_facts([])["totals"]["reported_credits_total"] is None
+    for rows, total, subtotal, known in [
+        ([missing], None, None, 0), ([explicit], 0, 0, 1),
+        ([small], 1e-9, 1e-9, 1), ([small, missing], None, 1e-9, 1),
+        ([small, explicit], 1e-9, 1e-9, 2),
+    ]:
+        facts = cost_facts(iter(rows))
+        window = correlate_usage(rows, attempts("a"))["attempts"]["0"]
+        for scope in (facts["totals"], facts["accounts"]["acct_a"], window):
+            assert scope["reported_credits_total"] == total
+            assert scope["reported_credits_subtotal"] == subtotal
+            assert scope["credit_requests"] == known
+
+
+def test_credits_from_different_accounts_and_providers_do_not_add_up():
+    row = dict(_native("resp_x"), reported_credits=1.25, provider="codex", account_id="acct_x")
+    facts = cost_facts([row, dict(row, account_id="acct_y")])
+    assert facts["totals"]["reported_credits_total"] is None
+    assert facts["accounts"]["acct_x"]["reported_credits_total"] == 1.25
+    assert facts["accounts"]["acct_y"]["reported_credits_total"] == 1.25
+    assert cost_facts([row, dict(row, provider="other")])["totals"]["reported_credits_subtotal"] is None
+    assert cost_facts([row, dict(row, reported_credits=float("nan"))])["totals"]["reported_credits_total"] is None
+
+
+def test_zero_tokens_cannot_confirm_zero_spend_without_complete_evidence():
+    from reverse_agent.platform_v1.run_store import TaskStore
+
+    store = TaskStore(":memory:")
+    try:
+        task = store.create_task(title="t", executor_kind="codex", binding_ref="b", repository="o/r")
+        store._conn.execute("UPDATE tasks SET status='READY_FOR_REVIEW' WHERE id=?", (task.id,))
+        store._conn.execute(
+            "INSERT INTO task_events (id, task_id, type, timestamp, title, description, raw_log, metadata) "
+            "VALUES ('e', ?, 'EXECUTOR_COMPLETED', ?, '', '', '', ?)",
+            (task.id, "2026-11-04T12:00:00Z", json.dumps({"agent_session_id": "desktop"})))
+        store._conn.commit()
+        store.append_usage_observation(
+            task.id, observation_id="obs", execution_id=task.execution_id, role="executor",
+            model_id="gpt-5", provider_id="codex", source_kind="native_summary", source_id="s",
+            status="OBSERVED", input_units=0, output_units=0, reasoning_units=0,
+            cache_read_units=0, cache_write_units=0, cost_micro_units=None)
+        row = dict(_native("", rid="r", output=0), reported_credits=0, reported_cost_usd=0,
+                   provider="codex", account_id="acct_x", billing_class="subscription")
+
+        def settled(rows, coverage=(0, 2_000_000_000)):
+            return reconcile_task_settlements(store, rows, coverage_window=coverage)["tasks"][task.id]
+
+        assert settled([row])["confirmed_zero"]
+        for unknown in (settled([]), settled([row], None), settled([dict(row, reported_credits=None)])):
+            assert not unknown["confirmed_zero"]
+            assert unknown["payg_cash_usd"] is None
+            assert unknown["credit_debit"] is None
     finally:
         store._conn.close()

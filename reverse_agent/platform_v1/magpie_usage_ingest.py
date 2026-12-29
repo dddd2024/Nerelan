@@ -194,6 +194,28 @@ def cost_basis_values(row: Mapping[str, Any]) -> dict[str, Optional[float]]:
     return {"cash_cost_usd": float(reported), "quota_opportunity_units": 0.0}
 
 
+def _credit_summary(rows: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
+    """Describe reported fields only. Credits from different pools have no common unit."""
+    count = known = 0
+    subtotal = 0.0
+    pool = None
+    comparable = True
+    for row in rows:
+        count += 1
+        value = _number(row.get("reported_credits"))
+        if value is not None:
+            known += 1
+            subtotal += value
+            identity = (row.get("provider"), row.get("account_id"))
+            if pool is None:
+                pool = identity
+            elif identity != pool or not all(pool):
+                comparable = False
+    measured = subtotal if known and comparable and math.isfinite(subtotal) else None
+    return {"credit_requests": known, "reported_credits_subtotal": measured,
+            "reported_credits_total": measured if known == count else None}
+
+
 def cost_facts(rows: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     """Aggregate spend per account / provider, with failed-attempt cost visible.
 
@@ -201,18 +223,20 @@ def cost_facts(rows: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     the money that bought no successful response (in both bases).
     """
     accounts: dict[str, dict[str, Any]] = {}
+    grouped: dict[str, list[Mapping[str, Any]]] = {}
     totals = {"requests": 0, "failed": 0, "unknown_cost": 0,
-              "cash_usd": 0.0, "quota_value_usd": 0.0, "reported_credits_total": 0.0,
+              "cash_usd": 0.0, "quota_value_usd": 0.0,
               "failed_cash_usd": 0.0, "failed_quota_value_usd": 0.0}
     for row in rows:
         basis = cost_basis_values(row)
         failed = bool(row.get("rejected")) or (row.get("status") or 0) >= 400
         key = row.get("account_id") or "unattributed"
+        grouped.setdefault(key, []).append(row)
         entry = accounts.setdefault(key, {
             "account_id": None if key == "unattributed" else key,
             "billing_class": row.get("billing_class"),
             "requests": 0, "failed": 0, "unknown_cost": 0,
-            "cash_usd": 0.0, "quota_value_usd": 0.0, "reported_credits_total": 0.0,
+            "cash_usd": 0.0, "quota_value_usd": 0.0,
             "swapped": 0, "providers": set(), "models": set(),
         })
         entry["requests"] += 1
@@ -226,10 +250,6 @@ def cost_facts(rows: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
             entry["providers"].add(row["provider"])
         if row.get("served_model"):
             entry["models"].add(row["served_model"])
-        credits_val = _number(row.get("reported_credits"))
-        if credits_val is not None:
-            entry["reported_credits_total"] = round(entry["reported_credits_total"] + credits_val, 6)
-            totals["reported_credits_total"] = round(totals["reported_credits_total"] + credits_val, 6)
         cash, quota = basis["cash_cost_usd"], basis["quota_opportunity_units"]
         if cash is None or quota is None:
             entry["unknown_cost"] += 1
@@ -242,7 +262,9 @@ def cost_facts(rows: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
         if failed:
             totals["failed_cash_usd"] = round(totals["failed_cash_usd"] + cash, 6)
             totals["failed_quota_value_usd"] = round(totals["failed_quota_value_usd"] + quota, 6)
-    for entry in accounts.values():
+    totals.update(_credit_summary(chain.from_iterable(grouped.values())))
+    for key, entry in accounts.items():
+        entry.update(_credit_summary(grouped[key]))
         entry["providers"] = sorted(entry["providers"])
         entry["models"] = sorted(entry["models"])[:8]
         spend = entry["cash_usd"] + entry["quota_value_usd"]
@@ -561,16 +583,12 @@ def correlate_usage(rows: Iterable[Mapping[str, Any]],
 
     for window in windows:
         windows_rows = window.pop("rows")
-        cash = quota = credits_total = 0.0
-        unknown = credit_requests = 0
+        cash = quota = 0.0
+        unknown = 0
         request_ids: list[str] = []
         for row in windows_rows:
             if row.get("request_id"):
                 request_ids.append(str(row["request_id"]))
-            credits_val = _number(row.get("reported_credits"))
-            if credits_val is not None:
-                credits_total += credits_val
-                credit_requests += 1
             basis = cost_basis_values(row)
             if basis["cash_cost_usd"] is None or basis["quota_opportunity_units"] is None:
                 unknown += 1
@@ -582,8 +600,14 @@ def correlate_usage(rows: Iterable[Mapping[str, Any]],
             "unknown_cost_requests": unknown,
             "cash_cost_usd": round(cash, 6),
             "quota_opportunity_units": round(quota, 6),
-            "reported_credits_total": round(credits_total, 6) if credit_requests else None,
-            "credit_requests": credit_requests,
+            **_credit_summary(windows_rows),
+            # A response reference or the legacy time:model key is local
+            # evidence and cannot replace a reported request identity.
+            "credit_identity_matched": bool(windows_rows and window["agent_session_id"]) and all(
+                row.get("session") == window["agent_session_id"] and row.get("account_id")
+                and row.get("provider") and row.get("request_id")
+                and row["request_id"] != f"{row.get('time')}:{row.get('served_model') or ''}"
+                for row in windows_rows),
             "spend_total": round(cash + quota, 6),
             "request_ids": sorted(request_ids),
             "response_refs": sorted(row["response_ref"] for row in windows_rows
@@ -728,15 +752,12 @@ def reconcile_task_settlements(
         unknown_reqs = entry["unknown_cost_requests"]
         cash = entry["cash_cost_usd"] if reqs and unknown_reqs == 0 else None
         quota = entry["quota_opportunity_units"] if reqs and unknown_reqs == 0 else None
-        credits_debit = entry.get("reported_credits_total")
-        zero_tokens = bool(
-            tokens
-            and sum(int(tokens.get(k) or 0) for k in ("input", "cache_read", "cache_write", "output")) == 0
-        )
-        confirmed_zero = bool(
-            (reqs > 0 and unknown_reqs == 0 and cash == 0.0 and quota == 0.0 and (credits_debit in (None, 0.0)) and zero_tokens)
-            or (zero_tokens and not reqs and entry.get("accepted"))
-        )
+        covered = bool(entry.get("coverage_complete") and reqs
+                       and not correlated["ambiguous"] and not correlated["unattributed"])
+        credits_debit = entry["reported_credits_total"] if covered and entry["credit_identity_matched"] else None
+        zero_tokens = bool(tokens and all(tokens.get(k) == 0 for k in
+                                          ("input", "cache_read", "cache_write", "output")))
+        confirmed_zero = zero_tokens and cash == 0.0 and quota == 0.0 and credits_debit == 0.0
         if credits_debit is not None and credits_debit > 0:
             cost_basis = "credit_debit"
         elif cash is not None and cash > 0:
@@ -766,12 +787,11 @@ def reconcile_task_settlements(
             "payg_cash_usd": cash if (cash is not None and cash > 0) else (0.0 if confirmed_zero else None),
             "subscription_quota_usd": quota if (quota is not None and quota > 0) else None,
             "credit_debit": credits_debit,
+            "reported_credits_subtotal": entry["reported_credits_subtotal"],
+            "credit_requests": entry["credit_requests"],
             "list_price_estimate_usd": list_est,
             "cost_basis": cost_basis,
-            "attribution_complete": bool(
-                entry.get("coverage_complete") and reqs > 0 and unknown_reqs == 0
-                and not correlated["ambiguous"] and not correlated["unattributed"]
-            ),
+            "attribution_complete": covered and unknown_reqs == 0,
             "tokens": tokens,
         }
     return {
