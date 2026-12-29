@@ -277,6 +277,11 @@ def cost_facts(rows: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
         round((totals["failed_cash_usd"] + totals["failed_quota_value_usd"]) / totals["spend_total"], 4)
         if totals["spend_total"] else None)
     totals["basis_provenance"] = "magpie_reported_cost"
+    # A conflicting window has no measured zero. Preserve any genuine
+    # subtotal from other, independently priced requests.
+    for bucket in chain((totals,), accounts.values()):
+        if bucket["requests"] and bucket["unknown_cost"] == bucket["requests"]:
+            bucket["cash_usd"] = bucket["quota_value_usd"] = bucket["spend_total"] = None
     return {"totals": totals, "accounts": accounts}
 
 
@@ -394,12 +399,19 @@ def merge_into_cache(rows: Iterable[Mapping[str, Any]], *,
     Deduplicate by request or native response identity. Re-reading an overlapping
     window must not double-count spend. A legacy identity upgrade adds no spend.
     """
+    added, _ = _refresh_cache(rows, path, limit)
+    return added
+
+
+def _refresh_cache(rows: Iterable[Mapping[str, Any]], path: Optional[Path], limit: int) -> tuple[
+        int, dict[tuple[str, str], Mapping[str, Any]]]:
+    """Return the reconciled index before trimming the on-disk history."""
     target = Path(path) if path is not None else default_cache_path()
     previous, _ = _index_requests(_cached_rows(target), for_storage=True)
     known, _ = _index_requests(chain(previous.values(), rows), for_storage=True)
     added = len(known) - len(previous)
     if known == previous:
-        return 0
+        return 0, known
     ordered = sorted(known.values(), key=lambda item: str(item.get("time") or ""))[-limit:]
     target.parent.mkdir(parents=True, exist_ok=True)
     handle, temp_name = tempfile.mkstemp(dir=str(target.parent), suffix=".tmp")
@@ -414,7 +426,21 @@ def merge_into_cache(rows: Iterable[Mapping[str, Any]], *,
         except OSError:
             pass
         raise
-    return added
+    return added, known
+
+
+def _window_rows(rows: Iterable[Mapping[str, Any]], history: Iterable[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    # Reconcile against the other windows, but report only identities in this
+    # export. Do this before the cache cap can evict a touched request.
+    touched, anonymous = _index_requests(rows, for_storage=True)
+    resolved, _ = _index_requests(chain(history, touched.values()))
+    return [resolved[k] if k in resolved else _conflict(row) for k, row in touched.items()] + anonymous
+
+
+def read_usage_window(rows: Iterable[Mapping[str, Any]], *,
+                      cache_path: Optional[Path] = None) -> list[Mapping[str, Any]]:
+    """Read-only counterpart for the cost doctor."""
+    return _window_rows(rows, _cached_rows(cache_path or default_cache_path()))
 
 
 def read_cache(path: Optional[Path] = None) -> list[dict[str, Any]]:
@@ -452,17 +478,26 @@ def ingest(*, last: str = DEFAULT_LAST, timeout: float = DEFAULT_TIMEOUT,
     Returns ``{"available": bool, "reason": str|None, "added": int, "rows": int,
     "facts": {...}}``. Unavailable Magpie is a normal outcome, not an error.
     """
+    summary, _ = ingest_window(last=last, timeout=timeout, cache_path=cache_path, env=env)
+    return summary
+
+
+def ingest_window(*, last: str = DEFAULT_LAST, timeout: float = DEFAULT_TIMEOUT,
+                  cache_path: Optional[Path] = None, env: Mapping[str, str] | None = None
+                  ) -> tuple[dict[str, Any], list[Mapping[str, Any]]]:
+    """Keep normalized rows internal to the report, outside its JSON summary."""
     exe = magpie_executable(env)
     if exe is None:
         return {"available": False, "reason": "magpie_executable_not_configured",
-                "added": 0, "rows": 0, "facts": cost_facts([])}
+                "added": 0, "rows": 0, "facts": cost_facts([])}, []
     rows = read_usage(exe, last=last, timeout=timeout)
     if not rows:
         return {"available": False, "reason": "no_usage_rows", "added": 0, "rows": 0,
-                "facts": cost_facts([])}
-    added = merge_into_cache(rows, path=cache_path)
+                "facts": cost_facts([])}, []
+    added, merged = _refresh_cache(rows, cache_path, CACHE_LIMIT)
+    current = _window_rows(rows, merged.values())
     return {"available": True, "reason": None, "added": added, "rows": len(rows),
-            "facts": cost_facts(rows), "cache_rows": len(read_cache(cache_path))}
+            "facts": cost_facts(current), "cache_rows": min(len(merged), CACHE_LIMIT)}, current
 
 
 def main(argv: Optional[list[str]] = None) -> int:

@@ -113,7 +113,9 @@ def test_cost_facts_separate_accounts_and_expose_failed_spend():
 def test_unpriced_rows_are_counted_as_unknown_not_free():
     facts = cost_facts(parse_usage_csv(_csv(UNPRICED_ROW)))
     assert facts["totals"]["unknown_cost"] == 1
-    assert facts["totals"]["spend_total"] == 0.0
+    assert facts["totals"]["spend_total"] is None
+    assert facts["totals"]["cash_usd"] is None
+    assert facts["totals"]["quota_value_usd"] is None
     assert facts["totals"]["failed_cost_share"] is None
 
 

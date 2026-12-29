@@ -37,7 +37,7 @@ from sqlite3 import Row
 from typing import Any, Mapping, Optional
 
 from .magpie_usage_ingest import (
-    attempts_from_store, correlate_usage, economics_runs, ingest, read_cache,
+    attempts_from_store, correlate_usage, economics_runs, ingest_window, read_cache, read_usage_window,
 )
 from .orchestration_selector import (
     COST_BASIS_FIELDS, all_in_economics, cost_per_accepted_change,
@@ -212,8 +212,7 @@ def run_report(*, last: str = "6h", cache_path: Optional[Path] = None,
     if from_cache:
         rows = read_cache(cache_path)
     else:
-        refresh = ingest(last=last, cache_path=cache_path)
-        rows = read_cache(cache_path)
+        refresh, rows = ingest_window(last=last, cache_path=cache_path)
     report = build_cost_report(_make_task_store(None), rows, limit=limit)
     report["ingest"] = {"available": refresh.get("available"), "reason": refresh.get("reason"),
                         "added": refresh.get("added"), "source": "cache" if from_cache else "cli"}
@@ -390,7 +389,7 @@ def run_doctor(*, last: str = "6h", limit: int = 200) -> dict[str, Any]:
             status = fetch_magpie_snapshot().get("status")
         except Exception:  # noqa: BLE001 - reachability is one of the checks
             status = "unavailable"
-    rows = read_usage(exe, last=last) if exe is not None else []
+    rows = read_usage_window(read_usage(exe, last=last)) if exe is not None else []
     store = _make_task_store(None)
     attempts = attempts_from_store(store, limit=limit)
     correlated = correlate_usage(rows, attempts)

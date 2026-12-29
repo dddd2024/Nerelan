@@ -357,3 +357,64 @@ def test_console_cannot_present_unknown_cost_subtotals_as_free(monkeypatch, caps
     assert usage.main([]) == 0
     present = capsys.readouterr().out
     assert "quota_value=$0.1" in present and "reported_credits=0.0" in present
+
+
+@pytest.mark.parametrize("first,second", [(2, 0), (0, 2)])
+def test_ingest_reports_current_identities_after_cache_reconciliation(tmp_path, monkeypatch, capsys, first, second):
+    from reverse_agent.platform_v1 import cost_report, magpie_usage_ingest as usage
+
+    monkeypatch.setenv("REVERSE_AGENT_RUNTIME_DIR", str(tmp_path))
+    monkeypatch.setenv("REVERSE_AGENT_TASK_DB_PATH", str(tmp_path / "tasks.sqlite3"))
+    monkeypatch.setattr(usage, "magpie_executable", lambda *_: tmp_path / "unused")
+    rows = []
+    monkeypatch.setattr(usage, "read_usage", lambda *args, **kwargs: list(rows))
+
+    def charge(rid, amount):
+        return dict(_native("", rid=rid, output=0), provider="openai", account_id="acct_x",
+                    billing_class="subscription", reported_cost_usd=amount, reported_credits=amount)
+
+    rows[:] = [charge("old", 9), charge("r", first)]
+    assert usage.ingest()["facts"]["totals"]["spend_total"] == 9 + first
+    rows[:] = [charge("r", second)]
+    for _ in range(2):
+        assert usage.main(["--json"]) == 0
+        result = json.loads(capsys.readouterr().out)
+        assert result["added"] == 0 and result["cache_rows"] == 2
+        totals = result["facts"]["totals"]
+        assert totals["requests"] == totals["unknown_cost"] == 1
+        assert totals["reported_credits_total"] is None
+        assert totals["spend_total"] is None
+        assert usage.main([]) == 0
+        output = capsys.readouterr().out
+        assert "quota_value=UNKNOWN" in output and "reported_credits=UNKNOWN" in output
+    assert cost_report.run_report()["window"]["requests"] == 1
+    assert cost_report.run_report(from_cache=True)["window"]["requests"] == 2
+    rows.append(charge("new", 3))
+    current = usage.ingest()["facts"]["totals"]
+    assert (current["requests"], current["spend_total"], current["unknown_cost"]) == (2, 3, 1)
+    assert current["reported_credits_subtotal"] == 3 and current["reported_credits_total"] is None
+    all_rows = cost_facts(read_cache())["totals"]
+    assert (all_rows["requests"], all_rows["spend_total"], all_rows["unknown_cost"]) == (3, 12, 1)
+    rows.clear()
+    assert cost_report.run_report()["window"]["requests"] == 0
+
+
+def test_window_conflict_is_checked_before_cache_eviction_and_doctor_never_writes(tmp_path, monkeypatch):
+    from reverse_agent.platform_v1 import magpie_usage_ingest as usage
+
+    path = tmp_path / "usage.jsonl"
+    original = dict(_native("", rid="r"), reported_credits=2)
+    older = dict(original, reported_credits=0, reported_cost_usd=0)
+    newer = dict(original, request_id="other", time="2026-11-04T14:00:00Z")
+    merge_into_cache([original, newer], path=path)
+    before = path.read_bytes()
+    snapshot = usage.read_usage_window(iter([older]), cache_path=path)
+    assert len(snapshot) == 1 and snapshot[0]["usage_conflict"]
+    assert before == path.read_bytes()
+    monkeypatch.setattr(usage, "CACHE_LIMIT", 1)
+    monkeypatch.setattr(usage, "magpie_executable", lambda *_: tmp_path / "unused")
+    monkeypatch.setattr(usage, "read_usage", lambda *args, **kwargs: [older])
+    report, observed = usage.ingest_window(cache_path=path)
+    assert observed == snapshot
+    assert report["facts"]["totals"]["unknown_cost"] == 1
+    assert read_cache(path) == [newer]
