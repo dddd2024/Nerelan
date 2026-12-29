@@ -326,6 +326,33 @@ class UsageObservation:
             raise TaskStoreError("usage_observation_digest_mismatch")
 
 
+USAGE_COUNTERS = ("input_units", "cache_read_units", "cache_write_units", "output_units", "reasoning_units")
+
+
+def reported_usage_cost(row: Mapping[str, Any]) -> int | None:
+    """Old OpenCode proxy rows used zero even when the price was unavailable."""
+    status, cost = row.get("status"), row.get("cost_micro_units")
+    if status not in {"OBSERVED", "PARTIAL"} or type(cost) is not int or cost < 0:
+        return None
+    if cost == 0 and row.get("source_kind") in {"assistant_message", "step_finish"}:
+        if status != "OBSERVED" or any(type(row.get(k)) is not int or row[k] != 0 for k in USAGE_COUNTERS):
+            return None
+    return cost
+
+
+@dataclass(frozen=True)
+class ReportSelection:
+    rows: tuple[UsageObservation, ...]
+    unresolved: set[str]
+    disputed_prices: set[str]
+    partial_fees: int
+
+
+def _covers_counts(total: UsageObservation, details: Sequence[UsageObservation]) -> bool:
+    return (total.status == "OBSERVED" and all(r.status == "OBSERVED" for r in details)
+            and all(sum(getattr(r, k) for r in details) == getattr(total, k) for k in USAGE_COUNTERS))
+
+
 def _usage_payload_digest(*, observation_id: str, execution_id: str, role: str, model_id: str,
                           provider_id: str, source_kind: str, source_id: str, status: str,
                           input_units: int | None, output_units: int | None, reasoning_units: int | None,
@@ -1649,36 +1676,111 @@ class TaskStore(TaskStoreDurableMixin):
             ).fetchall()
             return tuple(self._row_to_usage_observation(row) for row in rows)
 
+    def select_report_usage(self, observations: Sequence[UsageObservation]) -> ReportSelection:
+        """Keep quantity, price and claim evidence separate when replacing details by a total."""
+        groups: dict[tuple[str, str], list[UsageObservation]] = {}
+        for row in observations:
+            groups.setdefault((row.task_id, row.execution_id), []).append(row)
+        excluded: set[str] = set()
+        unresolved: set[str] = set()
+        disputed_prices: set[str] = set()
+        partial_fees = 0
+        for group in groups.values():
+            local = [r for r in group if r.source_kind in {"assistant_message", "step_finish"}]
+            step_fees: dict[str, int] = {}
+            complete_steps: set[str] = set()
+            if {r.source_kind for r in local} == {"assistant_message", "step_finish"}:
+                from .usage_ledger import accounting_rows
+
+                # Parts and the whole message can arrive in separate writes.
+                selected = accounting_rows(self, [vars(r) for r in local], {})
+                kept = {r["id"] for r in selected}
+                replaced: dict[tuple[str, str], list[UsageObservation]] = {}
+                for r in local:
+                    if r.id not in kept:
+                        excluded.add(r.id)
+                        replaced.setdefault((r.role, r.source_id.rpartition(":")[0]), []).append(r)
+                local = [r for r in local if r.id in kept]
+                # When both survived, the message was incomplete or its zero
+                # contradicted a positive step. Count only the step subtotal.
+                parts = {(r.role, r.source_id.rpartition(":")[0]) for r in local
+                         if r.source_kind == "step_finish" and r.status != "UNKNOWN"}
+                unresolved.update(r.id for r in local if r.source_kind == "assistant_message"
+                                  and (r.role, r.source_id) in parts)
+                for message in local:
+                    steps = replaced.get((message.role, message.source_id))
+                    if not steps or message.source_kind != "assistant_message":
+                        continue
+                    values = [price for step in steps if (price := reported_usage_cost(vars(step))) is not None]
+                    if not values:
+                        continue
+                    subtotal = sum(values)
+                    complete = len(values) == len(steps) and _covers_counts(message, steps)
+                    charge = reported_usage_cost(vars(message))
+                    if charge is None:
+                        step_fees[message.id] = subtotal
+                        partial_fees += subtotal
+                        if complete:
+                            complete_steps.add(message.id)
+                    elif subtotal > charge or (complete and subtotal != charge):
+                        disputed_prices.add(message.id)
+            gateways = [r for r in group if r.role == "executor" and r.source_kind == "magpie_measured"]
+            if not gateways:
+                continue
+            native = [r for r in group if r.role == "executor" and r.source_kind == "native_summary"]
+            if native:
+                # A reused native session does not identify the request.
+                unresolved.update(r.id for r in [*native, *gateways])
+                continue
+            if not local:
+                continue
+            from .real_settlement import gateway_receipt_roles
+
+            gateway = gateways[0]
+            roles = gateway_receipt_roles(self, vars(gateway), [vars(r) for r in local]) if len(gateways) == 1 else set()
+            covered = [r for r in local if r.role in roles]
+            if roles == {"executor"} and not covered and all(r.role == "reviewer" for r in local):
+                continue  # Only an independent review is beside the executor receipt.
+            # A later message does not change the claim that produced its parts.
+            claims = {(r.window_id, r.claim_epoch) for r in group if r.window_id and
+                      (r is gateway or (r.role in roles and r.source_kind in {"assistant_message", "step_finish"}))}
+            prices = [price for r in covered if (price := reported_usage_cost(vars(r))) is not None]
+            known = sum(prices) + sum(step_fees.get(r.id, 0) for r in covered)
+            complete = len(prices) + sum(r.id in complete_steps for r in covered) == len(covered)
+            price = reported_usage_cost(vars(gateway))
+            price_conflict = price is not None and (known > price or (complete and known != price))
+            if (covered and roles == {r.role for r in covered}
+                    and all(r.role in roles or (roles == {"executor"} and r.role == "reviewer") for r in local)
+                    and len(claims) <= 1 and not price_conflict
+                    and all(r.id not in unresolved and r.id not in disputed_prices for r in covered)
+                    and _covers_counts(gateway, covered)):
+                # Supplement the subtotal without reallocating any gateway price to a role.
+                excluded.add(gateway.id)
+                if price is not None:
+                    partial_fees += price - known
+            else:
+                unresolved.update(r.id for r in gateways)
+        return ReportSelection(tuple(r for r in observations if r.id not in excluded), unresolved,
+                               disputed_prices, partial_fees)
+
     def usage_summary(self, task_id: str, *, separate_overlapping_sources: bool = False) -> dict[str, Any]:
-        observations = self.list_usage_observations(task_id)
         if separate_overlapping_sources:
-            # An execution ID names a run, not a provider request. A gateway
-            # aggregate may include requests from a reused native session.
-            # Retain both observations without asserting an additive total.
-            native = {
-                o.execution_id for o in observations
-                if o.source_kind == "native_summary" and o.role == "executor"
-            }
-            gateway = {
-                o.execution_id for o in observations
-                if o.source_kind == "magpie_measured" and o.role == "executor"
-            }
-            overlap = native & gateway
-            if overlap:
+            with self._lock:
+                selection = self.select_report_usage(self.list_usage_observations(task_id))
+            observations, unresolved = selection.rows, selection.unresolved
+            masked = frozenset(o.id for o in observations if o.id in unresolved and o.source_kind == "assistant_message")
+            if unresolved - masked:
                 groups: dict[str, list[UsageObservation]] = {
                     "native_summary": [], "magpie_measured": [], "other": [],
                 }
                 for o in observations:
-                    source = (
-                        o.source_kind if o.execution_id in overlap and o.role == "executor"
-                        and o.source_kind in {"native_summary", "magpie_measured"} else "other"
-                    )
+                    source = o.source_kind if o.id in unresolved and o.id not in masked else "other"
                     groups[source].append(o)
                 sources = []
                 for source, rows in groups.items():
                     if not rows:
                         continue
-                    breakdown = self._summarize_usage_observations(rows)
+                    breakdown = self._summarize_usage_observations(rows, masked, selection if source == "other" else None)
                     # Top-level provenance is an existing wire field. Source
                     # breakdowns need only quantities and roles, not more IDs.
                     breakdown.pop("provenance_ids")
@@ -1701,10 +1803,14 @@ class TaskStore(TaskStoreDurableMixin):
                     "per_role": [],
                     "unreconciled_sources": sources,
                 }
-        return self._summarize_usage_observations(observations)
+            return self._summarize_usage_observations(observations, masked, selection)
+        return self._summarize_usage_observations(self.list_usage_observations(task_id))
 
     @staticmethod
-    def _summarize_usage_observations(observations: Sequence[UsageObservation]) -> dict[str, Any]:
+    def _summarize_usage_observations(
+        observations: Sequence[UsageObservation], masked: frozenset[str] = frozenset(),
+        selection: ReportSelection | None = None,
+    ) -> dict[str, Any]:
         totals = {
             "input_units": 0,
             "output_units": 0,
@@ -1729,14 +1835,14 @@ class TaskStore(TaskStoreDurableMixin):
             )
             role_totals["observation_count"] += 1
             role_totals["provenance_ids"].append(observation.id)
-            if observation.status != "OBSERVED":
+            if observation.status != "OBSERVED" or observation.id in masked:
                 unknown += 1
                 role_totals["unknown_observation_count"] += 1
-                if observation.status == "UNKNOWN":
+                if observation.status == "UNKNOWN" or observation.id in masked:
                     continue
             # Proxy zero on token traffic is not confirmed cash. Missing
             # counters must not be promoted to measured zero either.
-            cost = observation.cost_micro_units
+            cost = (None if selection and observation.id in selection.disputed_prices else observation.cost_micro_units)
             if cost is not None and (
                 cost > 0 or (
                     cost == 0 and observation.status == "OBSERVED"
@@ -1746,12 +1852,15 @@ class TaskStore(TaskStoreDurableMixin):
             ):
                 known_costs += 1
             for key in totals:
-                value = int(getattr(observation, key) or 0)
+                value = int((cost if key == "cost_micro_units" else getattr(observation, key)) or 0)
                 totals[key] += value
                 role_totals[key] += value
+        partial_fees = selection.partial_fees if selection else 0
+        totals["cost_micro_units"] += partial_fees
         return {
             "status": "USAGE_UNKNOWN" if unknown or not observations else "OBSERVED",
             "cost_coverage": (
+                "partial" if partial_fees else
                 "unknown" if not known_costs else
                 "observed" if not unknown and known_costs == len(observations) else
                 "partial"
