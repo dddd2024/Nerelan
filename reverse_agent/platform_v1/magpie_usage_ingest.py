@@ -1094,7 +1094,7 @@ def reconcile_task_settlements(
     cost dimensions (``confirmed_zero``, ``payg_cash_usd``, ``subscription_quota_usd``,
     ``credit_debit``, ``list_price_estimate_usd``).
     """
-    from .usage_ledger import task_usage_snapshot
+    from .usage_ledger import _has_task_subtotal, task_usage_snapshot
     from ..model_access import pricing
 
     attempts = attempts_from_store(store, limit=limit)
@@ -1128,7 +1128,9 @@ def reconcile_task_settlements(
                                           ("input", "cache_read", "cache_write", "output")))
         # This CSV join covers the executor's session only. A separate reviewer
         # or an unresolved observation cannot be settled by its zero receipt.
-        executor_only = all(r["role"] == "executor" and r["status"] == "OBSERVED"
+        # Native CLIs also use PARTIAL for an observed input/output pair
+        # missing an optional breakdown. The gateway can still report credits.
+        executor_only = all(r["role"] == "executor" and _has_task_subtotal(r)
                             and not (zero_tokens and (r["cost_micro_units"] or 0) > 0) for r in obs_rows)
         covered = bool(executor_only and entry.get("coverage_complete") and reqs and entry["recorded_request_tokens"]
                        and not (zero_tokens and entry["nonzero_request_tokens"])

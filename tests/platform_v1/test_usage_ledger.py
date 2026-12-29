@@ -714,3 +714,38 @@ def test_completion_usage_survives_other_evidence_on_the_same_task(extra):
         assert reconcile_task_settlements(store, [])["tasks"][task.id]["list_price_estimate_usd"] is None
     finally:
         store._conn.close()
+
+
+@pytest.mark.parametrize("executor", ["codex", "claude_code"])
+@pytest.mark.parametrize("status,kind,output,accepted", [
+    ("OBSERVED", "native_summary", 2, True),
+    ("PARTIAL", "native_summary", 2, True),
+    ("PARTIAL", "native_summary", None, False),
+    ("PARTIAL", "step_finish", 2, False),
+])
+def test_bound_credits_survive_a_native_summary_missing_optional_counters(executor, status, kind, output, accepted):
+    from reverse_agent.platform_v1.magpie_usage_ingest import parse_usage_csv, reconcile_task_settlements
+
+    store = TaskStore(":memory:")
+    try:
+        task = _task(store, "binding", executor, completed={"agent_session_id": "s"})
+        optional = 0 if status == "OBSERVED" else None
+        _observe(store, task, "local", kind, status=status, input_units=10, output_units=output,
+                 cache_read_units=0, cache_write_units=optional, reasoning_units=optional)
+        agent = "codex" if executor == "codex" else "claude"
+        receipt, = parse_usage_csv(
+            "time,request_id,provider,provider_account,session,agent,served_model,input_tokens,output_tokens,cost_usd,credits\n"
+            f"2026-12-01T13:00:00Z,r1,gateway,fixture,s,{agent},fixture-model,10,2,0.1,1.25\n")
+
+        def settle(row, coverage=(0, 2e9)):
+            return reconcile_task_settlements(store, [row], coverage_window=coverage)["tasks"][task.id]
+
+        result = settle(receipt)
+        assert result["reported_credits_subtotal"] == 1.25 and not result["confirmed_zero"]
+        assert result["credit_debit"] == (1.25 if accepted else None)
+        assert result["attribution_complete"] is accepted
+        for uncertain in (settle(receipt, None), settle(dict(receipt, provider="session-unknown")),
+                          settle(dict(receipt, account_id=None))):
+            assert uncertain["credit_debit"] is None and not uncertain["confirmed_zero"]
+    finally:
+        store._conn.close()
