@@ -1,4 +1,4 @@
-import { fireEvent, screen } from "@testing-library/react";
+import { act, fireEvent, screen } from "@testing-library/react";
 import { Link, useLocation, useNavigate } from "react-router";
 import { expect, it, vi } from "vitest";
 import { AppShell } from "@/components/app-shell";
@@ -76,4 +76,82 @@ it("does not manage scroll on task detail or unrelated pages", () => {
   scrollTo(275);
   back();
   expect(outlet.scrollTop).toBe(275);
+});
+
+// A hidden retry inside collapsed project history is not a keyboard target.
+function PendingNavigationFixture() {
+  const location = useLocation();
+  return <>
+    <NavigationFixture />
+    {location.pathname === "/tasks" ? <>
+      <button type="button">Refresh versions</button>
+      <details data-testid="project-task-history">
+        <summary>Project history</summary>
+        <div data-testid="task-inbox" data-task-list-layout-incomplete>
+          <div data-testid="error-state"><button type="button">Retry project history</button></div>
+        </div>
+      </details>
+    </> : null}
+  </>;
+}
+
+it("cancels a pending restore when Tab is not reaching the hidden retry", async () => {
+  renderWithProviders(<AppShell><PendingNavigationFixture /></AppShell>, { initialEntries: [project] });
+  const outlet = screen.getByTestId("workspace-outlet");
+  let height = 4600;
+  Object.defineProperties(outlet, { clientHeight: { value: 600 }, scrollHeight: { get: () => height } });
+  outlet.scrollTop = 1974;
+  fireEvent.scroll(outlet);
+  fireEvent.click(screen.getByRole("link", { name: "Task one" }));
+  outlet.scrollTop = 0;
+  height = 1000;
+  fireEvent.click(screen.getByRole("button", { name: "Back" }));
+  expect(screen.getByTestId("current-entry")).toHaveTextContent(project);
+  const refresh = screen.getByRole("button", { name: "Refresh versions" });
+  refresh.focus();
+  fireEvent.keyDown(refresh, { key: "Tab" });
+  // Complete the delayed visible layout without opening the hidden history.
+  height = 4600;
+  await act(async () => {
+    const marker = document.createElement("span");
+    outlet.appendChild(marker);
+    await Promise.resolve();
+    marker.remove();
+  });
+  expect(outlet.scrollTop).toBe(0);
+});
+
+
+it.each([true, false])("retains a pending restore only when Tab reaches the visible retry: %s", async (reachesRetry) => {
+  renderWithProviders(<AppShell><PendingNavigationFixture /></AppShell>, { initialEntries: [project] });
+  const outlet = screen.getByTestId("workspace-outlet");
+  let height = 4600;
+  Object.defineProperties(outlet, { clientHeight: { value: 600 }, scrollHeight: { get: () => height } });
+  const history = screen.getByTestId("project-task-history") as HTMLDetailsElement;
+  history.open = true;
+  fireEvent(history, new Event("toggle"));
+  outlet.scrollTop = 1974;
+  fireEvent.scroll(outlet);
+  fireEvent.click(screen.getByRole("link", { name: "Task one" }));
+  outlet.scrollTop = 0;
+  height = 1000;
+  fireEvent.click(screen.getByRole("button", { name: "Back" }));
+  const currentHistory = screen.getByTestId("project-task-history") as HTMLDetailsElement;
+  expect(currentHistory.open).toBe(true);
+  const start = currentHistory.querySelector("summary")!;
+  start.focus();
+  fireEvent.keyDown(start, { key: "Tab" });
+  const target = reachesRetry
+    ? screen.getByRole("button", { name: "Retry project history" })
+    : screen.getByRole("button", { name: "Refresh versions" });
+  target.focus();
+  height = 4600;
+  await act(async () => {
+    screen.getByTestId("task-inbox").removeAttribute("data-task-list-layout-incomplete");
+    const marker = document.createElement("span");
+    outlet.appendChild(marker);
+    await Promise.resolve();
+    marker.remove();
+  });
+  expect(outlet.scrollTop).toBe(reachesRetry ? 1974 : 0);
 });

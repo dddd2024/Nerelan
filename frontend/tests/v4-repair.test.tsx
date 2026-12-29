@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { fireEvent, screen, within } from "@testing-library/react";
+import { screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { renderWithProviders } from "./test-utils";
 import { AppShell } from "@/components/app-shell";
@@ -284,80 +284,53 @@ describe("Task detail — policy editor reachability", () => {
   );
 });
 
-describe("Task detail — accessible resize separator", () => {
-  it("exposes separator semantics and updates the real panel width", async () => {
+describe("Task detail — accessible desktop work thread", () => {
+  it("uses exactly one roving tab stop and mounts only the active section", async () => {
     mockMatchMedia(true);
     const user = userEvent.setup();
-    renderWithProviders(
-      <TaskDetail task={FIXTURE_TASK} isLoading={false} isError={false} />,
-    );
-
-    const handle = screen.getByTestId("resize-handle");
-    const leftPanel = screen.getByTestId("desktop-left-panel");
-    expect(handle).toHaveAttribute("role", "slider");
-    expect(handle).toHaveAttribute("aria-orientation", "vertical");
-    expect(handle).toHaveAttribute("aria-valuenow", "55");
-    expect(leftPanel).toHaveStyle({ width: "55%" });
-
-    handle.focus();
+    renderWithProviders(<TaskDetail task={FIXTURE_TASK} isLoading={false} isError={false} />);
+    const first = screen.getByTestId("desktop-pane-activity");
+    first.focus();
+    await user.keyboard("{ArrowLeft}");
+    const last = screen.getByTestId("right-tab-authority");
+    expect(last).toHaveFocus();
+    expect(last).toHaveAttribute("aria-selected", "true");
+    expect(first).toHaveAttribute("tabindex", "-1");
+    expect(screen.queryByTestId("activity-stream")).not.toBeInTheDocument();
+    expect(screen.getAllByRole("tab").filter(x => x.tabIndex === 0)).toHaveLength(1);
     await user.keyboard("{ArrowRight}");
-
-    expect(handle).toHaveAttribute("aria-valuenow", "60");
-    expect(leftPanel).toHaveStyle({ width: "60%" });
+    expect(first).toHaveFocus();
+    expect(screen.getByTestId("activity-stream")).toBeInTheDocument();
   });
 
-  it("supports Home and End while preserving the 30–80 bounds", async () => {
+  it("supports Home/End and preserves accessible tab-panel identity", async () => {
     mockMatchMedia(true);
     const user = userEvent.setup();
-    renderWithProviders(
-      <TaskDetail task={FIXTURE_TASK} isLoading={false} isError={false} />,
-    );
-
-    const handle = screen.getByTestId("resize-handle");
-    const leftPanel = screen.getByTestId("desktop-left-panel");
-    handle.focus();
-    await user.keyboard("{Home}{ArrowLeft}");
-    expect(handle).toHaveAttribute("aria-valuenow", "30");
-    expect(leftPanel).toHaveStyle({ width: "30%" });
-
-    await user.keyboard("{End}{ArrowRight}");
-    expect(handle).toHaveAttribute("aria-valuenow", "80");
-    expect(leftPanel).toHaveStyle({ width: "80%" });
+    renderWithProviders(<TaskDetail task={FIXTURE_TASK} isLoading={false} isError={false} />);
+    const first = screen.getByTestId("desktop-pane-activity");
+    first.focus();
+    await user.keyboard("{End}");
+    const last = screen.getByTestId("right-tab-authority");
+    expect(last).toHaveFocus();
+    expect(screen.getByRole("tabpanel")).toHaveAttribute("id", last.getAttribute("aria-controls"));
+    await user.keyboard("{Home}");
+    expect(first).toHaveFocus();
+    expect(screen.getByRole("tabpanel")).toHaveAttribute("aria-labelledby", first.id);
   });
 
-  it("calculates pointer resizing against the full split container", () => {
+  it("restores each tab's reading position without mounting inactive panels", async () => {
     mockMatchMedia(true);
-    renderWithProviders(
-      <TaskDetail task={FIXTURE_TASK} isLoading={false} isError={false} />,
-    );
-
-    const split = screen.getByTestId("desktop-split-container");
-    Object.defineProperty(split, "getBoundingClientRect", {
-      configurable: true,
-      value: () => ({
-        x: 0,
-        y: 0,
-        left: 0,
-        top: 0,
-        right: 1000,
-        bottom: 600,
-        width: 1000,
-        height: 600,
-        toJSON: () => ({}),
-      }),
-    });
-
-    fireEvent.mouseDown(screen.getByTestId("resize-handle-container"));
-    fireEvent.mouseMove(document, { clientX: 700 });
-    fireEvent.mouseUp(document);
-
-    expect(screen.getByTestId("resize-handle")).toHaveAttribute(
-      "aria-valuenow",
-      "70",
-    );
-    expect(screen.getByTestId("desktop-left-panel")).toHaveStyle({
-      width: "70%",
-    });
+    const user = userEvent.setup();
+    renderWithProviders(<TaskDetail task={FIXTURE_TASK} isLoading={false} isError={false} />);
+    const scroll = screen.getByTestId("work-thread-scroll");
+    scroll.scrollTop = 380;
+    await user.click(screen.getByTestId("right-tab-changes"));
+    expect(scroll.scrollTop).toBe(0);
+    scroll.scrollTop = 120;
+    await user.click(screen.getByTestId("desktop-pane-activity"));
+    expect(scroll.scrollTop).toBe(380);
+    await user.click(screen.getByTestId("right-tab-changes"));
+    expect(scroll.scrollTop).toBe(120);
   });
 });
 

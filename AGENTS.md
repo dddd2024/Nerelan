@@ -1,10 +1,12 @@
 # AGENTS.md
 
-Working rules for `dddd2024/Nerelan` under Governance v2.1. Read [PRODUCT.md](PRODUCT.md) for the current outcome, then only the [reference](docs/agents/governance-reference.md) sections needed for your action.
+Working rules for `dddd2024/Nerelan` under Governance v2.1. Start with [CURRENT.md](CURRENT.md) for progress, evidence and the next decision. Read [PRODUCT.md](PRODUCT.md) for the goal and acceptance criteria, then only the [reference](docs/agents/governance-reference.md) sections needed for your action.
+
+Check the working directory, branch, pending edits and current upstream before acting. If the checkout is stale or conflicted, preserve it and use a clean checkout of the current main for new work. A handoff gives context only. Follow the Owner's latest scope, including pauses. When a result changes what the next agent should do, replace the relevant lines of CURRENT.md and link the evidence. Keep it short.
 
 ## Repository purpose
 
-Help people with little development experience describe a need, try the actual software, keep a verified version and change it later. Preserve their data, budget and control over scope. Owner decision 2026-12-16 prioritizes one complete desktop task in an independent local Git project. Establish the baseline before fixing it. Measure user effort, failed attempts and delivery, never activity counts.
+Help people with little development experience describe a need, try the software, keep a verified version and change it later. Preserve their data, budget and control over scope. For the same accepted result, aim to use less scarce quota than direct Codex and reduce rework and human intervention. Count failed attempts too. Prefer a reusable local tool or one native agent with real checks.
 
 - Identify the user-visible blocker and the observation that would prove it fixed. Prefer removing duplication and reusing native agents, Git, existing checks and the single TaskStore. Keep one ordinary path. Explain consequential choices in the user's terms.
 - Freeze expansion of agent teams, routing and account learning, research/remote jobs, automated landing and conflict repair, plugins, governance and unrelated infrastructure. Keep existing consumers working. Isolate experiments from running research, its queues, data, accounts and quotas. No restart or migration for a baseline.

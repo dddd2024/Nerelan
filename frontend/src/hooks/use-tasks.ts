@@ -1,3 +1,4 @@
+import { isCredentialError } from "@/lib/http-errors";
 import { functionalTestStatus, normalizeFunctionalValidation } from "@/lib/functional-validation";
 import { linkedGoalId } from "@/lib/task-project";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -7,8 +8,10 @@ import {
   fetchTask,
   fetchTaskEvents,
   fetchTasks,
+  TaskListReadError,
+  normalizeTaskActivity,
 } from "@/lib/task-client";
-import type { ActivityEvent, ActivityEventType, ChangedFile, EvidenceItem, PolicyContract, Task } from "@/types";
+import type { ChangedFile, EvidenceItem, PolicyContract, Task } from "@/types";
 
 export interface CreateTaskInput {
   title: string;
@@ -42,30 +45,6 @@ const EMPTY_TASK: Task = {
 
 type UnknownEvent = Record<string, unknown> | undefined;
 type UnknownArray = Array<UnknownEvent>;
-
-function _activityType(
-  value: unknown,
-  fallback: ActivityEventType,
-): ActivityEventType {
-  if (typeof value !== "string") return fallback;
-  if (value in {
-    DISCOVERED: 0,
-    VALIDATED: 0,
-    WORKSPACE_READY: 0,
-    EXECUTOR_RUNNING: 0,
-    EXECUTOR_PROGRESS: 0,
-    EXECUTOR_COMPLETED: 0,
-    EXECUTOR_FINISHED: 0,
-    LOCAL_VALIDATED: 0,
-    LINE_ENDINGS_NORMALIZED: 0,
-    COMMITTED: 0,
-    PUSHED: 0,
-    DRAFT_PR_OPEN: 0,
-    WORKFLOWS_OBSERVED: 0,
-    READY_FOR_HUMAN: 0,
-  }) return value as ActivityEventType;
-  return fallback;
-}
 
 function _state(v: unknown, fallback: Task["state"]): Task["state"] {
   if (typeof v === "string" && (v in {
@@ -128,31 +107,6 @@ function _workflowStatus(v: unknown): Task["workflowStatus"] {
     UNKNOWN: 0,
   })) return v as Task["workflowStatus"];
   return "UNKNOWN";
-}
-
-function _toActivity(event: UnknownEvent, fallbackType: ActivityEventType): ActivityEvent {
-  if (!event)
-    return {
-      id: "",
-      type: fallbackType,
-      timestamp: "",
-      title: "",
-      description: "",
-      expanded: false,
-    };
-  return {
-    id: String(event.id ?? ""),
-    type: _activityType(event.type, fallbackType),
-    timestamp: String((event as { timestamp?: string }).timestamp ?? ""),
-    title: String((event as { title?: string }).title ?? ""),
-    description: String((event as { description?: string }).description ?? ""),
-    rawLog: String(
-      (event as { rawLog?: string; raw_log?: string }).rawLog ??
-        (event as { rawLog?: string; raw_log?: string }).raw_log ??
-        "",
-    ),
-    expanded: false,
-  };
 }
 
 function _toChangedFile(file: UnknownEvent): ChangedFile {
@@ -235,7 +189,7 @@ function _toTask(raw: Record<string, unknown> | undefined): Task {
       (String(source.bindingRef ?? raw.binding_ref ?? "") ||
         undefined) as Task["bindingRef"],
     branch: String(source.branch ?? raw.branch ?? (source.id ?? raw.id ?? "")),
-    activity: activity.map((e, _i) => _toActivity(e, "EXECUTOR_FINISHED")),
+    activity: normalizeTaskActivity(activity),
     changes: changes.map(_toChangedFile),
     evidence: evidence.map(_toEvidence),
     authorityStatus: _authority(
@@ -278,7 +232,9 @@ export function useTasks({ watch = false }: { watch?: boolean } = {}) {
     refetchIntervalInBackground: false,
     refetchOnWindowFocus: true,
     refetchOnReconnect: true,
-    retry: 1,
+    // A credential refusal must not be masked by a later temporary error.
+    retry: (count, error) => count < 1 &&
+      !(error instanceof TaskListReadError && isCredentialError(error.status)),
   });
 }
 

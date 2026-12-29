@@ -4,7 +4,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Check [PRODUCT.md](https://github.com/dddd2024/Nerelan/blob/main/PRODUCT.md) for priorities and [AGENTS.md](https://github.com/dddd2024/Nerelan/blob/main/AGENTS.md) for authorization. Filing a request grants no permissions.
+        Check [CURRENT.md](https://github.com/dddd2024/Nerelan/blob/main/CURRENT.md) for work already done, [PRODUCT.md](https://github.com/dddd2024/Nerelan/blob/main/PRODUCT.md) for priorities and [AGENTS.md](https://github.com/dddd2024/Nerelan/blob/main/AGENTS.md) for authorization. Filing a request grants no permissions.
   - type: textarea
     id: problem
     attributes:

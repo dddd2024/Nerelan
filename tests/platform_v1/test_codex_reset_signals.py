@@ -146,6 +146,155 @@ def test_market_offers_are_discovered_without_affecting_reset_signals():
     assert routing_signal(report, now=NOW)["state"] == "UNKNOWN"
 
 
+@pytest.mark.parametrize("name", [
+    "GPT-6.3 Astra",
+    "GPT\u20116.3\u202fAstra",
+    "GPT\u20106.3\u00a0Astra",
+    "GPT\u20136.3 Astra",
+])
+def test_offer_known_model_accepts_typographic_separators_without_changing_evidence(name):
+    from reverse_agent.model_access.codex_reset_signals import routing_signal
+
+    post = item(1, f"{name} has 3x the usage on paid plans.")
+    report = parse_feed(feed(post), now=NOW)
+    offer, = report.offer_leads
+    assert offer.models_mentioned == ("gpt-6.3-astra",)
+    assert offer.excerpt == post["text"]
+    assert offer.source_url == post["url"]
+    assert offer.announced_usage_multiple == 3
+    assert offer.verification == "unverified"
+    assert report.announcements == ()
+    assert routing_signal(report, now=NOW) == {
+        "state": "UNKNOWN", "reason": "no_current_announcement"
+    }
+
+
+@pytest.mark.parametrize("name", [
+    "GPT\u20116.3 Terra",
+    "GPT\u20116.3 Astra-Future",
+    "GPT\u20116.3",
+])
+def test_offer_typographic_unknown_does_not_create_a_model_alias(name):
+    from reverse_agent.model_access.codex_reset_signals import routing_signal
+
+    # Retain the public price lead and its text without inventing a model ID.
+    post = item(1, f"{name} has 15% off API prices through Friday.")
+    report = parse_feed(feed(post), now=NOW)
+    offer, = report.offer_leads
+    assert offer.models_mentioned == ()
+    assert offer.excerpt == post["text"]
+    assert offer.verification == "unverified"
+    assert routing_signal(report, now=NOW)["state"] == "UNKNOWN"
+
+
+@pytest.mark.parametrize("trailing_text", [
+    "GPT\u20116.3 Astra+ has 3x the usage.",
+    "GPT\u20116.3 Astra\u2212Mini has 3x the usage.",
+    "GPT\u20116.3 Astra Future has 3x the usage.",
+    "GPT\u20116.3\u2028Astra has 3x the usage.",
+    "GPT\u20116.3 Astra has 3x\u2028the usage.",
+    '\u201cGPT\u20116.3 Astra has 3x the usage.\u201d',
+    "GPT\u20116.3 Astra does not have 3x the usage.",
+    "GPT\u20116.3 Astra doesn't have 3x the usage.",
+    "Some reports claim GPT\u20116.3 Astra has 3x the usage.",
+])
+def test_ambiguous_typographic_offer_does_not_publish_a_usage_multiple(trailing_text):
+    from reverse_agent.model_access.codex_reset_signals import routing_signal
+
+    report = parse_feed(feed(item(1, trailing_text)), now=NOW)
+    assert report.offer_leads == ()
+    assert report.announcements == ()
+    assert routing_signal(report, now=NOW)["state"] == "UNKNOWN"
+
+
+def test_ambiguous_usage_does_not_remove_a_separate_price_lead():
+    from reverse_agent.model_access.codex_reset_signals import routing_signal
+
+    post = item(1, "GPT\u20116.3 Astra does not have 3x the usage. "
+                   "Separately, 15% off API prices through Friday.")
+    report = parse_feed(feed(post), now=NOW)
+    offer, = report.offer_leads
+    assert offer.kind == "price_or_credit_change"
+    assert offer.announced_usage_multiple is None
+    assert offer.excerpt == post["text"]
+    assert offer.verification == "unverified"
+    assert routing_signal(report, now=NOW)["state"] == "UNKNOWN"
+
+
+@pytest.mark.parametrize(("left", "right", "contraction"), [
+    ("'", "'", "We're"),
+    ("\u2018", "\u2019", "We\u2019re"),
+])
+@pytest.mark.parametrize("has_contraction", [False, True])
+@pytest.mark.parametrize("separate_price", [False, True])
+def test_single_quoted_usage_does_not_publish_a_multiplier(left, right, contraction, has_contraction, separate_price):
+    from reverse_agent.model_access.codex_reset_signals import routing_signal
+
+    body = (f"{contraction} launching GPT\u20116.3 Astra with 3x the usage."
+            if has_contraction else "GPT\u20116.3 Astra has 3x the usage.")
+    post = item(1, left + body + right + (
+        " Separately, 15% off API prices through Friday." if separate_price else ""))
+    report = parse_feed(feed(post), now=NOW)
+    if separate_price:
+        offer, = report.offer_leads
+        assert offer.kind == "price_or_credit_change"
+        assert offer.announced_usage_multiple is None
+        assert offer.models_mentioned == ("gpt-6.3-astra",)
+        assert offer.excerpt == post["text"]
+        assert offer.source_url == post["url"]
+        assert offer.verification == "unverified"
+    else:
+        assert report.offer_leads == ()
+    assert report.events == report.announcements == ()
+    assert routing_signal(report, now=NOW)["state"] == "UNKNOWN"
+
+
+@pytest.mark.parametrize("text", [
+    "We're launching GPT\u20116.3 Astra with 3x the usage.",
+    "We\u2019re launching GPT\u20116.3 Astra with 3x the usage.",
+    "We're increasing developers' access: GPT\u20116.3 Astra has 3x the usage.",
+    "We\u2019re increasing developers\u2019 access: GPT\u20116.3 Astra has 3x the usage.",
+])
+def test_ordinary_apostrophes_do_not_hide_a_positive_offer(text):
+    from reverse_agent.model_access.codex_reset_signals import routing_signal
+
+    post = item(1, text)
+    report = parse_feed(feed(post), now=NOW)
+    offer, = report.offer_leads
+    assert offer.kind == "usage_multiplier"
+    assert offer.models_mentioned == ("gpt-6.3-astra",)
+    assert offer.announced_usage_multiple == 3
+    assert offer.excerpt == post["text"]
+    assert offer.source_url == post["url"]
+    assert offer.verification == "unverified"
+    assert report.events == report.announcements == ()
+    assert routing_signal(report, now=NOW)["state"] == "UNKNOWN"
+
+
+def test_typographic_usage_for_known_model_with_official_announcement_word_order():
+    from reverse_agent.model_access.codex_reset_signals import routing_signal
+
+    post = item(1, "Fun fact, 3X usage for GPT\u20116.3\u202fAstra.")
+    report = parse_feed(feed(post), now=NOW)
+    offer, = report.offer_leads
+    assert offer.models_mentioned == ("gpt-6.3-astra",)
+    assert offer.announced_usage_multiple == 3
+    assert offer.excerpt == post["text"]
+    assert offer.verification == "unverified"
+    assert report.events == report.announcements == ()
+    assert routing_signal(report, now=NOW)["state"] == "UNKNOWN"
+
+
+def test_existing_ascii_model_without_family_still_emits_advisory():
+    from reverse_agent.model_access.codex_reset_signals import routing_signal
+
+    report = parse_feed(feed(item(1, "GPT-6.3 has 3x the usage on paid plans.")), now=NOW)
+    offer, = report.offer_leads
+    assert offer.models_mentioned == ("gpt-6.3",)
+    assert offer.verification == "unverified"
+    assert routing_signal(report, now=NOW)["state"] == "UNKNOWN"
+
+
 def test_offer_only_poll_ages_out_without_enabling_quota_reset():
     from reverse_agent.model_access.codex_reset_signals import CodexResetSignalReader
 
@@ -901,3 +1050,131 @@ def test_single_reset_own_completion_does_not_mark_consecutive():
     assert obs.announcements and obs.announcements[0].consecutive is False
     sig = routing_signal(obs, now=now)
     assert sig["state"] == "REFRESH_QUOTA"
+
+
+@pytest.mark.parametrize("hour", [14, 18])
+def test_tomorrow_clock_uses_next_local_date_even_before_deadline(hour):
+    posted = datetime(2026, 12, 25, hour, tzinfo=timezone(timedelta(hours=-8)))
+    expected = datetime(2026, 12, 27, tzinfo=timezone.utc)
+    assert stated_time("Tomorrow by 4pm PST", posted) == expected
+    assert stated_time("By 4pm PST tomorrow", posted) == expected
+    assert stated_time("By 4pm PST. More tomorrow.", posted) == (
+        expected - timedelta(days=1) if hour == 14 else expected)
+
+
+def test_december_second_reset_keeps_its_own_anchor_and_deadline():
+    from reverse_agent.model_access.codex_reset_signals import routing_signal
+
+    now = datetime(2026, 12, 26, 2, 43, 12, tzinfo=timezone.utc)
+    first = now.replace(day=25, hour=19, minute=39, second=35)
+    second = first.replace(hour=22, minute=49, second=48)
+    previous = _mirror_event(first, second, "Reset lands before 1pm PST today.")
+    summary = "Mostly propagated. Second reset landing tomorrow by 4pm PST."
+    live = dict(_mirror_event(second, second, summary), announcement_state="none",
+                source="live", reset_verification_status="pending")
+    payload = _feed(now, [], [live, previous])
+    payload["signal"] = {"active": True, "kind": "signal", "tweet_id": _snowflake(second)}
+    observation = parse_feed(payload, now=now)
+    signal = routing_signal(observation, now=now)
+    assert signal["state"] == "PLAN_ONLY"
+    assert signal["announcement_id"] == "tibo-x:" + _snowflake(second)
+    assert signal["consecutive"] and not signal["assumed"]
+    assert signal["expected_reset_at"] == "2026-12-27T00:00:00Z"
+    assert routing_signal(observation, now=now.replace(day=27, hour=0, minute=0, second=0))["state"] == "UNKNOWN"
+    for invalid in (dict(payload, stale=True), dict(payload, signal={}), dict(payload, events=[])):
+        assert routing_signal(parse_feed(invalid, now=now), now=now)["state"] == "UNKNOWN"
+    live["summary"] = "Reset landing tomorrow by 4pm PST."
+    grouped = parse_feed(payload, now=now).announcements
+    assert grouped[0].event_id == "tibo-x:" + _snowflake(first)
+    assert not grouped[0].consecutive
+
+
+def test_late_night_tomorrow_clock_does_not_skip_a_day():
+    posted = datetime(2026, 12, 1, 6, 13, tzinfo=timezone.utc)  # Nov 30 22:13 PST, #1849
+    assert stated_time("Global reset tomorrow around 4pm PST", posted) == datetime(
+        2026, 12, 2, tzinfo=timezone.utc)
+
+
+@pytest.mark.parametrize("phrase", ["Second reset landing", "Another reset", "Reset again"])
+def test_only_a_distinct_timed_round_splits_the_group(phrase):
+    first = datetime(2026, 12, 25, 19, tzinfo=timezone.utc)
+    second = first + timedelta(hours=3)
+    now = second + timedelta(minutes=5)
+    prior = _mirror_event(first, first, "Reset by 1pm PST today")
+    fresh = _mirror_event(second, second, phrase + " tomorrow by 4pm PST")
+    repeat = _mirror_event(now, now, "Mostly propagated. Second reset landing tomorrow by 4pm PST.")
+    signal = parse_feed(_feed(now, [], [repeat, fresh, prior]), now=now).announcements[0]
+    assert signal.event_id == "tibo-x:" + _snowflake(second)
+    prior["summary"] = "Reset tomorrow by 4pm PST"
+    signal = parse_feed(_feed(now, [], [repeat, fresh, prior]), now=now).announcements[0]
+    assert signal.event_id == "tibo-x:" + _snowflake(first)
+
+
+def test_expired_today_clock_never_rolls_forward_or_restarts_an_assumed_timer():
+    from reverse_agent.model_access.codex_reset_signals import routing_signal
+
+    posted = datetime(2026, 12, 25, 22, tzinfo=timezone.utc)
+    event = _mirror_event(posted, posted, "Reset by 1pm PST today")
+    obs = parse_feed(_feed(posted, [], [event]), now=posted)
+    assert routing_signal(obs, now=posted)["state"] == "UNKNOWN"
+
+
+def test_untimed_update_cannot_revive_an_expired_round():
+    from reverse_agent.model_access.codex_reset_signals import routing_signal
+
+    start = datetime(2026, 12, 25, 19, tzinfo=timezone.utc)
+    now = start + timedelta(hours=3)
+    expired = _mirror_event(start, start, "Reset by 1pm PST today")
+    update = _mirror_event(now, now, "Reset update.")
+    obs = parse_feed(_feed(now, [], [update, expired]), now=now)
+    assert routing_signal(obs, now=now)["state"] == "UNKNOWN"
+    untimed = parse_feed(_feed(now, [], [update]), now=now)
+    assert routing_signal(untimed, now=now)["assumed"] is True
+
+
+@pytest.mark.parametrize("summary", [
+    "Mostly propagated. Second reset landing tomorrow by 4pm PST? No.",
+    "Mostly propagated. Second reset landing tomorrow by 4pm PST? Stay tuned.",
+    "Mostly propagated. Second reset landing tomorrow by 4pm PST. No.",
+    "Maybe a second reset landing tomorrow by 4pm PST.",
+    "Second reset is not landing tomorrow by 4pm PST.",
+    "Second reset won't land tomorrow by 4pm PST.",
+])
+def test_disputed_deadline_neither_splits_nor_starts_a_timer(summary):
+    from reverse_agent.model_access.codex_reset_signals import routing_signal
+
+    start = datetime(2026, 12, 25, 19, tzinfo=timezone.utc)
+    now = start + timedelta(hours=3)
+    disputed = _mirror_event(now, now, summary)
+    expired = _mirror_event(start, start, "Reset by 1pm PST today")
+    for events in ([disputed], [disputed, expired]):
+        obs = parse_feed(_feed(now, [], events), now=now)
+        assert routing_signal(obs, now=now)["state"] == "UNKNOWN"
+        assert all(a.event_id != "tibo-x:" + _snowflake(now) for a in obs.announcements)
+
+
+@pytest.mark.parametrize("with_expired", [False, True], ids=["alone", "after-expiry"])
+@pytest.mark.parametrize("withdrawal", ["cancelled", "canceled", "revoked", "withdrawn", "called off"])
+def test_withdrawn_second_reset_never_opens_a_window(with_expired, withdrawal):
+    posted = datetime(2026, 12, 25, 22, 49, 48, tzinfo=timezone.utc)
+    first = posted.replace(hour=19)
+    summary = f"Mostly propagated. Second reset landing tomorrow by 4pm PST has been {withdrawal}."
+    events = [_mirror_event(posted, posted, summary)]
+    if with_expired:
+        events.append(_mirror_event(first, first, "Reset by 1pm PST today"))
+    post = _post(posted, summary, explicit_reset_claim=True)
+    obs = parse_feed(_feed(posted, [post], events), now=posted)
+    assert routing_signal(obs, now=posted)["state"] == "UNKNOWN"
+    assert not any(a.event_id == "tibo-x:" + post["id"] for a in obs.announcements)
+    assert not any(e.kind == "RESET_ANNOUNCEMENT" or e.action == "REFRESH_QUOTA" for e in obs.events)
+    assert stated_time(summary, posted) is None
+
+
+def test_cancelled_reply_cannot_supply_a_clock_or_override_today():
+    parent = _post(_ANNOUNCED, "Just kidding, today is a reset.")
+    now = _ANNOUNCED + timedelta(minutes=2)
+    reply = _post(now, "By 4pm PST. CANCELED.", reply=True, in_reply_to_tweet_id=parent["id"])
+    anchor = _mirror_event(_ANNOUNCED, _ANNOUNCED, parent["text"])
+    obs = parse_feed(_feed(now, [parent, reply], [anchor]), now=now)
+    assert routing_signal(obs, now=now)["expected_reset_at"] == "2026-10-28T07:00:00Z"
+    assert not announces_today("Today is a reset. Cancelled.")

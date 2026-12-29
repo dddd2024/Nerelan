@@ -89,6 +89,28 @@ def test_report_keeps_legacy_and_all_in_side_by_side():
     assert json.dumps(report)  # JSON-safe end to end
 
 
+def test_console_does_not_round_a_small_positive_estimate_to_zero(monkeypatch, capsys):
+    from reverse_agent.platform_v1 import cost_report
+
+    store = TaskStore(":memory:")
+    try:
+        _seed(store, title="small", status="READY_FOR_REVIEW", model="gpt-5", tokens=(8, 0, 0, 0, 0),
+              created=T_START, updated=T_END_OK)
+        report = build_cost_report(store, [])
+        assert report["all_in"]["list_price"]["per_mode"]["single"]["cost_per_accepted_all_in"] == 0.00001
+        monkeypatch.setattr(cost_report, "run_report", lambda **kwargs: report)
+        assert main(["--from-cache"]) == 0
+        lines = capsys.readouterr().out.splitlines()
+        for basis in ("list_price", "legacy"):
+            line, = [text for text in lines if text.split()[:2] == [basis, "single"]]
+            assert line.split()[-1] == "0.00001"
+        for basis in ("cash", "quota"):
+            line, = [text for text in lines if text.split()[:2] == [basis, "single"]]
+            assert line.split()[-1] == "n/a"
+    finally:
+        store._conn.close()
+
+
 def test_report_refuses_to_invent_magpie_numbers_without_usage():
     store = TaskStore(":memory:")
     _seed(store, title="ok", status="READY_FOR_REVIEW", created=T_START, updated=T_END_OK)
@@ -314,6 +336,15 @@ def test_doctor_warns_when_attribution_is_mostly_a_time_guess():
     assert any("ambiguity_rate=0.5" in warning for warning in report["warnings"])
 
 
+def test_doctor_reports_conflicting_sessions_without_requesting_another_run():
+    report = _doctor(correlated={"summary": {"overlap": "full", "overlap_attempts": 1,
+                                              "attributed": 1, "unattributed": 2,
+                                              "session_mismatches": 2, "coverage_complete": True}})
+    assert not report["ready"]
+    assert any("2 requests excluded" in warning for warning in report["warnings"])
+    assert "existing records" in report["next"]
+
+
 def test_doctor_reports_the_new_run_requirement_in_plain_language():
     report = _doctor(attempts=[{"task_id": "t1", "agent_session_id": None}] * 3)
     detail = report["checks"]["tasks_with_session_id"]["detail"]
@@ -384,3 +415,27 @@ def test_bad_planning_input_never_creates_a_report(tmp_path, body):
     with pytest.raises(SystemExit):
         main(["planning-brief", "--csv", str(source)])
     assert list(tmp_path.iterdir()) == [source]
+
+
+def test_planning_brief_tied_reasons_are_independent_of_csv_order(tmp_path):
+    rows = [
+        "2,44,FAILED,quota_exhausted,400,,,",
+        "10,44,FAILED,artifact_input_requires_functional_checks,200,22,10,",
+        "14,45,PLANNED,,100,0,0,",
+    ]
+    source = tmp_path / "receipts.csv"
+    args = ["planning-brief", "--csv", str(source)]
+    source.write_text(_RECEIPTS + "\n".join(rows) + "\n", encoding="utf8")
+    assert main(args) == 0
+    data_file, brief_file = tmp_path / "summary.json", tmp_path / "summary.md"
+    data = json.loads(data_file.read_text(encoding="utf8"))
+    assert (data["top_error"], data["top_error_ms"], data["failed_ms"]) == ("quota_exhausted", 400, 600)
+    assert data["cash"] == "UNKNOWN"
+    brief = brief_file.read_text(encoding="utf8")
+    assert "并列最多的失败原因：`quota_exhausted`、`artifact_input_requires_functional_checks`，各 1 次" in brief
+    assert "先分别核对并列原因" in brief
+    assert "先暂停同一账户" not in brief
+    before = [p.stat().st_mtime_ns for p in (data_file, brief_file)]
+    source.write_text(_RECEIPTS + "\n".join(reversed(rows)) + "\n", encoding="utf8")
+    assert main(args) == 0
+    assert before == [p.stat().st_mtime_ns for p in (data_file, brief_file)]

@@ -18,7 +18,8 @@ const DRAWER_LABEL = "导航";
 const TASK_LIST_HISTORY_LIMIT = 40;
 const TASK_LIST_RESTORE_WAIT_MS = 4_000;
 
-type TaskListView = { scrollTop: number; historyOpen: boolean; queueOpen: boolean };
+type TaskListFocus = { kind: "task-card" | "saved-version"; key: string };
+type TaskListView = { scrollTop: number; historyOpen: boolean; queueOpen: boolean; focusedLink?: TaskListFocus };
 
 const SIDEBAR_ITEMS: { to: string; label: string }[] = [
   { to: "/", label: "首页" },
@@ -76,9 +77,19 @@ export function AppShell({ children }: { children: ReactNode }) {
       cancelWait = undefined;
       cancel?.();
     };
+    const cardSelector = 'a[href][data-testid^="task-card-"]';
+    const versionSelector = '[data-testid="project-versions"] a[href][data-task-list-saved-version-focus]';
+    const focusedLink = (): TaskListFocus | undefined => {
+      const card = outlet.querySelector<HTMLAnchorElement>(`${cardSelector}:focus`);
+      if (card?.dataset.testid) return { kind: "task-card", key: card.dataset.testid };
+      const version = outlet.querySelector<HTMLAnchorElement>(`${versionSelector}:focus`);
+      const key = version?.dataset.taskListSavedVersionFocus;
+      return key ? { kind: "saved-version", key } : undefined;
+    };
     const remember = () => {
       if (cancelWait) return; // Do not replace the snapshot with a transient clamp.
       views.set(entry, {
+        focusedLink: focusedLink(),
         scrollTop: outlet.scrollTop,
         historyOpen: history()?.open ?? false,
         queueOpen: queue()?.open ?? false,
@@ -93,27 +104,76 @@ export function AppShell({ children }: { children: ReactNode }) {
       if (queueDisclosure && queueDisclosure.open !== queueOpen) queueDisclosure.open = queueOpen;
       return (!view?.historyOpen || !!historyDisclosure) && (!view?.queueOpen || !!queueDisclosure);
     };
+    let tabIntentPending = false;
     const restore = (view: TaskListView) => {
-      if (!restoreDisclosures(view)) return false;
+      if (tabIntentPending || !restoreDisclosures(view)) return false;
       // A hidden task inbox does not determine the saved-versions layout.
       const incomplete = Array.from(outlet.querySelectorAll("[data-task-list-layout-incomplete]"))
         .some((node) => !node.closest("details:not([open])"));
       if (incomplete || outlet.scrollHeight - outlet.clientHeight + 1 < view.scrollTop) return false;
       stopWaiting();
       outlet.scrollTop = view.scrollTop;
+      const focused = view.focusedLink;
+      if (focused) {
+        // Match one exact semantic link, never a same-href fallback or a
+        // substitute version. Ambiguous or removed targets remain unfocused.
+        const isCard = focused.kind === "task-card";
+        const matches = Array.from(outlet.querySelectorAll<HTMLAnchorElement>(isCard ? cardSelector : versionSelector))
+          .filter((link) => (isCard ? link.dataset.testid : link.dataset.taskListSavedVersionFocus) === focused.key);
+        const link = matches.length === 1 ? matches[0] : undefined;
+        if (link && link.tabIndex >= 0 && !link.closest('details:not([open]), [hidden], [inert], [aria-hidden="true"], [aria-disabled="true"]')
+            && link.getClientRects().length > 0 && getComputedStyle(link).visibility === "visible") {
+          link.focus({ preventScroll: true });
+        }
+      }
       remember();
       return true;
     };
-    const onIntent = () => {
+    const readRetry = () => {
+      const retry = outlet.querySelector<HTMLButtonElement>(
+        '[data-testid="task-inbox"][data-task-list-layout-incomplete] [data-testid="error-state"] button',
+      );
+      return retry && !retry.disabled && !retry.closest("details:not([open]), [hidden]") ? retry : null;
+    };
+    const onIntent = (event?: Event) => {
+      // Retrying the missing list completes the pending layout. Wheel input
+      // still cancels restoration even when the pointer is over Retry.
+      if (cancelWait && event && event.type !== "wheel" && event.target instanceof Node
+          && readRetry()?.contains(event.target)) return;
       stopWaiting();
       remember();
     };
     const onScrollKey = (event: KeyboardEvent) => {
       if (!cancelWait) return;
       const target = event.target;
-      if (target === document.body || (target instanceof Node && outlet.contains(target))) {
+      const inWorkspace = target === document.body || (target instanceof Node && outlet.contains(target));
+      const retry = readRetry();
+      if (event.key === "Tab") {
+        // Let keyboard users reach Retry without saving a clamped offset, but
+        // never restore over a Tab that moves elsewhere (including the sidebar).
+        if (inWorkspace && retry && target !== retry) {
+          tabIntentPending = true;
+          return;
+        }
+        onIntent();
+      } else if (inWorkspace) {
+        if (retry && event.key === " " && target === retry) return;
         if (["ArrowUp", "ArrowDown", "PageUp", "PageDown", "Home", "End", " "].includes(event.key)) onIntent();
       }
+    };
+    const onPendingFocus = (event: FocusEvent) => {
+      if (!cancelWait) return;
+      const target = event.target;
+      // A sibling surface (for example, the command palette) may focus
+      // itself without a pointer or Tab. Do not steal that focus on completion.
+      // BODY is the normal neutral focus after navigation, not a new target.
+      if (target instanceof Node && target !== document.body && !outlet.contains(target)) {
+        onIntent();
+        return;
+      }
+      if (!tabIntentPending) return;
+      tabIntentPending = false;
+      if (target !== readRetry()) onIntent();
     };
     const rememberDisclosure = (event: Event) => {
       if (event.target === history() || event.target === queue()) remember();
@@ -134,15 +194,17 @@ export function AppShell({ children }: { children: ReactNode }) {
           observer.disconnect();
           window.clearTimeout(timeout);
           outlet.removeEventListener("wheel", onIntent, true);
-          outlet.removeEventListener("pointerdown", onIntent, true);
-          outlet.removeEventListener("touchstart", onIntent, true);
+          document.removeEventListener("pointerdown", onIntent, true);
+          document.removeEventListener("touchstart", onIntent, true);
           window.removeEventListener("keydown", onScrollKey, true);
+          document.removeEventListener("focusin", onPendingFocus, true);
         };
         // Scroll events alone can be generated by layout or by this effect.
         outlet.addEventListener("wheel", onIntent, { capture: true, passive: true });
-        outlet.addEventListener("pointerdown", onIntent, true);
-        outlet.addEventListener("touchstart", onIntent, { capture: true, passive: true });
+        document.addEventListener("pointerdown", onIntent, true);
+        document.addEventListener("touchstart", onIntent, { capture: true, passive: true });
         window.addEventListener("keydown", onScrollKey, true);
+        document.addEventListener("focusin", onPendingFocus, true);
       }
     }
     if (views.size > TASK_LIST_HISTORY_LIMIT) {
@@ -152,11 +214,13 @@ export function AppShell({ children }: { children: ReactNode }) {
     // Remember while the list is visible, before a shorter detail view can
     // clamp the shared outlet's scrollTop during route teardown. Native
     // disclosure toggles do not bubble, so listen in the capture phase.
+    document.addEventListener("focusin", remember);
     outlet.addEventListener("scroll", remember, { passive: true });
     outlet.addEventListener("toggle", rememberDisclosure, true);
     outlet.addEventListener("click", onIntent, true);
     return () => {
       stopWaiting();
+      document.removeEventListener("focusin", remember);
       outlet.removeEventListener("scroll", remember);
       outlet.removeEventListener("toggle", rememberDisclosure, true);
       outlet.removeEventListener("click", onIntent, true);

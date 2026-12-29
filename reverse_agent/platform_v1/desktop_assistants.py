@@ -48,7 +48,9 @@ class DesktopAssistants:
                     raise TaskStoreError("assistant_account_conflict")
 
             # Only the built-in CLI inventory, never a configurable provider URL or inference.
-            models = list_chatgpt_models(timeout=8, prefer_default=True)
+            # The single deadline covers startup, account/read and model/list.
+            # A cold Windows CLI can take 17 s for the full sequence.
+            models = list_chatgpt_models(timeout=30, prefer_default=True)
             if not models:
                 raise TaskStoreError("assistant_catalog_unavailable")
             with store._lock:

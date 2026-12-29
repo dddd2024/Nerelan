@@ -1,4 +1,4 @@
-import { screen } from "@testing-library/react";
+import { fireEvent, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { SettingsPage } from "@/routes/settings";
@@ -8,6 +8,74 @@ import { renderWithProviders } from "./test-utils";
 describe("Connection and Binding settings workspace", () => {
   beforeEach(() => {
     resetDefaultModelControlClientForTests();
+  });
+
+  it.each([
+    { modelId: "coding-default", picked: true },
+    { modelId: "coding-default", picked: false },
+    { modelId: "manual-model", picked: false },
+    { modelId: "changed-model", picked: true },
+  ])("keeps the saved receipt only while refreshing leaves the draft intact ($modelId, picked=$picked)", async ({ modelId, picked }) => {
+    const client = getDefaultModelControlClient();
+    const fetchModels = vi.spyOn(client, "listConnectionModels").mockResolvedValue({
+      ok: true, status: "connected", message: "ok", latencyMs: 5, models: ["coding-default", "changed-model"],
+    });
+    const user = userEvent.setup();
+    renderWithProviders(<SettingsPage section="advanced" />);
+    await user.click(await screen.findByTestId("binding-item-coding-binding"));
+    const model = screen.getByLabelText("Model ID");
+    const refresh = screen.getByTestId("fetch-models-button");
+    await user.click(refresh);
+    await screen.findByRole("button", { name: "刷新模型" });
+    if (picked || modelId !== "coding-default") {
+      await user.clear(model);
+      await user.type(model, modelId);
+    }
+    await user.click(screen.getByRole("button", { name: "保存绑定" }));
+    await screen.findByText("绑定已保存");
+    expect(model).toHaveValue(modelId);
+    await user.click(refresh);
+    await screen.findByRole("button", { name: "刷新模型" });
+    expect(fetchModels).toHaveBeenCalledTimes(2);
+    // A changed save reloads the binding, while an identical response retains the selection.
+    const cleared = picked && modelId === "coding-default";
+    expect(model).toHaveValue(cleared ? "" : modelId);
+    expect(Boolean(screen.queryByText("绑定已保存"))).toBe(!cleared);
+  });
+
+  it.each(["连接", "绑定"])("keeps the %s editor stable through save and list refresh", async (label) => {
+    const client = getDefaultModelControlClient();
+    const user = userEvent.setup();
+    renderWithProviders(<SettingsPage section="advanced" />);
+    const connection = await screen.findByTestId("connection-item-coding-connection");
+    const binding = await screen.findByTestId("binding-item-coding-binding");
+    await user.click(label === "连接" ? connection : binding);
+    const name = screen.getByLabelText(label + "名称");
+    fireEvent.change(name, { target: { value: "更新名称" } });
+    let finish!: () => void;
+    const pending = new Promise<void>(resolve => { finish = resolve; });
+    if (label === "连接") {
+      const read = client.listConnections.bind(client);
+      vi.spyOn(client, "listConnections").mockImplementationOnce(() => pending.then(read));
+    } else {
+      const read = client.listBindings.bind(client);
+      vi.spyOn(client, "listBindings").mockImplementationOnce(() => pending.then(read));
+    }
+    await user.click(screen.getByRole("button", { name: "保存" + label }));
+    try {
+      expect(name).toBeDisabled();
+      expect(connection).toBeDisabled();
+      expect(binding).toBeDisabled();
+      expect(screen.getByRole("button", { name: "新建连接" })).toBeDisabled();
+      expect(screen.getByRole("button", { name: "新建绑定" })).toBeDisabled();
+    } finally {
+      finish();
+    }
+    const receipt = await screen.findByText(label + "已保存");
+    expect(name).toBeEnabled();
+    expect(name).toHaveValue("更新名称");
+    await user.type(name, "B");
+    expect(receipt).not.toBeInTheDocument();
   });
 
   it("renders the Connection and Binding surface", async () => {

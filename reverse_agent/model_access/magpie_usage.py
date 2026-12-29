@@ -53,6 +53,27 @@ def _count(value: Any) -> int | None:
     return value if value >= 0 else None
 
 
+def unknown_session_provider(value: Any) -> bool:
+    """Magpie usage.UnknownProvider labels a session log without a supplier."""
+    return isinstance(value, str) and value.strip().casefold() == "session-unknown"
+
+
+def reported_credit_amount(value: Any) -> float | None:
+    """Magpie's optional vendor-reported plan-credit number, including zero.
+
+    The upstream wire field is a float64 pointer. Never round a small positive
+    value into a zero, infer it from USD or turn a missing/invalid value into
+    a free call.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except (ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) and number >= 0 else None
+
+
 def _flag(value: Any) -> bool:
     return value is True
 
@@ -68,9 +89,18 @@ def parse_usage_request(row: Any, *, page_secrets: frozenset[str] | set[str] = f
         return None
     secrets = _private_strings(row) | set(page_secrets)
     record: dict[str, Any] = {}
+    credit_identity: dict[str, str | None] = {}
     for name, source in _TEXT_FIELDS:
         text = _text(row.get(source), secrets)
+        # Keep the established normalization for token/USD consumers. Credit
+        # evidence has its own exact, bounded identity so a truncated request
+        # or account cannot acquire new attribution by sharing a prefix.
+        if name in {"rid", "provider", "provider_account"}:
+            credit_identity[name] = text if text and len(text) <= _STRING_LIMIT else None
+            if name == "provider" and unknown_session_provider(text):
+                credit_identity[name] = None
         record[name] = text[:_STRING_LIMIT] if text else None
+    record["reported_credit_identity"] = credit_identity
     for name, source in _TOKEN_FIELDS.items():
         record[name] = _count(row.get(source))
     moment = _text(row.get("t"), secrets)
@@ -85,6 +115,9 @@ def parse_usage_request(row: Any, *, page_secrets: frozenset[str] | set[str] = f
     record["cost_usd"] = (round(number, 6)
                           if number is not None and math.isfinite(number) and number >= 0 else None)
     record["priced"] = _flag(row.get("priced"))
+    # usage.Record.Credits is optional, measured in the provider plan's own
+    # credits, not the effective USD price in Row.Cost.
+    record["reported_credits"] = reported_credit_amount(row.get("credits"))
     for name in ("swapped", "routed", "rejected", "handed_on"):
         record[name] = _flag(row.get(name))
     record["tries"] = _count(row.get("tries"))
@@ -225,14 +258,15 @@ def correlate_task_usage(
             value = row.get(name)
             totals[name] = (totals[name] + value if isinstance(totals[name], int)
                             and isinstance(value, int) and value >= 0 else None)
-        if row.get("priced") is True and isinstance(row.get("cost_usd"), (int, float)):
+        placeholder = unknown_session_provider(row.get("provider"))
+        if not placeholder and row.get("priced") is True and isinstance(row.get("cost_usd"), (int, float)):
             if cost is not None:
                 cost = round(cost + float(row["cost_usd"]), 6)
             priced += 1
         else:
             unpriced += 1
             cost = None
-        account = row.get("provider_account") or "unknown"
+        account = "unknown" if placeholder else row.get("provider_account") or "unknown"
         accounts[account] = accounts.get(account, 0) + 1
         model = row.get("served") or row.get("model") or "unknown"
         served[model] = served.get(model, 0) + 1
@@ -389,8 +423,96 @@ def _validated_session(value: Any) -> str | None:
     return encoded
 
 
+def _replay_usage_changes(pages: Any, query: str | None) -> dict[str, Any]:
+    """Reduce captured (requested cursor, HTTP status, decoded body) tuples.
+
+    A capture must keep one visibility scope, with no mutable source filters.
+    This local replay caps pages/rows at MAX_PAGES/PAGE_LIMIT and does not prove
+    upstream freshness or scope. Diagnostics carry no request or settlement
+    evidence: even a numeric input field may be an upstream defaulted zero.
+    """
+    revisions: dict[str, tuple[int, tuple[int | None, ...] | None]] = {}
+    cursor, seen, read = "start", {"start"}, 0
+    input_index = tuple(_TOKEN_FIELDS).index("input")
+
+    def result(reason: str | None) -> dict[str, Any]:
+        current = [facts for _, facts in revisions.values() if facts is not None]
+        at_head = reason is None
+        return {
+            **_usage_result("ok" if at_head else "incomplete", reason, pages_read=read,
+                            reached_cap=reason in ("page_cap", "page_row_cap")),
+            "source": "magpie_offline_replay", "endpoint": None,
+            "replay": {"capture_end_reached": at_head,
+                       "replayed_active_id_count": len(current) if at_head else None,
+                       "rows_with_numeric_input_field": sum(f[input_index] is not None for f in current) if at_head else None,
+                       "replayed_tombstone_count": len(revisions) - len(current) if at_head else None},
+        }
+
+    if query is not None:
+        return result("replay_query_unsupported")
+    if not isinstance(pages, (list, tuple)):
+        return result("invalid_replay")
+    for supplied in pages[:MAX_PAGES]:
+        if not isinstance(supplied, (list, tuple)) or len(supplied) != 3:
+            return result("invalid_replay")
+        requested, status, page = supplied
+        if requested != cursor:
+            return result("cursor_mismatch")
+        read += 1
+        if type(status) is not int:
+            return result("http_error")
+        if status != 200:
+            err = page.get("error") if isinstance(page, Mapping) else None
+            code = err.get("code") if isinstance(err, Mapping) else None
+            if status == 400 and code in ("cursor_invalid", "cursor_filter_changed"):
+                return result(code)
+            if status == 410 and code in ("cursor_expired", "cursor_reset"):
+                return result(code)
+            return result({401: "visibility_unavailable", 403: "visibility_unavailable",
+                           503: "temporarily_unavailable"}.get(status, "http_error"))
+        if not isinstance(page, Mapping):
+            return result("invalid_change_page")
+        rows, deleted = page.get("rows"), page.get("deleted")
+        next_cursor, more = page.get("next_cursor"), page.get("has_more")
+        if (not isinstance(rows, list) or not isinstance(deleted, list)
+                or not isinstance(more, bool)
+                or not isinstance(next_cursor, str) or not 0 < len(next_cursor) <= _STRING_LIMIT):
+            return result("invalid_change_page")
+        if len(rows) + len(deleted) > PAGE_LIMIT:
+            return result("page_row_cap")
+        if next_cursor in seen and (next_cursor != cursor or more or rows or deleted):
+            return result("cursor_did_not_advance")
+
+        page_ids: set[str] = set()
+        for gone, changes in ((False, rows), (True, deleted)):
+            for change in changes:
+                if not isinstance(change, Mapping):
+                    return result("invalid_change_page")
+                identity, seq = change.get("id"), change.get("seq")
+                if (not isinstance(identity, str) or not 0 < len(identity) <= _STRING_LIMIT
+                        or identity in page_ids or type(seq) is not int or seq <= 0):
+                    return result("invalid_change_page")
+                page_ids.add(identity)
+                facts = None if gone else tuple(
+                    None if change.get("usage_unknown") is True else _count(change.get(key))
+                    for key in _TOKEN_FIELDS.values()
+                )
+                previous = revisions.get(identity)
+                if previous is None or seq > previous[0]:
+                    revisions[identity] = (seq, facts)
+                elif seq == previous[0] and previous[1] != facts:
+                    return result("conflicting_revision")
+
+        if not more:
+            return result(None if read == len(pages) else "trailing_pages")
+        cursor = next_cursor
+        seen.add(cursor)
+    return result("page_cap" if read == MAX_PAGES else "missing_page")
+
+
 def fetch_usage_requests(base_url: str = "http://127.0.0.1:3425", opener: Any = None,
-                         timeout: float = 2.0, query: str | None = None) -> dict[str, Any]:
+                         timeout: float = 2.0, query: str | None = None, *,
+                         replay_pages: list | tuple | None = None) -> dict[str, Any]:
     """Opt-in bounded read of the per-request ledger; no startup path calls this.
 
     An optional session or request id filters every page. Coverage applies to
@@ -401,7 +523,13 @@ def fetch_usage_requests(base_url: str = "http://127.0.0.1:3425", opener: Any = 
     request identity and no changing reported total, so a capped, short or
     unverifiable scan is partial rather than zero or complete. ``reported_total`` is
     a row count, never tokens or cost: no summary endpoint is read.
+
+    With explicit replay_pages, query filters are refused and no URL or opener
+    is used. Replay diagnostics are identity-free; complete always stays false and rows
+    stays empty, so the legacy reconciler cannot consume this as usage evidence.
     """
+    if replay_pages is not None:
+        return _replay_usage_changes(replay_pages, query)
     query_suffix = ""
     if query is not None:
         encoded = _validated_session(query)

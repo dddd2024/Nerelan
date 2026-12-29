@@ -60,7 +60,7 @@ describe("task-first lifecycle-state convergence before R3 visual acceptance", (
 
     const state = await screen.findByTestId("goal-state-label");
     expect(state).toHaveTextContent("待审查");
-    expect(state).toHaveClass("text-ra-status-running");
+    expect(state).toHaveClass("text-ra-text-secondary");
     expect(state).not.toHaveTextContent("进行中");
 
     // Every step's turn reads done; nothing claims verification.
@@ -93,7 +93,8 @@ describe("task-first lifecycle-state convergence before R3 visual acceptance", (
     // One error treatment: the stopped attempt's alert, and no turn still running.
     await waitFor(() => expect(screen.getAllByTestId("thread-attempt-header")).toHaveLength(3));
     expect(screen.getAllByRole("alert")).toHaveLength(1);
-    expect(screen.getByTestId("thread-stop")).toHaveAttribute("role", "alert");
+    expect(screen.getByTestId("goal-settlement-card")).toHaveAttribute("role", "alert");
+    expect(screen.queryByTestId("thread-stop")).not.toBeInTheDocument();
     const states = screen.getAllByTestId("thread-attempt-header").map((header) => header.lastElementChild?.textContent);
     expect(states).not.toContain("进行中");
     expect(states).toContain("停下");
@@ -110,7 +111,7 @@ describe("task-first lifecycle-state convergence before R3 visual acceptance", (
     const { rerender } = renderWithProviders(<GoalProgress goal={completed} />);
 
     expect(screen.getByTestId("goal-progress-bar").firstElementChild).toHaveClass(
-      "bg-ra-status-running",
+      "bg-ra-status-warning",
     );
     expect(screen.getByText("执行完成，待审查")).toBeInTheDocument();
     expect(screen.queryByText("结果已验证")).not.toBeInTheDocument();
