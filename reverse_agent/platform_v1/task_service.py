@@ -401,6 +401,10 @@ def _map_frontend_evidence(items: list[Mapping[str, Any]], *,
                                and type(r.get("failed")) is int and r["failed"] > 0)
                 label = f"功能检查未通过，{failures} 项测试失败" if failures else "功能检查未通过"
                 view.update(status="fail", label=label, detail="请在执行记录中查看验证详情。")
+                # The desktop expands the entire category, including older receipts.
+                for other in projected:
+                    if other is not view and other["category"] == RESULT_CATEGORY:
+                        other.update(label="其他功能检查记录", detail="未用于本次检查结论。")
                 break
     return projected
 
