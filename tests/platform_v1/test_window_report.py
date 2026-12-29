@@ -862,24 +862,29 @@ def test_window_uses_only_attributable_observations(tmp_path, case):
     assert "UNRECONCILED" in render_markdown(report)
 
 
-@pytest.mark.parametrize("case", ["team", "single", "independent", "steps", "unmarked", "partial", "mismatch",
-                                  "late", "another_epoch", "matching_price", "conflicting_price",
-                                  "late_local", "late_message", "late_both"])
-def test_opencode_and_gateway_are_not_additive_in_runs_or_delivery_reports(tmp_path, case):
-    from reverse_agent.model_access.magpie_usage import parse_usage_request
-    from reverse_agent.platform_v1.real_settlement import reconcile_task_usage_from_magpie
-    from reverse_agent.platform_v1.run_read_model import RunReadModel
-    from tests.platform_v1.test_magpie_reported_credit_receipts import _wire
-
+def _opencode_delivery_window(tmp_path, single):
     store, control, window, goal, tid = _completed_task_window(tmp_path)
-    single = case in {"single", "independent", "steps", "late_message", "late_both"}
     store._conn.execute(
         "UPDATE tasks SET status='READY_FOR_REVIEW', executor_kind='opencode', orchestration_mode=? WHERE id=?",
         ("single" if single else "sequential_team", tid))
     store._conn.execute(
         "INSERT INTO platform_landing_state (identity,repository,goal_id,pr_number,head_sha,review_round,phase,next_attempt_ms)"
         " VALUES ('sample',?,?,99,?,1,'COMPLETE',0)", (goal.repository, goal.id, "c" * 40))
-    task = store.get_task(tid)
+    return store, control, window, store.get_task(tid)
+
+
+@pytest.mark.parametrize("case", ["team", "single", "independent", "steps", "unmarked", "partial", "mismatch",
+                                  "late", "another_epoch", "matching_price", "conflicting_price",
+                                  "late_local", "late_message", "late_both", "legacy_proxy_zero", "partial_prices"])
+def test_opencode_and_gateway_are_not_additive_in_runs_or_delivery_reports(tmp_path, case):
+    from reverse_agent.model_access.magpie_usage import parse_usage_request
+    from reverse_agent.platform_v1.real_settlement import reconcile_task_usage_from_magpie
+    from reverse_agent.platform_v1.run_read_model import RunReadModel
+    from tests.platform_v1.test_magpie_reported_credit_receipts import _wire
+
+    single = case in {"single", "independent", "steps", "late_message", "late_both"}
+    store, control, window, task = _opencode_delivery_window(tmp_path, single)
+    tid = task.id
 
     def add(role, amount, source="assistant_message", suffix="", price=None):
         key = f"msg-{role}{suffix}"
@@ -897,8 +902,9 @@ def test_opencode_and_gateway_are_not_additive_in_runs_or_delivery_reports(tmp_p
         if case != "unmarked":
             store.add_event(tid, event_type="EXECUTOR_FINISHED", title="role",
                             metadata=dict(meta, role=role, execution_id=task.execution_id))
-        if case not in {"matching_price", "conflicting_price", "late_local", "late_message", "late_both"}:
-            add(role, amount)
+        if case not in {"matching_price", "conflicting_price", "late_local", "late_message", "late_both",
+                        "legacy_proxy_zero"}:
+            add(role, amount, price=10_000 if case == "partial_prices" and role == "planner" else None)
         if case != "partial" or role != "reviewer":
             wire = _wire(rid, 1, session=session, model="gpt-5", **{"in": amount, "out": int(case == "mismatch")})
             gateway.append(parse_usage_request(wire))
@@ -908,10 +914,10 @@ def test_opencode_and_gateway_are_not_additive_in_runs_or_delivery_reports(tmp_p
         add("executor", 100_000, "step_finish", ":part")
     if case not in {"steps", "late_message"}:
         assert reconcile_task_usage_from_magpie(store, task, usage_rows=gateway)["status"] == "reconciled"
-    if case in {"matching_price", "conflicting_price"}:
+    if case in {"matching_price", "conflicting_price", "legacy_proxy_zero"}:
         # Local observations can arrive after gateway reconciliation.
         for role, amount in roles:
-            add(role, amount, price=10_000 if case == "matching_price" else 1000)
+            add(role, amount, price={"matching_price": 10_000, "conflicting_price": 1000, "legacy_proxy_zero": 0}[case])
     store._conn.execute(
         "UPDATE task_usage_observations SET window_id=? WHERE task_id=? AND (? OR source_kind!='magpie_measured')",
         (window.id, tid, case != "late"))
@@ -958,6 +964,64 @@ def test_opencode_and_gateway_are_not_additive_in_runs_or_delivery_reports(tmp_p
             assert usage["cost_coverage"] == delivery["cost_coverage"] == "partial"
             assert delivery["cost_micro_units"] is None
             assert report["cost_per_accepted_delivery"]["avg_cost_micro_units_per_delivery"] is None
+
+
+@pytest.mark.parametrize("parts", [[(120, .007)], [(50, .004), (70, .003)]])
+@pytest.mark.parametrize("message_price,gateway_price,epoch,expected", [
+    (0, None, None, "partial"), (.003, None, None, "unknown"), (.007, None, None, "observed"),
+    (.003, .003, None, "split"), (0, .007, None, "partial"), (0, .003, None, "split"),
+    (.007, .007, None, "observed"), (.007, .007, 0, "split"), (.007, .007, 2, "split"),
+])
+def test_late_message_keeps_step_price_and_claim_evidence(tmp_path, parts, message_price, gateway_price, epoch, expected):
+    import json
+    from reverse_agent.model_access.magpie_usage import parse_usage_request
+    from reverse_agent.platform_v1.opencode_evidence import _extract_usage_observations, _persist_usage_observations
+    from reverse_agent.platform_v1.real_settlement import reconcile_task_usage_from_magpie
+    from reverse_agent.platform_v1.run_read_model import RunReadModel
+    from tests.platform_v1.test_magpie_reported_credit_receipts import _wire
+
+    store, control, window, task = _opencode_delivery_window(tmp_path, True)
+    tid = task.id
+
+    def write(units, **fields):
+        fields["tokens"] = {"input": units, "output": 0, "cache": {"read": 0, "write": 0}, "reasoning": 0}
+        observations = _extract_usage_observations(json.dumps(fields), task_id=tid, execution_id=task.execution_id,
+                                                   role="executor", fallback_model_id="gpt-5")
+        _persist_usage_observations(store, tid, observations)
+
+    if gateway_price is not None:
+        store.add_event(tid, event_type="EXECUTOR_FINISHED", title="finished",
+                        metadata=dict(agent_session_id="s", request_ids=["r"], role="executor",
+                                      execution_id=task.execution_id))
+        wire = _wire("r", 1, session="s", model="gpt-5", cost=gateway_price, **{"in": 120, "out": 0})
+        assert reconcile_task_usage_from_magpie(store, task, usage_rows=[parse_usage_request(wire)])["requests"] == 1
+    for i, (tokens, fee) in enumerate(parts):
+        write(tokens, type="step-finish", id=f"p{i}", messageID="m1", cost=fee)
+    store._conn.execute("UPDATE task_usage_observations SET window_id=?, claim_epoch=1 WHERE task_id=?", (window.id, tid))
+    if epoch is not None:
+        store._conn.execute("UPDATE task_usage_observations SET claim_epoch=2 WHERE source_kind='magpie_measured'")
+    write(120, role="assistant", id="m1", cost=message_price)
+    if epoch:
+        store._conn.execute("UPDATE task_usage_observations SET window_id=?, claim_epoch=? "
+                            "WHERE source_kind='assistant_message'", (window.id, epoch))
+    raw = store.list_usage_observations(tid)
+    before = store._conn.total_changes
+    usage = RunReadModel(store=store, control_store=control).run_detail(tid)["usage"]
+    report = build_report(control, store, window.id)
+    delivery, = report["accepted_delivery_costs"]
+    assert store.list_usage_observations(tid) == raw and store._conn.total_changes == before
+    assert delivery["measured_tokens"] == 120
+    if expected == "split":
+        assert usage["total_token_units"] is delivery["total_tokens"] is report["window"]["raw_token_units"] is None
+        assert delivery["cost_micro_units"] is usage["cost_micro_units"] is None
+        assert report["window"]["measured_raw_token_units"] == 120
+    else:
+        assert usage["total_token_units"] == delivery["total_tokens"] == report["window"]["raw_token_units"] == 120
+        assert usage["cost_coverage"] == delivery["cost_coverage"] == expected
+        assert delivery["measured_cost_micro_units"] == (None if expected == "unknown" else 7000)
+        assert delivery["cost_micro_units"] == (7000 if expected == "observed" else None)
+        if expected != "unknown":
+            assert usage["cost_micro_units"] == 7000
 
 
 @pytest.mark.parametrize("status,units", [("PARTIAL", 12), ("OBSERVED", 0)])

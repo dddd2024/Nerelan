@@ -11,7 +11,8 @@ import sys
 from functools import cache
 from typing import Any, Callable, Mapping, NamedTuple
 
-from .run_store import TaskStore, TaskStoreError
+from .run_store import USAGE_COUNTERS as _USAGE_COUNTERS
+from .run_store import TaskStore, TaskStoreError, reported_usage_cost
 
 _SUCCESS_STATES = frozenset({"READY_FOR_REVIEW", "READY_FOR_REVIEW_FIXTURE", "COMPLETED"})
 
@@ -19,7 +20,7 @@ _SUCCESS_STATES = frozenset({"READY_FOR_REVIEW", "READY_FOR_REVIEW_FIXTURE", "CO
 class _ReportUsage(NamedTuple):
     delivery_rows: list[dict[str, Any]]
     window_rows: list[dict[str, Any]]
-    gateway_fees: int
+    partial_fees: int
 
 
 def build_report(control_store: Any, task_store: TaskStore, window_id: str) -> dict[str, Any]:
@@ -445,41 +446,26 @@ def _planning_row_state(row: Mapping[str, Any], cost_eq_fn: Any) -> dict[str, An
 
 
 
-def _delivery_cash_observation(row: Mapping[str, Any]) -> int | None:
-    """Return an observed cash amount, without promoting legacy proxy zero."""
-    status = row.get("status")
-    cost = row.get("cost_micro_units")
-    if status not in {"OBSERVED", "PARTIAL"} or type(cost) is not int or cost < 0:
-        return None
-    if cost == 0 and row.get("source_kind") in {"assistant_message", "step_finish"}:
-        # Older local OpenCode rows used zero for missing provider pricing.
-        # Keep explicit, complete no-usage zero; separately priced gateway
-        # receipts have their own provenance and are not subject to this rule.
-        if status != "OBSERVED" or any(
-            type(row.get(field)) is not int or row[field] != 0 for field in _USAGE_COUNTERS
-        ):
-            return None
-    return cost
-
-
 def _report_usage_rows(task_store: TaskStore, task_id: str, window_id: str) -> _ReportUsage:
     """A late total may replace an earlier receipt only within the same reporting scope."""
-    def project(rows, unresolved):
-        return [{"window_id": r.window_id, "status": "UNRECONCILED"} if r.id in unresolved else vars(r)
-                for r in rows]
+    def project(rows, unresolved, disputed):
+        return [{"window_id": r.window_id, "status": "UNRECONCILED"} if r.id in unresolved
+                else dict(vars(r), cost_micro_units=None) if r.id in disputed else vars(r) for r in rows]
 
     with task_store._lock:
         raw = task_store.list_usage_observations(task_id)
-        rows, unresolved, fees = task_store.select_report_usage(raw)
-        delivery = project(rows, unresolved)
+        selection = task_store.select_report_usage(raw)
+        unresolved = selection.unresolved
+        delivery = project(selection.rows, unresolved, selection.disputed_prices)
         scoped = [r for r in raw if r.window_id == window_id]
         if len(scoped) == len(raw):
-            return _ReportUsage(delivery, delivery, fees)
+            return _ReportUsage(delivery, delivery, selection.partial_fees)
         # Preserve global conflicts, including an unbound gateway receipt
         # discovered after claim close. Deduplicate the remaining rows locally.
-        window, extra, _ = task_store.select_report_usage([r for r in scoped if r.id not in unresolved])
+        window = task_store.select_report_usage([r for r in scoped if r.id not in unresolved])
         markers = [r for r in scoped if r.id in unresolved]
-        return _ReportUsage(delivery, project([*window, *markers], unresolved | extra), fees)
+        projected = project([*window.rows, *markers], unresolved | window.unresolved, window.disputed_prices)
+        return _ReportUsage(delivery, projected, selection.partial_fees)
 
 
 def _accepted_delivery_costs(
@@ -619,11 +605,11 @@ def _accepted_delivery_costs(
                 wall_observed += 1
 
             obs_rows = []
-            gateway_fees = 0
+            partial_fees = 0
             if has_usage_table:
                 try:
                     usage = usage_rows(tid)
-                    obs_rows, gateway_fees = usage.delivery_rows, usage.gateway_fees
+                    obs_rows, partial_fees = usage.delivery_rows, usage.partial_fees
                 except Exception:
                     obs_rows = []
             if not obs_rows:
@@ -647,16 +633,16 @@ def _accepted_delivery_costs(
             if all(v is not None for v in eq_vals):
                 observed_equiv_tasks += 1
                 cost_equivalent_sum += sum(int(v) for v in eq_vals if v is not None)
-            eligible_cash = [_delivery_cash_observation(row) for row in obs_rows]
+            eligible_cash = [reported_usage_cost(row) for row in obs_rows]
             measured_cash = [cost for cost in eligible_cash if cost is not None]
-            if not gateway_fees and len(measured_cash) == len(obs_rows) and all(
+            if not partial_fees and len(measured_cash) == len(obs_rows) and all(
                     row["status"] == "OBSERVED" for row in obs_rows):
                 observed_cost_tasks += 1
-            elif measured_cash or gateway_fees:
+            elif measured_cash or partial_fees:
                 partial_cost_tasks += 1
             else:
                 unknown_cost_tasks += 1
-            cost_micro_sum += sum(measured_cash) + gateway_fees
+            cost_micro_sum += sum(measured_cash) + partial_fees
 
         usage_cov = (
             "observed" if observed_usage_tasks == attempt_count and partial_usage_tasks == 0 and unknown_usage_tasks == 0
@@ -732,10 +718,6 @@ def _accepted_delivery_costs(
 def _empty_binding() -> dict[str, Any]:
     return {"task_count": 0, "success_count": 0, "total_tokens": 0,
             "cost_equivalent_tokens": 0, "total_wall_seconds": 0.0, "observations": 0, "unreconciled": 0}
-
-
-_USAGE_COUNTERS = ("input_units", "cache_read_units", "cache_write_units",
-                   "output_units", "reasoning_units")
 
 
 def _window_tokens(
