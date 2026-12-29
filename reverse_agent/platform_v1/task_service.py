@@ -186,7 +186,8 @@ def _governance_enum(
     return fallback
 
 
-def _map_task_to_frontend(task: Mapping[str, Any]) -> dict[str, Any]:
+def _map_task_to_frontend(task: Mapping[str, Any], *,
+                          publication: Mapping[str, Any] | None = None) -> dict[str, Any]:
     from .functional_validation import functional_evidence
     functional = functional_evidence(task, include_check_targets=True)
     state = _map_task_status_to_frontend_state(str(_map_task_field(task, "status", "")))
@@ -206,9 +207,14 @@ def _map_task_to_frontend(task: Mapping[str, Any]) -> dict[str, Any]:
         functional_verified=functional["verified"],
     )
     if state == "READY_FOR_HUMAN":
+        # A local check remains inspectable even when its result cannot
+        # establish that the commit recorded for publication passed.
+        published = publication is not None and publication.get("status") == "COMPLETE"
+        recorded = str(publication.get("commit_sha") or "").lower() if published else ""
         if (
             test_status == "PASS"
             and validation_surface == VALIDATION_SURFACE_FUNCTIONAL
+            and (not published or (recorded and recorded == str(functional.get("head")).lower()))
         ):
             next_action = "Owner review of functionally validated result"
         else:
@@ -242,7 +248,8 @@ def _map_task_to_frontend(task: Mapping[str, Any]) -> dict[str, Any]:
         "activity": _map_frontend_events(_map_task_seq(task, "events")),
         "changes": _map_frontend_changed_files(_map_task_seq(task, "changed_files")),
         "evidence": _map_frontend_evidence(
-            _map_task_seq(task, "evidence_refs") or _map_task_seq(task, "evidence")
+            _map_task_seq(task, "evidence_refs") or _map_task_seq(task, "evidence"),
+            functional=functional,
         ),
         "authorityStatus": _governance_enum(
             task,
@@ -363,8 +370,9 @@ def _map_frontend_changed_files(files: list[Mapping[str, Any]]) -> list[dict[str
     ]
 
 
-def _map_frontend_evidence(items: list[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    return [
+def _map_frontend_evidence(items: list[Mapping[str, Any]], *,
+                           functional: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:
+    projected = [
         {
             "id": it.get("id", ""),
             "category": it.get("category", "Info"),
@@ -378,6 +386,27 @@ def _map_frontend_evidence(items: list[Mapping[str, Any]]) -> list[dict[str, Any
         }
         for it in items
     ]
+    # Only functional_evidence binds a result to the current contract and
+    # execution. Its last matching receipt is the one the desktop should open.
+    if functional and functional.get("status") == "FAILED" and functional.get("result_digest"):
+        from .functional_validation import RESULT_CATEGORY
+
+        digest = functional["result_digest"]
+        for original, view in zip(reversed(items), reversed(projected)):
+            if (original.get("category") == RESULT_CATEGORY and original.get("status") == "FAILED"
+                    and original.get("value") == original.get("raw_json_digest") == digest):
+                # Expanding the group should not dump the stored command and output.
+                reports = (check.get("test_report") for check in functional.get("checks", ()))
+                failures = sum(r["failed"] for r in reports if isinstance(r, Mapping)
+                               and type(r.get("failed")) is int and r["failed"] > 0)
+                label = f"功能检查未通过，{failures} 项测试失败" if failures else "功能检查未通过"
+                view.update(status="fail", label=label, detail="请在执行记录中查看验证详情。")
+                # The desktop expands the entire category, including older receipts.
+                for other in projected:
+                    if other is not view and other["category"] == RESULT_CATEGORY:
+                        other.update(label="其他功能检查记录", detail="未用于本次检查结论。")
+                break
+    return projected
 
 
 def _map_frontend_evidence_status(status: str, *, category: str = "Info") -> str:
@@ -1620,7 +1649,7 @@ class _TaskHandler(BaseHTTPRequestHandler):
                 "base_branch": publication.base_branch,
                 "failure_classification": publication.failure_classification,
             }
-        frontend_task = _map_task_to_frontend(task)
+        frontend_task = _map_task_to_frontend(task, publication=publication_view)
         if list_view:
             # Functional status above was derived from the full evidence.
             frontend_task["activity"] = []

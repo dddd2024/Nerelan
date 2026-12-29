@@ -85,8 +85,6 @@ export function HomePage() {
   const createDraft = useCreateGoalDraft();
   const startDirectGoal = useStartGoal();
   const startBusy = createDraft.isPending || startDirectGoal.isPending;
-  const startError = startDirectGoal.error ?? createDraft.error;
-  const failedGoalId = startError instanceof GoalStartOperationError ? startError.goalId : "";
   const navigate = useNavigate();
   const location = useLocation();
   const newGoalRequest = (location.state as { newGoal?: number } | null)?.newGoal;
@@ -242,20 +240,23 @@ export function HomePage() {
           setSelectedId(goal.id);
           if (goal.review) navigate(`/approvals?goal=${encodeURIComponent(goal.id)}`);
         }}
+        renderSubmissionError={(error) => {
+          const failedGoalId = error instanceof GoalStartOperationError ? error.goalId : "";
+          return (
+            <div role="alert" className="mt-2 flex flex-wrap items-center gap-2 text-sm text-ra-status-error">
+              <span>{error.message}</span>
+              {failedGoalId && (
+                <Link
+                  to={`/approvals?goal=${encodeURIComponent(failedGoalId)}`}
+                  className="text-xs underline underline-offset-2 hover:text-ra-text"
+                >
+                  前往目标详情处理
+                </Link>
+              )}
+            </div>
+          );
+        }}
       />
-      {startError && (
-        <div role="alert" className="mt-2 flex flex-wrap items-center gap-2 text-sm text-ra-status-error">
-          <span>{startError.message}</span>
-          {failedGoalId && (
-            <Link
-              to={`/approvals?goal=${encodeURIComponent(failedGoalId)}`}
-              className="text-xs underline underline-offset-2 hover:text-ra-text"
-            >
-              前往目标详情处理
-            </Link>
-          )}
-        </div>
-      )}
     </section>
   );
 

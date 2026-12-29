@@ -42,6 +42,12 @@
 
 缓存没有覆盖全部响应。另从 [Magpie 0.1.7923 的 CSV 导出](https://github.com/yetone/magpie/blob/v0.1.7923/internal/usage/ledger.go#L818-L867)核对两组全部 12 个会话，63 个响应 ID 与原生记录一一对应，导出来源为会话日志，均缺请求 ID 和供应商积分。三个桌面任务的 TaskStore 原生小计一致，仍为 PARTIAL。Codex CLI 0.179.0 对 A 组两侧实现的 `account/usage/read` 均返回空的 `threadUsage`。[该字段的协议](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/app-server-protocol/schema/json/v2/GetAccountTokenUsageResponse.json)定义的是线程估算。以上均不能证明单次实扣。
 
+### 缓存缺行与积分
+
+旧版 CSV 缺请求 ID 时按时间和模型去重，12 个会话的 63 个响应仅保留 57 个。将容量上限提高到输入总数以上仍缺 6 个。Codex 原生记录的响应 ID 可在本机逐个核对。新版对这类日志使用响应 ID 的 SHA-256，和请求 ID 分开。缓存中已丢失的记录需要原导出才能补回。
+
+在隔离副本重读原数据，57 行补为 63 行，反向重复导入新增 0 行。三个桌面执行分别匹配 6、5、7 行，其他 45 行保留在各自的直接执行或审查会话中。三项 token 小计与原生记录逐会话相符。63 行均无供应商积分，旧版汇总给出 0，新版返回空值并报告 0 行上报。未写回运行中的账本或缓存。
+
 ## 已复现的浪费与改进
 
 1. 桌面选择 Codex 两次失败，尚未创建 Goal。原 8 秒截止时仅收到初始化，账户确认在第 11.031 秒、模型列表在第 16.047 秒返回。[#2213](https://github.com/dddd2024/Nerelan/pull/2213) 只放宽这一次目录读取的等待上限到 30 秒。隔离复验可选同一模型并成功保存。无响应时最多多等 22 秒。未更改生产、配额或任务执行时限。
