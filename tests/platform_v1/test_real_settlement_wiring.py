@@ -133,6 +133,11 @@ def test_positive_identity_magpie_reconciliation_upgrades_unknown_and_avoids_dou
 @pytest.mark.parametrize("marker_kind,owner_window", [
     ("canonical", True),
     ("canonical", False),
+    ("managed_canonical", True),
+    ("managed_canonical", False),
+    ("managed_wrong_kind", True),
+    ("managed_numeric_partial", True),
+    ("managed_numeric_unknown", True),
     ("ordinary_unknown", True),
     ("wrong_source_id", True),
     ("numeric_partial", True),
@@ -171,12 +176,15 @@ def test_magpie_settlement_preserves_only_canonical_cleanup_marker(tmp_path, gat
                                    source_kind="step_finish", source_id="local-1", status="PARTIAL",
                                    input_units=999_999)
     if marker_kind != "absent":
+        numeric_partial = marker_kind in {"numeric_partial", "managed_numeric_partial"}
         store.append_usage_observation(
             task.id, **local, observation_id="cleanup-marker",
-            source_kind="step_finish" if marker_kind == "ordinary_unknown" else "cleanup_unconfirmed",
-            source_id="other-tree" if marker_kind == "wrong_source_id" else "owned-tree",
-            status="PARTIAL" if marker_kind == "numeric_partial" else "UNKNOWN",
-            **({"input_units": 999_999} if marker_kind == "numeric_partial" else {}),
+            source_kind=("step_finish" if marker_kind in {"ordinary_unknown", "managed_wrong_kind"}
+                         else "cleanup_unconfirmed"),
+            source_id=("other-tree" if marker_kind == "wrong_source_id" else
+                       "managed-server" if marker_kind.startswith("managed_") else "owned-tree"),
+            status="PARTIAL" if numeric_partial else "UNKNOWN",
+            **({"input_units": 999_999} if numeric_partial else {}),
         )
     # The classification alone must not substitute for a real marker.
     store.classify_failure(task.id, classification="cleanup_unconfirmed", detail="opencode_cleanup_unconfirmed")
@@ -191,6 +199,13 @@ def test_magpie_settlement_preserves_only_canonical_cleanup_marker(tmp_path, gat
     assert reconcile_task_usage_from_magpie(store, store.get_task(task.id), usage_rows=[gateway]) == {
         "status": "skipped", "reason": "already_reconciled",
     }
+    if marker_kind == "managed_numeric_unknown":
+        # The public writer rejects numbers on UNKNOWN rows. Corrupt only this
+        # fixture after reconciliation to exercise the settlement defense.
+        store._conn.execute(
+            "UPDATE task_usage_observations SET input_units=0 WHERE id=? AND task_id=?",
+            ("cleanup-marker", task.id),
+        )
     raw = store.list_usage_observations(task.id)
     magpie = next(o for o in raw if o.id == magpie_id)
     assert (magpie.execution_id, magpie.input_units, magpie.output_units, magpie.reasoning_units,
@@ -200,7 +215,7 @@ def test_magpie_settlement_preserves_only_canonical_cleanup_marker(tmp_path, gat
     control.complete_task_claim(window_id=win.id, task_id=task.id, owner="o", epoch=epoch, result="terminal:FAILED")
     row = store._conn.execute("SELECT * FROM platform_budget_reservations WHERE task_id=?", (task.id,)).fetchone()
     fact = json.loads(row["settlement_json"])
-    cleanup_uncertain = marker_kind == "canonical"
+    cleanup_uncertain = marker_kind in {"canonical", "managed_canonical"}
     expected_observations = {magpie_id, "cleanup-marker"} if cleanup_uncertain else {magpie_id}
     assert (row["reserved_token_units"], row["reserved_cost_micro_units"]) == (50_000, 100_000)
     unknown = cleanup_uncertain or gateway_partial
