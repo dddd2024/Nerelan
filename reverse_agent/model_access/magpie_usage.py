@@ -14,6 +14,7 @@ numbers only as a cross-check (#1170: correlate and deduplicate, never double-co
 from __future__ import annotations
 
 import math
+from decimal import Decimal
 from typing import Any, Iterable, Mapping
 from urllib.error import HTTPError
 from urllib.parse import quote
@@ -112,8 +113,9 @@ def parse_usage_request(row: Any, *, page_secrets: frozenset[str] | set[str] = f
         number = float(cost) if not isinstance(cost, bool) else None
     except (TypeError, ValueError, OverflowError):
         number = None  # a huge JSON integer literal overflows float conversion
-    record["cost_usd"] = (round(number, 6)
-                          if number is not None and math.isfinite(number) and number >= 0 else None)
+    # JSON carries the effective price before Magpie's six-place CSV formatting.
+    # Keep it through request comparison, deduplication and aggregation.
+    record["cost_usd"] = number if number is not None and math.isfinite(number) and number >= 0 else None
     record["priced"] = _flag(row.get("priced"))
     # usage.Record.Credits is optional, measured in the provider plan's own
     # credits, not the effective USD price in Row.Cost.
@@ -193,6 +195,12 @@ def _local_totals(local_rows: list[Mapping[str, Any]]) -> dict[str, Any]:
     return {"token_fields": sums, "cost_micro_units": cost, "observations": len(local_rows)}
 
 
+def sum_price_estimates(costs: Iterable[float]) -> float | None:
+    """Sum normalized USD estimates before any conversion to whole micro-units."""
+    total = float(sum(Decimal(str(cost)) for cost in costs))
+    return total if math.isfinite(total) else None
+
+
 def correlate_task_usage(
     local_observations: Iterable[Mapping[str, Any]],
     magpie_rows: Iterable[Mapping[str, Any]],
@@ -249,8 +257,8 @@ def correlate_task_usage(
             continue
         attributed.append(row)
     totals = {name: 0 for name in _TOKEN_FIELDS}
-    cost: float | None = 0.0
-    unpriced = priced = 0
+    prices: list[float] = []
+    unpriced = 0
     accounts: dict[str, int] = {}
     served: dict[str, int] = {}
     for row in attributed:
@@ -259,13 +267,12 @@ def correlate_task_usage(
             totals[name] = (totals[name] + value if isinstance(totals[name], int)
                             and isinstance(value, int) and value >= 0 else None)
         placeholder = unknown_session_provider(row.get("provider"))
-        if not placeholder and row.get("priced") is True and isinstance(row.get("cost_usd"), (int, float)):
-            if cost is not None:
-                cost = round(cost + float(row["cost_usd"]), 6)
-            priced += 1
+        price = row.get("cost_usd")
+        if (not placeholder and row.get("priced") is True and type(price) in (int, float)
+                and price >= 0 and (isinstance(price, int) or math.isfinite(price))):
+            prices.append(price)
         else:
             unpriced += 1
-            cost = None
         account = "unknown" if placeholder else row.get("provider_account") or "unknown"
         accounts[account] = accounts.get(account, 0) + 1
         model = row.get("served") or row.get("model") or "unknown"
@@ -277,8 +284,12 @@ def correlate_task_usage(
         "basis": basis,
         "requests": [dict(row) for row in attributed[:_MAX_REQUESTS]],
         "request_count": len(attributed),
-        "totals": {**totals, "requests": len(attributed), "cost_usd": cost,
-                   "priced_calls": priced, "unpriced_calls": unpriced},
+        "totals": {**totals, "requests": len(attributed),
+                   "cost_usd": None if unpriced else sum_price_estimates(prices),
+                   # Missing prices preclude a total, but cannot erase a
+                   # known charge outside the bounded request display.
+                   "has_positive_price": any(price > 0 for price in prices),
+                   "priced_calls": len(prices), "unpriced_calls": unpriced},
         "local_cross_check": local if attributed else None,
         "accounts": accounts, "served_models": served,
         "sessions": sorted(wanted_sessions), "unattributed_rows": unattributed,
