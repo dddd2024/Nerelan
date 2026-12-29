@@ -140,8 +140,8 @@ export async function fetchProjectCatalog(): Promise<RegisteredProjectCatalog> {
   if (!response.ok) {
     throw new Error(httpErrorMessage(response.status, _code(payload, "")));
   }
-  const projects = Array.isArray(payload.projects) ? payload.projects : [];
-  const registered = projects
+  if (!Array.isArray(payload.projects)) throw new Error("服务返回的项目列表格式不正确。");
+  const registered = payload.projects
     .filter((entry): entry is Record<string, unknown> => Boolean(entry) && typeof entry === "object")
     .map((entry) => ({
       repository: _text(entry.repository),
