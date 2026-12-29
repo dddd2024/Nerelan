@@ -93,6 +93,46 @@ def test_conflicting_response_never_improves_rate_or_cost(tmp_path, monkeypatch,
         assert penalty(explicit) == 0
 
 
+@pytest.mark.parametrize("prior", ["", "kimi-k3", "raccoon/kimi-k3", "workbuddy/kimi-k3"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_rate_conflict_keeps_all_known_pools_and_latest_observation(tmp_path, monkeypatch, prior, reverse):
+    from reverse_agent.platform_v1.magpie_usage_ingest import merge_into_cache, parse_usage_csv
+    from reverse_agent.platform_v1.routing_inputs import resolve_credit_multiplier
+    from reverse_agent.platform_v1.trusted_host import CombinedTrustedHost
+
+    model = "workbuddy/kimi-k3"
+    data = [(prior, 5, "11:58"), (prior, 5, "12:00"), (model, 999, "11:58")]
+    rows = parse_usage_csv(
+        "time,agent,source,provider,served_model,session,session_account,input_tokens,output_tokens,credits,response_id,cost_usd\n"
+        + "".join(f"2026-11-04T{stamp}:00Z,codex,log,openai,{name},s,acct,1,{n},2,resp_B,0.1\n"
+                  for name, n, stamp in data))
+    path = tmp_path / "usage.jsonl"
+    host = CombinedTrustedHost.__new__(CombinedTrustedHost)
+    monkeypatch.setenv("REVERSE_AGENT_MAGPIE_CACHE", str(path))
+    for row in (rows[::-1] if reverse else rows):
+        merge_into_cache([row], path=path)
+    now = datetime.fromisoformat("2026-11-04T12:00:00Z").timestamp()
+    limits = {"workbuddy": {"tpm_limit": 800}, "raccoon": {"tpm_limit": 800}}
+    expected = {"workbuddy", "raccoon"} if prior.startswith("raccoon/") else {"workbuddy"}
+    assert host._recent_pool_rates(limits, now=now) == ({p: 1 for p in expected}, {p: 1000 for p in expected})
+    shared = {p: {"shared_account_pool": "one"} for p in limits}
+    assert host._recent_pool_rates(shared, now=now) == ({"one": 1}, {"one": 1000})
+    observed = host._observed_credit_multipliers()
+    for provider in expected:
+        name = f"{provider}/kimi-k3"
+        info = resolve_credit_multiplier({"model_id": name}, {}, observed_multipliers=observed)
+        assert info.get("token_conflict") and info["effective"] is None
+        offer = {"current_rate": 1, "normal_rate": 2, "evidence_valid_until": now + 3600}
+        result = select_model(
+            [candidate("wb", name, cost="subscription", credit_multiplier_info=info,
+                       resources={"credit_rate_offer": offer})],
+            difficulty=3, kind="code", capability_table={name: {"tiers": {"code": 4}}}, now=now,
+            profiles={"wb": {"task_buckets": {"code:4": {"attempts": 3, "success_rate": 1.0}}}})
+        score = result["candidates"][0]["score_breakdown"]
+        assert score["credit_cost_uncertainty_penalty"] == 1.5
+        assert score["catalog_rate_preference"] == 0
+
+
 def test_conflict_cannot_earn_a_cache_or_credit_discount_in_group_order():
     from reverse_agent.platform_v1.group_sync import plan_group_sync
     from reverse_agent.platform_v1.magpie_usage_ingest import parse_usage_csv

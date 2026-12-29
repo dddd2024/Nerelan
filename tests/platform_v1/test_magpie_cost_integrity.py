@@ -350,6 +350,18 @@ def test_missing_session_overlap_stays_unknown_across_refresh(tmp_path, older, n
             assert economics_runs(result)[0]["quota_opportunity_units"] is None
 
 
+def test_previously_zero_filled_sparse_cache_cannot_double_cost(tmp_path):
+    current = dict(_native("resp_s", session=""), billing_class="subscription", provider="openai")
+    old = dict(current, tokens={key: value or 0 for key, value in current["tokens"].items()},
+               normalization_version=3, request_id=current["time"] + ":gpt-5", response_ref=None)
+    path = tmp_path / "usage.jsonl"
+    merge_into_cache([old], path=path)
+    merge_into_cache([current], path=path)
+    summary = cost_facts(read_cache(path))["totals"]
+    assert summary["quota_value_usd"] == 0.1
+    assert summary["unknown_cost"] == 1
+
+
 @pytest.mark.parametrize("reverse", [False, True])
 def test_conflicting_credits_remain_unknown_in_both_orders(zero_attempt, tmp_path, reverse):
     row, settled = zero_attempt
@@ -622,3 +634,61 @@ def test_collapsing_a_gateway_pair_does_not_unmask_a_third_local_row(tmp_path):
         totals = cost_facts(rows)["totals"]
         assert totals["requests"] == 2 and totals["unknown_cost"] == 1
         assert totals["quota_value_usd"] == 0.1 and totals["reported_credits_total"] is None
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_disputed_rid_preserves_all_response_claims_in_later_windows(tmp_path, pair_attempt, reverse):
+    from reverse_agent.platform_v1.magpie_usage_ingest import read_usage_window
+    log, first = _codex_pair()
+    second = dict(first, request_id="r2")
+    prior = dict(first, response_ref=hashlib.sha256(b"resp_other").hexdigest())
+    rows = ([first, prior] if reverse else [prior, first]) + [log, second]
+    _, settle = pair_attempt
+    for split in range(len(rows) + 1):
+        path = tmp_path / f"cache-{split}.jsonl"
+        merge_into_cache(rows[:split], path=path)
+        merge_into_cache(rows[split:], path=path)
+        assert merge_into_cache(reversed(rows), path=path) == 0
+        for data in (rows, read_cache(path), read_usage_window([second], cache_path=path)):
+            assert cost_facts(data)["totals"]["reported_credits_total"] is None
+            result = settle(data)
+            assert result["credit_debit"] is None and not result["attribution_complete"]
+        assert "resp_other" not in path.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("change", [
+    {"status": 400}, {"rejected": True}, {"handed_on": True}, {"source": "reported"},
+])
+def test_absent_response_digest_does_not_erase_rejection_or_source_disagreement(tmp_path, change):
+    log, gateway = _codex_pair()
+    contrary = dict(gateway, response_ref=None, **change)
+    for i, rows in enumerate(([log, gateway, contrary], [log, contrary, gateway])):
+        path = tmp_path / f"cache-{i}.jsonl"
+        for row in rows:
+            merge_into_cache([row], path=path)
+        for data in (rows, read_cache(path)):
+            totals = cost_facts(data)["totals"]
+            assert totals["requests"] == totals["unknown_cost"] == 2
+            assert totals["reported_credits_total"] is None
+
+
+@pytest.mark.parametrize("billing_mismatch", [False, True])
+def test_same_response_does_not_prove_missing_counters_or_a_different_billing_class(
+        tmp_path, zero_attempt, billing_mismatch):
+    counts, price, credits = ("10,2", "0.1", "3") if billing_mismatch else (",", "0", "0")
+    account = ",acct,key" if billing_mismatch else "acct,,"
+    data = parse_usage_csv(
+        "time,agent,source,session,provider,session_account,provider_account,provider_key_id,served_model,"
+        "input_tokens,output_tokens,cost_usd,credits,request_id,response_id\n"
+        f"2026-11-04T12:00:00Z,codex,log,desktop,openai,acct,,,gpt-5,{counts},{price},{credits},,resp_B\n"
+        f"2026-11-04T12:00:00Z,codex,gateway,desktop,openai,{account},gpt-5,{counts},{price},{credits},r1,resp_B\n")
+    _, settle = zero_attempt
+    for i, rows in enumerate((data, data[::-1])):
+        path = tmp_path / f"cache-{i}.jsonl"
+        for row in rows:
+            merge_into_cache([row], path=path)
+        for items in (rows, read_cache(path)):
+            assert cost_facts(items)["totals"]["unknown_cost"] == 2
+            result = settle(items)
+            assert not result["confirmed_zero"] and result["credit_debit"] is None
+            assert not result["attribution_complete"]
