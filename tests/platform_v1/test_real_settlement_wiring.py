@@ -351,6 +351,117 @@ def test_magpie_disabled_performs_zero_network_calls(tmp_path: Path, monkeypatch
     store._conn.close()
 
 
+@pytest.mark.parametrize("owner_window", [False, True])
+@pytest.mark.parametrize("case", ["team", "missing", "unbound", "outside", "outside_parts", "conflict", "wrong_epoch",
+                                  "legacy_review_price", "step_review_price", "native_overlap", "free_route",
+                                  "outside_larger", "team_larger"])
+def test_mixed_role_budget_respects_gateway_coverage_and_independent_review(tmp_path, owner_window, case):
+    from reverse_agent.model_access.magpie_usage import parse_usage_request
+    from tests.platform_v1.test_magpie_reported_credit_receipts import _wire
+
+    database = tmp_path / "mixed.sqlite"
+    store = TaskStore(database)
+    try:
+        control = PlatformControlStore(store)
+        service = AutonomyService(control_store=control, capabilities=CapabilityRegistry())
+        win = _budget_window(service, policy_id="mixed", max_tokens=200_000, reservation=50_000)
+        outside = case in {"outside", "outside_parts", "legacy_review_price", "step_review_price", "native_overlap",
+                           "outside_larger"}
+        priced_cap = case in {"legacy_review_price", "step_review_price"}
+        if priced_cap:
+            store._conn.execute("UPDATE platform_autonomous_windows SET max_cost_micro_units=500000, "
+                                "per_task_cost_reservation=5000 WHERE id=?", (win.id,))
+        task = store.create_task(title="scope", executor_kind="codex" if case == "native_overlap" else "opencode",
+                                 binding_ref="gpt-5",
+                                 orchestration_mode="single" if outside else "sequential_team")
+        epoch, _ = control.claim_task(window_id=win.id, task_id=task.id, owner="owner", lease_ms=60_000)
+        if owner_window:
+            store._conn.execute("UPDATE platform_autonomous_windows SET confirmation_mode=? WHERE id=?",
+                                (OWNER_WINDOW_MODE, win.id))
+        if case == "free_route":
+            store.add_event(task.id, event_type="MODEL_SELECTED", title="existing policy",
+                            metadata={"binding_ref": "gpt-5", "candidates": [{"binding_id": "gpt-5", "cost_class": "free"}]})
+
+        def observe(role, units, *, external=False, part=False):
+            key = f"msg-{role}" + (":part" if part else "")
+            kind = "step_finish" if part else "assistant_message"
+            if case == "native_overlap" and not external:
+                kind = "native_summary"
+            price = 2000 if external else None
+            if external and not part and priced_cap:
+                price = 0 if case == "legacy_review_price" else None
+            store.append_usage_observation(
+                task.id, observation_id=key, execution_id=task.execution_id, role=role, model_id="gpt-5",
+                provider_id="fixture", source_kind=kind, source_id=key,
+                status="OBSERVED", input_units=units, output_units=0, cache_read_units=0,
+                cache_write_units=0, reasoning_units=0, cost_micro_units=price)
+
+        rows = []
+        stages = [("executor", 40_000)] if outside else [("planner", 10_000), ("coder", 30_000), ("reviewer", 20_000)]
+        for role, amount in stages:
+            observe(role, amount)
+            rid, session = f"rid-{role}", f"s-{role}"
+            meta = dict(agent_session_id=session, request_ids=[rid])
+            store.add_event(task.id, event_type="EXECUTOR_COMPLETED", title="receipt", metadata=meta)
+            if case != "unbound":
+                store.add_event(task.id, event_type="EXECUTOR_FINISHED", title="role",
+                                metadata=dict(meta, role=role, execution_id=task.execution_id))
+            if case not in {"missing", "free_route"} or role != "reviewer":
+                value = 0 if case == "conflict" and role == "reviewer" else amount
+                if case == "outside_larger" or (case == "team_larger" and role == "coder"):
+                    value += 40_000
+                rows.append(parse_usage_request(_wire(rid, 1, session=session, model="gpt-5", **{"in": value, "out": 0})))
+        if outside:
+            observe("reviewer", 20_000, external=True)
+            if case in {"outside_parts", "step_review_price"}:
+                observe("reviewer", 20_000, external=True, part=True)
+        if case == "wrong_epoch":
+            store._conn.execute("UPDATE task_usage_observations SET claim_epoch=0 WHERE role='reviewer'")
+
+        def fetch(*, base_url, query):
+            return dict(status="ok", complete=True, rows=[r for r in rows if query in (r["session"], r["rid"])])
+
+        result = reconcile_task_usage_from_magpie(store, task, usage_fetcher=fetch)
+        assert result["status"] == "reconciled"
+        raw = store.list_usage_observations(task.id)
+        control.complete_task_claim(window_id=win.id, task_id=task.id, owner="owner", epoch=epoch, result="success")
+    finally:
+        store._conn.close()
+
+    store = TaskStore(database)
+    try:
+        control = PlatformControlStore(store)
+        reservation = store._conn.execute("SELECT * FROM platform_budget_reservations WHERE task_id=?", (task.id,)).fetchone()
+        after = control.get_window(win.id)
+        fact = json.loads(reservation["settlement_json"])
+        if case in {"team", "outside", "outside_parts"}:
+            assert reservation["state"] == "OVERRUN"
+            assert reservation["observed_token_units"] == after.observed_token_units == fact["tokens"]["input"] == 60_000
+            assert reservation["observed_cost_micro_units"] == (12_000 if outside else 30_000)
+            assert len(fact["observation_ids"]) == (2 if outside else 1)
+        else:
+            assert reservation["state"] == reservation["quota_state"] == "UNKNOWN"
+            assert reservation["observed_token_units"] is reservation["observed_cost_micro_units"] is None
+            assert fact["cost_units"] is fact["price_units"] is None and fact["cost_basis"] == "unknown"
+            if owner_window:
+                expected = {"outside_larger": 100_000, "team_larger": 100_000, "free_route": 0}
+                assert after.observed_token_units == expected.get(case, 60_000)
+                if priced_cap:
+                    assert after.observed_cost_micro_units == (12_000 if case == "step_review_price" else 10_000)
+            else:
+                assert (after.status, after.stop_reason) == ("BLOCKED", "usage_unknown")
+                assert control.window_budget_summary(win.id)["reserved_token_units"] == 50_000
+        assert store.list_usage_observations(task.id) == raw
+        with pytest.raises(TaskStoreError, match="fenced"):
+            control.complete_task_claim(window_id=win.id, task_id=task.id, owner="owner", epoch=epoch, result="success")
+        assert control.get_window(win.id).observed_token_units == after.observed_token_units
+        charges = store._conn.execute(
+            "SELECT observation_id FROM platform_usage_charges WHERE task_id=?", (task.id,)).fetchall()
+        assert sorted(row["observation_id"] for row in charges) == sorted(r.id for r in raw)
+    finally:
+        store._conn.close()
+
+
 @pytest.fixture
 def identity_task():
     store = TaskStore(":memory:")

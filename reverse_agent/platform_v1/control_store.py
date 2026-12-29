@@ -3227,6 +3227,65 @@ class PlatformControlStore(LandingStoreMixin, SecondaryEntitiesStoreMixin):
             return False
         return False
 
+    def _account_for_other_roles(
+        self, raw: Sequence[sqlite3.Row], selected: list[Any], epoch: int,
+    ) -> tuple[list[Any], int, int]:
+        """A task-wide gateway reading may omit another role or even a whole stage.
+
+        Use only the claim's uncharged rows. Overlap cannot grant a lower
+        reservation charge or establish an exact account settlement.
+        """
+        from .real_settlement import gateway_receipt_roles
+        from .run_store import reported_usage_cost
+        from .usage_ledger import cost_equivalent_units
+
+        extra_tokens = extra_cost = 0
+        local_kinds = {"assistant_message", "step_finish", "native_summary"}
+        mixed = dict.fromkeys(r["execution_id"] for r in raw
+                              if r["role"] != "executor" and r["source_kind"] in local_kinds)
+        for execution in mixed:
+            meters = [r for r in selected if r["execution_id"] == execution and r["source_kind"] == "magpie_measured"]
+            if not meters:
+                continue
+            local = [r for r in raw if r["execution_id"] == execution and r["source_kind"] in local_kinds]
+            roles = gateway_receipt_roles(self.task_store, meters[0], local) if len(meters) == 1 else set()
+            # Reuse the same step/message, price and coverage checks as Runs.
+            details = [self.task_store._row_to_usage_observation(r) for r in local]
+            view = self.task_store.select_report_usage(
+                [*details, *(self.task_store._row_to_usage_observation(r) for r in meters)])
+            same_claim = all(r["claim_epoch"] == epoch for r in [*local, *meters])
+            if roles == {"executor"} and same_claim and all(r.role in {"executor", "reviewer"} for r in details):
+                # Count a proven separate reviewer outside *both* alternatives,
+                # even when the executor readings disagree with each other.
+                independent = self.task_store.select_report_usage([r for r in details if r.role == "reviewer"])
+                details = [r for r in details if r.role == "executor"]
+                if not independent.unresolved and not independent.disputed_prices:
+                    selected.extend(dict(vars(r), cost_micro_units=reported_usage_cost(vars(r)))
+                                    for r in independent.rows)
+                else:
+                    measured = [r for r in independent.rows if r.id not in independent.unresolved]
+                    extra_tokens += sum(cost_equivalent_units(vars(r), unknown_as_zero=True) or 0 for r in measured)
+                    extra_cost += sum(r.cost_micro_units or 0 for r in measured)
+                extra_cost += independent.partial_fees
+            if (roles and same_claim and not view.unresolved and not view.disputed_prices
+                    and all(r.role in roles for r in details)):
+                continue
+
+            # Keep the gateway receipt ID, but withhold the unproved total
+            # from exact charges and quota calibration. No raw row is changed.
+            ids = {r["id"] for r in meters}
+            selected = [dict(r, status="UNKNOWN") if r["id"] in ids else r for r in selected]
+            # The existing Owner fallback uses the larger of the reservation
+            # and known work. Take the larger subtotal, never add both meters.
+            subtotal = self.task_store.select_report_usage(details)
+            known = [r for r in subtotal.rows if r.id not in subtotal.unresolved]
+            local_units = sum(cost_equivalent_units(vars(r), unknown_as_zero=True) or 0 for r in known)
+            gateway_units = sum(cost_equivalent_units(r, unknown_as_zero=True) or 0 for r in meters)
+            local_cost = sum(r.cost_micro_units or 0 for r in known) + subtotal.partial_fees
+            extra_tokens += max(0, local_units - gateway_units)
+            extra_cost += max(0, local_cost - sum(r["cost_micro_units"] or 0 for r in meters))
+        return selected, extra_tokens, extra_cost
+
     def _finalize_task_claim(
         self,
         *,
@@ -3323,6 +3382,10 @@ class PlatformControlStore(LandingStoreMixin, SecondaryEntitiesStoreMixin):
                             "input_units", "output_units", "reasoning_units",
                             "cache_read_units", "cache_write_units", "cost_micro_units")))
                 ]
+                role_tokens = role_cost = 0
+                if magpie_execs:
+                    observations, role_tokens, role_cost = self._account_for_other_roles(
+                        all_observations, observations, epoch)
                 owner_window = window["confirmation_mode"] == OWNER_WINDOW_MODE
                 free_route = owner_window and self._task_route_is_free(cur, task_id)
                 token_enforced = int(window["max_token_units"]) > 0
@@ -3479,11 +3542,11 @@ class PlatformControlStore(LandingStoreMixin, SecondaryEntitiesStoreMixin):
                 elif owner_charge or partial_charge:
                     # The same weighted unit as the charge above, so a partial
                     # reading and the reservation compare like with like.
-                    partial_tokens = sum(
+                    partial_tokens = role_tokens + sum(
                         cost_equivalent_units(observation, unknown_as_zero=True) or 0
                         for observation in observations
                     )
-                    partial_cost = sum(int(observation["cost_micro_units"] or 0) for observation in observations)
+                    partial_cost = role_cost + sum(int(o["cost_micro_units"] or 0) for o in observations)
                     if owner_charge:
                         values[0] = max(int(reservation["reserved_token_units"]), partial_tokens)
                         values[1] = max(int(reservation["reserved_cost_micro_units"]), partial_cost)
