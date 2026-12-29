@@ -59,6 +59,10 @@
 
 用主线旧解析器写入 v4 缓存后重读相同 CSV，缺失的缓存和推理计数不会增加第二笔费用。旧版自动填入的零不能证明免费。来源、转交、争议响应和限流池的反证在分批导入和重开后仍生效。详见 [#2228 两轮复审中的反例](https://github.com/dddd2024/Nerelan/pull/2228#issuecomment-8177997843)。
 
+[后续五组反例](https://github.com/dddd2024/Nerelan/pull/2228#issuecomment-8178114827)与[旧时间键升级](https://github.com/dddd2024/Nerelan/pull/2228#discussion_r5083323029)也已离线复现。按 [Magpie 记录定义](https://github.com/yetone/magpie/blob/v0.1.7923/internal/usage/usage.go#L39-L57)及[导出字段](https://github.com/yetone/magpie/blob/v0.1.7923/internal/usage/ledger.go#L909-L912)，`session_account` 属于创建者，`provider_account` 才表示应答账户。旧版只保留创建者时，积分只作上报小计，不能证明实扣。仅当原始导出能补足证据时才恢复归属。输入或输出缺失也不能确认免费。
+
+网关没有请求号时仍保留响应摘要，不用它替代请求号。确认配对后按网关时间归账，限流另取最近一次观察时间。计数相同但积分、账户或模型冲突的记录不能获得价格折扣。
+
 本机分别运行 `magpie_usage_ingest` 和 `cost_report` 的命令行入口。用保留的 12 份脱敏回执重放 CSV，测试数据库只写入三个桌面执行的必要字段。63 个响应全部保留，倒序重读新增 0 个，桌面仍为 6、5、7。没有调用在线供应商。可用 [账本测试](../../tests/platform_v1/test_magpie_cost_integrity.py)、[请求回执测试](../../tests/platform_v1/test_magpie_reported_credit_receipts.py)和[限流测试](../../tests/platform_v1/test_global_resource_scheduling.py)复核边界。
 
 ## 已复现的浪费与改进

@@ -11,12 +11,10 @@ answers the three cost bases the Owner asked to keep apart:
   price Magpie reports (``billing_class == "subscription"``);
 * **list price** — the local estimate, still the fallback when Magpie is absent.
 
-The classification is deliberately conservative and recorded per row
-(``billing_class``) so a later correction never needs a re-ingest:
-
-    session_account present -> ran on a signed-in subscription -> payment is
-    allowance, not cash. Magpie still prints a cost for it; that number is the
-    opportunity value of the allowance, not money billed.
+Magpie's provider_account identifies the subscription that answered the call.
+The session creator can be different, for example after failover. A key
+fingerprint identifies API traffic. Neither an agent login nor a reported
+list value establishes an actual subscription debit.
 
 Boundaries — this module never changes dispatch, never calls a model, and never
 stores an account identity:
@@ -50,7 +48,7 @@ from ..model_access.quota_forecast import parse_time
 # Bounded so a long window cannot exhaust memory; Magpie writes one row per request.
 MAX_ROWS = 20_000
 CACHE_LIMIT = 5_000
-NORMALIZATION_VERSION = 5
+NORMALIZATION_VERSION = 6
 DEFAULT_LAST = "6h"
 DEFAULT_TIMEOUT = 25.0
 
@@ -146,12 +144,13 @@ def _normalize(raw: Mapping[str, Any]) -> Optional[dict[str, Any]]:
         source = "gateway"  # Magpie's own records leave this CSV cell empty.
     response = raw.get("response_id")
     response_ref = None
-    if (agent == "codex" and (request_id or source == "log")
-            and isinstance(response, str) and re.fullmatch(r"resp_[a-zA-Z0-9_-]{1,251}", response)):
+    if (agent == "codex" and isinstance(response, str)
+            and re.fullmatch(r"resp_[a-zA-Z0-9_-]{1,251}", response)):
         response_ref = hashlib.sha256(response.encode()).hexdigest()
-    account = _account_id(raw.get("session_account") or raw.get("provider_account"))
-    billing_class = ("subscription" if str(raw.get("session_account") or "").strip()
-                     else "payg" if str(raw.get("provider_key_id") or "").strip()
+    provider = str(raw.get("provider") or "").strip() or None
+    account = _account_id(raw.get("provider_account"))
+    billing_class = ("payg" if str(raw.get("provider_key_id") or "").strip()
+                     else "subscription" if account and provider and not unknown_session_provider(provider)
                      else "unknown")
     tokens = {}
     for key, column in _TOKEN_COLUMNS.items():
@@ -170,7 +169,7 @@ def _normalize(raw: Mapping[str, Any]) -> Optional[dict[str, Any]]:
         # Opaque UUID: the executor reports the same value as agent_session_id,
         # which turns attribution from a time-window guess into an exact match.
         "session": str(raw.get("session") or "").strip() or None,
-        "provider": str(raw.get("provider") or "").strip() or None,
+        "provider": provider,
         "asked_model": str(raw.get("requested_model") or "").strip() or None,
         "served_model": str(raw.get("served_model") or raw.get("model") or "").strip() or None,
         "swapped": _flag(raw.get("swapped")),
@@ -183,6 +182,7 @@ def _normalize(raw: Mapping[str, Any]) -> Optional[dict[str, Any]]:
         "reported_cost_usd": _number(raw.get("cost_usd")),
         "reported_credits": _number(raw.get("credits")),
         "account_id": account,
+        "creator_id": _account_id(raw.get("session_account")),
         "billing_class": billing_class,
     }
 
@@ -195,6 +195,7 @@ def cost_basis_values(row: Mapping[str, Any]) -> dict[str, Optional[float]]:
     ``quota`` carries the number. A pay-as-you-go request is the opposite. An
     unknown reported cost stays ``None`` in both — not zero.
     """
+    row = _billing_evidence(row)
     reported = row.get("reported_cost_usd")
     if (unknown_session_provider(row.get("provider")) or _number(reported) is None
             or row.get("billing_class") not in {"subscription", "payg"}):
@@ -317,6 +318,9 @@ def _local_key(row: Mapping[str, Any], *, include_session: bool = True) -> str:
     fields = ("time", "agent", "served_model", "provider", "account_id", "tokens")
     if include_session:
         fields += ("session",)
+    if row.get("creator_id"):
+        # Match the old local index only. The payer still has to agree.
+        row = dict(row, account_id=row["creator_id"])
     if isinstance(row.get("tokens"), Mapping):
         # Use the old zero-filled shape to locate possible copies, including
         # v4 rows without IDs. The original, unfilled values determine agreement.
@@ -337,9 +341,33 @@ def _known_session(row: Mapping[str, Any]) -> str | None:
     return session if isinstance(session, str) and session.strip() else None
 
 
+def _old_billing(row: Mapping[str, Any]) -> bool:
+    version = row.get("normalization_version")
+    return type(version) is int and 2 <= version <= 5
+
+
+def _billing_evidence(row: Mapping[str, Any]) -> Mapping[str, Any]:
+    # The original CSV is the only way to recover the answering account.
+    # Older subscription rows saved the creator in the payer's field.
+    if _old_billing(row) and "creator_id" not in row and row.get("billing_class") == "subscription":
+        return dict(row, creator_id=row.get("account_id"), account_id=None, billing_class="unknown")
+    return row
+
+
 def _same_charge(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
-    return all(a.get(k) == b.get(k) for k in (
-        "provider", "account_id", "session", "reported_credits", "reported_cost_usd", "billing_class"))
+    if any(a.get(k) != b.get(k) for k in ("provider", "session", "reported_credits", "reported_cost_usd")):
+        return False
+    if a.get("creator_id") and b.get("creator_id") and a["creator_id"] != b["creator_id"]:
+        return False
+    if _old_billing(a):
+        a, b = b, a
+    if (_old_billing(b) and a.get("normalization_version") == NORMALIZATION_VERSION
+            and b.get("billing_class") == "unknown" and not b.get("usage_conflict")):
+        if b.get("account_id"):
+            return a.get("account_id") == b["account_id"]
+        if b.get("creator_id"):
+            return a.get("creator_id") == b["creator_id"]
+    return all(a.get(k) == b.get(k) for k in ("account_id", "billing_class"))
 
 
 def _conflict(row: Mapping[str, Any]) -> dict[str, Any]:
@@ -380,21 +408,37 @@ def _zero_filled(row: Mapping[str, Any]) -> bool:
     return type(version) is int and 1 <= version <= 4
 
 
+def _comparable_counts(older: Mapping[str, Any], current: Mapping[str, Any]) -> Any:
+    """Compare old automatic zeros with blanks without changing the stored evidence."""
+    left, right = current.get("tokens"), older.get("tokens")
+    if (_zero_filled(older) and current.get("normalization_version") in (5, NORMALIZATION_VERSION)
+            and isinstance(left, Mapping) and isinstance(right, Mapping)):
+        return {k: None if n == 0 and left.get(k) is None else n for k, n in right.items()}
+    return right
+
+
+def _retain_rate_time(result: dict[str, Any], *copies: Mapping[str, Any]) -> None:
+    """Keep recent pressure even when the billing record is older than the log."""
+    latest = parse_time(result.get("time"))
+    result.pop("rate_time", None)
+    for row in copies:
+        for k in ("time", "rate_time"):
+            stamp = parse_time(row.get(k))
+            if stamp is not None and (latest is None or stamp > latest):
+                result["rate_time"], latest = row[k], stamp
+
+
 def _combine_copies(a: Mapping[str, Any], b: Mapping[str, Any]) -> Mapping[str, Any]:
     if a == b:
         return a
     # Prefer the observation that actually distinguishes blanks from zero.
     # This also retains source and hand-off evidence, absent from v4.
-    if _zero_filled(a) and b.get("normalization_version") == NORMALIZATION_VERSION:
+    if (_old_billing(a) and b.get("normalization_version") == NORMALIZATION_VERSION
+            or _zero_filled(a) and b.get("normalization_version") == 5):
         a, b = b, a
     refs = _response_refs(a) | _response_refs(b)
     models = rate_models(a) | rate_models(b)
-    left, right = a.get("tokens"), b.get("tokens")
-    if (a.get("normalization_version") == NORMALIZATION_VERSION and _zero_filled(b)
-            and isinstance(left, Mapping) and isinstance(right, Mapping)):
-        # Upgrade only old defaults. Missing and explicitly zero v5 observations
-        # still disagree, and neither can cancel an earlier dispute.
-        right = {k: None if n == 0 and left.get(k) is None else n for k, n in right.items()}
+    left, right = a.get("tokens"), _comparable_counts(b, a)
     disputed = left != right or a.get("token_conflict") or b.get("token_conflict")
     # Rejection and hand-off evidence are independent of response-ID presence.
     incompatible = (len(refs) > 1 or len(models) > 1 or not _same_charge(a, b)
@@ -407,6 +451,8 @@ def _combine_copies(a: Mapping[str, Any], b: Mapping[str, Any]) -> Mapping[str, 
     prior, later = parse_time(a.get("time")), parse_time(b.get("time"))
     if later is not None and (prior is None or later > prior):
         result["time"] = b["time"]
+    if a.get("rate_time") or b.get("rate_time"):
+        _retain_rate_time(result, a, b)
     for field in ("source", "rejected", "handed_on"):
         if field not in result and field in b:
             result[field] = b[field]
@@ -435,7 +481,8 @@ def _codex_pair(log: Mapping[str, Any], request: Mapping[str, Any]) -> bool:
     if any(row.get("usage_conflict") or row.get("rejected") or row.get("handed_on")
            or (row.get("status") or 0) >= 400 for row in (log, request)):
         return False
-    if (not _known_session(log) or not log.get("served_model") or not _reported_counters(log)
+    if (not _known_session(log) or not log.get("served_model")
+            or not _reported_counters(log) or not _reported_counters(request)
             or any(log.get(k) != request.get(k) for k in ("session", "served_model", "tokens"))):
         return False
     if (log.get("billing_class") in ("subscription", "payg")
@@ -444,6 +491,8 @@ def _codex_pair(log: Mapping[str, Any], request: Mapping[str, Any]) -> bool:
         return False
     if (log.get("provider") and not unknown_session_provider(log["provider"])
             and log["provider"] != request.get("provider")):
+        return False
+    if log.get("creator_id") and request.get("creator_id") and log["creator_id"] != request["creator_id"]:
         return False
     return all(log.get(k) is None or log[k] == request.get(k)
                for k in ("account_id", "reported_cost_usd", "reported_credits"))
@@ -454,7 +503,7 @@ def _reported_counters(row: Mapping[str, Any]) -> bool:
     if not isinstance(counts, Mapping):
         return False
     # A blank old export has all the same zeros as a truly free request.
-    return any(type(n) is int and (n > 0 or not _zero_filled(row))
+    return all(type(n) is int and n >= 0 and (n > 0 or not _zero_filled(row))
                for n in (counts.get("input"), counts.get("output")))
 
 
@@ -478,6 +527,10 @@ def _response_aliases(indexed: _UsageIndex, *, project: bool = False) -> dict[_R
             request = keys[0] if keys[1] == log else keys[1]
             if request[0] == "request" and _codex_pair(indexed[log], indexed[request]):
                 aliases[log] = request
+                if project:
+                    shown = dict(indexed[request])
+                    _retain_rate_time(shown, indexed[request], indexed[log])
+                    indexed[request] = shown
                 continue
         if project:
             tokens = indexed[keys[0]].get("tokens")
@@ -497,6 +550,7 @@ def _index_requests(rows: Iterable[Mapping[str, Any]], *, for_storage: bool = Fa
     indexed: _UsageIndex = {}
     anonymous = []
     for row in rows:
+        row = _billing_evidence(row)
         rid = _reported_request_id(row)
         ref = row.get("response_ref")
         if rid:
@@ -537,7 +591,7 @@ def _resolve_local_overlaps(indexed: _UsageIndex, *, for_storage: bool) -> None:
         session = _known_session(row)
         legacy = ("legacy", _local_key(row))
         if (session and legacy in indexed and _same_charge(indexed[legacy], row)
-                and indexed[legacy].get("tokens") == row.get("tokens")):
+                and _comparable_counts(indexed[legacy], row) == row.get("tokens")):
             del indexed[legacy]
         if not for_storage:
             scope = _local_key(row, include_session=False)
@@ -566,8 +620,12 @@ def routing_usage_rows(rows: Iterable[Mapping[str, Any]]) -> list[Mapping[str, A
     """Give raw exports and reopened caches the same cost evidence."""
     result = []
     for row in _unique_rows(row for row in rows if isinstance(row, Mapping)):
-        if row.get("token_conflict"):
+        if row.get("usage_conflict") or row.get("token_conflict"):
             result.extend(dict(row, served_model=model) for model in sorted(rate_models(row)))
+        elif row.get("creator_id") and not row.get("account_id"):
+            # A creator-only report can still describe load. Do not use its
+            # credits to price the answering account or rank its model.
+            result.append(dict(row, reported_credits=None))
         else:
             result.append(row)
     return result
@@ -586,7 +644,7 @@ def merge_into_cache(rows: Iterable[Mapping[str, Any]], *,
 
 
 def _cache_tail(known: _UsageIndex, limit: int) -> Iterable[Mapping[str, Any]]:
-    ordered = sorted(known, key=lambda key: str(known[key].get("time") or ""))
+    ordered = sorted(known, key=lambda key: str(known[key].get("rate_time") or known[key].get("time") or ""))
     kept = {key: known[key] for key in ordered[-limit:]}
     if len(kept) < len(known):
         # If trimming splits a confirmed pair, prefer the gateway record.
@@ -597,6 +655,8 @@ def _cache_tail(known: _UsageIndex, limit: int) -> Iterable[Mapping[str, Any]]:
             if local in kept and request not in kept:
                 del kept[local]
                 kept[request] = known[request]
+            if request in kept and local not in kept:
+                kept[request] = before[request]
         after, _ = _index_requests(kept.values())
         for key in kept:
             if before.get(key, {}).get("usage_conflict") and not after.get(key, {}).get("usage_conflict"):
@@ -663,10 +723,11 @@ def _cached_rows(target: Path) -> list[dict[str, Any]]:
                 except ValueError:
                     continue
                 if isinstance(item, dict):
-                    # Version-1 normalization guessed subscription from account names; v2+ uses explicit keys.
+                    # Version 1 could not distinguish a name from billing evidence.
                     ver = item.get("normalization_version")
                     if not isinstance(ver, int) or isinstance(ver, bool) or ver < 2:
                         item["billing_class"] = "unknown"
+                        item["account_id"] = None
                     rows.append(item)
     except OSError:
         return []
@@ -937,6 +998,7 @@ def correlate_usage(rows: Iterable[Mapping[str, Any]],
             "credit_identity_matched": bool(windows_rows and window["agent_session_id"]) and all(
                 row.get("session") == window["agent_session_id"] and row.get("account_id")
                 and row.get("provider") and not unknown_session_provider(row["provider"])
+                and row.get("billing_class") in ("subscription", "payg")
                 and _reported_request_id(row)
                 for row in windows_rows),
             "spend_total": _add_usd(cash, quota),

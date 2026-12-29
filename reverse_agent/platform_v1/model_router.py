@@ -806,9 +806,10 @@ def select_model(candidates: Sequence[Mapping[str, Any]], *, difficulty: int, ki
             if (mult_source == "unknown" and cost_class == "subscription" and not candidate.get("paced_provider"))
             else 0.0
         )
-        # Losing a high observed rate to contradictory counters must never
+        # Losing a high observed rate to contradictory evidence must never
         # improve the route's score. Keep the price itself unknown.
-        conflicting_rate = bool(mult_info and mult_info.get("token_conflict") and mult_source == "unknown")
+        conflicting_rate = bool(mult_info and mult_source == "unknown"
+                                and (mult_info.get("usage_conflict") or mult_info.get("token_conflict")))
         if conflicting_rate and cost_class in {"subscription", "paid_api"}:
             credit_cost_uncertainty_penalty = 1.5  # Same ceiling as credit_cost_penalty.
         lightweight_task = (

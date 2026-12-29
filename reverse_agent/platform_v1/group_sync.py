@@ -313,7 +313,8 @@ def _telemetry_by_member(
         })
         if row.get("token_conflict"):
             stats["token_conflict"] = 1
-        if row.get("usage_conflict"):
+        if row.get("usage_conflict") or row.get("token_conflict"):
+            stats["usage_conflict"] = 1
             continue
         stats["requests"] += 1.0
         status = row.get("status")
@@ -362,6 +363,7 @@ def _telemetry_by_member(
             "credits_per_1m": credits_per_1m,
             "credit_samples": int(stats["credit_samples"]),
             **({"token_conflict": True} if stats.get("token_conflict") else {}),
+            **({"usage_conflict": True} if stats.get("usage_conflict") else {}),
         }
     return metrics
 
@@ -526,13 +528,13 @@ def plan_group_sync(
             cp1m = t.get("credits_per_1m")
             if _is_unmetered_free_provider(prov):
                 cost_penalty = 0.0
-            elif t.get("token_conflict"):
+            elif t.get("usage_conflict"):
                 cost_penalty = 1.5  # Existing ceiling, not an inferred price.
             elif isinstance(cp1m, (int, float)):
                 cost_penalty = min(1.5, math.log1p(float(cp1m) / 100.0) * 0.22)
             else:
                 cost_penalty = 0.45  # unknown credit cost != 0 cost
-            cache_rate = t.get("cache_hit_rate")
+            cache_rate = None if t.get("usage_conflict") else t.get("cache_hit_rate")
             cache_bonus = float(cache_rate) * 0.50 if isinstance(cache_rate, (int, float)) else 0.0
             headroom_bonus = (float(headroom) / 100.0) * 0.25 if isinstance(headroom, (int, float)) else 0.0
             expiry_bonus = 0.0

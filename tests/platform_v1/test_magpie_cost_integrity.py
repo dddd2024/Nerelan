@@ -105,7 +105,7 @@ def test_matching_old_timestamp_key_upgrades_once_without_losing_a_peer(tmp_path
     assert read_cache(path) == loaded
 
 
-def test_codex_response_is_not_a_request_or_a_cross_source_key(tmp_path):
+def test_codex_response_is_never_a_vendor_request_or_sufficient_to_verify_a_charge(tmp_path):
     row = _native("resp_local")
     rid = _native("", rid=row["response_ref"])
     assert merge_into_cache([row, rid], path=tmp_path / "usage.jsonl") == 2
@@ -113,7 +113,8 @@ def test_codex_response_is_not_a_request_or_a_cross_source_key(tmp_path):
     assert _native("resp_" + "x" * 252)["response_ref"] is None
     other = parse_usage_csv("time,agent,source,cost_usd,response_id\n"
                             "2026-11-04T12:00:00Z,codex,gateway,1,resp_local\n")[0]
-    assert other["response_ref"] is None
+    assert other["response_ref"] == row["response_ref"] and other["request_id"] is None
+    assert cost_facts([row, other])["totals"]["spend_total"] is None
 
 
 def test_response_deduplication_also_applies_to_task_settlement():
@@ -189,6 +190,7 @@ def _store_attempt(inputs, outputs):
             cache_read_units=0, cache_write_units=0, cost_micro_units=None)
         row = dict(_native("", rid="r", output=0), reported_credits=0, reported_cost_usd=0,
                    provider="codex", account_id="acct_x", billing_class="subscription")
+        row["tokens"]["input"] = 0  # The positive control observes both counters.
 
         def settled(rows, coverage=(0, 2_000_000_000)):
             return reconcile_task_settlements(store, rows, coverage_window=coverage)["tasks"][task.id]
@@ -518,10 +520,123 @@ def test_token_splits_do_not_manufacture_a_total_or_reduce_rate_pressure(tmp_pat
 
 def _codex_pair(source="gateway"):
     return parse_usage_csv(
-        "time,agent,source,session,provider,session_account,served_model,input_tokens,output_tokens,"
+        "time,agent,source,session,provider,session_account,provider_account,served_model,input_tokens,output_tokens,"
         "cost_usd,credits,request_id,response_id,status,rejected,handed_on\n"
-        "2026-11-04T12:00:00Z,codex,log,desktop,session-unknown,acct,gpt-5,10,2,0.1,,,resp_link,0,false,false\n"
-        f"2026-11-04T12:00:00Z,codex,{source},desktop,openai,acct,gpt-5,10,2,0.1,3,r1,resp_link,200,false,false\n")
+        "2026-11-04T12:00:00Z,codex,log,desktop,session-unknown,acct,acct,gpt-5,10,2,0.1,,,resp_link,0,false,false\n"
+        f"2026-11-04T12:00:00Z,codex,{source},desktop,openai,acct,acct,gpt-5,10,2,0.1,3,r1,resp_link,200,false,false\n")
+
+
+def _export(*, rid="r1", source="gateway", response="resp_link", creator="creator",
+            answered="answerer", key="", counts="10,2", amount="0.1,3", provider="openai"):
+    return parse_usage_csv(
+        "time,agent,source,session,provider,session_account,provider_account,provider_key_id,served_model,"
+        "input_tokens,output_tokens,cost_usd,credits,request_id,response_id,status\n"
+        f"2026-11-04T12:00:00Z,codex,{source},desktop,{provider},{creator},{answered},{key},"
+        f"gpt-5,{counts},{amount},{rid},{response},200\n")[0]
+
+
+@pytest.mark.parametrize("counts", ["0,", ",0", "0,0"])
+def test_only_two_explicit_core_counters_can_prove_zero(tmp_path, zero_attempt, counts):
+    _, settle = zero_attempt
+    gateway = _export(counts=counts, amount="0,0")
+    log = _export(counts=counts, amount="0,0", source="log", rid="")
+    for i, rows in enumerate(([gateway], [log, gateway], [gateway, log])):
+        path = tmp_path / f"cache-{i}.jsonl"
+        for row in rows:
+            merge_into_cache([row], path=path)
+        for items in (rows, read_cache(path)):
+            result = settle(items)
+            assert result["confirmed_zero"] is (counts == "0,0")
+            assert result["credit_debit"] == (0 if counts == "0,0" else None)
+
+
+@pytest.mark.parametrize("key", ["", "paid-key"])
+def test_creator_only_never_proves_the_billed_account(tmp_path, zero_attempt, key):
+    _, settle = zero_attempt
+    row = _export(answered="", key=key, counts="0,0", amount="0,0")
+    assert row["billing_class"] == ("payg" if key else "unknown")
+    path = tmp_path / "cache.jsonl"
+    merge_into_cache([row], path=path)
+    for copy in (row, *read_cache(path)):
+        assert copy["account_id"] is None
+        data = settle([copy])
+        assert data["credit_debit"] is None and not data["confirmed_zero"]
+        assert data["reported_credits_subtotal"] == 0
+    assert "paid-key" not in path.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("version", [2, 3, 4, 5])
+@pytest.mark.parametrize("answered", ["", "answerer"])
+def test_old_creator_never_grants_payer_identity_without_a_fresh_answer(tmp_path, pair_attempt, version, answered):
+    _, settle = pair_attempt
+    current = _export(answered=answered)
+    old = dict(current, normalization_version=version, account_id=current["creator_id"], billing_class="subscription")
+    old.pop("creator_id")
+    if version < 5:
+        old.update(response_ref=None, tokens={k: n or 0 for k, n in current["tokens"].items()})
+        old.pop("source")
+        old.pop("handed_on")
+    path = tmp_path / "old.jsonl"
+    path.write_text(json.dumps(old) + "\n", encoding="utf-8")
+    assert cost_basis_values(old)["quota_opportunity_units"] is None
+    for source in ([old], read_cache(path)):
+        assert settle(source)["credit_debit"] is None
+        assert cost_facts(source)["totals"]["reported_credits_subtotal"] == 3
+    assert merge_into_cache([current], path=path) == 0
+    assert merge_into_cache([old], path=path) == 0
+    assert read_cache(path) == [current]
+    for source in ([old, current], [current, old], read_cache(path)):
+        assert settle(source)["credit_debit"] == (3 if answered else None)
+
+
+def test_failover_account_is_distinct_from_the_session_creator(tmp_path, pair_attempt):
+    from reverse_agent.platform_v1.magpie_usage_ingest import _account_id
+    _, settle = pair_attempt
+    log = _export(rid="", source="log", answered="", provider="session-unknown")
+    gateway = _export()
+    for i, pair in enumerate(([log, gateway], [gateway, log])):
+        path = tmp_path / f"cache-{i}.jsonl"
+        for row in pair:
+            merge_into_cache([row], path=path)
+        actual, = read_cache(path)
+        assert actual["account_id"] == _account_id("answerer")
+        assert actual["billing_class"] == "subscription"
+        assert settle(pair)["credit_debit"] == 3
+        assert _account_id("creator") not in cost_facts(pair)["accounts"]
+        assert all(x not in path.read_text(encoding="utf8") for x in ('"creator"', '"answerer"'))
+    assert cost_facts([gateway, _export(rid="r2", response="resp_B", answered="elsewhere")])[
+        "totals"]["reported_credits_total"] is None
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_without_request_id_a_gateway_response_still_has_its_own_identity(tmp_path, pair_attempt, reverse):
+    _, settle = pair_attempt
+    one, two = _export(rid=""), _export(rid="", response="resp_other")
+    gateway = _export()
+    assert one.get("response_ref") and one["response_ref"] != two["response_ref"]
+    assert settle([one, two])["requests"] == 2 and settle([one, two])["credit_debit"] is None
+    rows = [one, gateway] if not reverse else [gateway, one]
+    for limit in (1, 5):
+        path = tmp_path / f"cache-{limit}.jsonl"
+        for row in rows:
+            merge_into_cache([row], path=path, limit=limit)
+        for items in (rows, read_cache(path)):
+            total = cost_facts(items)["totals"]
+            assert total["reported_credits_total"] in (None, 3)
+            assert total["spend_total"] in (None, 0.1)
+            assert settle(items)["credit_debit"] in (None, 3)
+        assert "resp_link" not in path.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("version", [2, 3])
+def test_legacy_timestamp_suppressed_for_same_zero_filled_sparse_export(tmp_path, version):
+    row = _export(rid="", source="log", creator="answerer")
+    old = dict(_v4_row(row), normalization_version=version, request_id=row["time"] + ":gpt-5", response_ref=None)
+    path = tmp_path / "cache.jsonl"
+    path.write_text(json.dumps(old) + "\n", encoding="utf8")
+    assert merge_into_cache([row], path=path) == 0
+    assert read_cache(path) == [row]
+    assert cost_facts([old, row])["totals"]["reported_credits_total"] == 3
 
 
 @pytest.mark.parametrize("source", ["", "gateway"])
@@ -631,6 +746,11 @@ def _v4_row(row):
     old = dict(row, normalization_version=4, tokens={k: n or 0 for k, n in row["tokens"].items()})
     old.pop("source")
     old.pop("handed_on")
+    creator = old.pop("creator_id", None)
+    if creator:
+        old.update(account_id=creator, billing_class="subscription")
+    elif old.get("billing_class") == "subscription":
+        old["billing_class"] = "unknown"
     if old.get("request_id"):
         old["response_ref"] = None
     return old
@@ -757,7 +877,7 @@ def test_same_response_does_not_prove_missing_counters_or_a_different_billing_cl
     data = parse_usage_csv(
         "time,agent,source,session,provider,session_account,provider_account,provider_key_id,served_model,"
         "input_tokens,output_tokens,cost_usd,credits,request_id,response_id\n"
-        f"2026-11-04T12:00:00Z,codex,log,desktop,openai,acct,,,gpt-5,{counts},{price},{credits},,resp_B\n"
+        f"2026-11-04T12:00:00Z,codex,log,desktop,openai,acct,acct,,gpt-5,{counts},{price},{credits},,resp_B\n"
         f"2026-11-04T12:00:00Z,codex,gateway,desktop,openai,{account},gpt-5,{counts},{price},{credits},r1,resp_B\n")
     _, settle = zero_attempt
     for i, rows in enumerate((data, data[::-1])):

@@ -499,6 +499,7 @@ def observed_credit_multipliers(
     from .magpie_usage_ingest import routing_usage_rows
 
     conflicts = set()
+    token_conflicts = set()
     acc: dict[str, dict[str, float]] = {}
     for row in routing_usage_rows(usage_rows or ()):
         served = str(row.get("served_model") or row.get("served") or row.get("asked_model") or row.get("model") or "").strip().lower()
@@ -506,8 +507,11 @@ def observed_credit_multipliers(
             continue
         bucket = acc.setdefault(served, {"samples": 0.0, "credit_samples": 0.0, "tokens": 0.0, "credits": 0.0, "explicit_sum": 0.0, "explicit_n": 0.0})
         if row.get("token_conflict"):
+            token_conflicts.add(served)
+        if row.get("usage_conflict") or row.get("token_conflict"):
             conflicts.add(served)
-        if row.get("usage_conflict") or unknown_session_provider(row.get("provider")):
+            continue
+        if unknown_session_provider(row.get("provider")):
             continue
         bucket["samples"] += 1.0
         tokens = row.get("tokens") if isinstance(row.get("tokens"), Mapping) else row
@@ -560,7 +564,8 @@ def observed_credit_multipliers(
             "credit_samples": info["credit_samples"],
             "credits_per_1m": cp1m,
             "multiplier": mult,
-            **({"token_conflict": True} if key in conflicts else {}),
+            **({"usage_conflict": True} if key in conflicts else {}),
+            **({"token_conflict": True} if key in token_conflicts else {}),
         }
     return out
 
@@ -590,9 +595,10 @@ def resolve_credit_multiplier(
             "samples": samples,
             "credits_per_1m": obs_cp1m,
         }
-    if obs.get("token_conflict"):
+    if obs.get("usage_conflict") or obs.get("token_conflict"):
         return {"configured": None, "observed": None, "effective": None, "source": "unknown",
-                "discrepancy_ratio": None, "samples": samples, "credits_per_1m": None, "token_conflict": True}
+                "discrepancy_ratio": None, "samples": samples, "credits_per_1m": None,
+                "usage_conflict": True, **({"token_conflict": True} if obs.get("token_conflict") else {})}
     if obs_mult is not None and samples >= 1:
         return {
             "configured": None,

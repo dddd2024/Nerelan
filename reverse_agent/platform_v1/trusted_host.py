@@ -1588,7 +1588,7 @@ class CombinedTrustedHost(TrustedHostQuotaMixin):
         rpm: dict[str, int] = {}
         tpm: dict[str, int] = {}
         for row in rows:
-            raw_time = row.get("time")
+            raw_time = row.get("rate_time") or row.get("time")
             if not isinstance(raw_time, str) or not raw_time:
                 continue
             try:

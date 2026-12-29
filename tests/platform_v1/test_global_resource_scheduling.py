@@ -138,6 +138,78 @@ def test_rate_conflict_keeps_all_known_pools_and_latest_observation(tmp_path, mo
         assert score["catalog_rate_preference"] == 0
 
 
+@pytest.mark.parametrize("change", [
+    {"reported_credits": 1}, {"served_model": "raccoon/kimi-k3"}, {"account_id": "other"},
+])
+def test_unchanged_counters_cannot_discount_a_disputed_price_or_identity(tmp_path, change):
+    from reverse_agent.platform_v1.magpie_usage_ingest import merge_into_cache, parse_usage_csv, read_cache
+    from reverse_agent.platform_v1.routing_inputs import observed_credit_multipliers, resolve_credit_multiplier
+
+    model = "workbuddy/kimi-k3"
+    expensive, peer = parse_usage_csv(
+        "time,agent,source,provider,served_model,session,provider_account,input_tokens,output_tokens,credits,response_id,cost_usd\n"
+        + "".join(f"2026-11-04T12:00:00Z,codex,log,workbuddy,{m},s,acct,1,999,{c},resp_{i},0.1\n"
+                  for i, (m, c) in enumerate([(model, 20), ("workbuddy/glm-5.3", 1)])))
+    assert observed_credit_multipliers([expensive, peer])[model]["multiplier"] == 20
+    rows = [expensive, peer, dict(expensive, **change)]
+    path = tmp_path / "rates.jsonl"
+    merge_into_cache(rows, path=path)
+    for data in (rows, rows[::-1], read_cache(path)):
+        prices = observed_credit_multipliers(data)
+        for name in {model, change.get("served_model", model)}:
+            info = resolve_credit_multiplier({"model_id": name}, {}, observed_multipliers=prices)
+            assert info["effective"] is None and not info.get("token_conflict")
+            offer = {"current_rate": 1, "normal_rate": 2, "evidence_valid_until": 2000000000}
+            result = select_model(
+                [candidate("wb", name, cost="subscription", credit_multiplier_info=info,
+                           resources={"credit_rate_offer": offer})],
+                difficulty=3, kind="code", capability_table={name: {"tiers": {"code": 4}}}, now=1793793600,
+                profiles={"wb": {"task_buckets": {"code:4": {"attempts": 3, "success_rate": 1.0}}}})
+            score = result["candidates"][0]["score_breakdown"]
+            assert score["credit_cost_uncertainty_penalty"] == 1.5
+            assert score["catalog_rate_preference"] == 0
+            configured = resolve_credit_multiplier(
+                {"model_id": name}, {"models": {name: {"credit_multiplier": 1}}}, observed_multipliers=prices)
+            assert configured["source"] == "configured" and configured["effective"] == 1
+
+
+@pytest.mark.parametrize("limit", [1, 5])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_paired_gateway_preserves_recent_log_pressure_and_its_own_charge_time(tmp_path, monkeypatch, limit, reverse):
+    from reverse_agent.platform_v1.magpie_usage_ingest import merge_into_cache, parse_usage_csv, read_cache
+    from reverse_agent.platform_v1.trusted_host import CombinedTrustedHost
+
+    log, gateway = parse_usage_csv(
+        "time,agent,source,provider,served_model,session,provider_account,input_tokens,output_tokens,credits,request_id,response_id,cost_usd\n"
+        + "".join(f"2026-11-04T{at}:00Z,codex,{source},workbuddy,workbuddy/kimi-k3,s,acct,1,999,3,{rid},resp_shared,0.1\n"
+                  for at, source, rid in [("12:00", "log", ""), ("11:58", "gateway", "r1")]))
+    path = tmp_path / "rates.jsonl"
+    host = CombinedTrustedHost.__new__(CombinedTrustedHost)
+    monkeypatch.setenv("REVERSE_AGENT_MAGPIE_CACHE", str(path))
+    for row in ([gateway, log] if reverse else [log, gateway]):
+        merge_into_cache([row], path=path, limit=limit)
+    assert merge_into_cache([gateway], path=path, limit=limit) == 0
+    actual, = read_cache(path)
+    assert actual["time"] == gateway["time"] and actual["reported_credits"] == 3
+    now = datetime.fromisoformat(log["time"]).timestamp()
+    limits = {"workbuddy": {"tpm_limit": 800}}
+    assert host._recent_pool_rates(limits, now=now) == ({"workbuddy": 1}, {"workbuddy": 1000})
+    assert host._recent_pool_rates(limits, now=now + 61) == ({}, {})
+
+
+def test_creator_only_cannot_supply_a_zero_rate_to_routing():
+    from reverse_agent.platform_v1.group_sync import _telemetry_by_member
+    from reverse_agent.platform_v1.magpie_usage_ingest import parse_usage_csv
+    from reverse_agent.platform_v1.routing_inputs import observed_credit_multipliers
+
+    row, = parse_usage_csv(
+        "request_id,agent,provider,session_account,served_model,input_tokens,output_tokens,credits,cost_usd\n"
+        "r1,codex,openai,creator,workbuddy/kimi-k3,10,2,0,0\n")
+    for data in (_telemetry_by_member([row]), observed_credit_multipliers([row])):
+        info = data["workbuddy/kimi-k3"]
+        assert info["credit_samples"] == 0 and info["credits_per_1m"] is None
+
+
 def test_conflict_cannot_earn_a_cache_or_credit_discount_in_group_order():
     from reverse_agent.platform_v1.group_sync import plan_group_sync
     from reverse_agent.platform_v1.magpie_usage_ingest import parse_usage_csv
