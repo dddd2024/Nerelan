@@ -58,6 +58,7 @@ DISPATCH_HOLD_LIMIT = 1000
 POOL_RATE_WINDOW_SECONDS = 60.0
 # Owner-confirmed multi-Goal windows (owner_window.py, Owner decision 2026-11-07).
 # Hard ceilings the store enforces whatever the caller asks for.
+OWNER_RETRY_BINDING_FIELD = "owner_retry_requested_binding"
 OWNER_WINDOW_MODE = "OWNER_WINDOW"
 OWNER_WINDOW_RECEIPT = "owner_window_admission"
 OWNER_TERMINAL_MECHANISM = "owner typed a one-time code at the host terminal"
@@ -2538,6 +2539,18 @@ class PlatformControlStore(LandingStoreMixin, SecondaryEntitiesStoreMixin):
                     return True
         return False
 
+    def explicit_owner_retry_binding(self, task_id: str) -> str:
+        """The newly accepted Owner's requested binding for this exact retry task."""
+        path = f"$.{OWNER_RETRY_BINDING_FIELD}"
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT json_extract(metadata, ?) AS binding_ref FROM task_events "
+                "WHERE task_id=? AND type='MODEL_SELECTED' AND json_type(metadata, ?)='text' "
+                "AND trim(json_extract(metadata, ?))<>'' ORDER BY seq LIMIT 1",
+                (path, task_id, path, path),
+            ).fetchone()
+            return row["binding_ref"] if row is not None else ""
+
     def reroute_held_task(self, task_id: str, *, expected_binding: str, binding_ref: str,
                           executor_kind: str, branch: str, selection: Mapping[str, Any],
                           require_hold: bool = True) -> bool:
@@ -2554,6 +2567,7 @@ class PlatformControlStore(LandingStoreMixin, SecondaryEntitiesStoreMixin):
                 "SELECT 1 FROM platform_coordinator_claims WHERE task_id=? UNION ALL "
                 "SELECT 1 FROM durable_runs WHERE task_id=? LIMIT 1", (task_id, task_id)).fetchone()
             if (started is not None or (require_hold and self.quota_hold(task_id) is None)
+                    or self.explicit_owner_retry_binding(task_id)
                     or self.denied_step_binding(task_id, binding_ref)):
                 return False
             moved = self._conn.execute(
