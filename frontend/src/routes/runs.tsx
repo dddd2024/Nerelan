@@ -1010,6 +1010,9 @@ function RunCard({ run, defaultOpen = false }: { run: PlatformAgentRun; defaultO
           </p>
         ) : null}
       </section>
+      {run.status === "QUEUED" && run.dispatch_wait === "quota_capacity" ? (
+        <p className="mt-2 text-xs text-ra-status-warning">{runtimeExplanation("dispatch_quota_wait")}</p>
+      ) : null}
       {run.failure_classification ? <p title={run.failure_classification} data-testid={`run-failure-${run.task_id}`} className="mt-2 text-xs text-ra-status-warning">{runtimeExplanation(run.failure_classification)}</p> : null}
       {run.budget?.stop_reason ? <p title={run.budget.stop_reason} data-testid={`run-stop-reason-${run.task_id}`} className="mt-2 text-xs text-ra-text-secondary">{runtimeExplanation(run.budget.stop_reason)}</p> : null}
       <RunDetail run={run} open={open} />

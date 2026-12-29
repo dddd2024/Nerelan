@@ -74,10 +74,13 @@ describe("real-executor task plane with Connection/Binding architecture", () => 
     const tasks = ["QUEUED", "INTERRUPTED", "CANCELLED", "FAILED"].map((status, i) => ({
       id: status, title: "Task " + i, status, updated_at: "2026-08-01T00:00:00Z",
       frontend_task: {
-        id: status, state: i < 2 ? "WAITING_FOR_OWNER" : "FAILED_TERMINAL",
+        id: status, state: i < 2 ? "WAITING_FOR_OWNER" : "FAILED_TERMINAL", blocker: "",
         nextAction: status === "FAILED" ? "" : "Waiting for executor dispatch",
       },
     }));
+    tasks.push({ ...tasks[0], id: "held", frontend_task: {
+      ...tasks[0].frontend_task, id: "held", nextAction: "Check quota before dispatch", blocker: "dispatch_quota_wait",
+    } });
     const methods: string[] = [];
     vi.stubGlobal("fetch", vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
       methods.push(init?.method ?? "GET");
@@ -90,6 +93,10 @@ describe("real-executor task plane with Connection/Binding architecture", () => 
     expect(queued).toHaveTextContent("排队中");
     expect(queued).toHaveTextContent("等待系统安排执行，无需重复提交");
     expect(queued).not.toHaveTextContent("等待 Owner");
+    const held = screen.getByTestId("task-card-held");
+    expect(queue).toContainElement(held);
+    expect(held).toHaveTextContent("上次额度检查未通过");
+    expect(held).not.toHaveTextContent(/已因额度暂停|等待 Owner/);
     const interrupted = screen.getByTestId("task-card-INTERRUPTED");
     expect(queue).not.toContainElement(interrupted);
     expect(interrupted).toHaveTextContent("已中断");

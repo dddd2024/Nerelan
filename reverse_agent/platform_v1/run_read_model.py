@@ -12,6 +12,7 @@ import hashlib
 import json
 import math
 import re
+import sqlite3
 from typing import Any, Callable, Mapping, Sequence
 
 from .control_store import PlatformControlStore
@@ -639,6 +640,28 @@ def _usage_evidence(usage: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def queued_quota_wait(control: PlatformControlStore, task: Any) -> bool:
+    """Only explain the last pre-claim decision for this still-queued binding."""
+    if task.status != "QUEUED" or not task.binding_ref or task.failure_classification:
+        return False
+    try:
+        with control._lock:
+            # A queue row can outlive a route change or a previous admission.
+            # Check its identity before asking the existing catalog-aware reader.
+            matching = control._conn.execute(
+                "SELECT 1 FROM platform_quota_admissions a JOIN tasks t ON t.id=a.task_id "
+                "WHERE t.id=? AND t.execution_id=? AND t.status='QUEUED' AND a.binding_ref=t.binding_ref "
+                "AND t.binding_ref=? AND NOT EXISTS "
+                "(SELECT 1 FROM platform_coordinator_claims c WHERE c.task_id=t.id)",
+                (task.id, task.execution_id, task.binding_ref)).fetchone()
+            hold = control.quota_hold(task.id) if matching else None
+            return (isinstance(hold, dict) and hold.get("decision") == "quota_wait"
+                    and hold.get("reason") == "quota_capacity")
+    except (sqlite3.Error, TaskStoreError, AttributeError, TypeError, ValueError):
+        # A missing or malformed diagnostic must not hide the task itself.
+        return False
+
+
 class RunReadModel:
     """Derived listing/detail over TaskStore; read-only by construction."""
 
@@ -877,6 +900,7 @@ class RunReadModel:
             "repository": _safe_text(task.repository),
             "status": task.status,
             "state": backend_status_to_frontend_state(task.status),
+            **({"dispatch_wait": "quota_capacity"} if queued_quota_wait(self.control_store, task) else {}),
             "executor_kind": task.executor_kind,
             "orchestration_mode": task.orchestration_mode,
             "created_at": task.created_at,

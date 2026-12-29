@@ -71,7 +71,7 @@ export function TaskInbox({ tasks, isLoading, isError, error, onRetry, queueHold
 
   // A queued task waits for a window to dispatch it, not for the Owner: it gets
   // its own folded group, so 需要你处理 lists only what the Owner can act on.
-  const queuedOnly = (t: Task) => !t.blocker && (t.state === "QUEUED" ||
+  const queuedOnly = (t: Task) => (!t.blocker || t.blocker === "dispatch_quota_wait") && (t.state === "QUEUED" ||
     (t.state === "WAITING_FOR_OWNER" && t.nextAction === "Waiting for executor dispatch"));
   const needsAction = (t: Task) => t.state === "READY_FOR_HUMAN" || t.state === "INTERRUPTED" ||
     ((t.state === "WAITING_FOR_OWNER" || t.state === "QUEUED") && !queuedOnly(t));

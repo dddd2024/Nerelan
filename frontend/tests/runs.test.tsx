@@ -334,6 +334,20 @@ describe("Agent Runs page", () => {
     expect(activity.textContent).toContain("正在执行确定性测试。");
   });
 
+  it("explains a last quota refusal only on the queued run, without claiming it started", async () => {
+    vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "true");
+    const held = { ...httpRun("held"), status: "QUEUED", state: "WAITING_FOR_OWNER", dispatch_wait: "quota_capacity" };
+    vi.stubGlobal("fetch", vi.fn(async () => jsonResponse({ runs: [
+      held, { ...held, task_id: "moved", status: "RUNNING", state: "RUNNING" },
+      { ...held, task_id: "other", dispatch_wait: "do-not-render-raw-reason" },
+    ] })));
+    renderWithProviders(<RunsPage />);
+    expect(await screen.findByTestId("run-state-held")).toHaveTextContent("排队中");
+    expect(screen.getByTestId("run-held")).toHaveTextContent("上次额度检查未通过");
+    expect(screen.getByTestId("run-moved")).not.toHaveTextContent("上次额度检查未通过");
+    expect(screen.getByTestId("run-other")).not.toHaveTextContent(/上次额度检查未通过|do-not-render/);
+  });
+
   it.each(["WAITING_FOR_OWNER", "QUOTA_WAIT"])("names an explicit quota pause even with a legacy state (%s)", async (state) => {
     vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "true");
     const run = { ...httpRun("paused"), status: "QUOTA_WAIT", state, liveness: "WAITING", controls: undefined };

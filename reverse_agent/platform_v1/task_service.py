@@ -57,6 +57,7 @@ from .run_read_model import (
     BACKEND_STATUS_TO_FRONTEND_STATE,
     RunReadModel,
     backend_status_to_frontend_state,
+    queued_quota_wait,
 )
 from .history_pagination import HistoryPaginationError, parse_history_query
 
@@ -1655,6 +1656,8 @@ class _TaskHandler(BaseHTTPRequestHandler):
                 "failure_classification": publication.failure_classification,
             }
         frontend_task = _map_task_to_frontend(task, publication=publication_view)
+        if queued_quota_wait(self.control_store, task):
+            frontend_task.update(blocker="dispatch_quota_wait", nextAction="Check quota before dispatch")
         if list_view:
             # Functional status above was derived from the full evidence.
             frontend_task["activity"] = []
