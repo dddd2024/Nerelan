@@ -3304,7 +3304,8 @@ class PlatformControlStore(LandingStoreMixin, SecondaryEntitiesStoreMixin):
                     (task_id, window_id),
                 ).fetchall()
                 # Positive-identity Magpie reconciliation supersedes local UNKNOWN/PARTIAL
-                # rows of the same execution without double-counting (#1531).
+                # rows of the same execution without double-counting (#1531). The canonical
+                # cleanup marker is a coverage gap, not a replacement for numeric usage.
                 magpie_execs = {
                     o["execution_id"]
                     for o in all_observations
@@ -3315,6 +3316,12 @@ class PlatformControlStore(LandingStoreMixin, SecondaryEntitiesStoreMixin):
                     for o in all_observations
                     if o["execution_id"] not in magpie_execs
                     or o["source_kind"] == "magpie_measured"
+                    or (o["source_kind"] == "cleanup_unconfirmed"
+                        and o["source_id"] == "owned-tree"
+                        and o["status"] == "UNKNOWN"
+                        and all(o[k] is None for k in (
+                            "input_units", "output_units", "reasoning_units",
+                            "cache_read_units", "cache_write_units", "cost_micro_units")))
                 ]
                 owner_window = window["confirmation_mode"] == OWNER_WINDOW_MODE
                 free_route = owner_window and self._task_route_is_free(cur, task_id)

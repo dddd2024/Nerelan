@@ -58,7 +58,9 @@ def is_confirmed_pre_dispatch_zero(conn: Any, task_id: str, task_row: Mapping[st
     return executed is None
 
 
-def _identity_events(store: Any, task_id: str | None = None) -> Iterable[tuple[str, str, tuple[str, ...]]]:
+def _identity_events(
+    store: Any, task_id: str | None = None,
+) -> Iterable[tuple[str, str, tuple[str, ...], str, str]]:
     query = (
         "SELECT task_id, metadata FROM task_events WHERE type IN "
         "('EXECUTOR_COMPLETED', 'EXECUTOR_FINISHED', 'EXECUTOR_RUNNING', "
@@ -89,17 +91,93 @@ def _identity_events(store: Any, task_id: str | None = None) -> Iterable[tuple[s
         keys.extend((meta.get("request_id"), meta.get("rid")))
         rids = tuple(k.strip() for k in keys if isinstance(k, str) and k.strip())
         if session or rids:
-            yield row["task_id"], session, rids
+            yield (row["task_id"], session, rids, str(meta.get("role") or ""),
+                   str(meta.get("execution_id") or ""))
 
 
 def task_positive_identities(store: Any, task_id: str) -> tuple[list[str], list[str]]:
     """Keep queries in event order, including attempts that never completed."""
     sessions, rids = {}, {}
-    for _, session, requests in _identity_events(store, task_id):
+    for _, session, requests, _, _ in _identity_events(store, task_id):
         if session:
             sessions[session] = None
         rids.update(dict.fromkeys(requests))
     return list(sessions), list(rids)
+
+
+def gateway_receipt_roles(store: Any, gateway: Any, local: Sequence[Any]) -> set[str]:
+    """Identify roles in one task aggregate from its existing bound request receipts.
+
+    Absence of a match does not establish that observations are independent.
+    Use these identities only to avoid overlap, never to certify a provider debit.
+    """
+    from ..model_access.magpie_credit_receipts import _ref
+
+    tid, execution = gateway["task_id"], gateway["execution_id"]
+    evidence = store._conn.execute(
+        "SELECT e.detail, e.raw_json_digest, e.value, t.orchestration_mode, t.executor_kind "
+        "FROM task_evidence e JOIN tasks t ON e.task_id=t.id AND e.label=t.execution_id "
+        "WHERE e.task_id=? AND e.label=? AND e.category='MagpieReportedCredits' AND e.status='BOUND'",
+        (tid, execution)).fetchall()
+    if len(evidence) != 1:
+        return set()
+    entry, = evidence
+    detail = entry["detail"]
+    if not isinstance(detail, str) or entry["value"] != entry["raw_json_digest"]:
+        return set()
+    if hashlib.sha256(detail.encode()).hexdigest() != entry["value"]:
+        return set()
+    try:
+        doc = json.loads(detail)
+    except ValueError:
+        return set()
+    if (not isinstance(doc, dict) or doc.get("source") != "magpie_gateway" or doc.get("execution_id") != execution
+            or doc.get("usage_observation_id") != gateway["id"]
+            or doc.get("retained_receipts_directly_matched") is not True
+            or doc.get("requests_truncated") is not False or doc.get("excluded_handed_on") != 0):
+        return set()
+    receipts = doc.get("receipts")
+    if not isinstance(receipts, list) or not receipts or len(receipts) != doc.get("correlated_terminal_request_count"):
+        return set()
+
+    direct: set[str] = set()
+    origins: dict[str, str] = {}
+    links: dict[str, str] = {}
+    sessions: dict[str, str] = {}
+    for _, session, ids, role, event_execution in _identity_events(store, tid):
+        if event_execution and event_execution != execution:
+            return set()
+        if not role and entry["orchestration_mode"] == "single" and entry["executor_kind"] in {"codex", "claude_code"}:
+            role = "executor"  # Native CLI completion events are executor-only.
+        if session and role and sessions.setdefault(_ref(session), role) != role:
+            return set()  # Another role also claims this session, even without a request ID.
+        for rid in ids:
+            ref = _ref(rid)
+            direct.add(ref)
+            if session and origins.setdefault(ref, _ref(session)) != _ref(session):
+                return set()  # An unlabelled completion can still contradict a labelled event.
+            if role and session:
+                links[ref] = role  # Both the session and its role must be unique.
+            elif role:
+                return set()
+    roles = set()
+    seen = set()
+    for receipt in receipts:
+        if not isinstance(receipt, dict) or receipt.get("match") != "request_id":
+            return set()
+        ref = receipt.get("request_ref")
+        if not isinstance(ref, str) or ref in seen or ref not in links:
+            return set()
+        if origins[ref] != receipt.get("session_ref"):
+            return set()
+        seen.add(ref)
+        roles.add(links[ref])
+    if roles == {"executor"} and entry["orchestration_mode"] != "single":
+        return set()
+    covered_refs = seen | sessions.keys()
+    if direct != seen or any(r["role"] not in roles and _ref(r["source_id"]) in covered_refs for r in local):
+        return set()
+    return roles
 
 
 _Owners = dict[str, set[str]]
@@ -131,7 +209,7 @@ def _identity_owners(store: Any, rows: Sequence[Mapping[str, Any]]) -> tuple[_Ow
     retained: _Owners = {}
     if not sessions and not requests:
         return sessions, requests, retained
-    for tid, session, rids in _identity_events(store):
+    for tid, session, rids, _, _ in _identity_events(store):
         if session in sessions:
             sessions[session].add(tid)
         for rid in rids:

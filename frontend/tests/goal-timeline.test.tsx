@@ -276,6 +276,29 @@ function renderThread(goal: PlatformGoal, data?: PlatformGoalTimeline) {
 }
 
 describe("GoalThread attempts", () => {
+  it("preserves the surviving speech node in a moving event window", () => {
+    const goal: PlatformGoal = { ...GOAL, status: "RUNNING", task_links: GOAL.task_links?.map(link => ({
+      ...link, status: "RUNNING", failure: null,
+    })) };
+    const eventWindow = (ids: string[]): PlatformGoalTimeline => ({
+      ...timeline, goal: { ...timeline.goal, status: "RUNNING" },
+      steps: [{ ...timeline.steps[0], status: "RUNNING", attempts: [{
+        ...attempt(1, "task-3", "RUNNING", "magpie-codex-gpt-6.1-sol", null),
+        events: ids.map(id => activity(id, "PLAN", "OpenCode", {
+          task_id: "task-3", type: "EXECUTOR_PROGRESS", progress_kind: "text", description: `speech ${id}`,
+        })),
+        events_total: ids.length + (ids[0] === "B" ? 1 : 0),
+        events_truncated: ids[0] === "B",
+      }] }],
+    });
+    const { rerender } = renderThread(goal, eventWindow(["A", "B", "C"]));
+    const transcript = within(screen.getByTestId("thread-assistant-message"));
+    const before = transcript.getByText("speech B");
+    rerender(<MemoryRouter><GoalThread goal={goal} timeline={eventWindow(["B", "C", "D"])} /></MemoryRouter>);
+    expect(transcript.queryByText("speech A")).not.toBeInTheDocument();
+    expect(transcript.getByText("speech B")).toBe(before);
+    expect(transcript.getByText("speech D")).toBeInTheDocument();
+  });
 
   it("shows why a completed goal still cannot land its PR", () => {
     renderThread({ ...GOAL, status: "COMPLETED" }, {
