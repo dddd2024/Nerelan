@@ -102,9 +102,19 @@ def _move_new(src: Path, dst: Path, observed: os.stat_result) -> None:
         src.rename(dst)
     else:
         os.link(src, dst, follow_symlinks=False)
-        if not _unchanged(dst, observed) or not _unchanged(src, observed):
-            raise OSError("archive_move_changed")
-        src.unlink()
+        try:
+            if not _unchanged(dst, observed) or not _unchanged(src, observed):
+                raise OSError("archive_move_changed")
+            src.unlink()
+        except OSError:
+            # Undo the link only if both names still refer to the original
+            # file. A competing writer may have moved or replaced either.
+            live = _plain(src) if _directory(src.parent) else None
+            linked = _plain(dst) if _directory(dst.parent) else None
+            if (live is not None and linked is not None and linked.st_nlink >= 2
+                    and os.path.samestat(live, observed) and os.path.samestat(linked, observed)):
+                dst.unlink()
+            raise
 
 
 def archive_stale_items(

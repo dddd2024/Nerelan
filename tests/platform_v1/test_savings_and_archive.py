@@ -282,3 +282,49 @@ def test_caller_supplied_short_parent_is_not_a_redirect_within_the_project(tmp_p
     assert archive_stale_items(work, now=time.time() + 35 * 86400) == ["draft.txt"]
     assert restore_archived_item(work, "draft.txt") == "draft.txt"
     assert note.read_bytes() == b"old"
+
+
+@pytest.mark.parametrize("change", ["edited", "target_replaced", "source_replaced", "unlink_failed"])
+def test_failed_link_move_removes_only_its_own_extra_link(tmp_path, monkeypatch, change):
+    from types import SimpleNamespace
+    from reverse_agent.platform_v1 import local_archive
+
+    src, dst = tmp_path / "live", tmp_path / "stored"
+    src.write_bytes(b"initial")
+    observed = src.lstat()
+    unlink = Path.unlink
+
+    def link_then_change(left, right, **options):
+        os.link(left, right, **options)
+        assert left.samefile(right)
+        if change == "edited":
+            left.write_bytes(b"new live content")
+        elif change == "target_replaced":
+            right.rename(tmp_path / "other-link")
+            right.write_bytes(b"separate writer")
+        elif change == "source_replaced":
+            left.rename(tmp_path / "moved")
+            left.write_bytes(b"replacement")
+
+    def unlink_or_raise(path, **options):
+        if change == "unlink_failed" and path == src:
+            raise PermissionError("cannot remove source")
+        unlink(path, **options)
+
+    with monkeypatch.context() as mp:
+        # Exercise the link branch with actual filesystem operations even
+        # when running on Windows. Never mutate the process-wide os.name.
+        mp.setattr(local_archive, "os", SimpleNamespace(name="posix", link=link_then_change, path=os.path))
+        mp.setattr(Path, "unlink", unlink_or_raise)
+        with pytest.raises(OSError):
+            local_archive._move_new(src, dst, observed)
+    if change == "target_replaced":
+        assert src.read_bytes() == b"initial" and dst.read_bytes() == b"separate writer"
+    elif change == "source_replaced":
+        assert src.read_bytes() == b"replacement" and dst.read_bytes() == b"initial"
+    else:
+        assert not dst.exists()
+        content = b"new live content" if change == "edited" else b"initial"
+        assert src.read_bytes() == content
+        local_archive._move_new(src, dst, src.lstat())
+        assert not src.exists() and dst.read_bytes() == content
