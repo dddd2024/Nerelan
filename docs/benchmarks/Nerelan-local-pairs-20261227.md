@@ -57,6 +57,8 @@
 - 同一响应报告 6 和 1,000 个 token，争议字段保持未知。每分钟请求数计一次，限流用其中较高的整次读数，不拿它结算或学习单价。没有手动价格时，计费路线沿用现有排序罚分上限，避免冲突反而带来折扣。
 - 参照 [Magpie 对响应身份的核对](https://github.com/yetone/magpie/blob/v0.1.7923/internal/usage/codex_identity.go#L43-L75)，只有唯一且相互印证的本地日志和网关请求才按一次展示。缺少会话、出现第二个请求或计数不一致时保留不确定性。
 
+用主线旧解析器写入 v4 缓存后重读相同 CSV，缺失的缓存和推理计数不会增加第二笔费用。旧版自动填入的零不能证明免费。来源、转交、争议响应和限流池的反证在分批导入和重开后仍生效。详见 [#2228 两轮复审中的反例](https://github.com/dddd2024/Nerelan/pull/2228#issuecomment-8177997843)。
+
 本机分别运行 `magpie_usage_ingest` 和 `cost_report` 的命令行入口。用保留的 12 份脱敏回执重放 CSV，测试数据库只写入三个桌面执行的必要字段。63 个响应全部保留，倒序重读新增 0 个，桌面仍为 6、5、7。没有调用在线供应商。可用 [账本测试](../../tests/platform_v1/test_magpie_cost_integrity.py)、[请求回执测试](../../tests/platform_v1/test_magpie_reported_credit_receipts.py)和[限流测试](../../tests/platform_v1/test_global_resource_scheduling.py)复核边界。
 
 ## 已复现的浪费与改进

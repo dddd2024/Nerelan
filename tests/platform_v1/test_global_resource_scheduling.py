@@ -93,7 +93,7 @@ def test_conflicting_response_never_improves_rate_or_cost(tmp_path, monkeypatch,
         assert penalty(explicit) == 0
 
 
-@pytest.mark.parametrize("prior", ["", "kimi-k3", "raccoon/kimi-k3", "workbuddy/kimi-k3"])
+@pytest.mark.parametrize("prior", ["", "kimi-k3", "raccoon/kimi-k3", "workbuddy/kimi-k3", None])
 @pytest.mark.parametrize("reverse", [False, True])
 def test_rate_conflict_keeps_all_known_pools_and_latest_observation(tmp_path, monkeypatch, prior, reverse):
     from reverse_agent.platform_v1.magpie_usage_ingest import merge_into_cache, parse_usage_csv
@@ -106,6 +106,11 @@ def test_rate_conflict_keeps_all_known_pools_and_latest_observation(tmp_path, mo
         "time,agent,source,provider,served_model,session,session_account,input_tokens,output_tokens,credits,response_id,cost_usd\n"
         + "".join(f"2026-11-04T{stamp}:00Z,codex,log,openai,{name},s,acct,1,{n},2,resp_B,0.1\n"
                   for name, n, stamp in data))
+    if prior is None:
+        # The only known pool can be on a copy with equal counts and no
+        # response digest, before the later token conflict is observed.
+        rows = [dict(row, response_ref=None, source="gateway", request_id="r1", served_model=name)
+                for row, name in zip(rows, (None, model, None))]
     path = tmp_path / "usage.jsonl"
     host = CombinedTrustedHost.__new__(CombinedTrustedHost)
     monkeypatch.setenv("REVERSE_AGENT_MAGPIE_CACHE", str(path))
@@ -113,7 +118,7 @@ def test_rate_conflict_keeps_all_known_pools_and_latest_observation(tmp_path, mo
         merge_into_cache([row], path=path)
     now = datetime.fromisoformat("2026-11-04T12:00:00Z").timestamp()
     limits = {"workbuddy": {"tpm_limit": 800}, "raccoon": {"tpm_limit": 800}}
-    expected = {"workbuddy", "raccoon"} if prior.startswith("raccoon/") else {"workbuddy"}
+    expected = {"workbuddy", "raccoon"} if (prior or "").startswith("raccoon/") else {"workbuddy"}
     assert host._recent_pool_rates(limits, now=now) == ({p: 1 for p in expected}, {p: 1000 for p in expected})
     shared = {p: {"shared_account_pool": "one"} for p in limits}
     assert host._recent_pool_rates(shared, now=now) == ({"one": 1}, {"one": 1000})

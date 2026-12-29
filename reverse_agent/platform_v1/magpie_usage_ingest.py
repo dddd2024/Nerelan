@@ -317,9 +317,9 @@ def _local_key(row: Mapping[str, Any], *, include_session: bool = True) -> str:
     fields = ("time", "agent", "served_model", "provider", "account_id", "tokens")
     if include_session:
         fields += ("session",)
-    elif isinstance(row.get("tokens"), Mapping):
-        # Older caches filled blanks with zero. Treat a missing counter as a
-        # possible overlap only, never as positive evidence for replacement.
+    if isinstance(row.get("tokens"), Mapping):
+        # Use the old zero-filled shape to locate possible copies, including
+        # v4 rows without IDs. The original, unfilled values determine agreement.
         row = dict(row, tokens={k: row["tokens"].get(k) or 0 for k in _TOKEN_COLUMNS})
     return json.dumps([row.get(k) for k in fields], sort_keys=True)
 
@@ -375,29 +375,46 @@ def rate_models(row: Mapping[str, Any]) -> set[str]:
     return {m.strip().lower() for m in (served, *models) if isinstance(m, str) and "/" in m}
 
 
+def _zero_filled(row: Mapping[str, Any]) -> bool:
+    version = row.get("normalization_version")
+    return type(version) is int and 1 <= version <= 4
+
+
 def _combine_copies(a: Mapping[str, Any], b: Mapping[str, Any]) -> Mapping[str, Any]:
     if a == b:
         return a
-    if not a.get("response_ref") and b.get("response_ref"):
-        a, b = b, a  # A refreshed request can supply a digest an older cache omitted.
+    # Prefer the observation that actually distinguishes blanks from zero.
+    # This also retains source and hand-off evidence, absent from v4.
+    if _zero_filled(a) and b.get("normalization_version") == NORMALIZATION_VERSION:
+        a, b = b, a
     refs = _response_refs(a) | _response_refs(b)
     models = rate_models(a) | rate_models(b)
     left, right = a.get("tokens"), b.get("tokens")
+    if (a.get("normalization_version") == NORMALIZATION_VERSION and _zero_filled(b)
+            and isinstance(left, Mapping) and isinstance(right, Mapping)):
+        # Upgrade only old defaults. Missing and explicitly zero v5 observations
+        # still disagree, and neither can cancel an earlier dispute.
+        right = {k: None if n == 0 and left.get(k) is None else n for k, n in right.items()}
     disputed = left != right or a.get("token_conflict") or b.get("token_conflict")
     # Rejection and hand-off evidence are independent of response-ID presence.
     incompatible = (len(refs) > 1 or len(models) > 1 or not _same_charge(a, b)
                     or any(k in a and k in b and a[k] != b[k] for k in ("source", "rejected", "handed_on"))
                     or ((a.get("status") or 0) >= 400) != ((b.get("status") or 0) >= 400)
-                    or (refs and a.get("served_model") != b.get("served_model")))
+                    or a.get("agent") != b.get("agent") or a.get("served_model") != b.get("served_model"))
     conflict = disputed or incompatible or a.get("usage_conflict") or b.get("usage_conflict")
     result = _conflict(a) if conflict else dict(a)
     # A later copy with equal counters can precede a third, conflicting copy.
     prior, later = parse_time(a.get("time")), parse_time(b.get("time"))
     if later is not None and (prior is None or later > prior):
         result["time"] = b["time"]
-    if len(refs) > 1:
+    for field in ("source", "rejected", "handed_on"):
+        if field not in result and field in b:
+            result[field] = b[field]
+    if len(refs) == 1:
+        result["response_ref"] = next(iter(refs))
+    elif len(refs) > 1:
         result.update(response_ref=None, disputed_response_refs=sorted(refs))
-    if models and result.get("usage_conflict"):
+    if models and (result.get("usage_conflict") or models - rate_models(result)):
         result["rate_models"] = sorted(models)
     if disputed:
         # Only the largest whole observation counts towards TPM. Counters
@@ -434,7 +451,11 @@ def _codex_pair(log: Mapping[str, Any], request: Mapping[str, Any]) -> bool:
 
 def _reported_counters(row: Mapping[str, Any]) -> bool:
     counts = row.get("tokens")
-    return isinstance(counts, Mapping) and any(type(counts.get(k)) is int for k in ("input", "output"))
+    if not isinstance(counts, Mapping):
+        return False
+    # A blank old export has all the same zeros as a truly free request.
+    return any(type(n) is int and (n > 0 or not _zero_filled(row))
+               for n in (counts.get("input"), counts.get("output")))
 
 
 _RequestKey = tuple[str, str]
@@ -445,7 +466,7 @@ def _response_aliases(indexed: _UsageIndex, *, project: bool = False) -> dict[_R
     """Retain both source rows on disk so later collisions can revoke a match."""
     groups: dict[str, list[_RequestKey]] = {}
     for key, row in indexed.items():
-        if row.get("agent") == "codex":
+        if row.get("agent") == "codex" or row.get("usage_conflict"):
             for ref in _response_refs(row):
                 groups.setdefault(ref, []).append(key)
     aliases = {}
@@ -515,7 +536,8 @@ def _resolve_local_overlaps(indexed: _UsageIndex, *, for_storage: bool) -> None:
             continue
         session = _known_session(row)
         legacy = ("legacy", _local_key(row))
-        if session and legacy in indexed and _same_charge(indexed[legacy], row):
+        if (session and legacy in indexed and _same_charge(indexed[legacy], row)
+                and indexed[legacy].get("tokens") == row.get("tokens")):
             del indexed[legacy]
         if not for_storage:
             scope = _local_key(row, include_session=False)

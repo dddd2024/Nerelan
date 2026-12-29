@@ -1,6 +1,7 @@
 """Ambiguous or partial evidence must never become a complete cost claim."""
 import hashlib
 import json
+from itertools import permutations
 
 import pytest
 
@@ -622,6 +623,82 @@ def test_request_enrichment_upgrades_only_an_unambiguous_gateway(tmp_path):
         for rows in ([log, gateway, dict(gateway, **changed)], [dict(gateway, **changed), gateway, log]):
             totals = cost_facts(rows)["totals"]
             assert totals["requests"] == totals["unknown_cost"] == 2
+
+
+def _v4_row(row):
+    # v4 kept a digest only for log records, filled blank counters with zero
+    # and did not record source or hand-off state.
+    old = dict(row, normalization_version=4, tokens={k: n or 0 for k, n in row["tokens"].items()})
+    old.pop("source")
+    old.pop("handed_on")
+    if old.get("request_id"):
+        old["response_ref"] = None
+    return old
+
+
+def test_v4_zero_filled_counts_cannot_prove_free_work_on_reopen(tmp_path, zero_attempt):
+    current, settle = zero_attempt
+    old = _v4_row(current)
+    path = tmp_path / "cache.jsonl"
+    merge_into_cache([old], path=path)
+    uncertain = settle(read_cache(path))
+    assert not uncertain["confirmed_zero"] and uncertain["credit_debit"] is None
+    assert uncertain["reported_credits_subtotal"] == 0
+    merge_into_cache([current], path=path)
+    assert settle(read_cache(path))["confirmed_zero"]
+
+
+@pytest.mark.parametrize("kind,change", [
+    ("gateway", {"handed_on": True}), ("gateway", {"source": "reported"}), ("log", {"handed_on": True}),
+])
+def test_v4_refresh_preserves_disqualifying_evidence(tmp_path, pair_attempt, kind, change):
+    from reverse_agent.platform_v1.magpie_usage_ingest import read_usage_window
+    log, gateway = (dict(r, provider="openai", reported_credits=3,
+                         tokens={k: n or 0 for k, n in r["tokens"].items()}) for r in _codex_pair())
+    candidate = log if kind == "log" else gateway
+    contrary = dict(candidate, response_ref=None if kind == "gateway" else log["response_ref"], **change)
+    _, settle = pair_attempt
+    for i, rows in enumerate(permutations([_v4_row(candidate), contrary, gateway, log])):
+        path = tmp_path / f"cache-{i}.jsonl"
+        for row in rows:
+            merge_into_cache([row], path=path)
+        for data in (rows, read_cache(path), read_usage_window([gateway], cache_path=path)):
+            totals = cost_facts(data)["totals"]
+            assert totals["unknown_cost"] == totals["requests"]
+            assert totals["reported_credits_total"] is None and settle(data)["credit_debit"] is None
+        assert merge_into_cache(reversed(rows), path=path) == 0
+        assert cost_facts(read_cache(path))["totals"]["reported_credits_total"] is None
+
+
+@pytest.mark.parametrize("session", ["desktop", None])
+@pytest.mark.parametrize("identity", ["local", "log", "request"])
+def test_v4_sparse_export_refreshes_once_without_inventing_counter_evidence(tmp_path, session, identity):
+    from reverse_agent.platform_v1.magpie_usage_ingest import read_usage_window
+    _, gateway = _codex_pair()
+    row = dict(gateway, session=session)
+    if identity != "request":
+        row.update(request_id=None, source="log")
+    if identity == "local":
+        row.update(response_ref=None)
+    old = _v4_row(row)
+    for i, rows in enumerate(([old, row], [row, old])):
+        path = tmp_path / f"cache-{i}.jsonl"
+        assert merge_into_cache(rows[:1], path=path) == 1
+        assert merge_into_cache(rows[1:], path=path) == 0
+        assert merge_into_cache(rows, path=path) == 0
+        assert read_cache(path) == [row]
+        for data in (rows, read_cache(path), read_usage_window([old], cache_path=path)):
+            totals = cost_facts(data)["totals"]
+            assert totals["requests"] == 1 and totals["quota_value_usd"] == 0.1
+            assert totals["reported_credits_total"] == 3
+    if identity == "local":
+        peer = dict(row, session="peer")
+        assert cost_facts([old, row, peer])["totals"]["requests"] == 2
+    # A real disagreement between current observations cannot be explained
+    # away by subsequently encountering a zero-filled v4 cache entry.
+    explicit = dict(row, tokens=dict(row["tokens"], cache_read=0))
+    for copies in permutations([old, row, explicit]):
+        assert cost_facts(copies)["totals"]["reported_credits_total"] is None
 
 
 def test_collapsing_a_gateway_pair_does_not_unmask_a_third_local_row(tmp_path):
