@@ -23,7 +23,9 @@ from .model_availability import (EXECUTOR_TERMINATED, HOST_RETRY_CLASSES, HOST_V
 from .goal_source_issue import GoalSourceIssues
 from typing import Any, Callable, Mapping, Sequence
 
-from .control_store import GoalRecord, PlatformControlStore, encode_cursor, reject_sensitive_keys
+from .control_store import (
+    OWNER_RETRY_BINDING_FIELD, GoalRecord, PlatformControlStore, encode_cursor, reject_sensitive_keys,
+)
 from .repository_workspace import (
     RepositoryWorkspaceError,
     is_offline_app,
@@ -1516,7 +1518,7 @@ class GoalService(GoalEscalationMixin, GoalViewsMixin):
             if plan_task is None or plan_task.validation_command_id:
                 continue
             hold = self.control_store.quota_hold(link["task_id"])
-            if hold is None:
+            if hold is None or self.control_store.explicit_owner_retry_binding(link["task_id"]):
                 continue
             task = self.store.get_task(link["task_id"])
             if self._review_intent_hold(task, plan_task):
@@ -1620,7 +1622,7 @@ class GoalService(GoalEscalationMixin, GoalViewsMixin):
             conflicted = (task.binding_ref in authors.get("author_bindings", ())
                           or any(model_identity(str(model), groups) == review_model
                                  for model in authors.get("author_models", ())))
-            if not conflicted:
+            if not conflicted or self.control_store.explicit_owner_retry_binding(task.id):
                 continue
             try:
                 decision = self._resolve_with_review(plan_task, goal=goal, probe_availability=False, **authors)
@@ -2287,6 +2289,7 @@ class GoalService(GoalEscalationMixin, GoalViewsMixin):
         entries = self._owner_window_pool(goal, window.id)
         pool = None if entries is None else {entry["binding_ref"] for entry in entries}
         binding_ref = str(binding_ref or "").strip()
+        explicit_retry_binding = binding_ref
         if binding_ref and pool is None:
             raise TaskStoreError("owner_retry_model_choice_unavailable")  # no Owner-confirmed pool to pick from
         if binding_ref and binding_ref not in pool:
@@ -2374,7 +2377,7 @@ class GoalService(GoalEscalationMixin, GoalViewsMixin):
                     orchestration_mode="single",
                 )
                 if decision is not None:
-                    self._record_model_selection(task, decision)
+                    self._record_model_selection(task, decision, owner_retry_binding=explicit_retry_binding)
                 freeze_contract(self.store, task, goal=goal, plan_task=plan_task, base_commit=base)
                 freeze_required_artifacts(self.store, task, goal=goal, plan_task=plan_task)
                 freeze_handoff_contract(self.store, task, goal=goal, plan_task=plan_task, base_commit=base)
@@ -2417,11 +2420,18 @@ class GoalService(GoalEscalationMixin, GoalViewsMixin):
                 "binding_ref": binding_ref, "executor_kind": executor_kind, "step": step,
                 "reason": OWNER_RETRY_REASON}
 
-    def _record_model_selection(self, task: Any, decision: Mapping[str, Any]) -> None:
+    def _record_model_selection(self, task: Any, decision: Mapping[str, Any], *,
+                                owner_retry_binding: str = "") -> None:
         if any(event.type == "MODEL_SELECTED" for event in self.store.get_events(task.id)):
+            if owner_retry_binding and self.control_store.explicit_owner_retry_binding(task.id) != owner_retry_binding:
+                raise TaskStoreError("owner_retry_binding_receipt_missing")
             return
+        metadata = dict(decision)
+        metadata.pop(OWNER_RETRY_BINDING_FIELD, None)
+        if owner_retry_binding:
+            metadata[OWNER_RETRY_BINDING_FIELD] = owner_retry_binding
         self.store.add_event(task.id, event_type="MODEL_SELECTED", title="Model selected",
-                             description=f"{decision['binding_ref']}: {decision['reason']}", metadata=decision)
+                             description=f"{decision['binding_ref']}: {decision['reason']}", metadata=metadata)
 
     def _escalations(self, goal_id: str) -> tuple[dict[str, Any], ...]:
         """The goal's escalation rows, each "failed:<class>" row with its attempt's honest cause."""
