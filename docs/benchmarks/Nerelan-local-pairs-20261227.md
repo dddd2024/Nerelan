@@ -63,6 +63,10 @@
 
 网关没有请求号时仍保留响应摘要，不用它替代请求号。确认配对后按网关时间归账，限流另取最近一次观察时间。计数相同但积分、账户或模型冲突的记录不能获得价格折扣。
 
+[后续两项核对](https://github.com/dddd2024/Nerelan/pull/2228#issuecomment-8180180026)覆盖价格样本和时区排序。缺少付款账户、输入或输出时，保留上报积分与可见负载，两个价格读取入口均不把它用于计算每百万 token 的积分。明确配置仍优先。
+
+[Magpie CSV 时间含时区偏移](https://github.com/yetone/magpie/blob/v0.1.7923/internal/usage/ledger.go#L870-L871)。正负偏移、拆批和容量 1 或 5 的 96 组回放中，错误由 38 组降为 0。另用现有 5,000 条旧记录在内存取最新 1,000 条，早于截止时刻的记录由 42 条降为 0。主机原文件未改，未发现可用于上述价格对照的历史样本。
+
 本机分别运行 `magpie_usage_ingest` 和 `cost_report` 的命令行入口。用保留的 12 份脱敏回执重放 CSV，测试数据库只写入三个桌面执行的必要字段。63 个响应全部保留，倒序重读新增 0 个，桌面仍为 6、5、7。没有调用在线供应商。可用 [账本测试](../../tests/platform_v1/test_magpie_cost_integrity.py)、[请求回执测试](../../tests/platform_v1/test_magpie_reported_credit_receipts.py)和[限流测试](../../tests/platform_v1/test_global_resource_scheduling.py)复核边界。
 
 ## 已复现的浪费与改进
