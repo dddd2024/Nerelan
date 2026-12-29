@@ -1254,7 +1254,17 @@ def test_run_keeps_reused_thread_source_records_separate(read_model, priced, rev
         "priced": priced, "cost_usd": 0.005 if priced else None,
     }
     result = reconcile_task_usage_from_magpie(store, new, env={}, usage_rows=[prior_gateway_row])
-    assert result["status"] == "reconciled"
+    assert result["status"] == "incomplete"
+    assert [o.source_kind for o in store.list_usage_observations(new.id)] == ["native_summary"]
+    # A database written before the shared-session guard may already contain
+    # this aggregate. Keep testing that exact read model without rebooking it.
+    store.append_usage_observation(
+        new.id, observation_id="legacy-overlap", execution_id=new.execution_id,
+        role="executor", model_id="fixture", provider_id="magpie", source_kind="magpie_measured",
+        source_id="legacy-request", status="OBSERVED", input_units=100, output_units=20,
+        cache_read_units=20, cache_write_units=0, reasoning_units=0,
+        cost_micro_units=5000 if priced else None,
+    )
     # Preserve an actually separate paid reviewer on the same execution.
     store.append_usage_observation(
         new.id, observation_id="independent-review", execution_id=new.execution_id,
