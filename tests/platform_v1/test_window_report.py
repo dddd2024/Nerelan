@@ -1068,6 +1068,71 @@ def test_missing_message_in_an_observed_role_keeps_only_a_proven_gateway_subtota
         assert delivery["measured_cost_micro_units"] == (5000 if case == "priced" else None)
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("case,ledger,window_units,delivery_units", [
+    ("extra_planner", 20_000, 20_003, 20_003), ("missing_execution", 20_000, 20_002, 20_002),
+    ("cleanup_only", 40_000, 40_004, 40_004), ("partial_over", 40_000, 40_003, 70_004),
+    ("two_partial_over", 30_000, 30_002, 70_004), ("partial_cache_over", 40_000, 40_003, 60_005),
+    ("partial_no_execution", 40_000, 40_003, 50_004), ("partial_compatible", 60_000, 60_004, 60_004),
+    ("cleanup_and_gap", 60_000, 60_004, 60_004),
+])
+def test_role_subtotal_never_masks_conflicting_or_unbound_readings(
+    tmp_path, case, ledger, window_units, delivery_units, reverse,
+):
+    from reverse_agent.model_access.magpie_usage import parse_usage_request
+    from reverse_agent.platform_v1.real_settlement import reconcile_task_usage_from_magpie
+    from reverse_agent.platform_v1.usage_ledger import task_token_records
+    from tests.platform_v1.test_magpie_reported_credit_receipts import _wire
+
+    store, control, window, task = _opencode_delivery_window(tmp_path, False)
+    tid = task.id
+    store._conn.execute("UPDATE tasks SET binding_ref='gpt-5' WHERE id=?", (tid,))
+    task = store.get_task(tid)
+    gateway = []
+    for i, (role, units) in enumerate([("planner", 10), ("coder", 10), ("coder", 20), ("reviewer", 20)]):
+        rid = f"req-{i}"
+        meta = dict(role=role, agent_session_id=role, request_ids=[rid], execution_id=task.execution_id)
+        if i == 2 and case in {"missing_execution", "partial_no_execution"}:
+            meta.pop("execution_id")
+        store.add_event(tid, event_type="EXECUTOR_FINISHED", title="done", metadata=meta)
+        wire = _wire(rid, 1, session=role, model="gpt-5", **{"in": units * 1000, "out": 0, "cache_read": 1})
+        gateway.append(parse_usage_request(wire))
+
+    local = [("planner", 10), ("coder", 10)]
+    if case == "extra_planner":
+        local = [("planner", 5), ("planner", 5), ("coder", 10)]
+    elif case != "missing_execution":
+        if case != "cleanup_and_gap":
+            second = {"partial_over": 30, "two_partial_over": 30, "partial_cache_over": 20, "cleanup_only": 0}
+            local.append(("coder", second.get(case, 10)))
+        local.append(("reviewer", 20))
+    for i, (role, units) in enumerate(local):
+        partial = (case.startswith("partial_") and i == 2) or (case == "two_partial_over" and role == "coder")
+        store.append_usage_observation(
+            tid, observation_id=f"msg-{i}", execution_id=task.execution_id, role=role, model_id="gpt-5",
+            provider_id="fixture", source_kind="assistant_message", source_id=f"msg-{i}",
+            status="PARTIAL" if partial else "OBSERVED", input_units=units * 1000, output_units=0,
+            cache_read_units=2 if case == "partial_cache_over" and partial else 1, cache_write_units=0, reasoning_units=0)
+    if case.startswith("cleanup_"):
+        store.append_usage_observation(
+            tid, observation_id="cleanup", execution_id=task.execution_id, role="coder", model_id="gpt-5",
+            provider_id="fixture", source_kind="cleanup_unconfirmed", source_id="tree", status="UNKNOWN")
+    assert reconcile_task_usage_from_magpie(store, task, usage_rows=gateway[::-1] if reverse else gateway)["requests"] == 4
+    store._conn.execute("UPDATE task_usage_observations SET window_id=?, claim_epoch=1 WHERE task_id=?", (window.id, tid))
+    before = store._conn.total_changes
+    record, = task_token_records(store)
+    report = build_report(control, store, window.id)
+    delivery, = report["accepted_delivery_costs"]
+    assert store._conn.total_changes == before
+    # Window counters require OBSERVED. A delivery also retains the known
+    # components of PARTIAL messages even when a receipt contradicts them.
+    assert record["tokens"]["input"] == ledger
+    assert report["window"]["measured_raw_token_units"] == report["bindings"]["gpt-5"]["measured_tokens"] == window_units
+    assert delivery["measured_tokens"] == delivery_units
+    assert record["cache_read_partial"] and delivery["usage_coverage"] == "partial"
+    assert report["window"]["raw_token_units"] is delivery["total_tokens"] is delivery["cost_micro_units"] is None
+
+
 @pytest.mark.parametrize("parts", [[(120, .007)], [(50, .004), (70, .003)]])
 @pytest.mark.parametrize("message_price,gateway_price,epoch,expected", [
     (0, None, None, "partial"), (.003, None, None, "unknown"), (.007, None, None, "observed"),

@@ -170,23 +170,19 @@ def prefer_bound_role_subtotal(store: Any, gateway: Any, local: list[Any]) -> bo
             or gateway["status"] != "OBSERVED"
             or any(r["source_kind"] not in {"assistant_message", "step_finish", "cleanup_unconfirmed"} for r in local)):
         return False
-    eligible = [r for r in local if _has_task_subtotal(r)]
-    incomplete = any(r["status"] != "OBSERVED" or any(_int(r[k]) is None for k in _UNIT_FIELDS.values())
-                     for r in local)
+    # A partial reading cannot certify a price, but its known counters still
+    # constrain the subtotal. Never lower a measured amount to fit a receipt.
     larger = False
     for k in _UNIT_FIELDS.values():
-        if _int(gateway[k]) is None or any((_int(r[k]) or 0) > gateway[k] for r in local):
+        known = sum(_int(r[k]) or 0 for r in local)
+        if _int(gateway[k]) is None or known > gateway[k]:
             return False
-        subtotal = sum(_int(r[k]) or 0 for r in eligible)
-        if subtotal > gateway[k]:
-            return False
-        larger |= subtotal < gateway[k]
-    if not (incomplete or larger) or not any(gateway[k] for k in _UNIT_FIELDS.values()):
+        larger |= known < gateway[k]
+    if not larger and all(r["status"] == "OBSERVED" for r in local):
         return False
-    # Fully observed rows do not prove that every request has a local row.
-    # A larger reading by itself is not evidence of a missing request.
-    roles = gateway_receipt_roles(store, gateway, local, require_unique_role_sessions=True,
-                                  require_role_gap=not incomplete)
+    if not any(gateway[k] for k in _UNIT_FIELDS.values()):
+        return False
+    roles = gateway_receipt_roles(store, gateway, local, require_subtotal_proof=True)
     return local_roles <= roles <= {"planner", "coder", "reviewer"}
 
 
