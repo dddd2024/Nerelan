@@ -73,6 +73,33 @@ def test_scoped_user_checks_keep_their_labels_and_host_status(tmp_path, value):
     assert [item["exit_code"] for item in checks] == ([0, 0] if value == 2 else [0, 1])
     assert [item["targets"] for item in checks] == [[target] for target in TARGETS]
     assert all("argv" not in item and "output_tail" not in item for item in checks)
+    recorded, = [item for item in row["evidence_refs"] if item["category"] == fv.RESULT_CATEGORY]
+    projected, = [item for item in row["frontend_task"]["evidence"] if item["category"] == fv.RESULT_CATEGORY]
+    assert projected["id"] == recorded["id"]
+    assert projected["value"] == recorded["value"] == proof["result_digest"]
+    assert projected["status"] == ("info" if value == 2 else "fail")
+    if value == 2:
+        passed = "Owner review of functionally validated result"
+        assert row["frontend_task"]["nextAction"] == passed
+        for commit in (proof["head"], proof["head"].upper(), "f" * 40, "", None):
+            view = _map_task_to_frontend(row, publication={"status": "COMPLETE", "commit_sha": commit})
+            assert view["testStatus"] == "PASS" and view["functionalValidation"] == proof
+            if commit and commit.lower() == proof["head"]:
+                assert view["nextAction"] == passed
+            else:
+                assert view["nextAction"] == "Owner review; functional acceptance evidence still required"
+        assert _map_task_to_frontend(row, publication={"status": "FAILED"})["nextAction"] == passed
+    if value != 2:
+        assert "1 项测试失败" in projected["label"]
+        assert "argv" not in projected["detail"] and "output_tail" not in projected["detail"]
+        assert recorded["status"] == "FAILED" and "argv" in recorded["detail"]
+        for changes in ({"execution_id": "other"}, {"validation_output_digest": "f" * 64}):
+            stale_view = _map_task_to_frontend({**row, **changes})
+            assert all(item["status"] != "fail" for item in stale_view["evidence"])
+        # An older receipt in the same category must not acquire this result.
+        old = {**recorded, "id": "old", "value": "f" * 64, "raw_json_digest": "f" * 64}
+        view = _map_task_to_frontend({**row, "evidence_refs": [*row["evidence_refs"], old]})
+        assert [item["id"] for item in view["evidence"] if item["status"] == "fail"] == [recorded["id"]]
     # Review, context and acceptance consumers keep exactly the old projection.
     ordinary = fv.functional_evidence(row)
     assert ordinary == {**proof, "checks": [
