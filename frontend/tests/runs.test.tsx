@@ -334,6 +334,25 @@ describe("Agent Runs page", () => {
     expect(activity.textContent).toContain("正在执行确定性测试。");
   });
 
+  it.each(["WAITING_FOR_OWNER", "QUOTA_WAIT"])("names an explicit quota pause even with a legacy state (%s)", async (state) => {
+    vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "true");
+    const run = { ...httpRun("paused"), status: "QUOTA_WAIT", state, liveness: "WAITING", controls: undefined };
+    const reads: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+      reads.push(init?.method ?? "GET");
+      return jsonResponse(String(url).endsWith("/api/runs") ? { runs: [run] } : run);
+    }));
+    renderWithProviders(<RunsPage />);
+    const badge = await screen.findByTestId("run-state-paused");
+    expect(badge).toHaveTextContent("等待额度恢复");
+    expect(badge.getAttribute("title")).toContain("账户额度");
+    expect(badge.getAttribute("title")).not.toContain("WAITING_FOR_OWNER");
+    expect(screen.getByTestId("run-liveness-paused")).toHaveTextContent("等待中");
+    expect(screen.queryByTestId("run-resume-paused")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("run-cancel-paused")).not.toBeInTheDocument();
+    expect(reads.every((method) => method === "GET")).toBe(true);
+  });
+
   it.each(["FAILED", "INTERRUPTED"])("qualifies a sanitized empty change record after earlier edit evidence (%s)", async (status) => {
     vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "true");
     const taskId = `task-filtered-files-${status}`;
