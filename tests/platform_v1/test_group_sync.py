@@ -6,6 +6,17 @@ from pathlib import Path
 from reverse_agent.platform_v1.group_sync import _telemetry_by_member, plan_group_sync
 
 
+def _priced_examples(rows):
+    # The original examples omitted the answering identity and sometimes
+    # output. They still inform reliability, but cannot establish a rate.
+    assert all(t["credit_samples"] == 0 for t in _telemetry_by_member(rows).values())
+    return [
+        dict(r, provider=r["served_model"].split("/")[0], account_id="acct_fixture",
+             tokens={"output": 0, **r["tokens"]}) if "reported_credits" in r else r
+        for r in rows
+    ]
+
+
 def test_group_sync_excludes_paid_subscriptions_and_unhealthy_accounts_and_ranks_composited() -> None:
     models_payload = {
         "object": "list",
@@ -44,7 +55,7 @@ def test_group_sync_excludes_paid_subscriptions_and_unhealthy_accounts_and_ranks
         # opencode-zen-free has no usage rows yet -> falls after observed healthy members
     ]
 
-    result = plan_group_sync(models_payload, quotas_snapshot, usage_rows)
+    result = plan_group_sync(models_payload, quotas_snapshot, _priced_examples(usage_rows))
     groups = result["groups"]
     assert "group/nerelan-glm-5-3" in groups
     # Composite rank: unmetered free + lower credit burn + high reliability/cache ahead of flaky/unknown cost
@@ -240,6 +251,7 @@ def test_group_sync_filters_meta_models_compliance_and_avoids_cache_only_ranking
         {"served_model": "workbuddy/glm-5.3", "status": 200, "tokens": {"input": 400, "cache_read": 600, "output": 1000}, "reported_credits": 2.0},
         {"served_model": "workbuddy/glm-5.3", "status": 200, "tokens": {"input": 400, "cache_read": 600, "output": 1000}, "reported_credits": 2.0},
     ]
+    usage = _priced_examples(usage)
     res = plan_group_sync(models, quotas, usage, compliance_excluded=["copilot", "custom-compliant"])
     assert res["diff"]["excluded_compliance"] == ["copilot/gpt-5.3", "custom-compliant/glm-5.3"]
     assert res["diff"]["excluded_meta_models"] == ["trae-cn/max-model", "workbuddy/auto", "workbuddy/default"]

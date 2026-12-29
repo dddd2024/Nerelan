@@ -1,6 +1,37 @@
 import { test, expect, open, settle } from "./fixtures";
 
 test.describe("home workspace", () => {
+  test("plans an ordinary demo draft from the visible controls without host APIs", async ({ appPage }) => {
+    const apiPaths: string[] = [];
+    appPage.on("request", (request) => {
+      const { pathname } = new URL(request.url());
+      if (pathname.startsWith("/api/")) apiPaths.push(pathname);
+    });
+    await open(appPage, "/");
+    const goal = appPage.getByRole("textbox", { name: "描述最终目标" });
+    const title = "给文件列表加搜索";
+    await expect(appPage).toHaveTitle(/^演示模式 · /);
+    await goal.fill(title);
+    const model = appPage.getByRole("combobox", { name: "模型", exact: true });
+    await expect(model).toContainText("coding-default");
+    await model.selectOption("coding-default");
+    const provider = appPage.getByRole("combobox", { name: "供应商" });
+    await expect(provider).toHaveValue("coding-binding");
+    await appPage.reload();
+    await expect(goal).toHaveValue(title);
+    await expect(model).toHaveValue("coding-default");
+    await expect(provider).toHaveValue("coding-binding");
+    await appPage.getByRole("button", { name: "创建并审阅目标" }).click();
+    await expect(appPage.getByTestId("approval-goal-detail")).toContainText(title);
+    await expect(appPage).toHaveTitle(/^演示模式 · 审批与继续/);
+    const plan = appPage.getByTestId("approval-plan-button");
+    await expect(plan).toBeEnabled();
+    await plan.click();
+    await expect(appPage.getByTestId("approval-plan")).toContainText(title);
+    await expect(appPage.getByTestId("start-preflight")).toContainText("检查通过");
+    expect(apiPaths).toEqual([]);
+  });
+
   test("opens on the composer and lists recent goals", async ({ appPage }) => {
     await open(appPage, "/");
     await settle(appPage);
@@ -75,7 +106,6 @@ test.describe("home workspace", () => {
   });
 
   test("opens the command palette with the keyboard", async ({ appPage }) => {
-    if (await appPage.evaluate(() => window.innerWidth <= 500)) test.skip();
     await open(appPage, "/");
     await settle(appPage);
     await appPage.keyboard.press("Control+k");
@@ -87,8 +117,9 @@ test.describe("home workspace", () => {
   });
 
   test("can open the mobile navigation overflow", async ({ appPage }) => {
-    if (await appPage.evaluate(() => window.innerWidth > 500)) test.skip();
     await open(appPage, "/");
+    // The emulated phone has a desktop-width blank page until the viewport meta tag loads.
+    if (await appPage.evaluate(() => window.innerWidth > 500)) test.skip();
     await appPage.getByTestId("mobile-menu-button").click();
     await expect(appPage.getByTestId("mobile-drawer")).toBeVisible();
     await expect(appPage.getByTestId("mobile-nav-审批")).toBeVisible();

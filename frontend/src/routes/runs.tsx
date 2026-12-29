@@ -130,10 +130,11 @@ function formatUnits(value: number) {
 }
 
 function formatCost(microUnits: number) {
-  // Subscription and free models report no price: "$0", not a four-decimal bill.
-  if (!microUnits) return "$0";
-  const dollars = microUnits / 1_000_000;
-  return `$${dollars < 0.01 ? dollars.toFixed(4) : dollars.toFixed(2)}`;
+  if (!Number.isSafeInteger(microUnits) || microUnits < 0) return "未知";
+  if (microUnits === 0) return "$0";
+  // Keep all significant micro-units below one cent, including partial amounts.
+  const digits = microUnits >= 10_000 ? 2 : microUnits % 100 === 0 ? 4 : 6;
+  return `$${(microUnits / 1_000_000).toFixed(digits)}`;
 }
 
 /**

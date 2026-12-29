@@ -53,17 +53,39 @@ export function localDeliveryEligible(task: Pick<Task, "backendStatus" | "reposi
  * open on the host, with a copy affordance where the clipboard is available.
  */
 function ArtifactPath({ label, path, testId }: { label: string; path: string; testId: string }) {
+  const [copyResult, setCopyResult] = useState<"copying" | "copied" | "failed" | null>(null);
+  const copying = useRef(false);
   if (!path) return null;
-  const canCopy = typeof navigator !== "undefined" && Boolean(navigator.clipboard);
+  const canCopy = typeof navigator !== "undefined" && typeof navigator.clipboard?.writeText === "function";
+  const copyPath = async () => {
+    if (copying.current) return;
+    copying.current = true;
+    setCopyResult("copying");
+    try {
+      await navigator.clipboard.writeText(path);
+      setCopyResult("copied");
+    } catch {
+      setCopyResult("failed");
+    } finally {
+      copying.current = false;
+    }
+  };
   return (
     <div className="flex min-w-0 items-start gap-2" data-testid={testId}>
       <dt className="shrink-0 text-ra-text-tertiary">{label}：</dt>
-      <dd className="min-w-0 flex-1 break-all font-mono text-ra-text-secondary">{path}</dd>
+      <dd className="min-w-0 flex-1 break-all font-mono text-ra-text-secondary">
+        <span className="select-text">{path}</span>
+        <span role="status" className="block break-normal font-sans">
+          {!canCopy || copyResult === "failed" ? `无法自动复制${label}路径，请选中路径手动复制。`
+            : copyResult === "copied" ? `已复制${label}路径。`
+            : copyResult === "copying" ? `正在复制${label}路径…` : null}
+        </span>
+      </dd>
       {canCopy ? (
         <button
           type="button"
           aria-label={`复制${label}路径`}
-          onClick={() => void navigator.clipboard.writeText(path).catch(() => undefined)}
+          onClick={() => void copyPath()}
           className="inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center rounded text-ra-text-tertiary hover:bg-ra-tertiary hover:text-ra-text focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent"
         >
           <Copy className="h-3.5 w-3.5" aria-hidden="true" />
@@ -194,12 +216,15 @@ function DeliveryReceipt({ receipt, canExport, offline }: {
               <dd className="min-w-0 break-all text-ra-text-secondary">{receipt.changedFiles.join("、")}</dd>
             </div>
           ) : null}
-          <ArtifactPath label="补丁" path={receipt.patchPath} testId="local-delivery-patch-path" />
-          <ArtifactPath label="交付清单" path={receipt.manifestPath} testId="local-delivery-manifest-path" />
+          {/* Remount on receipt identity changes: an old asynchronous copy must not update a new row. */}
+          <ArtifactPath key={JSON.stringify([receipt.taskId, receipt.commitSha, "patch", receipt.patchPath])}
+            label="补丁" path={receipt.patchPath} testId="local-delivery-patch-path" />
+          <ArtifactPath key={JSON.stringify([receipt.taskId, receipt.commitSha, "manifest", receipt.manifestPath])}
+            label="交付清单" path={receipt.manifestPath} testId="local-delivery-manifest-path" />
         </dl>
         {receipt.patchPath || receipt.manifestPath ? (
           <p data-testid="local-delivery-open-hint" className="text-ra-text-tertiary">
-            复制路径，在这台电脑的文件管理器或编辑器中打开。
+            复制路径（也可选中后手动复制），在这台电脑的文件管理器或编辑器中打开。
           </p>
         ) : null}
         {receipt.validations.length ? (

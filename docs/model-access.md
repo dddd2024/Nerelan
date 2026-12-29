@@ -67,10 +67,11 @@ $env:VITE_MODEL_CONTROL_API_BASE = "http://127.0.0.1:8765/api"
 npm --prefix frontend run dev
 ```
 
-Standalone mock mode:
+Standalone demo mode uses the in-memory model client and the sample Nerelan repository.
+The browser tab shows 演示模式. Plans, usage and quota in this mode are examples.
+For a normal development server, `VITE_MODEL_CONTROL_MODE=mock` still selects only the model mock.
 
 ```powershell
-$env:VITE_MODEL_CONTROL_MODE = "mock"
 npm --prefix frontend run dev:mock
 ```
 
