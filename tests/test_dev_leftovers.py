@@ -237,6 +237,82 @@ def test_main_rejects_missing_root(tmp_path, capsys):
     assert rc == 2
 
 
+@pytest.mark.parametrize("formats", [(), ("json",), ("markdown",), ("json", "markdown")])
+def test_top_per_class(tmp_path, capsys, formats, monkeypatch):
+    root = tmp_path / "root"
+    root.mkdir()
+    for name, size in [("pick_a", 2), ("pick_b", 8), ("pick_Z", 8), ("tmp_skip", 99)]:
+        (root / name).write_bytes(b"x" * size)
+    for name in ("pick_y", "pick_zz"):
+        (root / name).mkdir()
+        (root / name / ".git").write_bytes(b"gitdir: missing")
+
+    full = scan(root, tmp_path, ["^pick_"])
+    before = snapshot(root)
+    calls = []
+
+    def tracked_scan(*args):
+        calls.append(args)
+        return scan(*args)
+
+    monkeypatch.setitem(main.__globals__, "scan", tracked_scan)
+    args = ["--root", str(root), "--repo", str(tmp_path), "--pattern", "^pick_", "--top-per-class", "1"]
+    for fmt in formats:
+        args.extend(["--" + fmt, str(tmp_path / fmt)])
+    assert main(args) == 0
+    assert len(calls) == 1
+    assert snapshot(root) == before
+    line = "shown=2/5 omitted=3 omitted_bytes=25"
+    assert capsys.readouterr().out.splitlines() == [summary_line(full), line]
+    if "json" in formats:
+        data = json.loads((tmp_path / "json").read_text(encoding="utf-8"))
+        assert data.pop("focus") == {
+            "limit": 1, "names": ["pick_y", "pick_Z"], "omitted_count": 3, "omitted_bytes": 25,
+        }
+        assert data == {**full, "generated_at": data["generated_at"]}
+    if "markdown" in formats:
+        md = (tmp_path / "markdown").read_text(encoding="utf-8")
+        details, totals = md.split("## Totals")
+        assert line in details.splitlines()
+        assert [r.split(" | ")[1] for r in details.splitlines() if " | pick_" in r] == ["pick_y", "pick_Z"]
+        assert totals == render_markdown(full).split("## Totals")[1]
+
+
+@pytest.mark.parametrize("limit", [None, "50"])
+def test_top_per_class_empty(tmp_path, capsys, limit):
+    root = tmp_path / "empty"
+    root.mkdir()
+    args = ["--root", str(root), "--repo", str(tmp_path),
+            "--json", str(tmp_path / "json"), "--markdown", str(tmp_path / "md")]
+    if limit:
+        args.extend(["--top-per-class", limit])
+    assert main(args) == 0
+    data = json.loads((tmp_path / "json").read_text(encoding="utf-8"))
+    md = (tmp_path / "md").read_text(encoding="utf-8")
+    lines = capsys.readouterr().out.splitlines()
+    if limit:
+        line = "shown=0/0 omitted=0 omitted_bytes=0"
+        assert lines == [summary_line(data), line]
+        assert line in md.splitlines()
+        assert data["focus"] == {"limit": 50, "names": [], "omitted_count": 0, "omitted_bytes": 0}
+    else:
+        assert lines == [summary_line(data)]
+        assert "shown=" not in md
+        assert "focus" not in data
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "51", "1.5", "bad"])
+def test_top_per_class_invalid(tmp_path, value):
+    existing = tmp_path / "json"
+    existing.write_bytes(b"original")
+    with pytest.raises(SystemExit) as error:
+        main(["--root", str(tmp_path), "--repo", str(tmp_path), "--top-per-class", value,
+              "--json", str(existing), "--markdown", str(tmp_path / "md")])
+    assert error.value.code != 0
+    assert existing.read_bytes() == b"original"
+    assert not (tmp_path / "md").exists()
+
+
 def test_render_and_summary(report):
     assert summary_line(report).startswith("dev_leftovers: 6 entries")
     md = render_markdown(report)
@@ -252,3 +328,20 @@ def test_scan_is_read_only(world):
     assert snapshot(root) == before
     assert git(root / "tmp_dirty", "status", "--porcelain") == status_before
     assert status_before == "?? untracked.txt"
+
+
+def test_case_only_fixture_collision(tmp_path):
+    # The original Windows attempt used pick_Z for a file and pick_z for a directory.
+    source = tmp_path / "pick_Z"
+    source.write_bytes(b"original")
+    alias = tmp_path / "pick_z"
+    if alias.exists():  # case-insensitive volume
+        with pytest.raises(FileExistsError):
+            alias.mkdir()
+    else:
+        alias.mkdir()
+    (tmp_path / "pick_zz").mkdir()
+    result = scan(tmp_path, tmp_path, ["^pick_"])
+    assert source.read_bytes() == b"original"
+    assert {e["name"] for e in result["entries"]} == {p.name for p in tmp_path.iterdir()}
+    assert result["total_bytes"] == len(b"original")

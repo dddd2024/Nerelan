@@ -41,11 +41,11 @@ describe("source-backed Goal to Task to Run navigation", () => {
     expect(screen.queryByTestId("run-task-demo-1")).not.toBeInTheDocument();
   });
 
-  it("does not claim nonexistent global history from an empty current page", async () => {
+  it("does not suggest paging past the last page when a Goal has no match on the single page", async () => {
     renderWithProviders(<RunsPage />, { initialEntries: ["/runs?goal=not-loaded-goal"] });
-    expect(await screen.findByTestId("runs-goal-page-empty")).toHaveTextContent(
-      "不能据此判定历史记录不存在",
-    );
+    const empty = await screen.findByTestId("runs-goal-page-empty");
+    expect(empty).toHaveTextContent("当前已是最后一页");
+    expect(empty).not.toHaveTextContent("继续翻页");
     expect(screen.queryByTestId("run-task-demo-1")).not.toBeInTheDocument();
   });
 });

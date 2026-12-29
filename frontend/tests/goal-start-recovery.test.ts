@@ -104,6 +104,106 @@ describe("resumable Goal start operation", () => {
     expect(pathOf(fetchMock.mock.calls[0][0])).toBe("/api/windows/policy");
   });
 
+  it("reuses StartCard once card -> preflight -> activate flow when no delegated policy is configured", async () => {
+    const seen: string[] = [];
+    const fetchMock = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+      const path = pathOf(url);
+      seen.push(`${init?.method ?? "GET"} ${path}`);
+      if (path === "/api/windows/policy") return json({ available: false });
+      if (path === "/api/platform/status") return json({ autonomy: { active_window: null } });
+      if (path === "/api/goals" && init?.method === "POST") return json(goal("DRAFT"));
+      if (path.endsWith("/plan")) return json(goal("PLANNED"));
+      if (path === "/api/owner-window/request") {
+        const body = JSON.parse(String(init?.body ?? "{}"));
+        expect(body.goal_ids).toEqual(["goal-recovery-1"]);
+        return json({
+          preset: body.preset || "once",
+          presets: { once: { label: "只做这一次" } },
+          confirmation: "ui",
+          request: {
+            goal_ids: ["goal-recovery-1"],
+            hours: 2,
+            max_tasks: 1,
+            max_concurrent: 1,
+            max_retries: 0,
+            capabilities: ["execute_task", "validate_task"],
+            once: true,
+            max_token_units: 0,
+            max_cost_micro_units: 0,
+          },
+        });
+      }
+      if (path === "/api/owner-window/preflight") {
+        return json({ ok: true, card_digest: "digest-once-1", checks: [], preview: [] });
+      }
+      if (path === "/api/owner-window/activate") {
+        const body = JSON.parse(String(init?.body ?? "{}"));
+        expect(body.card_digest).toBe("digest-once-1");
+        expect(body.goal_ids).toEqual(["goal-recovery-1"]);
+        return json(windowFor());
+      }
+      if (path === "/api/goals/goal-recovery-1") return json(goal("RUNNING"));
+      throw new Error(`unexpected call: ${init?.method ?? "GET"} ${path}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const started = await startGoal({ ...input, operationId: "op-once-direct-1" });
+    expect(started.status).toBe("RUNNING");
+    expect(seen).toContain("POST /api/owner-window/request");
+    expect(seen).toContain("POST /api/owner-window/preflight");
+    expect(seen).toContain("POST /api/owner-window/activate");
+    expect(seen).not.toContain("POST /api/goals/goal-recovery-1/approve");
+    expect(seen).not.toContain("POST /api/windows/activate");
+  });
+
+  it("fails closed on terminal confirmation without requesting once preset, preflight, or activate", async () => {
+    const seen: string[] = [];
+    const fetchMock = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+      const path = pathOf(url);
+      seen.push(`${init?.method ?? "GET"} ${path}`);
+      if (path === "/api/windows/policy") return json({ available: false });
+      if (path === "/api/platform/status") return json({ autonomy: { active_window: null } });
+      if (path === "/api/goals" && init?.method === "POST") return json(goal("DRAFT"));
+      if (path.endsWith("/plan")) return json(goal("PLANNED"));
+      if (path === "/api/owner-window/request") {
+        return json({ preset: "continuous", presets: {}, confirmation: "terminal", request: { goal_ids: ["goal-recovery-1"] } });
+      }
+      throw new Error(`unexpected call: ${init?.method ?? "GET"} ${path}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(startGoal({ ...input, operationId: "op-terminal-mode-1" }))
+      .rejects.toMatchObject({ status: 409, code: "owner_selection_confirmation_unavailable" });
+    expect(seen.filter((entry) => entry === "POST /api/owner-window/request")).toHaveLength(1);
+    expect(seen).not.toContain("POST /api/owner-window/preflight");
+    expect(seen).not.toContain("POST /api/owner-window/activate");
+  });
+
+  it("never falls back to continuous window when once preset is unavailable", async () => {
+    const seen: string[] = [];
+    const fetchMock = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
+      const path = pathOf(url);
+      seen.push(`${init?.method ?? "GET"} ${path}`);
+      if (path === "/api/windows/policy") return json({ available: false });
+      if (path === "/api/platform/status") return json({ autonomy: { active_window: null } });
+      if (path === "/api/goals" && init?.method === "POST") return json(goal("DRAFT"));
+      if (path.endsWith("/plan")) return json(goal("PLANNED"));
+      if (path === "/api/owner-window/request") {
+        return json({
+          preset: "continuous",
+          presets: { continuous: { label: "持续运行" } },
+          confirmation: "ui",
+          request: { goal_ids: ["goal-recovery-1"], continuous: true },
+        });
+      }
+      throw new Error(`unexpected call: ${init?.method ?? "GET"} ${path}`);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    await expect(startGoal({ ...input, operationId: "op-no-once-preset-1" }))
+      .rejects.toMatchObject({ status: 409, code: "owner_window_preset_invalid" });
+    expect(seen).not.toContain("POST /api/owner-window/preflight");
+    expect(seen).not.toContain("POST /api/owner-window/activate");
+  });
+
   it.each(["id", "repository", "objective"] as const)("rejects a recovered launched Goal with mismatched %s", async (field) => {
     let recovering = false;
     const fetchMock = vi.fn(async (url: RequestInfo | URL, _init?: RequestInit) => {

@@ -1,3 +1,5 @@
+> Archived historical evidence. All process instructions below are retired. See [AGENTS.md](../../AGENTS.md).
+
 # AGENTS.md
 
 Operating entry for `dddd2024/Nerelan`. Read this entry and the current task authority, then only the references needed for the action. Historical repository names in evidence are not current repository identities.

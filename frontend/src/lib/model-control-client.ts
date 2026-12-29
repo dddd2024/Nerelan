@@ -217,6 +217,7 @@ function normalizeExecutor(value: unknown): Executor {
 
 function normalizeBinding(value: unknown): Binding {
   const raw = value as Record<string, unknown>;
+  const rawFreeStatus = raw.freeStatus ?? raw.free_status;
   return BindingSchema.parse({
     bindingId: raw.bindingId ?? raw.binding_id,
     name: raw.name,
@@ -225,6 +226,12 @@ function normalizeBinding(value: unknown): Binding {
     modelId: raw.modelId ?? raw.model_id,
     enabled: raw.enabled,
     ...(raw.dispatch_block ? { dispatchBlock: raw.dispatch_block } : {}),
+    ...(rawFreeStatus === "free" ||
+    rawFreeStatus === "unconfirmed_free" ||
+    rawFreeStatus === "paid" ||
+    rawFreeStatus === "unknown"
+      ? { freeStatus: rawFreeStatus }
+      : {}),
   });
 }
 
@@ -472,12 +479,24 @@ export function createHttpModelControlClient(
         },
       );
       const raw = payload as Record<string, unknown>;
+      const autoRaw = (raw.autoBound ?? raw.auto_bound) as Record<string, unknown> | undefined;
       return ConnectionModelsResultSchema.parse({
         ok: raw.ok,
         status: raw.status,
         message: raw.message,
         latencyMs: raw.latencyMs ?? raw.latency_ms ?? null,
         models: Array.isArray(raw.models) ? raw.models : [],
+        ...(autoRaw && typeof autoRaw === "object"
+          ? {
+              autoBound: {
+                created: Array.isArray(autoRaw.created) ? autoRaw.created : [],
+                reused: Array.isArray(autoRaw.reused) ? autoRaw.reused : [],
+                skippedBlocked: Array.isArray(autoRaw.skippedBlocked ?? autoRaw.skipped_blocked)
+                  ? ((autoRaw.skippedBlocked ?? autoRaw.skipped_blocked) as unknown[])
+                  : [],
+              },
+            }
+          : {}),
       });
     },
 

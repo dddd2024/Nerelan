@@ -251,3 +251,353 @@ def liveness_cooldown(attempts: Iterable[Mapping[str, Any]], *, now: float) -> d
         return {"reason": "liveness_cooldown", "stalls": stalls, "since": last, "seconds": seconds, "until": until,
                 "persistent_faults": streak}
     return {"reason": "liveness_cooldown", "stalls": stalls, "since": last, "seconds": seconds, "until": until}
+
+
+STALL_RATE_LOOKBACK_SECONDS = 7 * 24 * 3600
+STALL_RATE_MIN_ATTEMPTS = 4
+STALL_RATE_THRESHOLD = 0.3
+REVIEW_STALL_CLASSES = LIVENESS_STALL_CLASSES | frozenset({
+    "model_review_abandoned_no_reply",
+    "model_review_invalid_output",
+    "invalid_output",
+})
+_PRE_EXECUTION_REFUSAL_PREFIXES = frozenset({
+    "quota_exhausted",
+    "QUOTA_WAIT",
+    "MODEL_UNAVAILABLE",
+    "model_unavailable",
+    "weekly_pace",
+    "account_quarantined",
+    "pool_concurrency_limit",
+    "pool_rpm_limit",
+    "pool_tpm_limit",
+    "orphaned_preparation",
+    "pre_validation_failed",
+    "no_runnable_model",
+    "pinned_model_unavailable",
+    "no_willing_model",
+    "policy_denied",
+    "executor_unavailable",
+    "executor_identity_mismatch",
+    "executor_not_operational",
+    "executor_not_found",
+    "executor_fetch_failed",
+    "executor_response_not_object",
+    "review_transport_unsupported",
+    "owner_window_binding_outside_confirmed_pool",
+    "blocked",
+    "binding_resolution_failed",
+    "binding_requires_opencode_executor",
+    "binding_identity_mismatch",
+    "binding_not_found",
+    "binding_fetch_failed",
+    "binding_response_not_object",
+    "binding_connection_id_invalid",
+    "binding_executor_id_invalid",
+    "binding_ref_invalid",
+    "connection_disabled",
+    "connection_identity_mismatch",
+    "connection_auth_method_invalid",
+    "connection_base_url_invalid",
+    "connection_provider_invalid",
+    "connection_not_found",
+    "connection_fetch_failed",
+    "connection_response_not_object",
+    "external_session_unavailable",
+    "external_session_status_invalid",
+    "auth_method_unsupported",
+    "magpie_unreachable",
+    "native_codex_catalog_authority_unconfirmed",
+    "model_control_unavailable",
+    "model_control_timeout_invalid",
+    "model_control_response_limit_invalid",
+    "model_control_url_invalid",
+    "model_control_not_loopback",
+    "model_control_response_too_large",
+    "model_control_invalid_json",
+    "secret_material_rejected",
+    "repository_workspace_identity_unavailable",
+    "repository_workspace_invalid",
+    "repository_workspace_mismatch",
+    "repository_workspace_unconfigured",
+    "invalid_project_validation_commands",
+    "invalid_project_workspace_mode",
+    "project_registry_corrupt",
+    "project_workspace_mode_downgrade_refused",
+    "stream_budget_usage_unknown_before_dispatch",
+    "stream_budget_exhausted_before_dispatch",
+    "model_review_connection_unsupported",
+    "model_review_sandbox_unsupported",
+    "review_diff_too_large",
+    "worktree_preparation_failed",
+    "executor_dispatch_failed",
+    "ambiguous_external_operation",
+    "paid_subscription_behind_gateway_blocked",
+    "native_owner_execution_binding_changed_or_missing",
+    "cli_unavailable",
+    "model_review_runtime_inside_product",
+    "model_review_input_changed",
+    "model_review_prepared_identity_mismatch",
+    "model_review_diff_unavailable",
+    "model_review_workspace_unavailable",
+    "model_review_workspace_unverifiable",
+    "model_review_artifact_input_required",
+    "model_review_terminal_task_requires_new_execution",
+    "model_review_evidence_invalid",
+    "artifact_approved_base_invalid",
+    "artifact_approved_base_mismatch",
+    "artifact_approved_plan_changed",
+    "artifact_binding_conflict",
+    "artifact_contract_invalid",
+    "artifact_evidence_invalid",
+    "artifact_functional_contract_mismatch",
+    "artifact_functional_evidence_invalid",
+    "artifact_functional_proof_required",
+    "artifact_goal_binding_changed",
+    "artifact_goal_link_changed",
+    "artifact_input_ancestry_changed",
+    "artifact_input_binding_conflict",
+    "artifact_input_binding_invalid",
+    "artifact_input_invalid",
+    "artifact_input_lease_changed",
+    "artifact_input_not_bound",
+    "artifact_input_requires_real_executor",
+    "artifact_input_requires_run_lease",
+    "artifact_prepared_input_mismatch",
+    "artifact_preview_requires_original_input",
+    "artifact_producer_binding_changed",
+    "artifact_producer_checkpoint_changed",
+    "artifact_producer_missing",
+    "artifact_producer_not_accepted",
+    "artifact_producer_not_verified",
+    "artifact_producer_retention_missing",
+    "artifact_producer_worktree_ambiguous",
+    "artifact_producer_worktree_reclaimed",
+    "artifact_proof_lease_mismatch",
+    "artifact_ref_identity_invalid",
+    "artifact_repair_source_changed",
+    "artifact_repair_source_unverified",
+    "artifact_retained_object_changed",
+    "artifact_retention_ref_conflict",
+    "artifact_retention_tree_mismatch",
+    "artifact_review_not_accepted",
+    "artifact_source_object_store_mismatch",
+    "artifact_terminal_task_requires_new_execution",
+    "artifact_worktree_root_required",
+    "binding_disabled",
+    "codex_managed_login_unavailable",
+    "claude_code_managed_login_unavailable",
+    "codex_requires_openai_managed_connection",
+    "claude_code_requires_managed_connection",
+    "server_process_start_failed",
+    "server_process_exited_before_health",
+    "server_health_timeout",
+    "server_health_invalid",
+    "server_version_invalid",
+    "server_endpoint_not_loopback",
+    "invalid_server_url",
+    "server_basic_auth_required",
+    "server_redirect_forbidden",
+    "server_event_connect_failed",
+    "server_event_content_type_invalid",
+    "server_connected_event_missing",
+    "server_model_provider_required",
+    "server_budget_snapshot_unavailable",
+    "server_budget_snapshot_invalid",
+    "server_request_path_invalid",
+    "server_request_too_large",
+    "session_create_invalid",
+    "session_directory_missing",
+    "session_directory_mismatch",
+    "session_fork_invalid",
+    "provider_auth_method_missing",
+    "opencode_cli_not_found",
+    "lease_provider_required",
+    "binding_executor_mismatch",
+    "binding_model_id_invalid",
+    "model_id_must_be_provider_model_form",
+    "model_id_must_be_string",
+    "model_id_must_not_have_leading_trailing_whitespace",
+    "codex_cli_missing",
+    "codex_cli_unavailable",
+    "codex_cli_requires_native_executable",
+    "codex_gateway_invalid",
+    "codex_home_unavailable",
+    "codex_model_id_invalid",
+    "codex_prepared_identity_mismatch",
+    "codex_process_start_failed",
+    "codex_project_configuration_unapproved",
+    "codex_requires_exact_base_sha",
+    "codex_requires_managed_session_binding",
+    "codex_resume_session_invalid",
+    "codex_sandbox_invalid",
+    "codex_session_unavailable",
+    "codex_single_mode_only",
+    "codex_task_identity_mismatch",
+    "codex_task_instruction_invalid",
+    "codex_timeout_invalid",
+    "claude_code_cli_missing",
+    "claude_code_cli_requires_native_executable",
+    "claude_code_cli_unavailable",
+    "claude_code_gateway_invalid",
+    "claude_code_home_unavailable",
+    "claude_code_model_id_invalid",
+    "claude_code_prepared_identity_mismatch",
+    "claude_code_process_start_failed",
+    "claude_code_project_configuration_unapproved",
+    "claude_code_relay_lease_unavailable",
+    "claude_code_relay_requires_lease_provider",
+    "claude_code_requires_exact_base_sha",
+    "claude_code_requires_managed_session_binding",
+    "claude_code_resume_session_invalid",
+    "claude_code_sandbox_invalid",
+    "claude_code_sandbox_root_invalid",
+    "claude_code_session_unavailable",
+    "claude_code_single_mode_only",
+    "claude_code_task_identity_mismatch",
+    "claude_code_task_instruction_invalid",
+    "claude_code_timeout_invalid",
+    "native_task_temp_unavailable",
+    "workspace_root_required",
+})
+_POST_EXECUTION_CLASSIFICATIONS = frozenset({
+    "model_review_rejected",
+    "model_review_invalid_output",
+    "model_review_input_mutation",
+    "model_review_completion_unknown",
+    "invalid_output",
+    "codex_turn_failed",
+    "claude_code_turn_failed",
+    "codex_process_failed",
+    "claude_code_process_failed",
+    "codex_no_product_changes",
+    "claude_code_no_product_changes",
+    "codex_tool_launch_failed",
+    "claude_code_tool_launch_failed",
+    "codex_timeout",
+    "claude_code_timeout",
+    "codex_stream_read_failed",
+    "claude_code_stream_read_failed",
+    "codex_stdin_write_failed",
+    "claude_code_stdin_write_failed",
+    "codex_stderr_limit_exceeded",
+    "claude_code_stderr_limit_exceeded",
+    "patch_hygiene_failed",
+    "deterministic_validation_failure",
+})
+_QUOTA_OR_UNAVAILABLE_PREFIXES = frozenset({
+    "quota_exhausted",
+    "QUOTA_WAIT",
+    "MODEL_UNAVAILABLE",
+    "model_unavailable",
+    "model_provider_unavailable",
+    "provider_quota_limit",
+    "provider_no_credits",
+    "provider_overloaded",
+    "account_rate_limit",
+    "api_error_429",
+    "codex_usage_limit",
+    "claude_code_usage_limit",
+    "rate_limit",
+    "weekly_pace",
+    "account_quarantined",
+    "pool_concurrency_limit",
+    "pool_rpm_limit",
+    "pool_tpm_limit",
+})
+_HOST_PRE_PROMPT_SUFFIX = " [dispatch_phase=pre_prompt]"
+_HOST_OPENCODE_PRE_PROMPT_RE = re.compile(
+    r"^opencode_server:[A-Za-z0-9_.:-]+ \[dispatch_phase=pre_prompt\]$"
+)
+_HOST_REVIEW_PRE_PROMPT_PREFIXES = frozenset({
+    "model_review_abandoned_no_reply",
+    "review_not_independent",
+    "transport_error",
+    "timeout",
+    "benchmark_arm_deadline_expired",
+    "api_error_429",
+})
+
+
+def _is_host_pre_prompt(row: Mapping[str, Any], prefix: str) -> bool:
+    """Only recognize structured phase metadata or trusted host-generated pre-prompt formats."""
+    if prefix in _POST_EXECUTION_CLASSIFICATIONS:
+        return False
+    phase = row.get("dispatch_phase")
+    if phase == "pre_prompt":
+        return True
+    if phase == "post_prompt":
+        return False
+    detail = str(row.get("failure_detail") or "").rstrip()
+    if not detail.endswith(_HOST_PRE_PROMPT_SUFFIX):
+        return False
+    if _HOST_OPENCODE_PRE_PROMPT_RE.fullmatch(detail):
+        return True
+    return prefix in _HOST_REVIEW_PRE_PROMPT_PREFIXES or prefix.startswith("model_review_")
+
+
+def is_stall_outcome(classification: str | None, *, kind: str = "code") -> bool:
+    """Whether a failed attempt classification counts toward the route's stall rate."""
+    value = str(classification or "")
+    if value in LIVENESS_STALL_CLASSES:
+        return True
+    if kind == "review":
+        return (
+            value in REVIEW_STALL_CLASSES
+            or value.startswith(("invalid_output:", "model_review_invalid_output:", "model_review_abandoned_no_reply"))
+        )
+    return False
+
+
+def is_executed_attempt(row: Mapping[str, Any]) -> bool:
+    """Whether an attempt row reached execution (excludes pre-dispatch quota/unavailable refusals)."""
+    status = row.get("status")
+    if status in LIVENESS_SUCCESS_STATUSES:
+        return True
+    if status != "FAILED":
+        return False
+    classification = str(row.get("failure_classification") or "")
+    if not classification:
+        return False
+    prefix = classification.split(":", 1)[0]
+    if prefix in _QUOTA_OR_UNAVAILABLE_PREFIXES or ACCOUNT_LIMIT.search(classification):
+        return False
+    phase = row.get("dispatch_phase")
+    if phase == "post_prompt":
+        return True
+    if phase == "pre_prompt" and prefix not in _POST_EXECUTION_CLASSIFICATIONS:
+        return False
+    if prefix in _PRE_EXECUTION_REFUSAL_PREFIXES:
+        return False
+    if _is_host_pre_prompt(row, prefix):
+        return False
+    return True
+
+
+def stall_rate_stats(attempts: Iterable[Mapping[str, Any]], *, now: float, kind: str = "code") -> dict[str, Any]:
+    """Compute 7-day executed stall rate for one binding; successes never erase earlier stalls."""
+    stalls = 0
+    total = 0
+    stall_durations: list[float] = []
+    cutoff = now - STALL_RATE_LOOKBACK_SECONDS
+    for row in attempts:
+        at = row.get("at")
+        if type(at) not in (int, float) or at > now or at < cutoff:
+            continue
+        if not is_executed_attempt(row):
+            continue
+        total += 1
+        if row.get("status") == "FAILED" and is_stall_outcome(row.get("failure_classification"), kind=kind):
+            stalls += 1
+            duration = row.get("duration_seconds")
+            if type(duration) in (int, float) and duration > 0:
+                stall_durations.append(float(duration))
+    rate = round(stalls / total, 4) if total else 0.0
+    high_stall = total >= STALL_RATE_MIN_ATTEMPTS and (stalls / total) >= STALL_RATE_THRESHOLD
+    return {
+        "stalls": stalls,
+        "attempts": total,
+        "rate": rate,
+        "high_stall": high_stall,
+        "median_stall_seconds": round(median(stall_durations), 2) if stall_durations else None,
+    }

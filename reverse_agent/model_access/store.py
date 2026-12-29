@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager, nullcontext
+from functools import wraps
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 import errno
@@ -9,7 +11,7 @@ import hashlib
 import json
 import os
 import re
-from threading import RLock
+from threading import RLock, local
 from typing import Any, Callable, Mapping
 import tempfile
 
@@ -32,6 +34,7 @@ from .os_vault import (
     VaultItemMissingError,
     connection_vault_ref,
 )
+from .profile_ownership import ProfileDirectoryWriter, ProfileWriterUnavailable
 from .provider_identity import identity_authority_changed
 from .magpie import DEFAULT_MAGPIE, validate_settings
 
@@ -377,6 +380,14 @@ class ConnectionAlreadyExists(ValueError):
     """A create-only request collided with a saved connection."""
 
 
+def _profile_write(method):
+    @wraps(method)
+    def guarded(self, *args, **kwargs):
+        with self.configuration_write():
+            return method(self, *args, **kwargs)
+    return guarded
+
+
 class ModelProfileStore:
     """Profile store with optional durable sanitized metadata persistence.
 
@@ -405,10 +416,18 @@ class ModelProfileStore:
         *,
         vault: VaultAdapter | None = None,
         executor_detector: Callable[[], Mapping[str, str]] | None = None,
+        profile_writer: ProfileDirectoryWriter | None = None,
     ) -> None:
         self._state_path: Path | None = None
         if state_path is not None:
             self._state_path = Path(state_path).resolve()
+        self._profile_writer = profile_writer
+        if profile_writer is not None and (self._state_path is None
+                                          or self._state_path.parent != profile_writer.root):
+            raise ProfileWriterUnavailable("model_configuration_writer_scope_changed")
+        self._configuration_writes = RLock()
+        self._configuration_local = local()
+        self._configuration_version = self._configuration_stamp()
         self._vault: VaultAdapter | None = vault
 
         self._magpie = dict(DEFAULT_MAGPIE)
@@ -464,10 +483,73 @@ class ModelProfileStore:
             except (OSError, ValueError, TypeError):
                 self._routing_catalogs = {}
 
+        if self._configuration_stamp() != self._configuration_version:
+            # A read-only reopen may overlap a writer. Its mixed snapshot can
+            # be inspected, but it must not later overwrite durable state.
+            self._configuration_version = None
+
         # Library/test stores retain deterministic legacy defaults. Real hosts
         # inject discovery once per startup; observations are not persisted.
         if executor_detector is not None:
             self.refresh_executor_availability(executor_detector)
+
+    def _configuration_stamp(self):
+        if self._state_path is None:
+            return ()
+        result = []
+        for path in (self._state_path, self._state_path.with_name("model_catalog_observations.json"),
+                     self._state_path.with_name("agent_roster.json")):
+            try:
+                fact = path.stat()
+            except FileNotFoundError:
+                result.append(None)
+            else:
+                result.append((fact.st_dev, fact.st_ino, fact.st_size, fact.st_mtime_ns, fact.st_ctime_ns))
+        return tuple(result)
+
+    def attach_profile_writer(self, writer: ProfileDirectoryWriter, *,
+                              previous: ProfileDirectoryWriter | None = None) -> None:
+        """An injected store may become a writer only for its current snapshot."""
+        with self._configuration_writes:
+            if (self._state_path is None or self._state_path.parent != writer.root
+                    or self._profile_writer is not previous or (previous is not None and not previous.drained)):
+                raise ProfileWriterUnavailable("model_configuration_writer_scope_changed")
+            if self._configuration_stamp() != self._configuration_version:
+                raise ProfileWriterUnavailable("model_configuration_changed_reopen")
+            self._profile_writer = writer
+
+    @contextmanager
+    def configuration_write(self):
+        if self._state_path is None:
+            yield
+            return
+        writer = self._profile_writer
+        if writer is not None:
+            with writer.write():
+                try:
+                    yield
+                finally:
+                    # Capture and publish together under the mutation lock.
+                    # A later edit must not finish between these two operations.
+                    with self._lock:
+                        self._configuration_version = self._configuration_stamp()
+            return
+        # Low-level standalone writers still observe the host's guard. Check
+        # the snapshot after taking ownership so an older open store cannot
+        # replace account configuration written by either predecessor.
+        with self._configuration_writes:
+            if getattr(self._configuration_local, "writing", False):
+                yield
+                return
+            with ProfileDirectoryWriter(self._state_path):
+                if self._configuration_stamp() != self._configuration_version:
+                    raise ProfileWriterUnavailable("model_configuration_changed_reopen")
+                self._configuration_local.writing = True
+                try:
+                    yield
+                finally:
+                    self._configuration_local.writing = False
+                    self._configuration_version = self._configuration_stamp()
 
     def native_codex_catalog_authority(self, expected: Connection) -> str | None:
         """Bind a listing to the same sole managed Codex connection."""
@@ -497,8 +579,11 @@ class ModelProfileStore:
             if isinstance(raw, Mapping):
                 parsed = parse_models({"object": "list", "data": [{**raw, "id": model}]})
                 if parsed:
-                    normalized[model] = parsed[0]
-        with self._lock:
+                    entry_meta = dict(parsed[0])
+                    if raw.get("free_status") in {"free", "unconfirmed_free", "paid", "unknown"}:
+                        entry_meta["free_status"] = raw["free_status"]
+                    normalized[model] = entry_meta
+        with (self.configuration_write() if persist else nullcontext()), self._lock:
             stored = self._connections.get(connection_id)
             if stored is None:
                 raise ValueError("routing_catalog_unknown_connection")
@@ -539,21 +624,61 @@ class ModelProfileStore:
         catalog = supplemental if supplemental is not None else catalog
         return {} if "native_codex_authority" in catalog else catalog
 
-    def bind_discovered_catalog(self, connection_id: str, supplemental: Mapping[str, Any] | None = None) -> None:
-        """Consume a listing under the same lock as connection and binding writes."""
+    @_profile_write
+    def bind_discovered_catalog(
+        self, connection_id: str, supplemental: Mapping[str, Any] | None = None, *,
+        opencode_only: bool = False, skip_blocked: bool = False,
+    ) -> dict[str, Any] | None:
+        """Consume a listing under the same lock as connection and binding writes.
+
+        When ``opencode_only`` is set, only unblocked OpenCode-compatible models are
+        incrementally bound without overwriting or deleting existing bindings.
+        """
         with self._lock:
             self._ensure_connection_binding_ready()
             stored = self._connections.get(connection_id)
             if stored is None or not stored.connection.enabled:
-                return
+                return {"created": [], "reused": [], "skipped_blocked": []} if (opencode_only or skip_blocked) else None
             catalog = self._routing_catalog_locked(connection_id, supplemental)
-            if catalog.get("status") == "discovered" and catalog.get("models"):
-                if _managed_codex_connection(stored.connection):
-                    self._refresh_native_binding_refs(connection_id, catalog)
-                    self.bind_connection_models(connection_id, catalog["models"], "codex",
-                                                _native_codex_catalog_binding=True)
-                else:
-                    self.bind_connection_models(connection_id, catalog["models"], "auto")
+            if catalog.get("status") != "discovered" or not catalog.get("models"):
+                return {"created": [], "reused": [], "skipped_blocked": []} if (opencode_only or skip_blocked) else None
+            if _managed_codex_connection(stored.connection):
+                if opencode_only:
+                    return {"created": [], "reused": [], "skipped_blocked": []}
+                self._refresh_native_binding_refs(connection_id, catalog)
+                self.bind_connection_models(connection_id, catalog["models"], "codex",
+                                            _native_codex_catalog_binding=True)
+                return None
+            models = list(catalog["models"])
+            skipped_blocked: list[str] = []
+            if skip_blocked:
+                from ..platform_v1.subscription_gateway import block_cause, owner_settings
+                conn = stored.connection
+                conn_info = {
+                    "auth_method": conn.auth_method, "base_url": conn.base_url,
+                    "anthropic_base_url": conn.anthropic_base_url,
+                    "executor_provider_id": conn.executor_provider_id,
+                }
+                owner = owner_settings(self._state_path)
+                target_executor = "opencode" if opencode_only else "auto"
+                allowed: list[str] = []
+                for model_id in models:
+                    if block_cause(model_id, conn_info, target_executor, owner):
+                        skipped_blocked.append(model_id)
+                    else:
+                        allowed.append(model_id)
+                models = allowed
+            if opencode_only:
+                if "opencode" not in self.compatible_executors(connection_id, include_gateway_native=False):
+                    return {"created": [], "reused": [], "skipped_blocked": skipped_blocked}
+                if not models:
+                    return {"created": [], "reused": [], "skipped_blocked": skipped_blocked}
+                result = self.bind_connection_models(connection_id, models, "opencode")
+                return {**result, "skipped_blocked": skipped_blocked}
+            if not models:
+                return {"created": [], "reused": [], "skipped_blocked": skipped_blocked} if skip_blocked else None
+            result = self.bind_connection_models(connection_id, models, "auto")
+            return {**result, "skipped_blocked": skipped_blocked} if skip_blocked else None
 
     def _refresh_native_binding_refs(self, connection_id: str, catalog: Mapping[str, Any]) -> None:
         """Rotate only re-listed automatic routes. Old grants and tasks retain their old refs."""
@@ -585,6 +710,29 @@ class ModelProfileStore:
                         and stored.connection.account_ref == connection.get("account_ref")
                         and _native_codex_binding_authority(
                             current, self._routing_catalog_locked(current.connection_id)) == authority)
+
+    def native_codex_admission_authority(self, binding: Mapping[str, Any], connection: Mapping[str, Any]):
+        """Keep account/catalog authority stable through an adjacent local commit."""
+        from contextlib import contextmanager
+
+        @contextmanager
+        def guarded():
+            with self._lock:
+                yield self.native_codex_evidence_matches(binding, connection)
+
+        return guarded()
+
+    def native_codex_hold_current(self, binding_ref: str, account_ref: str, scoped: bool) -> bool:
+        """Recheck a historical hold before using it as current dispatch authority."""
+        with self._lock:
+            binding = self._bindings.get(binding_ref)
+            if binding is None or not binding.native_codex_catalog_binding:
+                return not scoped
+            stored = self._connections.get(binding.connection_id)
+            return bool(self._connection_binding_poison is None and stored
+                        and (stored.connection.account_ref or binding.connection_id) == account_ref
+                        and _native_codex_binding_authority(
+                            binding, self._routing_catalog_locked(binding.connection_id)))
 
     def routing_catalog_metadata(self) -> dict[str, Any]:
         with self._lock:
@@ -816,6 +964,7 @@ class ModelProfileStore:
                 raise KeyError(f"connection not found: {connection_id}")
             return stored.public(self._connection_secret_status(stored))
 
+    @_profile_write
     def upsert_connection(self, payload: Mapping[str, Any], *, create_only: bool = False) -> dict[str, Any]:
         _reject_derived_external_status(payload)
         connection = Connection.from_mapping(payload)
@@ -980,6 +1129,7 @@ class ModelProfileStore:
             )
             return stored.public(self._connection_secret_status(stored))
 
+    @_profile_write
     def set_native_account_link(self, connection_id: str, account_ref: str | None,
                                 snapshot: Mapping[str, Any]) -> dict[str, Any]:
         """Confirm or clear identity through the normal save transaction, under its lock."""
@@ -1000,6 +1150,7 @@ class ModelProfileStore:
                 "upstream_provider_id", "protocol_family", "executor_provider_id", "anthropic_base_url")}
             return self.upsert_connection(dict(payload, account_ref=account_ref))
 
+    @_profile_write
     def delete_connection(self, connection_id: str) -> None:
         with self._lock:
             self._ensure_connection_binding_ready()
@@ -1165,6 +1316,7 @@ class ModelProfileStore:
         with self._lock:
             return dict(self._magpie)
 
+    @_profile_write
     def put_magpie(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         candidate = validate_settings(payload)
         with self._lock:
@@ -1243,8 +1395,13 @@ class ModelProfileStore:
             metadata = catalog.get("metadata", {}).get(binding.model_id, {})
             result["native_endpoint"] = "/responses" if metadata.get("native_endpoints") and all(
                 endpoint in {"/responses", "/v1/responses", "responses"} for endpoint in metadata["native_endpoints"]) else "/chat/completions"
+            free_status = metadata.get("free_status") if isinstance(metadata, Mapping) else None
+            result["free_status"] = (
+                free_status if free_status in {"free", "unconfirmed_free", "paid", "unknown"} else "unknown"
+            )
             return result
 
+    @_profile_write
     def upsert_binding(self, payload: Mapping[str, Any], *, _native_codex_catalog_binding: bool = False) -> dict[str, Any]:
         binding = Binding.from_mapping(payload)
         with self._lock:
@@ -1298,6 +1455,7 @@ class ModelProfileStore:
                 )
             return result
 
+    @_profile_write
     def bind_connection_models(self, connection_id: str, model_ids: Any, executor_id: Any, *,
                                _native_codex_catalog_binding: bool = False) -> dict[str, Any]:
         """Bind many models of one Connection to one executor in a single step.
@@ -1441,6 +1599,7 @@ class ModelProfileStore:
         reviewer, coder = model_identity(reviewer_model, groups), model_identity(coder_model, groups)
         return bool(reviewer and coder and reviewer != coder and reviewer_model != coder_model)
 
+    @_profile_write
     def put_agent_roster(self, payload: Mapping[str, Any]) -> dict[str, Any]:
         """Legacy role hints, or explicit {binding_id, pin: True} task-route pins."""
         roles = payload.get("roles") if isinstance(payload, Mapping) else None
@@ -1507,6 +1666,7 @@ class ModelProfileStore:
             self._agent_policy = policy
         return self.get_agent_roster_public()
 
+    @_profile_write
     def delete_binding(self, binding_id: str) -> None:
         with self._lock:
             self._ensure_connection_binding_ready()

@@ -237,14 +237,22 @@ class OwnerWindowAdmission:
         if workspace.repository != repository:
             raise TaskStoreError("owner_window_repository_changed")
         research_bases = {host._goal_service.research_source_base(goal) for goal in goals}
+        if envelope.get("once") and (any(research_bases) or goals[0].tasks[0].get("capability", "execute_task") != "execute_task"):
+            raise TaskStoreError("owner_window_mode_invalid")
         if len(research_bases) != 1:
             raise TaskStoreError("research_goal_source_conflict")
         source = research_bases.pop()
+        from .local_drafts import checked_source
+        local = [start for goal in goals if (start := checked_source(control, goal))]
+        if local and (not envelope.get("once") or source or len(goals) != 1):
+            raise TaskStoreError("local_source_requires_once")
         pinned = {goal.binding_ref for goal in goals if goal.binding_ref}
         scope = {"goals": [asdict(goal) for goal in goals], "repository": repository,
-                 "workspace": str(workspace.repo_dir), "base_sha": source or repository_base(repository),
+                 "workspace": str(workspace.repo_dir), "base_sha": local[0]["base_sha"] if local else source or repository_base(repository),
                  "envelope": envelope, "paid_api": "excluded",
                  "host_instance": self._instance, "os_user": getpass.getuser()}
+        if local:
+            scope["local_source"] = local[0]
         if source:
             scope["research_local_only"] = True
         if appending:
@@ -408,7 +416,7 @@ class OwnerWindowAdmission:
     def _prepare(self, goal_ids: Sequence[str], *, hours: float, max_tasks: int, max_concurrent: int,
                  max_retries: int, capabilities: Sequence[str], max_token_units: int = 0,
                  max_cost_micro_units: int = 0, continuous: bool = False, separate_run: bool = False,
-                 append_to_window: str = "", terminal: bool = False) -> tuple[tuple[str, ...], dict[str, Any]]:
+                 append_to_window: str = "", terminal: bool = False, once: bool = False) -> tuple[tuple[str, ...], dict[str, Any]]:
         """Validate the request and fix the envelope; binds discovered models first."""
         host = self._host
         goal_ids = tuple(goal_ids)
@@ -431,6 +439,10 @@ class OwnerWindowAdmission:
         if continuous and (hours != 0 or max_token_units != 0):
             raise TaskStoreError("continuous_run_has_window_bounds")
         capabilities = tuple(dict.fromkeys(capabilities))
+        if type(once) is not bool or (once and (
+                continuous or len(goal_ids) != 1 or hours != 2 or max_tasks != 1 or max_concurrent != 1
+                or max_retries or max_cost_micro_units or max_token_units or capabilities != ("execute_task", "validate_task"))):
+            raise TaskStoreError("owner_window_mode_invalid")
         allowed_capabilities = OWNER_WINDOW_CAPABILITIES
         if terminal or continuous:
             allowed_capabilities |= {OWNER_LANDING_CAPABILITY}
@@ -463,6 +475,8 @@ class OwnerWindowAdmission:
                     "per_task_token_reservation": max_token_units // max(max_tasks, 1),
                     "per_task_cost_reservation": max_cost_micro_units // max(max_tasks, 1),
                     "provider_quota_state": "UNKNOWN", "enforcement_class": "HARD_ADMISSION_ENFORCED"}
+        if once:
+            envelope["once"] = True
         if continuous:
             envelope["continuous"] = True
             runs = [window for window in host._control_store.active_windows() if window.continuous]
@@ -572,8 +586,25 @@ class OwnerWindowAdmission:
         """
         from .quick_start import DEFAULT_PRESET, presets
         options = presets(self._state_dir())
-        chosen = preset or DEFAULT_PRESET
-        request = self.supervisor_request(goal_ids, chosen)
+        # Only a desktop confirmation for one ordinary step changes its default.
+        # Existing supervisor presets, research and multi-step plans keep their scope.
+        if (isinstance(goal_ids, (list, tuple)) and len(goal_ids) == 1
+                and isinstance(goal_ids[0], str) and _GOAL_ID.fullmatch(goal_ids[0])
+                and self.confirmation_mode() == "ui"):
+            control = self._host._control_store
+            goal = control.get_goal(goal_ids[0])
+            if (len(goal.tasks) == 1
+                    and goal.tasks[0].get("capability", "execute_task") == "execute_task"
+                    and not control.research_goal_source(goal.id)):
+                options = {"once": {"label": "只做这一次", "hours": 2, "max_concurrent": 1,
+                                    "max_retries": 0, "max_token_units": 0}, **options}
+        chosen = preset or ("once" if "once" in options else DEFAULT_PRESET)
+        if chosen == "once" and chosen in options:
+            request = {"once": True, "hours": 2, "max_tasks": 1, "max_concurrent": 1, "max_retries": 0,
+                       "max_token_units": 0, "max_cost_micro_units": 0,
+                       "capabilities": ["execute_task", "validate_task"]}
+        else:
+            request = self.supervisor_request(goal_ids, chosen)
         return {"preset": chosen, "request": {"goal_ids": list(goal_ids), **request},
                 "presets": {name: dict(values) for name, values in options.items()},
                 "confirmation": self.confirmation_mode()}
@@ -602,7 +633,8 @@ class OwnerWindowAdmission:
                           separate_run=separate_run, append_to_window=append_to_window)
 
     def admit_once_from_supervisor(self, goal_ids: Any, *, preset: Any, requested_by: Any = "",
-                                   separate_run: Any = False, append_to_window: Any = "") -> Any:
+                                   separate_run: Any = False, append_to_window: Any = "",
+                                   expected_revisions: Mapping[str, int] | None = None) -> Any:
         """One-request admission (#1893): scope, route preview and admit in a single call.
 
         ``preflight`` + ``admit_from_supervisor`` computed the host's slow route
@@ -621,6 +653,12 @@ class OwnerWindowAdmission:
         if not report["ok"]:
             problems = "; ".join(check["reason"] for check in report["checks"] if not check["ok"])
             raise TaskStoreError("owner_window_admit_preflight_failed:" + problems[:500])
+        # Bind a caller's plan checks to the same scope that admit() rechecks
+        # inside the transaction, including changes just before preflight.
+        if expected_revisions is not None and expected_revisions != {
+            goal["id"]: goal["revision"] for goal in report["scope"]["goals"]
+        }:
+            raise TaskStoreError("owner_window_scope_changed")
         return self.admit(list(goal_ids), **request,
                           confirm=self._digest_confirm(report["card_digest"]),
                           surface="supervisor", requested_by=label,
@@ -649,8 +687,10 @@ class OwnerWindowAdmission:
         """
         checks: list[dict[str, Any]] = []
 
-        def add(check: str, reason: str = "", detail: str = "") -> None:
-            checks.append({"check": check, "ok": not reason, "reason": reason, "detail": detail})
+        def add(check: str, reason: str = "", detail: str = "") -> dict[str, Any]:
+            entry = {"check": check, "ok": not reason, "reason": reason, "detail": detail}
+            checks.append(entry)
+            return entry
 
         # Not refusals: what the window would do but the Owner may not expect.
         warnings: list[dict[str, str]] = []
@@ -704,8 +744,8 @@ class OwnerWindowAdmission:
                     add("goals", str(exc))
         if scope is not None:
             tasks = sum(len(goal["tasks"]) for goal in scope["goals"])
-            add("goals", "", f"{len(scope['goals'])} goals, {tasks} tasks in {scope['repository']}")
-            if "open_draft_pr" in scope["envelope"]["capabilities"]:
+            goals_check = add("goals", "", f"{len(scope['goals'])} goals, {tasks} tasks in {scope['repository']}")
+            if not scope.get("research_local_only") and "open_draft_pr" in scope["envelope"]["capabilities"]:
                 for goal in scope["goals"]:
                     if not published_plan_tasks(goal["tasks"]):
                         # #1462: such a goal turns COMPLETED and nothing is ever published.
@@ -718,8 +758,26 @@ class OwnerWindowAdmission:
             else:
                 add("model_pool", "", "live pool of the active continuous window")
             try:
-                result["preview"] = self._route_preview(scope)
-                add("routing", "", f"{len(result['preview'])} tasks with routing plans")
+                preview = self._route_preview(scope)
+                add("routing", "", f"{len(preview)} tasks with routing plans")
+                # Only new landing windows check every bound Goal for publication; an
+                # append keeps its local-only receipt. Keep scope/routing refusals first.
+                if (scope.get("research_local_only") and scope["admission"] == "new_window"
+                        and OWNER_LANDING_CAPABILITY in envelope["capabilities"]
+                        and all(check["ok"] for check in checks)):
+                    reason = "research_goal_local_only"
+                    goals_check.update(ok=False, reason=reason, detail="")
+                    # A bounded trial needs exclusivity, including reservations by
+                    # scheduled windows that active_windows() does not yet return.
+                    with host._task_store._lock:
+                        exclusive = control._conn.execute(
+                            "SELECT 1 FROM platform_autonomous_windows WHERE status='ACTIVE' LIMIT 1"
+                        ).fetchone() is not None
+                    if not exclusive:
+                        warnings.append({"warning": reason, "goal_id": goal_ids[0],
+                                         "detail": "可选择「试跑」，重新预检后再确认。"})
+                    return result
+                result["preview"] = preview
                 # #1893: the one-request admission reuses this exact scope and preview,
                 # so the slow route preview is computed once per admit request.
                 result["_prepared"] = (goal_ids, envelope, canonical_json(scope), result["preview"])
@@ -737,6 +795,10 @@ class OwnerWindowAdmission:
                     "starts_at", "expires_at", "capabilities", "max_tasks", "max_concurrent_tasks",
                     "max_retries", "max_token_units", "max_cost_micro_units")},
                 "paid_api": scope["paid_api"]}
+            if scope.get("research_local_only"):
+                result["scope"]["research_local_only"] = True
+            if env.get("once"):
+                result["scope"]["envelope"]["once"] = True
             result["scope"]["envelope"]["continuous"] = bool(env.get("continuous"))
             result["scope"]["envelope"]["separate_run"] = bool(env.get("separate_run"))
             result["scope"]["envelope"]["append_to_window"] = env.get("append_to_window", "")
@@ -749,7 +811,7 @@ class OwnerWindowAdmission:
               max_retries: int, capabilities: Sequence[str], confirm: Callable[..., bool],
               max_token_units: int = 0, max_cost_micro_units: int = 0, surface: str = "terminal",
               requested_by: str = "", continuous: bool = False, separate_run: bool = False,
-              append_to_window: str = "", resume_parked_landing: bool = False,
+              append_to_window: str = "", resume_parked_landing: bool = False, once: bool = False,
               _prepared: tuple[tuple[str, ...], dict[str, Any], str, list[str]] | None = None) -> Any:
         if surface not in _MECHANISMS:
             raise TaskStoreError("owner_window_surface_invalid")
@@ -766,7 +828,7 @@ class OwnerWindowAdmission:
                 goal_ids, hours=hours, max_tasks=max_tasks, max_concurrent=max_concurrent,
                 max_retries=max_retries, capabilities=capabilities, max_token_units=max_token_units,
                 max_cost_micro_units=max_cost_micro_units, continuous=continuous, separate_run=separate_run,
-                append_to_window=append_to_window, terminal=surface == "terminal")
+                append_to_window=append_to_window, terminal=surface == "terminal", once=once)
             with host._task_store._lock, host._store._lock:
                 goal = host._control_store.get_goal(goal_ids[0])
                 envelope["repositories"] = [goal.repository]
