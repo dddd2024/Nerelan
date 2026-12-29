@@ -252,6 +252,9 @@ function draftCapture(raw: Record<string, unknown>, nested: Record<string, unkno
   return receipt.state === expected ? expected : "unknown";
 }
 
+// A quota hold can outlast a normal execution. Only refresh the visible view.
+export const QUOTA_WAIT_REFRESH_MS = 15_000;
+
 // Keep both task hooks in sync with the host's display states.
 const TASK_STATES: Record<Task["state"], true> = {
   READY_FOR_HUMAN: true,

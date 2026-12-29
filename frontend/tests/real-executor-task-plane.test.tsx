@@ -68,6 +68,32 @@ describe("real-executor task plane with Connection/Binding architecture", () => 
     }
   });
 
+  it("rechecks a paused detail while visible and stops after the authoritative result", async () => {
+    vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "true");
+    vi.useFakeTimers();
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(Response.json({ id: "paused", status: "QUOTA_WAIT", state: "QUOTA_WAIT" }))
+      .mockResolvedValueOnce(Response.json({ id: "paused", status: "READY_FOR_REVIEW", state: "READY_FOR_HUMAN" }));
+    vi.stubGlobal("fetch", fetch);
+    const client = makeQueryClient();
+    const { result, unmount } = renderHook(() => useTask("paused"), {
+      wrapper: ({ children }) => <QueryClientProvider client={client}>{children}</QueryClientProvider>,
+    });
+    try {
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+      expect(result.current.data?.state).toBe("QUOTA_WAIT");
+      expect(fetch).toHaveBeenCalledTimes(1);
+      await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+      expect(result.current.data?.state).toBe("READY_FOR_HUMAN");
+      await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+      expect(fetch).toHaveBeenCalledTimes(2);
+    } finally {
+      unmount();
+      client.clear();
+      vi.useRealTimers();
+    }
+  });
+
   it("keeps native Codex and its binding through the actual Task Hook HTTP serializer", async () => {
     vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "true");
     const bodies: Record<string, unknown>[] = [];

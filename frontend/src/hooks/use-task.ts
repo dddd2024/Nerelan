@@ -5,6 +5,7 @@ import {
   fetchTask,
   normalizeTaskActivity,
   normalizeTaskState,
+  QUOTA_WAIT_REFRESH_MS,
   publishTask,
   type PublishTaskInput,
 } from "@/lib/task-client";
@@ -241,6 +242,7 @@ export function useTask(taskId: string | undefined) {
     refetchInterval: ({ state }) => {
       const item = state.data;
       if (item?.desktopStop === "stopping") return 1000;
+      if (item?.backendStatus === "QUOTA_WAIT") return QUOTA_WAIT_REFRESH_MS;
       return item && ["QUEUED", "PREPARING_WORKSPACE", "RUNNING", "VALIDATING", "INTERRUPTED"].includes(item.backendStatus ?? "")
         ? 2500 : false;
     },
