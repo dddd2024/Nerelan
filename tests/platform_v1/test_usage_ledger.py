@@ -228,15 +228,32 @@ def test_partial_reconciliation_does_not_remove_known_local_subtotals():
     assert cache_hit_rate(binding_token_totals([record])["binding"]) is None
 
 
-@pytest.mark.parametrize("kind", ["gateway", "message"])
+def _bind_executor_gateway(store, task, inputs, *, legacy=False):
+    from reverse_agent.model_access.magpie_usage import parse_usage_request
+    from reverse_agent.platform_v1.real_settlement import reconcile_task_usage_from_magpie
+    from test_magpie_reported_credit_receipts import _wire
+
+    store.add_event(task.id, event_type="EXECUTOR_FINISHED", title="executor request",
+                    metadata={"agent_session_id": "s", "request_ids": ["r1"],
+                              "role": "executor", "execution_id": task.execution_id})
+    row = parse_usage_request(_wire("r1", 3 if inputs else 0, session="s", model="gpt-5",
+                                   cost=0.125 if inputs else 0, **{"in": inputs, "out": 0}))
+    if legacy:
+        row.pop("reported_credits")
+    result = reconcile_task_usage_from_magpie(store, task, usage_rows=[row])
+    assert result.get("reported_credit_receipt_status") == (None if legacy else "retained")
+    assert result["status"] == "reconciled"
+
+
+@pytest.mark.parametrize("kind", ["gateway", "unbound", "message"])
 @pytest.mark.parametrize("review", [True, False])
 def test_task_tokens_feedback_and_settlement_price_the_same_observations(kind, review):
     from reverse_agent.model_access.pricing import equivalent_cost
     from reverse_agent.platform_v1.magpie_usage_ingest import reconcile_task_settlements
 
     store = TaskStore(":memory:")
-    task = _task(store, "binding", "codex")
-    rows = [("native_summary", "local"), ("magpie_measured", "gateway")] if kind == "gateway" else [
+    task = _task(store, "gpt-5", "codex")
+    rows = [("native_summary", "local"), ("magpie_measured", "gateway")] if kind != "message" else [
         ("step_finish", "msg:part"), ("assistant_message", "msg")]
     if review:
         rows.append(("assistant_message", "review"))
@@ -246,20 +263,24 @@ def test_task_tokens_feedback_and_settlement_price_the_same_observations(kind, r
             other = identity == "review"
             model = "gpt-6.1-sol" if other else "gpt-5"
             amount = 20_000 if other else 100_000
+            if source in {"magpie_measured", "assistant_message"}:
+                expected += equivalent_cost(model, {"input": amount})["usd"]
+            if kind == "gateway" and source == "magpie_measured":
+                _bind_executor_gateway(store, task, amount)
+                continue
             store.append_usage_observation(
                 task.id, observation_id=identity, execution_id=task.execution_id,
                 role="reviewer" if other else "executor", source_kind=source, source_id=identity,
                 model_id=model, provider_id="openai", status="OBSERVED", input_units=amount,
                 output_units=0, cache_read_units=0, cache_write_units=0, reasoning_units=0,
             )
-            if source in {"magpie_measured", "assistant_message"}:
-                expected += equivalent_cost(model, {"input": amount})["usd"]
         original = store.list_usage_observations(task.id)
         record, = task_token_records(store)
         assert record["tokens"]["input"] == (120_000 if review else 100_000)
         settled = reconcile_task_settlements(store, [])["tasks"][task.id]
-        assert settled["list_price_estimate_usd"] == round(expected, 6)
-        assert usage_ledger.task_feedback_metrics(store, task.id)["cost_units"] == round(expected, 6)
+        estimate = None if kind == "unbound" and review else round(expected, 6)
+        assert settled["list_price_estimate_usd"] == estimate
+        assert usage_ledger.task_feedback_metrics(store, task.id)["cost_units"] == estimate
         assert not settled["confirmed_zero"] and settled["credit_debit"] is None
         assert store.list_usage_observations(task.id) == original
     finally:
@@ -271,21 +292,20 @@ def test_zero_gateway_run_does_not_settle_an_independent_review_as_free(status):
     from reverse_agent.platform_v1.magpie_usage_ingest import parse_usage_csv, reconcile_task_settlements
 
     store = TaskStore(":memory:")
-    task = _task(store, "binding", "codex", completed={"agent_session_id": "s"})
+    task = _task(store, "gpt-5", "codex", completed={"agent_session_id": "s"})
     row, = parse_usage_csv(
         "time,request_id,provider,provider_account,session,agent,served_model,input_tokens,output_tokens,cost_usd,credits\n"
         "2026-12-01T13:00:00Z,r1,codex,fixture,s,codex,gpt-5,0,0,0,0\n")
     try:
-        for role, source, state, units in [("executor", "magpie_measured", "OBSERVED", 0),
-                                           ("reviewer", "assistant_message", status, 20_000)]:
-            observed = state == "OBSERVED"
-            store.append_usage_observation(
-                task.id, observation_id=role, execution_id=task.execution_id, role=role,
-                source_kind=source, source_id=role, model_id="gpt-5", provider_id="codex", status=state,
-                input_units=units if observed else None, output_units=0 if observed else None,
-                cache_read_units=0 if observed else None, cache_write_units=0 if observed else None,
-                reasoning_units=0 if observed else None, cost_micro_units=units if observed else None,
-            )
+        _bind_executor_gateway(store, task, 0)
+        observed = status == "OBSERVED"
+        store.append_usage_observation(
+            task.id, observation_id="reviewer", execution_id=task.execution_id, role="reviewer",
+            source_kind="assistant_message", source_id="reviewer", model_id="gpt-5", provider_id="codex", status=status,
+            input_units=20_000 if observed else None, output_units=0 if observed else None,
+            cache_read_units=0 if observed else None, cache_write_units=0 if observed else None,
+            reasoning_units=0 if observed else None, cost_micro_units=20_000 if observed else None,
+        )
         settled = reconcile_task_settlements(store, [row], coverage_window=(0, 2e9))["tasks"][task.id]
         assert not settled["confirmed_zero"] and not settled["attribution_complete"]
         assert settled["credit_debit"] is None and settled["reported_credits_subtotal"] == 0
@@ -788,5 +808,97 @@ def test_positive_claude_fee_without_usage_is_never_confirmed_free(tmp_path, sto
         assert not outcome["confirmed_zero"] and outcome["credit_debit"] is None
         assert not outcome["attribution_complete"] and outcome["list_price_estimate_usd"] is None
         assert usage_ledger.task_feedback_metrics(store, task.id)["cost_units"] is None
+    finally:
+        store._conn.close()
+
+
+@pytest.mark.parametrize("state", ["missing_role", "partial_role", "session_collision", "request_collision"])
+def test_unproven_overlap_preserves_the_gateway_subtotal_without_pricing(state):
+    from reverse_agent.platform_v1.magpie_usage_ingest import reconcile_task_settlements
+
+    store = TaskStore(":memory:")
+    task = _task(store, "gpt-5", "codex")
+    try:
+        _bind_executor_gateway(store, task, 100_000, legacy=state in {"missing_role", "partial_role"})
+        if state == "session_collision":
+            store.add_event(task.id, event_type="EXECUTOR_FINISHED", title="competing role",
+                            metadata={"agent_session_id": "s", "role": "reviewer", "execution_id": task.execution_id})
+        metrics = {"input_units": 20_000, "output_units": 0, "cache_read_units": 0, "cache_write_units": 0,
+                   "reasoning_units": 0}
+        status = {"missing_role": "UNKNOWN", "partial_role": "PARTIAL"}.get(state, "OBSERVED")
+        store.append_usage_observation(
+            task.id, observation_id="review", execution_id=task.execution_id, role="reviewer", model_id="gpt-5",
+            provider_id="openai", source_kind="assistant_message", status=status,
+            source_id="r1" if state == "request_collision" else "review", **(metrics if status != "UNKNOWN" else {}))
+        record, = task_token_records(store)
+        assert record["tokens"]["input"] == 100_000
+        assert usage_ledger.task_feedback_metrics(store, task.id)["cost_units"] is None
+        settled = reconcile_task_settlements(store, [])["tasks"][task.id]
+        assert settled["list_price_estimate_usd"] is None and not settled["confirmed_zero"]
+        assert not settled["attribution_complete"] and settled["credit_debit"] is None
+    finally:
+        store._conn.close()
+
+
+@pytest.mark.parametrize("binding", ["roles", "unlabelled", "legacy", "partial", "collision",
+                                     "session_collision", "request_reused"])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_one_task_gateway_aggregate_cannot_double_sequential_roles(tmp_path, binding, reverse):
+    from reverse_agent.model_access.magpie_usage import parse_usage_request
+    from reverse_agent.platform_v1.magpie_usage_ingest import reconcile_task_settlements
+    from reverse_agent.platform_v1.real_settlement import reconcile_task_usage_from_magpie
+    from test_magpie_reported_credit_receipts import _wire
+
+    db = tmp_path / "roles.sqlite"
+    store = TaskStore(db)
+    task = store.create_task(title="team", executor_kind="opencode", binding_ref="gpt-5",
+                             orchestration_mode="sequential_team")
+    try:
+        store._conn.execute("UPDATE tasks SET status='READY_FOR_REVIEW' WHERE id=?", (task.id,))
+        gateway = []
+        for role, quantity in [("planner", 10_000), ("coder", 30_000), ("reviewer", 20_000)]:
+            session, rid = f"session-{role}", f"rid-{role}"
+            meta = {"agent_session_id": session, "request_ids": [rid]}
+            store.add_event(task.id, event_type="EXECUTOR_COMPLETED", title="response", metadata=meta)
+            if binding != "unlabelled":
+                store.add_event(task.id, event_type="EXECUTOR_FINISHED", title="done", metadata=dict(
+                    meta, role=role, execution_id=task.execution_id))
+            store.append_usage_observation(
+                task.id, observation_id=role, execution_id=task.execution_id, role=role,
+                model_id="gpt-5", provider_id="openai", source_kind="assistant_message", source_id=f"msg-{role}",
+                status="OBSERVED", input_units=quantity, output_units=0,
+                cache_read_units=0, cache_write_units=0, reasoning_units=0)
+            wire = parse_usage_request(_wire(rid, 3, session=session, model="gpt-5", **{"in": quantity, "out": 0}))
+            if binding == "legacy":
+                wire.pop("reported_credits")
+            if binding != "partial" or role != "reviewer":
+                gateway.append(wire)
+        if binding == "collision":
+            store.add_event(task.id, event_type="EXECUTOR_FINISHED", title="other",
+                            metadata={"request_id": "rid-coder", "role": "planner"})
+        if binding == "session_collision":
+            store.add_event(task.id, event_type="EXECUTOR_RUNNING", title="other",
+                            metadata={"agent_session_id": "session-coder", "role": "planner"})
+        if binding == "request_reused":
+            store.add_event(task.id, event_type="EXECUTOR_COMPLETED", title="other",
+                            metadata={"agent_session_id": "session-planner", "request_ids": ["rid-coder"]})
+        result = reconcile_task_usage_from_magpie(store, task, usage_rows=gateway[::-1] if reverse else gateway)
+        assert result["requests"] == len(gateway)
+    finally:
+        store._conn.close()
+    store = TaskStore(db)
+    try:
+        original = store.list_usage_observations(task.id)
+        assert len(original) == 4
+        aggregate, = [r for r in original if r.source_kind == "magpie_measured"]
+        assert aggregate.input_units == (40_000 if binding == "partial" else 60_000)
+        record, = task_token_records(store)
+        assert record["tokens"]["input"] == 60_000
+        expected = 0.075 if binding == "roles" else None
+        assert usage_ledger.task_feedback_metrics(store, task.id)["cost_units"] == expected
+        price = reconcile_task_settlements(store, [])["tasks"][task.id]
+        assert price["list_price_estimate_usd"] == expected
+        assert not price["attribution_complete"] and price["credit_debit"] is None
+        assert store.list_usage_observations(task.id) == original
     finally:
         store._conn.close()

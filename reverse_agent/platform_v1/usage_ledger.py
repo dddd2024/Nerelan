@@ -161,7 +161,44 @@ def _positive_completion(row: Any, meta: Mapping[str, Any]) -> bool:
         "input_tokens", "output_tokens", "cached_input_tokens", "cache_write_input_tokens", "reasoning_output_tokens"))
 
 
-def accounting_rows(rows: list[Any], completion: Mapping[str, Mapping[str, Any]]) -> list[Any]:
+def _separate_task_aggregates(store: Any, rows: list[Any]) -> list[Any]:
+    """A single executor-labelled gateway row can cover several OpenCode roles."""
+    from .real_settlement import gateway_receipt_roles
+
+    groups: dict[tuple[str, str], list[Any]] = {}
+    for row in rows:
+        groups.setdefault((row["task_id"], row["execution_id"]), []).append(row)
+    result = []
+    for group in groups.values():
+        gateways = [r for r in group if r["source_kind"] == "magpie_measured"]
+        local = [r for r in group if r["source_kind"] != "magpie_measured"]
+        if not gateways or not any(r["role"] != "executor" for r in local):
+            result.extend(group)
+            continue
+        gateway = gateways[0]
+        roles = gateway_receipt_roles(store, gateway, local) if len(gateways) == 1 else set()
+        if roles == {"executor"} and all(r["role"] in {"executor", "reviewer"} for r in local):
+            result.extend(group)  # The separately observed reviewer is outside the bound requests.
+            continue
+        if (len(gateways) == 1 and _has_task_subtotal(gateway) and any(gateway[k] for k in _UNIT_FIELDS.values())
+                and not any(r["role"] != "reviewer" and _has_task_subtotal(r) for r in local)):
+            # A reviewer alone (or missing role readings) must not replace
+            # the only known task subtotal. The overlap remains unresolved.
+            result.append(gateway)
+            result.extend(dict(r, status="UNKNOWN", cache_read_units=None) for r in local)
+            continue
+        # Retain the per-role subtotal once. A full list price additionally
+        # needs independent scope evidence and agreement on all five counts.
+        result.extend(local)
+        if (roles != {r["role"] for r in local}
+                or any(r["status"] != "OBSERVED" or any(_int(r[k]) is None for k in _UNIT_FIELDS.values())
+                       for r in group)
+                or any(sum(r[k] for r in local) != gateway[k] for k in _UNIT_FIELDS.values())):
+            result.extend(dict(r, status="UNKNOWN", cache_read_units=None) for r in gateways)
+    return result
+
+
+def accounting_rows(store: Any, rows: list[Any], completion: Mapping[str, Mapping[str, Any]]) -> list[Any]:
     """Use message totals before gateway totals, within the same execution role."""
     def positive(r: Any) -> bool:
         return any((r[field] or 0) > 0 for field in (
@@ -208,7 +245,8 @@ def accounting_rows(rows: list[Any], completion: Mapping[str, Mapping[str, Any]]
                 selected.extend(r for r in group if r["source_kind"] == summary)
         return selected
 
-    return collapse(collapse(rows, "assistant_message"), "magpie_measured")
+    messages = collapse(rows, "assistant_message")
+    return collapse(_separate_task_aggregates(store, messages), "magpie_measured")
 
 
 def _observation_list_price(rows: list[Any], completion: Mapping[str, Any]) -> tuple[float | None, int]:
@@ -287,14 +325,14 @@ def task_usage_snapshot(
     per_task: dict[str, dict[str, int | None]] = {}
     missing_cache_reads: set[str] = set()
     rows = conn.execute(
-            "SELECT task_id, execution_id, role, model_id, source_kind, source_id, status, cost_micro_units, "
+            "SELECT id, task_id, execution_id, role, model_id, source_kind, source_id, status, cost_micro_units, "
             "input_units, cache_read_units, cache_write_units, "
             "output_units, reasoning_units FROM task_usage_observations "
             f"WHERE task_id IN ({placeholders}) AND status IN ('OBSERVED', 'PARTIAL', 'UNKNOWN')",
             observation_ids).fetchall()
     completion = _completions(conn, observation_ids)
     has_non_review = set()
-    for row in accounting_rows(rows, completion):
+    for row in accounting_rows(store, rows, completion):
         task_id = row["task_id"]
         by_task.setdefault(task_id, []).append(row)
         if row["cache_read_units"] is None:
@@ -473,11 +511,11 @@ def task_feedback_metrics(store: Any, task_id: str) -> dict[str, Any]:
             where = "task_id=? AND window_id=? AND claim_epoch=?"
             params = (task_id, claim["window_id"], claim["epoch"])
         rows = conn.execute(
-            "SELECT task_id, execution_id, role, source_id, model_id, source_kind, status, cost_micro_units, "
+            "SELECT id, task_id, execution_id, role, source_id, model_id, source_kind, status, cost_micro_units, "
             "input_units, cache_read_units, cache_write_units, "
             f"output_units, reasoning_units FROM task_usage_observations WHERE {where}", params).fetchall()
         completion = _completions(conn, [task_id]) if rows else {}
-        selected = accounting_rows(rows, completion)
+        selected = accounting_rows(store, rows, completion)
         estimate, unknown = _observation_list_price(selected, completion.get(task_id, {}))
         metrics.update(observation_count=len(selected), unpriced_observations=unknown)
         if estimate is not None:
