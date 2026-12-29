@@ -17,7 +17,7 @@ from typing import Any, Callable, Iterable, Mapping, Sequence
 from ..model_access.magpie import magpie_enabled
 from ..model_access.magpie_credit_receipts import build_credit_receipt
 from ..model_access.magpie_settlement import reconcile_account_interval
-from ..model_access.magpie_usage import correlate_task_usage, fetch_usage_requests
+from ..model_access.magpie_usage import correlate_task_usage, fetch_usage_requests, unknown_session_provider
 
 _logger = logging.getLogger(__name__)
 _MAX_IDENTITY_QUERIES = 16
@@ -183,6 +183,7 @@ def _query_settlement_projection(row: Mapping[str, Any]) -> tuple[Any, ...]:
     return (
         row.get("t_epoch") is not None,
         row.get("handed_on") is True,
+        unknown_session_provider(row.get("provider")),
         row.get("provider_account") or "unknown",
         row.get("served") or row.get("model") or "unknown",
         *(row.get(field) for field in ("input", "output", "reasoning", "cache_read", "cache_write")),
