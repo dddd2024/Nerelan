@@ -36,15 +36,18 @@ import io
 import json
 import math
 import os
+import re
 import subprocess
 import tempfile
+from decimal import Decimal
+from itertools import chain
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
 
 # Bounded so a long window cannot exhaust memory; Magpie writes one row per request.
 MAX_ROWS = 20_000
 CACHE_LIMIT = 5_000
-NORMALIZATION_VERSION = 3
+NORMALIZATION_VERSION = 4
 DEFAULT_LAST = "6h"
 DEFAULT_TIMEOUT = 25.0
 
@@ -131,7 +134,16 @@ def _normalize(raw: Mapping[str, Any]) -> Optional[dict[str, Any]]:
     request_id = str(raw.get("request_id") or "").strip()
     time = str(raw.get("time") or "").strip()
     if not request_id and not time:
-        return None  # a row without identity cannot be de-duplicated
+        return None
+    agent = str(raw.get("agent") or "").strip().lower() or None
+    # Codex log rows in Magpie CSV carry a response ID even when the request
+    # ID is absent. Timestamps have only second precision. Keep these separate
+    # from provider request IDs and never retain the raw response handle.
+    response = raw.get("response_id")
+    response_ref = None
+    if (not request_id and agent == "codex" and raw.get("source") == "log"
+            and isinstance(response, str) and re.fullmatch(r"resp_[a-zA-Z0-9_-]{1,251}", response)):
+        response_ref = hashlib.sha256(response.encode()).hexdigest()
     account = _account_id(raw.get("session_account") or raw.get("provider_account"))
     billing_class = ("subscription" if str(raw.get("session_account") or "").strip()
                      else "payg" if str(raw.get("provider_key_id") or "").strip()
@@ -139,11 +151,12 @@ def _normalize(raw: Mapping[str, Any]) -> Optional[dict[str, Any]]:
     tokens = {key: int(_number(raw.get(column)) or 0) for key, column in _TOKEN_COLUMNS.items()}
     return {
         "normalization_version": NORMALIZATION_VERSION,
-        "request_id": request_id or f"{time}:{raw.get('served_model') or raw.get('model') or ''}",
+        "request_id": request_id or None,
+        "response_ref": response_ref,
         "time": time or None,
         # ``agent`` is the executor name (codex/claude/workbuddy). ``provider`` is
         # the vendor (anthropic/openai) and must never be used for attribution.
-        "agent": str(raw.get("agent") or "").strip().lower() or None,
+        "agent": agent,
         # Opaque UUID: the executor reports the same value as agent_session_id,
         # which turns attribution from a time-window guess into an exact match.
         "session": str(raw.get("session") or "").strip() or None,
@@ -180,6 +193,33 @@ def cost_basis_values(row: Mapping[str, Any]) -> dict[str, Optional[float]]:
     return {"cash_cost_usd": float(reported), "quota_opportunity_units": 0.0}
 
 
+def _add_usd(a: float, b: float) -> float:
+    """Add decimal CSV amounts without rounding sub-micro charges to zero."""
+    return float(Decimal(str(a)) + Decimal(str(b)))
+
+
+def _credit_summary(rows: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
+    """Describe reported fields only. Credits from different pools have no common unit."""
+    count = known = 0
+    subtotal = 0.0
+    pool = None
+    comparable = True
+    for row in rows:
+        count += 1
+        value = _number(row.get("reported_credits"))
+        if value is not None:
+            known += 1
+            subtotal += value
+            identity = (row.get("provider"), row.get("account_id"))
+            if pool is None:
+                pool = identity
+            elif identity != pool or not all(pool):
+                comparable = False
+    measured = subtotal if known and comparable and math.isfinite(subtotal) else None
+    return {"credit_requests": known, "reported_credits_subtotal": measured,
+            "reported_credits_total": measured if known == count else None}
+
+
 def cost_facts(rows: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     """Aggregate spend per account / provider, with failed-attempt cost visible.
 
@@ -187,18 +227,20 @@ def cost_facts(rows: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     the money that bought no successful response (in both bases).
     """
     accounts: dict[str, dict[str, Any]] = {}
+    grouped: dict[str, list[Mapping[str, Any]]] = {}
     totals = {"requests": 0, "failed": 0, "unknown_cost": 0,
-              "cash_usd": 0.0, "quota_value_usd": 0.0, "reported_credits_total": 0.0,
+              "cash_usd": 0.0, "quota_value_usd": 0.0,
               "failed_cash_usd": 0.0, "failed_quota_value_usd": 0.0}
-    for row in rows:
+    for row in _unique_rows(rows):
         basis = cost_basis_values(row)
         failed = bool(row.get("rejected")) or (row.get("status") or 0) >= 400
         key = row.get("account_id") or "unattributed"
+        grouped.setdefault(key, []).append(row)
         entry = accounts.setdefault(key, {
             "account_id": None if key == "unattributed" else key,
             "billing_class": row.get("billing_class"),
             "requests": 0, "failed": 0, "unknown_cost": 0,
-            "cash_usd": 0.0, "quota_value_usd": 0.0, "reported_credits_total": 0.0,
+            "cash_usd": 0.0, "quota_value_usd": 0.0,
             "swapped": 0, "providers": set(), "models": set(),
         })
         entry["requests"] += 1
@@ -212,28 +254,25 @@ def cost_facts(rows: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
             entry["providers"].add(row["provider"])
         if row.get("served_model"):
             entry["models"].add(row["served_model"])
-        credits_val = _number(row.get("reported_credits"))
-        if credits_val is not None:
-            entry["reported_credits_total"] = round(entry["reported_credits_total"] + credits_val, 6)
-            totals["reported_credits_total"] = round(totals["reported_credits_total"] + credits_val, 6)
         cash, quota = basis["cash_cost_usd"], basis["quota_opportunity_units"]
         if cash is None or quota is None:
             entry["unknown_cost"] += 1
             totals["unknown_cost"] += 1
             continue
-        entry["cash_usd"] = round(entry["cash_usd"] + cash, 6)
-        entry["quota_value_usd"] = round(entry["quota_value_usd"] + quota, 6)
-        totals["cash_usd"] = round(totals["cash_usd"] + cash, 6)
-        totals["quota_value_usd"] = round(totals["quota_value_usd"] + quota, 6)
+        entry["cash_usd"] = _add_usd(entry["cash_usd"], cash)
+        entry["quota_value_usd"] = _add_usd(entry["quota_value_usd"], quota)
+        totals["cash_usd"] = _add_usd(totals["cash_usd"], cash)
+        totals["quota_value_usd"] = _add_usd(totals["quota_value_usd"], quota)
         if failed:
-            totals["failed_cash_usd"] = round(totals["failed_cash_usd"] + cash, 6)
-            totals["failed_quota_value_usd"] = round(totals["failed_quota_value_usd"] + quota, 6)
-    for entry in accounts.values():
+            totals["failed_cash_usd"] = _add_usd(totals["failed_cash_usd"], cash)
+            totals["failed_quota_value_usd"] = _add_usd(totals["failed_quota_value_usd"], quota)
+    totals.update(_credit_summary(chain.from_iterable(grouped.values())))
+    for key, entry in accounts.items():
+        entry.update(_credit_summary(grouped[key]))
         entry["providers"] = sorted(entry["providers"])
         entry["models"] = sorted(entry["models"])[:8]
-        spend = entry["cash_usd"] + entry["quota_value_usd"]
-        entry["spend_total"] = round(spend, 6)
-    totals["spend_total"] = round(totals["cash_usd"] + totals["quota_value_usd"], 6)
+        entry["spend_total"] = _add_usd(entry["cash_usd"], entry["quota_value_usd"])
+    totals["spend_total"] = _add_usd(totals["cash_usd"], totals["quota_value_usd"])
     totals["failed_cost_share"] = (
         round((totals["failed_cash_usd"] + totals["failed_quota_value_usd"]) / totals["spend_total"], 4)
         if totals["spend_total"] else None)
@@ -246,36 +285,120 @@ def default_cache_path() -> Path:
     return Path(base) / "magpie_usage_cache.jsonl"
 
 
+def _reported_request_id(row: Mapping[str, Any]) -> str | None:
+    """Legacy CSV keys contained the raw (sometimes padded) model after time:."""
+    rid = row.get("request_id")
+    if not isinstance(rid, str) or not rid.strip():
+        return None
+    if row.get("time") and rid.strip().startswith(f"{row['time']}:"):
+        return None
+    return rid.strip()
+
+
+def _local_key(row: Mapping[str, Any], *, include_session: bool = True) -> str:
+    # Cache overlap only. This value never leaves the index as a request ID.
+    fields = ("time", "agent", "served_model", "provider", "account_id", "tokens")
+    if include_session:
+        fields += ("session",)
+    return json.dumps([row.get(k) for k in fields], sort_keys=True)
+
+
+def _legacy_key(row: Mapping[str, Any]) -> bool:
+    rid = row.get("request_id")
+    version = row.get("normalization_version")
+    prefix = f"{row.get('time')}:"
+    return (type(version) is int and 1 <= version <= 3 and isinstance(rid, str)
+            and rid.startswith(prefix) and rid[len(prefix):].strip() == (row.get("served_model") or ""))
+
+
+def _known_session(row: Mapping[str, Any]) -> str | None:
+    session = row.get("session")
+    return session if isinstance(session, str) and session.strip() else None
+
+
+def _same_charge(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
+    return all(a.get(k) == b.get(k) for k in (
+        "provider", "account_id", "session", "reported_credits", "reported_cost_usd", "billing_class"))
+
+
+def _conflict(row: Mapping[str, Any]) -> dict[str, Any]:
+    return dict(row, usage_conflict=True, reported_credits=None, reported_cost_usd=None, billing_class="unknown")
+
+
+def _index_requests(rows: Iterable[Mapping[str, Any]], *, for_storage: bool = False) -> tuple[
+        dict[tuple[str, str], Mapping[str, Any]], list[Mapping[str, Any]]]:
+    """Use the same identity for cache overlap and per-task reconciliation."""
+    indexed: dict[tuple[str, str], Mapping[str, Any]] = {}
+    anonymous = []
+    for row in rows:
+        rid = _reported_request_id(row)
+        ref = row.get("response_ref")
+        if rid:
+            key = ("request", rid)
+        elif isinstance(ref, str) and ref:
+            key = ("response", ref)
+        elif row.get("time") and (row.get("normalization_version") or row.get("request_id")):
+            key = ("legacy" if _legacy_key(row) else "local", _local_key(row))
+        else:
+            anonymous.append(row)
+            continue
+        previous = indexed.setdefault(key, row)
+        if previous is not row and (row.get("usage_conflict") or not _same_charge(previous, row)):
+            # An overlapping export is not an ordered correction stream.
+            # A disagreement must survive cache reopen in either input order.
+            indexed[key] = _conflict(previous)
+
+    kinds = {kind for kind, _ in indexed}
+    if "legacy" not in kinds and (for_storage or not {"response", "local"} <= kinds):
+        return indexed, anonymous
+
+    # Only supersede a matching old timestamp key. An ID-less row from a
+    # modern export may be a separate call even if every counter matches.
+    overlaps: dict[tuple[str, str], set[str | None]] = {}
+    for (kind, _), row in list(indexed.items()):
+        if kind not in {"response", "local"}:
+            continue
+        session = _known_session(row)
+        legacy = ("legacy", _local_key(row))
+        if session and legacy in indexed and _same_charge(indexed[legacy], row):
+            del indexed[legacy]
+        if not for_storage:
+            scope = _local_key(row, include_session=False)
+            overlaps.setdefault(("legacy", scope), set()).add(session)
+            if kind == "response":
+                overlaps.setdefault(("local", scope), set()).add(session)
+    # Hide possible overlaps from every consumer, but preserve their original
+    # fields for a later refresh. Only two known, different sessions rule out
+    # an overlap. Missing identity never confirms that both charges apply.
+    if overlaps:
+        for key, row in indexed.items():
+            if key[0] not in {"legacy", "local"}:
+                continue
+            sessions = overlaps.get((key[0], _local_key(row, include_session=False)))
+            session = _known_session(row)
+            if sessions and (None in sessions or not session or session in sessions):
+                indexed[key] = _conflict(row)
+    return indexed, anonymous
+
+
+def _unique_rows(rows: Iterable[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    indexed, anonymous = _index_requests(rows)
+    return [*indexed.values(), *anonymous]
+
+
 def merge_into_cache(rows: Iterable[Mapping[str, Any]], *,
                      path: Optional[Path] = None,
                      limit: int = CACHE_LIMIT) -> int:
     """Append unseen requests to the JSONL cache, keeping the newest ``limit``.
 
-    Dedupe is by ``request_id``: re-reading an overlapping window must not
-    double-count spend. Written atomically so a crash cannot truncate history.
+    Deduplicate by request or native response identity. Re-reading an overlapping
+    window must not double-count spend. A legacy identity upgrade adds no spend.
     """
     target = Path(path) if path is not None else default_cache_path()
-    known: dict[str, dict[str, Any]] = {}
-    if target.exists():
-        try:
-            with target.open("r", encoding="utf-8") as stream:
-                for line in stream:
-                    try:
-                        item = json.loads(line)
-                    except ValueError:
-                        continue
-                    if isinstance(item, dict) and item.get("request_id"):
-                        known[item["request_id"]] = item
-        except OSError:
-            known = {}
-    added = 0
-    for row in rows:
-        request_id = row.get("request_id")
-        if not request_id or request_id in known:
-            continue
-        known[request_id] = dict(row)
-        added += 1
-    if not added:
+    previous, _ = _index_requests(_cached_rows(target), for_storage=True)
+    known, _ = _index_requests(chain(previous.values(), rows), for_storage=True)
+    added = len(known) - len(previous)
+    if known == previous:
         return 0
     ordered = sorted(known.values(), key=lambda item: str(item.get("time") or ""))[-limit:]
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -283,7 +406,7 @@ def merge_into_cache(rows: Iterable[Mapping[str, Any]], *,
     try:
         with os.fdopen(handle, "w", encoding="utf-8") as stream:
             for item in ordered:
-                stream.write(json.dumps(item, ensure_ascii=False, sort_keys=True) + "\n")
+                stream.write(json.dumps(dict(item), ensure_ascii=False, sort_keys=True) + "\n")
         os.replace(temp_name, target)
     except BaseException:
         try:
@@ -296,6 +419,10 @@ def merge_into_cache(rows: Iterable[Mapping[str, Any]], *,
 
 def read_cache(path: Optional[Path] = None) -> list[dict[str, Any]]:
     target = Path(path) if path is not None else default_cache_path()
+    return [dict(row) for row in _unique_rows(_cached_rows(target))]
+
+
+def _cached_rows(target: Path) -> list[dict[str, Any]]:
     if not target.exists():
         return []
     rows: list[dict[str, Any]] = []
@@ -352,8 +479,14 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(f"available={result['available']} reason={result['reason']} "
               f"rows={result['rows']} added={result['added']}")
         totals = result["facts"]["totals"]
-        print(f"cash=${totals['cash_usd']} quota_value=${totals['quota_value_usd']} "
-              f"failed_share={totals['failed_cost_share']}")
+        if totals["requests"] and not totals["unknown_cost"]:
+            print(f"cash=${totals['cash_usd']} quota_value=${totals['quota_value_usd']} "
+                  f"failed_share={totals['failed_cost_share']}")
+        else:
+            print(f"cash=UNKNOWN quota_value=UNKNOWN failed_share=UNKNOWN unknown_cost_rows={totals['unknown_cost']}")
+        credits = totals["reported_credits_total"]
+        print(f"reported_credits={credits if credits is not None else 'UNKNOWN'} "
+              f"credit_rows={totals['credit_requests']}/{totals['requests']}")
     return 0 if result["available"] else 1
 
 
@@ -472,7 +605,7 @@ def correlate_usage(rows: Iterable[Mapping[str, Any]],
     """
     # A row's timestamp range does not prove export completeness. Only an
     # independently verified, untruncated export interval can supply coverage.
-    rows = list(rows)
+    rows = _unique_rows(rows)
     mapping = {key: {str(a) for a in value} for key, value in
                (agents_by_executor or AGENTS_BY_EXECUTOR).items()}
     windows = []
@@ -499,6 +632,9 @@ def correlate_usage(rows: Iterable[Mapping[str, Any]],
         if window.get("agent_session_id"):
             by_session.setdefault(window["agent_session_id"], []).append(window)
     for row in rows:
+        if row.get("usage_conflict"):
+            unattributed.append({"request_id": _reported_request_id(row), "reason": "conflicting_usage"})
+            continue
         at = _epoch(row.get("time"))
         session = str(row.get("session") or "").strip()
         exact = by_session.get(session, []) if session else []
@@ -538,31 +674,34 @@ def correlate_usage(rows: Iterable[Mapping[str, Any]],
 
     for window in windows:
         windows_rows = window.pop("rows")
-        cash = quota = credits_total = 0.0
-        unknown = credit_requests = 0
+        cash = quota = 0.0
+        unknown = 0
         request_ids: list[str] = []
         for row in windows_rows:
-            if row.get("request_id"):
-                request_ids.append(str(row["request_id"]))
-            credits_val = _number(row.get("reported_credits"))
-            if credits_val is not None:
-                credits_total += credits_val
-                credit_requests += 1
+            if rid := _reported_request_id(row):
+                request_ids.append(rid)
             basis = cost_basis_values(row)
             if basis["cash_cost_usd"] is None or basis["quota_opportunity_units"] is None:
                 unknown += 1
                 continue
-            cash += basis["cash_cost_usd"]
-            quota += basis["quota_opportunity_units"]
+            cash = _add_usd(cash, basis["cash_cost_usd"])
+            quota = _add_usd(quota, basis["quota_opportunity_units"])
         window.update({
             "requests": len(windows_rows),
             "unknown_cost_requests": unknown,
-            "cash_cost_usd": round(cash, 6),
-            "quota_opportunity_units": round(quota, 6),
-            "reported_credits_total": round(credits_total, 6) if credit_requests else None,
-            "credit_requests": credit_requests,
-            "spend_total": round(cash + quota, 6),
+            "cash_cost_usd": cash,
+            "quota_opportunity_units": quota,
+            **_credit_summary(windows_rows),
+            # A response reference or the legacy time:model key is local
+            # evidence and cannot replace a reported request identity.
+            "credit_identity_matched": bool(windows_rows and window["agent_session_id"]) and all(
+                row.get("session") == window["agent_session_id"] and row.get("account_id")
+                and row.get("provider") and _reported_request_id(row)
+                for row in windows_rows),
+            "spend_total": _add_usd(cash, quota),
             "request_ids": sorted(request_ids),
+            "response_refs": sorted(row["response_ref"] for row in windows_rows
+                                    if isinstance(row.get("response_ref"), str) and row["response_ref"]),
         })
     attributed = sum(window["requests"] for window in windows)
     row_times = [_epoch(row.get("time")) for row in rows]
@@ -641,7 +780,7 @@ def reconcile_task_settlements(
 ) -> dict[str, Any]:
     """Reconcile task token ledgers with deduplicated Magpie usage across all cost bases.
 
-    Pure and idempotent: duplicate ``request_id`` entries are deduplicated before
+    Pure and idempotent: repeated request or response identities are deduplicated before
     attribution, ambiguous/unattributed rows remain explicitly separate (never
     split artificially), and each task carries an ``inputs_digest`` plus distinct
     cost dimensions (``confirmed_zero``, ``payg_cash_usd``, ``subscription_quota_usd``,
@@ -650,17 +789,8 @@ def reconcile_task_settlements(
     from .usage_ledger import task_token_records
     from ..model_access import pricing
 
-    deduped: dict[str, Mapping[str, Any]] = {}
-    anonymous: list[Mapping[str, Any]] = []
-    for row in magpie_rows:
-        rid = str(row.get("request_id") or "").strip()
-        if rid:
-            deduped.setdefault(rid, row)
-        else:
-            anonymous.append(row)
-    unique_rows = list(deduped.values()) + anonymous
     attempts = attempts_from_store(store, limit=limit)
-    correlated = correlate_usage(unique_rows, attempts, coverage_window=coverage_window)
+    correlated = correlate_usage(magpie_rows, attempts, coverage_window=coverage_window)
     ledger_by_task = {row["task_id"]: row for row in task_token_records(store, limit=limit)}
 
     settlements: dict[str, dict[str, Any]] = {}
@@ -711,15 +841,12 @@ def reconcile_task_settlements(
         unknown_reqs = entry["unknown_cost_requests"]
         cash = entry["cash_cost_usd"] if reqs and unknown_reqs == 0 else None
         quota = entry["quota_opportunity_units"] if reqs and unknown_reqs == 0 else None
-        credits_debit = entry.get("reported_credits_total")
-        zero_tokens = bool(
-            tokens
-            and sum(int(tokens.get(k) or 0) for k in ("input", "cache_read", "cache_write", "output")) == 0
-        )
-        confirmed_zero = bool(
-            (reqs > 0 and unknown_reqs == 0 and cash == 0.0 and quota == 0.0 and (credits_debit in (None, 0.0)) and zero_tokens)
-            or (zero_tokens and not reqs and entry.get("accepted"))
-        )
+        covered = bool(entry.get("coverage_complete") and reqs
+                       and not correlated["ambiguous"] and not correlated["unattributed"])
+        credits_debit = entry["reported_credits_total"] if covered and entry["credit_identity_matched"] else None
+        zero_tokens = bool(tokens and all(tokens.get(k) == 0 for k in
+                                          ("input", "cache_read", "cache_write", "output")))
+        confirmed_zero = zero_tokens and cash == 0.0 and quota == 0.0 and credits_debit == 0.0
         if credits_debit is not None and credits_debit > 0:
             cost_basis = "credit_debit"
         elif cash is not None and cash > 0:
@@ -736,6 +863,7 @@ def reconcile_task_settlements(
         digest_payload = json.dumps({
             "task_id": task_id,
             "request_ids": entry.get("request_ids", []),
+            **({"response_refs": entry["response_refs"]} if entry.get("response_refs") else {}),
             "tokens": tokens,
             "cost_basis": cost_basis,
         }, sort_keys=True, ensure_ascii=True)
@@ -748,12 +876,11 @@ def reconcile_task_settlements(
             "payg_cash_usd": cash if (cash is not None and cash > 0) else (0.0 if confirmed_zero else None),
             "subscription_quota_usd": quota if (quota is not None and quota > 0) else None,
             "credit_debit": credits_debit,
+            "reported_credits_subtotal": entry["reported_credits_subtotal"],
+            "credit_requests": entry["credit_requests"],
             "list_price_estimate_usd": list_est,
             "cost_basis": cost_basis,
-            "attribution_complete": bool(
-                entry.get("coverage_complete") and reqs > 0 and unknown_reqs == 0
-                and not correlated["ambiguous"] and not correlated["unattributed"]
-            ),
+            "attribution_complete": covered and unknown_reqs == 0,
             "tokens": tokens,
         }
     return {

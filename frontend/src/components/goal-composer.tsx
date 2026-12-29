@@ -3,7 +3,7 @@ import {
   ChevronDown,
   FolderOpen,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useBindings, useExecutors } from "@/hooks/use-model-access";
 import { DesktopAssistants, useAssistantChoice } from "@/components/desktop-assistants";
 import { isPlanOnlyFixture, type DesktopAssistantStatus } from "@/lib/platform-client";
@@ -30,6 +30,7 @@ interface GoalComposerProps {
   busy: boolean;
   onSubmit: (input: StartGoalInput) => Promise<SavedGoal | void>;
   onSaved?: (goal: SavedGoal) => void;
+  renderSubmissionError?: (error: Error) => ReactNode;
 }
 
 interface GoalComposerDraft extends StartGoalInput {
@@ -209,6 +210,7 @@ export function GoalComposer({
   busy,
   onSubmit,
   onSaved,
+  renderSubmissionError,
   compact = false,
   assistantStatus,
   placeholder = "让 Nerelan 做点什么…",
@@ -220,6 +222,7 @@ export function GoalComposer({
     return promise ? { operationId: draft.operationId, promise } : null;
   });
   const [bindingTouched, setBindingTouched] = useState(false);
+  const [submissionError, setSubmissionError] = useState<{ operationId: string; error: Error } | null>(null);
   const draftRef = useRef(draft);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   useEffect(() => {
@@ -290,6 +293,12 @@ export function GoalComposer({
     return true;
   }, [replaceDraft]);
 
+  const reportSubmissionError = useCallback((operationId: string, reason: unknown) => {
+    // A rejection belongs only to the live composer displaying that exact draft.
+    if (!textareaRef.current || draftRef.current.operationId !== operationId) return;
+    setSubmissionError({ operationId, error: reason instanceof Error ? reason : new Error("目标提交失败。") });
+  }, []);
+
   useEffect(() => {
     if (!restoredSave) return;
     let active = true;
@@ -299,12 +308,14 @@ export function GoalComposer({
         clearSavedDraft(restoredSave.operationId);
         setRestoredSave(null);
       },
-      () => {
-        if (active) setRestoredSave(null);
+      (error) => {
+        if (!active) return;
+        reportSubmissionError(restoredSave.operationId, error);
+        setRestoredSave(null);
       },
     );
     return () => { active = false; };
-  }, [clearSavedDraft, restoredSave]);
+  }, [clearSavedDraft, reportSubmissionError, restoredSave]);
 
   // Auto-select the first usable executor on Home so users never hit an empty-selection error.
   useEffect(() => {
@@ -429,7 +440,7 @@ export function GoalComposer({
     });
   }
 
-  return (
+  const form = (
     <form
       className="rounded-xl border border-ra-border-strong bg-ra-input shadow-[var(--ra-shadow-1)] transition-[border-color,box-shadow] focus-within:border-ra-accent"
       onSubmit={async (event) => {
@@ -446,12 +457,14 @@ export function GoalComposer({
         };
 
         if (savingDrafts.has(submitted.operationId)) return;
+        setSubmissionError(null);
         let saved: SavedGoal | void;
         try {
           const promise = onSubmit(submitted);
           savingDrafts.set(submitted.operationId, promise);
           saved = await promise;
-        } catch {
+        } catch (error) {
+          reportSubmissionError(submitted.operationId, error);
           return;
         } finally {
           savingDrafts.delete(submitted.operationId);
@@ -773,4 +786,9 @@ export function GoalComposer({
       ) : null}
     </form>
   );
+
+  return <>
+    {form}
+    {submissionError?.operationId === draft.operationId && renderSubmissionError?.(submissionError.error)}
+  </>;
 }
