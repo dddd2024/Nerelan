@@ -31,6 +31,7 @@ import sys
 import time
 from collections import Counter
 from contextlib import closing
+from decimal import Decimal
 from itertools import groupby
 from pathlib import Path
 from sqlite3 import Row
@@ -536,6 +537,14 @@ def _brief_command(argv):
     return 0
 
 
+def _display_cost(value: float | None) -> str:
+    if value is None:
+        return "n/a"
+    if 0 < abs(value) < 0.01:
+        return format(Decimal(str(value)), "f")
+    return str(round(value, 4))
+
+
 def main(argv: Optional[list[str]] = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if argv[:1] == ["planning-brief"]:
@@ -601,11 +610,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         for mode, entry in block["per_mode"].items():
             value = entry["cost_per_accepted_all_in"]
             print(f"{name:<12}{mode:<12}{entry['runs']:>6}{entry['accepted_runs']:>9}"
-                  f"{'n/a' if value is None else round(value, 4):>14}")
+                  f"{_display_cost(value):>14}")
     for mode, entry in report["legacy"]["per_mode"].items():
         value = entry["cost_per_accepted"]
         print(f"{'legacy':<12}{mode:<12}{entry['runs']:>6}{entry['accepted_runs']:>9}"
-              f"{'n/a' if value is None else round(value, 4):>14}")
+              f"{_display_cost(value):>14}")
     return 0
 
 
