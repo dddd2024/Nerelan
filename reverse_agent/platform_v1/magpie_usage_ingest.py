@@ -1118,45 +1118,20 @@ def reconcile_task_settlements(
     cost dimensions (``confirmed_zero``, ``payg_cash_usd``, ``subscription_quota_usd``,
     ``credit_debit``, ``list_price_estimate_usd``).
     """
-    from .usage_ledger import task_token_records
+    from .usage_ledger import _has_task_subtotal, task_usage_snapshot
     from ..model_access import pricing
 
     attempts = attempts_from_store(store, limit=limit)
     correlated = correlate_usage(magpie_rows, attempts, coverage_window=coverage_window)
-    ledger_by_task = {row["task_id"]: row for row in task_token_records(store, limit=limit)}
+    records, by_task = task_usage_snapshot(store, limit=limit, price_ids=tuple(correlated["attempts"]))
+    ledger_by_task = {row["task_id"]: row for row in records}
 
     settlements: dict[str, dict[str, Any]] = {}
     for task_id, entry in sorted(correlated["attempts"].items()):
         ledger = ledger_by_task.get(task_id)
         tokens = ledger.get("tokens") if ledger else None
-        obs_rows = store._conn.execute(
-            "SELECT model_id, source_kind, input_units, output_units, reasoning_units, "
-            "cache_read_units, cache_write_units FROM task_usage_observations "
-            "WHERE task_id=? AND (status='OBSERVED' OR (status='PARTIAL' AND source_kind='native_summary')) "
-            "AND input_units IS NOT NULL AND output_units IS NOT NULL ORDER BY rowid",
-            (task_id,),
-        ).fetchall()
-        list_est = None
-        if obs_rows:
-            total_usd = 0.0
-            all_priced = True
-            for obs in obs_rows:
-                model_name = obs["model_id"] or ""
-                extra_reason = 0 if obs["source_kind"] == "native_summary" else int(obs["reasoning_units"] or 0)
-                eq = pricing.equivalent_cost(model_name, {
-                    "input": int(obs["input_units"]),
-                    "cache_read": int(obs["cache_read_units"] or 0),
-                    "cache_write": int(obs["cache_write_units"] or 0),
-                    "output": int(obs["output_units"]) + extra_reason,
-                }) if model_name else {}
-                usd = eq.get("usd") if isinstance(eq, Mapping) else None
-                if usd is None:
-                    all_priced = False
-                    break
-                total_usd += float(usd)
-            if all_priced:
-                list_est = round(total_usd, 6)
-        elif ledger and tokens and tokens.get("input") is not None and tokens.get("output") is not None:
+        obs_rows, list_est = by_task.get(task_id, ([], None))
+        if not obs_rows and ledger and tokens and tokens.get("input") is not None and tokens.get("output") is not None:
             models = [m for m in (ledger.get("models") or ()) if isinstance(m, str) and m]
             if len(models) == 1:
                 eq = pricing.equivalent_cost(models[0], {
@@ -1175,7 +1150,20 @@ def reconcile_task_settlements(
         quota = entry["quota_opportunity_units"] if reqs and unknown_reqs == 0 else None
         zero_tokens = bool(tokens and all(tokens.get(k) == 0 for k in
                                           ("input", "cache_read", "cache_write", "output")))
-        covered = bool(entry.get("coverage_complete") and reqs and entry["recorded_request_tokens"]
+        # Event-only history can carry a positive CLI amount without any
+        # stored per-model observations. Zero counters cannot refute it.
+        fee_without_tokens = bool(ledger and (ledger.get("cli_reported_cost_usd") or 0) > 0
+                                  and not any((tokens or {}).values()))
+        if fee_without_tokens:
+            list_est = None
+        # This CSV join covers the executor's session only. A separate reviewer
+        # or an unresolved observation cannot be settled by its zero receipt.
+        # Native CLIs also use PARTIAL for an observed input/output pair
+        # missing an optional breakdown. The gateway can still report credits.
+        executor_only = all(r["role"] == "executor" and _has_task_subtotal(r)
+                            and not (zero_tokens and (r["cost_micro_units"] or 0) > 0) for r in obs_rows)
+        covered = bool(not fee_without_tokens and executor_only and entry.get("coverage_complete")
+                       and reqs and entry["recorded_request_tokens"]
                        and not (zero_tokens and entry["nonzero_request_tokens"])
                        and not correlated["ambiguous"] and not correlated["unattributed"])
         credits_debit = entry["reported_credits_total"] if covered and entry["credit_identity_matched"] else None
