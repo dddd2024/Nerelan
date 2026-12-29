@@ -364,12 +364,30 @@ def test_exact_session_id_ignores_the_clock():
         "attempts"]["t1"]["requests"] == 0
 
 
-def test_unknown_session_falls_back_to_the_window():
-    rows = [_req_with_session("r1", at="2026-11-04T09:05:00+00:00", session="sess-unknown", cost="0.10")]
+def test_concurrent_direct_and_review_sessions_do_not_belong_to_the_desktop_task():
+    rows = [_req_with_session(name, at="2026-11-04T09:05:00+00:00", session=name, cost="0.10")
+            for name in ("desktop", "direct", "review")]
     attempt = {**_attempt("t1", start=T0, end="2026-11-04T09:10:00+00:00"),
-               "agent_session_id": "sess-A"}
-    correlated = correlate_usage(rows, [attempt])
-    assert correlated["attempts"]["t1"]["requests"] == 1  # time window still applies
+               "agent_session_id": "desktop"}
+    correlated = correlate_usage(rows, [attempt], coverage_window=(0, 2_000_000_000))
+    window = correlated["attempts"]["t1"]
+    assert window["request_ids"] == ["desktop"]
+    assert window["cash_cost_usd"] == 0.10
+    assert correlated["unattributed"] == [
+        {"request_id": name, "reason": "session_mismatch"} for name in ("direct", "review")]
+    assert correlated["summary"]["session_mismatches"] == 2
+    assert economics_runs(correlated)[0]["cash_cost_usd"] is None
+
+
+def test_time_fallback_when_one_session_is_missing_never_breaks_a_tie():
+    row = _req_with_session("r", at="2026-11-04T09:05:00+00:00", session="external", cost="0.30")
+    legacy = _attempt("legacy", start=T0, end="2026-11-04T09:10:00+00:00")
+    known = {**legacy, "task_id": "known", "agent_session_id": "desktop"}
+    assert correlate_usage([row], [legacy])["summary"]["attributed"] == 1
+    assert correlate_usage([{**row, "session": None}], [known])["summary"]["attributed"] == 1
+    tied = correlate_usage([row], [legacy, known])
+    assert tied["summary"]["ambiguous"] == 1
+    assert tied["summary"]["attributed"] == 0
 
 
 def test_attempts_from_store_reads_the_session_id_from_the_completion_event():
@@ -421,9 +439,9 @@ def test_parse_credits_and_idempotent_multi_basis_task_settlement():
     csv_text = (
         HEADER.strip() + ",credits\n"
         + _row(
-            time="2026-11-04T09:02:00+00:00", agent="opencode", served_model="gpt-5",
+            time="2026-11-04T09:02:00+00:00", agent="opencode", served_model="gpt-5", provider="openai",
             input_tokens="1000", output_tokens="200", cost_usd="0.0", status="200",
-            request_id="req-cred-1", rejected="false", session="sess-oc",
+            request_id="req-cred-1", rejected="false", session="sess-oc", session_account="test-account",
         ).strip() + ",1.5\n"
     )
     parsed = parse_usage_csv(csv_text)
@@ -457,6 +475,26 @@ def test_parse_credits_and_idempotent_multi_basis_task_settlement():
     assert settled["list_price_estimate_usd"] > 0
     assert settled["cost_basis"] == "credit_debit"
     assert settled["confirmed_zero"] is False
+
+    # The same row without verified export coverage is a reported subtotal.
+    partial = reconcile_task_settlements(store, parsed)["tasks"][t1.id]
+    assert partial["reported_credits_subtotal"] == 1.5
+    assert partial["credit_debit"] is None
+    assert partial["cost_basis"] != "credit_debit"
+    unpriced = dict(parsed[0], request_id="req-cred-2", reported_credits=None)
+    missing = reconcile_task_settlements(store, [*parsed, unpriced],
+                                         coverage_window=(0.0, 2_000_000_000.0))["tasks"][t1.id]
+    assert missing["reported_credits_subtotal"] == 1.5
+    assert missing["credit_debit"] is None
+    assert missing["confirmed_zero"] is False
+    for change in ({"account_id": None}, {"provider": None}, {"session": None}, {"request_id": None},
+                   {"provider": None, "account_id": None, "billing_class": "unknown"},
+                   {"request_id": "2026-11-04T09:02:00+00:00:gpt-5"}):
+        unverified = reconcile_task_settlements(store, [{**parsed[0], **change}],
+                                               coverage_window=(0, 2_000_000_000))["tasks"][t1.id]
+        assert unverified["reported_credits_subtotal"] == 1.5
+        assert unverified["credit_debit"] is None
+        assert not unverified["confirmed_zero"]
 
     # Multi-model task: each observation must be priced using its own model_id before summing.
     t2 = store.create_task(title="multi-model", executor_kind="opencode", binding_ref="gpt-5", repository="o/r")
