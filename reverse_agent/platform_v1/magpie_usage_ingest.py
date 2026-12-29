@@ -295,10 +295,27 @@ def _reported_request_id(row: Mapping[str, Any]) -> str | None:
     return rid.strip()
 
 
-def _local_key(row: Mapping[str, Any]) -> tuple[str, str]:
+def _local_key(row: Mapping[str, Any]) -> str:
     # Cache overlap only. This value never leaves the index as a request ID.
     fields = ("time", "agent", "session", "served_model", "provider", "account_id", "tokens")
-    return "local", json.dumps([row.get(k) for k in fields], sort_keys=True)
+    return json.dumps([row.get(k) for k in fields], sort_keys=True)
+
+
+def _legacy_key(row: Mapping[str, Any]) -> bool:
+    rid = row.get("request_id")
+    version = row.get("normalization_version")
+    prefix = f"{row.get('time')}:"
+    return (type(version) is int and 1 <= version <= 3 and isinstance(rid, str)
+            and rid.startswith(prefix) and rid[len(prefix):].strip() == (row.get("served_model") or ""))
+
+
+def _same_charge(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
+    return all(a.get(k) == b.get(k) for k in (
+        "provider", "account_id", "session", "reported_credits", "reported_cost_usd", "billing_class"))
+
+
+def _conflict(row: Mapping[str, Any]) -> dict[str, Any]:
+    return dict(row, usage_conflict=True, reported_credits=None, reported_cost_usd=None, billing_class="unknown")
 
 
 def _index_requests(rows: Iterable[Mapping[str, Any]]) -> tuple[
@@ -314,24 +331,33 @@ def _index_requests(rows: Iterable[Mapping[str, Any]]) -> tuple[
         elif isinstance(ref, str) and ref:
             key = ("response", ref)
         elif row.get("time") and row.get("normalization_version"):
-            key = _local_key(row)
+            key = ("legacy" if _legacy_key(row) else "local", _local_key(row))
         else:
             anonymous.append(row)
             continue
         previous = indexed.setdefault(key, row)
-        if previous is not row and any(previous.get(k) != row.get(k) for k in (
-                "provider", "account_id", "session", "reported_credits", "reported_cost_usd", "billing_class")):
+        if previous is not row and (row.get("usage_conflict") or not _same_charge(previous, row)):
             # An overlapping export is not an ordered correction stream.
             # A disagreement must survive cache reopen in either input order.
-            indexed[key] = dict(previous, usage_conflict=True, reported_credits=None,
-                                reported_cost_usd=None, billing_class="unknown")
+            indexed[key] = _conflict(previous)
 
-    # Older caches stored time:model in place of a missing request ID.
-    # Upgrade only the corresponding log row, never a concurrent session.
+    # Only supersede a matching old timestamp key. An ID-less row from a
+    # modern export may be a separate call even if every counter matches.
+    uncertain = set()
     for (kind, _), row in list(indexed.items()):
-        if kind != "response" or not row.get("session"):
+        if kind not in {"response", "local"} or not row.get("session"):
             continue
-        indexed.pop(_local_key(row), None)
+        key = _local_key(row)
+        legacy = ("legacy", key)
+        if legacy in indexed:
+            if _same_charge(indexed[legacy], row):
+                del indexed[legacy]
+            else:
+                uncertain.add(legacy)
+        if kind == "response" and ("local", key) in indexed:
+            uncertain.add(("local", key))
+    for key in uncertain.intersection(indexed):
+        indexed[key] = _conflict(indexed[key])
     return indexed, anonymous
 
 
@@ -429,8 +455,14 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(f"available={result['available']} reason={result['reason']} "
               f"rows={result['rows']} added={result['added']}")
         totals = result["facts"]["totals"]
-        print(f"cash=${totals['cash_usd']} quota_value=${totals['quota_value_usd']} "
-              f"failed_share={totals['failed_cost_share']}")
+        if totals["requests"] and not totals["unknown_cost"]:
+            print(f"cash=${totals['cash_usd']} quota_value=${totals['quota_value_usd']} "
+                  f"failed_share={totals['failed_cost_share']}")
+        else:
+            print(f"cash=UNKNOWN quota_value=UNKNOWN failed_share=UNKNOWN unknown_cost_rows={totals['unknown_cost']}")
+        credits = totals["reported_credits_total"]
+        print(f"reported_credits={credits if credits is not None else 'UNKNOWN'} "
+              f"credit_rows={totals['credit_requests']}/{totals['requests']}")
     return 0 if result["available"] else 1
 
 

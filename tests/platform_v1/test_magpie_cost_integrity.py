@@ -237,6 +237,33 @@ def test_synthetic_timestamp_key_never_certifies_a_debit_or_free_work(zero_attem
 
 
 @pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("split", [False, True])
+def test_modern_same_session_evidence_is_not_a_legacy_alias(tmp_path, zero_attempt, reverse, split):
+    _, settled = zero_attempt
+    rows = [dict(_native(response, output=0), provider="openai", account_id="acct_x",
+                 billing_class="subscription", reported_cost_usd=value, reported_credits=value)
+            for response, value in [("resp_A", 0), ("", 2)]]
+    if reverse:
+        rows.reverse()
+    path = tmp_path / "usage.jsonl"
+    if split:
+        assert merge_into_cache(rows[:1], path=path) == 1
+        assert merge_into_cache(rows[1:], path=path) == 1
+    else:
+        assert merge_into_cache(rows, path=path) == 2
+    assert merge_into_cache(reversed(rows), path=path) == 0
+    stored = read_cache(path)
+    assert len(stored) == 2
+    for data in (rows, stored):
+        facts = cost_facts(data)["totals"]
+        assert facts["requests"] == 2 and facts["unknown_cost"] == 1
+        assert facts["reported_credits_total"] is None
+        result = settled(data)
+        assert not result["confirmed_zero"] and not result["attribution_complete"]
+        assert result["credit_debit"] is None
+
+
+@pytest.mark.parametrize("reverse", [False, True])
 def test_conflicting_credits_remain_unknown_in_both_orders(zero_attempt, tmp_path, reverse):
     row, settled = zero_attempt
     reports = [row, dict(row, reported_credits=2)]
@@ -264,3 +291,19 @@ def test_tiny_positive_cost_does_not_round_into_a_free_call(zero_attempt, billin
     assert result[name] == 1e-7
     key = "cash_usd" if billing == "payg" else "quota_value_usd"
     assert cost_facts([tiny])["totals"][key] == 1e-7
+
+
+def test_console_cannot_present_unknown_cost_subtotals_as_free(monkeypatch, capsys):
+    from reverse_agent.platform_v1 import magpie_usage_ingest as usage
+
+    row = _native("resp_x")
+    result = {"available": True, "reason": None, "rows": 1, "added": 1, "facts": cost_facts([row])}
+    monkeypatch.setattr(usage, "ingest", lambda **kwargs: result)
+    assert usage.main([]) == 0
+    missing = capsys.readouterr().out
+    assert "cash=UNKNOWN" in missing and "quota_value=UNKNOWN" in missing
+    assert "reported_credits=UNKNOWN" in missing
+    result["facts"] = cost_facts([dict(row, billing_class="subscription", reported_credits=0)])
+    assert usage.main([]) == 0
+    present = capsys.readouterr().out
+    assert "quota_value=$0.1" in present and "reported_credits=0.0" in present
