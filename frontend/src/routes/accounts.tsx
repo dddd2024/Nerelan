@@ -280,7 +280,7 @@ export function AccountsPage() {
             <div className="grid grid-cols-2 gap-y-2 rounded-lg border border-ra-border bg-ra-light py-2 lg:grid-cols-4">
               <Stat
                 testId="pool-dispatchable"
-                label="可派发账户"
+                label="健康筛查通过"
                 value={pool.summary ? `${pool.summary.dispatchable_accounts} / ${pool.summary.total_accounts}` : "—"}
                 hint={pool.summary?.cooling_accounts ? `${pool.summary.cooling_accounts} 个冷却中` : undefined}
               />
@@ -301,6 +301,9 @@ export function AccountsPage() {
                 value={untilLabel(pool.summary?.earliest_capacity_at, now)}
               />
             </div>
+            <p className="text-xs text-ra-text-secondary">
+              账户计数仅反映健康与冷却筛查，具体任务仍需通过派发检查。
+            </p>
 
             {pool.codex_reset ? (
               <p data-testid="pool-codex-reset" className="rounded-lg border border-ra-border bg-ra-light px-3.5 py-2.5 text-sm text-ra-text">

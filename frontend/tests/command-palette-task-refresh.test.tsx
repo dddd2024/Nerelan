@@ -39,6 +39,7 @@ beforeEach(() => {
   vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "1");
   vi.stubGlobal("fetch", vi.fn(async (input: string | URL | Request) => {
     const path = new URL(input instanceof Request ? input.url : String(input), "http://127.0.0.1:8766").pathname;
+    if (path === "/api/projects") return Response.json({ projects: [] });
     if (path === "/api/goals") return Response.json({ goals: [] });
     if (path !== "/api/tasks") throw new Error("Unexpected test request: " + path);
     reads++;
@@ -134,6 +135,7 @@ it.each([401, 403])("retains %s across a palette remount, manual writes and unre
   let malformed = false;
   const fetchList = vi.fn(async (input: string | URL | Request) => {
     const path = new URL(String(input), "http://localhost").pathname;
+    if (path === "/api/projects") return Response.json({ projects: [] });
     if (status !== 200) return Response.json({}, { status });
     if (malformed) return Response.json({ unexpected: [] });
     return Response.json(path === "/api/goals" ? { goals: [goal] } : { tasks });

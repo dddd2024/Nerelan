@@ -3,6 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { ResourceDiagnostics } from "@/components/resource-diagnostics";
 import { ModelCatalog } from "@/components/model-catalog";
 import { normalizeResourceOverview } from "@/lib/resources";
+import { getDefaultModelControlClient } from "@/lib/model-control-client";
 import { renderWithProviders } from "./test-utils";
 
 const RESOURCE_PAYLOAD = {
@@ -94,15 +95,34 @@ describe("the usage diagnostics view", () => {
 });
 
 describe("the model catalog", () => {
-  it("shows what the host can dispatch and the evidence behind it", async () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  it("keeps binding readiness separate from usage and outcome evidence", async () => {
     renderWithProviders(<ModelCatalog />);
 
     expect(screen.getByTestId("model-catalog")).toBeInTheDocument();
     const row = await screen.findByTestId("catalog-binding-coding-binding");
     expect(row).toHaveAttribute("data-evidence", "unproven");
+    expect(row).toHaveTextContent("绑定就绪");
+    expect(row).toHaveTextContent("Token 未知");
+    expect(row).not.toHaveTextContent("可派发");
     expect(screen.getByTestId("catalog-evidence-coding-binding")).toHaveTextContent(
       "未验证",
     );
+  });
+
+  it("labels unready bindings without implying task admission or changing metering", async () => {
+    const resource = RESOURCE_PAYLOAD.resources[0];
+    const blocked = { ...resource.bindings[0], binding_id: "blocked", usable: false };
+    vi.spyOn(getDefaultModelControlClient(), "getResources").mockResolvedValue(normalizeResourceOverview({
+      resources: [{ ...resource, bindings: [blocked] }],
+    }));
+    renderWithProviders(<ModelCatalog />);
+    expect(screen.getByRole("heading", { name: "模型绑定目录" })).toBeVisible();
+    const row = await screen.findByTestId("catalog-binding-blocked");
+    expect(row).toHaveTextContent("绑定未就绪");
+    expect(row).not.toHaveTextContent("暂不可派发");
+    expect(row).toHaveTextContent("成本 未知");
   });
 
   it("does not claim an ability tier before the calibrated table exists", async () => {
