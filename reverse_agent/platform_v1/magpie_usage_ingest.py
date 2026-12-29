@@ -44,6 +44,8 @@ from itertools import chain
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
 
+from ..model_access.magpie_usage import unknown_session_provider
+
 # Bounded so a long window cannot exhaust memory; Magpie writes one row per request.
 MAX_ROWS = 20_000
 CACHE_LIMIT = 5_000
@@ -186,7 +188,8 @@ def cost_basis_values(row: Mapping[str, Any]) -> dict[str, Optional[float]]:
     unknown reported cost stays ``None`` in both — not zero.
     """
     reported = row.get("reported_cost_usd")
-    if _number(reported) is None or row.get("billing_class") not in {"subscription", "payg"}:
+    if (unknown_session_provider(row.get("provider")) or _number(reported) is None
+            or row.get("billing_class") not in {"subscription", "payg"}):
         return {"cash_cost_usd": None, "quota_opportunity_units": None}
     if row.get("billing_class") == "subscription":
         return {"cash_cost_usd": 0.0, "quota_opportunity_units": float(reported)}
@@ -210,14 +213,15 @@ def _credit_summary(rows: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
         if value is not None:
             known += 1
             subtotal += value
-            identity = (row.get("provider"), row.get("account_id"))
+            provider = row.get("provider")
+            identity = (None if unknown_session_provider(provider) else provider, row.get("account_id"))
             if pool is None:
                 pool = identity
             elif identity != pool or not all(pool):
                 comparable = False
     measured = subtotal if known and comparable and math.isfinite(subtotal) else None
     return {"credit_requests": known, "reported_credits_subtotal": measured,
-            "reported_credits_total": measured if known == count else None}
+            "reported_credits_total": measured if known == count and pool and all(pool) else None}
 
 
 def cost_facts(rows: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
@@ -731,7 +735,8 @@ def correlate_usage(rows: Iterable[Mapping[str, Any]],
             # evidence and cannot replace a reported request identity.
             "credit_identity_matched": bool(windows_rows and window["agent_session_id"]) and all(
                 row.get("session") == window["agent_session_id"] and row.get("account_id")
-                and row.get("provider") and _reported_request_id(row)
+                and row.get("provider") and not unknown_session_provider(row["provider"])
+                and _reported_request_id(row)
                 for row in windows_rows),
             "spend_total": _add_usd(cash, quota),
             "request_ids": sorted(request_ids),

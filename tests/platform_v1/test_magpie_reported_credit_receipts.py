@@ -162,6 +162,30 @@ def test_explicit_zero_without_exact_account_is_a_source_value_not_attributed_cr
     store._conn.close()
 
 
+@pytest.mark.parametrize("amount", [0, 2])
+def test_unknown_supplier_preserves_source_credit_only(tmp_path, monkeypatch, amount):
+    store = TaskStore(tmp_path / "unknown-provider.sqlite")
+    try:
+        task = store.create_task(title="local session", executor_kind="codex", binding_ref="fixture")
+        store.add_event(task.id, event_type="EXECUTOR_COMPLETED", title="fixture",
+                        metadata={"request_ids": ["r1"]})
+        wire = _wire("r1", amount, provider="session-unknown", cost=0)
+        row = parse_usage_request(wire)
+        assert row["provider"] == "session-unknown" and row["reported_credit_identity"]["provider"] is None
+        _opener(monkeypatch, {"r1": [wire]})
+        result = reconcile_task_usage_from_magpie(store, task, env={"REVERSE_AGENT_MAGPIE": "1"})
+        assert result["status"] == "reconciled"
+        doc = _evidence(store, task)
+        receipt, = doc["receipts"]
+        assert receipt["reported_credits"] == amount
+        assert receipt["provider_ref"] is receipt["account_ref"] is None
+        assert receipt["identity_status"] == "UNKNOWN"
+        assert not doc["retained_receipts_directly_matched"] and doc["official_debit"] is None
+        assert result["cost_micro_units"] is None
+    finally:
+        store._conn.close()
+
+
 def test_duplicate_request_identity_in_one_wire_page_refuses_new_settlement(tmp_path, monkeypatch):
     store = TaskStore(tmp_path / "duplicate-id.sqlite")
     task = store.create_task(title="duplicate id", executor_kind="opencode")

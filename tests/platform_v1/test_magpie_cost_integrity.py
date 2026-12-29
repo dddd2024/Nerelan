@@ -207,6 +207,31 @@ def test_zero_tokens_cannot_confirm_zero_spend_without_complete_evidence(zero_at
         assert unknown["credit_debit"] is None
 
 
+@pytest.mark.parametrize("value", [0, 2])
+@pytest.mark.parametrize("provider", ["session-unknown", " SESSION-UNKNOWN "])
+def test_session_provider_placeholder_is_never_a_billable_pool(tmp_path, zero_attempt, value, provider):
+    row, settled = zero_attempt
+    log = dict(row, provider=provider, reported_credits=value)
+    path = tmp_path / "usage.jsonl"
+    assert merge_into_cache([log], path=path) == 1
+    assert merge_into_cache([log], path=path) == 0
+    for rows in ([log], read_cache(path)):
+        result = settled(rows)
+        assert result["reported_credits_subtotal"] == value
+        assert result["credit_debit"] is None and not result["confirmed_zero"]
+        assert not result["attribution_complete"]
+        assert result["payg_cash_usd"] is None
+        facts = cost_facts(rows)
+        for summary in (facts["totals"], facts["accounts"]["acct_x"]):
+            assert summary["reported_credits_subtotal"] == value
+            assert summary["reported_credits_total"] is None
+    mixed = cost_facts([log, dict(log, request_id="other")])["totals"]
+    assert mixed["credit_requests"] == 2
+    assert mixed["reported_credits_total"] is mixed["reported_credits_subtotal"] is None
+    real = settled([dict(row, reported_credits=value)])
+    assert real["credit_debit"] == value and real["confirmed_zero"] is (value == 0)
+
+
 @pytest.mark.parametrize("reverse", [False, True])
 def test_first_legacy_refresh_retains_same_second_peer_without_a_response(tmp_path, reverse):
     desktop = _native("resp_desktop")
@@ -353,7 +378,8 @@ def test_console_cannot_present_unknown_cost_subtotals_as_free(monkeypatch, caps
     missing = capsys.readouterr().out
     assert "cash=UNKNOWN" in missing and "quota_value=UNKNOWN" in missing
     assert "reported_credits=UNKNOWN" in missing
-    result["facts"] = cost_facts([dict(row, billing_class="subscription", reported_credits=0)])
+    result["facts"] = cost_facts([dict(row, billing_class="subscription", reported_credits=0,
+                                      provider="openai", account_id="acct_x")])
     assert usage.main([]) == 0
     present = capsys.readouterr().out
     assert "quota_value=$0.1" in present and "reported_credits=0.0" in present

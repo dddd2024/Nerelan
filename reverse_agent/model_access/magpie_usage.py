@@ -53,6 +53,11 @@ def _count(value: Any) -> int | None:
     return value if value >= 0 else None
 
 
+def unknown_session_provider(value: Any) -> bool:
+    """Magpie usage.UnknownProvider labels a session log without a supplier."""
+    return isinstance(value, str) and value.strip().casefold() == "session-unknown"
+
+
 def reported_credit_amount(value: Any) -> float | None:
     """Magpie's optional vendor-reported plan-credit number, including zero.
 
@@ -92,6 +97,8 @@ def parse_usage_request(row: Any, *, page_secrets: frozenset[str] | set[str] = f
         # or account cannot acquire new attribution by sharing a prefix.
         if name in {"rid", "provider", "provider_account"}:
             credit_identity[name] = text if text and len(text) <= _STRING_LIMIT else None
+            if name == "provider" and unknown_session_provider(text):
+                credit_identity[name] = None
         record[name] = text[:_STRING_LIMIT] if text else None
     record["reported_credit_identity"] = credit_identity
     for name, source in _TOKEN_FIELDS.items():
@@ -251,14 +258,15 @@ def correlate_task_usage(
             value = row.get(name)
             totals[name] = (totals[name] + value if isinstance(totals[name], int)
                             and isinstance(value, int) and value >= 0 else None)
-        if row.get("priced") is True and isinstance(row.get("cost_usd"), (int, float)):
+        placeholder = unknown_session_provider(row.get("provider"))
+        if not placeholder and row.get("priced") is True and isinstance(row.get("cost_usd"), (int, float)):
             if cost is not None:
                 cost = round(cost + float(row["cost_usd"]), 6)
             priced += 1
         else:
             unpriced += 1
             cost = None
-        account = row.get("provider_account") or "unknown"
+        account = "unknown" if placeholder else row.get("provider_account") or "unknown"
         accounts[account] = accounts.get(account, 0) + 1
         model = row.get("served") or row.get("model") or "unknown"
         served[model] = served.get(model, 0) + 1
