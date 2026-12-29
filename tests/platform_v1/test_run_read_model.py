@@ -45,6 +45,43 @@ def _seed_goal_with_task(control, store, key: str):
     return goal, task
 
 
+@pytest.mark.parametrize("with_detail", [False, True])
+def test_quota_wait_is_a_pause_not_an_owner_action_after_reopen(tmp_path, with_detail):
+    from reverse_agent.platform_v1.task_service import _map_task_to_frontend
+
+    database = tmp_path / "paused.sqlite"
+    store = TaskStore(database)
+    control = PlatformControlStore(store)
+    _, task = _seed_goal_with_task(control, store, "quota-view")
+    note = '{"checkpoint_id":"example-checkpoint","state":"PAUSED"}' if with_detail else ""
+    store._conn.execute(
+        "UPDATE tasks SET status='QUOTA_WAIT', failure_classification=?, failure_detail=? WHERE id=?",
+        ("quota_paused" if with_detail else "", note, task.id))
+    store._conn.close()
+    store = TaskStore(database)
+    try:
+        control = PlatformControlStore(store)
+        now = datetime.now(timezone.utc) + timedelta(days=2)
+        model = RunReadModel(store=store, control_store=control, clock=lambda: now)
+        before = store._conn.total_changes
+        listed, = model.list_runs()["runs"]
+        detail = model.run_detail(task.id)
+        for run in (listed, detail):
+            assert run["status"] == run["state"] == "QUOTA_WAIT"
+            assert run["liveness"] == run["liveness_detail"]["state"] == "WAITING"
+            assert not run["liveness_detail"]["stale_reason"]
+        assert detail["controls"]["cancel"]["availability"] == "UNAVAILABLE"
+        assert detail["controls"]["resume"]["availability"] == "UNAVAILABLE"
+        stored = store.get_task(task.id)
+        ui = _map_task_to_frontend(vars(stored))
+        assert ui["state"] == "QUOTA_WAIT" and ui["blocker"] == "quota_paused"
+        assert ui["nextAction"] == "Check available quota before continuing"
+        assert stored.failure_detail == note and "example-checkpoint" not in ui["blocker"]
+        assert store._conn.total_changes == before
+    finally:
+        store._conn.close()
+
+
 def test_listing_derives_from_task_store_with_goal_links(read_model) -> None:
     model, store, control = read_model
     goal, task = _seed_goal_with_task(control, store, "rm-list")
