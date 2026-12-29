@@ -10,15 +10,6 @@ export interface Repository {
 const API_BASE =
   import.meta.env.VITE_TASK_API_BASE ?? "http://127.0.0.1:8766";
 
-function _isMock() {
-  const mode = import.meta.env.MODE;
-  if (mode === "mock") return true;
-  if (mode === "test") {
-    return !import.meta.env.VITE_TASK_CLIENT_USE_HTTP;
-  }
-  return false;
-}
-
 async function _json<T>(response: Response): Promise<T> {
   const text = await response.text();
   if (!text) return {} as T;
@@ -30,7 +21,15 @@ async function _json<T>(response: Response): Promise<T> {
 }
 
 export async function fetchRepositories(): Promise<Repository[]> {
-  if (_isMock()) {
+  if (import.meta.env.MODE === "mock") {
+    // The standalone demo uses the same project in the composer and the goal store.
+    const project = "dddd2024/Nerelan";
+    return [{
+      full_name: project, html_url: `https://github.com/${project}`,
+      is_private: false, visibility: "public", default_branch: "main",
+    }];
+  }
+  if (import.meta.env.MODE === "test" && !import.meta.env.VITE_TASK_CLIENT_USE_HTTP) {
     return [];
   }
   const response = await fetch(`${API_BASE}/api/repositories`, {

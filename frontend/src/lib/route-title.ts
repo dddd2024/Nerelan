@@ -29,7 +29,8 @@ export function getRouteTitle(pathname: string): string {
 export function RouteDocumentTitle() {
   const { pathname } = useLocation();
   useEffect(() => {
-    document.title = getRouteTitle(pathname);
+    const title = getRouteTitle(pathname);
+    document.title = import.meta.env.MODE === "mock" ? `演示模式 · ${title}` : title;
   }, [pathname]);
   return null;
 }
