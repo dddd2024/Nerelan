@@ -314,6 +314,15 @@ def test_doctor_warns_when_attribution_is_mostly_a_time_guess():
     assert any("ambiguity_rate=0.5" in warning for warning in report["warnings"])
 
 
+def test_doctor_reports_conflicting_sessions_without_requesting_another_run():
+    report = _doctor(correlated={"summary": {"overlap": "full", "overlap_attempts": 1,
+                                              "attributed": 1, "unattributed": 2,
+                                              "session_mismatches": 2, "coverage_complete": True}})
+    assert not report["ready"]
+    assert any("2 requests excluded" in warning for warning in report["warnings"])
+    assert "existing records" in report["next"]
+
+
 def test_doctor_reports_the_new_run_requirement_in_plain_language():
     report = _doctor(attempts=[{"task_id": "t1", "agent_session_id": None}] * 3)
     detail = report["checks"]["tasks_with_session_id"]["detail"]
