@@ -48,6 +48,17 @@
 
 在隔离副本重读原数据，57 行补为 63 行，反向重复导入新增 0 行。三个桌面执行分别匹配 6、5、7 行，其他 45 行保留在各自的直接执行或审查会话中。三项 token 小计与原生记录逐会话相符。63 行均无供应商积分，旧版汇总给出 0，新版返回空值并报告 0 行上报。未写回运行中的账本或缓存。
 
+### 合并后发现的四个反例
+
+[#2225 后续独审](https://github.com/dddd2024/Nerelan/pull/2225#issuecomment-8174952473)提出的反例用离线输入复现。以下金额均为构造数据，不能据此判定生产多扣或少扣。
+
+- 同一请求先报 2 再报 0，反向也测。当前导出沿用缓存里的冲突，控制台显示未知。未触及的旧行只在全缓存视图中出现。
+- [Magpie 的 session-unknown](https://github.com/yetone/magpie/blob/v0.1.7923/internal/usage/ledger.go#L412-L429)只标记未知供应商。单行积分可保留为来源小计，不能证明扣量为零。
+- 同一响应报告 6 和 1,000 个 token，争议字段保持未知。每分钟请求数计一次，限流用其中较高的整次读数，不拿它结算或学习单价。没有手动价格时，计费路线沿用现有排序罚分上限，避免冲突反而带来折扣。
+- 参照 [Magpie 对响应身份的核对](https://github.com/yetone/magpie/blob/v0.1.7923/internal/usage/codex_identity.go#L43-L75)，只有唯一且相互印证的本地日志和网关请求才按一次展示。缺少会话、出现第二个请求或计数不一致时保留不确定性。
+
+本机分别运行 `magpie_usage_ingest` 和 `cost_report` 的命令行入口。用保留的 12 份脱敏回执重放 CSV，测试数据库只写入三个桌面执行的必要字段。63 个响应全部保留，倒序重读新增 0 个，桌面仍为 6、5、7。没有调用在线供应商。可用 [账本测试](../../tests/platform_v1/test_magpie_cost_integrity.py)、[请求回执测试](../../tests/platform_v1/test_magpie_reported_credit_receipts.py)和[限流测试](../../tests/platform_v1/test_global_resource_scheduling.py)复核边界。
+
 ## 已复现的浪费与改进
 
 1. 桌面选择 Codex 两次失败，尚未创建 Goal。原 8 秒截止时仅收到初始化，账户确认在第 11.031 秒、模型列表在第 16.047 秒返回。[#2213](https://github.com/dddd2024/Nerelan/pull/2213) 只放宽这一次目录读取的等待上限到 30 秒。隔离复验可选同一模型并成功保存。无响应时最多多等 22 秒。未更改生产、配额或任务执行时限。
