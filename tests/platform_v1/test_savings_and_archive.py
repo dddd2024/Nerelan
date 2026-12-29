@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import subprocess
 import time
 from pathlib import Path
 
@@ -79,3 +80,137 @@ def test_context_builder_skips_archived_paths(tmp_path: Path) -> None:
     (tmp_path / "archive" / "old" / "stale.py").write_text("y = 2\n", encoding="utf-8")
     visible = _validate_visible_paths(["live.py", "archive/old/stale.py"], tmp_path.resolve())
     assert visible == ("live.py",)
+
+
+def _directory_link(link: Path, target: Path) -> None:
+    link.parent.mkdir(parents=True, exist_ok=True)
+    target.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        subprocess.run(
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+             "New-Item -ItemType Junction -Path $env:LINK_PATH -Target $env:LINK_TARGET -ErrorAction Stop"],
+            env={**os.environ, "LINK_PATH": str(link), "LINK_TARGET": str(target)},
+            check=True, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        assert link.is_junction()
+    else:
+        link.symlink_to(target, target_is_directory=True)
+    assert link.resolve() == target.resolve()
+
+
+@pytest.mark.parametrize("location", [".", "alias", "archive", "archive/notes"])
+def test_archive_never_moves_through_directory_links(tmp_path, location):
+    root = tmp_path / "work"
+    other = tmp_path / "unrelated"
+    _directory_link(root / location, other)
+    adjacent = other / "keep.txt"
+    adjacent.write_bytes(b"untouched")
+    live = root / "notes" / "old.txt"
+    live.parent.mkdir(parents=True)
+    live.write_bytes(b"local")
+    moved = archive_stale_items(root, now=time.time() + 35 * 86400)
+    assert adjacent.read_bytes() == b"untouched"
+    if location == "alias":
+        assert moved == ["notes/old.txt"]
+        assert (root / "archive" / "notes" / "old.txt").read_bytes() == b"local"
+    else:
+        assert moved == []
+        assert live.read_bytes() == b"local"
+        if location != ".":
+            assert not (other / "old.txt").exists() and not (other / "notes" / "old.txt").exists()
+
+
+@pytest.mark.parametrize("location", ["archive", "archive/notes", "notes"])
+def test_list_and_restore_respect_directory_links_on_either_side(tmp_path, location):
+    root, other = tmp_path / "work", tmp_path / "unrelated"
+    _directory_link(root / location, other)
+    archived = root / "archive" / "notes" / "history.txt"
+    archived.parent.mkdir(parents=True, exist_ok=True)
+    archived.write_bytes(b"only copy")
+    if location.startswith("archive"):
+        assert list_archived_items(root) == []
+    with pytest.raises((FileNotFoundError, ValueError)):
+        restore_archived_item(root, "notes/history.txt")
+    assert archived.read_bytes() == b"only copy"
+    assert not (root / "notes" / "history.txt").exists()
+
+
+def test_archive_preserves_worktree_git_file_and_protected_restore_paths(tmp_path):
+    marker = tmp_path / ".git"
+    marker.write_bytes(b"gitdir: example")
+    assert archive_stale_items(tmp_path, now=time.time() + 35 * 86400) == []
+    assert marker.read_bytes() == b"gitdir: example"
+    for path in ["sub/.git/config", "notes/C:target", "archive/nested.txt", "project/node_modules/file"]:
+        with pytest.raises(ValueError, match="invalid_relative_path"):
+            restore_archived_item(tmp_path, path)
+
+
+def test_recheck_fresh_edits_and_do_not_replace_concurrent_destinations(tmp_path, monkeypatch):
+    from reverse_agent.platform_v1 import local_archive
+
+    original_files = local_archive._files
+    old = time.time() - 35 * 86400
+    for name in ("edited.txt", "overlap.txt"):
+        (tmp_path / name).write_bytes(b"original")
+        os.utime(tmp_path / name, (old, old))
+
+    def changed_during_scan(root):
+        for src, info in original_files(root):
+            if src.name == "edited.txt":
+                src.write_bytes(b"new content during scan")
+            else:
+                (root / "archive").mkdir(exist_ok=True)
+                (root / "archive" / src.name).write_bytes(b"already archived")
+            yield src, info
+
+    monkeypatch.setattr(local_archive, "_files", changed_during_scan)
+    assert archive_stale_items(tmp_path) == []
+    assert (tmp_path / "edited.txt").read_bytes() == b"new content during scan"
+    assert (tmp_path / "overlap.txt").read_bytes() == b"original"
+    assert (tmp_path / "archive" / "overlap.txt").read_bytes() == b"already archived"
+
+
+def test_invalid_cutoff_does_not_archive_every_file(tmp_path):
+    note = tmp_path / "fresh.txt"
+    note.write_bytes(b"local")
+    with pytest.raises(ValueError, match="invalid_archive_cutoff"):
+        archive_stale_items(tmp_path, now=float("nan"))
+    assert note.read_bytes() == b"local"
+
+
+def test_file_symlinks_never_redirect_an_archive_or_restore(tmp_path):
+    work, history = tmp_path / "work", tmp_path / "work" / "archive"
+    history.mkdir(parents=True)
+    (work / "local").write_bytes(b"new")
+    try:
+        (history / "local").symlink_to(work / "local")
+    except OSError:
+        if os.name == "nt":
+            pytest.skip("file symlinks unavailable, directory junctions tested separately")
+        raise
+    (history / "kept").write_bytes(b"earlier")
+    (history / "redirect").symlink_to(history / "kept")
+    (work / "kept").symlink_to(tmp_path / "missing")
+    assert archive_stale_items(work, now=time.time() + 35 * 86400) == []
+    assert [row["path"] for row in list_archived_items(work)] == ["kept"]
+    with pytest.raises(FileNotFoundError):
+        restore_archived_item(work, "redirect")
+    with pytest.raises(FileExistsError):
+        restore_archived_item(work, "kept")
+    assert (history / "kept").read_bytes() == b"earlier"
+    assert not (tmp_path / "missing").exists()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows directory aliases")
+def test_mixed_case_archive_and_dependencies_stay_out_of_context_and_moves(tmp_path):
+    from reverse_agent.platform_v1.context_builder import _validate_visible_paths
+
+    for name in ["Archive/stale.txt", "vendor/Node_Modules/package.js", "work/.GiT/config"]:
+        path = tmp_path / name
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"keep")
+    assert _validate_visible_paths(["Archive/stale.txt", "Archive./stale.txt"], tmp_path.resolve()) == ()
+    assert archive_stale_items(tmp_path, now=time.time() + 35 * 86400) == []
+    for path in [".GiT/config", "notes/.. /file", "folder/file:stream"]:
+        with pytest.raises(ValueError, match="invalid_relative_path"):
+            restore_archived_item(tmp_path, path)
