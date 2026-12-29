@@ -8,11 +8,19 @@ from __future__ import annotations
 
 import os
 import sys
-from typing import Any, Mapping
+from functools import cache
+from typing import Any, Callable, Mapping, NamedTuple
 
-from .run_store import TaskStore, TaskStoreError
+from .run_store import USAGE_COUNTERS as _USAGE_COUNTERS
+from .run_store import TaskStore, TaskStoreError, reported_usage_cost
 
 _SUCCESS_STATES = frozenset({"READY_FOR_REVIEW", "READY_FOR_REVIEW_FIXTURE", "COMPLETED"})
+
+
+class _ReportUsage(NamedTuple):
+    delivery_rows: list[dict[str, Any]]
+    window_rows: list[dict[str, Any]]
+    partial_fees: int
 
 
 def build_report(control_store: Any, task_store: TaskStore, window_id: str) -> dict[str, Any]:
@@ -31,7 +39,11 @@ def build_report(control_store: Any, task_store: TaskStore, window_id: str) -> d
     failures_by_class: dict[str, int] = {}
     draft_prs: list[dict[str, str]] = []
 
-    token_totals = _window_task_tokens(task_store, window_id)
+    @cache
+    def usage_rows(task_id: str) -> _ReportUsage:
+        return _report_usage_rows(task_store, task_id, window_id)
+
+    token_totals, raw_totals = _window_tokens(task_store, window_id, usage_rows)
 
     for goal in goals:
         links = control_store.list_goal_tasks(goal.id)
@@ -60,9 +72,12 @@ def build_report(control_store: Any, task_store: TaskStore, window_id: str) -> d
             bucket["task_count"] += 1
             if task.status in _SUCCESS_STATES:
                 bucket["success_count"] += 1
-            charged = token_totals.get(task_id, {})
-            bucket["total_tokens"] += int(charged.get("raw", 0))
-            bucket["cost_equivalent_tokens"] += int(charged.get("cost_equivalent", 0))
+            if task_id in token_totals:
+                charged = token_totals[task_id]
+                bucket["total_tokens"] += charged["raw"]
+                bucket["cost_equivalent_tokens"] += charged["cost_equivalent"]
+                bucket["observations"] += charged["observations"]
+                bucket["unreconciled"] += charged["unreconciled"]
             wall = _task_wall_seconds(task_store, task.id)
             if wall is not None:
                 bucket["total_wall_seconds"] += wall
@@ -77,8 +92,13 @@ def build_report(control_store: Any, task_store: TaskStore, window_id: str) -> d
             "tasks": task_blocks,
         })
 
-    raw_totals = _window_raw_tokens(task_store, window_id)
-    accepted_delivery_costs, cost_per_delivery = _accepted_delivery_costs(control_store, task_store, goals)
+    for bucket in bindings.values():
+        observed = bucket.pop("observations")
+        if bucket.pop("unreconciled"):
+            bucket["measured_tokens"] = bucket["total_tokens"] if observed else None
+            bucket["measured_cost_equivalent_tokens"] = bucket["cost_equivalent_tokens"] if observed else None
+            bucket["total_tokens"] = bucket["cost_equivalent_tokens"] = None
+    accepted_delivery_costs, cost_per_delivery = _accepted_delivery_costs(control_store, task_store, goals, usage_rows)
     return {
         "window_id": window.id,
         "window": {
@@ -87,8 +107,7 @@ def build_report(control_store: Any, task_store: TaskStore, window_id: str) -> d
             "starts_at": window.starts_at,
             "expires_at": window.expires_at,
             "observed_token_units": int(window.observed_token_units),
-            "raw_token_units": raw_totals["total"],
-            "raw_token_counters": raw_totals["counters"],
+            **raw_totals,
             "observed_cost_micro_units": int(window.observed_cost_micro_units),
             "unknown_observation_count": int(window.unknown_observation_count),
         },
@@ -258,13 +277,18 @@ def _goal_acceptance_basis(
     if any(r.get("status") == "READY_FOR_REVIEW_FIXTURE" for r in current_tasks):
         return None
     try:
-        local_row = conn.execute(
-            f"SELECT 1 FROM task_evidence WHERE task_id IN ({placeholders}) "
-            "AND category = 'LocalDelivery' AND status = 'DELIVERED' LIMIT 1",
+        # Raw rows are candidates only. Use the same authority check as detail
+        # and saved-version export, including when another task is malformed.
+        local_rows = conn.execute(
+            f"SELECT DISTINCT task_id FROM task_evidence WHERE task_id IN ({placeholders}) "
+            "AND category = 'LocalDelivery' AND status = 'DELIVERED'",
             tuple(task_ids),
-        ).fetchone()
-        if local_row:
-            return "local_delivery"
+        ).fetchall()
+        for (task_id,) in local_rows:
+            task = task_store.get_task(task_id, event_limit=0)
+            if any(e["category"] == "LocalDelivery" and e["status"] == "DELIVERED"
+                   for e in task.evidence_refs):
+                return "local_delivery"
         dir_row = conn.execute(
             f"SELECT 1 FROM task_evidence WHERE task_id IN ({placeholders}) "
             "AND category = 'DirectoryDelivery' AND status IN ('BOUND', 'DELIVERED') LIMIT 1",
@@ -421,8 +445,32 @@ def _planning_row_state(row: Mapping[str, Any], cost_eq_fn: Any) -> dict[str, An
     }
 
 
+
+def _report_usage_rows(task_store: TaskStore, task_id: str, window_id: str) -> _ReportUsage:
+    """A late total may replace an earlier receipt only within the same reporting scope."""
+    def project(rows, unresolved, disputed):
+        return [{"window_id": r.window_id, "status": "UNRECONCILED"} if r.id in unresolved
+                else dict(vars(r), cost_micro_units=None) if r.id in disputed else vars(r) for r in rows]
+
+    with task_store._lock:
+        raw = task_store.list_usage_observations(task_id)
+        selection = task_store.select_report_usage(raw)
+        unresolved = selection.unresolved
+        delivery = project(selection.rows, unresolved, selection.disputed_prices)
+        scoped = [r for r in raw if r.window_id == window_id]
+        if len(scoped) == len(raw):
+            return _ReportUsage(delivery, delivery, selection.partial_fees)
+        # Preserve global conflicts, including an unbound gateway receipt
+        # discovered after claim close. Deduplicate the remaining rows locally.
+        window = task_store.select_report_usage([r for r in scoped if r.id not in unresolved])
+        markers = [r for r in scoped if r.id in unresolved]
+        projected = project([*window.rows, *markers], unresolved | window.unresolved, window.disputed_prices)
+        return _ReportUsage(delivery, projected, selection.partial_fees)
+
+
 def _accepted_delivery_costs(
-    control_store: Any, task_store: TaskStore, goals: Any
+    control_store: Any, task_store: TaskStore, goals: Any,
+    usage_rows: Callable[[str], _ReportUsage],
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Lifecycle cost per accepted Goal (#1533/#1304/#1267/#1527), keeping unknown/partial distinct from complete."""
     from .usage_ledger import cost_equivalent_units
@@ -557,14 +605,11 @@ def _accepted_delivery_costs(
                 wall_observed += 1
 
             obs_rows = []
+            partial_fees = 0
             if has_usage_table:
                 try:
-                    obs_rows = [dict(r) for r in conn.execute(
-                        "SELECT source_kind, status, input_units, cache_read_units, cache_write_units, "
-                        "output_units, reasoning_units, cost_micro_units "
-                        "FROM task_usage_observations WHERE task_id = ?",
-                        (tid,),
-                    ).fetchall()]
+                    usage = usage_rows(tid)
+                    obs_rows, partial_fees = usage.delivery_rows, usage.partial_fees
                 except Exception:
                     obs_rows = []
             if not obs_rows:
@@ -588,20 +633,16 @@ def _accepted_delivery_costs(
             if all(v is not None for v in eq_vals):
                 observed_equiv_tasks += 1
                 cost_equivalent_sum += sum(int(v) for v in eq_vals if v is not None)
-            has_all_cost = all(row.get("status") == "OBSERVED" and type(row.get("cost_micro_units")) is int for row in obs_rows)
-            has_any_cost = any(row.get("status") in {"OBSERVED", "PARTIAL"} and type(row.get("cost_micro_units")) is int for row in obs_rows)
-            if has_all_cost:
+            eligible_cash = [reported_usage_cost(row) for row in obs_rows]
+            measured_cash = [cost for cost in eligible_cash if cost is not None]
+            if not partial_fees and len(measured_cash) == len(obs_rows) and all(
+                    row["status"] == "OBSERVED" for row in obs_rows):
                 observed_cost_tasks += 1
-                cost_micro_sum += sum(int(row["cost_micro_units"]) for row in obs_rows)
-            elif has_any_cost:
+            elif measured_cash or partial_fees:
                 partial_cost_tasks += 1
-                cost_micro_sum += sum(
-                    int(row["cost_micro_units"])
-                    for row in obs_rows
-                    if row.get("status") in {"OBSERVED", "PARTIAL"} and type(row.get("cost_micro_units")) is int
-                )
             else:
                 unknown_cost_tasks += 1
+            cost_micro_sum += sum(measured_cash) + partial_fees
 
         usage_cov = (
             "observed" if observed_usage_tasks == attempt_count and partial_usage_tasks == 0 and unknown_usage_tasks == 0
@@ -676,44 +717,48 @@ def _accepted_delivery_costs(
 
 def _empty_binding() -> dict[str, Any]:
     return {"task_count": 0, "success_count": 0, "total_tokens": 0,
-            "cost_equivalent_tokens": 0, "total_wall_seconds": 0.0}
+            "cost_equivalent_tokens": 0, "total_wall_seconds": 0.0, "observations": 0, "unreconciled": 0}
 
 
-_USAGE_COUNTERS = ("input_units", "cache_read_units", "cache_write_units",
-                   "output_units", "reasoning_units")
+def _window_tokens(
+    task_store: TaskStore, window_id: str, usage_rows: Callable[[str], _ReportUsage],
+) -> tuple[dict[str, dict[str, int]], dict[str, Any]]:
+    """Keep recorded budget settlement separate from attributable raw counters."""
+    from .usage_ledger import cost_equivalent_units
 
-
-def _window_usage_rows(task_store: TaskStore, window_id: str) -> list[dict[str, Any]]:
-    conn = task_store._conn
     try:
-        rows = conn.execute(
-            "SELECT task_id, source_kind, status, input_units, cache_read_units, "
-            "cache_write_units, output_units, reasoning_units "
-            "FROM task_usage_observations WHERE window_id = ? AND status = 'OBSERVED'",
+        tasks = task_store._conn.execute(
+            "SELECT DISTINCT task_id FROM task_usage_observations WHERE window_id = ?",
             (window_id,),
         ).fetchall()
     except Exception:
-        return []
-    return [dict(row) for row in rows]
-
-
-def _window_task_tokens(task_store: TaskStore, window_id: str) -> dict[str, dict[str, int]]:
-    """Per task: the raw counter sum and the cost-equivalent charged units (#1504)."""
-    from .usage_ledger import cost_equivalent_units
+        tasks = []
     totals: dict[str, dict[str, int]] = {}
-    for row in _window_usage_rows(task_store, window_id):
-        entry = totals.setdefault(str(row["task_id"]), {"raw": 0, "cost_equivalent": 0})
-        entry["raw"] += sum(int(row[key] or 0) for key in _USAGE_COUNTERS)
-        entry["cost_equivalent"] += cost_equivalent_units(row) or 0
-    return totals
-
-
-def _window_raw_tokens(task_store: TaskStore, window_id: str) -> dict[str, Any]:
     counters = {key: 0 for key in _USAGE_COUNTERS}
-    for row in _window_usage_rows(task_store, window_id):
-        for key in counters:
-            counters[key] += int(row[key] or 0)
-    return {"total": sum(counters.values()), "counters": counters}
+    for task in tasks:
+        tid = task["task_id"]
+        entry = totals[tid] = dict(raw=0, cost_equivalent=0, observations=0, unreconciled=0)
+        for row in usage_rows(tid).window_rows:
+            if row["status"] == "UNRECONCILED":
+                entry["unreconciled"] += 1
+            if row["status"] != "OBSERVED":
+                continue
+            entry["observations"] += 1
+            for key in counters:
+                count = int(row[key] or 0)
+                counters[key] += count
+                entry["raw"] += count
+            entry["cost_equivalent"] += cost_equivalent_units(row) or 0
+    unknown = sum(e["unreconciled"] for e in totals.values())
+    if unknown:
+        observed = any(e["observations"] for e in totals.values())
+        return totals, {
+            "raw_token_units": None, "raw_token_counters": dict.fromkeys(counters),
+            "unreconciled_observation_count": unknown,
+            "measured_raw_token_units": sum(counters.values()) if observed else None,
+            "measured_raw_token_counters": counters if observed else None,
+        }
+    return totals, {"raw_token_units": sum(counters.values()), "raw_token_counters": counters}
 
 
 def _task_wall_seconds(task_store: TaskStore, task_id: str) -> float | None:
@@ -732,6 +777,9 @@ def _task_wall_seconds(task_store: TaskStore, task_id: str) -> float | None:
 
 
 def render_markdown(report: Mapping[str, Any]) -> str:
+    def amount(value: Any) -> str:
+        return "UNKNOWN" if value is None else str(value)
+
     window = report.get("window") or {}
     lines: list[str] = []
     lines.append(f"# Window report: {report.get('window_id', '')}")
@@ -742,13 +790,17 @@ def render_markdown(report: Mapping[str, Any]) -> str:
     lines.append(f"- starts_at: {window.get('starts_at', '')}")
     lines.append(f"- expires_at: {window.get('expires_at', '')}")
     lines.append(f"- observed_token_units: {window.get('observed_token_units', 0)}")
-    lines.append(f"- raw_token_units: {window.get('raw_token_units', 0)}")
+    lines.append(f"- raw_token_units: {amount(window.get('raw_token_units', 0))}")
     counters = window.get("raw_token_counters") or {}
     lines.append("- raw_token_counters: " + ", ".join(
-        f"{key}={counters.get(key, 0)}" for key in (
+        f"{key}={amount(counters.get(key, 0))}" for key in (
             "input_units", "cache_read_units", "cache_write_units",
             "output_units", "reasoning_units")))
     lines.append(f"- observed_cost_micro_units: {window.get('observed_cost_micro_units', 0)}")
+    if window.get("unreconciled_observation_count"):
+        lines.append(f"- UNRECONCILED — excluded {window['unreconciled_observation_count']} observations. "
+                     f"Attributable raw tokens = {amount(window['measured_raw_token_units'])}. "
+                     "Observed units retain the recorded budget settlement.")
     lines.append(f"- unknown_observation_count: {window.get('unknown_observation_count', 0)}")
 
     lines.append("")
@@ -796,8 +848,8 @@ def render_markdown(report: Mapping[str, Any]) -> str:
             lines.append(
                 f"| {binding} | {agg.get('task_count', 0)} | "
                 f"{agg.get('success_count', 0)} | "
-                f"{agg.get('total_tokens', 0)} | "
-                f"{agg.get('cost_equivalent_tokens', 0)} | "
+                f"{amount(agg.get('total_tokens', 0))} | "
+                f"{amount(agg.get('cost_equivalent_tokens', 0))} | "
                 f"{wall_text} |"
             )
 
@@ -826,9 +878,9 @@ def render_markdown(report: Mapping[str, Any]) -> str:
     lines.append(f"- accepted_goal_count: {summary.get('accepted_goal_count', 0)}")
     lines.append(f"- usage_coverage: {summary.get('usage_coverage', 'unknown')}")
     lines.append(f"- cost_coverage: {summary.get('cost_coverage', 'unknown')}")
-    lines.append(f"- avg_tokens_per_delivery: {summary.get('avg_tokens_per_delivery')}")
-    lines.append(f"- avg_cost_equivalent_per_delivery: {summary.get('avg_cost_equivalent_per_delivery')}")
-    lines.append(f"- avg_cost_micro_units_per_delivery: {summary.get('avg_cost_micro_units_per_delivery')}")
+    lines.append(f"- avg_tokens_per_delivery: {amount(summary.get('avg_tokens_per_delivery'))}")
+    lines.append(f"- avg_cost_equivalent_per_delivery: {amount(summary.get('avg_cost_equivalent_per_delivery'))}")
+    lines.append(f"- avg_cost_micro_units_per_delivery: {amount(summary.get('avg_cost_micro_units_per_delivery'))}")
     if deliveries:
         lines.append("")
         lines.append("| goal | attempts | failed | rework | review | tokens | cost_micro_units | usage_cov | cost_cov |")
@@ -836,8 +888,8 @@ def render_markdown(report: Mapping[str, Any]) -> str:
         for d in deliveries:
             lines.append(
                 f"| {d.get('goal_id', '')} | {d.get('attempt_count', 0)} | {d.get('failed_attempts', 0)} | "
-                f"{d.get('rework_attempts', 0)} | {d.get('review_attempts', 0)} | {d.get('total_tokens')} | "
-                f"{d.get('cost_micro_units')} | {d.get('usage_coverage', 'unknown')} | {d.get('cost_coverage', 'unknown')} |"
+                f"{d.get('rework_attempts', 0)} | {d.get('review_attempts', 0)} | {amount(d.get('total_tokens'))} | "
+                f"{amount(d.get('cost_micro_units'))} | {d.get('usage_coverage', 'unknown')} | {d.get('cost_coverage', 'unknown')} |"
             )
 
     return "\n".join(lines) + "\n"

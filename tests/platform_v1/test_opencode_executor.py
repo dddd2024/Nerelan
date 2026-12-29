@@ -1556,7 +1556,9 @@ def test_executor_changed_files_collected() -> None:
                 return subprocess.CompletedProcess(
                     args=argv,
                     returncode=0,
-                    stdout="1\t0\talpha-ok.txt\n2\t1\tbeta.txt\n",
+                    stdout=(":000000 100644 0000000 1234567 A\0alpha-ok.txt\0"
+                            ":100644 100644 1234567 7654321 M\0beta.txt\0"
+                            "1\t0\talpha-ok.txt\0" "2\t1\tbeta.txt\0"),
                     stderr="",
                 )
             return subprocess.CompletedProcess(args=argv, returncode=0, stdout="", stderr="")

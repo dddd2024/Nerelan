@@ -36,9 +36,9 @@ SUBSCRIPTION_ROW = _row(
     swapped="false", effort="high", input_tokens="1200", output_tokens="300",
     cache_write_tokens="0", cache_read_tokens="4000", reasoning_tokens="50",
     cost_usd="0.0312", duration_ms="2100", ttft_ms="400", status="200", error="",
-    session="sess-1", kind="", provider_key_id="key-1", provider_key_name="secret-key-name",
-    provider_account="", route_id="route-1", request_id="req-1", rejected="false",
-    session_account="vip@example.com")
+    session="sess-1", kind="", provider_key_name="secret-key-name",
+    provider_account="vip@example.com", route_id="route-1", request_id="req-1", rejected="false",
+    session_account="creator@example.com")
 
 PAYG_ROW = _row(
     time="2026-11-04T09:05:00-04:00", agent="opencode", requested_model="deepseek/chat",
@@ -83,6 +83,7 @@ def test_account_identity_is_hashed_and_never_persisted_raw():
     rows = parse_usage_csv(_csv(SUBSCRIPTION_ROW))
     assert rows[0]["account_id"].startswith("acct_")
     assert "vip@example.com" not in json.dumps(rows)
+    assert "creator@example.com" not in json.dumps(rows)
     # The key name from the CSV must not leak either.
     assert "secret-key-name" not in json.dumps(rows)
 
@@ -113,7 +114,9 @@ def test_cost_facts_separate_accounts_and_expose_failed_spend():
 def test_unpriced_rows_are_counted_as_unknown_not_free():
     facts = cost_facts(parse_usage_csv(_csv(UNPRICED_ROW)))
     assert facts["totals"]["unknown_cost"] == 1
-    assert facts["totals"]["spend_total"] == 0.0
+    assert facts["totals"]["spend_total"] is None
+    assert facts["totals"]["cash_usd"] is None
+    assert facts["totals"]["quota_value_usd"] is None
     assert facts["totals"]["failed_cost_share"] is None
 
 
@@ -193,7 +196,7 @@ def _req(request_id: str, *, at: str, provider: str, cost: str,
          account: str = "", status: str = "200", rejected: str = "false") -> dict:
     text = _csv(_row(time=at, agent=provider, provider=provider, served_model="m",
                      cost_usd=cost, status=status, rejected=rejected,
-                     request_id=request_id, session_account=account, provider_key_id="fixture-key"))
+                     request_id=request_id, provider_account=account, provider_key_id="" if account else "fixture-key"))
     return parse_usage_csv(text)[0]
 
 
@@ -336,7 +339,7 @@ def _req_with_session(request_id: str, *, at: str, session: str, cost: str,
                       agent: str = "codex", account: str = "") -> dict:
     text = _csv(_row(time=at, agent=agent, provider="openai", served_model="m",
                      cost_usd=cost, status="200", rejected="false", request_id=request_id,
-                     session=session, session_account=account, provider_key_id="fixture-key"))
+                     session=session, provider_account=account, provider_key_id="" if account else "fixture-key"))
     return parse_usage_csv(text)[0]
 
 
@@ -364,12 +367,30 @@ def test_exact_session_id_ignores_the_clock():
         "attempts"]["t1"]["requests"] == 0
 
 
-def test_unknown_session_falls_back_to_the_window():
-    rows = [_req_with_session("r1", at="2026-11-04T09:05:00+00:00", session="sess-unknown", cost="0.10")]
+def test_concurrent_direct_and_review_sessions_do_not_belong_to_the_desktop_task():
+    rows = [_req_with_session(name, at="2026-11-04T09:05:00+00:00", session=name, cost="0.10")
+            for name in ("desktop", "direct", "review")]
     attempt = {**_attempt("t1", start=T0, end="2026-11-04T09:10:00+00:00"),
-               "agent_session_id": "sess-A"}
-    correlated = correlate_usage(rows, [attempt])
-    assert correlated["attempts"]["t1"]["requests"] == 1  # time window still applies
+               "agent_session_id": "desktop"}
+    correlated = correlate_usage(rows, [attempt], coverage_window=(0, 2_000_000_000))
+    window = correlated["attempts"]["t1"]
+    assert window["request_ids"] == ["desktop"]
+    assert window["cash_cost_usd"] == 0.10
+    assert correlated["unattributed"] == [
+        {"request_id": name, "reason": "session_mismatch"} for name in ("direct", "review")]
+    assert correlated["summary"]["session_mismatches"] == 2
+    assert economics_runs(correlated)[0]["cash_cost_usd"] is None
+
+
+def test_time_fallback_when_one_session_is_missing_never_breaks_a_tie():
+    row = _req_with_session("r", at="2026-11-04T09:05:00+00:00", session="external", cost="0.30")
+    legacy = _attempt("legacy", start=T0, end="2026-11-04T09:10:00+00:00")
+    known = {**legacy, "task_id": "known", "agent_session_id": "desktop"}
+    assert correlate_usage([row], [legacy])["summary"]["attributed"] == 1
+    assert correlate_usage([{**row, "session": None}], [known])["summary"]["attributed"] == 1
+    tied = correlate_usage([row], [legacy, known])
+    assert tied["summary"]["ambiguous"] == 1
+    assert tied["summary"]["attributed"] == 0
 
 
 def test_attempts_from_store_reads_the_session_id_from_the_completion_event():
@@ -421,9 +442,9 @@ def test_parse_credits_and_idempotent_multi_basis_task_settlement():
     csv_text = (
         HEADER.strip() + ",credits\n"
         + _row(
-            time="2026-11-04T09:02:00+00:00", agent="opencode", served_model="gpt-5",
+            time="2026-11-04T09:02:00+00:00", agent="opencode", served_model="gpt-5", provider="openai",
             input_tokens="1000", output_tokens="200", cost_usd="0.0", status="200",
-            request_id="req-cred-1", rejected="false", session="sess-oc",
+            request_id="req-cred-1", rejected="false", session="sess-oc", provider_account="test-account",
         ).strip() + ",1.5\n"
     )
     parsed = parse_usage_csv(csv_text)
@@ -458,6 +479,26 @@ def test_parse_credits_and_idempotent_multi_basis_task_settlement():
     assert settled["cost_basis"] == "credit_debit"
     assert settled["confirmed_zero"] is False
 
+    # The same row without verified export coverage is a reported subtotal.
+    partial = reconcile_task_settlements(store, parsed)["tasks"][t1.id]
+    assert partial["reported_credits_subtotal"] == 1.5
+    assert partial["credit_debit"] is None
+    assert partial["cost_basis"] != "credit_debit"
+    unpriced = dict(parsed[0], request_id="req-cred-2", reported_credits=None)
+    missing = reconcile_task_settlements(store, [*parsed, unpriced],
+                                         coverage_window=(0.0, 2_000_000_000.0))["tasks"][t1.id]
+    assert missing["reported_credits_subtotal"] == 1.5
+    assert missing["credit_debit"] is None
+    assert missing["confirmed_zero"] is False
+    for change in ({"account_id": None}, {"provider": None}, {"session": None}, {"request_id": None},
+                   {"provider": None, "account_id": None, "billing_class": "unknown"},
+                   {"request_id": "2026-11-04T09:02:00+00:00:gpt-5"}):
+        unverified = reconcile_task_settlements(store, [{**parsed[0], **change}],
+                                               coverage_window=(0, 2_000_000_000))["tasks"][t1.id]
+        assert unverified["reported_credits_subtotal"] == 1.5
+        assert unverified["credit_debit"] is None
+        assert not unverified["confirmed_zero"]
+
     # Multi-model task: each observation must be priced using its own model_id before summing.
     t2 = store.create_task(title="multi-model", executor_kind="opencode", binding_ref="gpt-5", repository="o/r")
     store.append_usage_observation(
@@ -486,11 +527,15 @@ def test_parse_credits_and_idempotent_multi_basis_task_settlement():
     store._conn.close()
 
 
-def test_read_cache_preserves_v2_billing_class_and_downgrades_v1(tmp_path):
+def test_old_cache_keeps_explicit_api_evidence_but_not_creator_as_payer(tmp_path):
     cache_file = tmp_path / "usage_cache.jsonl"
     v2_sub = dict(parse_usage_csv(_csv(SUBSCRIPTION_ROW))[0], normalization_version=2, request_id="r-v2")
+    v2_sub["account_id"] = v2_sub.pop("creator_id")
     v1_row = dict(v2_sub, normalization_version=1, request_id="r-v1")
-    cache_file.write_text(json.dumps(v2_sub) + "\n" + json.dumps(v1_row) + "\n", encoding="utf-8")
+    v2_api = dict(parse_usage_csv(_csv(PAYG_ROW))[0], normalization_version=2, request_id="r-api")
+    v2_api.pop("creator_id")
+    cache_file.write_text("".join(json.dumps(r) + "\n" for r in (v2_sub, v1_row, v2_api)), encoding="utf-8")
     loaded = {r["request_id"]: r for r in read_cache(cache_file)}
-    assert loaded["r-v2"]["billing_class"] == "subscription"
+    assert loaded["r-api"]["billing_class"] == "payg"
+    assert loaded["r-v2"]["billing_class"] == "unknown" and loaded["r-v2"]["account_id"] is None
     assert loaded["r-v1"]["billing_class"] == "unknown"

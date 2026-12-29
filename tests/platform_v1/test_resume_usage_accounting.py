@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from reverse_agent.platform_v1.codex_executor import (
     _deduct_prior_session_usage,
     codex_resume_decision,
@@ -219,3 +221,230 @@ def test_magpie_correlate_usage_disambiguates_resumed_session_by_time_window(tmp
     assert result["unattributed"] == []
     assert result["attempts"][t1]["request_ids"] == ["r1"]
     assert result["attempts"][t2]["request_ids"] == ["r2"]
+
+
+@pytest.mark.parametrize("direct", [False, True])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_resumed_host_does_not_rebook_the_first_attempt(tmp_path, monkeypatch, direct, reverse):
+    from reverse_agent.platform_v1.real_settlement import reconcile_task_usage_from_magpie
+    from test_magpie_reported_credit_receipts import _evidence, _opener, _wire
+
+    env = {"REVERSE_AGENT_MAGPIE": "1"}
+    previous = _wire("r1", 3)
+    current = _wire("r2", 4, cost=0.02, **{"in": 23, "out": 7})
+    store = _make_store(tmp_path)
+    try:
+        prior = _add_attempt(store, "original", session_id="sess-1",
+                             usage={"input": 11, "output": 3, "cache_read": 0})
+        if direct:
+            store.add_event(prior, event_type="EXECUTOR_FINISHED", title="stopped", metadata={"rid": "r1"})
+        _opener(monkeypatch, {"sess-1": [previous], "r1": [previous]})
+        first = reconcile_task_usage_from_magpie(store, store.get_task(prior), env=env)
+        assert first["requests"] == 1 and first["cost_micro_units"] == 10_000
+        receipt = _evidence(store, store.get_task(prior))
+    finally:
+        store._conn.close()
+
+    store = _make_store(tmp_path)
+    try:
+        second = _add_attempt(store, "resumed", session_id="sess-1", source_task_id=prior,
+                              completed=True, status="READY_FOR_REVIEW",
+                              usage={"input": 23, "output": 7, "cache_read": 0})
+        if direct:
+            store.add_event(second, event_type="EXECUTOR_COMPLETED", title="done", metadata={"request_ids": ["r2"]})
+        copies = [current, previous] if reverse else [previous, current]
+        _opener(monkeypatch, {"sess-1": copies, "r2": [current]})
+        result = reconcile_task_usage_from_magpie(store, store.get_task(second), env=env)
+        if direct:
+            assert result["requests"] == 1 and result["cost_micro_units"] == 20_000
+        else:
+            assert result["status"] == "incomplete"
+    finally:
+        store._conn.close()
+
+    store = _make_store(tmp_path)
+    try:
+        task = store.get_task(second)
+        repeated = reconcile_task_usage_from_magpie(store, task, env=env)
+        assert repeated["status"] == ("skipped" if direct else "incomplete")
+        assert _evidence(store, store.get_task(prior)) == receipt
+        if direct:
+            doc = _evidence(store, task)
+            assert [r["reported_credits"] for r in doc["receipts"]] == [4]
+            assert doc["official_debit"] is None
+        else:
+            assert [o.source_kind for o in store.list_usage_observations(second)] == ["native_summary"]
+            assert not [r for r in task.evidence_refs if r["category"] == "MagpieReportedCredits"]
+        rows = task_token_records(store)
+        assert [sum(r["tokens"][k] for r in rows) for k in ("input", "output")] == [34, 10]
+    finally:
+        store._conn.close()
+
+
+@pytest.mark.parametrize("sibling", [
+    {"request_id": "r2"}, {"rids": ["r2"]}, {"agent_session_id": "sess-1"},
+])
+def test_shared_request_or_unassigned_session_peer_never_proves_coverage(tmp_path, sibling):
+    from reverse_agent.model_access.magpie_usage import parse_usage_request
+    from reverse_agent.platform_v1.real_settlement import reconcile_task_usage_from_magpie
+    from test_magpie_reported_credit_receipts import _wire
+
+    store = _make_store(tmp_path)
+    try:
+        task = store.create_task(title="active", executor_kind="codex", binding_ref="b")
+        other = store.create_task(title="previous", executor_kind="codex", binding_ref="b")
+        store.add_event(other.id, event_type="EXECUTOR_RUNNING", title="prior", metadata=sibling)
+        store.add_event(task.id, event_type="EXECUTOR_COMPLETED", title="done",
+                        metadata={"agent_session_id": "sess-1", "request_ids": ["r2"]})
+        rows = [parse_usage_request(_wire("r1", 3)), parse_usage_request(_wire("r2", 4))]
+        assert reconcile_task_usage_from_magpie(store, task, usage_rows=rows)["status"] == "incomplete"
+        assert not store.list_usage_observations(task.id)
+    finally:
+        store._conn.close()
+
+
+def test_later_direct_rid_cannot_rebook_an_existing_session_receipt(tmp_path):
+    from reverse_agent.model_access.magpie_usage import parse_usage_request
+    from reverse_agent.platform_v1.real_settlement import reconcile_task_usage_from_magpie
+    from test_magpie_reported_credit_receipts import _wire
+
+    store = _make_store(tmp_path)
+    try:
+        row = parse_usage_request(_wire("r1", 3))
+        prior = _add_attempt(store, "previous", session_id="sess-1")
+        assert reconcile_task_usage_from_magpie(store, store.get_task(prior),
+                                                usage_rows=[row])["status"] == "reconciled"
+        later = store.create_task(title="new task", executor_kind="codex", binding_ref="b")
+        store.add_event(later.id, event_type="EXECUTOR_FINISHED", title="duplicate", metadata={"rid": "r1"})
+        # The later fetch doesn't return the old session, only the same RID.
+        assert reconcile_task_usage_from_magpie(store, later, usage_rows=[dict(row, session=None)])["status"] == "incomplete"
+        assert not store.list_usage_observations(later.id)
+    finally:
+        store._conn.close()
+
+
+@pytest.mark.parametrize("change", ["identity", "observation"])
+def test_identity_growth_while_reading_cannot_seal_a_partial_receipt(tmp_path, change):
+    from reverse_agent.model_access.magpie_usage import parse_usage_request
+    from reverse_agent.platform_v1.real_settlement import reconcile_task_usage_from_magpie
+    from test_magpie_reported_credit_receipts import _wire
+
+    store = _make_store(tmp_path)
+    try:
+        tid = _add_attempt(store, "alive", session_id="sess-1")
+        task = store.get_task(tid)
+        first = parse_usage_request(_wire("r1", 3))
+        second = parse_usage_request(_wire("r2", 4, session=None if change == "identity" else "sess-1"))
+
+        def read(*, base_url, query):
+            assert query == "sess-1"
+            if change == "identity":
+                store.add_event(tid, event_type="EXECUTOR_FINISHED", title="new request", metadata={"rid": "r2"})
+            else:
+                store.append_usage_observation(
+                    tid, observation_id="late", execution_id=task.execution_id, role="executor",
+                    model_id="fixture", provider_id="codex", source_kind="native_summary", source_id="local",
+                    status="PARTIAL", input_units=22, output_units=6)
+            return {"status": "ok", "complete": True, "rows": [first]}
+
+        result = reconcile_task_usage_from_magpie(store, task, usage_fetcher=read)
+        assert result["status"] == "incomplete"
+        assert [o.id for o in store.list_usage_observations(tid)] == ([] if change == "identity" else ["late"])
+        retry = reconcile_task_usage_from_magpie(store, task, usage_rows=[first, second])
+        assert retry["requests"] == 2 and retry["cost_micro_units"] == 20_000
+    finally:
+        store._conn.close()
+
+
+@pytest.mark.parametrize("direct", [True, False])
+def test_shared_session_is_not_counted_twice_in_an_account_interval(tmp_path, direct):
+    from reverse_agent.model_access.magpie_usage import parse_usage_request
+    from reverse_agent.platform_v1.autonomy import AutonomyService
+    from reverse_agent.platform_v1.capability_registry import CapabilityRegistry
+    from reverse_agent.platform_v1.control_store import PlatformControlStore
+    from reverse_agent.platform_v1.real_settlement import settle_account_interval_from_store
+    from test_magpie_reported_credit_receipts import _wire
+    from test_unattended_coordinator import _budget_window
+
+    store = _make_store(tmp_path)
+    try:
+        control = PlatformControlStore(store)
+        service = AutonomyService(control_store=control, capabilities=CapabilityRegistry())
+        window = _budget_window(service, policy_id="shared", max_tokens=100_000, reservation=20_000)
+        rows = []
+        for rid in ("r1", "r2"):
+            task = store.create_task(title=rid, executor_kind="codex", binding_ref="b")
+            control.claim_task(window_id=window.id, task_id=task.id, owner="o", lease_ms=60_000)
+            store.add_event(task.id, event_type="EXECUTOR_RUNNING", title="started",
+                            metadata={"agent_session_id": "sess-1", "request_ids": [rid] if direct else []})
+            rows.append(parse_usage_request(_wire(rid, 3)))
+        store._conn.execute("UPDATE platform_budget_reservations SET account_ref='pool'")
+        store._conn.commit()
+        before = dict(account_ref="pool", source="magpie", observed_at="2026-11-26T10:00:00Z",
+                      window="credits", credits_remaining=500, resets_at="2026-12-01T00:00:00Z")
+        after = dict(before, observed_at="2026-11-26T10:10:00Z", credits_remaining=494)
+        outcome = settle_account_interval_from_store(store, before=before, after=after, magpie_rows=rows,
+                                                     account_ref="pool", window_id=window.id)
+        if direct:
+            assert [task["requests"] for task in outcome["tasks"]] == [1, 1]
+            assert outcome["dimensions"]["task_token_usage"]["tokens"]["input"] == 22
+        else:
+            assert not outcome["tasks"]
+        assert outcome["unattributed_residual_credits"] is None
+    finally:
+        store._conn.close()
+
+
+@pytest.mark.parametrize("identity", ["session", "rid"])
+def test_account_interval_uses_one_snapshot_across_two_real_connections(tmp_path, identity):
+    from reverse_agent.model_access.magpie_usage import parse_usage_request
+    from reverse_agent.platform_v1.autonomy import AutonomyService
+    from reverse_agent.platform_v1.capability_registry import CapabilityRegistry
+    from reverse_agent.platform_v1.control_store import PlatformControlStore
+    from reverse_agent.platform_v1.real_settlement import settle_account_interval_from_store
+    from test_magpie_reported_credit_receipts import _wire
+    from test_unattended_coordinator import _budget_window
+
+    reader = _make_store(tmp_path)
+    writer = _make_store(tmp_path)
+    try:
+        control = PlatformControlStore(reader)
+        service = AutonomyService(control_store=control, capabilities=CapabilityRegistry())
+        window = _budget_window(service, policy_id="concurrent", max_tokens=100_000, reservation=20_000)
+        a, b = [reader.create_task(title=t, executor_kind="codex", binding_ref="b") for t in ("A", "B")]
+        for task in (a, b):
+            control.claim_task(window_id=window.id, task_id=task.id, owner="o", lease_ms=60_000)
+        reader._conn.execute("UPDATE platform_budget_reservations SET account_ref='pool'")
+        metadata = {"agent_session_id": "sess-1"} if identity == "session" else {"request_id": "r1"}
+        reader.add_event(a.id, event_type="EXECUTOR_RUNNING", title="first", metadata=metadata)
+        row = parse_usage_request(_wire("r1", 3, session=metadata.get("agent_session_id")))
+        start = dict(account_ref="pool", source="magpie", observed_at="2026-11-26T10:00:00Z",
+                     window="credits", credits_remaining=500, resets_at="2026-12-01T00:00:00Z")
+
+        def report():
+            end = dict(start, observed_at="2026-11-26T10:10:00Z", credits_remaining=497)
+            return settle_account_interval_from_store(reader, before=start, after=end, magpie_rows=[row],
+                                                      account_ref="pool", window_id=window.id)
+
+        before = report()
+        assert [t["requests"] for t in before["tasks"]] == [1]
+        inserted = []
+
+        def advance_writer(sql):
+            if "FROM task_evidence" in sql and not inserted:
+                writer.add_event(b.id, event_type="EXECUTOR_RUNNING", title="late", metadata=metadata)
+                inserted.append(True)
+
+        reader._conn.set_trace_callback(advance_writer)
+        try:
+            during = report()
+        finally:
+            reader._conn.set_trace_callback(None)
+        assert inserted == [True]
+        assert during == before
+        assert during["dimensions"]["task_token_usage"]["tokens"]["input"] == 11
+        after = report()
+        assert not after["tasks"] and after["unattributed_residual_credits"] is None
+    finally:
+        reader._conn.close()
+        writer._conn.close()

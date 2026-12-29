@@ -21,11 +21,40 @@ function costText(cost: ResourceOverview["equivalentCost"]): string {
 }
 
 /**
+ * Display-layer deduplication only: never mutates or deletes real bindings
+ * stored on the host. Collapses duplicate (executorId, modelId) rows within a
+ * single connection, preferring a usable binding and then the highest sample
+ * count, while reporting how many bindings were folded into the row.
+ */
+function deduplicateBindings(
+  bindings: ResourceBinding[],
+): Array<{ binding: ResourceBinding; duplicateCount: number }> {
+  const byKey = new Map<string, { binding: ResourceBinding; duplicateCount: number }>();
+  for (const binding of bindings) {
+    const key = `${binding.executorId}\u0000${binding.modelId}`;
+    const existing = byKey.get(key);
+    if (!existing) {
+      byKey.set(key, { binding, duplicateCount: 1 });
+      continue;
+    }
+    const existingSamples = classifyEvidence(existing.binding.observed).samples;
+    const candidateSamples = classifyEvidence(binding.observed).samples;
+    const preferCandidate =
+      (!existing.binding.usable && binding.usable) ||
+      (existing.binding.usable === binding.usable && candidateSamples > existingSamples);
+    byKey.set(key, {
+      binding: preferCandidate ? binding : existing.binding,
+      duplicateCount: existing.duplicateCount + 1,
+    });
+  }
+  return [...byKey.values()];
+}
+
+/**
  * The model and routing catalog (#1269, deliverables C and E).
  *
- * It is a read-only view of what the host can actually dispatch to: the
- * executor, the model id, whether the route is usable now, the host's own
- * outcome observation and the usage it recorded.
+ * It reports binding readiness and historical observations. Readiness is not
+ * a quota, account entitlement, or per-task admission verdict.
  *
  * Show sample counts, without treating raw outcomes as calibrated tiers.
  */
@@ -42,10 +71,10 @@ export function ModelCatalog() {
       <header className="flex flex-wrap items-start justify-between gap-2">
         <div className="min-w-0">
           <h2 id="model-catalog-heading" className="text-sm font-semibold text-ra-text">
-            可用模型目录
+            模型绑定目录
           </h2>
           <p className="mt-1 max-w-2xl text-xs leading-5 text-ra-text-secondary">
-            下面是主机当前可以派发的模型，以及它自己观测到的执行结果。
+            这里列出主机已配置的模型绑定及其历史执行结果。
             这里仅列出原始执行结果，不能据此推断不同任务类型的能力分级，
             所以这里不显示任何能力评分。
           </p>
@@ -67,7 +96,7 @@ export function ModelCatalog() {
 
       {overview && overview.resources.length === 0 && (
         <p className="mt-3 text-sm text-ra-text-tertiary" data-testid="model-catalog-empty">
-          主机还没有报告任何连接，所以没有可派发的模型。
+          主机还没有报告任何连接，暂无模型绑定。
         </p>
       )}
 
@@ -89,7 +118,7 @@ export function ModelCatalog() {
               </p>
             ) : (
               <ul className="mt-1 flex flex-col gap-1">
-                {resource.bindings.map((binding) => {
+                {deduplicateBindings(resource.bindings).map(({ binding, duplicateCount }) => {
                   const evidence = classifyEvidence(binding.observed);
                   return (
                     <li
@@ -111,8 +140,17 @@ export function ModelCatalog() {
                             binding.usable ? "text-ra-accent" : "text-ra-text-tertiary",
                           )}
                         >
-                          {binding.usable ? "可派发" : "暂不可派发"}
+                          {binding.usable ? "绑定就绪" : "绑定未就绪"}
                         </span>
+                        {duplicateCount > 1 && (
+                          <span
+                            data-testid={`catalog-duplicate-count-${binding.bindingId}`}
+                            title="主机上存在多条相同执行器与模型的绑定；此处仅做展示去重，未修改真实绑定。"
+                            className="text-xs text-ra-text-tertiary"
+                          >
+                            （已合并 {duplicateCount} 条重复绑定）
+                          </span>
+                        )}
                         <span
                           data-testid={`catalog-evidence-${binding.bindingId}`}
                           className="ml-auto text-xs text-ra-text-secondary"

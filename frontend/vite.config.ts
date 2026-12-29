@@ -3,14 +3,16 @@ import { defineConfig } from "vite";
 import { configDefaults } from "vitest/config";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
+import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { resolve, dirname } from "node:path";
 
-const __dirname = dirname(fileURLToPath(import.meta.url));
+const __dirname = realpathSync(dirname(fileURLToPath(import.meta.url)));
 
 export default defineConfig(({ mode }) => {
   const isMock = mode === "mock";
   return {
+    root: __dirname,
     base: "/",
     plugins: [react(), tailwindcss()],
     resolve: {

@@ -33,6 +33,27 @@ describe("titles", () => {
     expect(goalTitle(goal({ title: "完善无人值守多 Agent 平台" }))).toBe("完善无人值守多 Agent 平台");
   });
 
+  it("localizes only recognizable generated titles and preserves ordinary source text", () => {
+    expect(goalTitle(goal({ title: "jev-demo-rounds round 2" }))).toBe("JEV 科研第 2 轮 · demo-rounds");
+    expect(goalTitle(goal({ title: "Competitive radar triage abc123" }))).toBe("开源项目情报筛选 · abc123");
+    expect(goalTitle(goal({ title: "Fix empty state for saved drafts" }))).toBe("Fix empty state for saved drafts");
+    const title = "You are working in a Python repository (the current directory). ## Task [Review a change]";
+    const objective = "You are working in a Python repository (the current directory).\n\n## Task [Review a change]\nVerify outputs.";
+    expect(goalTitle(goal({ title, objective }))).toBe("Review a change");
+    expect(goalTitle(goal({ title, objective }), 80, "核对报告格式")).toBe("核对报告格式");
+    expect(goalTitle(goal({ title: "Inspect a repository", objective }))).toBe("Inspect a repository");
+  });
+
+  it.each(["Tasks and responsibilities", "Taskforce handbook"])(
+    "does not treat the ordinary heading %s as a Task title",
+    (heading) => {
+      const title = "You are working in a Python repository (the current directory).";
+      const objective = `${title}\n\n## ${heading}\nVerify outputs.`;
+      expect(goalTitle(goal({ title, objective }))).toBe(title);
+      expect(goalTitle(goal({ title, objective: `${objective}\n## Task：最终验收` }))).toBe("最终验收");
+    },
+  );
+
   it("finds the issue from the objective or the title", () => {
     expect(issueRef(goal())).toEqual({ number: 1488, url: "https://github.com/dddd2024/Nerelan/issues/1488" });
     expect(issueRef(goal({ objective: "free text" }))?.number).toBe(1488);
@@ -82,7 +103,7 @@ describe("goal state", () => {
 describe("review findings on #1493", () => {
   it("calls a PR opened only when one was", () => {
     const ready = (publication?: unknown) => goalState(goal({ status: "COMPLETED", task_links: [link("READY_FOR_REVIEW", { publication } as Partial<PlatformGoalTaskLink>)] }));
-    expect(ready({ status: "PUSHED", pr_number: 0 }).detail).toBe("执行完成，等你审查结果");
+    expect(ready({ status: "PUSHED", pr_number: 0 }).detail).toBe("请打开任务，查看改动和检查结果");
     expect(ready({ status: "COMPLETE", pr_number: 77 }).detail).toBe("已开 Draft PR，等你审查");
   });
 
@@ -117,4 +138,10 @@ describe("activity in plain words", () => {
     expect(tidyDetail("bash python -m pytest -q tests/x.py")).toBe("python -m pytest -q tests/x.py");
     expect(tidyDetail("cat /tmp/data/task_workspaces/task-abc/src/a.ts")).toBe("cat src/a.ts");
   });
+});
+
+
+it("explains the standard step after the stored goal title and step number", () => {
+  expect(stepTitle("[核对报告] T001 Analyze, implement, and verify the goal\n\nInspect...")).toBe("完成修改并检查结果");
+  expect(stepTitle("Analyze, implement, and verify the goal")).toBe("完成修改并检查结果");
 });

@@ -7,18 +7,22 @@ import { taskCopy, type UiLocale } from "@/lib/ui-locale";
  * developer audits keep exact access (#1200). Gates are unchanged: anything
  * short of host-bound VERIFIED still renders as a non-success.
  */
-export function FunctionalValidationView({ evidence, executor, locale }: { evidence: unknown; executor?: string; locale?: UiLocale }) {
+export function FunctionalValidationView({ evidence, executor, locale, localProject, executionStopped }: {
+  evidence: unknown; executor?: string; locale?: UiLocale; localProject?: boolean; executionStopped?: boolean;
+}) {
   const proof = normalizeFunctionalValidation(evidence, executor);
   const copy = taskCopy(locale).functional;
-  const label = functionalStatusLabel(proof.status, locale);
-  const body = proof.status === "VERIFIED" ? copy.verifiedBody
+  // Saving a local version and verifying the requested behavior are distinct.
+  const needsTrial = localProject && proof.status === "UNVERIFIED" && !proof.contract_digest && !proof.checks?.length;
+  const label = needsTrial ? copy.localTitle : functionalStatusLabel(proof.status, locale);
+  const body = needsTrial ? copy.localBody : proof.status === "VERIFIED" ? copy.verifiedBody
     : proof.status === "FIXTURE_VERIFIED" ? copy.fixtureBody
       : proof.status === "FAILED" ? copy.failedBody : copy.missingBody;
-  // Only point at an operation the product actually offers (choosing checks in
-  // the goal plan); otherwise say plainly that results are pending.
-  const next = proof.status === "VERIFIED" ? undefined
+  // A stopped run cannot approve a plan or wait for new proof. Keep concrete check failures actionable.
+  const next = needsTrial ? copy.localNext : proof.status === "VERIFIED" ? undefined
     : proof.status === "FAILED" ? copy.nextFixFailure
-      : proof.contract_digest ? copy.nextWait : copy.nextChooseChecks;
+      : executionStopped ? undefined
+        : proof.contract_digest ? copy.nextWait : copy.nextChooseChecks;
   return <section aria-label={copy.sectionLabel} className="mt-3 space-y-2 rounded-xl border border-ra-border p-3 text-sm">
     <p className="font-medium">{label}</p>
     <p className="text-xs text-ra-text-secondary">{body}</p>
@@ -29,6 +33,9 @@ export function FunctionalValidationView({ evidence, executor, locale }: { evide
       <p className="mt-2 text-ra-text-secondary">{copy.proofPolicy}</p>
       {proof.checks?.length ? <ul className="mt-2 space-y-2">{proof.checks.map((check, index) => <li key={`${index}:${check.profile_id}:${check.working_directory}`} className="break-words text-xs">
         <span>{FUNCTIONAL_PROFILES[check.profile_id]} · {check.working_directory}</span>
+        {check.targets?.length ? <ul className="font-mono break-all text-ra-text-secondary">
+          {check.targets.map((target) => <li key={target}>{target}</li>)}
+        </ul> : null}
         <p>{copy.exitCode(check.exit_code === undefined ? copy.unknown : String(check.exit_code))}{check.timed_out ? copy.timedOut : ""}</p>
         {check.test_report ? <p>{copy.reportCounts(check.test_report.tests, check.test_report.passed, check.test_report.failed, check.test_report.skipped)}</p> : <p>{copy.reportMissing}</p>}
       </li>)}</ul> : null}

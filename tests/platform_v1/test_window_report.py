@@ -418,8 +418,8 @@ def test_local_delivery_and_advisory_review_findings_count_as_accepted_deliverie
     store._conn.execute("UPDATE tasks SET status='COMPLETED' WHERE id=?", (t_loc.id,))
     store._conn.execute("UPDATE platform_goals SET status='COMPLETED' WHERE id=?", (g_local.id,))
     control.link_goal_task(g_local.id, goal_revision=1, plan_task_id="implement", task_id=t_loc.id, dependencies=(), seq=1)
-    store.add_evidence(
-        t_loc.id, category="LocalDelivery", label=f"nerelan/{g_local.id}", value="a" * 40,
+    _legacy_delivery(store,
+        t_loc.id, label=f"nerelan/{g_local.id}", value="a" * 40,
         status="DELIVERED", detail=json.dumps({"goal_id": g_local.id, "task_id": t_loc.id, "commit_sha": "a" * 40}),
     )
 
@@ -490,8 +490,8 @@ def test_agent_planner_usage_is_persisted_and_included_in_accepted_delivery_cost
         store._conn.execute("UPDATE tasks SET status='COMPLETED' WHERE id=?", (task.id,))
         store._conn.execute("UPDATE platform_goals SET status='COMPLETED' WHERE id=?", (goal_id,))
         control.link_goal_task(goal_id, goal_revision=1, plan_task_id="T001", task_id=task.id, dependencies=(), seq=1)
-        store.add_evidence(
-            task.id, category="LocalDelivery", label=f"nerelan/{goal_id}", value="a" * 40,
+        _legacy_delivery(store,
+            task.id, label=f"nerelan/{goal_id}", value="a" * 40,
             status="DELIVERED", detail=json.dumps({"goal_id": goal_id, "task_id": task.id, "commit_sha": "a" * 40}),
         )
         store.append_usage_observation(
@@ -686,8 +686,8 @@ def test_agent_planner_unsettled_attempt_and_error_redaction_hold_lifecycle_inva
     store._conn.execute("UPDATE tasks SET status='COMPLETED' WHERE id=?", (task.id,))
     store._conn.execute("UPDATE platform_goals SET status='COMPLETED' WHERE id=?", (g_repro.id,))
     control.link_goal_task(g_repro.id, goal_revision=1, plan_task_id="T001", task_id=task.id, dependencies=(), seq=1)
-    store.add_evidence(
-        task.id, category="LocalDelivery", label=f"nerelan/{g_repro.id}", value="a" * 40,
+    _legacy_delivery(store,
+        task.id, label=f"nerelan/{g_repro.id}", value="a" * 40,
         status="DELIVERED", detail=json.dumps({"goal_id": g_repro.id, "task_id": task.id, "commit_sha": "a" * 40}),
     )
     store.append_usage_observation(
@@ -729,3 +729,329 @@ def test_agent_planner_unsettled_attempt_and_error_redaction_hold_lifecycle_inva
             assert locked_row["cost_equivalent_tokens"] is None
     finally:
         store._conn = real_conn
+
+
+@pytest.mark.parametrize(
+    "source_kind,status,input_units,price,expected_coverage,expected_cash",
+    [
+        ("assistant_message", "OBSERVED", 168, 0, "unknown", None),
+        ("step_finish", "OBSERVED", 168, 0, "unknown", None),
+        ("assistant_message", "OBSERVED", 168, None, "unknown", None),
+        ("assistant_message", "PARTIAL", None, 0, "unknown", None),
+        ("assistant_message", "OBSERVED", 0, 0, "observed", 0),
+        ("assistant_message", "OBSERVED", 168, 90, "observed", 90),
+        ("assistant_message", "PARTIAL", 168, 90, "partial", None),
+    ],
+)
+def test_accepted_delivery_cash_coverage_does_not_treat_unpriced_local_zero_as_exact(
+    tmp_path, source_kind, status, input_units, price, expected_coverage, expected_cash
+):
+    store, control, window, goal, task_id = _completed_task_window(tmp_path)
+    task = store.get_task(task_id)
+    store._conn.execute("UPDATE tasks SET status='READY_FOR_REVIEW' WHERE id=?", (task_id,))
+    store._conn.execute(
+        "INSERT INTO platform_landing_state (identity, repository, goal_id, pr_number, head_sha, "
+        "review_round, phase, next_attempt_ms) VALUES ('cash-fixture', ?, ?, 99, ?, 1, 'COMPLETE', 0)",
+        (goal.repository, goal.id, "c" * 40),
+    )
+    store.append_usage_observation(
+        task_id, observation_id="legacy-or-priced", execution_id=task.execution_id, role="executor",
+        model_id="fixture", provider_id="fixture", source_kind=source_kind,
+        source_id="fixed-receipt", status=status, input_units=input_units,
+        output_units=0, reasoning_units=0, cache_read_units=0, cache_write_units=0,
+        cost_micro_units=price,
+    )
+    report = build_report(control, store, window.id)
+    delivery, = report["accepted_delivery_costs"]
+    assert (delivery["cost_coverage"], delivery["cost_micro_units"]) == (expected_coverage, expected_cash)
+    assert delivery["measured_cost_micro_units"] == (90 if price == 90 else expected_cash)
+    assert report["cost_per_accepted_delivery"]["avg_cost_micro_units_per_delivery"] == expected_cash
+    assert store.list_usage_observations(task_id)[0].cost_micro_units == price
+    assert delivery["measured_tokens"] == (input_units or 0)
+
+
+def test_accepted_delivery_cash_keeps_explicit_priced_gateway_zero(tmp_path):
+    from reverse_agent.model_access.magpie_usage import parse_usage_request
+    from reverse_agent.platform_v1.real_settlement import reconcile_task_usage_from_magpie
+
+    store, control, window, goal, task_id = _completed_task_window(tmp_path)
+    task = store.get_task(task_id)
+    store._conn.execute("UPDATE tasks SET status='READY_FOR_REVIEW' WHERE id=?", (task_id,))
+    store._conn.execute(
+        "INSERT INTO platform_landing_state (identity, repository, goal_id, pr_number, head_sha, "
+        "review_round, phase, next_attempt_ms) VALUES ('cash-fixture', ?, ?, 99, ?, 1, 'COMPLETE', 0)",
+        (goal.repository, goal.id, "c" * 40),
+    )
+    store.add_event(task_id, event_type="EXECUTOR_COMPLETED", title="Synthetic request",
+                    metadata={"request_id": "same-exact-request"})
+    receipt = parse_usage_request({
+        "rid": "same-exact-request", "providerAccount": "fixture-account", "model": "fixture",
+        "t": "2026-12-14T00:00:00Z", "priced": True, "cost": 0,
+        "in": 20, "out": 40, "reasoning": 8, "cache_read": 100, "cache_write": 0, "cache_write_1h": 0,
+    })
+    settlement = reconcile_task_usage_from_magpie(store, task, usage_rows=[receipt])
+    assert settlement["status"] == "reconciled"
+    assert settlement["requests"] == 1
+    assert settlement["cost_micro_units"] == 0
+    report = build_report(control, store, window.id)
+    delivery, = report["accepted_delivery_costs"]
+    assert (delivery["usage_coverage"], delivery["total_tokens"]) == ("observed", 168)
+    assert (delivery["cost_coverage"], delivery["cost_micro_units"]) == ("observed", 0)
+    assert report["cost_per_accepted_delivery"]["avg_cost_micro_units_per_delivery"] == 0
+
+
+@pytest.mark.parametrize("case", ["partial", "observed", "only-overlap", "late", "separate", "mixed"])
+def test_window_uses_only_attributable_observations(tmp_path, case):
+    store, control, window, goal, tid = _completed_task_window(tmp_path)
+    store._conn.execute("UPDATE tasks SET status='READY_FOR_REVIEW' WHERE id=?", (tid,))
+    store._conn.execute(
+        "INSERT INTO platform_landing_state (identity, repository, goal_id, pr_number, head_sha, "
+        "review_round, phase, next_attempt_ms) VALUES ('overlap', ?, ?, 99, ?, 1, 'COMPLETE', 0)",
+        (goal.repository, goal.id, "c" * 40),
+    )
+
+    def add(source, role, execution, units, price, status="OBSERVED"):
+        store.append_usage_observation(
+            tid, observation_id=source + execution, execution_id=execution, role=role,
+            model_id="fixture", provider_id="fixture", source_kind=source, source_id=source + execution,
+            status=status, input_units=units, output_units=20 if units == 100 else 10,
+            cache_read_units=20 if units == 100 else 0, cache_write_units=0 if status == "OBSERVED" else None,
+            reasoning_units=0 if status == "OBSERVED" else None, cost_micro_units=price,
+        )
+
+    add("native_summary", "executor", "first", 100, None if case == "partial" else 4000,
+        "PARTIAL" if case == "partial" else "OBSERVED")
+    add("magpie_measured", "executor", "second" if case == "separate" else "first", 100, 5000)
+    if case != "only-overlap":
+        add("assistant_message", "reviewer", "first", 10, 2000)
+    if case == "mixed":
+        add("native_summary", "executor", "third", 100, 4000)
+    # In the late case the gateway row was appended after the window claim ended.
+    store._conn.execute(
+        "UPDATE task_usage_observations SET window_id=? WHERE task_id=? AND (? OR source_kind!='magpie_measured')",
+        (window.id, tid, case != "late"),
+    )
+    original = store.list_usage_observations(tid)
+    settled = control.get_window(window.id)
+    changes = store._conn.total_changes
+    report = build_report(control, store, window.id)
+    assert store.list_usage_observations(tid) == original and store._conn.total_changes == changes
+    assert report["window"]["observed_token_units"] == settled.observed_token_units
+    assert report["window"]["observed_cost_micro_units"] == settled.observed_cost_micro_units
+    delivery, = report["accepted_delivery_costs"]
+    summary = report["cost_per_accepted_delivery"]
+    binding = report["bindings"][""]
+    if case == "separate":
+        assert delivery["total_tokens"] == report["window"]["raw_token_units"] == binding["total_tokens"] == 300
+        assert delivery["cost_equivalent_tokens"] == binding["cost_equivalent_tokens"] == 264
+        assert summary["avg_cost_micro_units_per_delivery"] == 11000
+        return
+
+    expected, cash, cache = {"only-overlap": (None, None, None), "mixed": (160, 6000, 20)}.get(case, (20, 2000, 0))
+    assert delivery["measured_tokens"] == summary["avg_measured_tokens_per_delivery"] == expected
+    assert delivery["measured_cost_micro_units"] == cash
+    assert delivery["cache_read_tokens"] == cache
+    assert delivery["usage_coverage"] == delivery["cost_coverage"] == ("unknown" if expected is None else "partial")
+    assert delivery["total_tokens"] is delivery["cost_equivalent_tokens"] is delivery["cost_micro_units"] is None
+    assert summary["avg_tokens_per_delivery"] is summary["avg_cost_micro_units_per_delivery"] is None
+    assert summary["avg_cost_equivalent_per_delivery"] is None
+    assert binding["total_tokens"] is binding["cost_equivalent_tokens"] is report["window"]["raw_token_units"] is None
+    assert report["window"]["measured_raw_token_units"] == binding["measured_tokens"] == expected
+    assert report["window"]["unreconciled_observation_count"] == (1 if case == "late" else 2)
+    assert all(value is None for value in report["window"]["raw_token_counters"].values())
+    assert "UNRECONCILED" in render_markdown(report)
+
+
+def _opencode_delivery_window(tmp_path, single):
+    store, control, window, goal, tid = _completed_task_window(tmp_path)
+    store._conn.execute(
+        "UPDATE tasks SET status='READY_FOR_REVIEW', executor_kind='opencode', orchestration_mode=? WHERE id=?",
+        ("single" if single else "sequential_team", tid))
+    store._conn.execute(
+        "INSERT INTO platform_landing_state (identity,repository,goal_id,pr_number,head_sha,review_round,phase,next_attempt_ms)"
+        " VALUES ('sample',?,?,99,?,1,'COMPLETE',0)", (goal.repository, goal.id, "c" * 40))
+    return store, control, window, store.get_task(tid)
+
+
+@pytest.mark.parametrize("case", ["team", "single", "independent", "steps", "unmarked", "partial", "mismatch",
+                                  "late", "another_epoch", "matching_price", "conflicting_price",
+                                  "late_local", "late_message", "late_both", "legacy_proxy_zero", "partial_prices"])
+def test_opencode_and_gateway_are_not_additive_in_runs_or_delivery_reports(tmp_path, case):
+    from reverse_agent.model_access.magpie_usage import parse_usage_request
+    from reverse_agent.platform_v1.real_settlement import reconcile_task_usage_from_magpie
+    from reverse_agent.platform_v1.run_read_model import RunReadModel
+    from tests.platform_v1.test_magpie_reported_credit_receipts import _wire
+
+    single = case in {"single", "independent", "steps", "late_message", "late_both"}
+    store, control, window, task = _opencode_delivery_window(tmp_path, single)
+    tid = task.id
+
+    def add(role, amount, source="assistant_message", suffix="", price=None):
+        key = f"msg-{role}{suffix}"
+        store.append_usage_observation(
+            tid, observation_id=key, execution_id=task.execution_id, role=role, model_id="gpt-5", provider_id="fixture",
+            source_kind=source, source_id=key, status="OBSERVED", input_units=amount, output_units=0,
+            cache_read_units=0, cache_write_units=0, reasoning_units=0, cost_micro_units=price)
+
+    roles = [("executor", 100_000)] if single else [("planner", 10_000), ("coder", 30_000), ("reviewer", 20_000)]
+    gateway = []
+    for role, amount in roles:
+        rid, session = f"rid-{role}", f"session-{role}"
+        meta = {"agent_session_id": session, "request_ids": [rid]}
+        store.add_event(tid, event_type="EXECUTOR_COMPLETED", title="receipt", metadata=meta)
+        if case != "unmarked":
+            store.add_event(tid, event_type="EXECUTOR_FINISHED", title="role",
+                            metadata=dict(meta, role=role, execution_id=task.execution_id))
+        if case not in {"matching_price", "conflicting_price", "late_local", "late_message", "late_both",
+                        "legacy_proxy_zero"}:
+            add(role, amount, price=10_000 if case == "partial_prices" and role == "planner" else None)
+        if case != "partial" or role != "reviewer":
+            wire = _wire(rid, 1, session=session, model="gpt-5", **{"in": amount, "out": int(case == "mismatch")})
+            gateway.append(parse_usage_request(wire))
+    if case == "independent":
+        add("reviewer", 20_000, suffix="-external", price=900)
+    if case in {"steps", "late_message", "late_both"}:
+        add("executor", 100_000, "step_finish", ":part")
+    if case not in {"steps", "late_message"}:
+        assert reconcile_task_usage_from_magpie(store, task, usage_rows=gateway)["status"] == "reconciled"
+    if case in {"matching_price", "conflicting_price", "legacy_proxy_zero"}:
+        # Local observations can arrive after gateway reconciliation.
+        for role, amount in roles:
+            add(role, amount, price={"matching_price": 10_000, "conflicting_price": 1000, "legacy_proxy_zero": 0}[case])
+    store._conn.execute(
+        "UPDATE task_usage_observations SET window_id=? WHERE task_id=? AND (? OR source_kind!='magpie_measured')",
+        (window.id, tid, case != "late"))
+    if case in {"late_local", "late_message", "late_both"}:
+        # The claim is already closed, so a late observation has no window.
+        for role, amount in roles:
+            add(role, amount)
+    if case == "another_epoch":
+        store._conn.execute(
+            "UPDATE task_usage_observations SET claim_epoch=2 WHERE task_id=? AND source_kind='magpie_measured'", (tid,))
+    raw = store.list_usage_observations(tid)
+    before = store._conn.total_changes
+    model = RunReadModel(store=store, control_store=control)
+    detail = model.run_detail(tid)
+    usage = detail["usage"]
+    assert usage == model.list_runs()["runs"][0]["usage"]
+    report = build_report(control, store, window.id)
+    delivery, = report["accepted_delivery_costs"]
+    assert store.list_usage_observations(tid) == raw and store._conn.total_changes == before
+    assert store.usage_summary(tid)["total_token_units"] == sum(r.input_units + r.output_units for r in raw)
+    expected = 120_000 if case == "independent" else 100_000 if single else 60_000
+    assert delivery["measured_tokens"] == expected
+    if case in {"unmarked", "partial", "mismatch", "another_epoch", "conflicting_price"}:
+        assert usage["total_token_units"] is usage["cost_micro_units"] is None
+        assert detail["usage_evidence"]["state"] == "USAGE_UNRECONCILED"
+        sources = {item["source"]: item["usage"] for item in usage["unreconciled_sources"]}
+        assert sources["other"]["total_token_units"] == expected
+        assert sources["magpie_measured"]["total_token_units"] == sum(
+            r.input_units + r.output_units for r in raw) - expected
+        assert report["window"]["raw_token_units"] is delivery["total_tokens"] is delivery["cost_micro_units"] is None
+        assert report["window"]["measured_raw_token_units"] == expected
+        assert delivery["usage_coverage"] == "partial"
+    else:
+        assert usage["total_token_units"] == report["window"]["raw_token_units"] == delivery["total_tokens"] == expected
+        assert report["cost_per_accepted_delivery"]["avg_tokens_per_delivery"] == expected
+        assert {r["role"] for r in usage["per_role"]} == {r.role for r in raw if r.source_kind != "magpie_measured"}
+        if case == "matching_price":
+            assert usage["cost_micro_units"] == delivery["measured_cost_micro_units"] == 30_000
+            assert usage["cost_coverage"] == delivery["cost_coverage"] == "observed"
+        elif case not in {"steps", "late_message"}:
+            # Keep the positive gateway amount once without pricing missing roles as zero.
+            subtotal = len(gateway) * 10_000 + (900 if case == "independent" else 0)
+            assert usage["cost_micro_units"] == delivery["measured_cost_micro_units"] == subtotal
+            assert usage["cost_coverage"] == delivery["cost_coverage"] == "partial"
+            assert delivery["cost_micro_units"] is None
+            assert report["cost_per_accepted_delivery"]["avg_cost_micro_units_per_delivery"] is None
+
+
+@pytest.mark.parametrize("parts", [[(120, .007)], [(50, .004), (70, .003)]])
+@pytest.mark.parametrize("message_price,gateway_price,epoch,expected", [
+    (0, None, None, "partial"), (.003, None, None, "unknown"), (.007, None, None, "observed"),
+    (.003, .003, None, "split"), (0, .007, None, "partial"), (0, .003, None, "split"),
+    (.007, .007, None, "observed"), (.007, .007, 0, "split"), (.007, .007, 2, "split"),
+])
+def test_late_message_keeps_step_price_and_claim_evidence(tmp_path, parts, message_price, gateway_price, epoch, expected):
+    import json
+    from reverse_agent.model_access.magpie_usage import parse_usage_request
+    from reverse_agent.platform_v1.opencode_evidence import _extract_usage_observations, _persist_usage_observations
+    from reverse_agent.platform_v1.real_settlement import reconcile_task_usage_from_magpie
+    from reverse_agent.platform_v1.run_read_model import RunReadModel
+    from tests.platform_v1.test_magpie_reported_credit_receipts import _wire
+
+    store, control, window, task = _opencode_delivery_window(tmp_path, True)
+    tid = task.id
+
+    def write(units, **fields):
+        fields["tokens"] = {"input": units, "output": 0, "cache": {"read": 0, "write": 0}, "reasoning": 0}
+        observations = _extract_usage_observations(json.dumps(fields), task_id=tid, execution_id=task.execution_id,
+                                                   role="executor", fallback_model_id="gpt-5")
+        _persist_usage_observations(store, tid, observations)
+
+    if gateway_price is not None:
+        store.add_event(tid, event_type="EXECUTOR_FINISHED", title="finished",
+                        metadata=dict(agent_session_id="s", request_ids=["r"], role="executor",
+                                      execution_id=task.execution_id))
+        wire = _wire("r", 1, session="s", model="gpt-5", cost=gateway_price, **{"in": 120, "out": 0})
+        assert reconcile_task_usage_from_magpie(store, task, usage_rows=[parse_usage_request(wire)])["requests"] == 1
+    for i, (tokens, fee) in enumerate(parts):
+        write(tokens, type="step-finish", id=f"p{i}", messageID="m1", cost=fee)
+    store._conn.execute("UPDATE task_usage_observations SET window_id=?, claim_epoch=1 WHERE task_id=?", (window.id, tid))
+    if epoch is not None:
+        store._conn.execute("UPDATE task_usage_observations SET claim_epoch=2 WHERE source_kind='magpie_measured'")
+    write(120, role="assistant", id="m1", cost=message_price)
+    if epoch:
+        store._conn.execute("UPDATE task_usage_observations SET window_id=?, claim_epoch=? "
+                            "WHERE source_kind='assistant_message'", (window.id, epoch))
+    raw = store.list_usage_observations(tid)
+    before = store._conn.total_changes
+    usage = RunReadModel(store=store, control_store=control).run_detail(tid)["usage"]
+    report = build_report(control, store, window.id)
+    delivery, = report["accepted_delivery_costs"]
+    assert store.list_usage_observations(tid) == raw and store._conn.total_changes == before
+    assert delivery["measured_tokens"] == 120
+    if expected == "split":
+        assert usage["total_token_units"] is delivery["total_tokens"] is report["window"]["raw_token_units"] is None
+        assert delivery["cost_micro_units"] is usage["cost_micro_units"] is None
+        assert report["window"]["measured_raw_token_units"] == 120
+    else:
+        assert usage["total_token_units"] == delivery["total_tokens"] == report["window"]["raw_token_units"] == 120
+        assert usage["cost_coverage"] == delivery["cost_coverage"] == expected
+        assert delivery["measured_cost_micro_units"] == (None if expected == "unknown" else 7000)
+        assert delivery["cost_micro_units"] == (7000 if expected == "observed" else None)
+        if expected != "unknown":
+            assert usage["cost_micro_units"] == 7000
+
+
+@pytest.mark.parametrize("status,units", [("PARTIAL", 12), ("OBSERVED", 0)])
+def test_unfinished_or_contradictory_message_cannot_complete_a_known_step(tmp_path, status, units):
+    from reverse_agent.platform_v1.run_read_model import RunReadModel
+
+    store, control, window, _, tid = _completed_task_window(tmp_path)
+    for kind, key, state, amount in [("step_finish", "m:part", "OBSERVED", 12),
+                                      ("assistant_message", "m", status, units)]:
+        store.append_usage_observation(
+            tid, observation_id=key, execution_id="exec", role="executor", model_id="gpt-5", provider_id="openai",
+            source_kind=kind, source_id=key, status=state, input_units=amount, output_units=0,
+            reasoning_units=0, cache_read_units=0, cache_write_units=0)
+    store._conn.execute("UPDATE task_usage_observations SET window_id=? WHERE task_id=?", (window.id, tid))
+    usage = RunReadModel(store=store, control_store=control).run_detail(tid)["usage"]
+    assert usage["total_token_units"] == 12 and usage["status"] == "USAGE_UNKNOWN"
+    assert usage["unknown_observation_count"] == 1
+    assert store.usage_summary(tid)["total_token_units"] == 12 + units
+    report = build_report(control, store, window.id)
+    assert report["window"]["raw_token_units"] is None
+    assert report["window"]["measured_raw_token_units"] == 12
+
+
+def _legacy_delivery(store, task_id, *, label, value, status, detail):
+    """Load a pre-intent receipt without using the generic writer."""
+    # These positive report fixtures represent full historical receipts.
+    import json
+    manifest = json.loads(detail)
+    manifest.update(repository=store.get_task(task_id).repository, base_sha="b" * 40, branch=label)
+    detail = json.dumps(manifest)
+    store._conn.execute(
+        "INSERT INTO task_evidence (id,task_id,category,label,value,status,detail,raw_json_digest) "
+        "VALUES (?,?,'LocalDelivery',?,?,?,?,'')", ("legacy-" + task_id, task_id, label, value, status, detail))

@@ -1,5 +1,5 @@
 import { MagpieSettingsEditor } from "@/components/magpie-settings";
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Plus, Settings } from "lucide-react";
 import { Link } from "react-router";
 import { ConnectionBindingEditor, executorManagedAuth, externalSessionStatusLabel } from "@/components/connection-binding-editor";
@@ -31,8 +31,11 @@ import { ResourceOverview } from "@/components/resource-overview";
 import { SettingsMigrationStatus } from "@/components/settings-migration-status";
 import { BindingList } from "@/components/binding-list";
 import { ModelCatalog } from "@/components/model-catalog";
+import { ExecutorStatusPanel } from "@/components/executor-status-panel";
+import { usePlatformStatus } from "@/hooks/use-platform";
 
 type EditorView = "connection" | "binding";
+const SAVED = { connection: "连接已保存", binding: "绑定已保存" };
 
 /* "all" is the legacy single page kept for direct embedding and its tests.
    The routed subpages narrow it: resources own connections and accounts,
@@ -48,6 +51,37 @@ const SECTION_HEADINGS: Record<SettingsSection, string> = {
 };
 
 export function SettingsPage({ section = "all" }: { section?: SettingsSection }) {
+  if (section === "resources") return <AssistantSettings />;
+  return <ManualSettings section={section} />;
+}
+
+function AssistantSettings() {
+  const statusQuery = usePlatformStatus();
+  const status = statusQuery.data?.desktop_assistants;
+  if (statusQuery.isPending) return <p role="status" className="p-5">正在查看本机助手…</p>;
+  if (!status || !Object.keys(status).length) return <ManualSettings section="resources" />;
+  return (
+    <main data-testid="settings-page" className="h-full overflow-auto bg-ra-workspace px-5 py-6">
+      <div className="mx-auto max-w-2xl">
+        <Link to="/settings" className={NOTE_LINK}>← 返回设置</Link>
+        <div className="mt-5">
+          <h1 className="text-xl font-semibold text-ra-text">本机 AI 助手</h1>
+          <p className="mt-2 text-sm leading-6 text-ra-text-secondary">
+            这里集中显示各执行器的真实检测状态；首页只展示当前可用的执行器。无需在这里输入密码或密钥。
+          </p>
+        </div>
+        <ExecutorStatusPanel className="my-5" />
+        <Link to="/" className={NOTE_LINK}>回首页选择助手</Link>
+        <details className="mt-8">
+          <summary className="cursor-pointer text-sm text-ra-text-secondary">其他服务和手动设置</summary>
+          <ManualSettings section="resources" embedded />
+        </details>
+      </div>
+    </main>
+  );
+}
+
+function ManualSettings({ section, embedded = false }: { section: SettingsSection; embedded?: boolean }) {
   const lockedView: EditorView | null =
     section === "resources" ? "connection" : section === "models" ? "binding" : null;
   /* The model section is a read-only catalog: the host still stores
@@ -114,10 +148,11 @@ export function SettingsPage({ section = "all" }: { section?: SettingsSection })
     [bindings, selectedBindId],
   );
 
+  // Both saves refresh the list and reselect the saved item before the editor is ready.
+  const saving = connectionsMutation.isPending || bindingsMutation.isPending;
   const busy =
-    connectionsMutation.isPending ||
+    saving ||
     deleteConnMutation.isPending ||
-    bindingsMutation.isPending ||
     deleteBindingMutation.isPending ||
     testConnectionMutation.isPending;
 
@@ -152,7 +187,7 @@ export function SettingsPage({ section = "all" }: { section?: SettingsSection })
       setCreating(false);
       setSelectedConnId(saved.connectionId);
       setConnProbeResult(null);
-      setStatus("连接已保存");
+      setStatus(SAVED.connection);
     } catch (cause) {
       setError(errorMessage(cause));
       throw cause;
@@ -173,6 +208,10 @@ export function SettingsPage({ section = "all" }: { section?: SettingsSection })
       setError(errorMessage(cause));
     }
   }
+
+  const handlePickedModelCleared = useCallback(() => {
+    setStatus(current => current === SAVED.binding ? null : current);
+  }, []);
 
   async function handleConnectionModelsFetch(connectionId: string) {
     return listConnectionModelsMutation.mutateAsync(connectionId);
@@ -276,7 +315,7 @@ export function SettingsPage({ section = "all" }: { section?: SettingsSection })
       const saved = await bindingsMutation.mutateAsync(input);
       setCreating(false);
       setSelectedBindId(saved.bindingId);
-      setStatus("绑定已保存");
+      setStatus(SAVED.binding);
     } catch (cause) {
       setError(errorMessage(cause));
     }
@@ -315,10 +354,11 @@ export function SettingsPage({ section = "all" }: { section?: SettingsSection })
   }
 
   const editorBusy = busy || accountAuthPending;
+  const Container = embedded ? "section" : "main";
 
   return (
-    <main
-      data-testid="settings-page"
+    <Container
+      data-testid={embedded ? "manual-settings" : "settings-page"}
       className={cn(
         "h-full overflow-auto bg-ra-workspace px-4 py-4 custom-scrollbar",
         "lg:px-7 lg:py-7",
@@ -333,7 +373,7 @@ export function SettingsPage({ section = "all" }: { section?: SettingsSection })
        * as if it were de-emphasised metadata.
        */}
       <div className="mx-auto flex w-full max-w-5xl flex-col gap-4">
-        {section !== "all" ? (
+        {section !== "all" && !embedded ? (
           <Link to="/settings" className="self-start text-sm text-ra-text-tertiary hover:text-ra-text hover:underline focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent">
             ← 返回设置
           </Link>
@@ -348,14 +388,14 @@ export function SettingsPage({ section = "all" }: { section?: SettingsSection })
             </div>
             <p className="mt-2 max-w-2xl text-sm leading-6 text-ra-text-secondary">
               {section === "models"
-                ? "主机当前可以派发的模型，以及它自己观测到的执行结果。手动编辑绑定在「高级配置」里。"
+                ? "查看主机已配置的模型绑定，以及历史执行观测。"
                 : executors.some((executor) => executor.executorId === "codex" || executor.executorId === "claude_code")
                 ? "管理 Model Control 连接与 OpenCode / Codex / Claude Code 绑定；ChatGPT 与 Claude 账号由各自 CLI 持久登录。"
                 : "管理 Model Control 连接与 OpenCode 绑定。"}API Key 仅通过模型控制服务传输，
               不写入浏览器存储。
             </p>
           </div>
-          <div className="flex shrink-0 flex-wrap gap-2">
+          <fieldset disabled={saving} className="flex min-w-0 shrink-0 flex-wrap gap-2">
             {showLegacyEditor && lockedView !== "binding" ? <button
               type="button"
               onClick={() => switchView("connection")}
@@ -384,7 +424,7 @@ export function SettingsPage({ section = "all" }: { section?: SettingsSection })
               <Plus className="h-4 w-4" aria-hidden="true" />
               新建绑定
             </button> : null}
-          </div>
+          </fieldset>
         </header>
 
         <p
@@ -432,11 +472,16 @@ export function SettingsPage({ section = "all" }: { section?: SettingsSection })
         )}
 
         {section === "all" ? <ThemeSelector /> : null}
+        {!embedded && (section === "resources" || section === "models") ? <ExecutorStatusPanel /> : null}
 
         {showLegacyEditor ? (
-        <div
+        <fieldset
+          disabled={saving}
+          onChange={(event) => {
+            if (status === SAVED[view] && event.target instanceof HTMLElement && event.target.closest("form")) setStatus(null);
+          }}
           data-testid="settings-model-access-layout"
-          className="grid min-h-0 grid-cols-1 items-start gap-5 lg:grid-cols-[224px_minmax(0,1fr)]"
+          className="grid min-h-0 min-w-0 grid-cols-1 items-start gap-5 lg:grid-cols-[224px_minmax(0,1fr)]"
         >
           <aside
             data-testid="settings-model-access-index"
@@ -446,18 +491,27 @@ export function SettingsPage({ section = "all" }: { section?: SettingsSection })
             <h2 className="px-2 text-xs font-semibold text-ra-text-tertiary">
               连接
             </h2>
-            {(connectionsQuery.isLoading || executorsQuery.isLoading) && (
-              <p className="px-2 py-2 text-sm text-ra-text-tertiary">正在加载…</p>
-            )}
             {connectionsQuery.isError ? (
-              <p
+              <div
                 data-testid="settings-connections-error"
                 role="alert"
-                className="px-2 py-2 text-sm text-ra-status-error"
+                className="flex flex-col items-start gap-1 px-2 py-2 text-sm text-ra-status-error"
               >
-                无法读取连接：{errorMessage(connectionsQuery.error)}
+                <span>无法读取连接：{errorMessage(connectionsQuery.error)}</span>
+                <button
+                  type="button"
+                  data-testid="settings-connections-retry"
+                  onClick={() => void connectionsQuery.refetch()}
+                  className="inline-flex min-h-6 items-center rounded text-xs font-medium text-ra-accent underline underline-offset-2 hover:text-ra-accent-hover focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent"
+                >
+                  重试
+                </button>
+              </div>
+            ) : connectionsQuery.isLoading && connections.length === 0 ? (
+              <p data-testid="settings-connections-loading" role="status" className="px-2 py-2 text-sm text-ra-text-tertiary">
+                正在加载连接…
               </p>
-            ) : connections.length === 0 && !connectionsQuery.isLoading ? (
+            ) : connections.length === 0 ? (
               <p className="px-2 py-2 text-sm text-ra-text-tertiary">
                 还没有连接。
               </p>
@@ -514,14 +568,26 @@ export function SettingsPage({ section = "all" }: { section?: SettingsSection })
               绑定
             </h2>
             {bindingsQuery.isError ? (
-              <p
+              <div
                 data-testid="settings-bindings-error"
                 role="alert"
-                className="px-2 py-2 text-sm text-ra-status-error"
+                className="flex flex-col items-start gap-1 px-2 py-2 text-sm text-ra-status-error"
               >
-                无法读取绑定：{errorMessage(bindingsQuery.error)}
+                <span>无法读取绑定：{errorMessage(bindingsQuery.error)}</span>
+                <button
+                  type="button"
+                  data-testid="settings-bindings-retry"
+                  onClick={() => void bindingsQuery.refetch()}
+                  className="inline-flex min-h-6 items-center rounded text-xs font-medium text-ra-accent underline underline-offset-2 hover:text-ra-accent-hover focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent"
+                >
+                  重试
+                </button>
+              </div>
+            ) : bindingsQuery.isLoading && bindings.length === 0 ? (
+              <p data-testid="settings-bindings-loading" role="status" className="px-2 py-2 text-sm text-ra-text-tertiary">
+                正在加载绑定…
               </p>
-            ) : bindings.length === 0 && !bindingsQuery.isLoading ? (
+            ) : bindings.length === 0 ? (
               <p className="px-2 py-2 text-sm text-ra-text-tertiary">
                 还没有绑定。
               </p>
@@ -551,6 +617,7 @@ export function SettingsPage({ section = "all" }: { section?: SettingsSection })
             busy={editorBusy}
             onConnectionSave={handleConnectionSave}
             onBindingSave={handleBindingSave}
+            onPickedModelCleared={handlePickedModelCleared}
             onConnectionDelete={handleConnectionDelete}
             onBindingDelete={handleBindingDelete}
             onConnectionTest={handleConnectionTest}
@@ -566,17 +633,22 @@ export function SettingsPage({ section = "all" }: { section?: SettingsSection })
             onAccountAuthCancel={handleAccountAuthCancel}
             onAccountAuthLogout={handleAccountAuthLogout}
           />
-        </div>
+        </fieldset>
         ) : null}
         {section === "resources" || section === "advanced" ? (
-          <SettingsMigrationStatus connections={connections} connectionsFailed={connectionsQuery.isError} />
+          <SettingsMigrationStatus
+            connections={connections}
+            connectionsFailed={connectionsQuery.isError}
+            connectionsLoading={connectionsQuery.isLoading}
+            onRetryConnections={() => void connectionsQuery.refetch()}
+          />
         ) : null}
         {section === "models" ? <ModelCatalog /> : null}
         {section === "all" || section === "resources" ? <MagpieSettingsEditor /> : null}
         {section === "all" ? <ResourceOverview /> : null}
         {section === "all" ? <AgentTeamEditor bindings={bindings} /> : null}
       </div>
-    </main>
+    </Container>
   );
 }
 
@@ -595,11 +667,11 @@ function SectionNote({ section }: { section: SettingsSection }) {
   if (section === "models") {
     return (
       <p data-testid="settings-section-note" className="max-w-3xl text-sm leading-6 text-ra-text-secondary">
-        这里显示主机当前可派发的模型和它自己的观测结果。绑定仍然保存在主机上，
-        但手工新建或编辑绑定是兼容性维护工作，放在
-        <Link to="/settings/advanced" className={NOTE_LINK}>高级配置</Link>里。
+        绑定就绪不代表当前账户有额度。可<Link to="/accounts" className={NOTE_LINK}>查看账户额度</Link>；
+        具体任务仍需通过派发检查。手工编辑绑定请打开
+        <Link to="/settings/advanced" className={NOTE_LINK}>高级配置</Link>。
         连接和账号登录在<Link to="/settings/resources" className={NOTE_LINK}>AI 资源与账号</Link>中管理。
-        某一次任务实际使用的模型以运行记录为准，这里不做推断。
+        某一次任务实际使用的模型以运行记录为准。
       </p>
     );
   }

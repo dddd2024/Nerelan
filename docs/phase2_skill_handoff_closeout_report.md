@@ -1,3 +1,5 @@
+> Archived historical evidence. All process instructions below are retired. See [AGENTS.md](../AGENTS.md).
+
 # Phase 2 Skill Handoff Closeout Report
 
 Date: 2026-05-24
