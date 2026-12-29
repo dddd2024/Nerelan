@@ -94,9 +94,17 @@ class NativeGoalAdmission:
         if not self._lock.acquire(blocking=False):
             raise TaskStoreError("native_admission_in_progress")
         try:
+            host = self._host
+            # Accounting of a positively published, expired strict native run is
+            # separate from the next consent. Never change a selected UNKNOWN snapshot.
+            if (unknown_claims_sha256 is None and self._identity is not None
+                    and native_owner_identity.interactive_owner() == self._identity):
+                goal = host._control_store.get_goal(goal_id)
+                if goal.status == "PLANNED" and not goal.window_id:
+                    from .native_success_recovery import recover_expired_native_success
+                    recover_expired_native_success(host._control_store, host._task_workspace_root(), self._identity)
             self._nonce = secrets.token_bytes(32)
             deadline = time.monotonic() + 30
-            host = self._host
             now = datetime.now(timezone.utc)
             # Times are fixed BEFORE showing consent; dialog time spends the window.
             payload = {"window_id": "native-" + secrets.token_hex(16),

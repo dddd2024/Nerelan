@@ -22,6 +22,29 @@ def _make_store(tmp_path) -> TaskStore:
     return TaskStore(db_path=str(tmp_path / "tasks.sqlite3"))
 
 
+def test_logon_client_status_exposes_only_reopen_fields(tmp_path, monkeypatch):
+    import json
+
+    monkeypatch.chdir(tmp_path)
+    target = tmp_path / ".platform_v1_runtime" / "Nerelan-client-status.json"
+    view = dict(client_reopen_id="a" * 32, task_api_url="http://127.0.0.1:18766",
+                model_control_url="http://127.0.0.1:18765", client_ui_enabled=True, client_ui_ready=True,
+                client_process_pid=123, client_process_start_filetime="321", client_process_executable="node.exe")
+    metadata = dict(view, relay_url="excluded", client_other="excluded", planning_sha="excluded")
+    publish = trusted_host_module._publish_launcher_client_status
+    monkeypatch.delenv("REVERSE_AGENT_TASK_DB_DIR", raising=False)
+    publish(metadata)
+    assert not target.exists()
+    monkeypatch.setenv("REVERSE_AGENT_TASK_DB_DIR", str(tmp_path / "separate-store"))
+    publish(dict(metadata, client_reopen_id=""))
+    assert not target.exists()
+    publish(metadata)
+    assert json.loads(target.read_text()) == view
+    publish(dict(metadata, client_process_pid=None, client_ui_ready=False))
+    assert json.loads(target.read_text()) == dict(view, client_process_pid=None, client_ui_ready=False)
+    assert not (tmp_path / "separate-store").exists()
+
+
 def test_owned_thread_wait_returns_immediately_without_threads() -> None:
     class Host:
         _threads: list[threading.Thread] = []
