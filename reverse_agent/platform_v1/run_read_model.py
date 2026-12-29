@@ -24,6 +24,7 @@ STALE_AFTER_SECONDS = 600
 
 BACKEND_STATUS_TO_FRONTEND_STATE: dict[str, str] = {
     "QUEUED": "WAITING_FOR_OWNER",
+    "QUOTA_WAIT": "QUOTA_WAIT",
     "PREPARING_WORKSPACE": "RUNNING",
     "RUNNING": "RUNNING",
     "RUNNING_FIXTURE": "RUNNING",
@@ -560,7 +561,7 @@ def _liveness(
         state = "TERMINAL"
     elif status == "VALIDATING":
         state = "VALIDATING"
-    elif status in {"QUEUED", "PREPARING_WORKSPACE"}:
+    elif status in {"QUEUED", "PREPARING_WORKSPACE", "QUOTA_WAIT"}:
         state = "WAITING"
     elif status == "INTERRUPTED":
         state = "STALE"
