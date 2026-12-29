@@ -236,6 +236,17 @@ def test_synthetic_timestamp_key_never_certifies_a_debit_or_free_work(zero_attem
         assert result["reported_credits_subtotal"] == credits
 
 
+def test_unversioned_timestamp_row_survives_refresh_but_does_not_certify_cost(tmp_path):
+    path = tmp_path / "cache.jsonl"
+    row = dict(_native(""), request_id="2026-11-04T12:00:00Z:gpt-5", billing_class="subscription")
+    row.pop("normalization_version")
+    path.write_text(json.dumps(row) + "\n", encoding="utf-8")
+    merge_into_cache([_native("resp_peer", session="peer")], path=path)
+    old, = [r for r in read_cache(path) if r["session"] == "desktop"]
+    assert old["billing_class"] == "unknown"
+    assert cost_basis_values(old)["quota_opportunity_units"] is None
+
+
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("split", [False, True])
 def test_modern_same_session_evidence_is_not_a_legacy_alias(tmp_path, zero_attempt, reverse, split):
@@ -276,6 +287,30 @@ def test_later_matching_response_resolves_an_uncertain_legacy_row(tmp_path):
     assert merge_into_cache([b], path=path) == 0
     assert read_cache(path) == [a, b]
     assert cost_facts(read_cache(path)) == cost_facts([old, a, b])
+
+
+@pytest.mark.parametrize("older,newer", [(None, None), ("desktop", None), (None, "desktop")])
+@pytest.mark.parametrize("legacy", [True, False])
+def test_missing_session_overlap_stays_unknown_across_refresh(tmp_path, older, newer, legacy):
+    response = dict(_native("resp_latest"), session=newer, provider="openai", account_id="acct_x",
+                    billing_class="subscription", reported_cost_usd=0.1)
+    weak = dict(response, session=older, response_ref=None)
+    if legacy:
+        weak.update(normalization_version=3, request_id=weak["time"] + ":gpt-5")
+    for index, rows in enumerate(([weak, response], [response, weak])):
+        path = tmp_path / f"cache-{index}.jsonl"
+        merge_into_cache(rows[:1], path=path)
+        merge_into_cache(rows[1:], path=path)
+        assert merge_into_cache(rows, path=path) == 0
+        for data in (rows, read_cache(path)):
+            totals = cost_facts(data)["totals"]
+            assert totals["quota_value_usd"] == 0.1
+            assert totals["unknown_cost"] == 1
+            assert totals["requests"] == 2
+            result = correlate_usage(data, attempts("desktop"), coverage_window=(0, 2_000_000_000))
+            assert result["summary"]["attributed"] == 1
+            assert result["unattributed"][0]["reason"] == "conflicting_usage"
+            assert economics_runs(result)[0]["quota_opportunity_units"] is None
 
 
 @pytest.mark.parametrize("reverse", [False, True])

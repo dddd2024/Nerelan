@@ -295,9 +295,11 @@ def _reported_request_id(row: Mapping[str, Any]) -> str | None:
     return rid.strip()
 
 
-def _local_key(row: Mapping[str, Any]) -> str:
+def _local_key(row: Mapping[str, Any], *, include_session: bool = True) -> str:
     # Cache overlap only. This value never leaves the index as a request ID.
-    fields = ("time", "agent", "session", "served_model", "provider", "account_id", "tokens")
+    fields = ("time", "agent", "served_model", "provider", "account_id", "tokens")
+    if include_session:
+        fields += ("session",)
     return json.dumps([row.get(k) for k in fields], sort_keys=True)
 
 
@@ -307,6 +309,11 @@ def _legacy_key(row: Mapping[str, Any]) -> bool:
     prefix = f"{row.get('time')}:"
     return (type(version) is int and 1 <= version <= 3 and isinstance(rid, str)
             and rid.startswith(prefix) and rid[len(prefix):].strip() == (row.get("served_model") or ""))
+
+
+def _known_session(row: Mapping[str, Any]) -> str | None:
+    session = row.get("session")
+    return session if isinstance(session, str) and session.strip() else None
 
 
 def _same_charge(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
@@ -330,7 +337,7 @@ def _index_requests(rows: Iterable[Mapping[str, Any]], *, for_storage: bool = Fa
             key = ("request", rid)
         elif isinstance(ref, str) and ref:
             key = ("response", ref)
-        elif row.get("time") and row.get("normalization_version"):
+        elif row.get("time") and (row.get("normalization_version") or row.get("request_id")):
             key = ("legacy" if _legacy_key(row) else "local", _local_key(row))
         else:
             anonymous.append(row)
@@ -341,26 +348,36 @@ def _index_requests(rows: Iterable[Mapping[str, Any]], *, for_storage: bool = Fa
             # A disagreement must survive cache reopen in either input order.
             indexed[key] = _conflict(previous)
 
+    kinds = {kind for kind, _ in indexed}
+    if "legacy" not in kinds and (for_storage or not {"response", "local"} <= kinds):
+        return indexed, anonymous
+
     # Only supersede a matching old timestamp key. An ID-less row from a
     # modern export may be a separate call even if every counter matches.
-    uncertain = set()
+    overlaps: dict[tuple[str, str], set[str | None]] = {}
     for (kind, _), row in list(indexed.items()):
-        if kind not in {"response", "local"} or not row.get("session"):
+        if kind not in {"response", "local"}:
             continue
-        key = _local_key(row)
-        legacy = ("legacy", key)
-        if legacy in indexed:
-            if _same_charge(indexed[legacy], row):
-                del indexed[legacy]
-            else:
-                uncertain.add(legacy)
-        if kind == "response" and ("local", key) in indexed:
-            uncertain.add(("local", key))
+        session = _known_session(row)
+        legacy = ("legacy", _local_key(row))
+        if session and legacy in indexed and _same_charge(indexed[legacy], row):
+            del indexed[legacy]
+        if not for_storage:
+            scope = _local_key(row, include_session=False)
+            overlaps.setdefault(("legacy", scope), set()).add(session)
+            if kind == "response":
+                overlaps.setdefault(("local", scope), set()).add(session)
     # Hide possible overlaps from every consumer, but preserve their original
-    # fields for a later refresh that may identify the matching response.
-    if not for_storage:
-        for key in uncertain.intersection(indexed):
-            indexed[key] = _conflict(indexed[key])
+    # fields for a later refresh. Only two known, different sessions rule out
+    # an overlap. Missing identity never confirms that both charges apply.
+    if overlaps:
+        for key, row in indexed.items():
+            if key[0] not in {"legacy", "local"}:
+                continue
+            sessions = overlaps.get((key[0], _local_key(row, include_session=False)))
+            session = _known_session(row)
+            if sessions and (None in sessions or not session or session in sessions):
+                indexed[key] = _conflict(row)
     return indexed, anonymous
 
 
