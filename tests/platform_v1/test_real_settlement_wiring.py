@@ -470,7 +470,8 @@ def test_mixed_role_budget_respects_gateway_coverage_and_independent_review(tmp_
 
 @pytest.mark.parametrize("owner_window", [False, True])
 @pytest.mark.parametrize("case", ["complete", "cleanup", "missing_role", "external", "no_price", "all_priced",
-                                  "single_full", "single_missing", "single_priced", "single_low"])
+                                  "single_full", "single_missing", "single_priced", "single_low",
+                                  "single_higher_step", "single_lower_step", "external_higher_step"])
 def test_known_role_cost_still_bounds_an_unpriced_gateway_total(tmp_path, owner_window, case):
     from reverse_agent.model_access.magpie_usage import parse_usage_request
     from reverse_agent.platform_v1.opencode_evidence import _extract_usage_observations, _persist_usage_observations
@@ -483,7 +484,7 @@ def test_known_role_cost_still_bounds_an_unpriced_gateway_total(tmp_path, owner_
         win = _budget_window(service, policy_id="amount", max_tokens=200_000, reservation=50_000)
         store._conn.execute("UPDATE platform_autonomous_windows SET max_cost_micro_units=15000, "
                             "per_task_cost_reservation=5000 WHERE id=?", (win.id,))
-        external = case == "external"
+        external = case in {"external", "external_higher_step"}
         single = case.startswith("single_")
         task = store.create_task(title="limit", binding_ref="gpt-5", executor_kind="opencode",
                                  orchestration_mode="single" if external or single else "sequential_team")
@@ -495,6 +496,15 @@ def test_known_role_cost_still_bounds_an_unpriced_gateway_total(tmp_path, owner_
         def write(role, quantity, fee):
             event = dict(role="assistant", id="msg-"+role, cost=fee,
                          tokens=dict(input=quantity, output=0, cache=dict(read=0, write=0), reasoning=0))
+            if ((case in {"single_higher_step", "single_lower_step"} and role == "planner")
+                    or (case == "external_higher_step" and role == "reviewer")):
+                step = dict(type="step-finish", id="part", messageID=event["id"], tokens=event["tokens"],
+                            cost=.003 if case == "single_lower_step" else .020)
+                _persist_usage_observations(store, task.id, _extract_usage_observations(
+                    json.dumps(step), task_id=task.id, execution_id=task.execution_id,
+                    role="executor" if single else role, fallback_model_id="gpt-5"))
+                if case == "single_higher_step":
+                    event["cost"] = .003
             _persist_usage_observations(store, task.id, _extract_usage_observations(
                 json.dumps(event), task_id=task.id, execution_id=task.execution_id,
                 role="executor" if single else role, fallback_model_id="gpt-5"))
@@ -541,7 +551,7 @@ def test_known_role_cost_still_bounds_an_unpriced_gateway_total(tmp_path, owner_
         assert json.loads(row["settlement_json"])["cost_units"] is None
         budget = control.window_budget_summary(win.id)
         if owner_window:
-            expected = {"external": 22_000, "no_price": 5000}.get(case, 20_000)
+            expected = {"external": 22_000, "external_higher_step": 40_000, "no_price": 5000}.get(case, 20_000)
             assert after.observed_token_units == 60_000 and after.observed_cost_micro_units == expected
             assert budget["remaining_cost_micro_units"] == max(0, 15_000 - expected)
             if expected >= 15_000:

@@ -3273,7 +3273,7 @@ class PlatformControlStore(LandingStoreMixin, SecondaryEntitiesStoreMixin):
                     measured = [r for r in independent.rows if r.id not in independent.unresolved]
                     extra_tokens += sum(cost_equivalent_units(vars(r), unknown_as_zero=True) or 0 for r in measured)
                     extra_cost += sum(r.cost_micro_units or 0 for r in measured)
-                extra_cost += independent.partial_fees
+                extra_cost += independent.partial_fees + independent.step_price_excess
 
             # Price coverage is independent of token coverage. Keep the known
             # local floor even if all counts agree and the gateway is unpriced.
@@ -3283,7 +3283,7 @@ class PlatformControlStore(LandingStoreMixin, SecondaryEntitiesStoreMixin):
             gateway_units = sum(cost_equivalent_units(r, unknown_as_zero=True) or 0 for r in meters)
             if unpriced_single and local_units <= gateway_units:
                 continue
-            local_cost = sum(r.cost_micro_units or 0 for r in known) + subtotal.partial_fees
+            local_cost = sum(r.cost_micro_units or 0 for r in known) + subtotal.partial_fees + subtotal.step_price_excess
             extra_cost += max(0, local_cost - sum(r["cost_micro_units"] or 0 for r in meters))
             if (roles and same_claim and not view.unresolved and not view.disputed_prices
                     and all(r.role in roles for r in details)):
