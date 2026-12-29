@@ -3267,6 +3267,13 @@ class PlatformControlStore(LandingStoreMixin, SecondaryEntitiesStoreMixin):
                     extra_tokens += sum(cost_equivalent_units(vars(r), unknown_as_zero=True) or 0 for r in measured)
                     extra_cost += sum(r.cost_micro_units or 0 for r in measured)
                 extra_cost += independent.partial_fees
+
+            # Price coverage is independent of token coverage. Keep the known
+            # local floor even if all counts agree and the gateway is unpriced.
+            subtotal = self.task_store.select_report_usage(details)
+            known = [r for r in subtotal.rows if r.id not in subtotal.unresolved]
+            local_cost = sum(r.cost_micro_units or 0 for r in known) + subtotal.partial_fees
+            extra_cost += max(0, local_cost - sum(r["cost_micro_units"] or 0 for r in meters))
             if (roles and same_claim and not view.unresolved and not view.disputed_prices
                     and all(r.role in roles for r in details)):
                 continue
@@ -3277,13 +3284,9 @@ class PlatformControlStore(LandingStoreMixin, SecondaryEntitiesStoreMixin):
             selected = [dict(r, status="UNKNOWN") if r["id"] in ids else r for r in selected]
             # The existing Owner fallback uses the larger of the reservation
             # and known work. Take the larger subtotal, never add both meters.
-            subtotal = self.task_store.select_report_usage(details)
-            known = [r for r in subtotal.rows if r.id not in subtotal.unresolved]
             local_units = sum(cost_equivalent_units(vars(r), unknown_as_zero=True) or 0 for r in known)
             gateway_units = sum(cost_equivalent_units(r, unknown_as_zero=True) or 0 for r in meters)
-            local_cost = sum(r.cost_micro_units or 0 for r in known) + subtotal.partial_fees
             extra_tokens += max(0, local_units - gateway_units)
-            extra_cost += max(0, local_cost - sum(r["cost_micro_units"] or 0 for r in meters))
         return selected, extra_tokens, extra_cost
 
     def _finalize_task_claim(
