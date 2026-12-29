@@ -40,8 +40,10 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+from decimal import Decimal
 from typing import Any, Iterable, Mapping
 
+from .magpie_usage import sum_price_estimates
 from .quota_forecast import parse_time
 
 _PROVIDER_SOURCES = frozenset({"magpie", "official", "cli", "claude_rate_limit_event"})
@@ -263,26 +265,25 @@ def reconcile_account_interval(
             return _refused("overlapping_reservation", before, after, unattributed_request_rows, tasks,
                             other_reservations, credit_conversion)
 
-    delta = round(prior - latest, 6)
+    # A plan's credit units need not coincide with integer micro-USD.
+    delta = float(Decimal(str(prior)) - Decimal(str(latest)))
     mine = [task for task in tasks if task.get("account_ref") == account]
     foreign = len(tasks) - len(mine)
     identity_bound = [task for task in mine if task.get("coverage") == "identity_bound"]
     aggregate_only = [task for task in mine if task.get("coverage") != "identity_bound"]
-    attributed_usd: float | None = 0.0 if identity_bound else None
-    all_priced = True
+    prices = []
     rows = []
     for task in identity_bound:
         tokens = task.get("tokens") if isinstance(task.get("tokens"), Mapping) else {}
         cost = _number(task.get("cost_usd"))
         if task.get("priced") is True and cost is not None:
-            attributed_usd = None if attributed_usd is None else round(attributed_usd + cost, 6)
-        else:
-            all_priced = False
-            attributed_usd = None
+            prices.append(cost)
         rows.append({"task_id": _text(task.get("task_id")), "coverage": "identity_bound",
                      "requests": _number(task.get("requests")),
                      "tokens": {name: _number(tokens.get(name)) for name in _TOKEN_FIELDS},
                      "estimated_cost_usd": cost if task.get("priced") is True else None})
+    all_priced = len(prices) == len(identity_bound)
+    attributed_usd = sum_price_estimates(prices) if prices and all_priced else None
     # Item 4: token completeness comes from the six bucket observations
     # themselves. Pricing and session identity never fabricate a token count: a
     # missing bucket stays unknown while every known counter remains usable.
@@ -320,8 +321,11 @@ def reconcile_account_interval(
         # sign (positive unattributed credits or a negative over-coverage
         # signal) and the account delta/token dimensions stay independently
         # observed. Nothing here turns an estimate into a provider debit.
-        residual = round(delta - attributed_usd * conversion_rate, 6)
-        residual_completeness = "ESTIMATED"
+        difference = Decimal(str(delta)) - Decimal(str(attributed_usd)) * Decimal(str(conversion_rate))
+        residual = float(difference)
+        if not math.isfinite(residual) or (difference and not residual):
+            residual = None
+        residual_completeness = "ESTIMATED" if residual is not None else "UNKNOWN"
     else:
         # No evidenced conversion: the residual stays unknown. This holds for an
         # estimated money total of zero too — a zero is an estimate (a positive
@@ -349,6 +353,8 @@ def reconcile_account_interval(
         reason = "unattributed_request_rows_present"
     elif token_completeness != "OBSERVED":
         reason = "incomplete_token_fields"
+    elif attributed_usd is None or (conversion_rate is not None and residual is None):
+        reason = "unrepresentable_estimate"
     elif conversion_rate is not None:
         # A valid conversion reconciled the estimate, but the residual is only
         # ESTIMATED (the money input is an estimate), so the interval is a
