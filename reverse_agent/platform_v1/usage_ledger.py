@@ -180,10 +180,32 @@ def _separate_task_aggregates(store: Any, rows: list[Any]) -> list[Any]:
         if roles == {"executor"} and all(r["role"] in {"executor", "reviewer"} for r in local):
             result.extend(group)  # The separately observed reviewer is outside the bound requests.
             continue
+        local_roles = {r["role"] for r in local}
+        eligible_local = [r for r in local if _has_task_subtotal(r)]
+        # A bound sequential gateway subtotal is still observed when role
+        # telemetry is incomplete. Only compare the same OpenCode counters;
+        # do not infer coverage from a role label or override contradictions.
+        bound_incomplete = (
+            bool(roles) and roles <= {"planner", "coder", "reviewer"}
+            and local_roles <= roles
+            and all(r["source_kind"] in {"assistant_message", "step_finish", "cleanup_unconfirmed"} for r in local)
+            and (local_roles != roles or any(
+                r["status"] != "OBSERVED" or any(_int(r[k]) is None for k in _UNIT_FIELDS.values())
+                for r in local
+            ))
+            and all(
+                _int(gateway[k]) is not None
+                and sum((_int(r[k]) or 0) for r in eligible_local) <= gateway[k]
+                and all((_int(r[k]) or 0) <= gateway[k] for r in local)
+                for k in _UNIT_FIELDS.values()
+            )
+            and gateway_receipt_roles(store, gateway, local, require_unique_role_sessions=True) == roles
+        )
         if (len(gateways) == 1 and _has_task_subtotal(gateway) and any(gateway[k] for k in _UNIT_FIELDS.values())
-                and not any(r["role"] != "reviewer" and _has_task_subtotal(r) for r in local)):
-            # A reviewer alone (or missing role readings) must not replace
-            # the only known task subtotal. The overlap remains unresolved.
+                and (bound_incomplete or not any(
+                    r["role"] != "reviewer" and _has_task_subtotal(r) for r in local))):
+            # Preserve the known gateway quantity once; incomplete local
+            # attribution still prevents a complete list-price or credit claim.
             result.append(gateway)
             result.extend(dict(r, status="UNKNOWN", cache_read_units=None) for r in local)
             continue
