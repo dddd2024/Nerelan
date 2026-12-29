@@ -36,9 +36,9 @@ SUBSCRIPTION_ROW = _row(
     swapped="false", effort="high", input_tokens="1200", output_tokens="300",
     cache_write_tokens="0", cache_read_tokens="4000", reasoning_tokens="50",
     cost_usd="0.0312", duration_ms="2100", ttft_ms="400", status="200", error="",
-    session="sess-1", kind="", provider_key_id="key-1", provider_key_name="secret-key-name",
-    provider_account="", route_id="route-1", request_id="req-1", rejected="false",
-    session_account="vip@example.com")
+    session="sess-1", kind="", provider_key_name="secret-key-name",
+    provider_account="vip@example.com", route_id="route-1", request_id="req-1", rejected="false",
+    session_account="creator@example.com")
 
 PAYG_ROW = _row(
     time="2026-11-04T09:05:00-04:00", agent="opencode", requested_model="deepseek/chat",
@@ -83,6 +83,7 @@ def test_account_identity_is_hashed_and_never_persisted_raw():
     rows = parse_usage_csv(_csv(SUBSCRIPTION_ROW))
     assert rows[0]["account_id"].startswith("acct_")
     assert "vip@example.com" not in json.dumps(rows)
+    assert "creator@example.com" not in json.dumps(rows)
     # The key name from the CSV must not leak either.
     assert "secret-key-name" not in json.dumps(rows)
 
@@ -113,7 +114,9 @@ def test_cost_facts_separate_accounts_and_expose_failed_spend():
 def test_unpriced_rows_are_counted_as_unknown_not_free():
     facts = cost_facts(parse_usage_csv(_csv(UNPRICED_ROW)))
     assert facts["totals"]["unknown_cost"] == 1
-    assert facts["totals"]["spend_total"] == 0.0
+    assert facts["totals"]["spend_total"] is None
+    assert facts["totals"]["cash_usd"] is None
+    assert facts["totals"]["quota_value_usd"] is None
     assert facts["totals"]["failed_cost_share"] is None
 
 
@@ -193,7 +196,7 @@ def _req(request_id: str, *, at: str, provider: str, cost: str,
          account: str = "", status: str = "200", rejected: str = "false") -> dict:
     text = _csv(_row(time=at, agent=provider, provider=provider, served_model="m",
                      cost_usd=cost, status=status, rejected=rejected,
-                     request_id=request_id, session_account=account, provider_key_id="fixture-key"))
+                     request_id=request_id, provider_account=account, provider_key_id="" if account else "fixture-key"))
     return parse_usage_csv(text)[0]
 
 
@@ -336,7 +339,7 @@ def _req_with_session(request_id: str, *, at: str, session: str, cost: str,
                       agent: str = "codex", account: str = "") -> dict:
     text = _csv(_row(time=at, agent=agent, provider="openai", served_model="m",
                      cost_usd=cost, status="200", rejected="false", request_id=request_id,
-                     session=session, session_account=account, provider_key_id="fixture-key"))
+                     session=session, provider_account=account, provider_key_id="" if account else "fixture-key"))
     return parse_usage_csv(text)[0]
 
 
@@ -441,7 +444,7 @@ def test_parse_credits_and_idempotent_multi_basis_task_settlement():
         + _row(
             time="2026-11-04T09:02:00+00:00", agent="opencode", served_model="gpt-5", provider="openai",
             input_tokens="1000", output_tokens="200", cost_usd="0.0", status="200",
-            request_id="req-cred-1", rejected="false", session="sess-oc", session_account="test-account",
+            request_id="req-cred-1", rejected="false", session="sess-oc", provider_account="test-account",
         ).strip() + ",1.5\n"
     )
     parsed = parse_usage_csv(csv_text)
@@ -524,11 +527,15 @@ def test_parse_credits_and_idempotent_multi_basis_task_settlement():
     store._conn.close()
 
 
-def test_read_cache_preserves_v2_billing_class_and_downgrades_v1(tmp_path):
+def test_old_cache_keeps_explicit_api_evidence_but_not_creator_as_payer(tmp_path):
     cache_file = tmp_path / "usage_cache.jsonl"
     v2_sub = dict(parse_usage_csv(_csv(SUBSCRIPTION_ROW))[0], normalization_version=2, request_id="r-v2")
+    v2_sub["account_id"] = v2_sub.pop("creator_id")
     v1_row = dict(v2_sub, normalization_version=1, request_id="r-v1")
-    cache_file.write_text(json.dumps(v2_sub) + "\n" + json.dumps(v1_row) + "\n", encoding="utf-8")
+    v2_api = dict(parse_usage_csv(_csv(PAYG_ROW))[0], normalization_version=2, request_id="r-api")
+    v2_api.pop("creator_id")
+    cache_file.write_text("".join(json.dumps(r) + "\n" for r in (v2_sub, v1_row, v2_api)), encoding="utf-8")
     loaded = {r["request_id"]: r for r in read_cache(cache_file)}
-    assert loaded["r-v2"]["billing_class"] == "subscription"
+    assert loaded["r-api"]["billing_class"] == "payg"
+    assert loaded["r-v2"]["billing_class"] == "unknown" and loaded["r-v2"]["account_id"] is None
     assert loaded["r-v1"]["billing_class"] == "unknown"

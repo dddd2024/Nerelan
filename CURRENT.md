@@ -16,7 +16,7 @@
 
 - [#2141](https://github.com/dddd2024/Nerelan/pull/2141) 的 14 份历史回放显示提示词字节下降 88.31%。[#2212](https://github.com/dddd2024/Nerelan/pull/2212) 修正窗口报表，归属待核的执行记录不相加，独审仍计入。
 - [12 月 27 日两组实测](docs/benchmarks/Nerelan-local-pairs-20261227.md)双方首次 1/2、最终 2/2。含修复和独审，直接 Codex 非缓存输入 56,700，Nerelan 64,032。共享订阅实扣、现金、人工分钟仍未知。桌面两次未读到目录，[#2213](https://github.com/dddd2024/Nerelan/pull/2213) 后可选同一模型。未改生产。
-- [12 月 29 日只读复核](docs/benchmarks/Nerelan-local-pairs-20261227.md#会话归因复核)已排除其他会话混入的 188 行。用原 CSV 补回旧缓存遗漏的 6 个响应，63 个响应均可核对。缺失积分保持未知，仍无逐次订阅扣量。不要为此重发任务。
+- [12 月 29 日账本复核](docs/benchmarks/Nerelan-local-pairs-20261227.md#会话归因复核)排除 188 行错归，补回 6 个响应。四项修正后离线复核 63/63，实际订阅扣量仍未知。不要重发任务。
 
 ## 下一项候选
 

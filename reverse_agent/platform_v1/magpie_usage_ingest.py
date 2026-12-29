@@ -11,12 +11,10 @@ answers the three cost bases the Owner asked to keep apart:
   price Magpie reports (``billing_class == "subscription"``);
 * **list price** — the local estimate, still the fallback when Magpie is absent.
 
-The classification is deliberately conservative and recorded per row
-(``billing_class``) so a later correction never needs a re-ingest:
-
-    session_account present -> ran on a signed-in subscription -> payment is
-    allowance, not cash. Magpie still prints a cost for it; that number is the
-    opportunity value of the allowance, not money billed.
+Magpie's provider_account identifies the subscription that answered the call.
+The session creator can be different, for example after failover. A key
+fingerprint identifies API traffic. Neither an agent login nor a reported
+list value establishes an actual subscription debit.
 
 Boundaries — this module never changes dispatch, never calls a model, and never
 stores an account identity:
@@ -44,10 +42,13 @@ from itertools import chain
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
 
+from ..model_access.magpie_usage import unknown_session_provider
+from ..model_access.quota_forecast import parse_time
+
 # Bounded so a long window cannot exhaust memory; Magpie writes one row per request.
 MAX_ROWS = 20_000
 CACHE_LIMIT = 5_000
-NORMALIZATION_VERSION = 4
+NORMALIZATION_VERSION = 6
 DEFAULT_LAST = "6h"
 DEFAULT_TIMEOUT = 25.0
 
@@ -136,23 +137,31 @@ def _normalize(raw: Mapping[str, Any]) -> Optional[dict[str, Any]]:
     if not request_id and not time:
         return None
     agent = str(raw.get("agent") or "").strip().lower() or None
-    # Codex log rows in Magpie CSV carry a response ID even when the request
-    # ID is absent. Timestamps have only second precision. Keep these separate
-    # from provider request IDs and never retain the raw response handle.
+    # Both sides of a Codex log/gateway pair can carry the response ID.
+    # It is never a provider request ID. Retain only its digest.
+    source = raw.get("source")
+    if source == "":
+        source = "gateway"  # Magpie's own records leave this CSV cell empty.
     response = raw.get("response_id")
     response_ref = None
-    if (not request_id and agent == "codex" and raw.get("source") == "log"
-            and isinstance(response, str) and re.fullmatch(r"resp_[a-zA-Z0-9_-]{1,251}", response)):
+    if (agent == "codex" and isinstance(response, str)
+            and re.fullmatch(r"resp_[a-zA-Z0-9_-]{1,251}", response)):
         response_ref = hashlib.sha256(response.encode()).hexdigest()
-    account = _account_id(raw.get("session_account") or raw.get("provider_account"))
-    billing_class = ("subscription" if str(raw.get("session_account") or "").strip()
-                     else "payg" if str(raw.get("provider_key_id") or "").strip()
+    provider = str(raw.get("provider") or "").strip() or None
+    account = _account_id(raw.get("provider_account"))
+    billing_class = ("payg" if str(raw.get("provider_key_id") or "").strip()
+                     else "subscription" if account and provider and not unknown_session_provider(provider)
                      else "unknown")
-    tokens = {key: int(_number(raw.get(column)) or 0) for key, column in _TOKEN_COLUMNS.items()}
+    tokens = {}
+    for key, column in _TOKEN_COLUMNS.items():
+        value = _number(raw.get(column))
+        tokens[key] = int(value) if value is not None and value.is_integer() else None
     return {
         "normalization_version": NORMALIZATION_VERSION,
         "request_id": request_id or None,
         "response_ref": response_ref,
+        "source": source if source in ("log", "gateway", "reported") else None,
+        "handed_on": _flag(raw.get("handed_on")),
         "time": time or None,
         # ``agent`` is the executor name (codex/claude/workbuddy). ``provider`` is
         # the vendor (anthropic/openai) and must never be used for attribution.
@@ -160,7 +169,7 @@ def _normalize(raw: Mapping[str, Any]) -> Optional[dict[str, Any]]:
         # Opaque UUID: the executor reports the same value as agent_session_id,
         # which turns attribution from a time-window guess into an exact match.
         "session": str(raw.get("session") or "").strip() or None,
-        "provider": str(raw.get("provider") or "").strip() or None,
+        "provider": provider,
         "asked_model": str(raw.get("requested_model") or "").strip() or None,
         "served_model": str(raw.get("served_model") or raw.get("model") or "").strip() or None,
         "swapped": _flag(raw.get("swapped")),
@@ -173,6 +182,7 @@ def _normalize(raw: Mapping[str, Any]) -> Optional[dict[str, Any]]:
         "reported_cost_usd": _number(raw.get("cost_usd")),
         "reported_credits": _number(raw.get("credits")),
         "account_id": account,
+        "creator_id": _account_id(raw.get("session_account")),
         "billing_class": billing_class,
     }
 
@@ -185,8 +195,10 @@ def cost_basis_values(row: Mapping[str, Any]) -> dict[str, Optional[float]]:
     ``quota`` carries the number. A pay-as-you-go request is the opposite. An
     unknown reported cost stays ``None`` in both — not zero.
     """
+    row = _billing_evidence(row)
     reported = row.get("reported_cost_usd")
-    if _number(reported) is None or row.get("billing_class") not in {"subscription", "payg"}:
+    if (unknown_session_provider(row.get("provider")) or _number(reported) is None
+            or row.get("billing_class") not in {"subscription", "payg"}):
         return {"cash_cost_usd": None, "quota_opportunity_units": None}
     if row.get("billing_class") == "subscription":
         return {"cash_cost_usd": 0.0, "quota_opportunity_units": float(reported)}
@@ -210,14 +222,15 @@ def _credit_summary(rows: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
         if value is not None:
             known += 1
             subtotal += value
-            identity = (row.get("provider"), row.get("account_id"))
+            provider = row.get("provider")
+            identity = (None if unknown_session_provider(provider) else provider, row.get("account_id"))
             if pool is None:
                 pool = identity
             elif identity != pool or not all(pool):
                 comparable = False
     measured = subtotal if known and comparable and math.isfinite(subtotal) else None
     return {"credit_requests": known, "reported_credits_subtotal": measured,
-            "reported_credits_total": measured if known == count else None}
+            "reported_credits_total": measured if known == count and pool and all(pool) else None}
 
 
 def cost_facts(rows: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
@@ -277,6 +290,11 @@ def cost_facts(rows: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
         round((totals["failed_cash_usd"] + totals["failed_quota_value_usd"]) / totals["spend_total"], 4)
         if totals["spend_total"] else None)
     totals["basis_provenance"] = "magpie_reported_cost"
+    # A conflicting window has no measured zero. Preserve any genuine
+    # subtotal from other, independently priced requests.
+    for bucket in chain((totals,), accounts.values()):
+        if bucket["requests"] and bucket["unknown_cost"] == bucket["requests"]:
+            bucket["cash_usd"] = bucket["quota_value_usd"] = bucket["spend_total"] = None
     return {"totals": totals, "accounts": accounts}
 
 
@@ -300,6 +318,13 @@ def _local_key(row: Mapping[str, Any], *, include_session: bool = True) -> str:
     fields = ("time", "agent", "served_model", "provider", "account_id", "tokens")
     if include_session:
         fields += ("session",)
+    if row.get("creator_id"):
+        # Match the old local index only. The payer still has to agree.
+        row = dict(row, account_id=row["creator_id"])
+    if isinstance(row.get("tokens"), Mapping):
+        # Use the old zero-filled shape to locate possible copies, including
+        # v4 rows without IDs. The original, unfilled values determine agreement.
+        row = dict(row, tokens={k: row["tokens"].get(k) or 0 for k in _TOKEN_COLUMNS})
     return json.dumps([row.get(k) for k in fields], sort_keys=True)
 
 
@@ -316,21 +341,221 @@ def _known_session(row: Mapping[str, Any]) -> str | None:
     return session if isinstance(session, str) and session.strip() else None
 
 
+def _old_billing(row: Mapping[str, Any]) -> bool:
+    version = row.get("normalization_version")
+    return type(version) is int and 2 <= version <= 5
+
+
+def _billing_evidence(row: Mapping[str, Any]) -> Mapping[str, Any]:
+    # The original CSV is the only way to recover the answering account.
+    # Older subscription rows saved the creator in the payer's field.
+    if _old_billing(row) and "creator_id" not in row and row.get("billing_class") == "subscription":
+        return dict(row, creator_id=row.get("account_id"), account_id=None, billing_class="unknown")
+    return row
+
+
 def _same_charge(a: Mapping[str, Any], b: Mapping[str, Any]) -> bool:
-    return all(a.get(k) == b.get(k) for k in (
-        "provider", "account_id", "session", "reported_credits", "reported_cost_usd", "billing_class"))
+    if any(a.get(k) != b.get(k) for k in ("provider", "session", "reported_credits", "reported_cost_usd")):
+        return False
+    if a.get("creator_id") and b.get("creator_id") and a["creator_id"] != b["creator_id"]:
+        return False
+    if _old_billing(a):
+        a, b = b, a
+    if (_old_billing(b) and a.get("normalization_version") == NORMALIZATION_VERSION
+            and b.get("billing_class") == "unknown" and not b.get("usage_conflict")):
+        if b.get("account_id"):
+            return a.get("account_id") == b["account_id"]
+        if b.get("creator_id"):
+            return a.get("creator_id") == b["creator_id"]
+    return all(a.get(k) == b.get(k) for k in ("account_id", "billing_class"))
 
 
 def _conflict(row: Mapping[str, Any]) -> dict[str, Any]:
     return dict(row, usage_conflict=True, reported_credits=None, reported_cost_usd=None, billing_class="unknown")
 
 
-def _index_requests(rows: Iterable[Mapping[str, Any]], *, for_storage: bool = False) -> tuple[
-        dict[tuple[str, str], Mapping[str, Any]], list[Mapping[str, Any]]]:
+def rate_pressure_tokens(row: Mapping[str, Any]) -> int:
+    """One call's conservative TPM load. This is not a measured token receipt."""
+    tokens = row.get("tokens") if isinstance(row.get("tokens"), Mapping) else row
+    total = 0
+    for field in _TOKEN_COLUMNS:
+        value = tokens.get(field)
+        if field not in tokens and field in {"input", "output"}:
+            value = tokens.get("in" if field == "input" else "out")
+        if (type(value) is int or type(value) is float and math.isfinite(value)) and value > 0:
+            total += int(value)
+    peak = row.get("rate_pressure_tokens") if row.get("token_conflict") else None
+    return max(total, peak) if type(peak) is int else total
+
+
+def _response_refs(row: Mapping[str, Any]) -> set[str]:
+    disputed = row.get("disputed_response_refs")
+    values = disputed if isinstance(disputed, list) else []
+    return {ref for ref in (row.get("response_ref"), *values)
+            if isinstance(ref, str) and re.fullmatch(r"[0-9a-f]{64}", ref)}
+
+
+def rate_models(row: Mapping[str, Any]) -> set[str]:
+    """Candidate models for pressure only. Do not split a charge across them."""
+    prior = row.get("rate_models")
+    models = prior if isinstance(prior, list) else []
+    served = row.get("served_model") or row.get("served") or row.get("asked_model") or row.get("model")
+    return {m.strip().lower() for m in (served, *models) if isinstance(m, str) and "/" in m}
+
+
+def _zero_filled(row: Mapping[str, Any]) -> bool:
+    version = row.get("normalization_version")
+    return type(version) is int and 1 <= version <= 4
+
+
+def _comparable_counts(older: Mapping[str, Any], current: Mapping[str, Any]) -> Any:
+    """Compare old automatic zeros with blanks without changing the stored evidence."""
+    left, right = current.get("tokens"), older.get("tokens")
+    if (_zero_filled(older) and current.get("normalization_version") in (5, NORMALIZATION_VERSION)
+            and isinstance(left, Mapping) and isinstance(right, Mapping)):
+        return {k: None if n == 0 and left.get(k) is None else n for k, n in right.items()}
+    return right
+
+
+def _retain_rate_time(result: dict[str, Any], *copies: Mapping[str, Any]) -> None:
+    """Keep recent pressure even when the billing record is older than the log."""
+    latest = parse_time(result.get("time"))
+    result.pop("rate_time", None)
+    for row in copies:
+        for k in ("time", "rate_time"):
+            stamp = parse_time(row.get(k))
+            if stamp is not None and (latest is None or stamp > latest):
+                result["rate_time"], latest = row[k], stamp
+
+
+def _combine_copies(a: Mapping[str, Any], b: Mapping[str, Any]) -> Mapping[str, Any]:
+    if a == b:
+        return a
+    # Prefer the observation that actually distinguishes blanks from zero.
+    # This also retains source and hand-off evidence, absent from v4.
+    if (_old_billing(a) and b.get("normalization_version") == NORMALIZATION_VERSION
+            or _zero_filled(a) and b.get("normalization_version") == 5):
+        a, b = b, a
+    refs = _response_refs(a) | _response_refs(b)
+    models = rate_models(a) | rate_models(b)
+    left, right = a.get("tokens"), _comparable_counts(b, a)
+    disputed = left != right or a.get("token_conflict") or b.get("token_conflict")
+    # Rejection and hand-off evidence are independent of response-ID presence.
+    incompatible = (len(refs) > 1 or len(models) > 1 or not _same_charge(a, b)
+                    or any(k in a and k in b and a[k] != b[k] for k in ("source", "rejected", "handed_on"))
+                    or ((a.get("status") or 0) >= 400) != ((b.get("status") or 0) >= 400)
+                    or a.get("agent") != b.get("agent") or a.get("served_model") != b.get("served_model"))
+    conflict = disputed or incompatible or a.get("usage_conflict") or b.get("usage_conflict")
+    result = _conflict(a) if conflict else dict(a)
+    # A later copy with equal counters can precede a third, conflicting copy.
+    prior, later = parse_time(a.get("time")), parse_time(b.get("time"))
+    if later is not None and (prior is None or later > prior):
+        result["time"] = b["time"]
+    if a.get("rate_time") or b.get("rate_time"):
+        _retain_rate_time(result, a, b)
+    for field in ("source", "rejected", "handed_on"):
+        if field not in result and field in b:
+            result[field] = b[field]
+    if len(refs) == 1:
+        result["response_ref"] = next(iter(refs))
+    elif len(refs) > 1:
+        result.update(response_ref=None, disputed_response_refs=sorted(refs))
+    if models and (result.get("usage_conflict") or models - rate_models(result)):
+        result["rate_models"] = sorted(models)
+    if disputed:
+        # Only the largest whole observation counts towards TPM. Counters
+        # without consensus stay unknown, including after another refresh.
+        left = left if isinstance(left, Mapping) else {}
+        right = right if isinstance(right, Mapping) else {}
+        result.update(token_conflict=True, rate_pressure_tokens=max(rate_pressure_tokens(a), rate_pressure_tokens(b)),
+                      tokens={k: left.get(k) if left.get(k) == right.get(k) else None for k in _TOKEN_COLUMNS})
+    return result
+
+
+def _codex_pair(log: Mapping[str, Any], request: Mapping[str, Any]) -> bool:
+    """Corroborate one native response with one eligible Magpie gateway call."""
+    # v4 kept a response digest only for native Codex logs.
+    local = log.get("source") == "log" or (log.get("normalization_version") == 4 and "source" not in log)
+    if not local or request.get("source") not in ("", "gateway"):
+        return False
+    if any(row.get("usage_conflict") or row.get("rejected") or row.get("handed_on")
+           or (row.get("status") or 0) >= 400 for row in (log, request)):
+        return False
+    if (not _known_session(log) or not log.get("served_model")
+            or not _reported_counters(log) or not _reported_counters(request)
+            or any(log.get(k) != request.get(k) for k in ("session", "served_model", "tokens"))):
+        return False
+    if (log.get("billing_class") in ("subscription", "payg")
+            and request.get("billing_class") in ("subscription", "payg")
+            and log["billing_class"] != request["billing_class"]):
+        return False
+    # A subscription account on the log contradicts a key-paid gateway
+    # even when the log's supplier is unknown. A creator alone does not.
+    if (log.get("account_id") and log.get("billing_class") != "payg"
+            and request.get("billing_class") == "payg"):
+        return False
+    if (log.get("provider") and not unknown_session_provider(log["provider"])
+            and log["provider"] != request.get("provider")):
+        return False
+    if log.get("creator_id") and request.get("creator_id") and log["creator_id"] != request["creator_id"]:
+        return False
+    return all(log.get(k) is None or log[k] == request.get(k)
+               for k in ("account_id", "reported_cost_usd", "reported_credits"))
+
+
+def _reported_counters(row: Mapping[str, Any]) -> bool:
+    counts = row.get("tokens")
+    if not isinstance(counts, Mapping):
+        return False
+    # A blank old export has all the same zeros as a truly free request.
+    return all(type(n) is int and n >= 0 and (n > 0 or not _zero_filled(row))
+               for n in (counts.get("input"), counts.get("output")))
+
+
+_RequestKey = tuple[str, str]
+_UsageIndex = dict[_RequestKey, Mapping[str, Any]]
+
+
+def _response_aliases(indexed: _UsageIndex, *, project: bool = False) -> dict[_RequestKey, _RequestKey]:
+    """Retain both source rows on disk so later collisions can revoke a match."""
+    groups: dict[str, list[_RequestKey]] = {}
+    for key, row in indexed.items():
+        if row.get("agent") == "codex" or row.get("usage_conflict"):
+            for ref in _response_refs(row):
+                groups.setdefault(ref, []).append(key)
+    aliases = {}
+    for ref, keys in groups.items():
+        if len(keys) < 2:
+            continue
+        log = ("response", ref)
+        if len(keys) == 2 and log in keys:
+            request = keys[0] if keys[1] == log else keys[1]
+            if request[0] == "request" and _codex_pair(indexed[log], indexed[request]):
+                aliases[log] = request
+                if project:
+                    shown = dict(indexed[request])
+                    _retain_rate_time(shown, indexed[request], indexed[log])
+                    indexed[request] = shown
+                continue
+        if project:
+            tokens = indexed[keys[0]].get("tokens")
+            disputed = any(indexed[k].get("tokens") != tokens for k in keys)
+            for key in keys:
+                conflict = _conflict(indexed[key])
+                if disputed:
+                    conflict["token_conflict"] = True
+                indexed[key] = conflict
+    return aliases
+
+
+def _index_requests(rows: Iterable[Mapping[str, Any]], *, for_storage: bool = False,
+                    aliases: dict[_RequestKey, _RequestKey] | None = None
+                    ) -> tuple[_UsageIndex, list[Mapping[str, Any]]]:
     """Use the same identity for cache overlap and per-task reconciliation."""
-    indexed: dict[tuple[str, str], Mapping[str, Any]] = {}
+    indexed: _UsageIndex = {}
     anonymous = []
     for row in rows:
+        row = _billing_evidence(row)
         rid = _reported_request_id(row)
         ref = row.get("response_ref")
         if rid:
@@ -343,15 +568,25 @@ def _index_requests(rows: Iterable[Mapping[str, Any]], *, for_storage: bool = Fa
             anonymous.append(row)
             continue
         previous = indexed.setdefault(key, row)
-        if previous is not row and (row.get("usage_conflict") or not _same_charge(previous, row)):
+        if previous is not row:
             # An overlapping export is not an ordered correction stream.
             # A disagreement must survive cache reopen in either input order.
-            indexed[key] = _conflict(previous)
+            indexed[key] = _combine_copies(previous, row)
 
+    # Check weak rows while both original sources are still visible.
     kinds = {kind for kind, _ in indexed}
-    if "legacy" not in kinds and (for_storage or not {"response", "local"} <= kinds):
-        return indexed, anonymous
+    if "legacy" in kinds or (not for_storage and {"response", "local"} <= kinds):
+        _resolve_local_overlaps(indexed, for_storage=for_storage)
+    if not for_storage and "request" in kinds:
+        linked = _response_aliases(indexed, project=True)
+        if aliases is not None:
+            aliases.update(linked)
+        for local in linked:
+            del indexed[local]
+    return indexed, anonymous
 
+
+def _resolve_local_overlaps(indexed: _UsageIndex, *, for_storage: bool) -> None:
     # Only supersede a matching old timestamp key. An ID-less row from a
     # modern export may be a separate call even if every counter matches.
     overlaps: dict[tuple[str, str], set[str | None]] = {}
@@ -360,7 +595,8 @@ def _index_requests(rows: Iterable[Mapping[str, Any]], *, for_storage: bool = Fa
             continue
         session = _known_session(row)
         legacy = ("legacy", _local_key(row))
-        if session and legacy in indexed and _same_charge(indexed[legacy], row):
+        if (session and legacy in indexed and _same_charge(indexed[legacy], row)
+                and _comparable_counts(indexed[legacy], row) == row.get("tokens")):
             del indexed[legacy]
         if not for_storage:
             scope = _local_key(row, include_session=False)
@@ -378,12 +614,26 @@ def _index_requests(rows: Iterable[Mapping[str, Any]], *, for_storage: bool = Fa
             session = _known_session(row)
             if sessions and (None in sessions or not session or session in sessions):
                 indexed[key] = _conflict(row)
-    return indexed, anonymous
 
 
 def _unique_rows(rows: Iterable[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
     indexed, anonymous = _index_requests(rows)
     return [*indexed.values(), *anonymous]
+
+
+def routing_usage_rows(rows: Iterable[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    """Give raw exports and reopened caches the same cost evidence."""
+    result = []
+    for row in _unique_rows(row for row in rows if isinstance(row, Mapping)):
+        if row.get("usage_conflict") or row.get("token_conflict"):
+            result.extend(dict(row, served_model=model) for model in sorted(rate_models(row)))
+        elif row.get("creator_id") and not row.get("account_id"):
+            # A creator-only report can still describe load. Do not use its
+            # credits to price the answering account or rank its model.
+            result.append(dict(row, reported_credits=None))
+        else:
+            result.append(row)
+    return result
 
 
 def merge_into_cache(rows: Iterable[Mapping[str, Any]], *,
@@ -394,13 +644,41 @@ def merge_into_cache(rows: Iterable[Mapping[str, Any]], *,
     Deduplicate by request or native response identity. Re-reading an overlapping
     window must not double-count spend. A legacy identity upgrade adds no spend.
     """
+    added, _ = _refresh_cache(rows, path, limit)
+    return added
+
+
+def _cache_tail(known: _UsageIndex, limit: int) -> Iterable[Mapping[str, Any]]:
+    ordered = sorted(known, key=lambda key: str(known[key].get("rate_time") or known[key].get("time") or ""))
+    kept = {key: known[key] for key in ordered[-limit:]}
+    if len(kept) < len(known):
+        # If trimming splits a confirmed pair, prefer the gateway record.
+        # Removing part of an ambiguous group must not certify the rest.
+        aliases = {}
+        before, _ = _index_requests(known.values(), aliases=aliases)
+        for local, request in aliases.items():
+            if local in kept and request not in kept:
+                del kept[local]
+                kept[request] = known[request]
+            if request in kept and local not in kept:
+                kept[request] = before[request]
+        after, _ = _index_requests(kept.values())
+        for key in kept:
+            if before.get(key, {}).get("usage_conflict") and not after.get(key, {}).get("usage_conflict"):
+                kept[key] = before[key]
+    return kept.values()
+
+
+def _refresh_cache(rows: Iterable[Mapping[str, Any]], path: Optional[Path], limit: int) -> tuple[int, _UsageIndex]:
+    """Return the reconciled index before trimming the on-disk history."""
     target = Path(path) if path is not None else default_cache_path()
     previous, _ = _index_requests(_cached_rows(target), for_storage=True)
     known, _ = _index_requests(chain(previous.values(), rows), for_storage=True)
-    added = len(known) - len(previous)
     if known == previous:
-        return 0
-    ordered = sorted(known.values(), key=lambda item: str(item.get("time") or ""))[-limit:]
+        return 0, known
+    previous_count = len(previous) - len(_response_aliases(previous))
+    added = max(0, len(known) - len(_response_aliases(known)) - previous_count)
+    ordered = _cache_tail(known, limit)
     target.parent.mkdir(parents=True, exist_ok=True)
     handle, temp_name = tempfile.mkstemp(dir=str(target.parent), suffix=".tmp")
     try:
@@ -414,7 +692,23 @@ def merge_into_cache(rows: Iterable[Mapping[str, Any]], *,
         except OSError:
             pass
         raise
-    return added
+    return added, known
+
+
+def _window_rows(rows: Iterable[Mapping[str, Any]], history: Iterable[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    # Reconcile against the other windows, but report only identities in this
+    # export. Do this before the cache cap can evict a touched request.
+    touched, anonymous = _index_requests(rows, for_storage=True)
+    aliases = {}
+    resolved, _ = _index_requests(chain(history, touched.values()), aliases=aliases)
+    keys = dict.fromkeys(aliases.get(key, key) for key in touched)
+    return [resolved[k] if k in resolved else _conflict(touched[k]) for k in keys] + anonymous
+
+
+def read_usage_window(rows: Iterable[Mapping[str, Any]], *,
+                      cache_path: Optional[Path] = None) -> list[Mapping[str, Any]]:
+    """Read-only counterpart for the cost doctor."""
+    return _window_rows(rows, _cached_rows(cache_path or default_cache_path()))
 
 
 def read_cache(path: Optional[Path] = None) -> list[dict[str, Any]]:
@@ -434,10 +728,11 @@ def _cached_rows(target: Path) -> list[dict[str, Any]]:
                 except ValueError:
                     continue
                 if isinstance(item, dict):
-                    # Version-1 normalization guessed subscription from account names; v2+ uses explicit keys.
+                    # Version 1 could not distinguish a name from billing evidence.
                     ver = item.get("normalization_version")
                     if not isinstance(ver, int) or isinstance(ver, bool) or ver < 2:
                         item["billing_class"] = "unknown"
+                        item["account_id"] = None
                     rows.append(item)
     except OSError:
         return []
@@ -452,17 +747,26 @@ def ingest(*, last: str = DEFAULT_LAST, timeout: float = DEFAULT_TIMEOUT,
     Returns ``{"available": bool, "reason": str|None, "added": int, "rows": int,
     "facts": {...}}``. Unavailable Magpie is a normal outcome, not an error.
     """
+    summary, _ = ingest_window(last=last, timeout=timeout, cache_path=cache_path, env=env)
+    return summary
+
+
+def ingest_window(*, last: str = DEFAULT_LAST, timeout: float = DEFAULT_TIMEOUT,
+                  cache_path: Optional[Path] = None, env: Mapping[str, str] | None = None
+                  ) -> tuple[dict[str, Any], list[Mapping[str, Any]]]:
+    """Keep normalized rows internal to the report, outside its JSON summary."""
     exe = magpie_executable(env)
     if exe is None:
         return {"available": False, "reason": "magpie_executable_not_configured",
-                "added": 0, "rows": 0, "facts": cost_facts([])}
+                "added": 0, "rows": 0, "facts": cost_facts([])}, []
     rows = read_usage(exe, last=last, timeout=timeout)
     if not rows:
         return {"available": False, "reason": "no_usage_rows", "added": 0, "rows": 0,
-                "facts": cost_facts([])}
-    added = merge_into_cache(rows, path=cache_path)
+                "facts": cost_facts([])}, []
+    added, merged = _refresh_cache(rows, cache_path, CACHE_LIMIT)
+    current = _window_rows(rows, merged.values())
     return {"available": True, "reason": None, "added": added, "rows": len(rows),
-            "facts": cost_facts(rows), "cache_rows": len(read_cache(cache_path))}
+            "facts": cost_facts(current), "cache_rows": len(read_cache(cache_path))}, current
 
 
 def main(argv: Optional[list[str]] = None) -> int:
@@ -688,6 +992,8 @@ def correlate_usage(rows: Iterable[Mapping[str, Any]],
             quota = _add_usd(quota, basis["quota_opportunity_units"])
         window.update({
             "requests": len(windows_rows),
+            "nonzero_request_tokens": any(rate_pressure_tokens(row) > 0 for row in windows_rows),
+            "recorded_request_tokens": all(_reported_counters(row) for row in windows_rows),
             "unknown_cost_requests": unknown,
             "cash_cost_usd": cash,
             "quota_opportunity_units": quota,
@@ -696,7 +1002,9 @@ def correlate_usage(rows: Iterable[Mapping[str, Any]],
             # evidence and cannot replace a reported request identity.
             "credit_identity_matched": bool(windows_rows and window["agent_session_id"]) and all(
                 row.get("session") == window["agent_session_id"] and row.get("account_id")
-                and row.get("provider") and _reported_request_id(row)
+                and row.get("provider") and not unknown_session_provider(row["provider"])
+                and row.get("billing_class") in ("subscription", "payg")
+                and _reported_request_id(row)
                 for row in windows_rows),
             "spend_total": _add_usd(cash, quota),
             "request_ids": sorted(request_ids),
@@ -841,11 +1149,12 @@ def reconcile_task_settlements(
         unknown_reqs = entry["unknown_cost_requests"]
         cash = entry["cash_cost_usd"] if reqs and unknown_reqs == 0 else None
         quota = entry["quota_opportunity_units"] if reqs and unknown_reqs == 0 else None
-        covered = bool(entry.get("coverage_complete") and reqs
-                       and not correlated["ambiguous"] and not correlated["unattributed"])
-        credits_debit = entry["reported_credits_total"] if covered and entry["credit_identity_matched"] else None
         zero_tokens = bool(tokens and all(tokens.get(k) == 0 for k in
                                           ("input", "cache_read", "cache_write", "output")))
+        covered = bool(entry.get("coverage_complete") and reqs and entry["recorded_request_tokens"]
+                       and not (zero_tokens and entry["nonzero_request_tokens"])
+                       and not correlated["ambiguous"] and not correlated["unattributed"])
+        credits_debit = entry["reported_credits_total"] if covered and entry["credit_identity_matched"] else None
         confirmed_zero = zero_tokens and cash == 0.0 and quota == 0.0 and credits_debit == 0.0
         if credits_debit is not None and credits_debit > 0:
             cost_basis = "credit_debit"
