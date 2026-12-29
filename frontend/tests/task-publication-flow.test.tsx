@@ -174,7 +174,7 @@ describe("Task Draft PR publication flow", () => {
     const publish = await screen.findByRole("button", { name: "发布草稿 PR" });
     await user.click(publish);
 
-    await screen.findByRole("link", { name: /Draft PR #732/ });
+    await screen.findByRole("link", { name: /^PR #732$/ });
     expect(screen.queryByRole("button", { name: "发布草稿 PR" })).not.toBeInTheDocument();
     expect(taskReads).toBeGreaterThanOrEqual(2);
     expect(publishBodies).toEqual([
@@ -204,8 +204,11 @@ describe("Task Draft PR publication flow", () => {
 
     renderWithProviders(<Harness />);
 
-    const link = await screen.findByRole("link", { name: /Draft PR #732/ });
+    const link = await screen.findByRole("link", { name: /^PR #732$/ });
     expect(link).toHaveAttribute("href", COMPLETE_PUBLICATION.pr_url);
+    await userEvent.click(screen.getByTestId("right-tab-changes"));
+    expect(screen.getByRole("link", { name: "在 GitHub 查看差异" }))
+      .toHaveAttribute("href", COMPLETE_PUBLICATION.pr_url + "/files");
     expect(screen.queryByRole("button", { name: "发布草稿 PR" })).not.toBeInTheDocument();
   });
 

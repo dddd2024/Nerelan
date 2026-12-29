@@ -9,10 +9,17 @@ export function modelName(binding?: string): string {
 }
 
 /** Why one attempt stopped, in product language, with the host's own words underneath. */
-export function failureText(failure?: PlatformTaskFailure | null): { label: string; nextStep: string; detail: string } {
-  if (!failure) return { label: "已停止", nextStep: "", detail: "" };
+export function failureText(failure?: PlatformTaskFailure | null, status?: string): { label: string; nextStep: string; detail: string } {
   // The class decides the label; a known code inside the detail (e.g. opencode_stalled) is more specific.
-  const detailCode = /(?:^|[:\s])(opencode_stalled|opencode_timeout|functional_check_failed|executor_stalled)/.exec(failure.detail)?.[1];
+  const detailCode = /(?:^|[:\s])(opencode_stalled|opencode_timeout|functional_check_failed|executor_stalled)/.exec(failure?.detail ?? "")?.[1];
+  if (status === "INTERRUPTED" && !detailCode && (!failure?.classification || failure.classification === "failed")) {
+    return {
+      label: "执行中断",
+      nextStep: "查看执行记录，确认任务停在哪一步。",
+      detail: failure?.message || failure?.detail || "",
+    };
+  }
+  if (!failure) return { label: "已停止", nextStep: "", detail: "" };
   const primary = runtimeMessage(failure.classification || "failed");
   const specific = detailCode ? runtimeMessage(detailCode) : null;
   const chosen = specific && specific.nextStep ? specific : primary.nextStep ? primary : specific ?? primary;
@@ -44,7 +51,17 @@ export function eventDetail(event: PlatformRunActivityEvent): string {
   if (event.path) return tidyDetail(event.path);
   if (event.command) return tidyDetail(event.command.summary);
   if (event.test) return event.test.summary;
-  return tidyDetail(explainPaidGateway(event.description ?? ""));
+  const detail = tidyDetail(explainPaidGateway(event.description ?? ""));
+  // Read the host-projected phase only on a diagnostic stream observation.
+  // These milestones are reports, not tool results or attempt status.
+  if (event.type === "EXECUTOR_PROGRESS" && event.category === "DIAGNOSTIC" && event.progress_kind === "stream") {
+    const phase = event.tool_phase === "REQUESTED" ? "工具请求已上报"
+      : event.tool_phase === "START_REPORTED" ? "工具启动已上报"
+      : event.tool_phase === "TERMINAL_REPORTED" ? "工具结束已上报（成败未确认）"
+      : "流活动（工具阶段未确认）";
+    return detail ? `${phase} · ${detail}` : phase;
+  }
+  return detail;
 }
 
 /** Adjacent rows that say the same thing (same title, category and detail) become one row with a count. */

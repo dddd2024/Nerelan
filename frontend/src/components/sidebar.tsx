@@ -1,3 +1,4 @@
+import { useGoalDisplayNames } from "@/lib/goal-display-names";
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Link, NavLink, useLocation, useNavigate } from "react-router";
 import {
@@ -138,6 +139,7 @@ function SidebarAction({
       onClick={onClick}
       className={cn(
         sidebarNavRowClassName({ collapsed }),
+        !collapsed && "h-9 min-h-9 text-[14px]",
         active
           ? SIDEBAR_ROW_INTERACTIVE_CLASS.active
           : SIDEBAR_ROW_INTERACTIVE_CLASS.idle,
@@ -170,7 +172,7 @@ function SectionLabel({ children, testId }: { children: ReactNode; testId: strin
   return (
     <div
       data-testid={testId}
-      className="px-2.5 pb-1 pt-2 text-[11px] font-medium tracking-[0.04em] text-ra-text-tertiary"
+      className="px-2.5 pb-2 pt-4 text-xs font-medium text-ra-text-tertiary"
     >
       {children}
     </div>
@@ -184,6 +186,7 @@ export function Sidebar({
   onConversationPanelClose,
   conversationPanelOpen,
 }: SidebarProps) {
+  const names = useGoalDisplayNames();
   const [collapsed, setCollapsed] = useState(savedCollapsed);
   const location = useLocation();
   const navigate = useNavigate();
@@ -220,6 +223,17 @@ export function Sidebar({
   const { projects, remaining } = useMemo(() => splitProjects(goals, catalog), [goals, catalog]);
   const recent = recentGoals(remaining);
   const [menuOpen, setMenuOpen] = useState(false);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setMenuOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [menuOpen]);
 
   const logo = (
     <button
@@ -295,6 +309,7 @@ export function Sidebar({
               className={({ isActive }) =>
                 cn(
                   sidebarNavRowClassName({ collapsed }),
+                  !collapsed && "h-9 min-h-9 text-[14px]",
                   isActive
                     ? SIDEBAR_ROW_INTERACTIVE_CLASS.active
                     : SIDEBAR_ROW_INTERACTIVE_CLASS.idle,
@@ -354,7 +369,7 @@ export function Sidebar({
                       ? "bg-ra-tertiary text-ra-text"
                       : "text-ra-text-secondary hover:bg-ra-tertiary hover:text-ra-text",
                   )}
-                  title={`${goalTitle(goal, 300)} · ${goalState(goal).label}`}
+                  title={`${goalTitle(goal, 300, names.get(goal.id))} · ${goalState(goal).label}`}
                 >
                   <span
                     className={cn(
@@ -364,7 +379,7 @@ export function Sidebar({
                     )}
                     aria-hidden="true"
                   />
-                  <span className="min-w-0 flex-1 truncate">{goalTitle(goal)}</span>
+                  <span className="min-w-0 flex-1 truncate">{goalTitle(goal, 80, names.get(goal.id))}</span>
                 </Link>
                 </div>
               );

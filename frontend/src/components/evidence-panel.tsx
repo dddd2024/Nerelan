@@ -7,9 +7,11 @@ import { Copy } from "lucide-react";
 
 interface EvidencePanelProps {
   evidence: EvidenceItem[];
+  revealFirstFailure?: boolean;
 }
 
 const INVALID_REVIEW_OUTPUT = "ModelReviewInvalidOutput";
+const MAX_REVIEW_DIAGNOSTIC_BYTES = 128 * 1024;
 const UNKNOWN_REVIEW_REASON = "未保留可识别的审查回复诊断。";
 const INVALID_REVIEW_REASONS: Readonly<Record<string, string>> = {
   "model_review_invalid_output:response_empty": "审查没有返回内容。",
@@ -21,11 +23,19 @@ const INVALID_REVIEW_REASONS: Readonly<Record<string, string>> = {
 };
 
 function invalidReviewReason(item: EvidenceItem): string {
-  // The stored diagnostic can also contain a provider reply. Only fixed local
-  // copy may reach this row, even when an old or malformed record is supplied.
+  // The retained version-1 diagnostic may contain a provider reply. Bound the
+  // serialized detail before parsing; only fixed local strings reach the UI.
+  const detail = item.detail;
+  if (typeof detail !== "string" || detail.length > MAX_REVIEW_DIAGNOSTIC_BYTES ||
+      new TextEncoder().encode(detail).byteLength > MAX_REVIEW_DIAGNOSTIC_BYTES) {
+    return UNKNOWN_REVIEW_REASON;
+  }
   try {
-    const parsed: unknown = JSON.parse(item.detail ?? "");
+    const parsed: unknown = JSON.parse(detail);
     if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return UNKNOWN_REVIEW_REASON;
+    if (!["version", "evidence_kind", "execution_id", "reason"].every(key => Object.hasOwn(parsed, key))) {
+      return UNKNOWN_REVIEW_REASON;
+    }
     const { version, evidence_kind, execution_id, reason } = parsed as Record<string, unknown>;
     if (version === 1 && evidence_kind === INVALID_REVIEW_OUTPUT && item.label.trim() &&
         execution_id === item.label && typeof reason === "string" && Object.hasOwn(INVALID_REVIEW_REASONS, reason)) {
@@ -35,6 +45,10 @@ function invalidReviewReason(item: EvidenceItem): string {
     // Earlier records need not have been structured.
   }
   return UNKNOWN_REVIEW_REASON;
+}
+
+function InvalidReviewRow({ item }: { item: EvidenceItem }) {
+  return <p className="py-2.5 text-xs text-ra-text-secondary">{invalidReviewReason(item)}</p>;
 }
 
 const STATUS_STYLE: Record<EvidenceStatus, { badge: string; label: string }> = {
@@ -60,7 +74,7 @@ const STATUS_STYLE: Record<EvidenceStatus, { badge: string; label: string }> = {
  * Modifications: reverse-agent EvidenceItem type (authority, tests,
  * audit, budgets) replaces agent observation results.
  */
-export function EvidencePanel({ evidence }: EvidencePanelProps) {
+export function EvidencePanel({ evidence, revealFirstFailure = false }: EvidencePanelProps) {
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   if (evidence.length === 0) {
@@ -74,9 +88,12 @@ export function EvidencePanel({ evidence }: EvidencePanelProps) {
     );
   }
 
+  const firstFailure = revealFirstFailure
+    ? evidence.find(item => item.status === "fail" && item.category !== INVALID_REVIEW_OUTPUT)
+    : undefined;
   const categories = unique(evidence.map((e) => e.category));
   return (
-    <div data-testid="evidence-panel" className="space-y-3">
+    <div data-testid="evidence-panel" className="overflow-hidden rounded-lg border border-ra-border bg-ra-input divide-y divide-ra-border">
       <EvidenceSummary evidence={evidence} />
       {categories.map((cat) => {
         const items = evidence.filter((e) => e.category === cat);
@@ -84,18 +101,21 @@ export function EvidencePanel({ evidence }: EvidencePanelProps) {
           <CollapsibleSection
             key={cat}
             title={cat === INVALID_REVIEW_OUTPUT ? "审查回复诊断" : cat}
-            defaultOpen={false}
+            defaultOpen={cat === firstFailure?.category}
+            variant="row"
             summary={`${items.length} 项`}
           >
-            <ul className="space-y-2">
+            <ul className="divide-y divide-ra-border">
               {items.map((item) => (
                 <li key={item.id}>
                   {cat === INVALID_REVIEW_OUTPUT ? (
-                    <p className="rounded-md border border-ra-border bg-ra-tertiary/50 p-2 text-xs text-ra-text-secondary">
-                      {invalidReviewReason(item)}
-                    </p>
+                    <InvalidReviewRow item={item} />
                   ) : (
-                    <EvidenceRow item={item} copiedId={copiedId} onCopy={(id) => setCopiedId(id)} />
+                    <EvidenceRow
+                      item={item}
+                      copiedId={copiedId}
+                      onCopy={(id) => setCopiedId(id)}
+                    />
                   )}
                 </li>
               ))}
@@ -112,7 +132,7 @@ function EvidenceSummary({ evidence }: { evidence: EvidenceItem[] }) {
   const fail = evidence.filter((e) => e.status === "fail").length;
   const pending = evidence.filter((e) => e.status === "pending").length;
   return (
-    <div className="flex flex-wrap items-center gap-2 rounded-lg border border-ra-border bg-ra-light px-4 py-3 text-xs">
+    <div className="flex flex-wrap items-center gap-2 bg-ra-light px-4 py-3 text-xs">
       <span className="font-medium text-ra-text-secondary">证据摘要</span>
       <Badge className="border-ra-status-success/30 bg-ra-status-success/10 text-ra-status-success">
         {pass} 通过
@@ -141,17 +161,17 @@ function EvidenceRow({
   const looksLikeSha = /^[0-9a-f]{6,}$/i.test(item.value);
 
   return (
-    <div className="rounded-md border border-ra-border bg-ra-tertiary/50 p-2">
+    <div className="min-w-0 py-2.5">
       <div className="flex items-center justify-between gap-2">
         <span className="text-xs font-medium text-ra-text-secondary">
           {item.label}
         </span>
         <Badge className={cn(style.badge)}>{style.label}</Badge>
       </div>
-      <div className="mt-1 flex items-center gap-2">
+      <div className="mt-1 flex min-w-0 flex-wrap items-center gap-2">
         <span
           className={cn(
-            "font-mono text-xs text-ra-text-secondary",
+            "min-w-0 break-all font-mono text-xs text-ra-text-secondary",
             looksLikeSha && "truncate",
           )}
           title={looksLikeSha ? item.value : undefined}

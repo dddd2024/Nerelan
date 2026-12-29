@@ -32,7 +32,7 @@ export function functionalChecksError(checks: FunctionalCheckInput[] = []): stri
         return "测试文件须为检查目录内的相对路径（最多 16 个），仅 pytest 检查可以指定。";
       }
     }
-    const identity = `${check.profile_id}:${path}:${(check.targets ?? []).join(",")}`;
+    const identity = JSON.stringify([check.profile_id, path, check.targets ?? []]);
     if (seen.has(identity)) return "同一检查与目录不能重复。";
     seen.add(identity);
   }
@@ -71,6 +71,12 @@ export function normalizeFunctionalValidation(value: unknown, executor?: string)
     const item: FunctionalCheckResult = {
       profile_id: check.profile_id as FunctionalCheckInput["profile_id"], working_directory: check.working_directory,
     };
+    if (check.targets !== undefined) {
+      const targets = check.targets;
+      if (!Array.isArray(targets) || !targets.every((target): target is string =>
+        typeof target === "string" && !/\p{C}/u.test(target))) return [];
+      item.targets = [...targets];
+    }
     if (functionalChecksError([item])) return [];
     if (integer(check.exit_code)) item.exit_code = check.exit_code;
     if (typeof check.timed_out === "boolean") item.timed_out = check.timed_out;

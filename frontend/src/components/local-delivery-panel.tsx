@@ -1,4 +1,5 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { DeliveryActions } from "@/components/delivery-actions";
 import { ContinueVersion } from "@/components/desktop-assistants";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { CheckCircle2, Copy, FolderGit2, Loader2, XCircle } from "lucide-react";
@@ -234,6 +235,7 @@ export function LocalDeliveryPanel({ task, projects, saved, eligible, canExport 
   eligible: boolean;
 }) {
   const delivery = useDeliverLocal();
+  const sending = useRef(false);
   const queryClient = useQueryClient();
   const receipt = saved ?? delivery.data;
   const error = delivery.error;
@@ -254,23 +256,38 @@ export function LocalDeliveryPanel({ task, projects, saved, eligible, canExport 
   return (
     <section data-testid="task-local-delivery" aria-label="交付到本地" className="rounded-lg border border-ra-border bg-ra-tertiary/30 px-3 py-2">
       <div className="flex flex-wrap items-center gap-2">
-        {eligible && !saved && delivery.data?.status !== "DELIVERED" ? <button
-          type="button"
-          data-testid="task-local-delivery-action"
-          disabled={delivery.isPending}
-          onClick={() => delivery.mutate({ taskId: task.id, repository: task.repository ?? "" })}
-          className={cn(
-            "inline-flex items-center gap-2 rounded-md border border-ra-border px-3 py-1.5 text-sm font-medium text-ra-text",
-            "hover:bg-ra-tertiary disabled:cursor-not-allowed disabled:opacity-50",
-            "focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent",
-          )}
-        >
-          {delivery.isPending
-            ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
-            : <FolderGit2 className="h-4 w-4" aria-hidden="true" />}
-          {delivery.isPending ? (project?.offlineApp ? "正在后台打开网页并试用…" : "正在检查并保存…")
-            : outcomeUnknown ? "重新尝试保存" : "检查并保存到本机"}
-        </button> : null}
+        {eligible && !saved && delivery.data?.status !== "DELIVERED" ? (
+          <DeliveryActions key={task.id} taskId={task.id} repository={task.repository ?? ""} saving={delivery.isPending} unknown={outcomeUnknown}>
+            <button
+              type="button"
+              data-testid="task-local-delivery-action"
+              disabled={delivery.isPending}
+              onClick={() => {
+                if (sending.current) return;
+                sending.current = true;
+                delivery.mutate({ taskId: task.id, repository: task.repository ?? "" }, {
+                  onSettled: () => { sending.current = false; },
+                });
+              }}
+              className={cn(
+                "inline-flex items-center gap-2 rounded-md border border-ra-border px-3 py-1.5 text-sm font-medium text-ra-text",
+                "hover:bg-ra-tertiary disabled:cursor-not-allowed disabled:opacity-50",
+                "focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent",
+              )}
+            >
+              {delivery.isPending
+                ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                : <FolderGit2 className="h-4 w-4" aria-hidden="true" />}
+              {delivery.isPending ? (project?.offlineApp ? "正在后台打开网页并试用…" : "正在检查并保存…")
+                : "检查并保存到本机"}
+            </button>
+            {!delivery.data && !delivery.isPending && !previous.length ? (
+              <p className="mt-1 text-xs text-ra-text-tertiary">{project?.offlineApp
+                ? "保存前会在后台打开网页，用示例试一遍。发现问题会保留文件，暂不替换可用版本。"
+                : "将在这台电脑上运行项目检查，通过后单独保存新版本。"}</p>
+            ) : null}
+          </DeliveryActions>
+        ) : null}
         <span className="min-w-0 truncate text-xs text-ra-text-tertiary" title={task.repository}>
           {project?.offlineApp ? "本机离线小工具" : project?.repoDir || task.repository}
         </span>
@@ -279,11 +296,6 @@ export function LocalDeliveryPanel({ task, projects, saved, eligible, canExport 
         <p className="mt-2 text-sm">上次没有保存为可用版本，做好的文件仍在。</p>
         <TrialReport rows={previous} />
       </>}
-      {eligible && !saved && !delivery.data && !delivery.isPending && !previous.length ? (
-        <p className="mt-1 text-xs text-ra-text-tertiary">{project?.offlineApp
-          ? "保存前会在后台打开网页，用示例试一遍。发现问题会保留文件，暂不替换可用版本。"
-          : "将在这台电脑上运行项目检查，通过后单独保存新版本。"}</p>
-      ) : null}
       {outcomeUnknown ? (
         <p role="status" data-testid="local-delivery-pending-receipt" className="mt-2 text-sm text-ra-status-warning">
           还没收到保存结果，正在自动查询。请先查看任务记录，避免重复保存。

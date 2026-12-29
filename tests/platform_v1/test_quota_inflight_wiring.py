@@ -36,7 +36,7 @@ def native(tmp_path, monkeypatch, request):
         "outstanding": [], "headroom": 10}
     monkeypatch.setattr(store, "native_quota_snapshot", lambda *a: snapshot)
     facade = durable_execution._DurableFencedExecutorStore(store, lease.run_id, task.id, "host", lease.epoch)
-    monkeypatch.setattr(context_builder, "executor_context", lambda *a, **k: "")
+    monkeypatch.setattr(context_builder, "executor_prompt_parts", lambda *a, **k: (k["title"], ""))
     monkeypatch.setattr(codex, "_persist_usage_observations", lambda *a, **k: None)
     monkeypatch.setattr(codex, "_task_temp_env", lambda root, env: {})
     monkeypatch.setattr(quota_inflight.pricing, "equivalent_cost", lambda model, tokens: {"usd": tokens["input"]})

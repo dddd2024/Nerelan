@@ -33,6 +33,27 @@ function timeline(steps: PlatformGoalTimeline["steps"]): PlatformGoalTimeline {
 }
 
 describe("goalThread", () => {
+  it("preserves a real interruption and its recorded evidence instead of guessing execution failure", () => {
+    const failure = { classification: "", message: "Durable run interrupted: lease expired", detail: "" };
+    const g = goal([{ task_id: "a", plan_task_id: "T001", status: "INTERRUPTED", title: "Implement", failure }]);
+    const snapshot = timeline([{ plan_task_id: "T001", title: "Implement", status: "INTERRUPTED",
+      attempts: [attempt(1, "a", "INTERRUPTED", { failure })] }]);
+    for (const t of [undefined, snapshot]) {
+      const stop = dataPart<AttemptStop>(goalThread(g, t).messages[1], "stop");
+      expect(stop).toMatchObject({
+        label: "执行中断",
+        nextStep: "查看执行记录，确认任务停在哪一步。",
+        detail: failure.message,
+      });
+    }
+  });
+
+  it("still shows a generic failure for a FAILED attempt without a failure class", () => {
+    const failure = { classification: "", message: "", detail: "" };
+    const g = goal([{ task_id: "a", plan_task_id: "T001", status: "FAILED", title: "Implement", failure }]);
+    expect(dataPart<AttemptStop>(goalThread(g).messages[1], "stop")?.label).toBe("执行失败");
+  });
+
   it("places quota resets in the conversation by time", () => {
     const view = goalThread(goal([{ task_id: "a", plan_task_id: "T001", status: "RUNNING", title: "Implement" }]),
       { ...timeline([{ plan_task_id: "T001", title: "Implement", status: "RUNNING",
@@ -134,7 +155,7 @@ describe("goalThread", () => {
     ] }]);
     const content = parts(goalThread(g, t).messages[1]);
     expect(content.map((part) => part.type)).toEqual(["data-attempt", "data-note", "data-note"]);
-    expect(content[1]).toMatchObject({ data: { text: "Observed stream activity" } });
+    expect(content[1]).toMatchObject({ data: { text: "流活动（工具阶段未确认） · Observed stream activity" } });
     expect((content[2] as { data: { text: string } }).data.text).toContain("调用了 2 次工具");
   });
 
@@ -194,6 +215,30 @@ describe("goalThread", () => {
     expect(dataPart(retried, "stop")).toBeUndefined();
     expect(retried.status).toEqual({ type: "complete", reason: "stop" });
     expect(dataPart<AttemptHeader>(current, "attempt")?.state).toBe("running");
+  });
+
+  it("retains distinct reported tool phases as diagnostic notes, without inventing a tool result", () => {
+    const g = goal([{ task_id: "a1", plan_task_id: "T001", status: "RUNNING", title: "Implement" }]);
+    const description = "Observed session-bound OpenCode stream progress";
+    const phases = ["REQUESTED", "START_REPORTED", "TERMINAL_REPORTED", "FUTURE_PHASE", undefined] as const;
+    const events = phases.map((phase, index) => ({
+      ...event(`obs-${index}`, "DIAGNOSTIC", { progress_kind: "stream", description }),
+      ...(phase === undefined ? {} : { tool_phase: phase }),
+    }) as PlatformRunActivityEvent);
+    const t = timeline([{ plan_task_id: "T001", title: "Implement", status: "RUNNING", attempts: [
+      attempt(1, "a1", "RUNNING", { events }),
+    ] }]);
+    const view = goalThread(g, t);
+    const content = parts(view.messages[1]);
+    expect(content.slice(1)).toEqual([
+      { type: "data-note", id: "obs-0", data: { text: `工具请求已上报 · ${description}` } },
+      { type: "data-note", id: "obs-1", data: { text: `工具启动已上报 · ${description}` } },
+      { type: "data-note", id: "obs-2", data: { text: `工具结束已上报（成败未确认） · ${description}` } },
+      { type: "data-note", id: "obs-3", data: { text: `流活动（工具阶段未确认） · ${description}` } },
+      { type: "data-note", id: "obs-4", data: { text: `流活动（工具阶段未确认） · ${description}` } },
+    ]);
+    expect(view.running).toBe(true);
+    expect(dataPart<AttemptHeader>(view.messages[1], "attempt")?.state).toBe("running");
   });
 
   it("shows only the request when nothing has been dispatched", () => {

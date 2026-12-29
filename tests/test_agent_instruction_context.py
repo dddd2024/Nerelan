@@ -11,6 +11,9 @@ ROOT = Path(__file__).resolve().parents[1]
 ENTRIES = {
     "AGENTS.md": 12_000,
     "PRODUCT.md": 6_000,
+    "CURRENT.md": 3_000,
+    "CLAUDE.md": 500,
+    "GEMINI.md": 500,
     ".codex-skills/nerelan-iteration/SKILL.md": 2_000,
     ".codex-skills/samplereverse-frontier/SKILL.md": 1_300,
     "docs/prompts/codex_execution_prompt.md": 1_800,
@@ -117,7 +120,7 @@ def test_r3_and_destructive_actions_stay_owner_only() -> None:
 def test_prompts_are_locators_not_fixed_local_recipes(relative: str) -> None:
     text = read(relative)
     assert "dddd2024/Nerelan" in text and "Fresh-read" in text
-    assert "locator" in text and "AGENTS.md" in text and "PRODUCT.md" in text
+    assert "locator" in text and "AGENTS.md" in text and "PRODUCT.md" in text and "CURRENT.md" in text
     assert "Path A" not in text and "Path B" not in text
     assert "Execution surface:" in text and "Outcome:" in text
     assert not DRIVE_RE.search(text)
@@ -125,11 +128,14 @@ def test_prompts_are_locators_not_fixed_local_recipes(relative: str) -> None:
 
 
 def test_current_entry_points_refer_to_the_same_product_scope() -> None:
-    for entry in ("AGENTS.md", "README.md", "docs/prompts/README.md",
+    for entry in ("AGENTS.md", "CLAUDE.md", "GEMINI.md", "README.md", "docs/prompts/README.md",
                   ".github/ISSUE_TEMPLATE/nerelan-task.yml"):
         text = read(entry)
         assert "PRODUCT.md" in text
+        assert "CURRENT.md" in text
         assert "r1-approved" not in text and "MINIMAL_AI_DEVELOPMENT_INTEGRATION_PLAN" not in text
+    assert "CURRENT.md" in read("PRODUCT.md")
+    assert "AGENTS.md" in read("CURRENT.md") and "PRODUCT.md" in read("CURRENT.md")
     assert not (ROOT / ".github/ISSUE_TEMPLATE/minimal-ai-r1-task.yml").exists()
     assert (ROOT / "launch_nerelan.bat").is_file()
 
@@ -139,7 +145,7 @@ def test_legacy_and_sample_details_are_opt_in() -> None:
     sample = read(".codex-skills/samplereverse-frontier/SKILL.md")
     project_ref = read(REFERENCES[1])
     sample_ref = read(REFERENCES[2])
-    assert "PRODUCT.md" in generic and "AGENTS.md" in generic
+    assert "PRODUCT.md" in generic and "AGENTS.md" in generic and "CURRENT.md" in generic
     assert "Path A" not in generic and "Path B" not in generic
     assert "no mandatory seven-file replay" in project_ref
     assert "Do not scan full `solve_reports/`" in project_ref

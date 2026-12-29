@@ -201,7 +201,8 @@ export async function chooseLocalProject(createId?: string): Promise<RegisteredP
   const entry = project as Record<string, unknown>;
   if (typeof entry.repository !== "string" || !/^[^\s/]+\/[^\s/]+$/.test(entry.repository)
       || typeof entry.repo_dir !== "string" || !entry.repo_dir.trim()
-      || entry.mode !== "local" || typeof entry.default_branch !== "string" || !entry.default_branch.trim()
+      || (entry.mode !== "local" && entry.mode !== "directory")
+      || typeof entry.default_branch !== "string" || !entry.default_branch.trim()
       || typeof payload.validation_label !== "string" || !payload.validation_label.trim()) {
     throw new Error("主机返回的项目无效，请重试或检查主机版本。");
   }
@@ -212,9 +213,9 @@ export async function chooseLocalProject(createId?: string): Promise<RegisteredP
   };
 }
 
-/** Registered local-mode projects; identity is the exact registered owner/repo. */
+/** Registered local-mode or non-Git directory-mode projects; identity is the exact registered owner/repo. */
 export function localProjects<T extends Pick<RegisteredProject, "mode">>(projects: T[] | undefined): T[] {
-  return (projects ?? []).filter((project) => project.mode === "local");
+  return (projects ?? []).filter((project) => project.mode === "local" || project.mode === "directory");
 }
 
 function _receipt(payload: Record<string, unknown>): LocalDeliveryReceipt | null {
@@ -264,6 +265,68 @@ export function savedLocalDelivery(task: Pick<Task, "id" | "repository" | "evide
   return null;
 }
 
+
+// Keep only the original opaque ID in the private tab, never the confirmation.
+function attemptKey(taskId: string) {
+  return JSON.stringify(["delivery-attempt", API_BASE, taskId]);
+}
+
+export function savedAttempt(taskId: string): string | null {
+  try {
+    const value = sessionStorage.getItem(attemptKey(taskId));
+    return value && /^[a-zA-Z0-9_-]{16,96}$/.test(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function startAttempt(taskId: string) {
+  try {
+    const key = attemptKey(taskId);
+    if (sessionStorage.getItem(key) === null) sessionStorage.setItem(key, crypto.randomUUID());
+    const id = savedAttempt(taskId);
+    if (id) return id;
+  } catch { /* Storage must survive a reload before Save can be sent. */ }
+  throw new LocalDeliveryRefusal(409, "attempt_unavailable", "此窗口无法保留保存编号，未发起保存。");
+}
+
+export type RecoveryConfirmation = { nonce: string; binding: string };
+const digest = (value: unknown) => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
+
+export async function deliveryStatus(taskId: string, signal: AbortSignal) {
+  if (_isMock()) return "MANUAL_HOLD";
+  const response = await fetch(`${API_BASE}/api/tasks/${encodeURIComponent(taskId)}/delivery-status`,
+    { signal, cache: "no-store" });
+  if (response.status !== 200) throw new Error("status_unavailable");
+  const data = await _json(response);
+  if (data.state === "CANDIDATE_HEAD" && data.binding === "EXPLICIT" && data.index === "MATCH"
+      && (data.target === "ABSENT" || data.target === "MATCH") && digest(data.observation_digest)) {
+    return "CANDIDATE_HEAD";
+  }
+  if (Object.keys(data).length === 1 && (data.state === "NO_INTENT" || data.state === "RECORDED"
+      || data.state === "LEGACY")) return data.state;
+  return "MANUAL_HOLD";
+}
+
+export async function recoverDelivery(taskId: string, attempt: string, confirm?: RecoveryConfirmation) {
+  if (_isMock() || !attempt || savedAttempt(taskId) !== attempt) throw new Error("attempt_unavailable");
+  const response = await fetch(`${API_BASE}/api/tasks/${encodeURIComponent(taskId)}/delivery-recovery`, {
+    method: "POST", headers: { Accept: "application/json", "Content-Type": "application/json" },
+    body: JSON.stringify(confirm
+      ? { action: "resume", save_attempt_id: attempt, confirm: true, nonce: confirm.nonce, binding: confirm.binding }
+      : { action: "prepare", save_attempt_id: attempt }),
+  });
+  const data = await _json(response);
+  if (response.status !== 200) throw new Error(_code(data, "unavailable"));
+  if (confirm && data.status === "DELIVERED" && /^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(_text(data.commit_sha))) {
+    return null;
+  }
+  if (!confirm && data.state === "CONFIRM_REQUIRED" && digest(data.nonce) && digest(data.binding)) {
+    return { nonce: _text(data.nonce), binding: _text(data.binding) };
+  }
+  throw new Error("unavailable");
+}
+
 /**
  * Ask the host to deliver the task's worktree into the registered local
  * repository. A FAILED receipt (HTTP 409 with a status) is returned, not
@@ -277,7 +340,7 @@ export async function deliverLocalTask(taskId: string): Promise<LocalDeliveryRec
   const response = await fetch(`${API_BASE}/api/tasks/${encodeURIComponent(taskId)}/deliver-local`, {
     method: "POST",
     headers: { Accept: "application/json", "Content-Type": "application/json" },
-    body: JSON.stringify({}),
+    body: JSON.stringify({ save_attempt_id: startAttempt(taskId) }),
   });
   const payload = await _json(response).catch(() => ({} as Record<string, unknown>));
   const receipt = response.ok || response.status === 409 ? _receipt(payload) : null;
@@ -364,9 +427,11 @@ export interface ProjectOverview {
   unavailable: number;
 }
 
-export async function fetchProjectVersions(repository: string): Promise<ProjectOverview> {
+export const projectVersionsKey = (repository: string) => ["project-versions", repository] as const;
+
+export async function fetchProjectVersions(repository: string, signal?: AbortSignal): Promise<ProjectOverview> {
   const response = await fetch(`${API_BASE}/api/projects/versions?repository=${encodeURIComponent(repository)}`,
-    { headers: { Accept: "application/json" }, cache: "no-store" });
+    { headers: { Accept: "application/json" }, cache: "no-store", signal });
   if (!response.ok) throw new Error("暂时读不到项目版本，请检查项目文件夹是否还在。");
   const result = await _json(response);
   if (result.repository !== repository || !Array.isArray(result.older) || !Array.isArray(result.unfinished)) {
