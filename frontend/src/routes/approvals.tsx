@@ -6,18 +6,19 @@ import { ErrorState } from "@/components/error-state";
 import { PageHeader, PageSurface } from "@/components/page-header";
 import type { GoalConfigurationInput, GoalPlanInput } from "@/lib/goal-continuation-operation";
 import {
+  useGoalContinuationState,
   usePlanExistingGoal,
   useSaveGoalConfiguration,
   useSaveGoalPlan,
 } from "@/hooks/use-goal-continuation";
 import { useRegisteredProjects } from "@/hooks/use-projects";
-import { useGoal, useGoals } from "@/hooks/use-platform";
+import { useGoal, useGoalDetailDenied, useGoals } from "@/hooks/use-platform";
 import { StartCard } from "@/components/start-card";
 import { cn } from "@/lib/cn";
 import { PlanSteps } from "@/components/plan-steps";
 import { goalTitle, issueRef, objectiveText } from "@/lib/goal-view";
 import { bindingLabel, executionModeLabel } from "@/lib/goal-labels";
-import type { GoalStatus, PlatformGoal } from "@/lib/platform-client";
+import { PlatformClientError, type GoalStatus, type PlatformGoal } from "@/lib/platform-client";
 
 const PENDING_STATUSES = new Set<GoalStatus>(["DRAFT", "PLANNED", "APPROVED"]);
 
@@ -252,7 +253,11 @@ export function ApprovalsPage() {
   const requestedGoalId = searchParams.get("goal") ?? "";
   const selectedGoalId = requestedGoalId || pendingGoals[0]?.id;
   const selectedGoalQuery = useGoal(selectedGoalId);
-  const selectedGoal = selectedGoalQuery.data;
+  // A denied refetch can leave the previous successful response in the query cache.
+  const readError = selectedGoalQuery.error;
+  const denied = readError instanceof PlatformClientError && (readError.status === 401 || readError.status === 403);
+  const invalidSnapshot = useGoalDetailDenied(selectedGoalId);
+  const selectedGoal = denied || invalidSnapshot ? undefined : selectedGoalQuery.data;
   /*
    * `#448` §10 — the queue and the detail pane are two different states, and
    * only the combination of "no pending Goal" *and* "no Goal selected" is the
@@ -262,18 +267,9 @@ export function ApprovalsPage() {
   const hasPendingGoals = pendingGoals.length > 0;
   const showPendingSidebar = hasPendingGoals && !requestedGoalId;
   const hasNothingToShow = !hasPendingGoals && !selectedGoalId;
-  const pending = planMutation.isPending || configurationMutation.isPending || editPlanMutation.isPending;
-  const error =
-    planMutation.error ?? configurationMutation.error ?? editPlanMutation.error ?? null;
-
-  const resetMutations = () => {
-    planMutation.reset();
-    configurationMutation.reset();
-    editPlanMutation.reset();
-  };
+  const { pending, error, beginGoalOperation } = useGoalContinuationState(selectedGoalId);
 
   const selectGoal = (goalId: string) => {
-    resetMutations();
     setSearchParams({ goal: goalId });
   };
 
@@ -371,16 +367,22 @@ export function ApprovalsPage() {
                   该目标当前不在待处理队列中，下面显示它的最新状态（只读）。
                 </p>
               )}
-              {selectedGoalQuery.isLoading && selectedGoalId && (
+              {(selectedGoalQuery.isLoading || (invalidSnapshot && selectedGoalQuery.isFetching)) && selectedGoalId && (
                 <p className="text-sm text-ra-text-tertiary">正在读取目标…</p>
               )}
-              {selectedGoalQuery.error && (
+              {(selectedGoalQuery.error || (invalidSnapshot && !selectedGoalQuery.isFetching)) && (
                 <ErrorState
-                  title="目标详情加载失败"
+                  title={selectedGoalQuery.error ? "目标详情加载失败" : "请重新读取目标详情"}
                   error={selectedGoalQuery.error}
-                  onRetry={() => void selectedGoalQuery.refetch()}
+                  onRetry={() => void selectedGoalQuery.refetch({ cancelRefetch: false })}
                 />
               )}
+              {selectedGoalQuery.isSuccess && selectedGoal && selectedGoal.id === selectedGoalId && !PENDING_STATUSES.has(selectedGoal.status) &&
+                selectedGoal.task_links?.some((link) => link.task_id) && (
+                  <Link to={`/?goal=${encodeURIComponent(selectedGoal.id)}`} className={cn(APPROVAL_SECONDARY_CLASS, "mb-3")}>
+                    查看执行记录
+                  </Link>
+                )}
               {selectedGoal && (
                 <GoalDetail
                   key={selectedGoal.id}
@@ -388,20 +390,20 @@ export function ApprovalsPage() {
                   pending={pending}
                   error={error}
                   onSaveConfiguration={(goal, input) => {
-                    resetMutations();
+                    if (!beginGoalOperation(goal.id)) return Promise.reject(new Error("此目标仍在处理中，请稍候。"));
                     return configurationMutation.mutateAsync({ goal, input });
                   }}
                   onSavePlan={(goal, input) => {
-                    resetMutations();
+                    if (!beginGoalOperation(goal.id)) return Promise.reject(new Error("此目标仍在处理中，请稍候。"));
                     return editPlanMutation.mutateAsync({ goal, input });
                   }}
                   onPlan={() => {
-                    resetMutations();
-                    planMutation.mutate(selectedGoal);
+                    if (!beginGoalOperation(selectedGoal.id)) return;
+                    planMutation.mutate({ goal: selectedGoal });
                   }}
                 />
               )}
-              {!selectedGoal && selectedGoalId && !selectedGoalQuery.isLoading && !selectedGoalQuery.error && (
+              {!selectedGoal && !invalidSnapshot && selectedGoalId && !selectedGoalQuery.isLoading && !selectedGoalQuery.error && (
                 <div className="rounded-2xl border border-dashed border-ra-border py-16 text-center text-sm text-ra-text-tertiary">
                   无法显示该目标：服务没有返回它的内容。
                 </div>

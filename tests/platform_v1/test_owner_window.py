@@ -540,7 +540,11 @@ RESOLVED: dict = {}
 
 @pytest.fixture
 def setup(tmp_path, monkeypatch):
-    models = ModelProfileStore()
+    yield from model_host_fixture(tmp_path, monkeypatch)
+
+
+def model_host_fixture(tmp_path, monkeypatch, *, state_path=None):
+    models = ModelProfileStore(state_path=state_path)
     models.upsert_connection({"connection_id": "native", "name": "Codex", "provider": "codex",
                               "base_url": "https://chatgpt.com", "auth_method": "external_cli_session",
                               "enabled": True})
@@ -576,8 +580,12 @@ def setup(tmp_path, monkeypatch):
             {"id": f"T{i}", "title": f"Task {i} of {key}", "instruction": "Do the bounded work"}
             for i in range(tasks)]).goal
 
-    yield SimpleNamespace(host=host, db=db, planned=planned)
-    db._conn.close()
+    try:
+        yield SimpleNamespace(host=host, db=db, planned=planned)
+    finally:
+        if state_path is not None:
+            host.stop()
+        db._conn.close()
 
 
 def admit(host, goal_ids, *, confirm=None, **overrides):

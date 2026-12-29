@@ -100,8 +100,17 @@ if ($onWindows) {
 }
 $env:REVERSE_AGENT_TASK_DB_DIR = ''
 $default = Resolve-TrustedClientMetadataPath
+$env:REVERSE_AGENT_TASK_DB_PATH = ''
+$runtimeState = @{ client_reopen_id='a'*32; client_metadata_external=$true }
+$reopen = Resolve-TrustedClientMetadataPath ('a'*32)
+if ((Resolve-TrustedClientMetadataPath ('b'*32)) -ne $default) { throw 'wrong launch' }
+if ((Resolve-TrustedClientMetadataPath) -ne $default) { throw 'fresh start used previous launch' }
+$env:REVERSE_AGENT_TASK_DB_PATH = 'configured.db'
+if ((Resolve-TrustedClientMetadataPath ('a'*32)) -ne $default) { throw 'overrode explicit file' }
+$env:REVERSE_AGENT_TASK_DB_DIR = Join-Path $base 'check-isolated-db'
+if ((Resolve-TrustedClientMetadataPath ('a'*32)) -ne $override) { throw 'overrode explicit directory' }
 $cwdUnchanged = [Environment]::CurrentDirectory -eq $ambientCwd
-ConvertTo-Json -Compress -InputObject @{ base = $base; repo = $repoDir; isolated = $override; relative = $relative; rootRelative = $rootRelative; driveRelative = $driveRelative; fallback = $default; cwdUnchanged = $cwdUnchanged; onWindows = $onWindows }
+ConvertTo-Json -Compress -InputObject @{ base = $base; repo = $repoDir; isolated = $override; relative = $relative; rootRelative = $rootRelative; driveRelative = $driveRelative; fallback = $default; reopen = $reopen; cwdUnchanged = $cwdUnchanged; onWindows = $onWindows }
 """.replace("__SOURCE__", source_path)
     result = _run_ps(script)
     assert result.returncode == 0, result.stdout + result.stderr
@@ -129,7 +138,8 @@ ConvertTo-Json -Compress -InputObject @{ base = $base; repo = $repoDir; isolated
         root, "check-runtime", "trusted_host_meta.json"
     )
     assert data["cwdUnchanged"] is True
-    assert "Get-Content -LiteralPath (Resolve-TrustedClientMetadataPath)" in _DEV_UP
+    assert ntpath.normpath(data["reopen"]) == ntpath.join(root, "check-runtime", "Nerelan-client-status.json")
+    assert _DEV_UP.count("Get-Content -LiteralPath (Resolve-TrustedClientMetadataPath $launchId)") == 2
 
 
 def test_launcher_uses_public_health_and_owned_private_browser_bootstrap() -> None:
@@ -140,6 +150,78 @@ def test_launcher_uses_public_health_and_owned_private_browser_bootstrap() -> No
     assert 'client_process_executable' in _DEV_UP
     assert 'client_transport_revision' in _DEV_UP
     assert '"REVERSE_AGENT_TRUSTED_CLIENT_UI"' in _DEV_UP
+
+
+@requires_windows_powershell
+def test_loopback_listener_identifies_the_process_even_with_a_foreign_address_column() -> None:
+    script = r"""
+$ErrorActionPreference = 'Stop'
+$tree = [Management.Automation.Language.Parser]::ParseFile('__FILE__', [ref]$null, [ref]$null)
+$fn = $tree.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and
+                   $n.Name -eq 'Get-PortProcess' }, $true)
+. ([scriptblock]::Create($fn.Extent.Text))
+Get-PortProcess __PORT__
+""".replace("__FILE__", str(DEV_UP).replace("'", "''"))
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        result = _run_ps(script.replace("__PORT__", str(listener.getsockname()[1])), timeout=30)
+        assert result.returncode == 0, result.stdout + result.stderr
+        assert result.stdout.strip() == str(os.getpid())
+
+
+@requires_windows_powershell
+def test_reopen_signals_only_matching_host_and_checkout(tmp_path: Path) -> None:
+    import _winapi
+    import uuid
+    from reverse_agent.platform_v1.trusted_client import TrustedClient
+
+    launch = uuid.uuid4().hex
+    client = TrustedClient(node_executable="node", frontend_url="http://127.0.0.1:4173",
+                           task_api_url="http://127.0.0.1:8766")
+    assert not client.enable_reopen("bad/name")
+    assert client.enable_reopen(launch)
+    meta = tmp_path / "trusted_host_meta.json"
+    meta.write_text(json.dumps({"client_ui_enabled": True, "client_reopen_id": launch,
+                                "task_api_url": "task", "model_control_url": "model"}))
+    script = r"""
+$ErrorActionPreference = 'Stop'
+$tree = [Management.Automation.Language.Parser]::ParseFile('__FILE__', [ref]$null, [ref]$null)
+$fn = $tree.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and
+                   $n.Name -eq 'Request-TrustedClientReopen' }, $true)
+. ([scriptblock]::Create($fn.Extent.Text))
+$FrontendUrl = 'front'; $TaskApiUrl = 'task'; $ModelControlUrl = 'model'
+$runtimeState = @{checkout_tracked_clean_at_start=$true; checkout_revision_at_start='a'*40
+                  metadata=@{frontend_url=$FrontendUrl}}
+function Resolve-TrustedClientMetadataPath { '__META__' }
+function Get-HostCheckout { @{clean=$true; head='a'*40} }
+function Get-PortProcess($port) { return __PID__ }
+function Get-OwnedListener($port,$service) {
+  if ($service -eq 'frontend-vite' -and !$frontOwned) { return $null }
+  return __PID__
+}
+function Test-TrustedClientReady($id) { return $id -eq '__ID__' }
+$frontOwned=$false
+if (Request-TrustedClientReopen '__ID__') { throw 'unowned frontend' }
+$frontOwned=$true
+if (Request-TrustedClientReopen ('b'*32)) { throw 'wrong launch' }
+$runtimeState.checkout_revision_at_start='b'*40
+if (Request-TrustedClientReopen '__ID__') { throw 'different checkout' }
+if (__VALID__) {
+  $runtimeState.checkout_revision_at_start='a'*40
+  if (-not (Request-TrustedClientReopen '__ID__')) { throw 'no acknowledgement' }
+}
+""".replace("__FILE__", str(DEV_UP).replace("'", "''")).replace("__META__", str(meta).replace("'", "''"))
+    script = script.replace("__PID__", str(os.getpid())).replace("__ID__", launch)
+    try:
+        for valid in (False, True):
+            result = _run_ps(script.replace("__VALID__", "$true" if valid else "$false"))
+            assert result.returncode == 0, result.stdout + result.stderr
+            expected = _winapi.WAIT_OBJECT_0 if valid else _winapi.WAIT_TIMEOUT
+            assert _winapi.WaitForSingleObject(client._reopen_event, 0) == expected
+            assert _winapi.WaitForSingleObject(client._reopen_event, 0) == _winapi.WAIT_TIMEOUT
+    finally:
+        client.stop()
 
 
 @requires_powershell
@@ -822,7 +904,11 @@ $loop = {
         $stream = $client.GetStream()
         $buffer = New-Object byte[] 4096
         $null = $stream.Read($buffer, 0, $buffer.Length)
-        $head = [System.Text.Encoding]::ASCII.GetBytes("HTTP/1.1 200 OK`r`nContent-Length: 2`r`nConnection: close`r`n`r`n")
+        $status = "HTTP/1.1 200 OK"
+        if ($env:NERELAN_TEST_UNREADY_PATH -and (Test-Path -LiteralPath $env:NERELAN_TEST_UNREADY_PATH)) {
+          $status = "HTTP/1.1 503 Service Unavailable"
+        }
+        $head = [System.Text.Encoding]::ASCII.GetBytes("$status`r`nContent-Length: 2`r`nConnection: close`r`n`r`n")
         $body = [System.Text.Encoding]::ASCII.GetBytes("ok")
         $stream.Write($head, 0, $head.Length)
         $stream.Write($body, 0, $body.Length)
@@ -877,21 +963,30 @@ def _setup_stub_stack(
     ports = {"frontend": _free_port(), "task": _free_port(), "model": _free_port()}
     env = os.environ.copy()
     env["PATH"] = str(stub_dir) + os.pathsep + env.get("PATH", "")
+    env["NERELAN_TEST_UNREADY_PATH"] = str(stub_dir / "unready")
     return repo, env, ports
 
 
-def _run_dev_up(repo: Path, env: dict, ports: dict, timeout: int = 180) -> subprocess.CompletedProcess:
+def _run_dev_up(
+    repo: Path, env: dict, ports: dict, timeout: int = 180, *,
+    source: Path | None = None, no_browser: bool = True, open_only: bool = False,
+) -> subprocess.CompletedProcess:
+    arguments = [
+        _WINDOWS_PS_HOST, "-NoProfile", "-ExecutionPolicy", "Bypass",
+        "-File", str(DEV_UP),
+        "-RepoDir", str(repo), "-SourceDir", str(source or repo),
+        "-FrontendPort", str(ports["frontend"]),
+        "-TaskApiPort", str(ports["task"]),
+        "-ModelControlPort", str(ports["model"]),
+    ]
+    if no_browser:
+        arguments.append("-NoBrowser")
+    else:
+        arguments.extend(("-TrustedClientReadySeconds", "30"))
+    if open_only:
+        arguments.append("-OpenOnly")
     return subprocess.run(
-        [
-            _WINDOWS_PS_HOST, "-NoProfile", "-ExecutionPolicy", "Bypass",
-            "-File", str(DEV_UP),
-            "-RepoDir", str(repo), "-SourceDir", str(repo),
-            "-FrontendPort", str(ports["frontend"]),
-            "-TaskApiPort", str(ports["task"]),
-            "-ModelControlPort", str(ports["model"]),
-            "-NoBrowser",
-        ],
-        capture_output=True, text=True, timeout=timeout, env=env, cwd=str(repo),
+        arguments, capture_output=True, text=True, timeout=timeout, env=env, cwd=str(repo),
     )
 
 
@@ -962,6 +1057,183 @@ def _assert_ports_reachable(ports: dict) -> None:
 
 
 @requires_windows_powershell
+def test_checkout_revision_blocks_stale_reuse_and_config_repair(tmp_path: Path) -> None:
+    repo, env, ports = _setup_stub_stack(tmp_path)
+    source = tmp_path / "external"
+    source.mkdir()
+    env["REVERSE_AGENT_MODEL_CONTROL_LIVE"] = "0"
+    env["REVERSE_AGENT_TASK_DB_DIR"] = str(tmp_path / "task-db")
+    env["GIT_CONFIG_GLOBAL"] = str(tmp_path / "empty.gitconfig")
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    # A second PATH match must not turn git.exe into an array of command paths.
+    later_git = tmp_path / "later-git"
+    later_git.mkdir()
+    (later_git / "git.exe").touch()
+    env["PATH"] += os.pathsep + str(later_git)
+    pid_file = repo / ".platform_v1_runtime" / "devup_pids.json"
+
+    def commit(root: Path, value: str) -> str:
+        def git(*args: str) -> str:
+            return subprocess.check_output(
+                ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", *args],
+                cwd=root, env=env, text=True,
+            ).strip()
+
+        if not (root / ".git").exists():
+            git("init", "-q")
+        (root / "version.txt").write_text(value, encoding="ascii")
+        git("add", "version.txt")
+        git("commit", "-qm", value)
+        return git("rev-parse", "HEAD")
+
+    def up():
+        return _run_dev_up(repo, env, ports, source=source)
+
+    a = commit(repo, "A")
+    commit(source, "external-A")
+    try:
+        first = up()
+        assert first.returncode == 0, first
+        initial = pid_file.read_bytes()
+        for version in ("external-B", "external-C"):
+            commit(source, version)
+            reused = up()
+            assert reused.returncode == 0 and "reusing recorded runtime" in reused.stdout
+            assert pid_file.read_bytes() == initial
+
+        b = commit(repo, "B")
+        for changed_config in (False, True):
+            if changed_config:
+                (tmp_path / "stubbin" / "codex.cmd").write_text("@exit /b 1", encoding="ascii")
+            blocked = up()
+            assert blocked.returncode != 0, blocked.stdout
+            assert "checkout changed" in blocked.stdout + blocked.stderr
+            assert "reusing recorded runtime" not in blocked.stdout
+            assert pid_file.read_bytes() == initial
+            _assert_ports_reachable(ports)
+        desktop = _run_dev_up(repo, env, ports, source=source, open_only=True)
+        assert desktop.returncode != 0, desktop.stdout + desktop.stderr
+        assert "checkout changed" in desktop.stdout + desktop.stderr
+        assert pid_file.read_bytes() == initial
+        _assert_ports_reachable(ports)
+        assert json.loads(initial)["checkout_revision_at_start"] == a
+        assert json.loads(initial)["checkout_tracked_clean_at_start"] is True
+    finally:
+        assert _run_dev_down(repo, env).returncode == 0
+    _assert_ports_free(ports)
+    try:
+        fresh = up()
+        assert fresh.returncode == 0 and fresh.stdout.count("started pid=") == 2
+        record = json.loads(pid_file.read_bytes())
+        assert record["checkout_revision_at_start"] == b
+        # Simulate a healthy pre-upgrade stack without a revision receipt.
+        del record["checkout_revision_at_start"], record["checkout_tracked_clean_at_start"]
+        pid_file.write_text(json.dumps(record), encoding="utf-8")
+        legacy_bytes = pid_file.read_bytes()
+        legacy = up()
+        assert legacy.returncode == 0 and "reusing recorded runtime" in legacy.stdout
+        assert "revision UNKNOWN" in legacy.stdout and pid_file.read_bytes() == legacy_bytes
+    finally:
+        assert _run_dev_down(repo, env).returncode == 0
+    _assert_ports_free(ports)
+
+
+@requires_windows_powershell
+def test_desktop_open_only_preserves_owned_stack(tmp_path: Path) -> None:
+    repo, env, ports = _setup_stub_stack(tmp_path)
+    env["REVERSE_AGENT_MODEL_CONTROL_LIVE"] = "0"
+    db_dir = tmp_path / "isolated-db"
+    db_dir.mkdir()
+    env["REVERSE_AGENT_TASK_DB_DIR"] = str(db_dir)
+    pid_file = repo / ".platform_v1_runtime" / "devup_pids.json"
+    unready = Path(env["NERELAN_TEST_UNREADY_PATH"])
+
+    def task_health(expected: int) -> None:
+        from http.client import HTTPConnection
+
+        connection = HTTPConnection("127.0.0.1", ports["task"], timeout=3)
+        try:
+            connection.request("GET", "/api/health")
+            assert connection.getresponse().status == expected
+        finally:
+            connection.close()
+
+    def assert_process_births(before: bytes) -> None:
+        # Check the kernel's actual process birth independently of the unchanged
+        # receipt. A replacement process with a recycled PID must fail.
+        checks = ["$ErrorActionPreference = 'Stop'"]
+        for child in json.loads(before)["children"]:
+            for pid_key, birth_key in (("pid", "start_time"), ("keeper_pid", "keeper_start_time")):
+                birth = child[birth_key].replace("'", "''")
+                checks.extend([
+                    f"$p = Get-Process -Id {int(child[pid_key])}",
+                    f"$birth = [datetime]::Parse('{birth}', [cultureinfo]::InvariantCulture, "
+                    "[System.Globalization.DateTimeStyles]::RoundtripKind)",
+                    "if ($p.StartTime.ToUniversalTime().ToFileTimeUtc() -ne "
+                    "$birth.ToUniversalTime().ToFileTimeUtc()) { throw 'fixture process birth changed' }",
+                ])
+        result = _run_ps("\n".join(checks))
+        assert result.returncode == 0, result.stdout + result.stderr
+
+    def protected(before: bytes) -> None:
+        result = _run_dev_up(repo, env, ports, no_browser=False, open_only=True)
+        output = result.stdout + result.stderr
+        assert result.returncode != 0, output
+        assert "desktop open could not reuse the existing runtime" in output
+        assert "repair: stopping recorded child" not in output
+        assert pid_file.read_bytes() == before
+        _assert_ports_reachable(ports)
+        assert_process_births(before)
+
+    try:
+        # The fixture does not open a browser. First establish actual owned
+        # service processes and exercise fresh start/reuse in open-only mode.
+        first = _run_dev_up(repo, env, ports, open_only=True)
+        assert first.returncode == 0 and first.stdout.count("started pid=") == 2, first
+        initial = pid_file.read_bytes()
+        reused = _run_dev_up(repo, env, ports, open_only=True)
+        assert reused.returncode == 0 and "reusing recorded runtime" in reused.stdout, reused
+        assert pid_file.read_bytes() == initial
+        assert_process_births(initial)
+        task_health(200)
+
+        # Opening the desktop must not replace a running headless host either.
+        protected(initial)
+
+        # Model the closed private client of a prior browser-enabled launch.
+        # The actual host/Vite job identities and ports stay unchanged.
+        record = json.loads(initial)
+        record["client_ui_enabled"] = True
+        pid_file.write_text(json.dumps(record), encoding="utf-8")
+        (db_dir / "trusted_host_meta.json").write_text(json.dumps({
+            "client_ui_enabled": True, "client_ui_ready": False,
+            "client_process_pid": None,
+        }), encoding="utf-8")
+        closed = pid_file.read_bytes()
+        protected(closed)
+
+        # A live process whose health request returns 503 is not proof of idle
+        # or death. The same open-only request must still preserve both jobs.
+        unready.touch()
+        try:
+            task_health(503)
+            protected(closed)
+        finally:
+            unready.unlink()
+    finally:
+        assert _run_dev_down(repo, env).returncode == 0
+    _assert_ports_free(ports)
+
+    # Once explicitly stopped, a stale record and free ports allow a new start.
+    try:
+        fresh = _run_dev_up(repo, env, ports, open_only=True)
+        assert fresh.returncode == 0 and fresh.stdout.count("started pid=") == 2, fresh
+    finally:
+        assert _run_dev_down(repo, env).returncode == 0
+    _assert_ports_free(ports)
+
+
+@requires_windows_powershell
 def test_dev_up_five_consecutive_runs_are_idempotent(tmp_path: Path) -> None:
     """Five consecutive dev-up runs: fresh start once, pure reuse four times."""
     repo, env, ports = _setup_stub_stack(tmp_path)
@@ -1020,8 +1292,8 @@ def test_desktop_shortcut_passes_spaced_unicode_checkout_to_dev_up(
     repo.mkdir()
     dev_up = repo / "dev-up.ps1"
     dev_up.write_text(
-        "param([Parameter(Mandatory=$true)][string]$RepoDir)\n"
-        "@{script_path=$PSCommandPath; repo_dir=$RepoDir} | ConvertTo-Json -Compress | "
+        "param([Parameter(Mandatory=$true)][string]$RepoDir,[switch]$OpenOnly)\n"
+        "@{script_path=$PSCommandPath; repo_dir=$RepoDir; open_only=[bool]$OpenOnly} | ConvertTo-Json -Compress | "
         "Set-Content -LiteralPath (Join-Path $PSScriptRoot 'received.json') -Encoding UTF8\n",
         encoding="ascii",
     )
@@ -1066,7 +1338,7 @@ if ($process.ExitCode -ne 0) {
     )
     assert result.returncode == 0, f"{result.stdout}\n{result.stderr}"
     assert json.loads((repo / "received.json").read_text(encoding="utf-8-sig")) == {
-        "script_path": str(dev_up), "repo_dir": repo_arg,
+        "script_path": str(dev_up), "repo_dir": repo_arg, "open_only": True,
     }
 
 
@@ -1152,6 +1424,10 @@ def test_dev_up_repairs_partial_stack_by_restarting_it(tmp_path: Path) -> None:
         stale = _run_dev_up(repo, env, ports)
         assert stale.returncode == 1, (stale.stdout, stale.stderr)
         assert "root absence does not prove descendants exited" in stale.stderr
+        assert json.loads(pid_file.read_text(encoding="utf-8-sig")) == record_before
+        desktop = _run_dev_up(repo, env, ports, open_only=True)
+        assert desktop.returncode != 0, desktop.stdout + desktop.stderr
+        assert "root absence does not prove descendants exited" in desktop.stderr
         assert json.loads(pid_file.read_text(encoding="utf-8-sig")) == record_before
     finally:
         pid_file.write_text(json.dumps(repaired_record), encoding="utf-8")

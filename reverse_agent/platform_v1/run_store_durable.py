@@ -9,6 +9,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
+from .run_store_locking import _with_store_lock
+
 
 def _rs() -> Any:
     from . import run_store as rs
@@ -33,7 +35,7 @@ class TaskStoreDurableMixin:
             return PlatformControlStore(self)
         return None
 
-    @_rs()._with_store_lock
+    @_with_store_lock
     def _acquire_durable_lease(
         self,
         *,
@@ -224,7 +226,7 @@ class TaskStoreDurableMixin:
                 updated_at=row["updated_at"],
             )
 
-    @_rs()._with_store_lock
+    @_with_store_lock
     def _atomic_fenced_update(
         self,
         run_id: str,
@@ -1019,7 +1021,7 @@ class TaskStoreDurableMixin:
                 (checkpoint_db_path, _rs()._utc_now(), run_id),
             )
 
-    @_rs()._with_store_lock
+    @_with_store_lock
     def _recover_durable_lease(
         self, run_id: str, lease_owner: str,
         *, expiry_ms: int = 300000,
@@ -1159,6 +1161,37 @@ class TaskStoreDurableMixin:
             raise _rs().TaskStoreError(
                 f"recover_durable_lease_failed:{exc}"
             ) from exc
+    @staticmethod
+    def _external_operation_key_exists(
+        reader: sqlite3.Connection | sqlite3.Cursor, idempotency_key: str,
+    ) -> bool:
+        # Any existing state or digest blocks re-dispatch of this exact key.
+        return reader.execute(
+            "SELECT 1 FROM durable_external_operations WHERE idempotency_key = ? LIMIT 1",
+            (idempotency_key,),
+        ).fetchone() is not None
+
+    def single_resume_quota_blocker(self, run: "_rs().DurableRunObservation") -> str:
+        with self._lock:
+            if run.recovery_classification == "quota_wait":
+                return "QUOTA_RESUME_REQUIRES_READMISSION"
+            for state, reason in (
+                ("PAUSED", "QUOTA_RESUME_REQUIRES_READMISSION"),
+                ("RESUMING", "QUOTA_RESUME_ALREADY_STARTED"),
+            ):
+                if self._conn.execute(
+                    "SELECT 1 FROM quota_partial_checkpoints WHERE run_id = ? AND state = ? LIMIT 1",
+                    (run.run_id, state),
+                ).fetchone() is not None:
+                    return reason
+            return ""
+
+    def has_single_dispatch_receipt(self, task_id: str, execution_id: str) -> bool:
+        with self._lock:
+            return self._external_operation_key_exists(
+                self._conn, _rs()._single_dispatch_idempotency_key(task_id, execution_id),
+            )
+
     def _external_operation_prevents_dispatch(
         self, idempotency_key: str, request_digest: str,
         run_id: str = "", owner: str = "", epoch: int = 0,
@@ -1187,19 +1220,9 @@ class TaskStoreDurableMixin:
                     ):
                         cur.execute("ROLLBACK")
                         return False
-                # Look up by key alone: an existing key blocks dispatch even
-                # when the requested digest differs (idempotency conflict).
-                row = cur.execute(
-                    "SELECT state FROM durable_external_operations "
-                    "WHERE idempotency_key = ? LIMIT 1",
-                    (idempotency_key,),
-                ).fetchone()
+                recorded = self._external_operation_key_exists(cur, idempotency_key)
                 cur.execute("COMMIT")
-                if row is None:
-                    return False
-                # PENDING is ambiguous: dispatch may or may not have completed.
-                # Fail closed: prevent re-dispatch for ANY existing state.
-                return True
+                return recorded
             except Exception:
                 try:
                     cur.execute("ROLLBACK")
@@ -1417,7 +1440,7 @@ class TaskStoreDurableMixin:
                     f"reconcile_external_operation_failed:{exc}"
                 ) from exc
 
-    @_rs()._with_store_lock
+    @_with_store_lock
     def _reconcile_expired_runs(
         self,
         *,
@@ -1634,7 +1657,7 @@ class TaskStoreDurableMixin:
     # Fenced durable-path _rs().Task/business mutations
     # ------------------------------------------------------------------
 
-    @_rs()._with_store_lock
+    @_with_store_lock
     def _fenced_transition_to(
         self,
         run_id: str,
@@ -1692,7 +1715,7 @@ class TaskStoreDurableMixin:
                 f"fenced_transition_to_failed:{exc}"
             ) from exc
 
-    @_rs()._with_store_lock
+    @_with_store_lock
     def _fenced_set_changed_files(
         self,
         run_id: str,
@@ -1743,7 +1766,7 @@ class TaskStoreDurableMixin:
                 f"fenced_set_changed_files_failed:{exc}"
             ) from exc
 
-    @_rs()._with_store_lock
+    @_with_store_lock
     def _fenced_add_event(
         self,
         run_id: str,
@@ -1788,7 +1811,7 @@ class TaskStoreDurableMixin:
                 f"fenced_add_event_failed:{exc}"
             ) from exc
 
-    @_rs()._with_store_lock
+    @_with_store_lock
     def _fenced_add_evidence(
         self,
         run_id: str,
@@ -1804,6 +1827,8 @@ class TaskStoreDurableMixin:
         epoch: int,
     ) -> _rs().Task:
         """SQLite-atomic fenced add_evidence."""
+        if category in _rs()._DELIVERY_RESERVED:
+            raise _rs().TaskStoreError("reserved_delivery_evidence")
         cur = self._conn.cursor()
         try:
             cur.execute("BEGIN IMMEDIATE")
@@ -1984,7 +2009,7 @@ class TaskStoreDurableMixin:
                     f"fenced_usage_snapshot_failed:{type(exc).__name__}"
                 ) from exc
 
-    @_rs()._with_store_lock
+    @_with_store_lock
     def _fenced_classify_failure(
         self,
         run_id: str,
@@ -2051,7 +2076,7 @@ class TaskStoreDurableMixin:
                 f"fenced_classify_failure_failed:{exc}"
             ) from exc
 
-    @_rs()._with_store_lock
+    @_with_store_lock
     def _fenced_set_task_validation(
         self,
         run_id: str,
@@ -2092,7 +2117,7 @@ class TaskStoreDurableMixin:
                 f"fenced_set_task_validation_failed:{exc}"
             ) from exc
 
-    @_rs()._with_store_lock
+    @_with_store_lock
     def _fenced_terminalize(
         self,
         run_id: str,

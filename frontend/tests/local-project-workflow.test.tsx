@@ -7,6 +7,7 @@ import type { PlatformGoal } from "@/lib/platform-client";
 import { GoalComposer } from "@/components/goal-composer";
 import { TaskDetail } from "@/components/task-detail";
 import { useTask } from "@/hooks/use-task";
+import { DeliveryActions } from "@/components/delivery-actions";
 import {
   chooseLocalProject,
   fetchProjectCatalog,
@@ -101,6 +102,7 @@ function stubHost({ task = taskResponse(), delivery, otherTask, projects = PROJE
       if (!choose) throw new Error("unexpected picker");
       return choose();
     }
+    if (url.endsWith("/delivery-status") && method === "GET") return jsonResponse({ state: "NO_INTENT" });
     if (url.endsWith(`/api/tasks/${TASK_ID}/deliver-local`) && method === "POST") {
       deliverBodies.push(JSON.parse(String(init?.body ?? "null")));
       if (!delivery) throw new Error("unexpected delivery");
@@ -113,6 +115,17 @@ function stubHost({ task = taskResponse(), delivery, otherTask, projects = PROJE
   });
   vi.stubGlobal("fetch", fetchMock);
   return { fetchMock, deliverBodies };
+}
+
+function taskWithDelivery(receipt = DELIVERED) {
+  return taskResponse({
+    id: receipt.task_id,
+    frontend_task: { id: receipt.task_id, title: "Deliver the local change", state: "READY_FOR_HUMAN", executor: "opencode" },
+    evidence: [{
+      id: "local-delivery-proof", category: "LocalDelivery", label: receipt.branch,
+      value: receipt.commit_sha, status: "info", detail: JSON.stringify(receipt),
+    }],
+  });
 }
 
 function Harness() {
@@ -132,6 +145,52 @@ afterEach(() => {
   window.sessionStorage.clear();
 });
 
+describe("explicit local delivery recovery", () => {
+  it.each(["confirm", "expired", "busy"] as const)("requires the original Save and fresh consent (%s)", async scenario => {
+    const user = userEvent.setup();
+    const posts: Record<string, unknown>[] = [];
+    let reads = 0;
+    const nonce = "a".repeat(64), binding = "b".repeat(64);
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init: RequestInit) => {
+      if (String(input).endsWith("/delivery-status")) {
+        reads++;
+        return jsonResponse({ state: "CANDIDATE_HEAD", binding: "EXPLICIT", target: "ABSENT",
+          index: "MATCH", observation_digest: "c".repeat(64) });
+      }
+      const request = JSON.parse(String(init.body));
+      posts.push(request);
+      if (request.action === "prepare") return scenario === "busy"
+        ? jsonResponse({ error: "local_delivery_in_progress" }, 409)
+        : jsonResponse({ state: "CONFIRM_REQUIRED", nonce, binding });
+      return jsonResponse({ error: "unavailable" }, 502);
+    });
+    await expect(deliverLocalTask(TASK_ID)).rejects.toThrow();
+    const id = posts[0].save_attempt_id;
+    renderWithProviders(<DeliveryActions taskId={TASK_ID} repository={LOCAL_REPO} saving={false} unknown>
+      <button>fresh</button>
+    </DeliveryActions>);
+    const prepare = await screen.findByRole("button", { name: "核对能否恢复" });
+    expect(posts).toHaveLength(1);
+    await user.click(prepare);
+    expect(posts[1]).toEqual({ action: "prepare", save_attempt_id: id });
+    if (scenario !== "busy") {
+      const confirm = await screen.findByRole("button", { name: "确认重新检查并完成保存" });
+      const later = Date.now() + 121000;
+      const clock = vi.spyOn(Date, "now");
+      try {
+        if (scenario === "expired") clock.mockReturnValue(later);
+        await user.click(confirm);
+      } finally { clock.mockRestore(); }
+    }
+    await screen.findByRole("button", { name: "刷新保存状态" });
+    expect(reads).toBe(2);
+    expect(posts).toHaveLength(scenario === "confirm" ? 3 : 2);
+    if (scenario === "confirm") expect(posts[2]).toEqual({ action: "resume", save_attempt_id: id, confirm: true, nonce, binding });
+    expect(screen.queryByText("fresh")).toBeNull();
+    expect(JSON.stringify(sessionStorage)).not.toContain(nonce);
+  });
+});
+
 describe("project client", () => {
   it("reads registered projects from GET /api/projects without sending host configuration", async () => {
     const { fetchMock } = stubHost();
@@ -145,10 +204,10 @@ describe("project client", () => {
     expect(init?.method ?? "GET").toBe("GET");
   });
 
-  it("asks the host to deliver with an empty body and returns a FAILED receipt instead of throwing", async () => {
+  it("asks the host to deliver with only the original Save ID and returns a FAILED receipt instead of throwing", async () => {
     const { deliverBodies } = stubHost({ delivery: () => jsonResponse(VALIDATION_FAILED, 409) });
     const receipt = await deliverLocalTask(TASK_ID);
-    expect(deliverBodies).toEqual([{}]);
+    expect(deliverBodies).toEqual([{ save_attempt_id: expect.stringMatching(/^[a-f0-9-]{36}$/) }]);
     expect(receipt).toMatchObject({ status: "FAILED", reason: "validation_command_failed" });
     expect(receipt.validations[0]).toMatchObject({ command: ["npm", "test"], returncode: 1, stderrExcerpt: "1 failing test" });
   });
@@ -224,116 +283,136 @@ describe("Task detail local delivery", () => {
     expect(deliverBodies).toEqual([]);
   });
 
-  it.each([
-    { label: "补丁", kind: "patch", path: DELIVERED.patch_path, rejects: false, message: "已复制补丁路径。" },
-    { label: "交付清单", kind: "manifest", path: DELIVERED.manifest_path, rejects: true, message: "无法自动复制交付清单路径，请选中路径手动复制。" },
-  ])("reports the clipboard outcome for $kind only after settlement", async ({ label, kind, path, rejects, message }) => {
+  it("reports fulfillment and rejection on their own artifact rows without losing keyboard focus", async () => {
     const user = userEvent.setup();
-    let finish!: () => void;
-    const pending = new Promise<void>((resolve, reject) => {
-      finish = () => rejects ? reject(new DOMException("fixture clipboard unavailable", "NotAllowedError")) : resolve();
-    });
-    const write = vi.spyOn(navigator.clipboard, "writeText").mockReturnValueOnce(pending);
-    const { fetchMock } = stubHost({
-      task: taskResponse({
-        evidence: [{
-          id: "local-delivery-proof",
-          category: "LocalDelivery",
-          label: DELIVERED.branch,
-          value: DELIVERED.commit_sha,
-          status: "info",
-          detail: JSON.stringify(DELIVERED),
-        }],
-      }),
-    });
+    let fulfill!: () => void;
+    let reject!: (error: Error) => void;
+    const first = new Promise<void>((resolve) => { fulfill = resolve; });
+    const second = new Promise<void>((_resolve, rejectPromise) => { reject = rejectPromise; });
+    const write = vi.spyOn(navigator.clipboard, "writeText")
+      .mockImplementationOnce(() => first)
+      .mockImplementationOnce(() => second);
+    const { deliverBodies, fetchMock } = stubHost({ task: taskWithDelivery() });
     renderWithProviders(<Harness />);
-    await user.click(await screen.findByText("查看保存位置、改动文件和检查记录"));
-    const row = within(screen.getByTestId(`local-delivery-${kind}-path`));
-    const button = row.getByRole("button", { name: `复制${label}路径` });
-    await user.click(button);
-    expect(write).toHaveBeenCalledTimes(1);
-    expect(write).toHaveBeenCalledWith(path);
-    expect(row.getByRole("status")).toBeEmptyDOMElement();
-    expect(button).toHaveFocus();
-    await user.click(button);
-    expect(write).toHaveBeenCalledTimes(1);
-    await act(async () => { finish(); });
-    expect(row.getByRole("status")).toHaveTextContent(message);
-    expect(row.getByText(path)).toHaveClass("select-text");
-    expect(button).toHaveFocus();
-    expect(fetchMock.mock.calls.filter(([, init]) => !["GET", "HEAD"].includes(init?.method ?? "GET"))).toEqual([]);
+    await screen.findByTestId("local-delivery-receipt");
+    await user.click(screen.getByText("查看保存位置、改动文件和检查记录"));
+    const patch = within(screen.getByTestId("local-delivery-patch-path"));
+    const manifest = within(screen.getByTestId("local-delivery-manifest-path"));
+    const patchButton = patch.getByRole("button", { name: "复制补丁路径" });
+    const manifestButton = manifest.getByRole("button", { name: "复制交付清单路径" });
+
+    await user.dblClick(patchButton);
+    expect(write.mock.calls).toEqual([[DELIVERED.patch_path]]);
+    expect(patch.queryByText("已复制补丁路径。")).toBeNull();
+    expect(patchButton).toHaveFocus();
+    await act(async () => { fulfill(); await first; });
+    expect(patch.getByRole("status")).toHaveTextContent("已复制补丁路径。");
+    expect(manifest.getByRole("status")).toBeEmptyDOMElement();
+    expect(patchButton).toHaveFocus();
+
+    await user.click(manifestButton);
+    expect(write.mock.calls).toEqual([[DELIVERED.patch_path], [DELIVERED.manifest_path]]);
+    expect(manifest.queryByText(/已复制|无法自动复制/)).toBeNull();
+    await act(async () => {
+      reject(new DOMException("fixture clipboard unavailable", "NotAllowedError"));
+      await second.catch(() => undefined);
+    });
+    expect(manifest.getByRole("status")).toHaveTextContent("无法自动复制交付清单路径，请选中路径手动复制。");
+    expect(manifest.getByText(DELIVERED.manifest_path)).toHaveClass("select-text");
+    expect(patch.getByRole("status")).toHaveTextContent("已复制补丁路径。");
+    expect(manifestButton).toHaveFocus();
+    expect(deliverBodies).toEqual([]);
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "POST")).toEqual([]);
   });
 
-  it.each(["task", "receipt"] as const)("does not carry settled or pending clipboard feedback to another %s with identical paths", async (change) => {
-    const otherId = "task-local-copy-next";
-    const otherCommit = "1".repeat(40);
-    const savedTask = (id: string, commit: string) => taskResponse({
-      id,
-      frontend_task: { id, title: "Copy receipt paths", state: "READY_FOR_HUMAN", executor: "opencode" },
-      evidence: [{
-        id: "local-delivery-proof",
-        category: "LocalDelivery",
-        label: DELIVERED.branch,
-        value: commit,
-        status: "info",
-        detail: JSON.stringify({ ...DELIVERED, task_id: id, commit_sha: commit }),
-      }],
-    });
-    let firstTask = savedTask(TASK_ID, DELIVERED.commit_sha);
-    const { fetchMock } = stubHost({ task: () => firstTask, otherTask: savedTask(otherId, otherCommit) });
+  it.each([undefined, {}])("offers selectable paths when clipboard is unavailable (%j)", async (clipboard) => {
     const user = userEvent.setup();
-    let finishA!: () => void;
-    let finishB!: () => void;
+    vi.spyOn(navigator, "clipboard", "get").mockReturnValue(clipboard as Clipboard);
+    const { deliverBodies, fetchMock } = stubHost({ task: taskWithDelivery() });
+    renderWithProviders(<Harness />);
+    await screen.findByTestId("local-delivery-receipt");
+    await user.click(screen.getByText("查看保存位置、改动文件和检查记录"));
+    for (const [kind, label, path] of [
+      ["patch", "补丁", DELIVERED.patch_path],
+      ["manifest", "交付清单", DELIVERED.manifest_path],
+    ]) {
+      const row = within(screen.getByTestId(`local-delivery-${kind}-path`));
+      expect(row.queryByRole("button", { name: `复制${label}路径` })).toBeNull();
+      expect(row.getByText(path)).toHaveClass("select-text");
+      expect(row.getByRole("status")).toHaveTextContent(`无法自动复制${label}路径，请选中路径手动复制。`);
+      expect(row.queryByRole("link")).toBeNull();
+    }
+    expect(deliverBodies).toEqual([]);
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "POST")).toEqual([]);
+  });
+
+  it.each([
+    ["task", { task_id: "task-local-other" }],
+    ["commit", { commit_sha: "a".repeat(40) }],
+    ["path", { patch_path: "C:/host/deliveries/other.patch" }],
+  ] as const)("ignores a late rejection after an A→B→A change in %s", async (_field, change) => {
+    const user = userEvent.setup();
+    let reject!: (error: Error) => void;
+    const oldCopy = new Promise<void>((_resolve, rejectPromise) => { reject = rejectPromise; });
     const write = vi.spyOn(navigator.clipboard, "writeText")
       .mockResolvedValueOnce(undefined)
-      .mockReturnValueOnce(new Promise<void>((resolve) => { finishA = resolve; }))
-      .mockReturnValueOnce(new Promise<void>((resolve) => { finishB = resolve; }));
-
-    function BothReceipts({ showOther }: { showOther: boolean }) {
-      const first = useTask(TASK_ID);
-      const second = useTask(otherId);
-      if (!first.data || !second.data) return null;
-      return <>
-        <button type="button" onClick={() => void first.refetch()}>Refresh test receipt</button>
-        <TaskDetail task={showOther ? second.data : first.data} isLoading={false} isError={false} error={null} />
-      </>;
+      .mockImplementationOnce(() => oldCopy)
+      .mockResolvedValueOnce(undefined);
+    // Deliberately use the same path in both rows so artifact kind is part of identity.
+    const original = { ...DELIVERED, manifest_path: DELIVERED.patch_path };
+    const changed = { ...original, ...change };
+    const { deliverBodies, fetchMock } = stubHost({
+      task: taskWithDelivery(original), otherTask: taskWithDelivery(changed),
+    });
+    function ReceiptDetail({ changedReceipt = false }: { changedReceipt?: boolean }) {
+      const query = useTask(original.task_id);
+      const task = query.data;
+      const displayed = changedReceipt && task ? {
+        ...task,
+        id: changed.task_id,
+        evidence: task.evidence.map(item => item.category === "LocalDelivery" ? {
+          ...item, label: changed.branch, value: changed.commit_sha, detail: JSON.stringify(changed),
+        } : item),
+      } : task;
+      return <TaskDetail task={displayed} isLoading={query.isLoading} isError={query.isError} error={query.error} />;
     }
-
-    const { rerender } = renderWithProviders(<BothReceipts showOther={false} />);
-    const openDetails = async () => {
-      const summary = await screen.findByText("查看保存位置、改动文件和检查记录");
-      if (!summary.closest("details")?.open) await user.click(summary);
-    };
-    const patch = () => within(screen.getByTestId("local-delivery-patch-path"));
-    const manifest = () => within(screen.getByTestId("local-delivery-manifest-path"));
-
-    await openDetails();
-    await user.click(manifest().getByRole("button", { name: "复制交付清单路径" }));
-    await waitFor(() => expect(manifest().getByRole("status")).toHaveTextContent("已复制交付清单路径。"));
-    await user.click(patch().getByRole("button", { name: "复制补丁路径" }));
-    expect(patch().getByRole("status")).toBeEmptyDOMElement();
-
-    if (change === "task") {
-      rerender(<BothReceipts showOther />);
-    } else {
-      firstTask = savedTask(TASK_ID, otherCommit);
-      await user.click(screen.getByRole("button", { name: "Refresh test receipt" }));
+    const view = renderWithProviders(<ReceiptDetail />);
+    await screen.findByTestId("local-delivery-receipt");
+    async function openPaths() {
+      if (!screen.getByTestId("local-delivery-patch-path").closest("details")?.open) {
+        await user.click(screen.getByText("查看保存位置、改动文件和检查记录"));
+      }
     }
-    await waitFor(() => expect(screen.getByTestId("local-delivery-branch")).toHaveTextContent(otherCommit.slice(0, 8)));
-    await openDetails();
-    expect(patch().getByText(DELIVERED.patch_path)).toBeVisible();
-    expect(manifest().getByText(DELIVERED.manifest_path)).toBeVisible();
-    expect(manifest().getByRole("status")).toBeEmptyDOMElement();
-    const buttonB = patch().getByRole("button", { name: "复制补丁路径" });
-    await user.click(buttonB);
-    expect(write.mock.calls).toEqual([[DELIVERED.manifest_path], [DELIVERED.patch_path], [DELIVERED.patch_path]]);
-    await act(async () => { finishA(); });
-    expect(patch().getByRole("status")).toBeEmptyDOMElement();
-    expect(buttonB).toHaveFocus();
-    await act(async () => { finishB(); });
-    expect(patch().getByRole("status")).toHaveTextContent("已复制补丁路径。");
-    expect(buttonB).toHaveFocus();
-    expect(fetchMock.mock.calls.filter(([, init]) => !["GET", "HEAD"].includes(init?.method ?? "GET"))).toEqual([]);
+    const row = (kind: string) => within(screen.getByTestId(`local-delivery-${kind}-path`));
+    await openPaths();
+    await user.click(row("manifest").getByRole("button", { name: "复制交付清单路径" }));
+    expect(row("manifest").getByRole("status")).toHaveTextContent("已复制交付清单路径。");
+    expect(row("patch").getByRole("status")).toBeEmptyDOMElement();
+    await user.click(row("patch").getByRole("button", { name: "复制补丁路径" }));
+
+    view.rerender(<ReceiptDetail changedReceipt />);
+    await openPaths();
+    expect(row("patch").getByText(changed.patch_path)).toBeVisible();
+    expect(row("patch").getByRole("status")).toBeEmptyDOMElement();
+    if (_field !== "path") expect(row("manifest").getByRole("status")).toBeEmptyDOMElement();
+    view.rerender(<ReceiptDetail />);
+    await openPaths();
+    expect(row("patch").getByText(original.patch_path)).toBeVisible();
+    expect(row("patch").getByRole("status")).toBeEmptyDOMElement();
+
+    // New A can copy immediately; the still-pending original A cannot lock this row
+    // or replace its successful result after settling.
+    await user.click(row("patch").getByRole("button", { name: "复制补丁路径" }));
+    expect(write.mock.calls).toEqual([[original.manifest_path], [original.patch_path], [original.patch_path]]);
+    expect(row("patch").getByRole("status")).toHaveTextContent("已复制补丁路径。");
+    await act(async () => {
+      reject(new DOMException("late failure", "NotAllowedError"));
+      await oldCopy.catch(() => undefined);
+    });
+    expect(row("patch").getByRole("status")).toHaveTextContent("已复制补丁路径。");
+    expect(row("patch").queryByText(/无法自动复制/)).toBeNull();
+    expect(deliverBodies).toEqual([]);
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "POST")).toEqual([]);
   });
 
   it("takes out either saved version via the desktop without repeating delivery or sending paths", async () => {
@@ -453,14 +532,14 @@ describe("Task detail local delivery", () => {
     await user.click(await screen.findByTestId("task-local-delivery-action"));
     expect(screen.getByTestId("task-local-delivery-action")).toBeDisabled();
     rerender(<BothTasks showOther />);
-    expect(screen.getByTestId("task-local-delivery-action")).toBeEnabled();
+    expect(await screen.findByTestId("task-local-delivery-action")).toBeEnabled();
     finish(jsonResponse(DELIVERED));
     await waitFor(() => expect(fetchMock.mock.calls.filter(([url, init]) =>
       String(url).endsWith(`/api/tasks/${TASK_ID}`) && (init?.method ?? "GET") === "GET",
     ).length).toBeGreaterThan(1));
-    expect(deliverBodies).toEqual([{}]);
+    expect(deliverBodies).toEqual([{ save_attempt_id: expect.stringMatching(/^[a-f0-9-]{36}$/) }]);
     expect(screen.queryByTestId("local-delivery-receipt")).not.toBeInTheDocument();
-    expect(screen.getByTestId("task-local-delivery-action")).toBeEnabled();
+    expect(await screen.findByTestId("task-local-delivery-action")).toBeEnabled();
   });
 
   it("recovers a persisted receipt after an uncertain transport response without repeating delivery", async () => {
@@ -481,7 +560,7 @@ describe("Task detail local delivery", () => {
     expect(screen.queryByTestId("local-delivery-error")).not.toBeInTheDocument();
     showEvidence = true;
     expect(await screen.findByTestId("local-delivery-manifest-path", {}, { timeout: 6_000 })).toHaveTextContent(DELIVERED.manifest_path);
-    expect(deliverBodies).toEqual([{}]);
+    expect(deliverBodies).toEqual([{ save_attempt_id: expect.stringMatching(/^[a-f0-9-]{36}$/) }]);
   }, 10_000);
 
   it("shows the action only for an eligible registered local task and renders the service receipt", async () => {
@@ -494,7 +573,7 @@ describe("Task detail local delivery", () => {
 
     const receipt = await screen.findByTestId("local-delivery-receipt");
     expect(receipt).toHaveAttribute("data-status", "DELIVERED");
-    expect(deliverBodies).toEqual([{}]);
+    expect(deliverBodies).toEqual([{ save_attempt_id: expect.stringMatching(/^[a-f0-9-]{36}$/) }]);
     expect(screen.getByTestId("local-delivery-branch")).toHaveTextContent("nerelan/goal-1858-task-local-1858");
     expect(screen.getByTestId("local-delivery-branch")).toHaveTextContent("01234567");
     expect(screen.getByTestId("local-delivery-validation-0")).toHaveTextContent("通过 · npm test");

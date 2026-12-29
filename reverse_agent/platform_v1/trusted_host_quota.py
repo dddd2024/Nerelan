@@ -115,16 +115,18 @@ class TrustedHostQuotaMixin:
             # Without one, the account's gating windows decide only for a model that spends
             # them: a free model (Magpie: free / rate 0) or one with its own allowance or
             # promotion keeps serving when ordinary credits run out (Owner 2026-12-08).
-            relevant = own_windows(member, windows, allowances)
+            relevant = own_windows(member, windows, allowances, account_ref=reading.get("account_ref"))
             if not relevant:
-                if not account_windows_gate(model_entitlement(member, allowances, now=now)):
+                if not account_windows_gate(model_entitlement(
+                        member, allowances, now=now,
+                        account_ref=connection.get("account_ref") or reading.get("account_ref"))):
                     return None
-                relevant = account_windows(windows, allowances)
-            # A promotion window that has ended is neither room nor a limit any more.
-            relevant = [w for w in relevant
-                        if not (w.get("free_until") and (parse_time(w["free_until"]) or now) <= now)]
-            # An unlimited window is room, never exhaustion; a promotion's own end is not a reset.
-            if not relevant or any(w.get("unlimited") or w.get("free_until") for w in relevant):
+                relevant = account_windows(windows, allowances, provider=provider,
+                                           account_ref=reading.get("account_ref"))
+            # The shared ordinary-window selectors exclude promotions; only the
+            # validated entitlement above can waive the account's credit gate.
+            # An unlimited ordinary window is still room, never exhaustion.
+            if not relevant or any(w.get("unlimited") for w in relevant):
                 return None
             if _th().CombinedTrustedHost._upstream_verified(self, member, connection, allowances, now=now, after=verified_after):
                 # The account served a real request the reading says it cannot: what it

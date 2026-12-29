@@ -28,6 +28,35 @@ def _failed(change, monkeypatch):
     return control, store.get_task(tid), root, repo, registry
 
 
+@pytest.mark.parametrize("custom_title", ["", "交稿前检查"])
+def test_editing_a_followup_refreshes_only_the_generated_title(change, monkeypatch, custom_title):
+    control, failed, root, _, _ = _failed(change, monkeypatch)
+    local_drafts.preserve_desktop_draft(control, failed, root)
+    service = GoalService(store=control.task_store, control_store=control)
+    original = "检查空文件。  " + "打包前别误报一致。" * 10
+    edited = "列出多带的原稿。\n  " + "请给出压缩包内路径。" * 9
+    draft = service.create({"repository": failed.repository, "executor_kind": "codex", "binding_ref": "another",
+                            "objective": original, "title": custom_title, "orchestration_mode": "single",
+                            "idempotency_key": "refine-draft", "continue_from": failed.id})
+    source = control.local_goal_source(draft.id)
+    assert source["draft_tree"]
+    assert draft.title == (custom_title or service._title_from_objective(original))
+    updated = service.amend(draft.id, expected_revision=1, objective=edited, repository=draft.repository,
+                            executor_kind="codex", binding_ref="another", orchestration_mode="single")
+    assert updated.title == (custom_title or service._title_from_objective(edited))
+    assert control.get_goal(draft.id) == updated
+    assert updated.status == "DRAFT" and updated.revision == 2
+    assert control.local_goal_source(draft.id) == source
+    with pytest.raises(TaskStoreError, match="goal_revision_mismatch"):
+        service.amend(draft.id, expected_revision=1, objective=original)
+    planned = service.plan(draft.id, expected_revision=2).goal
+    step = service._normalize_task(planned.tasks[0], seq=0)
+    execution = service._execution_title(planned, step)
+    assert execution.startswith(f"[{updated.title}]")
+    assert "检查空文件" not in execution and "列出多带的原稿" in execution
+    assert control.local_goal_source(planned.id) == source
+
+
 def test_unfinished_files_survive_a_fresh_task_and_a_later_workspace_change(change, monkeypatch):
     control, failed, root, repo, registry = _failed(change, monkeypatch)
     store = control.task_store

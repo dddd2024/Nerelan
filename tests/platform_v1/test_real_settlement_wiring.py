@@ -299,6 +299,155 @@ def test_identity_queries_deduplicate_overlaps_and_require_exact_matches(identit
     assert observation.input_units == 3000 and observation.cost_micro_units == expected_cost
 
 
+@pytest.mark.parametrize("reverse_queries", [False, True], ids=["query-order", "reversed-query-order"])
+@pytest.mark.parametrize("change", [
+    pytest.param({"input": 500}, id="tokens"),
+    pytest.param({"cost_usd": 0.0}, id="priced-zero"),
+    pytest.param({"priced": False}, id="price-unconfirmed"),
+    pytest.param({"session": "another-session"}, id="session-attribution"),
+    pytest.param({"provider_account": "another-fixture"}, id="account-attribution"),
+    pytest.param({"served": "fixture/other"}, id="served-model"),
+    pytest.param({"handed_on": True}, id="handed-on"),
+    pytest.param({"t_epoch": None}, id="timestamp-unavailable"),
+])
+def test_scoped_conflicting_copies_do_not_replace_local_usage(tmp_path, reverse_queries, change):
+    queries = ["rid", "rid-1"]
+    if reverse_queries:
+        queries.reverse()
+    copies = {"rid": _magpie_row(), "rid-1": {**_magpie_row(), **change}}
+    calls = []
+
+    def fetch(*, base_url, query):
+        calls.append(query)
+        return {"status": "ok", "complete": True, "rows": [copies[query]]}
+
+    db = tmp_path / "synthetic-conflict.sqlite3"
+    store = TaskStore(db)
+    try:
+        task = store.create_task(title="Ordinary scoped read", executor_kind="opencode")
+        store.add_event(task.id, event_type="EXECUTOR_COMPLETED", title="synthetic",
+                        metadata={"request_ids": queries})
+        retained = store.append_usage_observation(
+            task.id, observation_id="local-partial", execution_id=task.execution_id,
+            role="executor", model_id="fixture/model", provider_id="fixture",
+            source_kind="step_finish", source_id="local", status="PARTIAL", input_units=3,
+        )
+    finally:
+        store._conn.close()
+
+    for _ in range(2):  # Repeat the ordinary read across reopen; no automatic retry.
+        reopened = TaskStore(db)
+        try:
+            result = reconcile_task_usage_from_magpie(reopened, reopened.get_task(task.id), usage_fetcher=fetch)
+            assert result == {"status": "incomplete", "reason": "incomplete_gateway_coverage"}
+            assert reopened.list_usage_observations(task.id) == (retained,)
+        finally:
+            reopened._conn.close()
+    assert calls == queries * 2
+
+
+@pytest.mark.parametrize("include_match", [False, True], ids=["no-authoritative-row", "equivalent-copy"])
+def test_incidental_and_unattributed_differences_do_not_create_a_hold(identity_task, include_match):
+    store, task = identity_task
+
+    def fetch(*, base_url, query):
+        rows = []
+        if query in {"sess-1", "rid-1"}:
+            session_query = query == "sess-1"
+            rows.append(_magpie_row(rid="unrelated", session="outside", inp=1 if session_query else 2))
+            rows.append({**_magpie_row(inp=5 if session_query else 6), "rid": "rid-2", "handed_on": True})
+            if include_match:
+                # Same measured evidence; differences are merely diagnostic/formatting.
+                rows.append({**_magpie_row(), "tries": 1 if session_query else 2,
+                             "t": "2026-11-26T10:01:00Z" if session_query else "2026-11-26T10:01:00+00:00"})
+        return {"status": "ok", "complete": True, "rows": rows}
+
+    result = reconcile_task_usage_from_magpie(store, task, usage_fetcher=fetch)
+    if include_match:
+        assert result["status"] == "reconciled" and result["requests"] == 1
+        (observation,) = store.list_usage_observations(task.id)
+        assert (observation.status, observation.input_units, observation.cost_micro_units) == ("OBSERVED", 1000, 45_000)
+
+        def unexpected_read(**kwargs):
+            pytest.fail("already reconciled observations do not start a fresh read")
+
+        assert reconcile_task_usage_from_magpie(store, task, usage_fetcher=unexpected_read) == {
+            "status": "skipped", "reason": "already_reconciled",
+        }
+    else:
+        assert result == {"status": "no_match", "reason": "no_matching_magpie_requests"}
+        assert store.list_usage_observations(task.id) == ()
+
+
+@pytest.mark.parametrize("missing_first", [True, False], ids=["absence-first", "absence-last"])
+@pytest.mark.parametrize(("direct", "change", "status"), [
+    pytest.param(True, {}, "reconciled", id="direct-rid-enrichment"),
+    pytest.param(False, {}, "incomplete", id="session-only-insufficient"),
+    pytest.param(True, {"provider_account": "fixture-other"}, "incomplete", id="account-conflict"),
+    pytest.param(True, {"input": 28}, "incomplete", id="counter-conflict"),
+    pytest.param(True, {"cost_usd": 0.0}, "incomplete", id="confirmed-price-conflict"),
+])
+def test_optional_session_enrichment_requires_direct_rid_and_equal_accounting(
+    identity_task, missing_first, direct, change, status
+):
+    store, task = identity_task
+    rid = "rid-1" if direct else "implicit-rid"
+    missing = _magpie_row(rid=rid)
+    missing.pop("session")
+    enriched = {**_magpie_row(rid=rid, session="reported-session" if direct else "sess-1"), **change}
+    copies = [missing, enriched] if missing_first else [enriched, missing]
+
+    def fetch(*, base_url, query):
+        selected = {"sess-1": [copies[0]], "rid-1": [copies[1]], "rid-2": []}
+        return {"status": "ok", "complete": True, "rows": selected[query]}
+
+    result = reconcile_task_usage_from_magpie(store, task, usage_fetcher=fetch)
+    if status == "incomplete":
+        assert result == {"status": "incomplete", "reason": "incomplete_gateway_coverage"}
+        assert store.list_usage_observations(task.id) == ()
+    else:
+        assert result["status"] == "reconciled"
+        assert result["requests"] == 1
+        (measured,) = store.list_usage_observations(task.id)
+        assert (measured.status, measured.input_units, measured.cost_micro_units) == ("OBSERVED", 1000, 45_000)
+
+
+@pytest.mark.parametrize("omitted_at", [0, 1, 2])
+def test_optional_session_enrichment_cannot_bridge_two_reported_sessions(identity_task, omitted_at):
+    store, task = identity_task
+    sessions = [_magpie_row(session="synthetic-session-a"), _magpie_row(session="synthetic-session-b")]
+    missing = _magpie_row()
+    missing.pop("session")
+    sessions.insert(omitted_at, missing)
+
+    def fetch(*, base_url, query):
+        selected = {"sess-1": sessions[0], "rid-1": sessions[1], "rid-2": sessions[2]}
+        return {"status": "ok", "complete": True, "rows": [selected[query]]}
+
+    assert reconcile_task_usage_from_magpie(store, task, usage_fetcher=fetch) == {
+        "status": "incomplete", "reason": "incomplete_gateway_coverage",
+    }
+    assert store.list_usage_observations(task.id) == ()
+
+
+@pytest.mark.parametrize("positive_first", [False, True])
+def test_session_only_attribution_conflict_checks_all_copies(identity_task, positive_first):
+    store, task = identity_task
+    rows = [_magpie_row(rid="implicit-task-request"),
+            _magpie_row(rid="implicit-task-request", session="unrelated")]
+    if not positive_first:
+        rows.reverse()
+
+    def fetch(*, base_url, query):
+        selected = {"sess-1": [rows[0]], "rid-1": [rows[1]], "rid-2": []}
+        return {"status": "ok", "complete": True, "rows": selected[query]}
+
+    assert reconcile_task_usage_from_magpie(store, task, usage_fetcher=fetch) == {
+        "status": "incomplete", "reason": "incomplete_gateway_coverage",
+    }
+    assert store.list_usage_observations(task.id) == ()
+
+
 @pytest.mark.parametrize("failure, expected", [
     ({"status": "ok", "complete": False}, {"status": "incomplete", "reason": "incomplete_gateway_coverage"}),
     ({"status": "ok", "complete": 1}, {"status": "incomplete", "reason": "incomplete_gateway_coverage"}),

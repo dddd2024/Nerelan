@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { createHttpModelControlClient } from "@/lib/model-control-client";
 import { MagpieSettingsEditor } from "@/components/magpie-settings";
@@ -54,6 +54,50 @@ describe("Magpie settings", () => {
       executable: "F:\\magpie\\magpie.exe", base_url: "http://localhost:3426" });
     expect(fetch.mock.calls[1][1].method).toBe("PUT");
     expect(screen.getByText("上次检测：从未")).toBeInTheDocument();
+  });
+
+  it("keeps a newer service address unsaved when the previous save resolves", async () => {
+    const user = userEvent.setup();
+    let finish!: (value: typeof settings) => void;
+    const pending = new Promise<typeof settings>(resolve => { finish = resolve; });
+    const saveMagpie = vi.fn(async (value: typeof settings) => value).mockReturnValueOnce(pending);
+    const client = { getMagpie: async () => ({ settings, runtime: {
+      status: "MAGPIE_DISABLED", reason: "", last_probe_at: null, model_count: 0,
+    } }), saveMagpie };
+    render(<MagpieSettingsEditor client={client} />);
+    const address = await screen.findByLabelText("Magpie 服务地址");
+    const save = screen.getByRole("button", { name: "保存 Magpie 设置" });
+    await user.click(save);
+    expect(save).toBeDisabled();
+    await user.clear(address);
+    await user.type(address, "http://localhost:3427");
+    await act(async () => finish(settings));
+    expect(address).toHaveValue("http://localhost:3427");
+    expect(saveMagpie).toHaveBeenCalledTimes(1);
+    expect(saveMagpie).toHaveBeenCalledWith(settings);
+    expect(screen.queryByText("Magpie 设置已保存。")).not.toBeInTheDocument();
+    expect(screen.getByText(/当前修改尚未保存/)).toBeVisible();
+    await user.click(save);
+    expect(saveMagpie).toHaveBeenLastCalledWith({ ...settings, base_url: "http://localhost:3427" });
+    expect(await screen.findByText("Magpie 设置已保存。")).toBeVisible();
+    expect(screen.getByText("状态：未启用")).toBeVisible();
+  });
+
+  it("distinguishes a changed startup option or executable from a saved draft", async () => {
+    const user = userEvent.setup();
+    const client = { getMagpie: async () => ({ settings, runtime: {
+      status: "MAGPIE_DISABLED", reason: "", last_probe_at: null, model_count: 0,
+    } }), saveMagpie: async () => settings };
+    render(<MagpieSettingsEditor client={client} />);
+    await user.click(await screen.findByRole("button", { name: "保存 Magpie 设置" }));
+    const toggle = screen.getByRole("checkbox");
+    await user.click(toggle);
+    expect(screen.queryByText("Magpie 设置已保存。")).not.toBeInTheDocument();
+    expect(screen.getByText(/当前修改尚未保存/)).toBeVisible();
+    await user.click(toggle);
+    expect(screen.getByText("Magpie 设置已保存。")).toBeVisible();
+    await user.type(screen.getByLabelText("Magpie 可执行文件路径"), "M");
+    expect(screen.getByText(/当前修改尚未保存/)).toBeVisible();
   });
 
   it("reports rejected settings without claiming they were saved", async () => {

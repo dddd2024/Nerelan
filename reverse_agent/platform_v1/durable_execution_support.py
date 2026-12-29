@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from .run_store import TaskStore, TaskStoreError
+from .run_store import TaskEvent, TaskStore, TaskStoreError, normalize_executor_callback_event
 
 
 def _de() -> Any:
@@ -227,6 +227,7 @@ class _DurableFencedCallback:
         epoch: int,
         *,
         forward: Callable[[str, dict[str, Any]], None] | None = None,
+        on_persisted: Callable[[TaskEvent], None] | None = None,
     ) -> None:
         self._store = store
         self._run_id = run_id
@@ -234,6 +235,7 @@ class _DurableFencedCallback:
         self._owner = owner
         self._epoch = epoch
         self._forward = forward
+        self._on_persisted = on_persisted
 
     def bind_server_progress(self) -> Callable[[str, dict[str, Any]], None] | None:
         # Capture the current authoritative role before dispatch. A busy store can skip diagnostics.
@@ -263,16 +265,19 @@ class _DurableFencedCallback:
             self._forward(task_id, event)
             return
         try:
-            self._store._fenced_add_event(
+            event_type, metadata = normalize_executor_callback_event(event)
+            persisted = self._store._fenced_add_event(
                 self._run_id, self._task_id,
-                event_type=event.get("type", "EXECUTOR_FINISHED"),
+                event_type=event_type,
                 title=event.get("title", "Executor event"),
                 description=event.get("description", ""),
                 raw_log=event.get("raw_log", ""),
-                metadata=event.get("metadata"),
+                metadata=metadata,
                 owner=self._owner,
                 epoch=self._epoch,
             )
+            if self._on_persisted is not None and task_id == self._task_id:
+                self._on_persisted(persisted)
         except Exception:
             pass
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -329,8 +330,13 @@ class DurableResumeMixin:
         live_statuses = frozenset({
             "PREPARING_WORKSPACE", "RUNNING", "RUNNING_FIXTURE", "VALIDATING",
         })
+        fixture_validation_receipt = (
+            stored_task.executor_kind == "deterministic_fixture"
+            and run_obj.accepted_checkpoint == "POST_VALIDATION"
+            and not self._has_functional_contract(task_id)
+        )
         if (
-            stored_task.status in live_statuses
+            (stored_task.status in live_statuses or fixture_validation_receipt)
             and lease_expiry_ms > now_ms
             and existing_owner
             and existing_epoch > 0
@@ -352,6 +358,16 @@ class DurableResumeMixin:
                 f"invalid_resume_status:{stored_task.status}"
             )
 
+        # An accepted fixture result can only be revalidated in the checkout
+        # it produced. A legacy row with no identity must not fall back to cwd.
+        fixture_worktree_required = (
+            stored_task.executor_kind == "deterministic_fixture"
+            and not fixture_validation_receipt
+            and run_obj.accepted_checkpoint in {"POST_PLANNER", "POST_CODER", "POST_REVIEWER", "POST_VALIDATION"}
+        )
+        if fixture_worktree_required and not (run_obj.worktree_path and run_obj.worktree_head_sha):
+            raise _de().DurableResumeError(f"fixture_worktree_identity_missing:{task_id}")
+
         wt_path = run_obj.worktree_path
         if not wt_path:
             wt_path = workspace_root
@@ -360,12 +376,41 @@ class DurableResumeMixin:
                 f"workspace_mismatch:{run_obj.worktree_path}!={workspace_root}"
             )
 
+        fixture_before_dispatch = (
+            stored_task.executor_kind == "deterministic_fixture"
+            and run_obj.accepted_checkpoint == "PRE_PLANNER" and not run_obj.worktree_path
+        )
+        if fixture_before_dispatch or fixture_validation_receipt:
+            # Skipping a checkout read must not skip artifact admission before lease recovery.
+            self._resume_base_head(stored_task, run_obj)
+
+        if fixture_validation_receipt:
+            # This checkpoint already accepted fixture hygiene. Read its saved
+            # result even if the disposable checkout has since been removed.
+            if (stored_task.status != "INTERRUPTED"
+                    or run_obj.execution_id != stored_task.execution_id
+                    or run_obj.validation_command_id != "git_diff_check"
+                    or run_obj.validation_exit_code != 0
+                    or not re.fullmatch(r"[0-9a-f]{64}", run_obj.validation_output_digest or "")):
+                raise _de().DurableResumeError(f"fixture_post_validation_receipt_invalid:{task_id}")
+            return TaskExecutionOutcome(
+                task_id=task_id,
+                execution_id=run_obj.execution_id,
+                success=True,
+                validation_command_id=run_obj.validation_command_id,
+                validation_exit_code=run_obj.validation_exit_code,
+            )
+
         accepted_cp_pre = getattr(run_obj, "accepted_checkpoint", "") or ""
         if not Path(wt_path).exists() and accepted_cp_pre != "PRE_PLANNER":
             raise _de().DurableResumeError(f"worktree_not_found:{wt_path}")
 
-        if Path(wt_path).exists():
+        if not fixture_before_dispatch and Path(wt_path).exists():
+            if fixture_worktree_required and (Path(wt_path).name != task_id or Path(wt_path).resolve() != Path(wt_path)):
+                raise _de().DurableResumeError(f"fixture_worktree_path_mismatch:{task_id}")
             actual_head = self._git_rev_parse_head(wt_path)
+            if fixture_worktree_required and actual_head != run_obj.worktree_head_sha:
+                raise _de().DurableResumeError(f"fixture_worktree_head_mismatch:{task_id}")
             stored_base = self._resume_base_head(stored_task, run_obj)
             if stored_base and actual_head != stored_base:
                 raise _de().DurableResumeError(
@@ -374,6 +419,19 @@ class DurableResumeMixin:
 
         accepted_cp = getattr(run_obj, "accepted_checkpoint", "") or ""
         if accepted_cp == "POST_VALIDATION" and not self._has_functional_contract(task_id):
+            if stored_task.executor_kind in {"opencode", "codex", "claude_code"}:
+                # A checkpoint accepted before terminal publication is not a
+                # verified successful task. Preserve the saved result and
+                # stop before claiming a lease or dispatching validation again.
+                code = run_obj.validation_exit_code
+                if run_obj.validation_command_id and isinstance(code, int) and code != 0:
+                    raise _de().DurableResumeError(
+                        f"post_validation_saved_failure:{task_id}:exit={code}"
+                    )
+                raise _de().DurableResumeError(
+                    f"post_validation_receipt_unverified:{task_id}:"
+                    f"exit={code if code is not None else 'unknown'}"
+                )
             stored = self.store.get_task(task_id)
             return TaskExecutionOutcome(
                 task_id=task_id,
@@ -413,6 +471,10 @@ class DurableResumeMixin:
                 )
             )
         except _de()._CrashSimulated:
+            raise
+        except _de()._FixtureCheckoutIdentityError as exc:
+            # Dispatch finished without an accepted checkout. Settle RUNNING.
+            self._fail_dispatch(task_id, lease, exc)
             raise
         except Exception:
             self.store._release_durable_lease(lease.run_id, lease.owner, lease.epoch)
@@ -485,14 +547,15 @@ class DurableResumeMixin:
 
         wt_path = str(run.worktree_path or workspace_root)
         prepared_path = Path(wt_path)
-        baseline_product = (
-            _collect_product_diff(prepared_path)
-            if prepared_path.exists() else ()
-        )
-        self.store._fenced_set_changed_files(
-            lease.run_id, task_id, baseline_product,
-            lease.owner, lease.epoch,
-        )
+        if not (accepted == "PRE_PLANNER" and executor_kind == "deterministic_fixture"):
+            baseline_product = (
+                _collect_product_diff(prepared_path)
+                if prepared_path.exists() else ()
+            )
+            self.store._fenced_set_changed_files(
+                lease.run_id, task_id, baseline_product,
+                lease.owner, lease.epoch,
+            )
 
         if accepted == "PRE_PLANNER":
             return self._resume_single_pre_planner(
@@ -538,6 +601,7 @@ class DurableResumeMixin:
         For deterministic_fixture: create executor, call execute() directly.
         Both paths use fenced callbacks and store facades.
         """
+        from .run_store import _single_dispatch_idempotency_key
         from .task_execution import TaskExecutionOutcome
         from .task_runtime import LocalValidationRunner
         from .opencode_executor import (
@@ -545,7 +609,7 @@ class DurableResumeMixin:
         )
 
         executor_kwargs = self._build_executor_kwargs(task)
-        idempotency_key = f"single-exec-{task_id}-{run.execution_id}"
+        idempotency_key = _single_dispatch_idempotency_key(task_id, run.execution_id)
         partial = self.store._conn.execute(
             "SELECT checkpoint_id FROM quota_partial_checkpoints WHERE run_id=? AND state='RESUMING'",
             (lease.run_id,)).fetchone()
@@ -592,6 +656,19 @@ class DurableResumeMixin:
                 failure_detail=final.failure_detail,
             )
 
+        if executor_kind == "deterministic_fixture":
+            if partial:
+                raise _de().DurableResumeError(f"fixture_quota_checkpoint_unexpected:{task_id}")
+            # PRE_PLANNER did not accept executor work. Use the same fixture
+            # dispatch and checkout claims as a fresh run, after the PENDING
+            # check above, instead of discovering an old directory by path.
+            return self._dispatch_fixture_durable_single(
+                task_id=task_id, run=run, lease=lease, task=task,
+                workspace_root=workspace_root, executor_kwargs=executor_kwargs,
+                idempotency_key=idempotency_key, request_digest=request_digest,
+                role_attempt=role_attempt, revalidate_checkout=True,
+            )
+
         ext_op = self.store._record_external_operation(
             operation_key=f"single-exec-{task_id}",
             idempotency_key=idempotency_key,
@@ -631,8 +708,6 @@ class DurableResumeMixin:
             lease.owner, lease.epoch,
         )
 
-        if executor_kind == "deterministic_fixture":
-            self._record_fixture_single_start(task_id, run, lease)
         try:
             if executor_kind in {"opencode", "codex", "claude_code"}:
                 from .opencode_executor import OpenCodeExecutor, RoleContext

@@ -29,7 +29,8 @@ export function InboxPage() {
     staleTime: 2_000,
     refetchInterval: 5_000,
   });
-  const [objective, setObjective] = useState("");
+  const [draft, setDraft] = useState({ objective: "", revision: 0 });
+  const { objective } = draft;
   const [error, setError] = useState("");
 
   const invalidate = () => {
@@ -38,9 +39,12 @@ export function InboxPage() {
   };
 
   const captureMutation = useMutation({
-    mutationFn: captureInboxItem,
-    onSuccess: () => {
-      setObjective("");
+    mutationFn: ({ objective }: { objective: string; revision: number }) => captureInboxItem({ objective }),
+    onSuccess: (_, submitted) => {
+      // A delayed receipt can clear only the draft revision that was submitted.
+      setDraft((current) => current.revision === submitted.revision
+        ? { ...current, objective: "" }
+        : current);
       setError("");
       invalidate();
     },
@@ -76,7 +80,7 @@ export function InboxPage() {
             event.preventDefault();
             const trimmed = objective.trim();
             if (!trimmed) return;
-            captureMutation.mutate({ objective: trimmed });
+            captureMutation.mutate({ objective: trimmed, revision: draft.revision });
           }}
         >
           <label
@@ -91,7 +95,10 @@ export function InboxPage() {
             data-testid="inbox-objective-input"
             rows={3}
             value={objective}
-            onChange={(event) => setObjective(event.target.value)}
+            onChange={(event) => {
+              const objective = event.target.value;
+              setDraft((current) => ({ objective, revision: current.revision + 1 }));
+            }}
             placeholder="例如：让平台在夜间自动处理积压任务"
             className="mt-2 w-full resize-none rounded-xl border border-ra-border bg-ra-base px-3 py-2 text-sm text-ra-text placeholder:text-ra-text-tertiary focus:outline-none focus-visible:ring-2 focus-visible:ring-ra-accent"
           />

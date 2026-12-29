@@ -113,12 +113,16 @@ def _task_temp_env(worktree: Path, environment: Mapping[str, str]) -> dict[str, 
             raise OSError("scratch escaped workspace")
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         raise ExecutorRuntimeError("native_task_temp_unavailable") from exc
-    result = {k: v for k, v in environment.items() if k.casefold() not in {"temp", "tmp", "tmpdir"}}
+    temp_keys = {"temp", "tmp", "tmpdir", "pytest_debug_temproot"}
+    result = {k: v for k, v in environment.items() if k.casefold() not in temp_keys}
     result.update(TEMP=str(scratch), TMP=str(scratch))
     # Test runs inside the agent leave no tool caches in the product tree. A sandboxed
     # (restricted-token) pytest creates .pytest_cache via mkdtemp with an owner-only ACL
     # the host cannot even read, which failed patch hygiene as access_error (#1830).
-    result.update(PYTEST_ADDOPTS="-p no:cacheprovider", PYTHONDONTWRITEBYTECODE="1")
+    # pytest's tmp_path is independent of cacheprovider. Keep its private
+    # directories in this attempt's scratch even if a shell overrides TEMP/TMP.
+    result.update(PYTEST_ADDOPTS="-p no:cacheprovider", PYTHONDONTWRITEBYTECODE="1",
+                  PYTEST_DEBUG_TEMPROOT=str(scratch))
     if os.name != "nt":
         result["TMPDIR"] = str(scratch)
     return result
@@ -1197,7 +1201,7 @@ class CodexExecutor:
 
     def _stream_once(self, prepared, prompt, parser, *, runtime_path=None):
         from .functional_validation import ProcessCleanupUnconfirmed, _terminate
-        from .native_quota import QuotaBoundary
+        from .native_quota import QuotaBoundary, stop_and_confirm
         launched = False
         job = None
         try:
@@ -1277,6 +1281,7 @@ class CodexExecutor:
         stderr_tail = bytearray()
         saw_stdout = False
         quota_boundary = False
+        job_drained = False
         try:
             while len(finished) < 2:
                 if getattr(parser, "desktop_stop", None) is not None and parser.desktop_stop.is_set():
@@ -1294,6 +1299,16 @@ class CodexExecutor:
                 try:
                     channel, chunk = packets.get(timeout=max(0.001, wait_for))
                 except queue.Empty:
+                    # Windows helpers can inherit both pipes and outlive codex.exe.
+                    # Once the CLI exits, release only its owned descendants, then
+                    # drain the readers as usual. Exit alone never completes a turn.
+                    if job is not None and self.KIND == "codex" and not job_drained and proc.poll() is not None:
+                        try:
+                            job_drained = stop_and_confirm(proc, job)
+                        except (OSError, subprocess.SubprocessError) as exc:
+                            raise ProcessCleanupUnconfirmed("Codex job cleanup failed") from exc
+                        if not job_drained:
+                            raise ProcessCleanupUnconfirmed("Codex job still active after exit")
                     continue
                 if channel == "reader_error":
                     raise CodexProtocolError(self._e("stream_read_failed"))
