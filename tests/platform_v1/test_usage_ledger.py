@@ -841,7 +841,10 @@ def test_unproven_overlap_preserves_the_gateway_subtotal_without_pricing(state):
 
 
 @pytest.mark.parametrize("binding", ["roles", "unlabelled", "legacy", "partial", "collision",
-                                     "session_collision", "request_reused"])
+                                     "session_collision", "request_reused", "local_partial", "local_missing",
+                                     "local_unbound", "local_over", "local_cleanup", "local_uncovered_session",
+                                     "local_unlabelled_session", "local_multi_session", "local_nonzero",
+                                     "local_counter_conflict", "complete_multi_session"])
 @pytest.mark.parametrize("reverse", [False, True])
 def test_one_task_gateway_aggregate_cannot_double_sequential_roles(tmp_path, binding, reverse):
     from reverse_agent.model_access.magpie_usage import parse_usage_request
@@ -860,15 +863,29 @@ def test_one_task_gateway_aggregate_cannot_double_sequential_roles(tmp_path, bin
             session, rid = f"session-{role}", f"rid-{role}"
             meta = {"agent_session_id": session, "request_ids": [rid]}
             store.add_event(task.id, event_type="EXECUTOR_COMPLETED", title="response", metadata=meta)
-            if binding != "unlabelled":
+            if binding not in {"unlabelled", "local_unbound"}:
                 store.add_event(task.id, event_type="EXECUTOR_FINISHED", title="done", metadata=dict(
                     meta, role=role, execution_id=task.execution_id))
-            store.append_usage_observation(
-                task.id, observation_id=role, execution_id=task.execution_id, role=role,
-                model_id="gpt-5", provider_id="openai", source_kind="assistant_message", source_id=f"msg-{role}",
-                status="OBSERVED", input_units=quantity, output_units=0,
-                cache_read_units=0, cache_write_units=0, reasoning_units=0)
-            wire = parse_usage_request(_wire(rid, 3, session=session, model="gpt-5", **{"in": quantity, "out": 0}))
+            local_status = (
+                {"planner": "OBSERVED", "coder": "PARTIAL", "reviewer": "UNKNOWN"}[role]
+                if binding in {"local_partial", "local_unbound", "local_over", "local_cleanup",
+                               "local_uncovered_session", "local_unlabelled_session", "local_multi_session",
+                               "local_nonzero", "local_counter_conflict"} else "OBSERVED"
+            )
+            local_quantity = 70_000 if binding == "local_over" and role == "planner" else quantity
+            scale = quantity // 10_000 if binding in {"local_nonzero", "local_counter_conflict"} else 0
+            wire_counters = {"out": 7 * scale, "cache_read": 11 * scale,
+                             "cache_write": 13 * scale, "reasoning": 3 * scale}
+            local_cache_read = 67 if binding == "local_counter_conflict" and role == "planner" else wire_counters["cache_read"]
+            if binding != "local_missing" or role != "reviewer":
+                store.append_usage_observation(
+                    task.id, observation_id=role, execution_id=task.execution_id, role=role,
+                    model_id="gpt-5", provider_id="openai", source_kind="assistant_message", source_id=f"msg-{role}",
+                    status=local_status, **({} if local_status == "UNKNOWN" else dict(
+                        input_units=local_quantity, output_units=wire_counters["out"],
+                        cache_read_units=local_cache_read, cache_write_units=wire_counters["cache_write"],
+                        reasoning_units=wire_counters["reasoning"])))
+            wire = parse_usage_request(_wire(rid, 3, session=session, model="gpt-5", **{"in": quantity, **wire_counters}))
             if binding == "legacy":
                 wire.pop("reported_credits")
             if binding != "partial" or role != "reviewer":
@@ -882,22 +899,74 @@ def test_one_task_gateway_aggregate_cannot_double_sequential_roles(tmp_path, bin
         if binding == "request_reused":
             store.add_event(task.id, event_type="EXECUTOR_COMPLETED", title="other",
                             metadata={"agent_session_id": "session-planner", "request_ids": ["rid-coder"]})
+        if binding in {"local_uncovered_session", "local_unlabelled_session", "local_multi_session",
+                       "complete_multi_session"}:
+            extra_meta = {"agent_session_id": "extra-coder-session", "execution_id": task.execution_id}
+            if binding != "local_unlabelled_session":
+                extra_meta["role"] = "coder"
+            if binding in {"local_multi_session", "complete_multi_session"}:
+                extra_meta["request_ids"] = ["rid-extra-coder"]
+                gateway.append(parse_usage_request(_wire(
+                    "rid-extra-coder", 3, session="extra-coder-session", model="gpt-5", **{"in": 5_000, "out": 0})))
+            store.add_event(task.id, event_type="EXECUTOR_FINISHED", title="extra session", metadata=extra_meta)
+            store.append_usage_observation(
+                task.id, observation_id="extra-coder", execution_id=task.execution_id, role="coder",
+                model_id="gpt-5", provider_id="openai", source_kind="assistant_message", source_id="msg-extra-coder",
+                status="OBSERVED", input_units=5_000 if binding in {"local_multi_session", "complete_multi_session"} else 20_000,
+                output_units=0, cache_read_units=0, cache_write_units=0, reasoning_units=0)
+        if binding == "local_cleanup":
+            store.append_usage_observation(
+                task.id, observation_id="cleanup", execution_id=task.execution_id, role="coder",
+                model_id="gpt-5", provider_id="openai", source_kind="cleanup_unconfirmed",
+                source_id="owned-tree", status="UNKNOWN")
         result = reconcile_task_usage_from_magpie(store, task, usage_rows=gateway[::-1] if reverse else gateway)
         assert result["requests"] == len(gateway)
+        assert result["observation_status"] == "OBSERVED"
     finally:
         store._conn.close()
     store = TaskStore(db)
     try:
         original = store.list_usage_observations(task.id)
-        assert len(original) == 4
+        assert len(original) == {"local_missing": 3, "local_cleanup": 5, "local_uncovered_session": 5,
+                                 "local_unlabelled_session": 5, "local_multi_session": 5,
+                                 "complete_multi_session": 5}.get(binding, 4)
         aggregate, = [r for r in original if r.source_kind == "magpie_measured"]
-        assert aggregate.input_units == (40_000 if binding == "partial" else 60_000)
+        assert aggregate.status == "OBSERVED"
+        assert aggregate.input_units == {"partial": 40_000, "local_multi_session": 65_000,
+                                         "complete_multi_session": 65_000}.get(binding, 60_000)
+        if binding in {"local_partial", "local_missing", "local_unbound", "local_over", "local_cleanup",
+                       "local_uncovered_session", "local_unlabelled_session", "local_multi_session", "local_nonzero",
+                       "local_counter_conflict", "complete_multi_session"}:
+            from reverse_agent.platform_v1.real_settlement import gateway_receipt_roles
+            rows = store._conn.execute("SELECT * FROM task_usage_observations WHERE task_id=?", (task.id,)).fetchall()
+            gateway_row, = [r for r in rows if r["source_kind"] == "magpie_measured"]
+            locals_ = [r for r in rows if r["source_kind"] != "magpie_measured"]
+            expected_roles = set() if binding == "local_unbound" else {"planner", "coder", "reviewer"}
+            assert gateway_receipt_roles(store, gateway_row, locals_) == expected_roles
+            strict_roles = set() if binding in {"local_uncovered_session", "local_unlabelled_session",
+                                                "local_multi_session", "complete_multi_session"} else expected_roles
+            assert gateway_receipt_roles(
+                store, gateway_row, locals_, require_unique_role_sessions=True) == strict_roles
         record, = task_token_records(store)
-        assert record["tokens"]["input"] == 60_000
-        expected = 0.075 if binding == "roles" else None
+        expected_tokens = {"local_unbound": 10_000, "local_over": 70_000, "local_uncovered_session": 30_000,
+                           "local_unlabelled_session": 30_000, "local_multi_session": 15_000,
+                           "local_counter_conflict": 10_000, "complete_multi_session": 65_000}.get(binding, 60_000)
+        assert record["tokens"]["input"] == expected_tokens
+        assert binding_token_totals([record])["gpt-5"]["input"] == expected_tokens
+        if binding in {"local_partial", "local_missing", "local_cleanup", "local_nonzero"}:
+            assert record["cache_read_partial"] is True
+        if binding in {"local_nonzero", "local_counter_conflict"}:
+            assert (aggregate.output_units, aggregate.cache_read_units, aggregate.cache_write_units,
+                    aggregate.reasoning_units) == (42, 66, 78, 18)
+            expected_other = (60, 66, 78, 18) if binding == "local_nonzero" else (10, 67, 13, 3)
+            assert tuple(record["tokens"][k] for k in ("output", "cache_read", "cache_write", "reasoning")) == expected_other
+            binding_totals = binding_token_totals([record])["gpt-5"]
+            assert tuple(binding_totals[k] for k in ("output", "cache_read", "cache_write", "reasoning")) == expected_other
+        expected = {"roles": 0.075, "complete_multi_session": 0.08125}.get(binding)
         assert usage_ledger.task_feedback_metrics(store, task.id)["cost_units"] == expected
         price = reconcile_task_settlements(store, [])["tasks"][task.id]
         assert price["list_price_estimate_usd"] == expected
+        assert not price["confirmed_zero"]
         assert not price["attribution_complete"] and price["credit_debit"] is None
         assert store.list_usage_observations(task.id) == original
     finally:

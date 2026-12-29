@@ -105,11 +105,15 @@ def task_positive_identities(store: Any, task_id: str) -> tuple[list[str], list[
     return list(sessions), list(rids)
 
 
-def gateway_receipt_roles(store: Any, gateway: Any, local: Sequence[Any]) -> set[str]:
+def gateway_receipt_roles(
+    store: Any, gateway: Any, local: Sequence[Any], *, require_unique_role_sessions: bool = False,
+) -> set[str]:
     """Identify roles in one task aggregate from its existing bound request receipts.
 
     Absence of a match does not establish that observations are independent.
     Use these identities only to avoid overlap, never to certify a provider debit.
+    The incomplete-local fallback additionally requires every known session
+    to have retained requests and exactly one known session per proven role.
     """
     from ..model_access.magpie_credit_receipts import _ref
 
@@ -144,11 +148,14 @@ def gateway_receipt_roles(store: Any, gateway: Any, local: Sequence[Any]) -> set
     origins: dict[str, str] = {}
     links: dict[str, str] = {}
     sessions: dict[str, str] = {}
+    known_sessions: set[str] = set()
     for _, session, ids, role, event_execution in _identity_events(store, tid):
         if event_execution and event_execution != execution:
             return set()
         if not role and entry["orchestration_mode"] == "single" and entry["executor_kind"] in {"codex", "claude_code"}:
             role = "executor"  # Native CLI completion events are executor-only.
+        if session:
+            known_sessions.add(_ref(session))
         if session and role and sessions.setdefault(_ref(session), role) != role:
             return set()  # Another role also claims this session, even without a request ID.
         for rid in ids:
@@ -162,6 +169,7 @@ def gateway_receipt_roles(store: Any, gateway: Any, local: Sequence[Any]) -> set
                 return set()
     roles = set()
     seen = set()
+    receipt_sessions: set[str] = set()
     for receipt in receipts:
         if not isinstance(receipt, dict) or receipt.get("match") != "request_id":
             return set()
@@ -171,8 +179,15 @@ def gateway_receipt_roles(store: Any, gateway: Any, local: Sequence[Any]) -> set
         if origins[ref] != receipt.get("session_ref"):
             return set()
         seen.add(ref)
+        receipt_sessions.add(origins[ref])
         roles.add(links[ref])
     if roles == {"executor"} and entry["orchestration_mode"] != "single":
+        return set()
+    if require_unique_role_sessions and (
+        known_sessions != receipt_sessions or len(sessions) != len(roles)
+    ):
+        # A team's locally known session with no retained request, or
+        # several sessions for one role, leaves the role subtotal ambiguous.
         return set()
     covered_refs = seen | sessions.keys()
     if direct != seen or any(r["role"] not in roles and _ref(r["source_id"]) in covered_refs for r in local):
