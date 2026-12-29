@@ -9,11 +9,18 @@ from __future__ import annotations
 import os
 import sys
 from functools import cache
-from typing import Any, Callable, Mapping
+from typing import Any, Callable, Mapping, NamedTuple
 
-from .run_store import TaskStore, TaskStoreError
+from .run_store import USAGE_COUNTERS as _USAGE_COUNTERS
+from .run_store import TaskStore, TaskStoreError, reported_usage_cost
 
 _SUCCESS_STATES = frozenset({"READY_FOR_REVIEW", "READY_FOR_REVIEW_FIXTURE", "COMPLETED"})
+
+
+class _ReportUsage(NamedTuple):
+    delivery_rows: list[dict[str, Any]]
+    window_rows: list[dict[str, Any]]
+    partial_fees: int
 
 
 def build_report(control_store: Any, task_store: TaskStore, window_id: str) -> dict[str, Any]:
@@ -33,8 +40,8 @@ def build_report(control_store: Any, task_store: TaskStore, window_id: str) -> d
     draft_prs: list[dict[str, str]] = []
 
     @cache
-    def usage_rows(task_id: str) -> list[dict[str, Any]]:
-        return _report_usage_rows(task_store, task_id)
+    def usage_rows(task_id: str) -> _ReportUsage:
+        return _report_usage_rows(task_store, task_id, window_id)
 
     token_totals, raw_totals = _window_tokens(task_store, window_id, usage_rows)
 
@@ -439,50 +446,31 @@ def _planning_row_state(row: Mapping[str, Any], cost_eq_fn: Any) -> dict[str, An
 
 
 
-def _delivery_cash_observation(row: Mapping[str, Any]) -> int | None:
-    """Return an observed cash amount, without promoting legacy proxy zero."""
-    status = row.get("status")
-    cost = row.get("cost_micro_units")
-    if status not in {"OBSERVED", "PARTIAL"} or type(cost) is not int or cost < 0:
-        return None
-    if cost == 0 and row.get("source_kind") in {"assistant_message", "step_finish"}:
-        # Older local OpenCode rows used zero for missing provider pricing.
-        # Keep explicit, complete no-usage zero; separately priced gateway
-        # receipts have their own provenance and are not subject to this rule.
-        if status != "OBSERVED" or any(
-            type(row.get(field)) is not int or row[field] != 0 for field in _USAGE_COUNTERS
-        ):
-            return None
-    return cost
+def _report_usage_rows(task_store: TaskStore, task_id: str, window_id: str) -> _ReportUsage:
+    """A late total may replace an earlier receipt only within the same reporting scope."""
+    def project(rows, unresolved, disputed):
+        return [{"window_id": r.window_id, "status": "UNRECONCILED"} if r.id in unresolved
+                else dict(vars(r), cost_micro_units=None) if r.id in disputed else vars(r) for r in rows]
 
-
-def _report_usage_rows(task_store: TaskStore, task_id: str) -> list[dict[str, Any]]:
-    """Apply Runs attribution before filtering by window or observation status."""
     with task_store._lock:
-        rows = task_store.list_usage_observations(task_id)
-        if len({r.source_kind for r in rows if r.role == "executor"}) < 2:
-            return [vars(r) for r in rows]
-        summary = task_store.usage_summary(task_id, separate_overlapping_sources=True)
-    # Runs deliberately omits row IDs from its source groups. Map only the
-    # flagged sources back to their shared executions, keeping other attempts
-    # and reviewers on the same task eligible for normal cash/usage rules.
-    sources = {s["source"] for s in summary.get("unreconciled_sources", ()) if s["source"] != "other"}
-    if not sources:
-        return [vars(r) for r in rows]
-    by_execution: dict[str, set[str]] = {}
-    for r in rows:
-        if r.role == "executor" and r.source_kind in sources:
-            by_execution.setdefault(r.execution_id, set()).add(r.source_kind)
-    return [
-        {"window_id": r.window_id, "status": "UNRECONCILED"}
-        if r.role == "executor" and r.source_kind in sources and by_execution[r.execution_id] == sources
-        else vars(r) for r in rows
-    ]
+        raw = task_store.list_usage_observations(task_id)
+        selection = task_store.select_report_usage(raw)
+        unresolved = selection.unresolved
+        delivery = project(selection.rows, unresolved, selection.disputed_prices)
+        scoped = [r for r in raw if r.window_id == window_id]
+        if len(scoped) == len(raw):
+            return _ReportUsage(delivery, delivery, selection.partial_fees)
+        # Preserve global conflicts, including an unbound gateway receipt
+        # discovered after claim close. Deduplicate the remaining rows locally.
+        window = task_store.select_report_usage([r for r in scoped if r.id not in unresolved])
+        markers = [r for r in scoped if r.id in unresolved]
+        projected = project([*window.rows, *markers], unresolved | window.unresolved, window.disputed_prices)
+        return _ReportUsage(delivery, projected, selection.partial_fees)
 
 
 def _accepted_delivery_costs(
     control_store: Any, task_store: TaskStore, goals: Any,
-    usage_rows: Callable[[str], list[dict[str, Any]]],
+    usage_rows: Callable[[str], _ReportUsage],
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Lifecycle cost per accepted Goal (#1533/#1304/#1267/#1527), keeping unknown/partial distinct from complete."""
     from .usage_ledger import cost_equivalent_units
@@ -617,9 +605,11 @@ def _accepted_delivery_costs(
                 wall_observed += 1
 
             obs_rows = []
+            partial_fees = 0
             if has_usage_table:
                 try:
-                    obs_rows = usage_rows(tid)
+                    usage = usage_rows(tid)
+                    obs_rows, partial_fees = usage.delivery_rows, usage.partial_fees
                 except Exception:
                     obs_rows = []
             if not obs_rows:
@@ -643,15 +633,16 @@ def _accepted_delivery_costs(
             if all(v is not None for v in eq_vals):
                 observed_equiv_tasks += 1
                 cost_equivalent_sum += sum(int(v) for v in eq_vals if v is not None)
-            eligible_cash = [_delivery_cash_observation(row) for row in obs_rows]
+            eligible_cash = [reported_usage_cost(row) for row in obs_rows]
             measured_cash = [cost for cost in eligible_cash if cost is not None]
-            if len(measured_cash) == len(obs_rows) and all(row["status"] == "OBSERVED" for row in obs_rows):
+            if not partial_fees and len(measured_cash) == len(obs_rows) and all(
+                    row["status"] == "OBSERVED" for row in obs_rows):
                 observed_cost_tasks += 1
-            elif measured_cash:
+            elif measured_cash or partial_fees:
                 partial_cost_tasks += 1
             else:
                 unknown_cost_tasks += 1
-            cost_micro_sum += sum(measured_cash)
+            cost_micro_sum += sum(measured_cash) + partial_fees
 
         usage_cov = (
             "observed" if observed_usage_tasks == attempt_count and partial_usage_tasks == 0 and unknown_usage_tasks == 0
@@ -729,12 +720,8 @@ def _empty_binding() -> dict[str, Any]:
             "cost_equivalent_tokens": 0, "total_wall_seconds": 0.0, "observations": 0, "unreconciled": 0}
 
 
-_USAGE_COUNTERS = ("input_units", "cache_read_units", "cache_write_units",
-                   "output_units", "reasoning_units")
-
-
 def _window_tokens(
-    task_store: TaskStore, window_id: str, usage_rows: Callable[[str], list[dict[str, Any]]],
+    task_store: TaskStore, window_id: str, usage_rows: Callable[[str], _ReportUsage],
 ) -> tuple[dict[str, dict[str, int]], dict[str, Any]]:
     """Keep recorded budget settlement separate from attributable raw counters."""
     from .usage_ledger import cost_equivalent_units
@@ -751,9 +738,7 @@ def _window_tokens(
     for task in tasks:
         tid = task["task_id"]
         entry = totals[tid] = dict(raw=0, cost_equivalent=0, observations=0, unreconciled=0)
-        for row in usage_rows(tid):
-            if row["window_id"] != window_id:
-                continue
+        for row in usage_rows(tid).window_rows:
             if row["status"] == "UNRECONCILED":
                 entry["unreconciled"] += 1
             if row["status"] != "OBSERVED":
