@@ -1,7 +1,10 @@
 """Ambiguous or partial evidence must never become a complete cost claim."""
+import hashlib
+import json
 
 from reverse_agent.platform_v1.magpie_usage_ingest import (
-    correlate_usage, cost_basis_values, economics_runs, parse_usage_csv, read_cache,
+    correlate_usage, cost_basis_values, economics_runs, merge_into_cache, parse_usage_csv,
+    read_cache, reconcile_task_settlements,
 )
 
 
@@ -55,9 +58,81 @@ def test_correlating_a_generator_has_the_same_evidence_as_a_list():
 
 
 def test_old_cache_classification_is_not_treated_as_verified(tmp_path):
-    import json
     path = tmp_path / "old-cache.jsonl"
     raw = json.dumps({**request("old", "old"), "billing_class": "subscription"})
     path.write_text(raw + "\n", encoding="utf-8")
     assert cost_basis_values(read_cache(path)[0])["cash_cost_usd"] is None
     assert path.read_text(encoding="utf-8") == raw + "\n"
+
+
+def _native(response, *, session="desktop", rid="", output=1):
+    return parse_usage_csv(
+        "time,agent,source,session,served_model,output_tokens,cost_usd,request_id,response_id\n"
+        f"2026-11-04T12:00:00Z,codex,log,{session},gpt-5,{output},0.1,{rid},{response}\n"
+    )[0]
+
+
+def test_same_second_codex_responses_survive_cache_reopen_and_overlap(tmp_path):
+    rows = [_native("resp_desktop"), _native("resp_other", session="direct"), _native("resp_next")]
+    path = tmp_path / "usage.jsonl"
+    assert merge_into_cache(rows, path=path) == 3
+    assert merge_into_cache(reversed(rows), path=path) == 0
+    loaded = read_cache(path)
+    assert all(row["request_id"] is None for row in loaded)
+    assert {row["response_ref"] for row in loaded} == {
+        hashlib.sha256(response.encode()).hexdigest()
+        for response in ("resp_desktop", "resp_other", "resp_next")}
+    assert "resp_desktop" not in path.read_text(encoding="utf-8")
+    assert merge_into_cache([_native("resp_desktop", rid="same"), _native("resp_next", rid="same")],
+                            path=tmp_path / "rid.jsonl") == 1
+
+
+def test_matching_old_timestamp_key_upgrades_once_without_losing_a_peer(tmp_path):
+    path = tmp_path / "usage.jsonl"
+    current = _native("resp_current")
+    old = dict(current, normalization_version=3, request_id="2026-11-04T12:00:00Z:gpt-5")
+    old.pop("response_ref", None)
+    path.write_text(json.dumps(old) + "\n", encoding="utf-8")
+    assert merge_into_cache([_native("resp_peer", session="peer")], path=path) == 1
+    assert old in read_cache(path)
+    assert merge_into_cache([current], path=path) == 0
+    loaded = read_cache(path)
+    assert len(loaded) == 2 and current in loaded
+    assert merge_into_cache([old, current], path=path) == 0
+    assert read_cache(path) == loaded
+
+
+def test_codex_response_is_not_a_request_or_a_cross_source_key(tmp_path):
+    row = _native("resp_local")
+    rid = _native("", rid=row["response_ref"])
+    assert merge_into_cache([row, rid], path=tmp_path / "usage.jsonl") == 2
+    assert _native("resp_invalid name")["response_ref"] is None
+    assert _native("resp_" + "x" * 252)["response_ref"] is None
+    other = parse_usage_csv("time,agent,source,cost_usd,response_id\n"
+                            "2026-11-04T12:00:00Z,codex,gateway,1,resp_local\n")[0]
+    assert other["response_ref"] is None
+
+
+def test_response_deduplication_also_applies_to_task_settlement():
+    from reverse_agent.platform_v1.run_store import TaskStore
+
+    store = TaskStore(":memory:")
+    try:
+        task = store.create_task(title="t", executor_kind="codex", binding_ref="b", repository="o/r")
+        store._conn.execute(
+            "INSERT INTO task_events (id, task_id, type, timestamp, title, description, raw_log, metadata) "
+            "VALUES ('e', ?, 'EXECUTOR_COMPLETED', ?, '', '', '', ?)",
+            (task.id, "2026-11-04T12:00:00Z", json.dumps({"agent_session_id": "desktop"})))
+        store._conn.commit()
+        a, b = _native("resp_first"), _native("resp_second")
+
+        def settled(rows):
+            return reconcile_task_settlements(store, rows)["tasks"][task.id]
+
+        assert settled([a, b, a]) == settled([b, a])
+        assert settled([a, b])["requests"] == 2
+        assert settled([a])["inputs_digest"] != settled([b])["inputs_digest"]
+        assert settled([a, b])["credit_debit"] is None
+        assert not settled([a, b])["attribution_complete"]
+    finally:
+        store._conn.close()

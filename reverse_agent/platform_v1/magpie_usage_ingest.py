@@ -36,15 +36,17 @@ import io
 import json
 import math
 import os
+import re
 import subprocess
 import tempfile
+from itertools import chain
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
 
 # Bounded so a long window cannot exhaust memory; Magpie writes one row per request.
 MAX_ROWS = 20_000
 CACHE_LIMIT = 5_000
-NORMALIZATION_VERSION = 3
+NORMALIZATION_VERSION = 4
 DEFAULT_LAST = "6h"
 DEFAULT_TIMEOUT = 25.0
 
@@ -131,7 +133,18 @@ def _normalize(raw: Mapping[str, Any]) -> Optional[dict[str, Any]]:
     request_id = str(raw.get("request_id") or "").strip()
     time = str(raw.get("time") or "").strip()
     if not request_id and not time:
-        return None  # a row without identity cannot be de-duplicated
+        return None
+    agent = str(raw.get("agent") or "").strip().lower() or None
+    # Codex log rows in Magpie CSV carry a response ID even when the request
+    # ID is absent. Timestamps have only second precision. Keep these separate
+    # from provider request IDs and never retain the raw response handle.
+    response = raw.get("response_id")
+    response_ref = None
+    if (not request_id and agent == "codex" and raw.get("source") == "log"
+            and isinstance(response, str) and re.fullmatch(r"resp_[a-zA-Z0-9_-]{1,251}", response)):
+        response_ref = hashlib.sha256(response.encode()).hexdigest()
+    elif not request_id:
+        request_id = f"{time}:{raw.get('served_model') or raw.get('model') or ''}"
     account = _account_id(raw.get("session_account") or raw.get("provider_account"))
     billing_class = ("subscription" if str(raw.get("session_account") or "").strip()
                      else "payg" if str(raw.get("provider_key_id") or "").strip()
@@ -139,11 +152,12 @@ def _normalize(raw: Mapping[str, Any]) -> Optional[dict[str, Any]]:
     tokens = {key: int(_number(raw.get(column)) or 0) for key, column in _TOKEN_COLUMNS.items()}
     return {
         "normalization_version": NORMALIZATION_VERSION,
-        "request_id": request_id or f"{time}:{raw.get('served_model') or raw.get('model') or ''}",
+        "request_id": request_id or None,
+        "response_ref": response_ref,
         "time": time or None,
         # ``agent`` is the executor name (codex/claude/workbuddy). ``provider`` is
         # the vendor (anthropic/openai) and must never be used for attribution.
-        "agent": str(raw.get("agent") or "").strip().lower() or None,
+        "agent": agent,
         # Opaque UUID: the executor reports the same value as agent_session_id,
         # which turns attribution from a time-window guess into an exact match.
         "session": str(raw.get("session") or "").strip() or None,
@@ -246,36 +260,48 @@ def default_cache_path() -> Path:
     return Path(base) / "magpie_usage_cache.jsonl"
 
 
+def _index_requests(rows: Iterable[Mapping[str, Any]]) -> tuple[
+        dict[tuple[str, str], Mapping[str, Any]], list[Mapping[str, Any]]]:
+    """Use the same identity for cache overlap and per-task reconciliation."""
+    indexed: dict[tuple[str, str], Mapping[str, Any]] = {}
+    anonymous = []
+    for row in rows:
+        rid = str(row.get("request_id") or "").strip()
+        ref = row.get("response_ref")
+        if rid:
+            indexed.setdefault(("request", rid), row)
+        elif isinstance(ref, str) and ref:
+            indexed.setdefault(("response", ref), row)
+        else:
+            anonymous.append(row)
+
+    # Older caches stored time:model in place of a missing request ID.
+    # Upgrade only the corresponding log row, never a concurrent session.
+    for (kind, _), row in list(indexed.items()):
+        if kind != "response" or not row.get("session"):
+            continue
+        legacy = ("request", f"{row.get('time')}:{row.get('served_model') or ''}")
+        old = indexed.get(legacy)
+        if (old and old.get("normalization_version") in (1, 2, 3)
+                and all(old.get(k) == row.get(k) for k in
+                        ("agent", "session", "time", "served_model", "account_id", "tokens"))):
+            del indexed[legacy]
+    return indexed, anonymous
+
+
 def merge_into_cache(rows: Iterable[Mapping[str, Any]], *,
                      path: Optional[Path] = None,
                      limit: int = CACHE_LIMIT) -> int:
     """Append unseen requests to the JSONL cache, keeping the newest ``limit``.
 
-    Dedupe is by ``request_id``: re-reading an overlapping window must not
-    double-count spend. Written atomically so a crash cannot truncate history.
+    Deduplicate by request or native response identity. Re-reading an overlapping
+    window must not double-count spend. A legacy identity upgrade adds no spend.
     """
     target = Path(path) if path is not None else default_cache_path()
-    known: dict[str, dict[str, Any]] = {}
-    if target.exists():
-        try:
-            with target.open("r", encoding="utf-8") as stream:
-                for line in stream:
-                    try:
-                        item = json.loads(line)
-                    except ValueError:
-                        continue
-                    if isinstance(item, dict) and item.get("request_id"):
-                        known[item["request_id"]] = item
-        except OSError:
-            known = {}
-    added = 0
-    for row in rows:
-        request_id = row.get("request_id")
-        if not request_id or request_id in known:
-            continue
-        known[request_id] = dict(row)
-        added += 1
-    if not added:
+    previous, _ = _index_requests(read_cache(target))
+    known, _ = _index_requests(chain(previous.values(), rows))
+    added = len(known) - len(previous)
+    if known.keys() == previous.keys():
         return 0
     ordered = sorted(known.values(), key=lambda item: str(item.get("time") or ""))[-limit:]
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -283,7 +309,7 @@ def merge_into_cache(rows: Iterable[Mapping[str, Any]], *,
     try:
         with os.fdopen(handle, "w", encoding="utf-8") as stream:
             for item in ordered:
-                stream.write(json.dumps(item, ensure_ascii=False, sort_keys=True) + "\n")
+                stream.write(json.dumps(dict(item), ensure_ascii=False, sort_keys=True) + "\n")
         os.replace(temp_name, target)
     except BaseException:
         try:
@@ -560,6 +586,8 @@ def correlate_usage(rows: Iterable[Mapping[str, Any]],
             "credit_requests": credit_requests,
             "spend_total": round(cash + quota, 6),
             "request_ids": sorted(request_ids),
+            "response_refs": sorted(row["response_ref"] for row in windows_rows
+                                    if isinstance(row.get("response_ref"), str) and row["response_ref"]),
         })
     attributed = sum(window["requests"] for window in windows)
     row_times = [_epoch(row.get("time")) for row in rows]
@@ -637,7 +665,7 @@ def reconcile_task_settlements(
 ) -> dict[str, Any]:
     """Reconcile task token ledgers with deduplicated Magpie usage across all cost bases.
 
-    Pure and idempotent: duplicate ``request_id`` entries are deduplicated before
+    Pure and idempotent: repeated request or response identities are deduplicated before
     attribution, ambiguous/unattributed rows remain explicitly separate (never
     split artificially), and each task carries an ``inputs_digest`` plus distinct
     cost dimensions (``confirmed_zero``, ``payg_cash_usd``, ``subscription_quota_usd``,
@@ -646,14 +674,7 @@ def reconcile_task_settlements(
     from .usage_ledger import task_token_records
     from ..model_access import pricing
 
-    deduped: dict[str, Mapping[str, Any]] = {}
-    anonymous: list[Mapping[str, Any]] = []
-    for row in magpie_rows:
-        rid = str(row.get("request_id") or "").strip()
-        if rid:
-            deduped.setdefault(rid, row)
-        else:
-            anonymous.append(row)
+    deduped, anonymous = _index_requests(magpie_rows)
     unique_rows = list(deduped.values()) + anonymous
     attempts = attempts_from_store(store, limit=limit)
     correlated = correlate_usage(unique_rows, attempts, coverage_window=coverage_window)
@@ -732,6 +753,7 @@ def reconcile_task_settlements(
         digest_payload = json.dumps({
             "task_id": task_id,
             "request_ids": entry.get("request_ids", []),
+            **({"response_refs": entry["response_refs"]} if entry.get("response_refs") else {}),
             "tokens": tokens,
             "cost_basis": cost_basis,
         }, sort_keys=True, ensure_ascii=True)
