@@ -12,6 +12,7 @@ import inspect
 import json
 import logging
 import os
+from contextlib import contextmanager
 from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from ..model_access.magpie import magpie_enabled
@@ -102,6 +103,20 @@ def task_positive_identities(store: Any, task_id: str) -> tuple[list[str], list[
 
 
 _Owners = dict[str, set[str]]
+
+
+@contextmanager
+def _settlement_snapshot(store: Any):
+    """Serialize this connection and keep a single SQLite view across other writers."""
+    with store._lock:
+        store._conn.execute("SAVEPOINT magpie_usage_receipt")
+        try:
+            yield
+            store._conn.execute("RELEASE magpie_usage_receipt")
+        except BaseException:
+            store._conn.execute("ROLLBACK TO magpie_usage_receipt")
+            store._conn.execute("RELEASE magpie_usage_receipt")
+            raise
 
 
 def _identity_owners(store: Any, rows: Sequence[Mapping[str, Any]]) -> tuple[_Owners, _Owners, _Owners]:
@@ -329,16 +344,8 @@ def reconcile_task_usage_from_magpie(
     # Keep the network read outside the lock. Check ownership and commit both
     # pieces of evidence within one snapshot, including for older responses.
     try:
-        with store._lock:
-            store._conn.execute("SAVEPOINT magpie_usage_receipt")
-            try:
-                result = _record_usage_read(store, task, execution_id, local_dicts, sessions, rids, fetched_rows)
-                store._conn.execute("RELEASE magpie_usage_receipt")
-                return result
-            except BaseException:
-                store._conn.execute("ROLLBACK TO magpie_usage_receipt")
-                store._conn.execute("RELEASE magpie_usage_receipt")
-                raise
+        with _settlement_snapshot(store):
+            return _record_usage_read(store, task, execution_id, local_dicts, sessions, rids, fetched_rows)
     except Exception:  # noqa: BLE001 - observation mismatch/collision must not crash coordinator
         _logger.debug("magpie usage observation append skipped for %s", task_id, exc_info=True)
         return {"status": "skipped", "reason": "record_rejected"}
@@ -450,35 +457,31 @@ def settle_account_interval_from_store(
     ``correlate_task_usage`` for each bound task attempt.
     """
     rows = list(magpie_rows)
-    res_rows = [
-        dict(r)
-        for r in store._conn.execute(
+    with _settlement_snapshot(store):
+        res_rows = [dict(r) for r in store._conn.execute(
             "SELECT task_id, account_ref, window_id, created_at, reconciled_at "
             "FROM platform_budget_reservations WHERE account_ref = ?",
             (account_ref,),
-        ).fetchall()
-    ]
+        )]
+        owners = _identity_owners(store, rows)
     scoped = [r for r in res_rows if window_id is None or r.get("window_id") == window_id]
     task_ids = list(dict.fromkeys(str(r["task_id"]) for r in scoped if r.get("task_id")))
 
     task_usages: list[dict[str, Any]] = []
     attributed_rids: set[str] = set()
-    owners = _identity_owners(store, rows)
+    # Use the same scan for every task, including siblings that picked up
+    # the same native thread. Later bindings belong to the next report.
+    session_owners, request_owners, _ = owners
     for tid in task_ids:
-        sessions, rids = task_positive_identities(store, tid)
+        sessions = [s for s, tasks in session_owners.items() if tid in tasks]
+        rids = [rid for rid, tasks in request_owners.items() if tid in tasks]
         if not sessions and not rids:
             continue
         exclusive = _exclusive_sessions(tid, sessions, rids, rows, owners)
         if exclusive is None:
             continue
-        local_obs = [
-            dict(o)
-            for o in store._conn.execute(
-                "SELECT * FROM task_usage_observations WHERE task_id = ?",
-                (tid,),
-            ).fetchall()
-        ]
-        corr = correlate_task_usage(local_obs, rows, sessions=exclusive, rids=rids)
+        # Only the attributed gateway totals enter this interval.
+        corr = correlate_task_usage((), rows, sessions=exclusive, rids=rids)
         if corr["request_count"] <= 0:
             continue
         for req in corr["requests"]:

@@ -393,3 +393,58 @@ def test_shared_session_is_not_counted_twice_in_an_account_interval(tmp_path, di
         assert outcome["unattributed_residual_credits"] is None
     finally:
         store._conn.close()
+
+
+@pytest.mark.parametrize("identity", ["session", "rid"])
+def test_account_interval_uses_one_snapshot_across_two_real_connections(tmp_path, identity):
+    from reverse_agent.model_access.magpie_usage import parse_usage_request
+    from reverse_agent.platform_v1.autonomy import AutonomyService
+    from reverse_agent.platform_v1.capability_registry import CapabilityRegistry
+    from reverse_agent.platform_v1.control_store import PlatformControlStore
+    from reverse_agent.platform_v1.real_settlement import settle_account_interval_from_store
+    from test_magpie_reported_credit_receipts import _wire
+    from test_unattended_coordinator import _budget_window
+
+    reader = _make_store(tmp_path)
+    writer = _make_store(tmp_path)
+    try:
+        control = PlatformControlStore(reader)
+        service = AutonomyService(control_store=control, capabilities=CapabilityRegistry())
+        window = _budget_window(service, policy_id="concurrent", max_tokens=100_000, reservation=20_000)
+        a, b = [reader.create_task(title=t, executor_kind="codex", binding_ref="b") for t in ("A", "B")]
+        for task in (a, b):
+            control.claim_task(window_id=window.id, task_id=task.id, owner="o", lease_ms=60_000)
+        reader._conn.execute("UPDATE platform_budget_reservations SET account_ref='pool'")
+        metadata = {"agent_session_id": "sess-1"} if identity == "session" else {"request_id": "r1"}
+        reader.add_event(a.id, event_type="EXECUTOR_RUNNING", title="first", metadata=metadata)
+        row = parse_usage_request(_wire("r1", 3, session=metadata.get("agent_session_id")))
+        start = dict(account_ref="pool", source="magpie", observed_at="2026-11-26T10:00:00Z",
+                     window="credits", credits_remaining=500, resets_at="2026-12-01T00:00:00Z")
+
+        def report():
+            end = dict(start, observed_at="2026-11-26T10:10:00Z", credits_remaining=497)
+            return settle_account_interval_from_store(reader, before=start, after=end, magpie_rows=[row],
+                                                      account_ref="pool", window_id=window.id)
+
+        before = report()
+        assert [t["requests"] for t in before["tasks"]] == [1]
+        inserted = []
+
+        def advance_writer(sql):
+            if "FROM task_evidence" in sql and not inserted:
+                writer.add_event(b.id, event_type="EXECUTOR_RUNNING", title="late", metadata=metadata)
+                inserted.append(True)
+
+        reader._conn.set_trace_callback(advance_writer)
+        try:
+            during = report()
+        finally:
+            reader._conn.set_trace_callback(None)
+        assert inserted == [True]
+        assert during == before
+        assert during["dimensions"]["task_token_usage"]["tokens"]["input"] == 11
+        after = report()
+        assert not after["tasks"] and after["unattributed_residual_credits"] is None
+    finally:
+        reader._conn.close()
+        writer._conn.close()
