@@ -162,6 +162,81 @@ def test_explicit_zero_without_exact_account_is_a_source_value_not_attributed_cr
     store._conn.close()
 
 
+@pytest.mark.parametrize("cost,calls,micro", [
+    (0.0, 1, 0), (0.045, 1, 45_000), (4e-7, 1, None), (4e-7, 3, 1), (1e-7, 10, 1),
+    (6e-7, 10, 6), (1.5e-6, 2, 3), (1e-6, 1, 1), (5e-7, 1, None), (1e20, 1, None),
+])
+def test_gateway_rounds_only_the_execution_total_to_stored_micro_units(tmp_path, monkeypatch, cost, calls, micro):
+    database = tmp_path / "precision.sqlite"
+    store = TaskStore(database)
+    try:
+        task = store.create_task(title="small effective price", executor_kind="opencode")
+        rows = [_wire(f"r{i}", 0.125, cost=cost) for i in range(calls)]
+        store.add_event(task.id, event_type="EXECUTOR_COMPLETED", title="recorded",
+                        metadata={"agent_session_id": "sess-1", "request_ids": [r["rid"] for r in rows]})
+        _opener(monkeypatch, {"sess-1": rows[::-1], **{r["rid"]: [r] for r in rows}})
+        result = reconcile_task_usage_from_magpie(store, task, env={"REVERSE_AGENT_MAGPIE": "1"})
+        assert result["status"] == "reconciled" and result["requests"] == calls
+        assert result["cost_micro_units"] == micro
+    finally:
+        store._conn.close()
+    store = TaskStore(database)
+    try:
+        saved, = store.list_usage_observations(task.id)
+        assert saved.cost_micro_units == micro and saved.input_units == calls * 11
+        assert saved.status == "OBSERVED"
+        receipt = _evidence(store, task)
+        assert len(receipt["receipts"]) == calls and receipt["official_debit"] is None
+        assert all(r["reported_credits"] == 0.125 for r in receipt["receipts"])
+    finally:
+        store._conn.close()
+
+
+@pytest.mark.parametrize("amount,confirmed", [(0.0, True), (4e-7, False), (1e-6, False)])
+def test_zero_csv_cannot_erase_a_small_gateway_charge(tmp_path, monkeypatch, amount, confirmed):
+    from reverse_agent.platform_v1.magpie_usage_ingest import parse_usage_csv, reconcile_task_settlements
+
+    database = tmp_path / "zero-csv.sqlite"
+    store = TaskStore(database)
+    try:
+        task = store.create_task(title="two representations", executor_kind="opencode", binding_ref="gpt-5")
+        store._conn.execute("UPDATE tasks SET status='READY_FOR_REVIEW' WHERE id=?", (task.id,))
+        store.add_event(task.id, event_type="EXECUTOR_COMPLETED", title="done",
+                        metadata={"agent_session_id": "sess-1", "request_ids": ["r1"]})
+        wire = _wire("r1", 0.0, model="gpt-5", cost=amount, **{"in": 0, "out": 0})
+        _opener(monkeypatch, {"sess-1": [wire], "r1": [wire]})
+        result = reconcile_task_usage_from_magpie(store, task, env={"REVERSE_AGENT_MAGPIE": "1"})
+        assert result["status"] == "reconciled"
+    finally:
+        store._conn.close()
+    store = TaskStore(database)
+    try:
+        csv = parse_usage_csv(
+            "time,request_id,provider,provider_account,session,agent,served_model,input_tokens,output_tokens,cost_usd,credits\n"
+            f"{_TIME},r1,workbuddy,fixture-account@example.test,sess-1,opencode,gpt-5,0,0,0,0\n")
+        settled = reconcile_task_settlements(store, csv, coverage_window=(0, 2e9))["tasks"][task.id]
+        assert settled["confirmed_zero"] is confirmed
+        assert settled["credit_debit"] == (0 if confirmed else None)
+        assert settled["payg_cash_usd"] == (0 if confirmed else None)
+    finally:
+        store._conn.close()
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_small_positive_and_zero_from_two_scans_are_disputed(tmp_path, monkeypatch, reverse):
+    store = TaskStore(tmp_path / "precision-dispute.sqlite")
+    try:
+        task = store.create_task(title="price conflict", executor_kind="opencode")
+        store.add_event(task.id, event_type="EXECUTOR_COMPLETED", title="recorded",
+                        metadata={"agent_session_id": "sess-1", "request_ids": ["r1"]})
+        a, b = [_wire("r1", 2, cost=c) for c in ((0, 4e-7) if reverse else (4e-7, 0))]
+        _opener(monkeypatch, {"sess-1": [a], "r1": [b]})
+        result = reconcile_task_usage_from_magpie(store, task, env={"REVERSE_AGENT_MAGPIE": "1"})
+        assert result["status"] == "incomplete" and store.list_usage_observations(task.id) == ()
+    finally:
+        store._conn.close()
+
+
 @pytest.mark.parametrize("amount", [0, 2])
 def test_unknown_supplier_preserves_source_credit_only(tmp_path, monkeypatch, amount):
     store = TaskStore(tmp_path / "unknown-provider.sqlite")
