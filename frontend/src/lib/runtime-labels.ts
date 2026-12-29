@@ -68,7 +68,7 @@ const FAILURES: Record<string, [string, string]> = {
   policy_refusal: ["模型因策略拒绝执行", "请核对任务范围与拒绝原因后调整请求。"],
   api_error_429: ["上游模型限流（429）", "免费模型较容易触发限流。已快速结束等待，请直接切换其他可用模型重试，或稍后再试。"],
   quota_exhausted: ["账户额度已耗尽", "请检查账户额度，恢复后再继续。"],
-  quota_paused: ["已因额度暂停", "无需重复提交，请等待额度恢复。"],
+  quota_paused: ["已因额度暂停", "无需重复提交。"],
   quota_checkpoint_failed: ["额度检查点失败", "请核对额度和执行记录后再恢复。"],
   provider_quota_limit: ["上游容量受限（429）", "免费模型或当前通道暂时拥堵。建议切换其他可用模型重试，或稍后再试。"],
   provider_overloaded: ["服务方繁忙", "请稍后重试或选择其他可用服务。"],
