@@ -4,7 +4,8 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { NewTaskComposer } from "@/components/new-task-composer";
 import { resetDefaultModelControlClientForTests } from "@/lib/model-control-client";
 import { renderWithProviders } from "./test-utils";
-import { useCreateTask } from "@/hooks/use-tasks";
+import { useCreateTask, useTasks } from "@/hooks/use-tasks";
+import { useTask } from "@/hooks/use-task";
 
 const FAKE_REPOS = [
   {
@@ -46,6 +47,52 @@ describe("real-executor task plane with Connection/Binding architecture", () => 
     resetDefaultModelControlClientForTests();
   });
   afterEach(() => { vi.unstubAllGlobals(); vi.unstubAllEnvs(); });
+
+  it.each(["QUOTA_WAIT", "WAITING_FOR_OWNER"])("keeps quota pauses through list and detail hooks (%s)", async (state) => {
+    vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "true");
+    const nextAction = "Check available quota before continuing";
+    const task = { id: "paused", title: "Work in progress", status: "QUOTA_WAIT",
+      frontend_task: { id: "paused", state,
+        blocker: state === "QUOTA_WAIT" ? "quota_paused" : '{"checkpoint_id":"sample"}',
+        nextAction: state === "QUOTA_WAIT" ? nextAction : "Investigate failure classification" } };
+    vi.stubGlobal("fetch", vi.fn(async (url: RequestInfo | URL) =>
+      Response.json(String(url).endsWith("/api/tasks") ? { tasks: [task] } : task)));
+    const client = makeQueryClient();
+    const { result } = renderHook(() => ({ list: useTasks().data, detail: useTask("paused").data }), {
+      wrapper: ({ children }) => <QueryClientProvider client={client}>{children}</QueryClientProvider>,
+    });
+    await waitFor(() => expect(result.current.detail).toBeDefined());
+    await waitFor(() => expect(result.current.list).toHaveLength(1));
+    for (const row of [result.current.list?.[0], result.current.detail]) {
+      expect(row).toMatchObject({ state: "QUOTA_WAIT", blocker: "quota_paused", nextAction });
+    }
+  });
+
+  it("rechecks a paused detail while visible and stops after the authoritative result", async () => {
+    vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "true");
+    vi.useFakeTimers();
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(Response.json({ id: "paused", status: "QUOTA_WAIT", state: "QUOTA_WAIT" }))
+      .mockResolvedValueOnce(Response.json({ id: "paused", status: "READY_FOR_REVIEW", state: "READY_FOR_HUMAN" }));
+    vi.stubGlobal("fetch", fetch);
+    const client = makeQueryClient();
+    const { result, unmount } = renderHook(() => useTask("paused"), {
+      wrapper: ({ children }) => <QueryClientProvider client={client}>{children}</QueryClientProvider>,
+    });
+    try {
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+      expect(result.current.data?.state).toBe("QUOTA_WAIT");
+      expect(fetch).toHaveBeenCalledTimes(1);
+      await act(async () => { await vi.advanceTimersByTimeAsync(15_000); });
+      expect(result.current.data?.state).toBe("READY_FOR_HUMAN");
+      await act(async () => { await vi.advanceTimersByTimeAsync(30_000); });
+      expect(fetch).toHaveBeenCalledTimes(2);
+    } finally {
+      unmount();
+      client.clear();
+      vi.useRealTimers();
+    }
+  });
 
   it("keeps native Codex and its binding through the actual Task Hook HTTP serializer", async () => {
     vi.stubEnv("VITE_TASK_CLIENT_USE_HTTP", "true");

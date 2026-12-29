@@ -219,6 +219,11 @@ def _map_task_to_frontend(task: Mapping[str, Any], *,
             next_action = "Owner review of functionally validated result"
         else:
             next_action = "Owner review; functional acceptance evidence still required"
+    elif state == "QUOTA_WAIT":
+        # A parked task can carry a JSON checkpoint in its diagnostic detail.
+        # Keep the reason readable without classifying the pause as a failure.
+        blocker = "quota_paused"
+        next_action = "Check available quota before continuing"
     elif failure_class:
         from .model_availability import assistant_access_issue
         detail = _map_task_field(task, "failure_detail", failure_class) or failure_class
