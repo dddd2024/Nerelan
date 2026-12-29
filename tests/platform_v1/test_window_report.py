@@ -966,6 +966,108 @@ def test_opencode_and_gateway_are_not_additive_in_runs_or_delivery_reports(tmp_p
             assert report["cost_per_accepted_delivery"]["avg_cost_micro_units_per_delivery"] is None
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("case", ["missing", "steps", "priced", "unbound", "extra_session", "cross_epoch",
+                                  "other_role", "same_count", "conflict", "gateway_missing", "complete",
+                                  "whole_role", "partial", "mixed_windows", "other_execution", "repeated_id",
+                                  "missing_execution", "missing_identity", "changed_execution", "session_only"])
+def test_missing_message_in_an_observed_role_keeps_only_a_proven_gateway_subtotal(tmp_path, case, reverse):
+    from reverse_agent.model_access.magpie_usage import parse_usage_request
+    from reverse_agent.platform_v1.magpie_usage_ingest import reconcile_task_settlements
+    from reverse_agent.platform_v1.real_settlement import reconcile_task_usage_from_magpie
+    from reverse_agent.platform_v1.run_read_model import RunReadModel
+    from reverse_agent.platform_v1.usage_ledger import binding_token_totals, task_feedback_metrics, task_token_records
+    from tests.platform_v1.test_magpie_reported_credit_receipts import _wire
+
+    store, control, window, task = _opencode_delivery_window(tmp_path, False)
+    tid = task.id
+    store._conn.execute("UPDATE tasks SET binding_ref='gpt-5' WHERE id=?", (tid,))
+    task = store.get_task(tid)
+    gateway = []
+    for i, (role, units) in enumerate([("planner", 10_000), ("coder", 10_000), ("coder", 20_000), ("reviewer", 20_000)]):
+        rid = f"request-{i}"
+        session = "other" if i == 2 and case == "extra_session" else role
+        if not (case in {"same_count", "repeated_id"} and i == 2):
+            ids = [rid, rid] if case == "repeated_id" and i == 1 else [rid]
+            meta = {"agent_session_id": session, "request_ids": ids, "execution_id": task.execution_id}
+            if case != "unbound":
+                meta["role"] = role
+            if case == "missing_execution" and i == 2:
+                meta.pop("execution_id")
+            if case == "changed_execution" and i == 2:
+                meta["execution_id"] = "earlier"
+            if case == "session_only" and i == 2:
+                meta.pop("request_ids")
+            store.add_event(tid, event_type="EXECUTOR_FINISHED", title="recorded", metadata=meta)
+        if ((i != 2 or case in {"complete", "gateway_missing", "other_role", "whole_role", "partial"})
+                and not (case == "whole_role" and i == 3)):
+            local_role = "reviewer" if i == 2 and case == "other_role" else role
+            store.append_usage_observation(
+                tid, observation_id=f"local-{i}", execution_id=task.execution_id, role=local_role,
+                model_id="gpt-5", provider_id="fixture", source_kind="step_finish" if case == "steps" else "assistant_message",
+                source_id=f"msg-{i}:p" if case == "steps" else f"msg-{i}",
+                status="PARTIAL" if case == "partial" and i == 2 else "OBSERVED",
+                input_units=units if case != "other_role" or i != 2 else 0, output_units=2,
+                cache_read_units=99 if case == "conflict" and i == 0 else 3, cache_write_units=4, reasoning_units=1,
+                cost_micro_units=5000 if i == 0 and case == "priced" else None)
+        if i == 2 and case in {"gateway_missing", "same_count", "repeated_id"}:
+            continue
+        count = 30_000 if i == 1 and case in {"same_count", "repeated_id"} else units
+        wire = _wire(rid, 1, session=session, model="gpt-5",
+                     **{"in": count, "out": 2, "cache_read": 3, "cache_write": 4, "reasoning": 1})
+        if case == "missing_identity" and i == 2:
+            wire.pop("providerAccount")
+        gateway.append(parse_usage_request(wire))
+    result = reconcile_task_usage_from_magpie(store, task, usage_rows=gateway[::-1] if reverse else gateway)
+    assert result["requests"] == len(gateway)
+    epoch = store._conn.execute("SELECT epoch FROM platform_coordinator_claims WHERE task_id=?", (tid,)).fetchone()[0]
+    store._conn.execute("UPDATE task_usage_observations SET window_id=?, claim_epoch=? WHERE task_id=?",
+                        (window.id, epoch, tid))
+    if case == "cross_epoch":
+        store._conn.execute("UPDATE task_usage_observations SET claim_epoch=0 WHERE id='local-1'")
+    if case == "mixed_windows":
+        store._conn.execute("UPDATE task_usage_observations SET window_id='' WHERE id='local-1'")
+    if case == "other_execution":
+        store.append_usage_observation(
+            tid, observation_id="another", execution_id="earlier", role="reviewer",
+            model_id="gpt-5", provider_id="fixture", source_kind="assistant_message", source_id="unrelated",
+            status="OBSERVED", input_units=7, output_units=0, cache_read_units=0, cache_write_units=0, reasoning_units=0)
+    original = store.list_usage_observations(tid)
+    evidence = store.get_task(tid).evidence_refs
+    assert all(r.status == "OBSERVED" for r in original) == (case != "partial")
+    before = store._conn.total_changes
+    entry, = task_token_records(store)
+    report = build_report(control, store, window.id)
+    delivery, = report["accepted_delivery_costs"]
+    runs = RunReadModel(store=store, control_store=control).run_detail(tid)["usage"]
+    settled = reconcile_task_settlements(store, [])["tasks"][tid]
+    price = task_feedback_metrics(store, tid)["cost_units"]
+    assert not settled["confirmed_zero"] and settled["credit_debit"] is None and not settled["attribution_complete"]
+    assert store.list_usage_observations(tid) == original and store.get_task(tid).evidence_refs == evidence
+    assert store._conn.total_changes == before
+    if case == "complete":
+        assert entry["tokens"]["input"] == 60_000 and not entry["cache_read_partial"]
+        assert price == settled["list_price_estimate_usd"] and price > 0
+        assert runs["total_token_units"] == report["window"]["raw_token_units"] == delivery["total_tokens"] == 60_040
+        return
+    proven = case in {"missing", "steps", "priced", "whole_role", "partial", "other_execution"}
+    extra = 7 if case == "other_execution" else 0
+    expected = 60_000 + extra if proven or case == "gateway_missing" else 40_000
+    assert entry["tokens"]["input"] == binding_token_totals([entry])["gpt-5"]["input"] == expected
+    assert entry["cache_read_partial"] and price is settled["list_price_estimate_usd"] is None
+    assert runs["total_token_units"] is report["window"]["raw_token_units"] is delivery["total_tokens"] is None
+    assert len(runs["unreconciled_sources"]) == 2
+    if proven:
+        assert entry["tokens"] == {"input": expected, "output": 12, "reasoning": 4, "cache_read": 12, "cache_write": 16}
+        if case in {"missing", "steps", "priced"}:
+            assert sorted(r["usage"]["total_token_units"] for r in runs["unreconciled_sources"]) == [40_030, 60_040]
+        assert report["window"]["measured_raw_token_units"] == 60_040
+        assert delivery["measured_tokens"] == 60_040 + extra
+        assert report["bindings"]["gpt-5"]["measured_tokens"] == 60_040
+        assert delivery["usage_coverage"] == "partial" and delivery["cost_micro_units"] is None
+        assert delivery["measured_cost_micro_units"] == (5000 if case == "priced" else None)
+
+
 @pytest.mark.parametrize("parts", [[(120, .007)], [(50, .004), (70, .003)]])
 @pytest.mark.parametrize("message_price,gateway_price,epoch,expected", [
     (0, None, None, "partial"), (.003, None, None, "unknown"), (.007, None, None, "observed"),

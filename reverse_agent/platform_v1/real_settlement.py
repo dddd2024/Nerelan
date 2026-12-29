@@ -108,6 +108,7 @@ def task_positive_identities(store: Any, task_id: str) -> tuple[list[str], list[
 
 def gateway_receipt_roles(
     store: Any, gateway: Any, local: Sequence[Any], *, require_unique_role_sessions: bool = False,
+    require_role_gap: bool = False,
 ) -> set[str]:
     """Identify roles in one task aggregate from its existing bound request receipts.
 
@@ -148,6 +149,7 @@ def gateway_receipt_roles(
     direct: set[str] = set()
     origins: dict[str, str] = {}
     links: dict[str, str] = {}
+    execution_links: set[str] = set()
     sessions: dict[str, str] = {}
     known_sessions: set[str] = set()
     for _, session, ids, role, event_execution in _identity_events(store, tid):
@@ -166,6 +168,8 @@ def gateway_receipt_roles(
                 return set()  # An unlabelled completion can still contradict a labelled event.
             if role and session:
                 links[ref] = role  # Both the session and its role must be unique.
+                if event_execution == execution:
+                    execution_links.add(ref)
             elif role:
                 return set()
     roles = set()
@@ -184,7 +188,8 @@ def gateway_receipt_roles(
         roles.add(links[ref])
     if roles == {"executor"} and entry["orchestration_mode"] != "single":
         return set()
-    if require_unique_role_sessions and (
+    strict = require_unique_role_sessions or require_role_gap
+    if strict and (
         known_sessions != receipt_sessions or len(sessions) != len(roles)
     ):
         # A team's locally known session with no retained request, or
@@ -193,6 +198,24 @@ def gateway_receipt_roles(
     covered_refs = seen | sessions.keys()
     if direct != seen or any(r["role"] not in roles and _ref(r["source_id"]) in covered_refs for r in local):
         return set()
+    if require_role_gap and {r["role"] for r in local} == roles:
+        from collections import Counter
+
+        # Compare distinct terminal requests, not repeated event/query counts.
+        # A surplus for one role cannot cancel a shortfall for another.
+        recorded = Counter(r["role"] for r in local)
+        bound = Counter(links[ref] for ref in seen)
+        if (entry["executor_kind"] != "opencode" or entry["orchestration_mode"] != "sequential_team"
+                or execution_links != seen or not recorded < bound):
+            return set()
+    if strict:
+        # Step/message collapse and a claim-filtered view can both hide a
+        # different epoch. Do not bridge a boundary when filling a subtotal.
+        scopes = store._conn.execute(
+            "SELECT DISTINCT window_id, claim_epoch FROM task_usage_observations "
+            "WHERE task_id=? AND execution_id=? LIMIT 2", (tid, execution)).fetchall()
+        if len(scopes) != 1:
+            return set()
     return roles
 
 
