@@ -2,6 +2,8 @@
 import hashlib
 import json
 
+import pytest
+
 from reverse_agent.platform_v1.magpie_usage_ingest import (
     correlate_usage, cost_basis_values, cost_facts, economics_runs, merge_into_cache, parse_usage_csv,
     read_cache, reconcile_task_settlements,
@@ -140,8 +142,8 @@ def test_response_deduplication_also_applies_to_task_settlement():
 
 def test_missing_credit_is_distinct_from_reported_zero_partial_and_small_debits():
     missing = dict(_native("resp_x", session="a"), provider="codex", account_id="acct_a")
-    explicit = dict(missing, reported_credits=0.0)
-    small = dict(missing, reported_credits=1e-9)
+    explicit = dict(missing, response_ref="other", reported_credits=0.0)
+    small = dict(missing, response_ref="tiny", reported_credits=1e-9)
     assert cost_facts([])["totals"]["reported_credits_total"] is None
     for rows, total, subtotal, known in [
         ([missing], None, None, 0), ([explicit], 0, 0, 1),
@@ -158,15 +160,17 @@ def test_missing_credit_is_distinct_from_reported_zero_partial_and_small_debits(
 
 def test_credits_from_different_accounts_and_providers_do_not_add_up():
     row = dict(_native("resp_x"), reported_credits=1.25, provider="codex", account_id="acct_x")
-    facts = cost_facts([row, dict(row, account_id="acct_y")])
+    facts = cost_facts([row, dict(row, response_ref="other", account_id="acct_y")])
     assert facts["totals"]["reported_credits_total"] is None
     assert facts["accounts"]["acct_x"]["reported_credits_total"] == 1.25
     assert facts["accounts"]["acct_y"]["reported_credits_total"] == 1.25
-    assert cost_facts([row, dict(row, provider="other")])["totals"]["reported_credits_subtotal"] is None
-    assert cost_facts([row, dict(row, reported_credits=float("nan"))])["totals"]["reported_credits_total"] is None
+    other = dict(row, response_ref="other")
+    assert cost_facts([row, dict(other, provider="other")])["totals"]["reported_credits_subtotal"] is None
+    assert cost_facts([row, dict(other, reported_credits=float("nan"))])["totals"]["reported_credits_total"] is None
 
 
-def test_zero_tokens_cannot_confirm_zero_spend_without_complete_evidence():
+@pytest.fixture
+def zero_attempt():
     from reverse_agent.platform_v1.run_store import TaskStore
 
     store = TaskStore(":memory:")
@@ -189,10 +193,74 @@ def test_zero_tokens_cannot_confirm_zero_spend_without_complete_evidence():
         def settled(rows, coverage=(0, 2_000_000_000)):
             return reconcile_task_settlements(store, rows, coverage_window=coverage)["tasks"][task.id]
 
-        assert settled([row])["confirmed_zero"]
-        for unknown in (settled([]), settled([row], None), settled([dict(row, reported_credits=None)])):
-            assert not unknown["confirmed_zero"]
-            assert unknown["payg_cash_usd"] is None
-            assert unknown["credit_debit"] is None
+        yield row, settled
     finally:
         store._conn.close()
+
+
+def test_zero_tokens_cannot_confirm_zero_spend_without_complete_evidence(zero_attempt):
+    row, settled = zero_attempt
+    assert settled([row])["confirmed_zero"]
+    for unknown in (settled([]), settled([row], None), settled([dict(row, reported_credits=None)])):
+        assert not unknown["confirmed_zero"]
+        assert unknown["payg_cash_usd"] is None
+        assert unknown["credit_debit"] is None
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_first_legacy_refresh_retains_same_second_peer_without_a_response(tmp_path, reverse):
+    desktop = _native("resp_desktop")
+    peer = _native("", session="peer")
+    old = dict(desktop, normalization_version=3, request_id="2026-11-04T12:00:00Z:gpt-5")
+    old.pop("response_ref", None)
+    path, clean = tmp_path / "old.jsonl", tmp_path / "clean.jsonl"
+    path.write_text(json.dumps(old) + "\n", encoding="utf-8")
+    rows = [peer, desktop] if reverse else [desktop, peer]
+    assert merge_into_cache(rows, path=clean) == 2
+    assert merge_into_cache(rows, path=path) == 1
+    assert read_cache(path) == read_cache(clean)
+    assert merge_into_cache(reversed(rows), path=path) == 0
+    assert {row["session"] for row in read_cache(path)} == {"peer", "desktop"}
+
+
+@pytest.mark.parametrize("credits", [0, 1])
+def test_synthetic_timestamp_key_never_certifies_a_debit_or_free_work(zero_attempt, credits):
+    _, settled = zero_attempt
+    row, = parse_usage_csv(
+        "time,agent,session,served_model,provider,session_account,cost_usd,credits,request_id\n"
+        f"2026-11-04T12:00:00Z,codex,desktop, gpt-5,openai,acct,0,{credits},\n")
+    for candidate in (row, dict(row, normalization_version=3, request_id=row["time"] + ": gpt-5")):
+        result = settled([candidate])
+        assert result["credit_debit"] is None
+        assert not result["confirmed_zero"]
+        assert result["reported_credits_subtotal"] == credits
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_conflicting_credits_remain_unknown_in_both_orders(zero_attempt, tmp_path, reverse):
+    row, settled = zero_attempt
+    reports = [row, dict(row, reported_credits=2)]
+    if reverse:
+        reports.reverse()
+    path = tmp_path / "usage.jsonl"
+    assert merge_into_cache(reports[:1], path=path) == 1
+    assert merge_into_cache(reports[1:], path=path) == 0
+    assert merge_into_cache(reports, path=path) == 0
+    for source in (reports, read_cache(path)):
+        result = settled(source)
+        assert not result["confirmed_zero"]
+        assert result["credit_debit"] is None
+        assert not result["attribution_complete"]
+        assert cost_facts(source)["totals"]["reported_credits_total"] is None
+
+
+@pytest.mark.parametrize("billing", ["payg", "subscription"])
+def test_tiny_positive_cost_does_not_round_into_a_free_call(zero_attempt, billing):
+    row, settled = zero_attempt
+    tiny = dict(row, reported_cost_usd=1e-7, billing_class=billing)
+    result = settled([tiny])
+    assert not result["confirmed_zero"]
+    name = "payg_cash_usd" if billing == "payg" else "subscription_quota_usd"
+    assert result[name] == 1e-7
+    key = "cash_usd" if billing == "payg" else "quota_value_usd"
+    assert cost_facts([tiny])["totals"][key] == 1e-7
