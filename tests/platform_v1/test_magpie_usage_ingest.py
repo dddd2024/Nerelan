@@ -364,12 +364,30 @@ def test_exact_session_id_ignores_the_clock():
         "attempts"]["t1"]["requests"] == 0
 
 
-def test_unknown_session_falls_back_to_the_window():
-    rows = [_req_with_session("r1", at="2026-11-04T09:05:00+00:00", session="sess-unknown", cost="0.10")]
+def test_concurrent_direct_and_review_sessions_do_not_belong_to_the_desktop_task():
+    rows = [_req_with_session(name, at="2026-11-04T09:05:00+00:00", session=name, cost="0.10")
+            for name in ("desktop", "direct", "review")]
     attempt = {**_attempt("t1", start=T0, end="2026-11-04T09:10:00+00:00"),
-               "agent_session_id": "sess-A"}
-    correlated = correlate_usage(rows, [attempt])
-    assert correlated["attempts"]["t1"]["requests"] == 1  # time window still applies
+               "agent_session_id": "desktop"}
+    correlated = correlate_usage(rows, [attempt], coverage_window=(0, 2_000_000_000))
+    window = correlated["attempts"]["t1"]
+    assert window["request_ids"] == ["desktop"]
+    assert window["cash_cost_usd"] == 0.10
+    assert correlated["unattributed"] == [
+        {"request_id": name, "reason": "session_mismatch"} for name in ("direct", "review")]
+    assert correlated["summary"]["session_mismatches"] == 2
+    assert economics_runs(correlated)[0]["cash_cost_usd"] is None
+
+
+def test_time_fallback_when_one_session_is_missing_never_breaks_a_tie():
+    row = _req_with_session("r", at="2026-11-04T09:05:00+00:00", session="external", cost="0.30")
+    legacy = _attempt("legacy", start=T0, end="2026-11-04T09:10:00+00:00")
+    known = {**legacy, "task_id": "known", "agent_session_id": "desktop"}
+    assert correlate_usage([row], [legacy])["summary"]["attributed"] == 1
+    assert correlate_usage([{**row, "session": None}], [known])["summary"]["attributed"] == 1
+    tied = correlate_usage([row], [legacy, known])
+    assert tied["summary"]["ambiguous"] == 1
+    assert tied["summary"]["attributed"] == 0
 
 
 def test_attempts_from_store_reads_the_session_id_from_the_completion_event():

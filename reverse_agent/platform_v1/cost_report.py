@@ -198,7 +198,7 @@ def build_cost_report(store: Any, rows: list[Mapping[str, Any]], *,
             "quota is the opportunity value of consumed allowance, priced by Magpie.",
             "An attempt with unattributed or unpriced requests carries null, never 0.",
             "Without verified export coverage, cash/quota all-in metrics remain unknown; matched rows are lower bounds.",
-            "Attribution is time-window + executor based until a shared join key exists.",
+            "Attribution prefers session identity. A time-window and executor match cannot override a conflicting session.",
         ],
     }
 
@@ -358,15 +358,20 @@ def doctor_report(*, exe_configured: bool, magpie_status: Optional[str],
         warnings.append(f"ambiguity_rate={ambiguity}: attribution is mostly by time window")
     if summary.get("attributed") == 0:
         warnings.append("no request was attributed to a task")
+    mismatches = summary.get("session_mismatches", 0)
+    if mismatches:
+        warnings.append(f"{mismatches} requests excluded because the task and request sessions differ")
+        next_step = "check session identities and export coverage in the existing records, then re-run --doctor"
+    elif blockers:
+        next_step = "produce at least one run with a session id and overlapping usage, then re-run --doctor"
+    else:
+        next_step = "run the comparison: --save baseline.json before switching strategy"
     return {
         "ready": not blockers,
         "checks": checks,
         "blockers": blockers,
         "warnings": warnings,
-        "next": ("run the comparison: --save baseline.json before switching strategy"
-                 if not blockers else
-                 "produce at least one run with a session id and overlapping usage, "
-                 "then re-run --doctor"),
+        "next": next_step,
     }
 
 
@@ -584,7 +589,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     attribution = report["attribution"]
     print(f"attempts={report['window']['attempts']} requests={report['window']['requests']} "
           f"attributed={attribution['attributed']} ambiguous={attribution['ambiguous']} "
-          f"overlap={attribution['overlap']}")
+          f"session_mismatches={attribution.get('session_mismatches', 0)} overlap={attribution['overlap']}")
     planning = report["goal_planning_coverage"]
     if planning["available"]:
         print(f"goal planning coverage: completed={len(planning['completed_goals'])} "

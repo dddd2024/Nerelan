@@ -1,6 +1,6 @@
 # Nerelan 交接
 
-更新于 2026-12-27。遵守[工作规则](AGENTS.md)和[产品目标](PRODUCT.md)。本页记录进度，不授予执行权限。
+更新于 2026-12-29。遵守[工作规则](AGENTS.md)和[产品目标](PRODUCT.md)。本页记录进度，不授予执行权限。
 
 先用 `git status -sb` 和 `git log -1 --oneline` 核对当前版本，再看[远端主线](https://github.com/dddd2024/Nerelan/tree/main)。保留旧分支和未提交的工作。下文不能用于推断生产版本。
 
@@ -14,6 +14,7 @@
 
 - [#2141](https://github.com/dddd2024/Nerelan/pull/2141) 的 14 份历史回放显示提示词字节下降 88.31%。[#2212](https://github.com/dddd2024/Nerelan/pull/2212) 修正窗口报表，归属待核的执行记录不相加，独审仍计入。
 - [12 月 27 日两组实测](docs/benchmarks/Nerelan-local-pairs-20261227.md)双方首次 1/2、最终 2/2。含修复和独审，直接 Codex 非缓存输入 56,700，Nerelan 64,032。共享订阅实扣、现金、人工分钟仍未知。桌面两次未读到目录，[#2213](https://github.com/dddd2024/Nerelan/pull/2213) 后可选同一模型。未改生产。
+- [12 月 29 日只读复核](docs/benchmarks/Nerelan-local-pairs-20261227.md#会话归因复核)已排除其他会话混入的 188 行。63 个响应可按身份核对，仍无逐次订阅扣量。不要为此重发任务。
 
 ## 下一项候选
 

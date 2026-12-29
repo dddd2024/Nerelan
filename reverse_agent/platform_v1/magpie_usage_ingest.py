@@ -411,11 +411,9 @@ if __name__ == "__main__":  # pragma: no cover - manual entry point
 
 # --- conservative attribution to task attempts ----------------------------------
 #
-# Magpie reports a session UUID, not a Nerelan task id, and there is no shared
-# join key yet (P1 step 2). Rather than invent one, an attempt window plus the
-# executor's agent name decides attribution, and **only when exactly one
-# attempt matches**. Two overlapping attempts leave the request `ambiguous`:
-# splitting spend evenly would manufacture a number that no evidence supports.
+# A native session can span several attempts. Use its reported identity first.
+# Missing identity on either side allows a unique executor/time fallback.
+# A different known session is positive evidence against that fallback.
 
 # Magpie's agent names per executor kind. Only verified pairs are listed; an
 # executor not listed here simply never matches, instead of guessing.
@@ -516,9 +514,9 @@ def correlate_usage(rows: Iterable[Mapping[str, Any]],
     """Attribute each request to at most one attempt, or say why it could not be.
 
     Returns ``{"attempts": {task_id: {...}}, "unattributed": [...],
-    "ambiguous": [...], "summary": {...}}``. A request is attributed only when
-    its provider agent matches the executor **and** its time falls inside the
-    attempt window (plus slack) **and** exactly one attempt qualifies.
+    "ambiguous": [...], "summary": {...}}``. A shared session needs one
+    matching time window. Without an exact session match, executor and time
+    must identify one candidate and neither identity may contradict the other.
     """
     # A row's timestamp range does not prove export completeness. Only an
     # independently verified, untruncated export interval can supply coverage.
@@ -579,6 +577,11 @@ def correlate_usage(rows: Iterable[Mapping[str, Any]],
             ambiguous.append({"request_id": row.get("request_id"),
                               "candidates": [window["task_id"] for window in matches]})
             continue
+        # Direct work and independent review can use the same CLI concurrently.
+        # An equal session would already have matched in by_session above.
+        if session and matches[0]["agent_session_id"]:
+            unattributed.append({"request_id": row.get("request_id"), "reason": "session_mismatch"})
+            continue
         matches[0]["rows"].append(row)
 
     for window in windows:
@@ -629,6 +632,7 @@ def correlate_usage(rows: Iterable[Mapping[str, Any]],
             "requests": attributed + len(unattributed) + len(ambiguous),
             "attributed": attributed,
             "unattributed": len(unattributed),
+            "session_mismatches": sum(r["reason"] == "session_mismatch" for r in unattributed),
             "ambiguous": len(ambiguous),
             # 0 attributed with 0 overlapping attempts means the two datasets do
             # not cover the same period — a data fact, not a matching failure.
