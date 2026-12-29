@@ -151,6 +151,13 @@ describe("Agent Runs page", () => {
   it.each([
     ["unknown", 0, "费用未知"],
     [undefined, 0, "费用未知"],
+    ["observed", 1, "费用 $0.000001"],
+    ["observed", 10, "费用 $0.000010"],
+    ["partial", 49, "费用 $0.000049（部分）"],
+    ["observed", 50, "费用 $0.000050"],
+    ["observed", 100, "费用 $0.0001"],
+    ["observed", 9999, "费用 $0.009999"],
+    ["observed", 10000, "费用 $0.01"],
     ["partial", 5000, "费用 $0.0050（部分）"],
     [undefined, 5000, "费用 $0.0050（部分）"],
   ] as const)("keeps cost coverage %s separate from observed tokens", async (coverage, cost, label) => {

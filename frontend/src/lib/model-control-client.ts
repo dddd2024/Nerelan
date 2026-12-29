@@ -1031,6 +1031,7 @@ let defaultClient: ModelControlClient | undefined;
 export function getDefaultModelControlClient(): ModelControlClient {
   if (!defaultClient) {
     const useMock =
+      import.meta.env.MODE === "mock" ||
       import.meta.env.MODE === "test" ||
       import.meta.env.VITE_MODEL_CONTROL_MODE === "mock";
     defaultClient = useMock

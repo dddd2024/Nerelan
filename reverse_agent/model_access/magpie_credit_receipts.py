@@ -13,7 +13,7 @@ import json
 import math
 from typing import Any, Iterable, Mapping
 
-from .magpie_usage import reported_credit_amount
+from .magpie_usage import reported_credit_amount, unknown_session_provider
 
 
 def _ref(*parts: str) -> str:
@@ -48,8 +48,9 @@ def _moment(value: Any) -> float | None:
 
 
 def _facts(row: Mapping[str, Any]) -> tuple[Any, ...]:
+    provider = _exact_identity(row, "provider")
     return (
-        _exact_identity(row, "provider"),
+        None if unknown_session_provider(provider) else provider,
         _exact_identity(row, "provider_account"),
         _moment(row.get("t_epoch")),
         reported_credit_amount(row.get("reported_credits")),
