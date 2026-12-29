@@ -169,8 +169,7 @@ def test_credits_from_different_accounts_and_providers_do_not_add_up():
     assert cost_facts([row, dict(other, reported_credits=float("nan"))])["totals"]["reported_credits_total"] is None
 
 
-@pytest.fixture
-def zero_attempt():
+def _store_attempt(inputs, outputs):
     from reverse_agent.platform_v1.run_store import TaskStore
 
     store = TaskStore(":memory:")
@@ -185,7 +184,7 @@ def zero_attempt():
         store.append_usage_observation(
             task.id, observation_id="obs", execution_id=task.execution_id, role="executor",
             model_id="gpt-5", provider_id="codex", source_kind="native_summary", source_id="s",
-            status="OBSERVED", input_units=0, output_units=0, reasoning_units=0,
+            status="OBSERVED", input_units=inputs, output_units=outputs, reasoning_units=0,
             cache_read_units=0, cache_write_units=0, cost_micro_units=None)
         row = dict(_native("", rid="r", output=0), reported_credits=0, reported_cost_usd=0,
                    provider="codex", account_id="acct_x", billing_class="subscription")
@@ -198,6 +197,16 @@ def zero_attempt():
         store._conn.close()
 
 
+@pytest.fixture
+def zero_attempt():
+    yield from _store_attempt(0, 0)
+
+
+@pytest.fixture
+def pair_attempt():
+    yield from _store_attempt(10, 2)
+
+
 def test_zero_tokens_cannot_confirm_zero_spend_without_complete_evidence(zero_attempt):
     row, settled = zero_attempt
     assert settled([row])["confirmed_zero"]
@@ -205,6 +214,9 @@ def test_zero_tokens_cannot_confirm_zero_spend_without_complete_evidence(zero_at
         assert not unknown["confirmed_zero"]
         assert unknown["payg_cash_usd"] is None
         assert unknown["credit_debit"] is None
+    contrary = settled([dict(row, tokens={**row["tokens"], "output": 40})])
+    assert not contrary["confirmed_zero"] and not contrary["attribution_complete"]
+    assert contrary["credit_debit"] is None and contrary["reported_credits_subtotal"] == 0
 
 
 @pytest.mark.parametrize("value", [0, 2])
@@ -503,12 +515,12 @@ def _codex_pair(source="gateway"):
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("split", [False, True])
 def test_unique_log_gateway_pair_is_one_call_across_refresh_and_restart(
-        tmp_path, monkeypatch, zero_attempt, source, reverse, split):
+        tmp_path, monkeypatch, pair_attempt, source, reverse, split):
     from reverse_agent.platform_v1 import magpie_usage_ingest as usage
 
     log, gateway = _codex_pair(source)
     rows = [gateway, log] if reverse else [log, gateway]
-    _, settle = zero_attempt
+    _, settle = pair_attempt
     path = tmp_path / "cache.jsonl"
     monkeypatch.setattr(usage, "magpie_executable", lambda *_: tmp_path / "unused")
     batches = iter(([rows[0]], [rows[1]], rows[::-1]) if split else (rows, rows[::-1]))

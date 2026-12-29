@@ -863,6 +863,7 @@ def correlate_usage(rows: Iterable[Mapping[str, Any]],
             quota = _add_usd(quota, basis["quota_opportunity_units"])
         window.update({
             "requests": len(windows_rows),
+            "nonzero_request_tokens": any(rate_pressure_tokens(row) > 0 for row in windows_rows),
             "unknown_cost_requests": unknown,
             "cash_cost_usd": cash,
             "quota_opportunity_units": quota,
@@ -1017,11 +1018,12 @@ def reconcile_task_settlements(
         unknown_reqs = entry["unknown_cost_requests"]
         cash = entry["cash_cost_usd"] if reqs and unknown_reqs == 0 else None
         quota = entry["quota_opportunity_units"] if reqs and unknown_reqs == 0 else None
-        covered = bool(entry.get("coverage_complete") and reqs
-                       and not correlated["ambiguous"] and not correlated["unattributed"])
-        credits_debit = entry["reported_credits_total"] if covered and entry["credit_identity_matched"] else None
         zero_tokens = bool(tokens and all(tokens.get(k) == 0 for k in
                                           ("input", "cache_read", "cache_write", "output")))
+        covered = bool(entry.get("coverage_complete") and reqs
+                       and not (zero_tokens and entry["nonzero_request_tokens"])
+                       and not correlated["ambiguous"] and not correlated["unattributed"])
+        credits_debit = entry["reported_credits_total"] if covered and entry["credit_identity_matched"] else None
         confirmed_zero = zero_tokens and cash == 0.0 and quota == 0.0 and credits_debit == 0.0
         if credits_debit is not None and credits_debit > 0:
             cost_basis = "credit_debit"
