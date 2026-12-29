@@ -318,7 +318,7 @@ def _conflict(row: Mapping[str, Any]) -> dict[str, Any]:
     return dict(row, usage_conflict=True, reported_credits=None, reported_cost_usd=None, billing_class="unknown")
 
 
-def _index_requests(rows: Iterable[Mapping[str, Any]]) -> tuple[
+def _index_requests(rows: Iterable[Mapping[str, Any]], *, for_storage: bool = False) -> tuple[
         dict[tuple[str, str], Mapping[str, Any]], list[Mapping[str, Any]]]:
     """Use the same identity for cache overlap and per-task reconciliation."""
     indexed: dict[tuple[str, str], Mapping[str, Any]] = {}
@@ -356,8 +356,11 @@ def _index_requests(rows: Iterable[Mapping[str, Any]]) -> tuple[
                 uncertain.add(legacy)
         if kind == "response" and ("local", key) in indexed:
             uncertain.add(("local", key))
-    for key in uncertain.intersection(indexed):
-        indexed[key] = _conflict(indexed[key])
+    # Hide possible overlaps from every consumer, but preserve their original
+    # fields for a later refresh that may identify the matching response.
+    if not for_storage:
+        for key in uncertain.intersection(indexed):
+            indexed[key] = _conflict(indexed[key])
     return indexed, anonymous
 
 
@@ -375,8 +378,8 @@ def merge_into_cache(rows: Iterable[Mapping[str, Any]], *,
     window must not double-count spend. A legacy identity upgrade adds no spend.
     """
     target = Path(path) if path is not None else default_cache_path()
-    previous, _ = _index_requests(read_cache(target))
-    known, _ = _index_requests(chain(previous.values(), rows))
+    previous, _ = _index_requests(_cached_rows(target), for_storage=True)
+    known, _ = _index_requests(chain(previous.values(), rows), for_storage=True)
     added = len(known) - len(previous)
     if known == previous:
         return 0
@@ -399,6 +402,10 @@ def merge_into_cache(rows: Iterable[Mapping[str, Any]], *,
 
 def read_cache(path: Optional[Path] = None) -> list[dict[str, Any]]:
     target = Path(path) if path is not None else default_cache_path()
+    return [dict(row) for row in _unique_rows(_cached_rows(target))]
+
+
+def _cached_rows(target: Path) -> list[dict[str, Any]]:
     if not target.exists():
         return []
     rows: list[dict[str, Any]] = []

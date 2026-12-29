@@ -263,6 +263,21 @@ def test_modern_same_session_evidence_is_not_a_legacy_alias(tmp_path, zero_attem
         assert result["credit_debit"] is None
 
 
+def test_later_matching_response_resolves_an_uncertain_legacy_row(tmp_path):
+    path = tmp_path / "usage.jsonl"
+    a = dict(_native("resp_a"), provider="openai", account_id="acct_x",
+             billing_class="subscription", reported_cost_usd=0, reported_credits=0)
+    b = dict(_native("resp_b"), provider="openai", account_id="acct_x",
+             billing_class="subscription", reported_cost_usd=2, reported_credits=2)
+    old = dict(b, normalization_version=3, request_id=b["time"] + ":gpt-5", response_ref=None)
+    assert merge_into_cache([old, a], path=path) == 2
+    partial = cost_facts(read_cache(path))["totals"]
+    assert partial["unknown_cost"] == 1 and partial["reported_credits_total"] is None
+    assert merge_into_cache([b], path=path) == 0
+    assert read_cache(path) == [a, b]
+    assert cost_facts(read_cache(path)) == cost_facts([old, a, b])
+
+
 @pytest.mark.parametrize("reverse", [False, True])
 def test_conflicting_credits_remain_unknown_in_both_orders(zero_attempt, tmp_path, reverse):
     row, settled = zero_attempt
